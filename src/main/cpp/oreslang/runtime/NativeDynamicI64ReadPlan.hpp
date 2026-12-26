@@ -12,6 +12,8 @@
 #include <optional>
 #include <stdexcept>
 #include <vector>
+#include <variant>
+#include <type_traits>
 
 namespace oreslang::runtime {
 
@@ -25,6 +27,18 @@ class NativeDynamicI64ReadPlan final {
 public:
     using Channel = NativeSelectableI64Channel<Capacity, Waiters>;
     using Key = std::int64_t;
+    // Copy-only typed endpoints keep their representation private. Only
+    // the plan may project them onto the existing atomic i64 coordinator.
+    template<class T> class Input final {
+        static_assert(std::is_same_v<T,bool> || std::is_same_v<T,std::int64_t>);
+        friend class NativeDynamicI64ReadPlan;
+        const std::shared_ptr<Channel> channel_ = std::make_shared<Channel>();
+    public:
+        bool try_write(T value) const { return channel_->try_write(static_cast<std::int64_t>(value)); }
+        template<class U> bool try_write(U) const = delete;
+        bool close() const { return channel_->close(); }
+        std::size_t size() const { return channel_->size(); }
+    };
     struct Part { std::size_t index; std::int64_t value; };
     struct Result {
         Key key;
@@ -33,6 +47,17 @@ public:
         typename Channel::ReadResult read{};
         std::size_t count = 0;
         std::array<Part,64> parts{};
+        std::uint64_t bool_mask = 0;
+        // Rank indexes the compact winner list. The source ordinal, not
+        // the rank, determines which decoder applies to a selected value.
+        std::variant<std::int64_t,bool> payload(std::size_t rank) const {
+            if (rank>=count || rank>=parts.size()) throw std::out_of_range("absent select member");
+            const auto [ordinal,value]=parts[rank];
+            if (ordinal>=64) throw std::out_of_range("invalid select ordinal");
+            if (!(bool_mask & (std::uint64_t{1}<<ordinal))) return value;
+            if (value!=0 && value!=1) throw std::domain_error("invalid Boolean payload");
+            return value==1;
+        }
     };
 private:
     using Arbiter = NativeSelectArbiter<MaxArms>;
@@ -74,6 +99,7 @@ private:
         std::unique_ptr<Operation> (*make)(const Sources&,std::size_t) = nullptr;
         // One activation shared across unchanged descriptors and pinned waits.
         std::shared_ptr<Policy> policy{};
+        std::uint64_t bool_mask = 0;
     };
     static bool impossible(const Arm& arm) {
         std::size_t possible=0;
@@ -250,6 +276,7 @@ public:
                     const auto& sub=f.physical[f.offsets[i]].binding->sub;
                     return a.sources.front()->try_commit_read(sub,out.read,batch);
                 })) continue;
+                out.bool_mask=a.bool_mask;
                 result_=out;
                 g.cursor=(i+1)%n;
                 auto group=std::move(f.groups[i]);
@@ -325,6 +352,21 @@ public:
     template<std::size_t N>
     void put_combination(Key key, const std::array<std::shared_ptr<Channel>,N>& sources,
                          std::size_t quorum, ReadyPolicyConfig config = {}) {
+        install_group(key,sources,quorum,config,0);
+    }
+
+    template<class... T>
+    void put_typed(Key key, std::size_t quorum, const Input<T>&... inputs) {
+        static_assert(sizeof...(T)>=2 && sizeof...(T)<=64);
+        std::uint64_t mask=0;
+        std::size_t ordinal=0;
+        ((mask |= std::uint64_t{std::is_same_v<T,bool>} << ordinal++), ...);
+        install_group(key,std::array{inputs.channel_...},quorum,ReadyPolicyConfig{},mask);
+    }
+private:
+    template<std::size_t N>
+    void install_group(Key key, const std::array<std::shared_ptr<Channel>,N>& sources,
+                       std::size_t quorum, ReadyPolicyConfig config, std::uint64_t mask) {
         static_assert(N>=2 && N<=64);
         if (!quorum || quorum>N) throw std::invalid_argument("invalid quorum");
         for (std::size_t j=0;j<N;++j) {
@@ -336,7 +378,7 @@ public:
         replace({key,Sources(sources.begin(),sources.end()),quorum,
             [](const Sources& list, std::size_t q) -> std::unique_ptr<Operation> {
                 return std::make_unique<Group<N>>(list,q);
-            },std::move(policy)});
+            },std::move(policy),mask});
     }
 private:
     void replace(Arm next) {

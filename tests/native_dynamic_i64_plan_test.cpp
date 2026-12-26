@@ -293,7 +293,45 @@ static void overflow_before_sibling() {
     need(w->policy_error()==oreslang::ReadyDeadlineKind::out_of_range);
     need(c->size()==1 && !a->pending_readers() && !b->pending_readers() && !c->pending_readers());
 }
+template<class C,class V> concept Writable = requires(C c, V v) { c.try_write(v); };
+using Flag=Plan::Input<bool>;
+using Amount=Plan::Input<std::int64_t>;
+static_assert(!Writable<Flag,int> && !Writable<Amount,bool>);
+static void typed_groups() {
+    Plan p;
+    Flag flag;
+    Amount amount, backup;
+    p.put_typed(7,2,amount,flag,backup);
+    auto w=p.select_live();
+    need(flag.try_write(false) && !w->pump());
+    need(backup.try_write(std::int64_t{43}) && w->pump());
+    const auto& r=w->result().value();
+    need(r.parts[0].index==1 && r.parts[1].index==2);
+    need(std::get<std::int64_t>(r.payload(1))+(std::get<bool>(r.payload(0))?1:-1)==42);
+    try { (void)r.payload(2); need(false); } catch(const std::out_of_range&) {}
+    auto alias=flag;
+    try { p.put_typed(7,1,flag,alias); need(false); } catch(const std::invalid_argument&) {}
+    need(p.version()==1);
+    auto snapshot=p.select();
+    auto live=p.select_live();
+    p.put_typed(7,2,flag,amount);
+    need(amount.try_write(std::int64_t{41}) && flag.try_write(true));
+    need(live->pump());
+    need(std::get<bool>(live->result()->payload(0)));
+    need(std::get<std::int64_t>(live->result()->payload(1))==41);
+    need(amount.try_write(std::int64_t{1}) && flag.try_write(false));
+    need(snapshot->pump());
+    need(std::get<std::int64_t>(snapshot->result()->payload(0))==1);
+    need(!std::get<bool>(snapshot->result()->payload(1)));
+    p.put_typed(7,1,flag,amount);
+    need(flag.try_write(false) && amount.try_write(std::int64_t{42}));
+    auto any=p.select();
+    need(!std::get<bool>(any->result()->payload(0)) && amount.size()==1);
+    need(std::get<std::int64_t>(p.select()->result()->payload(0))==42);
+    std::cout<<"TYPED_SELECT_HOST_PASS\n";
+}
 int main() {
+    typed_groups();
     overflow_before_sibling();
     rejected_edit_signal(); arm_retirement();
     policies();
