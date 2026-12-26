@@ -100,6 +100,7 @@ private:
         // One activation shared across unchanged descriptors and pinned waits.
         std::shared_ptr<Policy> policy{};
         std::uint64_t bool_mask = 0;
+        bool paused = false;
     };
     static bool impossible(const Arm& arm) {
         std::size_t possible=0;
@@ -159,6 +160,7 @@ public:
             std::array<bool,256> taken{};
             for (std::size_t i=0; i<generation->arms.size(); ++i) {
                 const auto& arm=generation->arms[i];
+                if (arm.paused) { next->disabled[i]=true; continue; }
                 if (arm.make) {
                     const auto gate=arm.policy->next_eligible(now_ms());
                     if (gate.kind==ReadyDeadlineKind::exhausted ||
@@ -239,7 +241,7 @@ public:
             const auto tick=now_ms();
             std::array<ReadyDeadline,MaxArms> gates{};
             for (std::size_t i=0;i<n;++i) {
-                if (f.disabled[i]) { ++impossible; continue; }
+                if (f.disabled[i]) { if (!live_ || !g.arms[i].paused) ++impossible; continue; }
                 if (!f.groups[i]) continue;
                 const auto& arm=g.arms[i];
                 const auto gate=arm.policy->next_eligible(tick);
@@ -299,7 +301,8 @@ private:
     std::vector<std::weak_ptr<Wait>> active_;
 
     Handle begin(bool live) {
-        if (!live && generation_->arms.empty()) throw std::logic_error("empty snapshot");
+        if (!live && std::none_of(generation_->arms.begin(), generation_->arms.end(),
+                                  [](const Arm& a){ return !a.paused; })) throw std::logic_error("empty snapshot");
         std::erase_if(active_,[](const auto& ref){
             auto wait = ref.lock();
             return !wait || !wait->pending();
@@ -393,6 +396,30 @@ private:
         for (const auto& arm:arms) total+=arm.sources.size();
         if (total>256) throw std::overflow_error("physical endpoint limit");
         publish(std::move(arms));
+    }
+public:
+    bool contains(Key key) const {
+        return std::any_of(generation_->arms.begin(),generation_->arms.end(),
+                           [key](const Arm& a){return a.key==key;});
+    }
+    std::size_t size() const noexcept { return generation_->arms.size(); }
+    bool clear() {
+        if (!size()) return false;
+        publish({});
+        return true;
+    }
+    bool disable(Key key) { return pause(key,true); }
+    bool enable(Key key) { return pause(key,false); }
+private:
+    bool pause(Key key, bool paused) {
+        auto arms=generation_->arms;
+        for (auto& arm:arms) if (arm.key==key) {
+            if (arm.paused==paused) return false;
+            arm.paused=paused;
+            publish(std::move(arms));
+            return true;
+        }
+        return false;
     }
 public:
     bool remove(Key key) {

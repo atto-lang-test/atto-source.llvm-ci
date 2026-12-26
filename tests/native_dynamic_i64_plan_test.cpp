@@ -330,7 +330,32 @@ static void typed_groups() {
     need(std::get<std::int64_t>(p.select()->result()->payload(0))==42);
     std::cout<<"TYPED_SELECT_HOST_PASS\n";
 }
+static void paused_groups() {
+    Plan p;
+    Flag flag;
+    Amount amount;
+    p.put_typed(7,2,flag,amount);
+    auto snapshot=p.select(), live=p.select_live();
+    need(p.disable(7) && !p.disable(7) && !p.enable(8));
+    need(p.version()==2 && p.size()==1 && p.contains(7));
+    try { (void)p.select(); need(false); } catch(const std::logic_error&) {}
+    need(flag.try_write(false) && amount.try_write(std::int64_t{42}));
+    need(!live->pump() && live->pending() && snapshot->pump());
+    need(flag.try_write(true) && amount.try_write(std::int64_t{41}));
+    need(p.enable(7) && live->result()->version==3);
+    need(std::get<bool>(live->result()->payload(0)));
+    auto next=p.select_live();
+    need(p.clear() && !p.clear() && !p.contains(7) && next->pending());
+    need(flag.try_write(false) && !next->pump());
+    p.put_typed(9,1,amount,flag);
+    need(next->result()->key==9 && !std::get<bool>(next->result()->payload(0)));
+    need(p.disable(9));
+    auto cancelled=p.select_live();
+    cancelled->cancel();
+    need(p.enable(9) && !cancelled->pending() && !cancelled->result());
+}
 int main() {
+    paused_groups();
     typed_groups();
     overflow_before_sibling();
     rejected_edit_signal(); arm_retirement();
