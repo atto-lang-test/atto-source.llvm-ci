@@ -3,6 +3,7 @@
 #include "oreslang/backend/CheckedI32Source.hpp"
 #include "oreslang/backend/TypedOverflowRecoveryV1.hpp"
 #include "oreslang/frontend/AttoIndexDeclarationsV1.hpp"
+#include "oreslang/frontend/AttoToolHooksCapabilitiesV1.hpp"
 #include "oreslang/frontend/ScalarIdentityWrapperV1.hpp"
 #include "oreslang/backend/GradualArrayBoundsV1.hpp"
 #include "oreslang/backend/CountedReadyGuest.hpp"
@@ -1066,6 +1067,16 @@ int main(int argc, char** argv) {
             std::cerr << "oreslang-llvmc: " << error.what() << '\n';
             return 1;
         }
+    }
+    // Host-side tool-hook capability manifest; compiles nothing.
+    if (argc > 1 && std::string_view(argv[1]) == "--instrument-capabilities") {
+        if (argc != 2) {
+            std::cerr << "usage: oreslang-llvmc --instrument-capabilities\n";
+            return 2;
+        }
+        std::cout << oreslang::tool_hooks_v1::capabilities();
+        std::cout.flush();
+        return std::cout ? 0 : 1;
     }
     // Dedicated opt-in host-side projection. No ordinary compilation path,
     // output artifact, CLI capability, or runtime is changed by this mode.
