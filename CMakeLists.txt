@@ -8690,7 +8690,9 @@ if(BUILD_TESTING)
         -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
     add_test(NAME native_rt_domain COMMAND oreslang-native-rt-domain-test)
     set_tests_properties(native_rt_domain PROPERTIES TIMEOUT 60)
-    if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    # GCC's ThreadSanitizer does not model the wake protocol's
+    # atomic_thread_fence (it rejects it via -Wtsan), so only Clang builds this.
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang")
         add_executable(oreslang-native-rt-domain-tsan-test
             tests/native_rt_domain_test.c
             src/main/cpp/oreslang/runtime/NativeRtDomain.c)

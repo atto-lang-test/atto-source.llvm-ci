@@ -288,7 +288,8 @@ fn positives(options:&Options, scratch:&Scratch)->Result<(),String> {
         for name in [
             "ActorOwnedI64Heap.c","NativeActorScheduler.c","NativeOresVM.c",
             "NativeActorFuture.c","SourceActorBootstrap.c","NativeExecutionContextStore.c",
-            "NativeContinuationStore.c","NativeAwaitTraceBridge.c","NativeLogicalTrace.c"
+            "NativeContinuationStore.c","NativeAwaitTraceBridge.c","NativeLogicalTrace.c",
+            "NativeActorLogicalFramesV1.c"
         ] { clang.arg(runtime.join(name)); }
         clang.args(["-std=c11","-pthread","-I"])
             .arg(options.root.join("src/main/cpp"))

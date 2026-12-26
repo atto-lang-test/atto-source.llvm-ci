@@ -106,6 +106,7 @@ fn main() {
             "NativeActorFuture.c", "SourceActorBootstrap.c",
             "NativeExecutionContextStore.c", "NativeContinuationStore.c",
             "NativeAwaitTraceBridge.c", "NativeLogicalTrace.c",
+            "NativeActorLogicalFramesV1.c",
         ] {
             link.arg(runtime.join(module));
         }
