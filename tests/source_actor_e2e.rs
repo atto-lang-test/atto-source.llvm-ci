@@ -172,6 +172,12 @@ fn check(condition: bool, context: impl AsRef<str>) -> Result<(), String> {
     if condition { Ok(()) } else { Err(context.as_ref().to_owned()) }
 }
 fn count(haystack: &str, needle: &str) -> usize { haystack.matches(needle).count() }
+/// IR without panic exits: those return early and carry their own drops.
+/// `scripts/test-atto-actor-guest-panic-v1.sh` executes them.
+fn without_panic_exits(ir: &str) -> String {
+    ir.split("\n\n").filter(|block|!block.contains("call void @oreslang_source_actor_panic()"))
+        .collect::<Vec<_>>().join("\n\n")
+}
 fn exact_line<'a>(stderr: &'a str, marker: &str) -> Result<&'a str, String> {
     let mut matching = stderr.lines().filter(|s|s.contains(marker));
     let first = matching.next().ok_or_else(||format!("missing {marker}"))?;
@@ -258,7 +264,7 @@ fn positives(options:&Options, scratch:&Scratch)->Result<(),String> {
         }
         if ["source-actor-scoped-owned-i64.ores","source-actor-two-owned-heaps.ores"].contains(&case.name) {
             check(count(ir,"call void @ores_actor_i64_heap_scoped_new(")==2 &&
-                 count(ir,"call void @ores_actor_i64_heap_scoped_drop(")==2 && ir.contains("i64 3"),
+                 count(&without_panic_exits(ir),"call void @ores_actor_i64_heap_scoped_drop(")==2 && ir.contains("i64 3"),
                  format!("{}: missing scoped heap create/drop/reserve",case.name))?;
         }
         if ["source-actor-await-ready.ores","source-actor-await-worker.ores","source-actor-future-void-ready.ores"].contains(&case.name) {

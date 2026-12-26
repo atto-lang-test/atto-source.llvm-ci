@@ -22,12 +22,14 @@
 #include <utility>
 #include <vector>
 
+#include "llvm/IR/CFG.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 
@@ -63,6 +65,18 @@ private:
 };
 
 namespace detail {
+
+// Blocks ending in a trap are implicitly cold; blocks that return are not.
+inline void mark_unlikely(llvm::BasicBlock* block) {
+    llvm::MDBuilder metadata(block->getContext());
+    for (auto* before : llvm::predecessors(block)) {
+        auto* branch = before->getTerminator();
+        if (branch->getNumSuccessors() != 2) continue;
+        const bool first = branch->getSuccessor(0) == block;
+        branch->setMetadata(llvm::LLVMContext::MD_prof,
+            metadata.createBranchWeights(first ? 1 : 1048575, first ? 1048575 : 1));
+    }
+}
 
 inline llvm::Type* result_type(llvm::Function& source) {
     auto* panicked = llvm::Type::getInt1Ty(source.getContext());
@@ -158,6 +172,7 @@ inline llvm::BasicBlock* check_call(llvm::CallInst& call, llvm::Function& target
 }
 
 inline void return_panicked(llvm::BasicBlock* block, llvm::Type* result) {
+    mark_unlikely(block);
     llvm::IRBuilder<> builder(block);
     auto* yes = builder.getTrue();
     if (auto* pair = llvm::dyn_cast<llvm::StructType>(result))
@@ -301,6 +316,7 @@ void HandlerSites::finish(
         } else {
             continue;
         }
+        detail::mark_unlikely(failed);
         llvm::IRBuilder<> builder(failed);
         for (auto owned = site.live.rbegin(); owned != site.live.rend(); ++owned)
             drop(builder, *owned);

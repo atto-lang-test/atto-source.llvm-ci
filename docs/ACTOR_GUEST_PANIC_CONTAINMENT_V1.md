@@ -43,3 +43,10 @@ as are wasm32 and tenant-VM guests.
 
 It links compiled `.atto` actors with the runtime under ASan/UBSan at `-O0` and
 `-O2`. A control run puts the trap back and must die by signal.
+
+## Cost
+
+Callee clones add one predictable branch per call. A recursive `fib(35)` at
+`-O2` on an Apple Silicon Mac ran 1.02-1.06 times as long as the trapping
+version (best of 15). That is close to the worst case, because the function does
+almost nothing else.
