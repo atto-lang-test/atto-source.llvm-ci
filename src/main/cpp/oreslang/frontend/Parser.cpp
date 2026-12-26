@@ -2583,6 +2583,16 @@ public:
                 program.generators.push_back(std::move(generator));
                 continue;
             }
+            if (token_.kind == Kind::Identifier && accept("impl")) {
+                const auto owner = identifier();
+                require("as");
+                do {
+                    const bool visible = accept("pub");
+                    require("mtd");
+                    parse_owned_method(program, visible, owner, false);
+                } while (!accept("end"));
+                continue;
+            }
             // A receiver-first mtd is a declaration, not a standalone function.
             // Preserve the previous define mtd name on Alias form separately.
             if (token_.text == "mtd" ||
@@ -4748,6 +4758,11 @@ private:
             require("self");
         }
         require(")");
+        parse_owned_method(program, exported, owner, mutable_receiver);
+    }
+
+    void parse_owned_method(Program& program, bool exported, const std::string& owner,
+                            bool mutable_receiver) {
         auto found = std::find_if(program.classes.begin(), program.classes.end(),
             [&](const ClassDecl& cls) { return cls.name == owner; });
         if (found == program.classes.end()) {
