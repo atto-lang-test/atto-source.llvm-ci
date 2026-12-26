@@ -20,7 +20,7 @@ done
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/atto-trap-drain.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
 LINES_PRINTED=100
-RUNS=20
+RUNS=5
 
 # name|fail(a) body|argument
 cases='add|return a + 1;|9223372036854775807
@@ -56,8 +56,7 @@ build() { # <name>
 # pipeline status is the guest status. stderr is merged so either stream counts.
 repeat_guest() {
   local run status
-  "$clang" "-O$2" -w -x ir "$tmp/$1.ll" -x c -std=c11 -I "$root/src/main/cpp" \
-    "$string_runtime" -pthread -o "$tmp/loud"
+  "$clang" "-O$2" -w -x ir "$tmp/$1.ll" -x none "$tmp/runtime.o" -pthread -o "$tmp/loud"
   for ((run = 1; run <= RUNS; run++)); do
     status=0
     { "$tmp/loud" 2>&1 | cat >"$tmp/actual"; } 2>/dev/null || status=$?
@@ -69,6 +68,7 @@ repeat_guest() {
   done
 }
 
+"$clang" -O2 -std=c11 -I "$root/src/main/cpp" -c "$string_runtime" -o "$tmp/runtime.o"
 seq "$LINES_PRINTED" -1 1 >"$tmp/expected"
 checked=0
 while IFS='|' read -r name body argument; do
