@@ -38,6 +38,21 @@ int __wrap_poll(struct pollfd *p,nfds_t n,int ms){if(!fake)return __real_poll(p,
  if(mode==4){p->revents=POLLNVAL;return 1;}
  tick+=1000000;errno=EINTR;return -1;
 }
+/* Fortified glibc may lower poll and recv to checked symbols at -O1.
+ * Route those through the same simulated clock. Otherwise a real poll can
+ * block while the test clock is frozen. Preserve object-size checks. */
+#ifdef ATTO_WRAP_FORTIFY
+int __real___poll_chk(struct pollfd *,nfds_t,int,size_t);
+ssize_t __real___recv_chk(int,void *,size_t,size_t,int);
+int __wrap___poll_chk(struct pollfd *p,nfds_t n,int ms,size_t bytes) {
+ if (!fake || n > bytes / sizeof(*p)) return __real___poll_chk(p,n,ms,bytes);
+ return __wrap_poll(p,n,ms);
+}
+ssize_t __wrap___recv_chk(int fd,void *p,size_t n,size_t bytes,int flags) {
+ if (!fake || fd != target || n > bytes) return __real___recv_chk(fd,p,n,bytes,flags);
+ return __wrap_recv(fd,p,n,flags);
+}
+#endif
 static void setup(atto_proxy_ack_socket_v1 *s,int fd[2],size_t *slot){assert(socketpair(AF_UNIX,SOCK_STREAM,0,fd)==0);assert(atto_proxy_ack_socket_init_v1(s,fd[0],&keys,0,1,8));assert(atto_proxy_ack_socket_open_v1(s,0,1,1,8,slot));}
 static void finish(atto_proxy_ack_socket_v1 *s,int peer,size_t slot){fake=0;assert(atto_proxy_ack_socket_stop_v1(s));assert(atto_proxy_ack_socket_retire_v1(s,slot));assert(atto_proxy_ack_socket_destroy_v1(s));assert(close(peer)==0);}
 static void start(int fd,int m,uint64_t duration){fake=1;target=fd;mode=m;tick=1000000000;deadline=tick+duration;calls=polls=clock_calls=fail_clock_at=expire_clock_at=0;}
