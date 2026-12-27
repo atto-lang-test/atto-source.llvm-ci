@@ -19,7 +19,7 @@ jobs:
           for mode in native san; do
             flags="-O2"
             if [ "$mode" = san ]; then flags="-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -no-pie"; fi
-            cc -std=c11 $flags -Wall -Wextra -Werror -pthread -Inative/include native/src/proxy_ack_envelope_v1.c native/src/proxy_ack_session_v1.c native/src/proxy_ack_socket_v1.c native/tests/proxy_ack_deadline_v1_test.c -Wl,--wrap=recv,--wrap=send,--wrap=poll,--wrap=clock_gettime -lcrypto -o /tmp/deadline-test
+            cc -std=c11 $flags -Wall -Wextra -Werror -pthread -Inative/include native/src/proxy_ack_envelope_v1.c native/src/proxy_ack_session_v1.c native/src/proxy_ack_socket_v1.c native/tests/proxy_ack_deadline_v1_test.c -DATTO_WRAP_FORTIFY -Wl,--wrap=__poll_chk,--wrap=__recv_chk,--wrap=recv,--wrap=send,--wrap=poll,--wrap=clock_gettime -lcrypto -o /tmp/deadline-test
             timeout 60 /tmp/deadline-test
             cc -std=c11 $flags -Wall -Wextra -Werror -pthread -Inative/include native/src/proxy_ack_envelope_v1.c native/src/proxy_ack_session_v1.c native/src/proxy_ack_socket_v1.c native/tests/proxy_ack_socket_v1_test.c -Wl,--wrap=recv,--wrap=send,--wrap=close -lcrypto -o /tmp/socket-test
             timeout 60 /tmp/socket-test
