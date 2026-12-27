@@ -9,6 +9,10 @@ int main() {
         }
     }
     std::cout << "target triple = \"x86_64-unknown-linux-gnu\"\n%Pair = type { i64, i64 }\n";
+    for (unsigned n : {10u, ~0u}) {
+        try { (void)Plan::classify(Target::sysv64, n); return 2; }
+        catch (const std::invalid_argument&) {}
+    }
     for (unsigned i = 0; i <= 9; ++i) {
         auto p = Plan::classify(Target::sysv64, i);
         auto args = p.operands(true);
@@ -26,8 +30,9 @@ int main() {
             " %x = load i64, ptr %p\n %y = load i64, ptr %q\n";
         std::cout << " %t = mul i64 %x, 3\n %z = add i64 %t, %y\n";
         for (unsigned j=0; j<i; ++j)
-            std::cout << " %z" << j << " = add i64 %z" << (j ? std::to_string(j-1) : "")
-                      << ", %a" << j << "\n";
+            std::cout << " %w" << j << " = mul i64 %a" << j << ", " << j+1 << "\n"
+                      << " %z" << j << " = add i64 %z" << (j ? std::to_string(j-1) : "")
+                      << ", %w" << j << "\n";
         std::cout << " ret i64 %z" << (i ? std::to_string(i-1) : "") << "\n}\n";
     }
 }
