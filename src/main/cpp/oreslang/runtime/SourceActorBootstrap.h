@@ -192,6 +192,16 @@ int atto_source_actor_publish_migration_budgeted_v1(
  * would stage (atto_actor_heap_migrate_staged_bytes_v1); 0 if unknown. */
 uint64_t atto_source_actor_migration_staged_bytes_v1(
     OresSourceActorId actor, uint64_t new_slots, uint64_t new_fields);
+/* Turns run by the image the actor currently executes. A turn the previous
+ * image finished after a newer route was published is never included. */
+typedef struct AttoActorCodeEvidenceV1 {
+    uint64_t published, adopted;   /* generations */
+    uint64_t succeeded, failed;    /* turns since `adopted` was adopted */
+    int route_failure;             /* as atto_source_actor_route_failure_v1 */
+    int stopped;                   /* crashed, stopping or being joined */
+} AttoActorCodeEvidenceV1;
+/* Returns 1, or 0 for an unknown/stale (already joined) ID. */
+int atto_source_actor_code_evidence_v1(OresSourceActorId actor, AttoActorCodeEvidenceV1* out);
 /* 0 = last migrating adoption succeeded (or none), >0 = heap status of the
  * failed one, -1 = unknown/stale ID. */
 int atto_source_actor_route_failure_v1(OresSourceActorId actor);
