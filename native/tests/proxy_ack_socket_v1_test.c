@@ -8,6 +8,8 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/wait.h>
+#include <signal.h>
 #include <time.h>
 #include <unistd.h>
 static const atto_proxy_ack_keys_v1 keys={{1},{9},{2}};
@@ -37,4 +39,58 @@ static void invalid(const uint8_t *wire,size_t len){atto_proxy_ack_socket_v1 s;i
 static void delayed_reader(void){atto_proxy_ack_socket_v1 s;int fd[2];size_t slot;setup(&s,fd,&slot);uint8_t wire[5]={0,0,0,1,42};peer_write(fd[1],wire,5);start_hold(fd[0],1,2);job j={.s=&s,.n=123};pthread_t t;assert(!pthread_create(&t,NULL,reader,&j));wait_for(&entered);uint8_t b[8];size_t n=99;assert(atto_proxy_ack_socket_read_v1(&s,b,8,&n)==ATTO_SOCKET_BUSY&&n==99);assert(atto_proxy_ack_socket_send_v1(&s,slot,wire,1)==ATTO_SOCKET_OK);uint8_t sent[5];peer_read(fd[1],sent,5);assert(sent[3]==1);assert(!atto_proxy_ack_socket_stop_v1(&s));assert(!atto_proxy_ack_socket_retire_v1(&s,slot));atto_proxy_ack_snapshot_v1 v=atto_proxy_ack_socket_snapshot_v1(&s);assert(v.poisoned&&v.reading&&!v.closed);end_hold();assert(!pthread_join(t,NULL));assert(j.result==ATTO_SOCKET_IO&&j.n==123);finish(&s,fd[1],slot);}
 static void delayed_writer(void){atto_proxy_ack_socket_v1 s;int fd[2];size_t slot;setup(&s,fd,&slot);start_hold(fd[0],2,1);job j={.s=&s,.slot=slot,.data={1,2,3}};pthread_t t;assert(!pthread_create(&t,NULL,writer,&j));wait_for(&entered);uint8_t f[81];ack(f,3);assert(!atto_proxy_ack_socket_apply_v1(&s,slot,f,81));assert(atto_proxy_ack_socket_send_v1(&s,slot,f,1)==ATTO_SOCKET_BUSY);assert(!atto_proxy_ack_socket_stop_v1(&s));assert(!atto_proxy_ack_socket_retire_v1(&s,slot));atto_proxy_ack_snapshot_v1 v=atto_proxy_ack_socket_snapshot_v1(&s);assert(v.poisoned&&v.writing&&!v.closed&&v.debt==3);end_hold();assert(!pthread_join(t,NULL));assert(j.result==ATTO_SOCKET_IO);finish(&s,fd[1],slot);}
 static void close_failure(void){atto_proxy_ack_socket_v1 s;int fd[2];size_t slot;setup(&s,fd,&slot);atomic_store(&tracked_close,fd[0]);atomic_store(&close_calls,0);atomic_store(&fail_close,fd[0]);assert(!atto_proxy_ack_socket_stop_v1(&s));atomic_store(&fail_close,-1);assert(!atto_proxy_ack_socket_stop_v1(&s));assert(atomic_load(&close_calls)==1);atomic_store(&tracked_close,-1);assert(!atto_proxy_ack_socket_retire_v1(&s,slot));assert(atto_proxy_ack_socket_snapshot_v1(&s).close_failed);assert(!atto_proxy_ack_socket_destroy_v1(&s));/* test-only cleanup after all callers joined */assert(!pthread_mutex_destroy(&s.lock));assert(close(fd[1])==0);}
-int main(void){for(int i=0;i<100;i++){valid();invalid((uint8_t[]){0,0,0,0},4);invalid((uint8_t[]){0,0,0,9},4);invalid((uint8_t[]){0,16,0,1},4);invalid((uint8_t[]){255,255,255,255},4);invalid((uint8_t[]){0},1);invalid((uint8_t[]){0,0,0,2,1},5);delayed_reader();delayed_writer();close_failure();}puts("1000 socket scenarios PASS (100 loops of 10; real socketpair with controlled return/close fault hooks)");}
+/* Fork before any test threads. The remote process gets only its socket
+ * endpoint. Fixed test keys model an already established session. */
+static void process_peer(int cut) {
+    atto_proxy_ack_socket_v1 s;
+    int fd[2], status;
+    size_t slot, n = 123;
+    uint8_t payload[32] = {42}, frame[81];
+    setup(&s, fd, &slot);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        assert(close(fd[0]) == 0);
+        uint8_t wire[36], header[4] = {0,0,0,81};
+        peer_read(fd[1], wire, sizeof wire);
+        assert(!memcmp(wire, (uint8_t[]){0,0,0,32}, 4));
+        assert(!memcmp(wire+4, payload, sizeof payload));
+        if (cut == 1) raise(SIGKILL);
+        ack(frame, 32);
+        peer_write(fd[1], header, sizeof header);
+        if (cut == 2) {
+            peer_write(fd[1], frame, 40);
+            raise(SIGKILL);
+        }
+        peer_write(fd[1], frame, sizeof frame);
+        assert(close(fd[1]) == 0);
+        _exit(0);
+    }
+    assert(close(fd[1]) == 0);
+    assert(atto_proxy_ack_socket_send_v1(&s, slot, payload, 32) == ATTO_SOCKET_OK);
+    assert(atto_proxy_ack_socket_send_v1(&s, slot, payload, 1) == ATTO_SOCKET_REJECTED);
+    assert(waitpid(pid, &status, 0) == pid);
+    atto_socket_result_v1 result = atto_proxy_ack_socket_read_v1(&s, frame, sizeof frame, &n);
+    if (cut) {
+        assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL);
+        assert(result == ATTO_SOCKET_IO && n == 123);
+        atto_proxy_ack_snapshot_v1 v = atto_proxy_ack_socket_snapshot_v1(&s);
+        assert(v.closed && v.poisoned && v.debt == 32);
+        ack(frame, 32);
+        assert(!atto_proxy_ack_socket_apply_v1(&s, slot, frame, 81));
+    } else {
+        assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        assert(result == ATTO_SOCKET_OK && n == 81);
+        assert(atto_proxy_ack_socket_apply_v1(&s, slot, frame, n));
+        assert(atto_proxy_ack_socket_apply_v1(&s, slot, frame, n));
+        assert(atto_proxy_ack_socket_snapshot_v1(&s).debt == 0);
+    }
+    assert(atto_proxy_ack_socket_stop_v1(&s));
+    assert(atto_proxy_ack_socket_retire_v1(&s, slot));
+    assert(atto_proxy_ack_socket_snapshot_v1(&s).debt == 0);
+    assert(atto_proxy_ack_socket_destroy_v1(&s));
+}
+int main(void){
+    for (int cut = 0; cut < 3; ++cut) process_peer(cut);
+    puts("process ACK, death before ACK and partial ACK PASS");
+    for(int i=0;i<100;i++){valid();invalid((uint8_t[]){0,0,0,0},4);invalid((uint8_t[]){0,0,0,9},4);invalid((uint8_t[]){0,16,0,1},4);invalid((uint8_t[]){255,255,255,255},4);invalid((uint8_t[]){0},1);invalid((uint8_t[]){0,0,0,2,1},5);delayed_reader();delayed_writer();close_failure();}puts("1000 socket scenarios PASS (100 loops of 10; real socketpair with controlled return/close fault hooks)");}
