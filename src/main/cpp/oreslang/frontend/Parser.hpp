@@ -56,6 +56,7 @@ struct Expression {
     };
     Kind kind;
     std::size_t offset = 0;
+    std::size_t member_offset = 0; // Field and ArrayCall: where the member name starts
     std::int64_t integer = 0;
     bool boolean = false;
     // Minted ONLY by the parser for a compiler-owned Box<int>.get() call.
