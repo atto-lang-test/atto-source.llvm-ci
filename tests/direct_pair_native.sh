@@ -56,9 +56,40 @@ int main(void) {
     return 0;
 }
 C
+# Exercise every supported prefix with both fields through the compiler.
+# The C peer uses its own platform classification, independently of Plan.
+echo 'define struct Pair as u64 lo; u64 hi; end' > "$tmp/grid.atto"
+cat > "$tmp/grid.c" <<'C'
+#include <stdint.h>
+typedef uint64_t U;
+typedef struct { U lo,hi; } Pair;
+C
+types='' values='' prefix=''
+for n in 0 1 2 3 4 5 6 7 8 9; do
+    for field in lo hi; do
+        fn=pick_${field}_$n
+        echo "fnc $fn(${prefix}byval Pair pair): u64 { return pair.$field; }" >> "$tmp/grid.atto"
+        echo "extern U atto_pair_$fn(${types}Pair);" >> "$tmp/grid.c"
+        echo "static int $fn(Pair p) { return atto_pair_$fn(${values}p) != p.$field; }" >> "$tmp/grid.c"
+    done
+    types="${types}U, "
+    values="${values}$((n+1)), "
+    prefix="${prefix}u64 pre$n, "
+done
+echo 'int main(void) { Pair p = {0x8123456789abcdefULL,0xfedcba9876543210ULL};' >> "$tmp/grid.c"
+for n in 0 1 2 3 4 5 6 7 8 9; do
+    echo "if (pick_lo_$n(p) || pick_hi_$n(p)) return $((n+1));" >> "$tmp/grid.c"
+done
+echo 'return 0;}' >> "$tmp/grid.c"
+emit "$tmp/grid.atto" > "$tmp/grid.ll"
+[ "$(grep -c '^define i64 @atto_pair_' "$tmp/grid.ll")" = 20 ]
+[ "$(grep -c 'ptr byval(%Pair)' "$tmp/grid.ll")" = 10 ]
 for opt in 0 2; do
+    "$llc" -O"$opt" "$tmp/grid.ll" -filetype=obj -relocation-model=pic -o "$tmp/grid.o"
+    "${CC:-cc}" -std=c11 -O"$opt" -fno-lto "$tmp/grid.c" "$tmp/grid.o" -o "$tmp/grid"
+    "$tmp/grid"
     "$llc" -O"$opt" "$tmp/read.ll" -filetype=obj -relocation-model=pic -o "$tmp/read.o"
     "${CC:-cc}" -std=c11 -O"$opt" -fno-lto "$tmp/peer.c" "$tmp/read.o" -o "$tmp/peer"
     "$tmp/peer"
 done
-echo 'PASS direct pair: 15 rejects, equivalent IR, 1024 native calls'
+echo 'PASS direct pair: 15 rejects, equivalent IR, 1064 native calls'
