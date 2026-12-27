@@ -7760,12 +7760,10 @@ private:
                 }
                 continue;
             }
-            // Instance void methods may have empty bodies or fall through,
-            // just as in the Java reference frontend. The native entrypoint
-            // also retains its existing implicit-success fallthrough. Non-void
-            // functions continue to require an explicit final return.
-            if (token_.text == "}" && value.returns_void &&
-                    ((!owner.empty()) || (value.name == "main" && value.parameters.empty()))) {
+            // Void bodies may be empty or fall through, as in the Java
+            // reference frontend. Non-void functions still need an explicit
+            // final return. In a protected try, `}` closes the try instead.
+            if (token_.text == "}" && value.returns_void && !terminal_try_finally) {
                 require("}");
                 return value;
             }
