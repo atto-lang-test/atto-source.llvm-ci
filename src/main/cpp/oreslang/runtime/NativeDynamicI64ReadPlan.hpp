@@ -48,6 +48,12 @@ public:
         std::size_t count = 0;
         std::array<Part,64> parts{};
         std::uint64_t bool_mask = 0;
+        std::optional<std::variant<std::int64_t,bool>> member(std::size_t ordinal) const {
+            if (ordinal>=64 || count>parts.size()) throw std::out_of_range("invalid select membership");
+            for (std::size_t rank=0; rank<count; ++rank)
+                if (parts[rank].index==ordinal) return payload(rank);
+            return std::nullopt;
+        }
         // Rank indexes the compact winner list. The source ordinal, not
         // the rank, determines which decoder applies to a selected value.
         std::variant<std::int64_t,bool> payload(std::size_t rank) const {
@@ -300,7 +306,10 @@ private:
     std::shared_ptr<Generation> generation_ = std::make_shared<Generation>();
     std::vector<std::weak_ptr<Wait>> active_;
 
+    bool editing_ = false;
+    bool draft_ = false;
     Handle begin(bool live) {
+        if (editing_ || draft_) throw std::logic_error("selection inside plan edit");
         if (!live && std::none_of(generation_->arms.begin(), generation_->arms.end(),
                                   [](const Arm& a){ return !a.paused; })) throw std::logic_error("empty snapshot");
         std::erase_if(active_,[](const auto& ref){
@@ -316,6 +325,7 @@ private:
     }
 
     void publish(std::vector<Arm> arms) {
+        if (editing_) throw std::logic_error("mutate the draft only");
         if (generation_->version == std::numeric_limits<std::uint64_t>::max())
             throw std::overflow_error("plan version exhausted");
         auto next = std::make_shared<Generation>(
@@ -346,6 +356,23 @@ public:
     std::uint64_t version() const noexcept { return generation_->version; }
     Handle select() { return begin(false); }
     Handle select_live() { return begin(true); }
+
+    // The callback borrows a private draft for this turn. No draft may
+    // subscribe, pump or recursively publish to its owner.
+    template<class F> bool edit(F&& apply) {
+        static_assert(std::is_void_v<std::invoke_result_t<F&, NativeDynamicI64ReadPlan&>>);
+        if (editing_ || draft_) throw std::logic_error("nested plan edit");
+        NativeDynamicI64ReadPlan draft;
+        draft.draft_=true;
+        draft.generation_->arms=generation_->arms;
+        editing_=true;
+        try { apply(draft); }
+        catch (...) { editing_=false; throw; }
+        editing_=false;
+        if (!draft.version()) return false;
+        publish(std::move(draft.generation_->arms));
+        return true;
+    }
 
     void put(Key key, std::shared_ptr<Channel> source) {
         if (!source) throw std::invalid_argument("null select source");

@@ -306,6 +306,9 @@ static void typed_groups() {
     need(flag.try_write(false) && !w->pump());
     need(backup.try_write(std::int64_t{43}) && w->pump());
     const auto& r=w->result().value();
+    need(!r.member(0) && !std::get<bool>(r.member(1).value()));
+    need(std::get<std::int64_t>(r.member(2).value())==43);
+    try { (void)r.member(64); need(false); } catch(const std::out_of_range&) {}
     need(r.parts[0].index==1 && r.parts[1].index==2);
     need(std::get<std::int64_t>(r.payload(1))+(std::get<bool>(r.payload(0))?1:-1)==42);
     try { (void)r.payload(2); need(false); } catch(const std::out_of_range&) {}
@@ -354,7 +357,30 @@ static void paused_groups() {
     cancelled->cancel();
     need(p.enable(9) && !cancelled->pending() && !cancelled->result());
 }
+static void atomic_edits() {
+    Plan p;
+    auto old=channel(), mid=channel(), last=channel();
+    p.put(1,old);
+    auto x=p.select_live(), y=p.select_live();
+    auto held=last->subscribe_readable_advisory([](const auto&){});
+    need(mid->try_write(99) && last->try_write(42));
+    auto batch=[&](Plan& d) { d.clear(); d.put(2,mid); d.put(2,last); };
+    must_overflow([&]{ p.edit(batch); });
+    need(p.version()==1 && old->pending_readers()==2 && last->pending_readers()==1);
+    need(mid->size()==1 && last->size()==1 && x->pending() && y->pending());
+    try { p.edit([&](Plan& d){ d.clear(); p.remove(1); }); need(false); }
+    catch(const std::logic_error&) {}
+    try { p.edit([](Plan& d){ d.select_live(); }); need(false); }
+    catch(const std::logic_error&) {}
+    need(!p.edit([](Plan& d){ d.remove(999); }) && p.version()==1);
+    need(y->cancel() && held.close());
+    auto snapshot=p.select();
+    need(p.edit(batch) && p.version()==2 && x->result().value().read.value==42);
+    need(mid->size()==1 && old->try_write(7) && snapshot->pump());
+    need(snapshot->result()->version==1 && !old->pending_readers());
+}
 int main() {
+    atomic_edits();
     paused_groups();
     typed_groups();
     overflow_before_sibling();
