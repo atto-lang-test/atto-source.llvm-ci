@@ -17,7 +17,7 @@ for n in 0 1 2 3 4 5 6 7 8 9; do
     types='' values='' sum='' i=0
     while [ "$i" -lt "$n" ]; do
         types="$types U a$i,"
-        sum="$sum + a$i"
+        sum="$sum + a$i*$((i+1))"
         i=$((i+1))
         values="$values $i,"
     done
@@ -26,7 +26,7 @@ extern U in$n($types Pair p);
 extern U out$n(U x,U y);
 U peer$n($types Pair p) { return 3*p.x+p.y $sum; }
 int check$n(Pair p) {
-    U expected=3*p.x+p.y+$((n*(n+1)/2));
+    U expected=3*p.x+p.y+$((n*(n+1)*(2*n+1)/6));
     return in$n($values p)!=expected || out$n(p.x,p.y)!=expected;
 }
 C
@@ -40,5 +40,5 @@ for opt in 0 2; do
     "${LLC:-llc}" -O"$opt" pair.ll -filetype=obj -relocation-model=pic -o pair.o
     "${CC:-gcc}" -Wall -Werror -O"$opt" -fno-lto peer.c pair.o -o probe
     ./probe
-    echo "PASS O$opt: 10 prefixes x both directions, 20 classifier rejections"
+    echo "PASS O$opt: 10 prefixes x both directions, 22 classifier rejections"
 done
