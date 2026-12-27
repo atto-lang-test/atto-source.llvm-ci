@@ -29,6 +29,7 @@ mod compiler_cache_key_policy;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod compiler_cache_ledger;
 mod qualified_provider;
+mod debug_probes_v1;
 
 use atto_compiler::ast::{BinOp, Type};
 use atto_compiler::check::{self, Import, TExpr, TFunc, TProgram, TStmt, TE};
@@ -97,6 +98,8 @@ struct FunctionEmitter<'a> {
     direct_callees: std::collections::BTreeSet<String>,
     // Innermost scalar loop's (break, continue) targets.
     loop_targets: Vec<(String, String)>,
+    // Explicit `--emit-debug-probes` opt-in; false emits zero probe IR.
+    emit_debug_probes: bool,
 }
 
 impl<'a> FunctionEmitter<'a> {
@@ -120,6 +123,7 @@ impl<'a> FunctionEmitter<'a> {
             program, func, out: String::new(), counter: 0,
             terminated: false, block_name: String::new(), slots, allow_float, direct_params, stable_symbols: None, direct_callees: Default::default(),
             loop_targets: Vec::new(),
+            emit_debug_probes: false,
         })
     }
 
@@ -679,6 +683,9 @@ impl<'a> FunctionEmitter<'a> {
                 self.instr(format!("store {llty} {zero}, ptr %local{idx}"));
             }
         }
+        if self.emit_debug_probes {
+            self.instr(debug_probes_v1::safepoint_call((index as u32) + 1));
+        }
         self.block(&self.func.body)?;
         if !self.terminated {
             // The typed checker must prove definite return on reachable paths.
@@ -915,6 +922,14 @@ fn compile_ir_with_effect_profile(
     compile_ir_impl(source, profile, effect_profile, None)
 }
 
+fn compile_ir_with_debug_probes(
+    source: &str, profile: LibraryProfile,
+    effect_profile: Option<effect_check::Profile>,
+    emit_debug_probes: bool,
+) -> Result<String, String> {
+    compile_ir_impl_with_probes(source, profile, effect_profile, None, None, emit_debug_probes)
+}
+
 fn compile_ir_impl(
     source: &str, profile: LibraryProfile,
     effect_profile: Option<effect_check::Profile>,
@@ -926,8 +941,18 @@ fn compile_ir_impl(
 fn compile_ir_impl_export(
     source: &str, profile: LibraryProfile,
     effect_profile: Option<effect_check::Profile>,
+    partitions: Option<&mut Vec<String>>,
+    qualified_export: Option<&str>,
+) -> Result<String, String> {
+    compile_ir_impl_with_probes(source, profile, effect_profile, partitions, qualified_export, false)
+}
+
+fn compile_ir_impl_with_probes(
+    source: &str, profile: LibraryProfile,
+    effect_profile: Option<effect_check::Profile>,
     mut partitions: Option<&mut Vec<String>>,
     qualified_export: Option<&str>,
+    emit_debug_probes: bool,
 ) -> Result<String, String> {
     if qualified_export.is_some() && (partitions.is_some() || profile != LibraryProfile::FreestandingCore || effect_profile.is_some()) {
         return Err("E_QUALIFIED_PROVIDER: closed core export required".into());
@@ -1077,6 +1102,9 @@ fn compile_ir_impl_export(
              declare void @atto_actor_finish()\n\n"
         );
     }
+    if emit_debug_probes {
+        out.push_str(debug_probes_v1::llvm_ir_prelude());
+    }
     let core_prelude = if partitions.is_some() { out.clone() } else { String::new() };
     let mut declarations = std::collections::BTreeMap::new();
     let mut symbols = Vec::new();
@@ -1102,6 +1130,7 @@ fn compile_ir_impl_export(
     for (idx, func) in typed.funcs.iter().enumerate() {
         let allow_float = profile == LibraryProfile::Hosted && effect_profile.is_none() && partitions.is_none() && !native_actor_mode && qualified_export.is_none();
         let mut emitter = FunctionEmitter::new(&typed, func, allow_float)?;
+        emitter.emit_debug_probes = emit_debug_probes;
         if partitions.is_some() { emitter.stable_symbols = Some(&symbols); }
         let (body, direct_callees) = emitter.emit_with_callees(idx)?;
         if let Some(parts) = partitions.as_deref_mut() {
@@ -1150,6 +1179,10 @@ fn compile_ir_impl_export(
         }
         out.push_str("init_invalid:\n  call void @llvm.trap()\n  unreachable\n}\n");
         out.push_str("define void @atto_actor_receive(i32 %kind, i64 %value, i64 %sequence) {\nentry:\n");
+        if emit_debug_probes {
+            out.push_str("  %dbg_actor_id = zext i32 %kind to i64\n");
+            let _ = writeln!(out, "  {}", debug_probes_v1::actor_enter_call("%dbg_actor_id", "0"));
+        }
         out.push_str("  switch i32 %kind, label %recv_invalid [\n");
         for ai in 0..typed.actors.len() {
             let _ = writeln!(out, "    i32 {ai}, label %recv_{ai}");
@@ -1351,15 +1384,17 @@ fn cli() -> Result<(), String> {
         [src, flag, out, options @ ..] if flag == "-o" =>
             (src, out, options),
         _ => return Err(
-            "usage: atto-llvm input.atto -o output [--emit-llvm] [--freestanding-core] [--effect-check=pure|deterministic|no-alloc]".into()
+            "usage: atto-llvm input.atto -o output [--emit-llvm] [--freestanding-core] [--effect-check=pure|deterministic|no-alloc] [--emit-debug-probes]".into()
         ),
     };
     let mut emit_only = false;
+    let mut emit_debug_probes = false;
     let mut profile = LibraryProfile::Hosted;
     let mut effect_profile = None;
     for option in options {
         match option.as_str() {
             "--emit-llvm" if !emit_only => emit_only = true,
+            "--emit-debug-probes" if !emit_debug_probes => emit_debug_probes = true,
             "--freestanding-core" if profile == LibraryProfile::Hosted =>
                 profile = LibraryProfile::FreestandingCore,
             x if x.starts_with("--effect-check=") && effect_profile.is_none() => {
@@ -1377,7 +1412,7 @@ fn cli() -> Result<(), String> {
         return Err("E_SOURCE: input must have the .atto extension".into());
     }
     let content = std::fs::read_to_string(src).map_err(|e|format!("E_INPUT: {e}"))?;
-    let ir = compile_ir_with_effect_profile(&content, profile, effect_profile)?;
+    let ir = compile_ir_with_debug_probes(&content, profile, effect_profile, emit_debug_probes)?;
     let (staged, mut stage_file) = OutputStage::create(
         std::path::Path::new(src), std::path::Path::new(out)
     )?;
@@ -1403,6 +1438,17 @@ fn cli() -> Result<(), String> {
             return Err("E_NATIVE_ACTOR_RUNTIME: native C actor runtime missing".into());
         }
         compiler.args(["-x", "c"]).arg(runtime).arg("-pthread");
+    }
+    if emit_debug_probes {
+        let probes = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("runtime/debug_probes_v1.c");
+        if !probes.is_file() {
+            return Err("E_DEBUG_PROBES_RUNTIME: native C debug probe runtime missing".into());
+        }
+        compiler.args(["-x", "c"]).arg(probes);
+        if !native_actor_mode {
+            compiler.arg("-pthread");
+        }
     }
     let mut child = compiler.stdin(Stdio::piped()).spawn()
         .map_err(|e|format!("E_CLANG: {e}"))?;
@@ -1776,5 +1822,56 @@ mod hosted_fp64_tests {
     fn unsupported_float_division_and_immutable_write_remain_rejected() {
         assert!(compile_ir("pub fnc main(): int { val float a = 1.0 / 2.0; return 42; }").is_err());
         assert!(compile_ir("pub fnc main(): int { val float a = 1.0; set a <- 2.0; return 42; }").is_err());
+    }
+}
+
+#[cfg(test)]
+mod debug_probes_v1_tests {
+    use super::*;
+
+    #[test]
+    fn default_compile_emits_zero_debug_probes() {
+        let ir = compile_ir("pub fnc main(): int { return 42; }").expect("default compile");
+        assert!(!ir.contains("__atto_dbg_"), "default IR must not contain debug probes: {ir}");
+        assert!(!ir.contains("%AttoDbgAllocEvent"), "default IR must not declare probe types: {ir}");
+    }
+
+    #[test]
+    fn emit_debug_probes_declares_c_abi_hooks_and_safepoints() {
+        let source = "fnc helper(int x): int { return x + 1; } pub fnc main(): int { return helper(41); }";
+        let ir = compile_ir_with_debug_probes(source, LibraryProfile::Hosted, None, true)
+            .expect("debug probes compile");
+        for expected in [
+            "%AttoDbgAllocEvent = type { i64, i64, i64, i32, i64, i64 }",
+            "declare void @__atto_dbg_on_alloc(ptr)",
+            "declare void @__atto_dbg_on_reclaim(i64, i32)",
+            "declare void @__atto_dbg_on_actor_enter(i64, i64)",
+            "declare void @__atto_dbg_safepoint(i32)",
+            "call void @__atto_dbg_safepoint(i32 1)",
+            "call void @__atto_dbg_safepoint(i32 2)",
+        ] {
+            assert!(ir.contains(expected), "missing `{expected}` in IR:\n{ir}");
+        }
+    }
+
+    #[test]
+    fn actor_receive_emits_actor_enter_probe_only_when_enabled() {
+        let source = r#"
+            define actor Ping as
+                receive(ActorMail<int> message): void { stdio.println(message.value); return; }
+            end
+            pub fnc main(): int {
+                val p = spawn Ping();
+                p.send(42);
+                return 0;
+            }
+        "#;
+        let default_ir = compile_ir(source).expect("default actor compile");
+        assert!(!default_ir.contains("__atto_dbg_"), "default actor IR must omit probes");
+
+        let probed_ir = compile_ir_with_debug_probes(source, LibraryProfile::Hosted, None, true)
+            .expect("probed actor compile");
+        assert!(probed_ir.contains("define void @atto_actor_receive"));
+        assert!(probed_ir.contains("call void @__atto_dbg_on_actor_enter(i64 %dbg_actor_id, i64 0)"), "{probed_ir}");
     }
 }
