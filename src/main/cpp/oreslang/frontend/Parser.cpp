@@ -1,3 +1,4 @@
+#include "oreslang/DirectPair.hpp"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/SHA256.h"
 #include "oreslang/frontend/CallableSelector.hpp"
@@ -1191,6 +1192,81 @@ public:
         if (language_version_ < 0 || language_version_ > 2)
             throw std::runtime_error("E_LANGUAGE_VERSION: expected 1 or 2");
         if (!experimental_pointer_int_aot_) reject_unlowered_with_update();
+    }
+
+    // Opt-in closed profile. No imports, arbitrary expressions or escaping
+    // borrows. Every admitted body is a read of one verified scalar field.
+    std::string direct_pair_module() {
+        auto probe = lexer_;
+        auto item = token_;
+        for (unsigned i=0; item.kind!=Kind::End; ++i) {
+            if (i>=2048 || (item.kind!=Kind::Identifier && item.kind!=Kind::Integer && item.kind!=Kind::Symbol))
+                fail("E_BYVAL_TOKEN: unsupported token or budget");
+            item=probe.next();
+        }
+        auto name = [&]() {
+            const auto n=identifier();
+            if (n.size()>64 || n.find_first_not_of(
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")!=std::string::npos ||
+                n=="u64" || n=="main")
+                fail("E_BYVAL_NAME: unsupported identifier");
+            return n;
+        };
+        require("define"); require("struct");
+        const auto type=name();
+        require("as");
+        require("u64"); const auto first=name(); require(";");
+        require("u64"); const auto second=name(); require(";");
+        if (first==second) fail("E_BYVAL_LAYOUT: duplicate field");
+        require("end");
+        std::unordered_set<std::string> symbols;
+        std::string ir="target triple = \"x86_64-unknown-linux-gnu\"\n%Pair = type { i64, i64 }\n";
+        do {
+            require("fnc");
+            auto symbol=name();
+            if (!symbols.insert(symbol).second || symbols.size()>32)
+                fail("E_BYVAL_SYMBOL: duplicate or excess export");
+            require("(");
+            std::unordered_set<std::string> bindings;
+            while (accept("u64")) {
+                if (!bindings.insert(name()).second || bindings.size()>9)
+                    fail("E_BYVAL_PREFIX: duplicate or excess scalar");
+                require(",");
+            }
+            const auto count=static_cast<unsigned>(bindings.size());
+            (void)accept("rebind"); // fixed and unused rebind lower identically
+            require("byval");
+            if (token_.text=="borrow") {
+                const auto end=token_.offset+6;
+                advance();
+                if (token_.text!="!" || token_.offset!=end || end+1>=source_.size() ||
+                    !std::isspace(static_cast<unsigned char>(source_[end+1])))
+                    fail("E_BYVAL_BORROW: expected attached borrow! and whitespace");
+                advance();
+            }
+            if (token_.text=="mut" || token_.text=="take" || token_.text=="share" ||
+                token_.text=="byval" || token_.text=="rebind")
+                fail("E_BYVAL_MODE: expected one read-only byval");
+            if (name()!=type) fail("E_BYVAL_LAYOUT: expected declared pair");
+            const auto root=name();
+            if (!bindings.insert(root).second) fail("E_BYVAL_NAME: duplicate parameter");
+            require(")"); require(":"); require("u64"); require("{");
+            if (!accept("return")) fail("E_BYVAL_ACCESS: expected read-only projection");
+            if (name()!=root) fail("E_BYVAL_ORIGIN: wrong root");
+            require(".");
+            const auto field=name();
+            if (field!=first && field!=second) fail("E_BYVAL_FIELD: unknown member");
+            require(";"); require("}");
+            const auto plan=atto::direct_pair::Plan::classify(atto::direct_pair::Target::sysv64,count);
+            ir+="define i64 @atto_pair_"+symbol+"("+plan.operands(true)+") {\n";
+            if (plan.stack()) {
+                ir+=" %addr = getelementptr %Pair, ptr %p, i32 0, i32 ";
+                ir+=field==first?"0":"1";
+                ir+="\n %value = load i64, ptr %addr, align 8\n ret i64 %value\n";
+            } else ir+=field==first?" ret i64 %x\n":" ret i64 %y\n";
+            ir+="}\n";
+        } while (token_.kind!=Kind::End);
+        return ir;
     }
 
     NamedRecursiveScalarPlan named_recursive_scalar() {
@@ -13870,6 +13946,13 @@ Program parse_program(std::string_view source, bool experimental_owned_int,
         experimental_rt_scalar_loop, experimental_pointer_int_aot, language_version);
     resolve_and_validate_program(program);
     return program;
+}
+
+std::string emit_direct_pair_module(std::string_view source) {
+    if (source.size()>16384 || source.find(char(0))!=source.npos ||
+        source.find("// ores:")!=source.npos)
+        throw std::runtime_error("E_BYVAL_INPUT: invalid module");
+    return Parser(source,false,false).direct_pair_module();
 }
 
 } // namespace oreslang

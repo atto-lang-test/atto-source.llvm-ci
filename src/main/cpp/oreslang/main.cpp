@@ -904,6 +904,27 @@ static void require_actor_region_v1_aot_graph(const oreslang::Program& program) 
 }
 
 int main(int argc, char** argv) {
+    // Explicit local cross-compilation to one target. No execution or linking.
+    if (argc>1 && std::string_view(argv[1])=="--experimental-byval-ir-v1") {
+        try {
+            if (argc!=4 || std::string_view(argv[2])!="x86_64-unknown-linux-gnu" ||
+                std::filesystem::path(argv[3]).extension()!=".atto")
+                throw std::invalid_argument("usage: --experimental-byval-ir-v1 x86_64-unknown-linux-gnu source.atto");
+            constexpr std::size_t limit=16384;
+            const auto id=capture_source_identity(argv[3],limit,"byval input too large");
+            const auto source=read_regular_source(argv[3],limit,"byval input too large",nullptr,&id);
+            require_valid_source_utf8(source);
+            const auto ir=oreslang::emit_direct_pair_module(source);
+            std::cout<<ir;
+            std::cout.flush();
+            return std::cout?0:1;
+        } catch (const std::exception& e) {
+            print_safe_diagnostic(std::cerr,e.what(),512);
+            std::cerr<<'\n';
+            return 2;
+        }
+    }
+
     // Local build tool only. The caller supplies trusted pins, never a guest.
     if (argc>1 && std::string_view(argv[1])=="--experimental-scalar-link-v1") {
         using namespace oreslang::package_interface;
