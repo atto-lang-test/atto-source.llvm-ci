@@ -1292,7 +1292,7 @@ public:
                 const auto lhs=scalar_operand();
                 require("eq");
                 const auto rhs=scalar_operand();
-                require("then");
+                require("do");
                 guard=" %change = icmp eq i64 "+lhs+", "+rhs+"\n";
             }
             bool switched=false;
@@ -7184,7 +7184,7 @@ private:
                     }
                     const bool then_form = accept_keyword_if_header();
                     if (explicit_do_if && !then_form)
-                        fail("do if/ifnot/unless requires 'then' and a final 'fi'");
+                        fail("do if/ifnot/unless requires 'do' and a final 'fi'");
                     if (then_form) {
                         statement.then_statements = branch_arm(false, true);
                         // Canonical Atto `elif` shares one final fi.
@@ -7200,7 +7200,7 @@ private:
                             require("elif");
                             next.condition = expression();
                             if (!accept_keyword_if_header())
-                                fail("native elif requires then/do header");
+                                fail("native elif requires a 'do' header");
                             next.then_statements = branch_arm(false, true);
                             tail->push_back(std::move(next));
                             tail = &tail->back().else_statements;
@@ -8065,9 +8065,9 @@ private:
                     fail("native protected try guard requires a pure nonthrowing bool expression");
                 const bool then_form = accept_keyword_if_header();
                 if (explicit_do_if && !then_form)
-                    fail("do if/ifnot/unless requires 'then' and a final 'fi'");
+                    fail("do if/ifnot/unless requires 'do' and a final 'fi'");
                 if (!then_form) require("{");
-                // In a void function `if c then return; fi` is an ordinary conditional
+                // In a void function `if c do return; fi` is an ordinary conditional
                 // whose arm returns (as in Java); the generic branch below parses
                 // `return;` like any other arm statement. Only value-returning
                 // functions use the scalar guarded-return lowering.
@@ -11021,13 +11021,13 @@ private:
         return true;
     }
 
-    // Keyword-delimited `if` header after the condition, matching the Java
-    // reference: the `;` is optional, `then` is canonical and `do` is the
-    // deprecated spelling. Returns false when the caller must parse a `{` block.
+    // Imperative arms use do ... fi. Value expressions parse then separately.
+    // Leave a braced block to the caller.
     bool accept_keyword_if_header() {
         const bool semicolon = accept(";");
-        if (accept("then") || accept("do")) return true;
-        if (semicolon) require("then");
+        if (accept("do")) return true;
+        if (semicolon || token_.text == "then")
+            fail("imperative conditional requires 'do' before the block");
         return false;
     }
 

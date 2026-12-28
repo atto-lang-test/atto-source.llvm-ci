@@ -209,6 +209,7 @@ echo 'PASS local rebind: 9 additional rejects, 44 ABI checks, no stores or alloc
 src=$(dirname "$0")/direct_pair_conditional.atto
 negative 's/rebind byval/byval/' E_BYVAL_FIXED
 negative 's/flag eq 1/flag eq 18446744073709551616/' E_BYVAL_LITERAL
+negative 's/flag eq 1 do/flag eq 1 then/' "expected 'do'"
 negative 's/flag eq 1/p eq 1/' E_BYVAL_SCALAR
 negative 's/flag eq 1/flag = 1/' "expected 'eq'"
 negative 's/set p <- next/set next <- p/' E_BYVAL_BRANCH
@@ -230,7 +231,7 @@ for i in 1 2 3 4 5 6 7 8 9; do
     for field in x y; do
         fn=select_${field}_$i
         echo "fnc $fn(${prefix}u64 flag, rebind byval Point p, byval Point q): u64 {
-            if flag eq 1 then set p <- borrow! q; fi
+            if flag eq 1 do set p <- borrow! q; fi
             return p.$field;
         }" >> "$tmp/choose.atto"
         cat >> "$tmp/choose.c" <<C
@@ -252,4 +253,4 @@ for opt in 0 2; do
     "${CC:-cc}" -O"$opt" -fno-lto "$tmp/choose.c" "$tmp/choose.o" -o "$tmp/choose"
     "$tmp/choose"
 done
-echo 'PASS conditional rebind: 8 rejects, 76 native checks, no stores or allocas'
+echo 'PASS conditional rebind: 9 rejects, 76 native checks, no stores or allocas'
