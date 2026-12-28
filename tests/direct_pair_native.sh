@@ -161,3 +161,47 @@ ATTO
     types="${types}U, "
 done
 echo 'PASS Atto forwarding: 12 additional rejects, 400 cross-signature checks, 4 chain/order checks'
+# Rebinding must switch the selected SSA inputs without storing through either loan.
+src=$(dirname "$0")/direct_pair_rebind.atto
+negative 's/rebind byval/byval/' E_BYVAL_FIXED
+negative 's/set p <- next/set p <- unknown/' E_BYVAL_REPLACEMENT
+negative 's/set p <- next/set p = next/' E_OWNERSHIP
+negative 's/set p <- next/set p < - next/' E_OWNERSHIP
+negative 's/set p <- next/set p.x <- next/' E_BYVAL_ACCESS
+negative 's/byval Point next/byval Point p/' E_BYVAL_NAME
+negative 's/byval Point next/byval Other next/' E_BYVAL_LAYOUT
+negative 's/set p <- next/set p <- next; set p <- next/' E_BYVAL_ACCESS
+negative 's/return read_x(p)/return read_x(next)/' E_BYVAL_ORIGIN
+cp "$src" "$tmp/rebind.atto"
+cat > "$tmp/rebind.c" <<'C'
+#include <stdint.h>
+typedef uint64_t U;
+typedef struct { U x,y; } Point;
+extern U atto_pair_replace_x(Point,Point);
+extern U atto_pair_replace_y(U,U,U,Point,Point);
+int main(void) {
+    Point p={4,9}, q={0xabcdef1234567890ULL,0xfedcba9876543210ULL};
+    if (atto_pair_replace_x(p,q)!=q.x || atto_pair_replace_y(1,2,3,p,q)!=q.y) return 1;
+C
+prefix='' values='' types=''
+for i in 0 1 2 3 4 5 6 7 8 9; do
+    for mode in keep swap; do
+        if [ "$mode" = keep ]; then stmt=''; expected=p; else stmt='set p <- q;'; expected=q; fi
+        fn=${mode}_$i
+        echo "fnc $fn(${prefix}rebind byval Point p, byval Point q): u64 { $stmt return read_x(p); }" >> "$tmp/rebind.atto"
+        echo "extern U atto_pair_$fn(${types}Point,Point);" >> "$tmp/rebind.c"
+        echo "if (atto_pair_$fn(${values}p,q)!=${expected}.x) return $((i+2));" >> "$tmp/rebind.c"
+    done
+    prefix="${prefix}u64 n$i, "
+    values="${values}$i, "
+    types="${types}U, "
+done
+echo 'return p.x!=4 || p.y!=9 || q.x!=0xabcdef1234567890ULL || q.y!=0xfedcba9876543210ULL; }' >> "$tmp/rebind.c"
+emit "$tmp/rebind.atto" > "$tmp/rebind.ll"
+if grep -Eq '(^|[[:space:]])(store|alloca)([[:space:]]|$)' "$tmp/rebind.ll"; then exit 1; fi
+for opt in 0 2; do
+    "$llc" -O"$opt" "$tmp/rebind.ll" -filetype=obj -relocation-model=pic -o "$tmp/rebind.o"
+    "${CC:-cc}" -O"$opt" -fno-lto "$tmp/rebind.c" "$tmp/rebind.o" -o "$tmp/rebind"
+    "$tmp/rebind"
+done
+echo 'PASS local rebind: 9 additional rejects, 44 ABI checks, no stores or allocas'

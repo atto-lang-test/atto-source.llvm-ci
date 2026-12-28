@@ -1246,7 +1246,7 @@ public:
                 require(",");
             }
             const auto count=static_cast<unsigned>(bindings.size());
-            (void)accept("rebind"); // fixed and unused rebind lower identically
+            const bool rebindable=accept("rebind");
             require("byval");
             if (token_.text=="borrow") read_marker();
             if (token_.text=="mut" || token_.text=="take" || token_.text=="share" ||
@@ -1255,10 +1255,40 @@ public:
             if (name()!=type) fail("E_BYVAL_LAYOUT: expected declared pair");
             const auto root=name();
             if (!bindings.insert(root).second) fail("E_BYVAL_NAME: duplicate parameter");
+            const bool two_pairs=accept(",");
+            std::string replacement;
+            if (two_pairs) {
+                require("byval");
+                if (token_.text=="borrow") read_marker();
+                if (name()!=type) fail("E_BYVAL_LAYOUT: expected matching replacement type");
+                replacement=name();
+                if (!bindings.insert(replacement).second)
+                    fail("E_BYVAL_NAME: duplicate replacement parameter");
+            }
             require(")"); require(":"); require("u64"); require("{");
+            bool switched=false;
+            if (token_.text=="set" && peek_next().text==root) {
+                advance();
+                require(root);
+                if (token_.text==".") fail("E_BYVAL_ACCESS: read-only pair field");
+                if (!rebindable) fail("E_BYVAL_FIXED: fixed parameter binding");
+                require_binding_arrow();
+                if (token_.text=="borrow" && peek_next().text=="!") read_marker();
+                if (!two_pairs || name()!=replacement)
+                    fail("E_BYVAL_REPLACEMENT: expected second incoming pair");
+                require(";");
+                switched=true;
+            }
             if (!accept("return")) fail("E_BYVAL_ACCESS: expected a read-only return");
             const auto plan=atto::direct_pair::Plan::classify(atto::direct_pair::Target::sysv64,count);
-            ir+="define i64 @atto_pair_"+symbol+"("+plan.operands(true)+") {\n";
+            // A second integer pair fits only if four GPRs remained before
+            // the first pair. A failed pair allocation cannot split or free
+            // enough registers for the next pair. Both loans remain live.
+            const bool active_stack=switched ? plan.second_stack() : plan.stack();
+            // Only an initial assignment is admitted. Name the selected SSA
+            // inputs directly without modifying the caller's argument slots.
+            const auto signature=two_pairs ? plan.two_pair_formals(switched) : plan.operands(true);
+            ir+="define i64 @atto_pair_"+symbol+"("+signature+") {\n";
             const auto source=name();
             if (accept("(")) {
                 // Only completed definitions are callable. Every edge preserves
@@ -1294,7 +1324,7 @@ public:
                 require(")");
                 // Only a change of placement requires materializing or
                 // decomposing the pair. Stack-to-stack uses LLVM's byval copy.
-                if (target.stack()!=plan.stack()) {
+                if (target.stack()!=active_stack) {
                     if (target.stack()) ir+=" %p = alloca %Pair, align 8\n";
                     ir+=" %second = getelementptr %Pair, ptr %p, i32 0, i32 1\n";
                     if (target.stack())
@@ -1308,7 +1338,7 @@ public:
                 require(".");
                 const auto field=name();
                 if (field!=first && field!=second) fail("E_BYVAL_FIELD: unknown member");
-                if (plan.stack()) {
+                if (active_stack) {
                     ir+=" %addr = getelementptr %Pair, ptr %p, i32 0, i32 ";
                     ir+=field==first?"0":"1";
                     ir+="\n %value = load i64, ptr %addr, align 8\n ret i64 %value\n";
@@ -1320,7 +1350,8 @@ public:
                 ir+=" ret i64 %a"+std::to_string(scalar->second)+"\n";
             }
             require(";"); require("}");
-            completed.emplace(symbol,count);
+            // The current call grammar accepts one final aggregate only.
+            if (!two_pairs) completed.emplace(symbol,count);
             ir+="}\n";
         } while (token_.kind!=Kind::End);
         return ir;
