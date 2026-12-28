@@ -1266,6 +1266,35 @@ public:
                     fail("E_BYVAL_NAME: duplicate replacement parameter");
             }
             require(")"); require(":"); require("u64"); require("{");
+            auto scalar_operand = [&]() -> std::string {
+                if (token_.kind==Kind::Integer) {
+                    const auto literal=token_.text;
+                    std::uint64_t value=0;
+                    const auto end=literal.data()+literal.size();
+                    const auto parsed=std::from_chars(literal.data(),end,value);
+                    if (parsed.ec!=std::errc{} || parsed.ptr!=end ||
+                        (literal.size()>1 && literal.front()=='0'))
+                        fail("E_BYVAL_LITERAL: expected canonical decimal u64");
+                    advance();
+                    return std::to_string(value);
+                } else {
+                    const auto arg=scalars.find(name());
+                    if (arg==scalars.end()) fail("E_BYVAL_SCALAR: expected u64 input");
+                    return "%a"+std::to_string(arg->second);
+                }
+            };
+            // Only pure u64 equality is allowed. Both candidate loans
+            // must outlive the return even if the guard is constant.
+            const bool conditional=accept("if");
+            std::string guard;
+            if (conditional) {
+                if (!two_pairs) fail("E_BYVAL_REPLACEMENT: missing second pair");
+                const auto lhs=scalar_operand();
+                require("eq");
+                const auto rhs=scalar_operand();
+                require("then");
+                guard=" %change = icmp eq i64 "+lhs+", "+rhs+"\n";
+            }
             bool switched=false;
             if (token_.text=="set" && peek_next().text==root) {
                 advance();
@@ -1277,8 +1306,11 @@ public:
                 if (!two_pairs || name()!=replacement)
                     fail("E_BYVAL_REPLACEMENT: expected second incoming pair");
                 require(";");
-                switched=true;
+                switched=!conditional;
+            } else if (conditional) {
+                fail("E_BYVAL_BRANCH: expected assignment to first pair");
             }
+            if (conditional) require("fi");
             if (!accept("return")) fail("E_BYVAL_ACCESS: expected a read-only return");
             const auto plan=atto::direct_pair::Plan::classify(atto::direct_pair::Target::sysv64,count);
             // A second integer pair fits only if four GPRs remained before
@@ -1287,8 +1319,10 @@ public:
             const bool active_stack=switched ? plan.second_stack() : plan.stack();
             // Only an initial assignment is admitted. Name the selected SSA
             // inputs directly without modifying the caller's argument slots.
-            const auto signature=two_pairs ? plan.two_pair_formals(switched) : plan.operands(true);
+            const auto signature=conditional ? plan.conditional_formals() :
+                (two_pairs ? plan.two_pair_formals(switched) : plan.operands(true));
             ir+="define i64 @atto_pair_"+symbol+"("+signature+") {\n";
+            if (conditional) ir+=guard+plan.select_pair();
             const auto source=name();
             if (accept("(")) {
                 // Only completed definitions are callable. Every edge preserves
@@ -1300,21 +1334,7 @@ public:
                     atto::direct_pair::Target::sysv64,callee->second);
                 std::string args;
                 for (unsigned i=0; i<callee->second; ++i) {
-                    if (token_.kind==Kind::Integer) {
-                        const auto literal=token_.text;
-                        std::uint64_t value=0;
-                        const auto end=literal.data()+literal.size();
-                        const auto parsed=std::from_chars(literal.data(),end,value);
-                        if (parsed.ec!=std::errc{} || parsed.ptr!=end ||
-                            (literal.size()>1 && literal.front()=='0'))
-                            fail("E_BYVAL_LITERAL: expected canonical decimal u64");
-                        args+="i64 "+std::to_string(value)+", ";
-                        advance();
-                    } else {
-                        const auto arg=scalars.find(name());
-                        if (arg==scalars.end()) fail("E_BYVAL_SCALAR: expected u64 input");
-                        args+="i64 %a"+std::to_string(arg->second)+", ";
-                    }
+                    args+="i64 "+scalar_operand()+", ";
                     require(",");
                 }
                 if (token_.text=="borrow" && peek_next().text=="!") read_marker();

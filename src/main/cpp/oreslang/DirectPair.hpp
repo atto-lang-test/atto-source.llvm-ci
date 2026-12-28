@@ -41,6 +41,25 @@ public:
     std::string operands(bool declaration) const {
         return prefix(declaration) + pair_operand(stack(),true);
     }
+    // Conditional assignment has two simultaneously live inputs. Preserve
+    // the existing ABI and expose the chosen value as %p or (%x,%y).
+    std::string conditional_formals() const {
+        return prefix(true) +
+            (stack() ? "ptr byval(%Pair) align 8 %left" : "i64 %lx, i64 %ly") +
+            (second_stack() ? ", ptr byval(%Pair) align 8 %right" : ", i64 %rx, i64 %ry");
+    }
+    std::string select_pair() const {
+        if (stack())
+            return " %p = select i1 %change, ptr %right, ptr %left\n";
+        std::string ir;
+        if (second_stack()) {
+            ir+=" %ryaddr = getelementptr %Pair, ptr %right, i32 0, i32 1\n";
+            ir+=" %rx = load i64, ptr %right, align 8\n %ry = load i64, ptr %ryaddr, align 8\n";
+        }
+        ir+=" %x = select i1 %change, i64 %rx, i64 %lx\n";
+        ir+=" %y = select i1 %change, i64 %ry, i64 %ly\n";
+        return ir;
+    }
     std::string two_pair_formals(bool switched) const {
         return prefix(true) + pair_operand(stack(), !switched) + ", " +
                pair_operand(second_stack(), switched);

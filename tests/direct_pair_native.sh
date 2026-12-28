@@ -205,3 +205,51 @@ for opt in 0 2; do
     "$tmp/rebind"
 done
 echo 'PASS local rebind: 9 additional rejects, 44 ABI checks, no stores or allocas'
+# Both arms of a conditional rebind, including high bits in the guard.
+src=$(dirname "$0")/direct_pair_conditional.atto
+negative 's/rebind byval/byval/' E_BYVAL_FIXED
+negative 's/flag eq 1/flag eq 18446744073709551616/' E_BYVAL_LITERAL
+negative 's/flag eq 1/p eq 1/' E_BYVAL_SCALAR
+negative 's/flag eq 1/flag = 1/' "expected 'eq'"
+negative 's/set p <- next/set next <- p/' E_BYVAL_BRANCH
+negative 's/set p <- next/set p <- flag/' E_BYVAL_REPLACEMENT
+negative 's/flag eq 1/0 eq 1/;s/set p <- next/set p.x <- next/' E_BYVAL_ACCESS
+negative '/^    fi$/d' "expected 'fi'"
+cp "$src" "$tmp/choose.atto"
+cat > "$tmp/choose.c" <<'C'
+#include <stdint.h>
+typedef uint64_t U;
+typedef struct { U x,y; } Point;
+extern U atto_pair_choose_x(U,Point,Point);
+int main(void) {
+    Point p={4,9}, q={0xabcdef1234567890ULL,0xfedcba9876543210ULL};
+    if (atto_pair_choose_x(1,p,q)!=q.x || atto_pair_choose_x(0x100000001ULL,p,q)!=p.x) return 1;
+C
+prefix='' types='' values=''
+for i in 1 2 3 4 5 6 7 8 9; do
+    for field in x y; do
+        fn=select_${field}_$i
+        echo "fnc $fn(${prefix}u64 flag, rebind byval Point p, byval Point q): u64 {
+            if flag eq 1 then set p <- borrow! q; fi
+            return p.$field;
+        }" >> "$tmp/choose.atto"
+        cat >> "$tmp/choose.c" <<C
+    extern U atto_pair_$fn(${types}U,Point,Point);
+    if (atto_pair_$fn(${values}1,p,q)!=q.$field ||
+        atto_pair_$fn(${values}0x100000001ULL,p,q)!=p.$field) return $((i+1));
+C
+    done
+    prefix="${prefix}u64 n$i, "
+    types="${types}U, "
+    values="${values}$((i+10)), "
+done
+echo 'return p.x!=4 || p.y!=9 || q.x!=0xabcdef1234567890ULL || q.y!=0xfedcba9876543210ULL; }' >> "$tmp/choose.c"
+emit "$tmp/choose.atto" > "$tmp/choose.ll"
+[ "$(grep -c 'icmp eq i64' "$tmp/choose.ll")" = 19 ]
+if grep -Eq '(^|[[:space:]])(store|alloca)([[:space:]]|$)' "$tmp/choose.ll"; then exit 1; fi
+for opt in 0 2; do
+    "$llc" -O"$opt" "$tmp/choose.ll" -filetype=obj -relocation-model=pic -o "$tmp/choose.o"
+    "${CC:-cc}" -O"$opt" -fno-lto "$tmp/choose.c" "$tmp/choose.o" -o "$tmp/choose"
+    "$tmp/choose"
+done
+echo 'PASS conditional rebind: 8 rejects, 76 native checks, no stores or allocas'
