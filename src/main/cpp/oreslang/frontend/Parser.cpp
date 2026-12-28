@@ -1195,7 +1195,7 @@ public:
     }
 
     // Opt-in closed profile. No imports, arbitrary expressions or escaping
-    // borrows. Every admitted body is a read of one verified scalar field.
+    // borrows. Bodies only read fields/scalars or forward to earlier checked functions.
     std::string direct_pair_module() {
         auto probe = lexer_;
         auto item = token_;
@@ -1212,6 +1212,15 @@ public:
                 fail("E_BYVAL_NAME: unsupported identifier");
             return n;
         };
+        auto read_marker = [&]() {
+                const auto end=token_.offset+6;
+                advance();
+                if (token_.text!="!" || token_.offset!=end || end+1>=source_.size() ||
+                    !std::isspace(static_cast<unsigned char>(source_[end+1])))
+                    fail("E_BYVAL_BORROW: expected attached borrow! and whitespace");
+                advance();
+        };
+        std::unordered_map<std::string,unsigned> completed;
         require("define"); require("struct");
         const auto type=name();
         require("as");
@@ -1228,22 +1237,18 @@ public:
                 fail("E_BYVAL_SYMBOL: duplicate or excess export");
             require("(");
             std::unordered_set<std::string> bindings;
+            std::unordered_map<std::string,unsigned> scalars;
             while (accept("u64")) {
-                if (!bindings.insert(name()).second || bindings.size()>9)
+                const auto scalar=name();
+                scalars.emplace(scalar,static_cast<unsigned>(bindings.size()));
+                if (!bindings.insert(scalar).second || bindings.size()>9)
                     fail("E_BYVAL_PREFIX: duplicate or excess scalar");
                 require(",");
             }
             const auto count=static_cast<unsigned>(bindings.size());
             (void)accept("rebind"); // fixed and unused rebind lower identically
             require("byval");
-            if (token_.text=="borrow") {
-                const auto end=token_.offset+6;
-                advance();
-                if (token_.text!="!" || token_.offset!=end || end+1>=source_.size() ||
-                    !std::isspace(static_cast<unsigned char>(source_[end+1])))
-                    fail("E_BYVAL_BORROW: expected attached borrow! and whitespace");
-                advance();
-            }
+            if (token_.text=="borrow") read_marker();
             if (token_.text=="mut" || token_.text=="take" || token_.text=="share" ||
                 token_.text=="byval" || token_.text=="rebind")
                 fail("E_BYVAL_MODE: expected one read-only byval");
@@ -1251,19 +1256,71 @@ public:
             const auto root=name();
             if (!bindings.insert(root).second) fail("E_BYVAL_NAME: duplicate parameter");
             require(")"); require(":"); require("u64"); require("{");
-            if (!accept("return")) fail("E_BYVAL_ACCESS: expected read-only projection");
-            if (name()!=root) fail("E_BYVAL_ORIGIN: wrong root");
-            require(".");
-            const auto field=name();
-            if (field!=first && field!=second) fail("E_BYVAL_FIELD: unknown member");
-            require(";"); require("}");
+            if (!accept("return")) fail("E_BYVAL_ACCESS: expected a read-only return");
             const auto plan=atto::direct_pair::Plan::classify(atto::direct_pair::Target::sysv64,count);
             ir+="define i64 @atto_pair_"+symbol+"("+plan.operands(true)+") {\n";
-            if (plan.stack()) {
-                ir+=" %addr = getelementptr %Pair, ptr %p, i32 0, i32 ";
-                ir+=field==first?"0":"1";
-                ir+="\n %value = load i64, ptr %addr, align 8\n ret i64 %value\n";
-            } else ir+=field==first?" ret i64 %x\n":" ret i64 %y\n";
+            const auto source=name();
+            if (accept("(")) {
+                // Only completed definitions are callable. Every edge preserves
+                // the read loan and returns a scalar, so there is no escape.
+                const auto callee=completed.find(source);
+                if (callee==completed.end() || bindings.count(source))
+                    fail("E_BYVAL_CALLEE: expected earlier unshadowed definition");
+                const auto target=atto::direct_pair::Plan::classify(
+                    atto::direct_pair::Target::sysv64,callee->second);
+                std::string args;
+                for (unsigned i=0; i<callee->second; ++i) {
+                    if (token_.kind==Kind::Integer) {
+                        const auto literal=token_.text;
+                        std::uint64_t value=0;
+                        const auto end=literal.data()+literal.size();
+                        const auto parsed=std::from_chars(literal.data(),end,value);
+                        if (parsed.ec!=std::errc{} || parsed.ptr!=end ||
+                            (literal.size()>1 && literal.front()=='0'))
+                            fail("E_BYVAL_LITERAL: expected canonical decimal u64");
+                        args+="i64 "+std::to_string(value)+", ";
+                        advance();
+                    } else {
+                        const auto arg=scalars.find(name());
+                        if (arg==scalars.end()) fail("E_BYVAL_SCALAR: expected u64 input");
+                        args+="i64 %a"+std::to_string(arg->second)+", ";
+                    }
+                    require(",");
+                }
+                if (token_.text=="borrow" && peek_next().text=="!") read_marker();
+                if (token_.text!=root || token_.kind!=Kind::Identifier)
+                    fail("E_BYVAL_ORIGIN: expected incoming read loan");
+                advance();
+                require(")");
+                // Only a change of placement requires materializing or
+                // decomposing the pair. Stack-to-stack uses LLVM's byval copy.
+                if (target.stack()!=plan.stack()) {
+                    if (target.stack()) ir+=" %p = alloca %Pair, align 8\n";
+                    ir+=" %second = getelementptr %Pair, ptr %p, i32 0, i32 1\n";
+                    if (target.stack())
+                        ir+=" store i64 %x, ptr %p, align 8\n store i64 %y, ptr %second, align 8\n";
+                    else
+                        ir+=" %x = load i64, ptr %p, align 8\n %y = load i64, ptr %second, align 8\n";
+                }
+                args+=target.stack()?"ptr byval(%Pair) align 8 %p":"i64 %x, i64 %y";
+                ir+=" %result = call i64 @atto_pair_"+source+"("+args+")\n ret i64 %result\n";
+            } else if (source==root) {
+                require(".");
+                const auto field=name();
+                if (field!=first && field!=second) fail("E_BYVAL_FIELD: unknown member");
+                if (plan.stack()) {
+                    ir+=" %addr = getelementptr %Pair, ptr %p, i32 0, i32 ";
+                    ir+=field==first?"0":"1";
+                    ir+="\n %value = load i64, ptr %addr, align 8\n ret i64 %value\n";
+                } else ir+=field==first?" ret i64 %x\n":" ret i64 %y\n";
+            } else {
+                const auto scalar=scalars.find(source);
+                if (scalar==scalars.end() || token_.text!=";")
+                    fail("E_BYVAL_ORIGIN: wrong root");
+                ir+=" ret i64 %a"+std::to_string(scalar->second)+"\n";
+            }
+            require(";"); require("}");
+            completed.emplace(symbol,count);
             ir+="}\n";
         } while (token_.kind!=Kind::End);
         return ir;

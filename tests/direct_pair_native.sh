@@ -93,3 +93,71 @@ for opt in 0 2; do
     "$tmp/peer"
 done
 echo 'PASS direct pair: 15 rejects, equivalent IR, 1064 native calls'
+# A three-function chain goes registers -> stack -> registers. Also
+# verify scalar argument order independently of aggregate placement.
+src=$(dirname "$0")/direct_pair_forward.atto
+emit "$src" > "$tmp/forward.ll"
+negative 's/read_x(borrow!/missing(borrow!/' E_BYVAL_CALLEE
+negative 's/return read_x(borrow! q)/return stacked(1,2,3,4,5,q)/' E_BYVAL_CALLEE
+negative 's/borrow! q/borrow ! q/' E_BYVAL_BORROW
+negative 's/borrow! q/mut q/' E_BYVAL_ORIGIN
+negative 's/borrow! q/take! q/' E_BYVAL_ORIGIN
+negative 's/borrow! q/copy! q/' E_BYVAL_ORIGIN
+negative 's/borrow! q/share! q/' E_BYVAL_ORIGIN
+negative 's/borrow! q/a/' E_BYVAL_ORIGIN
+negative 's/1, 2, 3, 4, 5, p/1, 2, 3, 4, p/' E_BYVAL_SCALAR
+negative 's/5, p/5, 6, p/' E_BYVAL_ORIGIN
+negative 's/pick(b, a, p)/pick(p, a, p)/' E_BYVAL_SCALAR
+negative 's/u64 a, u64 b, u64 c/u64 read_x, u64 b, u64 c/' E_BYVAL_CALLEE
+cat > "$tmp/forward.c" <<'C'
+#include <stdint.h>
+typedef uint64_t U;
+typedef struct { U x,y; } Point;
+extern U atto_pair_round_trip(Point);
+extern U atto_pair_reverse(U,U,Point);
+int main(void) {
+    Point p={0xfedcba9876543210ULL,0x123456789abcdef0ULL};
+    return atto_pair_round_trip(p)!=p.x || atto_pair_reverse(42,13,p)!=42;
+}
+C
+for opt in 0 2; do
+    "$llc" -O"$opt" "$tmp/forward.ll" -filetype=obj -relocation-model=pic -o "$tmp/forward.o"
+    "${CC:-cc}" -O"$opt" -fno-lto "$tmp/forward.c" "$tmp/forward.o" -o "$tmp/forward"
+    "$tmp/forward"
+done
+# Independent C callers. For each incoming prefix, exercise every outgoing
+# prefix for each projection. Both literal and named inputs are covered.
+incoming='' types='' values=''
+for i in 0 1 2 3 4 5 6 7 8 9; do
+    for field in lo hi; do
+        echo 'define struct Pair as u64 lo; u64 hi; end' > "$tmp/pass.atto"
+        echo '#include <stdint.h>' > "$tmp/pass.c"
+        echo 'typedef uint64_t U; typedef struct { U lo,hi; } Pair;' >> "$tmp/pass.c"
+        outgoing='' args=''
+        for j in 0 1 2 3 4 5 6 7 8 9; do
+            cat >> "$tmp/pass.atto" <<ATTO
+fnc get$j(${outgoing}byval Pair p): u64 { return p.$field; }
+fnc pass$j(${incoming}byval Pair p): u64 { return get$j(${args}p); }
+ATTO
+            echo "extern U atto_pair_pass$j(${types}Pair);" >> "$tmp/pass.c"
+            outgoing="${outgoing}u64 a$j, "
+            args="${args}$j, "
+        done
+        echo 'int main(void) { Pair p={0xfff123456789abcdULL,0x123456789abcdef0ULL};' >> "$tmp/pass.c"
+        for j in 0 1 2 3 4 5 6 7 8 9; do
+            echo "if (atto_pair_pass$j(${values}p)!=p.$field) return $((j+1));" >> "$tmp/pass.c"
+        done
+        echo 'return 0;}' >> "$tmp/pass.c"
+        emit "$tmp/pass.atto" > "$tmp/pass.ll"
+        [ "$(grep -c 'call i64 @atto_pair_get' "$tmp/pass.ll")" = 10 ]
+        for opt in 0 2; do
+            "$llc" -O"$opt" "$tmp/pass.ll" -filetype=obj -relocation-model=pic -o "$tmp/pass.o"
+            "${CC:-cc}" -O"$opt" -fno-lto "$tmp/pass.c" "$tmp/pass.o" -o "$tmp/pass"
+            "$tmp/pass"
+        done
+    done
+    incoming="${incoming}u64 n$i, "
+    values="${values}$i, "
+    types="${types}U, "
+done
+echo 'PASS Atto forwarding: 12 additional rejects, 400 cross-signature checks, 4 chain/order checks'
