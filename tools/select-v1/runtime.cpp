@@ -1,0 +1,163 @@
+// Internal ABI for trusted compiler output. One owner, no external producers.
+#include "oreslang/runtime/NativeDynamicI64ReadPlan.hpp"
+#include <iostream>
+#include <map>
+#include <functional>
+
+namespace {
+using I=std::int64_t;
+using Plan=oreslang::runtime::NativeDynamicI64ReadPlan<1,64>;
+using Ch=Plan::Channel;
+using Source=std::shared_ptr<Ch>;
+struct Root;
+using Projection=I(*)(Root*,I);
+using Table=std::map<I,Projection>;
+struct Definition {
+    Plan plan;
+    std::map<I,Table> versions{{0,{}}};
+};
+struct Ticket {
+    Definition* owner;
+    Plan::Handle wait;
+    std::optional<I> value;
+    const Plan::Result& receipt() const {
+        if (!wait->result()) throw std::runtime_error("missing receipt");
+        return *wait->result();
+    }
+};
+struct Root {
+    std::map<I,Source> channels;
+    std::map<I,Definition> plans;
+    std::map<I,I> locals;
+    std::vector<Ticket> waits;
+    std::size_t outstanding=0;
+    std::vector<std::function<void(Plan&,Table&)>> edits;
+    // A receive can free capacity for a prior send and conversely. Finish
+    // each cascade before the next guest instruction, including cancellation.
+    void drain() {
+        bool progress;
+        do {
+            progress=false;
+            for (auto& t:waits) if (t.wait->pending() && t.wait->notified()) {
+                t.wait->pump();
+                progress |= !t.wait->pending();
+            }
+        } while (progress);
+    }
+};
+template<std::size_t N> void group(Plan& p,I key,I q,Root* r,const I* ids) {
+    std::array<Source,N> sources;
+    for (std::size_t j=0;j<N;++j) sources[j]=r->channels.at(ids[j]);
+    p.put_combination(key,sources,q);
+}
+}
+extern "C" {
+I at_load(Root* r,I slot) { return r->locals.at(slot); }
+I at_store(Root* r,I slot,I value) { return r->locals[slot]=value; }
+I at_channel(Root* r,I slot) { r->channels.emplace(slot,std::make_shared<Ch>()); return slot; }
+I at_plan(Root* r,I slot) { r->plans.try_emplace(slot); return slot; }
+I at_write(Root* r,I slot,I value) {
+    if (!r->channels.at(slot)->try_write(value)) throw std::runtime_error("E_LIVE_WRITE_WOULD_BLOCK");
+    r->drain(); return 0;
+}
+I at_put(Root* r,I k,I slot,Projection project) {
+    r->edits.push_back([=](Plan& p,Table& m){p.put(k,r->channels.at(slot)); m[k]=project;});
+    return 0;
+}
+I at_group(Root* r,I k,I q,I n,I a,I b,I c,Projection project) {
+    r->edits.push_back([=](Plan& p,Table& m){
+        const I ids[]{a,b,c};
+        if (n==2) group<2>(p,k,q,r,ids);
+        else if (n==3) group<3>(p,k,q,r,ids);
+        else throw std::logic_error("group size");
+        m[k]=project;
+    });
+    return 0;
+}
+I at_after(Root* r,I k) {
+    // Zero delay only. EOF is level-triggered, including repeated snapshots.
+    r->edits.push_back([=](Plan& p,Table& m){
+        auto ready=std::make_shared<Ch>(); ready->close(); p.put(k,ready); m.erase(k);
+    });
+    return 0;
+}
+I at_send(Root* r,I k,I slot,I value) {
+    r->edits.push_back([=](Plan& p,Table& m){p.put_write(k,r->channels.at(slot),value); m.erase(k);});
+    return 0;
+}
+I at_remove(Root* r,I k) {
+    r->edits.push_back([=](Plan& p,Table& m){p.remove(k); m.erase(k);}); return 0;
+}
+I at_clear(Root* r) {
+    r->edits.push_back([](Plan& p,Table& m){p.clear(); m.clear();}); return 0;
+}
+I at_enable(Root* r,I k) {
+    r->edits.push_back([=](Plan& p,Table&){p.enable(k);}); return 0;
+}
+I at_disable(Root* r,I k) {
+    r->edits.push_back([=](Plan& p,Table&){p.disable(k);}); return 0;
+}
+I at_publish(Root* r,I slot) {
+    auto& d=r->plans.at(slot);
+    auto next=d.versions.at(d.plan.version());
+    if (d.plan.edit([&](Plan& p){for (auto& edit:r->edits) edit(p,next);}))
+        d.versions.emplace(d.plan.version(),std::move(next));
+    r->edits.clear(); r->drain(); return 0;
+}
+I at_start(Root* r,I slot,I live) {
+    auto& d=r->plans.at(slot);
+    // Reserve a continuation before permitting any eager commit.
+    if (r->outstanding>=64) throw std::runtime_error("selection continuation capacity");
+    ++r->outstanding;
+    auto w=live ? d.plan.select_live() : d.plan.select();
+    r->waits.push_back({&d,w,{}});
+    r->drain(); return r->waits.size()-1;
+}
+I at_cancel(Root* r,I i) { return r->waits.at(i).wait->cancel(); }
+I at_join(Root* r,I i) {
+    r->drain();
+    auto& t=r->waits.at(i);
+    if (t.wait->pending()) throw std::runtime_error("E_LIVE_SELECT_NO_PRODUCER");
+    if (t.wait->exhausted() || t.wait->policy_error()) throw std::runtime_error("selection exhausted");
+    if (!t.wait->result()) throw std::runtime_error("E_SELECT_CANCELLED");
+    --r->outstanding;
+    const auto& result=t.receipt();
+    const auto& m=t.owner->versions.at(result.version);
+    if (auto it=m.find(result.key); it!=m.end() && it->second) t.value=it->second(r,i);
+    return i;
+}
+I at_key(Root* r,I i) { return r->waits.at(i).receipt().key; }
+I at_index(Root* r,I i) { return r->waits.at(i).receipt().index; }
+I at_version(Root* r,I i) { return r->waits.at(i).receipt().version; }
+I at_value(Root* r,I i) {
+    auto& t=r->waits.at(i);
+    if (t.value) return *t.value;
+    const auto& v=t.receipt().read;
+    if (v.status!=Ch::ReadStatus::Value) throw std::runtime_error("E_SELECTION_NO_VALUE");
+    return v.value;
+}
+I at_part(Root* r,I i,I rank,I value) {
+    auto& t=r->waits.at(i);
+    const auto& v=t.receipt();
+    if (t.value || rank<0 || std::size_t(rank)>=v.count) throw std::runtime_error("E_SELECTION_MISSING_PART");
+    return value?v.parts[rank].value:I(v.parts[rank].index);
+}
+I at_selected(Root* r,I i,I ordinal) { return r->waits.at(i).receipt().member(ordinal).has_value(); }
+I at_member(Root* r,I i,I ordinal,I boolean) {
+    const auto& v=r->waits.at(i).receipt();
+    I raw=v.count ? std::get<I>(v.member(ordinal).value()) : at_value(r,i);
+    if (boolean && raw!=0 && raw!=1) throw std::runtime_error("invalid bool");
+    return raw;
+}
+I at_add(Root*,I a,I b) {
+    I v; if (__builtin_add_overflow(a,b,&v)) throw std::overflow_error("E_I64_OVERFLOW"); return v;
+}
+I at_sub(Root*,I a,I b) {
+    I v; if (__builtin_sub_overflow(a,b,&v)) throw std::overflow_error("E_I64_OVERFLOW"); return v;
+}
+I at_guest(Root*);
+}
+int main() {
+    try { Root root; root.waits.reserve(256); std::cout<<at_guest(&root)<<'\n'; }
+    catch (const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
+}
