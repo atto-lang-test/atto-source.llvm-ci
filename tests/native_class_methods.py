@@ -275,15 +275,13 @@ def main():
             guest_name='main.atto' if name.startswith('implicit-') else 'main.ores'
             (directory/guest_name).write_text(source)
             for path,text in dependencies.items():(directory/path).write_text(text)
-            result=run([a.compiler,str(directory/'main.ores')])
+            result=run([a.compiler,str(directory/guest_name)])
             # A parser crash, kill, timeout, or warning-only failure is not
             # compiler-owned rejection evidence. Match the native frontend's
             # documented diagnostic prefix and exact nonzero error exit.
             if (result.returncode != 1 or result.stdout or
                     not result.stderr.startswith('oreslang-llvmc: ') or
                     diagnostic not in result.stderr):
-            result=run([a.compiler,str(directory/guest_name)])
-            if not result.returncode or result.stdout or diagnostic not in result.stderr:
                 raise AssertionError((name,diagnostic,result.returncode,result.stdout[:80],result.stderr))
             passed+=1
     expected_native=len(positives)*len(levels)
