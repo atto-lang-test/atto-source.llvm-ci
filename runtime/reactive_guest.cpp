@@ -1,0 +1,79 @@
+// Private ABI for tools/reactive_llvm.rs. One stack-owned graph per invocation.
+#include "oreslang/runtime/StaticReactiveGraph.hpp"
+#include <cstdio>
+#include <cstdlib>
+
+namespace {
+using Graph = atto::reactive::StaticGraph<65, 2>;
+using V = Graph::Value;
+using Slot = std::uint32_t;
+struct Frame {
+    Graph graph;
+    Graph::Read reads[64];
+    Graph::Write writes[64];
+    Slot observed = 64, sink = 64;
+    std::uint64_t seen = 0;
+};
+[[noreturn]] void fail() {
+    std::fputs("E_REACTIVE_NATIVE\n", stderr);
+    std::exit(70);
+}
+void check(Graph::Status status) {
+    if (status != Graph::Status::ok) fail();
+}
+void publish(Frame* f, bool initial = false) {
+    if (f->observed == 64) return;
+    V current{};
+    std::uint64_t version{};
+    check(f->graph.read(f->reads[f->observed], current, version));
+    if (!initial && version == f->seen) return;
+    check(f->graph.commit(std::array{Graph::Change{f->writes[f->sink], current}}));
+    f->seen = version;
+}
+bool multiply(V a, V b, V& out) noexcept {
+    return !__builtin_mul_overflow(a,b,&out);
+}
+}
+extern "C" {
+V atto_guest(Frame*);
+void cell(Frame* f, Slot dst, V initial) {
+    if (dst >= 64) fail();
+    check(f->graph.source(initial, f->reads[dst], f->writes[dst]));
+}
+void product(Frame* f, Slot dst, Slot source, V factor) {
+    if (dst >= 64 || source >= 64) fail();
+    Graph::Read constant;
+    Graph::Write unused;
+    check(f->graph.source(factor, constant, unused));
+    check(f->graph.derive(f->reads[source], constant, multiply, f->reads[dst]));
+}
+void observe(Frame* f, Slot src, Slot dst) {
+    if (src >= 64 || dst >= 64 || f->observed != 64) fail();
+    f->observed = src;
+    f->sink = dst;
+    publish(f, true);
+}
+V value(Frame* f, Slot src) {
+    if (src >= 64) fail();
+    V result{};
+    std::uint64_t version{};
+    check(f->graph.read(f->reads[src], result, version));
+    return result;
+}
+void assign(Frame* f, Slot dst, V next) {
+    if (dst >= 64) fail();
+    check(f->graph.commit(std::array{Graph::Change{f->writes[dst], next}}));
+    publish(f);
+}
+void increase(Frame* f, Slot dst, V amount) {
+    V next{};
+    if (__builtin_add_overflow(value(f,dst),amount,&next)) fail();
+    assign(f,dst,next);
+}
+}
+int main() {
+    Frame frame{};
+    auto result = atto_guest(&frame);
+    std::printf("%lld\n", static_cast<long long>(result));
+    return static_cast<unsigned char>(result);
+}

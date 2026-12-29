@@ -1,3 +1,6 @@
+#ifdef NDEBUG
+#error Static reactive tests require assertions
+#endif
 #include "oreslang/runtime/StaticReactiveGraph.hpp"
 #include <cassert>
 #include <cstdio>

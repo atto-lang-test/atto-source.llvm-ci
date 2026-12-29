@@ -2,6 +2,11 @@ name: Bounded reactive graph
 on:
   pull_request:
     paths:
+      - "tools/reactive_llvm.rs"
+      - "runtime/reactive_guest.cpp"
+      - "frontend/src/lexer.rs"
+      - "frontend/src/diag.rs"
+      - "tests/fixtures/reactive-main.atto"
       - 'src/main/cpp/oreslang/runtime/StaticReactiveGraph.hpp'
       - 'tests/static_reactive_graph_test.cpp'
       - '.github/workflows/static-reactive-graph.yml'
@@ -26,3 +31,46 @@ jobs:
         run: |
           "$CXX" -std=c++17 -Wall -Wextra -Werror -pedantic -O"$OPT" -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie -Isrc/main/cpp tests/static_reactive_graph_test.cpp -o graph
           ./graph
+      - name: Lower Atto to LLVM IR and execute the reactive guest
+        env:
+          CXX: ${{ matrix.compiler }}
+          OPT: ${{ matrix.optimization }}
+        run: |
+          set -eu
+          rustc --edition=2021 tools/reactive_llvm.rs -o rxc
+          src=tests/fixtures/reactive-main.atto
+          flags=(-O"$OPT" -fsanitize=address,undefined -fno-sanitize-recover=all)
+          "$CXX" -std=c++17 -Wall -Wextra -Werror "${flags[@]}" -Isrc/main/cpp -c runtime/reactive_guest.cpp -o bridge.o
+          run_guest() {
+            ./rxc > guest.ll
+            clang -O"$OPT" -c guest.ll -o guest.o
+            "$CXX" "${flags[@]}" -no-pie bridge.o guest.o -o guest
+            status=0
+            ./guest > actual 2> errors || status=$?
+            test "$status" = "$1"
+            if [ "$1" = 70 ]; then
+              test ! -s actual
+              grep -Fxq E_REACTIVE_NATIVE errors
+            else
+              test "$(cat actual)" = "$1"
+              test ! -s errors
+            fi
+          }
+          run_guest 42 < "$src"
+          sed '/writer.set/d; /count.update/d' "$src" | run_guest 20
+          sed 's/20/6/;s/n + 1/n + 3/;s/\* 2/* 5/' "$src" | run_guest 45
+          sed 's/count.update.*/result.set(7); writer.set(20);/' "$src" | run_guest 7
+          sed 's/\* 2/* 0/;s/writer.set(20);/result.set(7); writer.set(20);/' "$src" | run_guest 7
+          sed 's/20/9223372036854775807/' "$src" | run_guest 70
+          sed 's/\* 2/* 1/;s/20/9223372036854775807/' "$src" | run_guest 70
+          for change in 's/10/1__0/' 's/10/10_/' 's/10/00000000000000000000000000000000000000000000000000000000000000001/' 's/reader.get/writer.get/' 's/writer.set/reader.set/' 's/result.set/count.set/' 's/n + 1/m + 1/' 's/<int>/<bool>/' 's/count.update/writer.update/' 's/result.get/sync.get/' 's/count/class/g'; do
+            status=0
+            sed "$change" "$src" | ./rxc > rejected.ll 2> errors || status=$?
+            test "$status" = 2 && test ! -s rejected.ll || exit 1
+            grep -q '^E_REACTIVE_INT:' errors
+          done
+          printf 'pub fnc main():int { const x = Signal<int>(1); // comment\342\200\250x.set(7);\nreturn x.get(); }' | run_guest 7
+          status=0
+          { printf '// hidden\0\n'; cat "$src"; } | ./rxc > rejected.ll 2> errors || status=$?
+          test "$status" = 2 && test ! -s rejected.ll || exit 1
+          grep -q '^E_REACTIVE_INT:' errors
