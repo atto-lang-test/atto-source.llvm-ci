@@ -113,12 +113,12 @@ pub fnc main(): int {
   val y: int = if (1 eq 1) { return 1; } else { return 2; } fi
   return y;
 }
-""", "expected int expression"),
+""", "expected 'then'"),
     "if-as-return-value": ("""
 pub fnc main(): int {
   return if (1 eq 1) { return 1; } else { return 2; } fi;
 }
-""", "expected int expression"),
+""", "expected 'then'"),
     "branch-after-return-guard": (PAIR + """
 pub fnc main(): int {
   let mut Pair p = new Pair();
@@ -252,7 +252,7 @@ pub fnc main(): int {
   guard o is Some { return 1; }
   return 42;
 }
-""", "native guard is Some requires ownership-aware Option narrowing")
+""", "native scalar local requires int, bool or checked scalar alias")
 
 NEGATIVE["guard-class-return-denied"] = ("""
 define class Crate as

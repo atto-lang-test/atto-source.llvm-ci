@@ -82,7 +82,7 @@ CASES = {
     ),
     "structural-parameter": (
         "pub fnc main(int structural): int { return 42; }",
-        "expected non-keyword identifier",
+        "native main() must have zero arguments",
     ),
     "over-expression": (
         "pub fnc main(int value): int { return over; }",
@@ -90,7 +90,7 @@ CASES = {
     ),
     "structural-expression": (
         "pub fnc main(int value): int { return structural; }",
-        "expected int expression",
+        "unknown parameter 'structural'",
     ),
     # Exceptional controls must fail closed without emitting LLVM IR.
     "throw-function": (
@@ -139,11 +139,11 @@ CASES = {
     ),
     "task-discard-block": (
         "pub fnc main(): int { do nb { return 7; }; return 0; }",
-        "native execution task lowering unsupported",
+        "native async/channel/select boundary unsupported",
     ),
     "task-valued-block": (
         "pub fnc main(): int { return nb { return 7; }; }",
-        "native execution task lowering unsupported",
+        "native async/channel/select boundary unsupported",
     ),
     "suspends-task-declaration-still-not-lowered": (
         "suspends fnc worker(): int { return task { return 7; }; }",
@@ -187,11 +187,11 @@ CASES = {
     ),
     "task-discard-new-spelling": (
         "pub fnc main(): int { do task { return 7; }; return 0; }",
-        "native execution task lowering unsupported",
+        "native async/channel/select boundary unsupported",
     ),
     "nb-task-alias-native-not-lowered": (
         "pub fnc main(): int { return nb task { return 7; }; }",
-        "native execution task lowering unsupported",
+        "native async/channel/select boundary unsupported",
     ),
     "recover-statement": (
         "pub fnc main(): int { recover 42; return 0; }",

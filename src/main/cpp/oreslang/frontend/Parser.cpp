@@ -1173,7 +1173,7 @@ public:
                     std::size_t unsafe_base_offset = 0,
                     bool experimental_pointer_int_aot = false, int language_version = 0,
                     bool relative_import_unit = false, bool native_continuation = false,
-                    bool require_brace_fi = false)
+                    bool legacy_source = false)
         : source_(source),
           lexer_(source, unsafe_base_offset, experimental_pointer_int_aot,
                  native_continuation ? ChannelLexing::ClosedTask : ChannelLexing::Reject),
@@ -1185,7 +1185,7 @@ public:
           verified_namespace_metadata_only_(verified_namespace_metadata_only),
           experimental_pointer_int_aot_(experimental_pointer_int_aot),
           relative_import_unit_(relative_import_unit),
-          require_brace_fi_(require_brace_fi) {
+          legacy_source_(legacy_source) {
         if (language_version_ < 0 || language_version_ > 2)
             throw std::runtime_error("E_LANGUAGE_VERSION: expected 1 or 2");
         if (!experimental_pointer_int_aot_) reject_unlowered_with_update();
@@ -7108,7 +7108,7 @@ private:
             struct Receivers { std::unordered_set<std::string>& target; std::unordered_set<std::string> saved;
                 ~Receivers() { target = std::move(saved); } } receivers{class_receivers_, class_receivers_};
             std::vector<Statement> actions;
-            while (token_.text != "}" && !(require_brace_fi_ && token_.text == "fi") && (!then_scope || (token_.text != "fi" && token_.text != "else" && token_.text != "elif"))) {
+            while (token_.text != "}" && !(legacy_source_ && token_.text == "fi") && (!then_scope || (token_.text != "fi" && token_.text != "else" && token_.text != "elif"))) {
                 if (token_.kind == Kind::End || actions.size() == 16)
                     fail("native conditional arm limit exceeded (16)");
                 if (token_.text == "using" && peek_next().kind == Kind::Identifier && !finally_scope) {
@@ -7200,7 +7200,7 @@ private:
                     }
                     const bool then_form = accept_keyword_if_header();
                     if (explicit_do_if && !then_form)
-                        fail("do if/ifnot/unless requires 'do' and a final 'fi'");
+                        fail("do if/ifnot/unless requires 'then' and a final 'fi'");
                     if (then_form) {
                         statement.then_statements = branch_arm(false, true);
                         // Canonical Atto `elif` shares one final fi.
@@ -8080,7 +8080,7 @@ private:
                     fail("native protected try guard requires a pure nonthrowing bool expression");
                 const bool then_form = accept_keyword_if_header();
                 if (explicit_do_if && !then_form)
-                    fail("do if/ifnot/unless requires 'do' and a final 'fi'");
+                    fail("do if/ifnot/unless requires 'then' and a final 'fi'");
                 if (!then_form) require("{");
                 // In a void function `if c do return; fi` is an ordinary conditional
                 // whose arm returns (as in Java); the generic branch below parses
@@ -11034,13 +11034,14 @@ private:
         return true;
     }
 
-    // Imperative arms use do ... fi. Value expressions parse then separately.
+    // Statement arms are `if c do ... fi` or `do if c then ... fi`. A bare
+    // statement `if c then ... fi` is the migration spelling: the shared
+    // libraries still use it and the Java reference still accepts it.
     // Leave a braced block to the caller.
     bool accept_keyword_if_header() {
         const bool semicolon = accept(";");
-        if (accept("do")) return true;
-        if (semicolon || token_.text == "then")
-            fail("imperative conditional requires 'do' before the block");
+        if (accept("do") || accept("then")) return true;
+        if (semicolon) require("then");
         return false;
     }
 
@@ -11076,11 +11077,11 @@ private:
     // form also ends in `fi` in .ores source, where `fi` may stand in for the
     // last `}`; in .atto source the braces close it.
     void close_brace_arm() {
-        if (require_brace_fi_ && token_.text == "fi") return;
+        if (legacy_source_ && token_.text == "fi") return;
         require("}");
     }
     void close_conditional(bool then_form, std::size_t enclosing_keyword_ifs) {
-        if (then_form || require_brace_fi_) require("fi");
+        if (then_form || legacy_source_) require("fi");
         else if (enclosing_keyword_ifs == 0) accept("fi");
     }
 
@@ -13634,7 +13635,7 @@ private:
     bool verified_namespace_metadata_only_ = false;
     bool experimental_pointer_int_aot_ = false;
     bool relative_import_unit_ = false;
-    bool require_brace_fi_ = false;
+    bool legacy_source_ = false;
     // Type-only declarations retain source alias identity until checked
     // catalog validation and extension-call rewriting complete.
     bool boolean_alias_used_ = false;
@@ -13972,7 +13973,7 @@ Program parse_verified_namespace_source_unresolved(
 Program parse_unresolved_program(std::string_view source, bool experimental_owned_int,
                       bool experimental_rt_scalar_loop, bool experimental_pointer_int_aot,
                       int language_version, bool relative_import_unit,
-                      bool require_brace_fi) {
+                      bool legacy_source) {
     if (!relative_import_unit && !experimental_pointer_int_aot &&
             !experimental_owned_int && !experimental_rt_scalar_loop &&
             native_continuation_ahead(source)) {
@@ -13987,7 +13988,7 @@ Program parse_unresolved_program(std::string_view source, bool experimental_owne
     Program program = Parser(source, experimental_owned_int,
                              experimental_rt_scalar_loop, false, 0,
                              experimental_pointer_int_aot, language_version,
-                             relative_import_unit, false, require_brace_fi).parse();
+                             relative_import_unit, false, legacy_source).parse();
     if (experimental_rt_scalar_loop &&
             (program.functions.size() != 1 || !program.functions.front().scalar_while ||
              !program.classes.empty() || !program.actors.empty() ||

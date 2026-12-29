@@ -8422,7 +8422,8 @@ if(BUILD_TESTING)
         -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
     add_test(NAME native_actor_carrier_affinity
         COMMAND oreslang-native-actor-carrier-affinity-test)
-    set_tests_properties(native_actor_carrier_affinity PROPERTIES TIMEOUT 60)
+    # Compares carrier reuse ratios, which other tests' load distorts.
+    set_tests_properties(native_actor_carrier_affinity PROPERTIES TIMEOUT 60 RUN_SERIAL TRUE)
     set_tests_properties(native_actor_carrier_locality_control_priority
         PROPERTIES TIMEOUT 30)
 
