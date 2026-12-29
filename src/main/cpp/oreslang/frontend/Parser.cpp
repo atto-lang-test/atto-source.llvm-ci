@@ -3359,6 +3359,11 @@ private:
             std::unordered_set<std::string> member_names;
             while (token_.kind != Kind::End &&
                     token_.text != (braces ? "}" : "end")) {
+                // Structural interface field layouts are not yet admitted.
+                if (decl.kind == TypeOnlyDecl::Kind::Interface &&
+                        token_.kind == Kind::Identifier && !reserved(token_.text) &&
+                        peek_next().text == ":")
+                    fail("native structural interface field requires verified shape metadata and ABI lowering");
                 if (decl.methods.size() >= 128)
                     fail("TYPE_ONLY_MEMBER_BUDGET: maximum 128 method signatures");
                 require("fnc");
@@ -5621,8 +5626,6 @@ private:
                 if (token_.text == "@")
                     fail("native @Default parameter annotation requires checked literal, Option and ownership ABI lowering");
                 Parameter parameter;
-                if (token_.text == "structural")
-                    fail("native structural parameter requires verified structural shape and ABI lowering");
                 bool name_first = false;
                 if (token_.kind == Kind::Identifier) {
                     const Token next = peek_next();
@@ -5656,6 +5659,10 @@ private:
                 reject_unlowered_result_type();
                 // One type/name pass after the optional ownership marker.
                 // The name-first spelling already consumed the name above.
+                // Structural is contextual: permit a name slot, reject an
+                // unsupported structural type after name and ownership parsing.
+                if (token_.kind == Kind::Identifier && token_.text == "structural")
+                    fail("native structural parameter requires verified structural shape and ABI lowering");
                 if (accept("int")) {
                     parameter.scalar_type = ScalarType::I64;
                 } else if (accept_boolean_type()) {
