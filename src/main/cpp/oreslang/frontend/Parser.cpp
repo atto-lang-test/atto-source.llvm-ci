@@ -1336,7 +1336,9 @@ public:
                 if (!bindings.insert(replacement).second)
                     fail("E_BYVAL_NAME: duplicate replacement parameter");
             }
-            require(")"); require(":"); require("u64"); require("{");
+            require(")");
+            if (!accept(":")) require("->"); // canonical formatter output
+            require("u64"); require("{");
             auto scalar_operand = [&]() -> std::string {
                 if (token_.kind==Kind::Integer) {
                     const auto literal=token_.text;

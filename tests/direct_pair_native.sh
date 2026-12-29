@@ -403,7 +403,10 @@ emit "$src" > "$tmp/sum.ll"
 "$compiler" "$src" > "$tmp/ordinary.ll"
 cmp "$tmp/sum.ll" "$tmp/ordinary.ll"
 equivalent "$src" "$tmp/sum.ll"
-negative 's/u64 n;/Pointer n;/' E_BYVAL_LAYOUT
+sed 's/): u64/) -> u64/g' "$src" > "$tmp/arrow.atto"
+"$compiler" "$tmp/arrow.atto" > "$tmp/arrow.ll"
+cmp "$tmp/sum.ll" "$tmp/arrow.ll"
+negative 's/u64 n;/Pointer<u64> n;/' 'native Pointer<T> full-AOT lowering unsupported'
 negative 's/u64 n;/Cell n;/' E_BYVAL_LAYOUT
 negative 's/Cell y;/Cell y; u64 z;/' E_BYVAL_LAYOUT
 negative 's/Cell y;/Cell x;/' E_BYVAL_LAYOUT
