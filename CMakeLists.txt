@@ -2619,6 +2619,14 @@ if(BUILD_TESTING)
         COMMAND "${ORES_RUST_TEST_HARNESS_BIN}"
             nominal-type-binders "$<TARGET_FILE:oreslang-llvmc>")
     set_tests_properties(native_nominal_type_binder_boundary PROPERTIES TIMEOUT 35)
+
+    # Unsupported guest Option/Result APIs must not emit LLVM IR.
+    add_test(NAME native_functional_composition_admission
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_functional_composition_admission.py"
+            --compiler "$<TARGET_FILE:oreslang-llvmc>"
+            --fixtures "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+    set_tests_properties(native_functional_composition_admission PROPERTIES TIMEOUT 90)
     add_test(NAME native_scalar_generic_contract_harness_selftest
         COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_scalar_generic_contract.py")
