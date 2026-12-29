@@ -2088,6 +2088,21 @@ if(BUILD_TESTING)
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_math_unary_precision_contract.py" -v)
     set_tests_properties(native_math_unary_precision_contract PROPERTIES TIMEOUT 15)
 
+
+    # Optional MCP developer control M0: source-free native host contract only.
+    # This test does not compile or execute an AttoLang guest, emit per-program
+    # AOT descriptors or serve a real MCP transport. Disabled by default.
+    add_executable(oreslang-native-mcp-m0-host-test
+        tests/native_mcp_dev_control_m0_test.cpp)
+    target_include_directories(oreslang-native-mcp-m0-host-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(oreslang-native-mcp-m0-host-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror -UNDEBUG>)
+    add_test(NAME native_mcp_m0_read_only_host_policy_not_guest
+        COMMAND oreslang-native-mcp-m0-host-test)
+    set_tests_properties(native_mcp_m0_read_only_host_policy_not_guest
+        PROPERTIES TIMEOUT 20)
+
     # Compiler-level trait projection contract: closed-world HasFuture dispatch
     # for native ActorRef readiness and its one-shot Future<void> token.
     # Independently runnable without LLVM libraries or a guest scheduler.
