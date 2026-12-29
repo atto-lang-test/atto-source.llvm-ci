@@ -17,6 +17,8 @@ mod native_readonly;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod incremental_objects;
 mod sequence_index_guest;
+mod reactive_int;
+use atto_compiler::lexer;
 // Explicit host-side experimental API; no default CLI activation.
 pub mod incremental_core;
 mod sha256;
@@ -963,6 +965,14 @@ fn compile_ir_impl_export(
     if profile == LibraryProfile::FreestandingCore {
         admit_freestanding_tokens(&toks)?;
     }
+    if reactive_int::uses_signals(&toks) {
+        if profile != LibraryProfile::Hosted || effect_profile.is_some()
+            || partitions.is_some() || qualified_export.is_some()
+            || source.lines().next() == Some("// atto-ownership: borrow-default-v1") {
+            return Err("E_REACTIVE_INT: incompatible compilation profile".into());
+        }
+        return reactive_int::compile(source).map_err(|e| format!("E_REACTIVE_INT: {e}"));
+    }
     // The closed hosted sequence profile must never bypass strict effect or
     // freestanding/partition gates. Other source retains the normal path.
     if profile == LibraryProfile::Hosted && effect_profile.is_none() && partitions.is_none()
@@ -1392,10 +1402,17 @@ fn cli() -> Result<(), String> {
     // path; even compiler failure cannot damage the previous output artifact.
     // No Wasm runtime, guest interpreter, dynamic language VM, or collector.
     let native_actor_mode = ir.contains("define void @atto_actor_init(i32 %kind)");
-    let mut compiler = Command::new("clang");
+    let reactive = ir.lines().any(|line| line == "define i64 @atto_guest(ptr %g) {");
+    let mut compiler = Command::new(if reactive { "clang++" } else { "clang" });
     compiler.args(["-x", "ir", "-O2", "-o"])
         .arg(&staged.temp)
         .arg("-");
+    if reactive {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        compiler.args(["-x", "c++", "-std=c++17", "-I"])
+            .arg(root.join("src/main/cpp"))
+            .arg(root.join("runtime/reactive_guest.cpp"));
+    }
     if native_actor_mode {
         let runtime = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("runtime/actor_runtime.c");

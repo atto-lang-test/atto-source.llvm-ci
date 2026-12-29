@@ -2,6 +2,8 @@ name: Bounded reactive graph
 on:
   pull_request:
     paths:
+      - "src/main.rs"
+      - "src/reactive_int.rs"
       - "tools/reactive_llvm.rs"
       - "runtime/reactive_guest.cpp"
       - "frontend/src/lexer.rs"
@@ -63,7 +65,7 @@ jobs:
           sed 's/\* 2/* 0/;s/writer.set(20);/result.set(7); writer.set(20);/' "$src" | run_guest 7
           sed 's/20/9223372036854775807/' "$src" | run_guest 70
           sed 's/\* 2/* 1/;s/20/9223372036854775807/' "$src" | run_guest 70
-          for change in 's/10/1__0/' 's/10/10_/' 's/10/00000000000000000000000000000000000000000000000000000000000000001/' 's/reader.get/writer.get/' 's/writer.set/reader.set/' 's/result.set/count.set/' 's/n + 1/m + 1/' 's/<int>/<bool>/' 's/count.update/writer.update/' 's/result.get/sync.get/' 's/count/class/g'; do
+          for change in 's/Computed<int>(||/Computed<int>(()/' 's/Effect(||/Effect(()/' 's/|| ->/|x| ->/' 's/10/1__0/' 's/10/10_/' 's/10/00000000000000000000000000000000000000000000000000000000000000001/' 's/reader.get/writer.get/' 's/writer.set/reader.set/' 's/result.set/count.set/' 's/n + 1/m + 1/' 's/<int>/<bool>/' 's/count.update/writer.update/' 's/result.get/sync.get/' 's/count/class/g'; do
             status=0
             sed "$change" "$src" | ./rxc > rejected.ll 2> errors || status=$?
             test "$status" = 2 && test ! -s rejected.ll || exit 1
@@ -74,3 +76,41 @@ jobs:
           { printf '// hidden\0\n'; cat "$src"; } | ./rxc > rejected.ll 2> errors || status=$?
           test "$status" = 2 && test ! -s rejected.ll || exit 1
           grep -q '^E_REACTIVE_INT:' errors
+  hosted-guest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Verify the default hosted compiler and profile boundaries
+        run: |
+          set -eu
+          cargo build --offline --bin atto-llvm
+          src=tests/fixtures/reactive-main.atto
+          compiler=target/debug/atto-llvm
+          "$compiler" --check "$src"
+          "$compiler" "$src" -o native-guest
+          status=0
+          ./native-guest > output || status=$?
+          test "$status" = 42
+          test "$(cat output)" = 42
+          "$compiler" "$src" -o hosted.ll --emit-llvm
+          rustc --edition=2021 tools/reactive_llvm.rs -o rxc
+          ./rxc < "$src" > reference.ll
+          cmp hosted.ll reference.ll
+          for change in 's/Computed<int>(||/Computed<int>(()/' 's/Effect(||/Effect(()/' 's/writer.set/reader.set/'; do
+            sed "$change" "$src" > invalid.atto
+            if "$compiler" invalid.atto -o invalid.ll --emit-llvm 2>errors; then exit 1; fi
+            grep -q E_REACTIVE_INT errors
+            test ! -e invalid.ll
+          done
+          for flag in --effect-check=pure --freestanding-core; do
+            if "$compiler" "$src" -o invalid.ll --emit-llvm "$flag"; then exit 1; fi
+            test ! -e invalid.ll
+          done
+          printf 'pub fnc main(): int { /* Signal<int> */ return 11; }' > scalar.atto
+          "$compiler" scalar.atto -o scalar
+          status=0
+          ./scalar || status=$?
+          test "$status" = 11
