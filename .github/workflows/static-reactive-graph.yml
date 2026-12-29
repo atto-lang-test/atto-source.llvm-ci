@@ -2,6 +2,11 @@ name: Bounded reactive graph
 on:
   pull_request:
     paths:
+      - "frontend/src/reactive_plan.rs"
+      - "frontend/src/lib.rs"
+      - "tests/reactive_wasm.rs"
+      - "tools/reactive_java.rs"
+      - "tests/fixtures/reactive-switch.atto"
       - "src/main.rs"
       - "src/reactive_int.rs"
       - "tools/reactive_llvm.rs"
@@ -114,3 +119,43 @@ jobs:
           status=0
           ./scalar || status=$?
           test "$status" = 11
+      - name: Compare hosted LLVM with the browser WebAssembly compiler
+        run: |
+          set -eu
+          rustc --edition=2021 --extern atto_compiler=target/debug/deps/libatto_compiler.rlib tests/reactive_wasm.rs -o rx-wasm
+          rustc --edition=2021 --extern atto_compiler=target/debug/deps/libatto_compiler.rlib tools/reactive_java.rs -o rx-java
+          switch=tests/fixtures/reactive-switch.atto
+          pair() {
+            target/debug/atto-llvm "$1" -o rx-native
+            status=0
+            ./rx-native > observed || status=$?
+            test "$status" = "$2"
+            test "$(cat observed)" = "$2"
+            ./rx-java < "$1" > ReactiveGuest.java
+            java -m jdk.compiler/com.sun.tools.javac.Main ReactiveGuest.java
+            test "$(java -Xint ReactiveGuest)" = "$2"
+            ./rx-wasm "$1" observed.wasm
+            node -e '
+              const m = new WebAssembly.Module(require("fs").readFileSync("observed.wasm"));
+              const fn = new WebAssembly.Instance(m).exports.main;
+              if (fn() !== BigInt(process.argv[1]) || fn() !== BigInt(process.argv[1])) process.exit(1);
+            ' "$2"
+          }
+          pair tests/fixtures/reactive-main.atto 42
+          pair "$switch" 42
+          sed '/writer.set/d' "$switch" > active.atto
+          pair active.atto 80
+          sed 's/primary.set(80);/result.set(9); primary.set(80);/; /fallback.update/d' "$switch" > inactive.atto
+          pair inactive.atto 9
+          for change in 's/true/1/' 's/false/0/' 's/flag.get/primary.get/' 's/primary.get/flag.get/' 's/flag.get/writer.get/' 's/writer.set/flag.set/' 's/result.set/enabled.set/' 's/result.get/flag.get/'; do
+            sed "$change" "$switch" > bad.atto
+            if target/debug/atto-llvm bad.atto -o bad.ll --emit-llvm 2> diag; then exit 1; fi
+            grep -q E_REACTIVE_INT diag
+            if ./rx-wasm bad.atto bad.wasm 2> diag; then exit 1; fi
+            grep -q E_REACTIVE_INT diag
+            if ./rx-java < bad.atto > rejected.java 2> diag; then exit 1; fi
+            grep -q E_REACTIVE_INT diag
+            test ! -s rejected.java
+            test ! -e bad.wasm
+            test ! -e bad.ll
+          done

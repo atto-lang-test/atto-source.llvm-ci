@@ -6,6 +6,9 @@ mod diag;
 #[path = "../frontend/src/lexer.rs"]
 mod lexer;
 #[allow(dead_code)]
+#[path = "../frontend/src/reactive_plan.rs"]
+mod reactive_plan;
+#[allow(dead_code)]
 #[path = "../src/reactive_int.rs"]
 mod reactive_int;
 use std::io::Read;

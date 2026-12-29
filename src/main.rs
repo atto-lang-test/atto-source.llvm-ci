@@ -18,7 +18,7 @@ mod native_readonly;
 pub mod incremental_objects;
 mod sequence_index_guest;
 mod reactive_int;
-use atto_compiler::lexer;
+use atto_compiler::reactive_plan;
 // Explicit host-side experimental API; no default CLI activation.
 pub mod incremental_core;
 mod sha256;
@@ -965,7 +965,7 @@ fn compile_ir_impl_export(
     if profile == LibraryProfile::FreestandingCore {
         admit_freestanding_tokens(&toks)?;
     }
-    if reactive_int::uses_signals(&toks) {
+    if reactive_plan::uses_signals(&toks) {
         if profile != LibraryProfile::Hosted || effect_profile.is_some()
             || partitions.is_some() || qualified_export.is_some()
             || source.lines().next() == Some("// atto-ownership: borrow-default-v1") {

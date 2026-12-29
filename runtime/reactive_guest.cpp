@@ -11,6 +11,7 @@ struct Frame {
     Graph graph;
     Graph::Read reads[64];
     Graph::Write writes[64];
+    Slot choice = 64, flag = 64, yes = 64, no = 64;
     Slot observed = 64, sink = 64;
     std::uint64_t seen = 0;
 };
@@ -21,8 +22,21 @@ struct Frame {
 void check(Graph::Status status) {
     if (status != Graph::Status::ok) fail();
 }
+V read_slot(Frame* f, Slot slot) {
+    if (slot >= 64) fail();
+    V result{};
+    std::uint64_t version{};
+    check(f->graph.read(f->reads[slot], result, version));
+    return result;
+}
+// Read only the selected arm. Version equality suppresses redundant effects.
+V selected(Frame* f) {
+    return read_slot(f, read_slot(f, f->flag) ? f->yes : f->no);
+}
 void publish(Frame* f, bool initial = false) {
     if (f->observed == 64) return;
+    if (f->choice != 64)
+        check(f->graph.commit(std::array{Graph::Change{f->writes[f->choice], selected(f)}}));
     V current{};
     std::uint64_t version{};
     check(f->graph.read(f->reads[f->observed], current, version));
@@ -40,6 +54,14 @@ void cell(Frame* f, Slot dst, V initial) {
     if (dst >= 64) fail();
     check(f->graph.source(initial, f->reads[dst], f->writes[dst]));
 }
+void choose_cell(Frame* f, Slot dst, Slot flag, Slot yes, Slot no) {
+    if (dst >= 64 || flag >= 64 || yes >= 64 || no >= 64 || f->choice != 64) fail();
+    f->choice = dst;
+    f->flag = flag;
+    f->yes = yes;
+    f->no = no;
+    cell(f, dst, selected(f));
+}
 void product(Frame* f, Slot dst, Slot source, V factor) {
     if (dst >= 64 || source >= 64) fail();
     Graph::Read constant;
@@ -53,13 +75,7 @@ void observe(Frame* f, Slot src, Slot dst) {
     f->sink = dst;
     publish(f, true);
 }
-V value(Frame* f, Slot src) {
-    if (src >= 64) fail();
-    V result{};
-    std::uint64_t version{};
-    check(f->graph.read(f->reads[src], result, version));
-    return result;
-}
+V value(Frame* f, Slot src) { return read_slot(f,src); }
 void assign(Frame* f, Slot dst, V next) {
     if (dst >= 64) fail();
     check(f->graph.commit(std::array{Graph::Change{f->writes[dst], next}}));
