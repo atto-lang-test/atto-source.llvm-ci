@@ -54,7 +54,9 @@ In the [conditional example](../tests/direct_pair_conditional.atto),
   final pair. A two-pair entry point may be called by the C peer.
   The profile excludes general expressions, field mutation, ownership
   transfer, escaping references, methods and separate Atto modules.
-- The native test compares complete IR across 25 generated or checked-in
+- The native test compares complete IR across 26 generated or checked-in
   modules with two alternative loan spellings each. It validates ABI
-  behavior against an independent C caller at O0 and O2. Identical IR
-  establishes equivalence within the profile, not a performance gain.
+  behavior across register and stack forwarding against an independent C caller at O0 and O2. Identical IR
+  establishes equivalence within this profile. Two more comparisons
+  cover a struct named `rebind`. For this type, `rebind p` declares a
+  fixed binding and `rebind rebind p` permits local reassignment.

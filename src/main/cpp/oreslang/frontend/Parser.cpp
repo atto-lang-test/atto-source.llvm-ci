@@ -1246,22 +1246,25 @@ public:
                 require(",");
             }
             const auto count=static_cast<unsigned>(bindings.size());
-            const bool rebindable=accept("rebind");
+            // A contextual modifier can itself name the pair. In "T p,"
+            // and "T p)" the first token must be the nominal type.
+            auto modifier = [&](std::string_view word) {
+                if (token_.text!=word) return false;
+                if (type==word) {
+                    Lexer look=lexer_;
+                    (void)look.next();
+                    const auto after=look.next();
+                    if (after.text=="," || after.text==")") return false;
+                }
+                return accept(word);
+            };
+            const bool rebindable=modifier("rebind");
             // In this closed profile the declared pair has two u64 fields,
             // no identity or drop glue, no escaping operations and only
             // synchronous reads. AUTO can therefore select the same direct
             // layout as required by byval. Never generalize by size alone.
             auto read_pair_type = [&](bool second_pair) {
-                // A nominal named byval remains usable as a type. Only
-                // consume a modifier if the rest can still form a formal.
-                bool marker=token_.text=="byval";
-                if (marker && type=="byval") {
-                    Lexer look=lexer_;
-                    (void)look.next();
-                    const auto after=look.next();
-                    marker=after.text!="," && after.text!=")";
-                }
-                if (marker) advance();
+                modifier("byval");
                 if (token_.text=="borrow" && (type!="borrow" || peek_next().text=="!"))
                     read_marker();
                 if (token_.text!=type) {

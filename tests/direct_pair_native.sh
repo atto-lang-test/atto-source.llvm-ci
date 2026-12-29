@@ -295,3 +295,65 @@ emit "$tmp/context.atto" > "$tmp/context.ll"
 [ "$(grep -c '^define i64 @atto_pair_' "$tmp/context.ll")" = 3 ]
 "$llc" -O2 "$tmp/context.ll" -filetype=obj -relocation-model=pic -o "$tmp/context.o"
 echo 'PASS automatic pair passing: 50 full-module comparisons, mixed edges, contextual names, 7 rejects'
+# Contextual rebind is also a valid nominal type, including before a comma.
+src="$tmp/rebind_name.atto"
+cat > "$src" <<'ATTO'
+define struct rebind as u64 x; u64 y; end
+fnc one(rebind p): u64 { return p.x; }
+fnc two(rebind p, rebind q): u64 { return p.y; }
+fnc swap(rebind rebind p, rebind q): u64 { set p <- q; return p.y; }
+ATTO
+emit "$src" > "$tmp/name.ll"
+for marker in byval 'borrow!'; do
+    sed -E "s/rebind ([pq])([,)])/$marker rebind \1\2/g" "$src" > "$tmp/marked.atto"
+    emit "$tmp/marked.atto" > "$tmp/marked.ll"
+    cmp "$tmp/name.ll" "$tmp/marked.ll"
+done
+negative 's/rebind rebind p/rebind p/' E_BYVAL_FIXED
+echo 'PASS contextual rebind: 2 equivalent modules and 1 fixed-binding rejection'
+
+# Forward the selected loan across every incoming placement to both
+# destinations. A register-to-stack call legitimately needs a temporary.
+cat > "$tmp/relay.atto" <<'ATTO'
+define struct Point as u64 x; u64 y; end
+fnc reg(byval Point p): u64 { return p.y; }
+fnc stack(u64 a, u64 b, u64 c, u64 d, u64 e, byval Point p): u64 { return p.y; }
+ATTO
+cat > "$tmp/relay.c" <<'C'
+#include <stdint.h>
+typedef uint64_t U;
+typedef struct { U x,y; } Point;
+int main(void) {
+    Point p={1,0x8000000000000007ULL}, q={2,0xfedcba9876543210ULL};
+C
+prefix='' types='' values=''
+for i in 1 2 3 4 5 6 7 8 9; do
+    for dest in reg stack; do
+        fn=relay_${dest}_$i
+        args=''
+        if [ "$dest" = stack ]; then args='1, 2, 3, 4, 5, '; fi
+        cat >> "$tmp/relay.atto" <<ATTO
+fnc $fn(${prefix}u64 flag, rebind byval Point p, byval Point q): u64 {
+    if flag eq 1 do set p <- q; fi
+    return $dest(${args}borrow! p);
+}
+ATTO
+        cat >> "$tmp/relay.c" <<C
+    extern U atto_pair_$fn(${types}U,Point,Point);
+    if (atto_pair_$fn(${values}1,p,q)!=q.y ||
+        atto_pair_$fn(${values}0x100000001ULL,p,q)!=p.y) return $i;
+C
+    done
+    prefix="${prefix}u64 n$i, "
+    types="${types}U, "
+    values="${values}$((i+20)), "
+done
+echo 'return 0; }' >> "$tmp/relay.c"
+emit "$tmp/relay.atto" > "$tmp/relay.ll"
+equivalent "$tmp/relay.atto" "$tmp/relay.ll"
+for opt in 0 2; do
+    "$llc" -O"$opt" "$tmp/relay.ll" -filetype=obj -relocation-model=pic -o "$tmp/relay.o"
+    "${CC:-cc}" -O"$opt" -fno-lto "$tmp/relay.c" "$tmp/relay.o" -o "$tmp/relay"
+    "$tmp/relay"
+done
+echo 'PASS conditional forwarding: 72 native checks and 2 equivalent modules'
