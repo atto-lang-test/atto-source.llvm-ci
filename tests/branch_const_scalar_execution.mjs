@@ -8,14 +8,14 @@ import {spawnSync} from 'node:child_process';
 const compiler=resolve(process.env.ORESLANG_LLVMC ?? 'build/oreslang-llvmc');
 const clang=process.env.CLANG ?? 'clang';
 const positives=[
- ['branch-literal','if true then const x=7; return x*6; fi return 0;','42'],
- ['branch-arithmetic','if true then const x=40+2; return x; fi return 0;','42'],
- ['untaken-branch','if false then const x=7; return x; fi return 42;','42'],
- ['branch-i64-min','if true then const x=-9223372036854775808; return x; fi return 0;','-9223372036854775808'],
- ['branch-i64-max','if true then const x=9223372036854775806; return x; fi return 0;','9223372036854775806'],
+ ['branch-literal','if true do const x=7; return x*6; fi return 0;','42'],
+ ['branch-arithmetic','if true do const x=40+2; return x; fi return 0;','42'],
+ ['untaken-branch','if false do const x=7; return x; fi return 42;','42'],
+ ['branch-i64-min','if true do const x=-9223372036854775808; return x; fi return 0;','-9223372036854775808'],
+ ['branch-i64-max','if true do const x=9223372036854775806; return x; fi return 0;','9223372036854775806'],
 ];
 const negatives=[
- ['branch-immutable','if true then const x=7; x=8; return x; fi return 0;','E_IMMUTABLE_REBIND'],
+ ['branch-immutable','if true do const x=7; x=8; return x; fi return 0;','E_IMMUTABLE_REBIND'],
 ];
 const root=mkdtempSync(join(tmpdir(),'atto-branch-const-'));
 function run(cmd,args,cwd){

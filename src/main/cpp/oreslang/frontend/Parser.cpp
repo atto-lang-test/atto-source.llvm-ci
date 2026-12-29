@@ -1,3 +1,4 @@
+#include "oreslang/DirectPair.hpp"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/SHA256.h"
 #include "oreslang/frontend/CallableSelector.hpp"
@@ -1191,6 +1192,213 @@ public:
         if (language_version_ < 0 || language_version_ > 2)
             throw std::runtime_error("E_LANGUAGE_VERSION: expected 1 or 2");
         if (!experimental_pointer_int_aot_) reject_unlowered_with_update();
+    }
+
+    // Opt-in closed profile. No imports, arbitrary expressions or escaping
+    // borrows. Bodies only read fields/scalars or forward to earlier checked functions.
+    std::string direct_pair_module() {
+        auto probe = lexer_;
+        auto item = token_;
+        for (unsigned i=0; item.kind!=Kind::End; ++i) {
+            if (i>=2048 || (item.kind!=Kind::Identifier && item.kind!=Kind::Integer && item.kind!=Kind::Symbol))
+                fail("E_BYVAL_TOKEN: unsupported token or budget");
+            item=probe.next();
+        }
+        auto name = [&]() {
+            const auto n=identifier();
+            if (n.size()>64 || n.find_first_not_of(
+                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")!=std::string::npos ||
+                n=="u64" || n=="main")
+                fail("E_BYVAL_NAME: unsupported identifier");
+            return n;
+        };
+        auto read_marker = [&]() {
+                const auto end=token_.offset+6;
+                advance();
+                if (token_.text!="!" || token_.offset!=end || end+1>=source_.size() ||
+                    !std::isspace(static_cast<unsigned char>(source_[end+1])))
+                    fail("E_BYVAL_BORROW: expected attached borrow! and whitespace");
+                advance();
+        };
+        std::unordered_map<std::string,unsigned> completed;
+        require("define"); require("struct");
+        const auto type=name();
+        require("as");
+        require("u64"); const auto first=name(); require(";");
+        require("u64"); const auto second=name(); require(";");
+        if (first==second) fail("E_BYVAL_LAYOUT: duplicate field");
+        require("end");
+        std::unordered_set<std::string> symbols;
+        std::string ir="target triple = \"x86_64-unknown-linux-gnu\"\n%Pair = type { i64, i64 }\n";
+        do {
+            require("fnc");
+            auto symbol=name();
+            if (!symbols.insert(symbol).second || symbols.size()>32)
+                fail("E_BYVAL_SYMBOL: duplicate or excess export");
+            require("(");
+            std::unordered_set<std::string> bindings;
+            std::unordered_map<std::string,unsigned> scalars;
+            while (accept("u64")) {
+                const auto scalar=name();
+                scalars.emplace(scalar,static_cast<unsigned>(bindings.size()));
+                if (!bindings.insert(scalar).second || bindings.size()>9)
+                    fail("E_BYVAL_PREFIX: duplicate or excess scalar");
+                require(",");
+            }
+            const auto count=static_cast<unsigned>(bindings.size());
+            // A contextual modifier can itself name the pair. In "T p,"
+            // and "T p)" the first token must be the nominal type.
+            auto modifier = [&](std::string_view word) {
+                if (token_.text!=word) return false;
+                if (type==word) {
+                    Lexer look=lexer_;
+                    (void)look.next();
+                    const auto after=look.next();
+                    if (after.text=="," || after.text==")") return false;
+                }
+                return accept(word);
+            };
+            const bool rebindable=modifier("rebind");
+            // In this closed profile the declared pair has two u64 fields,
+            // no identity or drop glue, no escaping operations and only
+            // synchronous reads. AUTO can therefore select the same direct
+            // layout as required by byval. Never generalize by size alone.
+            auto read_pair_type = [&](bool second_pair) {
+                modifier("byval");
+                if (token_.text=="borrow" && (type!="borrow" || peek_next().text=="!"))
+                    read_marker();
+                if (token_.text!=type) {
+                    if (token_.text=="byref") fail("E_BYVAL_MODE: byref is not a parameter modifier");
+                    if (token_.text=="mut" || token_.text=="take" || token_.text=="share" ||
+                        token_.text=="copy" || token_.text=="move" ||
+                        token_.text=="byval" || token_.text=="rebind")
+                        fail("E_BYVAL_MODE: expected read-only pair");
+                    fail(second_pair ? "E_BYVAL_LAYOUT: expected matching replacement type" :
+                                       "E_BYVAL_LAYOUT: expected declared pair");
+                }
+                require(type);
+            };
+            read_pair_type(false);
+            const auto root=name();
+            if (!bindings.insert(root).second) fail("E_BYVAL_NAME: duplicate parameter");
+            const bool two_pairs=accept(",");
+            std::string replacement;
+            if (two_pairs) {
+                read_pair_type(true);
+                replacement=name();
+                if (!bindings.insert(replacement).second)
+                    fail("E_BYVAL_NAME: duplicate replacement parameter");
+            }
+            require(")"); require(":"); require("u64"); require("{");
+            auto scalar_operand = [&]() -> std::string {
+                if (token_.kind==Kind::Integer) {
+                    const auto literal=token_.text;
+                    std::uint64_t value=0;
+                    const auto end=literal.data()+literal.size();
+                    const auto parsed=std::from_chars(literal.data(),end,value);
+                    if (parsed.ec!=std::errc{} || parsed.ptr!=end ||
+                        (literal.size()>1 && literal.front()=='0'))
+                        fail("E_BYVAL_LITERAL: expected canonical decimal u64");
+                    advance();
+                    return std::to_string(value);
+                } else {
+                    const auto arg=scalars.find(name());
+                    if (arg==scalars.end()) fail("E_BYVAL_SCALAR: expected u64 input");
+                    return "%a"+std::to_string(arg->second);
+                }
+            };
+            // Only pure u64 equality is allowed. Both candidate loans
+            // must outlive the return even if the guard is constant.
+            const bool conditional=accept("if");
+            std::string guard;
+            if (conditional) {
+                if (!two_pairs) fail("E_BYVAL_REPLACEMENT: missing second pair");
+                const auto lhs=scalar_operand();
+                require("eq");
+                const auto rhs=scalar_operand();
+                require("do");
+                guard=" %change = icmp eq i64 "+lhs+", "+rhs+"\n";
+            }
+            bool switched=false;
+            if (token_.text=="set" && peek_next().text==root) {
+                advance();
+                require(root);
+                if (token_.text==".") fail("E_BYVAL_ACCESS: read-only pair field");
+                if (!rebindable) fail("E_BYVAL_FIXED: fixed parameter binding");
+                require_binding_arrow();
+                if (token_.text=="borrow" && peek_next().text=="!") read_marker();
+                if (!two_pairs || name()!=replacement)
+                    fail("E_BYVAL_REPLACEMENT: expected second incoming pair");
+                require(";");
+                switched=!conditional;
+            } else if (conditional) {
+                fail("E_BYVAL_BRANCH: expected assignment to first pair");
+            }
+            if (conditional) require("fi");
+            if (!accept("return")) fail("E_BYVAL_ACCESS: expected a read-only return");
+            const auto plan=atto::direct_pair::Plan::classify(atto::direct_pair::Target::sysv64,count);
+            // A second integer pair fits only if four GPRs remained before
+            // the first pair. A failed pair allocation cannot split or free
+            // enough registers for the next pair. Both loans remain live.
+            const bool active_stack=switched ? plan.second_stack() : plan.stack();
+            // Only an initial assignment is admitted. Name the selected SSA
+            // inputs directly without modifying the caller's argument slots.
+            const auto signature=conditional ? plan.conditional_formals() :
+                (two_pairs ? plan.two_pair_formals(switched) : plan.operands(true));
+            ir+="define i64 @atto_pair_"+symbol+"("+signature+") {\n";
+            if (conditional) ir+=guard+plan.select_pair();
+            const auto source=name();
+            if (accept("(")) {
+                // Only completed definitions are callable. Every edge preserves
+                // the read loan and returns a scalar, so there is no escape.
+                const auto callee=completed.find(source);
+                if (callee==completed.end() || bindings.count(source))
+                    fail("E_BYVAL_CALLEE: expected earlier unshadowed definition");
+                const auto target=atto::direct_pair::Plan::classify(
+                    atto::direct_pair::Target::sysv64,callee->second);
+                std::string args;
+                for (unsigned i=0; i<callee->second; ++i) {
+                    args+="i64 "+scalar_operand()+", ";
+                    require(",");
+                }
+                if (token_.text=="borrow" && peek_next().text=="!") read_marker();
+                if (token_.text!=root || token_.kind!=Kind::Identifier)
+                    fail("E_BYVAL_ORIGIN: expected incoming read loan");
+                advance();
+                require(")");
+                // Only a change of placement requires materializing or
+                // decomposing the pair. Stack-to-stack uses LLVM's byval copy.
+                if (target.stack()!=active_stack) {
+                    if (target.stack()) ir+=" %p = alloca %Pair, align 8\n";
+                    ir+=" %second = getelementptr %Pair, ptr %p, i32 0, i32 1\n";
+                    if (target.stack())
+                        ir+=" store i64 %x, ptr %p, align 8\n store i64 %y, ptr %second, align 8\n";
+                    else
+                        ir+=" %x = load i64, ptr %p, align 8\n %y = load i64, ptr %second, align 8\n";
+                }
+                args+=target.stack()?"ptr byval(%Pair) align 8 %p":"i64 %x, i64 %y";
+                ir+=" %result = call i64 @atto_pair_"+source+"("+args+")\n ret i64 %result\n";
+            } else if (source==root) {
+                require(".");
+                const auto field=name();
+                if (field!=first && field!=second) fail("E_BYVAL_FIELD: unknown member");
+                if (active_stack) {
+                    ir+=" %addr = getelementptr %Pair, ptr %p, i32 0, i32 ";
+                    ir+=field==first?"0":"1";
+                    ir+="\n %value = load i64, ptr %addr, align 8\n ret i64 %value\n";
+                } else ir+=field==first?" ret i64 %x\n":" ret i64 %y\n";
+            } else {
+                const auto scalar=scalars.find(source);
+                if (scalar==scalars.end() || token_.text!=";")
+                    fail("E_BYVAL_ORIGIN: wrong root");
+                ir+=" ret i64 %a"+std::to_string(scalar->second)+"\n";
+            }
+            require(";"); require("}");
+            // The current call grammar accepts one final aggregate only.
+            if (!two_pairs) completed.emplace(symbol,count);
+            ir+="}\n";
+        } while (token_.kind!=Kind::End);
+        return ir;
     }
 
     NamedRecursiveScalarPlan named_recursive_scalar() {
@@ -7000,7 +7208,7 @@ private:
                     }
                     const bool then_form = accept_keyword_if_header();
                     if (explicit_do_if && !then_form)
-                        fail("do if/ifnot/unless requires 'then' and a final 'fi'");
+                        fail("do if/ifnot/unless requires 'do' and a final 'fi'");
                     if (then_form) {
                         statement.then_statements = branch_arm(false, true);
                         // Canonical Atto `elif` shares one final fi.
@@ -7016,7 +7224,7 @@ private:
                             require("elif");
                             next.condition = expression();
                             if (!accept_keyword_if_header())
-                                fail("native elif requires then/do header");
+                                fail("native elif requires a 'do' header");
                             next.then_statements = branch_arm(false, true);
                             tail->push_back(std::move(next));
                             tail = &tail->back().else_statements;
@@ -7881,9 +8089,9 @@ private:
                     fail("native protected try guard requires a pure nonthrowing bool expression");
                 const bool then_form = accept_keyword_if_header();
                 if (explicit_do_if && !then_form)
-                    fail("do if/ifnot/unless requires 'then' and a final 'fi'");
+                    fail("do if/ifnot/unless requires 'do' and a final 'fi'");
                 if (!then_form) require("{");
-                // In a void function `if c then return; fi` is an ordinary conditional
+                // In a void function `if c do return; fi` is an ordinary conditional
                 // whose arm returns (as in Java); the generic branch below parses
                 // `return;` like any other arm statement. Only value-returning
                 // functions use the scalar guarded-return lowering.
@@ -10837,13 +11045,13 @@ private:
         return true;
     }
 
-    // Keyword-delimited `if` header after the condition, matching the Java
-    // reference: the `;` is optional, `then` is canonical and `do` is the
-    // deprecated spelling. Returns false when the caller must parse a `{` block.
+    // Imperative arms use do ... fi. Value expressions parse then separately.
+    // Leave a braced block to the caller.
     bool accept_keyword_if_header() {
         const bool semicolon = accept(";");
-        if (accept("then") || accept("do")) return true;
-        if (semicolon) require("then");
+        if (accept("do")) return true;
+        if (semicolon || token_.text == "then")
+            fail("imperative conditional requires 'do' before the block");
         return false;
     }
 
@@ -13870,6 +14078,13 @@ Program parse_program(std::string_view source, bool experimental_owned_int,
         experimental_rt_scalar_loop, experimental_pointer_int_aot, language_version);
     resolve_and_validate_program(program);
     return program;
+}
+
+std::string emit_direct_pair_module(std::string_view source) {
+    if (source.size()>16384 || source.find(char(0))!=source.npos ||
+        source.find("// ores:")!=source.npos)
+        throw std::runtime_error("E_BYVAL_INPUT: invalid module");
+    return Parser(source,false,false).direct_pair_module();
 }
 
 } // namespace oreslang

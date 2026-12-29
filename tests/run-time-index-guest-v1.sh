@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-test "$(git hash-object --no-filters tests/fixtures/time-index-guest-v1/kernels.atto)" = "7bacc0c0bfa3667dde8c073067cd9400cbb340c8"
-test "$(git hash-object --no-filters tests/fixtures/time-index-guest-v1/main-suffix.atto)" = "dcd95c1032fc3fe54feb5d5e618af100411bf989"
+test "$(git hash-object --no-filters tests/fixtures/time-index-guest-v1/kernels.atto)" = "20793e0b028e2d50d7f87ba674346528797789be"
+test "$(git hash-object --no-filters tests/fixtures/time-index-guest-v1/main-suffix.atto)" = "452e9364f8c271a68490177f9d593d6ccb647cfa"
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
 cat tests/fixtures/time-index-guest-v1/kernels.atto tests/fixtures/time-index-guest-v1/main-suffix.atto > "$work/guest.atto"
@@ -9,8 +9,11 @@ cmake -S . -B "$work/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
 cmake --build "$work/build" --parallel 2 --target oreslang-llvmc
 "$work/build/oreslang-llvmc" "$work/guest.atto" > "$work/guest.ll"
 test -s "$work/guest.ll"
+rt=src/main/cpp/oreslang/runtime
 for opt in 0 2; do
-  clang -O"$opt" -Wno-override-module -x ir "$work/guest.ll" -o "$work/guest-$opt"
+  clang -O"$opt" -Wno-override-module -x ir "$work/guest.ll" \
+    -x c -std=c11 -I src/main/cpp -pthread "$rt/NativeRecordRegion.c" \
+    "$rt/NativeStringRegion.c" -o "$work/guest-$opt"
   rc=0; timeout 20 "$work/guest-$opt" || rc=$?
   test "$rc" = 42
 done
