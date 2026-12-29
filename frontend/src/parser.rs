@@ -11,6 +11,7 @@ use crate::lexer::{Tok, Token};
 
 // Internal-only construction tag, consumed by attached value lowering.
 pub(crate) const STRUCT_MAKE_PREFIX: &str = "\0struct_make:";
+pub(crate) const STRUCT_SHAPE_PREFIX: &str = "\0struct_shape:";
 
 pub const MAX_DEPTH: u32 = 128;
 pub const MAX_FUNCS: usize = 1024;
@@ -252,8 +253,34 @@ pub struct StructWithTarget {
     pub fields: Vec<(String, Type)>,
     pub constructors: Vec<(bool, Constructor)>,
     pub(crate) delegations: Vec<Option<Vec<Expr>>>,
+    // Per-member suffixes in source parameter order, before nominal flattening.
+    pub(crate) ctor_defaults: Vec<Vec<Expr>>,
+    pub(crate) method_defaults: Vec<Vec<Expr>>,
     pub methods: Vec<Method>,
     pub mutable_methods: Vec<usize>,
+}
+
+/// All candidates already match the explicitly supplied types. Only a fully
+/// supplied signature outranks another. Never break ties by declaration order.
+pub(crate) fn attached_overload<T>(
+    candidates: impl IntoIterator<Item = (T, bool)>, pos: Pos, kind: &str,
+) -> R<Option<T>> {
+    let mut exact = None;
+    let mut omitted = None;
+    let mut tied = false;
+    for (candidate, complete) in candidates {
+        if complete {
+            if exact.replace(candidate).is_some() {
+                return Err(Diagnostic::new(pos, "E_DUPLICATE", format!("duplicate {kind} signature")));
+            }
+        } else if omitted.replace(candidate).is_some() {
+            tied = true;
+        }
+    }
+    if exact.is_none() && tied {
+        return Err(Diagnostic::new(pos, "E_AMBIGUOUS", format!("ambiguous {kind} overload")));
+    }
+    Ok(exact.or(omitted))
 }
 
 impl StructWithTarget {
@@ -287,11 +314,15 @@ impl StructWithTarget {
                 ExprKind::Var(name) => ctor.params.iter().find(|p| p.name == *name).map(|p| p.ty).ok_or_else(invalid),
                 _ => Err(invalid()),
             }).collect::<R<Vec<_>>>()?;
-            let matches = self.constructors.iter().enumerate()
-                .filter(|(_, (_, target))| target.params.iter().map(|p| p.ty).eq(types.iter().copied()))
-                .map(|(j, _)| j).collect::<Vec<_>>();
-            let [target] = matches.as_slice() else { return Err(invalid()); };
-            edges.push(Some(*target));
+            let candidates = self.constructors.iter().enumerate().filter_map(|(j, (_, target))| {
+                let count = target.params.len();
+                (types.len() <= count && count - types.len() <= self.ctor_defaults[j].len()
+                    && target.params.iter().zip(&types).all(|(p, ty)| p.ty == *ty))
+                    .then_some((j, count == types.len()))
+            });
+            let target = attached_overload(candidates, ctor.pos, "delegated constructor")?
+                .ok_or_else(invalid)?;
+            edges.push(Some(target));
         }
         let ranks = certify(&edges).map_err(|_| invalid())?;
         validate(&edges, &ranks).map_err(|_| invalid())?;
@@ -827,7 +858,8 @@ impl Parser {
         }
         self.expect_word("with")?;
         let mut out = StructWithTarget {
-            name, pos, fields, constructors: Vec::new(), delegations: Vec::new(), methods: Vec::new(), mutable_methods: Vec::new(),
+            name, pos, fields, ctor_defaults: Vec::new(), method_defaults: Vec::new(),
+            constructors: Vec::new(), delegations: Vec::new(), methods: Vec::new(), mutable_methods: Vec::new(),
         };
         loop {
             if self.eat(&Tok::LBrace) {
@@ -973,7 +1005,7 @@ impl Parser {
                 return Err(Diagnostic::new(pos, "E_SYNTAX", "constructor cannot have a mutable receiver modifier"));
             }
             self.expect(Tok::LParen, "'(' after constructor")?;
-            let params = self.parse_params(false)?;
+            let (params, defaults) = self.parse_formals(false, allow_nominal)?;
             if !(scalar_params(&params) || allow_nominal && params.iter().all(|p| matches!(p.ty, Type::Int | Type::Bool | Type::Named(_)))) {
                 return Err(unsupported(pos, "unsupported attached constructor parameters"));
             }
@@ -993,6 +1025,7 @@ impl Parser {
             if delegate.is_none() && (!allow_nominal || (scalar_params(&params) && out.fields.iter().all(|(_, t)| matches!(t, Type::Int | Type::Bool)))) {
                 Self::prove_struct_constructor(&out.fields, &params, &body, pos)?;
             }
+            out.ctor_defaults.push(defaults);
             out.constructors.push((public, Constructor { pos, params, body }));
             out.delegations.push(delegate);
         } else if self.eat_word("mtd") {
@@ -1012,7 +1045,7 @@ impl Parser {
             } else { None };
             let (name, pos) = self.ident("a method name")?;
             self.expect(Tok::LParen, "'(' after method name")?;
-            let params = self.parse_params(false)?;
+            let (params, defaults) = self.parse_formals(false, allow_nominal)?;
             let ret = if let Some(ty) = prefixed {
                 if matches!(self.peek(), Tok::Colon | Tok::Arrow) {
                     return Err(Diagnostic::new(pos, "E_SYNTAX", "duplicate return type"));
@@ -1032,6 +1065,7 @@ impl Parser {
             }
             let body = self.parse_block()?;
             if mutable_receiver { out.mutable_methods.push(out.methods.len()); }
+            out.method_defaults.push(defaults);
             out.methods.push(Method { name, pos, public, is_static: false, mutable_receiver: false, params, ret, body });
         } else {
             return Err(self.expected("an attached constructor or mtd"));
@@ -1512,6 +1546,11 @@ impl Parser {
 
     /// Parameters after `(` up to and including `)`.
     fn parse_params(&mut self, allow_omittable: bool) -> R<Vec<Param>> {
+        Ok(self.parse_formals(allow_omittable, false)?.0)
+    }
+
+    fn parse_formals(&mut self, allow_omittable: bool, attached: bool) -> R<(Vec<Param>, Vec<Expr>)> {
+        let mut defaults = Vec::new();
         let mut params: Vec<Param> = Vec::new();
         if *self.peek() != Tok::RParen {
             loop {
@@ -1522,7 +1561,7 @@ impl Parser {
                         format!("more than {MAX_PARAMS} parameters"),
                     ));
                 }
-                let p = self.parse_param(allow_omittable)?;
+                let p = self.parse_param(allow_omittable, attached, &mut defaults)?;
                 if params.iter().any(|q| q.name == p.name) {
                     return Err(Diagnostic::new(
                         p.pos,
@@ -1537,7 +1576,7 @@ impl Parser {
             }
         }
         self.expect(Tok::RParen, "')'")?;
-        Ok(params)
+        Ok((params, defaults))
     }
 
     /// The restricted browser frontend accepts scalar return-first headers.
@@ -1729,7 +1768,7 @@ impl Parser {
         })
     }
 
-    fn parse_param(&mut self, allow_omittable: bool) -> R<Param> {
+    fn parse_param(&mut self, allow_omittable: bool, attached: bool, defaults: &mut Vec<Expr>) -> R<Param> {
         let pos = self.pos();
         if self.is_word("structural") {
             return Err(unsupported(pos, "structural parameters"));
@@ -1754,6 +1793,35 @@ impl Parser {
         };
         if exclusive && mutable {
             return Err(Diagnostic::new(pos, "E_SYNTAX", "duplicate mut formal"));
+        }
+        if attached && omittable {
+            if mutable || exclusive || !matches!(ty, Type::Int | Type::Bool) {
+                return Err(Diagnostic::new(pos, "E_OMITTABLE_DEFAULT", "default requires immutable scalar parameter"));
+            }
+            let start = self.pos();
+            for (offset, token) in [Tok::Question, Tok::Question, Tok::Assign].into_iter().enumerate() {
+                if self.pos().line != start.line || self.pos().col != start.col + offset as u32 {
+                    return Err(self.expected("contiguous '??='"));
+                }
+                self.expect(token, "'??=' before literal default")?;
+            }
+            let at = self.pos();
+            let negative = self.eat(&Tok::Minus);
+            let kind = match (ty, self.peek()) {
+                // Lexer reserves None for the magnitude of i64::MIN.
+                (Type::Int, Tok::Int(n)) if negative => ExprKind::Unary(UnOp::Neg,
+                    Box::new(Expr { kind: ExprKind::Int(*n), pos: self.pos() })),
+                (Type::Int, Tok::Int(Some(n))) if *n <= i64::MAX as u64 => ExprKind::Int(Some(*n)),
+                (Type::Bool, Tok::Ident(v)) if !negative && (v == "true" || v == "false") => ExprKind::Bool(v == "true"),
+                _ => return Err(Diagnostic::new(at, "E_TYPE", "expected a matching scalar literal default")),
+            };
+            self.advance();
+            defaults.push(Expr { kind, pos: at });
+            // The value guest materializes the suffix before the scalar ABI.
+            return self.finish_param(name, ty, false, false, false, false, pos);
+        }
+        if !defaults.is_empty() {
+            return Err(Diagnostic::new(pos, "E_OMITTABLE_DEFAULT", "required parameter after default"));
         }
         self.finish_param(name, ty, mutable || exclusive, exclusive, omittable, allow_omittable, pos)
     }
@@ -2232,8 +2300,7 @@ impl Parser {
                 self.warnings.push(Diagnostic::new(self.pos(), "redundant_mut", "'val' already implies mutable contents"));
             }
             self.advance();
-            // The attached struct lane retains its separate admission policy.
-            if kind == BindKind::Const && !self.struct_target { kind = BindKind::Val; }
+            if kind == BindKind::Const { kind = BindKind::Val; }
         }
         let (name, ty) = if let Some(ty) = prefix_ty {
             let (name, _) = self.ident("a variable name")?;
@@ -4246,11 +4313,23 @@ impl Parser {
                             else { "::new requires an identity class" }));
                     }
                     self.advance(); // new or make
-                    let args = self.parse_args()?;
-                    if make {
-                        ExprKind::Call(format!("{STRUCT_MAKE_PREFIX}{owner}"), args)
+                    if make && self.eat(&Tok::LBrace) {
+                        let mut fields = Vec::new();
+                        if !self.eat(&Tok::RBrace) {
+                            loop {
+                                if fields.len() >= MAX_PARAMS {
+                                    return Err(Diagnostic::new(self.pos(), "E_SOURCE_LIMIT", "too many positional fields"));
+                                }
+                                fields.push(self.parse_expr()?);
+                                if !self.eat(&Tok::Comma) { break; }
+                            }
+                            self.expect(Tok::RBrace, "'}' after positional fields")?;
+                        }
+                        ExprKind::Call(format!("{STRUCT_SHAPE_PREFIX}{owner}"), fields)
+                    } else if make {
+                        ExprKind::Call(format!("{STRUCT_MAKE_PREFIX}{owner}"), self.parse_args()?)
                     } else {
-                        ExprKind::New(owner, args)
+                        ExprKind::New(owner, self.parse_args()?)
                     }
                 }
                 "Array" if self.fixed_array_slots && *self.peek_at(1) == Tok::Dot

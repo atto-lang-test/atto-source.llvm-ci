@@ -127,6 +127,10 @@ const boxOwner = `define struct BoxValue {
 }`;
 const threeLevelMain = nestedMain.replace('    p.shift(10);', '    let b = BoxValue(r);\n    p.shift(10);').replace('stdio.println(copy.area());','stdio.println(b.area());').replace('stdio.println(snapshot.area());','stdio.println(b.area());');
 const positives = [
+    ['runtime-const-struct', decl + '\n' + main.replace('let p =', 'const p ='), '30\n200\nfalse\n'],
+    ['const-mut-struct', mutating + '\n' + mutationMain.replace('let mut p =', 'const mut p ='), '40\n30\n34\n'],
+    ['shape-vs-constructor', decl.replace('self.x = x;', 'self.x = x + 1;') +
+        '\npub fnc main():int { const a=Point::make{40,2}; const b=Point::make(a.x,a.y); return b.x-a.x; }', '', 1n],
     ['nested-nominal-value-copy', nestedOwners + '\n' + nestedMain, '12\n8\n12\n'],
     ['nested-three-level', nestedOwners + '\n' + boxOwner + '\n' + threeLevelMain, '12\n8\n12\n'],
     ['nested-forward-owner', rectangle + '\n' + direct(mutating) + '\n' + nestedMain, '12\n8\n12\n'],
@@ -209,7 +213,9 @@ const negatives = [
 
     ['wrong-owner-annotation', decl + '\n' + main.replace('let p =', 'let Other p =')],
     ['scalar-annotation-on-struct', decl + '\n' + main.replace('let p =', 'let int p =')],
-    ['runtime-const-struct', decl + '\n' + main.replace('let p =', 'const p =')],
+    ['const-no-write', mutating + '\n' + mutationMain.replace('let mut p =', 'const p ='), /E_BORROW_MUT_REQUIRED/],
+    ['shape-no-write', mutating + '\n' + mutationMain.replace('let mut p = Point(10, 20)', 'const p = Point::make{10, 20}'), /E_BORROW_MUT_REQUIRED/],
+    ['shape-unknown-field', decl + '\npub fnc main():int { const p=Point::make{1,2}; return p.z; }', /E_TYPE/],
     ['wrong-copy-annotation', decl + '\n' + main.replace('    stdio.println(p.sum());', '    let Other q = copy! p;\n    stdio.println(q.sum());')],
     ['unsupported-deep-copy', decl + '\n' + main.replace('    stdio.println(p.sum());', '    let q = copy!! p;\n    stdio.println(q.sum());')],
 
@@ -320,6 +326,23 @@ for (const [id, expression, diagnostic] of [
 ]) {
     negatives.push(['virtual-make-'+id, decl+'\n'+main.replace('Point(10, 20)',expression),diagnostic]);
 }
+const defaultValue = (params,args='') => `define struct Cell { int x; } with {
+    constructor(${params}) { self.x = x; }
+}
+pub fnc main():int { const cell=Cell::make(${args}); return cell.x; }`;
+for (const value of [-9223372036854775808n, 9223372036854775807n]) {
+    positives.push(['default-boundary-'+value, defaultValue('int x? ??= '+value), '', value]);
+}
+positives.push(['partial-suffix', `define struct Cell { int x; } with {
+    constructor(int x? ??= 9, int y? ??= 2) { self.x=x+y; }
+}
+pub fnc main():int { const cell=Cell::make(40); return cell.x; }`, '', 42n]);
+negatives.push(
+    ['wrong-default-even-if-supplied', defaultValue('int x? ??= false','42'), /E_TYPE/],
+    ['default-positive-overflow', defaultValue('int x? ??= 9223372036854775808'), /E_TYPE/],
+    ['default-followed-by-required', defaultValue('int x? ??= 40, int y','40,2'), /E_OMITTABLE_DEFAULT/],
+    ['split-default-operator', defaultValue('int x? ? ?= 40'), /E_SYNTAX/],
+);
 const fixtureIds = [...positives, ...negatives].map(([id]) => id);
 assert.equal(new Set(fixtureIds).size, fixtureIds.length, 'duplicate guest fixture ID');
 const attoc = process.env.ATTOC || './target/debug/attoc';
