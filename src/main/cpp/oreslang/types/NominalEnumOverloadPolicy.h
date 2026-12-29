@@ -77,8 +77,8 @@ enum class PairStatus { DistinctArity, DistinctEnums, Same, InvalidSameArity };
 // bounds and canonical shape before any pairwise quadratic proof work.
 // Eligibility of enum IDs still requires the compiler's trusted registry.
 inline void validateSignatureShape(const Signature& value) {
-    if (value.name.empty())
-        throw std::invalid_argument("callable name cannot be empty");
+    if (value.name.empty() || value.name.find_first_not_of(' ') == std::string::npos)
+        throw std::invalid_argument("callable name cannot be empty or blank");
     if (value.arity() > MaxOverloadArity)
         throw std::invalid_argument("nominal enum overload arity bound exceeded");
     for (const Position& position : value.positions) {
@@ -155,8 +155,6 @@ inline Signature signature(
         if (parameter.second.empty()) {
             throw std::invalid_argument("parameter has no statically resolved type ID");
         }
-        if (parameter.first != Kind::Primitive && parameter.first != Kind::Enum)
-            throw std::invalid_argument("unknown overload parameter kind");
         if (parameter.first != Kind::Primitive && parameter.first != Kind::Enum)
             throw std::invalid_argument("unknown nominal overload parameter kind");
         if (parameter.first == Kind::Primitive && !isPrimitive(parameter.second)) {
@@ -264,6 +262,7 @@ inline std::size_t selectResolved(
             || candidates[i].name != candidates.front().name
             || candidates[i].name.empty())
             throw std::invalid_argument("mixed-name/arity overload family");
+        validateSignatureShape(candidates[i]);
         // Signature is a public aggregate, not an unforgeable symbol handle.
         // Revalidate all positions rather than trusting only factory users.
         for (const Position& declared : candidates[i].positions) {
