@@ -2284,6 +2284,20 @@ if(BUILD_TESTING)
         COMMAND oreslang-realtime-analysis-test)
     set_tests_properties(native_realtime_transitive_effect_analysis PROPERTIES TIMEOUT 15)
 
+
+    # CGL Linux compatibility gate: read-only OS observation, not scheduler
+    # admission, CPU reservation or a realtime performance certificate.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(oreslang-native-cgl-host-admission-test
+            tests/native_cgl_host_admission_test.cpp)
+        target_include_directories(oreslang-native-cgl-host-admission-test PRIVATE
+            "src/main/cpp")
+        target_compile_options(oreslang-native-cgl-host-admission-test PRIVATE
+            -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+        add_test(NAME native_cgl_linux_host_admission
+            COMMAND oreslang-native-cgl-host-admission-test)
+        set_tests_properties(native_cgl_linux_host_admission PROPERTIES TIMEOUT 15)
+    endif()
     # Oreslang core synchronization, not Java/JVM locks. The C11 gate itself
     # is freestanding and nonparking; pthreads are used only in this test.
     find_package(Threads REQUIRED)
