@@ -127,6 +127,21 @@ const boxOwner = `define struct BoxValue {
 }`;
 const threeLevelMain = nestedMain.replace('    p.shift(10);', '    let b = BoxValue(r);\n    p.shift(10);').replace('stdio.println(copy.area());','stdio.println(b.area());').replace('stdio.println(snapshot.area());','stdio.println(b.area());');
 const positives = [
+    ['nested-shape-snapshot', nestedOwners + '\n' + nestedMain.replace('Rectangle(p, q)', 'Rectangle::make{p,Point::make{4,6}}'), '12\n8\n12\n'],
+    ['nested-shape-projection', nestedOwners + '\n' + boxOwner + `
+        pub fnc main():int {
+            const b=BoxValue::make{Rectangle::make{Point::make{1,2},Point::make{4,6}}};
+            return b.inner.bottom_right.y-b.inner.top_left.x;
+        }`, '', 5n],
+    ['named-adapter-reuse', `define struct Cell { int n; } with {
+        constructor(int n) { self.n=n; }
+        mtd diff(int x,int y):int { return self.n+x-y; }
+        mtd sum(int x,int y):int { return self.n+x+y; }
+    } pub fnc main():int {
+        const a=Cell::make(1);
+        ${Array.from({length:66},(_,i)=>'stdio.println(a.diff(y:1,x:'+i+'));').join('\n')}
+        return a.sum(y:1,x:40);
+    }`, Array.from({length:66},(_,i)=>i+'\n').join(''), 42n],
     ['runtime-const-struct', decl + '\n' + main.replace('let p =', 'const p ='), '30\n200\nfalse\n'],
     ['const-mut-struct', mutating + '\n' + mutationMain.replace('let mut p =', 'const mut p ='), '40\n30\n34\n'],
     ['shape-vs-constructor', decl.replace('self.x = x;', 'self.x = x + 1;') +
@@ -164,6 +179,9 @@ const positives = [
     ['origin', decl + '\n' + main.replace('10, 20', '0, 0'), '0\n0\ntrue\n'],
 ];
 const negatives = [
+    ['nested-shape-wrong-owner', nestedOwners+'\n'+secondOwner+'\n'+nestedMain.replace('Rectangle(p, q)', 'Rectangle::make{p,Offset::make{4,6}}'), /E_TYPE/],
+    ['nested-shape-wrong-leaf', nestedOwners+'\n'+nestedMain.replace('Rectangle(p, q)', 'Rectangle::make{p,Point::make{false,6}}'), /E_TYPE/],
+    ['nested-shape-wrong-arity', nestedOwners+'\n'+nestedMain.replace('Rectangle(p, q)', 'Rectangle::make{p,Point::make{4}}'), /E_ARITY/],
     ['mixed-brace-fi-delimiter', mixedDelimiter + '\n' + main, /E_SYNTAX/],
     ['nested-mutual-cycle', direct(decl).replace('int x;', 'Rectangle x;') + '\n' + rectangle + '\n' + nestedMain, /E_STRUCT_LAYOUT_CYCLE/],
     ['nested-slot-budget', nestedOwners + '\n' + Array.from({length:4}, (_,i)=>'define struct Wide'+i+' { '+Array.from({length:3},(_,j)=>(i===0?'Rectangle':'Wide'+(i-1))+' f'+j+';').join(' ')+' } with { constructor() {} }').join('\n') + '\n' + nestedMain, /E_SOURCE_LIMIT/],
@@ -343,6 +361,29 @@ negatives.push(
     ['default-followed-by-required', defaultValue('int x? ??= 40, int y','40,2'), /E_OMITTABLE_DEFAULT/],
     ['split-default-operator', defaultValue('int x? ? ?= 40'), /E_SYNTAX/],
 );
+const namedChain = `define struct Cell { int n; } with {
+    constructor() { constructor(y:2, x=4); }
+    constructor(int x, int y? ??= 0) { self.n=x*10+y; }
+    mut mtd change(int x, int y? ??= 2):void { self.n=x*10+y; }
+}
+fnc main():int {
+    val a=Cell::make();
+    stdio.println(a.n);
+    a.change(y=a.n-40, x:4);
+    return a.n;
+}`;
+positives.push(['named-delegation-mutation', namedChain, '42\n', 42n]);
+positives.push(['named-delegation-default', namedChain.replace('y:2, x=4','x=4')
+    .replace('y=a.n-40, x:4','x:4'), '40\n', 42n]);
+positives.push(['named-nested-widths', direct(decl) + `
+    define struct Row { Point value; int n; } with {
+        constructor(Point value,int n){ self.value=value; self.n=n; }
+    }
+    fnc main():int {const b=Row::make(n=2,value=Point::make{40,0}); return b.value.x+b.n; }
+`, '', 42n]);
+negatives.push(['named-duplicate-delegate', namedChain.replace('y:2, x=4','y:2, x=4, x:1'), /E_DUPLICATE/]);
+negatives.push(['named-positional-delegate', namedChain.replace('y:2, x=4','y:2, 4'), /E_SYNTAX/]);
+negatives.push(['named-duplicate-mutator', namedChain.replace('y=a.n-40','x=4'), /E_DUPLICATE/]);
 const fixtureIds = [...positives, ...negatives].map(([id]) => id);
 assert.equal(new Set(fixtureIds).size, fixtureIds.length, 'duplicate guest fixture ID');
 const attoc = process.env.ATTOC || './target/debug/attoc';

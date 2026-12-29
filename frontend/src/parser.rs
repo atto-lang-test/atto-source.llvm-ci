@@ -283,6 +283,63 @@ pub(crate) fn attached_overload<T>(
     Ok(exact.or(omitted))
 }
 
+// A label is private syntax metadata, never a source-callable function.
+const STRUCT_LABEL: &str = "\0attached_arg:";
+pub(crate) fn supplied_value(arg: &Expr) -> &Expr {
+    match &arg.kind {
+        ExprKind::Call(marker, args) if marker.starts_with(STRUCT_LABEL) => &args[0],
+        _ => arg,
+    }
+}
+
+// Keep this permutation in lexical order, not formal order. Resolve labels
+// over the entire family before filtering on argument count or type.
+pub(crate) fn supplied_slots<'a>(
+    args: &[Expr], family: impl Iterator<Item = &'a [Param]>, pos: Pos,
+) -> R<Vec<usize>> {
+    if args.iter().all(|a| !matches!(&a.kind, ExprKind::Call(m, _) if m.starts_with(STRUCT_LABEL))) {
+        return Ok((0..args.len()).collect());
+    }
+    let mut labels: Vec<&str> = Vec::new();
+    for params in family {
+        for (i, p) in params.iter().enumerate() {
+            if i == labels.len() { labels.push(&p.name); }
+            else if labels[i] != p.name {
+                return Err(Diagnostic::new(pos, "E_ARGUMENT_LABEL", "inconsistent labels across overloads"));
+            }
+        }
+    }
+    let mut slots = Vec::new();
+    let mut named = false;
+    for (i, arg) in args.iter().enumerate() {
+        let label = match &arg.kind {
+            ExprKind::Call(m, _) => m.strip_prefix(STRUCT_LABEL),
+            _ => None,
+        };
+        let slot = if let Some(label) = label {
+            named = true;
+            labels.iter().position(|&s| s == label).ok_or_else(||
+                Diagnostic::new(arg.pos, "E_ARGUMENT_LABEL", "unknown label"))?
+        } else {
+            if named { return Err(Diagnostic::new(arg.pos, "E_SYNTAX", "positional after named argument")); }
+            i
+        };
+        if slots.contains(&slot) {
+            return Err(Diagnostic::new(arg.pos, "E_DUPLICATE", "duplicate argument"));
+        }
+        slots.push(slot);
+    }
+    Ok(slots)
+}
+
+pub(crate) fn omitted_slots(slots: &[usize], count: usize, defaults: usize) -> Option<Vec<usize>> {
+    if slots.iter().any(|&slot| slot >= count) { return None; }
+    let required = count.checked_sub(defaults)?;
+    let missing: Vec<_> = (0..count).filter(|i| !slots.contains(i)).collect();
+    if missing.first().is_some_and(|&slot| slot < required) { return None; }
+    Some(missing)
+}
+
 impl StructWithTarget {
     /// The experimental attached-value guest profile admits only literal or
     /// immutable scalar parameter arguments. No nominal flattening, self reads,
@@ -308,7 +365,8 @@ impl StructWithTarget {
                 continue;
             };
             if !ctor.body.is_empty() { return Err(invalid()); }
-            let types = args.iter().map(|arg| match &arg.kind {
+            let slots = supplied_slots(args, self.constructors.iter().map(|(_, c)| c.params.as_slice()), ctor.pos)?;
+            let types = args.iter().map(|arg| match &supplied_value(arg).kind {
                 ExprKind::Int(_) => Ok(Type::Int),
                 ExprKind::Bool(_) => Ok(Type::Bool),
                 ExprKind::Var(name) => ctor.params.iter().find(|p| p.name == *name).map(|p| p.ty).ok_or_else(invalid),
@@ -316,8 +374,8 @@ impl StructWithTarget {
             }).collect::<R<Vec<_>>>()?;
             let candidates = self.constructors.iter().enumerate().filter_map(|(j, (_, target))| {
                 let count = target.params.len();
-                (types.len() <= count && count - types.len() <= self.ctor_defaults[j].len()
-                    && target.params.iter().zip(&types).all(|(p, ty)| p.ty == *ty))
+                (omitted_slots(&slots, count, self.ctor_defaults[j].len()).is_some()
+                    && slots.iter().zip(&types).all(|(&slot, ty)| target.params[slot].ty == *ty))
                     .then_some((j, count == types.len()))
             });
             let target = attached_overload(candidates, ctor.pos, "delegated constructor")?
@@ -4121,7 +4179,13 @@ impl Parser {
         let mut args = Vec::new();
         if *self.peek() != Tok::RParen {
             loop {
-                if matches!(self.peek(), Tok::Ident(_)) && *self.peek_at(1) == Tok::Colon {
+                let label = if self.struct_target && matches!(self.peek(), Tok::Ident(_))
+                    && matches!(self.peek_at(1), Tok::Colon | Tok::Assign) {
+                    let (label, pos) = self.ident("an argument label")?;
+                    self.advance();
+                    Some((label, pos))
+                } else { None };
+                if label.is_none() && matches!(self.peek(), Tok::Ident(_)) && *self.peek_at(1) == Tok::Colon {
                     return Err(unsupported(self.pos(), "named arguments"));
                 }
                 if *self.peek() == Tok::Dot {
@@ -4130,8 +4194,11 @@ impl Parser {
                 let arg_pos = self.pos();
                 let exclusive = self.eat_word("mut");
                 let arg = self.parse_expr()?;
-                args.push(if exclusive {
+                let arg = if exclusive {
                     Expr { kind: ExprKind::Call("$mut_arg".to_string(), vec![arg]), pos: arg_pos }
+                } else { arg };
+                args.push(if let Some((label, pos)) = label {
+                    Expr { kind: ExprKind::Call(format!("{STRUCT_LABEL}{label}"), vec![arg]), pos }
                 } else { arg });
                 if args.len() > MAX_PARAMS {
                     return Err(Diagnostic::new(self.pos(), "E_SOURCE_LIMIT", "too many call arguments"));

@@ -4,6 +4,7 @@
 //! Never use the identity-bearing class ABI or an interpreter.
 use crate::{ast::*, parser::{Parser, StructWithTarget, MAX_PARAMS, STRUCT_MAKE_PREFIX}, lexer::Token, Diagnostic, Pos};
 use std::collections::{BTreeMap, BTreeSet};
+use crate::parser::{supplied_slots, supplied_value, omitted_slots};
 
 type R<T> = Result<T, Diagnostic>;
 type Slots = BTreeMap<String, String>;
@@ -322,6 +323,9 @@ struct LocalValue {
     writable: bool,
 }
 struct MainLower<'a> {
+    // Key by resolved function identity and the lexical-to-formal permutation.
+    // Values are always evaluated by the caller, never captured by an adapter.
+    adapters: std::cell::RefCell<BTreeMap<(String, Vec<usize>), Func>>,
     decls: &'a [StructWithTarget],
     source_decls: &'a [StructWithTarget],
     methods: &'a BTreeMap<(usize, String, usize), Vec<MethodEntry>>,
@@ -338,22 +342,59 @@ impl MainLower<'_> {
     // Resolve overloads by exact static scalar types; this is not a
     // coercion or evaluation pass. The ordinary typed compiler still
     // independently validates every emitted expression and argument.
-    fn select_method(&self, owner: usize, name: &str, args: &mut Vec<Expr>, pos: Pos) -> R<&MethodEntry> {
+    fn select_method(&self, owner: usize, name: &str, source: &[Expr], pos: Pos) -> R<(&MethodEntry, Vec<Expr>, Vec<usize>)> {
+        let family = self.decls[owner].methods.iter().filter(|m| m.name == name).map(|m| m.params.as_slice());
+        let mut slots = supplied_slots(source, family, pos)?;
+        let mut args = source.iter().map(|a| self.expr(supplied_value(a))).collect::<R<Vec<_>>>()?;
         let types = args.iter().map(|arg| self.scalar_type(arg)).collect::<R<Vec<_>>>()?;
         let mut arity = false;
         let candidates = self.methods.range((owner, name.to_owned(), args.len())..=(owner, name.to_owned(), MAX_PARAMS))
             .flat_map(|(_, entries)| entries).filter_map(|entry| {
-                let missing = entry.parameter_types.len() - types.len();
-                if missing > entry.defaults.len() { return None; }
+                let missing = omitted_slots(&slots, entry.parameter_types.len(), entry.defaults.len())?;
                 arity = true;
-                entry.parameter_types.starts_with(&types).then_some((entry, missing == 0))
+                slots.iter().zip(&types).all(|(&i, ty)| entry.parameter_types[i] == *ty)
+                    .then_some(((entry, missing), types.len() == entry.parameter_types.len()))
             });
-        let entry = crate::parser::attached_overload(candidates, pos, "method")?
+        let (entry, missing) = crate::parser::attached_overload(candidates, pos, "method")?
             .ok_or_else(|| Diagnostic::new(pos, if arity { "E_TYPE" } else { "E_ARITY" },
-                "no matching attached method signature"))?;
-        let missing = entry.parameter_types.len() - args.len();
-        args.extend_from_slice(&entry.defaults[entry.defaults.len() - missing..]);
-        Ok(entry)
+                if arity { "method argument type mismatch" } else { "missing argument or invalid method arity" }))?;
+        let start = entry.parameter_types.len() - entry.defaults.len();
+        for slot in missing {
+            args.push(entry.defaults[slot - start].clone());
+            slots.push(slot);
+        }
+        Ok((entry, args, slots))
+    }
+
+    // An expression cannot hoist arguments across a conditional or another
+    // effect. Call a private adapter in source order, and permute only the
+    // already-evaluated scalar parameters in its body.
+    fn method_target(&self, owner: usize, entry: &MethodEntry, slots: &[usize], pos: Pos) -> R<String> {
+        if slots.iter().copied().eq(0..slots.len()) { return Ok(entry.function.clone()); }
+        let fields = &self.decls[owner].fields;
+        let mut adapters = self.adapters.borrow_mut();
+        let key = (entry.function.clone(), slots.to_vec());
+        if let Some(existing) = adapters.get(&key) {
+            return Ok(existing.name.clone());
+        }
+        if adapters.len() >= 64 {
+            return Err(Diagnostic::new(pos, "E_SOURCE_LIMIT", "named method adapter budget"));
+        }
+        let idx = adapters.len();
+        let name = internal("adapter", idx, 0);
+        let mut params = Vec::new();
+        let mut actual = Vec::new();
+        let order = (0..fields.len()).chain(slots.iter().map(|i| i + fields.len()));
+        for slot in order {
+            let ty = if slot < fields.len() { fields[slot].1 } else { entry.parameter_types[slot - fields.len()] };
+            params.push(Param { name: internal("slot", idx, slot), ty, mutable: false,
+                exclusive: false, omittable: false, pos });
+        }
+        for slot in 0..entry.arity { actual.push(variable(&internal("slot", idx, slot), pos)); }
+        let call = Expr { kind: ExprKind::Call(entry.function.clone(), actual), pos };
+        adapters.insert(key, Func { name: name.clone(), pos, is_generator: false, params,
+            ret: entry.result, body: vec![Stmt::Return(Some(call), pos)] });
+        Ok(name)
     }
 
     fn scalar_type(&self, e: &Expr) -> R<Type> {
@@ -383,6 +424,7 @@ impl MainLower<'_> {
             }
             ExprKind::Call(name, _) => self.methods.values().flatten()
                 .find(|entry| &entry.function == name).map(|entry| entry.result)
+                .or_else(|| self.adapters.borrow().values().find(|f| &f.name == name).map(|f| f.ret))
                 .ok_or_else(invalid),
             _ => Err(invalid()),
         }
@@ -394,13 +436,15 @@ impl MainLower<'_> {
             ExprKind::Int(n) => ExprKind::Int(*n),
             ExprKind::Bool(b) => ExprKind::Bool(*b),
             ExprKind::Var(n) if self.scalars.contains_key(n) => ExprKind::Var(n.clone()),
-            ExprKind::Member(base, field) => {
-                let ExprKind::Var(local) = &base.kind else {
+            ExprKind::Member(_, _) => {
+                let (root, field) = projection(e)
+                    .ok_or_else(|| denied(pos, "invalid scalar projection"))?;
+                let ExprKind::Var(local) = &root.kind else {
                     return Err(denied(pos, "field read requires a named local struct"));
                 };
                 let value = self.values.get(local).ok_or_else(||
                     Diagnostic::new(pos, "E_TYPE", "unknown struct receiver"))?;
-                let slot = self.decls[value.owner].fields.iter().position(|(n, _)| n == field)
+                let slot = self.decls[value.owner].fields.iter().position(|(n, _)| n == &field)
                     .and_then(|i| value.fields.get(i))
                     .ok_or_else(|| Diagnostic::new(pos, "E_TYPE", "unknown scalar field"))?;
                 ExprKind::Var(slot.clone())
@@ -416,8 +460,7 @@ impl MainLower<'_> {
                 };
                 let value = self.values.get(owner).ok_or_else(||
                     denied(pos, "method receiver is not a local value of the declared nominal struct"))?;
-                let mut lowered = args.iter().map(|arg| self.expr(arg)).collect::<R<Vec<_>>>()?;
-                let method = self.select_method(value.owner, name, &mut lowered, pos)?;
+                let (method, lowered, slots) = self.select_method(value.owner, name, args, pos)?;
                 if value.fields.len() + lowered.len() != method.arity {
                     return Err(denied(pos, "ambiguous or invalid flattened method signature"));
                 }
@@ -426,7 +469,7 @@ impl MainLower<'_> {
                 }
                 let mut actual: Vec<_> = value.fields.iter().map(|s| variable(s, pos)).collect();
                 actual.extend(lowered);
-                ExprKind::Call(method.function.clone(), actual)
+                ExprKind::Call(self.method_target(value.owner, method, &slots, pos)?, actual)
             }
             _ => return Err(denied(pos, "scalar struct profile does not admit this expression or value escape")),
         };
@@ -438,8 +481,18 @@ impl MainLower<'_> {
         let writable = self.writable_bindings.contains(&pos);
         // Select by original nominal identities before expanding any scalar slots.
         let original = &self.source_decls[owner];
+        let mut slots = supplied_slots(args, original.constructors.iter().map(|(_, c)| c.params.as_slice()), pos)?;
         let mut actual = Vec::new();
         for arg in args {
+            let arg = supplied_value(arg);
+            if let ExprKind::Call(callee, items) = &arg.kind {
+                if let Some(n) = callee.strip_prefix(crate::parser::STRUCT_SHAPE_PREFIX) {
+                    let child = self.source_decls.iter().position(|d| d.name == n)
+                        .ok_or_else(|| Diagnostic::new(arg.pos, "E_TYPE", "unknown shape argument owner"))?;
+                    actual.push((Some(child), None, self.shape_leaves(child, items, arg.pos)?));
+                    continue;
+                }
+            }
             if let ExprKind::Var(n) = &arg.kind {
                 if let Some(v) = self.values.get(n) {
                     actual.push((Some(v.owner), None, v.fields.iter().map(|f| variable(f, arg.pos)).collect::<Vec<_>>()));
@@ -453,27 +506,39 @@ impl MainLower<'_> {
         let mut candidates = Vec::new();
         let mut same_arity = false;
         for (i, (_, c)) in original.constructors.iter().enumerate() {
-            let Some(missing) = c.params.len().checked_sub(actual.len()) else { continue; };
-            if missing > original.ctor_defaults[i].len() { continue; }
+            let Some(missing) = omitted_slots(&slots, c.params.len(), original.ctor_defaults[i].len()) else { continue; };
             same_arity = true;
             let mut compatible = true;
-            for (p, (owner, ty, _)) in c.params.iter().zip(&actual) {
+            for (&slot, (owner, ty, _)) in slots.iter().zip(&actual) {
+                let p = &c.params[slot];
                 compatible &= match p.ty {
                     Type::Named(_) => *owner == Some(nominal_owner(p.ty, self.type_names, self.source_decls, p.pos)?),
                     _ => owner.is_none() && *ty == Some(p.ty),
                 };
             }
-            if compatible { candidates.push((i, missing == 0)); }
+            if compatible { candidates.push(((i, missing), c.params.len() == actual.len())); }
         }
-        let Some(selected) = crate::parser::attached_overload(candidates, pos, "constructor")? else {
-            return Err(Diagnostic::new(pos, if same_arity { "E_TYPE" } else { "E_ARITY" }, "no unique matching nominal constructor signature"));
+        let Some((selected, missing)) = crate::parser::attached_overload(candidates, pos, "constructor")? else {
+            return Err(Diagnostic::new(pos, if same_arity { "E_TYPE" } else { "E_ARITY" },
+                if same_arity { "constructor argument type mismatch" } else { "missing argument or invalid constructor arity" }));
         };
         let delegation = decl.delegation_plan()?;
         let mut ctor = &decl.constructors[selected].1;
-        let mut lowered: Vec<_> = actual.into_iter().flat_map(|(_, _, leaves)| leaves).collect();
-        let missing = original.constructors[selected].1.params.len() - args.len();
         let defaults = &original.ctor_defaults[selected];
-        lowered.extend_from_slice(&defaults[defaults.len() - missing..]);
+        let formals = &original.constructors[selected].1.params;
+        for slot in missing {
+            slots.push(slot);
+            actual.push((None, Some(formals[slot].ty), vec![defaults[slot - (formals.len() - defaults.len())].clone()]));
+        }
+        // Resolve original nominal slots before flattening, then preserve the
+        // lexical order of whole products and their internal scalar leaves.
+        let mut widths = vec![0; slots.len()];
+        for (&slot, (_, _, leaves)) in slots.iter().zip(&actual) { widths[slot] = leaves.len(); }
+        let mut lowered = Vec::new();
+        for (slot, (_, _, leaves)) in slots.into_iter().zip(actual) {
+            let offset = widths[..slot].iter().sum::<usize>();
+            lowered.extend((offset..).zip(leaves));
+        }
         if lowered.len() != ctor.params.len() { return Err(denied(pos, "invalid flattened constructor argument plan")); }
         charge_expansion(&mut self.expansion_nodes, body_cost(&ctor.body)
             .saturating_add(4 * (decl.fields.len() + lowered.len())), pos)?;
@@ -487,7 +552,8 @@ impl MainLower<'_> {
         // Every argument is evaluated exactly once, in source order, before
         // any constructor field initializer. Ordinary typed checker checks
         // all conversions and the checked arithmetic/trap semantics.
-        for (i, (param, arg)) in ctor.params.iter().zip(lowered).enumerate() {
+        for (i, arg) in lowered {
+            let param = &ctor.params[i];
             let local = internal("arg", id, i);
             let at = arg.pos;
             out.push(binding(local.clone(), param.ty, arg, at));
@@ -507,15 +573,21 @@ impl MainLower<'_> {
                     .ok_or_else(|| denied(pos, "missing delegation arguments"))?;
                 let next = &decl.constructors[target].1;
                 let defaults = &decl.ctor_defaults[target];
-                let missing = next.params.len().checked_sub(args.len()).filter(|n| *n <= defaults.len())
+                let mut slots = supplied_slots(args, decl.constructors.iter().map(|(_, c)| c.params.as_slice()), pos)?;
+                let missing = omitted_slots(&slots, next.params.len(), defaults.len())
                     .ok_or_else(|| denied(pos, "invalid delegation arity"))?;
-                let args = args.iter().chain(&defaults[defaults.len() - missing..]).collect::<Vec<_>>();
+                let mut args = args.iter().map(supplied_value).collect::<Vec<_>>();
+                for slot in missing {
+                    slots.push(slot);
+                    args.push(&defaults[slot - (next.params.len() - defaults.len())]);
+                }
                 charge_expansion(&mut self.expansion_nodes,
                     args.iter().fold(0usize, |n, a| n.saturating_add(expression_cost(a)).saturating_add(4)), pos)?;
                 let frame = self.next;
                 self.next += 1;
                 let mut next_params = Slots::new();
-                for (i, (arg, formal)) in args.iter().zip(&next.params).enumerate() {
+                for (i, arg) in slots.into_iter().zip(args) {
+                    let formal = &next.params[i];
                     let value = member_expr(arg, &params, &Slots::new())?;
                     let local = internal("delegate", frame, i);
                     out.push(binding(local.clone(), formal.ty, value, arg.pos));
@@ -585,24 +657,52 @@ impl MainLower<'_> {
 
     // Braces select declaration-order fields exclusively. Never retry a failed
     // constructor call as direct field initialization, or the reverse.
-    fn shape(&mut self, owner: usize, name: &str, args: &[Expr], pos: Pos, out: &mut Vec<Stmt>) -> R<()> {
+    // Recurse only along verified, acyclic by-value layout edges. Check nominal
+    // identity before flattening so same-layout siblings cannot substitute.
+    fn shape_leaves(&self, owner: usize, args: &[Expr], pos: Pos) -> R<Vec<Expr>> {
         let decl = &self.source_decls[owner];
         if args.len() != decl.fields.len() {
             return Err(Diagnostic::new(pos, "E_ARITY", "positional field count mismatch"));
         }
-        charge_expansion(&mut self.expansion_nodes, 4 * args.len(), pos)?;
-        let writable = self.writable_bindings.contains(&pos);
-        let mut fields = Vec::new();
-        for (i, ((_, ty), arg)) in decl.fields.iter().zip(args).enumerate() {
-            if !matches!(ty, Type::Int | Type::Bool) {
-                return Err(denied(pos, "positional initialization requires scalar fields"));
+        let mut leaves = Vec::with_capacity(self.decls[owner].fields.len());
+        for ((_, ty), arg) in decl.fields.iter().zip(args) {
+            if matches!(ty, Type::Named(_)) {
+                let child = nominal_owner(*ty, self.type_names, self.source_decls, arg.pos)?;
+                let mismatch = || Diagnostic::new(arg.pos, "E_TYPE", "positional field requires exact nominal owner");
+                match &arg.kind {
+                    ExprKind::Var(local) => {
+                        let value = self.values.get(local).filter(|v| v.owner == child).ok_or_else(mismatch)?;
+                        leaves.extend(value.fields.iter().map(|slot| variable(slot, arg.pos)));
+                    }
+                    ExprKind::Call(callee, fields) if callee.strip_prefix(crate::parser::STRUCT_SHAPE_PREFIX)
+                        == Some(self.source_decls[child].name.as_str()) => {
+                        leaves.extend(self.shape_leaves(child, fields, arg.pos)?);
+                    }
+                    _ => return Err(mismatch()),
+                }
+                continue;
             }
             let expr = self.expr(arg)?;
             if self.scalar_type(&expr)? != *ty {
                 return Err(Diagnostic::new(arg.pos, "E_TYPE", "positional field type mismatch"));
             }
+            leaves.push(expr);
+        }
+        if leaves.len() != self.decls[owner].fields.len() {
+            return Err(denied(pos, "inconsistent positional layout"));
+        }
+        Ok(leaves)
+    }
+
+    fn shape(&mut self, owner: usize, name: &str, args: &[Expr], pos: Pos, out: &mut Vec<Stmt>) -> R<()> {
+        let leaves = self.shape_leaves(owner, args, pos)?;
+        charge_expansion(&mut self.expansion_nodes, 4 * leaves.len(), pos)?;
+        let writable = self.writable_bindings.contains(&pos);
+        let mut fields = Vec::new();
+        for (i, (expr, (_, ty))) in leaves.into_iter().zip(&self.decls[owner].fields).enumerate() {
             let slot = internal("shape", self.next, i);
-            out.push(field_binding(slot.clone(), *ty, expr, arg.pos, writable));
+            let at = expr.pos;
+            out.push(field_binding(slot.clone(), *ty, expr, at, writable));
             fields.push(slot);
         }
         self.next += 1;
@@ -669,8 +769,7 @@ impl MainLower<'_> {
         let decl = &self.decls[value.owner];
         let fields: Slots = decl.fields.iter().zip(&value.fields)
             .map(|((name, _), local)| (name.clone(), local.clone())).collect();
-        let mut lowered = args.iter().map(|arg| self.expr(arg)).collect::<R<Vec<_>>>()?;
-        let entry = self.select_method(value.owner, name, &mut lowered, pos)?;
+        let (entry, lowered, slots) = self.select_method(value.owner, name, args, pos)?;
         let index = entry.mutable_index.ok_or_else(|| denied(pos, "readonly value method is not a mutable statement"))?;
         let m = &decl.methods[index];
         charge_expansion(&mut self.expansion_nodes, body_cost(&m.body)
@@ -678,7 +777,8 @@ impl MainLower<'_> {
         let id = self.next;
         self.next += 1;
         let mut params = Slots::new();
-        for (i, (p, arg)) in m.params.iter().zip(lowered).enumerate() {
+        for (i, arg) in slots.into_iter().zip(lowered) {
+            let p = &m.params[i];
             let local = internal("mut_arg", id, i);
             let at = arg.pos;
             out.push(binding(local.clone(), p.ty, arg, at));
@@ -837,10 +937,11 @@ pub(crate) fn lower(tokens: Vec<Token>) -> R<Program> {
         }
     }
     }
-    let mut lower = MainLower { decls: &decls, source_decls: &source_decls, methods: &methods, type_names: &program.type_names, writable_bindings: &writable_bindings, names: BTreeSet::new(),
+    let mut lower = MainLower { adapters: Default::default(), decls: &decls, source_decls: &source_decls, methods: &methods, type_names: &program.type_names, writable_bindings: &writable_bindings, names: BTreeSet::new(),
         scalars: BTreeMap::new(), values: BTreeMap::new(), next: 0, expansion_nodes: source_nodes };
     program.funcs[0].body = lower.body(&program.funcs[0].body)?;
     program.funcs.extend(lowered);
+    program.funcs.extend(lower.adapters.into_inner().into_values());
     // The proof functions allow the real typed checker to validate all
     // mutating bodies, including unused declarations. They are deliberately
     // not part of the actual emitted guest, and cannot be called from source.
