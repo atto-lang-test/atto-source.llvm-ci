@@ -2026,6 +2026,50 @@ if(BUILD_TESTING)
     add_test(NAME native_tenant_domain_trusted_host_admission
         COMMAND oreslang-native-tenant-domain-host-test)
     set_tests_properties(native_tenant_domain_trusted_host_admission PROPERTIES TIMEOUT 45)
+
+    # Host-policy substrate only; actual guest host-I/O boundaries are not lowered.
+    add_executable(oreslang-native-scoped-policy-test
+        contracts/v1/scoped_permission_policy_test.cpp)
+    target_include_directories(oreslang-native-scoped-policy-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/contracts/v1")
+    target_compile_options(oreslang-native-scoped-policy-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+    add_test(NAME scoped_permission_host_policy_substrate
+        COMMAND oreslang-native-scoped-policy-test)
+    set_tests_properties(scoped_permission_host_policy_substrate PROPERTIES TIMEOUT 15)
+
+    add_executable(oreslang-native-pinned-tcp-test
+        contracts/v1/scoped_tcp_boundary_test.cpp)
+    target_include_directories(oreslang-native-pinned-tcp-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/contracts/v1")
+    target_compile_options(oreslang-native-pinned-tcp-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+    add_test(NAME native_pinned_tcp_host_boundary COMMAND oreslang-native-pinned-tcp-test)
+    set_tests_properties(native_pinned_tcp_host_boundary PROPERTIES TIMEOUT 15)
+    # Host-only: Linux descriptor-relative scoped openat2, not guest lowering.
+    add_executable(oreslang-native-scoped-file-test
+        contracts/v1/scoped_file_boundary_test.cpp)
+    target_include_directories(oreslang-native-scoped-file-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/contracts/v1")
+    target_compile_options(oreslang-native-scoped-file-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+    add_test(NAME native_scoped_file_host_boundary COMMAND oreslang-native-scoped-file-test)
+    set_tests_properties(native_scoped_file_host_boundary PROPERTIES TIMEOUT 15)
+
+    # 52 real C++ HOST policy vectors; no guest lowering or runtime report.
+    add_executable(oreslang-native-scoped-policy-oracle
+        contracts/v1/native_scoped_policy_oracle.cpp)
+    target_include_directories(oreslang-native-scoped-policy-oracle PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/contracts/v1")
+    target_compile_options(oreslang-native-scoped-policy-oracle PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_test(NAME native_scoped_host_permissions_52
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/contracts/v1/verify_native_policy_vectors.py"
+            --binary $<TARGET_FILE:oreslang-native-scoped-policy-oracle>)
+    set_tests_properties(native_scoped_host_permissions_52 PROPERTIES TIMEOUT 120)
+
     # Compiler-level trait projection contract: closed-world HasFuture dispatch
     # for native ActorRef readiness and its one-shot Future<void> token.
     # Independently runnable without LLVM libraries or a guest scheduler.
@@ -2796,6 +2840,16 @@ if(BUILD_TESTING)
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_scalar_zero_smoke.sh"
             "$<TARGET_FILE:oreslang-llvmc>")
     set_tests_properties(native_scalar_zero_smoke PROPERTIES TIMEOUT 120)
+
+    # Real .atto compiled positive control and negative host-I/O source admission.
+    # This is fail-closed unsupported-surface evidence, NOT runtime parity.
+    add_test(NAME llvm_atto_unsupported_host_permissions_fail_closed
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_permissions_guest_failclosed.py"
+            --compiler "$<TARGET_FILE:oreslang-llvmc>"
+            --clang "${ORE_SOURCE_I64_CLANG}")
+    set_tests_properties(llvm_atto_unsupported_host_permissions_fail_closed
+        PROPERTIES TIMEOUT 120)
     # Source-executable Java-style signed integer remainder subset:
     # nonzero positive/negative i64 literals only. MIN % -1 is lowered
     # without LLVM srem poison; dynamic/zero divisors still fail closed.
