@@ -472,6 +472,14 @@ int ores_native_actor_scheduler_configure_io(
     OresNativeActorScheduler* scheduler, uint32_t capacity);
 int ores_native_actor_scheduler_arm_wake_io(
     OresNativeActorScheduler* scheduler, OresNativeWakeTicket ticket, int fd, uint32_t events);
+/* Atomically attach readiness and a relative monotonic timeout to a fresh
+ * transferred ticket. Both services must be configured. Failure installs
+ * neither and preserves existing registrations. On success either source
+ * can win immediately, even before the calling thread observes the return.
+ * The actor retains fd ownership and retries nonblocking I/O on readiness. */
+int ores_native_actor_scheduler_arm_wake_io_timeout(
+    OresNativeActorScheduler* scheduler, OresNativeWakeTicket ticket, int fd,
+    uint32_t events, uint64_t delay_ns);
 int ores_native_actor_scheduler_cancel_wake_io(
     OresNativeActorScheduler* scheduler, OresNativeWakeTicket ticket);
 /* Authenticated current WAKE only. NONE outside that callback.
@@ -548,7 +556,8 @@ typedef enum {
     ORES_NATIVE_CHANNEL_WRITTEN,
     ORES_NATIVE_CHANNEL_EOF,
     ORES_NATIVE_CHANNEL_CLOSED,
-    ORES_NATIVE_CHANNEL_PARKED /* returned only by a direct transfer */
+    ORES_NATIVE_CHANNEL_PARKED, /* returned only by a direct transfer */
+    ORES_NATIVE_CHANNEL_DEADLOCK /* direct transfer in a closed scalar join */
 } OresNativeChannelWakeResult;
 typedef struct {
     uint64_t slot, generation, code_generation, descriptor_generation;
@@ -601,6 +610,11 @@ int ores_native_actor_scheduler_leave_critical(OresNativeActorScheduler* schedul
  * result wakes the live parent with failure. No data channel is allocated. */
 int ores_native_actor_scheduler_bind_scalar_join(OresNativeActorScheduler* scheduler,
     OresNativeActorRef parent, OresNativeActorRef child);
+/* Trusted source bootstrap only. The channel has exactly these two guest
+ * endpoints, no external producer/close, and direct waits cannot run another
+ * turn on the same activation until the wait resolves. */
+int ores_native_actor_scheduler_bind_closed_scalar_join(OresNativeActorScheduler* scheduler,
+    OresNativeActorRef parent, OresNativeActorRef child, uint32_t channel);
 typedef enum {
     ORES_NATIVE_SCALAR_JOIN_DENIED = 0,
     ORES_NATIVE_SCALAR_JOIN_READY,
@@ -610,6 +624,13 @@ OresNativeScalarJoinEntry ores_native_actor_scheduler_try_scalar_join(
     OresNativeActorScheduler* scheduler, int64_t* value);
 int ores_native_actor_scheduler_arm_scalar_join(OresNativeActorScheduler* scheduler,
     OresNativeWakeTicket ticket);
+typedef enum {
+    ORES_NATIVE_JOIN_ARM_DENIED = 0,
+    ORES_NATIVE_JOIN_ARMED,
+    ORES_NATIVE_JOIN_ARM_DEADLOCK
+} OresNativeJoinArmResult;
+OresNativeJoinArmResult ores_native_actor_scheduler_arm_scalar_join_checked(
+    OresNativeActorScheduler* scheduler, OresNativeWakeTicket ticket);
 int ores_native_actor_scheduler_complete_scalar_child(OresNativeActorScheduler* scheduler,
     int64_t value);
 int ores_native_actor_scheduler_current_scalar_join(OresNativeActorScheduler* scheduler,
