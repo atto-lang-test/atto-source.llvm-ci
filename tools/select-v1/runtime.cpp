@@ -30,6 +30,7 @@ struct Root {
     std::map<I,Source> channels;
     std::map<I,Definition> plans;
     std::map<I,I> locals;
+    std::map<I,Plan::ArmHandle> handles;
     std::vector<Ticket> waits;
     std::size_t outstanding=0;
     std::vector<std::function<void(Plan&,Table&)>> edits;
@@ -46,11 +47,6 @@ struct Root {
         } while (progress);
     }
 };
-template<std::size_t N> void group(Plan& p,I key,I q,Root* r,const I* ids) {
-    std::array<Source,N> sources;
-    for (std::size_t j=0;j<N;++j) sources[j]=r->channels.at(ids[j]);
-    p.put_combination(key,sources,q);
-}
 }
 extern "C" {
 I at_load(Root* r,I slot) { return r->locals.at(slot); }
@@ -65,13 +61,26 @@ I at_put(Root* r,I k,I slot,Projection project) {
     r->edits.push_back([=](Plan& p,Table& m){p.put(k,r->channels.at(slot)); m[k]=project;});
     return 0;
 }
-I at_group(Root* r,I k,I q,I n,I a,I b,I c,Projection project) {
-    r->edits.push_back([=](Plan& p,Table& m){
-        const I ids[]{a,b,c};
-        if (n==2) group<2>(p,k,q,r,ids);
-        else if (n==3) group<3>(p,k,q,r,ids);
-        else throw std::logic_error("group size");
+I at_group(Root* r,I k,I q,I n,const I* ids,Projection project) {
+    if (!ids || n<2 || n>64 || q<1 || q>n) throw std::logic_error("group shape");
+    std::vector<Source> sources;
+    sources.reserve(n);
+    for (I i=0;i<n;++i) sources.push_back(r->channels.at(ids[i]));
+    r->edits.push_back([sources=std::move(sources),k,q,project](Plan& p,Table& m){
+        p.put_group(k,sources,q);
         m[k]=project;
+    });
+    return 0;
+}
+I at_handle(Root* r,I slot,I plan,I key) {
+    auto handle=r->plans.at(plan).plan.arm_handle(key);
+    if (!handle) throw std::logic_error("missing arm");
+    r->handles.emplace(slot,std::move(handle));
+    return slot;
+}
+I at_remove_arm(Root* r,I slot) {
+    r->edits.push_back([handle=r->handles.at(slot)](Plan& p,Table& m){
+        if (p.remove_arm(handle)) m.erase(*handle);
     });
     return 0;
 }

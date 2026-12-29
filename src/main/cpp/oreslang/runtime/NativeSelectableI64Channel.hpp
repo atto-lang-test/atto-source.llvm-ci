@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <utility>
 
@@ -363,22 +364,39 @@ public:
             const std::array<NativeSelectableI64Channel*, N>& channels,
             std::size_t quorum, std::array<NotificationBatch, N>& notifications) {
         static_assert(N >= 2 && N <= 64, "bounded combination arity");
-        if (!quorum || quorum > N) throw std::invalid_argument("invalid read quorum");
-        std::array<State*, N> order{};
-        for (std::size_t i = 0; i < N; ++i) {
+        const auto r=try_read_group_deferred(channels,quorum,notifications);
+        CombinationReadResult<N> result;
+        result.status=r.status;
+        result.count=r.count;
+        std::copy_n(r.indices.begin(),r.count,result.indices.begin());
+        std::copy_n(r.values.begin(),r.count,result.values.begin());
+        return result;
+    }
+
+    // Only the supplied endpoints participate in validation, locking and cleanup.
+    static CombinationReadResult<64> try_read_group_deferred(
+            std::span<NativeSelectableI64Channel* const> channels,
+            std::size_t quorum, std::span<NotificationBatch> notifications) {
+        const auto width=channels.size();
+        if (width<2 || width>64 || notifications.size()!=width)
+            throw std::invalid_argument("invalid read width");
+        if (!quorum || quorum > width) throw std::invalid_argument("invalid read quorum");
+        std::array<State*, 64> order{};
+        for (std::size_t i = 0; i < width; ++i) {
             if (!channels[i]) throw std::invalid_argument("null read channel");
             require_empty_batch(notifications[i]);
             order[i] = channels[i]->state_.get();
         }
-        std::sort(order.begin(), order.end(), std::less<const void*>{});
-        if (std::adjacent_find(order.begin(), order.end()) != order.end())
+        const auto end=order.begin()+width;
+        std::sort(order.begin(), end, std::less<const void*>{});
+        if (std::adjacent_find(order.begin(), end) != end)
             throw std::invalid_argument("aliased combination channel");
-        std::array<std::unique_lock<std::mutex>, N> locks;
-        for (std::size_t i = 0; i < N; ++i)
+        std::array<std::unique_lock<std::mutex>, 64> locks;
+        for (std::size_t i = 0; i < width; ++i)
             locks[i] = std::unique_lock<std::mutex>(order[i]->mutex);
-        CombinationReadResult<N> result;
+        CombinationReadResult<64> result;
         std::size_t possible = 0;
-        for (std::size_t i = 0; i < N; ++i) {
+        for (std::size_t i = 0; i < width; ++i) {
             const auto& s = *channels[i]->state_;
             if (s.count || !s.closed) ++possible;
             if (s.count && result.count < quorum) {
@@ -402,7 +420,7 @@ public:
                 else c.capture_locked(s.writers, notifications[k]);
             }
         } catch (...) {
-            for (auto& batch : notifications) batch.reset();
+            for (std::size_t i=0;i<width;++i) notifications[i].reset();
             throw;
         }
         for (std::size_t k = 0; k < quorum; ++k) {

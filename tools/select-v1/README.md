@@ -3,7 +3,10 @@
 From the LLVM checkout, use Node 22+, LLVM 19 llc, and a C++20 compiler.
 The frontend checkout needs the structured lowerLiveSelectV1 export in
 atto-source.js #1391. The fixture checkout needs the 27-case typed-v1
-manifest in atto-platform-conformance #2461.
+manifest in atto-platform-conformance #2461. The JS checkout supplies 16
+additional handle and width regressions, including the highest legal ordinal.
+The native emitter passes an immutable array of slot numbers to the runtime.
+Only actual endpoints and notification buffers are retained at admission.
 
 ```sh
 node tools/select-v1/test.mjs ../atto-source.js ../atto-platform-conformance/fixtures/select-plans/typed-v1
@@ -30,7 +33,7 @@ This harness retains projection history for the bounded lifetime of main.
 
 The straight-line copy-only frontend accepts buffered channel capacities
 1 through 256 (independent logical bounds on fixed 256-slot rings), groups
-of two or three and 64 outstanding continuations. A put_after delay is
+of 2 through 64 and 64 outstanding continuations. A put_after delay is
 0 through 60000 milliseconds. Admission computes a monotonic deadline.
 Unchanged descriptors and pinned snapshots keep that instant. Disabling
 an arm withdraws the wake without pausing elapsed time. A past deadline
@@ -42,10 +45,23 @@ E_LIVE_SELECT_NO_PRODUCER. Production actor scheduling, external producers,
 unbuffered rendezvous, ownership transfers and normal CLI integration
 remain outside this profile.
 
-The native host API arm_handle(key) returns a token for that activation.
+The frontend recognizes a contextual ArmHandle type. Capture it for an
+existing key, including a disabled arm. Both emitters reject missing keys
+before generating output. Handles are opaque and scoped to one activation.
+
+```atto
+p.put(7, jobs);
+const ArmHandle old = p.arm_handle(7);
+p.edit {
+  p.put(7, replacement);
+  p.remove_arm(old);
+};
+```
+
+Here the removal is a no-op. The replacement remains active.
 remove_arm(token) rejects stale, missing and foreign tokens without editing
 the plan. Pause and unrelated edits preserve identity. Replacement creates
-a new token even for the same channel. These are host APIs only.
+a new token even for the same channel. The host APIs also expose these operations.
 
 Run z3 tools/select-v1/capacity.smt2 for the lock-held ring arithmetic
 model. Expected results are four unsat checks and one sat mutant. The

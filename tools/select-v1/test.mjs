@@ -2,14 +2,15 @@
 import {spawnSync} from 'node:child_process';
 import {mkdtempSync,readFileSync,writeFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {join,resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
 import assert from 'node:assert/strict';
 const [js,dir]=process.argv.slice(2);
 const tmp=mkdtempSync(join(tmpdir(),'atto-select-'));
 const path=n=>join(tmp,n);
 const cxx=process.env.CXX||'g++';
 function run(cmd,args,ok=true){
-  const r=spawnSync(cmd,args,{encoding:'utf8',timeout:120000,maxBuffer:8<<20});
+  const r=spawnSync(cmd,args,{encoding:'utf8',timeout:cmd===cxx && args.includes('-c') ? 600000 : 120000,maxBuffer:8<<20});
   assert.ifError(r.error);
   assert.equal(r.signal,null);
   assert.equal(r.status,ok?0:1,cmd+' '+args.join(' ')+' '+r.stderr);
@@ -73,6 +74,13 @@ try {
   ]) {
     writeFileSync(path('test.atto'),prefix+body+' }');
     guest(path('test.atto'),expected);
+  }
+  const {wideCases}=await import(pathToFileURL(resolve(js,'tests/fixtures/select-source-v2/wide-cases.mjs')));
+  assert.equal(wideCases.length,16);
+  for (const c of wideCases) {
+    writeFileSync(path('wide.atto'),c.source);
+    guest(path('wide.atto'),c);
+    console.log('PASS',c.name);
   }
   console.log('NATIVE_SELECT_GUEST_PASS');
 } finally { rmSync(tmp,{recursive:true,force:true}); }

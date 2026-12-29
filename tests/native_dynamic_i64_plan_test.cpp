@@ -499,7 +499,42 @@ static void arm_handles() {
     need(p.remove_arm(second) && !p.remove_arm(second));
     need(a->try_write(42) && pinned->pump() && pinned->result()->read.value==42);
 }
+static void variable_groups() {
+    std::vector<std::shared_ptr<Channel>> channels;
+    for (unsigned n=1;n<=65;++n) {
+        channels.push_back(channel());
+        Plan p;
+        if (n==1 || n==65) {
+            try { p.put_group(1,channels,1); need(false); } catch(const std::invalid_argument&) {}
+            need(!p.size());
+            continue;
+        }
+        const unsigned q=(n+1)/2;
+        p.put_group(1,channels,q);
+        auto w=p.select_live();
+        for (unsigned i=n-q;i<n;++i) {
+            need(channels[i]->try_write(i));
+            need(w->pump()==(i+1==n));
+        }
+        const auto& r=w->result().value();
+        need(r.count==q);
+        for (unsigned j=0;j<q;++j)
+            need(r.parts[j].index==n-q+j && r.parts[j].value==n-q+j);
+        for (const auto& ch:channels) need(!ch->size() && !ch->pending_readers());
+    }
+    std::array<Channel*,4> src{channels[0].get(),channels[1].get(),channels[0].get(),nullptr};
+    std::array<Channel::NotificationBatch,4> notifications;
+    need(channels[0]->try_write(42));
+    need(Channel::try_read_group_deferred(std::span(src).first(2),1,std::span(notifications).first(2)).values[0]==42);
+    notifications[0].dispatch();
+    for (auto width:{0,1,3,4}) {
+        try { Channel::try_read_group_deferred(std::span(src).first(width),1,std::span(notifications).first(width)); need(false); }
+        catch (const std::invalid_argument&) {}
+    }
+    std::cout<<"VARIABLE_GROUPS_PASS widths=63\n";
+}
 int main() {
+    variable_groups();
     arm_handles();
     logical_capacity(); timer_arms();
     send_arms();

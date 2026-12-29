@@ -41,10 +41,15 @@ function projection(tree) {
 }
 function receive(key,mir,tree) {
   const a=mir.sources;
-  if (a.length>3) throw Error('E_NATIVE_SELECT_WIDTH');
+  if (a.length>64) throw Error('E_NATIVE_SELECT_WIDTH');
   const fn=projection(tree);
   if (mir.mode==='single') op('put',key,a[0],fn);
-  else op('group',key,mir.take,a.length,a[0],a[1],a[2]??0,fn);
+  else {
+    const name='@sources'+id++;
+    functions.push(name+' = private constant ['+a.length+' x i64] ['+
+      a.map(slot=>'i64 '+slot).join(', ')+'], align 8');
+    op('group',key,mir.take,a.length,name,fn);
+  }
 }
 function expr(node) {
   if (typeof node==='string' && /^-?\d+$/.test(node)) return node;
@@ -72,7 +77,7 @@ function edit([kind,slot,key,a,b]) {
   switch (kind) {
     case 'edit': key.forEach(edit); break;
     case 'clear': op(kind); break;
-    case 'remove': case 'disable': case 'enable': op(kind,key); break;
+    case 'remove_arm': case 'remove': case 'disable': case 'enable': op(kind,key); break;
     case 'put': op(kind,key,a,'null'); break;
     case 'send': op(kind,key,a,expr(b)); break;
     case 'after': op(kind,key,a); break;
@@ -87,7 +92,8 @@ for (const node of unit.body) {
     case 'let':
       if (b==='Channel') {
         op('channel',a,c[1]);
-      } else if (b==='SelectPlan') op('plan',a);
+      } else if (b==='ArmHandle') op('handle',a,c[1],c[2]);
+      else if (b==='SelectPlan') op('plan',a);
       else {
         const value=expr(c);
         op('store',a,b==='int' && c[0]==='join'?op('value',value):value);

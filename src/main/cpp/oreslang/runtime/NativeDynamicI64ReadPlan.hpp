@@ -12,6 +12,7 @@
 #include <optional>
 #include <stdexcept>
 #include <vector>
+#include <span>
 #include <variant>
 #include <type_traits>
 
@@ -79,15 +80,16 @@ private:
         virtual void dispatch() = 0;
     };
     // Allocate every notification batch during admission, before any commit.
-    template<std::size_t N> struct Group final : Operation {
-        std::array<Channel*,N> sources{};
-        std::array<typename Channel::NotificationBatch,N> batches{};
+    struct Group final : Operation {
+        std::vector<Channel*> sources;
+        std::vector<typename Channel::NotificationBatch> batches;
         std::size_t quorum;
-        Group(const Sources& list, std::size_t q) : quorum(q) {
-            for (std::size_t j=0;j<N;++j) sources[j]=list[j].get();
+        Group(const Sources& list, std::size_t q) : batches(list.size()), quorum(q) {
+            sources.reserve(list.size());
+            for (const auto& source:list) sources.push_back(source.get());
         }
         Status attempt(Result& out) override {
-            const auto r=Channel::try_read_combination_deferred(sources,quorum,batches);
+            const auto r=Channel::try_read_group_deferred(sources,quorum,batches);
             out.count=r.count;
             for (std::size_t j=0;j<r.count;++j) out.parts[j]={r.indices[j],r.values[j]};
             return r.status;
@@ -428,7 +430,12 @@ public:
     template<std::size_t N>
     void put_combination(Key key, const std::array<std::shared_ptr<Channel>,N>& sources,
                          std::size_t quorum, ReadyPolicyConfig config = {}) {
+        static_assert(N>=2 && N<=64);
         install_group(key,sources,quorum,config,0);
+    }
+
+    void put_group(Key key,std::span<const std::shared_ptr<Channel>> sources,std::size_t quorum) {
+        install_group(key,sources,quorum,{},0);
     }
 
     template<class... T>
@@ -440,12 +447,10 @@ public:
         install_group(key,std::array{inputs.channel_...},quorum,ReadyPolicyConfig{},mask);
     }
 private:
-    template<std::size_t N>
-    void install_group(Key key, const std::array<std::shared_ptr<Channel>,N>& sources,
+    void install_group(Key key, std::span<const std::shared_ptr<Channel>> sources,
                        std::size_t quorum, ReadyPolicyConfig config, std::uint64_t mask) {
-        static_assert(N>=2 && N<=64);
-        if (!quorum || quorum>N) throw std::invalid_argument("invalid quorum");
-        for (std::size_t j=0;j<N;++j) {
+        if (sources.size()<2 || sources.size()>64 || !quorum || quorum>sources.size()) throw std::invalid_argument("invalid quorum");
+        for (std::size_t j=0;j<sources.size();++j) {
             if (!sources[j] || std::find(sources.begin(),sources.begin()+j,sources[j])!=sources.begin()+j)
                 throw std::invalid_argument("distinct select sources required");
         }
@@ -453,7 +458,7 @@ private:
         if (policy->probe(0)==ReadyDecision::invalid) throw std::invalid_argument("invalid read policy");
         replace({key,Sources(sources.begin(),sources.end()),quorum,
             [](const Sources& list, std::size_t q) -> std::unique_ptr<Operation> {
-                return std::make_unique<Group<N>>(list,q);
+                return std::make_unique<Group>(list,q);
             },std::move(policy),mask});
     }
 private:
