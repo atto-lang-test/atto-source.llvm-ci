@@ -330,6 +330,36 @@ async function build(name, source) {
     return { result: spawnSync(attoc, [input, '-o', output], { encoding:'utf8', timeout:30_000 }), output };
 }
 try {
+    // A fieldless method result cannot distinguish a reused singleton from
+    // two live instances. Observe both writes and the order of evaluation.
+    const twoBoxes = `pub define class Box as
+        let int x = 0;
+        pub constructor(int n) { self.x = n; stdio.println(n); }
+        pub answer():int { return self.x; }
+    end
+    fnc mark(int n):int { stdio.println(n+100); return n; }
+    pub fnc main():int {
+        let a=Box::new(mark(40));
+        let b=Box::new(mark(2));
+        return a.answer()-b.answer();
+    }`;
+    const virtual = await build('two-boxes', twoBoxes);
+    const prefix = await build('prefix-boxes', twoBoxes.replaceAll('Box::new', 'new Box'));
+    for (const {result} of [virtual,prefix]) {
+        assert.ifError(result.error);
+        assert.equal(result.status,0,result.stderr);
+    }
+    const classBytes = await readFile(virtual.output);
+    assert.deepEqual(classBytes,await readFile(prefix.output));
+    let trace = '';
+    const instance = new WebAssembly.Instance(new WebAssembly.Module(classBytes),{atto:{
+        print_i64: n => { trace += String(n); },
+        print_newline: () => { trace += '\n'; },
+    }});
+    assert.equal(instance.exports.main(),38n);
+    assert.equal(instance.exports.panic_code.value,0);
+    assert.equal(trace,'140\n40\n102\n2\n');
+    console.log('PASS virtual class argument order and independent storage');
     for (const [name, source, expected, expectedExit = 0n] of positives) {
         const { result, output } = await build(name, source);
         assert.ifError(result.error);
