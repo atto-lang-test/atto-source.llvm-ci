@@ -396,3 +396,53 @@ echo 'pub fnc main(): int { let int byval = 42; return byval; }' > "$tmp/plain.a
 "$compiler" "$tmp/plain.atto" > "$tmp/plain.ll"
 grep -q '@main(' "$tmp/plain.ll"
 echo 'PASS ordinary byval CLI: 12 IR comparisons, 4 silent checks, 19 rejections and contextual identifier'
+
+# Nested integer layout, implicit and explicit loans, and checked composition.
+src=$(dirname "$0")/direct_pair_sum.atto
+emit "$src" > "$tmp/sum.ll"
+"$compiler" "$src" > "$tmp/ordinary.ll"
+cmp "$tmp/sum.ll" "$tmp/ordinary.ll"
+equivalent "$src" "$tmp/sum.ll"
+negative 's/u64 n;/Pointer n;/' E_BYVAL_LAYOUT
+negative 's/u64 n;/Cell n;/' E_BYVAL_LAYOUT
+negative 's/Cell y;/Cell y; u64 z;/' E_BYVAL_LAYOUT
+negative 's/Cell y;/Cell x;/' E_BYVAL_LAYOUT
+negative 's/Cell y;//' E_BYVAL_LAYOUT
+negative 's/p.x.n/p.x/' E_BYVAL_FIELD
+negative 's/p.x.n/p.x.z/' E_BYVAL_FIELD
+negative 's/+ read_y(p)/+ read_y(take! p)/' E_BYVAL_ORIGIN
+negative 's/+ read_y(p)/+ absent(p)/' E_BYVAL_CALLEE
+negative 's/+ read_y(p)/+ p; return p.x.n/' E_BYVAL_ESCAPE
+cat > "$tmp/sum.c" <<'C'
+#include <stdint.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <signal.h>
+typedef uint64_t U;
+typedef struct { U n; } Cell;
+typedef struct { Cell x,y; } Point;
+extern U atto_pair_sum(Point);
+extern U atto_pair_fields(Point);
+extern U atto_pair_relay(Point);
+extern U atto_pair_stack_sum(U,U,U,U,U,Point);
+extern U atto_pair_choose_sum(U,U,U,Point,Point);
+int main(void) {
+    Point p={{UINT64_MAX-9},{9}}, q={{17},{23}};
+    if (atto_pair_sum(p)!=UINT64_MAX || atto_pair_fields(q)!=40 ||
+        atto_pair_relay(q)!=80 || atto_pair_stack_sum(1,2,3,4,5,q)!=40 ||
+        atto_pair_choose_sum(3,4,1,p,q)!=40 ||
+        atto_pair_choose_sum(3,4,4294967297ULL,p,q)!=UINT64_MAX) return 1;
+    pid_t child=fork();
+    if (child<0) return 2;
+    if (!child) { p.y.n=10; (void)atto_pair_sum(p); _exit(3); }
+    int status;
+    return waitpid(child,&status,0)!=child || !WIFSIGNALED(status) || WTERMSIG(status)!=SIGILL;
+}
+C
+ulimit -c 0
+for opt in 0 2; do
+    "$llc" -O"$opt" "$tmp/sum.ll" -filetype=obj -relocation-model=pic -o "$tmp/sum.o"
+    "${CC:-cc}" -O"$opt" -fno-lto "$tmp/sum.c" "$tmp/sum.o" -o "$tmp/sum"
+    "$tmp/sum"
+done
+echo 'PASS nested Pair: 12 native results, 2 checked overflow traps, 10 rejects'
