@@ -372,9 +372,11 @@ done
 ordinary_reject() {
     status=0
     "$compiler" "$@" > "$tmp/rejected.ll" 2> "$tmp/rejected.err" || status=$?
-    test "$status" -ne 0
-    test ! -s "$tmp/rejected.ll"
-    test -s "$tmp/rejected.err"
+    if [ "$status" -eq 0 ] || [ -s "$tmp/rejected.ll" ] || [ ! -s "$tmp/rejected.err" ]; then
+        echo "Unexpected ordinary result: $* status=$status" >&2
+        cat "$tmp/rejected.err" >&2
+        exit 1
+    fi
 }
 src=$(dirname "$0")/direct_pair_conditional.atto
 for option in --target=wasm32 --target=aarch64-unknown-linux-gnu --strict-aot --tree-shake; do
@@ -389,7 +391,7 @@ done
 cp "$src" "$tmp/illegal.atto"
 echo 'fnc escape(byval Point p): u64 { return p; }' >> "$tmp/illegal.atto"
 ordinary_reject "$tmp/illegal.atto"
-grep -q E_BYVAL "$tmp/rejected.err"
+grep -q E_BYVAL_ESCAPE "$tmp/rejected.err" || { cat "$tmp/rejected.err" >&2; exit 1; }
 echo 'pub fnc main(): int { let int byval = 42; return byval; }' > "$tmp/plain.atto"
 "$compiler" "$tmp/plain.atto" > "$tmp/plain.ll"
 grep -q '@main(' "$tmp/plain.ll"

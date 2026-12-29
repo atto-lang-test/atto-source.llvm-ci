@@ -1385,6 +1385,7 @@ public:
                 args+=target.stack()?"ptr byval(%Pair) align 8 %p":"i64 %x, i64 %y";
                 ir+=" %result = call i64 @atto_pair_"+source+"("+args+")\n ret i64 %result\n";
             } else if (source==root) {
+                if (token_.text==";") fail("E_BYVAL_ESCAPE: expected field, cannot return incoming pair");
                 require(".");
                 const auto field=name();
                 if (field!=first && field!=second) fail("E_BYVAL_FIELD: unknown member");
