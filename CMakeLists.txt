@@ -2398,6 +2398,18 @@ if(BUILD_TESTING)
             COMMAND "${CMAKE_COMMAND}" -E false)
     endif()
 
+
+    # Host-only native std/error nominal value substrate. No guest lowering.
+    add_executable(oreslang-native-core-error-test
+        tests/native_core_error_test.cpp)
+    target_include_directories(oreslang-native-core-error-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(oreslang-native-core-error-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+    add_test(NAME native_core_error_catalog_and_ancestry_host_only
+        COMMAND oreslang-native-core-error-test)
+    set_tests_properties(native_core_error_catalog_and_ancestry_host_only
+        PROPERTIES TIMEOUT 20)
     # HOST-ONLY closed Result<void,ArrayError> nominal/tag and exhaustive
     # pattern proof. This is not guest source Result/match lowering.
     add_executable(oreslang-native-array-result-contract-test
@@ -2807,6 +2819,19 @@ if(BUILD_TESTING)
             --compiler "$<TARGET_FILE:oreslang-llvmc>"
             --clang "${ORE_SOURCE_I64_CLANG}")
     set_tests_properties(native_tree_shaking_direct_calls PROPERTIES TIMEOUT 120)
+
+    add_test(NAME native_core_error_catalog_manifest_sync
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_core_error_catalog_sync.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/contracts/v1/error-catalog.json"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/oreslang/runtime/NativeCoreError.hpp")
+    set_tests_properties(native_core_error_catalog_manifest_sync
+        PROPERTIES TIMEOUT 20)
+    add_test(NAME native_core_error_catalog_manifest_adversarial
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_core_error_catalog_sync.py")
+    set_tests_properties(native_core_error_catalog_manifest_adversarial
+        PROPERTIES TIMEOUT 20)
     # Self-test for a measurement-only compile benchmark. No performance
     # threshold is asserted in CI: runner timing is not reproducible.
     add_test(NAME native_compile_benchmark_harness_selftest
