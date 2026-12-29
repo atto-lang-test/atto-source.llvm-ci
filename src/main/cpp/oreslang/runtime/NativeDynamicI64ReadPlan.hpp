@@ -45,6 +45,7 @@ public:
         std::size_t index;
         std::uint64_t version;
         typename Channel::ReadResult read{};
+        std::optional<typename Channel::WriteStatus> write{};
         std::size_t count = 0;
         std::array<Part,64> parts{};
         std::uint64_t bool_mask = 0;
@@ -107,6 +108,7 @@ private:
         std::shared_ptr<Policy> policy{};
         std::uint64_t bool_mask = 0;
         bool paused = false;
+        std::optional<std::int64_t> send{};
     };
     static bool impossible(const Arm& arm) {
         std::size_t possible=0;
@@ -133,7 +135,7 @@ private:
     };
     struct Frame {
         std::shared_ptr<Generation> generation;
-        struct Physical { Channel* source; std::shared_ptr<Binding> binding; };
+        struct Physical { Channel* source; bool writing; std::shared_ptr<Binding> binding; };
         std::vector<Physical> physical;
         std::array<std::size_t,MaxArms> offsets{};
         std::array<bool,MaxArms> disabled{};
@@ -184,7 +186,8 @@ public:
                     if (frame_) {
                         const auto& old=frame_->physical;
                         for (std::size_t j=0; j<old.size(); ++j) {
-                            if (!taken[j] && old[j].binding && old[j].source==source.get()) {
+                            if (!taken[j] && old[j].binding && old[j].source==source.get() &&
+                                old[j].writing==arm.send.has_value()) {
                                 taken[j]=true;
                                 binding=old[j].binding;
                                 break;
@@ -193,12 +196,13 @@ public:
                     }
                     if (!binding) {
                         binding=std::make_shared<Binding>();
-                        binding->sub=source->subscribe_readable_advisory(
-                            [signal=binding->signal](const auto&) noexcept {
-                                signal->store(true,std::memory_order_release);
-                            });
+                        auto wake=[signal=binding->signal](const auto&) noexcept {
+                            signal->store(true,std::memory_order_release);
+                        };
+                        binding->sub=arm.send ? source->subscribe_writable_advisory(wake)
+                                              : source->subscribe_readable_advisory(wake);
                     }
-                    next->physical.push_back({source.get(),std::move(binding)});
+                    next->physical.push_back({source.get(),arm.send.has_value(),std::move(binding)});
                 }
                 auto& reg=next->registrations[i];
                 reg=next->arbiter.register_case(i);
@@ -282,6 +286,12 @@ public:
                         return status==Status::Value;
                     }
                     const auto& sub=f.physical[f.offsets[i]].binding->sub;
+                    if (a.send) {
+                        typename Channel::WriteStatus status;
+                        if (!a.sources.front()->try_commit_write(sub,*a.send,status,batch)) return false;
+                        out.write=status;
+                        return true;
+                    }
                     return a.sources.front()->try_commit_read(sub,out.read,batch);
                 })) continue;
                 out.bool_mask=a.bool_mask;
@@ -377,6 +387,13 @@ public:
     void put(Key key, std::shared_ptr<Channel> source) {
         if (!source) throw std::invalid_argument("null select source");
         replace({key,{std::move(source)}});
+    }
+    // Capture a copy. Only the winning reservation mutates the queue.
+    void put_write(Key key, std::shared_ptr<Channel> source, std::int64_t value) {
+        if (!source) throw std::invalid_argument("null select source");
+        Arm arm{key,{std::move(source)}};
+        arm.send=value;
+        replace(std::move(arm));
     }
     // ANY = 1, ALL = N. Intermediate quorums select exactly q inputs.
     template<std::size_t N>

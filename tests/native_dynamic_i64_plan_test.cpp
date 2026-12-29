@@ -379,7 +379,52 @@ static void atomic_edits() {
     need(mid->size()==1 && old->try_write(7) && snapshot->pump());
     need(snapshot->result()->version==1 && !old->pending_readers());
 }
+static void send_arms() {
+    using W=Channel::WriteStatus;
+    Plan p;
+    auto a=channel(), stop=channel();
+    p.put(1,a);
+    auto live=p.select_live(), pinned=p.select();
+    p.put_write(1,a,0);
+    need(live->result().value().write==W::Written && pinned->pump());
+    need(pinned->result()->read.value==0 && !pinned->result()->write);
+    need(a->try_write(1) && a->try_write(2));
+    auto w=p.select_live();
+    need(a->pending_writers()==1 && !w->pump());
+    p.edit([&](Plan& d){ d.put_write(1,a,42); d.put(2,stop); });
+    need(a->try_read_result().value==1 && w->notified() && w->pump());
+    need(w->result()->write==W::Written && a->try_read_result().value==2);
+    need(a->try_read_result().value==42 && !a->pending_writers());
+    need(a->try_write(3) && a->try_write(4));
+    auto loser=p.select_live();
+    need(stop->try_write(1) && loser->pump() && loser->result()->key==2);
+    need(!a->pending_writers() && a->size()==2);
+    auto cancelled=p.select_live();
+    need(cancelled->cancel() && !a->pending_writers());
+    auto closed=p.select_live();
+    need(a->close() && closed->notified() && closed->pump());
+    need(closed->result()->write==W::Closed && a->size()==2 && !a->pending_writers());
+    for (int n=0;n<128;++n) {
+        Plan q;
+        auto b=channel();
+        need(b->try_write(1) && b->try_write(2));
+        q.put_write(1,b,42);
+        auto wait=q.select_live();
+        std::barrier gate(2);
+        std::thread reader([&]{gate.arrive_and_wait(); need(b->try_read_result().value==1);});
+        gate.arrive_and_wait();
+        if (n%2) need(wait->cancel());
+        else wait->pump();
+        reader.join();
+        if (wait->pending()) need(wait->notified() && wait->pump());
+        need(b->try_read_result().value==2 && b->size()==(n%2?0u:1u));
+        if (!(n%2)) need(b->try_read_result().value==42);
+        need(!b->pending_writers());
+    }
+    std::cout<<"SEND_SELECT_PASS races=128\n";
+}
 int main() {
+    send_arms();
     atomic_edits();
     paused_groups();
     typed_groups();

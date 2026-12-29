@@ -221,6 +221,11 @@ public:
         return subscribe(WaitKind::Write, std::forward<Callback>(callback));
     }
 
+    template <class Callback>
+    Subscription subscribe_writable_advisory(Callback&& callback) {
+        return subscribe(WaitKind::Write, std::forward<Callback>(callback), true);
+    }
+
     bool close() {
         NotificationBatch readers;
         NotificationBatch writers;

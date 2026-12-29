@@ -126,7 +126,8 @@ typedef enum {
     ORES_NATIVE_SEND_TERMINATED = 2,
     ORES_NATIVE_SEND_MAILBOX_FULL = 3,
     ORES_NATIVE_SEND_RESOURCE_EXHAUSTED = 4,
-    ORES_NATIVE_SEND_TRANSPORT_UNAVAILABLE = 5
+    ORES_NATIVE_SEND_TRANSPORT_UNAVAILABLE = 5,
+    ORES_NATIVE_SEND_UNHEALTHY = 6
 } OresNativeSendStatus;
 OresNativeSendStatus ores_native_actor_scheduler_try_send(
     OresNativeActorScheduler* scheduler, OresNativeActorRef actor, uint64_t payload);
@@ -298,7 +299,7 @@ typedef struct {
     void* ctx;
     OresNativeSchedulerLockProtocol lock_protocol;
     /* Optional paired callbacks. on_task runs only for an admitted live
-     * actor Task; on_task_cancel handles an admitted Task after STOP.
+     * actor Task; on_task_cancel handles admitted Tasks after STOP or PANIC.
      * Both run under the exact actor's single-writer physical carrier claim.
      * Pairing is mandatory: silently dropping cleanup after STOP is unsafe. */
     OresNativeActorTaskFn on_task;
@@ -341,6 +342,9 @@ int ores_native_actor_scheduler_bind_supervisor(
  * delivery/ack even under a saturated USER mailbox. No manual retry is
  * required for an already-admitted terminal receipt. Duplicates, stale,
  * foreign, unbound and wrong-parent refs are rejected. Trusted host ABI.
+ * Valid bound PANIC closes new child DATA even if CONTROL delivery cannot
+ * be reserved. Queued DATA is abandoned with terminal accounting.
+ * Already claimed turns retain their settlement obligations.
  */
 /* Reserve the exact future delivery credit BEFORE registering a bounded
  * pending mailbox producer. All worker pthreads are made serviceable during
@@ -353,6 +357,12 @@ int ores_native_actor_scheduler_bind_supervisor(
  * handoff and cancellation. Only live SAME-SCHEDULER target incarnations
  * are admitted: a foreign-scheduler target requires a distinct verified
  * cross-scheduler bridge protocol and is currently rejected at RESERVE.
+ * A bound PANIC blocks new reservations and transfers in either role.
+ * Scheduler-owned waits are detached. External owners must still cancel
+ * reserved tickets or settle transferred tickets. A late publication
+ * reports PRODUCER_RETIRED or cancels delivery for a fenced target.
+ * A READY producer wake not yet claimed at panic settles without guest
+ * dispatch. Retained frames require trusted cleanup or remain quarantined.
  * TRANSFER revalidates the exact local target incarnation so STOP cannot
  * become a false admission; a stopped/stale target and retired ticket fail
  * closed. Wake mutation APIs fail closed for schedulers without wake support.
