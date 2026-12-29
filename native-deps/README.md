@@ -1,7 +1,10 @@
 # Native scalar AOT preview for Linux
 
-This is a standalone LLVM emitter using the checked JS scalar frontend.
-It does not change the standard C++ compiler or enable general FFI.
+The C++ compiler has an opt-in Linux entry point. Run
+`oreslang-llvmc --native-dep-v1 regular PACKAGE SYMBOL SHA256 FILE.atto`
+to emit LLVM IR. This closed profile accepts ASCII source up to 256 KiB
+and rejects extra arguments, symlinks and tenant builds. The JS reference
+accepts UTF-8, so the differential corpus uses their common ASCII subset.
 The frontend resolves one native import, two i64 literals and a single
 return call. The emitter embeds the approved package, export, image digest
 and checked operands in LLVM IR. The linked launcher rechecks the host's
@@ -9,7 +12,7 @@ grant and replaces itself with the package manager. That manager revalidates
 the local graph before starting the sealed helper. The process prints the
 i64 result on success and returns a separate status code.
 
-Use Node 22+, LLVM 19 llc, a C compiler and the following checkouts.
+Use Node 22+, LLVM 19 llc, C and C++17 compilers and the following checkouts.
 
 - atto-source.js PR 1387 with lowerNativeMain and native-host.node.mjs
 - atto-package.rs PR 6 built with cargo build --locked --release
@@ -30,3 +33,8 @@ snapshot, helper, system libraries and store under host control. Tenant VMs
 must never receive executable access. AOT execution is a blocking process
 replacement for a standalone main. There is no actor scheduler integration,
 general shared-library sandbox, or compiler ownership proof for C internals.
+
+check.sh builds the same C++ entry point in isolation and compares its IR
+byte for byte with the JS emitter before assembling the C++ output. Set
+ATTO_LLVM_DRIVER to the built compiler to exercise the full executable.
+The isolated test does not establish a full compiler build.

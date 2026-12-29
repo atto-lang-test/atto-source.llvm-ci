@@ -1,13 +1,13 @@
 // Closed scalar guest profile. The frontend path is trusted build configuration.
-import {readFileSync} from 'node:fs';
+import {readSource} from './read-source.mjs';
 import {pathToFileURL} from 'node:url';
-import {TextDecoder} from 'node:util';
 
+if (process.argv.length !== 8) throw new Error('E_NATIVE_ARGUMENTS');
 const [frontend, file, profile, pkg, symbol, digest] = process.argv.slice(2);
 if (profile !== 'regular') throw new Error('E_NATIVE_DENIED');
 if (!/^[0-9a-f]{64}$/.test(digest ?? '')) throw new Error('E_NATIVE_DIGEST');
+const source = readSource(file);
 const {lowerNativeMain} = await import(pathToFileURL(frontend));
-const source = new TextDecoder('utf8',{fatal:true}).decode(readFileSync(file));
 const call = lowerNativeMain(source,{profile,package:pkg,symbol,signature:'i64,i64->i64'});
 if (call.package !== pkg || call.symbol !== symbol || call.signature !== 'i64,i64->i64' ||
     ![pkg,symbol].every(s => /^[a-z_][a-z_0-9]{0,62}$/.test(s)) ||
