@@ -5626,6 +5626,12 @@ private:
             do {
                 if (token_.text == "@")
                     fail("native @Default parameter annotation requires checked literal, Option and ownership ABI lowering");
+                // 'structural' and 'tuple' stay ordinary names in a name slot.
+                if (token_.text == "structural" &&
+                        (peek_next().text == "(" || peek_next().text == "tuple"))
+                    fail("native structural positional tuple requires verified readonly-width and nonescape lowering");
+                if (token_.text == "(" || (token_.text == "tuple" && peek_next().text == "("))
+                    fail("native positional tuple parameter requires verified readonly-slot and optional-tail lowering");
                 Parameter parameter;
                 bool name_first = false;
                 if (token_.kind == Kind::Identifier) {
@@ -5711,6 +5717,9 @@ private:
         if (prefix_result && (token_.text == ":" || token_.text == "->"))
             fail("E_RETURN_ANNOTATION: native duplicate callable return annotation");
         if (arrow_return_type) require("->");
+        if (!prefix_result && (token_.text == "tuple" || token_.text == "structural") &&
+                (peek_next().text == "(" || peek_next().text == "tuple"))
+            fail("native positional tuple return requires verified tuple ABI lowering");
         if (!prefix_result) {
         value.returns_void = accept("void");
         if (!value.returns_void) {
