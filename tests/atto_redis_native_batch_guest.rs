@@ -7,12 +7,13 @@ use std::process::{Command, Output};
 
 const COMMANDS: [i64; 3] = [1353, 3435, 2343];
 const RESPONSES: [i64; 3] = [107207401207, 207301200401, 109209301200];
-const RUNTIME: [&str; 9] = [
+const RUNTIME: [&str; 10] = [
     "ActorOwnedI64Heap.c",
     "NativeActorScheduler.c",
     "NativeOresVM.c",
     "NativeActorFuture.c",
     "SourceActorBootstrap.c",
+    "NativeActorLogicalFramesV1.c",
     "NativeExecutionContextStore.c",
     "NativeContinuationStore.c",
     "NativeAwaitTraceBridge.c",
