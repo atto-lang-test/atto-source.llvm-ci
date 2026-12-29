@@ -1,16 +1,10 @@
-
-// Portable scalar guest target (legacy on Some(item) compiler compatibility syntax). Failure is a nonzero case number, success 42.
+// Check presence separately so None cannot satisfy an expected zero.
 fnc time_expect_some(Option<int> value, int expected) -> bool {
-  return match value over
-    on Some(item) -> { return item eq expected; }
-    on None -> { return false; }
-  end;
+  if value.is_none() do return false; fi
+  return value.unwrap_or(0) eq expected;
 }
 fnc time_expect_none(Option<int> value) -> bool {
-  return match value over
-    on Some(item) -> { return false; }
-    on None -> { return true; }
-  end;
+  return value.is_none();
 }
 pub fnc main() -> int {
   if (regular_extent_valid(0, 1, 0) eq true) eq false do return 1; fi

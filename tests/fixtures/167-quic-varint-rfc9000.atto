@@ -81,7 +81,9 @@ pub fnc quic_varint_can_read(int first, int available_bytes): bool {
   return width <= available_bytes;
 }
 
-pub fnc main(): int {
+// Keep each width group under the 128-branch limit. Map failures to
+// small exit codes so case 298 cannot alias success (42) on Unix.
+fnc check_width_1(): int {
   if quic_varint_width(0) != 1 do return 100; fi
   if quic_varint_width(1) != 1 do return 101; fi
   if quic_varint_width(2) != 1 do return 102; fi
@@ -146,6 +148,10 @@ pub fnc main(): int {
   if quic_varint_width(61) != 1 do return 161; fi
   if quic_varint_width(62) != 1 do return 162; fi
   if quic_varint_width(63) != 1 do return 163; fi
+  return 0;
+}
+
+fnc check_width_2(): int {
   if quic_varint_width(64) != 2 do return 164; fi
   if quic_varint_width(65) != 2 do return 165; fi
   if quic_varint_width(66) != 2 do return 166; fi
@@ -210,6 +216,10 @@ pub fnc main(): int {
   if quic_varint_width(125) != 2 do return 225; fi
   if quic_varint_width(126) != 2 do return 226; fi
   if quic_varint_width(127) != 2 do return 227; fi
+  return 0;
+}
+
+fnc check_width_4(): int {
   if quic_varint_width(128) != 4 do return 228; fi
   if quic_varint_width(129) != 4 do return 229; fi
   if quic_varint_width(130) != 4 do return 230; fi
@@ -274,6 +284,10 @@ pub fnc main(): int {
   if quic_varint_width(189) != 4 do return 289; fi
   if quic_varint_width(190) != 4 do return 290; fi
   if quic_varint_width(191) != 4 do return 291; fi
+  return 0;
+}
+
+fnc check_width_8(): int {
   if quic_varint_width(192) != 8 do return 292; fi
   if quic_varint_width(193) != 8 do return 293; fi
   if quic_varint_width(194) != 8 do return 294; fi
@@ -338,6 +352,18 @@ pub fnc main(): int {
   if quic_varint_width(253) != 8 do return 353; fi
   if quic_varint_width(254) != 8 do return 354; fi
   if quic_varint_width(255) != 8 do return 355; fi
+  return 0;
+}
+
+pub fnc main(): int {
+  let int result0 = check_width_1();
+  if result0 != 0 do return 1; fi
+  let int result1 = check_width_2();
+  if result1 != 0 do return 2; fi
+  let int result2 = check_width_4();
+  if result2 != 0 do return 3; fi
+  let int result3 = check_width_8();
+  if result3 != 0 do return 4; fi
   if quic_varint_min_width(-1) != 0 do return 356; fi
   if quic_varint_min_width(256) != 2 do return 357; fi
   if quic_varint_min_width(999) != 2 do return 358; fi

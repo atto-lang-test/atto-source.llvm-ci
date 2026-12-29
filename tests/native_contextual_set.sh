@@ -43,7 +43,8 @@ reject mismatch 'pub fnc main(): int { let int q = 1; set q = true; return 42; }
 reject chain 'pub fnc main(): int { let int q = 1; let int r = 2; set q = r = 3; return 42; }'
 reject branchimmutable 'pub fnc main(): int { const q = 1; if true do set q = 2; fi return 42; }'
 reject branchunknown 'pub fnc main(): int { if true do set q = 2; fi return 42; }'
-reject move 'pub fnc main(): int { let int q = 1; set q <- 2; return 42; }'
-test "$positive" = 10
+run_positive literal 'pub fnc main(): int { let int q = 1; set q <- 42; return q; }'
+reject move 'pub fnc main(): int { let int q = 1; let int r = 2; set q <- r; return 42; }'
+test "$positive" = 12
 test "$negative" = 7
 echo "NATIVE_CONTEXTUAL_SET_PASS native=$positive no_ir_negatives=$negative"
