@@ -12693,4 +12693,44 @@ if(BUILD_TESTING)
         COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_structural_tuple_v2_gate.py")
     set_tests_properties(native_structural_tuple_v2_harness_selftest PROPERTIES TIMEOUT 90)
+
+endif()
+
+# Host-only DOP f32 region + typed i64 graph integration. This is not
+# source-level `cpu {}` lowering, an actor-carrier worker, or GPU execution.
+if(BUILD_TESTING)
+  find_package(Threads REQUIRED)
+  foreach(graph_test execution_graph_v1_test execution_graph_v1_admission_security_test)
+    add_executable(${graph_test} "tests/${graph_test}.cpp")
+    target_include_directories(${graph_test} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(${graph_test} PRIVATE
+      $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+    target_link_libraries(${graph_test} PRIVATE Threads::Threads)
+    add_test(NAME ${graph_test} COMMAND ${graph_test})
+    set_tests_properties(${graph_test} PROPERTIES TIMEOUT 25)
+  endforeach()
+  add_executable(oreslang-dop-owned-graph-bridge-test tests/dop_graph_cpu_integration_v1_test.cpp)
+  target_include_directories(oreslang-dop-owned-graph-bridge-test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+  target_compile_options(oreslang-dop-owned-graph-bridge-test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+  target_link_libraries(oreslang-dop-owned-graph-bridge-test PRIVATE Threads::Threads)
+  add_test(NAME dop_owned_f32_cpu_host_i64_graph_bridge
+    COMMAND oreslang-dop-owned-graph-bridge-test)
+  set_tests_properties(dop_owned_f32_cpu_host_i64_graph_bridge PROPERTIES TIMEOUT 25)
+endif()
+
+# Real frontend refusal gate: unsupported guest cpu/gpu/nb syntax must not
+# emit any native IR. Source-free classifier tests are recorded separately.
+if(BUILD_TESTING)
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_test(NAME cpu_gpu_nb_source_fail_closed
+    COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpu_gpu_nb_admission.py"
+      --compiler "$<TARGET_FILE:oreslang-llvmc>")
+  set_tests_properties(cpu_gpu_nb_source_fail_closed PROPERTIES TIMEOUT 150)
+  add_test(NAME cpu_gpu_nb_diagnostic_refusal_classifier
+    COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cpu_gpu_nb_admission.py")
+  set_tests_properties(cpu_gpu_nb_diagnostic_refusal_classifier PROPERTIES TIMEOUT 15)
 endif()

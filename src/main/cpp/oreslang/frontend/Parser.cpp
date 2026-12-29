@@ -13712,6 +13712,15 @@ private:
                 "typed unwind, defer/finally, recover and supervisor lowering required"
                 " at byte " + std::to_string(token_.offset));
         }
+        if (token_.text == "nb") {
+            Lexer lookahead = lexer_;
+            const Token next = lookahead.next();
+            if (next.text == "cpu" || next.text == "gpu")
+                throw std::runtime_error(
+                    "native nb execution-region graph lowering unsupported: "
+                    "async suspension, ownership and nonparking actor continuations "
+                    "required at byte " + std::to_string(token_.offset));
+        }
         // Syntactic admission is a safety boundary: rejecting actor/channel
         // keywords also means no unverified borrowed reference can enter a
         // suspended/native execution frame or deferred callback.
