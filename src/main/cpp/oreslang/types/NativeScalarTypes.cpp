@@ -210,7 +210,7 @@ void validate_native_scalar_types(const Program& program) {
                 require(right, scalar(false), e.offset, "arithmetic requires int");
                 return scalar(false);
             }
-            case E::Subtract: case E::Multiply: case E::Divide: case E::Remainder: case E::Modulo: case E::BitAnd:
+            case E::Subtract: case E::Multiply: case E::Divide: case E::Remainder: case E::Modulo: case E::BitAnd: case E::BitOr:
             case E::ShiftLeft: case E::ShiftRight: case E::ShiftUnsignedRight:
                 require(expression(*e.left, locals), scalar(false), e.offset, "arithmetic requires int");
                 require(expression(*e.right, locals), scalar(false), e.offset, "arithmetic requires int");
