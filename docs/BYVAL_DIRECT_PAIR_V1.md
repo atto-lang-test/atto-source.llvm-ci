@@ -1,0 +1,60 @@
+# Direct and automatic Pair arguments on SysV AMD64
+
+The experimental LLVM profile accepts a single declared struct with two
+`u64` fields and read-only, synchronous functions. It targets
+`x86_64-unknown-linux-gnu` only. Ordinary compilation is unchanged by this
+optimization.
+
+Within this profile, `Point p` and `borrow! Point p` request read loans.
+The compiler can carry both field values directly because the complete
+layout is known, values have no identity or cleanup, and admitted bodies
+cannot retain an address. `byval Point p` requires direct placement.
+All three produce the same machine interface here. Do not infer this
+equivalence for other layouts or ABIs.
+
+## Reproduce the comparison
+
+From the repository root with a built compiler and LLVM 17 or later, set
+`COMPILER` to the path of `oreslang-llvmc` and run the following commands.
+
+```sh
+set -eu
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+source_file=tests/direct_pair_conditional.atto
+sed 's/byval Point/Point/g' "$source_file" > "$work/implicit.atto"
+sed 's/byval Point/borrow! Point/g' "$source_file" > "$work/explicit.atto"
+emit() {
+    "$COMPILER" --experimental-byval-ir-v1 x86_64-unknown-linux-gnu "$1"
+}
+emit "$source_file" > "$work/direct.ll"
+emit "$work/implicit.atto" > "$work/implicit.ll"
+emit "$work/explicit.atto" > "$work/explicit.ll"
+cmp "$work/direct.ll" "$work/implicit.ll"
+cmp "$work/direct.ll" "$work/explicit.ll"
+llc -O2 "$work/direct.ll" -o -
+sh tests/direct_pair_native.sh "$COMPILER" "$(command -v llc)"
+```
+
+In the [conditional example](../tests/direct_pair_conditional.atto),
+`choose_x` returns the second point's x coordinate only when the entire
+64-bit flag equals one. Both inputs remain unchanged. The test uses
+1 and 4294967297 to detect unintended truncation.
+
+## Limits and regression checks
+
+- Zero to nine leading scalar arguments may precede one or two pairs.
+  The first pair fits in registers through four preceding scalars. Both
+  pairs fit through two. Otherwise an entire pair goes in argument stack
+  slots. The LLVM stack-copy attribute alone does not prove placement.
+- Only the first pair can be rebound, at most once at entry, to the
+  second pair. A pure scalar equality guard is permitted. Imperative
+  blocks use `if ... do ... fi`.
+- Calls may forward one selected pair to an earlier function with one
+  final pair. A two-pair entry point may be called by the C peer.
+  The profile excludes general expressions, field mutation, ownership
+  transfer, escaping references, methods and separate Atto modules.
+- The native test compares complete IR across 25 generated or checked-in
+  modules with two alternative loan spellings each. It validates ABI
+  behavior against an independent C caller at O0 and O2. Identical IR
+  establishes equivalence within the profile, not a performance gain.

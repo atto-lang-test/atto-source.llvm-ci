@@ -7,6 +7,17 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cd_target=x86_64-unknown-linux-gnu
 emit() { "$compiler" --experimental-byval-ir-v1 "$cd_target" "$1"; }
+# Only rewrite type-position markers in generated fixtures. Labels, call
+# arguments and rebind must stay unchanged. Compare complete modules.
+equivalent() {
+    for mode in implicit explicit; do
+        if [ "$mode" = implicit ]; then borrow=''; else borrow='borrow! '; fi
+        sed -E "s/byval (borrow! )?(Point|Pair) /${borrow}\2 /g" "$1" > "$tmp/auto.atto"
+        if cmp -s "$1" "$tmp/auto.atto"; then exit 1; fi
+        emit "$tmp/auto.atto" > "$tmp/auto.ll"
+        cmp "$2" "$tmp/auto.ll"
+    done
+}
 negative() {
     sed "$1" "$src" > "$tmp/bad.atto"
     status=0
@@ -18,6 +29,7 @@ negative() {
     fi
 }
 emit "$src" > "$tmp/read.ll"
+equivalent "$src" "$tmp/read.ll"
 grep -Fq '@atto_pair_read_x(i64 %x, i64 %y)' "$tmp/read.ll"
 grep -Fq 'ptr byval(%Pair) align 8 %p' "$tmp/read.ll"
 sed 's/rebind byval borrow!/byval/' "$src" > "$tmp/plain.atto"
@@ -37,7 +49,7 @@ negative 's/u64 b,/u64 a,/' E_BYVAL_PREFIX
 negative 's/read_y/read_x/' E_BYVAL_SYMBOL
 negative 's/return p.y/return "p".y/' E_BYVAL_TOKEN
 negative 's/u64 e,/u64 e, u64 f, u64 g, u64 h, u64 i, u64 j,/' E_BYVAL_PREFIX
-negative 's/byval Point/byref Point/' "expected 'byval'"
+negative 's/byval Point/byref Point/' E_BYVAL_MODE
 cat > "$tmp/peer.c" <<'C'
 #include <stdint.h>
 #include <stddef.h>
@@ -82,6 +94,7 @@ for n in 0 1 2 3 4 5 6 7 8 9; do
 done
 echo 'return 0;}' >> "$tmp/grid.c"
 emit "$tmp/grid.atto" > "$tmp/grid.ll"
+equivalent "$tmp/grid.atto" "$tmp/grid.ll"
 [ "$(grep -c '^define i64 @atto_pair_' "$tmp/grid.ll")" = 20 ]
 [ "$(grep -c 'ptr byval(%Pair)' "$tmp/grid.ll")" = 10 ]
 for opt in 0 2; do
@@ -97,6 +110,7 @@ echo 'PASS direct pair: 15 rejects, equivalent IR, 1064 native calls'
 # verify scalar argument order independently of aggregate placement.
 src=$(dirname "$0")/direct_pair_forward.atto
 emit "$src" > "$tmp/forward.ll"
+equivalent "$src" "$tmp/forward.ll"
 negative 's/read_x(borrow!/missing(borrow!/' E_BYVAL_CALLEE
 negative 's/return read_x(borrow! q)/return stacked(1,2,3,4,5,q)/' E_BYVAL_CALLEE
 negative 's/borrow! q/borrow ! q/' E_BYVAL_BORROW
@@ -149,6 +163,7 @@ ATTO
         done
         echo 'return 0;}' >> "$tmp/pass.c"
         emit "$tmp/pass.atto" > "$tmp/pass.ll"
+        equivalent "$tmp/pass.atto" "$tmp/pass.ll"
         [ "$(grep -c 'call i64 @atto_pair_get' "$tmp/pass.ll")" = 10 ]
         for opt in 0 2; do
             "$llc" -O"$opt" "$tmp/pass.ll" -filetype=obj -relocation-model=pic -o "$tmp/pass.o"
@@ -198,6 +213,7 @@ for i in 0 1 2 3 4 5 6 7 8 9; do
 done
 echo 'return p.x!=4 || p.y!=9 || q.x!=0xabcdef1234567890ULL || q.y!=0xfedcba9876543210ULL; }' >> "$tmp/rebind.c"
 emit "$tmp/rebind.atto" > "$tmp/rebind.ll"
+equivalent "$tmp/rebind.atto" "$tmp/rebind.ll"
 if grep -Eq '(^|[[:space:]])(store|alloca)([[:space:]]|$)' "$tmp/rebind.ll"; then exit 1; fi
 for opt in 0 2; do
     "$llc" -O"$opt" "$tmp/rebind.ll" -filetype=obj -relocation-model=pic -o "$tmp/rebind.o"
@@ -246,6 +262,7 @@ C
 done
 echo 'return p.x!=4 || p.y!=9 || q.x!=0xabcdef1234567890ULL || q.y!=0xfedcba9876543210ULL; }' >> "$tmp/choose.c"
 emit "$tmp/choose.atto" > "$tmp/choose.ll"
+equivalent "$tmp/choose.atto" "$tmp/choose.ll"
 [ "$(grep -c 'icmp eq i64' "$tmp/choose.ll")" = 19 ]
 if grep -Eq '(^|[[:space:]])(store|alloca)([[:space:]]|$)' "$tmp/choose.ll"; then exit 1; fi
 for opt in 0 2; do
@@ -254,3 +271,27 @@ for opt in 0 2; do
     "$tmp/choose"
 done
 echo 'PASS conditional rebind: 9 rejects, 76 native checks, no stores or allocas'
+# Check contextual use, mixed edges and the default loan's access ceiling.
+src=$(dirname "$0")/direct_pair_native.atto
+negative 's/byval Point p/mut Point p/' E_BYVAL_MODE
+negative 's/byval Point p/borrow! mut Point p/' E_BYVAL_MODE
+negative 's/byval Point p/take! Point p/' E_BYVAL_MODE
+negative 's/byval Point p/share! Point p/' E_BYVAL_MODE
+negative 's/byval Point p/copy! Point p/' E_BYVAL_MODE
+negative 's/byval Point p/Point p/;s/return p.x/set p.x += 1; return p.x/' E_BYVAL_ACCESS
+negative 's/byval Point p/Point p/;s/return p.x/set p <- p; return p.x/' E_BYVAL_FIXED
+src=$(dirname "$0")/direct_pair_conditional.atto
+sed 's/byval Point p/Point p/g' "$src" > "$tmp/mixed.atto"
+emit "$src" > "$tmp/strict.ll"
+emit "$tmp/mixed.atto" > "$tmp/mixed.ll"
+cmp "$tmp/strict.ll" "$tmp/mixed.ll"
+cat > "$tmp/context.atto" <<'ATTO'
+define struct byval as u64 x; u64 y; end
+fnc read_x(byval byval): u64 { return byval.x; }
+fnc via_direct(byval byval p): u64 { return read_x(p); }
+fnc via_auto(byval p): u64 { return via_direct(borrow! p); }
+ATTO
+emit "$tmp/context.atto" > "$tmp/context.ll"
+[ "$(grep -c '^define i64 @atto_pair_' "$tmp/context.ll")" = 3 ]
+"$llc" -O2 "$tmp/context.ll" -filetype=obj -relocation-model=pic -o "$tmp/context.o"
+echo 'PASS automatic pair passing: 50 full-module comparisons, mixed edges, contextual names, 7 rejects'

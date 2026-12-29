@@ -1247,20 +1247,41 @@ public:
             }
             const auto count=static_cast<unsigned>(bindings.size());
             const bool rebindable=accept("rebind");
-            require("byval");
-            if (token_.text=="borrow") read_marker();
-            if (token_.text=="mut" || token_.text=="take" || token_.text=="share" ||
-                token_.text=="byval" || token_.text=="rebind")
-                fail("E_BYVAL_MODE: expected one read-only byval");
-            if (name()!=type) fail("E_BYVAL_LAYOUT: expected declared pair");
+            // In this closed profile the declared pair has two u64 fields,
+            // no identity or drop glue, no escaping operations and only
+            // synchronous reads. AUTO can therefore select the same direct
+            // layout as required by byval. Never generalize by size alone.
+            auto read_pair_type = [&](bool second_pair) {
+                // A nominal named byval remains usable as a type. Only
+                // consume a modifier if the rest can still form a formal.
+                bool marker=token_.text=="byval";
+                if (marker && type=="byval") {
+                    Lexer look=lexer_;
+                    (void)look.next();
+                    const auto after=look.next();
+                    marker=after.text!="," && after.text!=")";
+                }
+                if (marker) advance();
+                if (token_.text=="borrow" && (type!="borrow" || peek_next().text=="!"))
+                    read_marker();
+                if (token_.text!=type) {
+                    if (token_.text=="byref") fail("E_BYVAL_MODE: byref is not a parameter modifier");
+                    if (token_.text=="mut" || token_.text=="take" || token_.text=="share" ||
+                        token_.text=="copy" || token_.text=="move" ||
+                        token_.text=="byval" || token_.text=="rebind")
+                        fail("E_BYVAL_MODE: expected read-only pair");
+                    fail(second_pair ? "E_BYVAL_LAYOUT: expected matching replacement type" :
+                                       "E_BYVAL_LAYOUT: expected declared pair");
+                }
+                require(type);
+            };
+            read_pair_type(false);
             const auto root=name();
             if (!bindings.insert(root).second) fail("E_BYVAL_NAME: duplicate parameter");
             const bool two_pairs=accept(",");
             std::string replacement;
             if (two_pairs) {
-                require("byval");
-                if (token_.text=="borrow") read_marker();
-                if (name()!=type) fail("E_BYVAL_LAYOUT: expected matching replacement type");
+                read_pair_type(true);
                 replacement=name();
                 if (!bindings.insert(replacement).second)
                     fail("E_BYVAL_NAME: duplicate replacement parameter");
