@@ -1264,7 +1264,11 @@ public:
             // synchronous reads. AUTO can therefore select the same direct
             // layout as required by byval. Never generalize by size alone.
             auto read_pair_type = [&](bool second_pair) {
-                modifier("byval");
+                Parameter formal;
+                formal.mode=Parameter::Mode::Borrow;
+                formal.rebindable=!second_pair && rebindable;
+                formal.passing=modifier("byval") ? Parameter::Passing::Direct :
+                                                 Parameter::Passing::Automatic;
                 if (token_.text=="borrow" && (type!="borrow" || peek_next().text=="!"))
                     read_marker();
                 if (token_.text!=type) {
@@ -1277,15 +1281,17 @@ public:
                                        "E_BYVAL_LAYOUT: expected declared pair");
                 }
                 require(type);
+                formal.class_name=type;
+                formal.name=name();
+                return formal;
             };
-            read_pair_type(false);
-            const auto root=name();
+            const auto first_formal=read_pair_type(false);
+            const auto& root=first_formal.name;
             if (!bindings.insert(root).second) fail("E_BYVAL_NAME: duplicate parameter");
             const bool two_pairs=accept(",");
             std::string replacement;
             if (two_pairs) {
-                read_pair_type(true);
-                replacement=name();
+                replacement=read_pair_type(true).name;
                 if (!bindings.insert(replacement).second)
                     fail("E_BYVAL_NAME: duplicate replacement parameter");
             }
@@ -1324,7 +1330,7 @@ public:
                 advance();
                 require(root);
                 if (token_.text==".") fail("E_BYVAL_ACCESS: read-only pair field");
-                if (!rebindable) fail("E_BYVAL_FIXED: fixed parameter binding");
+                if (!first_formal.rebindable) fail("E_BYVAL_FIXED: fixed parameter binding");
                 require_binding_arrow();
                 if (token_.text=="borrow" && peek_next().text=="!") read_marker();
                 if (!two_pairs || name()!=replacement)
@@ -14078,6 +14084,41 @@ Program parse_program(std::string_view source, bool experimental_owned_int,
         experimental_rt_scalar_loop, experimental_pointer_int_aot, language_version);
     resolve_and_validate_program(program);
     return program;
+}
+
+// Select only an explicit, complete type-first formal in a struct-led
+// module. Never interpret a comment, string, parameter name or type named
+// byval as the modifier. This probe grants no permission to emit IR.
+bool has_direct_pair_formal(std::string_view source) {
+    if (source.find("byval")==source.npos) return false;
+    Lexer scan(source);
+    const auto word=[](Token t, std::string_view value) {
+        return t.kind==Kind::Identifier && t.text==value;
+    };
+    if (!word(scan.next(),"define") || !word(scan.next(),"struct")) return false;
+    bool parameters=false;
+    Token previous{};
+    for (;;) {
+        const auto token=scan.next();
+        if (token.kind==Kind::End) return false;
+        if (word(token,"fnc")) parameters=true;
+        if (token.kind==Kind::Symbol && (token.text==")" || token.text=="{")) parameters=false;
+        if (parameters && word(token,"byval") &&
+            ((previous.kind==Kind::Symbol && (previous.text=="(" || previous.text==",")) ||
+             word(previous,"rebind"))) {
+            auto look=scan;
+            auto type=look.next();
+            auto name=look.next();
+            if (word(type,"borrow") && name.kind==Kind::Symbol && name.text=="!") {
+                type=look.next();
+                name=look.next();
+            }
+            const auto end=look.next();
+            if (type.kind==Kind::Identifier && name.kind==Kind::Identifier &&
+                end.kind==Kind::Symbol && (end.text=="," || end.text==")")) return true;
+        }
+        previous=token;
+    }
 }
 
 std::string emit_direct_pair_module(std::string_view source) {

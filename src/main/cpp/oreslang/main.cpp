@@ -2102,6 +2102,26 @@ int main(int argc, char** argv) {
             path, kMaxSourceBytes, source_overflow,
             &source_identity, &expected_source_identity);
         require_valid_source_utf8(text);
+        // A closed direct-ABI module has no imports, top-level execution,
+        // effects, main, or hidden parameters. Do not bypass other modes:
+        // admit only the ordinary source, --check and one target selector.
+        if (oreslang::has_direct_pair_formal(text)) {
+            bool supported_host=false;
+#if defined(__linux__) && defined(__x86_64__) && defined(__LP64__) && defined(__GLIBC__)
+            supported_host=true;
+#endif
+            for (int i=1; i<argc; ++i) {
+                const std::string_view option(argv[i]);
+                if (argv[i]!=path && option!="--check" && option!="--target=host" &&
+                    option!="--target=x86_64-unknown-linux-gnu")
+                    throw std::runtime_error("E_BYVAL_PROFILE: incompatible compiler option");
+            }
+            if (!frontend_check_only && hosted_linux_triple.empty() && !supported_host)
+                throw std::runtime_error("E_BYVAL_TARGET: unsupported host ABI");
+            const auto module=oreslang::emit_direct_pair_module(text);
+            if (!frontend_check_only) std::cout << module;
+            return 0;
+        }
         // Independently identity-check and bound the on-disk manifest. A
         // source-controlled JSON file does not become trusted runtime input
         // merely by matching the .atto filename: the compiler revalidates

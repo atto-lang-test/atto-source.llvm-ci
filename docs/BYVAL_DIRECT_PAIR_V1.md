@@ -2,8 +2,17 @@
 
 The experimental LLVM profile accepts a single declared struct with two
 `u64` fields and read-only, synchronous functions. It targets
-`x86_64-unknown-linux-gnu` only. Ordinary compilation is unchanged by this
-optimization.
+`x86_64-unknown-linux-gnu` only. The ordinary compiler recognizes a struct-led module with at least
+one explicit `byval` formal. On glibc Linux x86-64 use
+`oreslang-llvmc tests/direct_pair_conditional.atto`. Cross-compilation
+requires `--target=x86_64-unknown-linux-gnu`. Use `--check` alone for
+source validation without output. These functions retain the
+`atto_pair_` export prefix. Additional compiler profiles are rejected.
+
+The original experimental entry point remains available for comparisons
+and modules containing only automatic read loans. Other ordinary modules
+retain their existing compilation path. Mutable loans, private mutation,
+and arbitrary mixed modules are outside this closed v1 profile.
 
 Within this profile, `Point p` and `borrow! Point p` request read loans.
 The compiler can carry both field values directly because the complete

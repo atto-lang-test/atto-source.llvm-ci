@@ -357,3 +357,40 @@ for opt in 0 2; do
     "$tmp/relay"
 done
 echo 'PASS conditional forwarding: 72 native checks and 2 equivalent modules'
+
+# The ordinary CLI must agree with the original opt-in entry point.
+for fixture in native rebind conditional forward; do
+    src=$(dirname "$0")/direct_pair_$fixture.atto
+    emit "$src" > "$tmp/reference.ll"
+    "$compiler" --check "$src" > "$tmp/check"
+    test ! -s "$tmp/check"
+    for flag in '' '--target=host' "--target=$cd_target"; do
+        "$compiler" ${flag:+"$flag"} "$src" > "$tmp/ordinary.ll"
+        cmp "$tmp/reference.ll" "$tmp/ordinary.ll"
+    done
+done
+ordinary_reject() {
+    status=0
+    "$compiler" "$@" > "$tmp/rejected.ll" 2> "$tmp/rejected.err" || status=$?
+    test "$status" -ne 0
+    test ! -s "$tmp/rejected.ll"
+    test -s "$tmp/rejected.err"
+}
+src=$(dirname "$0")/direct_pair_conditional.atto
+for option in --target=wasm32 --target=aarch64-unknown-linux-gnu --strict-aot --tree-shake; do
+    ordinary_reject "$option" "$src"
+done
+for edit in 's/eq 1 do/eq 1 then/' 's/rebind byval/byval/' 's/set p <- next/set p.x <- next/' 's/rebind byval/rebind mut byval/' 's/return read_x(p)/return read_x(take! p)/' 's/return read_x(p)/return read_x(share! p)/' 's/return read_x(p)/return p/'; do
+    sed "$edit" "$src" > "$tmp/illegal.atto"
+    ordinary_reject "$tmp/illegal.atto"
+    ordinary_reject --check "$tmp/illegal.atto"
+done
+# No partial output even when the last definition fails.
+cp "$src" "$tmp/illegal.atto"
+echo 'fnc escape(byval Point p): u64 { return p; }' >> "$tmp/illegal.atto"
+ordinary_reject "$tmp/illegal.atto"
+grep -q E_BYVAL "$tmp/rejected.err"
+echo 'pub fnc main(): int { let int byval = 42; return byval; }' > "$tmp/plain.atto"
+"$compiler" "$tmp/plain.atto" > "$tmp/plain.ll"
+grep -q '@main(' "$tmp/plain.ll"
+echo 'PASS ordinary byval CLI: 12 IR comparisons, 4 silent checks, 19 rejections and contextual identifier'
