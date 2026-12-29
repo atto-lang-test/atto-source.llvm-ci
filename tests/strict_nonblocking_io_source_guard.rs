@@ -62,9 +62,9 @@ fn main() {
         "pthread_create(&r->writer, NULL, output_reactor, r)",
         "r->original_flags | O_NONBLOCK",
         "flags | O_NONBLOCK",
-        "S_ISFIFO(status.st_mode)",
-        "S_ISSOCK(status.st_mode)",
-        "isatty(STDOUT_FILENO)",
+        "S_ISFIFO(status->st_mode)",
+        "S_ISSOCK(status->st_mode)",
+        "isatty(fd)",
     ] {
         if !string_text.contains(token) {
             fail(&format!("native stdout async invariant missing: {token}"));

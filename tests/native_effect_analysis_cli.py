@@ -67,7 +67,8 @@ def main(compiler):
     # Actual native bool and scalar-parameter source must share the same
     # portable v0 no-codegen receipt format as the Java frontend.
     for source in (
-        "pub fnc main(): bool { return true; }\n",
+        "fnc ready(): bool { return true; }\n"
+        "pub fnc main(): int { return 42; }\n",
         "fnc identity(int value): int { return value; }\n"
         "pub fnc main(): int { return identity(7); }\n",
     ):

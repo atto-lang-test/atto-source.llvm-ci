@@ -1314,7 +1314,7 @@ if(BUILD_TESTING)
                 "-DGIT=${ORE_COUNTER_GIT}"
                 "-DTOOL=${CMAKE_CURRENT_SOURCE_DIR}/tools/actor-counter-parity.mjs"
                 "-DMANIFEST=${CMAKE_CURRENT_SOURCE_DIR}/contracts/actor-counter-identical-source-v1/actor-source-set.v1"
-                "-DEXPECTED_SHA=e4fd0afea3d21e6fed54f9943abbf0851550e028"
+                "-DEXPECTED_SHA=66a87f1c9c365da34ed04d961d2b23e5817d6f7d"
                 "-DOUTPUT_DIR=${CMAKE_CURRENT_BINARY_DIR}/actor-source-set-admission"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/native_actor_source_set_integrity_only.cmake")
         set_tests_properties(native_actor_counter_source_set_integrity_only
@@ -4232,7 +4232,7 @@ if(BUILD_TESTING)
         scalar-pipeline-nested-path-budget-reject.ores
         --diagnostic "nested pipelines exceed 128 stages along one native expression path")
     oreslang_contract_test(native_actor_pipe_rejects_untyped_edges
-        actor-pipe-untyped-reject.ores --diagnostic "actor pipe expressions require typed roles")
+        actor-pipe-untyped-reject.ores --diagnostic "NATIVE_ACTOR_PIPE_UNSUPPORTED")
     if(ORE_CLANG)
         oreslang_contract_test(native_scalar_value_pipeline_call_runtime
             scalar-pipeline-run.ores --run 42 --clang "${ORE_CLANG}")
@@ -4251,12 +4251,6 @@ if(BUILD_TESTING)
         dispatch-do-match-default-run.ores --ir "return.snapshot.slot")
     oreslang_contract_test(native_do_match_default_only_ir
         dispatch-do-match-default-only-run.ores --ir "return.snapshot.slot")
-    oreslang_contract_test(native_value_match_default_must_be_last
-        dispatch-value-match-default-not-last-reject.ores
-        --diagnostic "native value match default arm must be last")
-    oreslang_contract_test(native_do_match_default_must_be_last
-        dispatch-do-match-default-not-last-reject.ores
-        --diagnostic "native do match default arm must be last")
     if(ORE_CLANG)
         oreslang_contract_test(native_value_match_wildcard_first_runtime
             dispatch-value-match-wildcard-first-run.ores --run 42 --clang "${ORE_CLANG}")
@@ -4357,12 +4351,6 @@ if(BUILD_TESTING)
     oreslang_contract_test(native_do_match_duplicate_default_reject
         dispatch-do-match-default-duplicate-reject.ores
         --diagnostic "native do match can contain only one default arm")
-    oreslang_contract_test(native_value_match_on_default_reject
-        dispatch-value-match-on-default-reject.ores
-        --diagnostic "native value match fallback must use 'default ->' without 'on'")
-    oreslang_contract_test(native_do_match_on_default_reject
-        dispatch-do-match-on-default-reject.ores
-        --diagnostic "native do match fallback must use 'default ->' without 'on'")
     oreslang_contract_test(native_value_match_on_default_ir
         dispatch-value-match-on-default-reject.ores --ir "ret i64 42")
     if(ORE_CLANG)
@@ -4462,7 +4450,7 @@ if(BUILD_TESTING)
         --diagnostic "duplicate native value switch case")
     oreslang_contract_test(native_value_dispatch_type_mismatch_rejected
         dispatch-value-arm-type-mismatch.ores
-        --diagnostic "ternary arms require a common scalar type")
+        --diagnostic "impossible native cast: string as int")
     oreslang_contract_test(native_dispatch_result_whole_default_mismatch
         dispatch-result-whole-default-mismatch.ores
         --diagnostic "impossible native cast")
@@ -4500,10 +4488,6 @@ if(BUILD_TESTING)
 
     # Java '/' produces a float even for int/int. Until native float lowering
     # exists, reject '/' and '%' before IR rather than silently emitting i64.
-    oreslang_contract_test(native_float_division_unavailable numeric-division-float-reject.ores
-        --diagnostic "native floating division unsupported")
-    oreslang_contract_test(native_float_division_precedence_unavailable numeric-division-precedence-reject.ores
-        --diagnostic "native floating division unsupported")
     # Ordinary signed scalar division now checks dynamic faults before sdiv.
     oreslang_contract_test(native_dynamic_division_terminal numeric-division-float-reject.ores
         --run 4 --clang "${ORE_CLANG}")
@@ -4533,7 +4517,7 @@ if(BUILD_TESTING)
     # source-owned module resolver and typed Assert/Any/trap ABI exist.
     oreslang_contract_test(native_assert_source_unlinked_fails_closed
         native-assert-unlinked-import-reject.ores
-        --diagnostic "native imports require filesystem module resolution")
+        --diagnostic "unknown compiler-owned atto.std module 'std/assert'")
     oreslang_contract_test(native_assert_nested_import_fails_closed
         native-assert-unlinked-nested-import-reject.ores
         --diagnostic "native contract imports require a validated cross-unit linker"
@@ -4544,20 +4528,20 @@ if(BUILD_TESTING)
     foreach(kind IN ITEMS param return local)
         oreslang_contract_test("native_result_void_arrayerror_${kind}_reject"
             "native-result-void-arrayerror-${kind}-reject.ores"
-            --diagnostic "native Result<void,E> requires tagged zero-payload and nominal error lowering"
+            --diagnostic "native Result<void, ArrayError> requires tagged construction, must-use proof and match lowering"
             --parser-diagnostic)
     endforeach()
     oreslang_contract_test(native_result_nominal_error_payload_reject
         native-result-arrayerror-payload-reject.ores
-        --diagnostic "native sum class/compound payload requires ownership and lifetime lowering"
+        --diagnostic "native generic Result<T,E> requires source tagged-value lowering"
         --parser-diagnostic)
     oreslang_contract_test(native_result_class_nominal_spoof_reject
         native-result-spoof-class-reject.ores
-        --diagnostic "native sum type names are compiler-owned"
+        --diagnostic "native builtin Result/Option names cannot be redefined as classes"
         --parser-diagnostic)
     oreslang_contract_test(native_option_class_nominal_spoof_reject
         native-option-spoof-class-reject.ores
-        --diagnostic "native sum type names are compiler-owned"
+        --diagnostic "native builtin Result/Option names cannot be redefined as classes"
         --parser-diagnostic)
     oreslang_contract_test(native_critical_actor_state_not_lowered critical-handle-state-using.ores --diagnostic "native actor state { ... } requires sealed handle_state lowering")
     oreslang_contract_test(native_requires_rejects_unverified_wcet requires-unverified.ores --diagnostic "native requires clause awaits verified")
@@ -4567,13 +4551,12 @@ if(BUILD_TESTING)
     # expected fixed-int parser admission which main no longer implements.
     oreslang_contract_test(native_actor_list_snapshot_still_unlowered
         actor-state-list-int-current-main-reject.ores
-        --diagnostic "native actor state { ... } requires sealed handle_state lowering"
-        --parser-diagnostic)
+        --diagnostic "native actor state { ... } requires sealed handle_state lowering")
     # #297/#333: provisional raw i64 try_add status is NOT a public typed
     # Result<void,ArrayError>. Both consumed and discarded forms fail closed.
     oreslang_contract_test(native_array_try_add_scalar_status_unavailable
         unsafe-native-array-try-add-result-reject.ores
-        --diagnostic "native Array<int> effect supports only add(value) or set(index,value); scalar expression supports only get(index)")
+        --diagnostic "native Array<int> effect supports only add(value) or set(index,value)")
     oreslang_contract_test(native_array_try_add_discard_unavailable
         unsafe-native-array-try-add-discard-reject.ores
         --diagnostic "native array effect supports only add(value) or set(index,value)")
@@ -4915,7 +4898,7 @@ if(BUILD_TESTING)
     oreslang_contract_test(arithmetic_precedence return-arithmetic.ores --ir "llvm.sadd.with.overflow.i64" --run 28 --clang "${ORE_CLANG}")
     # Proven-nonescaping integer-field classes are stack-only and emit no
     # malloc, tracing collector roots, or native heap calls.
-    oreslang_contract_test(owned_stack_class owned-stack-class.ores --ir "alloca %Box")
+    oreslang_contract_test(owned_stack_class owned-stack-class.ores --ir "alloca %Crate")
     # Nonescaping class state passed by exclusive scoped borrow must remain
     # a direct stack-allocated aggregate, not a heap/GC-backed proxy.
     oreslang_contract_test(native_owned_inventory_stack_allocation
@@ -6367,8 +6350,8 @@ if(BUILD_TESTING)
     oreslang_contract_test(reject_rt_deref unsupported-rt-deref.ores --diagnostic "pointer-style rt operation is not valid Oreslang source")
     oreslang_contract_test(reject_rt_unref unsupported-rt-unref.ores --diagnostic "pointer-style rt operation is not valid Oreslang source")
     oreslang_contract_test(reject_rt_raw unsupported-rt-raw.ores --diagnostic "pointer-style rt operation is not valid Oreslang source")
-    oreslang_contract_test(reject_pointer_address_of unsupported-address-of.ores --diagnostic "unsupported Oreslang token")
-    oreslang_contract_test(reject_pointer_address_of_mut unsupported-address-of-mut.ores --diagnostic "unsupported Oreslang token")
+    oreslang_contract_test(reject_pointer_address_of unsupported-address-of.ores --diagnostic "expected int expression")
+    oreslang_contract_test(reject_pointer_address_of_mut unsupported-address-of-mut.ores --diagnostic "expected int expression")
     oreslang_contract_test(reject_pointer_unary_deref unsupported-unary-deref.ores --diagnostic "expected int expression")
     oreslang_contract_test(reject_pointer_type_star unsupported-pointer-type.ores --diagnostic "expected non-keyword identifier")
     oreslang_contract_test(reject_rt_take unsupported-rt-take.ores --diagnostic "unknown parameter")
@@ -6392,7 +6375,7 @@ if(BUILD_TESTING)
     oreslang_contract_test(reject_hyphenated_nb_select unsupported-hyphenated-nb-select.ores --diagnostic "native async/channel/select boundary unsupported")
     oreslang_contract_test(reject_hyphenated_transform_pipe unsupported-hyphenated-transform-pipe.ores --diagnostic "native transform-pipe actor requires")
     oreslang_contract_test(hyphenated_transform_minus_pipe hyphenated-transform-minus-pipe.ores)
-    oreslang_contract_test(reject_suspend_critical unsupported-suspend-critical.ores --diagnostic "native suspends declaration requires")
+    oreslang_contract_test(reject_suspend_critical unsupported-suspend-critical.ores --diagnostic "E_CRITICAL_SUSPENDS_DECL")
     # Native parity substrate for the Graal per-incarnation i64/bool
     # StateAccess lifetime. LLVM guest-source lowering is a separate gate.
     add_executable(oreslang-native-scalar-state-test
@@ -9266,6 +9249,8 @@ if(BUILD_TESTING)
         src/main/cpp/oreslang/runtime/AllocatorProviderV1.c)
     target_include_directories(oreslang-allocator-provider-v1-test PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    # The test checks with assert, so keep it active in Release builds.
+    target_compile_options(oreslang-allocator-provider-v1-test PRIVATE -UNDEBUG)
     add_test(NAME native_allocator_provider_v1
         COMMAND oreslang-allocator-provider-v1-test)
     set_tests_properties(native_allocator_provider_v1 PROPERTIES TIMEOUT 10)

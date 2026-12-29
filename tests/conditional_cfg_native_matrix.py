@@ -262,12 +262,12 @@ pub fnc main(): int {
 """, "native guard is Some requires ownership-aware Option narrowing")
 
 NEGATIVE["guard-class-return-denied"] = ("""
-define class Box as
+define class Crate as
   pub let int value = 42;
 end
-fnc create(int n): Box {
-  guard n > 0 { return new Box(); }
-  return new Box();
+fnc create(int n): Crate {
+  guard n > 0 { return new Crate(); }
+  return new Crate();
 }
 pub fnc main(): int {
   return 42;

@@ -48,7 +48,7 @@ def main():
         }, 42),
         ('private-class-storage', {
             'main.ores': 'import module Boxes from "./boxes"; pub fnc main():int{return Boxes.answer();}',
-            'boxes.ores': 'define module Boxes as define class Box as pub let int value=42; end fnc read(borrow Box b):int{return b.value;} pub fnc answer():int{let Box b=new Box();return read(rt borrow b);} end',
+            'boxes.ores': 'define module Boxes as define class Crate as pub let int value=42; end fnc read(borrow Crate b):int{return b.value;} pub fnc answer():int{let Crate b=new Crate();return read(rt borrow b);} end',
         }, 42),
         ('borrow-across-module', {
             'main.ores': 'import module Math from "./math"; pub fnc main():int{val n:int=40;return Math.add(rt borrow n);}',

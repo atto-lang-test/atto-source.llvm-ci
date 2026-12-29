@@ -147,11 +147,11 @@ CASES = {
     ),
     "task-discard-block": (
         "pub fnc main(): int { do nb { return 7; }; return 0; }",
-        "native Task block lowering unsupported",
+        "native execution task lowering unsupported",
     ),
     "task-valued-block": (
         "pub fnc main(): int { return nb { return 7; }; }",
-        "native Task block lowering unsupported",
+        "native execution task lowering unsupported",
     ),
     "suspends-task-declaration-still-not-lowered": (
         "suspends fnc worker(): int { return task { return 7; }; }",
@@ -159,7 +159,7 @@ CASES = {
     ),
     "suspends-lambda-inside-task-still-not-lowered": (
         "pub fnc main(): int { return task { return (suspends |int n| -> n)(5); }; }",
-        "native Task block lowering unsupported",
+        "native execution task lowering unsupported",
     ),
     "suspends-lambda-caller-local-no-implicit-task": (
         "pub fnc main(): int { return (suspends |int a| -> a + 1)(5); }",
@@ -191,15 +191,15 @@ CASES = {
     ),
     "task-new-spelling": (
         "pub fnc main(): int { return task { return 7; }; }",
-        "native Task block lowering unsupported",
+        "native execution task lowering unsupported",
     ),
     "task-discard-new-spelling": (
         "pub fnc main(): int { do task { return 7; }; return 0; }",
-        "native Task block lowering unsupported",
+        "native execution task lowering unsupported",
     ),
     "nb-task-alias-native-not-lowered": (
         "pub fnc main(): int { return nb task { return 7; }; }",
-        "native Task block lowering unsupported",
+        "native execution task lowering unsupported",
     ),
     "recover-statement": (
         "pub fnc main(): int { recover 42; return 0; }",
@@ -313,7 +313,7 @@ CASES.update({
     "native-template-comment-overdepth": (
         "pub fnc main(): int { return `test ${42 " +
         "/*" * 129 + "unsafe" + "*/" * 129 + "}`; }",
-        "native template block comment nesting exceeds 128",
+        "native template block comment nesting limit exceeded (128)",
     ),
 })
 

@@ -66,7 +66,7 @@ for marker in '' 'mtd ' 'fnc '; do
         bare) body='return 42; end' ;;
       esac
       {
-        printf 'define class Box as\n  %sint %s value() %s\nend\n' "$marker" "$separator" "$body"
+        printf 'define class Crate as\n  %sint %s value() %s\nend\n' "$marker" "$separator" "$body"
         printf 'fnc main(): int { return 42; }\n'
       } >"$work/method.atto"
       if ! "$compiler" --check "$work/method.atto" >"$work/method.out" 2>"$work/method.err"; then

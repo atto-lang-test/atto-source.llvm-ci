@@ -185,11 +185,6 @@ bool reserved(std::string_view name) {
     // lexer (KeywordTaxonomyLexerExecutionTest) and the spec ch.23 taxonomy;
     // the parser recognizes them only at their declaration/modifier sites.
     static constexpr std::string_view words[] = {
-        "define", "class", "enum", "pattern", "module", "contract", "conforms", "namespace",
-        "import", "from", "as", "extends", "implements", "try", "catch",
-        "throw", "raise", "panic", "recover",
-        "finally", "end", "fi", "if", "ifnot", "unless", "guard", "do", "else", "then", "new",
-        "spawn", "stop", "done", "await", "rt", "async", "suspends", "suspend", "critical", "gen", "generator",
         "define", "class", "pattern", "module", "contract", "conforms", "namespace",
         "import", "export", "from", "as", "extends", "implements", "try", "catch",
         "throw", "raise", "panic", "recover", "unsafe",
@@ -2423,7 +2418,7 @@ public:
             if (token_.text == "sealed" || token_.text == "final")
                 fail("native sealed/final/permits hierarchy unsupported");
             if (token_.text == "abstract")
-                fail("native private abstract method slots unsupported: general class inheritance, originating-declaration virtual dispatch and trusted actor-hook lowering required; no IR may be emitted");
+                fail("NATIVE_PRIVATE_ABSTRACT_UNSUPPORTED: native private abstract method slots unsupported: general class inheritance, originating-declaration virtual dispatch and trusted actor-hook lowering required; no IR may be emitted");
             if (accept("pub")) {
                 if (exported) fail("duplicate pub modifier");
                 exported = true;
@@ -2480,7 +2475,7 @@ public:
                 continue;
             }
             if (accept("abstract"))
-                fail("NATIVE_PRIVATE_ABSTRACT_UNSUPPORTED: native abstract declarations require inherited virtual-slot and override proof; no IR emitted");
+                fail("NATIVE_PRIVATE_ABSTRACT_UNSUPPORTED: native private abstract method slots unsupported: native abstract declarations require inherited virtual-slot and override proof; no IR emitted");
             // HTTP transport actors are not generic mailbox actors. A
             // negative compiler result is required until request/message
             // lifetime admission and physical carrier shutdown are lowered.
@@ -2649,7 +2644,7 @@ public:
                 if (token_.text == "sealed" || token_.text == "final")
                     fail("native sealed/final/permits hierarchy unsupported");
                 if (token_.text == "abstract")
-                    fail("native private abstract method slots unsupported: general class inheritance, originating-declaration virtual dispatch and trusted actor-hook lowering required; no IR may be emitted");
+                    fail("NATIVE_PRIVATE_ABSTRACT_UNSUPPORTED: native private abstract method slots unsupported: general class inheritance, originating-declaration virtual dispatch and trusted actor-hook lowering required; no IR may be emitted");
                 if (accept("pub")) {
                     if (public_class) fail("duplicate pub modifier");
                     public_class = true;
@@ -2693,7 +2688,7 @@ public:
                 if (token_.text == "model")
                     fail("MODEL_BACKEND_UNSUPPORTED: native model graph requires verified operation provenance, configuration and codegen parity");
                 if (accept("abstract"))
-                    fail("NATIVE_PRIVATE_ABSTRACT_UNSUPPORTED: native abstract declarations require inherited virtual-slot and override proof; no IR emitted");
+                    fail("NATIVE_PRIVATE_ABSTRACT_UNSUPPORTED: native private abstract method slots unsupported: native abstract declarations require inherited virtual-slot and override proof; no IR emitted");
                 // Keep the same fail-closed HTTP actor gate inside modules,
                 // including pub/define and define/pub visibility order.
                 if ((token_.text == "http" && peek_next().text == "actor") ||
@@ -4137,7 +4132,7 @@ private:
         if (entry_builtin_name(result.name))
             fail("builtin Entry is compiler-owned and cannot be declared as a nominal class type");
         if (token_.text == "extends" || token_.text == "from")
-            fail("NATIVE_PRIVATE_ABSTRACT_UNSUPPORTED: native class inheritance requires originating-slot authority and vtable lowering; no IR emitted");
+            fail("NATIVE_PRIVATE_ABSTRACT_UNSUPPORTED: native class inheritance/virtual slots unsupported: native class inheritance requires originating-slot authority and vtable lowering; no IR emitted");
         // A class header may look like Java/Rust inheritance syntax, but native
         // flat-class codegen has no parent layout, dynamic method table, or
         // checked superclass/interface witness. Reject explicitly, before
@@ -4153,15 +4148,15 @@ private:
             if (token_.text == "abstract" ||
                     (token_.text == "private" && peek_next().text == "abstract") ||
                     (token_.text == "pub" && peek_next().text == "abstract"))
-                fail("NATIVE_PRIVATE_ABSTRACT_UNSUPPORTED: private abstract virtual slots need originating-declaration override proof; no IR emitted");
+                fail("NATIVE_PRIVATE_ABSTRACT_UNSUPPORTED: native private abstract method slots unsupported: private abstract virtual slots need originating-declaration override proof; no IR emitted");
             if (at_private_abstract_member())
-                fail("native private abstract method slots unsupported: general class inheritance, originating-declaration virtual dispatch and trusted actor-hook lowering required; no IR may be emitted");
+                fail("NATIVE_PRIVATE_ABSTRACT_UNSUPPORTED: native private abstract method slots unsupported: general class inheritance, originating-declaration virtual dispatch and trusted actor-hook lowering required; no IR may be emitted");
             if (token_.text == "abstract")
                 fail("native abstract class methods unsupported: virtual slot layout and override dispatch lowering required; no IR may be emitted");
             const bool publicly_visible = accept("pub");
             if (!publicly_visible) accept("private");
             if (token_.text == "abstract")
-                fail("NATIVE_PRIVATE_ABSTRACT_UNSUPPORTED: abstract method slots cannot lower as scalar fields or methods; no IR emitted");
+                fail("NATIVE_PRIVATE_ABSTRACT_UNSUPPORTED: native private abstract method slots unsupported: abstract method slots cannot lower as scalar fields or methods; no IR emitted");
             // 'mtd' and legacy 'fnc' are contextual class
             // method introducers only when followed by a callable name and
             // then '(' or '<'. A bare method literally named mtd() or
@@ -4298,12 +4293,7 @@ private:
                     for (const auto& field : result.fields)
                         if (field.constructor_argument)
                             fail("initialize must assign every uninitialized fixed class field exactly once");
-                } else {
-                    require("{");
-                    if (accept("return")) require(";");
-                    if (token_.text != "}")
-                        fail("native scalar constructor body must be empty or contain only 'return;'");
-                    require("}");
+                    continue;
                 }
                 require("{");
                 // A deliberately narrow initialization-only body: direct
@@ -7493,7 +7483,7 @@ private:
                 Lexer next = lexer_;
                 const auto first = next.next().text;
                 if ((first == "nb" || first == "task") && next.next().text == "{")
-                    fail("native Task block lowering unsupported: capture ownership, scheduler and cancellation required");
+                    fail("native execution task lowering unsupported: Task block capture ownership, scheduler and cancellation required");
             }
             if (token_.text == "^?" || token_.text == "return?" ||
                     token_.text == "^?=" || token_.text == "return?=") {
@@ -9204,7 +9194,7 @@ private:
         if (token_.text == "task") {
             Lexer next = lexer_;
             if (next.next().text == "{")
-                fail("native Task block lowering unsupported: capture ownership, scheduler and cancellation required");
+                fail("native execution task lowering unsupported: Task block capture ownership, scheduler and cancellation required");
         }
         if (token_.text == "nb") {
             Lexer next = lexer_;
@@ -9212,10 +9202,10 @@ private:
             if (following == "task") {
                 // Accepted source spelling. Native Task execution remains
                 // fail-closed until ownership, quiescence and cancellation land.
-                fail("native Task block lowering unsupported: capture ownership, scheduler and cancellation required");
+                fail("native execution task lowering unsupported: Task block capture ownership, scheduler and cancellation required");
             }
             if (following == "{")
-                fail("native Task block lowering unsupported: capture ownership, scheduler and cancellation required");
+                fail("native execution task lowering unsupported: Task block capture ownership, scheduler and cancellation required");
         }
         const std::size_t parser_limit = macro_const_parse_depth_ != 0
                 ? kMaxNativeExpressionDepth + 16 : kMaxNativeExpressionDepth;
@@ -10876,6 +10866,9 @@ private:
     }
 
     void require(std::string_view text) {
+        // A scalar position that names Entry gets its specific diagnostic.
+        if (text == "int" && token_.text == "Entry")
+            reject_native_entry_boundary(token_.offset);
         if (!accept(text)) fail("expected '" + std::string(text) + "'");
     }
 
