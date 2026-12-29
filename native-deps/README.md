@@ -38,3 +38,18 @@ check.sh builds the same C++ entry point in isolation and compares its IR
 byte for byte with the JS emitter before assembling the C++ output. Set
 ATTO_LLVM_DRIVER to the built compiler to exercise the full executable.
 The isolated test does not establish a full compiler build.
+
+## Persistent cross-process test
+
+Build the ABI checkout with make persistent. Use the same three absolute
+paths as check.sh with check-persistent.sh. The script installs the pinned
+archive_store adapter into a fresh store, runs each operation in a new helper,
+and checks that the LLVM and Node implementations can read each other's rows.
+The private working directory is provided by the host. The Node adapter uses
+its workDir setting. No file path or connection handle comes from guest code.
+
+On Linux x86-64 set ATTO_FORGE_DRIVER to the absolute path of the Forge
+native driver to assemble and run a third independent guest. Forge reads
+the first two rows, writes a third, and both LLVM and Node verify its bytes.
+The compiler profiles accept a single scalar call per program. Durable data
+survives helper exit. Connection handles do not.
