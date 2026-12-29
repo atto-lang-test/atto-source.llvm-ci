@@ -36,9 +36,45 @@ static void emit_x86(Step step) {
     }
 }
 
+// AAPCS64 and RV64I leaf functions. Both use the first argument as the
+// base of four aligned private u64 slots and two caller-saved scratch registers.
+static void emit_aarch64(Step step) {
+    const int d=8*(step.dst-'0'), s=8*(step.src-'0');
+    std::cout << "  ldr x1,[x0,#" << d << "]\n"
+              << "  ldr x2,[x0,#" << s << "]\n";
+    if (step.op=='w') {
+        std::cout << "  str x2,[x0,#" << d << "]\n"
+                  << "  str x1,[x0,#" << s << "]\n";
+    } else {
+        const char* op=step.op=='a' ? "add" : step.op=='s' ? "sub" : "eor";
+        std::cout << "  " << op << " x1,x1,x2\n"
+                  << "  str x1,[x0,#" << d << "]\n";
+    }
+}
+
+static void emit_rv64(Step step) {
+    const int d=8*(step.dst-'0'), s=8*(step.src-'0');
+    std::cout << "  ld t0," << d << "(a0)\n"
+              << "  ld t1," << s << "(a0)\n";
+    if (step.op=='w') {
+        std::cout << "  sd t1," << d << "(a0)\n"
+                  << "  sd t0," << s << "(a0)\n";
+    } else {
+        const char* op=step.op=='a' ? "add" : step.op=='s' ? "sub" : "xor";
+        std::cout << "  " << op << " t0,t0,t1\n"
+                  << "  sd t0," << d << "(a0)\n";
+    }
+}
+
 int main(int argc, char** argv) {
-    const bool x86=argc==2 && std::string_view(argv[1])=="--x86-64";
-    if (argc!=1 && !x86) return 1;
+    auto emit=emit_c;
+    if (argc==2) {
+        const std::string_view flag(argv[1]);
+        if (flag=="--x86-64") emit=emit_x86;
+        else if (flag=="--aarch64") emit=emit_aarch64;
+        else if (flag=="--rv64") emit=emit_rv64;
+        else return 1;
+    } else if (argc!=1) return 1;
 #ifdef _WIN32
     if (_setmode(_fileno(stdin), _O_BINARY)==-1 ||
         _setmode(_fileno(stdout), _O_BINARY)==-1) return 1;
@@ -60,11 +96,12 @@ int main(int argc, char** argv) {
         program[n++]={line[0],line[1],line[2]};
     }
     if (!n) return 1;
-    const auto emit=x86 ? emit_x86 : emit_c;
-    std::cout << (x86 ? ".text\n.globl forward\n.type forward,@function\nforward:\n"
+    const bool assembly=emit!=emit_c;
+    if (emit==emit_rv64) std::cout << ".option norvc\n";
+    std::cout << (assembly ? ".text\n.globl forward\n.type forward,@function\nforward:\n"
                       : "#include <stdint.h>\nvoid forward(uint64_t r[4]){\n");
     for (std::size_t i=0;i<n;i++) emit(program[i]);
-    std::cout << (x86 ? "  ret\n.size forward,.-forward\n.globl inverse\n.type inverse,@function\ninverse:\n"
+    std::cout << (assembly ? "  ret\n.size forward,.-forward\n.globl inverse\n.type inverse,@function\ninverse:\n"
                       : "}\nvoid inverse(uint64_t r[4]){\n");
     while (n) {
         Step s=program[--n];
@@ -72,7 +109,7 @@ int main(int argc, char** argv) {
         else if (s.op=='s') s.op='a';
         emit(s);
     }
-    std::cout << (x86 ? "  ret\n.size inverse,.-inverse\n.section .note.GNU-stack,\"\",@progbits\n"
+    std::cout << (assembly ? "  ret\n.size inverse,.-inverse\n.section .note.GNU-stack,\"\",@progbits\n"
                       : "}\n") << std::flush;
     return std::cout.good() ? 0 : 1;
 }
