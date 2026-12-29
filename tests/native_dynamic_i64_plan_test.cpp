@@ -423,7 +423,85 @@ static void send_arms() {
     }
     std::cout<<"SEND_SELECT_PASS races=128\n";
 }
+static void logical_capacity() {
+    using C=oreslang::runtime::NativeSelectableI64Channel<256,4>;
+    for (auto n:{0,257}) {
+        try { C invalid(n); need(false); } catch (const std::invalid_argument&) {}
+    }
+    C a(1), b(2);
+    for (int i=0;i<600;++i) {
+        need(a.try_write(i) && !a.try_write(i+1));
+        need(b.try_write(i+1) && b.try_write(i+2));
+        C::NotificationBatch s,d;
+        need(C::try_transfer_deferred(a,b,s,d)==C::TransferStatus::DestinationFull);
+        need(b.try_read_result().value==i+1);
+        need(b.try_write_batch(std::array<std::int64_t,2>{1,2})==C::WriteStatus::WouldBlock);
+        need(C::try_transfer_deferred(a,b,s,d)==C::TransferStatus::Transferred);
+        s.dispatch(); d.dispatch();
+        need(b.try_read_result().value==i+2 && b.try_read_result().value==i);
+    }
+    Plan p;
+    auto c=std::make_shared<Channel>(1);
+    need(c->try_write(5));
+    int wakes=0;
+    auto sub=c->subscribe_writable([&](const auto&){++wakes;});
+    need(!wakes);
+    p.put_write(1,c,42);
+    auto w=p.select();
+    need(w->pending() && c->try_read_result().value==5 && wakes==1);
+    need(sub.close() && w->notified() && w->pump() && c->try_read_result().value==42);
+    need(c->try_write(1) && c->close() && c->try_write_result(2)==Channel::WriteStatus::Closed);
+}
+static void timer_arms() {
+    using namespace std::chrono;
+    Plan p;
+    auto start=steady_clock::now();
+    p.put_after(1,15);
+    auto pinned=p.select();
+    p.remove(1);
+    while (pinned->pending()) {
+        auto delay=pinned->delay_ms();
+        need(delay.has_value());
+        std::this_thread::sleep_for(milliseconds(*delay));
+        need(pinned->notified() && pinned->pump());
+    }
+    need(pinned->result()->timeout && steady_clock::now()-start>=milliseconds(15));
+    p.put_after(1,60000);
+    auto live=p.select_live();
+    p.remove(1);
+    need(live->pending() && !live->delay_ms() && !live->notified());
+    p.put_after(2,60000);
+    need(live->delay_ms().has_value());
+    p.disable(2);
+    need(!live->delay_ms() && live->pending());
+    p.put_after(3,0);
+    need(live->result().value().key==3 && live->result()->timeout);
+    need(p.select()->result().value().key==3);
+    p.remove(3); p.enable(2);
+    auto cancelled=p.select();
+    need(cancelled->cancel() && !cancelled->delay_ms() && !cancelled->notified());
+    try {p.put_after(1,60001); need(false);} catch(const std::invalid_argument&) {}
+    std::cout<<"CAPACITY_TIMER_PASS wraps=600\n";
+}
+static void arm_handles() {
+    Plan p,q;
+    auto a=channel();
+    p.put(7,a); q.put(7,a);
+    auto first=p.arm_handle(7);
+    auto pinned=p.select();
+    need(!p.remove_arm(q.arm_handle(7)) && !p.remove_arm(p.arm_handle(99)));
+    p.disable(7); p.enable(7);
+    need(p.arm_handle(7)==first);
+    p.edit([&](Plan& d){d.remove(7); d.put(7,a);});
+    need(!p.remove_arm(first) && p.version()==4 && p.contains(7));
+    auto second=p.arm_handle(7);
+    try { p.edit([&](Plan& d){d.put(7,a); throw 42;}); } catch(int) {}
+    need(p.remove_arm(second) && !p.remove_arm(second));
+    need(a->try_write(42) && pinned->pump() && pinned->result()->read.value==42);
+}
 int main() {
+    arm_handles();
+    logical_capacity(); timer_arms();
     send_arms();
     atomic_edits();
     paused_groups();

@@ -49,6 +49,12 @@ private:
     };
 
     struct State final {
+        // The storage ring always wraps at Capacity. The logical bound
+        // controls admission and writable edges independently per endpoint.
+        const std::size_t limit;
+        explicit State(std::size_t n) : limit(n) {
+            if (!n || n>Capacity) throw std::invalid_argument("invalid channel capacity");
+        }
         mutable std::mutex mutex;
         std::array<std::int64_t, Capacity> values{};
         std::size_t head = 0;
@@ -196,7 +202,9 @@ public:
     };
 
     NativeSelectableI64Channel()
-        : state_(std::make_shared<State>()) {}
+        : NativeSelectableI64Channel(Capacity) {}
+    explicit NativeSelectableI64Channel(std::size_t limit)
+        : state_(std::make_shared<State>(limit)) {}
 
     NativeSelectableI64Channel(const NativeSelectableI64Channel&) = delete;
     NativeSelectableI64Channel& operator=(const NativeSelectableI64Channel&) = delete;
@@ -296,7 +304,7 @@ public:
             result = WriteStatus::Closed;
             return true;
         }
-        if (state_->count == Capacity) return false;
+        if (state_->count == state_->limit) return false;
 
         capture_locked(state_->readers, notifications);
         state_->values[state_->tail] = value;
@@ -325,7 +333,7 @@ public:
         {
             std::lock_guard<std::mutex> guard(state_->mutex);
             if (state_->closed) return WriteStatus::Closed;
-            if (N > Capacity - state_->count) return WriteStatus::WouldBlock;
+            if (N > state_->limit - state_->count) return WriteStatus::WouldBlock;
             if constexpr (N == 0) return WriteStatus::Written;
             capture_locked(state_->readers, notifications);
             for (const auto value : values) {
@@ -431,7 +439,7 @@ public:
         if (!s.count && s.closed) return TransferStatus::SourceEof;
         if (d.closed) return TransferStatus::DestinationClosed;
         if (!s.count) return TransferStatus::SourceEmpty;
-        if (d.count == DCapacity) return TransferStatus::DestinationFull;
+        if (d.count == d.limit) return TransferStatus::DestinationFull;
         try {
             if (s.closed && s.count == 1)
                 source.capture_locked(s.readers, source_notifications);
@@ -586,7 +594,7 @@ private:
 
             const bool ready = kind == WaitKind::Read
                     ? state_->count != 0 || state_->closed
-                    : state_->count != Capacity || state_->closed;
+                    : state_->count < state_->limit || state_->closed;
             if (ready) immediate = wrapped;
 
             auto& waiter = waiters[index];

@@ -75,9 +75,7 @@ function edit([kind,slot,key,a,b]) {
     case 'remove': case 'disable': case 'enable': op(kind,key); break;
     case 'put': op(kind,key,a,'null'); break;
     case 'send': op(kind,key,a,expr(b)); break;
-    case 'after':
-      if (a!=='0') throw Error('E_NATIVE_SELECT_TIMER');
-      op(kind,key); break;
+    case 'after': op(kind,key,a); break;
     case 'group': receive(key,a,b); break;
     default: throw Error('E_NATIVE_SELECT_EDIT '+kind);
   }
@@ -88,8 +86,7 @@ for (const node of unit.body) {
   switch (kind) {
     case 'let':
       if (b==='Channel') {
-        if (c[1]!=='1') throw Error('E_NATIVE_SELECT_CAPACITY');
-        op('channel',a);
+        op('channel',a,c[1]);
       } else if (b==='SelectPlan') op('plan',a);
       else {
         const value=expr(c);

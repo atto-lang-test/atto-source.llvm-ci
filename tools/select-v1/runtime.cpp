@@ -1,12 +1,13 @@
 // Internal ABI for trusted compiler output. One owner, no external producers.
 #include "oreslang/runtime/NativeDynamicI64ReadPlan.hpp"
 #include <iostream>
+#include <thread>
 #include <map>
 #include <functional>
 
 namespace {
 using I=std::int64_t;
-using Plan=oreslang::runtime::NativeDynamicI64ReadPlan<1,64>;
+using Plan=oreslang::runtime::NativeDynamicI64ReadPlan<256,64>;
 using Ch=Plan::Channel;
 using Source=std::shared_ptr<Ch>;
 struct Root;
@@ -54,7 +55,7 @@ template<std::size_t N> void group(Plan& p,I key,I q,Root* r,const I* ids) {
 extern "C" {
 I at_load(Root* r,I slot) { return r->locals.at(slot); }
 I at_store(Root* r,I slot,I value) { return r->locals[slot]=value; }
-I at_channel(Root* r,I slot) { r->channels.emplace(slot,std::make_shared<Ch>()); return slot; }
+I at_channel(Root* r,I slot,I capacity) { r->channels.emplace(slot,std::make_shared<Ch>(capacity)); return slot; }
 I at_plan(Root* r,I slot) { r->plans.try_emplace(slot); return slot; }
 I at_write(Root* r,I slot,I value) {
     if (!r->channels.at(slot)->try_write(value)) throw std::runtime_error("E_LIVE_WRITE_WOULD_BLOCK");
@@ -74,11 +75,8 @@ I at_group(Root* r,I k,I q,I n,I a,I b,I c,Projection project) {
     });
     return 0;
 }
-I at_after(Root* r,I k) {
-    // Zero delay only. EOF is level-triggered, including repeated snapshots.
-    r->edits.push_back([=](Plan& p,Table& m){
-        auto ready=std::make_shared<Ch>(); ready->close(); p.put(k,ready); m.erase(k);
-    });
+I at_after(Root* r,I k,I ms) {
+    r->edits.push_back([=](Plan& p,Table& m){p.put_after(k,ms); m.erase(k);});
     return 0;
 }
 I at_send(Root* r,I k,I slot,I value) {
@@ -99,9 +97,17 @@ I at_disable(Root* r,I k) {
 }
 I at_publish(Root* r,I slot) {
     auto& d=r->plans.at(slot);
-    auto next=d.versions.at(d.plan.version());
-    if (d.plan.edit([&](Plan& p){for (auto& edit:r->edits) edit(p,next);}))
-        d.versions.emplace(d.plan.version(),std::move(next));
+    // Reserve projection metadata before eager commitment can consume input.
+    const auto old=d.plan.version();
+    auto [slot_it,fresh]=d.versions.try_emplace(old+1,d.versions.at(old));
+    if (!fresh) throw std::logic_error("duplicate projection generation");
+    try {
+        if (!d.plan.edit([&](Plan& p){for (auto& edit:r->edits) edit(p,slot_it->second);}))
+            d.versions.erase(slot_it);
+    } catch (...) {
+        if (d.plan.version()==old) d.versions.erase(slot_it);
+        throw;
+    }
     r->edits.clear(); r->drain(); return 0;
 }
 I at_start(Root* r,I slot,I live) {
@@ -117,7 +123,16 @@ I at_cancel(Root* r,I i) { return r->waits.at(i).wait->cancel(); }
 I at_join(Root* r,I i) {
     r->drain();
     auto& t=r->waits.at(i);
-    if (t.wait->pending()) throw std::runtime_error("E_LIVE_SELECT_NO_PRODUCER");
+    // Only the standalone test driver sleeps. A scheduler can instead
+    // arm its next wakeup from delay_ms() and release its worker.
+    while (t.wait->pending()) {
+        auto delay=t.wait->delay_ms();
+        if (!delay) throw std::runtime_error("E_LIVE_SELECT_NO_PRODUCER");
+        for (const auto& other:r->waits)
+            if (auto d=other.wait->delay_ms(); d && *d<*delay) delay=d;
+        std::this_thread::sleep_for(std::chrono::milliseconds(*delay));
+        r->drain();
+    }
     if (t.wait->exhausted() || t.wait->policy_error()) throw std::runtime_error("selection exhausted");
     if (!t.wait->result()) throw std::runtime_error("E_SELECT_CANCELLED");
     --r->outstanding;

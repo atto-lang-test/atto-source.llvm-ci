@@ -27,6 +27,8 @@ class NativeDynamicI64ReadPlan final {
 public:
     using Channel = NativeSelectableI64Channel<Capacity, Waiters>;
     using Key = std::int64_t;
+    // Retaining an identity never pins a generation or its channels.
+    using ArmHandle = std::shared_ptr<const Key>;
     // Copy-only typed endpoints keep their representation private. Only
     // the plan may project them onto the existing atomic i64 coordinator.
     template<class T> class Input final {
@@ -45,6 +47,7 @@ public:
         std::size_t index;
         std::uint64_t version;
         typename Channel::ReadResult read{};
+        bool timeout = false;
         std::optional<typename Channel::WriteStatus> write{};
         std::size_t count = 0;
         std::array<Part,64> parts{};
@@ -107,8 +110,10 @@ private:
         // One activation shared across unchanged descriptors and pinned waits.
         std::shared_ptr<Policy> policy{};
         std::uint64_t bool_mask = 0;
+        ArmHandle identity=std::make_shared<const Key>(key);
         bool paused = false;
         std::optional<std::int64_t> send{};
+        std::optional<std::chrono::steady_clock::time_point> deadline{};
     };
     static bool impossible(const Arm& arm) {
         std::size_t possible=0;
@@ -158,6 +163,7 @@ public:
         const bool live_;
         bool exhausted_ = false;
         std::optional<std::int64_t> wake_at_;
+        std::optional<std::chrono::steady_clock::time_point> timer_;
         std::optional<ReadyDeadlineKind> policy_error_;
         std::unique_ptr<Frame> frame_;
         std::optional<Result> result_;
@@ -221,11 +227,19 @@ public:
         // The owner schedules the next pump at this advisory delay, or sooner
         // on channel notification. Never pay policy credit at timer delivery.
         std::optional<std::int64_t> delay_ms() const noexcept {
-            if (!pending() || !wake_at_) return std::nullopt;
-            return std::max<std::int64_t>(0,*wake_at_-now_ms());
+            if (!pending()) return std::nullopt;
+            std::optional<std::int64_t> delay;
+            if (wake_at_) delay=std::max<std::int64_t>(0,*wake_at_-now_ms());
+            if (timer_) {
+                using namespace std::chrono;
+                const auto remaining=ceil<milliseconds>(*timer_-steady_clock::now()).count();
+                if (!delay || remaining<*delay) delay=std::max<std::int64_t>(0,remaining);
+            }
+            return delay;
         }
         bool notified() const noexcept {
             if (!frame_) return false;
+            if (timer_ && std::chrono::steady_clock::now()>=*timer_) return true;
             if (wake_at_ && now_ms()>=*wake_at_) return true;
             for (const auto& part:frame_->physical)
                 if (part.binding && part.binding->signal->load(std::memory_order_acquire)) return true;
@@ -247,6 +261,8 @@ public:
             auto& g = *f.generation;
             const auto n = g.arms.size();
             wake_at_.reset();
+            timer_.reset();
+            const auto now=std::chrono::steady_clock::now();
             std::size_t impossible=0;
             const auto tick=now_ms();
             std::array<ReadyDeadline,MaxArms> gates{};
@@ -273,6 +289,11 @@ public:
                 Result out{a.key,i,g.version};
                 typename Channel::NotificationBatch batch;
                 if (!f.registrations[i].try_win_if([&]{
+                    if (a.deadline) {
+                        if (*a.deadline<=now) { out.timeout=true; return true; }
+                        if (!timer_ || *a.deadline<*timer_) timer_=a.deadline;
+                        return false;
+                    }
                     if (f.groups[i]) {
                         const auto gate=gates[i];
                         if (gate.kind==ReadyDeadlineKind::future) {
@@ -384,6 +405,14 @@ public:
         return true;
     }
 
+    // Absolute monotonic instant is copied across edits and snapshots.
+    void put_after(Key key, std::int64_t ms) {
+        if (ms<0 || ms>60000) throw std::invalid_argument("select delay out of range");
+        Arm arm{key,{}};
+        arm.deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(ms);
+        replace(std::move(arm));
+    }
+
     void put(Key key, std::shared_ptr<Channel> source) {
         if (!source) throw std::invalid_argument("null select source");
         replace({key,{std::move(source)}});
@@ -437,11 +466,24 @@ private:
             arms.push_back(std::move(next));
         }
         std::size_t total=0;
-        for (const auto& arm:arms) total+=arm.sources.size();
+        for (const auto& arm:arms) total+=arm.deadline ? 1 : arm.sources.size();
         if (total>256) throw std::overflow_error("physical endpoint limit");
         publish(std::move(arms));
     }
 public:
+    ArmHandle arm_handle(Key key) const {
+        for (const auto& arm:generation_->arms) if (arm.key==key) return arm.identity;
+        return {};
+    }
+    bool remove_arm(const ArmHandle& handle) {
+        if (!handle) return false;
+        for (const auto& arm:generation_->arms) {
+            const auto& id=arm.identity;
+            if (id==handle && !id.owner_before(handle) && !handle.owner_before(id))
+                return remove(arm.key);
+        }
+        return false;
+    }
     bool contains(Key key) const {
         return std::any_of(generation_->arms.begin(),generation_->arms.end(),
                            [key](const Arm& a){return a.key==key;});

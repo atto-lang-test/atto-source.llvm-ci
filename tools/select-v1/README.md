@@ -28,9 +28,25 @@ mutation before a later cancellation can run. Contending invocations are
 scanned in creation order, which can differ from JS subscription order.
 This harness retains projection history for the bounded lifetime of main.
 
-Scope is the straight-line copy-only frontend with capacity-one buffered
-channels, groups of two or three, 64 outstanding continuations, and zero
-delay only. A private closed channel models a continuously ready zero timer.
-An unresolved join with no internal producer fails. No external producers,
-actor scheduler suspension, unbuffered rendezvous, nonzero deadlines,
-ownership transfers or production compiler integration are claimed.
+The straight-line copy-only frontend accepts buffered channel capacities
+1 through 256 (independent logical bounds on fixed 256-slot rings), groups
+of two or three and 64 outstanding continuations. A put_after delay is
+0 through 60000 milliseconds. Admission computes a monotonic deadline.
+Unchanged descriptors and pinned snapshots keep that instant. Disabling
+an arm withdraws the wake without pausing elapsed time. A past deadline
+is level-triggered until removed.
+
+The standalone test driver sleeps until the nearest deadline when the
+awaited wait has a timer. Without a producer or active timer it reports
+E_LIVE_SELECT_NO_PRODUCER. Production actor scheduling, external producers,
+unbuffered rendezvous, ownership transfers and normal CLI integration
+remain outside this profile.
+
+The native host API arm_handle(key) returns a token for that activation.
+remove_arm(token) rejects stale, missing and foreign tokens without editing
+the plan. Pause and unrelated edits preserve identity. Replacement creates
+a new token even for the same channel. These are host APIs only.
+
+Run z3 tools/select-v1/capacity.smt2 for the lock-held ring arithmetic
+model. Expected results are four unsat checks and one sat mutant. The
+model assumes serialized queue updates and does not prove synchronization.

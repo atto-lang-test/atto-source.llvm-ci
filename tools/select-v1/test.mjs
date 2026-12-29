@@ -56,8 +56,19 @@ try {
     [wait+'await f; return 0;', {error:'E_LIVE_SELECT_NO_PRODUCER'}],
     ['p.put_write(1,a,7); const Selection<int> r = await select from p; return r.value;', {error:'E_SELECTION_NO_VALUE'}],
     ['p.put_after(1,0); await select from p; const Selection<int> r = await select from p; return r.key;', {value:1}],
-    ['p.put_after(1,1); await select from p; return 0;', {reject:'E_NATIVE_SELECT_TIMER'}],
-    ['val Channel<int> b = Channel.new<int>(2); '+wait+'await f; return 0;', {reject:'E_NATIVE_SELECT_CAPACITY'}],
+    ['p.put_after(42,10); const Future<Selection<int>> f = select from p; p.clear(); '+
+     'const Selection<int> r = await f; return r.key;', {value:42}],
+    ['p.put_after(1,60000); '+wait+'p.put_after(42,5); const Selection<int> r = await f; return r.key;', {value:42}],
+    ['p.put_after(1,60000); '+wait+'p.disable(1); await f; return 0;', {error:'E_LIVE_SELECT_NO_PRODUCER'}],
+    ['p.put_after(1,60000); '+wait+'f.cancel(); await f; return 0;', {error:'E_SELECT_CANCELLED'}],
+    ['val Channel<int> b = Channel.new<int>(2); writech b,10; writech b,30; writech a,2; '+
+     'const int sum = await select<int> { when<all>(a >> val x,b >> val y) -> x + y; }; '+
+     'p.put(7,b); const Selection<int> r = await select from p; return sum + r.value;', {value:42}],
+    ['val Channel<int> b = Channel.new<int>(256); writech b,40; writech b,2; '+
+     'p.put(1,b); const Selection<int> x = await select from p; const Selection<int> y = await select from p; '+
+     'return x.value + y.value;', {value:42}],
+    ['val Channel<int> b = Channel.new<int>(2); writech b,1; writech b,2; p.put_write(1,b,0); '+
+     'p.put_after(42,0); const Selection<int> r = await select from p; return r.key;', {value:42}],
     ['writech a,42; const int v = await select<int> { case a >> val n -> { if false then return 9223372036854775807 + 1; fi return n; }; }; return v;', {value:42}]
   ]) {
     writeFileSync(path('test.atto'),prefix+body+' }');
