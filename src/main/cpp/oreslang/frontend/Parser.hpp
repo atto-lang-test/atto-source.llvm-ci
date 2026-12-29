@@ -15,6 +15,7 @@
 #include "oreslang/types/NativeHasFutureContract.hpp"
 
 namespace oreslang {
+std::string emit_direct_pair_module(std::string_view source);
 
 // Deliberately restricted native scalar expression AST. The source type system
 // distinguishes int and bool even though the initial same-module ABI canonicalizes

@@ -814,6 +814,18 @@ if(ORE_REQUIRE_NATIVE_MACRO_GUEST_AOT AND NOT BUILD_TESTING)
         "MACRO_LLVM_NOT_EXECUTED: strict native guest AOT gate requires BUILD_TESTING=ON")
 endif()
 if(BUILD_TESTING AND UNIX)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND NOT CMAKE_CROSSCOMPILING)
+        find_program(ATTO_PAIR_LLC NAMES llc-${LLVM_VERSION_MAJOR} llc-21 llc-20 llc-19 llc-18 llc-17 llc
+            HINTS "${LLVM_TOOLS_BINARY_DIR}")
+        if(ATTO_PAIR_LLC)
+            add_test(NAME native_direct_pair_v1 COMMAND sh
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/direct_pair_native.sh"
+                "$<TARGET_FILE:oreslang-llvmc>" "${ATTO_PAIR_LLC}")
+            set_tests_properties(native_direct_pair_v1 PROPERTIES TIMEOUT 60)
+        else()
+            message(STATUS "native_direct_pair_v1 NOT_EXECUTED: llc missing")
+        endif()
+    endif()
     # Exercise the production frontend-only compiler path, not a mock compiler.
     add_test(NAME native_frontend_check_effects_boundary
         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_frontend_check_contract.sh"
@@ -9630,6 +9642,14 @@ endif()
 # without NIO C++ objects; only this opt-in Linux target links the bridge.
 if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(Threads REQUIRED)
+    add_executable(atto-native-actor-panic-admission
+        tests/native_actor_panic_admission_test.c
+        src/main/cpp/oreslang/runtime/NativeActorScheduler.c)
+    target_include_directories(atto-native-actor-panic-admission PRIVATE src/main/cpp)
+    target_link_libraries(atto-native-actor-panic-admission PRIVATE Threads::Threads)
+    add_test(NAME native_actor_panic_admission COMMAND atto-native-actor-panic-admission)
+    set_tests_properties(native_actor_panic_admission PROPERTIES TIMEOUT 15)
+
     add_executable(oreslang-native-vm-nio-lifecycle-test
         tests/native_vm_nio_lifecycle_test.c
         src/main/cpp/oreslang/runtime/NativeOresVM.c
