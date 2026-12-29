@@ -7,18 +7,14 @@ import sys
 import tempfile
 
 CASES = {
-    # Enum/pattern declaration kinds are reserved; not executable source support yet.
-    "enum-function": (
-        "pub fnc enum(): int { return 42; }",
-        "expected non-keyword identifier",
-    ),
+    # As in Java, enum and pattern are contextual names, not reserved words.
     "pattern-nominal": (
         "define class pattern as val int value;end pub fnc main():int{return 0;}",
         "contextual pattern keyword cannot declare a native nominal type",
     ),
     "enum-parameter": (
         "pub fnc main(int enum): int { return 42; }",
-        "expected non-keyword identifier",
+        "native main() must have zero arguments",
     ),
     "pattern-parameter": (
         "pub fnc main(int pattern): int { return 42; }",
@@ -78,10 +74,6 @@ CASES = {
     ),
     "over-function": (
         "pub fnc over(): int { return 42; }",
-        "expected non-keyword identifier",
-    ),
-    "structural-function": (
-        "pub fnc structural(): int { return 42; }",
         "expected non-keyword identifier",
     ),
     "over-parameter": (

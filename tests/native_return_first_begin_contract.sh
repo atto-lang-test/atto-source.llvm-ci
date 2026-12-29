@@ -80,7 +80,7 @@ for marker in '' 'mtd ' 'fnc '; do
   done
 done
 # Contextual <- must not consume less-than plus unary minus in an expression.
-printf 'fnc main(): bool { return 1<-2; }\n' >"$work/expression.atto"
+printf 'fnc less(): bool { return 1<-2; }\nfnc main(): int { return 42; }\n' >"$work/expression.atto"
 "$compiler" --check "$work/expression.atto" >"$work/expr.out" 2>"$work/expr.err"
 test ! -s "$work/expr.out"
 printf 'RETURN_FIRST_LLVM_IR_ADMISSION=%s CLASS_METHOD_CHECK=%s NEGATIVE_NO_IR=%s WASM_GUEST_NOT_EXECUTED\n' "$positive" "$methods" "$negative"

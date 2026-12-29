@@ -95,13 +95,6 @@ pub fnc main(): int {
   return n;
 }
 """, "ownership violation: conditional CFG predecessor ownership mismatch"),
-    "missing-else": (PAIR + """
-pub fnc main(): int {
-  let mut Pair p = new Pair();
-  if (1 eq 1) { p.first = 42; } fi
-  return p.first;
-}
-""", "expected 'else'"),
     "branch-local-construction": (PAIR + """
 pub fnc main(): int {
   if (1 eq 1) { let mut Pair p = new Pair(); } else { } fi
@@ -277,6 +270,14 @@ pub fnc main(): int {
 
 # Execute the same Git-blob-identical canonical .atto files registered in all
 # five AttoLang compiler repositories; this runs the actual native frontend.
+POSITIVE["statement-without-else"] = PAIR + """
+pub fnc main(): int {
+  let mut Pair p = new Pair();
+  if (1 eq 1) { p.first = 42; } fi
+  if (1 eq 2) { p.first = 7; } fi
+  return p.first;
+}
+"""
 GUARD_CORPUS = Path(__file__).resolve().parents[1] / "contracts" / "guard-v1"
 POSITIVE["guard-canonical-scalar"] = (GUARD_CORPUS / "canonical-scalar.atto").read_text(encoding="utf-8")
 NEGATIVE["guard-canonical-fallthrough"] = (

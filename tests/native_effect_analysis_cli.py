@@ -87,8 +87,7 @@ def main(compiler):
     assert arithmetic.returncode == 2, (arithmetic.returncode, arithmetic.stderr)
     assert "status=inconclusive" in arithmetic.stdout, arithmetic.stdout
 
-    # Parsed try/catch source has an exceptional edge. Its effect closure is
-    # not yet supported by v0 even when ordinary LLVM guest lowering exists.
+    # The frontend refuses a scalar throw before analysis; it is never "known".
     caught = run(compiler, """pub fnc main(): int {
   try {
     throw 43;
@@ -98,8 +97,9 @@ def main(compiler):
   }
 }
 """, flags=("--analyze",))
-    assert caught.returncode == 2, (caught.returncode, caught.stderr)
-    assert "status=inconclusive" in caught.stdout, caught.stdout
+    assert caught.returncode == 1, (caught.returncode, caught.stderr)
+    assert "requires canonical std/error.Error" in caught.stderr, caught.stderr
+    assert not caught.stdout, caught.stdout
 
     # A hidden exceptional operation inside a direct-call argument must
     # not be laundered into a successful closed-effect receipt.

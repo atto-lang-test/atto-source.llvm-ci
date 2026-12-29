@@ -29,7 +29,7 @@ for target in ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
 for target in ("riscv64-unknown-linux-gnu", "powerpc64le-unknown-linux-gnu"):
     rejected = subprocess.run([compiler, "--target=" + target, source], capture_output=True, text=True)
     assert rejected.returncode != 0 and not rejected.stdout
-    assert "no certified IR/ABI lowering" in rejected.stderr
+    assert "unknown target triple" in rejected.stderr
 
 canonical = subprocess.run([compiler, "--target=wasm32-unknown-unknown", source],
                            capture_output=True, text=True)

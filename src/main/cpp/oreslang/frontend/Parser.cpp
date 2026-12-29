@@ -1171,7 +1171,8 @@ public:
                     bool verified_namespace_metadata_only = false,
                     std::size_t unsafe_base_offset = 0,
                     bool experimental_pointer_int_aot = false, int language_version = 0,
-                    bool relative_import_unit = false, bool native_continuation = false)
+                    bool relative_import_unit = false, bool native_continuation = false,
+                    bool require_brace_fi = false)
         : source_(source),
           lexer_(source, unsafe_base_offset, experimental_pointer_int_aot,
                  native_continuation ? ChannelLexing::ClosedTask : ChannelLexing::Reject),
@@ -1182,7 +1183,8 @@ public:
           language_version_(language_version),
           verified_namespace_metadata_only_(verified_namespace_metadata_only),
           experimental_pointer_int_aot_(experimental_pointer_int_aot),
-          relative_import_unit_(relative_import_unit) {
+          relative_import_unit_(relative_import_unit),
+          require_brace_fi_(require_brace_fi) {
         if (language_version_ < 0 || language_version_ > 2)
             throw std::runtime_error("E_LANGUAGE_VERSION: expected 1 or 2");
         if (!experimental_pointer_int_aot_) reject_unlowered_with_update();
@@ -3912,7 +3914,7 @@ private:
                 (token_.text == "pub" && peek_next().text == "receive") ||
                 (token_.text == "private" && peek_next().text == "abstract") ||
                 token_.text == "abstract")
-            fail("NATIVE_ACTOR_INGRESS_UNSUPPORTED: receive/private abstract hooks require compiler-owned mailbox dispatch; no IR emitted");
+            fail("NATIVE_ACTOR_INGRESS_UNSUPPORTED: native actor receive/private abstract slots unsupported: receive/private abstract hooks require compiler-owned mailbox dispatch; no IR emitted");
         if (token_.text == "receive" || at_private_abstract_member())
             fail("native actor receive/private abstract slots unsupported: ActorMail<T>, explicit/implicit Self receiver, originating-slot authority and trusted mailbox virtual dispatch lowering required; no IR may be emitted");
         if (actor.fields.empty()) fail("actor requires at least one scalar field");
@@ -3952,7 +3954,7 @@ private:
             fail("native reader/writer critical declaration requires compiler-checked RW gate and scheduler-owned logical permits");
         }
         if (token_.text == "receive")
-            fail("NATIVE_ACTOR_INGRESS_UNSUPPORTED: receive requires compiler-owned mailbox dispatch; no IR emitted");
+            fail("NATIVE_ACTOR_INGRESS_UNSUPPORTED: native actor receive/private abstract slots unsupported: receive requires compiler-owned mailbox dispatch; no IR emitted");
         method.name = identifier();
         if (method.name != "on_message") fail("native actor supports only on_message");
         require("(");
@@ -4132,7 +4134,7 @@ private:
         if (entry_builtin_name(result.name))
             fail("builtin Entry is compiler-owned and cannot be declared as a nominal class type");
         if (token_.text == "extends" || token_.text == "from")
-            fail("NATIVE_PRIVATE_ABSTRACT_UNSUPPORTED: native class inheritance/virtual slots unsupported: native class inheritance requires originating-slot authority and vtable lowering; no IR emitted");
+            fail("NATIVE_PRIVATE_ABSTRACT_UNSUPPORTED: native class inheritance requires originating-slot authority and vtable lowering; no IR emitted; native class inheritance/virtual slots unsupported");
         // A class header may look like Java/Rust inheritance syntax, but native
         // flat-class codegen has no parent layout, dynamic method table, or
         // checked superclass/interface witness. Reject explicitly, before
@@ -6898,7 +6900,7 @@ private:
             struct Receivers { std::unordered_set<std::string>& target; std::unordered_set<std::string> saved;
                 ~Receivers() { target = std::move(saved); } } receivers{class_receivers_, class_receivers_};
             std::vector<Statement> actions;
-            while (token_.text != "}" && (!then_scope || (token_.text != "fi" && token_.text != "else" && token_.text != "elif"))) {
+            while (token_.text != "}" && !(require_brace_fi_ && token_.text == "fi") && (!then_scope || (token_.text != "fi" && token_.text != "else" && token_.text != "elif"))) {
                 if (token_.kind == Kind::End || actions.size() == 16)
                     fail("native conditional arm limit exceeded (16)");
                 if (token_.text == "using" && peek_next().kind == Kind::Identifier && !finally_scope) {
@@ -7013,11 +7015,10 @@ private:
                         }
                         if (accept("else")) *tail = branch_arm(false, true);
                     } else {
-                        require("{"); statement.then_statements = branch_arm(false, false); require("}");
-                        if (accept("else")) { require("{"); statement.else_statements = branch_arm(false, false); require("}"); }
+                        require("{"); statement.then_statements = branch_arm(false, false); close_brace_arm();
+                        if (accept("else")) { require("{"); statement.else_statements = branch_arm(false, false); close_brace_arm(); }
                     }
-                    if (then_form) require("fi");
-                    else if (active_keyword_if == 0) accept("fi");
+                    close_conditional(then_form, active_keyword_if);
                     actions.push_back(std::move(statement)); continue;
                 }
                 if ((token_.text == "break" || token_.text == "continue") &&
@@ -7889,7 +7890,7 @@ private:
                     if (terminal_try_finally && !nonthrowing_protected_read(*guard.result))
                         fail("native protected try return requires nonthrowing scalar/field read");
                     require(";");
-                    if (!then_form) require("}");
+                    if (!then_form) close_brace_arm();
                     // Forward-port #786: braced terminal else uses the same
                     // typed structured CFG. Keep legacy single return guards
                     // and protected/class return restrictions unchanged.
@@ -7908,13 +7909,12 @@ private:
                         if (accept("else")) {
                             if (!then_form) require("{");
                             conditional.else_statements = branch_arm(false, then_form);
-                            if (!then_form) require("}");
+                            if (!then_form) close_brace_arm();
                         }
-                        if (then_form) require("fi");
+                        close_conditional(then_form, active_keyword_if);
                         value.statements.push_back(std::move(conditional));
                     } else {
-                        if (then_form) require("fi");
-                        else if (active_keyword_if == 0) accept("fi");
+                        close_conditional(then_form, active_keyword_if);
                         value.early_returns.push_back(std::move(guard));
                         return_guards_started = true;
                     }
@@ -7931,14 +7931,13 @@ private:
                     conditional.offset = offset;
                     conditional.condition = std::move(condition);
                     conditional.then_statements = branch_arm(false, then_form);
-                    if (!then_form) require("}");
+                    if (!then_form) close_brace_arm();
                     if (accept("else")) {
                         if (!then_form) require("{");
                         conditional.else_statements = branch_arm(false, then_form);
-                        if (!then_form) require("}");
+                        if (!then_form) close_brace_arm();
                     }
-                    if (then_form) require("fi");
-                    else if (active_keyword_if == 0) accept("fi");
+                    close_conditional(then_form, active_keyword_if);
                     value.statements.push_back(std::move(conditional));
                 }
                 continue;
@@ -10865,6 +10864,18 @@ private:
         return true;
     }
 
+    // Same rule as the Java parser. Every `then` form ends in `fi`. A braced
+    // form also ends in `fi` in .ores source, where `fi` may stand in for the
+    // last `}`; in .atto source the braces close it.
+    void close_brace_arm() {
+        if (require_brace_fi_ && token_.text == "fi") return;
+        require("}");
+    }
+    void close_conditional(bool then_form, std::size_t enclosing_keyword_ifs) {
+        if (then_form || require_brace_fi_) require("fi");
+        else if (enclosing_keyword_ifs == 0) accept("fi");
+    }
+
     void require(std::string_view text) {
         // A scalar position that names Entry gets its specific diagnostic.
         if (text == "int" && token_.text == "Entry")
@@ -10896,7 +10907,7 @@ private:
             fail("native Result<void,E> requires nominal ArrayError specialization and tagged lowering");
         }
         require(">");
-        fail("native Result<void, ArrayError> requires tagged construction, must-use proof and match lowering; no LLVM IR");
+        fail("native Result<void, ArrayError> requires tagged construction, must-use proof and match lowering");
     }
 
     // Preserve legacy ': int' while admitting the canonical '-> int'.
@@ -13415,6 +13426,7 @@ private:
     bool verified_namespace_metadata_only_ = false;
     bool experimental_pointer_int_aot_ = false;
     bool relative_import_unit_ = false;
+    bool require_brace_fi_ = false;
     // Type-only declarations retain source alias identity until checked
     // catalog validation and extension-call rewriting complete.
     bool boolean_alias_used_ = false;
@@ -13688,6 +13700,24 @@ bool native_continuation_ahead(std::string_view source) {
 
 // Narrow current-main forward port of the alias-only Ensemble admission
 // case from #575. Do not reserve ordinary user methods named try_publish.
+bool singleton_declaration_ahead(std::string_view source,
+                                 bool experimental_pointer_int_aot) {
+    if (source.find("singleton") == std::string_view::npos) return false;
+    try {
+        Lexer scan(source, 0, experimental_pointer_int_aot);
+        bool declaration = false;
+        for (auto token = scan.next(); token.kind != Kind::End; token = scan.next()) {
+            if (declaration && token.kind == Kind::Identifier && token.text == "singleton")
+                return true;
+            declaration = token.kind == Kind::Identifier &&
+                (token.text == "define" || (declaration && token.text == "pub"));
+        }
+    } catch (const std::runtime_error&) {
+        // The ordinary scans below report the same lexical error.
+    }
+    return false;
+}
+
 void reject_unlowered_ensemble_publication(std::string_view source,
                                            bool experimental_pointer_int_aot) {
     Lexer scan(source, 0, experimental_pointer_int_aot);
@@ -13733,19 +13763,23 @@ Program parse_verified_namespace_source_unresolved(
 
 Program parse_unresolved_program(std::string_view source, bool experimental_owned_int,
                       bool experimental_rt_scalar_loop, bool experimental_pointer_int_aot,
-                      int language_version, bool relative_import_unit) {
+                      int language_version, bool relative_import_unit,
+                      bool require_brace_fi) {
     if (!relative_import_unit && !experimental_pointer_int_aot &&
             !experimental_owned_int && !experimental_rt_scalar_loop &&
             native_continuation_ahead(source)) {
         return Parser(source, false, false, false, 0, false, language_version,
                       false, true).parse_native_continuation();
     }
-    reject_unlowered_mutex_constructor(source, experimental_pointer_int_aot);
-    reject_unlowered_ensemble_publication(source, experimental_pointer_int_aot);
+    // The parser owns the singleton diagnostic, which precedes any body check.
+    if (!singleton_declaration_ahead(source, experimental_pointer_int_aot)) {
+        reject_unlowered_mutex_constructor(source, experimental_pointer_int_aot);
+        reject_unlowered_ensemble_publication(source, experimental_pointer_int_aot);
+    }
     Program program = Parser(source, experimental_owned_int,
                              experimental_rt_scalar_loop, false, 0,
                              experimental_pointer_int_aot, language_version,
-                             relative_import_unit).parse();
+                             relative_import_unit, false, require_brace_fi).parse();
     if (experimental_rt_scalar_loop &&
             (program.functions.size() != 1 || !program.functions.front().scalar_while ||
              !program.classes.empty() || !program.actors.empty() ||

@@ -328,8 +328,9 @@ def main():
             (directory/'lib.ores').write_text('define module Lib as pub fnc answer():int{return 7;} end')
             if project_root:
                 (directory/'.ores.pkg.toml').write_text('schema_version = "1"\n')
+            # Like Java, an extensionless import prefers .atto over a legacy .ores twin.
             result = run([a.compiler, str(directory/'main.atto')])
-            if not result.returncode or result.stdout or 'ambiguous native source import' not in result.stderr:
+            if result.returncode or 'ret i64 42' not in result.stdout or 'ret i64 7' in result.stdout:
                 raise AssertionError((name, result.returncode, result.stdout[:150], result.stderr))
             passed += 1
         # Project-root security failures must be compiler failures too, not
@@ -357,7 +358,7 @@ def main():
             (directory/'.ores.pkg.toml').write_text('schema_version = "1"\n')
             (directory/'lib.atto').symlink_to(outside)
             result = run([a.compiler, str(directory/'main.atto')])
-            if not result.returncode or result.stdout or 'escapes physical package root' not in result.stderr:
+            if not result.returncode or result.stdout or 'regular non-symlink file' not in result.stderr:
                 raise AssertionError(('atto project-root symlink escape', result.returncode,
                                       result.stdout[:150], result.stderr))
             passed += 1

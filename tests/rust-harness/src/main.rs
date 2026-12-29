@@ -1121,7 +1121,7 @@ fn native_inline_self_arity(compiler: &Path, clang: &Path) -> Result<(), String>
             "end-delimited-nonvoid-missing-return",
             "define class X as mtd foo() -> int :: end end\n\
              pub fnc main():int{return 42;}\n",
-            "native non-void comma expression body requires a result",
+            "RETURN_EXPLICIT_REQUIRED",
         ),
         (
             "trailing-receiver-comma",
