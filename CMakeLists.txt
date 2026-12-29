@@ -2084,7 +2084,7 @@ if(BUILD_TESTING)
 
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
     add_test(NAME native_math_unary_precision_contract
-        COMMAND "${Python3_EXECUTABLE}" -m unittest
+        COMMAND "${Python3_EXECUTABLE}"
           "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_math_unary_precision_contract.py" -v)
     set_tests_properties(native_math_unary_precision_contract PROPERTIES TIMEOUT 15)
 

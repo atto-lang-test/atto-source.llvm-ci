@@ -93,6 +93,8 @@ class ScopedPolicy final {
             if (closing == s.npos || closing <= 1) return false;
             const std::string literal = s.substr(1, closing - 1);
             if (literal.find('.') != std::string::npos) return false; // No embedded IPv4.
+            // Darwin's inet_pton accepts zone-scoped literals such as fe80::1%eth0.
+            if (literal.find('%') != std::string::npos) return false;
             std::array<unsigned char, 16> addr{};
             if (inet_pton(AF_INET6, literal.c_str(), addr.data()) != 1)
                 return false;
