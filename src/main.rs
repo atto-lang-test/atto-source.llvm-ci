@@ -1690,6 +1690,21 @@ mod native_readonly_tests {
     const SOURCE: &str = "// atto-ownership: borrow-default-v1\ndefine class Parcel as pub let int padding = 99; pub let int value = 21; end\nfnc get(Parcel p): int { return p.value; }\nfnc forward(Parcel p): int { return get(p); }\npub fnc main(): int { let p = new Parcel(); return forward(p) + get(p); }";
 
     #[test]
+    fn native_virtual_new_preserves_allocation_count_and_admission() {
+        let qualified = SOURCE.replace("new Parcel()", "Parcel::new()");
+        let ir = compile_ir(&qualified).unwrap();
+        assert_eq!(ir, compile_ir(SOURCE).unwrap());
+        let two = qualified.replace("return forward(p) + get(p);",
+            "let q = Parcel::new(); return forward(p) + get(q);");
+        let pair = compile_ir(&two).unwrap();
+        assert_eq!(pair.matches("alloca ").count(), 2);
+        assert!(pair.contains("root_objects=2 root_payload_bytes=32"));
+        for invalid in ["Parcel::make()", "Parcel::new(1)", "Missing::new()"] {
+            assert!(compile_ir(&qualified.replace("Parcel::new()", invalid)).is_err());
+        }
+    }
+
+    #[test]
     fn native_readonly_pointer_is_incoming_ssa_and_root_object_is_allocated_once() {
         let ir = compile_ir(SOURCE).expect("closed native readonly source");
         assert!(ir.contains("define internal i64 @atto_ro_f0(ptr %arg0)"));
