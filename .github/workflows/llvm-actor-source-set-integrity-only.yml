@@ -39,7 +39,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           git diff --quiet
           test "$(git hash-object contracts/actor-counter-identical-source-v1/actor-source-set.v1)" = 66a87f1c9c365da34ed04d961d2b23e5817d6f7d
-          test "$(git hash-object contracts/actor-counter-identical-source-v1/corpus.json)" = 7b2bd1aaae0ec0d8503dccd49e9902d604722538
+          test "$(git hash-object contracts/actor-counter-identical-source-v1/corpus.json)" = 526595b444aaf761dc75c44ad9b39a08d45341aa
           echo "RECEIPT source_head=$EXPECTED_HEAD"
           echo "RECEIPT source_tree=$(git rev-parse 'HEAD^{tree}')"
           echo "RECEIPT source_set_manifest=66a87f1c9c365da34ed04d961d2b23e5817d6f7d"
