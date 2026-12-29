@@ -13351,7 +13351,10 @@ private:
     void advance(bool at_spawn_close = false) {
         last_token_end_ = token_.offset + token_.text.size();
         token_ = lexer_.next();
-        if (!at_spawn_close) reject_unlowered_with_update();
+        // The opt-in pointer grammar authenticates its entire token stream,
+        // including the exact Point constructor attachment; ordinary source
+        // keeps the independent unlowered-with reconstruction denial.
+        if (!at_spawn_close && !experimental_pointer_int_aot_) reject_unlowered_with_update();
     }
     void reject_unlowered_rt_fail() const {
         if (token_.kind == Kind::Identifier && token_.text == "fail") {
