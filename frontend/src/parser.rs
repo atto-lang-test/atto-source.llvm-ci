@@ -6,6 +6,9 @@
 //! mis-parsed or silently approximated.
 
 use crate::ast::*;
+
+// Literal defaults keyed by original formal index, before nominal flattening.
+type SlotDefaults = std::collections::BTreeMap<usize, Expr>;
 use crate::diag::{Diagnostic, Pos};
 use crate::lexer::{Tok, Token};
 
@@ -253,9 +256,9 @@ pub struct StructWithTarget {
     pub fields: Vec<(String, Type)>,
     pub constructors: Vec<(bool, Constructor)>,
     pub(crate) delegations: Vec<Option<Vec<Expr>>>,
-    // Per-member suffixes in source parameter order, before nominal flattening.
-    pub(crate) ctor_defaults: Vec<Vec<Expr>>,
-    pub(crate) method_defaults: Vec<Vec<Expr>>,
+    // Preserve holes so named calls can skip a default before a required formal.
+    pub(crate) ctor_defaults: Vec<SlotDefaults>,
+    pub(crate) method_defaults: Vec<SlotDefaults>,
     pub methods: Vec<Method>,
     pub mutable_methods: Vec<usize>,
 }
@@ -332,11 +335,10 @@ pub(crate) fn supplied_slots<'a>(
     Ok(slots)
 }
 
-pub(crate) fn omitted_slots(slots: &[usize], count: usize, defaults: usize) -> Option<Vec<usize>> {
+pub(crate) fn omitted_slots(slots: &[usize], count: usize, defaults: &SlotDefaults) -> Option<Vec<usize>> {
     if slots.iter().any(|&slot| slot >= count) { return None; }
-    let required = count.checked_sub(defaults)?;
     let missing: Vec<_> = (0..count).filter(|i| !slots.contains(i)).collect();
-    if missing.first().is_some_and(|&slot| slot < required) { return None; }
+    if missing.iter().any(|slot| !defaults.contains_key(slot)) { return None; }
     Some(missing)
 }
 
@@ -374,7 +376,7 @@ impl StructWithTarget {
             }).collect::<R<Vec<_>>>()?;
             let candidates = self.constructors.iter().enumerate().filter_map(|(j, (_, target))| {
                 let count = target.params.len();
-                (omitted_slots(&slots, count, self.ctor_defaults[j].len()).is_some()
+                (omitted_slots(&slots, count, &self.ctor_defaults[j]).is_some()
                     && slots.iter().zip(&types).all(|(&slot, ty)| target.params[slot].ty == *ty))
                     .then_some((j, count == types.len()))
             });
@@ -914,13 +916,16 @@ impl Parser {
             self.expect(Tok::Semi, "';' after struct field")?;
             fields.push((field, ty));
         }
-        self.expect_word("with")?;
         let mut out = StructWithTarget {
             name, pos, fields, ctor_defaults: Vec::new(), method_defaults: Vec::new(),
             constructors: Vec::new(), delegations: Vec::new(), methods: Vec::new(), mutable_methods: Vec::new(),
         };
-        loop {
-            if self.eat(&Tok::LBrace) {
+        if !self.is_word("with") && (!allow_nominal || out.fields.is_empty()) {
+            return Err(self.expected("with"));
+        }
+        while self.eat_word("with") {
+            if *self.peek() == Tok::LBrace {
+                self.advance();
                 if *self.peek() == Tok::RBrace {
                     return Err(self.expected("a constructor or method inside with"));
                 }
@@ -930,7 +935,6 @@ impl Parser {
             } else {
                 self.parse_struct_attachment_member(&mut out, allow_nominal)?;
             }
-            if !self.eat_word("with") { break; }
         }
         self.eat(&Tok::Semi);
         self.struct_target = false;
@@ -1607,8 +1611,8 @@ impl Parser {
         Ok(self.parse_formals(allow_omittable, false)?.0)
     }
 
-    fn parse_formals(&mut self, allow_omittable: bool, attached: bool) -> R<(Vec<Param>, Vec<Expr>)> {
-        let mut defaults = Vec::new();
+    fn parse_formals(&mut self, allow_omittable: bool, attached: bool) -> R<(Vec<Param>, SlotDefaults)> {
+        let mut defaults = SlotDefaults::new();
         let mut params: Vec<Param> = Vec::new();
         if *self.peek() != Tok::RParen {
             loop {
@@ -1619,7 +1623,7 @@ impl Parser {
                         format!("more than {MAX_PARAMS} parameters"),
                     ));
                 }
-                let p = self.parse_param(allow_omittable, attached, &mut defaults)?;
+                let p = self.parse_param(allow_omittable, attached, params.len(), &mut defaults)?;
                 if params.iter().any(|q| q.name == p.name) {
                     return Err(Diagnostic::new(
                         p.pos,
@@ -1826,7 +1830,7 @@ impl Parser {
         })
     }
 
-    fn parse_param(&mut self, allow_omittable: bool, attached: bool, defaults: &mut Vec<Expr>) -> R<Param> {
+    fn parse_param(&mut self, allow_omittable: bool, attached: bool, slot: usize, defaults: &mut SlotDefaults) -> R<Param> {
         let pos = self.pos();
         if self.is_word("structural") {
             return Err(unsupported(pos, "structural parameters"));
@@ -1874,12 +1878,9 @@ impl Parser {
                 _ => return Err(Diagnostic::new(at, "E_TYPE", "expected a matching scalar literal default")),
             };
             self.advance();
-            defaults.push(Expr { kind, pos: at });
-            // The value guest materializes the suffix before the scalar ABI.
+            defaults.insert(slot, Expr { kind, pos: at });
+            // The value guest materializes omitted slots before the scalar ABI.
             return self.finish_param(name, ty, false, false, false, false, pos);
-        }
-        if !defaults.is_empty() {
-            return Err(Diagnostic::new(pos, "E_OMITTABLE_DEFAULT", "required parameter after default"));
         }
         self.finish_param(name, ty, mutable || exclusive, exclusive, omittable, allow_omittable, pos)
     }

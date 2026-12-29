@@ -313,7 +313,7 @@ struct MethodEntry {
     function: String,
     arity: usize,
     parameter_types: Vec<Type>,
-    defaults: Vec<Expr>,
+    defaults: BTreeMap<usize, Expr>,
     result: Type,
     mutable_index: Option<usize>,
 }
@@ -350,7 +350,7 @@ impl MainLower<'_> {
         let mut arity = false;
         let candidates = self.methods.range((owner, name.to_owned(), args.len())..=(owner, name.to_owned(), MAX_PARAMS))
             .flat_map(|(_, entries)| entries).filter_map(|entry| {
-                let missing = omitted_slots(&slots, entry.parameter_types.len(), entry.defaults.len())?;
+                let missing = omitted_slots(&slots, entry.parameter_types.len(), &entry.defaults)?;
                 arity = true;
                 slots.iter().zip(&types).all(|(&i, ty)| entry.parameter_types[i] == *ty)
                     .then_some(((entry, missing), types.len() == entry.parameter_types.len()))
@@ -358,9 +358,8 @@ impl MainLower<'_> {
         let (entry, missing) = crate::parser::attached_overload(candidates, pos, "method")?
             .ok_or_else(|| Diagnostic::new(pos, if arity { "E_TYPE" } else { "E_ARITY" },
                 if arity { "method argument type mismatch" } else { "missing argument or invalid method arity" }))?;
-        let start = entry.parameter_types.len() - entry.defaults.len();
         for slot in missing {
-            args.push(entry.defaults[slot - start].clone());
+            args.push(entry.defaults[&slot].clone());
             slots.push(slot);
         }
         Ok((entry, args, slots))
@@ -506,7 +505,7 @@ impl MainLower<'_> {
         let mut candidates = Vec::new();
         let mut same_arity = false;
         for (i, (_, c)) in original.constructors.iter().enumerate() {
-            let Some(missing) = omitted_slots(&slots, c.params.len(), original.ctor_defaults[i].len()) else { continue; };
+            let Some(missing) = omitted_slots(&slots, c.params.len(), &original.ctor_defaults[i]) else { continue; };
             same_arity = true;
             let mut compatible = true;
             for (&slot, (owner, ty, _)) in slots.iter().zip(&actual) {
@@ -525,10 +524,9 @@ impl MainLower<'_> {
         let delegation = decl.delegation_plan()?;
         let mut ctor = &decl.constructors[selected].1;
         let defaults = &original.ctor_defaults[selected];
-        let formals = &original.constructors[selected].1.params;
         for slot in missing {
             slots.push(slot);
-            actual.push((None, Some(formals[slot].ty), vec![defaults[slot - (formals.len() - defaults.len())].clone()]));
+            actual.push((None, Some(original.constructors[selected].1.params[slot].ty), vec![defaults[&slot].clone()]));
         }
         // Resolve original nominal slots before flattening, then preserve the
         // lexical order of whole products and their internal scalar leaves.
@@ -574,12 +572,12 @@ impl MainLower<'_> {
                 let next = &decl.constructors[target].1;
                 let defaults = &decl.ctor_defaults[target];
                 let mut slots = supplied_slots(args, decl.constructors.iter().map(|(_, c)| c.params.as_slice()), pos)?;
-                let missing = omitted_slots(&slots, next.params.len(), defaults.len())
+                let missing = omitted_slots(&slots, next.params.len(), defaults)
                     .ok_or_else(|| denied(pos, "invalid delegation arity"))?;
                 let mut args = args.iter().map(supplied_value).collect::<Vec<_>>();
                 for slot in missing {
                     slots.push(slot);
-                    args.push(&defaults[slot - (next.params.len() - defaults.len())]);
+                    args.push(&defaults[&slot]);
                 }
                 charge_expansion(&mut self.expansion_nodes,
                     args.iter().fold(0usize, |n, a| n.saturating_add(expression_cost(a)).saturating_add(4)), pos)?;
@@ -879,7 +877,7 @@ pub(crate) fn lower(tokens: Vec<Token>) -> R<Program> {
     let mut proofs = BTreeSet::new();
     for (owner, decl) in decls.iter().enumerate() {
         if decl.methods.len().saturating_add(lowered.len()) > 64 || decl.fields.len() > MAX_PARAMS
-            || decl.constructors.is_empty() || decl.constructors.iter().any(|(_, c)| c.params.iter().any(|p| p.mutable)) {
+            || decl.constructors.iter().any(|(_, c)| c.params.iter().any(|p| p.mutable)) {
             return Err(denied(decl.pos, "scalar struct guest declaration exceeds bounded profile or has mutable constructor parameters"));
         }
         for (method_index, m) in decl.methods.iter().enumerate() {

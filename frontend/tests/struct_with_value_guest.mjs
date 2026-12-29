@@ -358,7 +358,7 @@ pub fnc main():int { const cell=Cell::make(40); return cell.x; }`, '', 42n]);
 negatives.push(
     ['wrong-default-even-if-supplied', defaultValue('int x? ??= false','42'), /E_TYPE/],
     ['default-positive-overflow', defaultValue('int x? ??= 9223372036854775808'), /E_TYPE/],
-    ['default-followed-by-required', defaultValue('int x? ??= 40, int y','40,2'), /E_OMITTABLE_DEFAULT/],
+    ['positional-does-not-skip', defaultValue('int x? ??= 40, int y','2'), /E_ARITY/],
     ['split-default-operator', defaultValue('int x? ? ?= 40'), /E_SYNTAX/],
 );
 const namedChain = `define struct Cell { int n; } with {
@@ -384,6 +384,19 @@ positives.push(['named-nested-widths', direct(decl) + `
 negatives.push(['named-duplicate-delegate', namedChain.replace('y:2, x=4','y:2, x=4, x:1'), /E_DUPLICATE/]);
 negatives.push(['named-positional-delegate', namedChain.replace('y:2, x=4','y:2, 4'), /E_SYNTAX/]);
 negatives.push(['named-duplicate-mutator', namedChain.replace('y=a.n-40','x=4'), /E_DUPLICATE/]);
+const hole = `define struct C { int x; } with {
+    constructor() { constructor(y:2); }
+    constructor(int x? ??= 40, int y) { self.x=x+y; }
+    mtd read(int first? ??= 0, int last):int { return self.x+first-last; }
+}
+fnc main():int { const c=C::make(); return c.read(last:0); }`;
+positives.push(['nontrailing-delegate',hole,'',42n]);
+positives.push(['nontrailing-explicit',hole.replace('C::make()','C::make(4,5)').replace('last:0','last:2,first:1'),'',8n]);
+negatives.push(['nontrailing-method-required',hole.replace('last:0','0'),/E_ARITY/]);
+const plainShape='define struct XY { int x; int y; } fnc main():int { const p=XY::make{40,2}; return p.x+p.y; }';
+positives.push(['fieldwise-only',plainShape,'',42n]);
+negatives.push(['fieldwise-no-default',plainShape.replace('{40,2}','{40}'),/E_ARITY/]);
+negatives.push(['fieldwise-no-ctor',plainShape.replace('{40,2}','(40,2)'),/E_ARITY/]);
 const fixtureIds = [...positives, ...negatives].map(([id]) => id);
 assert.equal(new Set(fixtureIds).size, fixtureIds.length, 'duplicate guest fixture ID');
 const attoc = process.env.ATTOC || './target/debug/attoc';
