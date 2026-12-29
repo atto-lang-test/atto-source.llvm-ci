@@ -359,7 +359,7 @@ impl MainLower<'_> {
             .ok_or_else(|| Diagnostic::new(pos, if arity { "E_TYPE" } else { "E_ARITY" },
                 if arity { "method argument type mismatch" } else { "missing argument or invalid method arity" }))?;
         for slot in missing {
-            args.push(entry.defaults[&slot].clone());
+            args.push(entry.defaults.get(&slot).ok_or_else(|| denied(pos, "missing method default"))?.clone());
             slots.push(slot);
         }
         Ok((entry, args, slots))
@@ -526,7 +526,7 @@ impl MainLower<'_> {
         let defaults = &original.ctor_defaults[selected];
         for slot in missing {
             slots.push(slot);
-            actual.push((None, Some(original.constructors[selected].1.params[slot].ty), vec![defaults[&slot].clone()]));
+            actual.push((None, Some(original.constructors[selected].1.params[slot].ty), vec![defaults.get(&slot).ok_or_else(|| denied(pos, "missing constructor default"))?.clone()]));
         }
         // Resolve original nominal slots before flattening, then preserve the
         // lexical order of whole products and their internal scalar leaves.
@@ -577,7 +577,7 @@ impl MainLower<'_> {
                 let mut args = args.iter().map(supplied_value).collect::<Vec<_>>();
                 for slot in missing {
                     slots.push(slot);
-                    args.push(&defaults[&slot]);
+                    args.push(defaults.get(&slot).ok_or_else(|| denied(pos, "missing delegation default"))?);
                 }
                 charge_expansion(&mut self.expansion_nodes,
                     args.iter().fold(0usize, |n, a| n.saturating_add(expression_cost(a)).saturating_add(4)), pos)?;

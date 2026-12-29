@@ -336,9 +336,19 @@ pub(crate) fn supplied_slots<'a>(
 }
 
 pub(crate) fn omitted_slots(slots: &[usize], count: usize, defaults: &SlotDefaults) -> Option<Vec<usize>> {
-    if slots.iter().any(|&slot| slot >= count) { return None; }
-    let missing: Vec<_> = (0..count).filter(|i| !slots.contains(i)).collect();
-    if missing.iter().any(|slot| !defaults.contains_key(slot)) { return None; }
+    if count > MAX_PARAMS || defaults.keys().any(|&slot| slot >= count) { return None; }
+    let mut supplied = [false; MAX_PARAMS];
+    for &slot in slots {
+        if slot >= count || supplied[slot] { return None; }
+        supplied[slot] = true;
+    }
+    let mut missing = Vec::new();
+    for (slot, present) in supplied[..count].iter().enumerate() {
+        if !present {
+            defaults.get(&slot)?;
+            missing.push(slot);
+        }
+    }
     Some(missing)
 }
 

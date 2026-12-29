@@ -358,9 +358,20 @@ pub fnc main():int { const cell=Cell::make(40); return cell.x; }`, '', 42n]);
 negatives.push(
     ['wrong-default-even-if-supplied', defaultValue('int x? ??= false','42'), /E_TYPE/],
     ['default-positive-overflow', defaultValue('int x? ??= 9223372036854775808'), /E_TYPE/],
+    ['required-after-default-absent', defaultValue('int x? ??= 40, int y','x:2'), /E_ARITY/],
     ['positional-does-not-skip', defaultValue('int x? ??= 40, int y','2'), /E_ARITY/],
     ['split-default-operator', defaultValue('int x? ? ?= 40'), /E_SYNTAX/],
 );
+positives.push(['nontrailing-all-supplied', defaultValue('int x? ??= 40, int y','40,2'), '', 40n]);
+const sparse = `define struct Cell { int n; } with {
+    constructor() { constructor(y:2); }
+    constructor(int x? ??= 40,int y){self.n=x+y;}
+    mtd sum(int x? ??= 10,int y,int z? ??= 20):int{return self.n+x+y+z;}
+}
+fnc main():int {const c=Cell::make();return c.sum(y:3);}`;
+positives.push(['nontrailing-delegation-and-method', sparse, '', 75n]);
+positives.push(['nontrailing-constructor', sparse.replace('Cell::make()', 'Cell::make(y:2)').replace('sum(y:3)', 'sum(z:1,y:2)'), '', 55n]);
+negatives.push(['nontrailing-required-method', sparse.replace('sum(y:3)', 'sum(3)'), /E_ARITY/]);
 const namedChain = `define struct Cell { int n; } with {
     constructor() { constructor(y:2, x=4); }
     constructor(int x, int y? ??= 0) { self.n=x*10+y; }
