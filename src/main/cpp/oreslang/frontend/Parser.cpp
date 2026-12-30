@@ -9661,24 +9661,27 @@ private:
             }
             Statement statement;
             statement.offset = token_.offset;
-            // Java/canonical spelling `worker.stop();` is the same request as
-            // the native `stop worker;` statement on a direct ActorRef. `stop` is
-            // a keyword, so recognise it by lookahead before expression parsing.
+            // Direct ActorRef graceful_stop drains admitted synchronous DATA
+            // after READY. The existing sealed stop retains cancellation semantics.
             if (token_.kind == Kind::Identifier && !reserved(token_.text) && [&] {
                     Lexer look = lexer_;
-                    return look.next().text == "." && look.next().text == "stop"
+                    if (look.next().text != ".") return false;
+                    const auto operation = look.next().text;
+                    return (operation == "stop" || operation == "graceful_stop")
                         && look.next().text == "(";
                 }()) {
                 const std::string reference = identifier();
                 require(".");
-                require("stop");
+                const bool graceful = accept("graceful_stop");
+                if (!graceful) require("stop");
                 require("(");
                 require(")");
                 require(";");
                 if (!value.done_await_actor.empty())
                     fail("actor effects after await get_done are unsupported");
                 value.actor_stops.push_back(reference);
-                value.actor_actions.push_back({ActorAction::Kind::Stop,
+                value.actor_actions.push_back({graceful ? ActorAction::Kind::GracefulStop
+                                                          : ActorAction::Kind::Stop,
                                                value.actor_stops.size() - 1});
                 continue;
             }
@@ -16052,6 +16055,12 @@ private:
                     const auto& stop = fn.actor_stops.at(action.index);
                     if (!live_actors.erase(stop))
                         throw std::runtime_error("invalid or repeated actor stop '" + stop + "'");
+                    if (action.kind == ActorAction::Kind::GracefulStop) {
+                        const auto* actor = references.at(stop);
+                        if (fn.ready_await_actor != stop || !fn.done_await_actor.empty() ||
+                                !actor->on_message.actor_task_await_name.empty())
+                            throw std::runtime_error("native graceful_stop requires READY synchronous actor and trusted root join");
+                    }
                 }
             }
             if (!not_yet_spawned.empty())
