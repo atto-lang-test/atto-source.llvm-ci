@@ -71,7 +71,7 @@ pub(crate) fn compile_portable(input:&str, package:&str, version:&str, namespace
     }
     if !closed(e,0,&mut 0){return Err(deny("closed integer expression required"));}
     let names=vec![name];
-    let mut emitter=FunctionEmitter::new(&typed,f)?;
+    let mut emitter=FunctionEmitter::new(&typed,f,false)?;
     emitter.stable_symbols=Some(&names);
     emitter.portable_provider=true;
     let (body,calls)=emitter.emit_with_callees(0)?;

@@ -82,7 +82,7 @@ pub(crate) fn compile(source:&str,bindings:&[String])->Result<String,String>{
          declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)\n\
          declare { i64, i1 } @llvm.smul.with.overflow.i64(i64, i64)\n");
     for i in &imports {writeln!(out,"declare i64 @{}()",symbols[*i as usize]).map_err(|e|e.to_string())?;}
-    let mut emitter=FunctionEmitter::new(&typed,entry)?;
+    let mut emitter=FunctionEmitter::new(&typed,entry,false)?;
     emitter.stable_symbols=Some(&symbols);
     let (body,callees)=emitter.emit_with_callees(typed.main as usize)?;
     let expected=imports.iter().map(|i|symbols[*i as usize].clone()).collect::<BTreeSet<_>>();
