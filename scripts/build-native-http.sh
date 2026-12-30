@@ -12,11 +12,11 @@ flags=(-O2 -g)
 if [[ "${SANITIZE:-0}" == 1 ]]; then flags=(-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined); fi
 "$compiler" "$root/examples/native-http/worker.ores" > "$output/worker.ll"
 "$clang" "${flags[@]}" -x ir -c "$output/worker.ll" -o "$output/worker.o"
-for name in NativeActorScheduler ActorOwnedI64Heap; do
+for name in NativeActorScheduler ActorOwnedI64Heap SourceActorDirectFrames; do
   "$clang" "${flags[@]}" -std=c11 -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.c" -o "$output/$name.o"
 done
 "$cxx" "${flags[@]}" -std=c++17 -Wall -Wextra -Wpedantic -Werror -pthread -I "$root/src/main/cpp" \
-  "$root/examples/native-http/server.cpp" "$output/worker.o" "$output/NativeActorScheduler.o" "$output/ActorOwnedI64Heap.o" -o "$output/native-http-server"
+  "$root/examples/native-http/server.cpp" "$output/worker.o" "$output/NativeActorScheduler.o" "$output/ActorOwnedI64Heap.o" "$output/SourceActorDirectFrames.o" -o "$output/native-http-server"
 python3 - "$root" "$output" "$compiler" "$clang" "$cxx" <<'PYTHON'
 import hashlib, json, pathlib, subprocess, sys
 root, output = map(pathlib.Path, sys.argv[1:3])
