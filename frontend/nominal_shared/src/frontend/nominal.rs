@@ -98,6 +98,13 @@ fn lex(source: &str) -> Result<Vec<String>, String> {
                 if &source[begin..at] == "copy!" && bytes.get(at) == Some(&b'!') {
                     at += 1;
                 }
+                if matches!(&source[begin..at], "lt!" | "lifetime!")
+                    && !bytes.get(at).is_some_and(u8::is_ascii_whitespace)
+                {
+                    return Err(error(
+                        "E_LIFETIME: lifetime declaration requires ASCII whitespace after the bang",
+                    ));
+                }
             }
         } else if bytes[at].is_ascii_digit() {
             at += 1;
@@ -6991,6 +6998,37 @@ mod library_checks {
                 "{:?}",
                 parse(&source, &[]).err()
             );
+        }
+
+        for (marker, name) in [("lt!", "a"), ("lifetime!", "b")] {
+            let original = format!("{marker} {name}");
+            for separator in [" ", "\t", "\n", " /* comment */ ", " // comment\n"] {
+                let function = distinct.replace(&original, &format!("{marker}{separator}{name}"));
+                let source = format!("{item}{function}{valid}");
+                assert!(
+                    check(&source, &[]).is_ok(),
+                    "{function}: {:?}",
+                    check(&source, &[])
+                );
+                assert!(
+                    parse(&source, &[]).is_ok(),
+                    "{function}: {:?}",
+                    parse(&source, &[]).err()
+                );
+            }
+            for separator in ["", "/**/", "// comment\n"] {
+                let function = distinct.replace(&original, &format!("{marker}{separator}{name}"));
+                let source = format!("{item}{function}{valid}");
+                for failure in [
+                    check(&source, &[]).unwrap_err(),
+                    parse(&source, &[]).err().unwrap(),
+                ] {
+                    assert!(
+                        failure.contains("E_LIFETIME") && failure.contains("ASCII whitespace"),
+                        "{function}: {failure}"
+                    );
+                }
+            }
         }
 
         let failures = [
