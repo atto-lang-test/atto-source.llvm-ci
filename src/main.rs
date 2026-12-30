@@ -17,6 +17,7 @@ mod native_readonly;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod incremental_objects;
 mod sequence_index_guest;
+mod bounded_fp64;
 mod regex_guest;
 mod reactive_int;
 use atto_compiler::reactive_plan;
@@ -997,6 +998,9 @@ fn compile_ir_impl_export(
     // freestanding/partition gates. Other source retains the normal path.
     if profile == LibraryProfile::Hosted && effect_profile.is_none() && partitions.is_none()
         && source.lines().next() != Some("// atto-ownership: borrow-default-v1") {
+        if let Some(ir) = bounded_fp64::try_lower(&toks)? {
+            return Ok(ir);
+        }
         if let Some(ir) = sequence_index_guest::try_lower(&toks).map_err(|e| e.to_string())? {
             return Ok(ir);
         }
