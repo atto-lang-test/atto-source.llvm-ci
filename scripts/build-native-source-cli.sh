@@ -14,7 +14,7 @@ if [[ "${SANITIZE:-0}" == 1 ]]; then flags=(-O1 -g -fno-omit-frame-pointer -fsan
 runtime=()
 for name in NativeActorScheduler ActorOwnedI64Heap NativeOresVM NativeActorFuture SourceActorBootstrap \
     NativeExecutionContextStore NativeContinuationStore NativeAwaitTraceBridge NativeLogicalTrace \
-    NativeActorLogicalFramesV1 NativeStringRegion SourceActorStringIngress NativeRecordRegion NativeIntArrayRegion NativeProcessValues NativeStringArrayCodec; do
+    NativeActorLogicalFramesV1 NativeStringRegion SourceActorStringIngress NativeRecordRegion NativeIntArrayRegion NativeProcessValues NativeStringArrayCodec NativeRecordTextRetention; do
     "$clang" "${flags[@]}" -std=c11 -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.c" -o "$output/$name.o"
     runtime+=("$output/$name.o")
 done

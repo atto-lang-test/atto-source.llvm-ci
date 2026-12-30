@@ -846,7 +846,7 @@ extern "C" int32_t ores_source_root_scratch_begin(OresSourceRootContextV1 *ctx) 
     auto *context = current();
     if (!context || context != ctx || context->scratch)
         return ORES_SOURCE_OP_DENIED;
-    if (!ores_record_region_scratch_begin())
+    if (!ores_record_region_scratch_begin_exclusive())
         return ORES_SOURCE_OP_DENIED;
     if (!ores_string_region_scratch_begin()) {
         (void)ores_record_region_scratch_end();
