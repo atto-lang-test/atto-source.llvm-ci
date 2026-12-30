@@ -427,6 +427,22 @@ int oreslang_source_actor_frame_invoke_string_handle(
                         turn, receive, handle, 1, out);
 }
 
+int oreslang_source_actor_frame_invoke_http_resume(
+        OresNativeActorScheduler* scheduler, OresNativeActorRef actor,
+        OresNativeWakeTicket wake, OresNativeRetainedDataTicket retained,
+        OresNativeActorLogicalFramesV1* frames, OresActorI64Heap* heap,
+        OresActorTurn turn, OresSourceActorMessage resume, int64_t pc, int64_t* out) {
+    if (pc <= 0 || retained.actor.scheduler_domain != actor.scheduler_domain
+            || retained.actor.actor_slot != actor.actor_slot
+            || retained.actor.generation != actor.generation
+            || !ores_native_actor_scheduler_is_current_wake(scheduler, wake)
+            || !ores_native_actor_scheduler_is_current_retained_data(scheduler, retained)
+            || !ores_actor_i64_heap_matches_turn(heap, turn, actor.actor_slot + 1, actor.generation))
+        return 0;
+    return invoke_frame(NULL, frames, actor.actor_slot + 1, actor.generation,
+                        heap, turn, resume, pc, 0, out);
+}
+
 #ifdef ORESLANG_SOURCE_ACTOR_TESTING
 static atomic_int test_hold_initialization;
 static atomic_int test_initialization_entered;

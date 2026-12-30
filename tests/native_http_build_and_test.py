@@ -12,7 +12,7 @@ p.add_argument('--clang', required=True)
 p.add_argument('--cxx', required=True)
 p.add_argument('--root', type=Path, required=True)
 p.add_argument('--sanitize', action='store_true')
-p.add_argument('--profile', choices=('pooled', 'terminal', 'isolated', 'unary', 'serial', 'reentrant'), default='pooled')
+p.add_argument('--profile', choices=('pooled', 'terminal', 'isolated', 'unary', 'serial', 'reentrant', 'serial-timer', 'concurrent-timer'), default='pooled')
 a = p.parse_args()
 subprocess.run([sys.executable, '-B', str(a.root / 'tests/test_native_http_startup.py')], check=True, timeout=20)
 with tempfile.TemporaryDirectory(prefix='ores-native-http-') as temporary:
@@ -20,9 +20,17 @@ with tempfile.TemporaryDirectory(prefix='ores-native-http-') as temporary:
                SANITIZE='1' if a.sanitize else '0')
     worker = {'pooled': 'worker.atto', 'reentrant': 'worker.atto', 'serial': 'serial_worker.atto',
               'terminal': 'terminal_worker.atto', 'isolated': 'isolated_worker.atto',
-              'unary': 'unary_worker.atto'}[a.profile]
+              'unary': 'unary_worker.atto',
+              'serial-timer': 'serial_timer_worker.atto',
+              'concurrent-timer': 'concurrent_timer_worker.atto'}[a.profile]
     env['ORESLANG_HTTP_WORKER_SOURCE'] = str(a.root / 'examples/native-http' / worker)
     subprocess.run(['bash', str(a.root / 'scripts/build-native-http.sh'), temporary], env=env, check=True, timeout=90)
+    if a.profile.endswith('-timer'):
+        for carriers in (1, 4):
+            subprocess.run([sys.executable, '-B', str(a.root / 'tests/native_http_timer_profiles.py'),
+                '--server', str(Path(temporary) / 'native-http-server'),
+                '--mode', a.profile.removesuffix('-timer'), '--carriers', str(carriers)], check=True, timeout=60)
+        sys.exit(0)
     command = [sys.executable, '-B', str(a.root / 'tests/native_http_actor_e2e.py'),
                '--server', str(Path(temporary) / 'native-http-server')]
     if a.profile in ('serial', 'reentrant'):

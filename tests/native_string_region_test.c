@@ -1,12 +1,54 @@
 #define _POSIX_C_SOURCE 200809L
 #include "oreslang/runtime/NativeStringRegion.h"
+#include "oreslang/runtime/NativeStringRegionInternal.h"
 #include <assert.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
+typedef struct {
+    OresDetachedStringRegion* detached;
+    int64_t original, view;
+} DetachedFixture;
+
+static void* detach_on_carrier(void* raw) {
+    DetachedFixture* f = raw;
+    char bytes[] = "a\0bc";
+    assert(ores_string_region_begin(0) == 0);
+    f->original = ores_string_literal(bytes, 4);
+    const size_t start = 1, length = 2;
+    assert(ores_string_region_publish_views(f->original, &start, &length, 1, &f->view)
+        == ORES_STRING_VIEWS_OK);
+    assert(!ores_string_region_detach(2, 8));
+    assert(ores_string_region_is_healthy());
+    f->detached = ores_string_region_detach(64, 8);
+    assert(f->detached && !ores_string_region_is_healthy());
+    memset(bytes, 'x', sizeof bytes);
+    return NULL;
+}
+
+static void check_detached_region(void) {
+    DetachedFixture f = {0};
+    pthread_t first;
+    assert(pthread_create(&first, NULL, detach_on_carrier, &f) == 0);
+    assert(pthread_join(first, NULL) == 0);
+    assert(ores_string_region_begin(0) == 0);
+    assert(!ores_string_region_attach(&f.detached) && f.detached);
+    assert(ores_string_region_end() == 0);
+    assert(ores_string_region_attach(&f.detached) && !f.detached);
+    assert(ores_string_equal(f.original, ores_string_literal("a\0bc", 4)));
+    assert(ores_string_equal(f.view, ores_string_literal("\0b", 2)));
+    assert(ores_string_region_end() == 0);
+
+    assert(pthread_create(&first, NULL, detach_on_carrier, &f) == 0);
+    assert(pthread_join(first, NULL) == 0);
+    ores_string_region_detached_destroy(f.detached);
+}
+
 int main(void) {
+    check_detached_region();
     for (unsigned iteration = 0; iteration != 1000; ++iteration) {
         assert(ores_string_region_begin(0) == 0);
         assert(ores_string_region_begin(0) == 1); /* cannot overwrite live owners */

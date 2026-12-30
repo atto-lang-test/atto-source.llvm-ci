@@ -19,6 +19,12 @@ typedef enum {
  * Invalid handles poison the region and return 0.
  */
 int ores_string_region_view(int64_t handle, const char **bytes, size_t *length);
+// Trusted invocation-owned no-output region. Detach owns every published
+// span, preserving handle indices; attach moves onto the continuation carrier.
+typedef struct OresDetachedStringRegion OresDetachedStringRegion;
+OresDetachedStringRegion* ores_string_region_detach(size_t max_bytes, size_t max_handles);
+int ores_string_region_attach(OresDetachedStringRegion** detached);
+void ores_string_region_detached_destroy(OresDetachedStringRegion* detached);
 /* Atomically append n non-owning slices of one live String. All bounds,
  * byte/count budgets, and backing metadata allocation are validated BEFORE
  * any new handle is published. On nonzero status out_handles[] and visible
