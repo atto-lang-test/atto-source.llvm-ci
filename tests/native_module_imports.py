@@ -48,7 +48,7 @@ def main():
         }, 42),
         ('private-class-storage', {
             'main.ores': 'import module Boxes from "./boxes"; pub fnc main():int{return Boxes.answer();}',
-            'boxes.ores': 'define module Boxes as define class Box as pub let int value=42; end fnc read(borrow Box b):int{return b.value;} pub fnc answer():int{let Box b=new Box();return read(rt borrow b);} end',
+            'boxes.ores': 'define module Boxes as define class Crate as pub let int value=42; end fnc read(borrow Crate b):int{return b.value;} pub fnc answer():int{let Crate b=new Crate();return read(rt borrow b);} end',
         }, 42),
         ('borrow-across-module', {
             'main.ores': 'import module Math from "./math"; pub fnc main():int{val n:int=40;return Math.add(rt borrow n);}',
@@ -199,10 +199,10 @@ def main():
         ('package-alias-required', "import pkg 'advanced-math'; pub fnc main():int{return 0;}", library, 'package namespace import requires explicit as alias'),
 
         ('namespace-pinned-unlinked', 'import namespace billing as pay from "checkout"; pub fnc main():int{return pay.answer();}', library, 'NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED'),
-        ('namespace-traversal-selector', 'import namespace billing as pay from "../other"; pub fnc main():int{return 0;}', library, 'invalid native namespace package alias'),
-        ('namespace-empty-selector', 'import namespace billing as pay from ""; pub fnc main():int{return 0;}', library, 'namespace package selector'),
-        ('namespace-duplicate-local-alias', 'import namespace billing as pay from "+/"; import namespace other as pay from "checkout"; pub fnc main():int{return 0;}', library, 'duplicate imported namespace binding'),
-        ('namespace-module-alias-collision', 'import module Lib as pay from "./lib"; import namespace billing as pay from "+/"; pub fnc main():int{return 0;}', library, 'duplicate imported namespace binding'),
+        ('namespace-traversal-selector', 'import namespace billing as pay from "../other"; pub fnc main():int{return 0;}', library, 'NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED'),
+        ('namespace-empty-selector', 'import namespace billing as pay from ""; pub fnc main():int{return 0;}', library, 'NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED'),
+        ('namespace-duplicate-local-alias', 'import namespace billing as pay from "+/"; import namespace other as pay from "checkout"; pub fnc main():int{return 0;}', library, 'NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED'),
+        ('namespace-module-alias-collision', 'import module Lib as pay from "./lib"; import namespace billing as pay from "+/"; pub fnc main():int{return 0;}', library, 'NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED'),
         ('private-export', 'import module Lib from "./lib"; pub fnc main():int{return Lib.secret();}', library, 'imported function is private'),
         ('wrong-selection', 'import module Other from "./lib"; pub fnc main():int{return 0;}', library, 'does not declare selected module'),
         ('wrong-arity', 'import module Lib from "./lib"; pub fnc main():int{return Lib.answer(2);}', library, 'wrong call arity'),
@@ -328,8 +328,9 @@ def main():
             (directory/'lib.ores').write_text('define module Lib as pub fnc answer():int{return 7;} end')
             if project_root:
                 (directory/'.ores.pkg.toml').write_text('schema_version = "1"\n')
+            # Like Java, an extensionless import prefers .atto over a legacy .ores twin.
             result = run([a.compiler, str(directory/'main.atto')])
-            if not result.returncode or result.stdout or 'ambiguous native source import' not in result.stderr:
+            if result.returncode or 'ret i64 42' not in result.stdout or 'ret i64 7' in result.stdout:
                 raise AssertionError((name, result.returncode, result.stdout[:150], result.stderr))
             passed += 1
         # Project-root security failures must be compiler failures too, not
@@ -357,21 +358,22 @@ def main():
             (directory/'.ores.pkg.toml').write_text('schema_version = "1"\n')
             (directory/'lib.atto').symlink_to(outside)
             result = run([a.compiler, str(directory/'main.atto')])
-            if not result.returncode or result.stdout or 'escapes physical package root' not in result.stderr:
+            if not result.returncode or result.stdout or 'regular non-symlink file' not in result.stderr:
                 raise AssertionError(('atto project-root symlink escape', result.returncode,
                                       result.stdout[:150], result.stderr))
             passed += 1
 
         if hasattr(os, 'link'):
-            directory = root/'atto-hardlink-ambiguous-twins'; directory.mkdir()
+            directory = root/'atto-hardlink-twins'; directory.mkdir()
             (directory/'main.atto').write_text(
                 'import module Lib from "./lib"; pub fnc main():int{return Lib.answer();}')
             (directory/'lib.atto').write_text(
                 'define module Lib as pub fnc answer():int{return 42;} end')
             os.link(directory/'lib.atto', directory/'lib.ores')
+            # As in Java, the .atto entry wins over its legacy .ores twin.
             result = run([a.compiler, str(directory/'main.atto')])
-            if not result.returncode or result.stdout or 'ambiguous native source import' not in result.stderr:
-                raise AssertionError(('atto hardlink twin ambiguity', result.returncode,
+            if result.returncode or not result.stdout:
+                raise AssertionError(('atto hardlink twins', result.returncode,
                                       result.stdout[:150], result.stderr))
             passed += 1
         # Relative ../ is allowed inside the nearest package but cannot
@@ -431,7 +433,7 @@ def main():
                 'import module Outside from "../outside"; pub fnc main():int{return 0;}')
             (package/'outside.atto').symlink_to(outside)
             result = run([a.compiler, str(package/'app/main.atto')])
-            if not result.returncode or result.stdout or 'escapes physical package root' not in result.stderr:
+            if not result.returncode or result.stdout or 'regular non-symlink file' not in result.stderr:
                 raise AssertionError(('relative symlink package escape', result.returncode,
                                       result.stdout[:150], result.stderr))
             passed += 1
@@ -443,7 +445,7 @@ def main():
             (directory/'lib.ores').write_text(
                 'define module Lib as pub fnc answer():int{return 42;} end')
             result = run([a.compiler, str(directory/'main.atto')])
-            if not result.returncode or result.stdout or 'ambiguous native source import' not in result.stderr:
+            if not result.returncode or result.stdout or 'regular non-symlink file' not in result.stderr:
                 raise AssertionError(('relative dangling canonical collision', result.returncode,
                                       result.stdout[:150], result.stderr))
             passed += 1

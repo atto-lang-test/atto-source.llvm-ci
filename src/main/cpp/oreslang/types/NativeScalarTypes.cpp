@@ -153,6 +153,16 @@ void validate_native_scalar_types(const Program& program) {
                     fail(e.offset, "E_COPY_GRAPH_UNPROVEN: copy!! requires an int or bool value");
                 return operand;
             }
+            case E::CheckedI32:
+                require(expression(*e.left, locals), scalar(false), e.offset, "checked i32 requires int");
+                return scalar(false);
+            case E::CheckRefinement:
+                if (!e.left || e.right || e.arguments.size() != 2 || !e.arguments[0] || !e.arguments[1] ||
+                        e.arguments[0]->kind != E::Integer || e.arguments[1]->kind != E::Integer ||
+                        e.arguments[0]->integer > e.arguments[1]->integer)
+                    fail(e.offset, "invalid internal refinement bounds");
+                require(expression(*e.left, locals), scalar(false), e.offset, "checked refinement requires int");
+                return scalar(false);
             case E::Abs:
                 if (!e.left) fail(e.offset, "abs requires an operand");
                 require(expression(*e.left, locals), scalar(false), e.offset, "abs requires int");
@@ -200,7 +210,17 @@ void validate_native_scalar_types(const Program& program) {
                 if (left.kind != Kind::Int && left.kind != Kind::String) fail(e.offset, "addition requires int or string");
                 return left;
             }
-            case E::Subtract: case E::Multiply: case E::Remainder: case E::Modulo: case E::BitXor:
+            case E::BitXor: {
+                // atto-spec ch.16 (owner decision 2026-11-20): ^^ is integer
+                // XOR only; Boolean XOR is the explicit Xor(bool, bool) call.
+                const auto left = expression(*e.left, locals), right = expression(*e.right, locals);
+                if (left.kind == Kind::Bool || right.kind == Kind::Bool)
+                    fail(e.offset, "boolean '^^' operator is not allowed: '^^' is integer XOR; use Xor(bool, bool)");
+                require(left, scalar(false), e.offset, "arithmetic requires int");
+                require(right, scalar(false), e.offset, "arithmetic requires int");
+                return scalar(false);
+            }
+            case E::Subtract: case E::Multiply: case E::Divide: case E::DivideQuantity: case E::Remainder: case E::Modulo: case E::BitAnd: case E::BitOr:
             case E::ShiftLeft: case E::ShiftRight: case E::ShiftUnsignedRight:
                 require(expression(*e.left, locals), scalar(false), e.offset, "arithmetic requires int");
                 require(expression(*e.right, locals), scalar(false), e.offset, "arithmetic requires int");
@@ -375,7 +395,18 @@ void validate_native_scalar_types(const Program& program) {
                     statements(item.then_statements, body);
                 } else if (item.kind == Statement::Kind::ScopedLocal) {
                     const auto& binding = *item.branch_local;
-                    if (!binding.class_name.empty()) (void)immutable_record(binding.class_name);
+                    if (binding.explicit_factory_take) {
+                        const bool root = std::any_of(fn.statements.begin(), fn.statements.end(),
+                            [&](const Statement& statement) { return &statement == &item; });
+                        if (!root || fn.name != "main" || !fn.parameters.empty() ||
+                                fn.returns_void || fn.return_type != ScalarType::I64 ||
+                                !fn.return_class.empty() || !binding.owner_mutable ||
+                                binding.assignable || !binding.record_view ||
+                                !owns_arrays(binding.class_name) ||
+                                !layouts.at(binding.class_name).subobjects.empty() ||
+                                !binding.initializer || binding.initializer->kind != Expression::Kind::Call)
+                            fail(binding.offset, "E_ORDERED_OWNER_PROFILE: requires exact flat root factory result");
+                    } else if (!binding.class_name.empty()) (void)immutable_record(binding.class_name);
                     if (!binding.array_record_class.empty()) (void)immutable_record(binding.array_record_class);
                     if (binding.initializer) require(expression(*binding.initializer, scope), local_type(binding), binding.offset, "branch local initializer");
                     scope.emplace(binding.name, local_type(binding));

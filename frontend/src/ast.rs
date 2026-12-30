@@ -92,6 +92,8 @@ pub struct ActorInterfaceMethod {
 /// Who may assign a field after its initializer ran.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldMode {
+    /// Integer field with no default. Only the checked constructor may initialize it.
+    DeferredFinal,
     /// `name: T = e`, `final ...`, `val`/`const` fields: never reassigned.
     Final,
     /// Class `T name: e`, `mut T name = e`, `let T name = e`: the constructor
@@ -108,6 +110,9 @@ pub struct Field {
     pub ty: Type,
     pub public: bool,
     pub mode: FieldMode,
+    // Reference mutability is independent of slot rebinding.
+    pub referent_mutable: bool,
+    pub fixed_val: bool,
     pub init: Expr,
 }
 
@@ -117,6 +122,8 @@ pub struct Method {
     pub pos: Pos,
     pub public: bool,
     pub is_static: bool,
+    /// Explicit mutable receiver; requires checked exclusive authority.
+    pub mutable_receiver: bool,
     pub params: Vec<Param>,
     pub ret: Type,
     pub body: Vec<Stmt>,
@@ -196,11 +203,13 @@ pub struct Func {
 
 #[derive(Clone, Debug)]
 pub struct Param {
-    /// Independent name-position omission marker; never an Option type tag.
+    /// Independent name-position omission marker, not a type or loan flag.
     pub omittable: bool,
     pub name: String,
     pub ty: Type,
     pub mutable: bool,
+    /// Explicit prefix mut requests a nonescaping exclusive call loan.
+    pub exclusive: bool,
     pub pos: Pos,
 }
 

@@ -33,7 +33,7 @@ positive() {
         seventeen) ast='["sub",["lit","20"],["lit","3"]]' ;;
         twenty_nine) ast='["add",["lit","3"],["mul",["lit","2"],["lit","13"]]]' ;;
         grouped_precedence) ast='["mul",["add",["lit","3"],["lit","2"]],["lit","13"]]' ;;
-        signed_negation) ast='["neg",["neg",["lit","19"]]]' ;;
+        signed_negation) ast='["neg",["lit","-19"]]' ;;
         nested_subtraction) ast='["sub",["lit","100"],["sub",["lit","70"],["lit","1"]]]' ;;
         maximum_subtraction) ast='["sub",["lit","9223372036854775807"],["lit","9223372036854775796"]]' ;;
     esac
