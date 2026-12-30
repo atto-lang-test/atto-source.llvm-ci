@@ -4,6 +4,7 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 COUNTER = '''pub define class Counter as
@@ -27,6 +28,16 @@ def main():
     a=p.parse_args()
     positives=[
         ('canonical-field-set-arrow', {'main.atto': 'define class Flag as pub let int count=2; end pub fnc main():int{val Flag f=new Flag();set f.count <- f.count+40;return f.count;}'}),
+        ('canonical-mut-parameter-reloan', {'main.atto': """
+          define class Budget as pub let int remaining=40;end
+          fnc change(mut Budget b):void{set b.remaining <- b.remaining+1;return;}
+          fnc forward(mut Budget b):void{change(b);change(b);return;}
+          pub fnc main():int{val Budget b=new Budget();forward(mut b);return b.remaining;}
+        """}),
+        ('canonical-val-mut-field', {'main.atto': """
+          define class Holder as pub val mut int fixed=42; end
+          pub fnc main():int{val Holder h=new Holder();return h.fixed;}
+        """}),
         ('private-field-read', {'main.ores':COUNTER+'pub fnc main():int{let Counter c=new Counter();return c.read()+2;}'}),
         ('mutable-receiver', {'main.ores':COUNTER+'pub fnc main():int{let mut Counter c=new Counter();c.add(2);return c.read();}'}),
         ('private-self-call', {'main.ores':'''define class ValueCell as let int value=42;
@@ -163,6 +174,15 @@ pub fnc main():int{let ValueCell v=new ValueCell(42);return v.read();}
             'main.atto': (implicit_self / (case + '.atto')).read_text()
         }))
     negatives=[
+        ('canonical-mut-owner-missing-request',
+         'define class Budget as pub let int remaining=40;end fnc change(mut Budget b):void{set b.remaining <- 42;return;} pub fnc main():int{val Budget b=new Budget();change(b);return b.remaining;}',
+         {}, 'borrowed argument requires explicit'),
+        ('canonical-mut-readonly-upgrade',
+         'define class Budget as pub let int remaining=40;end fnc change(mut Budget b):void{set b.remaining <- 42;return;} fnc forward(borrow! Budget b):void{change(mut b);return;} pub fnc main():int{return 0;}',
+         {}, 'cannot mutably reborrow shared parameter'),
+        ('canonical-mut-double-loan',
+         'define class Budget as pub let int remaining=40;end fnc change(mut Budget a, mut Budget b):void{set a.remaining <- b.remaining;return;} pub fnc main():int{val Budget b=new Budget();change(mut b, mut b);return b.remaining;}',
+         {}, 'active native borrow'),
         ('canonical-private-field-set-arrow', 'define class Flag as let int count=2;end pub fnc main():int{val Flag f=new Flag();set f.count <- 42;return 0;}',{},'private class field'),
         ('public-constructor-private-class', 'define class ValueCell as let int value=42;pub constructor(){return;}end pub fnc main():int{return 0;}',{},'public constructor requires a public class'),
         ('field-method-collision', 'define class ValueCell as let int read=42;pub read():int{return 42;}end pub fnc main():int{return 0;}',{},'field/method name collision'),
@@ -327,7 +347,10 @@ pub fnc main():int{let ValueCell v=new ValueCell(42);return v.read();}
                 # followed by an apparent successful exit as an execution pass.
                 guest_env=os.environ.copy()
                 if a.sanitize:
-                    guest_env['ASAN_OPTIONS']='detect_leaks=1:halt_on_error=1:abort_on_error=1'
+                    # LeakSanitizer is unsupported by Apple ASan; keep fatal
+                    # ASan/UBSan enabled, and retain leak detection elsewhere.
+                    leaks = 0 if sys.platform == 'darwin' else 1
+                    guest_env['ASAN_OPTIONS']=f'detect_leaks={leaks}:halt_on_error=1:abort_on_error=1'
                     guest_env['UBSAN_OPTIONS']='halt_on_error=1:abort_on_error=1'
                 ran=run([str(executable)],env=guest_env)
                 if ran.returncode!=42 or ('AddressSanitizer' in ran.stderr or 'runtime error:' in ran.stderr):

@@ -256,20 +256,21 @@ void check_call(const Expression& expr, Locals& locals, const Functions& functio
                 reject(argument, "ownership violation: by-value class parameters require move/drop lowering");
             check_value(argument, locals, functions);
         } else {
-            // Bounded implicit forwarding of an existing class formal.
-            // Normalize to the exact explicit loan operation before checking;
-            // never mint authority for owners, local views, scalar values,
-            // mutable destinations, hidden array regions or unproven places.
-            if (parameter.mode == Mode::Borrow && !parameter.class_name.empty() &&
-                    argument.kind == Expression::Kind::Variable) {
+            // Bounded forwarding of an existing class formal normalizes to
+            // an explicit reloan. A mutable destination requires an already
+            // exclusive incoming loan; no owner or readonly loan can acquire
+            // exclusive authority implicitly.
+            if (!parameter.class_name.empty() && argument.kind == Expression::Kind::Variable) {
                 const auto source = locals.find(argument.name);
                 if (source != locals.end() && source->second.incoming_borrow &&
-                    source->second.mode != Mode::Value && !source->second.record_view &&
-                    !source->second.class_name.empty() &&
+                    source->second.mode != Mode::Value &&
+                    (parameter.mode == Mode::Borrow || source->second.mode == Mode::BorrowMut) &&
+                    !source->second.record_view && !source->second.class_name.empty() &&
                     source->second.class_array_fields.empty() && !argument.native_box_read) {
                     auto original = std::make_unique<Expression>(std::move(argument));
                     Expression normalized{};
-                    normalized.kind = Expression::Kind::Borrow;
+                    normalized.kind = parameter.mode == Mode::BorrowMut
+                        ? Expression::Kind::BorrowMut : Expression::Kind::Borrow;
                     normalized.offset = original->offset;
                     normalized.resolved_type = original->resolved_type;
                     normalized.resolved_class = original->resolved_class;

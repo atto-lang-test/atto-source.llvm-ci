@@ -6601,7 +6601,10 @@ private:
                     if (parameter.rebindable && parameter.passing!=Parameter::Passing::Direct)
                         fail("E_BYVAL_MODE: unsupported rebind prefix");
                 }
-                if (token_.text == "borrow") {
+                const bool explicit_mutable_formal = accept("mut");
+                if (explicit_mutable_formal) {
+                    parameter.mode = Parameter::Mode::BorrowMut;
+                } else if (token_.text == "borrow") {
                     const auto marker_offset = token_.offset + token_.text.size();
                     advance();
                     // Canonical attached bang is an alias for the existing
@@ -6646,6 +6649,8 @@ private:
                     }
                     else parameter.class_name = type;
                 }
+                if (explicit_mutable_formal && parameter.class_name.empty())
+                    fail("native mut formal requires a nominal class referent");
                 if (token_.text == "?")
                     fail("E_OPTION_TYPE_ABI_UNSUPPORTED: 'T? name' is a required Option<T> "
                          "slot, not omittable; versioned Option payload ABI is not implemented");
@@ -11672,6 +11677,13 @@ private:
                         return result;
                     }
                 }
+                // A mutable argument requests an exclusive loan. Its
+                // addressability and caller write capability are checked
+                // exactly as for the attached-bang spelling.
+                advance();
+                auto result = make_expression(Expression::Kind::BorrowMut, start);
+                result->left = unary();
+                return result;
             } else if (operation == "copy" || operation == "take" ||
                        operation == "borrow" || operation == "share") {
                 const Token marker = probe.next();
