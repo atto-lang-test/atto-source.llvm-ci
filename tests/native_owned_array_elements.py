@@ -34,6 +34,93 @@ define class Registry as
 end
 """
 POSITIVE = {
+    "borrowed-array-formals": """fnc sum(Array<int> values):int {
+        let int result=0;
+        for (const v of values) {set result <- result+v;}
+        return result;
+    }
+    fnc append(mut Array<int> values):void {
+      values.add(22); return;
+    }
+    pub fnc main():int {
+      val Array<int> values=new Array<int>();
+      values.add(20); append(mut values); return sum(values);
+    }""",
+    "borrowed-array-literal": """define class Segment as pub val int id; end
+    fnc segment(int id):Segment {return new Segment(id);}
+    fnc sum(Array<Segment> values):int {
+      let int result=0;
+      for (const v of values) {set result <- result+v.id;}
+      return result;
+    }
+    pub fnc main():int {return sum(Array.of(segment(20),segment(22)));}""",
+    "nested-factory-temporary-loan": """define class Inner as
+      pub val Array<int> values;
+      pub read():int {return self.values.get(0);}
+    end
+    define class Outer as pub val Inner inner;end
+    fnc make_inner():Inner {
+      val Array<int> values=new Array<int>();
+      values.add(42);return new Inner(take! values);
+    }
+    fnc make_outer():Outer {return new Outer(make_inner());}
+    fnc read(borrow! Outer owner):int {return owner.inner.read();}
+    pub fnc main():int {return read(make_outer());}""",
+    "returned-default-array-and-iteration-loan": MUTABLE_NODE + TREE + """
+    fnc make():Tree {return new Tree();}
+    pub fnc main():int {
+      val Tree tree=make();
+      tree.append();
+      tree.nodes[0].change(20);
+      let int result=0;
+      for (const node of tree.nodes) {set result <- node.read();}
+      return result;
+    }""",
+    "owning-element-factory-and-named-transfer": """define class Inner as
+      pub val Array<int> values;
+      pub read():int {return self.values.get(0);}
+    end
+    define class Outer as
+      pub val Inner inner;
+      pub read():int {return self.inner.read();}
+    end
+    fnc inner(int value):Inner {
+      val Array<int> values=new Array<int>(); values.add(value);
+      return new Inner(take! values);
+    }
+    fnc outer(int value):Outer {return new Outer(inner(value));}
+    pub fnc main():int {
+      val Array<Outer> values=new Array<Outer>();
+      val Outer first=outer(20);
+      values.add(take! first);
+      values.add(outer(22));
+      let int result=0;
+      for (const item of values) {set result <- result+item.read();}
+      return result;
+    }""",
+    "owning-read-loan": NODE + """pub fnc main():int {
+        val Array<Node> values=new Array<Node>();
+        values.add(new Node()); val Node alias=values.get(0);
+        return alias.key + 35;
+    }""",
+    "root-lexical-element-loan": MUTABLE_NODE + TREE + """
+    fnc update(mut Tree tree):void {
+      val current=borrow! mut tree.nodes[0];
+      current.change(20); return;
+    }
+    pub fnc main():int {
+      val Tree tree=new Tree(); tree.append(); update(mut tree);
+      val node=tree.nodes.get(0);
+      return node.read();
+    }""",
+    "ordered-owner-zero-before-factory-call": MUTABLE_NODE + TREE + """
+    fnc make():Tree {return new Tree();}
+    pub fnc main():int {
+      val Tree first=make(); first.append();
+      val second=make(); second.append();
+      second.nodes[0].change(20);
+      return second.nodes[0].read();
+    }""",
     "structured-owning-result": """define class Owner as
         pub val Array<int> values;
     end
@@ -113,6 +200,25 @@ POSITIVE = {
         }""",
 }
 NEGATIVE = {
+    "readonly-array-formal-write": """fnc bad(Array<int> values):void {
+        values.add(1); return;
+    }
+    pub fnc main():int {return 42;}""",
+    "conflicting-array-formals": """fnc bad(mut Array<int> first, Array<int> second):int {
+      return second.size;
+    }
+    pub fnc main():int {
+      val Array<int> values=new Array<int>();
+      return bad(mut values,values);
+    }""",
+    "array-formal-wrong-type": """fnc bad(Array<int> values):int {return 42;}
+    pub fnc main():int {return bad(Array.of("wrong"));}""",
+    "root-read-loan-growth-conflict": MUTABLE_NODE + TREE + """
+    pub fnc main():int {
+      val Tree tree=new Tree(); tree.append();
+      val node=tree.nodes.get(0);
+      tree.append(); return 42;
+    }""",
     "implicit-nominal-owner": TARGET + """pub fnc main():int {
         val Registry registry=new Registry(); val Target target=new Target(42);
         registry.append(target); return 42;
@@ -139,9 +245,10 @@ NEGATIVE = {
         val Array<int> values=new Array<int>();
         values.add(new Node()); return 42;
     }""",
-    "owning-copy-read": NODE + """pub fnc main():int {
+    "owning-read-loan-write": NODE + """pub fnc main():int {
         val Array<Node> values=new Array<Node>();
-        values.add(new Node()); val Node alias=values.get(0); return 42;
+        values.add(new Node()); val Node alias=values.get(0);
+        alias.child.add(42); return 42;
     }""",
     "conflicting-argument-read": MUTABLE_NODE + TREE + """pub fnc main():int {
         val Tree tree=new Tree(); tree.append();

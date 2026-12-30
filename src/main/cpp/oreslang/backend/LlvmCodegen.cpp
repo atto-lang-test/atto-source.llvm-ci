@@ -119,9 +119,20 @@ struct RegionMoveLowering {
     std::function<llvm::Value*(const Expression&, llvm::Value*, llvm::Value*)> add_owned_element;
     std::function<llvm::Value*(const Expression&, const NativeSumType&)> pack_nominal_sum;
     const std::unordered_map<std::string, const NativeSumType*>* nominal_sum_owners = nullptr;
+    std::function<llvm::Value*(const Expression&)> borrow_array_literal;
+    llvm::FunctionCallee array_drop;
+    struct TemporaryClassLoan {
+        llvm::Value* slot;
+        std::vector<llvm::Value*> array_shadows;
+    };
+    std::function<TemporaryClassLoan(const Expression&)> borrow_temporary_class;
 };
 
 llvm::Value* receiver_array_region(const Expression& receiver, const RegionMoveLowering* moves) {
+    if (receiver.kind == Expression::Kind::Variable && moves->class_array_regions) {
+        const auto found = moves->class_array_regions->find(receiver.name);
+        if (found != moves->class_array_regions->end()) return found->second;
+    }
     if (receiver.kind == Expression::Kind::Field && receiver.left &&
             moves->class_array_regions)
         return require_native_entry(*moves->class_array_regions, native_place_key(*receiver.left), "array receiver region");
@@ -575,7 +586,8 @@ llvm::Value* lower(const Expression& expr,
             return stored;
         }
         case Expression::Kind::Field:
-            if (expr.array_element_field_read && expr.left && expr.left->indexed_projection) {
+            if ((expr.array_element_field_read && expr.left && expr.left->indexed_projection) ||
+                    (expr.temporary_record_field_read && expr.left && expr.left->kind == Expression::Kind::Call)) {
                 if (!moves || expr.left->resolved_class.empty())
                     throw std::runtime_error("native array element field lacks nominal projection authority");
                 const auto& cls = *moves->record_classes->at(expr.left->resolved_class);
@@ -583,6 +595,20 @@ llvm::Value* lower(const Expression& expr,
                     [&](const ClassField& candidate) { return candidate.name == expr.name; });
                 if (field == cls.fields.end() || field->int_array)
                     throw std::runtime_error("native array element field projection has no scalar leaf");
+                if (expr.temporary_record_field_read && moves->layouts->requires_owned_result(cls.name)) {
+                    if (!moves->borrow_temporary_class)
+                        throw std::runtime_error("owned temporary scalar field lacks lexical owner lowering");
+                    auto temporary = moves->borrow_temporary_class(*expr.left);
+                    auto* address = builder.CreateGEP(i64, temporary.slot,
+                        llvm::ConstantInt::get(i64, std::distance(cls.fields.begin(), field)));
+                    auto* value = builder.CreateLoad(i64, address, "temporary.record.field");
+                    for (auto shadow = temporary.array_shadows.rbegin(); shadow != temporary.array_shadows.rend(); ++shadow) {
+                        auto* handle = builder.CreateLoad(i64, *shadow);
+                        builder.CreateCall(moves->array_drop, {moves->array_region, handle});
+                        builder.CreateStore(llvm::ConstantInt::get(i64, 0), *shadow);
+                    }
+                    return value;
+                }
                 auto* token = lower(*expr.left, builder, i64, storage, field_storage, functions, moves);
                 return builder.CreateCall(moves->record_get,
                     {token, llvm::ConstantInt::get(i64, moves->record_schemas->at(cls.name)),
@@ -623,7 +649,7 @@ llvm::Value* lower(const Expression& expr,
                 llvm::Value* handle = builder.CreateLoad(i64,
                     storage.at(expr.left->name), expr.left->name + ".array.handle");
                 return builder.CreateCall(moves->array_length,
-                    {moves->array_region, handle}, expr.left->name + ".size");
+                    {receiver_array_region(*expr.left, moves), handle}, expr.left->name + ".size");
             }
             return builder.CreateLoad(i64, field_storage.at(native_place_key(expr)),
                                       expr.left->name + "." + expr.name + ".read");
@@ -726,6 +752,10 @@ llvm::Value* lower(const Expression& expr,
         }
         case Expression::Kind::Borrow:
         case Expression::Kind::BorrowMut: {
+            if (expr.native_array_loan) {
+                if (!expr.left) throw std::runtime_error("borrowed Array<T> lacks checked owner place");
+                return array_handle_address(*expr.left, storage, field_storage, moves);
+            }
             // The ownership pass admits checked scalar and class projections.
             // field_storage contains the actual in-place i64 address, not a
             // temporary copy: a mutable loan can write the field back.
@@ -1253,6 +1283,8 @@ llvm::Value* lower(const Expression& expr,
                 const ClassDecl* cls;
             };
             std::vector<ElementWriteback> element_writebacks;
+            std::vector<llvm::Value*> temporary_arrays;
+            std::vector<RegionMoveLowering::TemporaryClassLoan> temporary_classes;
             std::size_t positional = 0;
             bool named_seen = false;
             for (std::size_t i = 0; i < expr.arguments.size(); ++i) {
@@ -1286,7 +1318,20 @@ llvm::Value* lower(const Expression& expr,
                 ordered_source[target] = expr.arguments[i].get();
                 // Emit instructions in source order, not in formal-slot order.
                 const auto& argument = *expr.arguments[i];
-                if (argument.consumed_class_argument) {
+                if (argument.kind == Expression::Kind::ArrayConstruct && argument.native_array_loan) {
+                    if (!moves || !moves->borrow_array_literal)
+                        throw std::runtime_error("Array.of call lacks checked temporary owner lowering");
+                    auto* slot = moves->borrow_array_literal(argument);
+                    temporary_arrays.push_back(slot);
+                    ordered[target] = slot;
+                } else if (argument.temporary_class_loan) {
+                    if (!moves || !moves->borrow_temporary_class || !argument.left ||
+                            argument.kind != Expression::Kind::Borrow)
+                        throw std::runtime_error("temporary class loan lacks checked fresh owner");
+                    auto temporary = moves->borrow_temporary_class(*argument.left);
+                    ordered[target] = builder.CreatePointerCast(temporary.slot, callee->getFunctionType()->getParamType(target));
+                    temporary_classes.push_back(std::move(temporary));
+                } else if (argument.consumed_class_argument) {
                     if (!moves || argument.resolved_class.empty() ||
                             moves->layouts->requires_owned_result(argument.resolved_class) ||
                             !moves->layouts->at(argument.resolved_class).subobjects.empty())
@@ -1336,9 +1381,17 @@ llvm::Value* lower(const Expression& expr,
             }
             for (std::size_t parameter : hidden) {
                 const auto& arg = *ordered_source.at(parameter);
+                if (arg.kind == Expression::Kind::ArrayConstruct && arg.native_array_loan) {
+                    ordered.push_back(moves->array_region);
+                    continue;
+                }
                 if (!arg.left || (arg.kind != Expression::Kind::Borrow && arg.kind != Expression::Kind::BorrowMut))
                     throw std::runtime_error("collection class argument lacks checked borrowed provenance");
-                if (arg.left->array_element_loan) {
+                if (arg.native_array_loan) {
+                    ordered.push_back(receiver_array_region(*arg.left, moves));
+                } else if (arg.temporary_class_loan) {
+                    ordered.push_back(moves->array_region);
+                } else if (arg.left->array_element_loan) {
                     ordered.push_back(receiver_array_region(*arg.left->left, moves));
                 } else {
                     if (arg.left->kind != Expression::Kind::Variable && arg.left->kind != Expression::Kind::Field)
@@ -1354,6 +1407,17 @@ llvm::Value* lower(const Expression& expr,
             }
             auto* call = builder.CreateCall(callee, ordered,
                 callee->getReturnType()->isVoidTy() ? "" : "call");
+            for (auto temporary = temporary_classes.rbegin(); temporary != temporary_classes.rend(); ++temporary)
+                for (auto shadow = temporary->array_shadows.rbegin(); shadow != temporary->array_shadows.rend(); ++shadow) {
+                    auto* handle = builder.CreateLoad(i64, *shadow);
+                    builder.CreateCall(moves->array_drop, {moves->array_region, handle});
+                    builder.CreateStore(llvm::ConstantInt::get(i64, 0), *shadow);
+                }
+            for (auto temporary = temporary_arrays.rbegin(); temporary != temporary_arrays.rend(); ++temporary) {
+                auto* handle = builder.CreateLoad(i64, *temporary);
+                builder.CreateCall(moves->array_drop, {moves->array_region, handle});
+                builder.CreateStore(llvm::ConstantInt::get(i64, 0), *temporary);
+            }
             // Exclusive call loans freeze the original array root until the
             // physical call returns. Publish scalar mutations to its same
             // checked record identity before releasing the source loan.
@@ -2197,7 +2261,12 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
     auto scan_function = [&](const Function& fn) {
         if (!fn.return_class.empty() && !class_owns_result(fn.return_class)) record_runtime = true;
         if (fn.return_type == ScalarType::String) string_runtime = true;
-        for (const auto& p : fn.parameters) if (p.scalar_type == ScalarType::String) string_runtime = true;
+        for (const auto& p : fn.parameters) {
+            if (p.scalar_type == ScalarType::String ||
+                    (p.int_array && p.array_element_type == ScalarType::String)) string_runtime = true;
+            if (p.int_array) array_owners = true;
+            if (!p.array_record_class.empty()) record_runtime = true;
+        }
         for (const auto& local : fn.locals) {
             if (local.int_array) array_owners = true;
             if (!local.array_record_class.empty() || (local.record_view && !class_owns_result(local.class_name))) record_runtime = true;
@@ -2504,7 +2573,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             std::any_of(stmt.then_statements.begin(), stmt.then_statements.end(), contains_scoped_array) ||
             std::any_of(stmt.else_statements.begin(), stmt.else_statements.end(), contains_scoped_array);
     };
-    const bool has_array_bindings = std::any_of(source.classes.begin(), source.classes.end(), [&](const ClassDecl& cls) {
+    const bool has_array_bindings = array_owners || std::any_of(source.classes.begin(), source.classes.end(), [&](const ClassDecl& cls) {
         return layouts.at(cls.name).owns_arrays;
     }) || std::any_of(source.functions.begin(), source.functions.end(),
         [&](const Function& fn) {
@@ -2519,14 +2588,26 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                             [](const ClassField& fld) { return fld.int_array; });
                 });
         });
-    llvm::FunctionCallee arrayOpen, arrayNew, arrayAdd, arrayGet, arraySet,
+    llvm::FunctionCallee arrayOpen, arrayOpenWithLimit, arrayNew, arrayAdd, arrayGet, arraySet,
                          arrayLength, arrayDrop, arrayClose, arrayAbort,
                          arrayPrepareFilledMany, arrayCommitMany, arrayTransferMany, arrayUnhandled;
+    // An owning element can contain multiple child-array places, which all
+    // count against the destination's region slot quota. Select the bounded
+    // hosted nested-collection region profile structurally, preserving the
+    // legacy 64-place ABI and element budget for flat/embedded programs.
+    const bool nested_collection_region = !wasm32_target && !cortex_m_target &&
+        std::any_of(source.classes.begin(), source.classes.end(), [&](const ClassDecl& cls) {
+            return std::any_of(cls.fields.begin(), cls.fields.end(), [&](const ClassField& field) {
+                return !field.array_record_class.empty() && layouts.at(field.array_record_class).owns_arrays;
+            });
+        });
     if (has_array_bindings) {
         auto* voidTy = llvm::Type::getVoidTy(context);
         auto* i32 = llvm::Type::getInt32Ty(context);
         arrayOpen = module.getOrInsertFunction("oreslang_int_array_try_region_open",
             llvm::FunctionType::get(i32, {native_pointer_type(context, native_ptr)}, false));
+        if (nested_collection_region) arrayOpenWithLimit = module.getOrInsertFunction("oreslang_int_array_try_region_open_with_limit",
+            llvm::FunctionType::get(i32, {i64, native_pointer_type(context, native_ptr)}, false));
         arrayNew = module.getOrInsertFunction("oreslang_int_array_try_new",
             llvm::FunctionType::get(i32, {native_ptr, loan_ptr}, false));
         arrayTransferMany = module.getOrInsertFunction("oreslang_int_array_try_transfer_many",
@@ -2564,6 +2645,12 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         arrayClose = module.getOrInsertFunction("oreslang_int_array_region_close",
             llvm::FunctionType::get(voidTy, {native_ptr}, false));
     }
+    auto open_array_region = [&](llvm::IRBuilder<>& insertion, llvm::Value* out, const std::string& name) {
+        if (nested_collection_region)
+            return insertion.CreateCall(arrayOpenWithLimit, {llvm::ConstantInt::get(i64, 1024), out}, name);
+        return insertion.CreateCall(arrayOpen, {out}, name);
+    };
+
 
     // Only generated source actors resolve this native scheduler/heap ABI.
     // No actor imports appear in ordinary scalar/class compilation.
@@ -2806,7 +2893,8 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 : native_pointer_type(context, class_types.at(param.class_name)));
         std::vector<std::size_t> hidden;
         for (std::size_t i = 0; i < fn.parameters.size(); ++i)
-            if (!fn.parameters[i].class_name.empty() && class_has_arrays.at(fn.parameters[i].class_name)) {
+            if (fn.parameters[i].int_array ||
+                    (!fn.parameters[i].class_name.empty() && class_has_arrays.at(fn.parameters[i].class_name))) {
                 hidden.push_back(i);
                 argument_types.push_back(native_ptr);
             }
@@ -3015,6 +3103,9 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             std::vector<std::string> owned_array_fields;
             bool actor_region_object = false;
             const NativeSumType* nominal_sum = nullptr;
+            llvm::Value* projection_token = nullptr;
+            const ClassDecl* projection_class = nullptr;
+            bool mutable_projection = false;
         };
         std::vector<LocalSlot> lexical_slots;
         std::unordered_map<std::string, llvm::Value*> owned_live_flags;
@@ -3026,6 +3117,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 {llvm::ConstantInt::get(llvm::cast<llvm::IntegerType>(i64),
                                         static_cast<std::uint64_t>(heap_count))}, "native.owned.region");
         std::unordered_set<std::string> array_names;
+        for (const auto& param : fn.parameters) if (param.int_array) array_names.insert(param.name);
         std::unordered_set<std::string> array_field_keys;
         for (const auto& param : fn.parameters) if (!param.class_name.empty())
             for (const auto& field : record_classes.at(param.class_name)->fields)
@@ -3034,7 +3126,9 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         std::function<void(const Statement&)> count_scoped_arrays = [&](const Statement& stmt) {
             if (stmt.kind == Statement::Kind::ScopedLocal && stmt.branch_local->int_array)
                 ++array_owner_count;
-            if (stmt.kind == Statement::Kind::ScopedLocal && stmt.branch_local->explicit_factory_take)
+            if (stmt.kind == Statement::Kind::ScopedLocal && !stmt.branch_local->projected_array_loan &&
+                    (stmt.branch_local->explicit_factory_take ||
+                     (stmt.branch_local->record_view && class_owns_arrays(stmt.branch_local->class_name))))
                 for (const auto& fld : record_classes.at(stmt.branch_local->class_name)->fields)
                     if (fld.int_array) ++array_owner_count;
             for (const auto& child : stmt.then_statements) count_scoped_arrays(child);
@@ -3045,7 +3139,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             if (local.int_array) {
                 array_names.insert(local.name);
                 ++array_owner_count;
-            } else if (local.new_class || (local.record_view && class_owns_arrays(local.class_name))) {
+            } else if (local.new_class || (local.record_view && !local.projected_array_loan && class_owns_arrays(local.class_name))) {
                 const auto* cls = &flat_classes.at(local.class_name);
                 for (const auto& fld : cls->fields)
                         if (fld.int_array) ++array_owner_count;
@@ -3062,31 +3156,62 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         std::function<void(const Expression*)> count_fresh_arrays = [&](const Expression* expression) {
             if (!expression) return;
             if (expression->kind == Expression::Kind::ArrayConstruct) ++array_owner_count;
-            if (expression->kind == Expression::Kind::RecordConstruct && expression->owned_array_element)
-                for (const auto& field : record_classes.at(expression->name)->fields)
+            if (expression->kind == Expression::Kind::RecordConstruct)
+                for (const auto& field : layouts.source(expression->name).fields)
                     if (field.int_array && !field.constructor_argument) ++array_owner_count;
+            if (expression->owned_array_element &&
+                    (expression->kind == Expression::Kind::Call || expression->kind == Expression::Kind::SumAccess) &&
+                    !expression->resolved_class.empty())
+                for (const auto& field : record_classes.at(expression->resolved_class)->fields)
+                    if (field.int_array) ++array_owner_count;
+            if ((expression->temporary_class_loan || expression->temporary_record_field_read) &&
+                    expression->left && !expression->left->resolved_class.empty())
+                for (const auto& field : record_classes.at(expression->left->resolved_class)->fields)
+                    if (field.int_array) ++array_owner_count;
+            if (expression->kind == Expression::Kind::RecordConstruct) {
+                const auto& cls = layouts.source(expression->name);
+                for (std::size_t i = 0; i < expression->arguments.size(); ++i) {
+                    const auto* field = constructor_field(cls, i);
+                    const auto& argument = *expression->arguments[i];
+                    const auto& child = argument.kind == Expression::Kind::Take ? *argument.left : argument;
+                    if (field && !field->class_name.empty() &&
+                            (child.kind == Expression::Kind::Call || child.kind == Expression::Kind::SumAccess))
+                        for (const auto& leaf : record_classes.at(field->class_name)->fields)
+                            if (leaf.int_array) ++array_owner_count;
+                }
+            }
             count_fresh_arrays(expression->left.get());
             count_fresh_arrays(expression->right.get());
             count_fresh_arrays(expression->when_true.get());
             count_fresh_arrays(expression->when_false.get());
             for (const auto& arg : expression->arguments) count_fresh_arrays(arg.get());
         };
-        for (const auto& local : fn.locals)
-            if (local.initializer && (local.initializer->owned_array_element ||
-                    (local.initializer->kind == Expression::Kind::SumConstruct && !local.initializer->nominal_sum_payload.empty())))
-                count_fresh_arrays(local.initializer.get());
+        for (const auto& local : fn.locals) {
+            count_fresh_arrays(local.initializer.get());
+            for (const auto& argument : local.constructor_arguments) count_fresh_arrays(argument.get());
+        }
         count_fresh_arrays(fn.result.get());
-        for (const auto& guard : fn.early_returns) count_fresh_arrays(guard.result.get());
+        for (const auto& guard : fn.early_returns) {
+            count_fresh_arrays(guard.result.get());
+            count_fresh_arrays(guard.condition.get());
+            count_fresh_arrays(guard.lhs.get());
+            count_fresh_arrays(guard.rhs.get());
+        }
         std::function<void(const Statement&)> count_return_arrays = [&](const Statement& statement) {
-            if (statement.kind == Statement::Kind::Return ||
-                    (statement.expression && statement.expression->owned_array_element))
-                count_fresh_arrays(statement.expression.get());
+            count_fresh_arrays(statement.expression.get());
+            count_fresh_arrays(statement.condition.get());
+            count_fresh_arrays(statement.condition_lhs.get());
+            count_fresh_arrays(statement.condition_rhs.get());
+            count_fresh_arrays(statement.loop_step.get());
+            if (statement.branch_local) count_fresh_arrays(statement.branch_local->initializer.get());
             for (const auto& child : statement.then_statements) count_return_arrays(child);
             for (const auto& child : statement.else_statements) count_return_arrays(child);
         };
         for (const auto& statement : fn.statements) count_return_arrays(statement);
-        if (array_owner_count > 64)
-            throw std::runtime_error("native Array<int> per-function owned handle count exceeds 64");
+        const std::size_t compiled_owner_limit = nested_collection_region ? 1024 : 64;
+        if (array_owner_count > compiled_owner_limit)
+            throw std::runtime_error("native Array<int> per-function owned handle count exceeds " +
+                std::to_string(compiled_owner_limit));
         // Shadow owners are safe at every allocation failure: unlike class
         // field addresses, they are zeroed before the first checked call.
         llvm::Value* array_region = nullptr;
@@ -3123,7 +3248,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 array_failure_status);
             if (array_owner_count) {
             llvm::Value* open_out = builder.CreateAlloca(native_ptr, nullptr, "array.region.out");
-            llvm::Value* open_status = builder.CreateCall(arrayOpen, {open_out}, "array.region.status");
+            llvm::Value* open_status = open_array_region(builder, open_out, "array.region.status");
             llvm::BasicBlock* opened = llvm::BasicBlock::Create(
                 context, "array.region.open.ok", function);
             llvm::BasicBlock* denied = llvm::BasicBlock::Create(
@@ -3184,105 +3309,25 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             builder.SetInsertPoint(proceed);
             return builder.CreateLoad(i64, address, label + ".array.new");
         };
-        // An owning record appended to a typed array is constructed in the
-        // current function's region, then its array leaves transfer as one
-        // ownership forest to the receiver region. The record has stable
-        // identity and a writable scalar mask, never exported field addresses.
-        region_moves.add_owned_element = [&](const Expression& construct, llvm::Value* destination_region,
-                                                llvm::Value* parent_handle) -> llvm::Value* {
-            if (!construct.owned_array_element || construct.kind != Expression::Kind::RecordConstruct)
-                throw std::runtime_error("unproven owning array element construction");
-            const auto& cls = *record_classes.at(construct.name);
-            if (!layouts.at(cls.name).subobjects.empty())
-                throw std::runtime_error("owning array element must have flat field layout");
-            std::unordered_map<std::string, llvm::Value*> parameters;
-            std::unordered_map<std::string, llvm::Value*> owned_places;
-            std::vector<llvm::Value*> shadows;
-            const std::unordered_map<std::string, llvm::Value*> no_fields;
-            for (std::size_t k = 0; k < construct.arguments.size(); ++k) {
-                const auto* field = constructor_field(layouts.source(cls.name), k);
-                const auto& argument = *construct.arguments[k];
-                if (field && field->int_array) {
-                    llvm::Value* place = nullptr;
-                    if (argument.kind == Expression::Kind::ArrayConstruct) {
-                        const auto key = "$array.element.child." + std::to_string(next_array_shadow);
-                        new_checked_array(key);
-                        place = array_failure_places.at(key);
-                    } else if (argument.kind == Expression::Kind::Take && argument.left &&
-                            argument.left->kind == Expression::Kind::Variable) {
-                        const auto& key = argument.left->name;
-                        place = storage.at(key);
-                        shadows.push_back(array_failure_places.at(key));
-                    } else {
-                        throw std::runtime_error("unproven owning array element's child transfer");
-                    }
-                    owned_places.emplace(field->name, place);
-                    parameters.emplace(cls.constructor_parameters.at(k), place);
-                } else {
-                    auto* value = lower(argument, builder, i64, storage, field_storage, declarations, &region_moves);
-                    auto* slot = entry_alloca(builder, i64, nullptr, "array.element.argument");
-                    builder.CreateStore(value, slot);
-                    parameters.emplace(cls.constructor_parameters.at(k), slot);
-                }
+        region_moves.array_drop = arrayDrop;
+        region_moves.borrow_array_literal = [&](const Expression& literal) -> llvm::Value* {
+            if (literal.kind != Expression::Kind::ArrayConstruct || !literal.native_array_loan || !array_region || !array_failure)
+                throw std::runtime_error("Array.of call temporary lacks lexical owner region");
+            const auto key = "$array.literal." + std::to_string(next_array_shadow);
+            auto* handle = new_checked_array(key);
+            auto* shadow = array_failure_places.at(key);
+            for (const auto& element : literal.arguments) {
+                auto* value = lower(*element, builder, i64, storage, field_storage, declarations, &region_moves);
+                auto* status = builder.CreateCall(arrayAdd, {array_region, handle, value}, "array.literal.append.status");
+                auto* ok = llvm::BasicBlock::Create(context, "array.literal.appended", function);
+                auto* denied = llvm::BasicBlock::Create(context, "array.literal.denied", function);
+                builder.CreateCondBr(builder.CreateICmpEQ(status, builder.getInt32(0)), ok, denied);
+                builder.SetInsertPoint(denied);
+                builder.CreateStore(status, array_failure_status);
+                builder.CreateBr(array_failure);
+                builder.SetInsertPoint(ok);
             }
-            auto* values = entry_alloca(builder, i64, llvm::ConstantInt::get(i64, cls.fields.size()), "array.element.fields");
-            auto* child_places = entry_alloca(builder, loan_ptr, llvm::ConstantInt::get(i64, cls.fields.size()), "array.element.child.places");
-            std::size_t child_count = 0;
-            std::uint64_t writable_mask = 0;
-            for (std::size_t k = 0; k < cls.fields.size(); ++k) {
-                const auto& field = cls.fields[k];
-                llvm::Value* value = nullptr;
-                if (field.int_array) {
-                    llvm::Value* place = nullptr;
-                    if (field.constructor_argument) {
-                        place = owned_places.at(field.name);
-                    } else {
-                        const auto key = "$array.element.default." + std::to_string(next_array_shadow);
-                        new_checked_array(key);
-                        place = array_failure_places.at(key);
-                    }
-                    value = builder.CreateLoad(i64, place);
-                    builder.CreateStore(place, builder.CreateGEP(loan_ptr, child_places,
-                        llvm::ConstantInt::get(i64, child_count++)));
-                } else {
-                    value = lower(*field.initializer_expression, builder, i64, parameters, no_fields, declarations, &region_moves);
-                    if (!field.final_field) writable_mask |= std::uint64_t{1} << k;
-                }
-                builder.CreateStore(value, builder.CreateGEP(i64, values, llvm::ConstantInt::get(i64, k)));
-            }
-            const auto mutable_record = module.getOrInsertFunction("ores_record_new_mutable",
-                llvm::FunctionType::get(i64, {i64, i64, native_ptr, i64}, false));
-            auto* record = builder.CreateCall(mutable_record,
-                {llvm::ConstantInt::get(i64, record_schemas.at(cls.name)),
-                 llvm::ConstantInt::get(i64, cls.fields.size()), values,
-                 llvm::ConstantInt::get(i64, writable_mask)}, "array.element.record");
-            auto* record_ok = llvm::BasicBlock::Create(context, "array.element.record.ok", function);
-            auto* failed = llvm::BasicBlock::Create(context, "array.element.record.error", function);
-            builder.CreateCondBr(builder.CreateICmpNE(record, llvm::ConstantInt::get(i64, 0)), record_ok, failed);
-            builder.SetInsertPoint(failed);
-            builder.CreateStore(builder.getInt32(2), array_failure_status);
-            builder.CreateBr(array_failure);
-            builder.SetInsertPoint(record_ok);
-            llvm::Value* status = nullptr;
-            if (child_count) {
-                if (!array_region) throw std::runtime_error("owning array element has no child ownership region");
-                auto adopt = module.getOrInsertFunction("oreslang_int_array_try_add_owned_from_region",
-                    llvm::FunctionType::get(builder.getInt32Ty(),
-                        {native_ptr, native_ptr, i64, i64, i64, native_ptr}, false));
-                status = builder.CreateCall(adopt, {array_region, destination_region, parent_handle, record,
-                    llvm::ConstantInt::get(i64, child_count), child_places}, "array.element.adopt.status");
-            } else {
-                status = builder.CreateCall(arrayAdd, {destination_region, parent_handle, record}, "array.element.add.status");
-            }
-            auto* ok = llvm::BasicBlock::Create(context, "array.element.added", function);
-            auto* denied = llvm::BasicBlock::Create(context, "array.element.add.denied", function);
-            builder.CreateCondBr(builder.CreateICmpEQ(status, builder.getInt32(0)), ok, denied);
-            builder.SetInsertPoint(denied);
-            builder.CreateStore(status, array_failure_status);
-            builder.CreateBr(array_failure);
-            builder.SetInsertPoint(ok);
-            for (auto* shadow : shadows) builder.CreateStore(llvm::ConstantInt::get(i64, 0), shadow);
-            return llvm::ConstantInt::get(i64, 0);
+            return shadow;
         };
         region_moves.layouts = &layouts;
         region_moves.native_box_names = &native_box_names;
@@ -3312,8 +3357,17 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                     const auto& nested = *record_classes.at(original->class_name);
                     ConstructorValues nested_values;
                     ConstructorOwners nested_owners;
+                    const bool factory = child.kind == Expression::Kind::Call || child.kind == Expression::Kind::SumAccess;
+                    RegionMoveLowering::TemporaryClassLoan temporary{nullptr, {}};
                     if (child.kind == Expression::Kind::RecordConstruct)
                         collect_constructor(child, nested, nested_values, nested_owners);
+                    else if (factory) {
+                        if (!region_moves.borrow_temporary_class)
+                            throw std::runtime_error("nested constructor factory lacks owned result lowering");
+                        temporary = region_moves.borrow_temporary_class(child);
+                    }
+                    std::size_t leaf_index = 0;
+                    std::size_t array_index = 0;
                     for (const auto& leaf : nested.fields) {
                         const auto key = field_key(original->name, leaf.name);
                         llvm::Value* value = nullptr;
@@ -3327,11 +3381,24 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                                 value = lower(*leaf.initializer_expression, builder, i64, nested_values,
                                     no_fields, declarations, &region_moves);
                             }
+                        } else if (factory) {
+                            auto* address = builder.CreateStructGEP(class_types.at(nested.name),
+                                temporary.slot, static_cast<unsigned>(leaf_index));
+                            value = builder.CreateLoad(i64, address);
+                            if (leaf.int_array) {
+                                const auto name = "$nested.factory." + std::to_string(next_array_shadow) + "." +
+                                    std::to_string(i) + "." + key;
+                                if (!storage.emplace(name, address).second ||
+                                        !array_failure_places.emplace(name, temporary.array_shadows.at(array_index++)).second)
+                                    throw std::runtime_error("nested factory ownership place collision");
+                                owners.emplace(key, name);
+                            }
                         } else {
                             const auto source = field_key(child.name, leaf.name);
                             value = builder.CreateLoad(i64, field_storage.at(source));
                             if (leaf.int_array) owners.emplace(key, source);
                         }
+                        ++leaf_index;
                         auto* slot = builder.CreateAlloca(i64, nullptr, "nested.return.argument");
                         builder.CreateStore(value, slot);
                         values.emplace(key, slot);
@@ -3352,8 +3419,143 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 builder.CreateStore(value, address);
                 values.emplace(flattened.constructor_parameters.at(i), address);
             }
+            for (const auto& field : flattened.fields) {
+                if (!field.int_array || owners.count(field.name)) continue;
+                if (field.constructor_argument)
+                    throw std::runtime_error("owning constructor lacks declared array argument");
+                const auto owner = "$default.array." + std::to_string(next_array_shadow);
+                new_checked_array(owner);
+                storage.emplace(owner, array_failure_places.at(owner));
+                owners.emplace(field.name, owner);
+            }
         };
 
+        region_moves.borrow_temporary_class = [&](const Expression& fresh) -> RegionMoveLowering::TemporaryClassLoan {
+            if (fresh.resolved_class.empty())
+                throw std::runtime_error("temporary class loan lacks typed nominal result");
+            const auto& cls = *record_classes.at(fresh.resolved_class);
+            auto* shape = class_types.at(cls.name);
+            auto* slot = entry_alloca(builder, shape, nullptr, "temporary.class.loan");
+            RegionMoveLowering::TemporaryClassLoan result{slot, {}};
+            const bool owning = layouts.requires_owned_result(cls.name);
+            for (std::size_t i = 0; i < cls.fields.size(); ++i) {
+                if (!cls.fields[i].int_array) continue;
+                if (!array_region || !array_handle_shadows || next_array_shadow >= array_owner_count)
+                    throw std::runtime_error("temporary class loan lacks lexical array rollback authority");
+                auto* address = builder.CreateStructGEP(shape, slot, static_cast<unsigned>(i));
+                builder.CreateStore(llvm::ConstantInt::get(i64, 0), address);
+                llvm::IRBuilder<> shadow_slots(llvm::cast<llvm::Instruction>(array_handle_shadows)->getNextNode());
+                auto* shadow = shadow_slots.CreateGEP(i64, array_handle_shadows,
+                    llvm::ConstantInt::get(i64, next_array_shadow++), "temporary.class.loan.shadow");
+                result.array_shadows.push_back(shadow);
+            }
+            if (owning) {
+                if (fresh.kind != Expression::Kind::Call && fresh.kind != Expression::Kind::SumAccess)
+                    throw std::runtime_error("temporary owning class loan requires an owning factory result");
+                RegionMoveLowering forwarding = region_moves;
+                forwarding.result_destination = slot;
+                forwarding.result_region = array_region ? array_region :
+                    llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(native_ptr));
+                lower(fresh, builder, i64, storage, field_storage, declarations, &forwarding);
+                std::size_t k = 0;
+                for (std::size_t i = 0; i < cls.fields.size(); ++i)
+                    if (cls.fields[i].int_array)
+                        builder.CreateStore(builder.CreateLoad(i64,
+                            builder.CreateStructGEP(shape, slot, static_cast<unsigned>(i))), result.array_shadows.at(k++));
+            } else {
+                auto* record = lower(fresh, builder, i64, storage, field_storage, declarations, &region_moves);
+                auto* schema = llvm::ConstantInt::get(i64, record_schemas.at(cls.name));
+                builder.CreateCall(record_check, {record, schema});
+                for (std::size_t i = 0; i < cls.fields.size(); ++i) {
+                    auto* value = builder.CreateCall(record_get, {record, schema, llvm::ConstantInt::get(i64, i)});
+                    builder.CreateStore(value, builder.CreateStructGEP(shape, slot, static_cast<unsigned>(i)));
+                }
+            }
+            return result;
+        };
+        // Append an affine nominal value by publishing its scalar record
+        // and adopting the complete child-array ownership forest atomically.
+        // Fresh constructors, owned factories and explicit named moves use
+        // the same typed flattened layout and initialized cleanup shadows.
+        region_moves.add_owned_element = [&](const Expression& input, llvm::Value* destination_region,
+                                                llvm::Value* parent_handle) -> llvm::Value* {
+            if (!input.owned_array_element || input.resolved_class.empty())
+                throw std::runtime_error("owning array append lacks a typed owner expression");
+            const auto& cls = *record_classes.at(input.resolved_class);
+            const Expression& payload = input.kind == Expression::Kind::Take ? *input.left : input;
+            const bool factory = payload.kind == Expression::Kind::Call || payload.kind == Expression::Kind::SumAccess;
+            ConstructorValues parameters;
+            ConstructorOwners sources;
+            RegionMoveLowering::TemporaryClassLoan temporary{nullptr, {}};
+            if (payload.kind == Expression::Kind::RecordConstruct)
+                collect_constructor(payload, cls, parameters, sources);
+            else if (factory)
+                temporary = region_moves.borrow_temporary_class(payload);
+            else if (payload.kind != Expression::Kind::Variable)
+                throw std::runtime_error("owning array append requires fresh or transferred class payload");
+            auto* values = entry_alloca(builder, i64, llvm::ConstantInt::get(i64, cls.fields.size()), "array.element.fields");
+            auto* child_places = entry_alloca(builder, loan_ptr, llvm::ConstantInt::get(i64, cls.fields.size()), "array.element.child.places");
+            std::vector<llvm::Value*> shadows;
+            std::size_t child_count = 0;
+            std::uint64_t writable_mask = 0;
+            for (std::size_t k = 0; k < cls.fields.size(); ++k) {
+                const auto& field = cls.fields[k];
+                llvm::Value* place = nullptr;
+                llvm::Value* value = nullptr;
+                if (factory) {
+                    place = builder.CreateStructGEP(class_types.at(cls.name), temporary.slot, static_cast<unsigned>(k));
+                    value = builder.CreateLoad(i64, place);
+                    if (field.int_array) shadows.push_back(temporary.array_shadows.at(child_count));
+                } else if (payload.kind == Expression::Kind::Variable || field.int_array) {
+                    const auto key = payload.kind == Expression::Kind::Variable
+                        ? field_key(payload.name, field.name) : sources.at(field.name);
+                    place = owner_place(key);
+                    value = builder.CreateLoad(i64, place);
+                    if (field.int_array) shadows.push_back(array_failure_places.at(key));
+                } else {
+                    value = lower(*field.initializer_expression, builder, i64, parameters, no_fields, declarations, &region_moves);
+                }
+                if (field.int_array) {
+                    builder.CreateStore(place, builder.CreateGEP(loan_ptr, child_places,
+                        llvm::ConstantInt::get(i64, child_count++)));
+                } else if (!field.final_field) {
+                    writable_mask |= std::uint64_t{1} << k;
+                }
+                builder.CreateStore(value, builder.CreateGEP(i64, values, llvm::ConstantInt::get(i64, k)));
+            }
+            const auto mutable_record = module.getOrInsertFunction("ores_record_new_mutable",
+                llvm::FunctionType::get(i64, {i64,i64,native_ptr,i64}, false));
+            auto* record = builder.CreateCall(mutable_record,
+                {llvm::ConstantInt::get(i64, record_schemas.at(cls.name)), llvm::ConstantInt::get(i64, cls.fields.size()),
+                 values, llvm::ConstantInt::get(i64, writable_mask)}, "array.element.record");
+            auto* record_ok = llvm::BasicBlock::Create(context, "array.element.record.ok", function);
+            auto* failed = llvm::BasicBlock::Create(context, "array.element.record.error", function);
+            builder.CreateCondBr(builder.CreateICmpNE(record, llvm::ConstantInt::get(i64, 0)), record_ok, failed);
+            builder.SetInsertPoint(failed);
+            builder.CreateStore(builder.getInt32(2), array_failure_status);
+            builder.CreateBr(array_failure);
+            builder.SetInsertPoint(record_ok);
+            llvm::Value* status = nullptr;
+            if (child_count) {
+                if (!array_region) throw std::runtime_error("owning array element has no child ownership region");
+                auto adopt = module.getOrInsertFunction("oreslang_int_array_try_add_owned_from_region",
+                    llvm::FunctionType::get(builder.getInt32Ty(),
+                        {native_ptr,native_ptr,i64,i64,i64,native_ptr}, false));
+                status = builder.CreateCall(adopt, {array_region, destination_region, parent_handle, record,
+                    llvm::ConstantInt::get(i64, child_count), child_places}, "array.element.adopt.status");
+            } else {
+                status = builder.CreateCall(arrayAdd, {destination_region, parent_handle, record}, "array.element.add.status");
+            }
+            auto* ok = llvm::BasicBlock::Create(context, "array.element.added", function);
+            auto* denied = llvm::BasicBlock::Create(context, "array.element.add.denied", function);
+            builder.CreateCondBr(builder.CreateICmpEQ(status, builder.getInt32(0)), ok, denied);
+            builder.SetInsertPoint(denied);
+            builder.CreateStore(status, array_failure_status);
+            builder.CreateBr(array_failure);
+            builder.SetInsertPoint(ok);
+            for (auto* shadow : shadows) builder.CreateStore(llvm::ConstantInt::get(i64, 0), shadow);
+            return llvm::ConstantInt::get(i64, 0);
+        };
         std::unordered_map<std::string, const NativeSumType*> nominal_sum_owners;
         region_moves.nominal_sum_owners = &nominal_sum_owners;
         region_moves.pack_nominal_sum = [&](const Expression& input, const NativeSumType& sum) -> llvm::Value* {
@@ -3411,7 +3613,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             }
             if (count) {
                 auto* out = entry_alloca(builder, native_ptr, nullptr, "nominal.sum.region.out");
-                auto* status = builder.CreateCall(arrayOpen, {out}, "nominal.sum.open.status");
+                auto* status = open_array_region(builder, out, "nominal.sum.open.status");
                 auto* ok = llvm::BasicBlock::Create(context, "nominal.sum.region.open", function);
                 auto* denied = llvm::BasicBlock::Create(context, "nominal.sum.region.denied", function);
                 builder.CreateCondBr(builder.CreateICmpEQ(status, builder.getInt32(0)), ok, denied);
@@ -3579,6 +3781,35 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 builder.CreateStore(handle, slot);
                 storage.emplace(binding.name, slot);
                 lexical_slots.push_back({binding.name, slot, false, 8, true});
+                continue;
+            }
+            if (binding.projected_array_loan) {
+                const auto& projection = *binding.initializer->left;
+                const auto& cls = *record_classes.at(binding.class_name);
+                auto* shape = class_types.at(cls.name);
+                auto* slot = builder.CreateAlloca(shape, nullptr, binding.name + ".element.loan");
+                const auto bytes = cls.fields.size() * 8;
+                native_lifetime_start(builder, slot, bytes);
+                auto* token = lower(projection, builder, i64, storage, field_storage, declarations, &region_moves);
+                auto* schema = llvm::ConstantInt::get(i64, record_schemas.at(cls.name));
+                builder.CreateCall(record_check, {token, schema});
+                if (class_owns_arrays(cls.name))
+                    class_array_regions.emplace(binding.name, receiver_array_region(*projection.left, &region_moves));
+                for (std::size_t i = 0; i < cls.fields.size(); ++i) {
+                    auto* address = builder.CreateStructGEP(shape, slot, static_cast<unsigned>(i));
+                    const auto key = field_key(binding.name, cls.fields[i].name);
+                    auto* value = builder.CreateCall(record_get, {token, schema, llvm::ConstantInt::get(i64, i)});
+                    builder.CreateStore(value, address);
+                    field_storage.emplace(key, address);
+                    if (cls.fields[i].int_array) array_field_keys.insert(key);
+                }
+                storage.emplace(binding.name, slot);
+                register_subobjects(binding.name, cls.name, slot);
+                LocalSlot lexical{binding.name, slot, false, bytes};
+                lexical.projection_token = token;
+                lexical.projection_class = &cls;
+                lexical.mutable_projection = binding.owner_mutable;
+                lexical_slots.push_back(std::move(lexical));
                 continue;
             }
             if (binding.record_view && class_owns_result(binding.class_name)) {
@@ -4084,12 +4315,13 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             llvm::Value* array_shadow = nullptr;
             std::vector<std::string> owned_fields;
             llvm::Value* element_loan_token = nullptr;
+            llvm::Value* element_loan_token_slot = nullptr;
             const ClassDecl* element_loan_class = nullptr;
             bool mutable_element_loan = false;
         };
-        auto scoped_value = [&](const LocalBinding& local, llvm::Value* init) {
+        auto scoped_value = [&](const LocalBinding& local, llvm::Value* init, llvm::Value* borrowed_array_region = nullptr) {
             const bool record = !local.class_name.empty();
-            const bool owned_record = record && !local.projected_array_loan && class_owns_result(local.class_name);
+            const bool owned_record = record && !local.projected_array_loan && !local.array_iteration_loan && class_owns_result(local.class_name);
             llvm::Type* shape = record ? static_cast<llvm::Type*>(class_types.at(local.class_name)) : i64;
             const std::size_t bytes = record ? record_classes.at(local.class_name)->fields.size() * 8 : 8;
             // Allocate once per native invocation, never on every back-edge.
@@ -4099,9 +4331,11 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             // Array handle slots remain addressable for the whole invocation:
             // a common return epilogue may inspect an unreached declaration.
             // The resource itself is still created/dropped at lexical edges.
-            if (!local.int_array && !local.explicit_factory_take) native_lifetime_start(builder, slot, bytes);
+            if (!local.int_array && !local.explicit_factory_take &&
+                    !(owned_record && class_owns_arrays(local.class_name)))
+                native_lifetime_start(builder, slot, bytes);
             ScopedSlot result{local.name, slot, bytes, {}, {}, nullptr, {}};
-            if (local.explicit_factory_take) {
+            if (local.explicit_factory_take || (owned_record && class_owns_arrays(local.class_name))) {
                 // Entry-dominating, zero-initialized field and cleanup slots:
                 // an earlier return must see no owned handles for a declaration
                 // it did not reach. Keep the backing stack storage live for
@@ -4146,6 +4380,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 if (!storage.emplace(local.name, slot).second ||
                         !class_array_regions.emplace(local.name, array_region).second)
                     throw std::runtime_error("ordered owner storage collision");
+                result.subobjects = register_subobjects(local.name, local.class_name, slot);
                 return result;
             }
             if (local.int_array) {
@@ -4190,10 +4425,24 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             if (record) {
                 const auto& cls = *record_classes.at(local.class_name);
                 llvm::Value* schema = nullptr;
+                if (local.array_iteration_loan) {
+                    if (!borrowed_array_region || !init)
+                        throw std::runtime_error("readonly for-of element lacks array region authority");
+                    result.element_loan_token = init;
+                    result.element_loan_class = &cls;
+                    if (class_owns_arrays(local.class_name)) {
+                        class_array_regions.emplace(local.name, borrowed_array_region);
+                        for (const auto& field : cls.fields)
+                            if (field.int_array) array_field_keys.insert(field_key(local.name, field.name));
+                    }
+                }
                 if (local.projected_array_loan) {
                     const auto& projection = *local.initializer->left;
                     init = lower(projection, builder, i64, storage, field_storage, declarations, &region_moves);
                     result.element_loan_token = init;
+                    result.element_loan_token_slot = entry_slots.CreateAlloca(i64, nullptr, local.name + ".loan.live.token");
+                    entry_slots.CreateStore(llvm::ConstantInt::get(i64, 0), result.element_loan_token_slot);
+                    builder.CreateStore(init, result.element_loan_token_slot);
                     result.element_loan_class = &cls;
                     result.mutable_element_loan = local.owner_mutable;
                     if (class_owns_arrays(local.class_name)) {
@@ -4242,18 +4491,29 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             return result;
         };
         auto finish_scope = [&](const ScopedSlot& slot) {
-            if (slot.element_loan_token && slot.mutable_element_loan) {
-                const auto& cls = *slot.element_loan_class;
-                auto write_field = module.getOrInsertFunction("ores_record_set",
-                    llvm::FunctionType::get(i64, {i64,i64,i64,i64}, false));
-                auto* schema = llvm::ConstantInt::get(i64, record_schemas.at(cls.name));
-                for (std::size_t k = 0; k < cls.fields.size(); ++k) {
-                    const auto& field = cls.fields[k];
-                    if (field.final_field || field.int_array) continue;
-                    auto* value = builder.CreateLoad(i64, field_storage.at(field_key(slot.name, field.name)));
-                    builder.CreateCall(write_field, {slot.element_loan_token, schema,
-                        llvm::ConstantInt::get(i64, k), value});
+            if (slot.element_loan_token_slot) {
+                auto* token = builder.CreateLoad(i64, slot.element_loan_token_slot);
+                auto* live = llvm::BasicBlock::Create(context, "element.loan.finish.live", function);
+                auto* retired = llvm::BasicBlock::Create(context, "element.loan.finish.retired", function);
+                builder.CreateCondBr(builder.CreateICmpNE(token, llvm::ConstantInt::get(i64, 0)), live, retired);
+                builder.SetInsertPoint(live);
+                if (slot.mutable_element_loan) {
+                    const auto& cls = *slot.element_loan_class;
+                    auto write_field = module.getOrInsertFunction("ores_record_set",
+                        llvm::FunctionType::get(i64, {i64,i64,i64,i64}, false));
+                    auto* schema = llvm::ConstantInt::get(i64, record_schemas.at(cls.name));
+                    for (std::size_t k = 0; k < cls.fields.size(); ++k) {
+                        const auto& field = cls.fields[k];
+                        if (field.final_field || field.int_array) continue;
+                        auto* value = builder.CreateLoad(i64, field_storage.at(field_key(slot.name, field.name)));
+                        builder.CreateCall(write_field, {token, schema, llvm::ConstantInt::get(i64, k), value});
+                    }
                 }
+                builder.CreateStore(llvm::ConstantInt::get(i64, 0), slot.element_loan_token_slot);
+                native_lifetime_end(builder, slot.address, slot.bytes);
+                builder.CreateBr(retired);
+                builder.SetInsertPoint(retired);
+                return;
             }
             if (!slot.owned_fields.empty()) {
                 for (auto it = slot.owned_fields.rbegin(); it != slot.owned_fields.rend(); ++it) {
@@ -4296,6 +4556,13 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             if (slot.element_loan_token) {
                 class_array_regions.erase(slot.name);
                 for (const auto& key : slot.fields) array_field_keys.erase(key);
+            }
+            if (!slot.owned_fields.empty()) {
+                class_array_regions.erase(slot.name);
+                for (const auto& key : slot.owned_fields) {
+                    array_field_keys.erase(key);
+                    array_failure_places.erase(key);
+                }
             }
         };
         auto end_scope = [&](const ScopedSlot& slot) {
@@ -4434,7 +4701,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 builder.CreateCondBr(builder.CreateICmpULT(index, length), body, exit);
                 builder.SetInsertPoint(body);
                 auto* element = builder.CreateCall(arrayGet, {selected, handle, index});
-                auto scope = scoped_value(*stmt.branch_local, element); active_scopes.push_back(scope);
+                auto scope = scoped_value(*stmt.branch_local, element, selected); active_scopes.push_back(scope);
                 lower_arm(stmt.then_statements); active_scopes.pop_back();
                 if (!native_block_has_terminator(builder.GetInsertBlock())) {
                     end_scope(scope);
@@ -4748,7 +5015,21 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             for (auto it = ordered_root_scopes.rbegin(); it != ordered_root_scopes.rend(); ++it)
                 finish_scope(*it);
             for (auto it = lexical_slots.rbegin(); it != lexical_slots.rend(); ++it) {
-                if (it->nominal_sum) {
+                if (it->projection_token) {
+                    if (it->mutable_projection) {
+                        const auto& cls = *it->projection_class;
+                        auto write_field = module.getOrInsertFunction("ores_record_set",
+                            llvm::FunctionType::get(i64, {i64,i64,i64,i64}, false));
+                        auto* schema = llvm::ConstantInt::get(i64, record_schemas.at(cls.name));
+                        for (std::size_t k = 0; k < cls.fields.size(); ++k) {
+                            const auto& field = cls.fields[k];
+                            if (field.final_field || field.int_array) continue;
+                            auto* value = builder.CreateLoad(i64, field_storage.at(field_key(it->name, field.name)));
+                            builder.CreateCall(write_field, {it->projection_token, schema, llvm::ConstantInt::get(i64, k), value});
+                        }
+                    }
+                    native_lifetime_end(builder, it->address, it->bytes);
+                } else if (it->nominal_sum) {
                     auto* handle = builder.CreateLoad(i64, it->address, "nominal.sum.drop.handle");
                     auto* do_drop = llvm::BasicBlock::Create(context, "nominal.sum.drop.live", function);
                     auto* next = llvm::BasicBlock::Create(context, "nominal.sum.drop.next", function);

@@ -4,7 +4,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 
-enum { MAX_ARRAY_SLOTS = 64, MAX_ARRAY_ELEMENTS = 65536, REGION_ELEMENT_BUDGET = 262144 };
+enum { DEFAULT_ARRAY_SLOTS = 64, MAX_ARRAY_SLOTS = 1024, MAX_ARRAY_ELEMENTS = 65536, REGION_ELEMENT_BUDGET = 262144 };
 
 typedef struct {
     int64_t* values;
@@ -20,7 +20,9 @@ typedef struct {
 struct OresNativeIntArrayRegion {
     uint64_t live_count;
     uint64_t reserved_elements;
-    IntArraySlot arrays[MAX_ARRAY_SLOTS];
+    uint64_t slot_limit;
+    uint64_t span; // high-water initialized slot range, independent of the configured limit
+    IntArraySlot arrays[];
 };
 
 static _Atomic uint64_t next_array_token = 1;
@@ -122,17 +124,18 @@ static void erase_backing_storage(int64_t* values, uint64_t capacity) {
  * to retain constant-time hot-path element access.
  */
 static const IntArraySlot* find_slot(const OresNativeIntArrayRegion* region, uint64_t token) {
-    for (size_t i = 0; i < MAX_ARRAY_SLOTS; ++i)
+    for (size_t i = 0; i < region->span; ++i)
         if (region->arrays[i].token == token) return &region->arrays[i];
     return NULL;
 }
 
 static void validate_region_accounting(const OresNativeIntArrayRegion* region) {
-    if (!region || region->live_count > MAX_ARRAY_SLOTS ||
+    if (!region || !region->slot_limit || region->slot_limit > MAX_ARRAY_SLOTS ||
+            region->span > region->slot_limit || region->live_count > region->span ||
             region->reserved_elements > REGION_ELEMENT_BUDGET) fail_closed();
     uint64_t live = 0;
     uint64_t reserved = 0;
-    for (size_t i = 0; i < MAX_ARRAY_SLOTS; ++i) {
+    for (size_t i = 0; i < region->span; ++i) {
         const IntArraySlot* slot = &region->arrays[i];
         if (slot->token == 0) {
             if (slot->values || slot->capacity || slot->length ||
@@ -148,14 +151,14 @@ static void validate_region_accounting(const OresNativeIntArrayRegion* region) {
             fail_closed();
         const IntArraySlot* cursor = slot;
         for (size_t hops = 0; cursor->parent_token; ++hops) {
-            if (hops == MAX_ARRAY_SLOTS) fail_closed(); /* cyclic ownership */
+            if (hops == region->span) fail_closed(); /* cyclic ownership */
             const IntArraySlot* parent = find_slot(region, cursor->parent_token);
             if (!parent || cursor->parent_index >= parent->length) fail_closed();
             cursor = parent;
         }
         if (slot->direct_children) {
             uint64_t children = 0;
-            for (size_t j = 0; j < MAX_ARRAY_SLOTS; ++j)
+            for (size_t j = 0; j < region->span; ++j)
                 if (region->arrays[j].parent_token == slot->token) ++children;
             if (children != slot->direct_children) fail_closed();
         }
@@ -163,7 +166,7 @@ static void validate_region_accounting(const OresNativeIntArrayRegion* region) {
             const IntArraySlot* parent = find_slot(region, slot->parent_token);
             if (!parent || !parent->direct_children) fail_closed();
             uint64_t siblings = 0;
-            for (size_t j = 0; j < MAX_ARRAY_SLOTS; ++j) {
+            for (size_t j = 0; j < region->span; ++j) {
                 const IntArraySlot* other = &region->arrays[j];
                 if (other->parent_token != slot->parent_token ||
                         other->parent_index != slot->parent_index) continue;
@@ -189,9 +192,10 @@ static void validate_region_accounting(const OresNativeIntArrayRegion* region) {
 static IntArraySlot* require_slot(OresNativeIntArrayRegion* region,
                                   OresNativeIntArrayHandle handle) {
     if (!region || handle == 0 || handle == UINT64_MAX) fail_closed();
-    if (region->live_count == 0 || region->live_count > MAX_ARRAY_SLOTS ||
+    if (!region->slot_limit || region->slot_limit > MAX_ARRAY_SLOTS ||
+            region->span > region->slot_limit || region->live_count == 0 || region->live_count > region->span ||
             region->reserved_elements > REGION_ELEMENT_BUDGET) fail_closed();
-    for (size_t i = 0; i < MAX_ARRAY_SLOTS; ++i) {
+    for (size_t i = 0; i < region->span; ++i) {
         IntArraySlot* slot = &region->arrays[i];
         if (slot->token == handle) {
             if (slot->length > slot->capacity ||
@@ -225,15 +229,22 @@ void oreslang_int_array_test_corrupt_region_accounting(
 }
 #endif
 
-OresNativeIntArrayStatus oreslang_int_array_try_region_open(
-        OresNativeIntArrayRegion** out_region) {
+OresNativeIntArrayStatus oreslang_int_array_try_region_open_with_limit(
+        uint64_t slot_limit, OresNativeIntArrayRegion** out_region) {
     if (!out_region) fail_closed();
+    if (!slot_limit || slot_limit > MAX_ARRAY_SLOTS) return ORES_NATIVE_ARRAY_LIMIT;
     if (test_injected_allocation_failure()) return ORES_NATIVE_ARRAY_NO_MEMORY;
-    OresNativeIntArrayRegion* region = (OresNativeIntArrayRegion*)calloc(
-            1, sizeof(OresNativeIntArrayRegion));
+    const size_t bytes = sizeof(OresNativeIntArrayRegion) + (size_t)slot_limit * sizeof(IntArraySlot);
+    OresNativeIntArrayRegion* region = (OresNativeIntArrayRegion*)calloc(1, bytes);
     if (!region) return ORES_NATIVE_ARRAY_NO_MEMORY;
+    region->slot_limit = slot_limit;
     *out_region = region;
     return ORES_NATIVE_ARRAY_OK;
+}
+
+OresNativeIntArrayStatus oreslang_int_array_try_region_open(
+        OresNativeIntArrayRegion** out_region) {
+    return oreslang_int_array_try_region_open_with_limit(DEFAULT_ARRAY_SLOTS, out_region);
 }
 
 OresNativeIntArrayRegion* oreslang_int_array_region_open(void) {
@@ -247,8 +258,8 @@ OresNativeIntArrayStatus oreslang_int_array_try_new(
         OresNativeIntArrayRegion* region, OresNativeIntArrayHandle* out_handle) {
     if (!region || !out_handle) fail_closed();
     validate_region_accounting(region);
-    if (region->live_count == MAX_ARRAY_SLOTS) return ORES_NATIVE_ARRAY_LIMIT;
-    for (size_t i = 0; i < MAX_ARRAY_SLOTS; ++i) {
+    if (region->live_count == region->slot_limit) return ORES_NATIVE_ARRAY_LIMIT;
+    for (size_t i = 0; i < region->slot_limit && i <= region->span; ++i) {
         IntArraySlot* slot = &region->arrays[i];
         if (slot->token == 0) {
             if (slot->length || slot->capacity || slot->values)
@@ -259,6 +270,7 @@ OresNativeIntArrayStatus oreslang_int_array_try_new(
             if (test_injected_allocation_failure()) return ORES_NATIVE_ARRAY_NO_MEMORY;
             const uint64_t token = allocate_token();
             slot->token = token;
+            if (i == region->span) ++region->span;
             ++region->live_count;
             *out_handle = token;
             return ORES_NATIVE_ARRAY_OK;
@@ -392,7 +404,7 @@ int oreslang_int_array_try_pop_owned(OresNativeIntArrayRegion* region,
     IntArraySlot* children[MAX_ARRAY_SLOTS] = {0};
     uint64_t found = 0;
     if (parent->direct_children) {
-        for (size_t i = 0; i < MAX_ARRAY_SLOTS; ++i) {
+        for (size_t i = 0; i < region->span; ++i) {
             IntArraySlot* child = &region->arrays[i];
             if (child->parent_token != parent_handle || child->parent_index != index)
                 continue;
@@ -455,7 +467,7 @@ void oreslang_int_array_set(OresNativeIntArrayRegion* region,
     IntArraySlot* slot = require_slot(region, handle);
     if (index >= slot->length) fail_closed();
     if (slot->direct_children) {
-        for (size_t i = 0; i < MAX_ARRAY_SLOTS; ++i)
+        for (size_t i = 0; i < region->span; ++i)
             if (region->arrays[i].parent_token == handle &&
                     region->arrays[i].parent_index == index)
                 fail_closed(); /* typed replacement must retire the owned element */
@@ -465,7 +477,7 @@ void oreslang_int_array_set(OresNativeIntArrayRegion* region,
 
 static void drop_owned_tree(OresNativeIntArrayRegion* region, IntArraySlot* slot) {
     if (slot->direct_children) {
-        for (size_t i = 0; i < MAX_ARRAY_SLOTS; ++i) {
+        for (size_t i = 0; i < region->span; ++i) {
             IntArraySlot* child = &region->arrays[i];
             if (child->parent_token != slot->token) continue;
             drop_owned_tree(region, child);
@@ -502,8 +514,7 @@ OresNativeIntArrayStatus oreslang_int_array_try_prepare_many(
         OresNativeIntArrayHandle* out) {
     if (!region || (n && !out)) fail_closed();
     validate_region_accounting(region);
-    if (n > MAX_ARRAY_SLOTS ||
-            n > MAX_ARRAY_SLOTS - region->live_count)
+    if (n > region->slot_limit - region->live_count)
         return ORES_NATIVE_ARRAY_LIMIT;
     OresNativeIntArrayHandle staged[MAX_ARRAY_SLOTS] = {0};
     uint64_t initialized = 0;
@@ -533,7 +544,7 @@ OresNativeIntArrayStatus oreslang_int_array_try_prepare_filled_many(
         OresNativeIntArrayHandle out[]) {
     if (!region || (n && (!lengths || !values || !out))) fail_closed();
     validate_region_accounting(region);
-    if (n > MAX_ARRAY_SLOTS - region->live_count)
+    if (n > region->slot_limit - region->live_count)
         return ORES_NATIVE_ARRAY_LIMIT;
 
     /* Perform the complete input and quota validation before requesting a
@@ -651,7 +662,7 @@ OresNativeIntArrayStatus oreslang_int_array_try_transfer_many(
     uint64_t total = n;
     for (uint64_t cursor = 0; cursor < total; ++cursor) {
         if (!from[cursor]->direct_children) continue;
-        for (size_t i = 0; i < MAX_ARRAY_SLOTS; ++i) {
+        for (size_t i = 0; i < source_region->span; ++i) {
             IntArraySlot* child = &source_region->arrays[i];
             if (child->parent_token != from[cursor]->token) continue;
             if (total == MAX_ARRAY_SLOTS) fail_closed();
@@ -659,13 +670,17 @@ OresNativeIntArrayStatus oreslang_int_array_try_transfer_many(
             reserved += child->capacity;
         }
     }
-    if (total > MAX_ARRAY_SLOTS - destination_region->live_count ||
+    if (total > destination_region->slot_limit - destination_region->live_count ||
             reserved > REGION_ELEMENT_BUDGET - destination_region->reserved_elements)
         return ORES_NATIVE_ARRAY_LIMIT;
     uint64_t empty = 0;
-    for (size_t i = 0; i < MAX_ARRAY_SLOTS && empty < total; ++i)
-        if (!destination_region->arrays[i].token)
+    uint64_t new_span = destination_region->span;
+    for (size_t i = 0; i < destination_region->slot_limit && empty < total; ++i) {
+        if (!destination_region->arrays[i].token) {
             into[empty++] = &destination_region->arrays[i];
+            if (i >= new_span) new_span = i + 1;
+        }
+    }
     if (empty != total) fail_closed();
     // No fallible operation follows preparation. Backing data is never wiped
     // during transfer: only the retired metadata is cleared. Its new owner
@@ -680,6 +695,7 @@ OresNativeIntArrayStatus oreslang_int_array_try_transfer_many(
     }
     source_region->live_count -= total;
     source_region->reserved_elements -= reserved;
+    destination_region->span = new_span;
     destination_region->live_count += total;
     destination_region->reserved_elements += reserved;
     validate_region_accounting(source_region);
@@ -721,6 +737,7 @@ void oreslang_int_array_region_close(OresNativeIntArrayRegion* region) {
     validate_region_accounting(region);
     if (region->live_count || region->reserved_elements)
         fail_closed();
-    erase_bytes(region, sizeof(*region));
+    const size_t bytes = sizeof(*region) + (size_t)region->slot_limit * sizeof(IntArraySlot);
+    erase_bytes(region, bytes);
     free(region);
 }

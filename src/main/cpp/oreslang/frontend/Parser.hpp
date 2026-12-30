@@ -69,8 +69,12 @@ struct Expression {
     bool named_pun = false;
     // Source identity comparison, checked independently of value equality.
     bool identity_comparison = false;
+    bool array_literal = false; // canonical Array.of expression
     bool indexed_projection = false; // source Array[index] syntax
+    mutable bool temporary_class_loan = false; // fresh typed class result under call-scoped read loan
+    mutable bool native_array_loan = false; // checked lexical call array loan
     mutable bool consumed_class_argument = false; // checked explicit nominal transfer to a call
+    mutable bool temporary_record_field_read = false; // scalar read of immutable record result
     mutable bool array_element_field_read = false; // checked scalar projection from element
     mutable bool array_element_loan = false; // checked call-scoped element projection
     mutable bool owned_array_element = false; // fresh typed owning construction in Array.add
@@ -223,6 +227,9 @@ struct Parameter {
     bool rebindable = false;
     std::string shared_class; // frozen nominal payload, opaque handle ABI
     bool takes_owner = false; // canonical take! nominal formal
+    bool int_array = false; // checked Array<T> formal loan
+    ScalarType array_element_type = ScalarType::I64;
+    std::string array_record_class{};
 };
 
 // Immutable, lexical i64 slot with initializer-before-publication semantics.
@@ -234,6 +241,7 @@ struct LocalBinding {
     bool int_array = false; // non-Copy owned i64-slot array local, no escape
     ScalarType array_element_type = ScalarType::I64; // int value or checked immutable String handle
     std::string array_record_class;
+    bool array_iteration_loan = false; // readonly class element from an active for-of loan
     bool projected_array_loan = false; // lexical checked element projection
     bool record_view = false; // class-valued initializer: leaf view or uniquely owned array-containing call result
     std::string class_name; // only stack-constructed, bounded multi-field i64 class
@@ -247,6 +255,7 @@ struct LocalBinding {
     bool field_mutable = false; // actor-owned fields only
     mutable ScalarType scalar_type = ScalarType::I64;
     bool inferred_scalar = false; // resolved by scalar type pass, never assume i64
+    bool inferred_val_referent = false; // val inference retains writable nominal contents
     std::string pending_type_alias; // transparent compile-time alias identity
     std::size_t offset = 0;
     std::string sum_type;

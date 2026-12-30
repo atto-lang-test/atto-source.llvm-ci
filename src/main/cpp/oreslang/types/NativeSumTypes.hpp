@@ -302,6 +302,19 @@ inline void resolve_native_sums(Program& program) {
             return {found->second->return_type, found->second->return_sum, found->second->return_class};
         }
         if (e.kind == E::ArrayConstruct) {
+            if (e.array_literal) {
+                if (e.arguments.empty() && e.name.empty())
+                    throw std::runtime_error("empty Array.of requires a declared element type");
+                for (auto& argument : e.arguments) {
+                    const auto item = expression(*argument, env, {});
+                    if (!item.sum.empty() || item.array || item.scalar == ScalarType::Bool)
+                        throw std::runtime_error("native Array.of requires scalar String/int or nominal element");
+                    const auto type = !item.cls.empty() ? item.cls :
+                        item.scalar == ScalarType::String ? std::string("String") : std::string("int");
+                    if (e.name.empty()) e.name = type;
+                    else if (e.name != type) throw std::runtime_error("Array.of element type mismatch");
+                }
+            }
             return {ScalarType::I64, {}, {}, true,
                 e.name == "String" ? ScalarType::String : ScalarType::I64,
                 (e.name == "int" || e.name == "String") ? std::string{} : e.name};
@@ -438,7 +451,7 @@ inline void resolve_native_sums(Program& program) {
     }
     auto function = [&](Function& fn) {
         Env env;
-        for (const auto& p : fn.parameters) env.emplace(p.name, Hint{p.scalar_type, p.sum_type, p.class_name});
+        for (const auto& p : fn.parameters) env.emplace(p.name, Hint{p.scalar_type, p.sum_type, p.class_name, p.int_array, p.array_element_type, p.array_record_class});
         for (auto& binding : fn.locals) {
             if (binding.initializer) {
                 const auto actual = expression(*binding.initializer, env, binding.sum_type);
@@ -447,10 +460,12 @@ inline void resolve_native_sums(Program& program) {
                     binding.owner_mutable = false;
                     binding.inferred_scalar = false;
                 } else if (binding.inferred_scalar && !actual.cls.empty() &&
-                        binding.initializer->kind == Expression::Kind::SumAccess) {
+                        (binding.initializer->kind == Expression::Kind::SumAccess ||
+                         (binding.initializer->kind == Expression::Kind::ArrayCall &&
+                          binding.initializer->name == "get"))) {
                     binding.class_name = actual.cls;
                     binding.record_view = true;
-                    binding.owner_mutable = true;
+                    binding.owner_mutable = binding.initializer->kind == Expression::Kind::SumAccess;
                     binding.inferred_scalar = false;
                 }
                 if (actual.sum != binding.sum_type)
@@ -466,7 +481,22 @@ inline void resolve_native_sums(Program& program) {
         statements = [&](std::vector<Statement>& items, Env& scope) {
             for (auto& item : items) {
                 validate_native_sum_statement_shape(item);
-                if (item.branch_local && item.branch_local->initializer) expression(*item.branch_local->initializer, scope, item.branch_local->sum_type);
+                if (item.branch_local && item.branch_local->initializer) {
+                    auto& local = *item.branch_local;
+                    const auto actual = expression(*local.initializer, scope, local.sum_type);
+                    if (local.inferred_scalar && !actual.sum.empty()) {
+                        local.sum_type = actual.sum;
+                        local.owner_mutable = false;
+                        local.inferred_scalar = false;
+                    } else if (local.inferred_scalar && !actual.cls.empty() &&
+                            (local.initializer->kind == Expression::Kind::SumAccess ||
+                             (local.initializer->kind == Expression::Kind::ArrayCall && local.initializer->name == "get"))) {
+                        local.class_name = actual.cls;
+                        local.record_view = true;
+                        local.owner_mutable = local.initializer->kind == Expression::Kind::SumAccess;
+                        local.inferred_scalar = false;
+                    }
+                }
                 if (item.kind == Statement::Kind::ForEach || item.kind == Statement::Kind::ForIndex) {
                     if (item.expression) expression(*item.expression, scope, {});
                     Env body = scope; body.emplace(item.branch_local->name, local_hint(*item.branch_local));

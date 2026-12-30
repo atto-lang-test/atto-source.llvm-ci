@@ -163,8 +163,8 @@ Loan acquire(const Expression& expr, Mode expected, Locals& locals) {
         LocalOwnership& projected_owner = checked_field(place.first, projection, expr.offset, locals);
         if (exclusive && !projected_owner.mutable_paths.count(projection)) reject(expr, "ownership violation: mutable projection crosses final or readonly field");
         if (!projected_owner.subobjects.count(projection) && (projected_owner.class_array_fields.count(projection) ||
-                !projected_owner.class_array_fields.empty()))
-            reject(expr, "ownership violation: native projected borrow requires primitive-only class fields");
+                (exclusive && !projected_owner.class_array_fields.empty())))
+            reject(expr, "ownership violation: native projected borrow requires primitive-only class fields or a readonly scalar slot");
         if (projected_owner.moved_fields.count(projection)) reject(expr, "ownership violation: cannot borrow a moved class field");
     }
     if (root->kind != Expression::Kind::Variable)
@@ -290,6 +290,51 @@ void check_call(const Expression& expr, Locals& locals, const Functions& functio
         // parameter's ownership mode. A later argument must observe earlier
         // mutable/shared loans even if its formal slot is numerically lower.
         const Parameter& parameter = parameters[formal];
+        if (parameter.int_array) {
+            const bool exclusive = parameter.mode == Mode::BorrowMut;
+            if (parameter.mode == Mode::Value)
+                reject(argument, "array formal must carry checked loan authority");
+            if (argument.kind == Expression::Kind::ArrayConstruct) {
+                if (exclusive) reject(argument, "Array.of temporary requires a read formal");
+                for (const auto& element : argument.arguments) check_value(*element, locals, functions);
+                argument.native_array_loan = true;
+                continue;
+            }
+            if (argument.kind != Expression::Kind::Borrow && argument.kind != Expression::Kind::BorrowMut) {
+                if (exclusive || (argument.kind != Expression::Kind::Variable &&
+                                  argument.kind != Expression::Kind::Field))
+                    reject(argument, "array call requires a named owner or explicit mutable loan");
+                auto original = std::make_unique<Expression>(std::move(argument));
+                argument = Expression{};
+                argument.kind = Expression::Kind::Borrow; argument.offset = original->offset;
+                argument.left = std::move(original);
+            }
+            if (!argument.left || (argument.kind == Expression::Kind::BorrowMut) != exclusive)
+                reject(argument, "array call loan mode mismatch");
+            auto& owner = array_owner(*argument.left, locals, exclusive);
+            const auto root = native_place(*argument.left).first;
+            if (exclusive) owner.exclusive_loan = true;
+            else ++owner.shared_loans;
+            argument.native_array_loan = true;
+            loans.push_back({root, exclusive, false, {}, {}});
+            continue;
+        }
+        if (parameter.mode == Mode::Borrow && !parameter.class_name.empty()) {
+            const Expression* fresh = argument.kind == Expression::Kind::Borrow ? argument.left.get() : &argument;
+            if (fresh && (fresh->kind == Expression::Kind::Call || fresh->kind == Expression::Kind::RecordConstruct ||
+                          (fresh->kind == Expression::Kind::SumAccess && !fresh->nominal_sum_payload.empty()))) {
+                check_nominal_payload(*fresh, locals, functions);
+                if (argument.kind != Expression::Kind::Borrow) {
+                    auto original = std::make_unique<Expression>(std::move(argument));
+                    argument = Expression{};
+                    argument.kind = Expression::Kind::Borrow;
+                    argument.offset = original->offset;
+                    argument.left = std::move(original);
+                }
+                argument.temporary_class_loan = true;
+                continue;
+            }
+        }
         if (parameter.mode == Mode::Value) {
             if (!parameter.class_name.empty()) {
                 if (!parameter.takes_owner)
@@ -318,13 +363,23 @@ void check_call(const Expression& expr, Locals& locals, const Functions& functio
             // an explicit reloan. A mutable destination requires an already
             // exclusive incoming loan; no owner or readonly loan can acquire
             // exclusive authority implicitly.
+            if (!parameter.class_name.empty() && parameter.mode == Mode::Borrow &&
+                    (argument.kind == Expression::Kind::Variable || argument.kind == Expression::Kind::Field)) {
+                // Class read formals implicitly borrow an addressable named
+                // owner. Mutable formals still require checked exclusive authority.
+                auto original = std::make_unique<Expression>(std::move(argument));
+                argument = Expression{};
+                argument.kind = Expression::Kind::Borrow;
+                argument.offset = original->offset;
+                argument.left = std::move(original);
+            }
             if (!parameter.class_name.empty() && argument.kind == Expression::Kind::Variable) {
                 const auto source = locals.find(argument.name);
                 if (source != locals.end() && source->second.incoming_borrow &&
                     source->second.mode != Mode::Value &&
                     (parameter.mode == Mode::Borrow || source->second.mode == Mode::BorrowMut) &&
                     !source->second.record_view && !source->second.class_name.empty() &&
-                    source->second.class_array_fields.empty() && !argument.native_box_read) {
+                    !argument.native_box_read) {
                     auto original = std::make_unique<Expression>(std::move(argument));
                     Expression normalized{};
                     normalized.kind = parameter.mode == Mode::BorrowMut
@@ -418,7 +473,8 @@ void check_value(const Expression& expr, Locals& locals, const Functions& functi
             return;
         }
         case Expression::Kind::Field: {
-            if (expr.array_element_field_read && expr.left && expr.left->indexed_projection) {
+            if ((expr.array_element_field_read && expr.left && expr.left->indexed_projection) ||
+                    (expr.temporary_record_field_read && expr.left && expr.left->kind == Expression::Kind::Call)) {
                 check_value(*expr.left, locals, functions);
                 return;
             }
@@ -926,6 +982,9 @@ void validate_i64_ownership(Program& program) {
             // Parameter bindings are val slots even for exclusive loans.
             // Referent capability does not grant identifier reassignment.
             entry.class_name = param.class_name;
+            entry.int_array = param.int_array;
+            if (param.int_array && (param.mode == Mode::Value || !function.generic_parameters.empty()))
+                throw std::runtime_error("array formal requires checked nongeneric borrowed ABI");
             if (!param.sum_type.empty() && !native_sum(program, param.sum_type).value_class.empty())
                 throw std::runtime_error("nominal sum parameter requires explicit borrowed or consuming ABI");
             if (!param.class_name.empty()) {
@@ -969,6 +1028,10 @@ void validate_i64_ownership(Program& program) {
                         check_constructor(source, field->class_name, state);
                         continue;
                     }
+                    if (source.kind == Expression::Kind::Call || source.kind == Expression::Kind::SumAccess) {
+                        check_value(source, state, functions);
+                        continue;
+                    }
                     if (source.kind != Expression::Kind::Variable) reject(arg, "nested return constructor requires named class owner or fresh constructor");
                     auto& owner = local(source, state);
                     if (owner.class_name != field->class_name || owner.mode != Mode::Value || owner.moved ||
@@ -1000,9 +1063,8 @@ void validate_i64_ownership(Program& program) {
                 auto& owner = local(*argument.left, state);
                 if (!owner.class_name.empty()) {
                     if (owner.mode != Mode::Value || owner.moved || owner.exclusive_loan || owner.shared_loans ||
-                            !owner.moved_fields.empty() || layouts.requires_owned_result(owner.class_name) ||
-                            !layouts.at(owner.class_name).subobjects.empty())
-                        reject(argument, "ownership violation: array append take! requires a live flat fixed-field nominal owner");
+                            !owner.moved_fields.empty())
+                        reject(argument, "ownership violation: array append take! requires a live unique complete nominal owner");
                     owner.moved = true;
                     array_owner(*call.left, state, true);
                     return;
@@ -1010,16 +1072,7 @@ void validate_i64_ownership(Program& program) {
             }
             if (call.name == "add" && argument.kind == Expression::Kind::RecordConstruct &&
                     layouts.requires_owned_result(argument.name)) {
-                const auto& cls = layouts.source(argument.name);
-                for (std::size_t i = 0; i < argument.arguments.size(); ++i) {
-                    const auto* field = constructor_field(cls, i);
-                    const auto& child = *argument.arguments[i];
-                    if (field && field->int_array &&
-                            child.kind != Expression::Kind::ArrayConstruct &&
-                            child.kind != Expression::Kind::Take)
-                        reject(child, "array element constructor requires fresh or explicitly transferred child owner");
-                }
-                check_constructor(argument, argument.name, state);
+                check_nominal_payload(argument, state, functions);
                 // The selected receiver must still be owned after argument evaluation.
                 array_owner(*call.left, state, true);
                 return;
@@ -1103,6 +1156,27 @@ void validate_i64_ownership(Program& program) {
                     throw std::runtime_error(
                         "ownership violation: Future<int> await lost pipeline provenance");
                 types::validate_future_pipeline_chain(future->plans);
+            } else if (binding.projected_array_loan) {
+                const auto& loan = *binding.initializer;
+                if (!loan.left || !loan.left->indexed_projection || !loan.left->left ||
+                        loan.left->arguments.size() != 1 || loan.left->resolved_class != binding.class_name ||
+                        (loan.kind != Expression::Kind::Borrow && loan.kind != Expression::Kind::BorrowMut))
+                    reject(loan, "invalid native lexical element loan");
+                const auto& projection = *loan.left;
+                check_value(*projection.arguments.front(), locals, functions);
+                const bool exclusive = loan.kind == Expression::Kind::BorrowMut;
+                auto& owner = array_owner(*projection.left, locals, exclusive);
+                if (exclusive) owner.exclusive_loan = true;
+                else ++owner.shared_loans;
+                entry.mode = exclusive ? Mode::BorrowMut : Mode::Borrow;
+                entry.incoming_borrow = true;
+                entry.element_loan_root = native_place(*projection.left).first;
+                entry.mutable_paths = layouts.mutable_paths(binding.class_name);
+                entry.subobjects = layouts.at(binding.class_name).subobjects;
+                entry.class_fields = class_fields.at(binding.class_name);
+                entry.class_array_fields = class_arrays.at(binding.class_name);
+                entry.final_fields = class_finals.at(binding.class_name);
+                entry.public_fields = layouts.accessible(binding.class_name, function.method_owner);
             } else if (binding.record_view) {
                 check_value(*binding.initializer, locals, functions);
                 const bool owning = layouts.requires_owned_result(binding.class_name);
@@ -1298,14 +1372,25 @@ void validate_i64_ownership(Program& program) {
                 if (!class_fields.count(binding.class_name))
                     throw std::runtime_error("native scoped value has unknown class");
                 const bool owning = layouts.requires_owned_result(binding.class_name);
-                if (owning && !binding.explicit_factory_take && !binding.projected_array_loan && (!class_arrays.at(binding.class_name).empty() || !binding.record_view ||
-                        !binding.initializer ||
-                        (binding.initializer->kind != Expression::Kind::Call &&
-                         (binding.initializer->kind != Expression::Kind::RecordConstruct ||
-                          !layouts.at(binding.class_name).subobjects.empty()))))
-                    throw std::runtime_error("native scoped owned class requires a direct scalar-field factory or fresh flat constructor");
+                if (owning && !binding.explicit_factory_take && !binding.projected_array_loan && !binding.array_iteration_loan) {
+                    const bool factory = binding.initializer &&
+                        (binding.initializer->kind == Expression::Kind::Call ||
+                         (binding.initializer->kind == Expression::Kind::SumAccess && !binding.initializer->nominal_sum_payload.empty()));
+                    const bool flat_constructor = binding.initializer && class_arrays.at(binding.class_name).empty() &&
+                        layouts.at(binding.class_name).subobjects.empty() && binding.initializer->kind == Expression::Kind::RecordConstruct;
+                    if (!binding.record_view || (!factory && !flat_constructor) ||
+                            (!class_arrays.at(binding.class_name).empty() && !binding.owner_mutable))
+                        throw std::runtime_error("native scoped owned class requires a typed factory or fresh flat constructor: " +
+                            binding.name + " (" + binding.class_name + ") at byte " + std::to_string(binding.offset));
+                }
                 entry.mode = (owning || binding.explicit_factory_take) ? Mode::Value : Mode::Borrow;
                 entry.record_view = !owning && !binding.explicit_factory_take;
+                if (binding.array_iteration_loan) {
+                    entry.mode = Mode::Borrow;
+                    entry.record_view = !owning;
+                    entry.mutable_owner = false;
+                    entry.incoming_borrow = true;
+                }
                 if (binding.projected_array_loan) {
                     entry.mode = binding.owner_mutable ? Mode::BorrowMut : Mode::Borrow;
                     entry.record_view = false;
@@ -1470,10 +1555,8 @@ void validate_i64_ownership(Program& program) {
                 if (local.projected_array_loan) {
                     if (!local.initializer || !local.initializer->left ||
                             !local.initializer->left->indexed_projection ||
-                            local.initializer->left->resolved_class != local.class_name ||
-                            local.assignable || std::any_of(function.statements.begin(), function.statements.end(),
-                                [&](const Statement& item) { return &item == &stmt; }))
-                        throw std::runtime_error("native scoped array element loan requires a checked nested lexical scope");
+                            local.initializer->left->resolved_class != local.class_name || local.assignable)
+                        throw std::runtime_error("native scoped array element loan requires a checked lexical scope");
                     const auto& projection = *local.initializer->left;
                     if (!projection.left || projection.arguments.size() != 1 ||
                             (local.initializer->kind != Expression::Kind::Borrow &&
@@ -1792,6 +1875,13 @@ void validate_i64_ownership(Program& program) {
                 }
             }
         }
+        std::uint64_t entry_loan_id = 1;
+        for (auto& item : cfg.entry) {
+            auto& state = item.second;
+            for (unsigned k = 0; k < state.shared_loans; ++k)
+                state.shared_loan_ids.insert(entry_loan_id++);
+            if (state.exclusive_loan) state.exclusive_loan_id = entry_loan_id++;
+        }
         using OpKind = ownership::Operation::Kind;
         using Ops = std::vector<ownership::Operation>;
         std::function<void(const Expression&, Ops&)> add_effects;
@@ -1813,7 +1903,8 @@ void validate_i64_ownership(Program& program) {
                 return;
             }
             if (expr.kind == Expression::Kind::Field) {
-                if (expr.array_element_field_read && expr.left && expr.left->indexed_projection) {
+                if ((expr.array_element_field_read && expr.left && expr.left->indexed_projection) ||
+                    (expr.temporary_record_field_read && expr.left && expr.left->kind == Expression::Kind::Call)) {
                     add_effects(*expr.left, operations);
                     return;
                 }
@@ -1872,6 +1963,8 @@ void validate_i64_ownership(Program& program) {
                 if (field && !field->class_name.empty()) {
                     if (source.kind == Expression::Kind::RecordConstruct)
                         add_constructor_effects(source, operations);
+                    else if (source.kind == Expression::Kind::Call || source.kind == Expression::Kind::SumAccess)
+                        add_effects(source, operations);
                     else operations.push_back({OpKind::MoveObject, source.name});
                 } else if (field && field->int_array) {
                     if (source.kind != Expression::Kind::ArrayConstruct)
@@ -1927,11 +2020,18 @@ void validate_i64_ownership(Program& program) {
         // conditional drop of the experimental heap-owned places. The
         // emitter backs each DropIfOwned with a runtime live flag; scalar
         // stack locals and trivially destructible class fields need none.
-        for (auto& block : cfg.blocks)
-            if (block.successors.empty())
-                for (const auto& entry : cfg_entry)
-                    if (entry.second.heap_owned)
-                        block.operations.push_back({OpKind::DropIfOwned, entry.first});
+        for (auto& block : cfg.blocks) {
+            if (!block.successors.empty()) continue;
+            for (const auto& entry : cfg.entry) {
+                for (const auto id : entry.second.shared_loan_ids)
+                    block.operations.push_back({OpKind::ReleaseShared, entry.first, id});
+                if (entry.second.exclusive_loan_id)
+                    block.operations.push_back({OpKind::ReleaseExclusive, entry.first, *entry.second.exclusive_loan_id});
+            }
+            for (const auto& entry : cfg_entry)
+                if (entry.second.heap_owned)
+                    block.operations.push_back({OpKind::DropIfOwned, entry.first});
+        }
         ownership::verify(cfg);
 
     }

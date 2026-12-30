@@ -3471,9 +3471,12 @@ public:
                 program.inverted_structs.empty() && !program.inverted_main &&
                 !program.pointer_int_plan && program.cooperative_loops.empty() &&
                 program.generators.empty() && !program.functions.empty();
+            // The loader proved physical ownership of this exported namespace.
+            // Ordinary typed nominal classes and tagged sums follow the same
+            // checked explicit module-link path as unnamespaced source.
             const bool checked_package_module = package_export_unit_ && !program.module.empty() &&
-                program.module_exported && program.classes.empty() && program.actors.empty() &&
-                program.sum_types.empty() && program.contracts.empty() && program.conforms.empty() &&
+                program.module_exported && program.actors.empty() &&
+                program.contracts.empty() && program.conforms.empty() &&
                 program.type_only_declarations.empty() && program.type_constraint_descriptors.empty() &&
                 program.inverted_structs.empty() && !program.inverted_main && !program.pointer_int_plan &&
                 program.cooperative_loops.empty() && program.generators.empty();
@@ -6880,7 +6883,14 @@ private:
                 // unsupported structural type after name and ownership parsing.
                 if (token_.kind == Kind::Identifier && token_.text == "structural")
                     fail("native structural parameter requires verified structural shape and ABI lowering");
-                if (accept("int")) {
+                if (accept("Array")) {
+                    if (parameter.takes_owner) fail("native take! Array formal requires consuming region transfer");
+                    require("<"); LocalBinding element; array_element(element); require(">");
+                    parameter.int_array = true;
+                    parameter.array_element_type = element.array_element_type;
+                    parameter.array_record_class = std::move(element.array_record_class);
+                    if (parameter.mode == Parameter::Mode::Value) parameter.mode = Parameter::Mode::Borrow;
+                } else if (accept("int")) {
                     parameter.scalar_type = ScalarType::I64;
                 } else if (accept_boolean_type()) {
                     parameter.scalar_type = ScalarType::Bool;
@@ -6907,7 +6917,7 @@ private:
                     }
                     else parameter.class_name = type;
                 }
-                if (explicit_mutable_formal && parameter.class_name.empty())
+                if (explicit_mutable_formal && parameter.class_name.empty() && !parameter.int_array)
                     fail("native mut formal requires a nominal class referent");
                 if (parameter.takes_owner && parameter.class_name.empty())
                     fail("native take! formal requires a nominal class owner");
@@ -7437,7 +7447,13 @@ private:
                     sum_look.next().kind == Kind::Identifier;
             if (token_.text == "@" ||
                     ((token_.text == "int" || token_.text == "bool") && peek_next().text == "@") ||
-                    (token_.text == "val" && peek_next().text == "mut")) {
+                    (token_.text == "val" && peek_next().text == "mut" && [&] {
+                        Lexer look = lexer_; (void)look.next();
+                        const auto first = look.next();
+                        const auto second = look.next();
+                        return first.text == "int" || first.text == "bool" ||
+                            second.text == "=" || second.text == ":" || second.text == "as";
+                    }())) {
                 // Bounded root scalar alias admission. The ordinary semantic
                 // pass still checks inferred types and fixed-root permissions.
                 const bool redundant = token_.text == "val";
@@ -7675,11 +7691,25 @@ private:
                     }
                 }
             } else if ((token_.text == "val" || token_.text == "const") &&
-                    [&] { Lexer look = lexer_; const auto type = look.next();
-                        return type.text == "string" || type.text == "String" ||
-                            (type.kind == Kind::Identifier && look.next().kind == Kind::Identifier); }()) {
+                    [&] {
+                        Lexer look = lexer_;
+                        auto type = look.next();
+                        if (token_.text == "val" && type.text == "mut") type = look.next();
+                        if (type.text == "string" || type.text == "String") return true;
+                        if (type.kind != Kind::Identifier) return false;
+                        auto next = look.next();
+                        if (next.text == "." && module_names_.count(std::string(type.text))) {
+                            if (look.next().kind != Kind::Identifier) return false;
+                            next = look.next();
+                        }
+                        return next.kind == Kind::Identifier;
+                    }()) {
                 const bool mutable_value = accept("val");
                 if (!mutable_value) require("const");
+                if (mutable_value && token_.text == "mut") {
+                    std::fprintf(stderr, "warning[redundant_mut] byte=%zu: 'val' already implies mutable contents\n", token_.offset);
+                    advance();
+                }
                 binding.owner_mutable = mutable_value;
                 const std::string type = type_identifier();
                 binding.name = identifier();
@@ -8024,6 +8054,7 @@ private:
                     local->owner_mutable = true;
                 } else {
                     local->inferred_scalar = true;
+                    local->inferred_val_referent = true;
                     local->owner_mutable = false;
                 }
                 require(";");
@@ -13123,6 +13154,28 @@ private:
                     "procedural do match/switch is a statement, not a value expression at byte " +
                     std::to_string(token_.offset));
         }
+        if (token_.text == "Array" && peek_next().text == ".") {
+            Lexer probe = lexer_; (void)probe.next();
+            if (probe.next().text == "of") {
+                advance(); require("."); require("of");
+                auto expr = make_expression(Expression::Kind::ArrayConstruct, offset);
+                expr->array_literal = true;
+                if (accept("<")) {
+                    LocalBinding element; array_element(element); require(">");
+                    expr->name = !element.array_record_class.empty() ? element.array_record_class :
+                        element.array_element_type == ScalarType::String ? "String" : "int";
+                }
+                require("(");
+                if (!accept(")")) {
+                    do {
+                        if (expr->arguments.size() >= 1024) fail("native Array.of literal exceeds element bound");
+                        expr->arguments.push_back(expression());
+                    } while (accept(","));
+                    require(")");
+                }
+                return member_postfix(std::move(expr), offset);
+            }
+        }
         if (accept("new")) {
             if (accept("Array")) {
                 auto expr = make_expression(Expression::Kind::ArrayConstruct, offset);
@@ -14292,8 +14345,10 @@ private:
                     validate_expression(*arg, parameters, functions, depth + 1);
                 return;
             case Expression::Kind::ArrayConstruct:
-                if (expr.left || expr.right || !expr.arguments.empty())
+                if (expr.left || expr.right || (!expr.array_literal && !expr.arguments.empty()))
                     throw std::runtime_error("invalid fresh Array<T> expression");
+                for (const auto& item : expr.arguments)
+                    validate_expression(*item, parameters, functions, depth + 1);
                 return;
             case Expression::Kind::SumConstruct:
             case Expression::Kind::SumAccess:
@@ -14661,7 +14716,8 @@ private:
                 return found == variables.end() ? ScalarType::I64 : found->second;
             }
             case Expression::Kind::Field: {
-                if (expr.array_element_field_read && expr.left && expr.left->indexed_projection) {
+                if ((expr.array_element_field_read && expr.left && expr.left->indexed_projection) ||
+                        (expr.temporary_record_field_read && expr.left && expr.left->kind == Expression::Kind::Call)) {
                     validate_scalar_expression(*expr.left, variables, functions, depth + 1);
                     return expr.resolved_type;
                 }
@@ -15296,6 +15352,8 @@ private:
                     // are compiler-owned C ABIs. A guest function must not
                     // shadow their linker symbols or provoke LLVM auto-rename.
                     fn.name.rfind("ores_string_", 0) == 0 ||
+                    fn.name.rfind("ores_record_resource_", 0) == 0 ||
+                    fn.name.rfind("ores_owned_sum_", 0) == 0 ||
                     fn.name.rfind("oreslang_owned_i64_region_", 0) == 0 ||
                     fn.name.rfind("ores_actor_i64_heap_", 0) == 0 ||
                     fn.name.rfind("oreslang_source_actor_", 0) == 0 ||
@@ -15327,7 +15385,7 @@ private:
                 signature.parameter_generic_types.push_back(param.generic_type);
                 signature.parameter_scalar_types.push_back(param.scalar_type);
                 signature.parameter_is_scalar.push_back(
-                    param.class_name.empty() && param.generic_type.empty() && param.sum_type.empty());
+                    param.class_name.empty() && !param.int_array && param.generic_type.empty() && param.sum_type.empty());
             }
             signature.return_type = fn.return_type;
             signature.returns_void = fn.returns_void;
@@ -16052,8 +16110,6 @@ private:
             auto checked_call_loan_argument = [&](const Expression& call, std::size_t index) {
                 if (call.kind != Expression::Kind::Call) return false;
                 const auto& argument = *call.arguments.at(index);
-                if (argument.kind != Expression::Kind::Borrow && argument.kind != Expression::Kind::BorrowMut)
-                    return false;
                 const auto target = std::find_if(program.functions.begin(), program.functions.end(),
                     [&](const Function& candidate) {
                         return candidate.name == call.name && candidate.parameters.size() == call.arguments.size();
@@ -16066,7 +16122,17 @@ private:
                             target->parameters[parameter].name != call.argument_names.at(index)) ++parameter;
                 }
                 if (parameter == target->parameters.size()) return false;
-                const auto mode = target->parameters[parameter].mode;
+                const auto& formal = target->parameters[parameter];
+                const auto mode = formal.mode;
+                if (!formal.class_name.empty() && mode == Parameter::Mode::Borrow &&
+                        (argument.kind == Expression::Kind::Call || argument.kind == Expression::Kind::RecordConstruct ||
+                         argument.kind == Expression::Kind::SumAccess || argument.kind == Expression::Kind::Variable ||
+                         argument.kind == Expression::Kind::Field))
+                    return true;
+                if (formal.int_array && mode == Parameter::Mode::Borrow &&
+                        (argument.kind == Expression::Kind::Variable || argument.kind == Expression::Kind::Field ||
+                         argument.kind == Expression::Kind::ArrayConstruct))
+                    return true;
                 return argument.left && ((argument.kind == Expression::Kind::Borrow && mode == Parameter::Mode::Borrow) ||
                     (argument.kind == Expression::Kind::BorrowMut && mode == Parameter::Mode::BorrowMut));
             };
@@ -16078,7 +16144,8 @@ private:
                         expr.kind == K::RecordConstruct || expr.kind == K::ArrayCall ||
                         expr.kind == K::Borrow || expr.kind == K::BorrowMut)
                     throw std::runtime_error(
-                        "native inferred scalar cannot reinterpret a nominal/aggregate/borrow handle");
+                        "native inferred scalar cannot reinterpret a nominal/aggregate/borrow handle in '" +
+                        fn.name + "' at byte " + std::to_string(expr.offset) + " expression '" + expr.name + "'");
                 if (expr.kind == K::Variable) {
                     for (const auto& source : fn.locals)
                         if (source.name == expr.name &&
@@ -16106,7 +16173,8 @@ private:
                     if (matched == program.functions.end() || matched->returns_void ||
                             !matched->return_class.empty() || !matched->return_sum.empty())
                         throw std::runtime_error(
-                            "native inferred scalar call lacks a proven scalar return");
+                            "native inferred scalar call lacks a proven scalar return in '" + fn.name +
+                            "' at byte " + std::to_string(expr.offset) + " call '" + expr.name + "'");
                 }
                 auto child = [&](const std::unique_ptr<Expression>& value) {
                     if (value) check_inferred_scalar_shape(*value, depth + 1);
@@ -16133,6 +16201,7 @@ private:
             for (const auto& binding : fn.locals) class_scalars(binding.name, binding.class_name);
             for (const auto& param : fn.parameters) {
                 scalar_types.emplace(param.name, param.scalar_type);
+                if (param.int_array) scalar_types.emplace(param.name + ".$element", param.array_element_type);
                 // Parameters are value bindings, not rebindable local slots.
                 scalar_assignable.emplace(param.name, false);
             }

@@ -31,6 +31,8 @@ Type constructor_parameter_type(const ClassDecl& cls, std::size_t index) {
         ? ScalarType::I64 : cls.constructor_parameter_types.at(index));
 }
 Type parameter_type(const Parameter& p) {
+    if (p.int_array) return {Kind::Array, !p.array_record_class.empty() ? p.array_record_class :
+        p.array_element_type == ScalarType::String ? "String" : "int"};
     if (!p.shared_class.empty()) return {Kind::Shared, p.shared_class};
     if (!p.sum_type.empty()) return {Kind::Sum, p.sum_type};
     return p.class_name.empty() ? scalar(p.scalar_type) : Type{Kind::Class, p.class_name};
@@ -340,9 +342,11 @@ void validate_native_scalar_types(const Program& program) {
                             fail(e.offset, "array element loan requires one checked index");
                     } else {
                         if (e.name != "add" || e.arguments.size() != 1 ||
-                                e.arguments.front()->kind != E::RecordConstruct ||
-                                !layouts.at(element.name).subobjects.empty())
-                            fail(e.offset, "owning array requires a checked element loan or fresh flat append");
+                                (e.arguments.front()->kind != E::RecordConstruct &&
+                                 e.arguments.front()->kind != E::Call &&
+                                 e.arguments.front()->kind != E::SumAccess &&
+                                 e.arguments.front()->kind != E::Take))
+                            fail(e.offset, "owning array requires a checked element loan or explicit owner append");
                         e.arguments.front()->owned_array_element = true;
                         e.owned_array_element = true;
                     }
@@ -353,7 +357,7 @@ void validate_native_scalar_types(const Program& program) {
                     if (!index && element.kind == Kind::Class &&
                             e.arguments[i]->kind != E::RecordConstruct &&
                             e.arguments[i]->kind != E::Call && e.arguments[i]->kind != E::Conditional &&
-                            !(e.name == "add" && e.arguments[i]->kind == E::Take) &&
+                            !(e.name == "add" && (e.arguments[i]->kind == E::Take || e.arguments[i]->kind == E::SumAccess)) &&
                             !(e.arguments[i]->kind == E::ArrayCall && e.arguments[i]->name == "get"))
                         fail(e.offset, "record arrays require a new immutable record or existing array element");
                     require(expression(*e.arguments[i], locals), index ? scalar(false) : element,
@@ -368,16 +372,19 @@ void validate_native_scalar_types(const Program& program) {
                 return e.name == "get" ? element : scalar(false);
             }
             case E::ArrayConstruct:
-                if (!e.arguments.empty() || e.left || e.right)
+                if ((!e.array_literal && !e.arguments.empty()) || e.left || e.right || e.name.empty())
                     fail(e.offset, "invalid fresh Array<T> expression");
                 if (e.name != "int" && e.name != "String") (void)nominal_record(e.name);
+                if (e.array_literal) {
+                    const Type element = e.name == "int" ? scalar(false) : e.name == "String" ?
+                        scalar(ScalarType::String) : Type{Kind::Class, immutable_record(e.name).name};
+                    for (const auto& item : e.arguments)
+                        require(expression(*item, locals), element, item->offset, "Array.of element type mismatch");
+                }
                 return {Kind::Array, e.name};
             case E::RecordConstruct: {
                 const bool owning = owned_result(e.name);
                 const auto& cls = owning ? *classes.at(e.name) : immutable_record(e.name);
-                if (owning && !e.owned_array_element) for (const auto& field : cls.fields)
-                    if (field.int_array && !field.constructor_argument)
-                        fail(e.offset, "owning return constructor requires explicit array arguments");
                 if (e.arguments.size() != cls.constructor_parameters.size()) fail(e.offset, "record constructor argument arity mismatch");
                 for (std::size_t i = 0; i < e.arguments.size(); ++i) {
                     const auto expected = constructor_parameter_type(cls, i);
@@ -450,6 +457,11 @@ void validate_native_scalar_types(const Program& program) {
     function = [&](const Function& fn, Locals locals) {
         if (!fn.return_class.empty() && !owned_result(fn.return_class)) (void)immutable_record(fn.return_class);
         for (const auto& parameter : fn.parameters) {
+            if (parameter.int_array) {
+                if (parameter.mode == Parameter::Mode::Value || !parameter.class_name.empty())
+                    fail(fn.offset, "array formal requires a checked reference mode");
+                if (!parameter.array_record_class.empty()) (void)nominal_record(parameter.array_record_class);
+            }
             if (!parameter.shared_class.empty()) {
                 frozen_shared_payload(parameter.shared_class, fn.offset);
                 if (parameter.mode == Parameter::Mode::BorrowMut)
@@ -463,7 +475,7 @@ void validate_native_scalar_types(const Program& program) {
                 if (binding.assignable || binding.owner_mutable)
                     fail(binding.offset, "native Shared<T> requires a fixed readonly local");
             }
-            if (binding.record_view) {
+            if (binding.record_view && !binding.projected_array_loan) {
                 if (owned_result(binding.class_name)) {
                     std::function<bool(const Expression&)> owning_call_tree = [&](const Expression& e) {
                         return e.kind == Expression::Kind::Call ||
@@ -521,7 +533,9 @@ void validate_native_scalar_types(const Program& program) {
                     if (source.kind != Kind::Array) fail(item.offset, "for-of requires an array");
                     const auto& iterator = *item.branch_local;
                     const Type element = source.name == "String" ? scalar(ScalarType::String) : source.name == "int" ? scalar(false)
-                        : Type{Kind::Class, immutable_record(source.name).name};
+                        : Type{Kind::Class, nominal_record(source.name).name};
+                    if (element.kind == Kind::Class && !iterator.array_iteration_loan)
+                        fail(item.offset, "for-of nominal element requires a readonly iteration loan");
                     require(local_type(iterator), element, item.offset, "for-of element annotation");
                     Locals body = scope; body.emplace(iterator.name, element);
                     statements(item.then_statements, body);
@@ -552,11 +566,16 @@ void validate_native_scalar_types(const Program& program) {
                             fail(binding.offset, "scoped projected loan requires a typed array element");
                     } else if (!binding.class_name.empty()) {
                         if (owned_result(binding.class_name)) {
-                            if (layouts.at(binding.class_name).owns_arrays || !binding.initializer ||
-                                    (binding.initializer->kind != Expression::Kind::Call &&
-                                     (binding.initializer->kind != Expression::Kind::RecordConstruct ||
-                                      !layouts.at(binding.class_name).subobjects.empty())))
-                                fail(binding.offset, "scoped owned class result requires a direct scalar-field factory or fresh flat constructor");
+                            const bool factory = binding.initializer &&
+                                (binding.initializer->kind == Expression::Kind::Call ||
+                                 (binding.initializer->kind == Expression::Kind::SumAccess && !binding.initializer->nominal_sum_payload.empty()));
+                            const bool flat_constructor = binding.initializer &&
+                                !layouts.at(binding.class_name).owns_arrays &&
+                                layouts.at(binding.class_name).subobjects.empty() &&
+                                binding.initializer->kind == Expression::Kind::RecordConstruct;
+                            if ((!factory && !flat_constructor) ||
+                                    (layouts.at(binding.class_name).owns_arrays && !binding.owner_mutable))
+                                fail(binding.offset, "scoped owned class result requires a typed factory or fresh flat constructor");
                         } else (void)immutable_record(binding.class_name);
                     }
                     if (!binding.array_record_class.empty()) (void)nominal_record(binding.array_record_class);

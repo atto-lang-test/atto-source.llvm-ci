@@ -46,6 +46,11 @@ void oreslang_int_array_unhandled_resource_failure(uint32_t status);
 
 OresNativeIntArrayStatus oreslang_int_array_try_region_open(
     OresNativeIntArrayRegion** out_region);
+/* Hosted typed nested-collection regions may select a checked larger slot
+ * bound (1..1024). The legacy opener retains 64 slots and the same element
+ * budget. Invalid/quota or allocation failure leaves out_region unchanged. */
+OresNativeIntArrayStatus oreslang_int_array_try_region_open_with_limit(
+    uint64_t slot_limit, OresNativeIntArrayRegion** out_region);
 OresNativeIntArrayStatus oreslang_int_array_try_new(
     OresNativeIntArrayRegion* region, OresNativeIntArrayHandle* out_handle);
 OresNativeIntArrayStatus oreslang_int_array_try_reserve(

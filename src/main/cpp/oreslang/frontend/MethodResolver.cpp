@@ -1,5 +1,6 @@
 #include "oreslang/frontend/MethodResolver.hpp"
 #include "oreslang/frontend/CallableSelector.hpp"
+#include "oreslang/types/NativeClassLayout.hpp"
 #include <functional>
 #include <algorithm>
 #include <stdexcept>
@@ -9,6 +10,7 @@
 namespace oreslang {
 void resolve_native_methods(Program& program) {
     std::unordered_map<std::string, const ClassDecl*> classes;
+    const NativeClassLayouts layouts(program);
     for (const auto& cls : program.classes) {
         if (!classes.emplace(cls.name, &cls).second)
             throw std::runtime_error("duplicate compiler-owned nominal class identity");
@@ -43,6 +45,7 @@ void resolve_native_methods(Program& program) {
         binding.class_name = target->second->return_class;
         binding.inferred_scalar = false;
         binding.record_view = true;
+        binding.owner_mutable = binding.owner_mutable || binding.inferred_val_referent;
     };
     // Validate the bidirectional method-declaration/function-body link before
     // giving any lowered Function compiler-owned receiver authority. Matching
@@ -89,6 +92,9 @@ void resolve_native_methods(Program& program) {
     for (auto& fn : program.functions) {
         std::unordered_map<std::string, std::string> owners;
         std::unordered_map<std::string, const LocalBinding*> arrays;
+        std::unordered_map<std::string, const Parameter*> array_parameters;
+        for (const auto& parameter : fn.parameters)
+            if (parameter.int_array) array_parameters.emplace(parameter.name, &parameter);
         for (const auto& parameter : fn.parameters)
             if (!parameter.class_name.empty()) owners.emplace(parameter.name, parameter.class_name);
         // A binding becomes visible after its initializer and constructor arguments.
@@ -100,13 +106,19 @@ void resolve_native_methods(Program& program) {
         for (const auto& parameter : fn.parameters) shadowed.insert(parameter.name);
         std::function<std::string(const Expression&)> nominal = [&](const Expression& expr) -> std::string {
             if (expr.kind == Expression::Kind::Variable) return owners.count(expr.name) ? owners.at(expr.name) : std::string{};
+            if (expr.kind == Expression::Kind::Call) {
+                const auto target = functions.find(native_function_slot(expr.name, expr.arguments.size()));
+                return target == functions.end() ? std::string{} : target->second->return_class;
+            }
             if (expr.kind == Expression::Kind::SumAccess && !expr.nominal_sum_payload.empty() &&
                     expr.name == "unwrap")
                 return expr.nominal_sum_payload;
-            if (expr.kind == Expression::Kind::ArrayCall && expr.indexed_projection && expr.left) {
+            if (expr.kind == Expression::Kind::ArrayCall && expr.name == "get" && expr.left) {
                 const auto& array = *expr.left;
                 if (array.kind == Expression::Kind::Variable && arrays.count(array.name))
                     return arrays.at(array.name)->array_record_class;
+                if (array.kind == Expression::Kind::Variable && array_parameters.count(array.name))
+                    return array_parameters.at(array.name)->array_record_class;
                 if (array.kind == Expression::Kind::Field && array.left) {
                     const auto parent = nominal(*array.left);
                     if (!parent.empty() && classes.count(parent))
@@ -127,10 +139,11 @@ void resolve_native_methods(Program& program) {
             expression(expr->condition.get()); expression(expr->condition_lhs.get()); expression(expr->condition_rhs.get());
             expression(expr->when_true.get()); expression(expr->when_false.get());
             for (auto& arg : expr->arguments) expression(arg.get());
-            if (expr->kind == Expression::Kind::ArrayCall && expr->indexed_projection)
+            if (expr->kind == Expression::Kind::ArrayCall && expr->name == "get")
                 expr->resolved_class = nominal(*expr);
             if (expr->kind == Expression::Kind::Field && expr->left &&
-                    expr->left->indexed_projection && !expr->left->resolved_class.empty()) {
+                    expr->left->kind == Expression::Kind::ArrayCall && expr->left->name == "get" &&
+                    !expr->left->resolved_class.empty()) {
                 const auto& cls = *classes.at(expr->left->resolved_class);
                 auto field = std::find_if(cls.fields.begin(), cls.fields.end(),
                     [&](const ClassField& candidate) { return candidate.name == expr->name; });
@@ -141,7 +154,25 @@ void resolve_native_methods(Program& program) {
                     throw std::runtime_error("private array element field is not accessible");
                 expr->resolved_type = field->scalar_type;
                 expr->array_element_field_read = true;
+                expr->left->indexed_projection = true; // checked read-only get projection
                 expr->left->array_element_loan = true;
+            }
+            if (expr->kind == Expression::Kind::Field && expr->left &&
+                    expr->left->kind == Expression::Kind::Call) {
+                const auto result = nominal(*expr->left);
+                if (!result.empty()) {
+                    const auto& cls = *classes.at(result);
+                    auto field = std::find_if(cls.fields.begin(), cls.fields.end(),
+                        [&](const ClassField& candidate) { return candidate.name == expr->name; });
+                    if (field == cls.fields.end() || field->int_array || !field->class_name.empty() ||
+                            !field->shared_class.empty() || !field->sum_type.empty())
+                        throw std::runtime_error("temporary record field read requires a scalar leaf");
+                    if (!field->public_member && fn.method_owner != result)
+                        throw std::runtime_error("private temporary record field is not accessible");
+                    expr->left->resolved_class = result;
+                    expr->resolved_type = field->scalar_type;
+                    expr->temporary_record_field_read = true;
+                }
             }
             if (!shadowed.count(expr->name) && scalar_to_string(*expr)) return;
             // Recheck prequalified calls in linked IR, including a second
@@ -242,6 +273,12 @@ void resolve_native_methods(Program& program) {
             if (!method) throw std::runtime_error("unknown method or wrong explicit call arity '" + expr->name + "'");
             if (!method->public_member && fn.method_owner != cls->first)
                 throw std::runtime_error("private instance method is not accessible");
+            if (expr->left->kind == Expression::Kind::ArrayCall && expr->left->name == "get" &&
+                    !expr->left->indexed_projection) {
+                if (method->mutable_receiver)
+                    throw std::runtime_error("mutable array method receiver requires explicit bracket projection");
+                expr->left->indexed_projection = true;
+            }
             auto loan = std::make_unique<Expression>();
             loan->kind = method->mutable_receiver ? Expression::Kind::BorrowMut : Expression::Kind::Borrow;
             loan->offset = expr->offset; loan->left = std::move(expr->left);
@@ -254,6 +291,36 @@ void resolve_native_methods(Program& program) {
         // declaration remains active for subsequent statements in *that* arm;
         // it must not leak to the sibling arm or to its parent continuation.
         // Snapshot before visiting the arm, not after inserting its locals.
+        auto infer_element_loan = [&](LocalBinding& local) {
+            if (!local.initializer || local.assignable) return;
+            auto& initial = *local.initializer;
+            if (initial.kind == Expression::Kind::ArrayCall && initial.name == "get") {
+                const auto element = nominal(initial);
+                if (!element.empty() && layouts.requires_owned_result(element) &&
+                        (local.inferred_scalar || local.class_name == element)) {
+                    auto projection = std::move(local.initializer);
+                    projection->indexed_projection = true;
+                    projection->array_element_loan = true;
+                    local.initializer = std::make_unique<Expression>();
+                    local.initializer->kind = Expression::Kind::Borrow;
+                    local.initializer->offset = projection->offset;
+                    local.initializer->left = std::move(projection);
+                }
+            }
+            auto& loan = *local.initializer;
+            if ((loan.kind != Expression::Kind::Borrow && loan.kind != Expression::Kind::BorrowMut) ||
+                    !loan.left || !loan.left->indexed_projection) return;
+            const auto element = nominal(*loan.left);
+            if (element.empty() || (!local.class_name.empty() && local.class_name != element))
+                throw std::runtime_error("native lexical array element loan requires a matching nominal element");
+            local.class_name = element;
+            local.inferred_scalar = false;
+            local.projected_array_loan = true;
+            local.owner_mutable = loan.kind == Expression::Kind::BorrowMut;
+            local.record_view = !local.owner_mutable;
+            loan.left->resolved_class = element;
+            loan.left->array_element_loan = true;
+        };
         std::function<void(Statement&)> statement;
         std::function<void(std::vector<Statement>&)> scoped_statements;
         scoped_statements = [&](std::vector<Statement>& body) {
@@ -274,6 +341,10 @@ void resolve_native_methods(Program& program) {
                     const auto& array = *arrays.at(source.name);
                     iterator.class_name = array.array_record_class;
                     iterator.scalar_type = array.array_element_type;
+                } else if (source.kind == Expression::Kind::Variable && array_parameters.count(source.name)) {
+                    const auto& array = *array_parameters.at(source.name);
+                    iterator.class_name = array.array_record_class;
+                    iterator.scalar_type = array.array_element_type;
                 } else if (source.kind == Expression::Kind::Field && source.left &&
                         !nominal(*source.left).empty()) {
                     const auto& cls = *classes.at(nominal(*source.left));
@@ -284,6 +355,7 @@ void resolve_native_methods(Program& program) {
                     iterator.scalar_type = array->array_element_type;
                 } else throw std::runtime_error("native for-of requires a named lexical array or class array field");
                 iterator.record_view = !iterator.class_name.empty();
+                iterator.array_iteration_loan = !iterator.class_name.empty();
                 expression(stmt.expression.get());
                 const auto outer_owners = owners;
                 const auto outer_shadowed = shadowed;
@@ -328,20 +400,7 @@ void resolve_native_methods(Program& program) {
                 // Its initializer executes before the new name is in scope.
                 expression(local.initializer.get());
                 infer_class_result(local);
-                if (local.inferred_scalar && !local.assignable && local.initializer &&
-                        (local.initializer->kind == Expression::Kind::Borrow ||
-                         local.initializer->kind == Expression::Kind::BorrowMut) &&
-                        local.initializer->left && local.initializer->left->indexed_projection) {
-                    const auto element = nominal(*local.initializer->left);
-                    if (element.empty())
-                        throw std::runtime_error("native scoped array element loan requires a nominal element");
-                    local.class_name = element;
-                    local.inferred_scalar = false;
-                    local.projected_array_loan = true;
-                    local.owner_mutable = local.initializer->kind == Expression::Kind::BorrowMut;
-                    local.record_view = !local.owner_mutable;
-                    local.initializer->left->array_element_loan = true;
-                }
+                infer_element_loan(local);
                 for (auto& arg : local.constructor_arguments) expression(arg.get());
                 shadowed.insert(local.name);
                 if (local.class_name.empty()) owners.erase(local.name);
@@ -361,6 +420,7 @@ void resolve_native_methods(Program& program) {
             expression(local.initializer.get());
             for (auto& arg : local.constructor_arguments) expression(arg.get());
             infer_class_result(local);
+            infer_element_loan(local);
             shadowed.insert(local.name);
             if (!local.class_name.empty()) owners.insert_or_assign(local.name, local.class_name);
             else owners.erase(local.name);

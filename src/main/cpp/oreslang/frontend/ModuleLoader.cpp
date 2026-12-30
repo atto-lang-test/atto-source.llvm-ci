@@ -756,6 +756,7 @@ private:
             binding_name(unit, parameter.name);
             if (!parameter.class_name.empty()) parameter.class_name = class_type(unit, parameter.class_name);
             if (!parameter.shared_class.empty()) parameter.shared_class = class_type(unit, parameter.shared_class);
+            if (!parameter.array_record_class.empty()) parameter.array_record_class = class_type(unit, parameter.array_record_class);
             if (!parameter.sum_type.empty()) parameter.sum_type = sum_type(unit, parameter.sum_type);
         }
         for (auto& binding : fn.locals) {

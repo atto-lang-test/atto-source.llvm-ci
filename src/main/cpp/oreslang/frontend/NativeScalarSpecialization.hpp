@@ -406,7 +406,9 @@ inline void validate_native_aot_global_symbol(const std::string& symbol) {
         "ores_record_region_end", "oreslang_source_actor_send",
         "oreslang_source_actor_spawn", "oreslang_source_actor_stop"
     };
-    if (reserved.find(symbol) != reserved.end())
+    if (reserved.find(symbol) != reserved.end() ||
+            symbol.rfind("ores_owned_sum_", 0) == 0 ||
+            symbol.rfind("ores_record_resource_", 0) == 0)
         throw std::runtime_error("reserved native AOT runtime symbol collision");
 }
 
