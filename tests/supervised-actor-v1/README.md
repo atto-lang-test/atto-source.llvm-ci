@@ -40,3 +40,12 @@ The root accepts only one outstanding message, prints each copied reply and
 stops the child before reporting done. A sink error drains and joins the
 worker without sending later turns. State is local to this invocation. There
 is no durable recovery, overload or concurrent cancellation claim.
+
+## Worker budget
+
+The linked program reads `ATTO_WORKERS_MAX_CHILDREN` at startup. The default
+is eight children. A single ASCII digit from 1 through 8 sets a smaller or
+equal limit. Invalid values produce `E_SPAWN_POLICY`. If the entire chain
+cannot fit, the root exits with status 1 and `E_SPAWN_QUOTA` before starting
+any child. This cap applies to one closed group and counts children only.
+A serial counter consumes one child slot for all its turns.
