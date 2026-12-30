@@ -71,6 +71,111 @@ def carrier_contract(review_pr=None):
 
 
 class LlvmPrivateCiV3Test(unittest.TestCase):
+    def test_live_source_codeowners_matches_terminal_security_contract(self):
+        # The publisher reads the protected-main CODEOWNERS file, not a
+        # synthetic stand-in. Keep the source file itself in regression
+        # coverage so ownership ordering cannot silently block export.
+        codeowners = (
+            Path(__file__).resolve().parents[1] / ".github" / "CODEOWNERS"
+        ).read_bytes()
+        self.assertGreater(len(codeowners), 0)
+        v3.require_source_security_codeowners(codeowners)
+
+    def test_source_codeowners_nonterminal_owner_rule_fails_closed(self):
+        codeowners = (
+            Path(__file__).resolve().parents[1] / ".github" / "CODEOWNERS"
+        ).read_bytes()
+        # A syntactically valid owner rule after security terminators must
+        # remain a hard denial, even if all owners are still ORESoftware.
+        mutation = codeowners + b"/docs/security/ @ORESoftware\n"
+        with self.assertRaisesRegex(
+            v3.Denied, "terminal security-owner rules"
+        ):
+            v3.require_source_security_codeowners(mutation)
+
+    def test_atto_migration_identity_does_not_enable_private_source_export(self):
+        # Migration source identity is not permission to publish any source.
+        self.assertEqual(v3.SOURCE_REPO, "atto-lang/atto-source.llvm")
+        self.assertEqual(v3.SOURCE_REPO_ID, 1448700962)
+        with (
+            patch.object(v3, "require_atomic_ref_rollback",
+                         side_effect=REAL_PRODUCTION_ROLLBACK_GUARD),
+            patch.object(v3, "gh_api") as github_api,
+            patch.object(v3, "run_bounded_gh") as command,
+        ):
+            with self.assertRaisesRegex(v3.Denied, "private CI export disabled"):
+                v3.publish(
+                    "streempilot-test/browser-studio-e2e",
+                    834,
+                    "9" * 40,
+                    "ci/test-plans/llvm-pr834.json",
+                )
+            github_api.assert_not_called()
+            command.assert_not_called()
+
+    def test_migrated_source_pr_requires_exact_atto_head_repo(self):
+        sha = "e" * 40
+        base = {
+            "number": 834,
+            "state": "open",
+            "head": {"sha": sha, "repo": {
+                "full_name": v3.SOURCE_REPO, "id": v3.SOURCE_REPO_ID,
+            }},
+            "base": {"ref": "main", "repo": {
+                "full_name": v3.SOURCE_REPO, "id": v3.SOURCE_REPO_ID,
+            }},
+        }
+        route = f"repos/{v3.SOURCE_REPO}/pulls/834"
+        with patch.object(v3, "gh_api", return_value=base) as github_api:
+            self.assertEqual(v3.verify_source_pr(834, sha), 1448700962)
+            github_api.assert_called_once_with(route)
+        forged = dict(base)
+        forged["head"] = {
+            "sha": sha,
+            "repo": {"full_name": "ores-truffle-oreslang/oreslang-source.llvm"},
+        }
+        with patch.object(v3, "gh_api", return_value=forged) as github_api:
+            with self.assertRaisesRegex(v3.Denied, "not exact open PR head"):
+                v3.verify_source_pr(834, sha)
+            github_api.assert_called_once_with(route)
+
+    def test_migrated_source_pr_rejects_repo_id_and_base_origin_tampering(self):
+        sha = "e" * 40
+        correct = {
+            "number": 834, "state": "open",
+            "head": {"sha": sha, "repo": {
+                "full_name": v3.SOURCE_REPO, "id": v3.SOURCE_REPO_ID,
+            }},
+            "base": {"ref": v3.SOURCE_BRANCH, "repo": {
+                "full_name": v3.SOURCE_REPO, "id": v3.SOURCE_REPO_ID,
+            }},
+        }
+        for kind, modify in (
+            ("head id", lambda p: p["head"]["repo"].update(id=1410897874)),
+            ("head id missing", lambda p: p["head"]["repo"].pop("id")),
+            ("head id string", lambda p: p["head"]["repo"].update(id=str(v3.SOURCE_REPO_ID))),
+            ("base id", lambda p: p["base"]["repo"].update(id=1410897874)),
+            ("base id missing", lambda p: p["base"]["repo"].pop("id")),
+            ("base name", lambda p: p["base"]["repo"].update(
+                full_name="ores-truffle-oreslang/oreslang-source.llvm"
+            )),
+            ("base repo missing", lambda p: p["base"].pop("repo")),
+            ("base ref", lambda p: p["base"].update(ref="not-main")),
+        ):
+            with self.subTest(kind=kind):
+                # New shallow nested dictionaries for every independent case.
+                import copy
+                adversarial = copy.deepcopy(correct)
+                modify(adversarial)
+                with patch.object(v3, "gh_api", return_value=adversarial) as api:
+                    with self.assertRaisesRegex(
+                        v3.Denied, "not exact open PR head"
+                    ):
+                        v3.verify_source_pr(834, sha)
+                    api.assert_called_once_with(
+                        f"repos/{v3.SOURCE_REPO}/pulls/834"
+                    )
+
     def test_2048_blob_capacity_acceptance_and_2049_pre_fetch_denial(self):
         # Entirely synthetic, source-free tree metadata and identical test
         # blobs. No GitHub transfer, source checkout or real carrier access.
@@ -348,6 +453,41 @@ class LlvmPrivateCiV3Test(unittest.TestCase):
             v3.parse_contract(
                 raw, "trusted/ci", 670, "ci/test-plans/llvm-pr669.json"
             )
+
+    def test_staged_sonus_policy_authorizes_only_reviewed_pr_plans(self):
+        root = Path(__file__).resolve().parents[1]
+        allow = (root / ".github/private-ci-approved-repositories.txt").read_bytes()
+        v3.parse_allowlist(
+            allow,
+            "sonus-auris-test/clients-api-contract",
+        )
+
+        raw = (root / ".github/private-ci-carrier-contracts.json").read_bytes()
+        plans = {
+            951: "ci/test-plans/llvm-pr951.json",
+            955: "ci/test-plans/llvm-pr955.json",
+            965: "ci/test-plans/llvm-pr965.json",
+            969: "ci/test-plans/llvm-pr969.json",
+        }
+        for pr, plan in plans.items():
+            with self.subTest(pr=pr):
+                got = v3.parse_contract(
+                    raw,
+                    "sonus-auris-test/clients-api-contract",
+                    pr,
+                    plan,
+                )
+                self.assertEqual(got["repository_id"], 1323599063)
+                self.assertRegex(got["base_sha"], r"^[0-9a-f]{40}$")
+                self.assertRegex(got["workflow_blob_sha"], r"^[0-9a-f]{40}$")
+                self.assertRegex(got["test_plan_blob_sha"], r"^[0-9a-f]{40}$")
+                with self.assertRaisesRegex(v3.Denied, "not authorized"):
+                    v3.parse_contract(
+                        raw,
+                        "sonus-auris-test/clients-api-contract",
+                        999999,
+                        plan,
+                    )
 
     def test_strict_json_rejects_duplicate_and_nonfinite_values(self):
         with self.assertRaisesRegex(v3.Denied, "duplicate JSON key"):
@@ -655,6 +795,11 @@ class LlvmPrivateCiV3Test(unittest.TestCase):
             v3.require_source_security_codeowners(
                 source_codeowners + b"/scripts/publish-private-ci-source-v3.py @other\n"
             )
+
+    def test_file_bound_covers_current_llvm_tree_and_remains_bounded(self):
+        self.assertEqual(v3.MAX_FILES, 2048)
+        self.assertGreaterEqual(v3.MAX_FILES, 1305)
+        self.assertLessEqual(v3.MAX_FILES, v3.MAX_TREE_ENTRIES)
 
     def test_decode_contents_authenticates_blob_digest(self):
         raw = b"reviewed bytes\n"
@@ -1028,9 +1173,9 @@ class LlvmPrivateCiV3Test(unittest.TestCase):
                     "state": "open",
                     "head": {
                         "sha": "9" * 40,
-                        "repo": {"full_name": v3.SOURCE_REPO},
+                        "repo": {"full_name": v3.SOURCE_REPO, "id": v3.SOURCE_REPO_ID},
                     },
-                    "base": {"ref": "main"},
+                    "base": {"ref": "main", "repo": {"full_name": v3.SOURCE_REPO, "id": v3.SOURCE_REPO_ID}},
                 }
             if route == f"repos/{v3.SOURCE_REPO}/git/commits/" + "9" * 40:
                 return {"sha": "9" * 40, "tree": {"sha": SOURCE_TREE}}
@@ -1065,6 +1210,82 @@ class LlvmPrivateCiV3Test(unittest.TestCase):
             digest, hashlib.sha256(v3.canonical_bytes(rows)).hexdigest()
         )
 
+    def test_source_tree_1822_and_bounded_2048_files_admitted(self):
+        # Synthetic metadata and blobs only; NO private source or API writes.
+        # Current compiler PR contains 1,822 blobs, so the previous 1,024
+        # limit denied it even though size/tree-entry limits were satisfied.
+        self.assertEqual(v3.MAX_FILES, 2048)
+        self.assertEqual(v3.MAX_TREE_ENTRIES, 4096)
+        self.assertEqual(v3.MAX_TOTAL, 40 * 1024 * 1024)
+        for count in (1822, v3.MAX_FILES):
+            with self.subTest(blobs=count):
+                requests = []
+                def api(route, method="GET", payload=None):
+                    requests.append(route)
+                    if route == f"repos/{v3.SOURCE_REPO}/pulls/669":
+                        return {
+                            "number": 669, "state": "open",
+                            "head": {
+                                "sha": "9" * 40,
+                                "repo": {"full_name": v3.SOURCE_REPO},
+                            }, "base": {"ref": "main"},
+                        }
+                    if route == f"repos/{v3.SOURCE_REPO}/git/commits/" + "9" * 40:
+                        return {"sha": "9" * 40, "tree": {"sha": SOURCE_TREE}}
+                    if route == f"repos/{v3.SOURCE_REPO}/git/trees/{SOURCE_TREE}?recursive=1":
+                        return {
+                            "sha": SOURCE_TREE, "truncated": False,
+                            "tree": [
+                                {"path": f"src/file-{i:05d}.atto",
+                                 "type": "blob", "mode": "100644",
+                                 "sha": BLOB, "size": len(DATA)}
+                                for i in range(count)
+                            ],
+                        }
+                    if route == f"repos/{v3.SOURCE_REPO}/git/blobs/{BLOB}":
+                        return {
+                            "sha": BLOB, "encoding": "base64",
+                            "content": base64.b64encode(DATA).decode("ascii"),
+                        }
+                    raise AssertionError(route)
+                with patch.object(v3, "gh_api", side_effect=api):
+                    tree, files, rows, digest = v3.exact_source_tree(669, "9" * 40)
+                self.assertEqual(tree, SOURCE_TREE)
+                self.assertEqual(len(files), count)
+                self.assertEqual(len(rows), count)
+                self.assertEqual(
+                    sum("/git/blobs/" in route for route in requests), count)
+                self.assertEqual(
+                    digest, hashlib.sha256(v3.canonical_bytes(rows)).hexdigest())
+
+    def test_source_tree_2049_files_denied_before_fetching_any_blob(self):
+        seen = []
+        def api(route, method="GET", payload=None):
+            seen.append(route)
+            if route.endswith("/pulls/669"):
+                return {
+                    "number": 669, "state": "open",
+                    "head": {
+                        "sha": "9" * 40,
+                        "repo": {"full_name": v3.SOURCE_REPO},
+                    }, "base": {"ref": "main"},
+                }
+            if "/git/commits/" in route:
+                return {"sha": "9" * 40, "tree": {"sha": SOURCE_TREE}}
+            if "/git/trees/" in route:
+                return {
+                    "sha": SOURCE_TREE, "truncated": False,
+                    "tree": [
+                        {"path": f"src/file-{i:05d}.atto", "type": "blob",
+                         "mode": "100644", "sha": BLOB, "size": len(DATA)}
+                        for i in range(v3.MAX_FILES + 1)
+                    ],
+                }
+            raise AssertionError(route)
+        with patch.object(v3, "gh_api", side_effect=api):
+            with self.assertRaisesRegex(v3.Denied, "bounded capacity"):
+                v3.exact_source_tree(669, "9" * 40)
+        self.assertFalse(any("/git/blobs/" in route for route in seen))
     def test_source_tree_rejects_ambiguous_paths_before_blob_read(self):
         valid = {
             "path": "src/synthetic.cpp", "type": "blob",
@@ -1117,8 +1338,8 @@ class LlvmPrivateCiV3Test(unittest.TestCase):
                     return {
                         "number": 669, "state": "open",
                         "head": {"sha": "9" * 40,
-                                 "repo": {"full_name": v3.SOURCE_REPO}},
-                        "base": {"ref": "main"},
+                                 "repo": {"full_name": v3.SOURCE_REPO, "id": v3.SOURCE_REPO_ID}},
+                        "base": {"ref": "main", "repo": {"full_name": v3.SOURCE_REPO, "id": v3.SOURCE_REPO_ID}},
                     }
                 if route == f"repos/{v3.SOURCE_REPO}/git/commits/" + "9" * 40:
                     return {"sha": "9" * 40,
@@ -1208,9 +1429,9 @@ class LlvmPrivateCiV3Test(unittest.TestCase):
                     "state": "open",
                     "head": {
                         "sha": "9" * 40,
-                        "repo": {"full_name": v3.SOURCE_REPO},
+                        "repo": {"full_name": v3.SOURCE_REPO, "id": v3.SOURCE_REPO_ID},
                     },
-                    "base": {"ref": "main"},
+                    "base": {"ref": "main", "repo": {"full_name": v3.SOURCE_REPO, "id": v3.SOURCE_REPO_ID}},
                 }
             if "/git/commits/" in route:
                 return {"sha": "9" * 40, "tree": {"sha": SOURCE_TREE}}
@@ -1240,9 +1461,9 @@ class LlvmPrivateCiV3Test(unittest.TestCase):
                     "state": "open",
                     "head": {
                         "sha": "9" * 40,
-                        "repo": {"full_name": v3.SOURCE_REPO},
+                        "repo": {"full_name": v3.SOURCE_REPO, "id": v3.SOURCE_REPO_ID},
                     },
-                    "base": {"ref": "main"},
+                    "base": {"ref": "main", "repo": {"full_name": v3.SOURCE_REPO, "id": v3.SOURCE_REPO_ID}},
                 }
             if "/git/commits/" in route:
                 return {"sha": "9" * 40, "tree": {"sha": SOURCE_TREE}}
@@ -1279,9 +1500,9 @@ class LlvmPrivateCiV3Test(unittest.TestCase):
                     "state": "open",
                     "head": {
                         "sha": "9" * 40,
-                        "repo": {"full_name": v3.SOURCE_REPO},
+                        "repo": {"full_name": v3.SOURCE_REPO, "id": v3.SOURCE_REPO_ID},
                     },
-                    "base": {"ref": "main"},
+                    "base": {"ref": "main", "repo": {"full_name": v3.SOURCE_REPO, "id": v3.SOURCE_REPO_ID}},
                 }
             if "/git/commits/" in route:
                 return {"sha": "9" * 40, "tree": {"sha": SOURCE_TREE}}

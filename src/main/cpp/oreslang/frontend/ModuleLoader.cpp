@@ -47,12 +47,15 @@ class Loader {
     std::unordered_map<std::string, std::optional<std::string>> import_environment;
     bool owned, scalar_loop, host, foreign_i64_granted;
     int language_version = 0;
+    bool stable_local_scalar_modules = false;
     std::uint32_t root_provider_bits = 0;
 public:
     Loader(bool owned, bool scalar_loop, bool host,
-           std::uint32_t admitted_provider_bits, bool foreign_grant, int language_version)
+           std::uint32_t admitted_provider_bits, bool foreign_grant, int language_version,
+           bool stable_local_scalar_modules)
         : owned(owned), scalar_loop(scalar_loop), host(host), foreign_i64_granted(foreign_grant),
-          language_version(language_version), root_provider_bits(admitted_provider_bits) {}
+          language_version(language_version), stable_local_scalar_modules(stable_local_scalar_modules),
+          root_provider_bits(admitted_provider_bits) {}
     Program run(const std::string& path, std::string text, SourceIdentity identity) {
         read_bytes = text.size();
         visit(fs::canonical(path), std::move(text), identity, 0, false,
@@ -64,6 +67,49 @@ public:
         for (const auto& unit : units) {
             if (!unit->program.namespace_imports.empty())
                 fail(*unit, "NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED: native loader requires verified v2 namespace package linking");
+        }
+        if (stable_local_scalar_modules) {
+            // Restricted local source graph, not a package lock or verified
+            // namespace interface. Reject ambiguous module ownership before
+            // changing any physical names. Standalone provider compilation
+            // already emits module.member symbols in this exact ABI slice.
+            if (!host || owned || scalar_loop || foreign_i64_granted ||
+                    units.size()<2 || !units.front()->program.module.empty())
+                fail(*units.front(), "stable local scalar modules require an unwrapped hosted consumer");
+            std::unordered_set<std::string> module_names;
+            for (std::size_t index=0; index<units.size(); ++index) {
+                auto& unit=*units[index];
+                auto& p=unit.program;
+                if (unit.compiler_owned_library || !p.namespace_name.empty() ||
+                    !p.namespace_imports.empty() || !p.classes.empty() ||
+                    !p.actors.empty() || !p.sum_types.empty() ||
+                    !p.generators.empty() || !p.cooperative_loops.empty() ||
+                    !p.contracts.empty() || !p.conforms.empty() ||
+                    !p.type_only_declarations.empty() ||
+                    !p.type_constraint_descriptors.empty() || p.pointer_int_plan ||
+                    !p.inverted_structs.empty() || p.inverted_main ||
+                    p.functions.size()!=1)
+                    fail(unit, "stable local scalar module profile only admits one scalar function per unit");
+                const auto& fn=p.functions.front();
+                if (!fn.exported || fn.foreign_import || fn.returns_void ||
+                    fn.return_type!=ScalarType::I64 || !fn.parameters.empty() ||
+                    !fn.generic_parameters.empty() || !fn.return_class.empty() ||
+                    !fn.return_sum.empty() || fn.async_source_i64 ||
+                    fn.has_declared_effects || !fn.source_tasks.empty() ||
+                    !fn.future_pipelines.empty() || !fn.c_export_u32_symbol.empty())
+                    fail(unit, "stable local scalar module profile requires public synchronous i64()");
+                if (!index) {
+                    if (fn.name!="main") fail(unit, "stable local scalar consumer requires main");
+                    for (const auto& imp:p.imports)
+                        if (imp.selected_class || imp.selected_function)
+                            fail(unit, "stable local scalar profile requires direct module imports");
+                    continue;
+                }
+                if (!p.imports.empty() || p.module.empty() ||
+                    fn.name=="main" || !module_names.insert(p.module).second)
+                    fail(unit, "stable local scalar profile rejects nested imports or duplicate module identity");
+                unit.prefix=p.module+".";
+            }
         }
         if (units.front()->program.imports.empty()) {
             auto root = std::move(units.front()->program);
@@ -185,7 +231,8 @@ private:
         try { unit->program = parse_unresolved_program(
             text, owned, scalar_loop, false,
             unit->compiler_owned_library ? 0 : language_version,
-            /*relative_import_unit=*/index != 0); }
+            /*relative_import_unit=*/index != 0,
+            /*legacy_source=*/unit->path.extension() == ".ores"); }
         catch (const std::exception& error) {
             // Preserve historical diagnostics for a standalone entry unit.
             if (!index) throw;
@@ -462,6 +509,9 @@ private:
         if (unit.dependencies.count(name) || unit.class_imports.count(name) || unit.function_imports.count(name))
             fail(unit, "native module import binding cannot be shadowed: '" + name + "'");
     }
+    // Set only during qualification of a method body. Preserve lexical
+    // families until the receiver resolver checks scope, arity and loans.
+    std::unordered_set<std::string> lexical_methods;
     void expression(const Unit& unit, Expression* expr) {
         if (!expr) return;
         expression(unit, expr->left.get()); expression(unit, expr->right.get());
@@ -472,7 +522,7 @@ private:
             expr->name = class_type(unit, expr->name, true);
             return;
         }
-        if (expr->kind != Expression::Kind::Call) return;
+        if (expr->kind != Expression::Kind::Call || lexical_methods.count(expr->name)) return;
         const auto dot = expr->name.find('.');
         const Unit* target = &unit;
         std::string member = expr->name;
@@ -536,7 +586,12 @@ private:
     void qualify_function(const Unit& unit, Function& fn) {
         binding_name(unit, fn.name);
         if (!fn.return_class.empty()) fn.return_class = class_type(unit, fn.return_class);
-        if (!fn.method_owner.empty()) fn.method_owner = class_type(unit, fn.method_owner);
+        if (!fn.method_owner.empty()) {
+            for (const auto& cls : unit.program.classes)
+                if (cls.name == fn.method_owner)
+                    for (const auto& method : cls.methods) lexical_methods.insert(method.name);
+            fn.method_owner = class_type(unit, fn.method_owner);
+        }
         for (auto& parameter : fn.parameters) {
             binding_name(unit, parameter.name);
             if (!parameter.class_name.empty()) parameter.class_name = class_type(unit, parameter.class_name);
@@ -552,15 +607,16 @@ private:
         for (const auto& spawn : fn.actor_spawns) binding_name(unit, spawn.name);
         if (!fn.catch_binding.empty()) binding_name(unit, fn.catch_binding);
         expression(unit, fn.caught_throw_value.get()); expression(unit, fn.result.get());
+        lexical_methods.clear();
     }
 };
 } // namespace
 Program load_native_program(const std::string& path, std::string source, SourceIdentity identity,
                             bool owned, bool scalar_loop, bool host,
                             std::uint32_t admitted_provider_bits, bool foreign_i64_granted,
-                            int language_version) {
+                            int language_version, bool stable_local_scalar_modules) {
     return Loader(owned, scalar_loop, host, admitted_provider_bits, foreign_i64_granted,
-                  language_version)
+                  language_version, stable_local_scalar_modules)
         .run(path, std::move(source), identity);
 }
 frontend::VerifiedNamespaceSourceSnapshotV2 admit_native_namespace_sources_v2(
