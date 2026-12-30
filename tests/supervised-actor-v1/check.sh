@@ -1,6 +1,7 @@
 #!/bin/sh
 # Pass a trusted adapter executable accepting one absolute .atto source path.
 set -eu
+export ATTO_WORKERS_MAX_CHILDREN=2
 test "$#" -eq 1
 root=$(CDPATH='' cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)
@@ -40,3 +41,13 @@ negative "$1" "$tmp/forward.atto" E_REPLY_BINDING
 sed 's/28/9223372036854775800/' "$root/siblings.atto" > "$tmp/late.atto"
 negative "$1" "$tmp/late.atto" E_OVERFLOW
 echo 'Supervised lifecycle profile passed (5 execution cases and 5 expected rejections)'
+
+ATTO_WORKERS_MAX_CHILDREN=1
+positive "$1" "$root/ordinary.atto" 42 Concurrent
+positive "$1" "$root/serial.atto" 42 Serial
+negative "$1" "$root/siblings.atto" E_SPAWN_QUOTA
+negative "$1" "$tmp/chain.atto" E_SPAWN_QUOTA
+for ATTO_WORKERS_MAX_CHILDREN in '' 0 9 01 '1 ' +1 bad; do
+    negative "$1" "$root/ordinary.atto" E_SPAWN_POLICY
+done
+echo 'PASS supervised worker budget'
