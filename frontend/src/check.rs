@@ -190,6 +190,8 @@ pub struct TE {
 #[derive(Clone, Debug)]
 pub enum TStmt {
     Set(u32, TE),
+    /// Checked scalar initializer, separate from scratch zeroing and reassignment.
+    InitializeField(u32, TE, u32),
     /// store `value` into the field at `offset` of `obj`
     FieldSet {
         obj: TE,
@@ -1769,7 +1771,7 @@ fn returns(body: &[TStmt]) -> bool {
 /// Whether any expression node in `body` satisfies `f`.
 fn any_in_stmts(body: &[TStmt], f: &dyn Fn(&TE) -> bool) -> bool {
     body.iter().any(|s| match s {
-        TStmt::Set(_, e) | TStmt::GlobalSet(_, e) | TStmt::Expr(e) | TStmt::Throw(e) | TStmt::Return(Some(e)) => any_in(e, f),
+        TStmt::InitializeField(_, e, _) | TStmt::Set(_, e) | TStmt::GlobalSet(_, e) | TStmt::Expr(e) | TStmt::Throw(e) | TStmt::Return(Some(e)) => any_in(e, f),
         TStmt::FieldSet { obj, value, .. } => any_in(obj, f) || any_in(value, f),
         TStmt::If(arms, other) => {
             arms.iter().any(|(c, b)| any_in(c, f) || any_in_stmts(b, f)) || other.as_ref().is_some_and(|b| any_in_stmts(b, f))
@@ -1962,7 +1964,7 @@ impl<'a> FnCx<'a> {
 
     fn pure_inline_scalar_body(body: &[TStmt]) -> bool {
         body.iter().all(|s| match s {
-            TStmt::Set(_, value) | TStmt::Expr(value) =>
+            TStmt::InitializeField(_, value, _) | TStmt::Set(_, value) | TStmt::Expr(value) =>
                 Self::pure_inline_scalar_value(value),
             TStmt::Block(nested) => Self::pure_inline_scalar_body(nested),
             TStmt::If(arms, otherwise) => arms.iter().all(|(cond, branch)|
@@ -2106,7 +2108,12 @@ impl<'a> FnCx<'a> {
                         }
                     }
                 }
-                TStmt::Set(slot, v)
+                // Dollar-prefixed internal identifiers cannot be spelled by guest code.
+                if name.starts_with("$struct_field_") || name.starts_with("$struct_copy_") || name.starts_with("$struct_shape_") {
+                    let field = name.rsplit_once('_').and_then(|(_, n)| n.parse().ok())
+                        .ok_or_else(|| Diagnostic::new(*pos, "E_STRUCT_SLOT", "invalid internal field slot"))?;
+                    TStmt::InitializeField(slot, v, field)
+                } else { TStmt::Set(slot, v) }
             }
             Stmt::Assign { name, value, pos } => {
                 let (slot, ty, mutable, mail) = match self.lookup(name) {
@@ -2134,7 +2141,12 @@ impl<'a> FnCx<'a> {
                 self.fresh_copy_roots.remove(&slot);
                 // a reassigned object binding owns a value again
                 self.moved.remove(&slot);
-                TStmt::Set(slot, v)
+                // Dollar-prefixed internal identifiers cannot be spelled by guest code.
+                if name.starts_with("$struct_scratch_") {
+                    let field = name.rsplit_once('_').and_then(|(_, n)| n.parse().ok())
+                        .ok_or_else(|| Diagnostic::new(*pos, "E_STRUCT_SLOT", "invalid internal field slot"))?;
+                    TStmt::InitializeField(slot, v, field)
+                } else { TStmt::Set(slot, v) }
             }
             Stmt::FieldAssign { target, field, value, pos } => self.field_assign(target, field, value, *pos)?,
             Stmt::Expr(e) => {
@@ -2192,7 +2204,7 @@ impl<'a> FnCx<'a> {
                         return Err(type_err(
                             e.pos,
                             format!("return value has type {} but expected {}", self.tn(v.ty), self.tn(t)),
-                        ));
+                        ).type_mismatch(self.tn(t), self.tn(v.ty)));
                     }
                     TStmt::Return(Some(v))
                 }
@@ -3471,7 +3483,7 @@ impl<'a> FnCx<'a> {
                 }
                 Some(l) => {
                     if self.moved.contains(&l.slot) {
-                        return Err(Diagnostic::new(pos, "E_MOVED", format!("use of moved value '{name}'")));
+                        return Err(Diagnostic::new(pos, "E_MOVED", format!("use of moved value '{name}'")).moved_value_access());
                     }
                     TE {
                         e: TExpr::Local(l.slot),
