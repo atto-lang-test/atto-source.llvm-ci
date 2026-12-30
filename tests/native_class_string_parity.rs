@@ -1039,6 +1039,7 @@ fn main() {
         }
     }
     let negatives = [
+        ("mutating-aggregate-factory-value-conditional-rejected", "define class Shelf as pub let mut Array<int> values=new Array<int>();end fnc make_shelf():Shelf{let mut Shelf value=new Shelf();value.values.add(42);return value;}pub fnc main():int{val Shelf value=true?make_shelf():make_shelf();return value.values.get(0);}".to_owned(), foo.to_owned()),
         ("constructor-final-literal-overwrite-rejected", "define class Counter as pub final int value=0; constructor(int n){self.value=n;} end pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("constructor-mutable-literal-double-write-rejected", "define class Counter as pub let mut int value=0; constructor(int n){self.value=n;self.value=n;} end pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("constructor-mutable-nonliteral-default-overwrite-rejected", "define class Counter as pub let mut int value=1+2; constructor(int n){self.value=n;} end pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
@@ -1172,10 +1173,9 @@ fn main() {
         ("record-return-unknown-type", "fnc bad():Missing{return 0;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("constructor-array-use-after-move", "define class ArrayOwnerFixture as val Array<int> values; end pub fnc main():int{val Array<int> a=new Array<int>();val ArrayOwnerFixture b=new ArrayOwnerFixture(a);return a.size;}".to_owned(), foo.to_owned()),
         ("constructor-array-duplicate-owner", "define class Pair as val Array<int> left;val Array<int> right;end pub fnc main():int{val Array<int> a=new Array<int>();val Pair p=new Pair(a,a);return 0;}".to_owned(), foo.to_owned()),
-        // The broader conditional-expression-v2 effect-aware CFG is still
-        // NOT_IMPLEMENTED. Retain the exact historical inline source as a
-        // no-IR admission check while the eager fallback guest above verifies
-        // all four side effects and payload outcomes independently.
+        // Spec27 requires pure value predicates and arms, including dead
+        // branches. Keep the historical effectful inline source as a no-IR
+        // check; the imperative fallback guest verifies all four effects.
         ("sum-fallback-inline-conditional-effect-unimplemented", r#"fnc fallback():int{stdio.print("fallback;");return 17;}pub routine main():int{val Option<int> yes=Some(42);val Option<int> no=None;val Result<int,String> good=Ok(29);val Result<int,String> bad=Err("missing");return yes.unwrap_or(fallback())==42&&no.unwrap_or(fallback())==17&&good.unwrap_or(fallback())==29&&bad.unwrap_or(fallback())==17?0:1;}"#.to_owned(), foo.to_owned()),
         ("lazy-conditional-stdio-unimplemented", r#"fnc fail():string{stdio.print("WRONG");return "wrong";}
           pub fnc main():int{val string x=true ? "yes" : fail();stdio.print(x);return 0;}"#.to_owned(), foo.to_owned()),
@@ -1391,7 +1391,8 @@ fn main() {
             "iteration-read-loan-mutation" => Some("cannot mutate through shared class borrow"),
             "mutable-record-array-implicit-owner-alias" => Some("class is non-Copy"),
             "sum-fallback-inline-conditional-effect-unimplemented" |
-            "lazy-conditional-stdio-unimplemented" => Some("E_IF_EFFECT"),
+            "lazy-conditional-stdio-unimplemented" |
+            "mutating-aggregate-factory-value-conditional-rejected" => Some("E_IF_EFFECT"),
             "owning-return-duplicate-array" => Some("live unique array"),
             "owning-return-borrowed-field" => Some("named lexical array"),
             "owning-return-deferred-source-reuse" => Some("borrow of moved class"),
