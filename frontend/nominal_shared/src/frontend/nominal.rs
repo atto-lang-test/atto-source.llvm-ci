@@ -1508,7 +1508,13 @@ pub enum Instruction {
     Let(usize, Value),
     Set(usize, Value),
     SetField(usize, usize, Ty, Value, Value),
-    For(Vec<Instruction>, Value, Vec<Instruction>, Vec<Instruction>),
+    For(
+        Vec<Instruction>,
+        Value,
+        Vec<Instruction>,
+        Vec<Instruction>,
+        bool,
+    ),
     ForEach(usize, usize, usize, Value, Vec<Instruction>),
     Loop(Vec<Instruction>),
     Break,
@@ -2385,6 +2391,7 @@ struct Checker<'a> {
     uses_process: bool,
     uses_http: bool,
     uses_cli: bool,
+    tail_initial_reads: usize,
     uses_pop: bool,
     uses_codepoints: bool,
     uses_array_set: bool,
@@ -3989,7 +3996,17 @@ impl Checker<'_> {
                         .expression(&mut loop_scope, condition)?
                         .expect(Ty::Bool, false)?;
                     let mut body_scope = loop_scope.clone();
+                    let reads_before = self.tail_initial_reads;
+                    let body_local_start = self.locals;
                     let (body, _) = self.statements(&mut body_scope, body)?;
+                    let scoped_ingress = self.tail_initial_reads != reads_before;
+                    if scoped_ingress
+                        && cli::rebinds_outer_text(&body, body_local_start, &self.local_types)
+                    {
+                        return Err(error(
+                            "tail snapshot iteration cannot retain transient text in outer local",
+                        ));
+                    }
                     let (step, _) =
                         self.statements(&mut loop_scope, std::slice::from_ref(step.as_ref()))?;
                     // The loop can repeat. No loop condition/body/step may
@@ -4002,7 +4019,13 @@ impl Checker<'_> {
                             return Err(error("loop-carried owner move has no ownership join"));
                         }
                     }
-                    result.push(Instruction::For(init, condition, step, body));
+                    result.push(Instruction::For(
+                        init,
+                        condition,
+                        step,
+                        body,
+                        scoped_ingress,
+                    ));
                 }
                 Stmt::ForEach(name, array, body) => {
                     let array = self.expression(scope, array)?;
@@ -4359,6 +4382,7 @@ fn checked(
             uses_process: false,
             uses_http: false,
             uses_cli: false,
+            tail_initial_reads: 0,
             uses_pop: false,
             uses_codepoints: false,
             uses_array_set: false,

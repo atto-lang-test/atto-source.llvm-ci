@@ -56,6 +56,9 @@ impl Checker<'_> {
     pub(super) fn cli_value(&mut self, ty: Ty, op: CliOp, args: Vec<Value>) -> TypedValue {
         self.uses_cli = true;
         self.uses_text = true;
+        if op == CliOp::TailInitialAt {
+            self.tail_initial_reads += 1;
+        }
         let value = Value::Cli(op, args);
         if ty.owner() {
             TypedValue::owned(ty, value)
@@ -324,4 +327,30 @@ impl Checker<'_> {
         operands.extend(args);
         Ok(self.cli_value(ty, op, operands))
     }
+}
+
+// Each admitted snapshot row starts a fresh ephemeral generation. Reject a
+// direct String escape through a loop-carried local; owned record/array
+// publication must use its typed retained-storage path.
+pub(super) fn rebinds_outer_text(
+    code: &[Instruction],
+    local_start: usize,
+    local_types: &[Ty],
+) -> bool {
+    code.iter().any(|instruction| match instruction {
+        Instruction::Set(index, _) => *index < local_start && local_types[*index] == Ty::Text,
+        Instruction::If(_, yes, no) | Instruction::Try(yes, _, no) => {
+            rebinds_outer_text(yes, local_start, local_types)
+                || rebinds_outer_text(no, local_start, local_types)
+        }
+        Instruction::For(init, _, step, body, _) => {
+            rebinds_outer_text(init, local_start, local_types)
+                || rebinds_outer_text(step, local_start, local_types)
+                || rebinds_outer_text(body, local_start, local_types)
+        }
+        Instruction::ForEach(_, _, _, _, body) | Instruction::Loop(body) => {
+            rebinds_outer_text(body, local_start, local_types)
+        }
+        _ => false,
+    })
 }
