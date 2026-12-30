@@ -4956,15 +4956,20 @@ if(BUILD_TESTING)
         native-option-spoof-class-reject.ores
         --diagnostic "native builtin Result/Option names cannot be redefined as classes"
         --parser-diagnostic)
-    oreslang_contract_test(native_critical_actor_state_not_lowered critical-handle-state-using.ores --diagnostic "native actor state { ... } requires sealed handle_state lowering")
+    # The bounded native hosted HTTP profile now lowers sealed scalar guards.
+    # A general DATA receive with guarded state still needs a separate ABI.
+    oreslang_contract_test(native_critical_actor_state_not_lowered critical-handle-state-using.ores
+        --diagnostic "native sealed state profile requires a suspending hosted String HTTP receive")
+    oreslang_contract_test(native_critical_actor_state_hosted_scalar_guard critical-handle-state-hosted.ores
+        --ir "call i32 @ores_actor_i64_heap_field_try_write" --verify-object --clang "${ORE_CLANG}")
     oreslang_contract_test(native_requires_rejects_unverified_wcet requires-unverified.ores --diagnostic "native requires clause awaits verified")
-    oreslang_contract_test(native_actor_state_sealed_until_lowering state-sealed-unsupported.ores --diagnostic "native actor state")
-    # #309: a reference-backed List[int] actor map must never bypass the
-    # current fail-closed sealed-state frontend. The old #309 diagnostic
-    # expected fixed-int parser admission which main no longer implements.
+    oreslang_contract_test(native_actor_state_sealed_until_lowering state-sealed-unsupported.ores
+        --diagnostic "E_STATE_ACCESS: sealed actor state requires a scoped handle_state guard")
+    # #309: a reference-backed List<int> requires a checked owning storage
+    # profile before a scoped snapshot may be lowered.
     oreslang_contract_test(native_actor_list_snapshot_still_unlowered
         actor-state-list-int-current-main-reject.ores
-        --diagnostic "native actor state { ... } requires sealed handle_state lowering")
+        --diagnostic "native actor state with non-scalar fields requires sealed handle_state lowering with checked owning storage")
     # #297/#333: provisional raw i64 try_add status is NOT a public typed
     # Result<void,ArrayError>. Both consumed and discarded forms fail closed.
     oreslang_contract_test(native_array_try_add_scalar_status_unavailable
