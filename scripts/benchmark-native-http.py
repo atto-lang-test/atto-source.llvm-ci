@@ -156,7 +156,10 @@ def main():
             if result['failures'] or not result['requests_started_in_window'] or result['actors_observed'] != a.actors:
                 raise RuntimeError('request success/reuse gate failed')
             if (any(server[key] != expected for key in ('accepted', 'completed', 'response_await_ready'))
-                    or server['scheduler_completed'] != 2 * expected or server['response_await_failed']):
+                    or server['guest_scheduler_completed'] != 2 * expected or server['response_await_failed']
+                    or server['pending_io_watches'] or server['scheduler_carriers'] != a.carriers
+                    or server['scheduler_completed'] != server['guest_scheduler_completed']
+                        + server['transport_io_turns'] + server['transport_control_turns']):
                 raise RuntimeError('HTTP/mailbox completion counts differ')
             if any(server[key] for key in ('bad_frames', 'transport_errors')):
                 raise RuntimeError('transport failure')

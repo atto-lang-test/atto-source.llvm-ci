@@ -5,13 +5,19 @@
 #include "oreslang/runtime/SourceActorBootstrap.h"
 #include "oreslang/runtime/NativeHttpActorTurn.hpp"
 #include "oreslang/runtime/NativeHttpExchange.hpp"
-#include "oreslang/runtime/NativeSocketReadiness.hpp"
 #include "oreslang/runtime/BoundedMpscQueue.hpp"
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <system_error>
+#include <unistd.h>
 #include <array>
 #include <charconv>
 #include <chrono>
 #include <csignal>
+#include <condition_variable>
+#include <mutex>
+#include <pthread.h>
 #include <cstring>
 #include <iostream>
 #include <memory>
@@ -27,8 +33,6 @@ extern "C" void oreslang_actor_HttpWorker_init(OresActorI64Heap*, uint64_t, uint
 extern "C" int64_t oreslang_actor_HttpWorker_receive_string(OresActorI64Heap*, uint64_t, uint64_t, int64_t);
 using namespace oreslang::runtime;
 namespace {
-volatile std::sig_atomic_t stopping = 0;
-void stop(int) { stopping = 1; }
 using Clock = std::chrono::steady_clock;
 std::uint64_t now() { return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count()); }
 void require(bool ok) { if (!ok) std::abort(); }
@@ -121,7 +125,8 @@ struct Connection {
     std::uint32_t incarnation = 0;
     bool used = false, pending = false, busy = false, close = false;
     bool admitted = false;
-    OresNativeWakeTicket response_wake{};
+    OresNativeWakeTicket response_wake{}, io_watch{};
+    std::uint32_t io_direction = 0;
     std::string input, output;
     std::size_t sent = 0, actor = 0;
     RequestFrame request;
@@ -133,15 +138,31 @@ struct Actor {
     OresNativeActorRef ref{};
     OresActorI64Heap* heap = nullptr;
     OresNativeActorLogicalFramesV1* frames = nullptr;
-    std::uint64_t requests = 0;
+    std::uint64_t requests = 0, data_turns = 0;
     OresNativeRetainedDataTicket response_wait{};
     std::uint64_t responses_ready = 0, responses_failed = 0;
     std::uint64_t invalid_body_text = 0;
 };
 class Server {
     static constexpr std::size_t max_connections = 1024;
-    static constexpr std::uint64_t listener_token = UINT64_MAX;
-    NativeSocketReadiness readiness;
+    static constexpr std::size_t watches_per_shard = ORES_NATIVE_WAKE_CREDITS_PER_ACTOR / 2;
+    static constexpr std::size_t watch_shard_count = max_connections / watches_per_shard;
+    static constexpr std::uint64_t listener_slot = max_connections + 1;
+    struct IoCompletion {
+        OresNativeWakeTicket ticket;
+        OresNativeWakeOutcome outcome;
+        std::uint32_t events;
+    };
+    OresNativeActorRef transport{};
+    std::array<OresNativeActorRef, watch_shard_count> watch_shards{};
+    OresNativeWakeTicket listener_watch{};
+    BoundedMpscQueue<IoCompletion, 2048> io_completions;
+    std::atomic<bool> control_queued{false}, stop_requested{false}, transport_done{false};
+    std::mutex done_mutex;
+    std::condition_variable done_condition;
+    bool started = false, closing = false;
+    std::atomic<std::uint64_t> transport_wake_turns{0};
+    std::uint64_t io_completions_consumed = 0, control_turns = 0;
     Fd listener;
     std::array<Connection, max_connections> connections{};
     std::vector<Actor> actors;
@@ -162,11 +183,18 @@ public:
         address.sin_addr.s_addr = htonl(INADDR_LOOPBACK); address.sin_port = htons(static_cast<std::uint16_t>(port));
         system_check(::bind(listener.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0, "bind");
         system_check(::listen(listener.get(), 1024) == 0, "listen");
-        readiness.set(listener.get(), listener_token, true, false, false);
         scheduler = ores_native_actor_scheduler_open_with_wakes(
-            count, 128, carriers, deliver, nullptr, nullptr, resume_response, this);
+            count + 1 + watch_shard_count, 128, carriers, deliver, control, nullptr, wake, this);
         if (!scheduler) throw std::runtime_error("native scheduler allocation failed");
+        require(ores_native_actor_scheduler_configure_timers(scheduler, max_connections + 1));
+        require(ores_native_actor_scheduler_configure_io(scheduler, max_connections + 1));
         require(ores_native_actor_scheduler_configure_retained_cleanup(scheduler, cancel_response));
+        transport = ores_native_actor_scheduler_spawn(scheduler, count);
+        require(transport.scheduler_domain != 0);
+        for (std::size_t i = 0; i < watch_shard_count; ++i) {
+            watch_shards[i] = ores_native_actor_scheduler_spawn(scheduler, count + 1 + i);
+            require(watch_shards[i].scheduler_domain != 0);
+        }
         for (std::size_t i = 0; i < count; ++i) {
             actors[i].ref = ores_native_actor_scheduler_spawn(scheduler, i);
             require(actors[i].ref.scheduler_domain != 0);
@@ -204,6 +232,31 @@ public:
         a.response_wait = {};
         if (outcome == ORES_NATIVE_WAKE_READY) ++a.responses_ready;
         else ++a.responses_failed;
+        s.notify_control();
+    }
+    void notify_control() {
+        if (transport_done.load(std::memory_order_acquire)) return;
+        if (!control_queued.exchange(true, std::memory_order_acq_rel)) {
+            if (!ores_native_actor_scheduler_publish_control(scheduler, transport, 0))
+                require(transport_done.load(std::memory_order_acquire));
+        }
+    }
+    static void wake(void* raw, std::size_t index, OresNativeWakeTicket ticket,
+                        OresNativeWakeOutcome outcome) {
+        auto& s = *static_cast<Server*>(raw);
+        if (index < s.actors.size()) { resume_response(raw, index, ticket, outcome); return; }
+        require(ores_native_actor_scheduler_is_current_wake(s.scheduler, ticket));
+        const auto event = ores_native_actor_scheduler_current_wake_io_events(s.scheduler, ticket);
+        s.transport_wake_turns.fetch_add(1, std::memory_order_relaxed);
+        require(s.io_completions.try_push({ticket, outcome, event}));
+        s.notify_control();
+    }
+    static void control(void* raw, std::size_t index, std::uint64_t payload) {
+        auto& s = *static_cast<Server*>(raw);
+        require(index == s.actors.size() && payload == 0);
+        require(ores_native_actor_scheduler_is_current_actor(s.scheduler, s.transport));
+        s.control_queued.store(false, std::memory_order_release);
+        s.control_turn();
     }
     bool suspend_response(Actor& a, Connection& c, std::size_t slot, std::uint64_t generation) {
         OresNativeWakeTicket wake{};
@@ -226,6 +279,7 @@ public:
         require(index < s.actors.size());
         auto& a = s.actors[index];
         require(ores_native_actor_scheduler_is_current_actor(s.scheduler, a.ref));
+        ++a.data_turns;
         auto slot = payload & 1023u;
         auto& c = s.connections[slot];
         NativeHttpExchange::Token token{payload >> 10, a.ref};
@@ -271,7 +325,7 @@ public:
         else
             require(!served && c.exchange.reject_unclaimed(token));
         require(s.completions.try_push(payload)); // at most 1024 outstanding slots
-        s.readiness.wake();
+        s.notify_control();
     }
     static std::string response(int status, bool close, std::string_view body,
                                 std::string_view content_type = {}, bool actor = false,
@@ -295,12 +349,50 @@ public:
         if (!head && !no_content) output += body;
         return output;
     }
-    std::uint64_t event_token(std::size_t i) const { return (std::uint64_t(connections[i].incarnation) << 32) | (i + 1); }
+    OresNativeWakeTicket arm_io(OresNativeActorRef producer, std::uint64_t slot,
+            std::uint64_t generation, int fd, std::uint32_t direction, bool timed) {
+        OresNativeWakeTicket ticket{};
+        require(ores_native_actor_scheduler_reserve_wake(scheduler, producer, producer,
+                slot, generation, 1, generation, &ticket));
+        require(ores_native_actor_scheduler_transfer_wake(scheduler, ticket));
+        const bool armed = timed
+            ? ores_native_actor_scheduler_arm_wake_io_timeout(scheduler, ticket, fd, direction, 15000000000ull)
+            : ores_native_actor_scheduler_arm_wake_io(scheduler, ticket, fd, direction);
+        if (!armed) {
+            require(ores_native_actor_scheduler_abort_transferred_wake(scheduler, ticket));
+            throw std::runtime_error("native HTTP scheduler I/O admission failed");
+        }
+        return ticket;
+    }
+    void cancel_io(OresNativeWakeTicket& ticket) {
+        if (!ticket.slot_generation) return;
+        // Readiness may already have won. Either winner removes the kernel
+        // registration; the exact ticket fences a queued stale completion.
+        (void)ores_native_actor_scheduler_cancel_wake_io(scheduler, ticket);
+        ticket = {};
+    }
+    static bool same_io(OresNativeWakeTicket a, OresNativeWakeTicket b) {
+        return a.slot_generation && a.slot == b.slot && a.slot_generation == b.slot_generation
+            && a.continuation_slot == b.continuation_slot
+            && a.continuation_generation == b.continuation_generation
+            && a.descriptor_generation == b.descriptor_generation;
+    }
+    void arm_listener() {
+        require(!listener_watch.slot_generation && !closing);
+        listener_watch = arm_io(transport, listener_slot, 1, listener.get(), ORES_NATIVE_IO_READABLE, false);
+    }
     void interest(std::size_t i, bool read, bool write) {
-        readiness.set(connections[i].fd.get(), event_token(i), read, write, true);
+        auto& c = connections[i];
+        require(!(read && write));
+        if (!read && !write) { cancel_io(c.io_watch); c.io_direction = 0; return; }
+        require(!c.io_watch.slot_generation);
+        c.io_direction = read ? ORES_NATIVE_IO_READABLE : ORES_NATIVE_IO_WRITABLE;
+        c.io_watch = arm_io(watch_shards[i / watches_per_shard], i + 1, c.incarnation,
+                c.fd.get(), c.io_direction, true);
     }
     void release(std::size_t i) {
         auto& c = connections[i]; require(!c.busy);
+        cancel_io(c.io_watch); c.io_direction = 0;
         finish_response(c, ORES_NATIVE_WAKE_FAILED);
         clear_pending_dispatch(c);
         c.fd.close(); c.input.clear(); c.output.clear(); c.request = {}; c.used = false;
@@ -342,7 +434,7 @@ public:
             ++it->incarnation; it->used = true; it->busy = it->close = false;
             it->sent = 0; it->first_byte = 0; it->progress = now();
             ++live; peak = std::max(peak, live);
-            readiness.set(it->fd.get(), event_token(i), true, false, false);
+            interest(i, true, false);
         }
     }
     void dispatch(std::size_t i) {
@@ -412,7 +504,7 @@ public:
     }
     void complete_ready() {
         std::uint64_t payload;
-        while (completions.try_pop(payload)) {
+        for (std::size_t count = 0; count < 64 && completions.try_pop(payload); ++count) {
             auto i = payload & 1023u; auto& c = connections[i];
             require(c.busy && c.exchange.reclaim({payload >> 10, actors[c.actor].ref}));
             queue_ns += c.started - c.parsed; actor_ns += c.finished - c.started;
@@ -438,53 +530,98 @@ public:
         if (c.sent != c.output.size()) { interest(i, false, true); return; }
         if (c.admitted) { ++completed; exchange_ns += now() - c.first_byte; }
         finish_response(c, ORES_NATIVE_WAKE_READY);
-        if (c.close) { release(i); return; }
+        if (c.close || closing) { release(i); return; }
         c.input.clear(); c.output.clear(); c.request = {}; c.sent = 0; c.first_byte = 0;
         interest(i, true, false);
     }
-    void run() {
-        std::array<NativeSocketReadiness::Event, NativeSocketReadiness::batch> events{};
-        auto sweep = now();
-        while (!stopping || in_flight) {
-            complete_ready();
-            if (stopping && !in_flight) break;
-            if (!stopping && pending_dispatches) {
-                for (std::size_t i = 0; i < connections.size() && pending_dispatches; ++i)
-                    if (connections[i].pending) dispatch(i);
-            }
-            auto count = readiness.wait(events, !stopping && pending_dispatches ? 1 : 50);
-            for (std::size_t e = 0; e < count; ++e) {
-                const auto& event = events[e];
-                if (event.token == listener_token) {
-                    if (!stopping) accept_ready();
-                    continue;
+    void process_io() {
+        IoCompletion event{};
+        for (std::size_t count = 0; count < 64 && io_completions.try_pop(event); ++count) {
+            ++io_completions_consumed;
+            if (event.ticket.continuation_slot == listener_slot) {
+                if (!same_io(listener_watch, event.ticket)) continue;
+                listener_watch = {};
+                if (!closing) {
+                    require(event.outcome == ORES_NATIVE_WAKE_READY && (event.events & ORES_NATIVE_IO_READABLE));
+                    accept_ready();
+                    arm_listener();
                 }
-                auto slot = (event.token & UINT32_MAX);
-                if (!slot || slot > connections.size()) continue;
-                auto i = static_cast<std::size_t>(slot - 1); auto& c = connections[i];
-                if (!c.used || event.token != event_token(i) || c.busy) continue;
-                if (event.error) { ++errors; release(i); continue; }
-                if (event.readable && !stopping) read_ready(i);
-                if (c.used && event.writable) write_ready(i);
+                continue;
             }
-            if (now() - sweep > 1000000000ull) {
-                sweep = now();
-                for (std::size_t i = 0; i < connections.size(); ++i) {
-                    auto& c = connections[i];
-                    if (c.used && !c.busy && sweep - c.progress > 15000000000ull) { ++errors; release(i); }
-                }
+            const auto slot = event.ticket.continuation_slot;
+            if (!slot || slot > max_connections) continue;
+            auto i = static_cast<std::size_t>(slot - 1);
+            auto& c = connections[i];
+            if (!c.used || !same_io(c.io_watch, event.ticket)) continue;
+            c.io_watch = {};
+            const auto direction = c.io_direction;
+            c.io_direction = 0;
+            if (event.outcome != ORES_NATIVE_WAKE_READY || !event.events || (event.events & ORES_NATIVE_IO_ERROR)) {
+                ++errors; release(i); continue;
+            }
+            if (direction == ORES_NATIVE_IO_READABLE) {
+                if (closing) { release(i); continue; }
+                read_ready(i);
+                if (c.used && !c.busy && !c.pending && c.output.empty() && !c.io_watch.slot_generation)
+                    interest(i, true, false);
+            } else if (direction == ORES_NATIVE_IO_WRITABLE) {
+                write_ready(i);
             }
         }
-        listener.close();
-        // The closed listener admits no new work. Let accepted DATA turns
-        // finish with their live actor authority before retiring the lanes.
+    }
+    void control_turn() {
+        ++control_turns;
+        if (transport_done.load(std::memory_order_acquire)) return;
+        if (!started) { started = true; arm_listener(); }
+        if (stop_requested.load(std::memory_order_acquire) && !closing) {
+            closing = true;
+            cancel_io(listener_watch);
+            listener.close();
+            for (std::size_t i = 0; i < connections.size(); ++i) {
+                auto& c = connections[i];
+                if (c.used && !c.busy && !c.admitted) release(i);
+            }
+        }
+        process_io();
+        complete_ready();
+        if (!closing && pending_dispatches) {
+            for (std::size_t i = 0; i < connections.size() && pending_dispatches; ++i)
+                if (connections[i].pending) dispatch(i);
+        }
+        if (closing && !in_flight) {
+            require(live == 0);
+            {
+                std::lock_guard<std::mutex> lock(done_mutex);
+                transport_done.store(true, std::memory_order_release);
+            }
+            done_condition.notify_all();
+            return;
+        }
+        if (io_completions.has_ready() || completions.has_ready()) notify_control();
+    }
+    void run(const sigset_t& shutdown_signals) {
+        // The process supervisor waits for SIGTERM/SIGINT. All accept/read/write,
+        // readiness polling and actor guest turns execute on scheduler carriers.
+        notify_control();
+        int received = 0;
+        require(::sigwait(&shutdown_signals, &received) == 0);
+        stop_requested.store(true, std::memory_order_release);
+        notify_control();
+        {
+            std::unique_lock<std::mutex> lock(done_mutex);
+            done_condition.wait(lock, [&] { return transport_done.load(std::memory_order_acquire); });
+        }
+        // Complete the retained response awaits before sealing the scheduler.
         require(ores_native_actor_scheduler_drain(scheduler));
+        require(ores_native_actor_scheduler_pending_io_watches(scheduler) == 0);
+        const auto carrier_count = ores_native_actor_scheduler_started_carriers(scheduler);
         ores_native_actor_scheduler_retire(scheduler);
-        require(ores_native_actor_scheduler_drain(scheduler)); complete_ready();
+        require(ores_native_actor_scheduler_drain(scheduler));
         std::size_t used = 0;
-        std::uint64_t responses_ready = 0, responses_failed = 0, invalid_body_text = 0;
+        std::uint64_t responses_ready = 0, responses_failed = 0, invalid_body_text = 0, guest_data_turns = 0;
         for (const auto& a : actors) {
             if (a.requests) ++used;
+            guest_data_turns += a.data_turns;
             responses_ready += a.responses_ready;
             responses_failed += a.responses_failed;
             invalid_body_text += a.invalid_body_text;
@@ -492,6 +629,12 @@ public:
         const double denominator = static_cast<double>(accepted ? accepted : 1) * 1000000.0;
         std::cout << "{\"accepted\":" << accepted << ",\"completed\":" << completed
             << ",\"scheduler_completed\":" << ores_native_actor_scheduler_completed(scheduler)
+            << ",\"guest_scheduler_completed\":" << guest_data_turns + responses_ready + responses_failed
+            << ",\"transport_io_turns\":" << transport_wake_turns.load(std::memory_order_relaxed)
+            << ",\"transport_io_completions\":" << io_completions_consumed
+            << ",\"transport_control_turns\":" << control_turns
+            << ",\"scheduler_carriers\":" << carrier_count
+            << ",\"pending_io_watches\":" << ores_native_actor_scheduler_pending_io_watches(scheduler)
             << ",\"response_await_ready\":" << responses_ready
             << ",\"response_await_failed\":" << responses_failed
             << ",\"invalid_body_text\":" << invalid_body_text
@@ -513,7 +656,11 @@ int main(int argc, char** argv) {
         if (argc != 4) throw std::invalid_argument("usage: native-http-server PORT ACTORS CARRIERS");
         auto port = number(argv[1], 65535), actors = number(argv[2], 1024), carriers = number(argv[3], 64);
         if (!actors || !carriers) throw std::invalid_argument("actors/carriers must be positive");
-        std::signal(SIGTERM, stop); std::signal(SIGINT, stop);
-        auto server = std::make_unique<Server>(port, actors, carriers); server->run();
+        sigset_t shutdown_signals;
+        sigemptyset(&shutdown_signals);
+        sigaddset(&shutdown_signals, SIGTERM); sigaddset(&shutdown_signals, SIGINT);
+        require(::pthread_sigmask(SIG_BLOCK, &shutdown_signals, nullptr) == 0);
+        auto server = std::make_unique<Server>(port, actors, carriers);
+        server->run(shutdown_signals);
     } catch (const std::exception& e) { std::cerr << e.what() << std::endl; return 1; }
 }

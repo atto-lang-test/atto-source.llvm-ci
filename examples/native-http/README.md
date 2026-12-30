@@ -3,8 +3,9 @@
 This executable links LLVM-compiled `worker.atto` and its imported `http_status.atto`
 helper with the native C actor
 scheduler, actor-owned scalar heaps and a C++ HTTP/1.1 adapter. It requires no
-Java, JVM, JIT, source parser or compiler at request time. Both scheduler workers
-and the I/O reactor run inside **one OS process**. Actor messages never travel
+Java, JVM, JIT, source parser or compiler at request time. The native scheduler
+carriers run guest turns, transport CONTROL work and kernel I/O readiness inside
+**one OS process**. Actor messages never travel
 over HTTP, pipes, sockets, subprocesses or shared-memory IPC.
 
 ```sh
@@ -76,9 +77,16 @@ registered with the reactor so that an actor never blocks on readiness or partia
 writes. Kernel event notifications (`EVFILT_USER`/`eventfd`) only wake the driver;
 no actor payload or descriptor is transported through them.
 
-macOS uses kqueue and Linux uses epoll. Socket reads/writes/accepts are
-nonblocking. Only the dedicated reactor may park in the kernel readiness wait;
-idle scheduler workers may park awaiting mailbox work. There is no filesystem
+macOS uses kqueue and Linux uses epoll through the scheduler-owned readiness
+service. Socket reads, writes and accepts are nonblocking. A bounded set of
+logical watch owners holds one-shot socket credits, with spare credits for
+rearming while a previous wake callback retires. The transport CONTROL actor
+owns socket state and consumes those completions on the same carrier pool as
+the guest handlers. The process supervisor waits for the shutdown signal. The
+scheduler selects one idle carrier to park in the kernel readiness wait; peers
+continue dispatching work. There is no separate reactor thread. The report
+records actual scheduler carrier count, guest turns, transport I/O and CONTROL
+turns, and zero pending watches after retirement. There is no filesystem
 I/O or stdout/stderr export during request handling. Startup and final benchmark
 report output are host lifecycle operations. Unsupported filesystem APIs are
 not exposed by this slice; there is no blocking-worker fallback.

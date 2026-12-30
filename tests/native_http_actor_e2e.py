@@ -125,9 +125,10 @@ async def exercise(port):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--server', type=Path, required=True)
+    parser.add_argument('--carriers', type=int, choices=range(1, 65), default=4)
     args = parser.parse_args()
     with tempfile.TemporaryFile(mode='w+') as log:
-        process = subprocess.Popen([str(args.server.resolve()), '0', '128', '4'], stdout=subprocess.PIPE, stderr=log, text=True)
+        process = subprocess.Popen([str(args.server.resolve()), '0', '128', str(args.carriers)], stdout=subprocess.PIPE, stderr=log, text=True)
         try:
             port = wait_for_listener(process)
             accepted, malformed = asyncio.run(exercise(port))
@@ -139,9 +140,14 @@ def main():
             for key in ('accepted', 'completed'):
                 if metrics[key] != accepted: raise AssertionError((key, metrics))
             if (metrics['invalid_body_text'] != 1 or metrics['response_await_ready'] != accepted - 1
-                    or metrics['scheduler_completed'] != 2 * accepted - 1 or metrics['response_await_failed']):
+                    or metrics['guest_scheduler_completed'] != 2 * accepted - 1 or metrics['response_await_failed']):
                 raise AssertionError(metrics)
             if metrics['bad_frames'] != malformed or metrics['transport_errors'] != 0 or metrics['actors_used'] != 128:
+                raise AssertionError(metrics)
+            if (metrics['scheduler_carriers'] != args.carriers or metrics['pending_io_watches']
+                    or metrics['transport_io_turns'] <= 0 or metrics['transport_control_turns'] <= 0
+                    or metrics['scheduler_completed'] != metrics['guest_scheduler_completed']
+                        + metrics['transport_io_turns'] + metrics['transport_control_turns']):
                 raise AssertionError(metrics)
             print('PASS compiled native HTTP actor ownership:', json.dumps(metrics, sort_keys=True))
         finally:
