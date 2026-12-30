@@ -31,3 +31,7 @@ reject 'list! for b in [true], -> b + 1' E_LIST_OPERAND
 reject 'list! for b in [false], -> b' E_LIST_PROJECTION
 reject 'list! for x in xs, -> x; val List<bool> wrong = [1]' E_LIST_DESTINATION
 reject 'list! for x in xs, -> x; val List<bool> flags = []; val List<int> bad = list! for b in flags, -> b + 1' E_LIST_OPERAND
+reject 'std.comprehension(for x in xs, -> x, 2)' E_COMP_FINAL
+reject 'list! for x in xs, when later, for later in [true], -> x' E_LIST_SCOPE
+reject 'list! for x in xs, -> x; val alias = r' E_LIST_DESTINATION
+reject 'list! for x in xs, -> x; val f = list! for x in xs, when false, -> x > 0; val bad = list! for b in f, -> b + 1' E_LIST_OPERAND

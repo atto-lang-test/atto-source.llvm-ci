@@ -27,7 +27,10 @@ pub fnc main(): int {
 }
 ```
 
-The profile models one public main, explicit val int, List<int> and List<bool> locals,
+The profile infers List<int> or List<bool> for val bindings with a
+comprehension initializer. The projection determines the element type even
+when all tuples are filtered out. Other locals require explicit types.
+The profile models one public main, val int, List<int> and List<bool> locals,
 list literals, ordered generators, Boolean guards, projections and a final
 exit code or conditional choice of two exit codes. It requires conservative
 signed 32-bit arithmetic bounds, at most 8192 static element slots and

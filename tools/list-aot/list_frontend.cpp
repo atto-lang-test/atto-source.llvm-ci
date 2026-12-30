@@ -289,7 +289,10 @@ class Compiler {
         auto result = clauses(activations,1,0,dest);
         reserve(result);
         if (bang) require(peek() == ";", "E_COMP_FINAL");
-        else need(")");
+        else {
+            require(peek() != ",", "E_COMP_FINAL");
+            need(")");
+        }
         return result;
     }
     string exitCode() {
@@ -303,21 +306,23 @@ public:
         for (auto t : {"pub","fnc","main","(",")",":","int","{"}) need(t);
         while (take("val")) {
             require(scope.size() < 127, "E_LIST_STATEMENTS");
-            bool list = take("List");
+            bool inferred = tokens.at(pos+1).text == "=";
+            bool list = !inferred && take("List");
             if (list) need("<");
             bool flags = list && take("bool");
-            if (!flags) need("int");
+            if (!inferred && !flags) need("int");
             if (list) need(">");
             string n = name();
             require(!scope.count(n), "E_LIST_BINDING");
             need("=");
             bool comp = peek() == "std" || (peek() == "list" && tokens.at(pos+1).text == "!");
+            if (inferred) require(comp, "E_LIST_DESTINATION");
             if (list) require(comp || peek() == "[", "E_LIST_DESTINATION");
             bool empty = peek() == "[" && tokens.at(pos+1).text == "]";
             auto value = comp ? comprehension(1,true) : expr(1);
             if (empty && flags && value.kind == List) value.kind = BoolList;
             Kind expected = flags ? BoolList : (list ? List : Int);
-            require(value.kind == expected, comp ? "E_LIST_PROJECTION" : "E_LIST_DESTINATION");
+            require(inferred ? (value.kind == List || value.kind == BoolList) : value.kind == expected, comp ? "E_LIST_PROJECTION" : "E_LIST_DESTINATION");
             need(";");
             scope.emplace(n,value);
         }
