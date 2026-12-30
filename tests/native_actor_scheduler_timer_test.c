@@ -148,7 +148,7 @@ static Fixture* open_fixture_with_credits(size_t workers, size_t credits) {
         ACTORS, 16, workers, on_data, NULL, NULL, on_wake, f);
     CHECK(f->s);
     CHECK(!ores_native_actor_scheduler_configure_wake_credits(f->s, CREDITS - 1));
-    CHECK(!ores_native_actor_scheduler_configure_wake_credits(f->s, 65));
+    CHECK(!ores_native_actor_scheduler_configure_wake_credits(f->s, 513));
     CHECK(ores_native_actor_scheduler_configure_wake_credits(f->s, credits));
     CHECK(!ores_native_actor_scheduler_arm_wake_timer(f->s, (OresNativeWakeTicket){0}, MS));
     OresTimerWheelStorage storage = {TIMER_CAP, f->deadlines, f->payloads,

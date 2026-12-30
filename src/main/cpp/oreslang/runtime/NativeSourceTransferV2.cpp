@@ -16,6 +16,8 @@ constexpr size_t max_bytes = 32 * 1024 * 1024;
 constexpr size_t max_array_items = 65536;
 struct Budget {
     size_t values = max_values, bytes = max_bytes;
+    std::set<int64_t> moved_bytes;
+    const CapabilityAccess *capabilities = nullptr;
     bool consume(size_t text_bytes) {
         if (!values || text_bytes > bytes)
             return false;
@@ -37,6 +39,7 @@ bool validate(const OresSourceValueLayoutV2 &layout, uint64_t index, size_t dept
     case ORES_SOURCE_VALUE_INT:
     case ORES_SOURCE_VALUE_BOOL:
     case ORES_SOURCE_VALUE_STRING:
+    case ORES_SOURCE_VALUE_BYTES:
     case ORES_SOURCE_VALUE_VOID:
         if (node.schema || node.child_count || node.writable_fields)
             return false;
@@ -51,6 +54,7 @@ bool validate(const OresSourceValueLayoutV2 &layout, uint64_t index, size_t dept
             return false;
         break;
     case ORES_SOURCE_VALUE_ARRAY:
+    case ORES_SOURCE_VALUE_CHANNEL:
         if (node.schema || node.writable_fields || node.child_count != 1)
             return false;
         break;
@@ -88,6 +92,27 @@ bool freeze_value(const OresSourceValueLayoutV2 &layout, uint64_t index,
             return false;
         budget.bytes -= bytes;
         out.text.assign(data, bytes);
+        return true;
+    }
+    case ORES_SOURCE_VALUE_BYTES: {
+        auto *owner = source_bytes::current();
+        if (!owner)
+            return false;
+        const auto bytes = owner->view(raw);
+        if (!bytes || bytes->bytes.size() > budget.bytes || !budget.moved_bytes.insert(raw).second)
+            return false;
+        budget.bytes -= bytes->bytes.size();
+        out.bytes = bytes;
+        out.source_bytes_handle = raw;
+        return true;
+    }
+    case ORES_SOURCE_VALUE_CHANNEL: {
+        auto child = layout;
+        child.root = layout.edges[node.child_begin];
+        if (!budget.capabilities || !budget.capabilities->channel ||
+            !budget.capabilities->channel(budget.capabilities->context, raw, child, false))
+            return false;
+        out.scalar = raw;
         return true;
     }
     case ORES_SOURCE_VALUE_RECORD: {
@@ -150,6 +175,22 @@ bool thaw_value(const OresSourceValueLayoutV2 &layout, uint64_t index,
     case ORES_SOURCE_VALUE_STRING:
         out = ores_string_region_owned_copy(value.text.data(), value.text.size());
         return out != 0 && value.children.empty();
+    case ORES_SOURCE_VALUE_BYTES: {
+        auto *owner = source_bytes::current();
+        if (!owner || !value.bytes || !value.children.empty() || value.bytes->bytes.size() > budget.bytes)
+            return false;
+        budget.bytes -= value.bytes->bytes.size();
+        return owner->insert(value.bytes, out);
+    }
+    case ORES_SOURCE_VALUE_CHANNEL: {
+        auto child = layout;
+        child.root = layout.edges[node.child_begin];
+        if (!budget.capabilities || !budget.capabilities->channel || !value.children.empty() ||
+            !budget.capabilities->channel(budget.capabilities->context, value.scalar, child, true))
+            return false;
+        out = value.scalar;
+        return true;
+    }
     case ORES_SOURCE_VALUE_RECORD: {
         if (value.children.size() != node.child_count)
             return false;
@@ -203,23 +244,80 @@ bool valid_layout(const OresSourceValueLayoutV2 &layout) {
     std::array<uint8_t, max_layout_nodes> states{};
     return validate(layout, layout.root, 1, states);
 }
-bool freeze(const OresSourceValueLayoutV2 &layout, const OresSourceValueAccessV2 *access,
-            int64_t value, FrozenValue &out) {
+namespace {
+bool same_node(const OresSourceValueLayoutV2 &left, uint64_t li, const OresSourceValueLayoutV2 &right, uint64_t ri,
+               std::set<std::pair<uint64_t, uint64_t>> &seen) {
+    if (!seen.emplace(li, ri).second)
+        return true;
+    const auto &a = left.nodes[li];
+    const auto &b = right.nodes[ri];
+    if (a.kind != b.kind || a.schema != b.schema || a.child_count != b.child_count ||
+        a.writable_fields != b.writable_fields)
+        return false;
+    for (uint64_t i = 0; i < a.child_count; ++i)
+        if (!same_node(left, left.edges[a.child_begin + i], right, right.edges[b.child_begin + i], seen))
+            return false;
+    return true;
+}
+bool collect_byte_owners(const FrozenValue &value, std::set<int64_t> &handles) {
+    if (value.source_bytes_handle && !handles.insert(value.source_bytes_handle).second)
+        return false;
+    for (const auto &child : value.children)
+        if (!collect_byte_owners(child, handles))
+            return false;
+    return true;
+}
+void clear_byte_owners(FrozenValue &value) {
+    value.source_bytes_handle = 0;
+    for (auto &child : value.children)
+        clear_byte_owners(child);
+}
+} // namespace
+bool same_layout(const OresSourceValueLayoutV2 &left, const OresSourceValueLayoutV2 &right) {
+    if (!valid_layout(left) || !valid_layout(right))
+        return false;
+    std::set<std::pair<uint64_t, uint64_t>> seen;
+    return same_node(left, left.root, right, right.root, seen);
+}
+bool consume_moved_bytes(FrozenValue &value) {
+    std::set<int64_t> handles;
+    if (!collect_byte_owners(value, handles))
+        return false;
+    if (!handles.empty()) {
+        auto *owner = source_bytes::current();
+        if (!owner || !owner->consume(handles))
+            return false;
+        clear_byte_owners(value);
+    }
+    return true;
+}
+bool freeze_owned(const OresSourceValueLayoutV2 &layout, const OresSourceValueAccessV2 *access, int64_t value,
+                  FrozenValue &out, const CapabilityAccess *capabilities) {
+    FrozenValue staged;
+    if (!freeze(layout, access, value, staged, capabilities) || !consume_moved_bytes(staged))
+        return false;
+    out = std::move(staged);
+    return true;
+}
+bool freeze(const OresSourceValueLayoutV2 &layout, const OresSourceValueAccessV2 *access, int64_t value,
+            FrozenValue &out, const CapabilityAccess *capabilities) {
     if (!valid_layout(layout))
         return false;
     FrozenValue result;
     Budget budget;
+    budget.capabilities = capabilities;
     if (!freeze_value(layout, layout.root, access, value, result, budget, 1))
         return false;
     out = std::move(result);
     return true;
 }
-bool thaw(const OresSourceValueLayoutV2 &layout, const OresSourceValueAccessV2 *access,
-          const FrozenValue &value, int64_t &out) {
+bool thaw(const OresSourceValueLayoutV2 &layout, const OresSourceValueAccessV2 *access, const FrozenValue &value,
+          int64_t &out, const CapabilityAccess *capabilities) {
     if (!valid_layout(layout))
         return false;
     int64_t result = 0;
     Budget budget;
+    budget.capabilities = capabilities;
     if (!thaw_value(layout, layout.root, access, value, result, budget, 1))
         return false;
     out = result;

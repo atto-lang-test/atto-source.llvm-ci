@@ -14,6 +14,7 @@ for source in NativeIntArrayRegion NativeRecordRegion NativeStringRegion SourceA
 done
 "${CXX:-clang++}" "${flags[@]}" -std=c++17 -Wall -Wextra -Wpedantic -Werror -I "$root/src/main/cpp" \
     "$root/tests/native_source_transfer_v2_test.cpp" "$root/src/main/cpp/oreslang/runtime/NativeSourceTransferV2.cpp" \
+    "$root/src/main/cpp/oreslang/runtime/NativeSourceBytesV1.cpp" \
     "${runtime[@]}" -o "$work/transfer"
 "$work/transfer"
 printf 'NATIVE_SOURCE_RECURSIVE_TRANSFER_PASS\n'

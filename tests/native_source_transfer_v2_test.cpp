@@ -33,7 +33,31 @@ static constexpr OresSourceValueNodeV2 nodes[] = {
 };
 static constexpr uint64_t edges[] = {1, 2, 4, 3, 4, 5, 6};
 static constexpr OresSourceValueLayoutV2 layout{nodes, 7, edges, 7, 0};
+static void binary_owner_transfer() {
+    using namespace ores::source_bytes;
+    const OresSourceValueNodeV2 node{ORES_SOURCE_VALUE_BYTES, 0, 0, 0, 0, 0};
+    const OresSourceValueLayoutV2 layout{&node, 1, nullptr, 0, 0};
+    FrozenValue frozen;
+    int64_t original = 0, value = 0;
+    {
+        Region source;
+        Scope scope(source);
+        const int64_t data[] = {0, 255, 13, 10};
+        require(ores_source_bytes_from_list(data, 4, &original));
+        require(ores::source_transfer::freeze_owned(layout, nullptr, original, frozen));
+        require(!ores_source_bytes_size(original, &value));
+    }
+    {
+        Region target;
+        Scope scope(target);
+        int64_t restored = 0;
+        require(ores::source_transfer::thaw(layout, nullptr, frozen, restored));
+        require(restored != original && ores_source_bytes_byte_at(restored, 1, &value) && value == 255);
+        require(ores_source_bytes_close(restored));
+    }
+}
 int main() {
+    binary_owner_transfer();
     require(ores::source_transfer::valid_layout(layout));
     auto bad = layout;
     const uint64_t cycle[] = {0, 2, 4, 3, 4, 5, 6};

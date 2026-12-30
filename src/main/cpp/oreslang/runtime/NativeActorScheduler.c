@@ -233,7 +233,7 @@ struct OresNativeActorScheduler {
     pthread_t* threads;
     CarrierSlot* carrier_slots;
     size_t actor_count, per_actor_capacity, worker_count, started_workers;
-    size_t wake_credits_per_actor;
+    size_t wake_credits_per_actor, task_capacity_per_actor;
     CarrierDriverState caller_state; /* protected by the scheduler lock */
     uint64_t caller_identity;      /* nonrecycling thread-lifetime identity */
     size_t outstanding, runnable_lanes;
@@ -1018,7 +1018,7 @@ static void run_carrier(CarrierSlot* slot,
         } else if (kind == TURN_TASK) {
             if (!lane->task_queued || !lane->tasks) abort();
             payload = lane->tasks[lane->task_head];
-            if (++lane->task_head == ORES_NATIVE_TASK_SLOTS_PER_ACTOR)
+            if (++lane->task_head == s->task_capacity_per_actor)
                 lane->task_head = 0;
             --lane->task_queued;
         } else {
@@ -1332,6 +1332,7 @@ OresNativeActorScheduler* ores_native_actor_scheduler_open_with_options(
     if (!s->domain) goto allocation_failed;
     s->actor_count = actors;
     s->wake_credits_per_actor = ORES_NATIVE_WAKE_CREDITS_PER_ACTOR;
+    s->task_capacity_per_actor = ORES_NATIVE_TASK_SLOTS_PER_ACTOR;
     s->next_execution = 1;
     s->per_actor_capacity = capacity;
     s->worker_count = workers;
@@ -1351,7 +1352,7 @@ OresNativeActorScheduler* ores_native_actor_scheduler_open_with_options(
         s->actors[i].retained = s->retained_slots + i * capacity;
         s->actors[i].mail_sequences = s->sequence_slots + i * capacity;
         s->actors[i].tasks = task_callback
-            ? s->task_slots + i * ORES_NATIVE_TASK_SLOTS_PER_ACTOR : NULL;
+            ? s->task_slots + i * s->task_capacity_per_actor : NULL;
         s->actors[i].wakes = wake_callback
             ? s->wake_slots + i * s->wake_credits_per_actor : NULL;
         if (!ores_execution_init(&s->actors[i].authority)) goto allocation_failed;
@@ -1846,7 +1847,7 @@ static OresNativeTaskAdmissionStatus schedule_actor_task(
         if (s->retired || lane->retired || lane->panic_fenced) {
             status = ORES_NATIVE_TASK_STOPPED;
         } else if (cooperation ? lane->cooperate_handle != 0
-                              : lane->task_queued >= ORES_NATIVE_TASK_SLOTS_PER_ACTOR) {
+                              : lane->task_queued >= s->task_capacity_per_actor) {
             status = ORES_NATIVE_TASK_MAILBOX_FULL;
         } else if (!accepted_capacity_available(s)
                 /* size_t: UINT64_MAX made this guard dead on 32-bit hosts */
@@ -1861,7 +1862,7 @@ static OresNativeTaskAdmissionStatus schedule_actor_task(
                 lane->cooperate_handle = task_handle;
             } else {
                 lane->tasks[lane->task_tail] = task_handle;
-                if (++lane->task_tail == ORES_NATIVE_TASK_SLOTS_PER_ACTOR)
+                if (++lane->task_tail == s->task_capacity_per_actor)
                     lane->task_tail = 0;
                 ++lane->task_queued;
             }
@@ -2037,7 +2038,7 @@ int ores_native_actor_scheduler_reserve_wake(
 /* Trusted bootstrap may install extra bounded continuation credits before
  * any actor incarnation exists. Existing schedulers retain their default. */
 int ores_native_actor_scheduler_configure_wake_credits(OresNativeActorScheduler* s, size_t credits) {
-    if (!s || credits < ORES_NATIVE_WAKE_CREDITS_PER_ACTOR || credits > 64) return 0;
+    if (!s || credits < ORES_NATIVE_WAKE_CREDITS_PER_ACTOR || credits > 512) return 0;
     lock(s);
     int ok = s->wake_callback && !s->retired && !s->started_workers
         && s->actor_count <= SIZE_MAX / credits;
@@ -2052,6 +2053,25 @@ int ores_native_actor_scheduler_configure_wake_credits(OresNativeActorScheduler*
             s->wake_credits_per_actor = credits;
             for (size_t i = 0; i < s->actor_count; ++i)
                 s->actors[i].wakes = slots + i * credits;
+        }
+    }
+    unlock(s);
+    return ok;
+}
+int ores_native_actor_scheduler_configure_task_slots(OresNativeActorScheduler* s, size_t slots) {
+    if (!s || slots < ORES_NATIVE_TASK_SLOTS_PER_ACTOR || slots > 512) return 0;
+    lock(s);
+    int ok = s->task_callback && !s->retired && !s->started_workers && s->actor_count <= SIZE_MAX / slots;
+    for (size_t i = 0; ok && i < s->actor_count; ++i)
+        if (s->actors[i].generation || s->actors[i].spawned || s->actors[i].task_queued) ok = 0;
+    if (ok && slots != s->task_capacity_per_actor) {
+        uint64_t* table = calloc(s->actor_count * slots, sizeof(uint64_t));
+        if (!table) ok = 0;
+        else {
+            free(s->task_slots);
+            s->task_slots = table;
+            s->task_capacity_per_actor = slots;
+            for (size_t i = 0; i < s->actor_count; ++i) s->actors[i].tasks = table + i * slots;
         }
     }
     unlock(s);

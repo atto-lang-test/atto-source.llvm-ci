@@ -1,10 +1,13 @@
 #include "NativeSourceRootV1.h"
-#include "NativeSourceActorReplyV1.h"
-#include "NativeSourceTransferV2.hpp"
-#include "NativeSourceMixedSelectV2.h"
-#include "NativeSourcePipeV1.h"
 #include "NativeOresVM.h"
 #include "NativeRecordRegion.h"
+#include "NativeSourceActorReplyV1.h"
+#include "NativeSourceBytesV1.hpp"
+#include "NativeSourceMixedSelectV2.h"
+#include "NativeSourcePipeV1.h"
+#include "NativeSourceTcpOperationsV1.h"
+#include "NativeSourceTcpV1.hpp"
+#include "NativeSourceTransferV2.hpp"
 #include "NativeStringRegion.h"
 #include "NativeStringRegionInternal.h"
 #include "SourceActorStringIngress.h"
@@ -42,6 +45,12 @@ constexpr size_t max_line = 65536;
 constexpr size_t max_output_record = 1024 * 1024;
 constexpr size_t max_local_actors = 128;
 constexpr size_t max_local_tasks = ORES_NATIVE_WAKE_CREDITS_PER_ACTOR - 1;
+#if defined(ORES_SOURCE_HAS_NETWORK) && ORES_SOURCE_HAS_NETWORK
+constexpr size_t profile_task_limit = 256;
+#else
+constexpr size_t profile_task_limit = max_local_tasks;
+#endif
+constexpr size_t max_channel_capacity = profile_task_limit > max_local_tasks ? 16384 : 256;
 constexpr size_t max_initial_bytes = 32 * 1024 * 1024;
 constexpr size_t max_handles = 256;
 constexpr uint64_t tail_check_ns = 10000000;
@@ -246,7 +255,30 @@ struct Statement {
             sqlite3_finalize(statement);
     }
 };
-enum class PendingKind { none, read, write, actor_spawn, actor_request, actor_done, task_join, channel_read, channel_write, mixed_select, task_scope, task_children, pipe_graph, pipe_emit, pipe_retire };
+enum class PendingKind {
+    none,
+    read,
+    write,
+    actor_spawn,
+    actor_request,
+    actor_done,
+    task_join,
+    channel_read,
+    channel_write,
+    mixed_select,
+    task_scope,
+    task_children,
+    pipe_graph,
+    pipe_emit,
+    pipe_retire,
+    net_listen,
+    net_accept,
+    net_port,
+    net_read,
+    net_write,
+    net_close,
+    sleep
+};
 struct Pending {
     PendingKind kind = PendingKind::none;
     int64_t pc = 0, stream = 0, plan = 0, future = 0, owner_task = 0;
@@ -263,11 +295,14 @@ struct Pending {
     uint64_t deadline = 0;
     bool completed = false;
     std::optional<Failure> write_error;
+    int64_t net_handle = 0, net_result = 0;
+    ores::source_bytes::Storage network_bytes;
 };
 struct ProcessOptions {
     size_t carriers = 4;
     std::vector<std::string> arguments;
     std::set<std::string> allowed_paths;
+    std::vector<std::string> network_listen_grants;
 };
 ProcessOptions options(int argc, char **argv) {
     ProcessOptions result;
@@ -284,6 +319,10 @@ ProcessOptions options(int argc, char **argv) {
             if (!path || result.allowed_paths.size() == max_handles)
                 throw std::runtime_error("invalid --allow-read path");
             result.allowed_paths.insert(*path);
+        } else if (arg.rfind("--allow-net-listen=", 0) == 0) {
+            if (result.network_listen_grants.size() >= 64)
+                throw std::runtime_error("too many TCP listen grants");
+            result.network_listen_grants.emplace_back(arg.substr(19));
         } else if (arg == "--carriers" && i + 1 < argc) {
             const auto raw = std::string(argv[++i]);
             size_t end = 0;
@@ -324,6 +363,7 @@ struct Request {
     OresNativeWakeTicket waiter{};
 };
 struct LocalActor {
+    ores::source_bytes::Region bytes;
     OresNativeActorRef ref{};
     int64_t id = 0, owner_task = 0;
     const OresSourceGenericActorDescriptorV1 *descriptor = nullptr;
@@ -374,7 +414,8 @@ struct TaskScope {
 struct LocalChannel {
     OresSourceValueLayoutV2 layout{};
     size_t capacity = 0;
-    bool closed = false;
+    int64_t owner_task = 0;
+    bool closed = false, owner_retired = false;
     std::deque<ores::source_transfer::FrozenValue> values;
 };
 struct TaskCapture {
@@ -388,6 +429,7 @@ struct OresSourceGenericActorContextV1 {
     Request *request = nullptr;
 };
 struct OresSourceTaskContextV1 {
+    ores::source_bytes::Region bytes;
     OresSourceRootContextV1 *owner = nullptr;
     int64_t id = 0, owner_task = 0, scope_id = 0;
     std::vector<int64_t> scope_stack;
@@ -405,6 +447,7 @@ struct OresSourceTaskContextV1 {
     uint64_t storage_size = 0, storage_alignment = 0, generation = 0;
     Pending pending;
     bool started = false, completed = false, scratch = false, cancelled = false, guest_prepared = false;
+    bool result_discarded = false;
     OresSourceTaskPrepareV2 prepare_v2 = nullptr;
     std::optional<OresSourceValueLayoutV2> result_layout;
     std::optional<ores::source_transfer::FrozenValue> result_v2;
@@ -414,7 +457,9 @@ struct OresSourceTaskContextV1 {
     OresNativeWakeTicket ticket{}, waiter{}, children_waiter{};
 };
 struct OresSourceRootContextV1 {
+    ores::source_bytes::Region bytes;
     ProcessOptions config;
+    ores::source_tcp::Network network;
     std::array<int, 3> stdio{-1, -1, -1};
     OresNativeVM *vm = nullptr;
     OresNativeActorScheduler *scheduler = nullptr;
@@ -455,7 +500,11 @@ struct OresSourceRootContextV1 {
     std::condition_variable finished;
     bool done = false;
     uint64_t guest_turns = 0, readiness_wakes = 0;
-    explicit OresSourceRootContextV1(ProcessOptions opts) : config(std::move(opts)) {}
+    explicit OresSourceRootContextV1(ProcessOptions opts) : config(std::move(opts)) {
+        for (const auto &grant : config.network_listen_grants)
+            if (!network.grant(grant))
+                throw std::runtime_error("invalid TCP listen grant");
+    }
     int64_t new_handle() {
         auto id = next_handle.load(std::memory_order_relaxed);
         for (;;) {
@@ -829,6 +878,49 @@ void notify_local_waits(OresSourceRootContextV1 &context, const Pending *exclude
         (void)id;
         notify(task->pending, task->ticket);
     }
+}
+bool pending_channel_reference(const Pending &pending, int64_t channel) {
+    if ((pending.kind == PendingKind::channel_read || pending.kind == PendingKind::channel_write) &&
+        pending.future == channel)
+        return true;
+    if (pending.kind != PendingKind::mixed_select)
+        return false;
+    return std::any_of(pending.mixed_arms.begin(), pending.mixed_arms.end(), [channel](const auto &arm) {
+        return arm.kind == ORES_SOURCE_SELECT_CHANNEL && arm.capability == channel;
+    });
+}
+void reap_retired_channels_locked(OresSourceRootContextV1 &context) {
+    for (auto it = context.channels.begin(); it != context.channels.end();) {
+        const auto id = it->first;
+        if (!it->second.owner_retired || pending_channel_reference(context.pending, id)) {
+            ++it;
+            continue;
+        }
+        const auto pending = std::any_of(context.tasks.begin(), context.tasks.end(), [id](const auto &entry) {
+            return pending_channel_reference(entry.second->pending, id);
+        });
+        if (pending) {
+            ++it;
+            continue;
+        }
+        for (auto &[task_id, task] : context.tasks) {
+            (void)task_id;
+            task->channel_authority.erase(id);
+        }
+        it = context.channels.erase(it);
+    }
+}
+void retire_scope_channels_locked(OresSourceRootContextV1 &context, int64_t owner) {
+    for (auto &[id, channel] : context.channels) {
+        (void)id;
+        if (channel.owner_task != owner)
+            continue;
+        channel.closed = true;
+        channel.owner_retired = true;
+        channel.values.clear();
+    }
+    notify_local_waits(context);
+    reap_retired_channels_locked(context);
 }
 Failure channel_closed_failure() { return io_failure(EPIPE, "channel closed"); }
 bool complete_channel(OresSourceRootContextV1 &context, Pending &pending) {
@@ -1336,6 +1428,7 @@ bool actor_drop(OresSourceGenericActorContextV1 &invocation) {
         const auto retire = actor.descriptor_pipe ? actor.descriptor_pipe->retire : actor.descriptor_v2->retire;
         success = retire(&invocation, actor.initialized ? 1 : 0) == ORES_SOURCE_ROOT_COMPLETED;
     }
+    actor.bytes.clear();
     actor.statements.clear();
     actor.connections.clear();
     require(ores_record_region_root_detach(actor.records));
@@ -1377,6 +1470,7 @@ void actor_init_v2(OresSourceRootContextV1 &context, size_t slot) {
     }
     require(!active && !active_actor && !active_task &&
             ores_native_actor_scheduler_is_current_actor(context.scheduler, actor->ref));
+    ores::source_bytes::Scope byte_scope(actor->bytes);
     actor_attach(*actor, true);
     OresSourceGenericActorContextV1 invocation{&context, actor, nullptr};
     active_actor = &invocation;
@@ -1439,6 +1533,7 @@ void actor_control_v2(void *raw, size_t slot, uint64_t payload) {
     OresSourceGenericActorContextV1 invocation{&context, actor, nullptr};
     bool success = true;
     if (actor->records) {
+        ores::source_bytes::Scope byte_scope(actor->bytes);
         actor_attach(*actor, false);
         active_actor = &invocation;
         success = actor_drop(invocation);
@@ -1462,6 +1557,7 @@ void actor_control_v2(void *raw, size_t slot, uint64_t payload) {
 void actor_receive_v2(OresSourceRootContextV1 &context, LocalActor &actor, Request &request) {
     require(actor.initialized && actor.descriptor_v2 && request.payload_v2 &&
             request.protocol < actor.descriptor_v2->protocol_count);
+    ores::source_bytes::Scope byte_scope(actor.bytes);
     actor_attach(actor, false);
     OresSourceGenericActorContextV1 invocation{&context, &actor, &request};
     active_actor = &invocation;
@@ -1478,7 +1574,7 @@ void actor_receive_v2(OresSourceRootContextV1 &context, LocalActor &actor, Reque
                       ORES_SOURCE_ROOT_COMPLETED;
             if (success && actor.descriptor_v2->unary) {
                 ores::source_transfer::FrozenValue reply;
-                success = ores::source_transfer::freeze(protocol.reply, &actor.access, output, reply);
+                success = ores::source_transfer::freeze_owned(protocol.reply, &actor.access, output, reply);
                 if (success)
                     request.reply_v2 = std::move(reply);
             }
@@ -1556,6 +1652,7 @@ void actor_receive_pipe(OresSourceRootContextV1 &context, LocalActor &actor, Req
         std::lock_guard<std::mutex> guard(context.mailbox_mutex);
         cancelled = cancelled || actor.pipe_cancelled || actor.stop_requested || context.pipe_graphs.at(actor.graph).error.has_value();
     }
+    ores::source_bytes::Scope byte_scope(actor.bytes);
     actor_attach(actor, false);
     OresSourceGenericActorContextV1 invocation{&context, &actor, &request};
     active_actor = &invocation;
@@ -1640,6 +1737,7 @@ void actor_turn(OresSourceRootContextV1 &context, size_t slot, uint64_t payload)
         actor_receive_v2(context, *actor, *request);
         return;
     }
+    ores::source_bytes::Scope byte_scope(actor->bytes);
     require(ores_string_region_begin(0) == 0 && ores_record_region_begin() == 0);
     OresSourceGenericActorContextV1 invocation{&context, actor, request};
     active_actor = &invocation;
@@ -1698,6 +1796,30 @@ bool complete_pending(OresSourceRootContextV1 &context, Pending &pending) {
     if (local_pending(pending.kind)) {
         std::lock_guard<std::mutex> guard(context.mailbox_mutex);
         return complete_local_pending_locked(context, pending);
+    }
+    if (pending.kind == PendingKind::sleep) {
+        pending.completed = now_ns() >= pending.deadline;
+        return pending.completed;
+    }
+    if (pending.kind == PendingKind::net_accept || pending.kind == PendingKind::net_read ||
+        pending.kind == PendingKind::net_write) {
+        using namespace ores::source_tcp;
+        Error error;
+        Progress progress;
+        if (pending.kind == PendingKind::net_accept)
+            progress = context.network.accept(pending.net_handle, pending.owner_task, pending.net_result, error);
+        else if (pending.kind == PendingKind::net_read)
+            progress = context.network.read(pending.net_handle, pending.owner_task, pending.max_read_bytes,
+                                            pending.network_bytes, error);
+        else
+            progress = context.network.write(pending.net_handle, pending.owner_task, pending.network_bytes,
+                                             pending.offset, error);
+        if (progress == Progress::parked)
+            return false;
+        if (progress == Progress::failed)
+            pending.write_error = Failure{error.code, std::move(error.message)};
+        pending.completed = true;
+        return true;
     }
     if (pending.kind == PendingKind::read) {
         if (pending.plan || !pending.inline_streams.empty()) {
@@ -1762,6 +1884,22 @@ bool complete_pending(OresSourceRootContextV1 &context, Pending &pending) {
     return false;
 }
 void arm_readiness(OresSourceRootContextV1 &context, Pending &pending, OresNativeWakeTicket ticket) {
+    if (pending.kind == PendingKind::sleep) {
+        const auto now = now_ns();
+        const auto remaining = pending.deadline > now ? pending.deadline - now : 1;
+        if (!ores_native_actor_scheduler_arm_wake_timer(context.scheduler, ticket, remaining))
+            (void)ores_native_actor_scheduler_publish_wake(context.scheduler, ticket, ORES_NATIVE_WAKE_FAILED);
+        return;
+    }
+    if (pending.kind == PendingKind::net_accept || pending.kind == PendingKind::net_read ||
+        pending.kind == PendingKind::net_write) {
+        const auto fd = context.network.descriptor(pending.net_handle, pending.owner_task);
+        const auto direction =
+            pending.kind == PendingKind::net_write ? ORES_NATIVE_IO_WRITABLE : ORES_NATIVE_IO_READABLE;
+        if (fd < 0 || !ores_native_actor_scheduler_arm_wake_io(context.scheduler, ticket, fd, direction))
+            (void)ores_native_actor_scheduler_publish_wake(context.scheduler, ticket, ORES_NATIVE_WAKE_FAILED);
+        return;
+    }
     if (local_pending(pending.kind)) {
         std::lock_guard<std::mutex> guard(context.mailbox_mutex);
         arm_local_pending_locked(context, pending, ticket);
@@ -1888,7 +2026,7 @@ void task_finish(OresSourceTaskContextV1 &task, bool success, int64_t result) {
     std::optional<ores::source_transfer::FrozenValue> recursive;
     if (success && task.result_layout) {
         ores::source_transfer::FrozenValue value;
-        if (ores::source_transfer::freeze(*task.result_layout, &task.access, result, value))
+        if (ores::source_transfer::freeze_owned(*task.result_layout, &task.access, result, value))
             recursive = std::move(value);
     } else if (success) {
         TransferValue value;
@@ -1953,6 +2091,8 @@ void task_finish(OresSourceTaskContextV1 &task, bool success, int64_t result) {
     require(ores_record_region_root_drop(task.records));
     task.records = nullptr;
     const bool healthy = ores_string_region_end() == 0;
+    task.bytes.clear();
+    context.network.retire_owner(task.id);
     std::free(task.storage);
     task.storage = nullptr;
     task.captures.clear();
@@ -1966,6 +2106,7 @@ void task_finish(OresSourceTaskContextV1 &task, bool success, int64_t result) {
     task.completed = true;
     abandon_task_pending_locked(context, task);
     require(children_finished(context, task.id));
+    retire_scope_channels_locked(context, task.id);
     for (auto child = context.tasks.begin(); child != context.tasks.end();) {
         if (child->second->owner_task == task.id)
             child = context.tasks.erase(child);
@@ -1993,12 +2134,25 @@ void task_finish(OresSourceTaskContextV1 &task, bool success, int64_t result) {
     notify_local_waits(context);
     context.finished.notify_all();
 }
+void erase_retired_task_locked(OresSourceRootContextV1 &context,
+                               std::map<int64_t, std::unique_ptr<OresSourceTaskContextV1>>::iterator found) {
+    const auto &task = *found->second;
+    require(task.completed);
+    if (task.scope_id) {
+        const auto scope = context.scopes.find(task.scope_id);
+        if (scope != context.scopes.end())
+            scope->second.children.erase(task.id);
+    }
+    context.tasks.erase(found);
+}
 void task_turn(OresSourceTaskContextV1 &task, bool resume, bool cancelled) {
     require(!active && !active_actor && !active_task);
     active_task = &task;
+    auto &context = *task.owner;
+    std::optional<ores::source_bytes::Scope> byte_scope;
+    byte_scope.emplace(task.bytes);
     task_attach(task, !task.started);
     task.started = true;
-    auto &context = *task.owner;
     int64_t status = ORES_SOURCE_ROOT_FAILED, value = 0;
     if (!cancelled && !task.cancelled && !context.retiring && !context.cancellation.load(std::memory_order_acquire)) {
         try {
@@ -2038,6 +2192,11 @@ void task_turn(OresSourceTaskContextV1 &task, bool resume, bool cancelled) {
             task_finish(task, status == ORES_SOURCE_ROOT_COMPLETED && task.pending.kind == PendingKind::none, value);
     }
     active_task = nullptr;
+    byte_scope.reset();
+    if (task.completed && task.result_discarded) {
+        std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+        erase_retired_task_locked(context, context.tasks.find(task.id));
+    }
 }
 void scheduled_task(void *raw, size_t slot, uint64_t handle) {
     auto &context = *static_cast<OresSourceRootContextV1 *>(raw);
@@ -2052,6 +2211,12 @@ void cancelled_task(void *raw, size_t slot, uint64_t handle) {
     task_turn(task, false, true);
 }
 bool mark_readiness_failure(OresSourceRootContextV1 &context, Pending &pending) {
+    if (pending.kind == PendingKind::net_accept || pending.kind == PendingKind::net_read ||
+        pending.kind == PendingKind::net_write || pending.kind == PendingKind::sleep) {
+        pending.write_error = io_failure(EIO, "TCP/timer readiness failed");
+        pending.completed = true;
+        return true;
+    }
     if (pending.kind == PendingKind::read) {
         size_t ordinal = 0;
         if (pending.plan || !pending.inline_streams.empty()) {
@@ -2155,6 +2320,8 @@ void retire(OresSourceRootContextV1 &context, bool success) {
         }
     }
     oreslang_source_main_retire(&context);
+    context.bytes.clear();
+    context.network.retire_owner(0);
     if (context.scratch) {
         (void)ores_record_region_scratch_end();
         (void)ores_string_region_scratch_end();
@@ -2219,6 +2386,7 @@ void retire(OresSourceRootContextV1 &context, bool success) {
 void guest_turn(OresSourceRootContextV1 &context, bool resume) {
     require(!active);
     active = &context;
+    ores::source_bytes::Scope byte_scope(context.bytes);
     if (resume)
         attach(context);
     else {
@@ -2280,6 +2448,7 @@ void wake(void *raw, size_t slot, OresNativeWakeTicket ticket, OresNativeWakeOut
     if (outcome == ORES_NATIVE_WAKE_CANCELLED || context.cancellation.load(std::memory_order_acquire)) {
         require(!active);
         active = &context;
+        ores::source_bytes::Scope byte_scope(context.bytes);
         attach(context);
         retire(context, false);
         active = nullptr;
@@ -2288,6 +2457,7 @@ void wake(void *raw, size_t slot, OresNativeWakeTicket ticket, OresNativeWakeOut
     if (outcome != ORES_NATIVE_WAKE_READY && !mark_readiness_failure(context, context.pending)) {
         require(!active);
         active = &context;
+        ores::source_bytes::Scope byte_scope(context.bytes);
         attach(context);
         retire(context, false);
         active = nullptr;
@@ -2366,9 +2536,11 @@ int run(OresSourceRootContextV1 &context) {
     // The root and seven children may all be suspended. The claimed WAKE
     // retains its credit until callback retirement, so a running continuation
     // needs one extra reservation to park again without exhausting the pool.
-    require(ores_native_actor_scheduler_configure_wake_credits(context.scheduler, max_local_tasks + 2));
-    require(ores_native_actor_scheduler_configure_timers(context.scheduler, 8));
-    require(ores_native_actor_scheduler_configure_io(context.scheduler, 8));
+    require(ores_native_actor_scheduler_configure_wake_credits(context.scheduler, profile_task_limit + 2));
+    require(ores_native_actor_scheduler_configure_task_slots(
+        context.scheduler, std::max<size_t>(profile_task_limit, ORES_NATIVE_TASK_SLOTS_PER_ACTOR)));
+    require(ores_native_actor_scheduler_configure_timers(context.scheduler, profile_task_limit + 1));
+    require(ores_native_actor_scheduler_configure_io(context.scheduler, profile_task_limit + 1));
     context.root = ores_native_actor_scheduler_spawn(context.scheduler, 0);
     require(context.root.scheduler_domain &&
             ores_native_actor_scheduler_try_send(context.scheduler, context.root, 0) ==
@@ -2493,6 +2665,28 @@ IoCaller io_caller(bool retirement = false) {
         return {active_task->owner, active_task->id, &active_task->pending};
     return {};
 }
+// Caller holds the root mailbox lock while resolving or granting a typed endpoint.
+LocalChannel *owned_channel(const IoCaller &caller, int64_t channel) {
+    if (!caller || (caller.task && !active_task->channel_authority.count(channel)))
+        return nullptr;
+    const auto found = caller.root->channels.find(channel);
+    return found == caller.root->channels.end() ? nullptr : &found->second;
+}
+bool transfer_channel(const void *raw, int64_t handle, const OresSourceValueLayoutV2 &layout, bool importing) {
+    const auto &caller = *static_cast<const IoCaller *>(raw);
+    const auto found = caller.root->channels.find(handle);
+    if (found == caller.root->channels.end() || !ores::source_transfer::same_layout(found->second.layout, layout)) {
+        return false;
+    }
+    if (!importing)
+        return owned_channel(caller, handle) != nullptr;
+    if (caller.task)
+        active_task->channel_authority.insert(handle);
+    return true;
+}
+ores::source_transfer::CapabilityAccess channel_transfer_access(const IoCaller &caller) {
+    return {&caller, transfer_channel};
+}
 bool owns_stream(const IoCaller &caller, int64_t stream) {
     const auto found = caller.root->streams.find(stream);
     return found != caller.root->streams.end() && found->second.owner_task == caller.task;
@@ -2502,6 +2696,183 @@ bool owns_plan(const IoCaller &caller, int64_t plan) {
     return found != caller.root->plans.end() && found->second.owner_task == caller.task;
 }
 } // namespace
+namespace {
+Pending *start_network(const IoCaller &caller, PendingKind kind, int64_t pc) {
+    if (!caller || pc <= 0 || caller.pending->kind != PendingKind::none)
+        return nullptr;
+    auto *pending = caller.pending;
+    pending->kind = kind;
+    pending->pc = pc;
+    pending->owner_task = caller.task;
+    return pending;
+}
+int32_t net_ready(const IoCaller &caller, Pending &pending) {
+    return complete_pending(*caller.root, pending) ? ORES_SOURCE_AWAIT_READY : ORES_SOURCE_AWAIT_PARKED;
+}
+int32_t net_value_result(PendingKind kind, int64_t *out, OresSourceErrorV1 *error) {
+    const auto caller = io_caller();
+    if (!caller || !out || !error || caller.pending->kind != kind || !caller.pending->completed)
+        return ORES_SOURCE_OP_DENIED;
+    auto &pending = *caller.pending;
+    if (pending.write_error) {
+        const auto status = failure(*pending.write_error, error);
+        pending = {};
+        return status;
+    }
+    *out = pending.net_result;
+    pending = {};
+    return ORES_SOURCE_OP_OK;
+}
+int32_t net_void_result(PendingKind kind, OresSourceErrorV1 *error) {
+    int64_t ignored = 0;
+    return net_value_result(kind, &ignored, error);
+}
+} // namespace
+extern "C" int32_t ores_source_cli_net_listen(int64_t host, int64_t port, int64_t pc) {
+    const auto caller = io_caller();
+    const auto text = string_value(host);
+    if (!text)
+        return ORES_SOURCE_AWAIT_DENIED;
+    auto *pending = start_network(caller, PendingKind::net_listen, pc);
+    if (!pending)
+        return ORES_SOURCE_AWAIT_DENIED;
+    ores::source_tcp::Error error;
+    const auto handle = caller.root->new_handle();
+    if (caller.root->network.listen(handle, caller.task, *text, port, error))
+        pending->net_result = handle;
+    else
+        pending->write_error = Failure{error.code, std::move(error.message)};
+    pending->completed = true;
+    return ORES_SOURCE_AWAIT_READY;
+}
+extern "C" int32_t ores_source_cli_net_listen_result(int64_t *out, OresSourceErrorV1 *error) {
+    return net_value_result(PendingKind::net_listen, out, error);
+}
+extern "C" int32_t ores_source_cli_net_accept(int64_t listener, int64_t pc) {
+    const auto caller = io_caller();
+    if (!caller || caller.root->network.descriptor(listener, caller.task) < 0)
+        return ORES_SOURCE_AWAIT_DENIED;
+    auto *pending = start_network(caller, PendingKind::net_accept, pc);
+    if (!pending)
+        return ORES_SOURCE_AWAIT_DENIED;
+    pending->net_handle = listener;
+    pending->net_result = caller.root->new_handle();
+    return net_ready(caller, *pending);
+}
+extern "C" int32_t ores_source_cli_net_accept_result(int64_t *out, OresSourceErrorV1 *error) {
+    return net_value_result(PendingKind::net_accept, out, error);
+}
+extern "C" int32_t ores_source_cli_net_local_port(int64_t listener, int64_t pc) {
+    const auto caller = io_caller();
+    int64_t port = 0;
+    if (!caller || !caller.root->network.port(listener, caller.task, port))
+        return ORES_SOURCE_AWAIT_DENIED;
+    auto *pending = start_network(caller, PendingKind::net_port, pc);
+    if (!pending)
+        return ORES_SOURCE_AWAIT_DENIED;
+    pending->net_result = port;
+    pending->completed = true;
+    return ORES_SOURCE_AWAIT_READY;
+}
+extern "C" int32_t ores_source_cli_net_local_port_result(int64_t *out, OresSourceErrorV1 *error) {
+    return net_value_result(PendingKind::net_port, out, error);
+}
+extern "C" int32_t ores_source_cli_net_split(int64_t connection, int64_t *reader, int64_t *writer,
+                                             OresSourceErrorV1 *out_error) {
+    const auto caller = io_caller();
+    if (!caller || !reader || !writer || !out_error ||
+        !caller.root->network.can_move(connection, caller.task, ores::source_tcp::Kind::connection))
+        return ORES_SOURCE_OP_DENIED;
+    const auto a = caller.root->new_handle(), b = caller.root->new_handle();
+    ores::source_tcp::Error error;
+    if (!caller.root->network.split(connection, caller.task, a, b, error))
+        return failure({error.code, error.message}, out_error);
+    *reader = a;
+    *writer = b;
+    return ORES_SOURCE_OP_OK;
+}
+extern "C" int32_t ores_source_cli_net_read(int64_t reader, int64_t max, int64_t pc) {
+    const auto caller = io_caller();
+    if (!caller || caller.root->network.descriptor(reader, caller.task) < 0)
+        return ORES_SOURCE_AWAIT_DENIED;
+    auto *pending = start_network(caller, PendingKind::net_read, pc);
+    if (!pending)
+        return ORES_SOURCE_AWAIT_DENIED;
+    pending->net_handle = reader;
+    if (max <= 0 || static_cast<uint64_t>(max) > ores::source_bytes::max_value_bytes) {
+        pending->write_error = io_failure(EINVAL, "TCP read bound");
+        pending->completed = true;
+        return ORES_SOURCE_AWAIT_READY;
+    }
+    pending->max_read_bytes = static_cast<size_t>(max);
+    return net_ready(caller, *pending);
+}
+extern "C" int32_t ores_source_cli_net_read_result(int64_t *out, OresSourceErrorV1 *error) {
+    const auto caller = io_caller();
+    if (!caller || !out || !error || caller.pending->kind != PendingKind::net_read || !caller.pending->completed)
+        return ORES_SOURCE_OP_DENIED;
+    auto &pending = *caller.pending;
+    if (pending.write_error)
+        return net_value_result(PendingKind::net_read, out, error);
+    auto *owner = ores::source_bytes::current();
+    if (!owner || !owner->insert(pending.network_bytes, *out))
+        return ORES_SOURCE_OP_DENIED;
+    pending = {};
+    return ORES_SOURCE_OP_OK;
+}
+extern "C" int32_t ores_source_cli_net_write(int64_t writer, int64_t bytes, int64_t pc) {
+    const auto caller = io_caller();
+    auto *owner = ores::source_bytes::current();
+    if (!caller || !owner || caller.root->network.descriptor(writer, caller.task) < 0)
+        return ORES_SOURCE_AWAIT_DENIED;
+    const auto payload = owner->view(bytes);
+    if (!payload)
+        return ORES_SOURCE_AWAIT_DENIED;
+    auto *pending = start_network(caller, PendingKind::net_write, pc);
+    if (!pending)
+        return ORES_SOURCE_AWAIT_DENIED;
+    pending->net_handle = writer;
+    pending->network_bytes = payload;
+    if (!owner->close(bytes)) {
+        *pending = {};
+        return ORES_SOURCE_AWAIT_DENIED;
+    }
+    return net_ready(caller, *pending);
+}
+extern "C" int32_t ores_source_cli_net_write_result(OresSourceErrorV1 *error) {
+    return net_void_result(PendingKind::net_write, error);
+}
+extern "C" int32_t ores_source_cli_net_close(int64_t capability, int64_t pc) {
+    const auto caller = io_caller();
+    if (!caller || caller.root->network.descriptor(capability, caller.task) < 0)
+        return ORES_SOURCE_AWAIT_DENIED;
+    auto *pending = start_network(caller, PendingKind::net_close, pc);
+    if (!pending)
+        return ORES_SOURCE_AWAIT_DENIED;
+    if (!caller.root->network.close(capability, caller.task))
+        pending->write_error = io_failure(EBADF, "TCP close authority");
+    pending->completed = true;
+    return ORES_SOURCE_AWAIT_READY;
+}
+extern "C" int32_t ores_source_cli_net_close_result(OresSourceErrorV1 *error) {
+    return net_void_result(PendingKind::net_close, error);
+}
+extern "C" int32_t ores_source_cli_sleep(int64_t ms, int64_t pc) {
+    const auto caller = io_caller();
+    auto *pending = start_network(caller, PendingKind::sleep, pc);
+    if (!pending)
+        return ORES_SOURCE_AWAIT_DENIED;
+    if (ms < 0 || ms > 86400000) {
+        pending->write_error = io_failure(EINVAL, "sleep duration");
+        pending->completed = true;
+        return ORES_SOURCE_AWAIT_READY;
+    }
+    pending->deadline = now_ns() + static_cast<uint64_t>(ms) * 1000000;
+    return net_ready(caller, *pending);
+}
+extern "C" int32_t ores_source_cli_sleep_result(OresSourceErrorV1 *error) {
+    return net_void_result(PendingKind::sleep, error);
+}
 extern "C" int32_t ores_source_cli_args_count(int64_t *out) {
     const auto caller = io_caller();
     auto *ctx = caller.root;
@@ -3144,15 +3515,19 @@ extern "C" int32_t ores_source_cli_actor_done_result(void) {
 extern "C" int32_t ores_source_cli_task_spawn(OresSourceTaskInitV1 init, OresSourceTaskResumeV1 resume,
     OresSourceTaskRetireV1 retire, const int64_t *captures, uint64_t count, uint64_t actor_mask,
     uint64_t text_mask, const OresSourceValueShapeV1 *shape, int64_t *out_future) {
-    auto *context = current();
-    if (!context || !init || !resume || !shape || !out_future || (count && !captures) || count > 16 ||
-        (actor_mask & text_mask) || ((actor_mask | text_mask) >> count) || !valid_shape(*shape) ||
-        context->tasks.size() >= max_local_tasks)
+    int64_t caller_id = 0;
+    Pending *pending = nullptr;
+    auto *context = request_caller(caller_id, pending);
+    if (!context || caller_id < 0 || pending->kind != PendingKind::none || !init || !resume || !shape || !out_future ||
+        (count && !captures) || count > 16 || (actor_mask & text_mask) || ((actor_mask | text_mask) >> count) ||
+        !valid_shape(*shape) || context->tasks.size() >= profile_task_limit)
         return ORES_SOURCE_OP_DENIED;
     auto task = std::make_unique<OresSourceTaskContextV1>();
     task->owner = context;
     task->id = context->new_handle();
-    task->scope_id = context->scope_stack.empty() ? 0 : context->scope_stack.back();
+    task->owner_task = caller_id;
+    const auto &stack = caller_id ? active_task->scope_stack : context->scope_stack;
+    task->scope_id = stack.empty() ? 0 : stack.back();
     task->init = init;
     task->resume = resume;
     task->retire = retire;
@@ -3163,7 +3538,8 @@ extern "C" int32_t ores_source_cli_task_spawn(OresSourceTaskInitV1 init, OresSou
         capture.value = captures[i];
         if (actor_mask & (UINT64_C(1) << i)) {
             const auto actor = context->actors.find(capture.value);
-            if (actor == context->actors.end() || actor->second.stopped)
+            if (actor == context->actors.end() || actor->second.stopped ||
+                (caller_id && !active_task->actor_authority.count(capture.value)))
                 return ORES_SOURCE_OP_DENIED;
             task->actor_authority.insert(capture.value);
         } else if (text_mask & (UINT64_C(1) << i)) {
@@ -3216,7 +3592,8 @@ extern "C" int32_t ores_source_cli_task_await(int64_t future, int64_t pc) {
     int64_t caller_id = 0;
     Pending *pending = nullptr;
     auto *context = request_caller(caller_id, pending);
-    if (!context || pc <= 0 || pending->kind != PendingKind::none || !context->tasks.count(future) || context->tasks.at(future)->owner_task != caller_id)
+    if (!context || pc <= 0 || pending->kind != PendingKind::none || !context->tasks.count(future) ||
+        context->tasks.at(future)->owner_task != caller_id || context->tasks.at(future)->result_discarded)
         return ORES_SOURCE_AWAIT_DENIED;
     std::lock_guard<std::mutex> guard(context->mailbox_mutex);
     pending->kind = PendingKind::task_join;
@@ -3246,7 +3623,7 @@ extern "C" int32_t ores_source_cli_task_result(int64_t *out, OresSourceErrorV1 *
         status = ORES_SOURCE_OP_ERROR;
     else
         return ORES_SOURCE_OP_DENIED;
-    context->tasks.erase(found);
+    erase_retired_task_locked(*context, found);
     *pending = {};
     return status;
 }
@@ -3263,7 +3640,7 @@ extern "C" int32_t ores_source_cli_actor_spawn_v2(uint64_t descriptor, const int
     entry.descriptor_v2 = &signature;
     entry.init_values.resize(count);
     for (uint64_t i = 0; i < count; ++i)
-        if (!ores::source_transfer::freeze(signature.init_shapes[i], access, args[i], entry.init_values[i]))
+        if (!ores::source_transfer::freeze_owned(signature.init_shapes[i], access, args[i], entry.init_values[i]))
             return ORES_SOURCE_OP_DENIED;
     std::lock_guard<std::mutex> guard(context->mailbox_mutex);
     const auto id = context->new_handle();
@@ -3339,7 +3716,7 @@ extern "C" int32_t ores_source_cli_actor_request_v2(int64_t actor_id, uint64_t p
     request->actor = actor_id;
     request->protocol = protocol;
     ores::source_transfer::FrozenValue value;
-    if (!ores::source_transfer::freeze(signature->payload, access, payload, value))
+    if (!ores::source_transfer::freeze_owned(signature->payload, access, payload, value))
         return ORES_SOURCE_OP_DENIED;
     request->payload_v2 = std::move(value);
     std::lock_guard<std::mutex> guard(context->mailbox_mutex);
@@ -3367,7 +3744,7 @@ extern "C" int32_t ores_source_cli_actor_stage_reply_v2(int64_t mail, int64_t re
         return failure(io_failure(EALREADY, "reply already staged"), error);
     const auto &protocol = invocation.actor->descriptor_v2->protocols[invocation.request->protocol];
     ores::source_transfer::FrozenValue frozen;
-    if (!ores::source_transfer::freeze(protocol.reply, &invocation.actor->access, reply, frozen))
+    if (!ores::source_transfer::freeze_owned(protocol.reply, &invocation.actor->access, reply, frozen))
         return ORES_SOURCE_OP_DENIED;
     invocation.request->reply_v2 = std::move(frozen);
     return ORES_SOURCE_OP_OK;
@@ -3427,13 +3804,27 @@ extern "C" int32_t ores_source_cli_task_spawn_v2(OresSourceTaskPrepareV2 prepare
     OresSourceTaskResumeV1 resume, OresSourceTaskRetireV1 retire, const int64_t *captures, uint64_t count,
     uint64_t actor_mask, uint64_t text_mask, uint64_t channel_mask, const OresSourceValueLayoutV2 *layout,
     int64_t *out_future) {
+    return ores_source_cli_task_spawn_v3(prepare, init, resume, retire, captures, count, actor_mask, text_mask,
+                                         channel_mask, 0, 0, 0, layout, out_future);
+}
+extern "C" int32_t ores_source_cli_task_spawn_v3(OresSourceTaskPrepareV2 prepare, OresSourceTaskInitV1 init,
+                                                 OresSourceTaskResumeV1 resume, OresSourceTaskRetireV1 retire,
+                                                 const int64_t *captures, uint64_t count, uint64_t actor_mask,
+                                                 uint64_t text_mask, uint64_t channel_mask, uint64_t connection_mask,
+                                                 uint64_t reader_mask, uint64_t writer_mask,
+                                                 const OresSourceValueLayoutV2 *layout, int64_t *out_future) {
     int64_t caller_id = 0;
     Pending *caller_pending = nullptr;
     auto *context = request_caller(caller_id, caller_pending);
-    if (!context || caller_id < 0 || caller_pending->kind != PendingKind::none || !prepare || !init || !resume || !layout || !out_future || (count && !captures) || count > 16 ||
-        (actor_mask & text_mask) || (actor_mask & channel_mask) || (text_mask & channel_mask) ||
-        ((actor_mask | text_mask | channel_mask) >> count) || !ores::source_transfer::valid_layout(*layout) ||
-        context->tasks.size() >= max_local_tasks)
+    uint64_t all_masks = 0;
+    for (const auto mask : {actor_mask, text_mask, channel_mask, connection_mask, reader_mask, writer_mask}) {
+        if (all_masks & mask)
+            return ORES_SOURCE_OP_DENIED;
+        all_masks |= mask;
+    }
+    if (!context || caller_id < 0 || caller_pending->kind != PendingKind::none || !prepare || !init || !resume ||
+        !layout || !out_future || (count && !captures) || count > 16 || (all_masks >> count) ||
+        !ores::source_transfer::valid_layout(*layout) || context->tasks.size() >= profile_task_limit)
         return ORES_SOURCE_OP_DENIED;
     auto task = std::make_unique<OresSourceTaskContextV1>();
     task->owner = context;
@@ -3447,6 +3838,8 @@ extern "C" int32_t ores_source_cli_task_spawn_v2(OresSourceTaskPrepareV2 prepare
     task->retire = retire;
     task->result_layout = *layout;
     std::lock_guard<std::mutex> guard(context->mailbox_mutex);
+    std::vector<std::pair<int64_t, ores::source_tcp::Kind>> moves;
+    std::set<int64_t> moved_handles;
     for (uint64_t i = 0; i < count; ++i) {
         TaskCapture capture;
         capture.value = captures[i];
@@ -3465,6 +3858,15 @@ extern "C" int32_t ores_source_cli_task_spawn_v2(OresSourceTaskPrepareV2 prepare
             if (!context->channels.count(capture.value) || (caller_id && !active_task->channel_authority.count(capture.value)))
                 return ORES_SOURCE_OP_DENIED;
             task->channel_authority.insert(capture.value);
+        } else if ((connection_mask | reader_mask | writer_mask) & bit) {
+            using ores::source_tcp::Kind;
+            const Kind kind = (connection_mask & bit) ? Kind::connection
+                              : (reader_mask & bit)   ? Kind::reader
+                                                      : Kind::writer;
+            if (!moved_handles.insert(capture.value).second ||
+                !context->network.can_move(capture.value, caller_id, kind))
+                return ORES_SOURCE_OP_DENIED;
+            moves.emplace_back(capture.value, kind);
         }
         task->captures.push_back(std::move(capture));
     }
@@ -3474,10 +3876,28 @@ extern "C" int32_t ores_source_cli_task_spawn_v2(OresSourceTaskPrepareV2 prepare
         context->tasks.erase(id);
         return ORES_SOURCE_OP_DENIED;
     }
+    for (const auto &[handle, kind] : moves)
+        require(context->network.move(handle, caller_id, id, kind));
     const auto scope = context->tasks.at(id)->scope_id;
     if (scope)
         context->scopes.at(scope).children.insert(id);
     *out_future = id;
+    return ORES_SOURCE_OP_OK;
+}
+extern "C" int32_t ores_source_cli_task_discard_result(int64_t future) {
+    int64_t caller_id = 0;
+    Pending *pending = nullptr;
+    auto *context = request_caller(caller_id, pending);
+    if (!context || caller_id < 0 || pending->kind != PendingKind::none)
+        return ORES_SOURCE_OP_DENIED;
+    std::lock_guard<std::mutex> guard(context->mailbox_mutex);
+    const auto found = context->tasks.find(future);
+    if (found == context->tasks.end() || found->second->owner_task != caller_id || found->second->result_discarded ||
+        found->second->waiter.slot_generation)
+        return ORES_SOURCE_OP_DENIED;
+    found->second->result_discarded = true;
+    if (found->second->completed)
+        erase_retired_task_locked(*context, found);
     return ORES_SOURCE_OP_OK;
 }
 extern "C" int32_t ores_source_cli_task_cancel(int64_t future) {
@@ -3520,7 +3940,7 @@ extern "C" int32_t ores_source_cli_task_result_v2(const OresSourceValueAccessV2 
         status = ORES_SOURCE_OP_ERROR;
     else
         return ORES_SOURCE_OP_DENIED;
-    context->tasks.erase(found);
+    erase_retired_task_locked(*context, found);
     *pending = {};
     return status;
 }
@@ -3545,14 +3965,18 @@ extern "C" int32_t ores_source_cli_task_scratch_end_v2(OresSourceTaskContextV1 *
 extern "C" int32_t ores_source_cli_channel_new_v2(uint64_t capacity, const OresSourceValueLayoutV2 *layout,
                                                    int64_t *out) {
     const auto caller = io_caller();
-    if (!caller || !layout || !out || !capacity || capacity > max_handles ||
-        caller.root->channels.size() >= max_handles || !ores::source_transfer::valid_layout(*layout))
+    if (!caller || !layout || !out || !capacity || capacity > max_channel_capacity ||
+        !ores::source_transfer::valid_layout(*layout))
         return ORES_SOURCE_OP_DENIED;
     auto &context = *caller.root;
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+    reap_retired_channels_locked(context);
+    if (context.channels.size() >= max_handles)
+        return ORES_SOURCE_OP_DENIED;
     const auto id = context.new_handle();
     LocalChannel channel;
     channel.capacity = static_cast<size_t>(capacity);
+    channel.owner_task = caller.task;
     channel.layout = *layout;
     context.channels.emplace(id, std::move(channel));
     if (caller.task)
@@ -3563,20 +3987,25 @@ extern "C" int32_t ores_source_cli_channel_new_v2(uint64_t capacity, const OresS
 extern "C" int32_t ores_source_cli_channel_write_v2(int64_t channel, int64_t value,
                                                      const OresSourceValueAccessV2 *access, int64_t pc) {
     const auto caller = io_caller();
-    if (!caller || pc <= 0 || caller.pending->kind != PendingKind::none || !caller.root->channels.count(channel) ||
-        (caller.task && !active_task->channel_authority.count(channel)))
+    if (!caller || pc <= 0 || caller.pending->kind != PendingKind::none)
         return ORES_SOURCE_AWAIT_DENIED;
     auto &context = *caller.root;
     auto &pending = *caller.pending;
-    const auto &layout = context.channels.at(channel).layout;
-    ores::source_transfer::FrozenValue snapshot_value;
-    if (!ores::source_transfer::freeze(layout, access, value, snapshot_value))
-        return ORES_SOURCE_AWAIT_DENIED;
-    pending.kind = PendingKind::channel_write;
-    pending.future = channel;
-    pending.pc = pc;
-    pending.owner_task = caller.task;
-    pending.value = std::move(snapshot_value);
+    {
+        std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+        const auto *owned = owned_channel(caller, channel);
+        if (!owned)
+            return ORES_SOURCE_AWAIT_DENIED;
+        ores::source_transfer::FrozenValue snapshot_value;
+        auto capabilities = channel_transfer_access(caller);
+        if (!ores::source_transfer::freeze_owned(owned->layout, access, value, snapshot_value, &capabilities))
+            return ORES_SOURCE_AWAIT_DENIED;
+        pending.kind = PendingKind::channel_write;
+        pending.future = channel;
+        pending.pc = pc;
+        pending.owner_task = caller.task;
+        pending.value = std::move(snapshot_value);
+    }
     return complete_pending(context, pending) ? ORES_SOURCE_AWAIT_READY : ORES_SOURCE_AWAIT_PARKED;
 }
 extern "C" int32_t ores_source_cli_channel_write_result_v2(void) {
@@ -3596,14 +4025,6 @@ extern "C" int32_t ores_source_cli_channel_write_checked_result_v2(OresSourceErr
     *caller.pending = {};
     return result;
 }
-namespace {
-LocalChannel *owned_channel(const IoCaller &caller, int64_t channel) {
-    if (!caller || (caller.task && !active_task->channel_authority.count(channel)))
-        return nullptr;
-    const auto found = caller.root->channels.find(channel);
-    return found == caller.root->channels.end() ? nullptr : &found->second;
-}
-} // namespace
 extern "C" int32_t ores_source_cli_channel_try_write_v2(int64_t channel, int64_t value,
                                                         const OresSourceValueAccessV2 *access, int64_t *outcome) {
     const auto caller = io_caller();
@@ -3623,9 +4044,14 @@ extern "C" int32_t ores_source_cli_channel_try_write_v2(int64_t channel, int64_t
         return ORES_SOURCE_OP_OK;
     }
     ores::source_transfer::FrozenValue transferred;
-    if (!ores::source_transfer::freeze(owned->layout, access, value, transferred))
+    auto capabilities = channel_transfer_access(caller);
+    if (!ores::source_transfer::freeze(owned->layout, access, value, transferred, &capabilities))
         return ORES_SOURCE_OP_DENIED;
     owned->values.push_back(std::move(transferred));
+    if (!ores::source_transfer::consume_moved_bytes(owned->values.back())) {
+        owned->values.pop_back();
+        return ORES_SOURCE_OP_DENIED;
+    }
     *outcome = ORES_SOURCE_TRY_WRITE_ACCEPTED;
     notify_local_waits(context);
     return ORES_SOURCE_OP_OK;
@@ -3646,7 +4072,8 @@ extern "C" int32_t ores_source_cli_channel_try_read_v2(int64_t channel, const Or
         *ready = 0;
         return ORES_SOURCE_OP_OK;
     }
-    if (!ores::source_transfer::thaw(owned->layout, access, owned->values.front(), *out))
+    auto capabilities = channel_transfer_access(caller);
+    if (!ores::source_transfer::thaw(owned->layout, access, owned->values.front(), *out, &capabilities))
         return ORES_SOURCE_OP_DENIED;
     owned->values.pop_front();
     *ready = 1;
@@ -3678,14 +4105,18 @@ extern "C" int32_t ores_source_cli_channel_close_v2(int64_t channel) {
 }
 extern "C" int32_t ores_source_cli_channel_read_v2(int64_t channel, int64_t pc) {
     const auto caller = io_caller();
-    if (!caller || pc <= 0 || caller.pending->kind != PendingKind::none || !caller.root->channels.count(channel) ||
-        (caller.task && !active_task->channel_authority.count(channel)))
+    if (!caller || pc <= 0 || caller.pending->kind != PendingKind::none)
         return ORES_SOURCE_AWAIT_DENIED;
     auto &pending = *caller.pending;
-    pending.kind = PendingKind::channel_read;
-    pending.future = channel;
-    pending.pc = pc;
-    pending.owner_task = caller.task;
+    {
+        std::lock_guard<std::mutex> guard(caller.root->mailbox_mutex);
+        if (!owned_channel(caller, channel))
+            return ORES_SOURCE_AWAIT_DENIED;
+        pending.kind = PendingKind::channel_read;
+        pending.future = channel;
+        pending.pc = pc;
+        pending.owner_task = caller.task;
+    }
     return complete_pending(*caller.root, pending) ? ORES_SOURCE_AWAIT_READY : ORES_SOURCE_AWAIT_PARKED;
 }
 extern "C" int32_t ores_source_cli_channel_read_result_v2(const OresSourceValueAccessV2 *access, int64_t *out) {
@@ -3697,8 +4128,10 @@ extern "C" int32_t ores_source_cli_channel_read_result_v2(const OresSourceValueA
         pending = {};
         return ORES_SOURCE_OP_ERROR;
     }
+    std::lock_guard<std::mutex> guard(caller.root->mailbox_mutex);
     const auto &layout = caller.root->channels.at(pending.future).layout;
-    if (!pending.value || !ores::source_transfer::thaw(layout, access, *pending.value, *out))
+    auto capabilities = channel_transfer_access(caller);
+    if (!pending.value || !ores::source_transfer::thaw(layout, access, *pending.value, *out, &capabilities))
         return ORES_SOURCE_OP_DENIED;
     pending = {};
     return ORES_SOURCE_OP_OK;
@@ -3783,12 +4216,14 @@ extern "C" int32_t ores_source_cli_select_mixed_result_v2(const OresSourceValueA
                 return ORES_SOURCE_OP_DENIED;
         }
     } else if (arm.kind == ORES_SOURCE_SELECT_CHANNEL) {
+        std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+        auto capabilities = channel_transfer_access(caller);
         if (pending.write_error) {
             receipt.status = ORES_SOURCE_SELECT_ERROR;
             if (!publish_failure(*pending.write_error, receipt.error))
                 return ORES_SOURCE_OP_DENIED;
         } else if (!pending.value || !ores::source_transfer::thaw(context.channels.at(arm.capability).layout, access,
-                                                                *pending.value, receipt.value))
+                                                                  *pending.value, receipt.value, &capabilities))
             return ORES_SOURCE_OP_DENIED;
     } else {
         const auto found = context.tasks.find(arm.capability);
@@ -3806,7 +4241,7 @@ extern "C" int32_t ores_source_cli_select_mixed_result_v2(const OresSourceValueA
             if (!task.error || !publish_failure(*task.error, receipt.error))
                 return ORES_SOURCE_OP_DENIED;
         }
-        context.tasks.erase(found);
+        erase_retired_task_locked(context, found);
     }
     *out = receipt;
     pending = {};
@@ -4003,7 +4438,7 @@ extern "C" int32_t ores_source_cli_pipe_spawn(uint64_t descriptor, const int64_t
                 return ORES_SOURCE_OP_DENIED;
             entry.actor_authority.insert(args[i]);
         }
-        if (!ores::source_transfer::freeze(signature.init_shapes[i], access, args[i], entry.init_values[i]))
+        if (!ores::source_transfer::freeze_owned(signature.init_shapes[i], access, args[i], entry.init_values[i]))
             return ORES_SOURCE_OP_DENIED;
     }
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
@@ -4118,7 +4553,7 @@ extern "C" int32_t ores_source_cli_pipe_emit(int64_t mail, int64_t value, int64_
         actor.pipe_pending.kind != PendingKind::none)
         return ORES_SOURCE_AWAIT_DENIED;
     ores::source_transfer::FrozenValue frozen;
-    if (!ores::source_transfer::freeze(actor.descriptor_pipe->output, &actor.access, value, frozen))
+    if (!ores::source_transfer::freeze_owned(actor.descriptor_pipe->output, &actor.access, value, frozen))
         return ORES_SOURCE_AWAIT_DENIED;
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
     if (actor.pipe_cancelled || actor.stop_requested || context.pipe_graphs.at(actor.graph).error)

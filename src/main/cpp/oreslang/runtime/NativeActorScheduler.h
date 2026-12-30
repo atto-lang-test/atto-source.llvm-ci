@@ -381,9 +381,11 @@ int ores_native_actor_scheduler_bind_supervisor(
  */
 /* Trusted metadata-only bootstrap, before any actor incarnation exists.
  * Retain the default eight credits unless a bounded source host requests
- * extra continuation slots (8..64). No guest authority to change the quota. */
+ * extra continuation slots (8..512). No guest authority to change the quota. */
 int ores_native_actor_scheduler_configure_wake_credits(
     OresNativeActorScheduler* scheduler, size_t credits);
+int ores_native_actor_scheduler_configure_task_slots(
+    OresNativeActorScheduler* scheduler, size_t slots);
 
 int ores_native_actor_scheduler_reserve_wake(
     OresNativeActorScheduler* scheduler, OresNativeActorRef producer,

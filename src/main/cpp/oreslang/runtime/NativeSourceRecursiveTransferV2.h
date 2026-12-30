@@ -7,8 +7,14 @@ extern "C" {
 /* Frozen compiler-owned acyclic type graph. Record children are in field
  * order, Option child 0 = Some, Result children 0 = Ok/1 = Err. Runtime
  * validates all indices and bounds before traversing checked guest storage. */
-enum { ORES_SOURCE_VALUE_OPTION = 6, ORES_SOURCE_VALUE_RESULT = 7,
-       ORES_SOURCE_VALUE_ARRAY = 8, ORES_SOURCE_ACTOR_ABI_V2 = 2 };
+enum {
+    ORES_SOURCE_VALUE_OPTION = 6,
+    ORES_SOURCE_VALUE_RESULT = 7,
+    ORES_SOURCE_VALUE_ARRAY = 8,
+    ORES_SOURCE_VALUE_BYTES = 9,
+    ORES_SOURCE_VALUE_CHANNEL = 10,
+    ORES_SOURCE_ACTOR_ABI_V2 = 2
+};
 typedef struct {
     uint32_t kind, reserved;
     int64_t schema;
@@ -84,7 +90,14 @@ int32_t ores_source_cli_task_spawn_v2(OresSourceTaskPrepareV2 prepare, OresSourc
     OresSourceTaskResumeV1 resume, OresSourceTaskRetireV1 retire, const int64_t* captures, uint64_t count,
     uint64_t actor_mask, uint64_t text_mask, uint64_t channel_mask, const OresSourceValueLayoutV2* result_layout,
     int64_t* out_future);
+int32_t ores_source_cli_task_spawn_v3(OresSourceTaskPrepareV2 prepare, OresSourceTaskInitV1 init,
+                                      OresSourceTaskResumeV1 resume, OresSourceTaskRetireV1 retire,
+                                      const int64_t *captures, uint64_t count, uint64_t actor_mask, uint64_t text_mask,
+                                      uint64_t channel_mask, uint64_t connection_mask, uint64_t reader_mask,
+                                      uint64_t writer_mask, const OresSourceValueLayoutV2 *result_layout,
+                                      int64_t *out_future);
 int32_t ores_source_cli_task_cancel(int64_t future);
+int32_t ores_source_cli_task_discard_result(int64_t future);
 int32_t ores_source_cli_task_scope_begin(int64_t* scope);
 int32_t ores_source_cli_task_scope_finish(int64_t scope, int64_t pc);
 int32_t ores_source_cli_task_scope_result(void);
