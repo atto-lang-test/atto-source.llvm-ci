@@ -30,5 +30,5 @@ alloc  heap         stdlib/alloc/heap.atto           any  none
 alloc  region       stdlib/alloc/region.atto         any  none
 alloc  map          stdlib/alloc/map.atto            any  allocator
 core   utf8_width_v1 stdlib/core/utf8_width_v1.atto any
-alloc  budget_growth_v2 stdlib/alloc/budget_growth_v2.atto any none
-std    html_text_width_v1 stdlib/std/html_text_width_v1.atto any
+core   budget_growth_v2 stdlib/core/budget_growth_v2.atto any none
+core   html_text_width_v1 stdlib/core/html_text_width_v1.atto any

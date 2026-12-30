@@ -42,6 +42,28 @@ int main(void) {
     assert(ores_string_region_begin(0) == 0);
     assert(ores_string_region_end() == 0); /* failures do not poison next root */
 
+    assert(ores_string_region_begin(0) == 0);
+    int64_t original = ores_string_literal("a\0&&a\0", 6);
+    int64_t nul = ores_string_literal("\0", 1);
+    int64_t replacement = ores_string_literal("\xef\xbf\xbd", 3);
+    int64_t amp = ores_string_literal("&", 1);
+    int64_t entity = ores_string_literal("&amp;", 5);
+    int64_t escaped = ores_string_replace_literal(original, nul, replacement);
+    escaped = ores_string_replace_literal(escaped, amp, entity);
+    const char expected[] = "a\xef\xbf\xbd&amp;&amp;a\xef\xbf\xbd";
+    assert(ores_string_equal(escaped, ores_string_literal(expected, sizeof expected - 1)) == 1);
+    int64_t absent = ores_string_literal("z", 1);
+    assert(ores_string_replace_literal(escaped, absent, entity) == escaped);
+    int64_t empty = ores_string_literal("", 0);
+    int64_t twice = ores_string_literal("aaaaa", 5);
+    int64_t pair = ores_string_literal("aa", 2);
+    int64_t shortened = ores_string_replace_literal(twice, pair, empty);
+    assert(ores_string_equal(shortened, ores_string_literal("a", 1)) == 1);
+    assert(ores_string_replace_literal(escaped, empty, entity) == 0);
+    assert(ores_string_region_end() == 1);
+    assert(ores_string_region_begin(0) == 0);
+    assert(ores_string_region_end() == 0);
+
     int saved = dup(STDOUT_FILENO);
     assert(saved >= 0);
     int output[2];

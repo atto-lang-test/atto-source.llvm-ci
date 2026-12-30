@@ -229,6 +229,16 @@ void validate_native_scalar_types(const Program& program) {
                             e.arguments[0]->offset, "String.contains_literal requires a String needle");
                     return scalar(true);
                 }
+                if (e.name == "replace_literal") {
+                    require(owner, scalar(ScalarType::String), e.offset,
+                            "String.replace_literal requires a String receiver");
+                    if (e.arguments.size() != 2)
+                        fail(e.offset, "String.replace_literal requires exactly two String arguments");
+                    for (const auto& argument : e.arguments)
+                        require(expression(*argument, locals), scalar(ScalarType::String),
+                                argument->offset, "String.replace_literal requires String arguments");
+                    return scalar(ScalarType::String);
+                }
                 // String.split_literal(String) yields one owned Array<String>.
                 if (e.name == "split_literal" && owner.kind != Kind::Array) {
                     require(owner, scalar(ScalarType::String), e.offset,

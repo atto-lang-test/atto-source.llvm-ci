@@ -2557,6 +2557,35 @@ public:
                 if (!module_names_.insert(selected.local_name).second)
                     fail("duplicate imported namespace binding '" + selected.local_name + "'");
                 require("from");
+                std::string builtin;
+                if (token_.kind == Kind::Identifier &&
+                        (token_.text == "core" || token_.text == "alloc" || token_.text == "std") &&
+                        peek_next().text == ".") {
+                    builtin = std::string(token_.text);
+                    advance();
+                    require(".");
+                    builtin += "." + identifier();
+                } else if (token_.kind == Kind::String &&
+                        (token_.text.rfind("core.", 0) == 0 || token_.text.rfind("alloc.", 0) == 0 || token_.text.rfind("std.", 0) == 0)) {
+                    builtin = std::string(token_.text);
+                    advance();
+                }
+                if (!builtin.empty()) {
+                    const auto dot = builtin.find('.');
+                    const std::string unit = builtin.substr(dot + 1);
+                    if (unit != selected.namespace_name || types::protected_core_identity(selected.local_name))
+                        fail("compiler-owned namespace must select its registered module name");
+                    if (function_import_names_.count(selected.local_name))
+                        fail("duplicate imported namespace binding '" + selected.local_name + "'");
+                    ModuleImport imported;
+                    imported.offset = selected.offset;
+                    imported.selected_module = unit;
+                    imported.local_name = selected.local_name;
+                    imported.path = "atto." + builtin.substr(0, dot) + "/" + unit;
+                    require(";");
+                    program.imports.push_back(std::move(imported));
+                    continue;
+                }
                 if (token_.kind != Kind::String)
                     fail("native namespace import requires a quoted package selector");
                 selected.package_selector = std::string(token_.text);
@@ -10287,7 +10316,7 @@ private:
             auto expr = make_expression(Expression::Kind::String, offset);
             expr->name = string_literal(token_.text);
             advance();
-            return expr;
+            return member_suffix(std::move(expr), offset);
         }
         if (token_.kind == Kind::PipeString) {
             const auto raw = token_.text;
@@ -10885,6 +10914,10 @@ private:
                 fail("native sum constructor requires its exact positional payload arity");
             expr->kind = Expression::Kind::SumConstruct;
         }
+        return member_suffix(std::move(expr), offset);
+    }
+
+    std::unique_ptr<Expression> member_suffix(std::unique_ptr<Expression> expr, std::size_t offset) {
         // Class-owned array expressions are intentionally limited to one
         // field selection followed by a native array method or .size.
         while (accept(".")) {
@@ -11791,6 +11824,21 @@ private:
                             "String.contains_literal requires a String needle at byte " +
                             std::to_string(expr.offset));
                     return expr.resolved_type = ScalarType::Bool;
+                }
+                if (expr.name == "replace_literal") {
+                    if (!expr.left || expr.arguments.size() != 2)
+                        throw std::runtime_error("String.replace_literal requires exactly two String arguments at byte " +
+                            std::to_string(expr.offset));
+                    if (validate_scalar_expression(*expr.left, variables, functions, depth + 1)
+                            != ScalarType::String)
+                        throw std::runtime_error("String.replace_literal requires a String receiver at byte " +
+                            std::to_string(expr.offset));
+                    for (const auto& argument : expr.arguments)
+                        if (validate_scalar_expression(*argument, variables, functions, depth + 1)
+                                != ScalarType::String)
+                            throw std::runtime_error("String.replace_literal requires String arguments at byte " +
+                                std::to_string(argument->offset));
+                    return expr.resolved_type = ScalarType::String;
                 }
                 std::string receiver;
                 if (expr.left) receiver = native_place_key(*expr.left);

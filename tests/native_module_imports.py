@@ -84,6 +84,9 @@ def main():
         ('core-cmp-scalar-atto', {
             'main.atto': 'import module cmp from "atto.core/cmp"; pub fnc main():int{return cmp.compare_int(9223372036854775807,0)+41;}',
         }, 42),
+        ('core-policy-dotted-and-legacy-aliases', {
+            'main.atto': 'import namespace budget_growth_v2 as plan from core.budget_growth_v2; import module budget_growth_v2 as old from "atto.alloc/budget_growth_v2"; import namespace html_text_width_v1 as width from \'core.html_text_width_v1\'; pub fnc main():int{return plan.plan(8,8,1,32,24)+old.plan(8,8,1,32,24)+width.octet_width(38)*2;}',
+        }, 42),
     ])
     # Executable precursor for namespace linking: two physical provider
     # source files are compiled into one native guest. These are existing

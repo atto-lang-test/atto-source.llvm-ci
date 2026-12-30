@@ -494,11 +494,12 @@ void check_value(const Expression& expr, Locals& locals, const Functions& functi
             return;
         }
         case Expression::Kind::ArrayCall: {
-            if (expr.name == "contains_literal") {
-                if (!expr.left || expr.arguments.size() != 1)
-                    reject(expr, "String.contains_literal requires one argument");
+            if (expr.name == "contains_literal" || expr.name == "replace_literal") {
+                const std::size_t arity = expr.name == "replace_literal" ? 2 : 1;
+                if (!expr.left || expr.arguments.size() != arity)
+                    reject(expr, "invalid checked String literal operation arity");
                 check_value(*expr.left, locals, functions);
-                check_value(*expr.arguments.front(), locals, functions);
+                for (const auto& argument : expr.arguments) check_value(*argument, locals, functions);
                 return;
             }
             if (!expr.left)
@@ -1555,7 +1556,8 @@ void validate_i64_ownership(Program& program) {
                 operations.push_back({object ? OpKind::ReadObject : OpKind::Read, expr.name});
                 return;
             }
-            if (expr.kind == Expression::Kind::ArrayCall) {
+            if (expr.kind == Expression::Kind::ArrayCall &&
+                    expr.name != "contains_literal" && expr.name != "replace_literal") {
                 const std::string place = native_place_key(*expr.left);
                 operations.push_back({OpKind::Read, place});
                 for (const auto& arg : expr.arguments)

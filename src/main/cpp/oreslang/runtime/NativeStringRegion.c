@@ -268,6 +268,60 @@ int64_t ores_string_contains_literal(int64_t haystack, int64_t needle) {
     }
     return 0;
 }
+
+static size_t next_literal(String source, String needle, size_t from) {
+    if (from > source.size || needle.size > source.size - from) return SIZE_MAX;
+    const size_t last = source.size - needle.size;
+    while (from <= last) {
+        const char *at = memchr(source.data + from, (unsigned char)needle.data[0], last - from + 1);
+        if (!at) return SIZE_MAX;
+        size_t found = (size_t)(at - source.data);
+        if (needle.size == 1 || memcmp(at, needle.data, needle.size) == 0) return found;
+        from = found + 1;
+    }
+    return SIZE_MAX;
+}
+
+/* Replace disjoint original byte spans. The comparison and output budgets
+ * are checked before allocation, and replacement bytes are never scanned. */
+int64_t ores_string_replace_literal(int64_t source, int64_t needle, int64_t replacement) {
+    String text = lookup(source), pattern = lookup(needle), value = lookup(replacement);
+    if (atomic_load(&region.failed)) return 0;
+    if (!pattern.size) goto fail;
+    if (pattern.size > text.size) return source;
+    if (pattern.size > BYTE_LIMIT / text.size) goto fail;
+    size_t count = 0, cursor = 0;
+    for (;;) {
+        size_t found = next_literal(text, pattern, cursor);
+        if (found == SIZE_MAX) break;
+        ++count;
+        cursor = found + pattern.size;
+    }
+    if (!count) return source;
+    size_t unchanged = text.size - count * pattern.size;
+    size_t remaining = BYTE_LIMIT - region.bytes;
+    if (unchanged > remaining || value.size > (remaining - unchanged) / count) goto fail;
+    size_t length = unchanged + count * value.size;
+    char *bytes = malloc(length ? length : 1);
+    if (!bytes) goto fail;
+    size_t written = 0;
+    cursor = 0;
+    for (;;) {
+        size_t found = next_literal(text, pattern, cursor);
+        if (found == SIZE_MAX) break;
+        size_t prefix = found - cursor;
+        if (prefix) memcpy(bytes + written, text.data + cursor, prefix);
+        written += prefix;
+        if (value.size) memcpy(bytes + written, value.data, value.size);
+        written += value.size;
+        cursor = found + pattern.size;
+    }
+    if (cursor < text.size) memcpy(bytes + written, text.data + cursor, text.size - cursor);
+    return publish((String){bytes, length, bytes});
+fail:
+    atomic_store(&region.failed, 1);
+    return 0;
+}
 /* Private, immediate-use read-only borrow. Neither pointer nor length
  * is exposed through any guest function signature. No peer thread may call
  * into this invocation-owned String region concurrently.

@@ -258,7 +258,7 @@ fn main() {
         ("initial-array-distinct-name-owning-return", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc build():ArrayOwnerFixture{val Array<int> numbers=new Array<int>();numbers.add(42);return new ArrayOwnerFixture(numbers);}pub fnc main():int{val ArrayOwnerFixture box=build();return box.values.get(0)==42?0:1;}", ""),
         ("ordered-array-distinct-name-owning-return", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc touch():void{return;}fnc build():ArrayOwnerFixture{touch();val Array<int> numbers=new Array<int>();numbers.add(42);return new ArrayOwnerFixture(numbers);}pub fnc main():int{val ArrayOwnerFixture box=build();return box.values.get(0)==42?0:1;}", ""),
         ("ordered-array-moves-through-owning-return", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc touch():void{return;}fnc build():ArrayOwnerFixture{touch();val Array<int> values=new Array<int>();values.add(42);return new ArrayOwnerFixture(values);}pub fnc main():int{val ArrayOwnerFixture box=build();return box.values.get(0)==42?0:1;}", ""),
-        ("ordered-array-sibling-scopes", "fnc touch():void{return;}pub fnc main():int{touch();if true;then val Array<int> values=new Array<int>();values.add(1);fi if true;then val Array<String> values=new Array<String>();values.add(\"ok\");if values.get(0)!=\"ok\";then return 1;fi fi return 0;}", ""),
+        ("ordered-array-sibling-scopes", "fnc touch():void{return;}pub fnc main():int{touch();if true do val Array<int> values=new Array<int>();values.add(1);fi if true do val Array<String> values=new Array<String>();values.add(\"ok\");if values.get(0)!=\"ok\" do return 1;fi fi return 0;}", ""),
         ("ordered-record-array-loop", "define class EntryValue as pub val int value;end fnc touch():void{return;}pub fnc main():int{touch();let int total=0;for(let int i=0;i<100;i=i+1){val Array<EntryValue> values=new Array<EntryValue>();values.add(new EntryValue(i));val EntryValue entry=values.get(0);total=total+entry.value;}return total==4950?0:1;}", ""),
 
         ("ordered-array-scopes-loop-and-early-return", include_str!("fixtures/native-class-string/ordered-array-locals.ores"), ""),
@@ -268,16 +268,16 @@ fn main() {
         ("ordered-initial-and-later-mutable-slots", "fnc touch():void{return;}pub fnc main():int{let int initial=1;touch();let int later=2;initial=initial+later;return initial==3?0:1;}", ""),
         ("ordered-routing-counters-and-skipped-initializers", include_str!("fixtures/native-class-string/ordered-routing-locals.ores"), "enter;enter;initialize;finish;done;"),
         ("ordered-root-scalar-lives-through-defer", r#"fnc touch():void{stdio.print("enter;");return;}fnc observe(int value):void{stdio.print(value==42?"final;":"early;");return;}
-          fnc run(bool early):int{touch();let int value=1;defer observe(value);if early;then return value;fi value=42;return value;}
+          fnc run(bool early):int{touch();let int value=1;defer observe(value);if early do return value;fi value=42;return value;}
           pub fnc main():int{val int later=run(false);val int first=run(true);return later==42&&first==1?0:1;}"#, "enter;final;enter;early;"),
         ("ordered-root-conditional-scalar-write", r#"fnc touch():void{return;}
           pub fnc main():int{touch();let int value=42;value=true?value+1:value+2;return value==43?0:1;}"#, ""),
         ("ordered-root-sum-reassignment", r#"fnc touch():void{return;}pub fnc main():int{touch();let Option<int> selected=None;selected=Some(42);let Result<String,bool> checked=Err(false);checked=Ok("yes");return selected.unwrap()==42&&checked.unwrap()=="yes"?0:1;}"#, ""),
         ("ordered-root-string-and-bool-reassignment", r#"fnc touch():void{return;}pub fnc main():int{touch();let String label="before";let bool enabled=false;label="after";enabled=true;return enabled&&label=="after"?0:1;}"#, ""),
         ("ordered-immutable-record-result", r#"define class Info as pub val int code;pub get():int{return self.code;}end fnc touch():void{return;}fnc produce():Info{touch();val Info value=new Info(42);return value;}pub fnc main():int{val Info result=produce();return result.get()==42?0:1;}"#, ""),
-        ("ordered-local-scopes-do-not-leak", r#"fnc touch():void{return;}pub fnc main():int{touch();let int total=0;for(let int index=0;index<2;index=index+1){let int local=index;local=local+1;total=total+local;}if total==3;then let int local=39;total=total+local;fi return total==42?0:1;}"#, ""),
+        ("ordered-local-scopes-do-not-leak", r#"fnc touch():void{return;}pub fnc main():int{touch();let int total=0;for(let int index=0;index<2;index=index+1){let int local=index;local=local+1;total=total+local;}if total==3 do let int local=39;total=total+local;fi return total==42?0:1;}"#, ""),
         ("contextual-pattern-function-and-parameter", "fnc pattern(int pattern):int{return pattern;}pub fnc main():int{return pattern(42)==42?0:1;}", ""),
-        ("sum-mixed-guard-source-order", "fnc choose(bool first):Option<int>{if first;then return Some(1);fi if(true){return Some(2);}fi return None;}pub fnc main():int{return choose(true).unwrap()==1&&choose(false).unwrap()==2?0:1;}", ""),
+        ("sum-mixed-guard-source-order", "fnc choose(bool first):Option<int>{if first do return Some(1);fi if(true){return Some(2);}fi return None;}pub fnc main():int{return choose(true).unwrap()==1&&choose(false).unwrap()==2?0:1;}", ""),
         ("adt-conditional-option-tagged-arms",
             include_str!("fixtures/adt-conditional-v1/option-positive.atto"), ""),
         ("adt-conditional-result-tagged-arms",
@@ -289,7 +289,7 @@ fn main() {
         ("sum-zero-false-empty-distinguish-absence", r#"pub routine main():int{val Option<int> zero=Some(0);val Option<bool> no=Some(false);val Option<String> empty=Some("");val Option<int> absent=None;val Result<bool,bool> ok=Ok(false);val Result<bool,bool> err=Err(false);return zero.is_some()&&zero.unwrap()==0&&no.is_some()&&!no.unwrap()&&empty.is_some()&&empty.unwrap()==""&&absent.is_none()&&ok.is_ok()&&!ok.unwrap()&&err.is_err()?0:1;}"#, ""),
         ("sum-typed-parameters-and-returns", r#"fnc relay(Option<int> item):Option<int>{return item;}fnc observe(borrow Option<int> item):int{return item.unwrap_or(7);}fnc result(bool ok):Result<String,int>{return ok?Ok("yes"):Err(0);}pub routine main():int{val Option<int> item=Some(42);val Option<int> copy=relay(item);val Result<String,int> good=result(true);val Result<String,int> bad=result(false);return observe(rt borrow copy)==42&&item.unwrap()==42&&good.unwrap()=="yes"&&bad.unwrap_or("no")=="no"?0:1;}"#, ""),
         ("sum-fallback-is-eager", r#"fnc fallback():int{stdio.print("fallback;");return 17;}pub routine main():int{val Option<int> yes=Some(42);val Option<int> no=None;val Result<int,String> good=Ok(29);val Result<int,String> bad=Err("missing");return yes.unwrap_or(fallback())==42&&no.unwrap_or(fallback())==17&&good.unwrap_or(fallback())==29&&bad.unwrap_or(fallback())==17?0:1;}"#, "fallback;fallback;fallback;fallback;"),
-        ("sum-fields-and-source-ordered-guards", r#"define class Holder as pub let Option<int> value;pub pattern():Option<int>{return self.value;}pub replace(mut self)(Option<int> value):void{self.value=value;return;}end fnc choose_sum(bool early):Option<int>{if early;then return None;fi for(let int index=0;index<2;index=index+1){if index==1;then return Some(index);fi}return None;}pub routine main():int{val Holder pattern=new Holder(None);val Option<int> chosen=choose_sum(false);pattern.replace(Some(42));return pattern.pattern().unwrap()==42&&choose_sum(true).is_none()&&chosen.unwrap()==1?0:1;}"#, ""),
+        ("sum-fields-and-source-ordered-guards", r#"define class Holder as pub let Option<int> value;pub pattern():Option<int>{return self.value;}pub replace(mut self)(Option<int> value):void{self.value=value;return;}end fnc choose_sum(bool early):Option<int>{if early do return None;fi for(let int index=0;index<2;index=index+1){if index==1 do return Some(index);fi}return None;}pub routine main():int{val Holder pattern=new Holder(None);val Option<int> chosen=choose_sum(false);pattern.replace(Some(42));return pattern.pattern().unwrap()==42&&choose_sum(true).is_none()&&chosen.unwrap()==1?0:1;}"#, ""),
         ("sum-fields-and-contextual-construction", r#"define class Holder as pub val Option<int> missing;pub val Option<bool> available;pub val Result<String,int> result;end pub routine main():int{val Holder holder=new Holder(None,Some(false),Err(0));val Option<int> inferred=Some(9);return holder.missing.is_none()&&holder.available.is_some()&&!holder.available.unwrap()&&holder.result.is_err()&&inferred.unwrap()==9?0:1;}"#, ""),
         ("nested-multiple-children-offsets-and-return-regions", r#"define class Data as pub val Array<int> values;pub val String label;pub read():int{return self.values.get(0);}end
           define class Pair as pub val int leading;pub val Data left;pub val int gap;pub val Data right;end
@@ -318,7 +318,7 @@ fn main() {
           pub routine main():int{val Outer outer=make_outer();return outer.read()=="value"&&outer.leaf.name=="value"?0:1;}"#, ""),
         ("imported-module-routing-validation", r#"import module paths from './paths.ores';pub routine main():int{return paths.verify_paths();}"#, ""),
         ("void-structured-return-runs-defer", r#"define class Counter as pub let int value=0;end
-          fnc update(borrow mut Counter counter):void{defer counter.value=99;for(let int index=0;index<2;index=index+1){if index==1;then return;fi}return;}
+          fnc update(borrow mut Counter counter):void{defer counter.value=99;for(let int index=0;index<2;index=index+1){if index==1 do return;fi}return;}
           pub fnc main():int{let mut Counter counter=new Counter();update(rt mut borrow counter);return counter.value==99?0:1;}"#, ""),
         ("foreach-return-releases-loan-before-defer", r#"define class ArrayOwnerFixture as pub val Array<int> values;pub let int code=7;end
           fnc pick(borrow mut ArrayOwnerFixture owner):int{defer owner.code=99;for(const item of owner.values){return owner.code;}return -1;}
@@ -331,7 +331,7 @@ fn main() {
         ("actual-routing-path-validation", include_str!("fixtures/native-class-string/routing-path-validation.ores"), ""),
         ("foreach-return-unwinds-scopes", r#"fnc first(bool fill):int{val Array<int> values=new Array<int>();if(fill){values.add(42);}else{}fi for(const item of values){return item;}return 0;}pub fnc main():int{return first(true)==42&&first(false)==0?0:1;}"#, ""),
         ("index-return-snapshot-before-deferred-field-write", r#"define class Counter as pub let int value=7;end
-          fnc choose(borrow mut Counter counter):int{defer counter.value=99;for(let int index=0;index<3;index=index+1){if index==1;then val int selected=counter.value;return selected;fi}return -1;}
+          fnc choose(borrow mut Counter counter):int{defer counter.value=99;for(let int index=0;index<3;index=index+1){if index==1 do val int selected=counter.value;return selected;fi}return -1;}
           pub fnc main():int{let mut Counter counter=new Counter();val selected:int=choose(rt mut borrow counter);return selected==7&&counter.value==99?0:1;}"#, ""),
         ("nested-read-loans-release-after-loop", r#"define class Counter as pub let int total=0;end
           pub routine main():int{val Array<int> values=new Array<int>();values.add(1);values.add(2);let mut Counter counter=new Counter();
@@ -561,10 +561,10 @@ fn main() {
         (
             "nats-string-contains-literal-binary",
             r#"fnc valid_subject_token(String token):bool {
-                  if token == "" then return false; fi
+                  if token == "" do return false; fi
                   if token.contains_literal(" ") || token.contains_literal("\t") ||
                      token.contains_literal("\r") || token.contains_literal("\n") ||
-                     token.contains_literal("\u0000") then return false; fi
+                     token.contains_literal("\u0000") do return false; fi
                   return true;
                 }
                 pub routine main():int {
@@ -583,6 +583,20 @@ fn main() {
                     nul.contains_literal("\u0000") &&
                     utf.contains_literal("\u0000") &&
                     !subject.contains_literal("\u0000") ? 0 : 1;
+                }"#,
+            "",
+        ),
+        (
+            "string-replace-literal-binary",
+            r#"fnc escape(String text): String {
+                  return text.replace_literal("\u0000", "\uFFFD").replace_literal("&", "&amp;");
+                }
+                pub fnc main(): int {
+                  val String replaced = escape("é\u0000&😀" + "&");
+                  if replaced != "é\uFFFD&amp;😀&amp;" do return 1; fi
+                  if "aaaaa".replace_literal("aa", "") != "a" do return 2; fi
+                  if "".replace_literal("x", "y") != "" do return 3; fi
+                  return 0;
                 }"#,
             "",
         ),
@@ -703,7 +717,6 @@ fn main() {
     let native_only = [
         ("canonical-code-image-lease-v1", include_str!("fixtures/native-class-string/code-lease-v1.atto"), "ATTO_CODE_LEASE_V1=42\n"),
         ("constructor-mutable-literal-default-overwrite", "define class Counter as pub let mut int value=0; pub let mut int untouched=7; constructor(int n){self.value=n;} end pub fnc main():int{let Counter c=new Counter(42);return c.value==42&&c.untouched==7?0:1;}", ""),
-        ("canonical-code-image-lease-v1", include_str!("fixtures/native-class-string/code-lease-v1.atto"), "ATTO_CODE_LEASE_V1=42\n"),
         // The static scalar literal profile already accepts heterogeneous literals.
         ("variadic-console-mixed-literals", r#"pub fnc main():int{stdio.println("a", 2);stdio.print("b", true, -3);return 0;}"#, "a2\nbtrue-3"),
         ("variadic-console-literal-signed-boundaries", r#"pub fnc main():int{stdio.println(-9223372036854775808, ":", 9223372036854775807);return 0;}"#, "-9223372036854775808:9223372036854775807\n"),
@@ -875,7 +888,7 @@ fn main() {
     assert_eq!(rt.status.code(), Some(1), "sum passthrough cannot be hard-RT certified");
     let report = String::from_utf8(rt.stdout).unwrap();
     assert!(report.contains("\"source_admitted\": false") && report.contains("RT009_SCHEDULING_UNPROVEN") && !report.contains("define "), "sum RT did not return a refusal report: {report}");
-    fs::write(scratch.0.join("ordered-rt.ores"), "define class Info as pub val int code;end fnc audit():int{if false;then return 0;fi val Info snapshot=new Info(1);return snapshot.code;}pub fnc main():int{return 0;}").unwrap();
+    fs::write(scratch.0.join("ordered-rt.ores"), "define class Info as pub val int code;end fnc audit():int{if false do return 0;fi val Info snapshot=new Info(1);return snapshot.code;}pub fnc main():int{return 0;}").unwrap();
     let rt = run(Command::new(&compiler).args(["--rt-check", "--rt-entry=audit/0"]).arg(scratch.0.join("ordered-rt.ores")));
     assert_eq!(rt.status.code(), Some(1), "ordered record materialization cannot be hard-RT certified");
     let report = String::from_utf8(rt.stdout).unwrap();
@@ -984,7 +997,7 @@ fn main() {
         ("legacy-mut-borrow-return-escape-rejected", "pub fnc main():int{val int owner=1;return rt borrow mut owner;}".to_owned(), foo.to_owned()),
         ("canonical-mut-borrow-return-escape-rejected", "pub fnc main():int{val int owner=1;return borrow! mut owner;}".to_owned(), foo.to_owned()),
         ("ordered-const-cannot-lend-exclusively", "fnc touch():void{return;}fnc observe(borrow mut int value):int{return 42;}pub fnc main():int{touch();const int value=42;return observe(rt mut borrow value);}".to_owned(), foo.to_owned()),
-        ("ordered-array-cannot-escape-branch", "fnc touch():void{return;}pub fnc main():int{touch();if true;then val Array<int> values=new Array<int>();values.add(1);fi return values.size;}".to_owned(), foo.to_owned()),
+        ("ordered-array-cannot-escape-branch", "fnc touch():void{return;}pub fnc main():int{touch();if true do val Array<int> values=new Array<int>();values.add(1);fi return values.size;}".to_owned(), foo.to_owned()),
         ("ordered-async-frame-not-on-stack", "define actor Worker as {let total:int=0;pub fnc on_message(int n):int{return n;}}pub fnc main():int{const worker:ActorRef<Worker> =spawn Worker();await worker.get_ready();let int value=1;stop worker;return value;}".to_owned(), foo.to_owned()),
         ("ordered-borrow-mut-parameter-not-reassignable", "fnc bad(borrow mut int value):int{value=2;return value;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("ordered-value-parameter-not-reassignable", "fnc bad(int value):int{value=2;return value;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
@@ -996,13 +1009,13 @@ fn main() {
         ("ordered-bool-assignment-rejects-int", "fnc touch():void{return;}pub fnc main():int{touch();let bool value=false;value=1;return 0;}".to_owned(), foo.to_owned()),
         ("ordered-sum-assignment-rejects-payload", "fnc touch():void{return;}pub fnc main():int{touch();let Option<int> value=None;value=Some(true);return 0;}".to_owned(), foo.to_owned()),
         ("ordered-sum-assignment-rejects-integer", "fnc touch():void{return;}pub fnc main():int{touch();let Option<int> value=None;value=1;return 0;}".to_owned(), foo.to_owned()),
-        ("ordered-branch-local-cannot-escape", "fnc touch():void{return;}pub fnc main():int{touch();if true;then let int value=1;fi return value;}".to_owned(), foo.to_owned()),
+        ("ordered-branch-local-cannot-escape", "fnc touch():void{return;}pub fnc main():int{touch();if true do let int value=1;fi return value;}".to_owned(), foo.to_owned()),
         ("ordered-owner-cannot-be-replaced", "define class ArrayOwnerFixture as pub val Array<int> values;end pub fnc main():int{val Array<int> values=new Array<int>();val ArrayOwnerFixture owner=new ArrayOwnerFixture(values);owner=1;return 0;}".to_owned(), foo.to_owned()),
         ("ordered-loop-cannot-consume-outer-owner", "fnc touch():void{return;}fnc use(int value):void{return;}pub fnc main():int{touch();let int value=1;for(let int index=0;index<2;index=index+1){use(rt take value);}return 0;}".to_owned(), foo.to_owned()),
         ("ordered-local-shadows-owner", "fnc touch():void{return;}pub fnc main():int{let int value=1;touch();let int value=2;return value;}".to_owned(), foo.to_owned()),
         ("sum-contract-not-int-parameter", "pub define contract Api as fnc inspect(int value)=>int;end define module Server conforms Api as pub fnc inspect(Option<int> value):int{return 0;}pub fnc main():int{return 0;}end".to_owned(), foo.to_owned()),
         ("sum-contract-not-int-result", "pub define contract Api as fnc inspect(int value)=>int;end define module Server conforms Api as pub fnc inspect(int value):Option<int>{return Some(value);}pub fnc main():int{return 0;}end".to_owned(), foo.to_owned()),
-        ("sum-cannot-reorder-legacy-return-guards", "fnc bad():Option<int>{if(true){return Some(1);}fi if true;then return Some(2);fi return None;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
+        ("sum-cannot-reorder-legacy-return-guards", "fnc bad():Option<int>{if(true){return Some(1);}fi if true do return Some(2);fi return None;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("sum-cannot-forge-from-int", "pub fnc main():int{val Option<int> item=1;return 0;}".to_owned(), foo.to_owned()),
         ("adt-conditional-option-scalar-false",
             include_str!("fixtures/adt-conditional-v1/option-scalar-false.atto").to_owned(),
@@ -1129,6 +1142,10 @@ fn main() {
         ("nats-string-contains-int-needle", "pub routine main():int{val String s=\"abc\";return s.contains_literal(42)?0:1;}".to_owned(), foo.to_owned()),
         ("nats-string-contains-wrong-arity", "pub routine main():int{val String s=\"abc\";return s.contains_literal(\"a\",\"b\")?0:1;}".to_owned(), foo.to_owned()),
         ("nats-string-contains-named-needle-rejected", "pub routine main():int{val String s=\"abc\";return s.contains_literal(needle:\"a\")?0:1;}".to_owned(), foo.to_owned()),
+        ("string-replace-int-receiver", "pub fnc main():int{val int n=42;return n.replace_literal(\"4\",\"x\")==\"x2\"?0:1;}".to_owned(), foo.to_owned()),
+        ("string-replace-int-replacement", "pub fnc main():int{val String s=\"abc\";return s.replace_literal(\"a\",42)==\"42bc\"?0:1;}".to_owned(), foo.to_owned()),
+        ("string-replace-wrong-arity", "pub fnc main():int{val String s=\"abc\";return s.replace_literal(\"a\")==\"bc\"?0:1;}".to_owned(), foo.to_owned()),
+        ("string-replace-native-abi-spoof", "pub fnc ores_string_replace_literal():int{return 42;}pub fnc main():int{return ores_string_replace_literal();}".to_owned(), foo.to_owned()),
         ("string-array-integer-add", "pub fnc main():int{val Array<String> a=new Array<String>();a.add(42);return 0;}".to_owned(), foo.to_owned()),
         ("integer-array-string-add", "pub fnc main():int{val Array<int> a=new Array<int>();a.add(\"bad\");return 0;}".to_owned(), foo.to_owned()),
         ("string-array-string-index", "pub fnc main():int{val Array<String> a=new Array<String>();return a.get(\"bad\")==\"x\"?0:1;}".to_owned(), foo.to_owned()),
@@ -1200,7 +1217,7 @@ fn main() {
         ),
         (
             "console-tagged-call-admission",
-            "fnc choose(bool first):Option<int>{if first;then return Some(42);fi return None;}pub fnc main():int{stdio.print(choose(true));return 0;}".to_owned(),
+            "fnc choose(bool first):Option<int>{if first do return Some(42);fi return None;}pub fnc main():int{stdio.print(choose(true));return 0;}".to_owned(),
             foo.to_owned(),
         ),
         (
@@ -1214,8 +1231,6 @@ fn main() {
             foo.to_owned(),
         ),
         (
-            "variadic-console-type-mismatch",
-            r#"pub fnc main():int{val int n=2;stdio.println("a", n);return 0;}"#.to_owned(),
             "variadic-console-tagged-operand",
             r#"pub routine main():int{val Option<int> item=Some(42);stdio.println("a", item);return 0;}"#.to_owned(),
             foo.to_owned(),
