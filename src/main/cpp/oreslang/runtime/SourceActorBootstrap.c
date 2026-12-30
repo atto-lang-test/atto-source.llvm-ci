@@ -2759,6 +2759,30 @@ void oreslang_source_actor_stop_id(OresSourceActorId identity) {
     oreslang_source_actor_join_done_id(identity);
 }
 
+void oreslang_source_actor_graceful_stop_id(OresSourceActorId identity) {
+    group_lock();
+    SourceActor* actor = lookup_actor_id_locked(identity);
+    ensure(actor && actor->magic == SOURCE_ACTOR_MAGIC && !actor->task_resume && !actor->protocol);
+    OresNativeExecutionContext carrier = {0};
+    for (int domain = 0; domain < ORES_NATIVE_VM_DOMAIN_COUNT; ++domain)
+        ensure(!ores_native_vm_current_execution_context(group.vm, (enum OresNativeVMDomain)domain, &carrier));
+    ensure(atomic_load_explicit(&actor->startup_state, memory_order_acquire) == ORES_SOURCE_ACTOR_STARTUP_READY);
+    if (!atomic_load_explicit(&actor->stop_requested, memory_order_acquire)) {
+        // Scheduler seals new sends while retaining queued synchronous DATA.
+        ensure(ores_native_vm_stop(group.vm, ORES_NATIVE_VM_MAIN, actor->ref));
+        atomic_store_explicit(&actor->stop_requested, 1, memory_order_release);
+    } else {
+        // A prior actor-origin panic already sealed this incarnation. Join
+        // the failure rather than fabricate a successful graceful request.
+        ensure(atomic_load_explicit(&actor->failure_code, memory_order_acquire));
+    }
+    claim_actor_join_locked(actor);
+    OresNativeVM* vm = group.vm;
+    const OresNativeActorRef target = actor->ref;
+    group_unlock();
+    source_actor_join_claimed(actor, vm, target);
+}
+
 /* Compatibility ABI: pointer membership avoids some stale dereferences,
  * but recycled malloc addresses are still ambiguous. Compiler-generated
  * new source must use the identity API, not this legacy path. */
