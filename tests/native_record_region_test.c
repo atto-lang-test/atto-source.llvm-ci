@@ -100,6 +100,17 @@ static void root_holder_profile(void) {
     require(ores_record_region_scratch_end() == 0);
     require(ores_record_get(persistent, 1, 0) == 42);
     require(ores_record_set(persistent, 1, 0, 43) == 0);
+    /* The exclusive scalar-only CLI profile may mutate approved scalar
+     * fields, retaining the independent immutable-field fence. */
+    int64_t immutable = ores_record_new(1, 1, &value);
+    require(immutable != 0);
+    require(ores_record_region_scratch_begin_exclusive() == 1);
+    require(ores_record_set_scalar(persistent, 1, 0, 44) == 0);
+    require(ores_record_get(persistent, 1, 0) == 44);
+    require(ores_record_set_scalar(immutable, 1, 0, 99) == 1);
+    require(ores_record_region_scratch_end() == 0);
+    require(ores_record_get(immutable, 1, 0) == 42);
+    require(ores_record_set(persistent, 1, 0, 43) == 0);
     require(ores_record_region_root_detach(holder) == 1);
 
     OresRecordRegionRootHolder* other = NULL;
