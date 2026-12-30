@@ -34,6 +34,7 @@
 #if defined(__linux__)
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/syscall.h>
 #define ORES_SCHED_IO_EPOLL 1
 #elif defined(__APPLE__) || defined(__FreeBSD__)
 #include <sys/event.h>
@@ -54,7 +55,7 @@ static size_t poll_timers_locked(struct OresNativeActorScheduler* s);
 static uint64_t timer_now_locked(const struct OresNativeActorScheduler* s);
 static void timer_keeper_wait_locked(struct OresNativeActorScheduler* s, uint64_t wait_ns);
 static void keeper_signal_locked(struct OresNativeActorScheduler* s);
-static size_t poll_io_nonblocking_locked(struct OresNativeActorScheduler* s);
+static size_t poll_io_nonblocking_locked(struct OresNativeActorScheduler* s, uint64_t* polls);
 static void io_keeper_park_locked(struct OresNativeActorScheduler* s, uint64_t wait_ns);
 static void io_release_watch_locked(struct OresNativeActorScheduler* s, uint32_t watch1);
 
@@ -217,6 +218,7 @@ typedef struct {
     size_t next_victim[TURN_CLASSES];
     /* Set by the carrier itself after reading back its OS affinity. */
     int affinity_observed;
+    OresNativeCarrierObservation observation;
 } CarrierSlot;
 struct OresNativeActorScheduler {
     pthread_mutex_t lock;
@@ -260,6 +262,8 @@ struct OresNativeActorScheduler {
      * lock before it can park. */
     size_t idle_waiters, spinners;
     size_t carriers_checked_in; /* carriers that reached their run loop */
+    int observe_carriers;
+    size_t observed_running, observed_peak_running;
     /* Bumped (under lock) whenever new work or a lifecycle change may need a
      * carrier. Spinning carriers read it without the lock. */
     _Atomic uint64_t work_epoch;
@@ -836,6 +840,17 @@ static void run_carrier(CarrierSlot* slot,
      * bookkeeping and the next dispatch share one critical section. */
     lock(s);
     slot->affinity_observed = affinity_observed;
+    if (s->observe_carriers) {
+        slot->observation.thread_identity = ores_native_caller_identity_bind();
+        if (!slot->observation.thread_identity) abort();
+#if defined(__linux__)
+        const long tid = syscall(SYS_gettid);
+        if (tid <= 0) abort();
+        slot->observation.os_thread_id = (uint64_t)tid;
+#elif defined(__APPLE__)
+        if (pthread_threadid_np(NULL, &slot->observation.os_thread_id) != 0) abort();
+#endif
+    }
     ++s->carriers_checked_in;
     pthread_cond_broadcast(&s->drained); /* prestart waits for check-in */
     for (;;) {
@@ -845,9 +860,15 @@ static void run_carrier(CarrierSlot* slot,
         int spun = 0;
         for (;;) {
             /* TIMERS: expired deadlines become READY wakes before dispatch. */
-            if (s->timer_wheel && s->timer_wheel->size) (void)poll_timers_locked(s);
+            if (s->timer_wheel && s->timer_wheel->size) {
+                if (s->observe_carriers) ++slot->observation.timer_polls;
+                (void)poll_timers_locked(s);
+            }
             /* WAKE (I/O): bounded-rate nonblocking readiness poll while busy. */
-            if (s->io_armed) (void)poll_io_nonblocking_locked(s);
+            if (s->io_armed) {
+                (void)poll_io_nonblocking_locked(s,
+                    s->observe_carriers ? &slot->observation.io_polls : NULL);
+            }
             int found = find_ready(s, &i, &kind, recent_actor, consecutive, slot);
             if (found && (!s->physical_turn_gate
                     || ores_native_turn_gate_try_acquire(s->physical_turn_gate))) {
@@ -902,6 +923,7 @@ static void run_carrier(CarrierSlot* slot,
                     s->timer_keeper_waiting = 1;
                     s->timer_wait_until = next;
                     if (s->io_enabled) {
+                        if (s->observe_carriers) ++slot->observation.io_parks;
                         io_keeper_park_locked(s, next == UINT64_MAX ? UINT64_MAX : next - now);
                     } else {
                         timer_keeper_wait_locked(s, next - now);
@@ -1040,6 +1062,14 @@ static void run_carrier(CarrierSlot* slot,
                 (uint64_t)(uintptr_t)&carrier_identity, 1, &execution_claim))
             abort();
         lane->active = 1;
+        if (s->observe_carriers) {
+            ++slot->observation.turns;
+            if (kind == TURN_DATA) ++slot->observation.data_turns;
+            if (kind == TURN_WAKE) ++slot->observation.wake_turns;
+            if (kind == TURN_CONTROL) ++slot->observation.control_turns;
+            if (++s->observed_running > s->observed_peak_running)
+                s->observed_peak_running = s->observed_running;
+        }
         lane->carrier_owner = pthread_self();
         lane->carrier_owner_valid = 1;
         /* An active lane leaves every ready queue until its turn completes. */
@@ -1138,6 +1168,10 @@ static void run_carrier(CarrierSlot* slot,
                 || !s->outstanding || s->completed == UINT64_MAX) abort();
         }
         lane->active = 0;
+        if (s->observe_carriers) {
+            if (!s->observed_running) abort();
+            --s->observed_running;
+        }
         lane->carrier_owner_valid = 0;
         if (lane->critical_slot1
             && s->critical->admissions[lane->critical_slot1 - 1].execution == execution_id)
@@ -3128,10 +3162,11 @@ static size_t io_deliver_locked(OresNativeActorScheduler* s, const IoEvent* ev, 
     return delivered;
 }
 
-static size_t poll_io_nonblocking_locked(OresNativeActorScheduler* s) {
+static size_t poll_io_nonblocking_locked(OresNativeActorScheduler* s, uint64_t* polls) {
     const uint64_t now = timer_now_locked(s);
     if (now - s->io_last_poll < IO_POLL_INTERVAL_NS) return 0;
     s->io_last_poll = now;
+    if (polls) ++*polls;
     IoEvent ev[IO_BATCH];
     const int n = io_wait(s, ev, IO_BATCH, 0);
     return n > 0 ? io_deliver_locked(s, ev, n) : 0;
@@ -4285,6 +4320,28 @@ size_t ores_native_actor_scheduler_started_carriers(OresNativeActorScheduler* s)
     size_t count = s->started_workers;
     unlock(s);
     return count;
+}
+int ores_native_actor_scheduler_enable_carrier_observation(OresNativeActorScheduler* s) {
+    if (!s || executing == s) return 0;
+    lock(s);
+    const int pristine = s->caller_state == CARRIER_THREADS && !s->retired
+        && !s->started_workers && !s->accepted && !s->outstanding;
+    if (pristine) s->observe_carriers = 1;
+    unlock(s);
+    return pristine;
+}
+int ores_native_actor_scheduler_observe_carriers(OresNativeActorScheduler* s,
+        OresNativeCarrierObservation* observations, size_t count, size_t* peak_running) {
+    if (!s || !observations || !peak_running) return 0;
+    lock(s);
+    const int ok = s->observe_carriers && count == s->started_workers
+        && s->carriers_checked_in == s->started_workers;
+    if (ok) {
+        *peak_running = s->observed_peak_running;
+        for (size_t i = 0; i < count; ++i) observations[i] = s->carrier_slots[i].observation;
+    }
+    unlock(s);
+    return ok;
 }
 uint64_t ores_native_actor_scheduler_accepted(OresNativeActorScheduler* s) {
     return counter(s, 0);

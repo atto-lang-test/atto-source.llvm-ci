@@ -827,6 +827,18 @@ int ores_native_actor_scheduler_priority_inheritance_enabled(
 /* Pthreads created on demand unless explicitly prestarted; includes those
  * workers until retirement. Caller-driven schedulers report zero. */
 size_t ores_native_actor_scheduler_started_carriers(OresNativeActorScheduler* scheduler);
+/* Opt-in carrier observations, enabled before work admission. Thread identities
+ * are non-recycling process-local thread-lifetime IDs. Physical turns include
+ * cleanup and retained DATA dispatch. */
+typedef struct {
+    uint64_t thread_identity;
+    uint64_t os_thread_id; /* zero when platform does not expose it */
+    uint64_t turns, data_turns, wake_turns, control_turns;
+    uint64_t io_polls, io_parks, timer_polls;
+} OresNativeCarrierObservation;
+int ores_native_actor_scheduler_enable_carrier_observation(OresNativeActorScheduler* scheduler);
+int ores_native_actor_scheduler_observe_carriers(OresNativeActorScheduler* scheduler,
+    OresNativeCarrierObservation* observations, size_t count, size_t* peak_running);
 uint64_t ores_native_actor_scheduler_accepted(OresNativeActorScheduler* scheduler);
 uint64_t ores_native_actor_scheduler_rejected(OresNativeActorScheduler* scheduler);
 uint64_t ores_native_actor_scheduler_completed(OresNativeActorScheduler* scheduler);
