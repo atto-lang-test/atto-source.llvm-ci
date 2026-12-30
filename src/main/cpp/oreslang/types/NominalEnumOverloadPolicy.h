@@ -14,6 +14,9 @@ namespace oreslang::types::overloads {
 inline constexpr std::size_t MaxSameArityCandidates = 128;
 inline constexpr std::size_t MaxOverloadArity = 64;
 
+inline constexpr std::size_t MaxEnumCases = 1024;
+inline constexpr std::size_t MaxEnumPayloadFields = 64;
+
 // This is a compiler/linker policy, NOT a guest runtime multimethod.
 // Native source overload admission remains disabled until enum lowering and
 // exact prebound callable IDs are supported end-to-end.
@@ -33,7 +36,7 @@ inline bool isPrimitive(const std::string& name) {
 }
 
 inline bool eligibleEnum(const std::vector<Variant>& variants) {
-    if (variants.empty()) return false;
+    if (variants.empty() || variants.size() > MaxEnumCases) return false;
     for (const Variant& value : variants) {
         if (value.layout == PayloadLayout::Unit) {
             if (!value.primitiveFields.empty()) return false;
@@ -74,7 +77,7 @@ enum class PairStatus { DistinctArity, DistinctEnums, Same, InvalidSameArity };
 // bounds and canonical shape before any pairwise quadratic proof work.
 // Eligibility of enum IDs still requires the compiler's trusted registry.
 inline void validateSignatureShape(const Signature& value) {
-    if (value.name.empty() || value.name.find_first_not_of(' ') == std::string::npos)
+    if (value.name.empty() || value.name.find_first_not_of(" \t\r\n\v\f") == std::string::npos)
         throw std::invalid_argument("callable name cannot be empty or blank");
     if (value.arity() > MaxOverloadArity)
         throw std::invalid_argument("nominal enum overload arity bound exceeded");
@@ -177,8 +180,8 @@ inline std::size_t select(
     if (candidates.empty()) throw std::invalid_argument("empty overload set");
     if (candidates.size() > MaxSameArityCandidates)
         throw std::invalid_argument("nominal enum overload candidate bound exceeded");
+    for (const auto& candidate : candidates) validateSignatureShape(candidate);
     for (std::size_t i = 0; i < candidates.size(); ++i) {
-        validateSignatureShape(candidates[i]);
         if (candidates[i].name != candidates.front().name
             || candidates[i].arity() != candidates.front().arity())
             throw std::invalid_argument("mixed-name/arity overload family");
