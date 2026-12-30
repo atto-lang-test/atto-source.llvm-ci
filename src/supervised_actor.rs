@@ -16,6 +16,16 @@ impl<'a> Tokens<'a> {
                 if s.is_empty() {
                     break;
                 }
+                if let Some(rest) = s.strip_prefix("->") {
+                    tokens.push_back("->");
+                    s = rest;
+                    continue;
+                }
+                if let Some(rest) = s.strip_prefix("critical-write") {
+                    tokens.push_back("critical-write");
+                    s = rest;
+                    continue;
+                }
                 let n = s
                     .bytes()
                     .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
@@ -49,13 +59,33 @@ impl<'a> Tokens<'a> {
     fn name(&mut self) -> Result<&'a str> {
         let s = self.next()?;
         let reserved = "define serial actor receive main end return spawn val with under self \
-                        await pub async routine supervisor int void workers stdio cpu gpu quantum";
+                        await pub async routine supervisor int void workers stdio cpu gpu quantum \
+                        true false if else mut const let task suspends raise throw panic ActorMail \
+                        state handle_state stop critical-write";
         if !s.as_bytes()[0].is_ascii_alphabetic()
             || reserved.split_ascii_whitespace().any(|w| w == s)
         {
             return Err("E_NAME");
         }
         Ok(s)
+    }
+    fn spawn(&mut self, ty: &str, worker: &str) -> Result<()> {
+        self.require("= spawn")?;
+        if self.name()? != ty {
+            return Err("E_ACTOR");
+        }
+        self.require("( )")?;
+        if self.accept("under") {
+            self.require("workers")?
+        } else if self.accept("with") {
+            self.require("{ supervisor = workers ; }")?
+        } else {
+            return Err("E_SUPERVISOR_REQUIRED");
+        }
+        self.require("; await")?;
+        self.require(worker)?;
+        self.require(". get_ready ( ) ;")?;
+        Ok(())
     }
     fn number(&mut self) -> Result<i64> {
         let t = self.next()?;
@@ -66,11 +96,17 @@ impl<'a> Tokens<'a> {
     }
 }
 #[derive(Debug)]
-struct Plan {
-    serial: bool,
-    stages: usize,
-    input: i64,
-    delta: i64,
+enum Plan {
+    Counter {
+        initial: i64,
+        inputs: Vec<i64>,
+    },
+    Chain {
+        serial: bool,
+        stages: usize,
+        input: i64,
+        delta: i64,
+    },
 }
 fn parse(src: &str) -> Result<Plan> {
     let mut p = Tokens::lex(src)?;
@@ -78,7 +114,14 @@ fn parse(src: &str) -> Result<Plan> {
     let serial = p.accept("serial");
     p.require("actor")?;
     let ty = p.name()?;
-    p.require("as receive ( ActorMail < int >")?;
+    p.require("as")?;
+    if p.accept("state") {
+        if !serial {
+            return Err("E_SERIAL_REQUIRED");
+        }
+        return parse_counter(p, ty);
+    }
+    p.require("receive ( ActorMail < int >")?;
     let mail = p.name()?;
     p.require(") : void { self . send (")?;
     if p.name()? != mail {
@@ -96,21 +139,7 @@ fn parse(src: &str) -> Result<Plan> {
         if workers.contains(&worker) {
             return Err("E_DUPLICATE");
         }
-        p.require("= spawn")?;
-        if p.name()? != ty {
-            return Err("E_ACTOR");
-        }
-        p.require("( )")?;
-        if p.accept("under") {
-            p.require("workers")?
-        } else if p.accept("with") {
-            p.require("{ supervisor = workers ; }")?
-        } else {
-            return Err("E_SUPERVISOR_REQUIRED");
-        }
-        p.require("; await")?;
-        p.require(worker)?;
-        p.require(". get_ready ( ) ;")?;
+        p.spawn(ty, worker)?;
         workers.push(worker);
     }
     if workers.is_empty() {
@@ -154,7 +183,7 @@ fn parse(src: &str) -> Result<Plan> {
     if !p.0.is_empty() {
         return Err("E_TRAILING");
     }
-    Ok(Plan {
+    Ok(Plan::Chain {
         serial,
         stages: workers.len(),
         input,
@@ -162,15 +191,118 @@ fn parse(src: &str) -> Result<Plan> {
     })
 }
 
+// One scoped write and one reply per turn. No guest borrow survives the reply.
+fn parse_counter(mut p: Tokens<'_>, ty: &str) -> Result<Plan> {
+    p.require("{ let int")?;
+    let field = p.name()?;
+    p.require(":")?;
+    let initial = p.number()?;
+    p.require("; } receive ( ActorMail < int >")?;
+    let mail = p.name()?;
+    p.require(") : void { val")?;
+    let total = p.name()?;
+    p.require("= handle_state ( critical-write |")?;
+    let state = p.name()?;
+    if state == mail || total == mail || total == state {
+        return Err("E_DUPLICATE");
+    }
+    p.require(&format!("| -> {{ {state} . {field} = {state} . {field} + {mail} . value ; {state} . {field} ; }} ) ; self . send ( {total} ) ;"))?;
+    p.require("return ; } end pub async routine main ( ) : void { val")?;
+    let worker = p.name()?;
+    p.spawn(ty, worker)?;
+    let mut inputs = Vec::new();
+    let mut replies = Vec::new();
+    let mut bound = initial;
+    while p.accept(worker) {
+        if inputs.len() == 64 {
+            return Err("E_TURN_LIMIT");
+        }
+        p.require(". send (")?;
+        let input = p.number()?;
+        bound = bound.checked_add(input).ok_or("E_OVERFLOW")?;
+        inputs.push(input);
+        p.require(") ; val")?;
+        let reply = p.name()?;
+        if worker == reply || replies.contains(&reply) {
+            return Err("E_DUPLICATE");
+        }
+        replies.push(reply);
+        p.require(&format!("= ( await {worker} . outputs . next ( ) ) . value . unwrap ( ) ; stdio . stdout . write ("))?;
+        if p.name()? != reply {
+            return Err("E_REPLY_BINDING");
+        }
+        p.require(". value ) ;")?;
+    }
+    if inputs.is_empty() {
+        return Err("E_NO_TURNS");
+    }
+    p.require(&format!(
+        "stop {worker} ; await {worker} . get_done ( ) ; return ; }}"
+    ))?;
+    if !p.0.is_empty() {
+        return Err("E_TRAILING");
+    }
+    Ok(Plan::Counter { initial, inputs })
+}
+
+fn counter_ir(initial: i64, inputs: &[i64]) -> String {
+    let n = inputs.len();
+    let args = inputs
+        .iter()
+        .map(|i| format!("i64 {i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        r#"@inputs = private constant [{n} x i64] [{args}]
+declare {{ i64, i1 }} @llvm.sadd.with.overflow.i64(i64, i64)
+declare void @llvm.trap()
+declare void @atto_supervised_ready(i32)
+declare i64 @atto_actor_state_load(i32)
+declare void @atto_actor_state_store(i32, i64)
+declare void @atto_supervised_reply(i32, i64)
+declare i32 @atto_supervised_counter(i32, ptr)
+
+define void @atto_actor_init(i32 %kind) {{
+  call void @atto_actor_state_store(i32 0, i64 {initial})
+  call void @atto_supervised_ready(i32 %kind)
+  ret void
+}}
+
+define void @atto_actor_receive(i32 %kind, i64 %mail, i64 %sequence) {{
+  %state = call i64 @atto_actor_state_load(i32 0)
+  %pair = call {{ i64, i1 }} @llvm.sadd.with.overflow.i64(i64 %state, i64 %mail)
+  %overflow = extractvalue {{ i64, i1 }} %pair, 1
+  br i1 %overflow, label %invalid, label %commit
+invalid:
+  call void @llvm.trap()
+  unreachable
+commit:
+  %value = extractvalue {{ i64, i1 }} %pair, 0
+  call void @atto_actor_state_store(i32 0, i64 %value)
+  call void @atto_supervised_reply(i32 %kind, i64 %value)
+  ret void
+}}
+
+define i32 @main() {{
+  %status = call i32 @atto_supervised_counter(i32 {n}, ptr @inputs)
+  ret i32 %status
+}}
+"#
+    )
+}
+
 // Lower the actual mailbox payload, not the result of the static range check.
 // The trusted root performs the bounded spawn/await/forward sequence.
 pub fn compile(source: &str) -> Result<String> {
-    let Plan {
-        stages,
-        serial,
-        input,
-        delta,
-    } = parse(source)?;
+    let (stages, serial, input, delta) = match parse(source)? {
+        Plan::Counter { initial, inputs } => return Ok(counter_ir(initial, &inputs)),
+        Plan::Chain {
+            stages,
+            serial,
+            input,
+            delta,
+        } => (stages, serial, input, delta),
+    };
     let mode = i32::from(serial);
     Ok(format!(
         r#"declare {{ i64, i1 }} @llvm.sadd.with.overflow.i64(i64, i64)
@@ -252,7 +384,7 @@ mod tests {
             src += &format!("await w{i}.get_done();");
         }
         src += "return; }";
-        assert_eq!(parse(&src).unwrap().stages, 8);
+        assert!(matches!(parse(&src), Ok(Plan::Chain { stages: 8, .. })));
         let overflow = src.replace(&(i64::MAX - 8).to_string(), &(i64::MAX - 7).to_string());
         assert_eq!(compile(&overflow).unwrap_err(), "E_OVERFLOW");
         assert_eq!(
@@ -263,5 +395,34 @@ mod tests {
             .unwrap_err(),
             "E_STAGE_LIMIT"
         );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn counter_rejects_rebinding_and_enforces_turn_budget() {
+    let source = include_str!("../tests/supervised-actor-v1/turns/counter.atto");
+    for bad in [
+        source.replace("critical-write", "critical-read"),
+        source.replace("s.count;", "mail.count;"),
+        source.replace("|s|", "|mail|"),
+        source.replace("second", "first"),
+        source.replace("35", "-1"),
+        source.replace("worker.send(35);", "worker.send(first.value);"),
+    ] {
+        assert!(compile(&bad).is_err());
+    }
+    let (mut prefix, tail) = source.split_once("worker.send(4);").unwrap();
+    let (_, end) = tail.split_once("stop worker;").unwrap();
+    prefix = prefix.trim_end();
+    let mut plan = prefix.to_owned();
+    for i in 1..=65 {
+        plan += &format!("worker.send(1); val r{i} = (await worker.outputs.next()).value.unwrap(); stdio.stdout.write(r{i}.value);");
+        let result = compile(&format!("{plan}stop worker;{end}"));
+        if i <= 64 {
+            assert!(result.is_ok());
+        } else {
+            assert_eq!(result.unwrap_err(), "E_TURN_LIMIT");
+        }
     }
 }
