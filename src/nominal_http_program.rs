@@ -87,7 +87,7 @@ impl RootLayout {
             inline_offsets.insert(*index, locals);
             locals = locals
                 .checked_add(
-                    i32::try_from(program.functions[*index].locals * 8)
+                    i32::try_from(program.functions[*index].locals * 8 + 16)
                         .map_err(|e| e.to_string())?,
                 )
                 .ok_or("E_HTTP_ROOT_INLINE_STORAGE")?;
@@ -363,7 +363,34 @@ impl RootLower<'_, '_, '_> {
         if let Guest::SuspCall(function, args) = expression {
             return self.inline_suspend(*function, args);
         }
+        if let Guest::StreamSink(source, stages, lease, max_bytes, newline, result, option) =
+            expression
+        {
+            return self.stream_sink(
+                source, stages, *lease, *max_bytes, *newline, *result, *option,
+            );
+        }
+
         let (pc, resume) = self.resumes.add(self.lower.builder)?;
+        if let Guest::Cli(CliOp::StreamNext(result, option), args) = expression {
+            let [lease] = args.as_slice() else {
+                return Err("E_STREAM_NEXT_ARITY".into());
+            };
+            self.end_scratch()?;
+            let lease = self.lower.expression(lease)?;
+            let function = self
+                .lower
+                .imports
+                .v2
+                .as_ref()
+                .ok_or("E_STREAM_RUNTIME")?
+                .stream_next;
+            let pc = constant(self.lower.builder, pc);
+            let status = call(self.lower.builder, function, &[lease, pc]);
+            self.await_stage(status, resume);
+            self.begin_scratch()?;
+            return Ok(self.lower.cli_line_result(*result, *option)?.1);
+        }
         if let Guest::Cli(CliOp::ActorAwaitSpawn, args) = expression {
             let [future] = args.as_slice() else {
                 return Err("E_ACTOR_SPAWN_AWAIT_ARITY".into());
@@ -620,6 +647,119 @@ impl RootLower<'_, '_, '_> {
             _ => Err(format!("E_HTTP_ROOT_AWAIT_TYPE {ty:?}")),
         }
     }
+    #[allow(clippy::too_many_arguments)]
+    fn stream_sink(
+        &mut self,
+        source: &Guest,
+        stages: &[crate::nominal_frontend::StreamStage],
+        lease_local: usize,
+        max_bytes: i64,
+        newline: bool,
+        result_schema: i64,
+        option_schema: i64,
+    ) -> Result<Value, String> {
+        let endpoint = self.lower.expression(source)?;
+        let max_bytes = constant(self.lower.builder, max_bytes);
+        let function = self
+            .lower
+            .imports
+            .v2
+            .as_ref()
+            .ok_or("E_STREAM_RUNTIME")?
+            .stream_subscribe;
+        let lease = self.lower.http_out(function, vec![endpoint, max_bytes]);
+        self.lower.store_local(lease_local, lease)?;
+        let outer_exception = self.lower.exception;
+        let sink_error = self.lower.builder.create_block();
+        self.lower.exception = sink_error;
+        let header = self.lower.builder.create_block();
+        let eof = self.lower.builder.create_block();
+        let item = self.lower.builder.create_block();
+        let done = self.lower.builder.create_block();
+        self.lower.builder.ins().jump(header, &[]);
+        self.lower.builder.switch_to_block(header);
+        self.end_scratch()?;
+        let lease = self.lower.load_local(lease_local)?;
+        let one = constant(self.lower.builder, 1);
+        let error = self.lower.cli_stack(2);
+        let function = self.lower.imports.v2.as_ref().unwrap().stream_request;
+        let status = call(self.lower.builder, function, &[lease, one, error]);
+        self.lower.http_status(status);
+        let (pc, resume) = self.resumes.add(self.lower.builder)?;
+        let pc = constant(self.lower.builder, pc);
+        let function = self.lower.imports.v2.as_ref().unwrap().stream_next;
+        let status = call(self.lower.builder, function, &[lease, pc]);
+        self.await_stage(status, resume);
+        self.begin_scratch()?;
+        let (_, result) = self.lower.cli_line_result(result_schema, option_schema)?;
+        let tag = self.lower.sum_tag(result_schema, result);
+        let ok = self.lower.builder.ins().icmp_imm_s(IntCC::Equal, tag, 1);
+        guard(self.lower.builder, ok, sink_error);
+        let schema = constant(self.lower.builder, result_schema);
+        let payload_index = constant(self.lower.builder, 1);
+        let option = call(
+            self.lower.builder,
+            self.lower.imports.get,
+            &[result, schema, payload_index],
+        );
+        let tag = self.lower.sum_tag(option_schema, option);
+        let some = self.lower.builder.ins().icmp_imm_s(IntCC::Equal, tag, 1);
+        self.lower.builder.ins().brif(some, item, &[], eof, &[]);
+        self.lower.builder.switch_to_block(item);
+        self.lower.builder.seal_block(item);
+        let schema = constant(self.lower.builder, option_schema);
+        let mut value = call(
+            self.lower.builder,
+            self.lower.imports.get,
+            &[option, schema, payload_index],
+        );
+        for stage in stages {
+            self.lower.store_local(stage.local, value)?;
+            let stage_value = self.root_value(&stage.expression)?;
+            if stage.filter {
+                let kept = self.lower.builder.create_block();
+                self.lower
+                    .builder
+                    .ins()
+                    .brif(stage_value, kept, &[], header, &[]);
+                self.lower.builder.switch_to_block(kept);
+                self.lower.builder.seal_block(kept);
+                value = self.lower.load_local(stage.local)?;
+            } else {
+                value = stage_value;
+            }
+        }
+        self.cli_write(1, newline, value)?;
+        self.lower.builder.ins().jump(header, &[]);
+        self.lower.builder.seal_block(header);
+        self.lower.exception = outer_exception;
+        self.lower.builder.switch_to_block(eof);
+        self.lower.builder.seal_block(eof);
+        self.close_stream(lease_local)?;
+        self.end_scratch()?;
+        self.lower.builder.ins().jump(done, &[]);
+        self.lower.builder.switch_to_block(sink_error);
+        self.lower.builder.seal_block(sink_error);
+        self.close_stream(lease_local)?;
+        self.end_scratch()?;
+        self.lower.builder.ins().jump(outer_exception, &[]);
+        self.lower.builder.switch_to_block(done);
+        self.lower.builder.seal_block(done);
+        Ok(constant(self.lower.builder, 0))
+    }
+    fn close_stream(&mut self, local: usize) -> Result<(), String> {
+        let lease = self.lower.load_local(local)?;
+        let function = self
+            .lower
+            .imports
+            .v2
+            .as_ref()
+            .ok_or("E_STREAM_RUNTIME")?
+            .stream_close;
+        let status = call(self.lower.builder, function, &[lease]);
+        self.lower.cli_success(status);
+        Ok(())
+    }
     fn root_value(&mut self, value: &Guest) -> Result<Value, String> {
         match value {
             Guest::Await(ty, expr) => self.await_value(*ty, expr),
@@ -649,6 +789,23 @@ impl RootLower<'_, '_, '_> {
             .inline_offsets
             .get(&index)
             .ok_or("E_CLI_SUSPENDING_HELPER_STORAGE")?;
+        let scope_offset = offset + (function.locals * 8) as i32;
+        let result_offset = scope_offset + 8;
+        let scoped = function.spawns_tasks && self.lower.imports.v2.is_some();
+        let outer_exception = self.lower.exception;
+        let error = if scoped {
+            let function = self.lower.imports.v2.as_ref().unwrap().scope_begin;
+            let scope = self.lower.http_out(function, vec![]);
+            self.lower
+                .builder
+                .ins()
+                .store(MemFlagsData::new(), scope, self.storage, scope_offset);
+            let error = self.lower.builder.create_block();
+            self.lower.exception = error;
+            Some(error)
+        } else {
+            None
+        };
         let caller = std::mem::replace(
             &mut self.lower.locals,
             LocalStorage::Root(self.storage, offset),
@@ -667,16 +824,93 @@ impl RootLower<'_, '_, '_> {
         self.inline_active.pop();
         self.inline_returns.pop();
         self.lower.locals = caller;
+        self.lower.exception = outer_exception;
         self.lower.builder.switch_to_block(join);
         self.lower.builder.seal_block(join);
-        Ok(self.lower.builder.block_params(join)[0])
+        let value = self.lower.builder.block_params(join)[0];
+        if let Some(error) = error {
+            self.lower
+                .builder
+                .ins()
+                .store(MemFlagsData::new(), value, self.storage, result_offset);
+            self.finish_task_scope(scope_offset)?;
+            let done = self.lower.builder.create_block();
+            self.lower.builder.ins().jump(done, &[]);
+            self.lower.builder.switch_to_block(error);
+            self.lower.builder.seal_block(error);
+            self.finish_task_scope(scope_offset)?;
+            self.lower.builder.ins().jump(outer_exception, &[]);
+            self.lower.builder.switch_to_block(done);
+            self.lower.builder.seal_block(done);
+            return Ok(self.lower.builder.ins().load(
+                I64,
+                MemFlagsData::new(),
+                self.storage,
+                result_offset,
+            ));
+        }
+        Ok(value)
+    }
+    fn finish_task_scope(&mut self, offset: i32) -> Result<(), String> {
+        let scope = self
+            .lower
+            .builder
+            .ins()
+            .load(I64, MemFlagsData::new(), self.storage, offset);
+        let (pc, resume) = self.resumes.add(self.lower.builder)?;
+        let pc = constant(self.lower.builder, pc);
+        let function = self
+            .lower
+            .imports
+            .v2
+            .as_ref()
+            .ok_or("E_V2_RUNTIME")?
+            .scope_finish;
+        let status = call(self.lower.builder, function, &[scope, pc]);
+        self.await_stage(status, resume);
+        let function = self.lower.imports.v2.as_ref().unwrap().scope_result;
+        let status = call(self.lower.builder, function, &[]);
+        self.lower.http_status(status);
+        Ok(())
     }
     fn trap_task(&mut self, schema: i64, awaited: &Guest) -> Result<Value, String> {
         let Guest::Await(_, pending) = awaited else {
             return Err("E_TRAP_AWAIT_PROFILE".into());
         };
         let Guest::Cli(CliOp::TaskAwait, args) = pending.as_ref() else {
-            return Err("E_TRAP_AWAIT_PROFILE".into());
+            let outer_exception = self.lower.exception;
+            let thrown = self.lower.builder.create_block();
+            let join = self.lower.builder.create_block();
+            self.lower.builder.append_block_param(join, I64);
+            self.lower.exception = thrown;
+            let value = self.root_value(awaited)?;
+            self.lower.exception = outer_exception;
+            let tag = constant(self.lower.builder, 1);
+            let result = self.lower.allocate_record(schema, 0, &[tag, value])?;
+            self.lower
+                .builder
+                .ins()
+                .jump(join, &[BlockArg::Value(result)]);
+            self.lower.builder.switch_to_block(thrown);
+            self.lower.builder.seal_block(thrown);
+            let code = constant(self.lower.builder, 1);
+            let message = self
+                .lower
+                .expression(&Guest::Text("source callable failed".into()))?;
+            let error = self.lower.allocate_record(
+                crate::nominal_frontend::ERROR_SCHEMA,
+                0,
+                &[code, message],
+            )?;
+            let tag = constant(self.lower.builder, 0);
+            let result = self.lower.allocate_record(schema, 0, &[tag, error])?;
+            self.lower
+                .builder
+                .ins()
+                .jump(join, &[BlockArg::Value(result)]);
+            self.lower.builder.switch_to_block(join);
+            self.lower.builder.seal_block(join);
+            return Ok(self.lower.builder.block_params(join)[0]);
         };
         let [future] = args.as_slice() else {
             return Err("E_TASK_AWAIT_ARITY".into());
@@ -1072,7 +1306,7 @@ impl RootLower<'_, '_, '_> {
         Ok(())
     }
     fn statements(&mut self, code: &[Instruction]) -> Result<bool, String> {
-        for instruction in code {
+        for (position, instruction) in code.iter().enumerate() {
             match instruction {
                 Instruction::Let(
                     index,
@@ -1120,6 +1354,16 @@ impl RootLower<'_, '_, '_> {
                     if self.inline_offsets.contains_key(function) =>
                 {
                     self.inline_output(*function, args)?;
+                }
+                Instruction::Throw(message) => {
+                    self.lower.expression(message)?;
+                    self.lower.builder.ins().jump(self.lower.exception, &[]);
+                    return Ok(true);
+                }
+                Instruction::Panic(message) => {
+                    self.lower.expression(message)?;
+                    self.lower.builder.ins().jump(self.lower.fail, &[]);
+                    return Ok(true);
                 }
                 Instruction::Return(None) => {
                     if let Some(join) = self.inline_returns.last().copied() {
@@ -1198,6 +1442,10 @@ impl RootLower<'_, '_, '_> {
                     self.lower.builder.seal_block(header);
                     self.lower.builder.switch_to_block(exit);
                     self.lower.builder.seal_block(exit);
+                    if position + 1 == code.len() && !loop_can_exit(body) {
+                        self.lower.builder.ins().jump(self.lower.fail, &[]);
+                        return Ok(true);
+                    }
                 }
                 Instruction::Continue => {
                     let header = *self.lower.continues.last().ok_or("E_CLI_CONTINUE_TARGET")?;
@@ -1846,6 +2094,13 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
             local_reads(receiver, reads);
             for arg in args {
                 local_reads(arg, reads);
+            }
+        }
+        Guest::StreamSink(source, stages, _, _, _, _, _) => {
+            local_reads(source, reads);
+            for stage in stages {
+                local_reads(&stage.expression, reads);
+                reads.remove(&stage.local);
             }
         }
         Guest::CliStaticSelect(_, _, streams, arms) => {
@@ -2936,6 +3191,12 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
             http_expression_ops(receiver, ops);
             for arg in args {
                 http_expression_ops(arg, ops);
+            }
+        }
+        Guest::StreamSink(source, stages, _, _, _, _, _) => {
+            http_expression_ops(source, ops);
+            for stage in stages {
+                http_expression_ops(&stage.expression, ops);
             }
         }
         Guest::CliStaticSelect(_, _, streams, arms) => {

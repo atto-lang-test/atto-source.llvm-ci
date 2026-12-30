@@ -22,6 +22,13 @@ v2_imports! {
     task_spawn:"ores_source_cli_task_spawn_v2",11;
     task_result:"ores_source_cli_task_result_v2",3;
     task_cancel:"ores_source_cli_task_cancel",1;
+    scope_begin:"ores_source_cli_task_scope_begin",1;
+    scope_finish:"ores_source_cli_task_scope_finish",2;
+    scope_result:"ores_source_cli_task_scope_result",0;
+    stream_subscribe:"ores_source_cli_stream_subscribe",3;
+    stream_request:"ores_source_cli_stream_request",3;
+    stream_next:"ores_source_cli_stream_next",2;
+    stream_close:"ores_source_cli_stream_close",1;
     task_begin:"ores_source_cli_task_scratch_begin_v2",1;
     task_end:"ores_source_cli_task_scratch_end_v2",1;
     channel_new:"ores_source_cli_channel_new_v2",3;

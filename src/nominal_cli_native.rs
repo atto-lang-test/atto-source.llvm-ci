@@ -32,6 +32,7 @@ cli_imports! {
     plan: "ores_source_cli_select_plan", 3;
     plan_close: "ores_source_cli_select_plan_close", 1;
     read: "ores_source_cli_read_line", 2;
+    try_read: "ores_source_cli_try_read_line", 3;
     select: "ores_source_cli_select_line", 2;
     select_once: "ores_source_cli_select_once", 4;
     line_result: "ores_source_cli_line_result", 1;
@@ -328,6 +329,14 @@ impl Lower<'_, '_> {
         let receipt = self.cli_stack(5);
         let status = call(self.builder, function, &[receipt]);
         self.cli_success(status);
+        self.materialize_line_receipt(result_schema, option_schema, receipt)
+    }
+    fn materialize_line_receipt(
+        &mut self,
+        result_schema: i64,
+        option_schema: i64,
+        receipt: Value,
+    ) -> Result<(Value, Value), String> {
         let ordinal = self
             .builder
             .ins()
@@ -372,6 +381,41 @@ impl Lower<'_, '_> {
         for operand in operands {
             args.push(self.expression(operand)?);
         }
+        if let CliOp::TryRead(result, option, outer) = op {
+            let [stream] = args.as_slice() else {
+                return Err("E_CLI_TRY_READ_ARITY".into());
+            };
+            let function = self.imports.cli.as_ref().ok_or("E_CLI_RUNTIME")?.try_read;
+            let ready = self.cli_stack(1);
+            let receipt = self.cli_stack(5);
+            let status = call(self.builder, function, &[*stream, ready, receipt]);
+            self.cli_success(status);
+            let ready = self.builder.ins().load(I64, MemFlagsData::new(), ready, 0);
+            let valid = self
+                .builder
+                .ins()
+                .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, ready, 1);
+            guard(self.builder, valid, self.fail);
+            let yes = self.builder.create_block();
+            let no = self.builder.create_block();
+            let join = self.builder.create_block();
+            self.builder.append_block_param(join, I64);
+            self.builder.ins().brif(ready, yes, &[], no, &[]);
+            self.builder.switch_to_block(yes);
+            self.builder.seal_block(yes);
+            let (_, result) = self.materialize_line_receipt(result, option, receipt)?;
+            let one = constant(self.builder, 1);
+            let value = self.allocate_record(outer, 0, &[one, result])?;
+            self.builder.ins().jump(join, &[BlockArg::Value(value)]);
+            self.builder.switch_to_block(no);
+            self.builder.seal_block(no);
+            let zero = constant(self.builder, 0);
+            let value = self.allocate_record(outer, 0, &[zero, zero])?;
+            self.builder.ins().jump(join, &[BlockArg::Value(value)]);
+            self.builder.switch_to_block(join);
+            self.builder.seal_block(join);
+            return Ok(self.builder.block_params(join)[0]);
+        }
         if matches!(
             op,
             CliOp::ActorSpawn(_)
@@ -391,6 +435,38 @@ impl Lower<'_, '_> {
                 | CliOp::TaskCancel
         ) {
             return self.actor_v2_operation(op, args);
+        }
+        match op {
+            CliOp::StreamSubscribe => {
+                let function = self
+                    .imports
+                    .v2
+                    .as_ref()
+                    .ok_or("E_STREAM_RUNTIME")?
+                    .stream_subscribe;
+                return Ok(self.http_out(function, args));
+            }
+            CliOp::StreamRequest(schema) => {
+                let function = self
+                    .imports
+                    .v2
+                    .as_ref()
+                    .ok_or("E_STREAM_RUNTIME")?
+                    .stream_request;
+                return self.cli_checked(function, args, schema, IO_ERROR_SCHEMA, false);
+            }
+            CliOp::StreamClose => {
+                let function = self
+                    .imports
+                    .v2
+                    .as_ref()
+                    .ok_or("E_STREAM_RUNTIME")?
+                    .stream_close;
+                let status = call(self.builder, function, &args);
+                self.cli_success(status);
+                return Ok(constant(self.builder, 0));
+            }
+            _ => {}
         }
         let runtime = self.imports.cli.as_ref().ok_or("E_CLI_RUNTIME")?;
         let (function, schema, error_schema, has_out) = match op {
@@ -442,10 +518,15 @@ impl Lower<'_, '_> {
             | CliOp::ChannelWrite => {
                 return Err("E_CLI_OPERATION_REQUIRES_CONTINUATION".into());
             }
-            CliOp::ActorSpawn(_)
+            CliOp::TryRead(..)
+            | CliOp::ActorSpawn(_)
             | CliOp::ActorRequest
             | CliOp::ActorStageReply(_)
-            | CliOp::ActorStop => unreachable!(),
+            | CliOp::ActorStop
+            | CliOp::StreamSubscribe
+            | CliOp::StreamRequest(_)
+            | CliOp::StreamClose => unreachable!(),
+            CliOp::StreamNext(..) => return Err("E_STREAM_NEXT_REQUIRES_CONTINUATION".into()),
         };
         self.cli_checked(function, args, schema, error_schema, has_out)
     }

@@ -1,8 +1,9 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift f498c7e15d90.
+//! Nominal graph SSA planning pinned from atto-source.cranelift 1cc6bec984fd.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
-    Binary, FlatShape, Function, HttpOp, Instruction, ProcessOp, Program, Ty, Unary, Value as Guest,
+    loop_can_exit, Binary, FlatShape, Function, HttpOp, Instruction, ProcessOp, Program, Ty, Unary,
+    Value as Guest,
 };
 use crate::nominal_llvm_ir::IrModule;
 use cranelift_codegen::ir::{
@@ -1245,7 +1246,10 @@ impl Lower<'_, '_> {
                 self.task_spawn_v2(*index, layout, *actor, *text, *channel, captures)?
             }
             Guest::ChannelNew(layout, capacity) => self.channel_new(layout, capacity)?,
-            Guest::CliMixedSelect(..) | Guest::SuspCall(..) | Guest::TrapAwait(..) => {
+            Guest::CliMixedSelect(..)
+            | Guest::SuspCall(..)
+            | Guest::TrapAwait(..)
+            | Guest::StreamSink(..) => {
                 return Err("E_CLI_V2_EXPRESSION_REQUIRES_CONTINUATION".into());
             }
             Guest::TaskSpawn(index, shape, actor_mask, text_mask, captures) => {
@@ -1446,7 +1450,7 @@ impl Lower<'_, '_> {
         Ok(self.builder.block_params(join)[0])
     }
     fn statements(&mut self, code: &[Instruction]) -> Result<bool, String> {
-        for instr in code {
+        for (position, instr) in code.iter().enumerate() {
             match instr {
                 Instruction::Let(index, expr) | Instruction::Set(index, expr) => {
                     let value = self.expression(expr)?;
@@ -1554,6 +1558,10 @@ impl Lower<'_, '_> {
                     self.builder.seal_block(header);
                     self.builder.switch_to_block(exit);
                     self.builder.seal_block(exit);
+                    if position + 1 == code.len() && !loop_can_exit(body) {
+                        self.builder.ins().jump(self.fail, &[]);
+                        return Ok(true);
+                    }
                 }
                 Instruction::Break => {
                     let exit = self
@@ -1746,6 +1754,12 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
             collect_code(body, texts, calls);
             collect_expr(value, texts, calls);
         }
+        Guest::StreamSink(source, stages, _, _, _, _, _) => {
+            collect_expr(source, texts, calls);
+            for stage in stages {
+                collect_expr(&stage.expression, texts, calls);
+            }
+        }
         Guest::CliStaticSelect(_, _, streams, arms) => {
             for stream in streams {
                 collect_expr(stream, texts, calls);
@@ -1754,8 +1768,10 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
                 collect_expr(arm, texts, calls);
             }
         }
-        Guest::ChannelNew(_, value) | Guest::TrapAwait(_, value) => {
-            collect_expr(value, texts, calls)
+        Guest::ChannelNew(_, value) => collect_expr(value, texts, calls),
+        Guest::TrapAwait(_, value) => {
+            texts.insert("source callable failed".into(), ());
+            collect_expr(value, texts, calls);
         }
         Guest::CliMixedSelect(streams, arms, _, _) => {
             for (_, stream) in streams {

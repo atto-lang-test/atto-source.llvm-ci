@@ -159,6 +159,8 @@ pub fn check_file(path: &Path) -> Result<(), String> {
             lib = lib.replace("ActorValueShape,", "ActorProtocol, ActorValueLayout, ActorValueShape,", 1)
     if "pub(crate) use stream::StreamStage" in nominal:
         lib = lib.replace("Instruction,", "Instruction, StreamStage,", 1)
+    if "pub(crate) fn loop_can_exit" in nominal:
+        lib = lib.replace("Instruction,", "Instruction, loop_can_exit,", 1)
     if "pub(crate) struct TaskSignature" in nominal:
         lib = lib.replace("Program, Ty,", "Program, TaskSignature, Ty,")
     write("src/lib.rs", lib + source_open)
