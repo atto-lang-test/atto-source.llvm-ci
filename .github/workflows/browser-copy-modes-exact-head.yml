@@ -20,6 +20,9 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
           fetch-depth: 1
+      - name: Use an out-of-tree Cargo target directory
+        shell: bash
+        run: echo "CARGO_TARGET_DIR=$RUNNER_TEMP/atto-copy-target" >> "$GITHUB_ENV"
       - name: Verify source identity
         shell: bash
         run: |

@@ -49,7 +49,7 @@ struct Expression {
     enum class Kind {
         Integer, Boolean, String, Console, Variable,
         Negate, Abs, LogicalNot,
-        Add, Subtract, Multiply, Remainder, Modulo, BitAnd, BitXor,
+        Add, Subtract, Multiply, Remainder, Modulo, BitAnd, BitXor, BitOr,
         Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual,
         LogicalAnd, LogicalOr, LogicalXor,
         Conditional, Cast, ClosedRecur,
@@ -858,7 +858,8 @@ Program parse_unresolved_program(std::string_view source, bool experimental_owne
                                  bool experimental_rt_scalar_loop = false,
                                  bool experimental_pointer_int_aot = false,
                                  int language_version = 0,
-                                 bool relative_import_unit = false);
+                                 bool relative_import_unit = false,
+                                 bool legacy_source = false);
 // HOST-ONLY preparatory AST: caller must supply already authenticated frozen
 // source bytes, and only the verified package graph may consume the result.
 // Unlike parse_program(), this must never authorize IR or guest execution.

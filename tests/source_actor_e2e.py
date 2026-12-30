@@ -6,6 +6,7 @@ import re
 import hashlib
 import subprocess
 import tempfile
+import sys
 
 # Every safety assertion below is part of the CI gate: never silently remove it.
 if not __debug__:
@@ -29,7 +30,8 @@ def expected_prefix_last(name, actor_index, processed):
         for n in range(1, processed + 1):
             value = 2 * (value + n)
         return value
-    if name == "source-actor-two-owned-heaps.ores":
+    if name in {"source-actor-two-owned-heaps.ores",
+                "source-actor-two-owned-heaps.atto"}:
         value = 0
         start = 1 if actor_index == 0 else 5
         for n in range(start, start + processed):
@@ -282,6 +284,8 @@ def main():
         ("source-actor-scoped-owned-i64.ores", 1, 8, 1004),
         ("source-actor-two-owned-heaps.ores", 2, 4, None),
         ("actor-logical-frame-aot-two-actors.atto", 2, 1, None),
+        # Canonical .atto extension must execute through the same real compiler.
+        ("source-actor-two-owned-heaps.atto", 2, 4, None),
         ("source-actor-interleaved-stop.ores", 2, None, None),
         ("source-actor-heap-turnover.ores", 3, None, None),
         ("source-actor-send-moved-value.ores", 1, 2, 3),
@@ -404,6 +408,7 @@ def main():
             flags = ["--experimental-owned-int"] if name in {
                 "source-actor-scoped-owned-i64.ores",
                 "source-actor-two-owned-heaps.ores",
+                "source-actor-two-owned-heaps.atto",
             } else []
             guest = run([args.compiler, *flags, str(fixtures / name)])
             assert guest.returncode == 0, (name, guest.stderr)
@@ -425,6 +430,7 @@ def main():
             if name in {
                 "source-actor-scoped-owned-i64.ores",
                 "source-actor-two-owned-heaps.ores",
+                "source-actor-two-owned-heaps.atto",
             }:
                 verify_native_owned_ir(guest.stdout, name)
             if name in {"source-actor-await-ready.ores",
@@ -497,6 +503,20 @@ def main():
             ]
             linked = run(command)
             assert linked.returncode == 0, (name, linked.stderr)
+            if sys.platform == "linux" and name == "source-actor-two-owned-heaps.ores":
+                # Relink the exact same IR. Interpose only main and the drop observer.
+                probe = pathlib.Path(temp, "generated-actor-heap-denial")
+                injected = run(command[:-2] + [
+                    str(root / "tests" / "generated_actor_heap_denial.c"),
+                    "-Wl,--wrap=main", "-Wl,--wrap=ores_actor_i64_heap_scoped_drop",
+                    "-o", str(probe)])
+                assert injected.returncode == 0, injected.stderr
+                proof = run([str(probe)])
+                marker = "GENERATED_ACTOR_HEAP_DENIAL_PASS cases=5 sibling=42"
+                assert proof.returncode == 0 and proof.stdout.splitlines() == [marker], (
+                    name, proof.returncode, proof.stdout, proof.stderr)
+                assert "runtime error:" not in proof.stderr, proof.stderr
+                print(marker, flush=True)
             executed = run([str(exe)])
             expected_exit = 42 if name == "actor-logical-frame-aot-two-actors.atto" else 43
             assert executed.returncode == expected_exit, (name, executed.returncode, executed.stderr)
@@ -564,7 +584,8 @@ def main():
                     name, "two live actors maximum, all physically retired", group)
                 assert all(r["failed"] == 0 and r["successful"] == r["processed"]
                            and r["failure_code"] == 0 for r in receipts), (name, receipts)
-            if name == "source-actor-two-owned-heaps.ores":
+            if name in {"source-actor-two-owned-heaps.ores",
+                "source-actor-two-owned-heaps.atto"}:
                 assert [r["last"] for r in receipts] == [
                     expected_prefix_last(name, i, r["processed"])
                     for i, r in enumerate(receipts)

@@ -66,3 +66,54 @@ fn expanded_option_slots_respect_parameter_limit() {
         }
     }
 }
+
+#[test]
+fn mutable_options_require_authority_and_checked_payloads() {
+    let guest = |binding: &str, body: &str, call: &str| {
+        format!(
+            "define struct A {{int n;}} with {{constructor(){{self.n=0;}}
+        mut mtd set(int? x):void{{{body}}}}}
+        fnc main():int{{{binding} A a=A::make();{call}return a.n;}}"
+        )
+    };
+    let valid = "self.n=(x==Some(0)) ? 42 : 0;";
+    compile(&guest("val", valid, "a.set(Some(0));")).unwrap();
+    reject(&guest("const", valid, "a.set(Some(0));"));
+    reject(&guest("val", valid, "a.set(Some(false));"));
+    reject(&guest("val", valid, "a.set(0);"));
+    reject(&guest("val", "self.n=x;", ""));
+    reject(&guest("val", "self.n=(x==None);", ""));
+}
+
+#[test]
+fn product_expansion_preserves_nominal_identity_and_slot_limit() {
+    let guest = |n: usize, arg: &str| {
+        let fields = (0..n).map(|i| format!("int f{i};")).collect::<String>();
+        let values = vec!["0"; n].join(",");
+        format!(
+            "define struct P {{{fields}}} define struct Q {{{fields}}}
+             define struct A {{P p;}} with {{constructor(P p,int? x){{self.p=p;}}}}
+             fnc main():int{{const A a=A::make({arg}::make{{{values}}},None);return a.p.f0;}}"
+        )
+    };
+    compile(&guest(29, "P")).unwrap();
+    reject(&guest(30, "P"));
+    reject(&guest(2, "Q"));
+}
+
+#[test]
+fn delegation_rejects_cycles_ambiguity_and_payload_escape_even_when_unused() {
+    for members in [
+        "constructor(int? x){constructor(true);}constructor(bool b){constructor(Some(1));}",
+        "constructor(int? x){constructor(x);}constructor(int y){self.n=y;}",
+        "constructor(int? x){constructor(Some(x));}",
+        "constructor(int x){constructor(None);}constructor(bool? y){self.n=0;}constructor(int? y){self.n=1;}",
+        "constructor(int x){constructor(Some(true));}constructor(int? y){self.n=1;}",
+        "constructor(int x){constructor(Some(x+1));}constructor(int? y){self.n=1;}",
+    ] {
+        reject(&format!(
+            "define struct A {{int n;}} with {{constructor(){{self.n=42;}}{members}}}
+             fnc main():int{{const A a=A::make();return a.n;}}"
+        ));
+    }
+}

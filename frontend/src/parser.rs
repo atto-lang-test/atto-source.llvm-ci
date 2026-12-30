@@ -244,6 +244,8 @@ pub struct Parser {
     pattern_type_aliases: std::collections::BTreeMap<String, Vec<Type>>,
     pattern_alias_uses: std::collections::BTreeSet<usize>,
     warnings: Vec<Diagnostic>,
+    named_stage_allowed: bool,
+    named_stage_helpers: Vec<Func>,
 }
 
 struct TypeFirstField {
@@ -401,9 +403,6 @@ impl StructWithTarget {
         let invalid = || Diagnostic::new(self.pos, "E_STRUCT_INIT", "invalid or cyclic scalar constructor delegation");
         if self.delegations.len() != self.constructors.len() { return Err(invalid()); }
         if self.delegations.iter().all(Option::is_none) { return Ok(None); }
-        if self.ctor_defaults.iter().any(SlotDefaults::has_options) {
-            return Err(unsupported(self.pos, "Option delegation needs explicit tag forwarding"));
-        }
         if self.constructors.len() > MAX_CONSTRUCTORS {
             return Err(Diagnostic::new(self.pos, "E_SOURCE_LIMIT", "scalar delegation constructor family exceeds rank certificate limit"));
         }
@@ -415,28 +414,13 @@ impl StructWithTarget {
         for (i, args) in self.delegations.iter().enumerate() {
             let ctor = &self.constructors[i].1;
             let Some(args) = args else {
-                Parser::prove_struct_constructor(&self.fields, &ctor.params, &ctor.body, ctor.pos)?;
+                let physical = self.ctor_defaults[i].physical(&ctor.params, ctor.pos)?;
+                Parser::prove_struct_constructor(&self.fields, &physical, &ctor.body, ctor.pos)?;
                 edges.push(None);
                 continue;
             };
             if !ctor.body.is_empty() { return Err(invalid()); }
-            let (slots, values) = attached_arguments(args,
-                self.constructors.iter().map(|(_, c)| c.params.as_slice()), ctor.pos,
-                |name| ctor.params.iter().any(|p| p.name == name))?;
-            let types = values.iter().map(|arg| match &arg.kind {
-                ExprKind::Int(_) => Ok(Type::Int),
-                ExprKind::Bool(_) => Ok(Type::Bool),
-                ExprKind::Var(name) => ctor.params.iter().find(|p| p.name == *name).map(|p| p.ty).ok_or_else(invalid),
-                _ => Err(invalid()),
-            }).collect::<R<Vec<_>>>()?;
-            let candidates = self.constructors.iter().enumerate().filter_map(|(j, (_, target))| {
-                let count = target.params.len();
-                (count >= args.len() && omitted_slots(&slots, count, &self.ctor_defaults[j]).is_some()
-                    && slots.iter().zip(&types).all(|(&slot, ty)| target.params[slot].ty == *ty))
-                    .then_some((j, count == types.len()))
-            });
-            let target = attached_overload(candidates, ctor.pos, "delegated constructor")?
-                .ok_or_else(invalid)?;
+            let (target, _) = self.delegation_edge(i, args)?;
             edges.push(Some(target));
         }
         let ranks = certify(&edges).map_err(|_| invalid())?;
@@ -549,6 +533,8 @@ impl Parser {
             pattern_type_aliases: Default::default(),
             pattern_alias_uses: Default::default(),
             warnings: Vec::new(),
+            named_stage_allowed: false,
+            named_stage_helpers: Vec::new(),
         }
     }
 
@@ -862,6 +848,7 @@ impl Parser {
     }
 
     pub fn parse_program(&mut self) -> R<Program> {
+        Self::check_named_stage_profile(&self.toks)?;
         let mut prog = Program::default();
         let mut decls = 0usize;
         loop {
@@ -954,6 +941,10 @@ impl Parser {
                 }
             }
         }
+        if decls.saturating_add(self.named_stage_helpers.len()) > MAX_FUNCS {
+            return Err(Diagnostic::new(self.pos(), "E_SOURCE_LIMIT", "named stage helpers exceed declaration budget"));
+        }
+        prog.funcs.append(&mut self.named_stage_helpers);
         prog.type_names = std::mem::take(&mut self.type_names);
         Ok(prog)
     }
@@ -1208,9 +1199,6 @@ impl Parser {
                 self.expect(Tok::RBrace, "'}' immediately after delegation")?;
                 (Vec::new(), Some(args))
             } else { (self.parse_block()?, None) };
-            if defaults.has_options() && (!scalar_params(&params) || out.fields.iter().any(|(_,t)|matches!(t,Type::Named(_)))) {
-                return Err(unsupported(pos,"Option constructors with nested products"));
-            }
             defaults.rewrite(&params, &mut body)?;
             if delegate.is_none() && (!allow_nominal || (scalar_params(&params) && out.fields.iter().all(|(_, t)| matches!(t, Type::Int | Type::Bool)))) {
                 Self::prove_struct_constructor(&out.fields, &defaults.physical(&params, pos)?, &body, pos)?;
@@ -1283,9 +1271,6 @@ impl Parser {
                     return Err(Diagnostic::new(pos, "E_DUPLICATE", "duplicate attached method signature"));
                 }
                 let mut body = self.parse_block()?;
-                if mutable_receiver && defaults.has_options() {
-                    return Err(unsupported(pos,"mutable method with Option parameters"));
-                }
                 defaults.rewrite(&params, &mut body)?;
                 if mutable_receiver { out.mutable_methods.push(out.methods.len()); }
                 out.method_defaults.push(defaults);
@@ -1911,7 +1896,8 @@ impl Parser {
                 return Err(unsupported(self.pos(), &format!("'{m}' callables")));
             }
         }
-        let named_keyword = self.eat_word("fnc") || self.eat_word("routine");
+        let ordinary_fnc = self.eat_word("fnc");
+        let named_keyword = ordinary_fnc || self.eat_word("routine");
         // At file root, mtd on a return-first header is receiverless.
         // Explicit receiver declarations stay on their existing target path.
         let wrapped_mtd = self.is_word("mtd") && *self.peek_at(1) == Tok::Lt
@@ -1980,24 +1966,30 @@ impl Parser {
                 "a 'fnc *gen' declaration must return Generator<int> in this frontend stage"));
         }
         self.in_generator = is_generator;
-        let body = if return_first || (angle_type && (!named_keyword || angle_separator || explicit_mtd)) {
-            self.parse_return_first_body()?
-        } else if self.eat(&Tok::ColonColon) {
-            // Compatibility slice: explicit parenthesized scalar expression
-            // followed by end. Do not infer return from a statement block.
-            if is_generator || ret != Type::Int {
-                return Err(unsupported(self.pos(), "non-int or generator :: expression body"));
-            }
-            let expression_pos = self.pos();
-            self.expect(Tok::LParen, "'(' after '::'")?;
-            let value = self.parse_expr()?;
-            self.expect(Tok::RParen, "')' after expression body")?;
-            self.expect_word("end")?;
-            vec![Stmt::Return(Some(value), expression_pos)]
-        } else {
-            self.parse_block()?
-        };
+        let previous_stage = self.named_stage_allowed;
+        self.named_stage_allowed = ordinary_fnc && !is_generator && prefix_type.is_none();
+        let body = (|| -> R<Vec<Stmt>> {
+            Ok(if return_first || (angle_type && (!named_keyword || angle_separator || explicit_mtd)) {
+                self.parse_return_first_body()?
+            } else if self.eat(&Tok::ColonColon) {
+                // Compatibility slice: explicit parenthesized scalar expression
+                // followed by end. Do not infer return from a statement block.
+                if is_generator || ret != Type::Int {
+                    return Err(unsupported(self.pos(), "non-int or generator :: expression body"));
+                }
+                let expression_pos = self.pos();
+                self.expect(Tok::LParen, "'(' after '::'")?;
+                let value = self.parse_expr()?;
+                self.expect(Tok::RParen, "')' after expression body")?;
+                self.expect_word("end")?;
+                vec![Stmt::Return(Some(value), expression_pos)]
+            } else {
+                self.parse_block()?
+            })
+        })();
+        self.named_stage_allowed = previous_stage;
         self.in_generator = false;
+        let body = body?;
         let _ = start;
         Ok(Func {
             name,
@@ -4018,6 +4010,127 @@ impl Parser {
         Ok(left)
     }
 
+    /// The current stage lowering does not participate in the token-based
+    /// routine, module, generic or callback passes. Reject mixed profiles
+    /// before any of those passes can rewrite the lexical self-name.
+    pub(crate) fn check_named_stage_profile(tokens: &[Token]) -> R<()> {
+        let stage = tokens.windows(2).find(|w| w[0].tok == Tok::PipeGt
+            && matches!(&w[1].tok, Tok::Ident(n) if n == "fnc"));
+        let Some(stage) = stage else { return Ok(()); };
+        if tokens.iter().any(|t| matches!(&t.tok, Tok::Ident(n)
+            if matches!(n.as_str(), "routine" | "Fnc" | "module" | "namespace"
+                | "import" | "class" | "actor" | "struct" | "enum" | "type"
+                | "declare" | "export" | "extern" | "gen" | "generator" | "suspends" | "mtd")))
+            || tokens.windows(3).any(|w| matches!(&w[0].tok, Tok::Ident(n) if n == "fnc")
+                && matches!(&w[1].tok, Tok::Ident(_)) && w[2].tok == Tok::Lt)
+        {
+            return Err(unsupported(stage[0].pos,
+                "named pipeline stages require flat ordinary functions without mixed lowering profiles"));
+        }
+        Ok(())
+    }
+
+    /// Initial direct AOT slice: an explicitly typed unary int function,
+    /// one return expression or exhaustive scalar return-match, no captures,
+    /// no arbitrary calls, and no escaping callable value. Reuse ordinary
+    /// function checking and Wasm recursive-call quota, not a host evaluator.
+    fn parse_closed_named_stage(&mut self) -> R<String> {
+        let pos = self.pos();
+        if !self.named_stage_allowed || self.in_generator || self.struct_target || self.struct_value_bindings.is_some() {
+            return Err(unsupported(pos, "nested or non-function named pipeline stage"));
+        }
+        if self.named_stage_helpers.len() >= 64 {
+            return Err(Diagnostic::new(pos, "E_SOURCE_LIMIT", "too many named pipeline stages"));
+        }
+        self.expect_word("fnc")?;
+        let (name, _) = self.ident("a named pipeline callable")?;
+        self.expect(Tok::LParen, "'(' after named stage")?;
+        let params = self.parse_params(true)?;
+        if params.len() != 1 || params[0].ty != Type::Int || params[0].mutable {
+            return Err(unsupported(pos, "named stage requires one immutable int parameter"));
+        }
+        if params[0].name == name {
+            return Err(Diagnostic::new(pos, "E_DUPLICATE", "parameter duplicates recursive self-name"));
+        }
+        if !(self.eat(&Tok::Colon) || self.eat(&Tok::Arrow)) {
+            return Err(Diagnostic::new(self.pos(), "E_RETURN_ANNOTATION", "named stage requires an explicit result type"));
+        }
+        self.expect_word("int")?;
+        let hidden = format!("$named_stage_{}", self.named_stage_helpers.len());
+        // Disable recursive parsing of this special stage production in its
+        // own body; only its ordinary lexical self-call is admitted.
+        let previous = self.named_stage_allowed;
+        self.named_stage_allowed = false;
+        let parsed = (|| -> R<Stmt> {
+            self.expect(Tok::LBrace, "'{' after named stage result type")?;
+            if !self.eat_word("return") && !self.eat(&Tok::Caret) {
+                return Err(self.expected("return or '^' in named stage"));
+            }
+            let statement = if self.is_word("match") {
+                self.parse_return_match(pos)?
+            } else {
+                let value = self.parse_expr()?;
+                self.terminator()?;
+                Stmt::Return(Some(value), pos)
+            };
+            self.expect(Tok::RBrace, "'}' after named stage return")?;
+            Ok(statement)
+        })();
+        self.named_stage_allowed = previous;
+        let mut body = parsed?;
+        let param = params[0].name.as_str();
+        // Prove the entire accepted body is closed BEFORE hoisting.
+        // Free variables and other calls may not fall through to globals
+        // with the same spelling; the ordinary typed checker then checks
+        // arithmetic, return types, arity, match patterns and exhaustiveness.
+        fn closed(e: &mut Expr, param: &str, name: &str, hidden: &str, depth: usize) -> R<()> {
+            if depth >= 128 {
+                return Err(Diagnostic::new(e.pos, "E_NESTING", "named stage expression nesting limit"));
+            }
+            match &mut e.kind {
+                ExprKind::Int(_) => Ok(()),
+                ExprKind::Var(n) if n == param => Ok(()),
+                ExprKind::Unary(UnOp::Neg | UnOp::Plus, inner) =>
+                    closed(inner, param, name, hidden, depth + 1),
+                ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, left, right) => {
+                    closed(left, param, name, hidden, depth + 1)?;
+                    closed(right, param, name, hidden, depth + 1)
+                }
+                ExprKind::Call(target, args) if target == name => {
+                    if args.len() != 1 {
+                        return Err(Diagnostic::new(e.pos, "E_ARITY", "recursive named stage requires one argument"));
+                    }
+                    closed(&mut args[0], param, name, hidden, depth + 1)?;
+                    *target = hidden.to_owned();
+                    Ok(())
+                }
+                _ => Err(Diagnostic::new(e.pos, "E_UNSUPPORTED",
+                    "named stage admits only closed integer expressions and direct self-calls")),
+            }
+        }
+        match &mut body {
+            Stmt::Return(Some(value), _) => closed(value, param, &name, &hidden, 0)?,
+            Stmt::Match { subject, arms, .. } => {
+                closed(subject, param, &name, &hidden, 0)?;
+                for arm in arms {
+                    if !matches!(&arm.pattern, Pattern::Int(_) | Pattern::Wild) || arm.guard.is_some() {
+                        return Err(unsupported(arm.pos, "named stage scalar match pattern or guard"));
+                    }
+                    match arm.body.as_mut_slice() {
+                        [Stmt::Return(Some(value), _)] => closed(value, param, &name, &hidden, 0)?,
+                        _ => return Err(unsupported(arm.pos, "named stage match arm body")),
+                    }
+                }
+            }
+            _ => return Err(unsupported(pos, "named stage body")),
+        }
+        self.named_stage_helpers.push(Func {
+            name: hidden.clone(), pos, is_generator: false,
+            params, ret: Type::Int, body: vec![body],
+        });
+        Ok(hidden)
+    }
+
     fn parse_ternary(&mut self) -> R<Expr> {
         let mut c = self.parse_logical_or()?;
         // Functional pipeline: value |> f |> g(extra) lowers to g(f(value), extra).
@@ -4028,6 +4141,13 @@ impl Parser {
         while *self.peek() == Tok::PipeGt {
             let pos = self.pos();
             self.advance();
+            if self.is_word("fnc") {
+                let name = self.parse_closed_named_stage()?;
+                self.grow(1)?;
+                links += 1;
+                c = Expr { kind: ExprKind::Call(name, vec![c]), pos };
+                continue;
+            }
             let stage = self.parse_postfix()?;
             let (name, mut args) = match stage.kind {
                 ExprKind::Var(name) => (name, Vec::new()),

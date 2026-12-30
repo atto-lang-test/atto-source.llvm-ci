@@ -59,7 +59,9 @@ In the [conditional example](../tests/direct_pair_conditional.atto),
 - Only the first pair can be rebound, at most once at entry, to the
   second pair. A pure scalar equality guard is permitted. Imperative
   blocks use `if ... do ... fi`.
-- Calls may forward the current loan to an earlier function with one
+- Functions can appear in any order. Direct and indirect recursion, even in
+  unused exports, fail with `E_BYVAL_CALLEE` before IR emission.
+  Calls may forward the current loan to a function with one
   or two aggregates. A second read argument may name that same loan or
   the incoming replacement. Multiple read loans confer no mutable access.
   [The forwarding example](../tests/direct_pair_loans.atto) also calls
@@ -85,7 +87,7 @@ Each leaf is an aligned u64 at a multiple of 8 bytes from the start. A projectio
 leaf. Forward and recursive layout references are rejected.
 
 A return can add or multiply field projections, leading scalar inputs or calls
-to earlier read functions. Each operand runs once in source order.
+to read functions. Each operand runs once in source order.
 Multiplication binds more tightly than addition. The [distance example](../tests/direct_pair_distance.atto) computes the sum of two squares.
 An unsigned overflow in either operation traps in this profile. The native peer exercises
 the exact maximum and an overflowing sum at O0 and O2.

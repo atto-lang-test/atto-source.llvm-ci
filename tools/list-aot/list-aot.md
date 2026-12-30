@@ -27,7 +27,7 @@ pub fnc main(): int {
 }
 ```
 
-The profile models one public main, explicit val int and List<int> locals,
+The profile models one public main, explicit val int, List<int> and List<bool> locals,
 list literals, ordered generators, Boolean guards, projections and a final
 exit code or conditional choice of two exit codes. It requires conservative
 signed 32-bit arithmetic bounds, at most 8192 static element slots and
@@ -40,7 +40,7 @@ a position-independent executable. It refuses to replace existing output.
 ## Differential checks
 
 Use the shared cases from atto-lang/atto-source.java#3983 at
-`4f27b6670f2ed2d5cc07e67b71e84b6219358eed` as JAVA_TREE.
+`d750b9a18031e39b24c020ef2dcca27cd3f90f17` as JAVA_TREE.
 The first test uses only data from that checkout. The optional second path
 uses the Java frontend with JDK 21 to generate LLVM IR for comparison.
 
@@ -54,3 +54,8 @@ classes=$(mktemp -d)
 )
 bash tools/list-aot/test_list_aot.sh "$classes" "$JAVA_TREE/ci/list-aot/cases"
 ```
+
+Boolean projections store canonical 0 or 1 in the existing 64-bit element
+slots. Loads recover a Boolean before evaluating guards. A declared
+List<bool> gives an empty literal its element type. Mixed elements,
+implicit integer truthiness, and arithmetic on Booleans are rejected.

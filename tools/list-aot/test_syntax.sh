@@ -26,3 +26,8 @@ reject '[x for x in xs]' E_LIST_PROJECTION_FIRST
 reject '[0, x for x in xs]' E_LIST_COMPREHENSION_MIXED
 reject 'std.comp(for x in xs, -> x)' E_LIST_EXPECTED
 reject 'list! when true, -> 42' E_COMP_CLAUSE
+reject 'list! for x in [1, false], -> x' E_LIST_ELEMENT
+reject 'list! for b in [true], -> b + 1' E_LIST_OPERAND
+reject 'list! for b in [false], -> b' E_LIST_PROJECTION
+reject 'list! for x in xs, -> x; val List<bool> wrong = [1]' E_LIST_DESTINATION
+reject 'list! for x in xs, -> x; val List<bool> flags = []; val List<int> bad = list! for b in flags, -> b + 1' E_LIST_OPERAND

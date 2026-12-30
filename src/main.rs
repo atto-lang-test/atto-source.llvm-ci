@@ -17,6 +17,9 @@ mod native_readonly;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod incremental_objects;
 mod sequence_index_guest;
+mod regex_guest;
+mod reactive_int;
+use atto_compiler::reactive_plan;
 // Explicit host-side experimental API; no default CLI activation.
 pub mod incremental_core;
 mod sha256;
@@ -912,6 +915,25 @@ fn compile_ir_with_effect_profile(
     source: &str, profile: LibraryProfile,
     effect_profile: Option<effect_check::Profile>,
 ) -> Result<String, String> {
+    compile_hosted_ir(source, profile, effect_profile, false)
+}
+
+fn compile_hosted_ir(
+    source: &str, profile: LibraryProfile,
+    effect_profile: Option<effect_check::Profile>, executable: bool,
+) -> Result<String, String> {
+    if profile == LibraryProfile::Hosted && effect_profile.is_none()
+        && source.len() <= atto_compiler::SOURCE_CAP
+    {
+        if let Some(plan) = atto_compiler::regex_pattern_v1::try_plan(source)
+            .map_err(|e| e.to_string())?
+        {
+            if executable && plan.export() != "main" {
+                return Err("E_ENTRY: regex library export requires --emit-llvm or a zero-argument main".into());
+            }
+            return Ok(regex_guest::emit(&plan));
+        }
+    }
     compile_ir_impl(source, profile, effect_profile, None)
 }
 
@@ -938,7 +960,7 @@ fn compile_ir_impl_export(
     if source.len() > atto_compiler::SOURCE_CAP {
         return Err("E_SOURCE_LIMIT: native Atto input exceeds 64 KiB".into());
     }
-    let toks = atto_compiler::lexer::lex(source).map_err(|e|e.to_string())?;
+    let toks = reactive_plan::lex_for_dispatch(source).map_err(|e|e.to_string())?;
     if atto_compiler::directed_pipe::unlowered_pos(&toks).is_some() {
         return Err("E_UNSUPPORTED_CONTINUOUS_PIPE: typed source/sink DATA graph needs native guest transport and PipeHandle".into());
     }
@@ -962,6 +984,14 @@ fn compile_ir_impl_export(
     }
     if profile == LibraryProfile::FreestandingCore {
         admit_freestanding_tokens(&toks)?;
+    }
+    if reactive_plan::uses_signals(&toks) {
+        if profile != LibraryProfile::Hosted || effect_profile.is_some()
+            || partitions.is_some() || qualified_export.is_some()
+            || source.lines().next() == Some("// atto-ownership: borrow-default-v1") {
+            return Err("E_REACTIVE_INT: incompatible compilation profile".into());
+        }
+        return reactive_int::compile(source).map_err(|e| format!("E_REACTIVE_INT: {e}"));
     }
     // The closed hosted sequence profile must never bypass strict effect or
     // freestanding/partition gates. Other source retains the normal path.
@@ -1377,7 +1407,7 @@ fn cli() -> Result<(), String> {
         return Err("E_SOURCE: input must have the .atto extension".into());
     }
     let content = std::fs::read_to_string(src).map_err(|e|format!("E_INPUT: {e}"))?;
-    let ir = compile_ir_with_effect_profile(&content, profile, effect_profile)?;
+    let ir = compile_hosted_ir(&content, profile, effect_profile, !emit_only)?;
     let (staged, mut stage_file) = OutputStage::create(
         std::path::Path::new(src), std::path::Path::new(out)
     )?;
@@ -1392,10 +1422,17 @@ fn cli() -> Result<(), String> {
     // path; even compiler failure cannot damage the previous output artifact.
     // No Wasm runtime, guest interpreter, dynamic language VM, or collector.
     let native_actor_mode = ir.contains("define void @atto_actor_init(i32 %kind)");
-    let mut compiler = Command::new("clang");
+    let reactive = ir.lines().any(|line| line == "define i64 @atto_guest(ptr %g) {");
+    let mut compiler = Command::new(if reactive { "clang++" } else { "clang" });
     compiler.args(["-x", "ir", "-O2", "-o"])
         .arg(&staged.temp)
         .arg("-");
+    if reactive {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        compiler.args(["-x", "c++", "-std=c++17", "-I"])
+            .arg(root.join("src/main/cpp"))
+            .arg(root.join("runtime/reactive_guest.cpp"));
+    }
     if native_actor_mode {
         let runtime = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("runtime/actor_runtime.c");

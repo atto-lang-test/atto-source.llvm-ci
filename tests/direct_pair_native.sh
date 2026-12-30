@@ -545,6 +545,9 @@ negative 's/pick(1, p, p)/pick(1, p, mut p)/' E_BYVAL_ORIGIN
 negative 's/pick(1, p, p)/pick(1, p, take! p)/' E_BYVAL_ORIGIN
 negative 's/pick(1, p, p)/pick(1, p, share! p)/' E_BYVAL_ORIGIN
 negative 's/pick(1, p, p)/pick(1, p, ghost)/' E_BYVAL_ORIGIN
+negative 's/return add(p.x, p.y)/return relay(flag, p, q)/' E_BYVAL_CALLEE
+negative 's/return n \* n/return square(n)/' E_BYVAL_CALLEE
+negative 's/Point p, byval Point q/Point p, byval Point pick/;s/borrow! q/borrow! pick/' E_BYVAL_CALLEE
 negative 's/square(p.x)/square(p)/' E_BYVAL_SCALAR
 negative 's/add(p.x, p.y)/add(p.x, p.z)/' E_BYVAL_FIELD
 echo 'fnc bad(byval int n): int { return n; }' > "$tmp/no-layout.atto"
@@ -614,4 +617,4 @@ for opt in 0 2; do
     "${CC:-cc}" -O"$opt" -fno-lto "$tmp/routes.c" "$tmp/routes.o" -o "$tmp/routes"
     "$tmp/routes"
 done
-echo 'PASS two-loan calls: 42 native checks, 7 rejects, 4 complete IR comparisons'
+echo 'PASS two-loan calls: 42 native checks, 10 rejects, 4 complete IR comparisons'

@@ -242,7 +242,7 @@ fn flatten_declarations(source: &[StructWithTarget], names: &[(String, Pos)]) ->
     for (owner, d) in result.iter_mut().enumerate() {
         let original = &source[owner];
         d.fields = plans[owner].clone();
-        for (_, ctor) in &mut d.constructors {
+        for ((_, ctor), defaults) in d.constructors.iter_mut().zip(&d.ctor_defaults) {
             let nested = original.fields.iter().any(|(_, t)| matches!(t, Type::Named(_)))
                 || ctor.params.iter().any(|p| matches!(p.ty, Type::Named(_)));
             if !nested { continue; }
@@ -283,7 +283,10 @@ fn flatten_declarations(source: &[StructWithTarget], names: &[(String, Pos)]) ->
                     }
                 }
             }
-            Parser::prove_struct_constructor(&d.fields, &flat_params, &body, ctor.pos)?;
+            // Keep logical Option indices stable across nominal expansion.
+            // Tags are appended after every product leaf in both proof and emission.
+            let physical = defaults.physical(&flat_params, ctor.pos)?;
+            Parser::prove_struct_constructor(&d.fields, &physical, &body, ctor.pos)?;
             ctor.params = flat_params;
             ctor.body = body;
         }
@@ -571,7 +574,7 @@ impl MainLower<'_> {
             return Err(Diagnostic::new(pos, if same_arity { "E_TYPE" } else { "E_ARITY" },
                 if same_arity { "constructor argument type mismatch" } else { "missing argument or invalid constructor arity" }));
         };
-        let delegation = decl.delegation_plan()?;
+        let delegation = original.delegation_plan()?;
         let mut ctor = &decl.constructors[selected].1;
         let defaults = &original.ctor_defaults[selected];
         for slot in missing {
@@ -625,24 +628,18 @@ impl MainLower<'_> {
                 let args = decl.delegations[index].as_ref()
                     .ok_or_else(|| denied(pos, "missing delegation arguments"))?;
                 let next = &decl.constructors[target].1;
-                let defaults = &decl.ctor_defaults[target];
-                let (mut slots, mut args) = attached_arguments(args,
-                    decl.constructors.iter().map(|(_, c)| c.params.as_slice()), pos,
-                    |n| params.contains_key(n))?;
-                let missing = omitted_slots(&slots, next.params.len(), defaults)
-                    .ok_or_else(|| denied(pos, "invalid delegation arity"))?;
-                for slot in missing {
-                    slots.push(slot);
-                    args.push(defaults.values.get(&slot).ok_or_else(|| denied(pos, "missing delegation default"))?);
+                let (resolved, bindings) = original.delegation_edge(index, args)?;
+                if resolved != target || bindings.len() != next.params.len() {
+                    return Err(denied(pos, "invalid expanded delegation edge"));
                 }
                 charge_expansion(&mut self.expansion_nodes,
-                    args.iter().fold(0usize, |n, a| n.saturating_add(expression_cost(a)).saturating_add(4)), pos)?;
+                    bindings.iter().fold(0usize, |n, (_, a)| n.saturating_add(expression_cost(a)).saturating_add(4)), pos)?;
                 let frame = self.next;
                 self.next += 1;
                 let mut next_params = Slots::new();
-                for (i, arg) in slots.into_iter().zip(args) {
-                    let formal = &next.params[i];
-                    let value = member_expr(arg, &params, &Slots::new())?;
+                for (i, arg) in bindings {
+                    let formal = next.params.get(i).ok_or_else(|| denied(pos, "invalid delegation slot"))?;
+                    let value = member_expr(&arg, &params, &Slots::new())?;
                     let local = internal("delegate", frame, i);
                     out.push(binding(local.clone(), formal.ty, value, arg.pos));
                     next_params.insert(formal.name.clone(), local);
@@ -826,13 +823,19 @@ impl MainLower<'_> {
         let (entry, lowered, slots) = self.select_method(value.owner, name, args, pos)?;
         let index = entry.mutable_index.ok_or_else(|| denied(pos, "readonly value method is not a mutable statement"))?;
         let m = &decl.methods[index];
+        let physical = entry.defaults.physical(&m.params, pos)?;
         charge_expansion(&mut self.expansion_nodes, body_cost(&m.body)
             .saturating_add(4 * lowered.len()), pos)?;
         let id = self.next;
         self.next += 1;
+        // Bind in source order against the same expanded signature used by
+        // the proof function. Presence and omission bits follow payloads.
+        if physical.len() != slots.len() || slots.len() != lowered.len() {
+            return Err(denied(pos, "invalid expanded mutable method arity"));
+        }
         let mut params = Slots::new();
         for (i, arg) in slots.into_iter().zip(lowered) {
-            let p = &m.params[i];
+            let p = physical.get(i).ok_or_else(|| denied(pos, "invalid mutable argument slot"))?;
             let local = internal("mut_arg", id, i);
             let at = arg.pos;
             out.push(binding(local.clone(), p.ty, arg, at));

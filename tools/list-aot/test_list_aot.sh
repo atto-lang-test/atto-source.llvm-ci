@@ -13,7 +13,7 @@ trap 'rm -rf "$dir"' EXIT
 build() {
     python3 "$driver" "${mode[@]}" "$cases/$1.atto" "$dir/$1"
 }
-for id in LC01 LC02 LC03 LC04 LC05 LC06 LC07 pairs reversed shadow nested; do
+for id in LC01 LC02 LC03 LC04 LC05 LC06 LC07 flags filter empty_flags pairs reversed shadow nested; do
     build "$id"
     expected=42
     if [[ "$id" == reversed ]]; then expected=1; fi

@@ -19,6 +19,8 @@ pub mod directed_pipe;
 pub mod generator_cfg;
 pub mod generator_frame;
 pub mod lexer;
+pub mod regex_pattern_v1;
+pub mod reactive_plan;
 /// Declaration-only architecture metadata preview; not executable admission.
 pub mod architecture_metadata_v1;
 pub mod parser;
@@ -78,6 +80,19 @@ fn publish_binding_warnings(warnings: &[Diagnostic]) {
 }
 
 fn compile_target(source: &str, native_c: bool, isolated: bool) -> Result<Vec<u8>, Diagnostic> {
+    compile_observed(source, native_c, isolated, publish_binding_warnings)
+}
+
+/// Compile the selected Wasm profile, delivering only committed parser warnings.
+pub fn compile_with_warnings(source: &str, isolated: bool, observe: impl FnMut(&[Diagnostic]))
+    -> Result<Vec<u8>, Diagnostic>
+{
+    compile_observed(source, false, isolated, observe)
+}
+
+fn compile_observed(source: &str, native_c: bool, isolated: bool, mut observe: impl FnMut(&[Diagnostic]))
+    -> Result<Vec<u8>, Diagnostic>
+{
     if source.len() > SOURCE_CAP {
         return Err(Diagnostic::new(
             Pos { line: 1, col: 1 },
@@ -85,7 +100,12 @@ fn compile_target(source: &str, native_c: bool, isolated: bool) -> Result<Vec<u8
             format!("source exceeds {SOURCE_CAP} UTF-8 bytes"),
         ));
     }
-    let toks = lexer::lex(source)?;
+    let toks = reactive_plan::lex_for_dispatch(source)?;
+    if reactive_plan::uses_signals(&toks) {
+        if native_c || isolated { return Err(Diagnostic::new(toks[0].pos, "E_REACTIVE_PROFILE", "browser profile required")); }
+        let scalar = reactive_plan::scalar_body(source).map_err(|e| Diagnostic::new(toks[0].pos, "E_REACTIVE_INT", e))?;
+        return compile_target(&scalar, false, false);
+    }
     if contextual_specialization::present(&toks) && (native_c || isolated) {
         return Err(Diagnostic::new(toks[0].pos, "E_CONTEXT_PROFILE", "contextual specialization is only implemented in the browser Wasm frontend profile"));
     }
@@ -97,6 +117,7 @@ fn compile_target(source: &str, native_c: bool, isolated: bool) -> Result<Vec<u8
         }
         return Ok(bytes);
     }
+    parser::Parser::check_named_stage_profile(&toks)?;
     if let Some(pos) = directed_pipe::unlowered_pos(&toks) {
         return Err(Diagnostic::new(pos, "E_UNSUPPORTED_CONTINUOUS_PIPE",
             "typed pipe/rpipe DATA graph is planned but no guest transport or PipeHandle exists"));
@@ -205,7 +226,7 @@ fn compile_target(source: &str, native_c: bool, isolated: bool) -> Result<Vec<u8
         let mut parser = parser::Parser::with_deferred_finals(toks.clone());
         if fixed_array { parser.enable_fixed_array_slots(); }
         let result = parser.parse_program().ok();
-        if result.is_some() { publish_binding_warnings(parser.warnings()); }
+        if result.is_some() { observe(parser.warnings()); }
         result
     } else { None };
     let program = if let Some(program) = ordinary {
@@ -223,7 +244,7 @@ fn compile_target(source: &str, native_c: bool, isolated: bool) -> Result<Vec<u8
         let mut parser = parser::Parser::with_deferred_finals(toks);
         if fixed_array { parser.enable_fixed_array_slots(); }
         let result = parser.parse_program();
-        publish_binding_warnings(parser.warnings());
+        observe(parser.warnings());
         result?
     };
     let program = if fixed_array {

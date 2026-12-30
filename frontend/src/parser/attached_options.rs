@@ -350,3 +350,96 @@ impl Parser {
         Ok(())
     }
 }
+
+// Resolve against the source signatures even when the terminal constructor
+// has already been expanded for code generation. Only literal or immutable
+// scalar payloads are allowed. A raw Option formal is never a scalar source.
+impl StructWithTarget {
+    pub(crate) fn delegation_edge(
+        &self,
+        index: usize,
+        args: &[Expr],
+    ) -> R<(usize, Vec<(usize, Expr)>)> {
+        let ctor = &self.constructors[index].1;
+        let pos = ctor.pos;
+        let invalid = || {
+            Diagnostic::new(
+                pos,
+                "E_STRUCT_INIT",
+                "invalid scalar constructor delegation",
+            )
+        };
+        let bound = |name: &str| ctor.params.iter().position(|p| p.name == name);
+        let (mut slots, values) = attached_arguments(
+            args,
+            self.constructors.iter().map(|(_, c)| c.params.as_slice()),
+            pos,
+            |name| bound(name).is_some(),
+        )?;
+        let mut types = Vec::new();
+        let mut inputs = Vec::new();
+        let mut payloads = Vec::new();
+        for arg in values {
+            let (input, payload) = match &arg.kind {
+                ExprKind::Var(n) if n == "None" && bound(n).is_none() => {
+                    inputs.push(Input::None);
+                    types.push(Type::Bool);
+                    payloads.push(boolean(false, arg.pos));
+                    continue;
+                }
+                ExprKind::Call(n, items)
+                    if n == "Some" && items.len() == 1 && bound(n).is_none() =>
+                {
+                    (Input::Some, &items[0])
+                }
+                _ => (Input::Plain, arg),
+            };
+            let ty = match &payload.kind {
+                ExprKind::Int(_) => Type::Int,
+                ExprKind::Bool(_) => Type::Bool,
+                ExprKind::Var(n) => {
+                    let slot = bound(n).ok_or_else(invalid)?;
+                    if self.ctor_defaults[index].options.contains_key(&slot) {
+                        return Err(invalid());
+                    }
+                    ctor.params[slot].ty
+                }
+                _ => return Err(invalid()),
+            };
+            inputs.push(input);
+            types.push(ty);
+            payloads.push(payload.clone());
+        }
+        let candidates = self
+            .constructors
+            .iter()
+            .enumerate()
+            .filter_map(|(j, (_, target))| {
+                let count = target.params.len();
+                let defaults = &self.ctor_defaults[j];
+                if count < args.len() {
+                    return None;
+                }
+                let missing = omitted_slots(&slots, count, defaults)?;
+                slots
+                    .iter()
+                    .zip(&types)
+                    .zip(&inputs)
+                    .all(|((&slot, &ty), &input)| {
+                        defaults.accepts(slot, target.params[slot].ty, ty, input)
+                    })
+                    .then_some(((j, missing), count == types.len()))
+            });
+        let (target, missing) =
+            attached_overload(candidates, pos, "delegated constructor")?.ok_or_else(invalid)?;
+        let defaults = &self.ctor_defaults[target];
+        for i in missing {
+            slots.push(i);
+            payloads.push(defaults.values.get(&i).ok_or_else(invalid)?.clone());
+        }
+        let flags = defaults.materialize(&slots, &inputs, pos, |i, e| payloads[i] = e)?;
+        slots.extend(payloads.len()..payloads.len() + flags.len());
+        payloads.extend(flags);
+        Ok((target, slots.into_iter().zip(payloads).collect()))
+    }
+}

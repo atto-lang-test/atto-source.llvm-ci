@@ -1,4 +1,4 @@
-// Independent bounded List<int> frontend. Emit only compiler-generated
+// Independent bounded integer and Boolean list frontend. Emit only compiler-generated
 // temporaries and numeric constants, never source identifiers or fragments.
 #include <algorithm>
 #include <charconv>
@@ -48,7 +48,7 @@ std::vector<Token> lex(const string& s) {
     return result;
 }
 
-enum Kind { Int, Bool, List };
+enum Kind { Int, Bool, List, BoolList };
 struct Value {
     Kind kind;
     string id;
@@ -118,7 +118,8 @@ class Compiler {
     }
     void append(const Value& a, const Value& item) {
         auto n = length(a);
-        emit("store i64 " + item.id + ", ptr " + addr(a, n));
+        auto slot = item.kind == Bool ? op("zext i1 " + item.id + " to i64") : item.id;
+        emit("store i64 " + slot + ", ptr " + addr(a, n));
         emit("store i64 " + op("add i64 " + n + ", 1") + ", ptr " + a.id + "n");
     }
     static int precedence(const string& t) {
@@ -129,7 +130,7 @@ class Compiler {
         return 0;
     }
     Value binary(const Value& a, const string& t, const Value& b) {
-        if (t == "eq" && a.kind == List && b.kind == List) {
+        if (t == "eq" && (a.kind == List || a.kind == BoolList) && a.kind == b.kind) {
             auto n = length(a);
             auto same = op("icmp eq i64 " + n + ", " + length(b));
             auto bytes = op("mul i64 " + n + ", 8");
@@ -184,7 +185,8 @@ class Compiler {
             if (!take("]")) {
                 do {
                     auto v = expr(activations);
-                    require(v.kind == Int, "E_LIST_ELEMENT");
+                    if (!a.capacity && v.kind == Bool) a.kind = BoolList;
+                    require(v.kind == (a.kind == BoolList ? Bool : Int), "E_LIST_ELEMENT");
                     append(a,v);
                     ++a.capacity;
                     a.lo = std::min(a.lo, v.lo);
@@ -217,9 +219,9 @@ class Compiler {
         if (take("->")) {
             require(qualifiers > 0 && peek()[0] != '"', "E_LIST_PROJECTION");
             auto item = expr(activations * bound);
-            require(item.kind == Int, "E_LIST_PROJECTION");
+            require(item.kind == Int || item.kind == Bool, "E_LIST_PROJECTION");
             require(peek() != ",", "E_COMP_FINAL");
-            Value result{List,dest,item.lo,item.hi,bound};
+            Value result{item.kind == Bool ? BoolList : List,dest,item.lo,item.hi,bound};
             append(result,item);
             return result;
         }
@@ -241,7 +243,7 @@ class Compiler {
         auto binder = name();
         need("in");
         auto src = expr(activations * bound);
-        require(src.kind == List, "E_LIST_ITERABLE");
+        require(src.kind == List || src.kind == BoolList, "E_LIST_ITERABLE");
         need(",");
         bound *= src.capacity;
         require(bound <= 65536 && activations * bound <= 65536-work, "E_LIST_WORK");
@@ -257,7 +259,8 @@ class Compiler {
         mark(enter);
         auto item = op("load i64, ptr " + addr(src,i));
         auto old = scope.extract(binder);
-        scope.emplace(binder,Value{Int,item,src.lo,src.hi});
+        if (src.kind == BoolList) item = op("icmp ne i64 " + item + ", 0");
+        scope.emplace(binder,Value{src.kind == BoolList ? Bool : Int,item,src.lo,src.hi});
         auto result = clauses(activations,bound,qualifiers+1,dest);
         scope.erase(binder);
         if (!old.empty()) scope.insert(std::move(old));
@@ -302,15 +305,19 @@ public:
             require(scope.size() < 127, "E_LIST_STATEMENTS");
             bool list = take("List");
             if (list) need("<");
-            need("int");
+            bool flags = list && take("bool");
+            if (!flags) need("int");
             if (list) need(">");
             string n = name();
             require(!scope.count(n), "E_LIST_BINDING");
             need("=");
             bool comp = peek() == "std" || (peek() == "list" && tokens.at(pos+1).text == "!");
             if (list) require(comp || peek() == "[", "E_LIST_DESTINATION");
+            bool empty = peek() == "[" && tokens.at(pos+1).text == "]";
             auto value = comp ? comprehension(1,true) : expr(1);
-            require(value.kind == (list ? List : Int), "E_LIST_DESTINATION");
+            if (empty && flags && value.kind == List) value.kind = BoolList;
+            Kind expected = flags ? BoolList : (list ? List : Int);
+            require(value.kind == expected, comp ? "E_LIST_PROJECTION" : "E_LIST_DESTINATION");
             need(";");
             scope.emplace(n,value);
         }
