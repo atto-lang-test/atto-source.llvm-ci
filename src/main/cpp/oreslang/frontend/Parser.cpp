@@ -4682,12 +4682,8 @@ private:
                     for (const auto& field : result.fields)
                         if (field.constructor_argument)
                             fail("initialize must assign every uninitialized fixed class field exactly once");
-                } else {
-                    require("{");
-                    if (accept("return")) require(";");
-                    if (token_.text != "}")
-                        fail("native scalar constructor body must be empty or contain only 'return;'");
-                    require("}");
+                    // The typed initializer consumed its own body and closer.
+                    continue;
                 }
                 require("{");
                 // A deliberately narrow initialization-only body: direct
