@@ -48,7 +48,25 @@ typedef struct TicketSlot {
     int used;
 } TicketSlot;
 
+#ifdef ATTO_ACTOR_RESTART_LIMIT
+#include <setjmp.h>
+#if ATTO_ACTOR_RESTART_LIMIT < 1 || ATTO_ACTOR_RESTART_LIMIT > 128
+#error "restart limit must be in 1..128"
+#endif
+static _Thread_local jmp_buf *receiver_fault;
+#endif
+void atto_actor_overflow(void) {
+#ifdef ATTO_ACTOR_RESTART_LIMIT
+    if (receiver_fault) longjmp(*receiver_fault, 1);
+#endif
+    __builtin_trap();
+}
+
 typedef struct Actor {
+#ifdef ATTO_ACTOR_RESTART_LIMIT
+    uint32_t slots, restarts;
+    int64_t snapshot[32];
+#endif
     pthread_t thread;
     pthread_mutex_t lock;
     pthread_cond_t ready;
@@ -100,12 +118,44 @@ static void advance_receipt_locked(Actor *actor, uint64_t id,
     hard_abort();
 }
 
-static void *actor_worker(void *arg) {
-    Actor *actor = (Actor *)arg;
-    active_actor = actor;
+static void initialize(Actor *actor) {
     atto_actor_init(actor->type_id);
     if (actor->input_cursor != actor->input_count) hard_abort();
     actor->input_cursor = actor->input_count = 0;
+}
+
+/* Recovery is limited to local, unticketed DATA outside the mailbox lock.
+ * Startup and budget exhaustion preserve the normal fatal overflow path. */
+static void deliver(Actor *actor, Mail mail, int64_t sequence) {
+#ifdef ATTO_ACTOR_RESTART_LIMIT
+    jmp_buf fault;
+    if (setjmp(fault)) {
+        receiver_fault = NULL;
+        actor->restarts++;
+        actor->next_seq = 0;
+        memset(actor->arena, 0, ATTO_ARENA_BYTES);
+        actor->arena_next = ATTO_STATE_BYTES;
+        actor->input_count = actor->slots;
+        memcpy(actor->inputs, actor->snapshot, actor->slots * sizeof(int64_t));
+        initialize(actor);
+        if (actor->restarts == ATTO_ACTOR_RESTART_LIMIT)
+            memset(actor->snapshot, 0, sizeof(actor->snapshot));
+        return;
+    }
+    if (actor->slots && !actor->tenant && !mail.receipt &&
+        actor->restarts < ATTO_ACTOR_RESTART_LIMIT)
+        receiver_fault = &fault;
+#endif
+    atto_actor_receive(actor->type_id, mail.value, sequence);
+#ifdef ATTO_ACTOR_RESTART_LIMIT
+    receiver_fault = NULL;
+#endif
+}
+
+static void *actor_worker(void *arg) {
+    Actor *actor = (Actor *)arg;
+    active_actor = actor;
+    initialize(actor);
     for (;;) {
         pthread_mutex_lock(&actor->lock);
         while (actor->queue_len == 0 && !actor->closing) {
@@ -124,7 +174,7 @@ static void *actor_worker(void *arg) {
         }
         pthread_mutex_unlock(&actor->lock);
         if (sequence > INT64_MAX) hard_abort();
-        atto_actor_receive(actor->type_id, mail.value, (int64_t)sequence);
+        deliver(actor, mail, (int64_t)sequence);
         if (mail.receipt != 0) {
             pthread_mutex_lock(&actor->lock);
             advance_receipt_locked(actor, mail.receipt, ATTO_TICKET_STARTED, ATTO_TICKET_PROCESSED);
@@ -161,6 +211,10 @@ static int32_t actor_spawn_scoped(int32_t type_id, uint64_t tenant,
     actor->generation = 1u;
     actor->tenant = tenant;
     actor->type_id = type_id;
+#ifdef ATTO_ACTOR_RESTART_LIMIT
+    actor->slots = n;
+    if (n) memcpy(actor->snapshot, values, n * sizeof(*values));
+#endif
     actor->input_count = n;
     if (n) memcpy(actor->inputs, values, n * sizeof(*values));
     if (pthread_mutex_init(&actor->lock, NULL) != 0) {

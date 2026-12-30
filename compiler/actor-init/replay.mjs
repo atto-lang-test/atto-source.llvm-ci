@@ -61,7 +61,7 @@ export function emit(p) {
     '  uint64_t generation=1; auto actor=std::make_unique<Actor>(1,generation,s0);',
     '  I mail; while(std::cin>>mail){',
     '    try{std::cout<<actor->receive(mail)<<"\\n";}',
-    '    catch(const std::domain_error&){actor.reset();actor=std::make_unique<Actor>(1,++generation,s0);}',
+    '    catch(const std::domain_error&){if(generation>=17)throw std::runtime_error("E_RESTART_LIMIT");actor.reset();actor=std::make_unique<Actor>(1,++generation,s0);}',
     '  }',
   );
   lines.push('} catch(const std::exception& e){std::cerr<<e.what();return 1;}');

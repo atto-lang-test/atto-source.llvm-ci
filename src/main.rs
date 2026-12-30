@@ -94,6 +94,7 @@ struct FunctionEmitter<'a> {
     block_name: String,
     slots: Vec<Type>,
     // Explicitly scoped hosted scalar FP64; actor/core/cache profiles unchanged.
+    initialized_actor: bool,
     allow_float: bool,
     // Only copied scalar parameters whose slots are never written use incoming SSA.
     direct_params: Vec<bool>,
@@ -122,7 +123,7 @@ impl<'a> FunctionEmitter<'a> {
         Self::scan_parameter_writes(&func.body, &mut direct_params);
         Ok(Self {
             program, func, out: String::new(), counter: 0,
-            terminated: false, block_name: String::new(), slots, allow_float, direct_params, stable_symbols: None, direct_callees: Default::default(),
+            initialized_actor: false, terminated: false, block_name: String::new(), slots, allow_float, direct_params, stable_symbols: None, direct_callees: Default::default(),
             loop_targets: Vec::new(),
         })
     }
@@ -195,7 +196,7 @@ impl<'a> FunctionEmitter<'a> {
         self.instr(format!("br i1 %{overflow}, label %{trap}, label %{okay}"));
         self.terminated = true;
         self.label(&trap);
-        self.instr("call void @llvm.trap()");
+        self.instr(if self.initialized_actor { "call void @atto_actor_overflow()" } else { "call void @llvm.trap()" });
         self.instr("unreachable");
         self.terminated = true;
         self.label(&okay);
@@ -1142,7 +1143,7 @@ fn compile_ir_impl_export(
         }
     }
     if startup.is_some() {
-        out.push_str("declare i32 @atto_actor_spawn_init(i32, ptr, i32)\ndeclare i64 @atto_actor_input(i32)\n");
+        out.push_str("declare void @atto_actor_overflow()\ndeclare i32 @atto_actor_spawn_init(i32, ptr, i32)\ndeclare i64 @atto_actor_input(i32)\n");
     }
     for (idx, func) in typed.funcs.iter().enumerate() {
         if let Some(order)=startup.as_ref().and_then(|p|p.site(&func.name)) {
@@ -1157,6 +1158,7 @@ fn compile_ir_impl_export(
         }
         let allow_float = profile == LibraryProfile::Hosted && effect_profile.is_none() && partitions.is_none() && !native_actor_mode && qualified_export.is_none();
         let mut emitter = FunctionEmitter::new(&typed, func, allow_float)?;
+        emitter.initialized_actor = startup.is_some();
         if partitions.is_some() { emitter.stable_symbols = Some(&symbols); }
         let (body, direct_callees) = emitter.emit_with_callees(idx)?;
         if let Some(parts) = partitions.as_deref_mut() {
