@@ -370,7 +370,7 @@ impl Checker<'_> {
         };
         if matches!(
             value.ty,
-            Ty::SpawnFuture(_) | Ty::RequestFuture(_) | Ty::DoneFuture
+            Ty::SpawnFuture(_) | Ty::RequestFuture(_) | Ty::DoneFuture | Ty::TaskFuture(_)
         ) {
             return self.generic_await(value);
         }

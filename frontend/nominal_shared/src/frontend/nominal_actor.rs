@@ -188,6 +188,138 @@ impl Checker<'_> {
             _ => Err(error("unknown actor capability method")),
         }
     }
+    pub(super) fn generic_task(
+        &mut self,
+        scope: &Scope,
+        ty: &TypeSyntax,
+        body: &[Stmt],
+    ) -> Result<TypedValue, String> {
+        if !self.can_suspend() || self.state_guard.is_some() {
+            return Err(error("task admission requires suspendable owner scope"));
+        }
+        let result = self.declarations.resolve_type(self.signature.unit, ty)?;
+        let shape = self.declarations.actor_value_shape(result)?;
+        let signature = Signature {
+            name: "$task".into(),
+            unit: self.signature.unit,
+            owner: None,
+            constructor: None,
+            public: false,
+            routine: false,
+            suspends: true,
+            actor: None,
+            params: vec![],
+            result,
+            body: vec![],
+        };
+        let mut task_scope = scope
+            .iter()
+            .filter(|(_, binding)| {
+                !binding.moved
+                    && matches!(binding.ty, Ty::Int | Ty::Bool | Ty::Text | Ty::ActorRef(_))
+            })
+            .map(|(name, binding)| {
+                let mut binding = binding.clone();
+                binding.flavor = BindingFlavor::Read;
+                binding.loan_root = None;
+                (name.clone(), binding)
+            })
+            .collect::<Scope>();
+        let mut inner = Checker {
+            declarations: self.declarations,
+            signature: &signature,
+            locals: self.locals,
+            local_types: self.local_types.clone(),
+            uses_text: false,
+            uses_arrays: false,
+            uses_stdout: false,
+            uses_process: false,
+            uses_http: false,
+            uses_cli: true,
+            tail_initial_reads: 0,
+            tasks: Vec::new(),
+            task_base: self.task_base + self.tasks.len(),
+            capture_limit: Some(self.locals),
+            external_reads: HashSet::new(),
+            uses_pop: false,
+            uses_codepoints: false,
+            uses_array_set: false,
+            serve_callbacks: HashSet::new(),
+            claimed_http: false,
+            state_guard: None,
+            actor_member_stack: vec![],
+            member_effects: None,
+            member_suspends: None,
+            loop_depth: 0,
+            temporary_loans: HashSet::new(),
+            temporary_exclusive: HashSet::new(),
+        };
+        let (mut instructions, returned) = inner.statements(&mut task_scope, body)?;
+        if !returned {
+            if result != Ty::Void {
+                return Err(error("task has no return on all paths"));
+            }
+            instructions.push(Instruction::Return(None));
+        }
+        if inner.uses_http || !inner.serve_callbacks.is_empty() {
+            return Err(error("task HTTP host profile unavailable"));
+        }
+        let mut indexes = inner.external_reads.into_iter().collect::<Vec<_>>();
+        indexes.sort_unstable();
+        if indexes.len() > 64 {
+            return Err(error("task capture limit"));
+        }
+        let captures = indexes
+            .iter()
+            .map(|index| (*index, self.local_types[*index]))
+            .collect::<Vec<_>>();
+        let mut actor_mask = 0u64;
+        let mut text_mask = 0u64;
+        for (bit, (index, ty)) in captures.iter().enumerate() {
+            if matches!(ty, Ty::ActorRef(_)) {
+                actor_mask |= 1 << bit;
+            } else if *ty == Ty::Text {
+                text_mask |= 1 << bit;
+            }
+            if self.capture_limit.is_some_and(|limit| *index < limit) {
+                self.external_reads.insert(*index);
+            }
+        }
+        self.uses_text |= inner.uses_text;
+        self.uses_arrays |= inner.uses_arrays;
+        self.uses_stdout |= inner.uses_stdout;
+        self.uses_process |= inner.uses_process;
+        self.uses_cli = true;
+        self.uses_pop |= inner.uses_pop;
+        self.uses_codepoints |= inner.uses_codepoints;
+        self.uses_array_set |= inner.uses_array_set;
+        self.tasks.extend(inner.tasks);
+        let index = self.task_base + self.tasks.len();
+        let function = Function {
+            routine: false,
+            suspends: true,
+            actor: None,
+            result,
+            parameters: 0,
+            locals: inner.locals,
+            local_types: inner.local_types,
+            body: instructions,
+        };
+        self.tasks.push(TaskSignature { function, captures });
+        let Ty::Future(payload) = self.declarations.future_type(result) else {
+            unreachable!()
+        };
+        Ok(TypedValue::owned(
+            Ty::TaskFuture(payload),
+            Value::TaskSpawn(
+                index,
+                shape,
+                actor_mask,
+                text_mask,
+                indexes.into_iter().map(Value::Local).collect(),
+            ),
+        ))
+    }
     pub(super) fn generic_await(&mut self, value: TypedValue) -> Result<TypedValue, String> {
         if value.access != Access::Own {
             return Err(error("await requires owned actor future"));
@@ -201,6 +333,10 @@ impl Checker<'_> {
                 CliOp::ActorAwaitRequest(Declarations::sum_schema(Ty::Result(result)).unwrap()),
             ),
             Ty::DoneFuture => (Ty::Void, CliOp::ActorAwaitDone),
+            Ty::TaskFuture(payload) => (
+                self.declarations.future_types.borrow()[payload],
+                CliOp::TaskAwait,
+            ),
             _ => return Err(error("actor future type")),
         };
         self.uses_cli = true;

@@ -49,6 +49,7 @@ pub enum CliOp {
     ActorStageReply(i64),
     ActorStop,
     ActorAwaitDone,
+    TaskAwait,
 }
 impl Ty {
     pub(super) fn cli_receiver(self) -> bool {

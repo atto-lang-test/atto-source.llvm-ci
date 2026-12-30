@@ -204,6 +204,7 @@ enum Expr {
     StateGuard(bool, String, Vec<Stmt>, Option<Box<Expr>>),
     Sleep(i64),
     Spawn(TypeSyntax, Vec<Expr>),
+    Task(TypeSyntax, Vec<Stmt>),
     List(Vec<Expr>),
     SelectPlan(Box<Expr>),
     SelectStatic(TypeSyntax, Vec<(Expr, String, Expr)>),
@@ -568,6 +569,14 @@ impl Parser {
             let result = self.expr(0, depth + 1)?;
             self.need(")")?;
             result
+        } else if self.eat("task") {
+            self.need("<")?;
+            let result = self.ty(0)?;
+            self.need(">")?;
+            self.need("{")?;
+            let body = self.statements(&["}"], depth + 1)?;
+            self.need("}")?;
+            Expr::Task(result, body)
         } else if self.eat("spawn") {
             let actor = self.ty(0)?;
             Expr::Spawn(actor, self.arguments(depth + 1)?)
@@ -1417,6 +1426,7 @@ pub enum Ty {
     SpawnFuture(usize),
     RequestFuture(usize),
     DoneFuture,
+    TaskFuture(usize),
     RequestError,
     ReplyError,
 }
@@ -1448,6 +1458,7 @@ impl Ty {
                 | Self::SpawnFuture(_)
                 | Self::RequestFuture(_)
                 | Self::DoneFuture
+                | Self::TaskFuture(_)
                 | Self::RequestError
                 | Self::ReplyError
         )
@@ -1535,6 +1546,7 @@ pub enum Value {
     Http(HttpOp, Vec<Value>),
     Cli(CliOp, Vec<Value>),
     CliStaticSelect(i64, i64, Vec<Value>, Vec<(usize, Value)>),
+    TaskSpawn(usize, ActorValueShape, u64, u64, Vec<Value>),
     HttpServe(usize, Box<Value>, Box<Value>, Box<Value>),
     Await(Ty, Box<Value>),
     StateGuard(Vec<Instruction>, Box<Value>),
@@ -1571,6 +1583,10 @@ pub struct Function {
     pub local_types: Vec<Ty>,
     pub body: Vec<Instruction>,
 }
+pub struct TaskSignature {
+    pub function: Function,
+    pub captures: Vec<(usize, Ty)>,
+}
 pub struct Program {
     pub functions: Vec<Function>,
     pub entry: usize,
@@ -1585,6 +1601,7 @@ pub struct Program {
     pub uses_codepoints: bool,
     pub uses_array_set: bool,
     pub actors: Vec<ActorSignature>,
+    pub tasks: Vec<TaskSignature>,
     pub serve_callbacks: Vec<usize>,
 }
 struct TypedValue {
@@ -1995,6 +2012,7 @@ impl Declarations {
                         | Ty::SpawnFuture(_)
                         | Ty::RequestFuture(_)
                         | Ty::DoneFuture
+                        | Ty::TaskFuture(_)
                         | Ty::RequestError
                         | Ty::ReplyError => false,
                     }
@@ -2514,6 +2532,10 @@ struct Checker<'a> {
     uses_http: bool,
     uses_cli: bool,
     tail_initial_reads: usize,
+    tasks: Vec<TaskSignature>,
+    task_base: usize,
+    capture_limit: Option<usize>,
+    external_reads: HashSet<usize>,
     uses_pop: bool,
     uses_codepoints: bool,
     uses_array_set: bool,
@@ -2933,6 +2955,7 @@ impl Checker<'_> {
             Expr::Bool(n) => TypedValue::plain(Ty::Bool, Value::Int(i64::from(*n))),
             Expr::Text(s) => TypedValue::plain(Ty::Text, Value::Text(s.clone())),
             Expr::Spawn(actor, args) => return self.generic_spawn(scope, actor, args),
+            Expr::Task(ty, body) => return self.generic_task(scope, ty, body),
             Expr::List(_) => return Err(error("contextual descriptor list required")),
             Expr::SelectPlan(plan) => return self.cli_select_plan(scope, plan),
             Expr::SelectStatic(ty, arms) => return self.cli_select_static(scope, ty, arms),
@@ -2941,6 +2964,9 @@ impl Checker<'_> {
                     return Err(error("None requires contextual Option type"));
                 }
                 let local = Self::local(scope, name)?;
+                if self.capture_limit.is_some_and(|limit| local.index < limit) {
+                    self.external_reads.insert(local.index);
+                }
                 let mut value = TypedValue::borrowed(local.ty, Value::Local(local.index));
                 if local.ty.owner() {
                     let root = local.loan_root.unwrap_or(local.index);
@@ -4502,6 +4528,7 @@ fn checked(
     let mut uses_process = false;
     let mut uses_http = false;
     let mut uses_cli = false;
+    let mut tasks = Vec::new();
     let mut uses_pop = false;
     let mut uses_codepoints = false;
     let mut uses_array_set = false;
@@ -4519,6 +4546,10 @@ fn checked(
             uses_http: false,
             uses_cli: false,
             tail_initial_reads: 0,
+            tasks: Vec::new(),
+            task_base: tasks.len(),
+            capture_limit: None,
+            external_reads: HashSet::new(),
             uses_pop: false,
             uses_codepoints: false,
             uses_array_set: false,
@@ -4591,6 +4622,7 @@ fn checked(
         uses_process |= checker.uses_process;
         uses_http |= checker.uses_http;
         uses_cli |= checker.uses_cli;
+        tasks.extend(checker.tasks);
         uses_pop |= checker.uses_pop;
         uses_codepoints |= checker.uses_codepoints;
         uses_array_set |= checker.uses_array_set;
@@ -4610,6 +4642,7 @@ fn checked(
         uses_codepoints,
         uses_array_set,
         actors: declarations.actors,
+        tasks,
         serve_callbacks: {
             let mut callbacks: Vec<_> = serve_callbacks.into_iter().collect();
             callbacks.sort_unstable();
