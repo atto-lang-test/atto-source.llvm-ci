@@ -43,7 +43,7 @@ function run(command,args) {
 }
 const results=[];
 function attempt(id,source,fn){
-  const src=join(dir,id+'.ores');
+  const src=join(dir,id+'.atto');
   writeFileSync(src,source);
   const source_sha256=digest(source);
   try{results.push({id,source_sha256,...fn(src),status:'pass'});}
@@ -67,7 +67,7 @@ try {
       +'if result == '+value+' { if p.first == '+trace+' { return 42; } return 2; } return 1; }';
     attempt(id+'-'+p,source,src=>{
       if(expr){
-        const bad=src+'.bad.ores';
+        const bad=src+'.bad.atto';
         writeFileSync(bad,source.replace(body,original));
         const denied=run(compiler,['--tree-shake',bad]);
         assert.equal(denied.status,1);
