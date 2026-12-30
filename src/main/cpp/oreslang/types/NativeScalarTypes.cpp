@@ -8,7 +8,7 @@
 
 namespace oreslang {
 namespace {
-enum class Kind { Int, Bool, String, Class, Array, Sum, Void };
+enum class Kind { Int, Bool, String, Class, Array, Sum, Void, NativeBoxI64 };
 struct Type {
     Kind kind = Kind::Int;
     std::string name;
@@ -39,6 +39,11 @@ Type result_type(const Function& fn) {
         ? scalar(fn.return_type) : Type{Kind::Class, fn.return_class};
 }
 Type local_type(const LocalBinding& local) {
+    if (local.native_box_i64) {
+        if (!local.heap_owned || !local.initializer || local.assignable)
+            throw std::runtime_error("malformed affine Box<int> local");
+        return {Kind::NativeBoxI64, {}};
+    }
     if (!local.sum_type.empty()) return {Kind::Sum, local.sum_type};
     if (local.int_array && local.array_element_type != ScalarType::I64 &&
             local.array_element_type != ScalarType::String)
@@ -86,6 +91,12 @@ void validate_native_scalar_types(const Program& program) {
         const auto evaluate = [&]() -> Type {
         using E = Expression::Kind;
         switch (e.kind) {
+            case E::ClosedRecur:
+                if (!program.actors.empty() || !program.classes.empty() ||
+                    !program.cooperative_loops.empty() || !program.generators.empty() ||
+                    !valid_closed_recur(e))
+                    fail(e.offset, "E_VALUE_LOOP_PROFILE: closed recur requires standalone scalar code");
+                return scalar(false);
             case E::SumConstruct: {
                 const auto& type = native_sum(program, e.sum_type);
                 const bool option = type.kind == NativeSumType::Kind::Option;
@@ -121,16 +132,55 @@ void validate_native_scalar_types(const Program& program) {
                 }
                 return {Kind::Void, {}};
             }
-            case E::Variable: return locals.at(e.name);
+            case E::Variable: {
+                const auto it = locals.find(e.name);
+                if (it == locals.end()) fail(e.offset, "unbound scalar or Box name");
+                if (e.native_box_read) {
+                    if (it->second.kind != Kind::NativeBoxI64)
+                        fail(e.offset, "Box<int>.get() requires compiler-owned Box");
+                    return scalar(false);
+                }
+                if (it->second.kind == Kind::NativeBoxI64)
+                    fail(e.offset, "ATTO_BOX_MAIN_V1_REJECT: Box<int> cannot escape as a scalar");
+                return it->second;
+            }
             case E::Field: return field_type(expression(*e.left, locals), e.name, e.offset);
             case E::Copy: case E::Take: case E::Share: case E::Borrow: case E::BorrowMut:
                 return expression(*e.left, locals);
+            case E::DeepCopy: {
+                const auto operand = expression(*e.left, locals);
+                if (operand.kind != Kind::Int && operand.kind != Kind::Bool)
+                    fail(e.offset, "E_COPY_GRAPH_UNPROVEN: copy!! requires an int or bool value");
+                return operand;
+            }
+            case E::CheckedI32:
+                require(expression(*e.left, locals), scalar(false), e.offset, "checked i32 requires int");
+                return scalar(false);
+            case E::CheckRefinement:
+                if (!e.left || e.right || e.arguments.size() != 2 || !e.arguments[0] || !e.arguments[1] ||
+                        e.arguments[0]->kind != E::Integer || e.arguments[1]->kind != E::Integer ||
+                        e.arguments[0]->integer > e.arguments[1]->integer)
+                    fail(e.offset, "invalid internal refinement bounds");
+                require(expression(*e.left, locals), scalar(false), e.offset, "checked refinement requires int");
+                return scalar(false);
+            case E::Abs:
+                if (!e.left) fail(e.offset, "abs requires an operand");
+                require(expression(*e.left, locals), scalar(false), e.offset, "abs requires int");
+                return scalar(false);
             case E::Negate:
                 require(expression(*e.left, locals), scalar(false), e.offset, "unary - requires int");
                 return scalar(false);
             case E::LogicalNot:
                 require(expression(*e.left, locals), scalar(true), e.offset, "! requires bool");
                 return scalar(true);
+            case E::Cast: {
+                // Java-parity checked scalar identity cast: a static proof that the
+                // operand already has the target type, never a conversion or bitcast.
+                const Type target = scalar(e.cast_target);
+                require(expression(*e.left, locals), target, e.offset,
+                        "checked identity cast requires an operand of the target type");
+                return target;
+            }
             case E::Equal: case E::NotEqual: {
                 auto left = expression(*e.left, locals), right = expression(*e.right, locals);
                 if (!(left == right) || (left.kind != Kind::Int && left.kind != Kind::Bool && left.kind != Kind::String)) fail(e.offset, "equality operand types");
@@ -160,7 +210,17 @@ void validate_native_scalar_types(const Program& program) {
                 if (left.kind != Kind::Int && left.kind != Kind::String) fail(e.offset, "addition requires int or string");
                 return left;
             }
-            case E::Subtract: case E::Multiply: case E::Remainder: case E::Modulo: case E::BitXor:
+            case E::BitXor: {
+                // atto-spec ch.16 (owner decision 2026-11-20): ^^ is integer
+                // XOR only; Boolean XOR is the explicit Xor(bool, bool) call.
+                const auto left = expression(*e.left, locals), right = expression(*e.right, locals);
+                if (left.kind == Kind::Bool || right.kind == Kind::Bool)
+                    fail(e.offset, "boolean '^^' operator is not allowed: '^^' is integer XOR; use Xor(bool, bool)");
+                require(left, scalar(false), e.offset, "arithmetic requires int");
+                require(right, scalar(false), e.offset, "arithmetic requires int");
+                return scalar(false);
+            }
+            case E::Subtract: case E::Multiply: case E::Divide: case E::DivideQuantity: case E::Remainder: case E::Modulo: case E::BitAnd: case E::BitOr:
             case E::ShiftLeft: case E::ShiftRight: case E::ShiftUnsignedRight:
                 require(expression(*e.left, locals), scalar(false), e.offset, "arithmetic requires int");
                 require(expression(*e.right, locals), scalar(false), e.offset, "arithmetic requires int");
@@ -289,7 +349,10 @@ void validate_native_scalar_types(const Program& program) {
             if (binding.initializer) {
                 const bool discarded_effect = binding.name.rfind("$effect", 0) == 0 &&
                     binding.initializer->kind == Expression::Kind::Console;
-                require(expression(*binding.initializer, locals), discarded_effect ? Type{Kind::Void, {}} : local_type(binding), binding.offset, "local initializer type");
+                require(expression(*binding.initializer, locals), binding.native_box_i64
+                        ? scalar(false)
+                        : discarded_effect ? Type{Kind::Void, {}} : local_type(binding),
+                        binding.offset, "local initializer type");
             }
             for (std::size_t i = 0; i < binding.constructor_arguments.size(); ++i) {
                 const auto& cls = *classes.at(binding.class_name);
@@ -332,7 +395,18 @@ void validate_native_scalar_types(const Program& program) {
                     statements(item.then_statements, body);
                 } else if (item.kind == Statement::Kind::ScopedLocal) {
                     const auto& binding = *item.branch_local;
-                    if (!binding.class_name.empty()) (void)immutable_record(binding.class_name);
+                    if (binding.explicit_factory_take) {
+                        const bool root = std::any_of(fn.statements.begin(), fn.statements.end(),
+                            [&](const Statement& statement) { return &statement == &item; });
+                        if (!root || fn.name != "main" || !fn.parameters.empty() ||
+                                fn.returns_void || fn.return_type != ScalarType::I64 ||
+                                !fn.return_class.empty() || !binding.owner_mutable ||
+                                binding.assignable || !binding.record_view ||
+                                !owns_arrays(binding.class_name) ||
+                                !layouts.at(binding.class_name).subobjects.empty() ||
+                                !binding.initializer || binding.initializer->kind != Expression::Kind::Call)
+                            fail(binding.offset, "E_ORDERED_OWNER_PROFILE: requires exact flat root factory result");
+                    } else if (!binding.class_name.empty()) (void)immutable_record(binding.class_name);
                     if (!binding.array_record_class.empty()) (void)immutable_record(binding.array_record_class);
                     if (binding.initializer) require(expression(*binding.initializer, scope), local_type(binding), binding.offset, "branch local initializer");
                     scope.emplace(binding.name, local_type(binding));

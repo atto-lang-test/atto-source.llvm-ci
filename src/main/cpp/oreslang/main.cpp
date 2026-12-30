@@ -1,12 +1,30 @@
+#include "oreslang/frontend/NativeDependencyV1.hpp"
+#include "oreslang/frontend/ClosedMetadataScalarV1.hpp"
 #include "oreslang/backend/LlvmCodegen.hpp"
+#include "oreslang/backend/CheckedI32Source.hpp"
+#include "oreslang/backend/TypedOverflowRecoveryV1.hpp"
+#include "oreslang/frontend/AttoIndexDeclarationsV1.hpp"
+#include "oreslang/frontend/AttoToolHooksCapabilitiesV1.hpp"
+#include "oreslang/frontend/ScalarIdentityWrapperV1.hpp"
+#include "oreslang/backend/GradualArrayBoundsV1.hpp"
+#include "oreslang/backend/CountedReadyGuest.hpp"
+#include "oreslang/backend/ScalarChannelGuest.hpp"
+#include "oreslang/backend/DurableCounterV1Guest.hpp"
+#include "oreslang/backend/DurableScalarV1Guest.hpp"
+#include "oreslang/backend/ProtocolActorCodegen.hpp"
 #include "oreslang/backend/NativeSourceLogPathsV1.hpp"
+#include "oreslang/backend/AttoActorStateManifestV1.hpp"
 #include "oreslang/backend/ActorRegionV1Guest.hpp"
 #include "oreslang/backend/ActorRegionV2Guest.hpp"
 #include "oreslang/backend/GpuG1AttoSaxpySource.hpp"
 #include "oreslang/frontend/Parser.hpp"
+#include "oreslang/frontend/NamedRecursiveScalarSource.hpp"
+#include "oreslang/frontend/StaticFfiI64Aot.hpp"
 #include "oreslang/types/InvertedProductionSourceMir.hpp"
+#include "oreslang/types/InvertedOwnerAbiLlvmI64.hpp"
 #include "oreslang/frontend/SourceInput.hpp"
 #include "oreslang/frontend/ActorSourceSetAdmission.hpp"
+#include "oreslang/frontend/ActorDeclaredHeaderAdmission.hpp"
 #include "oreslang/frontend/CallableSelector.hpp"
 #include "oreslang/frontend/ModuleLoader.hpp"
 #include "oreslang/frontend/LibraryProfile.hpp"
@@ -24,9 +42,14 @@
 #include <filesystem>
 #include <functional>
 #include <iostream>
+#include <sstream>
 #include <unordered_map>
+#include <map>
+#include <set>
+#include <utility>
 #include <unordered_set>
 #include <vector>
+#include <utility>
 #include <iterator>
 #include <stdexcept>
 #include <string>
@@ -81,14 +104,11 @@ static std::vector<std::string> tree_shake_function_calls(
     return facts.calls;
 }
 
-static void require_function_only_tree_shake_surface(
+static void require_supported_tree_shake_surface(
         const oreslang::Program& program) {
     if (!program.actors.empty())
         throw std::runtime_error(
             "tree shaking currently rejects actor declarations until actor roots are modeled");
-    if (!program.classes.empty())
-        throw std::runtime_error(
-            "tree shaking currently rejects class declarations until class initializer roots are modeled");
     if (!program.cooperative_loops.empty())
         throw std::runtime_error(
             "tree shaking currently rejects cooperative loop declarations until continuation ABI roots are modeled");
@@ -168,6 +188,15 @@ static void tree_shake_functions(oreslang::Program& program, const std::vector<s
         throw std::runtime_error(
             "tree shaking requires an explicit root, main, or at least one pub function");
 
+    // Phase-0 has no class-initializer dependency edges. Never prune a
+    // function that may be invoked from a constructor or a field initializer.
+    // Class programs therefore admit the opt-in flag with *identity*
+    // retention: all declarations and overload ABI names remain unchanged.
+    // Roots were validated above and full-program target/codegen admission
+    // happens before this function. Semantic class pruning must wait for the
+    // independently verified Phase-2 reachability graph.
+    if (!program.classes.empty()) return;
+
     std::size_t scanned_edges = 0;
     for (std::size_t cursor = 0; cursor < pending.size(); ++cursor) {
         const auto definition = definitions.find(pending[cursor]);
@@ -199,6 +228,219 @@ static void tree_shake_functions(oreslang::Program& program, const std::vector<s
 
 
 
+
+// Compiler-owned, source-admitted effect hints, v0. This intentionally reuses
+// the native AST and the existing complete direct-facts walker; it never
+// invokes LLVM code generation, guest execution or the hard-RT admission mode.
+// Only a closed, nonrecursive, statically resolved subset can be "known".
+// Unknown/partial source surfaces return INCONCLUSIVE (2), never a false PASS.
+static int print_native_analysis_v0(const oreslang::Program& ast) {
+    using oreslang::FunctionEffects;
+    using oreslang::FunctionEffect;
+    using oreslang::realtime_detail::function_key;
+    struct Row {
+        FunctionEffects direct{};
+        std::vector<std::string> calls;
+        bool unknown = false;
+    };
+    // The shared direct-facts walker is broader than its complete
+    // exceptional-effect proof: checked arithmetic, deferred cleanup and
+    // mutable locals can fail in ways its RT effect bits do not describe.
+    // Only literal/variable/direct-call scalar expressions are complete in v0.
+    // Use a bounded iterative walk: adversarial call-argument nesting must
+    // not exhaust the host stack while a source file is being analyzed.
+    const auto scalar_proven = [](const oreslang::Expression* expr) -> bool {
+        if (!expr) return true;
+        using ExprNode = std::pair<const oreslang::Expression*, std::size_t>;
+        std::vector<ExprNode> pending{{expr, 1}};
+        std::size_t visited = 0;
+        while (!pending.empty()) {
+            if (++visited > 4096 || pending.size() > 4096) return false;
+            const auto [next, depth] = pending.back();
+            pending.pop_back();
+            // The subsequent real-time fact walker is recursive. Budget the
+            // actual expression depth, not just the total number of nodes.
+            if (depth > oreslang::realtime_detail::kMaxRealtimeCallDepth)
+                return false;
+            switch (next->kind) {
+                case oreslang::Expression::Kind::Integer:
+                case oreslang::Expression::Kind::Boolean:
+                case oreslang::Expression::Kind::Variable:
+                    break;
+                case oreslang::Expression::Kind::Call:
+                    if (next->type_arguments_present || !next->type_arguments.empty())
+                        return false;
+                    // Name/arity alone does not prove reordered/named binding.
+                    // Wait for the shared resolved-call identity contract.
+                    if (std::any_of(next->argument_names.begin(),
+                            next->argument_names.end(),
+                            [](const std::string& name) { return !name.empty(); }))
+                        return false;
+                    for (const auto& argument : next->arguments) {
+                        if (!argument) return false;
+                        pending.emplace_back(argument.get(), depth + 1);
+                    }
+                    break;
+                default:
+                    return false;
+            }
+        }
+        return true;
+    };
+    const auto function_proven = [&](const oreslang::Function& fn) -> bool {
+        if (fn.has_declared_effects || fn.scalar_while ||
+            !fn.locals.empty() || !fn.early_returns.empty() ||
+            !fn.actor_spawns.empty() || !fn.actor_sends.empty() ||
+            !fn.actor_stops.empty() || !fn.actor_actions.empty() ||
+            !fn.actor_field_writes.empty() || fn.caught_throw_value ||
+            !fn.caught_throw_defers.empty() ||
+            !fn.return_class.empty() || !fn.return_sum.empty() ||
+            !fn.source_tasks.empty() || !fn.future_pipelines.empty() ||
+            fn.async_source_i64 || !fn.ready_await_actor.empty() ||
+            !fn.done_await_actor.empty() || !fn.ready_future_name.empty() ||
+            !fn.ready_future_actor.empty() ||
+            fn.ready_await_form != oreslang::NativeAwaitForm::None)
+            return false;
+        for (const auto& param : fn.parameters)
+            if (!param.class_name.empty() || !param.sum_type.empty() ||
+                !param.generic_type.empty() ||
+                param.scalar_type == oreslang::ScalarType::String ||
+                param.mode != oreslang::Parameter::Mode::Value) return false;
+        for (const auto& statement : fn.statements) {
+            if (statement.kind != oreslang::Statement::Kind::Return ||
+                !scalar_proven( statement.expression.get()))
+                return false;
+        }
+        return scalar_proven( fn.result.get());
+    };
+    // The public report escapes controls/non-ASCII and caps identities at
+    // 256 bytes. An unrepresentable identity cannot receive a positive
+    // certificate: otherwise two distinct names could print the same key.
+    const auto reportable_id = [](std::string_view key) {
+        if (key.empty() || key.size() > 256) return false;
+        return std::all_of(key.begin(), key.end(), [](unsigned char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (c >= '0' && c <= '9') || c == '_' || c == '/';
+        });
+    };
+    std::map<std::string, Row> rows;
+    const bool unknown_source_surface =
+        !ast.module.empty() || !ast.namespace_name.empty() ||
+        !ast.sum_types.empty() || !ast.type_only_declarations.empty() ||
+        !ast.imports.empty() || !ast.actors.empty() || !ast.classes.empty() ||
+        !ast.cooperative_loops.empty() || !ast.generators.empty() ||
+        !ast.contracts.empty() || !ast.conforms.empty();
+    if (ast.functions.size() > oreslang::realtime_detail::kMaxRealtimeFunctions) {
+        std::cout << "ORES-ANALYZE-V0\tstatus=inconclusive\treason=function-budget\n" << std::flush;
+        std::cerr << "oreslang-llvmc: analysis v0 inconclusive; function budget exceeded\n";
+        return 2;
+    }
+    std::size_t edges = 0;
+    for (const auto& fn : ast.functions) {
+        const auto key = function_key(fn.name, fn.parameters.size());
+        if (rows.count(key)) {
+            std::cout << "ORES-ANALYZE-V0\tstatus=inconclusive\treason=ambiguous-callable\n" << std::flush;
+            std::cerr << "oreslang-llvmc: analysis v0 inconclusive; ambiguous callable identity\n";
+            return 2;
+        }
+        // Check the narrow, bounded syntax before invoking direct_facts:
+        // the RT collector recursively walks nested expression children.
+        // Unproven source must not exhaust the compiler's host stack merely
+        // to produce an advisory result; its effect row stays inconclusive.
+        const bool structural_proof = function_proven(fn);
+        Row row;
+        row.unknown = unknown_source_surface || !reportable_id(key) ||
+            !structural_proof || fn.native_internal ||
+            (fn.has_declared_effects && !fn.declared_effects.valid());
+        if (structural_proof) {
+            const auto remaining =
+                oreslang::realtime_detail::kMaxRealtimeCallEdges - edges;
+            const auto facts =
+                oreslang::realtime_detail::direct_facts(fn, remaining, &ast);
+            if (facts.call_budget_exceeded) {
+                std::cout << "ORES-ANALYZE-V0\tstatus=inconclusive\treason=call-graph-budget\n" << std::flush;
+                std::cerr << "oreslang-llvmc: analysis v0 inconclusive; call graph budget exceeded\n";
+                return 2;
+            }
+            edges += facts.calls.size();
+            row.direct = facts.effects;
+            row.calls = facts.calls;
+            row.unknown = row.unknown || !facts.effects.valid() ||
+                !facts.bounded_calls || !facts.bounded_cleanup ||
+                facts.unsupported_runtime;
+        }
+        rows.emplace(key, std::move(row));
+    }
+    struct Result { FunctionEffects effects{}; bool unknown = false; };
+    std::map<std::string, Result> resolved;
+    std::set<std::string> active;
+    std::function<Result(const std::string&)> visit =
+        [&](const std::string& key) -> Result {
+            if (const auto found = resolved.find(key); found != resolved.end())
+                return found->second;
+            // Refuse an unbounded DFS on attacker-controlled native call graphs.
+            // A deep acyclic call chain is still unknown, not a proven effect-free graph.
+            if (active.size() >= oreslang::realtime_detail::kMaxRealtimeCallDepth)
+                return {{}, true};
+            if (!active.insert(key).second)
+                return {{}, true}; // cycle: never infer pure from recursion
+            const auto row = rows.find(key);
+            if (row == rows.end()) {
+                active.erase(key);
+                return {{}, true}; // unresolved/external call
+            }
+            Result result{row->second.direct, row->second.unknown};
+            for (const auto& callee : row->second.calls) {
+                const auto child = visit(callee);
+                result.effects = result.effects.united(child.effects);
+                result.unknown |= child.unknown;
+            }
+            active.erase(key);
+            if (!result.effects.valid()) result.unknown = true;
+            resolved.emplace(key, result);
+            return result;
+        };
+    const std::pair<std::string_view, FunctionEffect> effect_names[] = {
+        {"state.read", FunctionEffect::StateRead},
+        {"state.write", FunctionEffect::StateWrite},
+        {"suspend", FunctionEffect::Suspend},
+        {"io", FunctionEffect::Io},
+        {"alloc", FunctionEffect::Alloc},
+        {"block", FunctionEffect::Block},
+        {"ffi", FunctionEffect::Ffi},
+        {"throw", FunctionEffect::Throw},
+        {"raise", FunctionEffect::Raise},
+        {"panic", FunctionEffect::Panic}
+    };
+    bool any_unknown = false;
+    for (const auto& [key, row] : rows) {
+        (void)row;
+        const auto result = visit(key);
+        any_unknown |= result.unknown;
+        std::cout << "ORES-ANALYZE-V0\t";
+        print_safe_diagnostic(std::cout, key, 256);
+        std::cout << "\tstatus=" << (result.unknown ? "inconclusive" : "known")
+                  << "\tknown_effects=";
+        bool first = true;
+        for (const auto& entry : effect_names) {
+            if (!result.effects.has(entry.second)) continue;
+            if (!first) std::cout << ',';
+            std::cout << entry.first;
+            first = false;
+        }
+        if (first) std::cout << "none";
+        std::cout << '\n';
+    }
+    if (rows.empty()) {
+        std::cout << "ORES-ANALYZE-V0\tstatus=inconclusive\treason=no-callables\n";
+        any_unknown = true;
+    }
+    if (any_unknown)
+        std::cerr << "oreslang-llvmc: analysis v0 inconclusive; unsupported or unresolved effect closure\n";
+    std::cout.flush();
+    return any_unknown ? 2 : 0;
+}
+
 // This deliberately narrow strict AOT admission path proves *static scalar
 // call graph closure* before LLVM IR emission. It is not proof of actor heaps,
 // complete guest AOT, whole-program no-GC, WCET, or linker/FFI reachability.
@@ -208,7 +450,7 @@ static void require_sealed_scalar_aot_graph(const oreslang::Program& program,
                                              bool allow_class_fields = false) {
     using namespace oreslang;
     namespace detail = oreslang::realtime_detail;
-    if (!program.actors.empty() ||
+    if (program.native_continuation || !program.actors.empty() ||
         (!allow_class_fields && !program.classes.empty()) ||
         !program.generators.empty() || !program.cooperative_loops.empty() ||
         !program.imports.empty() || !program.contracts.empty() ||
@@ -531,6 +773,463 @@ static void require_actor_region_v1_aot_graph(const oreslang::Program& program) 
 }
 
 int main(int argc, char** argv) {
+    if (argc > 1 && (std::string_view(argv[1]) == "--native-dep-v1" ||
+                     std::string_view(argv[1]) == "--native-session-v1"))
+        return oreslang::native_dep_v1::run(argc, argv);
+    // Explicit local cross-compilation to one target. No execution or linking.
+    if (argc>1 && std::string_view(argv[1])=="--experimental-byval-ir-v1") {
+        try {
+            if (argc!=4 || std::string_view(argv[2])!="x86_64-unknown-linux-gnu" ||
+                std::filesystem::path(argv[3]).extension()!=".atto")
+                throw std::invalid_argument("usage: --experimental-byval-ir-v1 x86_64-unknown-linux-gnu source.atto");
+            constexpr std::size_t limit=16384;
+            const auto id=capture_source_identity(argv[3],limit,"byval input too large");
+            const auto source=read_regular_source(argv[3],limit,"byval input too large",nullptr,&id);
+            require_valid_source_utf8(source);
+            const auto ir=oreslang::emit_direct_pair_module(source);
+            std::cout<<ir;
+            std::cout.flush();
+            return std::cout?0:1;
+        } catch (const std::exception& e) {
+            print_safe_diagnostic(std::cerr,e.what(),512);
+            std::cerr<<'\n';
+            return 2;
+        }
+    }
+
+    // Local build tool only. The caller supplies trusted pins, never a guest.
+    if (argc>1 && std::string_view(argv[1])=="--experimental-scalar-link-v1") {
+        using namespace oreslang::package_interface;
+        const std::string mode=argc>2?argv[2]:"";
+        if (!((argc==8 && (mode=="header" || mode=="provider")) ||
+              (argc==10 && mode=="consumer"))) {
+            std::cerr<<"usage: --experimental-scalar-link-v1 header|provider|consumer DOMAIN RELEASE MODULE SOURCE_SHA256 SOURCE [INTERFACE_SHA256 INTERFACE]\n";
+            return 2;
+        }
+        try {
+            const std::string domain=argv[3], release=argv[4], module=argv[5];
+            if (!detail::package_instance(domain) || !detail::package_instance(release) ||
+                !detail::alias(module))
+                throw std::runtime_error("invalid scalar link identity");
+            auto read=[](const char* path,std::size_t limit) {
+                const auto id=capture_source_identity(path,limit,"scalar link input too large");
+                return read_regular_source(path,limit,"scalar link input too large",nullptr,&id);
+            };
+            const auto source=read(argv[7],65536);
+            require_valid_source_utf8(source);
+            using Bytes=std::vector<std::uint8_t>;
+            if (sha256(Bytes(source.begin(),source.end()))!=argv[6])
+                throw std::runtime_error("scalar link source digest mismatch");
+            if (source.find("// ores:")!=std::string::npos)
+                throw std::runtime_error("target directives unsupported");
+
+            DependencyPin pin{module,release,"atto-llvm-1","llvm-aot-v1","ownership-strict-v1",{}};
+            Bytes bytes;
+            std::string fn;
+            if (mode=="consumer") {
+                const auto file=read(argv[9],4096);
+                bytes.assign(file.begin(),file.end());
+                pin.namespaces.push_back({module,argv[8]});
+            } else {
+                const auto program=oreslang::parse_unresolved_program(source);
+                if (program.functions.size()!=1)
+                    throw std::runtime_error("expected one scalar function");
+                fn=program.functions.front().name;
+                // Project ORESI v1, then validate the complete provider before publishing.
+                bytes={'O','R','E','S','I',0,1};
+                auto field=[&](std::string_view value) {
+                    const auto n=static_cast<std::uint32_t>(value.size());
+                    for(int i=3;i>=0;--i) bytes.push_back(static_cast<std::uint8_t>(n>>(8*i)));
+                    bytes.insert(bytes.end(),value.begin(),value.end());
+                };
+                field(module); field(pin.compiler_version); field(pin.target_abi); field(pin.feature_policy);
+                bytes.insert(bytes.end(),{0,0,0,2});
+                field(module); bytes.push_back(0); field(module); field("");
+                field(module); bytes.push_back(1); field(fn); field("():int");
+                pin.namespaces.push_back({module,sha256(bytes)});
+            }
+            const auto proof=admit(pin,{{module,bytes}});
+            const auto& entries=proof.namespace_exports(module);
+            if (entries.size()!=2 || entries[0].kind!=0 || entries[0].module!=module ||
+                entries[0].name!=module || !entries[0].signature.empty() ||
+                entries[1].kind!=1 || entries[1].module!=module || entries[1].signature!="():int" ||
+                !detail::alias(entries[1].name) || entries[1].name=="main")
+                throw std::runtime_error("unexpected scalar interface");
+            const ScalarLogicalSlotPin slot{domain,module,release,pin.compiler_version,pin.feature_policy};
+            const oreslang::VerifiedScalarNamespaceBinding binding{proof,slot,module};
+            const auto ir=mode=="consumer"
+                ? oreslang::emit_verified_scalar_namespace_consumer(source,{binding})
+                : oreslang::emit_verified_scalar_namespace_provider(source,argv[6],binding,module,fn);
+            std::cout.exceptions(std::ios::badbit|std::ios::failbit);
+            if (mode=="header")
+                std::cout.write(reinterpret_cast<const char*>(bytes.data()),bytes.size());
+            else std::cout<<ir;
+            std::cout.flush();
+            return 0;
+        } catch (const std::exception& e) {
+            print_safe_diagnostic(std::cerr,e.what(),512);
+            std::cerr<<'\n';
+            return 1;
+        }
+    }
+    if (argc > 1 && std::string_view(argv[1])=="--experimental-scalar-wrapper-elision-v1") {
+        if(argc!=3 || argv[2][0]=='-') { std::cerr<<"usage: --experimental-scalar-wrapper-elision-v1 SOURCE\n"; return 2; }
+        try {
+            constexpr std::size_t limit=65536;
+            const auto expected=capture_source_identity(argv[2],limit,"wrapper source exceeds limit");
+            const auto source=read_regular_source(argv[2],limit,"wrapper source exceeds limit",nullptr,&expected);
+            require_valid_source_utf8(source);
+            if(source.find("// ores:")!=std::string::npos) throw std::runtime_error("target directives unsupported");
+            auto program=oreslang::parse_program(source);
+            (void)oreslang::emit_verified_llvm_ir(program);
+            const auto count=oreslang::scalar_identity_wrapper_v1::elide(program,source);
+            const auto ir=oreslang::emit_verified_llvm_ir(program);
+            std::cout.exceptions(std::ios::badbit|std::ios::failbit);
+            std::cout<<ir; std::cout.flush();
+            std::cerr<<"SCALAR_WRAPPER_ELISION_V1 count="<<count<<"\n";
+            return 0;
+        } catch(const std::exception&) {
+            std::cerr<<"E_WRAPPER_PROFILE\n"; return 1;
+        }
+    }
+    if(argc>1 && std::string_view(argv[1])=="--experimental-metadata-scalar-v1"){
+        if(argc!=3 || argv[2][0]=='-'){std::cerr<<"E_METADATA_CLOSED\n";return 2;}
+        try{
+            const auto expected=capture_source_identity(argv[2],4096,"metadata source exceeds limit");
+            const auto source=read_regular_source(argv[2],4096,"metadata source exceeds limit",nullptr,&expected);
+            require_valid_source_utf8(source);
+            const auto ordinary=atto::metadata_scalar_v1::lower(source,false);
+            const auto program=oreslang::parse_program(ordinary);
+            const auto ir=oreslang::emit_verified_llvm_ir(program);
+            std::cout.exceptions(std::ios::badbit|std::ios::failbit);
+            std::cout<<ir;std::cout.flush();return 0;
+        }catch(const std::exception&){std::cerr<<"E_METADATA_CLOSED\n";return 1;}
+    }
+
+    // Explicit isolated profile. No target flags, imports, effect receipts or
+    // ordinary source grammar changes. Publish IR only after full verification.
+    if (argc > 1 && (std::string_view(argv[1]) == "--experimental-checked-i32-v1" ||
+                     std::string_view(argv[1]) == "--experimental-static-checked-i32-v1" ||
+                     std::string_view(argv[1]) == "--experimental-static-checked-i32-scale-v1")) {
+        if (argc != 3 || argv[2][0] == '-') {
+            std::cerr << "usage: oreslang-llvmc --experimental-checked-i32-v1 SOURCE\n";
+            return 2;
+        }
+        try {
+            constexpr std::size_t limit = 65536;
+            const auto expected = capture_source_identity(argv[2], limit, "i32 source too large");
+            const auto source = read_regular_source(argv[2], limit, "i32 source too large", nullptr, &expected);
+            require_valid_source_utf8(source);
+            const bool strength_reduce = std::string_view(argv[1]) == "--experimental-static-checked-i32-scale-v1";
+            const auto ir = oreslang::checked_i32_source::compile(source,
+                strength_reduce || std::string_view(argv[1]) == "--experimental-static-checked-i32-v1",
+                strength_reduce);
+            std::cout.exceptions(std::ios::badbit | std::ios::failbit);
+            std::cout << ir; std::cout.flush(); return 0;
+        } catch (const std::exception& error) {
+            if (std::string_view(error.what()) == "E_CHECKED_I32_UNPROVEN")
+                std::cerr << "E_CHECKED_I32_UNPROVEN: arithmetic not proven safe\n";
+            else std::cerr << "E_CHECKED_I32_SOURCE: rejected source or unsupported profile\n";
+            return 1;
+        }
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "--verify-bounds-v1") {
+        if (argc != 5 || argv[3][0] == '-' ||
+                (std::string_view(argv[2]) != "report" && std::string_view(argv[2]) != "require")) {
+            std::cerr << "usage: oreslang-llvmc --verify-bounds-v1 report|require SOURCE CALLABLE\n";
+            return 2;
+        }
+        try {
+            constexpr std::size_t limit = 64u * 1024u;
+            const auto expected = capture_source_identity(argv[3], limit, "bounds source too large");
+            const auto source = read_regular_source(argv[3], limit, "bounds source too large", nullptr, &expected);
+            require_valid_source_utf8(source);
+            if (source.find("// ores:") != std::string::npos)
+                throw std::runtime_error("E_VERIFY_BOUNDS_UNSUPPORTED: target directives require separate admission");
+            const auto program = oreslang::parse_program(source);
+            const auto ir = oreslang::emit_verified_llvm_ir(program);
+            const bool require = std::string_view(argv[2]) == "require";
+            const auto report = oreslang::gradual_array_bounds_v1::verify(program, source, argv[4], require);
+            std::cout.exceptions(std::ios::badbit | std::ios::failbit);
+            if (require) std::cout << ir;
+            else std::cout << report << '\n';
+            std::cout.flush();
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << "oreslang-llvmc: " << error.what() << '\n';
+            return 1;
+        }
+    }
+    // Host-side tool-hook capability manifest; compiles nothing.
+    if (argc > 1 && std::string_view(argv[1]) == "--instrument-capabilities") {
+        if (argc != 2) {
+            std::cerr << "usage: oreslang-llvmc --instrument-capabilities\n";
+            return 2;
+        }
+        std::cout << oreslang::tool_hooks_v1::capabilities();
+        std::cout.flush();
+        return std::cout ? 0 : 1;
+    }
+    // Dedicated opt-in host-side projection. No ordinary compilation path,
+    // output artifact, CLI capability, or runtime is changed by this mode.
+    if (argc > 1 && (std::string_view(argv[1]) == "--index-facts-v1" || std::string_view(argv[1]) == "--index-cfg-v1")) {
+        if (argc != 4 || argv[2][0] == '-' ||
+                !oreslang::index_facts_v1::logical_unit(argv[3])) {
+            std::cerr << "usage: oreslang-llvmc --index-facts-v1 SOURCE LOGICAL.atto\n";
+            return 2;
+        }
+        try {
+            constexpr std::size_t limit = 8u * 1024u * 1024u;
+            const auto expected = capture_source_identity(argv[2], limit, "index source too large");
+            const auto source = read_regular_source(argv[2], limit, "index source too large",
+                                                    nullptr, &expected);
+            require_valid_source_utf8(source);
+            if (source.find("// ores:") != std::string::npos)
+                throw std::runtime_error("index pilot rejects target capability directives");
+            const auto program = oreslang::parse_program(source);
+            // Construct privately; unsupported declarations cannot publish
+            // even a header. Verify the ordinary native IR before release.
+            const bool cfg = std::string_view(argv[1]) == "--index-cfg-v1";
+            const auto facts = cfg ? oreslang::emit_verified_scalar_cfg_v1(program,source,argv[3]) : oreslang::index_facts_v1::declarations(program, source, argv[3]);
+            if (!cfg) (void)oreslang::emit_verified_llvm_ir(program);
+            std::cout.exceptions(std::ios::badbit | std::ios::failbit);
+            std::cout << facts; if (cfg) std::cout << "\n";
+            std::cout.flush();
+            return 0;
+        } catch (const std::exception&) {
+            std::cerr << "LLVM index pilot: source rejected or unsupported profile\n";
+            return 1;
+        }
+    }
+#ifdef ATTO_TEST_INTERFACE_CONSUMER
+    // File round-trip of the closed scalar fixture. Pins are fixed independently
+    // of supplied bytes. This is not a production interface import command.
+    if (argc==5 && std::string_view(argv[1])=="--selftest-interface-consumer-files") {
+        try {
+            using namespace oreslang::package_interface;
+            const std::string release=argv[2];
+            if (release!="1" && release!="2")
+                throw std::runtime_error("invalid fixture release");
+            auto load=[](const char* path,const std::string& name,
+                         const std::string& release_id,const std::string& digest) {
+                const auto identity=capture_source_identity(path,4096,"fixture interface too large");
+                const auto data=read_regular_source(path,4096,"fixture interface too large",nullptr,&identity);
+                const std::vector<std::uint8_t> bytes(data.begin(),data.end());
+                DependencyPin pin{name,"fixture/"+name+"@"+release_id,
+                    "atto-llvm-1","llvm-aot-v1","ownership-strict-v1",{{name,digest}}};
+                return admit(pin,{{name,bytes}});
+            };
+            const auto cart=load(argv[3],"cart",release,
+                "953146f806df330f53c6c2eea071f69065ffe667c2bdb85198d86803396a061e");
+            const auto tax=load(argv[4],"tax","1",
+                "de69d621238e49e0fd4b4b76b68afda2c9172afc7136577ff3758bcef9f08c7c");
+            const ScalarLogicalSlotPin cart_slot{"fixture/app","cart",
+                "fixture/cart@"+release,"atto-llvm-1","ownership-strict-v1"};
+            const ScalarLogicalSlotPin tax_slot{"fixture/app","tax","fixture/tax@1",
+                "atto-llvm-1","ownership-strict-v1"};
+            const std::string source="import namespace cart from \"cart\"; import namespace tax from \"tax\"; pub fnc main(): int { return cart.value() + tax.value(); }";
+            const auto ir=oreslang::emit_verified_scalar_namespace_consumer(source,
+                {{cart,cart_slot,"cart"},{tax,tax_slot,"tax"}});
+            std::cout<<ir;
+            std::cout.flush();
+            return std::cout?0:1;
+        } catch(const std::exception& e) {
+            print_safe_diagnostic(std::cerr,e.what(),512);
+            std::cerr<<'\n';
+            return 65;
+        }
+    }
+
+    // Test-only fixed metadata and checked scalar interface projection.
+    // Production builds have no such CLI modes.
+    if ((argc==3 && std::string_view(argv[1])=="--selftest-interface-consumer") ||
+        (argc==4 && (std::string_view(argv[1])=="--selftest-interface-provider" ||
+                     std::string_view(argv[1])=="--selftest-interface-export"))) {
+        try {
+            using namespace oreslang::package_interface;
+            const std::string mode=argv[2];
+            auto interface_bytes=[](const std::string& name,const std::string& function,const std::string& signature) {
+                std::vector<std::uint8_t> bytes={'O','R','E','S','I',0,1};
+                auto str=[&](const std::string& v){
+                    const auto n=static_cast<std::uint32_t>(v.size());
+                    for(int i=3;i>=0;--i)bytes.push_back(static_cast<std::uint8_t>(n>>(8*i)));
+                    bytes.insert(bytes.end(),v.begin(),v.end());
+                };
+                str(name);str("atto-llvm-1");str("llvm-aot-v1");str("ownership-strict-v1");
+                bytes.insert(bytes.end(),{0,0,0,2});
+                str(name);bytes.push_back(0);str(name);str("");
+                str(name);bytes.push_back(1);str(function);str(signature);
+                return bytes;
+            };
+            auto fixture=[&](const std::string& name,const std::string& signature,const std::string& release="1") {
+                const auto bytes=interface_bytes(name,"value",signature);
+                DependencyPin pin{name,"fixture/"+name+"@"+release,"atto-llvm-1","llvm-aot-v1",
+                    "ownership-strict-v1",{{name,sha256(bytes)}}};
+                return admit(pin,{{name,bytes}});
+            };
+            if(argc==4) {
+                if(mode!="cart1"&&mode!="cart2"&&mode!="tax1"&&mode!="stale"&&mode!="signature")
+                    throw std::runtime_error("invalid provider fixture mode");
+                const std::string module=mode=="tax1"?"tax":"cart";
+                const std::string release=mode=="cart2"?"2":"1";
+                const std::string digest=mode=="cart2"?
+                    "3a9d01af5bc8e28d52eda9d078ea5332ab51e74fc926509d5b48b69244771cf9":
+                    mode=="tax1"?"e3e4ff40c5186d4fa954d5365822da31ace6ded224eb699eb983cff787cc672b":
+                    "fc0daa1f1811debe52a4caca93b91b0d4fd2a1b86f2a9a82c2e827220475e3c7";
+                const auto proof=fixture(module,mode=="signature"?"():bool":"():int",release);
+                const ScalarLogicalSlotPin slot{"fixture/app",module,
+                    "fixture/"+module+"@"+(mode=="stale"?"2":release),
+                    "atto-llvm-1","ownership-strict-v1"};
+                const auto identity=capture_source_identity(argv[3],65536,"provider fixture source exceeds limit");
+                const auto bytes=read_regular_source(argv[3],65536,"provider fixture source exceeds limit",nullptr,&identity);
+                require_valid_source_utf8(bytes);
+                const auto ir=oreslang::emit_verified_scalar_namespace_provider(
+                    bytes,digest,{proof,slot,module},module,"value");
+                if (std::string_view(argv[1])=="--selftest-interface-export") {
+                    // The same independently pinned fixture and checked provider
+                    // path must succeed before projecting any interface bytes.
+                    auto declaration=oreslang::parse_unresolved_program(bytes);
+                    const auto& fn=declaration.functions.at(0);
+                    // The checked provider path above admits only this scalar ABI.
+                    if (declaration.module!=module || !fn.exported || fn.name!="value" ||
+                        fn.return_type!=oreslang::ScalarType::I64 || !fn.parameters.empty())
+                        throw std::runtime_error("unexpected checked scalar interface");
+                    const auto projected=interface_bytes(declaration.module,fn.name,"():int");
+                    if (projected!=interface_bytes(module,"value","():int"))
+                        throw std::runtime_error("fixture interface projection mismatch");
+                    std::cout.write(reinterpret_cast<const char*>(projected.data()),
+                                    static_cast<std::streamsize>(projected.size()));
+                } else std::cout<<ir;
+                std::cout.flush();
+                return std::cout?0:1;
+            }
+            auto cart=fixture("cart",mode=="signature"?"():bool":"():int");
+            auto tax=fixture("tax","():int");
+            ScalarLogicalSlotPin cart_slot{"fixture/app","cart",
+                mode=="stale"?"fixture/cart@2":"fixture/cart@1","atto-llvm-1","ownership-strict-v1"};
+            ScalarLogicalSlotPin tax_slot{"fixture/app","tax","fixture/tax@1","atto-llvm-1","ownership-strict-v1"};
+            std::string source="import namespace cart from \"cart\"; import namespace tax from \"tax\"; pub fnc main(): int { return cart.value() + tax.value(); }";
+            if(mode=="missing")source.replace(source.find("cart.value"),10,"cart.unknown");
+            else if(mode=="arity")source.replace(source.find("cart.value()"),12,"cart.value(1)");
+            else if(mode!="ok"&&mode!="stale"&&mode!="signature")throw std::runtime_error("invalid fixture mode");
+            std::cout<<oreslang::emit_verified_scalar_namespace_consumer(source,
+                {{cart,cart_slot,"cart"},{tax,tax_slot,"tax"}});
+            return 0;
+        } catch(const std::exception& e) {std::cerr<<e.what()<<'\n';return 65;}
+    }
+#endif
+
+    // Explicit isolated native scalar proof: incompatible with all other
+    // targets, actor/RT policies and import or ownership capability grants.
+    // No fallback to the ordinary CLI on rejection.
+    if (argc > 1 && std::string_view(argv[1]) == "--named-recursive-scalar-v1") {
+        try {
+            if (argc!=3 || std::filesystem::path(argv[2]).extension()!=".atto")
+                throw std::invalid_argument("usage: --named-recursive-scalar-v1 source.atto");
+            const auto identity=capture_source_identity(argv[2],16384,"named stage source exceeds limit");
+            const auto source=read_regular_source(argv[2],16384,"named stage source exceeds limit",nullptr,&identity);
+            require_valid_source_utf8(source);
+            const auto plan=oreslang::parse_named_recursive_scalar(source);
+            const auto ir=oreslang::backend::named_recursive::emit(plan.stage,plan.input);
+            if(!ir)throw std::runtime_error("E_NAMED_STAGE_GRAPH: rejected before LLVM emission");
+            std::cout<<*ir;
+            std::cout.flush();
+            return std::cout?0:1;
+        }catch(const std::exception& e){
+            print_safe_diagnostic(std::cerr,e.what(),512);
+            std::cerr<<'\n';
+            return 2;
+        }
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "--typed-overflow-recovery-v1") {
+        try {
+            if (argc != 3 || std::filesystem::path(argv[2]).extension() != ".atto")
+                throw std::invalid_argument("usage: --typed-overflow-recovery-v1 source.atto");
+            const auto source = read_regular_source(argv[2], 16384, "typed recovery source exceeds limit");
+            require_valid_source_utf8(source);
+            const auto ir = oreslang::typed_overflow_v1::compile(source);
+            std::cout << ir;
+            std::cout.flush();
+            return std::cout ? 0 : 1;
+        } catch (const std::exception& e) {
+            print_safe_diagnostic(std::cerr,e.what(),512);
+            std::cerr << '\n';
+            return 2;
+        }
+    }
+    if (argc > 1 && (std::string_view(argv[1]) == "--local-scalar-channel-v1" ||
+                     std::string_view(argv[1]) == "--local-scalar-channel-ir-v1")) {
+        try {
+            if (argc != 3 || std::filesystem::path(argv[2]).extension() != ".atto")
+                throw std::invalid_argument("usage: --local-scalar-channel-v1|--local-scalar-channel-ir-v1 source.atto");
+            auto source = read_regular_source(argv[2], 16384, "scalar channel source exceeds limit");
+            require_valid_source_utf8(source);
+            std::cout << (std::string_view(argv[1]) == "--local-scalar-channel-ir-v1"
+                              ? oreslang::scalar_channel::compile_ir(source)
+                              : oreslang::scalar_channel::compile(source));
+            std::cout.flush();
+            return std::cout ? 0 : 1;
+        } catch (const std::exception& e) {
+            print_safe_diagnostic(std::cerr, e.what(), 512);
+            std::cerr << '\n';
+            return 2;
+        }
+    }
+    if (argc > 1 && std::string_view(argv[1]) == "--counted-ready-v1") {
+        try {
+            if (argc != 3 || std::filesystem::path(argv[2]).extension() != ".atto")
+                throw std::invalid_argument("usage: --counted-ready-v1 source.atto");
+            auto source = read_regular_source(argv[2], 65536, "counted source exceeds limit");
+            require_valid_source_utf8(source);
+            std::cout << oreslang::counted_ready::compile(source);
+            std::cout.flush();
+            return std::cout ? 0 : 1;
+        } catch (const std::exception& e) {
+            print_safe_diagnostic(std::cerr,e.what(),512);
+            std::cerr << '\n';
+            return 2;
+        }
+    }
+    if (argc > 1 && (std::string_view(argv[1]) == "--durable-counter-actor-v1" || std::string_view(argv[1]) == "--durable-scalar-codec-v1")) {
+        try {
+            if (argc != 3 || std::filesystem::path(argv[2]).extension() != ".atto")
+                throw std::invalid_argument(std::string("usage: ")+argv[1]+" source.atto");
+            const auto text = read_regular_source(argv[2], 16384, "durable source exceeds limit");
+            const auto ir = std::string_view(argv[1]) == "--durable-scalar-codec-v1" ? oreslang::emit_durable_scalar_v1_ir(text) : oreslang::emit_durable_counter_v1_ir(text);
+            std::cout << ir;
+            std::cout.flush();
+            return std::cout ? 0 : 1;
+        } catch (const std::exception& e) {
+            print_safe_diagnostic(std::cerr,e.what(),512);
+            std::cerr << '\n';
+            return 2;
+        }
+    }
+    // Separate opt-in mode: exact single-source admission, no ordinary
+    // parser fallback, no partial IR on rejected proof.
+    if (argc >= 2 && std::string_view(argv[1]) == "--verify=strict") {
+        const bool print_i64 = argc == 4 && std::string_view(argv[2]) == "--print-i64";
+        if (argc != 3 && !print_i64) {
+            std::cerr << "E_VERIFY_UNSUPPORTED: strict mode needs [--print-i64] and one source path\n";
+            return 1;
+        }
+        try {
+            const char* strict_path = argv[argc - 1];
+            constexpr std::size_t cap = 8u * 1024u * 1024u;
+            const auto identity = capture_source_identity(strict_path,cap,"strict source exceeds limit");
+            SourceIdentity actual;
+            const auto text = read_regular_source(strict_path,cap,"strict source exceeds limit",&actual,&identity);
+            require_valid_source_utf8(text);
+            auto program=oreslang::parse_verified_strict_i64(text);
+            const auto ir=oreslang::emit_verified_llvm_ir(program, false, false, false, {}, false, {}, {}, false, nullptr, false, print_i64);
+            std::cout << ir;
+            return 0;
+        } catch (const std::exception& error) {
+            std::cerr << "oreslang-llvmc: " << error.what() << '\n';
+            return 1;
+        }
+    }
+
     if (argc == 2 && std::string_view(argv[1]) == "--selftest-native-log-info-ir") {
         try {
             auto program = oreslang::parse_program(
@@ -707,17 +1406,28 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    bool stable_local_scalar_modules = false;
     bool experimental_owned_int = false;
     bool experimental_rt_scalar_loop = false;
+    bool experimental_pointer_int_aot = false;
+    bool experimental_static_ffi_i64 = false;
+    bool static_ffi_i64_capability = false;
     bool actor_region_v1_guest = false; // opt-in compiler-backed native class proof
     bool actor_region_v2_guest = false; // two-owner guarded-return cleanup
     bool wasm32_target = false;
+    bool owner_backed_inverted_abi = false;
     bool cortex_m_target = false;
+    std::string hosted_linux_triple;
+    bool tenant_vm_guest = false;
+    bool atto_scalar_actor_abi = false;
     bool target_seen = false;
     enum class BuildProfile { Dev, Release, StrictAot, HardRt };
     BuildProfile build_profile = BuildProfile::Dev;
     bool build_profile_seen = false;
     bool freestanding = false;
+    // 0 = historical native behavior, 1/2 = explicit Atto callable grammar.
+    int language_version = 0;
+    bool language_version_seen = false;
     bool native_hard_rt_profile = false;
     bool profile_seen = false;
     std::optional<oreslang::frontend::LibraryProfile> library_profile;
@@ -725,14 +1435,16 @@ int main(int argc, char** argv) {
     bool allocator_provider_seen = false;
     bool bounded_allocator_provider = false;
     bool rt_check_only = false;
+    bool analyze_only = false;
     bool frontend_check_only = false;
-    bool analyze_requested = false;
+    bool emit_protocol_actors = false;
     bool gpu_g1_kernel_ir = false;
     bool gpu_g1_other_option = false;
     bool rt_entry_seen = false;
     bool rt_report_seen = false;
     bool constraint_descriptors_only = false;
     bool verify_actor_source_set_only = false;
+    bool verify_actor_headers_only = false;
     bool expected_source_set_seen = false;
     std::string expected_source_set_sha;
     std::string rt_entry = "main/0";
@@ -745,7 +1457,13 @@ int main(int argc, char** argv) {
     bool actor_region_v1_aot = false;
     bool isolate_entry_seen = false;
     std::string isolate_entry;
+    // The scheduler's UNTRUSTED label is NOT a native memory boundary.
+    // A requested hostile-tenant profile must never become trusted AOT.
+    bool tenant_execution_seen = false;
+    bool untrusted_tenant_execution = false;
     std::vector<std::string> tree_shake_roots;
+    std::string actor_state_manifest_path;
+    std::string upgrade_from_path;
     const char* path = nullptr;
     // Host-only severity policy: last CLI flag overrides the environment.
     const char* envLevel = std::getenv("ORES_CORE_LOG_LEVEL");
@@ -771,7 +1489,28 @@ int main(int argc, char** argv) {
         }
         if (!arg.empty() && arg[0] == '-' && arg != "--gpu-g1-kernel-ir")
             gpu_g1_other_option = true;
-        if (arg.rfind("--allocator-provider=", 0) == 0) {
+        if (arg == "--language-version" || arg.rfind("--language-version=", 0) == 0) {
+            if (language_version_seen) {
+                std::cerr << "E_LANGUAGE_VERSION: duplicate version selector\n";
+                return 2;
+            }
+            language_version_seen = true;
+            std::string value;
+            if (arg == "--language-version") {
+                if (i + 1 >= argc) {
+                    std::cerr << "E_LANGUAGE_VERSION: expected 1 or 2\n";
+                    return 2;
+                }
+                value = argv[++i];
+            } else {
+                value = arg.substr(std::string_view("--language-version=").size());
+            }
+            if (value != "1" && value != "2") {
+                std::cerr << "E_LANGUAGE_VERSION: expected 1 or 2\n";
+                return 2;
+            }
+            language_version = value == "1" ? 1 : 2;
+        } else if (arg.rfind("--allocator-provider=", 0) == 0) {
             if (allocator_provider_seen) {
                 std::cerr << "duplicate allocator-provider option\n";
                 return 2;
@@ -823,12 +1562,15 @@ int main(int argc, char** argv) {
                 return 2;
             }
             native_hard_rt_profile = true;
+        } else if (arg == "--analyze") {
+            if (analyze_only) { std::cerr << "duplicate analyze option\n"; return 2; }
+            analyze_only = true;
+        } else if (arg == "--emit-protocol-actors") {
+            if (emit_protocol_actors) { std::cerr << "duplicate protocol artifact option\n"; return 2; }
+            emit_protocol_actors = true;
         } else if (arg == "--check") {
             if (frontend_check_only) { std::cerr << "duplicate check option\n"; return 2; }
             frontend_check_only = true;
-        } else if (arg == "--analyze") {
-            if (analyze_requested) { std::cerr << "duplicate analyze option\n"; return 2; }
-            analyze_requested = true;
         } else if (arg == "--gpu-g1-kernel-ir") {
             if (gpu_g1_kernel_ir) { std::cerr << "duplicate gpu-g1-kernel-ir option\n"; return 2; }
             gpu_g1_kernel_ir = true;
@@ -858,6 +1600,12 @@ int main(int argc, char** argv) {
                 return 2;
             }
             verify_actor_source_set_only = true;
+        } else if (arg == "--verify-actor-headers-only") {
+            if (verify_actor_headers_only) {
+                std::cerr << "duplicate actor header verification option\n";
+                return 2;
+            }
+            verify_actor_headers_only = true;
         } else if (arg.rfind("--expected-source-set-git-sha=", 0) == 0) {
             if (expected_source_set_seen) {
                 std::cerr << "duplicate trusted source-set SHA option\n";
@@ -875,6 +1623,19 @@ int main(int argc, char** argv) {
             if (arg == "--release") build_profile = BuildProfile::Release;
             else if (arg == "--strict-aot") build_profile = BuildProfile::StrictAot;
             else build_profile = BuildProfile::HardRt;
+        } else if (arg.rfind("--target-os=", 0) == 0) {
+            // Selects platform-variant library units such as std/path.
+            const std::string os = arg.substr(std::string_view("--target-os=").size());
+            if (os == "windows") {
+                oreslang::frontend::selected_library_target_os() =
+                    oreslang::frontend::LibraryTargetOs::Windows;
+            } else if (os == "linux" || os == "macos" || os == "posix" || os == "freebsd") {
+                oreslang::frontend::selected_library_target_os() =
+                    oreslang::frontend::LibraryTargetOs::Posix;
+            } else {
+                std::cerr << "unknown --target-os (expected linux|macos|freebsd|posix|windows)\n";
+                return 2;
+            }
         } else if (arg == "--freestanding") {
             if (freestanding) { std::cerr << "duplicate --freestanding\n"; return 2; }
             freestanding = true;
@@ -893,16 +1654,45 @@ int main(int argc, char** argv) {
             }
         } else if (arg.rfind("--core-log-level=", 0) == 0) {
             coreLogLevel = arg.substr(std::string_view("--core-log-level=").size());
+        } else if (arg == "--guest-abi=atto-wasm-actor-v1") {
+            if (atto_scalar_actor_abi) { std::cerr << "duplicate Atto scalar actor ABI selector\n"; return 2; }
+            atto_scalar_actor_abi = true;
+        } else if (arg == "--guest-abi=tenant-vm") {
+            tenant_vm_guest = true;
         } else if (arg == "--no-core-log") {
             coreLogLevel = "off";
+        } else if (arg == "--experimental-stable-local-scalar-modules") {
+            if (stable_local_scalar_modules) { std::cerr << "duplicate stable local module option\n"; return 2; }
+            stable_local_scalar_modules = true;
         } else if (arg == "--experimental-rt-scalar-loop") {
             if (experimental_rt_scalar_loop) {
                 std::cerr << "duplicate rt scalar loop option\n"; return 2;
             }
             experimental_rt_scalar_loop = true;
+        } else if (arg == "--experimental-static-ffi-i64-aot") {
+            if (experimental_static_ffi_i64) {
+                std::cerr << "duplicate static FFI i64 AOT option\n"; return 2;
+            }
+            experimental_static_ffi_i64 = true;
+        } else if (arg == "--ffi-grant=atto.math.i64.v1") {
+            if (static_ffi_i64_capability) {
+                std::cerr << "duplicate static FFI capability\n"; return 2;
+            }
+            static_ffi_i64_capability = true;
+        } else if (arg == "--experimental-pointer-int-aot") {
+            if (experimental_pointer_int_aot) {
+                std::cerr << "duplicate Pointer<int> AOT option\n"; return 2;
+            }
+            experimental_pointer_int_aot = true;
         } else if (arg == "--experimental-owned-int") {
             if (experimental_owned_int) { std::cerr << "duplicate owned-int option\n"; return 2; }
             experimental_owned_int = true;
+        } else if (arg == "--owner-backed-inverted-abi") {
+            if (owner_backed_inverted_abi) {
+                std::cerr << "duplicate owner-backed inverted ABI option\n";
+                return 2;
+            }
+            owner_backed_inverted_abi = true;
         } else if (arg.rfind("--source-log-ids=", 0) == 0) {
             if (source_log_manifest_seen) {
                 std::cerr << "duplicate source-log-ids option\n";
@@ -915,11 +1705,32 @@ int main(int argc, char** argv) {
                 std::cerr << "source-log-ids path cannot be empty\n";
                 return 2;
             }
+        } else if (arg.rfind("--tenant-execution=", 0) == 0) {
+            if (tenant_execution_seen) {
+                std::cerr << "duplicate tenant execution policy\n";
+                return 2;
+            }
+            tenant_execution_seen = true;
+            const auto policy = arg.substr(std::string("--tenant-execution=").size());
+            if (policy == "trusted") {
+                untrusted_tenant_execution = false;
+            } else if (policy == "untrusted") {
+                untrusted_tenant_execution = true;
+            } else {
+                std::cerr << "invalid tenant execution policy (expected trusted|untrusted)\n";
+                return 2;
+            }
         } else if (arg.rfind("--isolate-entry=", 0) == 0) {
             if (isolate_entry_seen) { std::cerr << "duplicate isolate entry\n"; return 2; }
             isolate_entry_seen = true;
             isolate_entry = arg.substr(std::string("--isolate-entry=").size());
             if (isolate_entry.empty()) { std::cerr << "empty isolate entry\n"; return 2; }
+        } else if (arg.rfind("--actor-state-manifest=", 0) == 0 ||
+                   arg.rfind("--upgrade-from=", 0) == 0) {
+            auto& option = arg[2] == 'a' ? actor_state_manifest_path : upgrade_from_path;
+            if (!option.empty()) { std::cerr << "duplicate actor upgrade option\n"; return 2; }
+            option = arg.substr(arg.find('=') + 1);
+            if (option.empty()) { std::cerr << "actor upgrade option needs a path\n"; return 2; }
         } else if (arg == "--tree-shake") {
             if (tree_shake) { std::cerr << "duplicate tree-shake option\n"; return 2; }
             tree_shake = true;
@@ -939,18 +1750,85 @@ int main(int argc, char** argv) {
                 wasm32_target = oreslang::TargetAbi::parse("wasm32-unknown-unknown").experimental_wasm32_ir();
             } else {
                 try {
-                    (void)oreslang::TargetAbi::parse(target);
-                    std::cerr << "target has no certified IR/ABI lowering: " << target << '\n';
+                    if (oreslang::TargetAbi::parse(target).experimental_hosted_linux_ir()) {
+                        hosted_linux_triple = target;
+                    } else {
+                        std::cerr << "target has no certified IR/ABI lowering: " << target << '\n';
+                        return 2;
+                    }
                 } catch (const std::invalid_argument&) {
                     std::cerr << "unknown target triple: " << target << '\n';
+                    return 2;
                 }
-                return 2;
             }
         } else if (arg.rfind("--cpu=", 0) == 0) {
             std::cerr << "explicit CPU feature selection not implemented: " << arg << '\n';
             return 2;
         } else if (!arg.empty() && arg[0] != '-' && path == nullptr) path = argv[i];
         else { std::cerr << "unrecognized or duplicate option: " << arg << '\n'; return 2; }
+    }
+    // Only the plain native path emits the actor image these options describe.
+    // Any other mode would ignore the check and look like it had passed.
+    const bool actor_upgrade = !actor_state_manifest_path.empty() || !upgrade_from_path.empty();
+    if (actor_upgrade) {
+        bool plain = path != nullptr && !wasm32_target && !cortex_m_target;
+        for (int i = 1; i < argc && plain; ++i) {
+            const std::string_view arg(argv[i]);
+            plain = arg[0] != '-' || arg.rfind("--target=", 0) == 0 ||
+                    arg.rfind("--actor-state-manifest=", 0) == 0 ||
+                    arg.rfind("--upgrade-from=", 0) == 0;
+        }
+        if (!plain) {
+            std::cerr << "--actor-state-manifest and --upgrade-from require a native target "
+                         "and no other compiler option\n";
+            return 2;
+        }
+    }
+    // The versioned scalar ABI is deliberately isolated from other experimental
+    // selectors and cannot silently fall back to the legacy or multi-kind ABI.
+    if (atto_scalar_actor_abi) {
+        if (!wasm32_target || tenant_vm_guest || !path ||
+            std::filesystem::path(path).extension() != ".atto") {
+            std::cerr << "Atto scalar actor ABI requires --target=wasm32 and canonical .atto source\n";
+            return 2;
+        }
+        for (int i = 1; i < argc; ++i) {
+            const std::string_view arg(argv[i]);
+            if (argv[i] == path || arg == "--target=wasm32" ||
+                arg == "--target=wasm32-unknown-unknown" || arg == "--guest-abi=atto-wasm-actor-v1")
+                continue;
+            std::cerr << "Atto scalar actor ABI rejects additional compiler selectors\n";
+            return 2;
+        }
+    }
+    // Cross-host IR has not qualified the specialized host-only ABI paths.
+    // Reject those selectors before source I/O rather than falling back to host IR.
+    if (!hosted_linux_triple.empty() && (stable_local_scalar_modules ||
+        experimental_owned_int || experimental_rt_scalar_loop || experimental_pointer_int_aot ||
+        experimental_static_ffi_i64 || static_ffi_i64_capability || actor_region_v1_guest ||
+        actor_region_v2_guest || tenant_vm_guest || native_hard_rt_profile || rt_check_only ||
+        rt_entry_seen || rt_report_seen || constraint_descriptors_only || frontend_check_only ||
+        gpu_g1_kernel_ir || verify_actor_source_set_only ||
+        verify_actor_headers_only || expected_source_set_seen || source_log_manifest_seen ||
+        sealed_scalar_aot || sealed_class_fields_aot || actor_region_v1_aot || isolate_entry_seen ||
+        bounded_allocator_provider || freestanding || build_profile != BuildProfile::Dev)) {
+        std::cerr << "hosted Linux cross target rejects unqualified compiler profile\n";
+        return 2;
+    }
+    if (stable_local_scalar_modules &&
+        (!target_seen || wasm32_target || cortex_m_target || tenant_vm_guest ||
+         experimental_owned_int || experimental_rt_scalar_loop ||
+         experimental_pointer_int_aot || experimental_static_ffi_i64 ||
+         static_ffi_i64_capability || actor_region_v1_guest || actor_region_v2_guest ||
+         native_hard_rt_profile || rt_check_only || rt_report_seen || rt_entry_seen ||
+         frontend_check_only || gpu_g1_kernel_ir ||
+         verify_actor_source_set_only || verify_actor_headers_only || expected_source_set_seen ||
+         constraint_descriptors_only || tree_shake || !tree_shake_roots.empty() ||
+         source_log_manifest_seen || isolate_entry_seen || bounded_allocator_provider ||
+         sealed_scalar_aot || sealed_class_fields_aot || actor_region_v1_aot ||
+         freestanding || build_profile != BuildProfile::Dev || library_profile_seen)) {
+        std::cerr << "stable local scalar modules require isolated --target=host\n";
+        return 2;
     }
     if (build_profile != BuildProfile::Dev) {
         const char* requested =
@@ -965,19 +1843,39 @@ int main(int argc, char** argv) {
         std::cerr << "--freestanding is currently admitted only with --target=thumbv7m-none-eabi\n";
         return 2;
     }
-    // Do not promote frontend admission into typed effect certification.  A
-    // formatter using --analyze must never observe a false successful check.
-    if (analyze_requested) {
-        std::cerr << "LLVM compiler --analyze is unsupported: typed throws/raises/panics "
-                     "and transitive effect diagnostics are not implemented; "
-                     "use atto test --effects for advisory lexical scanning\n";
+    // Fail before source loading, parsing or IR output: in-process LLVM AOT
+    // has no native memory sandbox. The wasm32 source target also lacks a
+    // certified Wasmtime/process worker broker in this compiler path.
+    // Never silently downgrade an explicitly untrusted tenant to trusted.
+    if (tenant_execution_seen && !isolate_entry_seen) {
+        std::cerr << "tenant execution policy requires --isolate-entry\n";
+        return 2;
+    }
+    if (untrusted_tenant_execution) {
+        std::cerr << "TENANTVM_UNTRUSTED_SANDBOX_UNAVAILABLE: "
+                     "no certified process/verified-memory sandbox for native "
+                     "or wasm32 source tenant guests; no IR emitted\n";
+        return 2;
+    }
+    if (emit_protocol_actors &&
+            (frontend_check_only || wasm32_target || cortex_m_target ||
+             tenant_vm_guest || experimental_owned_int || experimental_static_ffi_i64 ||
+             static_ffi_i64_capability || experimental_pointer_int_aot ||
+             experimental_rt_scalar_loop || tree_shake || !tree_shake_roots.empty() ||
+             native_hard_rt_profile || rt_check_only || rt_entry_seen || rt_report_seen ||
+             allocator_provider_seen || library_profile_seen || constraint_descriptors_only ||
+             actor_region_v1_guest || actor_region_v2_guest || sealed_scalar_aot ||
+             sealed_class_fields_aot || actor_region_v1_aot || isolate_entry_seen ||
+             source_log_manifest_seen || verify_actor_source_set_only ||
+             verify_actor_headers_only || expected_source_set_seen || gpu_g1_kernel_ir)) {
+        std::cerr << "--emit-protocol-actors requires the standalone host protocol profile\n";
         return 2;
     }
     if (frontend_check_only &&
             (rt_check_only || rt_report_seen || rt_entry_seen || native_hard_rt_profile ||
              tree_shake || !tree_shake_roots.empty() || constraint_descriptors_only ||
              experimental_owned_int || experimental_rt_scalar_loop ||
-             target_seen || allocator_provider_seen)) {
+             target_seen || allocator_provider_seen || tenant_execution_seen)) {
         std::cerr << "--check is frontend-only and cannot be combined with codegen, "
                      "real-time reports, target, or experimental options\n";
         return 2;
@@ -985,23 +1883,39 @@ int main(int argc, char** argv) {
     // Source-set integrity is an independent read-only admission: it never
     // calls the actor parser, emits IR, or grants a mailbox/critical capability.
     // The expected Git SHA must come from an independently trusted CI plan.
-    if (verify_actor_source_set_only || expected_source_set_seen) {
-        if (!verify_actor_source_set_only || !expected_source_set_seen ||
+    if (verify_actor_source_set_only || verify_actor_headers_only ||
+        expected_source_set_seen) {
+        if (verify_actor_source_set_only == verify_actor_headers_only ||
+            !expected_source_set_seen ||
             path == nullptr || target_seen || profile_seen || library_profile_seen ||
             allocator_provider_seen || rt_check_only || rt_entry_seen || rt_report_seen ||
             constraint_descriptors_only || tree_shake || !tree_shake_roots.empty() ||
-            isolate_entry_seen || experimental_owned_int || experimental_rt_scalar_loop) {
+            isolate_entry_seen || tenant_execution_seen ||
+            experimental_owned_int || experimental_rt_scalar_loop) {
             std::cerr << "actor source-set verification requires only trusted SHA, manifest path and verification-only mode\n";
             return 2;
         }
         try {
-            const auto receipt = oreslang::frontend::verify_actor_source_set_only(
+            const auto verified = oreslang::frontend::load_verified_actor_source_set(
                 path, expected_source_set_sha);
-            std::cout << "ACTOR_SOURCE_SET_INTEGRITY_ONLY"
-                      << " units=" << receipt.unit_count
-                      << " namespace=" << receipt.name_space
-                      << " actor=" << receipt.actor
-                      << " NO_AST_NO_IR_NO_GUEST\n";
+            const auto& receipt = verified.receipt();
+            if (verify_actor_headers_only) {
+                const auto headers = oreslang::frontend::verify_actor_declared_headers_only(
+                    verified);
+                std::cout << "ACTOR_SOURCE_HEADERS_ONLY"
+                          << " units=" << receipt.unit_count
+                          << " namespace=" << headers.name_space
+                          << " actor=" << headers.actor
+                          << " contract=" << headers.contract
+                          << " field=" << headers.state_field
+                          << " NO_BODY_TYPECHECK_NO_IR_NO_GUEST\n";
+            } else {
+                std::cout << "ACTOR_SOURCE_SET_INTEGRITY_ONLY"
+                          << " units=" << receipt.unit_count
+                          << " namespace=" << receipt.name_space
+                          << " actor=" << receipt.actor
+                          << " NO_AST_NO_IR_NO_GUEST\n";
+            }
             return 0;
         } catch (const std::exception& error) {
             print_safe_diagnostic(std::cerr, error.what(), 512);
@@ -1049,6 +1963,14 @@ int main(int argc, char** argv) {
                 oreslang::frontend::CoreProviderRequirement::Allocator)
             : 0u;
 
+    if (analyze_only &&
+            (constraint_descriptors_only || rt_check_only || rt_entry_seen ||
+             rt_report_seen || native_hard_rt_profile || experimental_owned_int ||
+             experimental_rt_scalar_loop || tree_shake || !tree_shake_roots.empty() ||
+             target_seen || bounded_allocator_provider || allocator_provider_seen)) {
+        std::cerr << "--analyze is a host no-codegen source-admission mode; cannot combine with codegen, RT or target flags\n";
+        return 2;
+    }
     if ((sealed_scalar_aot || sealed_class_fields_aot || actor_region_v1_aot) &&
         (wasm32_target || cortex_m_target || experimental_owned_int ||
          experimental_rt_scalar_loop || native_hard_rt_profile || rt_check_only ||
@@ -1061,8 +1983,9 @@ int main(int argc, char** argv) {
     if (constraint_descriptors_only &&
             (tree_shake || !tree_shake_roots.empty() || native_hard_rt_profile ||
              rt_check_only || rt_entry_seen || rt_report_seen ||
-             experimental_owned_int || experimental_rt_scalar_loop ||
-             target_seen || allocator_provider_seen)) {
+             experimental_owned_int || experimental_rt_scalar_loop || experimental_pointer_int_aot ||
+             experimental_static_ffi_i64 || static_ffi_i64_capability ||
+             target_seen || allocator_provider_seen || tenant_execution_seen)) {
         std::cerr << "constraint-descriptors is a metadata-only mode and cannot be combined with execution/codegen options\n";
         return 2;
     }
@@ -1100,7 +2023,7 @@ int main(int argc, char** argv) {
     if (admittedLevel != oreslang::CoreLog::Level::Off)
         coreLog.reset(new (std::nothrow) oreslang::CoreLog(admittedLevel));
     if (path == nullptr) {
-        std::cerr << "usage: oreslang-llvmc [--release|--strict-aot|--hard-rt] [--freestanding] [--deployment-profile=ebpf-xdp|ebpf-tc|carrier-linux|fpga-hls|asic-rtl (not yet certified)] [--allocator-provider=bounded-arena] [--library-profile=core|std] [--constraint-descriptors] [--aot-profile=sealed-scalar-v1|sealed-class-fields-v1|actor-region-v1] [--tree-shake] [--tree-shake-root=name ...] [--profile=native-hard-rt] [--check|--analyze] [--rt-check] [--rt-entry=name/arity] [--rt-report=path] [--target=host|wasm32|wasm32-unknown-unknown|thumbv7m-none-eabi] [--experimental-owned-int] [--experimental-rt-scalar-loop] [--core-log-level=off|error|warn|info|debug|trace] [--no-core-log] <source.atto|source.ores>\n"
+        std::cerr << "usage: oreslang-llvmc [--guest-abi=tenant-vm|atto-wasm-actor-v1] [--experimental-pointer-int-aot] [--experimental-static-ffi-i64-aot] [--ffi-grant=atto.math.i64.v1] [--release|--strict-aot|--hard-rt] [--freestanding] [--deployment-profile=ebpf-xdp|ebpf-tc|carrier-linux|fpga-hls|asic-rtl (not yet certified)] [--allocator-provider=bounded-arena] [--library-profile=core|std] [--constraint-descriptors] [--aot-profile=sealed-scalar-v1|sealed-class-fields-v1|actor-region-v1] [--tree-shake] [--tree-shake-root=name ...] [--profile=native-hard-rt] [--check|--analyze] [--rt-check] [--rt-entry=name/arity] [--rt-report=path] [--target=host|wasm32|wasm32-unknown-unknown|thumbv7m-none-eabi|x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|i686-unknown-linux-gnu|armv7-unknown-linux-gnueabihf] [--experimental-owned-int] [--experimental-rt-scalar-loop] [--isolate-entry=name --tenant-execution=trusted|untrusted] [--core-log-level=off|error|warn|info|debug|trace] [--no-core-log] <source.atto|source.ores>\n"
                   << "Supported: int functions/parameters, return arithmetic, and same-module calls.\n";
         return 2;
     }
@@ -1119,6 +2042,26 @@ int main(int argc, char** argv) {
             path, kMaxSourceBytes, source_overflow,
             &source_identity, &expected_source_identity);
         require_valid_source_utf8(text);
+        // A closed direct-ABI module has no imports, top-level execution,
+        // effects, main, or hidden parameters. Do not bypass other modes:
+        // admit only the ordinary source, --check and one target selector.
+        if (oreslang::has_direct_pair_formal(text)) {
+            bool supported_host=false;
+#if defined(__linux__) && defined(__x86_64__) && defined(__LP64__) && defined(__GLIBC__)
+            supported_host=true;
+#endif
+            for (int i=1; i<argc; ++i) {
+                const std::string_view option(argv[i]);
+                if (argv[i]!=path && option!="--check" && option!="--target=host" &&
+                    option!="--target=x86_64-unknown-linux-gnu")
+                    throw std::runtime_error("E_BYVAL_PROFILE: incompatible compiler option");
+            }
+            if (!frontend_check_only && hosted_linux_triple.empty() && !supported_host)
+                throw std::runtime_error("E_BYVAL_TARGET: unsupported host ABI");
+            const auto module=oreslang::emit_direct_pair_module(text);
+            if (!frontend_check_only) std::cout << module;
+            return 0;
+        }
         // Independently identity-check and bound the on-disk manifest. A
         // source-controlled JSON file does not become trusted runtime input
         // merely by matching the .atto filename: the compiler revalidates
@@ -1174,12 +2117,96 @@ int main(int argc, char** argv) {
         if (native_hard_rt_profile && experimental_owned_int)
             throw std::runtime_error("native-hard-rt profile rejects experimental owned heap lowering");
 
+        if (experimental_static_ffi_i64) {
+            // Test-only static native C i64 ABI; never implies actor FFI, imported
+            // modules, signed supervisor authorization or production permissions.
+            if (!experimental_static_ffi_i64 || !static_ffi_i64_capability ||
+                    experimental_pointer_int_aot || wasm32_target || cortex_m_target ||
+                    tenant_vm_guest || experimental_owned_int ||
+                    experimental_rt_scalar_loop || bounded_allocator_provider ||
+                    tree_shake || !tree_shake_roots.empty() || native_hard_rt_profile ||
+                    rt_check_only || rt_entry_seen || rt_report_seen ||
+                    constraint_descriptors_only) {
+                throw std::runtime_error(
+                    "static FFI i64 AOT proof requires explicit grant and isolated --target=host");
+            }
+            const auto ir = oreslang::static_ffi_i64_aot::compile(text);
+            std::cout << ir;
+            std::cout.flush();
+            return 0;
+        }
+
+        if (experimental_pointer_int_aot) {
+            // Pointer M2a now enters the same canonical native lexer,
+            // typed Program HIR, shared ownership checker and LLVM emitter.
+            // Its admitted grammar remains a closed-world nonescaping stack
+            // specialization until full Pointer<T> lowering is verified.
+            if (static_ffi_i64_capability ||
+                    wasm32_target || cortex_m_target || tenant_vm_guest ||
+                    experimental_owned_int || experimental_rt_scalar_loop ||
+                    bounded_allocator_provider || tree_shake ||
+                    !tree_shake_roots.empty() || native_hard_rt_profile ||
+                    rt_check_only || rt_entry_seen || rt_report_seen ||
+                    constraint_descriptors_only) {
+                throw std::runtime_error(
+                    "Pointer<int> AOT M1 requires isolated --target=host "
+                    "without ownership, scheduler, RT, FFI grant, tree shaking or allocator overrides");
+            }
+            // Normal native frontend Program -> ownership checker -> LLVM
+            // emission, not the M1 standalone source-to-IR shortcut.
+            auto ast = oreslang::parse_program(text, false, false, true);
+            const auto ir = oreslang::emit_verified_llvm_ir(ast);
+            std::cout << ir;
+            std::cout.flush();
+            return 0;
+        }
+
+        // A normal source unit may receive exactly one compiler-approved native
+        // C i64 symbol through its semantic FFI gate. This temporary CLI grant
+        // is NOT a signed supervisor capability or a foreign-actor permission.
+        if (static_ffi_i64_capability &&
+                (wasm32_target || cortex_m_target || tenant_vm_guest ||
+                 native_hard_rt_profile || rt_check_only || rt_entry_seen ||
+                 rt_report_seen || tree_shake || !tree_shake_roots.empty() ||
+                 experimental_owned_int || experimental_rt_scalar_loop ||
+                 experimental_pointer_int_aot || bounded_allocator_provider))
+            throw std::runtime_error(
+                "normal static FFI i64 requires host AOT with isolated approved linker grant");
+        if (emit_protocol_actors) {
+            const auto program = oreslang::parse_verified_protocol_actor_library(text, language_version);
+            std::cout << oreslang::protocol_actor_codegen::emit(program);
+            return 0;
+        }
         auto ast = oreslang::load_native_program(
             path, text, source_identity, experimental_owned_int,
             experimental_rt_scalar_loop, !wasm32_target && !cortex_m_target,
-            admitted_provider_bits);
+            admitted_provider_bits, static_ffi_i64_capability, language_version,
+            stable_local_scalar_modules);
         source_module = ast.module;
         source_namespace = ast.namespace_name;
+        // Refuse a non-derivable actor upgrade before any artifact exists.
+        namespace upgrade = atto::actor_state_manifest_v1;
+        const auto actor_states =
+            actor_upgrade ? upgrade::describe(ast.actors) : upgrade::Manifest{};
+        if (actor_upgrade && actor_states.empty())
+            throw std::runtime_error("actor upgrade options need a program that defines an actor");
+        if (!upgrade_from_path.empty())
+            upgrade::require_upgradable(
+                upgrade::parse(read_regular_source(upgrade_from_path.c_str(), upgrade::kMaxBytes,
+                                                   "previous actor state manifest exceeds 1 MiB")),
+                actor_states);
+        if (ast.protocol_guest) {
+            if (wasm32_target || cortex_m_target || tenant_vm_guest || freestanding ||
+                experimental_owned_int || experimental_rt_scalar_loop || static_ffi_i64_capability ||
+                native_hard_rt_profile || rt_check_only || rt_report_seen || rt_entry_seen ||
+                tree_shake || !tree_shake_roots.empty() || constraint_descriptors_only ||
+                allocator_provider_seen || library_profile_seen || actor_region_v1_guest ||
+                actor_region_v2_guest || sealed_scalar_aot || sealed_class_fields_aot ||
+                actor_region_v1_aot || isolate_entry_seen || source_log_manifest_seen)
+                throw std::runtime_error("E_PROTOCOL_GUEST: verified protocol main requires the host profile");
+            if (!frontend_check_only) std::cout << oreslang::protocol_actor_codegen::emit(ast);
+            return 0;
+        }
         // A lexical scalar loop has valid native CFG continuation semantics,
         // but no static WCET / termination proof or actor scheduler yield.
         // Preserve strict target admission for hard-RT and freestanding ABIs.
@@ -1201,20 +2228,35 @@ int main(int argc, char** argv) {
         }
 
 
+        if (owner_backed_inverted_abi && !ast.inverted_main)
+            throw std::runtime_error("--owner-backed-inverted-abi requires an admitted inverted main");
         if (ast.inverted_main) {
+            if (!hosted_linux_triple.empty())
+                throw std::runtime_error("inverted i64 slice cross target is not qualified");
             // Bounded production two-i64 stack owner only; no escaping
-            // handles, async/actor lifetime, or target/RT guarantees.
+            // handles, async/actor lifetime or cross-target RT guarantees.
+            // wasm32 lowers the SAME parser-verified MIR and owner close,
+            // but exports the full signed i64 through main:()->i64.
+            // No fallback interpreter, native heap, or actor ABI is added.
             if (experimental_owned_int || experimental_rt_scalar_loop ||
-                    wasm32_target || cortex_m_target || native_hard_rt_profile ||
+                    cortex_m_target || native_hard_rt_profile ||
                     rt_check_only || rt_report_seen || rt_entry_seen ||
                     tree_shake || !tree_shake_roots.empty() ||
                     constraint_descriptors_only || library_profile_seen ||
-                    allocator_provider_seen)
+                    allocator_provider_seen || actor_upgrade)
                 throw std::runtime_error(
-                    "production inverted i64 slice requires plain host compilation without extra owner, RT or target flags");
+                    "production inverted i64 slice requires plain host or wasm32 compilation without extra owner, RT or profile flags");
+            if (owner_backed_inverted_abi && wasm32_target)
+                throw std::runtime_error("owner-backed inverted ABI v1 is host-native only");
             const auto verified = oreslang::dop::mir::verify_production_inverted_i64(ast);
-            const auto llvm_ir = oreslang::dop::mir::emit_native_i64_pair_ir(
-                verified.mir, verified.operands);
+            const auto llvm_ir = owner_backed_inverted_abi
+                ? oreslang::dop::mir::emit_owner_abi_i64_pair_ir(
+                    verified.mir, verified.operands)
+                : wasm32_target
+                    ? oreslang::dop::mir::emit_wasm32_i64_pair_ir(
+                        verified.mir, verified.operands)
+                    : oreslang::dop::mir::emit_native_i64_pair_ir(
+                        verified.mir, verified.operands);
             std::cout << llvm_ir;
             std::cout.flush();
             if (coreLog) coreLog->dump(stderr);
@@ -1264,6 +2306,11 @@ int main(int argc, char** argv) {
         if (sealed_class_fields_aot) require_sealed_scalar_aot_graph(ast, true);
         if (actor_region_v1_aot) require_actor_region_v1_aot_graph(ast);
 
+        if (ast.native_continuation &&
+                (tree_shake || native_hard_rt_profile || rt_check_only || rt_report_seen ||
+                 constraint_descriptors_only))
+            throw std::runtime_error("native channel continuation ABI requires ordinary hosted AOT");
+
         if (frontend_check_only) {
             // Source decoding, import admission and supported-subset parsing
             // succeeded. No LLVM IR, executable, or runtime is emitted.
@@ -1292,6 +2339,12 @@ int main(int argc, char** argv) {
                     throw std::runtime_error(
                         "native telemetry using lacks bounded WCET/probe"
                         " budget proof for native-hard-rt profile");
+        }
+
+        if (analyze_only) {
+            // This is after the real parser, linker and type/ownership gates.
+            // Never emit IR or execute guest code in the analysis path.
+            return print_native_analysis_v0(ast);
         }
 
         if (constraint_descriptors_only) {
@@ -1362,7 +2415,7 @@ int main(int argc, char** argv) {
                 switch (expr.kind) {
                     case Kind::Integer: case Kind::Boolean:
                     case Kind::Variable: return true;
-                    case Kind::Negate: case Kind::LogicalNot:
+                    case Kind::Negate: case Kind::Abs: case Kind::LogicalNot:
                         return expr.left && scalar(*expr.left, depth + 1, calls);
                     case Kind::Add: case Kind::Subtract: case Kind::Multiply:
                     case Kind::Equal: case Kind::NotEqual:
@@ -1608,23 +2661,34 @@ int main(int argc, char** argv) {
             // so unsupported target features cannot hide in unreachable code.
             (void)oreslang::emit_verified_llvm_ir(
                 ast, wasm32_target, cortex_m_target,
-                bounded_allocator_provider, {}, actor_region_v1_aot);
+                bounded_allocator_provider, {}, actor_region_v1_aot, {}, {},
+                tenant_vm_guest, hosted_linux_triple.empty() ? nullptr : hosted_linux_triple.c_str(), atto_scalar_actor_abi);
 
-            // The shipped pass is deliberately function-only. Richer Program
-            // owners have hidden semantic/ABI roots that are not represented
-            // by the direct-call graph yet. Fail closed rather than deleting
-            // a helper that is reachable only from an actor handler, class
-            // initializer, or host-driven continuation.
-            require_function_only_tree_shake_surface(ast);
+            // The shipped destructive pass remains function-only. For class
+            // programs, retain every declaration rather than deleting any
+            // constructor/field-initializer helper before Phase-2 graph proof.
+            // Actor and continuation surfaces still fail closed.
+            require_supported_tree_shake_surface(ast);
             tree_shake_functions(ast, tree_shake_roots);
         }
-        std::cout << oreslang::emit_verified_llvm_ir(
+        const auto llvm_ir = oreslang::emit_verified_llvm_ir(
                 ast, wasm32_target, cortex_m_target,
                 bounded_allocator_provider, isolate_entry, actor_region_v1_aot,
                 checked_source_logs ? checked_source_logs->routines
                                     : std::vector<oreslang::CheckedSourceRoutineV1>{},
                 checked_source_logs ? checked_source_logs->sites
-                                    : std::vector<oreslang::CheckedLogSiteV1>{});
+                                    : std::vector<oreslang::CheckedLogSiteV1>{},
+                tenant_vm_guest, hosted_linux_triple.empty() ? nullptr : hosted_linux_triple.c_str(), atto_scalar_actor_abi);
+        if (!actor_state_manifest_path.empty()) {
+            if (paths_alias(path, actor_state_manifest_path))
+                throw std::runtime_error("actor state manifest must not overwrite source input");
+            std::ofstream output(actor_state_manifest_path, std::ios::binary | std::ios::trunc);
+            if (!output) throw std::runtime_error("cannot open actor state manifest output");
+            output.exceptions(std::ios::badbit | std::ios::failbit);
+            output << upgrade::render(actor_states);
+            output.close();
+        }
+        std::cout << llvm_ir;
         std::cout.flush();
         if (coreLog) coreLog->dump(stderr);
         return 0;
@@ -1649,6 +2713,8 @@ int main(int argc, char** argv) {
         };
         if (source_log_manifest_seen)
             redact(source_log_manifest_path, "<source-log-manifest>");
+        redact(upgrade_from_path, "<previous-manifest>");
+        redact(actor_state_manifest_path, "<actor-state-manifest>");
         if (path != nullptr)
             redact(path, "<source>");
         print_safe_diagnostic(std::cerr, diagnostic, 2048);

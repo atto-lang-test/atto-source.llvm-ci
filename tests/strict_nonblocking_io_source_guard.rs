@@ -62,16 +62,16 @@ fn main() {
         "pthread_create(&r->writer, NULL, output_reactor, r)",
         "r->original_flags | O_NONBLOCK",
         "flags | O_NONBLOCK",
-        "S_ISFIFO(status.st_mode)",
-        "S_ISSOCK(status.st_mode)",
-        "isatty(STDOUT_FILENO)",
+        "S_ISFIFO(status->st_mode)",
+        "S_ISSOCK(status->st_mode)",
+        "isatty(fd)",
     ] {
         if !string_text.contains(token) {
             fail(&format!("native stdout async invariant missing: {token}"));
         }
     }
 
-    let print_start = string_text.find("int64_t ores_string_print(")
+    let print_start = string_text.find("static int64_t print_to(")
         .unwrap_or_else(|| fail("native stdout publish function missing"));
     let print_rest = &string_text[print_start..];
     // End at the function's own closing brace: main places the panic-time
@@ -84,9 +84,9 @@ fn main() {
             fail(&format!("guest stdout publish path may block: {forbidden}"));
         }
     }
-    if !print_body.contains("head - atomic_load_explicit(&r->tail")
+    if !print_body.contains("head - atomic_load_explicit(&lane->tail")
             || !print_body.contains("== OUTPUT_SLOTS")
-            || !print_body.contains("wake_writer(r)") {
+            || !print_body.contains("wake_writer(lane)") {
         fail("guest stdout publish must use bounded queue and nonblocking wake");
     }
 
@@ -101,8 +101,11 @@ fn main() {
 
     let end_start = string_text.find("int64_t ores_string_region_end(")
         .unwrap_or_else(|| fail("native stdout retirement function missing"));
-    let end_body = &string_text[end_start..];
-    if !end_body.contains("pthread_join(r->writer, NULL)") {
+    let finish_body = string_text.find("static void finish_lanes(")
+        .and_then(|start| string_text[start..].find("\n}\n").map(|end| &string_text[start..start + end]))
+        .unwrap_or_else(|| fail("native stdout lane retirement function missing"));
+    if !string_text[end_start..].contains("finish_lanes(r)")
+            || !finish_body.contains("pthread_join(lane->writer, NULL)") {
         fail("native stdout physical retirement must join the writer after guest execution");
     }
 

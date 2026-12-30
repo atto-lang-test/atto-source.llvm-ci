@@ -5,6 +5,7 @@ on:
     paths:
       - 'src/main/cpp/oreslang/main.cpp'
       - 'src/main/cpp/oreslang/frontend/ActorSourceSetAdmission.hpp'
+      - 'src/main/cpp/oreslang/frontend/ActorDeclaredHeaderAdmission.hpp'
       - 'src/main/cpp/oreslang/frontend/SourceInput.hpp'
       - 'contracts/actor-counter-identical-source-v1/**'
       - 'tests/cmake/native_actor_source_set_integrity_only.cmake'
@@ -37,17 +38,17 @@ jobs:
           [[ "$EXPECTED_HEAD" =~ ^[0-9a-f]{40}$ ]]
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           git diff --quiet
-          test "$(git hash-object contracts/actor-counter-identical-source-v1/actor-source-set.v1)" = e4fd0afea3d21e6fed54f9943abbf0851550e028
-          test "$(git hash-object contracts/actor-counter-identical-source-v1/corpus.json)" = 7b2bd1aaae0ec0d8503dccd49e9902d604722538
+          test "$(git hash-object contracts/actor-counter-identical-source-v1/actor-source-set.v1)" = 66a87f1c9c365da34ed04d961d2b23e5817d6f7d
+          test "$(git hash-object contracts/actor-counter-identical-source-v1/corpus.json)" = 526595b444aaf761dc75c44ad9b39a08d45341aa
           echo "RECEIPT source_head=$EXPECTED_HEAD"
           echo "RECEIPT source_tree=$(git rev-parse 'HEAD^{tree}')"
-          echo "RECEIPT source_set_manifest=e4fd0afea3d21e6fed54f9943abbf0851550e028"
+          echo "RECEIPT source_set_manifest=66a87f1c9c365da34ed04d961d2b23e5817d6f7d"
       - name: Provision LLVM18 / Clang and Node
         shell: bash
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends cmake ninja-build clang-18 llvm-18-dev libclang-18-dev nodejs
+          sudo apt-get install -y --no-install-recommends cmake ninja-build clang-18 llvm-18-dev libclang-18-dev nodejs git
           node --version
       - name: Build real LLVM compiler from complete checked-out source
         shell: bash
@@ -70,4 +71,5 @@ jobs:
           ctest --test-dir build-source-set --output-on-failure --no-tests=error \
             -R '^(native_actor_counter_source_set_integrity_only|native_actor_source_set_git_blob_and_paths_host_only)$'
           echo 'RECEIPT LLVM_ACTOR_SOURCE_SET_INTEGRITY_ONLY=EXECUTED'
+          echo 'RECEIPT ACTOR_DECLARATION_HEADERS_ONLY=EXECUTED'
           echo 'RECEIPT GUEST_ACTOR_EXECUTED=NO'
