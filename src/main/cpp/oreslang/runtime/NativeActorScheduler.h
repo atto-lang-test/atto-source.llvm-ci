@@ -126,7 +126,8 @@ typedef enum {
     ORES_NATIVE_SEND_TERMINATED = 2,
     ORES_NATIVE_SEND_MAILBOX_FULL = 3,
     ORES_NATIVE_SEND_RESOURCE_EXHAUSTED = 4,
-    ORES_NATIVE_SEND_TRANSPORT_UNAVAILABLE = 5
+    ORES_NATIVE_SEND_TRANSPORT_UNAVAILABLE = 5,
+    ORES_NATIVE_SEND_UNHEALTHY = 6
 } OresNativeSendStatus;
 OresNativeSendStatus ores_native_actor_scheduler_try_send(
     OresNativeActorScheduler* scheduler, OresNativeActorRef actor, uint64_t payload);
@@ -298,7 +299,7 @@ typedef struct {
     void* ctx;
     OresNativeSchedulerLockProtocol lock_protocol;
     /* Optional paired callbacks. on_task runs only for an admitted live
-     * actor Task; on_task_cancel handles an admitted Task after STOP.
+     * actor Task; on_task_cancel handles admitted Tasks after STOP or PANIC.
      * Both run under the exact actor's single-writer physical carrier claim.
      * Pairing is mandatory: silently dropping cleanup after STOP is unsafe. */
     OresNativeActorTaskFn on_task;
@@ -341,6 +342,9 @@ int ores_native_actor_scheduler_bind_supervisor(
  * delivery/ack even under a saturated USER mailbox. No manual retry is
  * required for an already-admitted terminal receipt. Duplicates, stale,
  * foreign, unbound and wrong-parent refs are rejected. Trusted host ABI.
+ * Valid bound PANIC closes new child DATA even if CONTROL delivery cannot
+ * be reserved. Queued DATA is abandoned with terminal accounting.
+ * Already claimed turns retain their settlement obligations.
  */
 /* Reserve the exact future delivery credit BEFORE registering a bounded
  * pending mailbox producer. All worker pthreads are made serviceable during
@@ -353,6 +357,12 @@ int ores_native_actor_scheduler_bind_supervisor(
  * handoff and cancellation. Only live SAME-SCHEDULER target incarnations
  * are admitted: a foreign-scheduler target requires a distinct verified
  * cross-scheduler bridge protocol and is currently rejected at RESERVE.
+ * A bound PANIC blocks new reservations and transfers in either role.
+ * Scheduler-owned waits are detached. External owners must still cancel
+ * reserved tickets or settle transferred tickets. A late publication
+ * reports PRODUCER_RETIRED or cancels delivery for a fenced target.
+ * A READY producer wake not yet claimed at panic settles without guest
+ * dispatch. Retained frames require trusted cleanup or remain quarantined.
  * TRANSFER revalidates the exact local target incarnation so STOP cannot
  * become a false admission; a stopped/stale target and retired ticket fail
  * closed. Wake mutation APIs fail closed for schedulers without wake support.
@@ -439,6 +449,12 @@ int ores_native_actor_scheduler_arm_periodic_wake(
     OresNativeActorScheduler* scheduler, OresNativeWakeTicket ticket,
     uint64_t epoch_ns, uint64_t period_ns, uint64_t last_index,
     uint64_t* out_index, uint64_t* out_skipped);
+/* Latest due index at exact successful timer WAKE claim, stable in callback.
+ * Arm outputs retain original plan. Generic READY, I/O, cancellation and stale
+ * tickets cannot authorize this observation. Output unchanged on denial. */
+int ores_native_actor_scheduler_current_periodic_release(
+    OresNativeActorScheduler* scheduler, OresNativeWakeTicket ticket,
+    uint64_t* out_index, uint64_t* out_skipped);
 int ores_native_actor_scheduler_cancel_wake_timer(
     OresNativeActorScheduler* scheduler, OresNativeWakeTicket ticket);
 size_t ores_native_actor_scheduler_pending_timers(OresNativeActorScheduler* scheduler);
@@ -466,6 +482,14 @@ int ores_native_actor_scheduler_configure_io(
     OresNativeActorScheduler* scheduler, uint32_t capacity);
 int ores_native_actor_scheduler_arm_wake_io(
     OresNativeActorScheduler* scheduler, OresNativeWakeTicket ticket, int fd, uint32_t events);
+/* Atomically attach readiness and a relative monotonic timeout to a fresh
+ * transferred ticket. Both services must be configured. Failure installs
+ * neither and preserves existing registrations. On success either source
+ * can win immediately, even before the calling thread observes the return.
+ * The actor retains fd ownership and retries nonblocking I/O on readiness. */
+int ores_native_actor_scheduler_arm_wake_io_timeout(
+    OresNativeActorScheduler* scheduler, OresNativeWakeTicket ticket, int fd,
+    uint32_t events, uint64_t delay_ns);
 int ores_native_actor_scheduler_cancel_wake_io(
     OresNativeActorScheduler* scheduler, OresNativeWakeTicket ticket);
 /* Authenticated current WAKE only. NONE outside that callback.
@@ -542,7 +566,8 @@ typedef enum {
     ORES_NATIVE_CHANNEL_WRITTEN,
     ORES_NATIVE_CHANNEL_EOF,
     ORES_NATIVE_CHANNEL_CLOSED,
-    ORES_NATIVE_CHANNEL_PARKED /* returned only by a direct transfer */
+    ORES_NATIVE_CHANNEL_PARKED, /* returned only by a direct transfer */
+    ORES_NATIVE_CHANNEL_DEADLOCK /* direct transfer in a closed scalar join */
 } OresNativeChannelWakeResult;
 typedef struct {
     uint64_t slot, generation, code_generation, descriptor_generation;
@@ -595,6 +620,11 @@ int ores_native_actor_scheduler_leave_critical(OresNativeActorScheduler* schedul
  * result wakes the live parent with failure. No data channel is allocated. */
 int ores_native_actor_scheduler_bind_scalar_join(OresNativeActorScheduler* scheduler,
     OresNativeActorRef parent, OresNativeActorRef child);
+/* Trusted source bootstrap only. The channel has exactly these two guest
+ * endpoints, no external producer/close, and direct waits cannot run another
+ * turn on the same activation until the wait resolves. */
+int ores_native_actor_scheduler_bind_closed_scalar_join(OresNativeActorScheduler* scheduler,
+    OresNativeActorRef parent, OresNativeActorRef child, uint32_t channel);
 typedef enum {
     ORES_NATIVE_SCALAR_JOIN_DENIED = 0,
     ORES_NATIVE_SCALAR_JOIN_READY,
@@ -604,6 +634,13 @@ OresNativeScalarJoinEntry ores_native_actor_scheduler_try_scalar_join(
     OresNativeActorScheduler* scheduler, int64_t* value);
 int ores_native_actor_scheduler_arm_scalar_join(OresNativeActorScheduler* scheduler,
     OresNativeWakeTicket ticket);
+typedef enum {
+    ORES_NATIVE_JOIN_ARM_DENIED = 0,
+    ORES_NATIVE_JOIN_ARMED,
+    ORES_NATIVE_JOIN_ARM_DEADLOCK
+} OresNativeJoinArmResult;
+OresNativeJoinArmResult ores_native_actor_scheduler_arm_scalar_join_checked(
+    OresNativeActorScheduler* scheduler, OresNativeWakeTicket ticket);
 int ores_native_actor_scheduler_complete_scalar_child(OresNativeActorScheduler* scheduler,
     int64_t value);
 int ores_native_actor_scheduler_current_scalar_join(OresNativeActorScheduler* scheduler,
@@ -619,6 +656,9 @@ int ores_native_actor_scheduler_publish_control(
  * Returns 0 on reserved CONTROL saturation, stale refs or parent retirement.
  * Never invokes on_panic directly on the publishing child's carrier.
  */
+/* Idempotent, current DATA/WAKE or active guest task only. Does not stop, finalize or notify. */
+int ores_native_actor_scheduler_fence_current_panic(
+    OresNativeActorScheduler* scheduler, OresNativeActorRef actor);
 int ores_native_actor_scheduler_publish_failure(
     OresNativeActorScheduler* scheduler, OresNativeActorRef parent,
     OresNativeActorTerminalFailure failure);
