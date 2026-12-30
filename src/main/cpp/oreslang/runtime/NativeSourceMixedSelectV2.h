@@ -20,6 +20,20 @@ typedef struct {
 int32_t ores_source_cli_channel_new_v2(uint64_t capacity, const OresSourceValueLayoutV2* layout, int64_t* out);
 int32_t ores_source_cli_channel_write_v2(int64_t channel, int64_t value, const OresSourceValueAccessV2* access, int64_t pc);
 int32_t ores_source_cli_channel_write_result_v2(void);
+/* Atomic probe. Full/Closed leave the evaluated owner untouched. Only
+ * Accepted freezes it into the channel. */
+enum { ORES_SOURCE_TRY_WRITE_ACCEPTED = 1, ORES_SOURCE_TRY_WRITE_FULL = 2, ORES_SOURCE_TRY_WRITE_CLOSED = 3 };
+int32_t ores_source_cli_channel_try_write_v2(int64_t channel, int64_t value,
+    const OresSourceValueAccessV2* access, int64_t* outcome);
+int32_t ores_source_cli_channel_depth_v2(int64_t channel, int64_t* out);
+int32_t ores_source_cli_channel_try_read_v2(int64_t channel, const OresSourceValueAccessV2* access,
+    int64_t* ready, int64_t* out, OresSourceErrorV1* error);
+int32_t ores_source_cli_channel_close_v2(int64_t channel);
+/* Add checked ordinary failure receipts without changing the existing ABI. */
+int32_t ores_source_cli_channel_write_checked_result_v2(OresSourceErrorV1* error);
+int32_t ores_source_cli_channel_read_checked_result_v2(const OresSourceValueAccessV2* access,
+    int64_t* out, OresSourceErrorV1* error);
+
 int32_t ores_source_cli_channel_read_v2(int64_t channel, int64_t pc);
 int32_t ores_source_cli_channel_read_result_v2(const OresSourceValueAccessV2* access, int64_t* out);
 int32_t ores_source_cli_select_mixed_v2(const OresSourceSelectArmV2* arms, uint64_t count, int64_t cursor, int64_t pc);
