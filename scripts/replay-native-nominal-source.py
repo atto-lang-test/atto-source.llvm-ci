@@ -140,7 +140,7 @@ def main():
                 source = Path("/private") / alias / source.relative_to(prefix)
                 break
     compiler_root = Path(os.environ.get("ATTO_LLVM_COMPILER_ROOT", ROOT)).resolve()
-    compiler = Path(os.environ.get("ATTO_LLVM_NOMINAL_COMPILER", ROOT / "target/debug/atto-llvm")).resolve()
+    compiler = Path(os.environ.get("ATTO_LLVM_NOMINAL_COMPILER", ROOT / "nominal-compiler/target/debug/atto-llvm")).resolve()
     if not compiler.is_file() or not os.access(compiler, os.X_OK):
         raise SystemExit(f"build or supply the LLVM nominal compiler: {compiler}")
     if args.check:

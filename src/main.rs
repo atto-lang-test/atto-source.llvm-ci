@@ -5,9 +5,13 @@ use std::io::{Read as IoRead, Write as IoWrite};
 use std::process::{Command, Stdio};
 
 mod target_native;
+#[cfg(atto_nominal_graph)]
 mod nominal_llvm_ir;
+#[cfg(atto_nominal_graph)]
 use atto_nominal_source as nominal_frontend;
+#[cfg(atto_nominal_graph)]
 mod nominal_native;
+#[cfg(atto_nominal_graph)]
 #[path = "nominal_http_descriptor.rs"]
 mod http_actor_native;
 mod portable_diagnostics_v1;
@@ -1373,6 +1377,7 @@ fn cli() -> Result<(), String> {
 
     // Native nominal source graph, with explicit independently lowered LLVM IR.
     // The trusted runtime links this IR as an ordinary AOT object.
+    #[cfg(atto_nominal_graph)]
     if args.first().is_some_and(|a| a == "--emit-nominal-llvm-v1" || a == "--check-nominal-source-v1") {
         match args.as_slice() {
             [mode, src] if mode == "--check-nominal-source-v1" => {
@@ -1397,6 +1402,11 @@ fn cli() -> Result<(), String> {
             }
             _ => return Err("E_ARGS: --emit-nominal-llvm-v1 source.atto -o output.ll [--sanitize-address] or --check-nominal-source-v1 source.atto".into()),
         }
+    }
+
+    #[cfg(not(atto_nominal_graph))]
+    if args.first().is_some_and(|a| a == "--emit-nominal-llvm-v1" || a == "--check-nominal-source-v1") {
+        return Err("E_NOMINAL_BUILD: build atto-llvm using nominal-compiler/Cargo.toml to enable native nominal source graphs".into());
     }
 
     // Isolated library ABI: explicit IR only, never an executable main.
@@ -1478,14 +1488,14 @@ fn cli() -> Result<(), String> {
         .arg(&staged.temp)
         .arg("-");
     if reactive {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = std::path::Path::new(option_env!("ATTO_LLVM_REPO_ROOT").unwrap_or(env!("CARGO_MANIFEST_DIR")));
         compiler.args(["-x", "c++", "-std=c++17", "-I"])
             .arg(root.join("src/main/cpp"))
             .arg(root.join("runtime/reactive_guest.cpp"));
     }
     if supervised { compiler.arg("-Wno-override-module"); }
     if native_actor_mode || supervised {
-        let runtime = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let runtime = std::path::Path::new(option_env!("ATTO_LLVM_REPO_ROOT").unwrap_or(env!("CARGO_MANIFEST_DIR")))
             .join(if supervised { "runtime/supervised_actor_v1.c" } else { "runtime/actor_runtime.c" });
         if !runtime.is_file() {
             return Err("E_NATIVE_ACTOR_RUNTIME: native C actor runtime missing".into());

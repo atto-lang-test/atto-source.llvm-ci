@@ -3,7 +3,13 @@
 The Rust `atto-llvm` and `attoc-llvm` launchers accept an independently isolated
 source pipeline for nominal program graphs:
 
+The separately locked compiler manifest enables the graph planner while the
+existing scalar-only manifest remains dependency-free and offline-buildable.
+Both manifests build the same production CLI implementation.
+
 ```
+cargo build --locked --manifest-path nominal-compiler/Cargo.toml --bin atto-llvm
+export PATH="$PWD/nominal-compiler/target/debug:$PATH"
 atto-llvm --check-nominal-source-v1 /absolute/path/main.atto
 atto-llvm --emit-nominal-llvm-v1 /absolute/path/main.atto -o main.ll
 clang -O2 -c -x ir main.ll -o main.o

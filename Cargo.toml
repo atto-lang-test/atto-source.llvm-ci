@@ -8,11 +8,9 @@ description = "Checked AttoLang scalar frontend and direct LLVM IR native AOT bo
 
 [dependencies]
 atto-compiler-browser = { path = "frontend" }
-atto-nominal-source = { path = "frontend/nominal_shared" }
-cranelift-codegen = { version = "=0.137.0", default-features = false, features = ["std"] }
-cranelift-frontend = "=0.137.0"
-cranelift-module = "=0.137.0"
-target-lexicon = "0.13"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(atto_nominal_graph)"] }
 
 [[bin]]
 name = "atto-llvm"
