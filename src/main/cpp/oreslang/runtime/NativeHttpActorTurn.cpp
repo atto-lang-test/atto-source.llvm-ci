@@ -9,6 +9,7 @@
 #include <cstring>
 #include <ctime>
 #include <cstdio>
+#include <cstdlib>
 #include <new>
 #include <type_traits>
 
@@ -37,6 +38,7 @@ struct HttpActorTurn {
     int output_channel = 0;
     std::string output_text{};
     oreslang::runtime::NativeHttpSourceCapabilities source{};
+    std::unique_ptr<oreslang::runtime::NativeHttpInvocationResources> resources{};
     std::int64_t unary_response_handle = 0;
     oreslang::runtime::NativeHttpTextResponse unary_response{};
     OresNativeWakeTicket wake{};
@@ -89,6 +91,75 @@ bool valid_header_value(std::string_view value) noexcept {
 }
 } // namespace
 
+namespace oreslang::runtime {
+NativeHttpInvocationResources::~NativeHttpInvocationResources() { (void)retire(); }
+bool NativeHttpInvocationResources::attach_records() {
+    if (!records) return true;
+    if (records_attached || !ores_record_region_root_attach(records)) return false;
+    records_attached = true;
+    return true;
+}
+bool NativeHttpInvocationResources::detach_records() {
+    if (!records_attached) return true;
+    if (!ores_record_region_root_detach(records)) return false;
+    records_attached = false;
+    return true;
+}
+bool NativeHttpInvocationResources::retire() {
+    bool success = true;
+    client.reset();
+    if (storage) {
+        if (retire_storage && retire_storage(storage) != ORES_HTTP_OK) success = false;
+        std::free(storage);
+        storage = nullptr;
+    }
+    if (records) {
+        if (!detach_records() || !ores_record_region_root_drop(records)) success = false;
+        records = nullptr;
+    }
+    return success;
+}
+http_client::Progress NativeHttpInvocationResources::advance(NativeHttpFutureKind kind, bool io_failed) {
+    using namespace http_client;
+    if (client_ready) return client_error ? Progress::failed : Progress::ready;
+    if (!client) return Progress::failed;
+    if (io_failed) {
+        client_error = Error{monotonic_ns() >= client->wait().deadline ? ErrorKind::timeout : ErrorKind::transport,
+                             "HTTP origin readiness failed"};
+        (void)client->close();
+        client_ready = true;
+        return Progress::failed;
+    }
+    Progress result = Progress::ready;
+    if (kind == NativeHttpFutureKind::client_request)
+        result = client->advance_headers();
+    else if (kind == NativeHttpFutureKind::client_read) {
+        while (client_bytes.size() < read_limit) {
+            std::vector<std::uint8_t> part;
+            result = client->read_chunk(read_limit - client_bytes.size(), part);
+            if (result != Progress::ready || part.empty()) break;
+            client_bytes.insert(client_bytes.end(), part.begin(), part.end());
+        }
+    }
+    if (result == Progress::failed) { client_error = client->error(); client_bytes.clear(); }
+    client_ready = result != Progress::parked;
+    return result;
+}
+bool NativeHttpSuspension::client_waiting() const noexcept {
+    return resources && !resources->client_ready &&
+        (source.future_kind == NativeHttpFutureKind::client_request || source.future_kind == NativeHttpFutureKind::client_read);
+}
+http_client::Wait NativeHttpSuspension::client_wait() const noexcept {
+    return client_waiting() ? resources->client->wait() : http_client::Wait{};
+}
+http_client::Progress NativeHttpSuspension::advance_client(bool io_failed) {
+    return resources->advance(source.future_kind, io_failed);
+}
+bool NativeHttpSuspension::arm_client_pool(OresNativeActorScheduler* scheduler, OresNativeWakeTicket ticket) {
+    return client_waiting() && resources->client->arm_reactor_wait(scheduler, ticket);
+}
+} // namespace oreslang::runtime
+
 static oreslang::runtime::NativeHttpActorResult finish_active(
         HttpActorTurn& active, bool invoked, std::int64_t result, bool owns_region,
         oreslang::runtime::NativeHttpResponseHeaders& headers, std::int64_t* out,
@@ -106,7 +177,8 @@ static oreslang::runtime::NativeHttpActorResult finish_active(
             // finite per-receive suspension budget and preserve the legacy limit.
             const std::size_t byte_budget = active.request.metadata ? 8u * 1024 * 1024 : 65536;
             const std::size_t handle_budget = active.request.metadata ? 8192 : 128;
-            suspended->strings = ores_string_region_detach(byte_budget, handle_budget);
+            if (!active.resources || active.resources->detach_records())
+                suspended->strings = ores_string_region_detach(byte_budget, handle_budget);
             if (suspended->strings) {
                 suspended->token = active.token;
                 suspended->execution_id = active.execution_id;
@@ -120,6 +192,7 @@ static oreslang::runtime::NativeHttpActorResult finish_active(
                 suspended->body_consumed = active.body_consumed;
                 suspended->unary = active.unary;
                 suspended->source = active.source;
+                suspended->resources = std::move(active.resources);
                 suspended->awaiting_response = active.awaiting_response;
                 suspended->cooperate = active.cooperate;
                 suspended->output_channel = active.output_channel;
@@ -136,6 +209,7 @@ static oreslang::runtime::NativeHttpActorResult finish_active(
             }
         }
     }
+    if (active.resources && !active.resources->retire()) invoked = false;
     if (owns_region && ores_string_region_end()) invoked = false;
     if (active.invalid_body_text) return NativeHttpActorResult::invalid_body_text;
     if (!invoked || !active.claimed || active.resume_pc || (active.unary && !active.response.status)
@@ -240,6 +314,11 @@ oreslang::runtime::NativeHttpActorResult oreslang::runtime::resume_native_http_a
     active.body_consumed = pending->body_consumed;
     active.unary = pending->unary;
     active.source = pending->source;
+    active.resources = std::move(pending->resources);
+    if (active.resources && !active.resources->attach_records()) {
+        (void)ores_string_region_end();
+        return NativeHttpActorResult::rejected;
+    }
     if (pending->output_channel) active.source.output_ready = true;
     if (pending->awaiting_response) {
         active.source.future_wire_ready = true;
@@ -482,6 +561,11 @@ void clear_future(HttpActorTurn& turn) noexcept {
     turn.source.future_awaited = false;
     turn.source.future_wire_ready = false;
     turn.source.chunk_start = turn.source.chunk_size = 0;
+    if (turn.resources) {
+        turn.resources->client_ready = false;
+        turn.resources->client_error.reset();
+        turn.resources->client_bytes.clear();
+    }
 }
 
 int publish_string(std::string_view value, std::int64_t* out) noexcept {
@@ -719,6 +803,18 @@ extern "C" int32_t ores_source_http_actor_impl_future_await(int64_t future, int6
     auto* turn = owned_future(future);
     if (!turn || turn->source.future_awaited || resume_pc <= 0 || resume_pc > INT32_MAX
             || turn->resume_pc) return ORES_HTTP_AWAIT_DENIED;
+    if (turn->source.future_kind == NativeHttpFutureKind::client_request ||
+            turn->source.future_kind == NativeHttpFutureKind::client_read ||
+            turn->source.future_kind == NativeHttpFutureKind::client_close) {
+        if (!turn->resources || !turn->can_suspend) return ORES_HTTP_AWAIT_DENIED;
+        turn->source.future_awaited = true;
+        const auto result = turn->resources->advance(turn->source.future_kind);
+        if (result == oreslang::runtime::http_client::Progress::parked) {
+            turn->resume_pc = resume_pc;
+            return ORES_HTTP_AWAIT_PARKED;
+        }
+        return result == oreslang::runtime::http_client::Progress::ready ? ORES_HTTP_AWAIT_READY : ORES_HTTP_AWAIT_THROW;
+    }
     if (turn->source.future_kind == NativeHttpFutureKind::body_text || turn->source.future_kind == NativeHttpFutureKind::body_bytes) {
         turn->source.future_awaited = true;
         return ORES_HTTP_AWAIT_READY;
@@ -742,6 +838,10 @@ extern "C" int32_t ores_source_http_actor_impl_future_take_string(int64_t future
 
 extern "C" int32_t ores_source_http_actor_impl_future_take_void(int64_t future) {
     auto* turn = owned_future(future);
+    if (turn && turn->source.future_awaited && turn->source.future_kind == NativeHttpFutureKind::client_close &&
+            turn->resources && turn->resources->client_ready && !turn->resources->client_error) {
+        clear_future(*turn); return ORES_HTTP_OK;
+    }
     if (!turn || !turn->source.future_awaited || !turn->source.future_wire_ready
             || (turn->source.future_kind != NativeHttpFutureKind::response && turn->source.future_kind != NativeHttpFutureKind::stream)) return ORES_HTTP_DENIED;
     clear_future(*turn);
@@ -842,6 +942,10 @@ extern "C" int32_t ores_source_http_actor_impl_exchange_abort(int64_t exchange) 
 }
 extern "C" int32_t ores_source_http_actor_impl_future_byte_count(int64_t future, uint64_t* out) {
     auto* turn = owned_future(future);
+    if (turn && out && turn->source.future_awaited && turn->source.future_kind == NativeHttpFutureKind::client_read &&
+            turn->resources && turn->resources->client_ready && !turn->resources->client_error) {
+        *out = turn->resources->client_bytes.size(); return ORES_HTTP_OK;
+    }
     if (!turn || !out || !turn->source.future_awaited || turn->source.future_kind != NativeHttpFutureKind::body_bytes) return ORES_HTTP_DENIED;
     *out = turn->source.chunk_size;
     return ORES_HTTP_OK;
@@ -849,6 +953,13 @@ extern "C" int32_t ores_source_http_actor_impl_future_byte_count(int64_t future,
 extern "C" int32_t ores_source_http_actor_impl_future_take_bytes(int64_t future, uint8_t* destination,
         uint64_t capacity, uint64_t* out) {
     auto* turn = owned_future(future);
+    if (turn && out && turn->source.future_awaited && turn->source.future_kind == NativeHttpFutureKind::client_read &&
+            turn->resources && turn->resources->client_ready && !turn->resources->client_error) {
+        const auto count = turn->resources->client_bytes.size();
+        if (capacity < count || (!destination && count)) return ORES_HTTP_DENIED;
+        if (count) std::memcpy(destination, turn->resources->client_bytes.data(), count);
+        *out = count; clear_future(*turn); return ORES_HTTP_OK;
+    }
     if (!turn || !out || !turn->source.future_awaited || turn->source.future_kind != NativeHttpFutureKind::body_bytes
             || capacity < turn->source.chunk_size || (!destination && turn->source.chunk_size)) return ORES_HTTP_DENIED;
     const auto count = turn->source.chunk_size;
@@ -882,8 +993,292 @@ extern "C" int32_t ores_source_http_actor_log(int64_t value, int64_t resume_pc) 
     return source_actor_output(value, resume_pc, 2);
 }
 extern "C" int32_t ores_source_http_actor_println_result(void) {
-    auto* turn = authenticated_turn();
-    if (!turn || !turn->source.output_ready) return ORES_HTTP_DENIED;
+    auto *turn = authenticated_turn();
+    if (!turn || !turn->source.output_ready)
+        return ORES_HTTP_DENIED;
     turn->source.output_ready = false;
     return ORES_HTTP_OK;
+}
+namespace {
+using oreslang::runtime::NativeHttpFutureKind;
+using oreslang::runtime::NativeHttpInvocationResources;
+namespace client = oreslang::runtime::http_client;
+NativeHttpInvocationResources *invocation_resources(HttpActorTurn *turn) {
+    if (!turn || !turn->claimed || !turn->can_suspend)
+        return nullptr;
+    if (!turn->resources)
+        turn->resources.reset(new (std::nothrow) NativeHttpInvocationResources);
+    return turn->resources.get();
+}
+int client_error_receipt(const client::Error &error, int64_t *code, int64_t *message) {
+    if (!code || !message)
+        return ORES_HTTP_DENIED;
+    const auto text = ores_string_region_owned_copy(error.message.data(), error.message.size());
+    if (!text)
+        return ORES_HTTP_DENIED;
+    *code = static_cast<int64_t>(error.kind);
+    *message = text;
+    return ORES_HTTP_OK;
+}
+int client_future(HttpActorTurn &turn, NativeHttpFutureKind kind, int64_t *out) {
+    if (!out || turn.source.future || turn.resume_pc)
+        return ORES_HTTP_DENIED;
+    const auto token = new_actor_capability();
+    if (!token)
+        return ORES_HTTP_DENIED;
+    turn.source.future_kind = kind;
+    *out = turn.source.future = token;
+    return ORES_HTTP_OK;
+}
+NativeHttpInvocationResources *owned_client_response(HttpActorTurn *turn, int64_t handle, bool closed_ok = false) {
+    auto *resources = turn ? turn->resources.get() : nullptr;
+    return resources && handle && resources->response_handle == handle && (closed_ok || !resources->response_closed)
+               ? resources
+               : nullptr;
+}
+NativeHttpInvocationResources *owned_client_body(HttpActorTurn *turn, int64_t handle, bool closed_ok = false) {
+    auto *resources = turn ? turn->resources.get() : nullptr;
+    return resources && handle && resources->body_handle == handle && (closed_ok || !resources->body_closed) ? resources
+                                                                                                             : nullptr;
+}
+} // namespace
+extern "C" int32_t ores_source_http_actor_invocation_storage(uint64_t bytes, uint64_t alignment,
+                                                             OresSourceHttpInvocationRetireV1 retire, void **out) {
+    auto *turn = authenticated_turn();
+    // Persistent frame allocation precedes the initial mail claim.
+    if (!turn || !turn->can_suspend || !out || !retire || !bytes || bytes > 64u * 1024 * 1024 ||
+        alignment < sizeof(void *) || alignment > 4096 || (alignment & (alignment - 1)))
+        return ORES_HTTP_DENIED;
+    if (!turn->resources)
+        turn->resources.reset(new (std::nothrow) NativeHttpInvocationResources);
+    if (!turn->resources)
+        return ORES_HTTP_DENIED;
+    auto &r = *turn->resources;
+    if (!r.storage) {
+        if (turn->resuming || posix_memalign(&r.storage, alignment, bytes))
+            return ORES_HTTP_DENIED;
+        std::memset(r.storage, 0, bytes);
+        r.storage_size = bytes;
+        r.storage_alignment = alignment;
+        r.retire_storage = retire;
+        if (!ores_record_region_root_create(&r.records) || !r.attach_records())
+            return ORES_HTTP_DENIED;
+    }
+    if (r.storage_size != bytes || r.storage_alignment != alignment || r.retire_storage != retire ||
+        !r.records_attached)
+        return ORES_HTTP_DENIED;
+    *out = r.storage;
+    return ORES_HTTP_OK;
+}
+extern "C" int32_t ores_source_http_actor_byte_buffer(uint64_t count, uint8_t **out) {
+    auto *r = invocation_resources(authenticated_turn());
+    if (!r || !out || count > 1024 * 1024)
+        return ORES_HTTP_DENIED;
+    try {
+        r->byte_staging.resize(std::max<uint64_t>(1, count));
+    } catch (const std::bad_alloc &) {
+        return ORES_HTTP_DENIED;
+    }
+    *out = r->byte_staging.data();
+    return ORES_HTTP_OK;
+}
+extern "C" int32_t ores_source_http_client_request(int64_t method, int64_t url,
+                                                   const OresSourceHttpHeaderPairV1 *headers, uint64_t count,
+                                                   int64_t *out) {
+    auto *turn = authenticated_turn();
+    auto *r = invocation_resources(turn);
+    std::string_view m, u;
+    if (!r || !out || turn->source.future || (!headers && count) || count > 128 || !string_view_of(method, m) ||
+        !string_view_of(url, u))
+        return ORES_HTTP_DENIED;
+    try {
+        client::Headers fields;
+        for (uint64_t i = 0; i < count; ++i) {
+            std::string_view n, v;
+            if (!string_view_of(headers[i].name, n) || !string_view_of(headers[i].value, v))
+                return ORES_HTTP_DENIED;
+            fields.emplace_back(n, v);
+        }
+        r->client_ready = false;
+        r->client_error.reset();
+        r->client_bytes.clear();
+        if (r->client && !r->response_closed) {
+            r->client_error = client::Error{client::ErrorKind::resource, "HTTP invocation already owns a response"};
+            r->client_ready = true;
+        } else {
+            r->client.reset();
+            r->response_handle = r->body_handle = 0;
+            r->response_closed = r->body_closed = false;
+            auto *pool = turn->request.metadata ? turn->request.metadata->client_pool : nullptr;
+            if (!pool) {
+                r->client_error = client::Error{client::ErrorKind::permission, "HTTP client authority unavailable"};
+                r->client_ready = true;
+            } else {
+                r->client = std::make_unique<client::Exchange>(*pool);
+                if (!r->client->start(m, u, fields)) {
+                    r->client_error = r->client->error();
+                    r->client_ready = true;
+                }
+            }
+        }
+        return client_future(*turn, NativeHttpFutureKind::client_request, out);
+    } catch (const std::bad_alloc &) {
+        return ORES_HTTP_DENIED;
+    }
+}
+extern "C" int32_t ores_source_http_future_result_status(int64_t future) {
+    auto *turn = owned_future(future);
+    if (!turn || !turn->source.future_awaited)
+        return ORES_HTTP_AWAIT_DENIED;
+    switch (turn->source.future_kind) {
+    case NativeHttpFutureKind::client_request:
+    case NativeHttpFutureKind::client_read:
+    case NativeHttpFutureKind::client_close:
+        if (!turn->resources || !turn->resources->client_ready)
+            return ORES_HTTP_AWAIT_DENIED;
+        return turn->resources->client_error ? ORES_HTTP_AWAIT_THROW : ORES_HTTP_AWAIT_READY;
+    case NativeHttpFutureKind::body_text:
+    case NativeHttpFutureKind::body_bytes:
+        return ORES_HTTP_AWAIT_READY;
+    case NativeHttpFutureKind::response:
+    case NativeHttpFutureKind::stream:
+        return turn->source.future_wire_ready ? ORES_HTTP_AWAIT_READY : ORES_HTTP_AWAIT_DENIED;
+    default:
+        return ORES_HTTP_AWAIT_DENIED;
+    }
+}
+extern "C" int32_t ores_source_http_future_take_error(int64_t future, int64_t *code, int64_t *message) {
+    auto *turn = owned_future(future);
+    if (!turn || !turn->resources || !turn->source.future_awaited || !turn->resources->client_ready ||
+        !turn->resources->client_error)
+        return ORES_HTTP_DENIED;
+    const int status = client_error_receipt(*turn->resources->client_error, code, message);
+    if (status == ORES_HTTP_OK) {
+        if (turn->source.future_kind == NativeHttpFutureKind::client_request && !turn->resources->response_handle) {
+            turn->resources->client.reset();
+            turn->resources->response_closed = true;
+        }
+        clear_future(*turn);
+    }
+    return status;
+}
+extern "C" int32_t ores_source_http_future_take_client_response(int64_t future, int64_t *out) {
+    auto *turn = owned_future(future);
+    if (!turn || !out || turn->source.future_kind != NativeHttpFutureKind::client_request ||
+        ores_source_http_future_result_status(future) != ORES_HTTP_AWAIT_READY)
+        return ORES_HTTP_DENIED;
+    auto &r = *turn->resources;
+    const auto token = new_actor_capability();
+    if (!token || !r.client || !r.client->status())
+        return ORES_HTTP_DENIED;
+    *out = r.response_handle = token;
+    clear_future(*turn);
+    return ORES_HTTP_OK;
+}
+extern "C" int32_t ores_source_http_client_response_status(int64_t response, int64_t *out) {
+    auto *r = owned_client_response(authenticated_turn(), response);
+    if (!r || !out || !r->client)
+        return ORES_HTTP_DENIED;
+    *out = r->client->status();
+    return ORES_HTTP_OK;
+}
+extern "C" int32_t ores_source_http_client_response_header_count(int64_t response, int64_t name, int64_t *out) {
+    auto *r = owned_client_response(authenticated_turn(), response);
+    std::string_view key;
+    if (!r || !out || !r->client || !string_view_of(name, key))
+        return ORES_HTTP_DENIED;
+    *out = 0;
+    for (const auto &[field, value] : r->client->headers()) {
+        (void)value;
+        if (ascii_case_equal(field, key))
+            ++*out;
+    }
+    return ORES_HTTP_OK;
+}
+extern "C" int32_t ores_source_http_client_response_header_at(int64_t response, int64_t name, int64_t index,
+                                                              int64_t *out) {
+    auto *r = owned_client_response(authenticated_turn(), response);
+    std::string_view key;
+    if (!r || !out || index < 0 || !r->client || !string_view_of(name, key))
+        return ORES_HTTP_DENIED;
+    for (const auto &[field, value] : r->client->headers())
+        if (ascii_case_equal(field, key) && index-- == 0) {
+            const auto handle = ores_string_region_owned_copy(value.data(), value.size());
+            if (!handle)
+                return ORES_HTTP_DENIED;
+            *out = handle;
+            return ORES_HTTP_OK;
+        }
+    return ORES_HTTP_DENIED;
+}
+extern "C" int32_t ores_source_http_client_response_take_body(int64_t response, int64_t *out, int64_t *code,
+                                                              int64_t *message) {
+    auto *r = owned_client_response(authenticated_turn(), response, true);
+    if (!r || !out || !code || !message)
+        return ORES_HTTP_DENIED;
+    if (r->response_closed || r->body_handle) {
+        const client::Error error{client::ErrorKind::consumed, "HTTP response body already consumed"};
+        return client_error_receipt(error, code, message) == ORES_HTTP_OK ? ORES_HTTP_THROW : ORES_HTTP_DENIED;
+    }
+    const auto token = new_actor_capability();
+    if (!token)
+        return ORES_HTTP_DENIED;
+    *out = r->body_handle = token;
+    return ORES_HTTP_OK;
+}
+extern "C" int32_t ores_source_http_client_body_read_chunk(int64_t body, int64_t max_bytes, int64_t *out) {
+    auto *turn = authenticated_turn();
+    auto *r = owned_client_body(turn, body, true);
+    if (!r || !out || turn->source.future || !r->client)
+        return ORES_HTTP_DENIED;
+    r->client_bytes.clear();
+    r->client_error.reset();
+    r->client_ready = false;
+    if (r->body_closed || r->response_closed) {
+        r->client_error = client::Error{client::ErrorKind::consumed, "HTTP body closed"};
+        r->client_ready = true;
+    } else if (max_bytes <= 0 || max_bytes > 65536) {
+        r->client_error = client::Error{client::ErrorKind::resource, "HTTP body chunk bound exceeded"};
+        r->client_ready = true;
+    } else
+        r->read_limit = static_cast<size_t>(max_bytes);
+    return client_future(*turn, NativeHttpFutureKind::client_read, out);
+}
+namespace {
+int close_client(HttpActorTurn *turn, NativeHttpInvocationResources *r, int64_t *out, bool response) {
+    if (!turn || !r || !out || turn->source.future || !r->client)
+        return ORES_HTTP_DENIED;
+    (void)r->client->close();
+    r->body_closed = true;
+    if (response)
+        r->response_closed = true;
+    r->client_ready = true;
+    r->client_error.reset();
+    return client_future(*turn, NativeHttpFutureKind::client_close, out);
+}
+} // namespace
+extern "C" int32_t ores_source_http_client_body_close(int64_t body, int64_t *out) {
+    auto *turn = authenticated_turn();
+    return close_client(turn, owned_client_body(turn, body, true), out, false);
+}
+extern "C" int32_t ores_source_http_client_response_close(int64_t response, int64_t *out) {
+    auto *turn = authenticated_turn();
+    return close_client(turn, owned_client_response(turn, response, true), out, true);
+}
+extern "C" int32_t ores_source_http_exchange_respond_bytes(int64_t exchange, int64_t status, int64_t content_type,
+                                                           const uint8_t *bytes, uint64_t length, int64_t *out) {
+    auto *turn = owned_exchange(exchange);
+    std::string_view type;
+    if (!turn || !out || turn->unary || turn->source.future || turn->response.status ||
+        turn->source.response_published || turn->resume_pc || !turn->claimed || !turn->accepts_response ||
+        status < 200 || status > 599 || length > 1024 * 1024 || (!bytes && length) ||
+        !string_view_of(content_type, type) || type.empty() || type.size() > 4096 || !valid_header_value(type))
+        return ORES_HTTP_DENIED;
+    try {
+        turn->response = {static_cast<int>(status), std::string(type),
+                          std::string(bytes ? reinterpret_cast<const char *>(bytes) : "", length)};
+        return client_future(*turn, NativeHttpFutureKind::response, out);
+    } catch (const std::bad_alloc &) {
+        return ORES_HTTP_DENIED;
+    }
 }

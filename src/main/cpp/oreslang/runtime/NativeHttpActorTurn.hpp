@@ -1,5 +1,8 @@
 #pragma once
 #include "oreslang/runtime/NativeHttpExchange.hpp"
+#include "oreslang/runtime/NativeHttpClientV1.hpp"
+#include "oreslang/runtime/NativeSourceHttpClientV1.h"
+#include "oreslang/runtime/NativeRecordRegion.h"
 #include "oreslang/runtime/SourceActorStringIngress.h"
 #include <array>
 #include <memory>
@@ -31,6 +34,7 @@ struct NativeHttpRequestMetadata {
     std::uint64_t admitted_ns = 0, accept_ready_ns = 0, http_queued_ns = 0, move_to_claim_ns = 0;
     std::uint64_t mailbox_admitted_ns = 0;
     bool measure_timing = false;
+    http_client::Pool* client_pool = nullptr;
 };
 
 struct NativeHttpRequestView {
@@ -42,7 +46,7 @@ struct NativeHttpRequestView {
 
 enum class NativeHttpActorResult { rejected, invalid_body_text, completed, suspended, response_suspended };
 
-enum class NativeHttpFutureKind { none, body_text, body_bytes, response, stream };
+enum class NativeHttpFutureKind { none, body_text, body_bytes, response, stream, client_request, client_read, client_close };
 
 // These opaque capability tokens are retained only by one authenticated
 // invocation. They cannot be borrowed from another actor's exchange.
@@ -54,6 +58,25 @@ struct NativeHttpSourceCapabilities {
     bool response_published = false, streaming = false;
     bool output_ready = false;
     std::size_t body_cursor = 0, chunk_start = 0, chunk_size = 0;
+};
+
+struct NativeHttpInvocationResources {
+    std::unique_ptr<http_client::Exchange> client;
+    std::int64_t response_handle = 0, body_handle = 0;
+    bool response_closed = false, body_closed = false, client_ready = false;
+    std::optional<http_client::Error> client_error;
+    std::vector<std::uint8_t> client_bytes, byte_staging;
+    std::size_t read_limit = 0;
+    void* storage = nullptr;
+    std::uint64_t storage_size = 0, storage_alignment = 0;
+    OresSourceHttpInvocationRetireV1 retire_storage = nullptr;
+    OresRecordRegionRootHolder* records = nullptr;
+    bool records_attached = false;
+    ~NativeHttpInvocationResources();
+    bool attach_records();
+    bool detach_records();
+    bool retire();
+    http_client::Progress advance(NativeHttpFutureKind kind, bool io_failed = false);
 };
 
 struct NativeHttpSuspension {
@@ -73,8 +96,13 @@ struct NativeHttpSuspension {
     std::uint64_t delay_ns = 0;
     std::int64_t resume_pc = 0;
     OresDetachedStringRegion* strings = nullptr;
+    std::unique_ptr<NativeHttpInvocationResources> resources;
 
     ~NativeHttpSuspension() { ores_string_region_detached_destroy(strings); }
+    bool client_waiting() const noexcept;
+    http_client::Wait client_wait() const noexcept;
+    http_client::Progress advance_client(bool io_failed = false);
+    bool arm_client_pool(OresNativeActorScheduler*, OresNativeWakeTicket);
     NativeHttpSuspension() = default;
     NativeHttpSuspension(const NativeHttpSuspension&) = delete;
     NativeHttpSuspension& operator=(const NativeHttpSuspension&) = delete;

@@ -78,6 +78,7 @@ int main() {
     subprocess.run([args.cxx, "-std=c++17", "-O2", "-pthread",
                     "-I", str(root / "src/main/cpp"), str(harness),
                     str(root / "src/main/cpp/oreslang/runtime/NativeHttpActorTurn.cpp"),
+                    str(root / "src/main/cpp/oreslang/runtime/NativeHttpClientV1.cpp"),
                     *objects, "-o", str(executable)], check=True, timeout=90)
     subprocess.run([str(executable)], check=True, timeout=10)
 

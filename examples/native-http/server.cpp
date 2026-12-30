@@ -478,6 +478,7 @@ class Server {
     static constexpr std::uint64_t listener_slot = max_connections + 1;
     static constexpr std::uint64_t retry_slot = max_connections + 2;
     static constexpr std::uint64_t output_slot = max_connections + 3;
+    static constexpr std::uint64_t pool_slot = output_slot + 2;
     struct IoCompletion {
         OresNativeWakeTicket ticket;
         OresNativeWakeOutcome outcome;
@@ -523,7 +524,11 @@ class Server {
     BoundedMpscQueue<std::size_t, 2048> private_reclaim_queue;
     std::atomic<bool> private_control_queued{false};
     std::array<OresNativeActorRef, watch_shard_count> watch_shards{};
-    OresNativeWakeTicket listener_watch{}, retry_watch{};
+    http_client::Pool client_pool;
+    std::set<unsigned> listener_grants;
+    bool client_configured = false;
+    OresNativeWakeTicket listener_watch{}, retry_watch{}, pool_watch{};
+    std::uint64_t pool_generation = 0;
     std::uint64_t retry_generation = 0;
 #if defined(ORES_NATIVE_HTTP_SOURCE_ROOT)
     static constexpr bool source_root_mode = true;
@@ -567,7 +572,10 @@ class Server {
     std::uint64_t accepted = 0, completed = 0, bad_frames = 0, mailbox_retries = 0, fresh_restarts = 0;
     std::uint64_t queue_ns = 0, actor_ns = 0, completion_ns = 0, exchange_ns = 0, errors = 0;
 public:
-    Server(unsigned port, std::size_t count, std::size_t carriers) : actors(count) {
+    Server(unsigned port, std::size_t count, std::size_t carriers,
+           const std::vector<http_client::Endpoint>& connect_grants, std::set<unsigned> listen_grants)
+        : listener_grants(std::move(listen_grants)), actors(count) {
+        for (const auto& endpoint : connect_grants) (void)client_pool.grant(endpoint);
         if (receive_mode < 0 || receive_mode > 1) throw std::invalid_argument("invalid HTTP receive mode");
         if (heap_slots < 0 || heap_slots > 64) throw std::invalid_argument("invalid compiled actor heap layout");
 #if !defined(ORES_NATIVE_HTTP_SOURCE_ROOT)
@@ -620,8 +628,8 @@ public:
         if (!vm) throw std::runtime_error("native VM allocation failed");
         scheduler = ores_native_vm_host_scheduler(vm, ORES_NATIVE_VM_MAIN);
         require(scheduler != nullptr);
-        require(ores_native_actor_scheduler_configure_timers(scheduler, max_connections + 1));
-        require(ores_native_actor_scheduler_configure_io(scheduler, max_connections + (source_root_mode ? 3 : 1)));
+        require(ores_native_actor_scheduler_configure_timers(scheduler, max_connections * 2 + 4));
+        require(ores_native_actor_scheduler_configure_io(scheduler, max_connections * 2 + 4));
         require(ores_native_actor_scheduler_configure_retained_cleanup(scheduler, cancel_response));
         transport = ores_native_actor_scheduler_spawn(scheduler, count);
         require(transport.scheduler_domain != 0);
@@ -639,6 +647,7 @@ public:
             require(source_private_pool != nullptr);
             require(ores_native_actor_scheduler_configure_retained_cleanup(source_private_pool, cancel_response));
             require(ores_native_actor_scheduler_configure_timers(source_private_pool, max_connections + 1));
+            require(ores_native_actor_scheduler_configure_io(source_private_pool, max_connections + 1));
             source_private_supervisor = ores_native_actor_scheduler_spawn(source_private_pool, count);
             require(source_private_supervisor.scheduler_domain != 0);
         }
@@ -1096,11 +1105,18 @@ public:
         }
         return ORES_HTTP_THROW;
     }
+    bool source_client_configure(std::string_view origin, http_client::Limits limits, http_client::Error& error) {
+        if (!source_root_authorized() || current_source_root != &root_context || root_context.server_handle) return false;
+        if (!client_pool.configure(origin, limits, error)) return false;
+        client_configured = true;
+        return true;
+    }
     int source_listen(std::string_view host, std::int64_t port, std::int64_t backlog,
             std::int64_t body_limit, std::int64_t timeout, OresSourceHttpHandleV1* out) {
         if (!source_root_authorized() || !out || root_context.server_handle) return ORES_HTTP_DENIED;
         if (host != "127.0.0.1" || port < 0 || port > 65535 || backlog <= 0 || backlog > INT32_MAX
                 || body_limit <= 0 || body_limit > 1024 * 1024 || timeout <= 0 || timeout > INT64_MAX / 1000000) return ORES_HTTP_THROW;
+        if ((client_configured || !listener_grants.empty()) && !listener_grants.count(static_cast<unsigned>(port))) return ORES_HTTP_THROW;
         try { open_listener(static_cast<unsigned>(port), static_cast<std::size_t>(backlog)); }
         catch (const std::system_error&) { listener.close(); return ORES_HTTP_THROW; }
         max_body = static_cast<std::size_t>(body_limit);
@@ -1591,6 +1607,20 @@ public:
     void arm_receive_timer(Actor& a, PendingResponse& waiting) {
         require(waiting.invocation != nullptr);
         auto* pool = worker_scheduler(a);
+        if (waiting.invocation->client_waiting()) {
+            const auto wait = waiting.invocation->client_wait();
+            const auto time = now();
+            const auto remaining = wait.deadline > time ? wait.deadline - time : 1;
+            bool armed = false;
+            if (wait.kind == http_client::WaitKind::pool)
+                armed = ores_native_actor_scheduler_arm_wake_timer(pool, waiting.wake, remaining);
+            else if (wait.kind == http_client::WaitKind::readable || wait.kind == http_client::WaitKind::writable)
+                armed = ores_native_actor_scheduler_arm_wake_io_timeout(pool, waiting.wake, wait.fd,
+                    wait.kind == http_client::WaitKind::readable ? ORES_NATIVE_IO_READABLE : ORES_NATIVE_IO_WRITABLE, remaining);
+            if (!armed || !waiting.invocation->arm_client_pool(pool, waiting.wake))
+                (void)ores_native_actor_scheduler_publish_wake(pool, waiting.wake, ORES_NATIVE_WAKE_FAILED);
+            return;
+        }
         if (waiting.invocation->output_channel) {
             if (!queue_output(waiting.invocation->output_channel, pool, waiting.wake,
                     std::move(waiting.invocation->output_text), nullptr))
@@ -1847,6 +1877,18 @@ public:
         const auto slot = static_cast<std::size_t>(payload & 1023u);
         auto& c = connections[slot];
         require(c.busy && c.actor == a.index && c.exchange.token().generation == (payload >> 10));
+        if (waiting.invocation->client_waiting() && outcome != ORES_NATIVE_WAKE_CANCELLED) {
+            const auto progress = waiting.invocation->advance_client(outcome != ORES_NATIVE_WAKE_READY);
+            if (progress == http_client::Progress::parked) {
+                OresNativeWakeTicket next{};
+                if (reserve_receive_wake(a, c, slot, payload >> 10, next)) {
+                    waiting.wake = next;
+                    arm_receive_timer(a, waiting);
+                    return;
+                }
+                outcome = ORES_NATIVE_WAKE_FAILED;
+            } else outcome = ORES_NATIVE_WAKE_READY;
+        }
         NativeHttpResponseHeaders headers;
         NativeHttpTextResponse reply;
         std::int64_t completion = -1;
@@ -1919,6 +1961,7 @@ public:
         const std::string_view bytes(c.input);
         const auto& frame = c.request;
         const auto method = bytes.substr(0, frame.method_size);
+        c.metadata.client_pool = source_root_mode ? &s.client_pool : nullptr;
         const NativeHttpRequestView request{method,
             bytes.substr(frame.method_size + 1, frame.target_end - frame.method_size - 1),
             bytes.substr(frame.body_offset, frame.body_size), source_root_mode ? &c.metadata : nullptr};
@@ -2313,6 +2356,10 @@ public:
                 }
                 continue;
             }
+            if (event.ticket.continuation_slot == pool_slot) {
+                if (same_io(pool_watch, event.ticket)) pool_watch = {};
+                continue;
+            }
             if (event.ticket.continuation_slot == retry_slot) {
                 if (same_io(retry_watch, event.ticket)) retry_watch = {};
                 continue;
@@ -2385,6 +2432,11 @@ public:
                 (void)ores_native_actor_scheduler_cancel_wake_timer(scheduler, retry_watch);
                 retry_watch = {};
             }
+            if (pool_watch.slot_generation) {
+                (void)ores_native_actor_scheduler_cancel_wake_timer(scheduler, pool_watch);
+                pool_watch = {};
+            }
+            if (external_stop.load(std::memory_order_acquire)) client_pool.revoke();
             listener.close();
             for (std::size_t i = 0; i < connections.size(); ++i) {
                 auto& c = connections[i];
@@ -2393,6 +2445,14 @@ public:
         }
         process_io();
         if (source_root_mode) flush_outputs();
+        if (client_configured && !closing && !pool_watch.slot_generation) {
+            client_pool.expire();
+            ++pool_generation;
+            require(ores_native_actor_scheduler_reserve_wake(scheduler, transport, transport,
+                pool_slot, pool_generation, 1, pool_generation, &pool_watch));
+            require(ores_native_actor_scheduler_transfer_wake(scheduler, pool_watch));
+            require(ores_native_actor_scheduler_arm_wake_timer(scheduler, pool_watch, 100000000));
+        }
         complete_ready();
         complete_post_response_ready();
         if (!closing && pending_dispatches) {
@@ -2582,6 +2642,18 @@ bool root_valid_header(std::string_view name, std::string_view value) {
     for (unsigned char c : value) if ((c < 32 && c != '\t') || c == 127) return false;
     return true;
 }
+}
+extern "C" int32_t ores_source_http_client_configure_pool(int64_t origin, int64_t connections, int64_t waiters,
+        int64_t idle, int64_t age, int64_t timeout, int64_t* code, int64_t* message) {
+    auto* server = root_server();
+    std::string_view text;
+    if (!server || !root_text(origin,text) || !code || !message) return ORES_HTTP_DENIED;
+    http_client::Error error{http_client::ErrorKind::resource, "invalid HTTP pool configuration"};
+    if (connections >= 0 && waiters >= 0 && idle >= 0 && age >= 0 && timeout >= 0 &&
+        server->source_client_configure(text, {static_cast<uint64_t>(connections), static_cast<uint64_t>(waiters),
+            static_cast<uint64_t>(idle), static_cast<uint64_t>(age), static_cast<uint64_t>(timeout)}, error)) return ORES_HTTP_OK;
+    *code = static_cast<int64_t>(error.kind);
+    return root_put_text(error.message, message) == ORES_HTTP_OK ? ORES_HTTP_THROW : ORES_HTTP_DENIED;
 }
 extern "C" int ores_source_http_root_is_current(void) { return root_server() != nullptr; }
 extern "C" int32_t ores_source_http_root_parent_storage(OresSourceHttpRootContextV1* ctx, uint64_t bytes, uint64_t alignment, void** out) {
@@ -2952,14 +3024,30 @@ extern "C" int32_t ores_source_http_root_println_result(void) {
 #endif
 int main(int argc, char** argv) {
     try {
-        if (argc != 4) throw std::invalid_argument("usage: native-http-server PORT ACTORS CARRIERS");
+        if (argc < 4) throw std::invalid_argument("usage: native-http-server PORT ACTORS CARRIERS [network grants]");
         auto port = number(argv[1], 65535), actors = number(argv[2], 1024), carriers = number(argv[3], 64);
         if (!actors || !carriers) throw std::invalid_argument("actors/carriers must be positive");
         sigset_t shutdown_signals;
         sigemptyset(&shutdown_signals);
         sigaddset(&shutdown_signals, SIGTERM); sigaddset(&shutdown_signals, SIGINT);
         require(::pthread_sigmask(SIG_BLOCK, &shutdown_signals, nullptr) == 0);
-        auto server = std::make_unique<Server>(port, actors, carriers);
+        std::vector<http_client::Endpoint> connect_grants;
+        std::set<unsigned> listen_grants;
+        for (int i = 4; i < argc; ++i) {
+            std::string_view arg(argv[i]);
+            constexpr std::string_view connect = "--allow-net-connect=", listen = "--allow-net-listen=", legacy = "--allow-net=";
+            if (arg.substr(0, connect.size()) == connect) {
+                auto endpoint = http_client::numeric_endpoint(arg.substr(connect.size()));
+                if (!endpoint) throw std::invalid_argument("invalid network connect grant");
+                connect_grants.push_back(*endpoint);
+            } else if (arg.substr(0, listen.size()) == listen || arg.substr(0, legacy.size()) == legacy) {
+                auto endpoint = arg.substr(arg.substr(0, listen.size()) == listen ? listen.size() : legacy.size());
+                constexpr std::string_view loopback = "127.0.0.1:";
+                if (endpoint.substr(0, loopback.size()) != loopback) throw std::invalid_argument("invalid network listen grant");
+                listen_grants.insert(number(std::string(endpoint.substr(loopback.size())).c_str(), 65535));
+            } else throw std::invalid_argument("unknown network permission option");
+        }
+        auto server = std::make_unique<Server>(port, actors, carriers, connect_grants, std::move(listen_grants));
         return server->run(shutdown_signals);
     } catch (const std::exception& e) { std::cerr << e.what() << std::endl; return 1; }
 }

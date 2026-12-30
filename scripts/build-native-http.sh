@@ -24,12 +24,13 @@ runtime=()
 for name in NativeActorScheduler ActorOwnedI64Heap NativeOresVM NativeActorFuture \
     SourceActorBootstrap NativeExecutionContextStore NativeContinuationStore \
     NativeAwaitTraceBridge NativeLogicalTrace NativeActorLogicalFramesV1 \
-    NativeStringRegion SourceActorStringIngress; do
+    NativeStringRegion NativeRecordRegion SourceActorStringIngress; do
   "$clang" "${flags[@]}" -std=c11 -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.c" -o "$output/$name.o"
   runtime+=("$output/$name.o")
 done
 "$cxx" "${flags[@]}" ${resume_flags[@]+"${resume_flags[@]}"} -std=c++17 -Wall -Wextra -Wpedantic -Werror -pthread -I "$root/src/main/cpp" \
   "$root/examples/native-http/server.cpp" "$root/src/main/cpp/oreslang/runtime/NativeHttpActorTurn.cpp" \
+  "$root/src/main/cpp/oreslang/runtime/NativeHttpClientV1.cpp" \
   "$output/worker.o" "${runtime[@]}" -o "$output/native-http-server"
 python3 - "$root" "$output" "$compiler" "$clang" "$cxx" "$worker" <<'PYTHON'
 import hashlib, json, pathlib, subprocess, sys
