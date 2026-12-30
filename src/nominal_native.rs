@@ -1,4 +1,4 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift bbdf5dbff0bb.
+//! Nominal graph SSA planning pinned from atto-source.cranelift 8574d8d54ee8.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
@@ -111,6 +111,9 @@ struct ArrayImports<T> {
     size: T,
     get: T,
     pop: Option<T>,
+    set: Option<T>,
+    decode_codepoints: Option<T>,
+    encode_codepoints: Option<T>,
     drop: T,
     end: T,
 }
@@ -148,6 +151,8 @@ impl Imports<FuncId> {
         uses_stdout: bool,
         uses_process: bool,
         uses_pop: bool,
+        uses_codepoints: bool,
+        uses_array_set: bool,
         http_ops: Option<&BTreeSet<HttpOp>>,
     ) -> Result<Self, String> {
         let http = http_ops
@@ -164,6 +169,17 @@ impl Imports<FuncId> {
                     .declare_function("write", Linkage::Import, &signature)
                     .map_err(|e| e.to_string())?,
             )
+        } else {
+            None
+        };
+        let array_set = if uses_array_set {
+            Some(declare(
+                module,
+                "oreslang_int_array_set",
+                Linkage::Import,
+                4,
+                &[],
+            )?)
         } else {
             None
         };
@@ -225,6 +241,17 @@ impl Imports<FuncId> {
                 add: import("oreslang_int_array_try_add", 3, I32)?,
                 size: import("oreslang_int_array_length", 2, I64)?,
                 get: import("oreslang_int_array_try_get_copy", 4, I32)?,
+                set: array_set,
+                decode_codepoints: if uses_codepoints {
+                    Some(import("ores_string_region_decode_codepoints", 3, I32)?)
+                } else {
+                    None
+                },
+                encode_codepoints: if uses_codepoints {
+                    Some(import("ores_string_region_encode_codepoints", 3, I32)?)
+                } else {
+                    None
+                },
                 pop: if uses_pop {
                     Some(import("oreslang_int_array_try_pop_owned", 5, I32)?)
                 } else {
@@ -287,6 +314,9 @@ impl Imports<FuncId> {
                 size: reference(arrays.size),
                 get: reference(arrays.get),
                 pop: arrays.pop.map(&mut reference),
+                set: arrays.set.map(&mut reference),
+                decode_codepoints: arrays.decode_codepoints.map(&mut reference),
+                encode_codepoints: arrays.encode_codepoints.map(&mut reference),
                 drop: reference(arrays.drop),
                 end: reference(arrays.end),
             }),
@@ -1023,6 +1053,28 @@ impl Lower<'_, '_> {
                 zero_guard(self.builder, status, self.fail);
                 constant(self.builder, 0)
             }
+            Guest::ArraySet(array, index, element) => {
+                let array = self.expression(array)?;
+                let index = self.expression(index)?;
+                let element = self.expression(element)?;
+                let count = self.array_size(array)?;
+                let valid = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThan, index, count);
+                guard(self.builder, valid, self.fail);
+                let (region, token) = self.writable_array(array)?;
+                let set = self
+                    .imports
+                    .arrays
+                    .as_ref()
+                    .and_then(|arrays| arrays.set)
+                    .ok_or("E_NOMINAL_ARRAY_SET_ABI")?;
+                self.builder
+                    .ins()
+                    .call(set, &[region, token, index, element]);
+                constant(self.builder, 0)
+            }
             Guest::ArrayPop(schema, array) => {
                 let array = self.expression(array)?;
                 let (region, token) = self.writable_array(array)?;
@@ -1110,6 +1162,70 @@ impl Lower<'_, '_> {
             Guest::Print(ty, stderr, value) => {
                 let value = self.expression(value)?;
                 self.print(*ty, *stderr, value)?
+            }
+            Guest::TextCodepoints(receiver) => {
+                let text = self.expression(receiver)?;
+                let array = self.array_allocate(&[])?;
+                let (region, token) = self.writable_array(array)?;
+                let decode = self
+                    .imports
+                    .arrays
+                    .as_ref()
+                    .and_then(|arrays| arrays.decode_codepoints)
+                    .ok_or("E_NOMINAL_STRING_CODEC_ABI")?;
+                let status = call(self.builder, decode, &[text, region, token]);
+                let ok = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 1);
+                guard(self.builder, ok, self.fail);
+                array
+            }
+            Guest::TextFromCodepoints(schema, array) => {
+                let array = self.expression(array)?;
+                let (region, token) = self.array_handle(array)?;
+                let encode = self
+                    .imports
+                    .arrays
+                    .as_ref()
+                    .and_then(|arrays| arrays.encode_codepoints)
+                    .ok_or("E_NOMINAL_STRING_CODEC_ABI")?;
+                let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let address = self.builder.ins().stack_addr(I64, slot, 0);
+                let status = call(self.builder, encode, &[region, token, address]);
+                let ok = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 1);
+                let success = self.builder.create_block();
+                let error = self.builder.create_block();
+                let join = self.builder.create_block();
+                self.builder.append_block_param(join, I64);
+                self.builder.ins().brif(ok, success, &[], error, &[]);
+                self.builder.switch_to_block(success);
+                self.builder.seal_block(success);
+                let text = self
+                    .builder
+                    .ins()
+                    .load(I64, MemFlagsData::new(), address, 0);
+                let tag = constant(self.builder, 1);
+                let result = self.allocate_record(*schema, 0, &[tag, text])?;
+                self.builder.ins().jump(join, &[BlockArg::Value(result)]);
+                self.builder.switch_to_block(error);
+                self.builder.seal_block(error);
+                let invalid = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 2);
+                guard(self.builder, invalid, self.fail);
+                let message = self.expression(&Guest::Text("invalid Unicode scalar".into()))?;
+                let code = constant(self.builder, 1);
+                let payload = self.allocate_record(
+                    crate::nominal_frontend::ERROR_SCHEMA,
+                    0,
+                    &[code, message],
+                )?;
+                let tag = constant(self.builder, 0);
+                let result = self.allocate_record(*schema, 0, &[tag, payload])?;
+                self.builder.ins().jump(join, &[BlockArg::Value(result)]);
+                self.builder.switch_to_block(join);
+                self.builder.seal_block(join);
+                self.builder.block_params(join)[0]
             }
             Guest::TextLength(receiver) => {
                 let receiver = self.expression(receiver)?;
@@ -1392,6 +1508,7 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
         | Guest::Field(_, _, value)
         | Guest::ArraySize(value)
         | Guest::TextLength(value)
+        | Guest::TextCodepoints(value)
         | Guest::SumTest(_, _, value)
         | Guest::SumUnwrap(_, _, value)
         | Guest::Print(_, _, value)
@@ -1409,7 +1526,13 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
             collect_expr(left, texts, calls);
             collect_expr(right, texts, calls);
         }
-        Guest::Choose(condition, yes, no) | Guest::Replace(condition, yes, no) => {
+        Guest::TextFromCodepoints(_, value) => {
+            texts.insert("invalid Unicode scalar".into(), ());
+            collect_expr(value, texts, calls);
+        }
+        Guest::Choose(condition, yes, no)
+        | Guest::Replace(condition, yes, no)
+        | Guest::ArraySet(condition, yes, no) => {
             collect_expr(condition, texts, calls);
             collect_expr(yes, texts, calls);
             collect_expr(no, texts, calls);
@@ -1918,6 +2041,8 @@ pub(crate) fn emit_with_address_sanitizer(
         program.uses_stdout,
         program.uses_process,
         program.uses_pop,
+        program.uses_codepoints,
+        program.uses_array_set,
         operations.as_ref(),
     )?;
     let mut texts = BTreeMap::new();

@@ -138,6 +138,8 @@ pub fn check_file(path: &Path) -> Result<(), String> {
     # process primitives, in which case avoid a fabricated public type.
     if "pub(crate) enum ProcessOp" not in nominal:
         lib = lib.replace("Instruction, ProcessOp,", "Instruction,")
+    if "ERROR_SCHEMA" in nominal:
+        lib = lib.replace("Program, Ty, Unary, Value, parse,", "Program, Ty, Unary, Value, ERROR_SCHEMA, parse,")
     write("src/lib.rs", lib + source_open)
 
     for path in ("stdlib/core/budget_growth_v2.atto", "stdlib/core/html_text_width_v1.atto",
