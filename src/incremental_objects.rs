@@ -10,6 +10,56 @@ use std::{collections::BTreeMap, fs, io::Read, path::{Path,PathBuf},
 mod persistent;
 pub use persistent::{build_persistent,build_persistent_checked};
 
+#[path = "left_right_metadata.rs"]
+pub mod metadata;
+use std::sync::Arc;
+use metadata::{Store, Snapshot, Publish, Step};
+
+/// Read-only successful-build receipt. Generation counts successful builds
+/// (including warm hits), not distinct source edits or durable commits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuildMetadata {
+    pub generation: u64,
+    pub compiled: u64,
+    pub reused: u64,
+    pub retained: u64,
+    pub partitions: u64,
+}
+#[derive(Debug, Clone)]
+pub struct BuildObservation(Arc<Store<3>>);
+impl BuildObservation {
+    /// Slots 0 and 1 are trusted observation slots; 2 is reserved for writer.
+    /// A detached receipt owns its copied data. No cache references escape.
+    pub fn read(&self, slot: usize) -> Option<BuildMetadata> {
+        if slot >= 2 { return None; }
+        let s = self.0.read(slot)?;
+        Some(BuildMetadata {
+            generation: s.revision(),
+            compiled: s.lookup(1).unwrap_or(0),
+            reused: s.lookup(2).unwrap_or(0),
+            retained: s.lookup(3).unwrap_or(0),
+            partitions: s.lookup(4).unwrap_or(0),
+        })
+    }
+    fn prepare(&self) -> Result<Snapshot,String> {
+        if !matches!(self.0.step(),Step::Idle|Step::Repaired) {
+            return Err("E_INCREMENTAL_OBJECT: observation repair pending".into());
+        }
+        let token = self.0.read(2).ok_or("E_INCREMENTAL_OBJECT: observation ticket exhausted")?;
+        if token.revision()==u64::MAX {
+            return Err("E_INCREMENTAL_OBJECT: observation revision exhausted".into());
+        }
+        Ok(token)
+    }
+    fn commit(&self, token: &Snapshot, result: &NativeBuild) {
+        // Closed partition count is bounded by 129. Only the exclusive
+        // session writer can publish or repair, so prepare reserves admission.
+        let table = [(1,result.compiled as u64),(2,result.reused as u64),
+            (3,u64::from(result.retained)),(4,(result.compiled+result.reused) as u64)];
+        assert_eq!(self.0.publish(token,table),Publish::Published,"observation invariant");
+    }
+}
+
 const MAX_RETAINED: usize=16*1024*1024;
 const MAX_OBJECT: usize=2*1024*1024;
 const MAX_BINARY: usize=16*1024*1024;
@@ -43,7 +93,9 @@ fn read_bounded(path:&Path,limit:usize)->Result<Vec<u8>,String>{
 pub struct NativeObjectSession {
     clang:PathBuf,
     version:Vec<u8>,
+    driver_digest:Vec<u8>,
     previous:BTreeMap<String,Vec<u8>>,
+    observation:Option<BuildObservation>,
 }
 #[derive(Debug)]
 pub struct NativeBuild {
@@ -65,8 +117,23 @@ impl NativeObjectSession {
             return Err("E_INCREMENTAL_OBJECT: Linux x86_64 and absolute Clang path required".into());
         }
         let clang=fs::canonicalize(clang).map_err(|e|e.to_string())?;
+        let driver_digest=persistent::file_digest(&clang)?;
         let version=version(&clang)?;
-        Ok(Self{clang,version,previous:BTreeMap::new()})
+        Ok(Self{clang,version,driver_digest,previous:BTreeMap::new(),observation:None})
+    }
+    // A driver replacement can preserve the version banner. This checks
+    // the driver itself, not its shared libraries, linker or environment.
+    fn check_driver(&self) -> Result<(),String> {
+        if persistent::file_digest(&self.clang)? != self.driver_digest {
+            return Err("E_INCREMENTAL_OBJECT: toolchain changed".into());
+        }
+        Ok(())
+    }
+    pub fn new_observed(clang:&Path)->Result<(Self,BuildObservation),String>{
+        let mut session=Self::new(clang)?;
+        let observation=BuildObservation(Arc::new(Store::new(0,[(0,0);metadata::N]).expect("valid initial table")));
+        session.observation=Some(observation.clone());
+        Ok((session,observation))
     }
     pub fn build(&mut self,source:&str,cold:bool)->Result<NativeBuild,String>{
         self.build_checked(source,cold,|_|Ok(()))
@@ -76,11 +143,13 @@ impl NativeObjectSession {
     /// A returned error preserves the prior generation; no guest authority.
     pub fn build_checked(&mut self,source:&str,cold:bool,
         validate:impl FnOnce(&NativeBuild)->Result<(),String>)->Result<NativeBuild,String>{
+        let observation=self.observation.as_ref().map(BuildObservation::prepare).transpose()?;
         let mut partitions=Vec::new();
         compile_ir_impl(source,LibraryProfile::FreestandingCore,None,Some(&mut partitions))?;
         if partitions.is_empty()||partitions.len()>129{
             return Err("E_INCREMENTAL_OBJECT: invalid partition count".into());
         }
+        self.check_driver()?;
         if version(&self.clang)?!=self.version{return Err("E_INCREMENTAL_OBJECT: toolchain changed".into());}
         let scratch=Scratch::new()?;
         let mut next=BTreeMap::new();
@@ -114,12 +183,30 @@ impl NativeObjectSession {
         if !status.success(){return Err("E_INCREMENTAL_OBJECT: native link failed".into());}
         let executable=read_bounded(&binary,MAX_BINARY)?;
         let candidate=NativeBuild{executable,compiled,reused,retained};
+        self.check_driver()?;
         validate(&candidate)?;
+        self.check_driver()?;
         // Publication only after actual successful link, bounded read and
         // trusted validation (including on non-retained candidates).
         self.previous=next;
+        if let (Some(reader),Some(token))=(&self.observation,observation){reader.commit(&token,&candidate);}
         Ok(candidate)
     }
+}
+
+#[cfg(test)]
+fn run_test_guest(path: &Path) -> i32 {
+    // Concurrent forks can briefly retain a write descriptor until exec.
+    // Retry only Linux ETXTBSY before launch. Never repeat a guest that ran.
+    for attempt in 0..=5 {
+        match Command::new(path).status() {
+            Ok(status) => return status.code().expect("guest terminated by signal"),
+            Err(e) if e.raw_os_error()==Some(26) && attempt<5 =>
+                std::thread::sleep(std::time::Duration::from_millis(1 << attempt)),
+            Err(e) => panic!("failed to launch test guest: {e}"),
+        }
+    }
+    unreachable!()
 }
 
 #[cfg(test)]
@@ -138,7 +225,7 @@ mod tests {
         let path=scratch.0.join("guest");
         fs::write(&path,bytes).unwrap();
         fs::set_permissions(&path,fs::Permissions::from_mode(0o700)).unwrap();
-        Command::new(path).status().unwrap().code().unwrap()
+        run_test_guest(&path)
     }
     fn monolithic(source:&str)->i32{
         let ir=crate::compile_ir_with_profile(source,LibraryProfile::FreestandingCore).unwrap();
@@ -148,7 +235,35 @@ mod tests {
             .arg(&path).stdin(Stdio::piped()).spawn().unwrap();
         child.stdin.take().unwrap().write_all(ir.as_bytes()).unwrap();
         assert!(child.wait().unwrap().success());
-        Command::new(path).status().unwrap().code().unwrap()
+        run_test_guest(&path)
+    }
+    #[test]
+    fn same_version_driver_change_preserves_last_good_generation() {
+        let scratch = Scratch::new().unwrap();
+        let driver = scratch.0.join("driver");
+        std::os::unix::fs::symlink(clang(), scratch.0.join("real")).unwrap();
+        let original = "#!/bin/sh\nexec \"${0%/*}/real\" \"$@\"\n";
+        let changed = format!("{original}# different installation\n");
+        fs::write(&driver, original).unwrap();
+        fs::set_permissions(&driver, fs::Permissions::from_mode(0o700)).unwrap();
+        let (mut session, reader) = NativeObjectSession::new_observed(&driver).unwrap();
+        assert_eq!(run(&session.build(A,false).unwrap().executable),42);
+        let prior = reader.read(0).unwrap();
+        fs::write(&driver, &changed).unwrap();
+        assert_eq!(version(&driver).unwrap(), session.version);
+        assert!(session.build(A,false).is_err_and(|e|e.contains("toolchain changed")));
+        assert_eq!(reader.read(0).unwrap(),prior);
+        fs::write(&driver, original).unwrap();
+        let rejected = session.build_checked(B,false,|candidate| {
+            assert_eq!(run(&candidate.executable),43);
+            fs::write(&driver, &changed).unwrap();
+            Ok(())
+        });
+        assert!(rejected.is_err_and(|e|e.contains("toolchain changed")));
+        assert_eq!(reader.read(0).unwrap(),prior);
+        fs::write(&driver, original).unwrap();
+        let warm = session.build(A,false).unwrap();
+        assert_eq!((warm.compiled,warm.reused,run(&warm.executable)),(0,4,42));
     }
     #[test]
     fn checked_publication_rejects_linked_candidate_and_validates_hits(){
@@ -189,6 +304,81 @@ mod tests {
         assert_eq!(session.build(B,false).unwrap().reused,4);
         assert_eq!(run(&a.executable),42);
         println!("LLVM_CHECKED_MEMORY|rejected_edit=preserved|warm_hit=validated|guest=42/43");
+    }
+
+    #[test]
+    fn observed_native_build_publication(){
+        let (mut session,reader)=NativeObjectSession::new_observed(&clang()).unwrap();
+        let zero=BuildMetadata{generation:0,compiled:0,reused:0,retained:0,partitions:0};
+        assert_eq!(reader.read(0),Some(zero)); assert!(reader.read(2).is_none());
+        session.build_checked(A,false,|candidate|{
+            assert_eq!(run(&candidate.executable),42);
+            let other=reader.clone();
+            std::thread::spawn(move||assert_eq!(other.read(1),Some(zero))).join().unwrap();
+            Ok(())
+        }).unwrap();
+        let first=BuildMetadata{generation:1,compiled:4,reused:0,retained:1,partitions:4};
+        assert_eq!(reader.read(0),Some(first));
+        let refused=session.build_checked(B,false,|candidate|{
+            assert_eq!(run(&candidate.executable),43);
+            assert_eq!(reader.read(1),Some(first));
+            Err("observation reject".into())
+        });
+        assert_eq!(refused.unwrap_err(),"observation reject");
+        assert_eq!(reader.read(0),Some(first));
+        assert!(session.build("invalid source",false).is_err());
+        assert_eq!(reader.read(0),Some(first));
+        assert_eq!(session.build(A,false).unwrap().reused,4);
+        assert_eq!(reader.read(0),Some(BuildMetadata{generation:2,compiled:0,reused:4,retained:1,partitions:4}));
+        let edit=session.build_checked(B,false,|candidate|{assert_eq!(run(&candidate.executable),43);Ok(())}).unwrap();
+        assert_eq!(edit.compiled,1);
+        let last=BuildMetadata{generation:3,compiled:1,reused:3,retained:1,partitions:4};
+        assert_eq!(reader.read(0),Some(last));
+        drop(session);
+        assert_eq!(reader.read(1),Some(last));
+        println!("LLVM_LINKED_OBSERVATION_PASS guest=42/43 rejected=unchanged warm=published detached=valid");
+    }
+
+    #[test]
+    fn named_literal_native_objects_and_parameter_identity(){
+        let a="fnc f(int x,int y):int{return x-y;} fnc g():int{return f(y=2,x=42)+1;} pub fnc main():int{return g()+1;}";
+        let b=a.replace("return x-y;","return x-y+1;");
+        let mut s=NativeObjectSession::new(&clang()).unwrap();
+        let first=s.build(a,false).unwrap();
+        assert_eq!((first.compiled,first.reused),(4,0));
+        assert_eq!(run(&first.executable),42);
+        assert_eq!(monolithic(a),42);
+        let ordered=a.replace("y=2,x=42","x:42,y:2");
+        let hit=s.build(&ordered,false).unwrap();
+        assert_eq!((hit.compiled,hit.reused),(0,4));
+        assert_eq!(run(&hit.executable),42);
+        let reversed=a.replace("f(int x,int y)","f(int y,int x)");
+        let rebound=s.build(&reversed,false).unwrap();
+        assert_eq!((rebound.compiled,rebound.reused),(2,2));
+        assert_eq!(run(&rebound.executable),42);
+        assert_eq!(monolithic(&reversed),42);
+        let restored=s.build(a,false).unwrap();
+        assert_eq!(run(&restored.executable),42);
+        for bad in [
+            a.replace("y=2,x=42","x=2,x=42"),
+            a.replace("y=2,x=42","z=2,x=42"),
+            a.replace("y=2,x=42","x=42"),
+            a.replace("y=2,x=42","2,x=42"),
+            a.replace("y=2,x=42","y=2,42"),
+            a.replace("y=2,x=42","y=2,x=40+2"),
+            a.replace("y=2,x=42","y=true,x=42"),
+            a.replace("y=2,x=42","y=2,x=-42"),
+            a.replace("f(int x,int y)","f(int z,int y)").replace("return x-y;","return z-y;"),
+        ] {
+            assert!(s.build(&bad,false).is_err(),"{bad}");
+            assert_eq!(s.build(a,false).unwrap().reused,4);
+        }
+        let edited=s.build(&b,false).unwrap();
+        assert_eq!((edited.compiled,edited.reused),(1,3));
+        assert_eq!(run(&edited.executable),43);
+        assert_eq!(monolithic(&b),43);
+        assert_eq!(run(&s.build(&b,true).unwrap().executable),43);
+        println!("NAMED_LITERAL_INCREMENTAL_PASS guests=42/43 permutation=0/4 rebind=2/2 negatives=9");
     }
 
     #[test]

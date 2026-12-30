@@ -1,4 +1,6 @@
 mod checked_i64;
+mod atto_source_fuzz;
+mod atto_actor_heap;
 mod retained_guest;
 mod native_cast_parity;
 #[cfg(test)]
@@ -30,6 +32,17 @@ impl TempDir {
             .as_nanos();
         let name = format!("{prefix}{}-{nanos}-{counter}", std::process::id());
         let path = env::temp_dir().join(name);
+        // The native harness writes compiler-generated IR and guest binaries
+        // here. Set permissions at creation, not afterwards: a permissive
+        // caller umask must not expose private CI source/outputs to peers.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            builder.create(&path)?;
+        }
+        #[cfg(not(unix))]
         fs::create_dir(&path)?;
         Ok(Self { path })
     }
@@ -50,6 +63,18 @@ where
         .args(args)
         .output()
         .map_err(|e| format!("failed to run {}: {e}", program.display()))
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn native_harness_temporary_directory_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let scratch = TempDir::new("atto-private-").expect("create a test scratch dir");
+    let mode = fs::metadata(&scratch.path)
+        .expect("inspect test scratch dir")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o077, 0, "temporary compiler artifacts must not be world-readable");
 }
 
 fn stdout(out: &Output) -> String {
@@ -785,6 +810,7 @@ fn actor_persistent_fields(compiler: &Path, clang: &Path, root: &Path) -> Result
     let linked = Command::new(clang)
         .arg(&ir)
         .arg(root.join("tests/native_actor_source_harness.c"))
+        .arg(root.join("src/main/cpp/oreslang/runtime/SourceActorDirectFrames.c"))
         .arg(root.join("src/main/cpp/oreslang/runtime/ActorOwnedI64Heap.c"))
         .arg(format!("-I{}", root.join("src/main/cpp").display()))
         .arg("-o")
@@ -1065,7 +1091,7 @@ fn native_inline_self_arity(compiler: &Path, clang: &Path) -> Result<(), String>
             "mtd-without-method-signature",
             "define class X as mtd int x=3; end\n\
              pub fnc main():int{return 42;}\n",
-            "native mtd marker must precede a method signature",
+            "expected non-keyword identifier",
         ),
         (
             "end-delimited-colon-must-be-arrow",
@@ -1095,7 +1121,7 @@ fn native_inline_self_arity(compiler: &Path, clang: &Path) -> Result<(), String>
             "end-delimited-nonvoid-missing-return",
             "define class X as mtd foo() -> int :: end end\n\
              pub fnc main():int{return 42;}\n",
-            "native non-void comma expression body requires a result",
+            "RETURN_EXPLICIT_REQUIRED",
         ),
         (
             "trailing-receiver-comma",
@@ -1247,8 +1273,8 @@ fn native_remainder_parity(compiler: &Path, clang: &Path) -> Result<(), String> 
     let negatives = [
         ("percent", "pub fnc main(): int { return 17 % 5; }\n", "'%' is reserved"),
         ("caret", "pub fnc main(): int { return 5 ^ 3; }\n", "'^' is reserved"),
-        // `^^` is canonical bool XOR (spec ch.16); int operands are a type error.
-        ("double-caret-int", "pub fnc main(): int { return 7 ^^ 3; }\n", "logical operator requires bool"),
+        // `^^` is integer XOR (spec ch.16); bool operands are a type error.
+        ("double-caret-bool", "pub fnc main(): int { return true ^^ false; }\n", "boolean '^^' operator is not allowed"),
         ("pow-unsupported", "pub fnc main(): int { return Integer.pow(2, 3); }\n", "Integer.pow is unsupported"),
         ("wrong-type", "pub fnc main(): int { return Integer.rem(true, 2); }\n", "arithmetic requires int"),
         ("xor-shadowing", "fnc Xor(bool a, bool b): bool { return a; }\npub fnc main(): int { return 0; }\n", "expected non-keyword identifier"),
@@ -1294,6 +1320,34 @@ fn real_main() -> Result<(), String> {
             let clang = path_arg(&args, 3, "usage: checked-i64 <compiler> <clang>")?;
             checked_i64::run_cases(&compiler, &clang)
         }
+        Some("atto-source-fuzz") => {
+            let compiler = path_arg(&args, 2, "usage: atto-source-fuzz <compiler> <clang> [seed] [cases]")?;
+            let clang = path_arg(&args, 3, "usage: atto-source-fuzz <compiler> <clang> [seed] [cases]")?;
+            if args.len() > 6 {
+                return Err("atto-source-fuzz accepts at most [seed] [cases]".to_string());
+            }
+            let seed = args.get(4).map_or(Ok(1729u64), |s| s.parse::<u64>()
+                .map_err(|_| "atto-source-fuzz seed must be u64".to_string()))?;
+            let cases = args.get(5).map_or(Ok(8usize), |s| s.parse::<usize>()
+                .map_err(|_| "atto-source-fuzz cases must be 1..24".to_string()))?;
+            atto_source_fuzz::run_cases(&compiler, &clang, seed, cases)
+        }
+        Some("atto-source-fuzz-selftest") => {
+            if args.len() != 2 {
+                return Err("usage: atto-source-fuzz-selftest".to_string());
+            }
+            atto_source_fuzz::self_test()
+        }
+        Some("atto-actor-heap-asan") => {
+            if args.len() != 5 {
+                return Err("usage: atto-actor-heap-asan <compiler> <clang> <repo-root>".to_string());
+            }
+            let compiler = path_arg(&args, 2, "missing LLVM compiler")?;
+            let clang = path_arg(&args, 3, "missing Clang")?;
+            let root = path_arg(&args, 4, "missing LLVM repo root")?;
+            atto_actor_heap::execute(&compiler, &clang, &root)
+        }
+
         Some("realtime-profile") => {
             let compiler = path_arg(&args, 2, "usage: realtime-profile <compiler>")?;
             realtime_profile(&compiler)
@@ -1350,7 +1404,7 @@ fn real_main() -> Result<(), String> {
             aot_driver(&driver, &compiler, &clang)
         }
         _ => Err(
-            "usage: oreslang-llvm-test-harness <realtime-profile|callable-nominal|nominal-type-binders|aot-driver|native-remainder-parity|native-cast-parity|named-call-order|actor-persistent-fields|tagged-message-wire|native-async-io-boundary|native-inline-self-arity> ..."
+            "usage: oreslang-llvm-test-harness <atto-actor-heap-asan|atto-source-fuzz|atto-source-fuzz-selftest|realtime-profile|callable-nominal|nominal-type-binders|aot-driver|native-remainder-parity|native-cast-parity|named-call-order|actor-persistent-fields|tagged-message-wire|native-async-io-boundary|native-inline-self-arity> ..."
                 .to_string(),
         ),
     }
