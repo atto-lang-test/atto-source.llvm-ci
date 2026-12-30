@@ -241,6 +241,33 @@ static void test_earlier_arm_wakes_keeper_and_cancel_race(void) {
     close_fixture(f);
 }
 
+static void test_idle_hierarchical_timer_does_not_spin(void) {
+    Fixture* f = open_fixture(2);
+    CHECK(ores_native_actor_scheduler_enable_carrier_observation(f->s));
+    CHECK(ores_native_actor_scheduler_prestart_carriers(f->s));
+    /* A level-one timer far from the next 64ms boundary. A keeper must
+     * park until the cached poll horizon, not spin at an earlier bucket. */
+    uint64_t epoch = 0;
+    CHECK(ores_native_actor_scheduler_timer_clock(f->s, &epoch));
+    const uint64_t elapsed = now_ns() - epoch;
+    const uint64_t target = ((elapsed / MS / 64 + 8) * 64 + 60) * MS;
+    (void)arm(f, 1, 1, target - elapsed);
+    await_wake(f, 1, 3000);
+    CHECK(atomic_load(&f->outcome[1]) == ORES_NATIVE_WAKE_READY);
+    CHECK(latency(f, 1) < 500 * MS);
+    CHECK(ores_native_actor_scheduler_drain(f->s));
+    OresNativeCarrierObservation carriers[2];
+    size_t peak_running = 0;
+    CHECK(ores_native_actor_scheduler_observe_carriers(f->s, carriers, 2, &peak_running));
+    uint64_t polls = carriers[0].timer_polls + carriers[1].timer_polls;
+    CHECK(polls > 0 && polls < 1000 && peak_running == 1);
+    CHECK(carriers[0].thread_identity && carriers[1].thread_identity
+            && carriers[0].thread_identity != carriers[1].thread_identity);
+    CHECK(ores_native_actor_scheduler_pending_timers(f->s) == 0);
+    close_fixture(f);
+    printf("NATIVE_IDLE_HIERARCHICAL_TIMER_PASS polls=%" PRIu64 "\n", polls);
+}
+
 static void test_stop_releases_timer_loan(void) {
     Fixture* f = open_fixture(1);
     OresNativeWakeTicket t = arm(f, 4, 4, 3600ull * 1000 * MS);
@@ -459,6 +486,7 @@ int main(void) {
         test_periodic_claim_receipt();
         test_sleep_from_data_turn();
         test_earlier_arm_wakes_keeper_and_cancel_race();
+        test_idle_hierarchical_timer_does_not_spin();
         test_stop_releases_timer_loan();
         test_busy_carrier_still_fires();
         test_many_timers();

@@ -916,8 +916,13 @@ static void run_carrier(CarrierSlot* slot,
                     && ((s->timer_wheel && s->timer_wheel->size) || s->io_armed)) {
                 /* Become the single keeper: park until the nearest timer
                  * deadline, I/O readiness, or a signal; never longer. */
+                /* Poll and park use the same cached lower bound. A newly
+                 * armed timer's hierarchical bucket boundary can precede
+                 * its actual deadline by many ticks. Recomputing that
+                 * boundary here while poll_timers_locked still waits for
+                 * timer_next would spin under the scheduler lock. */
                 const uint64_t next = s->timer_wheel && s->timer_wheel->size
-                    ? ores_timer_wheel_next_deadline_ns(s->timer_wheel) : UINT64_MAX;
+                    ? s->timer_next : UINT64_MAX;
                 const uint64_t now = timer_now_locked(s);
                 if (next > now) {
                     s->timer_keeper_waiting = 1;
