@@ -2,6 +2,7 @@
 // All actor calls go through NativeActorScheduler's bounded in-memory mailbox.
 #include "oreslang/runtime/ActorOwnedI64Heap.h"
 #include "oreslang/runtime/NativeActorScheduler.h"
+#include "oreslang/runtime/NativeOresVM.h"
 #include "oreslang/runtime/SourceActorBootstrap.h"
 #include "oreslang/runtime/NativeHttpActorTurn.hpp"
 #include "oreslang/runtime/NativeHttpExchange.hpp"
@@ -214,6 +215,7 @@ class Server {
     std::array<Connection, max_connections> connections{};
     std::vector<Actor> actors;
     BoundedMpscQueue<std::uint64_t, 2048> completions;
+    OresNativeVM* vm = nullptr;
     OresNativeActorScheduler* scheduler = nullptr;
     std::size_t next_actor = 0, live = 0, peak = 0;
     std::size_t in_flight = 0;
@@ -236,9 +238,27 @@ public:
         address.sin_addr.s_addr = htonl(INADDR_LOOPBACK); address.sin_port = htons(static_cast<std::uint16_t>(port));
         system_check(::bind(listener.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0, "bind");
         system_check(::listen(listener.get(), 1024) == 0, "listen");
-        scheduler = ores_native_actor_scheduler_open_with_wakes(
-            count + 1 + watch_shard_count, 128, carriers, deliver, control, panic, wake, this);
-        if (!scheduler) throw std::runtime_error("native scheduler allocation failed");
+        OresNativeVMConfig vm_config{};
+        OresNativeVMWakeConfig wake_config{};
+        for (std::size_t i = 0; i < ORES_NATIVE_VM_DOMAIN_COUNT; ++i) {
+            auto& domain = vm_config.domains[i];
+            domain.actor_slots = 1;
+            domain.mailbox_capacity = 1;
+            domain.carrier_workers = 1;
+            domain.on_message = deliver;
+            domain.context = this;
+        }
+        auto& main = vm_config.domains[ORES_NATIVE_VM_MAIN];
+        main.actor_slots = count + 1 + watch_shard_count;
+        main.mailbox_capacity = 128;
+        main.carrier_workers = carriers;
+        main.on_control = control;
+        main.on_failure = panic;
+        wake_config.domains[ORES_NATIVE_VM_MAIN] = wake;
+        vm = ores_native_vm_open_with_wakes(&vm_config, &wake_config);
+        if (!vm) throw std::runtime_error("native VM allocation failed");
+        scheduler = ores_native_vm_host_scheduler(vm, ORES_NATIVE_VM_MAIN);
+        require(scheduler != nullptr);
         require(ores_native_actor_scheduler_configure_timers(scheduler, max_connections + 1));
         require(ores_native_actor_scheduler_configure_io(scheduler, max_connections + 1));
         require(ores_native_actor_scheduler_configure_retained_cleanup(scheduler, cancel_response));
@@ -273,10 +293,10 @@ public:
                   << " execution_domain=" << (isolated_actor ? "isolated" : "shared") << std::endl;
     }
     ~Server() {
-        if (scheduler) {
-            ores_native_actor_scheduler_retire(scheduler);
-            require(ores_native_actor_scheduler_drain(scheduler));
-            require(ores_native_actor_scheduler_try_destroy(scheduler));
+        if (vm) {
+            require(ores_native_vm_close(vm));
+            vm = nullptr;
+            scheduler = nullptr;
         }
         for (auto& a : actors) {
             if (a.private_scheduler) {
@@ -978,7 +998,7 @@ public:
             require(ores_native_actor_scheduler_pending_timers(a.private_scheduler) == 0);
             isolated_turns += ores_native_actor_scheduler_completed(a.private_scheduler);
         }
-        ores_native_actor_scheduler_retire(scheduler);
+        ores_native_vm_retire(vm);
         require(ores_native_actor_scheduler_drain(scheduler));
         std::size_t used = 0, peak_live_receives = 0;
         std::uint64_t responses_ready = 0, responses_failed = 0, invalid_body_text = 0, guest_data_turns = 0;
@@ -1009,6 +1029,7 @@ public:
             << ",\"transport_io_completions\":" << io_completions_consumed
             << ",\"transport_control_turns\":" << control_turns
             << ",\"scheduler_carriers\":" << shared_carriers + isolated_carriers
+            << ",\"vm_owned_scheduler\":true"
             << ",\"shared_carriers\":" << shared_carriers
             << ",\"isolated_carriers\":" << isolated_carriers
             << ",\"isolated_control_turns\":" << private_control_turns.load(std::memory_order_relaxed)
