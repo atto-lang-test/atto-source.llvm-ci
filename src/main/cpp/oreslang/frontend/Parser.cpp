@@ -1246,7 +1246,7 @@ public:
             std::optional<Parameter> second;
             atto::direct_pair::Plan plan;
         };
-        std::unordered_map<std::string,Signature> completed;
+        std::unordered_map<std::string,Signature> signatures;
         // Build layouts from earlier complete definitions only. Every leaf
         // must be a u64, so flattening preserves offsets and alignment.
         // Count leaves before expansion to bound repeated nested fields.
@@ -1293,14 +1293,15 @@ public:
         const auto& paths=layouts.at(type).paths;
         if (paths.size()<2) fail("E_BYVAL_LAYOUT: root requires at least two u64 leaves");
         bool checked_sum=false, checked_product=false;
-        std::unordered_set<std::string> symbols;
+        std::unordered_map<std::string,std::unordered_set<std::string>> dependencies;
         std::string ir="target triple = \"x86_64-unknown-linux-gnu\"\n%Pair = type { i64";
         for (std::size_t i=1; i<paths.size(); ++i) ir+=", i64";
         ir+=" }\n";
-        do {
+        // Parse each header with the same grammar in both passes.
+        auto function = [&](bool collect) {
             require("fnc");
             auto symbol=name();
-            if (!symbols.insert(symbol).second || symbols.size()>32)
+            if (collect && (signatures.count(symbol) || signatures.size()>=32))
                 fail("E_BYVAL_SYMBOL: duplicate or excess export");
             require("(");
             std::unordered_set<std::string> bindings;
@@ -1355,6 +1356,18 @@ public:
             require(")");
             if (!accept(":")) require("->"); // canonical formatter output
             require("u64"); require("{");
+            if (collect) {
+                const auto plan=atto::direct_pair::Plan::classify(atto::direct_pair::Target::sysv64,count,static_cast<unsigned>(paths.size()));
+                signatures.emplace(symbol,Signature{count,first_formal,second_formal,plan});
+                while (token_.kind!=Kind::End && token_.text!="}") {
+                    if (token_.text=="{") fail("E_BYVAL_BODY: nested block");
+                    advance();
+                }
+                require("}");
+                return;
+            }
+            const auto& plan=signatures.at(symbol).plan;
+            auto& calls=dependencies[symbol];
             auto scalar_operand = [&]() -> std::string {
                 if (token_.kind==Kind::Integer) {
                     const auto literal=token_.text;
@@ -1401,7 +1414,6 @@ public:
             }
             if (conditional) require("fi");
             if (!accept("return")) fail("E_BYVAL_ACCESS: expected a read-only return");
-            const auto plan=atto::direct_pair::Plan::classify(atto::direct_pair::Target::sysv64,count,static_cast<unsigned>(paths.size()));
             // A second integer pair fits only if four GPRs remained before
             // the first pair. A failed pair allocation cannot split or free
             // enough registers for the next pair. Both loans remain live.
@@ -1465,11 +1477,12 @@ public:
             auto operand=[&](const std::string& suffix) -> std::string {
                 const auto source=name();
                 if (accept("(")) {
-                    // Only completed definitions are callable. Every edge preserves
+                    // Resolve against all declarations. Every edge preserves
                     // the read loan and returns a scalar, so there is no escape.
-                    const auto callee=completed.find(source);
-                    if (callee==completed.end() || bindings.count(source))
-                        fail("E_BYVAL_CALLEE: expected earlier unshadowed definition");
+                    const auto callee=signatures.find(source);
+                    if (callee==signatures.end() || bindings.count(source))
+                        fail("E_BYVAL_CALLEE: expected unshadowed definition");
+                    calls.insert(source);
                     const auto& contract=callee->second;
                     if (!contract.loan) {
                         std::string args;
@@ -1556,9 +1569,27 @@ public:
             }
             ir+=" ret i64 "+result+"\n";
             require(";"); require("}");
-            completed.emplace(symbol,Signature{count,first_formal,second_formal,plan});
             ir+="}\n";
-        } while (token_.kind!=Kind::End);
+        };
+        const auto start_lexer=lexer_;
+        const auto start_token=token_;
+        const auto start_end=last_token_end_;
+        do { function(true); } while (token_.kind!=Kind::End);
+        lexer_=start_lexer;
+        token_=start_token;
+        last_token_end_=start_end;
+        do { function(false); } while (token_.kind!=Kind::End);
+
+        // Check even unused exports before releasing any IR. At most 32 passes.
+        std::unordered_set<std::string> resolved;
+        while (resolved.size()<signatures.size()) {
+            const auto before=resolved.size();
+            for (const auto& [caller,targets]:dependencies)
+                if (std::all_of(targets.begin(),targets.end(),
+                                [&](const auto& target){ return resolved.count(target)!=0; }))
+                    resolved.insert(caller);
+            if (resolved.size()==before) fail("E_BYVAL_CALLEE: recursive call cycle");
+        }
         if (checked_sum)
             ir+="declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64, i64)\n";
         if (checked_product)
