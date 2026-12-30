@@ -3424,10 +3424,32 @@ public:
         if (!verified_namespace_metadata_only_ && !program.namespace_imports.empty())
             fail("NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED: native namespace imports require verified v2 package manifests and cross-unit lowering");
         validate_type_only_declarations(program);
+        // Executable namespace admission is deliberately restricted to one
+        // standalone, unlinked actor plus a trusted zero-argument main. The
+        // actor name remains file-local: no imports, cross-unit exports,
+        // secondary code generators or public host C symbols can refer to it.
+        // This does NOT enable general namespace actor/async/NIO lowering.
+        const bool standalone_namespace_actor =
+            program.imports.empty() && program.namespace_imports.empty() &&
+            program.exports.empty() && program.module.empty() &&
+            program.actors.size() == 1 && program.functions.size() == 1 &&
+            program.functions.front().name == "main" &&
+            program.functions.front().exported &&
+            program.functions.front().parameters.empty() &&
+            program.functions.front().method_owner.empty() &&
+            !program.functions.front().native_internal &&
+            program.functions.front().c_export_u32_symbol.empty() &&
+            !program.functions.front().async_source_i64 &&
+            program.classes.empty() && program.sum_types.empty() &&
+            program.inverted_structs.empty() && program.contracts.empty() &&
+            program.type_only_declarations.empty() &&
+            program.cooperative_loops.empty() &&
+            program.generators.empty() && program.conforms.empty();
         if (!verified_namespace_metadata_only_ && !program.namespace_name.empty() &&
                 (!program.functions.empty() || !program.classes.empty() ||
                  !program.actors.empty() || !program.inverted_structs.empty() || !program.contracts.empty() ||
-                 !program.cooperative_loops.empty() || !program.generators.empty())) {
+                 !program.cooperative_loops.empty() || !program.generators.empty()) &&
+                !standalone_namespace_actor) {
             // First real native namespace execution slice: exactly one
             // standalone, pure, zero-arg scalar main returning checked literal arithmetic.
             // No imports, namespace cross-file linking, actors, closures or
