@@ -439,26 +439,30 @@ impl Checker<'_> {
             (Ty::HttpExchange, "abort") => (HttpOp::Abort, Ty::Void, &[], true),
             _ => return Err(error(format!("unknown typed HTTP method {name}"))),
         };
-        // A terminal response future retains the exchange right. Creating
-        // it from an exclusive formal would let the borrowed capability
-        // escape the synchronous call; independent Futures remain valid.
-        if matches!(op, HttpOp::Respond | HttpOp::RespondBytes)
+        // A response Future created through a borrowed exchange retains
+        // that loan's origin. It can be discarded by a synchronous middleware
+        // callback, but cannot be returned or awaited as an owned Future.
+        let borrowed_response = matches!(op, HttpOp::Respond | HttpOp::RespondBytes)
             && receiver.access != Access::Own
             && !receiver.place.is_some_and(|place| {
                 scope
                     .values()
                     .any(|binding| binding.index == place && binding.access == Access::Own)
-            })
-        {
-            return Err(error("terminal response requires an owned HttpExchange"));
-        }
+            });
+        let response_root = receiver.root;
         let values = self.http_args(scope, args, formals)?;
         if write {
             receiver = self.acquire_write(scope, receiver, previous_reads)?;
         }
         let mut all = vec![receiver.value];
         all.extend(values);
-        Ok(self.http_value(result, op, all))
+        let mut value = self.http_value(result, op, all);
+        if borrowed_response {
+            value.access = Access::Read;
+            value.root = response_root;
+            value.writable = false;
+        }
+        Ok(value)
     }
     pub(super) fn await_value(
         &mut self,

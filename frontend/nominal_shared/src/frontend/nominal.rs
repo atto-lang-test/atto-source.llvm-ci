@@ -2077,6 +2077,13 @@ impl TypedValue {
         }
     }
     fn expect(self, expected: Ty, own: bool) -> Result<Value, String> {
+        if self.ty == expected
+            && own
+            && matches!(expected, Ty::Future(_))
+            && self.access == Access::Read
+        {
+            return Err(error("cannot consume a borrowed Future"));
+        }
         if self.ty != expected || (own && expected.owner() && self.access != Access::Own) {
             return Err(error(format!(
                 "type/ownership mismatch: expected {expected:?}, found {:?}",
@@ -5285,6 +5292,9 @@ impl Checker<'_> {
                         ));
                     }
                     let value = self.coerce(value, ty)?;
+                    if matches!(ty, Ty::Future(_)) && value.access == Access::Read {
+                        return Err(error("borrowed response Future cannot be stored"));
+                    }
                     let (access, root) = if !ty.owner() {
                         (Access::Copy, None)
                     } else if value.access == Access::Own {
@@ -5730,6 +5740,17 @@ impl Checker<'_> {
                         continue;
                     }
                     if matches!(value.ty, Ty::Future(_)) {
+                        // Only the fresh synchronous response operation may
+                        // discard its loan-bound result. A read loan of an
+                        // already-owned Future grants no discard authority.
+                        if value.access != Access::Own
+                            && !matches!(
+                                value.value,
+                                Value::Http(HttpOp::Respond | HttpOp::RespondBytes, _)
+                            )
+                        {
+                            return Err(error("cannot discard a borrowed Future"));
+                        }
                         result.push(Instruction::Eval(
                             self.http_value(Ty::Void, HttpOp::FutureDiscard, vec![value.value])
                                 .value,
@@ -6174,8 +6195,21 @@ mod library_checks {
         "#;
         let diagnostic = check(future, &[]).unwrap_err();
         assert!(
-            diagnostic.contains("terminal response requires an owned HttpExchange"),
+            diagnostic.contains("cannot consume a borrowed Future"),
             "{diagnostic}"
+        );
+        let discard = r#"
+          fnc middleware(mut HttpExchange exchange): bool {
+            exchange.respond(403, "text/plain", "denied");
+            return false;
+          }
+        "#;
+        assert!(check(discard, &[]).is_ok(), "{:?}", check(discard, &[]));
+        let store = discard.replace("exchange.respond", "val pending = exchange.respond");
+        assert!(
+            check(&store, &[])
+                .unwrap_err()
+                .contains("borrowed response Future cannot be stored")
         );
         let independent_future = format!(
             r#"{declarations}
