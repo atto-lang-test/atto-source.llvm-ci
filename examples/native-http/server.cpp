@@ -184,7 +184,7 @@ struct Connection {
     Fd fd;
     std::uint32_t incarnation = 0;
     bool used = false, pending = false, busy = false, close = false;
-    bool admitted = false, root_reply = false;
+    bool admitted = false, root_reply = false, post_wire_pending = false;
     OresNativeWakeTicket response_wake{}, io_watch{};
     std::uint32_t io_direction = 0;
     std::string input, output;
@@ -390,7 +390,7 @@ class Server {
     Fd listener;
     std::array<Connection, max_connections> connections{};
     std::vector<Actor> actors;
-    BoundedMpscQueue<std::uint64_t, 2048> completions;
+    BoundedMpscQueue<std::uint64_t, 2048> completions, post_response_completions;
     OresNativeVM* vm = nullptr;
     OresNativeActorScheduler* scheduler = nullptr;
     std::size_t next_actor = 0, live = 0, peak = 0;
@@ -980,7 +980,9 @@ public:
             return;
         }
         if (waiting->invocation) {
-            s.resume_timer(a, *waiting, ticket, outcome);
+            auto& c = s.connections[waiting->payload & 1023u];
+            if (c.post_wire_pending) s.resume_source_response(a, *waiting, ticket, outcome);
+            else s.resume_timer(a, *waiting, ticket, outcome);
             return;
         }
         require(ores_native_actor_scheduler_complete_retained_data(
@@ -1153,6 +1155,66 @@ public:
             require(ores_native_actor_scheduler_stop_sealed(worker_scheduler(a), a.ref));
         publish_guest_result(a, c, payload, responding, invalid_text, reply, headers);
     }
+    bool suspend_source_response(Actor& a, Connection& c, std::size_t slot, std::uint64_t payload,
+            const NativeHttpTextResponse& reply, const NativeHttpResponseHeaders& headers,
+            std::unique_ptr<NativeHttpSuspension> invocation, PendingResponse* existing = nullptr) {
+        require(invocation && invocation->awaiting_response && reply.status);
+        if (existing) {
+            OresNativeWakeTicket next{};
+            if (!reserve_receive_wake(a, c, slot, payload >> 10, next)) return false;
+            existing->wake = next;
+        } else {
+            existing = retain_wait(a, c, slot, payload >> 10);
+            if (!existing) return false;
+        }
+        existing->invocation = std::move(invocation);
+        c.response_wake = existing->wake;
+        c.post_wire_pending = true;
+        publish_guest_result(a, c, payload, true, false, reply, headers);
+        return true;
+    }
+    void resume_source_response(Actor& a, PendingResponse& waiting, OresNativeWakeTicket ticket,
+            OresNativeWakeOutcome outcome) {
+        const auto payload = waiting.payload;
+        const auto slot = static_cast<std::size_t>(payload & 1023u);
+        auto& c = connections[slot];
+        require(c.busy && c.post_wire_pending && c.actor == a.index && c.exchange.token().generation == (payload >> 10));
+        auto result = NativeHttpActorResult::rejected;
+        NativeHttpTextResponse reply;
+        NativeHttpResponseHeaders headers;
+        std::int64_t completion = -1;
+        if (outcome == ORES_NATIVE_WAKE_READY) {
+            auto turn = ores_actor_i64_heap_enter(a.heap, a.ref.actor_slot + 1, a.ref.generation);
+            result = resume_native_http_actor(worker_scheduler(a), c.exchange, ticket,
+                waiting.retained, a.frames, a.heap, turn, a.descriptor->resume_string,
+                waiting.invocation, headers, &completion, &reply);
+            ores_actor_i64_heap_leave(a.heap, turn);
+        }
+        if (result == NativeHttpActorResult::suspended) {
+            OresNativeWakeTicket next{};
+            if (reserve_receive_wake(a, c, slot, payload >> 10, next)) {
+                waiting.wake = next;
+                arm_receive_timer(a, waiting);
+                return;
+            }
+        }
+        const bool served = result == NativeHttpActorResult::completed && completion == 0 && !reply.status;
+        waiting.invocation.reset();
+        if (served) {
+            require(ores_native_actor_scheduler_complete_retained_data(worker_scheduler(a), waiting.retained));
+            ++a.requests;
+            ++a.responses_ready;
+        } else {
+            require(ores_native_actor_scheduler_abandon_retained_data(worker_scheduler(a), waiting.retained));
+            ++a.abandoned_receives;
+            ++a.responses_failed;
+        }
+        waiting = {};
+        if (a.fresh || reply.end_actor_after_response)
+            require(ores_native_actor_scheduler_stop_sealed(worker_scheduler(a), a.ref));
+        require(post_response_completions.try_push(payload));
+        notify_control();
+    }
     void resume_timer(Actor& a, PendingResponse& waiting, OresNativeWakeTicket ticket,
                       OresNativeWakeOutcome outcome) {
         require(waiting.invocation != nullptr);
@@ -1173,7 +1235,11 @@ public:
                 waiting.retained, a.frames, a.heap, turn, a.descriptor->resume_string,
                 waiting.invocation, headers, &completion, &reply);
             ores_actor_i64_heap_leave(a.heap, turn);
-            if (result == NativeHttpActorResult::suspended) {
+            if (result == NativeHttpActorResult::response_suspended) {
+                if (suspend_source_response(a, c, slot, payload, reply, headers, std::move(waiting.invocation), &waiting)) return;
+                result = NativeHttpActorResult::rejected;
+                abandon = true;
+            } else if (result == NativeHttpActorResult::suspended) {
                 OresNativeWakeTicket next{};
                 if (reserve_receive_wake(a, c, slot, payload >> 10, next)) {
                     waiting.wake = next;
@@ -1228,7 +1294,11 @@ public:
                 &completion, &reply, a.descriptor->unary != 0,
                 a.descriptor->resume_string ? &pending : nullptr);
         ores_actor_i64_heap_leave(a.heap, turn);
-        if (outcome == NativeHttpActorResult::suspended) {
+        if (outcome == NativeHttpActorResult::response_suspended) {
+            require(pending != nullptr);
+            if (s.suspend_source_response(a, c, slot, payload, reply, headers, std::move(pending))) return;
+            outcome = NativeHttpActorResult::rejected;
+        } else if (outcome == NativeHttpActorResult::suspended) {
             require(pending != nullptr);
             if (s.suspend_timer(a, c, slot, token.generation, std::move(pending))) return;
             outcome = NativeHttpActorResult::rejected;
@@ -1301,7 +1371,9 @@ public:
     void release(std::size_t i) {
         auto& c = connections[i]; require(!c.busy);
         cancel_io(c.io_watch); c.io_direction = 0;
+        if (c.post_wire_pending) c.close = true;
         finish_response(c, ORES_NATIVE_WAKE_FAILED);
+        if (c.post_wire_pending) return;
         clear_pending_dispatch(c);
         c.fd.close(); c.input.clear(); c.output.clear(); c.request = {}; c.response_headers.clear(); c.metadata = {}; c.used = false;
         --live;
@@ -1314,6 +1386,15 @@ public:
     }
     void finish_response(Connection& c, OresNativeWakeOutcome outcome) {
         if (!c.admitted) return;
+        if (c.post_wire_pending) {
+            require(c.response_wake.slot_generation && !c.busy);
+            c.busy = true;
+            const auto wake = c.response_wake;
+            c.response_wake = {};
+            require(ores_native_actor_scheduler_publish_wake(worker_scheduler(actors[c.actor]), wake, outcome)
+                == ORES_NATIVE_WAKE_PUBLISHED);
+            return;
+        }
         c.admitted = false;
         --in_flight;
 #if defined(ORES_NATIVE_HTTP_SOURCE_ROOT)
@@ -1498,9 +1579,28 @@ public:
         if (c.sent != c.output.size()) { interest(i, false, true); return; }
         if (c.admitted) { ++completed; exchange_ns += now() - c.first_byte; }
         finish_response(c, ORES_NATIVE_WAKE_READY);
+        if (c.post_wire_pending) return;
         if (c.close || closing) { release(i); return; }
         c.input.clear(); c.output.clear(); c.request = {}; c.response_headers.clear(); c.metadata = {}; c.sent = 0; c.first_byte = 0;
         interest(i, true, false);
+    }
+    void complete_post_response_ready() {
+        std::uint64_t payload;
+        for (std::size_t count = 0; count < 64 && post_response_completions.try_pop(payload); ++count) {
+            const auto i = static_cast<std::size_t>(payload & 1023u);
+            auto& c = connections[i];
+            require(c.used && c.busy && c.post_wire_pending && c.admitted && !c.response_wake.slot_generation
+                && c.exchange.token().generation == (payload >> 10));
+            c.post_wire_pending = false;
+            c.busy = false;
+            c.admitted = false;
+            --in_flight;
+            if (actors[c.actor].fresh) actors[c.actor].wire_done.store(true, std::memory_order_release);
+            if (c.close || closing) { release(i); continue; }
+            c.input.clear(); c.output.clear(); c.request = {}; c.response_headers.clear(); c.metadata = {};
+            c.sent = 0; c.first_byte = 0;
+            interest(i, true, false);
+        }
     }
     void process_io() {
         IoCompletion event{};
@@ -1573,6 +1673,7 @@ public:
         }
         process_io();
         complete_ready();
+        complete_post_response_ready();
         if (!closing && pending_dispatches) {
             for (std::size_t i = 0; i < connections.size() && pending_dispatches; ++i)
                 if (connections[i].pending) dispatch(i);
@@ -1598,7 +1699,7 @@ public:
             (void)ores_native_actor_scheduler_publish_control(scheduler, source_root, 0);
         }
 #endif
-        if (io_completions.has_ready() || completions.has_ready()) notify_control();
+        if (io_completions.has_ready() || completions.has_ready() || post_response_completions.has_ready()) notify_control();
     }
     int run(const sigset_t& shutdown_signals) {
 #if defined(ORES_NATIVE_HTTP_SOURCE_ROOT)
