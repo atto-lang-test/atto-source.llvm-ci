@@ -5,8 +5,8 @@ mod functional_pipelines;
 mod module_link;
 
 pub use frontend::nominal::{
-    ActorSignature, ActorStateField, Binary, Function, HttpOp, Instruction, ProcessOp,
-    Program, Ty, Unary, Value, ERROR_SCHEMA, check, parse,
+    ERROR_SCHEMA, IO_ERROR_SCHEMA, DB_ERROR_SCHEMA, SELECT_RESULT_SCHEMA, CliOp, ActorSignature, ActorStateField, Binary, Function, HttpOp, Instruction, ProcessOp,
+    Program, Ty, Unary, Value, check, parse,
 };
 pub use functional_pipelines::{LinkedImportKind, LinkedUnit};
 

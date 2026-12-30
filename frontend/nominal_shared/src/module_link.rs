@@ -40,6 +40,10 @@ fn library_source(specifier: &str) -> Option<&'static str> {
         "core/html_text_width_v1" | "std/html_text_width_v1" =>
             Some(include_str!("../stdlib/core/html_text_width_v1.atto")),
         "core/utf8_width_v1" => Some(include_str!("../stdlib/core/utf8_width_v1.atto")),
+        // These compiler-owned namespace interfaces carry only a trusted
+        // typed provider binding. Their operations require native admission.
+        "std/fs" => Some("define pub module fs as end"),
+        "std/db/sqlite" => Some("define pub module sqlite as end"),
         "std/json_text_object" => Some(include_str!("../stdlib/std/json_text_object.atto")),
         "alloc/string" => Some(include_str!("../stdlib/alloc/string.atto")),
         _ => None,
@@ -108,10 +112,10 @@ fn parse_import_line(line: &str) -> Result<NamedImport, String> {
     let canonical;
     let raw = if namespace {
         let (layer, unit) = raw.split_once('.').ok_or("E_LIBRARY_PROFILE_UNSUPPORTED")?;
-        if !matches!(layer, "core" | "alloc" | "std") || unit != exported_name {
+        if !matches!(layer, "core" | "alloc" | "std") || !unit.split('.').all(valid_identifier) || unit.rsplit('.').next() != Some(exported_name) {
             return Err("E_LIBRARY_PROFILE_UNSUPPORTED: namespace must match its compiler-owned library unit".into());
         }
-        canonical = format!("atto.{layer}/{unit}");
+        canonical = format!("atto.{layer}/{}", unit.replace('.', "/"));
         &canonical
     } else {
         raw
@@ -861,7 +865,7 @@ impl SourceGraph<'_> {
                 return Err("E_LINK_SOURCE_GRAPH_LIMIT".into());
             }
             if let Some(text) = import.library_source {
-                if self.module_bytes == MAX_MODULE_BYTES && (import.specifier.contains("alloc/string") || import.specifier.contains("std/json_text_object")) {
+                if self.module_bytes == MAX_MODULE_BYTES && (import.specifier.contains("alloc/string") || import.specifier.contains("std/json_text_object") || import.specifier.ends_with("std/fs") || import.specifier.ends_with("std/db/sqlite")) {
                     return Err("E_LIBRARY_PROFILE_UNSUPPORTED: compiler-owned nominal module requires typed nominal lowering".into());
                 }
                 units.push(LinkedUnit {

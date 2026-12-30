@@ -8,6 +8,9 @@ use std::path::PathBuf;
 #[path = "nominal_http.rs"]
 mod http;
 pub use http::HttpOp;
+#[path = "nominal_cli.rs"]
+mod cli;
+pub use cli::{CliOp, DB_ERROR_SCHEMA, IO_ERROR_SCHEMA, SELECT_RESULT_SCHEMA};
 
 const MAX_SOURCE: usize = 64 * 1024;
 const MAX_TOKENS: usize = 32768;
@@ -191,6 +194,9 @@ enum Expr {
     Choose(Box<Expr>, Box<Expr>, Box<Expr>),
     StateGuard(bool, String, Vec<Stmt>, Option<Box<Expr>>),
     Sleep(i64),
+    List(Vec<Expr>),
+    SelectPlan(Box<Expr>),
+    SelectStatic(TypeSyntax, Vec<(Expr, String, Expr)>),
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BindingFlavor {
@@ -232,6 +238,7 @@ struct RawUnit {
     actors: Vec<RawActor>,
     functions: Vec<RawFunction>,
     imports: HashMap<String, usize>,
+    provider: Option<cli::Provider>,
 }
 struct Parser {
     tokens: Vec<String>,
@@ -489,6 +496,64 @@ impl Parser {
                 return Err(error("timer duration exceeds native bound"));
             }
             Expr::Sleep(duration)
+        } else if self.peek() == "await"
+            && self
+                .tokens
+                .get(self.at + 1)
+                .is_some_and(|token| token == "select")
+        {
+            self.at += 2;
+            if self.eat("<") {
+                let result = self.ty(0)?;
+                self.need(">")?;
+                self.eat("fair");
+                let terminator = if self.eat("{") {
+                    "}"
+                } else {
+                    self.need("over")?;
+                    "end"
+                };
+                let mut arms = Vec::new();
+                while self.peek() != terminator {
+                    self.need("when")?;
+                    self.need("readch")?;
+                    let stream = self.expr(0, depth + 1)?;
+                    self.need(":")?;
+                    self.eat("val");
+                    let name = self.name()?;
+                    self.need("->")?;
+                    let arm = self.expr(0, depth + 1)?;
+                    arms.push((stream, name, arm));
+                    if arms.len() > 32 {
+                        return Err(error("select arm limit"));
+                    }
+                    self.eat(",");
+                }
+                self.need(terminator)?;
+                if arms.is_empty() {
+                    return Err(error("empty static select"));
+                }
+                Expr::SelectStatic(result, arms)
+            } else {
+                self.eat("fair");
+                self.need("from")?;
+                Expr::SelectPlan(Box::new(self.expr(8, depth + 1)?))
+            }
+        } else if self.eat("[") {
+            let mut values = Vec::new();
+            if !self.eat("]") {
+                loop {
+                    values.push(self.expr(0, depth + 1)?);
+                    if values.len() > MAX_ARGUMENTS {
+                        return Err(error("list element limit"));
+                    }
+                    if !self.eat(",") {
+                        break;
+                    }
+                }
+                self.need("]")?;
+            }
+            Expr::List(values)
         } else if self.eat("(") {
             let result = self.expr(0, depth + 1)?;
             self.need(")")?;
@@ -507,6 +572,7 @@ impl Parser {
                 | "borrow!"
                 | "mut"
                 | "await"
+                | "readch"
         ) {
             let mut op = self.peek().to_owned();
             self.at += 1;
@@ -1214,6 +1280,7 @@ impl Parser {
             actors,
             functions,
             imports: HashMap::new(),
+            provider: None,
         })
     }
 }
@@ -1234,6 +1301,11 @@ impl ModuleGraph {
                 return Ok(index);
             }
             let mut parsed = Parser::new(&unit.source)?.unit(true, false)?;
+            parsed.provider = match unit.exported_name.as_str() {
+                "fs" => Some(cli::Provider::Fs),
+                "sqlite" => Some(cli::Provider::Sqlite),
+                _ => None,
+            };
             Self::validate_export(&parsed, unit)?;
             parsed.imports = self.imports(&unit.imports)?;
             let index = self.units.len();
@@ -1306,6 +1378,15 @@ pub enum Ty {
     ActorMailString,
     ActorMailHttpRequest,
     Error,
+    IoError,
+    DbError,
+    TextTail,
+    SqliteConnection,
+    SqliteStatement,
+    LineStream,
+    SelectCase,
+    SelectPlan,
+    SelectResult,
 }
 pub const ERROR_SCHEMA: i64 = 1 << 25;
 
@@ -1325,6 +1406,13 @@ impl Ty {
                 | Self::HttpServer
                 | Self::HttpResponse
                 | Self::Error
+                | Self::IoError
+                | Self::DbError
+                | Self::TextTail
+                | Self::SqliteConnection
+                | Self::SqliteStatement
+                | Self::SelectPlan
+                | Self::SelectResult
         )
     }
 }
@@ -1399,6 +1487,8 @@ pub enum Value {
     ToText(Ty, Box<Value>),
     Process(ProcessOp),
     Http(HttpOp, Vec<Value>),
+    Cli(CliOp, Vec<Value>),
+    CliStaticSelect(i64, i64, Vec<Value>, Vec<(usize, Value)>),
     HttpServe(usize, Box<Value>, Box<Value>, Box<Value>),
     Await(Ty, Box<Value>),
     StateGuard(Vec<Instruction>, Box<Value>),
@@ -1438,6 +1528,7 @@ pub struct Program {
     pub uses_process: bool,
     pub root_suspends: bool,
     pub uses_http: bool,
+    pub uses_cli: bool,
     pub uses_pop: bool,
     pub uses_codepoints: bool,
     pub uses_array_set: bool,
@@ -1723,6 +1814,10 @@ impl Declarations {
                     "HttpRequest" => Some(Ty::HttpRequest),
                     "HttpResponse" => Some(Ty::HttpResponse),
                     "Error" => Some(Ty::Error),
+                    "IoError" => Some(Ty::IoError),
+                    "SelectCase" => Some(Ty::SelectCase),
+                    "SelectPlan" => Some(Ty::SelectPlan),
+                    "SelectResult" => Some(Ty::SelectResult),
                     _ => None,
                 };
                 if let Some(ty) = primitive {
@@ -1744,6 +1839,11 @@ impl Declarations {
             ),
             _ => return Err(error("unsupported nominal type path")),
         };
+        if let Some(provider) = self.units[owner].provider {
+            return provider
+                .ty(name)
+                .ok_or_else(|| error("unknown provider type"));
+        }
         if let Some(class) = self.class_names.get(&(owner, name.clone())).copied() {
             if owner != unit && !self.classes[class].public {
                 return Err(error(format!("private class {name}")));
@@ -1792,7 +1892,16 @@ impl Declarations {
                         | Ty::HttpResponse
                         | Ty::ActorMailString
                         | Ty::ActorMailHttpRequest
-                        | Ty::Error => false,
+                        | Ty::Error
+                        | Ty::IoError
+                        | Ty::DbError
+                        | Ty::TextTail
+                        | Ty::SqliteConnection
+                        | Ty::SqliteStatement
+                        | Ty::LineStream
+                        | Ty::SelectCase
+                        | Ty::SelectPlan
+                        | Ty::SelectResult => false,
                     }
             });
             visiting.remove(&index);
@@ -1848,6 +1957,10 @@ impl Declarations {
                             | Ty::HttpExchange
                             | Ty::HttpHandler
                             | Ty::HttpServer
+                            | Ty::TextTail
+                            | Ty::SqliteConnection
+                            | Ty::SqliteStatement
+                            | Ty::SelectPlan
                     ))
                 || (!ty.owner() && param.loan != Loan::Default)
             {
@@ -2238,6 +2351,7 @@ struct Checker<'a> {
     uses_stdout: bool,
     uses_process: bool,
     uses_http: bool,
+    uses_cli: bool,
     uses_pop: bool,
     uses_codepoints: bool,
     uses_array_set: bool,
@@ -2656,6 +2770,9 @@ impl Checker<'_> {
             Expr::Int(n) => TypedValue::plain(Ty::Int, Value::Int(*n)),
             Expr::Bool(n) => TypedValue::plain(Ty::Bool, Value::Int(i64::from(*n))),
             Expr::Text(s) => TypedValue::plain(Ty::Text, Value::Text(s.clone())),
+            Expr::List(_) => return Err(error("contextual descriptor list required")),
+            Expr::SelectPlan(plan) => return self.cli_select_plan(scope, plan),
+            Expr::SelectStatic(ty, arms) => return self.cli_select_static(scope, ty, arms),
             Expr::Name(name) => {
                 if name == "None" {
                     return Err(error("None requires contextual Option type"));
@@ -2683,6 +2800,28 @@ impl Checker<'_> {
                 value
             }
             Expr::Member(receiver, name) => {
+                if matches!(receiver.as_ref(), Expr::Name(alias) if alias == "stdio")
+                    && name == "in"
+                {
+                    return Ok(self.cli_value(Ty::LineStream, CliOp::Stdin, vec![]));
+                }
+                if let Expr::Name(local) = receiver.as_ref() {
+                    if Self::local(scope, local).is_ok_and(|binding| binding.ty == Ty::SelectResult)
+                    {
+                        if name == "index" {
+                            let binding = Self::local(scope, local)?;
+                            return Ok(TypedValue::plain(
+                                Ty::Int,
+                                Value::Field(
+                                    (SELECT_RESULT_SCHEMA - 1) as usize,
+                                    0,
+                                    Box::new(Value::Local(binding.index)),
+                                ),
+                            ));
+                        }
+                        return Err(error("SelectResult.value requires explicit take! transfer"));
+                    }
+                }
                 if let Some((index, ty, _)) = self.state_member(receiver, name)? {
                     if ty == Ty::Text {
                         return Err(error(
@@ -2712,7 +2851,7 @@ impl Checker<'_> {
                         Value::ArraySize(Box::new(receiver.value)),
                     ));
                 }
-                if receiver.ty == Ty::Error {
+                if matches!(receiver.ty, Ty::Error | Ty::IoError | Ty::DbError) {
                     let (field, ty) = match name.as_str() {
                         "code" => (0, Ty::Int),
                         "message" => (1, Ty::Text),
@@ -2720,7 +2859,15 @@ impl Checker<'_> {
                     };
                     return Ok(TypedValue::plain(
                         ty,
-                        Value::Field((ERROR_SCHEMA - 1) as usize, field, Box::new(receiver.value)),
+                        Value::Field(
+                            (match receiver.ty {
+                                Ty::IoError => IO_ERROR_SCHEMA,
+                                Ty::DbError => DB_ERROR_SCHEMA,
+                                _ => ERROR_SCHEMA,
+                            } - 1) as usize,
+                            field,
+                            Box::new(receiver.value),
+                        ),
                     ));
                 }
                 let class = match receiver.ty {
@@ -2874,7 +3021,27 @@ impl Checker<'_> {
                     )
                 }
                 "await" => return self.await_value(scope, operand),
+                "readch" => return self.cli_read(scope, operand),
                 "take!" => {
+                    if let Expr::Member(receiver, field) = operand.as_ref() {
+                        if let Expr::Name(name) = receiver.as_ref() {
+                            if field == "value"
+                                && Self::local(scope, name)
+                                    .is_ok_and(|binding| binding.ty == Ty::SelectResult)
+                            {
+                                let selected = self.consume(scope, name)?;
+                                let (result, _, _) = self.cli_line_type();
+                                return Ok(TypedValue::owned(
+                                    result,
+                                    Value::Field(
+                                        (SELECT_RESULT_SCHEMA - 1) as usize,
+                                        1,
+                                        Box::new(selected.value),
+                                    ),
+                                ));
+                            }
+                        }
+                    }
                     let Expr::Name(name) = operand.as_ref() else {
                         return Err(error("take requires a local owner place"));
                     };
@@ -3158,6 +3325,9 @@ impl Checker<'_> {
         args: &[Expr],
     ) -> Result<TypedValue, String> {
         let unit = self.signature.unit;
+        if let Some(value) = self.cli_global(scope, callee, args)? {
+            return Ok(value);
+        }
         if matches!(callee, Expr::Name(name) if name == "tuple") {
             if args.is_empty() || args.len() > MAX_FIELDS {
                 return Err(error("native Copy tuple arity"));
@@ -3395,6 +3565,9 @@ impl Checker<'_> {
                         } else {
                             TypedValue::plain(ty, value)
                         });
+                    }
+                    if receiver.ty.cli_receiver() {
+                        return self.cli_method(scope, receiver, name, args, &previous_reads);
                     }
                     if let Some(schema) = Declarations::sum_schema(receiver.ty) {
                         if name == "unwrap_or" && matches!(receiver.ty, Ty::Option(_)) {
@@ -4122,6 +4295,7 @@ fn checked(
     let mut uses_stdout = false;
     let mut uses_process = false;
     let mut uses_http = false;
+    let mut uses_cli = false;
     let mut uses_pop = false;
     let mut uses_codepoints = false;
     let mut uses_array_set = false;
@@ -4137,6 +4311,7 @@ fn checked(
             uses_stdout: false,
             uses_process: false,
             uses_http: false,
+            uses_cli: false,
             uses_pop: false,
             uses_codepoints: false,
             uses_array_set: false,
@@ -4208,6 +4383,7 @@ fn checked(
         uses_stdout |= checker.uses_stdout;
         uses_process |= checker.uses_process;
         uses_http |= checker.uses_http;
+        uses_cli |= checker.uses_cli;
         uses_pop |= checker.uses_pop;
         uses_codepoints |= checker.uses_codepoints;
         uses_array_set |= checker.uses_array_set;
@@ -4222,6 +4398,7 @@ fn checked(
         uses_process,
         root_suspends,
         uses_http,
+        uses_cli,
         uses_pop,
         uses_codepoints,
         uses_array_set,

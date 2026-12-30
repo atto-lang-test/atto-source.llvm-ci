@@ -1,8 +1,8 @@
 # Source frontend provenance
 
 Source repository: `atto-lang/atto-source.cranelift` (authorized local Git checkout).
-Pinned source commit: `8574d8d54ee8dbf7e4107d2d6921cfabb32ea625`.
-Pinned source tree: `0a83f2336991cebf5cd83aae1d3791ef5476d2bd`.
+Pinned source commit: `ed414c797ccaf88481c81065b90224e008ce5d92`.
+Pinned source tree: `264c5a171eee2108dfd79877007936366a98e0b3`.
 
 This source-only crate carries the checked nominal AST, type and ownership graph,
 HTTP capability declarations, and validated source package graph resolver.
@@ -18,12 +18,13 @@ byte-for-byte at the pinned revision.
 
 | Upstream path | Git blob |
 | --- | --- |
-| `src/frontend/nominal.rs` | `9d3d2b0a9c63ff175986f5f3e0e1a6ea65ec7b68` |
+| `src/frontend/nominal.rs` | `66ec9f13a8f2f8aff3bf9cb474d61b529ee3dccb` |
 | `src/frontend/nominal_http.rs` | `0c1cae3fe0ad1c4f9ff44922d45ae0295c08c234` |
+| `src/frontend/nominal_cli.rs` | `02ae54c3170c7e47cc75fa551de815dc1cffc52b` |
 | `src/frontend.rs` | `17fe052874cd8c4df16638f23efbdff077807cbf` |
 | `src/quoted_source.rs` | `b98689d7cf5e4a7c55c3cb65b7fe98642640bbbe` |
 | `src/functional_pipelines_core.rs` | `d259e9b5d8228b1f3b2648a0f519a8300770be46` |
-| `src/module_link.rs` | `f5d624841021c14c0fd9b8ca2fd99964847f5bd5` |
+| `src/module_link.rs` | `2201e0f096f22a1ff3df854ca0ffae3815f0eb8d` |
 | `src/main.rs` | `9f56ce8f4326990c5d34a9dad06d9bac8384c433` |
 | `stdlib/core/budget_growth_v2.atto` | `c42b30cbd7c417a27d9aa95941c9a27e3a7e1a87` |
 | `stdlib/core/html_text_width_v1.atto` | `9ca030338f9d1010929fddab60a0c927a11c7784` |
@@ -37,6 +38,6 @@ The JSON text object source matches atto-common-source `fe680e4707acaea61ef9e2a6
 
 Reproducible refresh using an authorized local source checkout:
 
-    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift 8574d8d54ee8dbf7e4107d2d6921cfabb32ea625 . --alloc-string-source 5848329e3954efc2d05f255d48926325b22fe1a2 --json-text-source fe680e4707acaea61ef9e2a6c487c55782dda3b1
+    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift ed414c797ccaf88481c81065b90224e008ce5d92 . --alloc-string-source 5848329e3954efc2d05f255d48926325b22fe1a2 --json-text-source fe680e4707acaea61ef9e2a6c487c55782dda3b1
 
 Use the standalone Cargo manifest for graph and linker tests. This check does not assert that a backend emitted or executed native code.
