@@ -38,6 +38,7 @@ cli_imports! {
     line_result: "ores_source_cli_line_result", 1;
     write: "ores_source_cli_write", 4;
     write_result: "ores_source_cli_write_result", 1;
+    take_operation_failure: "ores_source_cli_take_operation_failure", 1;
     sqlite_open: "ores_source_cli_sqlite_open_readonly", 3;
     prepare: "ores_source_cli_sqlite_prepare", 4;
     bind_text: "ores_source_cli_sqlite_bind_text", 4;
@@ -271,6 +272,43 @@ impl Lower<'_, '_> {
             .load(I64, MemFlagsData::new(), error, offset + 8);
         one_guard(self.builder, msg, self.fail);
         self.allocate_record(schema, 0, &[code, msg])
+    }
+    pub(super) fn cli_trapped_error(&mut self) -> Result<Value, String> {
+        let function = self
+            .imports
+            .cli
+            .as_ref()
+            .ok_or("E_CLI_RUNTIME")?
+            .take_operation_failure;
+        let receipt = self.cli_stack(2);
+        let status = call(self.builder, function, &[receipt]);
+        let valid = self
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, status, 0);
+        guard(self.builder, valid, self.fail);
+        let present = self.builder.create_block();
+        let absent = self.builder.create_block();
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, I64);
+        let has_error = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 1);
+        self.builder
+            .ins()
+            .brif(has_error, present, &[], absent, &[]);
+        self.builder.switch_to_block(present);
+        self.builder.seal_block(present);
+        let error = self.cli_error(crate::nominal_frontend::ERROR_SCHEMA, receipt, 0)?;
+        self.builder.ins().jump(join, &[BlockArg::Value(error)]);
+        self.builder.switch_to_block(absent);
+        self.builder.seal_block(absent);
+        let code = constant(self.builder, 1);
+        let message = self.expression(&Guest::Text("source callable failed".into()))?;
+        let error =
+            self.allocate_record(crate::nominal_frontend::ERROR_SCHEMA, 0, &[code, message])?;
+        self.builder.ins().jump(join, &[BlockArg::Value(error)]);
+        self.builder.switch_to_block(join);
+        self.builder.seal_block(join);
+        Ok(self.builder.block_params(join)[0])
     }
     pub(super) fn cli_checked(
         &mut self,
