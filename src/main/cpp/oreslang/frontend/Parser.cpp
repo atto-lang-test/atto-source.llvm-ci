@@ -11197,7 +11197,7 @@ private:
             // resolution, without admitting calls, allocations or effects.
             // The resolver erases the redundant trap only for checked Result
             // values; scalar variables and owned compound payloads stay closed.
-            if (!native_trap_pure_integer(*payload) &&
+            if (!native_trap_recoverable_integer(*payload) &&
                     payload->kind != Expression::Kind::Variable &&
                     !(payload->kind == Expression::Kind::SumConstruct && payload->trap_origin))
                 fail("native trap operand unsupported: only pure integer literals and checked arithmetic are lowered, or existing Result values");
@@ -13666,6 +13666,12 @@ private:
                 case Kind::ShiftUnsignedRight: case Kind::Divide: case Kind::DivideQuantity:
                 case Kind::CheckedI32: case Kind::CheckRefinement:
                     continue;
+                case Kind::SumAccess:
+                    // Tag queries and unwrap_or only read an initialized
+                    // Option/Result; the panicking accessors stay rejected.
+                    if (e.name == "is_ok" || e.name == "is_err" || e.name == "is_some" ||
+                        e.name == "is_none" || e.name == "unwrap_or") continue;
+                    reject();
                 case Kind::Call: break;
                 default: reject();
             }
