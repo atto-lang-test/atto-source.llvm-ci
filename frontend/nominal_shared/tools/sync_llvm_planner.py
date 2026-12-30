@@ -58,6 +58,7 @@ def adapt_program(text):
                         "if let (true, Some(context)) = (invocation.is_some(), array_context)")
     text = text.replace("if !persistent && let (Some(arrays), Some(context)) = (&failure_arrays, array_context)",
                         "if let (false, Some(arrays), Some(context)) = (persistent, &failure_arrays, array_context)")
+    text = text.replace("crate::functional_pipelines::{LinkedImportKind, LinkedUnit}", "crate::nominal_frontend::{LinkedImportKind, LinkedUnit}")
     text = text.replace("checked_state_loan_and_timer_emit_real_native_object", "checked_state_loan_and_timer_emit_llvm_ir")
     return text.replace('let object = super::super::emit(&program).expect("native actor object");\n        assert!(object.len() > 1000);', '''let llvm = super::super::emit(&program).expect("native actor LLVM IR");
         assert!(llvm.contains("define i64 @oreslang_source_http_main_init"));

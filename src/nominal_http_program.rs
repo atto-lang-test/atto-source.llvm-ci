@@ -4137,7 +4137,7 @@ mod tests {
 
     #[test]
     fn client_capabilities_and_array_owners_survive_native_actor_continuations() {
-        use crate::functional_pipelines::{LinkedImportKind, LinkedUnit};
+        use crate::nominal_frontend::{LinkedImportKind, LinkedUnit};
         let imported = LinkedUnit {
             kind: LinkedImportKind::Module,
             exported_name: "http".into(),
