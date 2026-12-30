@@ -1,4 +1,4 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift db28ba7849e8.
+//! Nominal graph SSA planning pinned from atto-source.cranelift 7f81a4a490f0.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
