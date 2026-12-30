@@ -15,6 +15,7 @@ on:
       - "frontend/src/diag.rs"
       - "tests/fixtures/reactive-main.atto"
       - "tests/fixtures/reactive-multi.atto"
+      - "tests/fixtures/reactive-diamond.atto"
       - 'src/main/cpp/oreslang/runtime/StaticReactiveGraph.hpp'
       - 'tests/static_reactive_graph_test.cpp'
       - '.github/workflows/static-reactive-graph.yml'
@@ -67,6 +68,10 @@ jobs:
           run_guest 42 < "$src"
           multi=tests/fixtures/reactive-multi.atto
           run_guest 42 < "$multi"
+          diamond=tests/fixtures/reactive-diamond.atto
+          run_guest 42 < "$diamond"
+          sed 's/count.set(3);/count.set(9223372036854775807); count.set(3);/' "$diamond" | run_guest 42
+          sed 's/count.set(3);/count.set(1400000000000000000);/' "$diamond" | run_guest 70
           sed 's/return second/return first/' "$multi" | run_guest 14
           sed 's/count.set(7);/count.set(7); second.set(11); count.set(7);/' "$multi" | run_guest 11
           sed 's/count.set(7);/count.set(2000000000000000000);/' "$multi" | run_guest 70
@@ -150,6 +155,19 @@ jobs:
           pair tests/fixtures/reactive-main.atto 42
           multi=tests/fixtures/reactive-multi.atto
           pair "$multi" 42
+          diamond=tests/fixtures/reactive-diamond.atto
+          pair "$diamond" 42
+          diamond_case() {
+            sed "$1" "$diamond" > variant.atto
+            pair variant.atto "$2"
+          }
+          diamond_case '/sync.dispose/d' 56
+          diamond_case 's/sync.dispose();/sync.dispose(); sync.dispose();/' 42
+          diamond_case 's/result.set(9);/result.set(9); sync.dispose();/' 9
+          diamond_case 's/count.update(|n| -> n + 3);/count.set(1);/' 9
+          diamond_case 's/count.set(3);/count.set(9223372036854775807); count.set(3);/' 42
+          diamond_case 's/count.set(8);/count.set(9223372036854775807);/' 42
+          diamond_case 's/return result.get/return total.get/' 56
           sed 's/return second/return first/' "$multi" > first.atto
           pair first.atto 14
           sed 's/count.set(7);/count.set(7); first.set(9); second.set(11); count.set(7);/' "$multi" > equal.atto
@@ -178,6 +196,10 @@ jobs:
             test ! -e bad.wasm
             test ! -e bad.ll
           }
+          for change in 's/sync.dispose/count.dispose/' 's/batch(||/batch(()/' 's/five.get/sync.get/' 's/sync.dispose()/sync.dispose(1)/'; do
+            sed "$change" "$diamond" > bad.atto
+            reject_graph
+          done
           for change in 's/second.set/first.set/' 's/second.set/count.set/' 's/sixfold.get/doubled.get/' 's/doubled.get() \* 3/first.get() * 3/'; do
             sed "$change" "$multi" > bad.atto
             reject_graph

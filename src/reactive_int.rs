@@ -3,6 +3,8 @@ use crate::reactive_plan::{parse, Op};
 pub fn compile(source: &str) -> Result<String, &'static str> {
     let mut ir = String::from(
         "declare void @cell(ptr,i32,i64)
+declare void @rx_sum(ptr,i32,i32,i32)
+declare void @rx_notify(ptr,i32,i32)
 declare void @product(ptr,i32,i32,i64)
 declare void @choose_cell(ptr,i32,i32,i32,i32)
 declare void @observe(ptr,i32,i32)
@@ -19,6 +21,8 @@ define i64 @atto_guest(ptr %g) {
             Op::Choose(d, f, a, b) => {
                 format!("  call void @choose_cell(ptr %g,i32 {d},i32 {f},i32 {a},i32 {b})\n")
             }
+            Op::Sum(d, a, b) => format!("  call void @rx_sum(ptr %g,i32 {d},i32 {a},i32 {b})\n"),
+            Op::Notify(s, d) => format!("  call void @rx_notify(ptr %g,i32 {s},i32 {d})\n"),
             Op::Product(d, s, k) => {
                 format!("  call void @product(ptr %g,i32 {d},i32 {s},i64 {k})\n")
             }

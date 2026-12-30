@@ -66,6 +66,8 @@ struct Binding {
 #[derive(Clone, Copy)]
 pub enum Op {
     Cell(usize, i64),
+    Sum(usize, usize, usize),
+    Notify(usize, usize),
     Product(usize, usize, i64),
     Choose(usize, usize, usize, usize),
     Observe(usize, usize),
@@ -111,6 +113,73 @@ fn normalize_lines(source: &str) -> String {
     source
         .replace("\r\n", "\n")
         .replace(['\r', '\u{85}', '\u{2028}', '\u{2029}'], "\n")
+}
+
+// The bounded profile has no escaping handles or dynamic control flow.
+// Resolve lifetimes and batch boundaries once for all three emitters.
+#[derive(Default)]
+struct Schedule {
+    formulas: Vec<Op>,
+    effects: Vec<(usize, usize)>,
+    dirty: BTreeSet<usize>,
+    ops: Vec<Op>,
+}
+
+impl Schedule {
+    fn define(&mut self, dst: usize, formula: Op) {
+        self.ops.push(Op::Cell(dst, 0));
+        self.formulas.push(formula);
+        self.dirty.insert(dst);
+    }
+
+    fn invalidate(&mut self, input: usize) {
+        self.dirty.insert(input);
+        for &op in &self.formulas {
+            let (d, a, b, c) = dependencies(op);
+            if [a, b, c].iter().any(|v| self.dirty.contains(v)) {
+                self.dirty.insert(d);
+            }
+        }
+        self.dirty.remove(&input);
+    }
+
+    fn refresh(&mut self, mut needed: BTreeSet<usize>) {
+        // Mark backwards, evaluate forwards. Shared ancestors run once.
+        for &op in self.formulas.iter().rev() {
+            let (d, a, b, c) = dependencies(op);
+            if needed.contains(&d) && self.dirty.contains(&d) {
+                needed.extend([a, b, c]);
+            }
+        }
+        for &op in &self.formulas {
+            let d = dependencies(op).0;
+            if needed.contains(&d) && self.dirty.remove(&d) {
+                self.ops.push(op);
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        let changed: Vec<_> = self
+            .effects
+            .iter()
+            .copied()
+            .filter(|(s, _)| self.dirty.contains(s))
+            .collect();
+        self.refresh(changed.iter().map(|&(s, _)| s).collect());
+        for (s, d) in changed {
+            self.ops.push(Op::Notify(s, d));
+        }
+    }
+}
+
+fn dependencies(op: Op) -> (usize, usize, usize, usize) {
+    match op {
+        Op::Product(d, a, _) => (d, a, a, a),
+        Op::Sum(d, a, b) => (d, a, b, b),
+        Op::Choose(d, a, b, c) => (d, a, b, c),
+        _ => unreachable!("only formulas have dependencies"),
+    }
 }
 
 pub fn parse(source: &str) -> R<Vec<Op>> {
@@ -170,7 +239,9 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
     let mut pending = BTreeSet::new();
     let mut inputs = BTreeSet::new();
     let mut sinks = BTreeSet::new();
-    let mut ops = Vec::new();
+    let mut schedule = Schedule::default();
+    let mut handles = BTreeMap::new();
+    let mut depth = 0;
     p.take(&[
         id("pub"),
         id("fnc"),
@@ -182,15 +253,40 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
         LBrace,
     ])?;
     loop {
+        if schedule.ops.len() > 4096 {
+            return Err("reactive expansion limit");
+        }
         let first = p.next()?;
+        if first == id("batch") && p.tokens.as_slice().first() == Some(&LParen) {
+            if depth == 32 {
+                return Err("batch nesting limit");
+            }
+            p.take(&[LParen, Pipe, Pipe, Arrow, LBrace])?;
+            depth += 1;
+            continue;
+        }
+        if depth > 0 {
+            if first == RBrace {
+                p.take(&[RParen, Semi])?;
+                depth -= 1;
+                if depth == 0 {
+                    schedule.flush();
+                }
+                continue;
+            }
+            if first == id("return") || first == id("const") {
+                return Err("batch requires synchronous mutations");
+            }
+        }
         if first == id("return") {
             let b = names.get(&p.name()?).ok_or("unknown result")?;
             if !b.read || b.boolean || !pending.is_empty() {
                 return Err("unreadable result or unobserved computed");
             }
             p.take(&[Dot, id("get"), LParen, RParen, Semi, RBrace, Eof])?;
-            ops.push(Op::Return(b.slot));
-            return Ok(ops);
+            schedule.refresh(BTreeSet::from([b.slot]));
+            schedule.ops.push(Op::Return(b.slot));
+            return Ok(schedule.ops);
         }
         if first == id("const") {
             let key = p.name()?;
@@ -214,7 +310,7 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
                         _ => return Err("unsupported signal type"),
                     };
                     p.take(&[Gt, LParen])?;
-                    ops.push(Op::Cell(slot, p.literal(b.boolean)?));
+                    schedule.ops.push(Op::Cell(slot, p.literal(b.boolean)?));
                     b.read = true;
                     b.write = true;
                 }
@@ -233,14 +329,21 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
                             return Err("selector requires signal arms");
                         }
                         inputs.extend([flag, a, b]);
-                        ops.push(Op::Choose(slot, flag, a, b));
+                        schedule.define(slot, Op::Choose(slot, flag, a, b));
                     } else {
                         let input = p.read_slot(&names, false)?;
-                        p.take(&[Star])?;
-                        let factor = p.number()?;
+                        match p.next()? {
+                            Star => schedule.define(slot, Op::Product(slot, input, p.number()?)),
+                            Plus => {
+                                let other = p.read_slot(&names, false)?;
+                                inputs.insert(other);
+                                pending.remove(&other);
+                                schedule.define(slot, Op::Sum(slot, input, other));
+                            }
+                            _ => return Err("expected product or sum"),
+                        }
                         inputs.insert(input);
                         pending.remove(&input);
-                        ops.push(Op::Product(slot, input, factor));
                     }
                     derived.insert(slot);
                     pending.insert(slot);
@@ -261,7 +364,10 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
                         return Err("invalid effect or feedback");
                     }
                     p.take(&[Dot, id("get"), LParen, RParen, RParen, Semi, RBrace])?;
-                    ops.push(Op::Observe(src.slot, sink.slot));
+                    handles.insert(slot, sink.slot);
+                    schedule.refresh(BTreeSet::from([src.slot]));
+                    schedule.ops.push(Op::Observe(src.slot, sink.slot));
+                    schedule.effects.push((src.slot, sink.slot));
                     pending.remove(&src.slot);
                 }
                 Ident(s) => {
@@ -286,6 +392,11 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
                 return Err("write before computed observation");
             }
             let b = names.get(&key).ok_or("unknown target")?;
+            if let Some(&sink) = handles.get(&b.slot) {
+                p.take(&[Dot, id("dispose"), LParen, RParen, Semi])?;
+                schedule.effects.retain(|&(_, d)| d != sink);
+                continue;
+            }
             if !b.write {
                 return Err("write denied");
             }
@@ -305,11 +416,15 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
             };
             let v = p.literal(b.boolean)?;
             p.take(&[RParen, Semi])?;
-            ops.push(if op == "assign" {
+            schedule.ops.push(if op == "assign" {
                 Op::Assign(b.slot, v)
             } else {
                 Op::Increase(b.slot, v)
             });
+            schedule.invalidate(b.slot);
+            if depth == 0 {
+                schedule.flush();
+            }
         } else {
             return Err("expected statement");
         }
@@ -321,24 +436,19 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
 // Identifiers and operators here are compiler-generated, never guest text.
 pub fn scalar_body(source: &str) -> R<String> {
     let mut code = String::from("pub fnc main(): int {\n");
-    let mut formulas = String::new();
-    let mut effects = Vec::new();
     for op in parse(source)? {
         match op {
             Op::Cell(d, v) => code += &format!("let int rx{d} = {v};\n"),
-            Op::Product(d, s, k) => {
-                let compute = format!("rx{d} = rx{s} * {k};\n");
-                code += &format!("let int rx{d} = 0;\n{compute}");
-                formulas += &compute;
-            }
+            Op::Product(d, s, k) => code += &format!("rx{d} = rx{s} * {k};\n"),
+            Op::Sum(d, a, b) => code += &format!("rx{d} = rx{a} + rx{b};\n"),
             Op::Choose(d, f, a, b) => {
-                let compute = format!("if rx{f} eq 1 then rx{d} = rx{a}; else rx{d} = rx{b}; fi\n");
-                code += &format!("let int rx{d} = 0;\n{compute}");
-                formulas += &compute;
+                code += &format!("if rx{f} eq 1 then rx{d} = rx{a}; else rx{d} = rx{b}; fi\n")
             }
-            Op::Observe(s, d) => {
-                code += &format!("rx{d} = rx{s};\nlet int previous{d} = rx{s};\n");
-                effects.push((s, d));
+            Op::Observe(s, d) => code += &format!("rx{d} = rx{s};\nlet int previous{d} = rx{s};\n"),
+            Op::Notify(s, d) => {
+                code += &format!(
+                    "if previous{d} neq rx{s} then previous{d} = rx{s}; rx{d} = rx{s}; fi\n"
+                )
             }
             Op::Assign(d, v) | Op::Increase(d, v) => {
                 let rhs = if matches!(op, Op::Increase(..)) {
@@ -347,12 +457,6 @@ pub fn scalar_body(source: &str) -> R<String> {
                     v.to_string()
                 };
                 code += &format!("rx{d} = {rhs};\n");
-                code += &formulas;
-                for (src, sink) in &effects {
-                    code += &format!(
-                        "if previous{sink} neq rx{src} then previous{sink} = rx{src}; rx{sink} = rx{src}; fi\n"
-                    );
-                }
             }
             Op::Return(d) => code += &format!("return rx{d};\n}}"),
         }
