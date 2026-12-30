@@ -404,6 +404,7 @@ struct OresSourceRootContextV1 {
     size_t next_actor_slot = 1;
     bool retiring = false, exit_set = false, scratch = false;
     int exit_code = 0;
+    std::optional<Failure> terminal_failure;
     std::atomic<int> cancellation{0};
     std::mutex wake_mutex, finish_mutex;
     std::condition_variable finished;
@@ -1548,8 +1549,23 @@ void retire(OresSourceRootContextV1 &context, bool success) {
     const int signal = context.cancellation.load(std::memory_order_acquire);
     if (signal)
         context.exit_code = 128 + signal;
-    else if (!success || !healthy)
+    else if (!success || !healthy) {
+        if (!context.exit_set && context.stdio[2] >= 0) {
+            const std::string message = context.terminal_failure
+                ? "source root failed: " + context.terminal_failure->message + "\n"
+                : "source root failed\n";
+            size_t offset = 0;
+            while (offset < message.size()) {
+                const auto count = ::write(context.stdio[2], message.data() + offset, message.size() - offset);
+                if (count < 0 && errno == EINTR)
+                    continue;
+                if (count <= 0)
+                    break;
+                offset += static_cast<size_t>(count);
+            }
+        }
         context.exit_code = 1;
+    }
     {
         std::lock_guard<std::mutex> lock(context.finish_mutex);
         context.done = true;
@@ -2585,9 +2601,10 @@ extern "C" int32_t ores_source_cli_actor_spawn_result_v2(int64_t *out, OresSourc
     if (!actor.init_completed || actor.spawn_consumed)
         return ORES_SOURCE_OP_DENIED;
     int32_t result = ORES_SOURCE_OP_OK;
-    if (actor.init_error)
+    if (actor.init_error) {
+        context->terminal_failure = *actor.init_error;
         result = failure(*actor.init_error, error);
-    else
+    } else
         *out = context->pending.future;
     actor.spawn_consumed = true;
     context->pending = {};
