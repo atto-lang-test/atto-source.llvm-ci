@@ -9645,6 +9645,34 @@ if(BUILD_TESTING)
   set_tests_properties(value_boundary_admission PROPERTIES TIMEOUT 60)
 endif()
 
+if(BUILD_TESTING)
+    # Host-only persistent immutable actor map + non-capturing reducer proof.
+    # This does NOT enable source-language PersistentMap or claim native HAMT parity.
+    add_executable(oreslang-native-persistent-actor-map-test
+        tests/native_persistent_actor_map_test.cpp)
+    target_include_directories(oreslang-native-persistent-actor-map-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(oreslang-native-persistent-actor-map-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror -UNDEBUG>)
+    add_test(NAME native_persistent_actor_map_host_prototype
+        COMMAND oreslang-native-persistent-actor-map-test)
+    set_tests_properties(native_persistent_actor_map_host_prototype
+        PROPERTIES TIMEOUT 20)
+endif()
+
+if(BUILD_TESTING)
+    # Host-only ownership/type boundary: Sendable DATA != wire Serializable != CONTROL.
+    add_executable(oreslang-native-actor-message-boundary-test
+        tests/native_actor_message_boundary_test.cpp)
+    target_include_directories(oreslang-native-actor-message-boundary-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(oreslang-native-actor-message-boundary-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror -UNDEBUG>)
+    add_test(NAME native_actor_data_control_boundary_host_prototype
+        COMMAND oreslang-native-actor-message-boundary-test)
+    set_tests_properties(native_actor_data_control_boundary_host_prototype
+        PROPERTIES TIMEOUT 20)
+endif()
 # Cross-family composition is not source-supported on native LLVM yet.
 # Keep unsupported syntax fail-closed until each case has real guest execution.
 if(BUILD_TESTING)
