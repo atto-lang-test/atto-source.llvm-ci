@@ -1,8 +1,8 @@
 # Source frontend provenance
 
 Source repository: `atto-lang/atto-source.cranelift` (authorized local Git checkout).
-Pinned source commit: `9e42b816ca6c6e7892748648b08ea595572f0e99`.
-Pinned source tree: `74f080f859938a35d5c5c8c81ab361ad32550d81`.
+Pinned source commit: `c1472e167155148e1513a85f6d82dccc0c9c490a`.
+Pinned source tree: `68f326368e2fe6c3b6ac3e039d37faed1895c1c3`.
 
 This source-only crate carries the checked nominal AST, type and ownership graph,
 HTTP capability declarations, and validated source package graph resolver.
@@ -18,10 +18,10 @@ byte-for-byte at the pinned revision.
 
 | Upstream path | Git blob |
 | --- | --- |
-| `src/frontend/nominal.rs` | `f2e747195a1362f5a02b9d3da58bc450f944af8e` |
+| `src/frontend/nominal.rs` | `ecebadb515b563abb2a84365fa6755e731b51718` |
 | `src/frontend/nominal_http.rs` | `abd7d8d6efba6c59b6e493cde10fa85fdfe725b4` |
-| `src/frontend/nominal_cli.rs` | `a87ee08e6ee58f383f7339e3abe9b415179cf6bc` |
-| `src/frontend/nominal_actor.rs` | `2fcc85a057eb11dfcd85df843056e153f6f0ee4a` |
+| `src/frontend/nominal_cli.rs` | `75a3c15cfc6b7adadc21976d7cebc72af0659a7e` |
+| `src/frontend/nominal_actor.rs` | `490d9c21487c6f8046b6717341c1802ec8106588` |
 | `src/frontend/nominal_stream.rs` | `5c9797649d2435431b9120b1debcd7db1fa79ef6` |
 | `src/frontend.rs` | `17fe052874cd8c4df16638f23efbdff077807cbf` |
 | `src/quoted_source.rs` | `b98689d7cf5e4a7c55c3cb65b7fe98642640bbbe` |
@@ -40,6 +40,6 @@ The JSON text object source matches atto-common-source `fe680e4707acaea61ef9e2a6
 
 Reproducible refresh using an authorized local source checkout:
 
-    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift 9e42b816ca6c6e7892748648b08ea595572f0e99 . --alloc-string-source 5848329e3954efc2d05f255d48926325b22fe1a2 --json-text-source fe680e4707acaea61ef9e2a6c487c55782dda3b1
+    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift c1472e167155148e1513a85f6d82dccc0c9c490a . --alloc-string-source 5848329e3954efc2d05f255d48926325b22fe1a2 --json-text-source fe680e4707acaea61ef9e2a6c487c55782dda3b1
 
 Use the standalone Cargo manifest for graph and linker tests. This check does not assert that a backend emitted or executed native code.

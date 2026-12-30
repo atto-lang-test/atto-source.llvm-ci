@@ -151,6 +151,8 @@ pub fn check_file(path: &Path) -> Result<(), String> {
         lib = lib.replace("ActorSignature, ActorStateField,", "ERROR_SCHEMA, ActorSignature, ActorStateField,")
     if "pub(crate) use cli::" in nominal:
         lib = lib.replace("ERROR_SCHEMA, ActorSignature,", "ERROR_SCHEMA, IO_ERROR_SCHEMA, DB_ERROR_SCHEMA, SELECT_RESULT_SCHEMA, CliOp, ActorSignature,")
+    if "pub(crate) enum LoopScratch" in nominal:
+        lib = lib.replace("Instruction, StreamStage,", "Instruction, LoopScratch, StreamStage,") if "Instruction, StreamStage," in lib else lib.replace("Instruction,", "Instruction, LoopScratch,", 1)
     if "pub(crate) struct FlatShape" in nominal:
         lib = lib.replace("Function, HttpOp,", "Function, FlatShape, HttpOp,")
     if "pub(crate) use generic_actor::" in nominal:
