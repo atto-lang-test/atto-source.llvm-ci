@@ -112,6 +112,23 @@ int main(void) {
     assert(ores_string_region_end() == 0); /* failures do not poison next root */
 
     assert(ores_string_region_begin(0) == 0);
+    // One count per Unicode scalar, including NUL, combining marks and noncharacters.
+    const char scalar_text[] = "A\0\xc3\xa9" "e\xcc\x81\xf0\x9f\x98\x80\xef\xb7\x90";
+    assert(ores_string_scalar_length(ores_string_literal(scalar_text, sizeof scalar_text - 1)) == 7);
+    assert(ores_string_scalar_length(ores_string_literal("", 0)) == 0);
+    assert(ores_string_region_end() == 0);
+    const char* invalid_utf8[] = {"\xc0\xaf", "\xed\xa0\x80", "\xf4\x90\x80\x80", "\xe2\x82", "\x80"};
+    for (size_t i = 0; i < sizeof invalid_utf8 / sizeof invalid_utf8[0]; ++i) {
+        assert(ores_string_region_begin(0) == 0);
+        int64_t malformed = ores_string_literal(invalid_utf8[i], (int64_t)strlen(invalid_utf8[i]));
+        assert(ores_string_scalar_length(malformed) == 0);
+        assert(ores_string_region_end() == 1);
+    }
+    assert(ores_string_region_begin(0) == 0);
+    assert(ores_string_scalar_length(0) == 0);
+    assert(ores_string_region_end() == 1);
+
+    assert(ores_string_region_begin(0) == 0);
     int64_t original = ores_string_literal("a\0&&a\0", 6);
     int64_t nul = ores_string_literal("\0", 1);
     int64_t replacement = ores_string_literal("\xef\xbf\xbd", 3);

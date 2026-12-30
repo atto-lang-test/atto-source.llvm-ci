@@ -18,6 +18,8 @@ int32_t ores_string_region_is_healthy(void);
 int64_t ores_string_literal(const char *data, int64_t size);
 int64_t ores_string_concat(int64_t left, int64_t right);
 int64_t ores_string_equal(int64_t left, int64_t right);
+/* String.length: Unicode scalar count; invalid UTF-8 poisons the region. */
+int64_t ores_string_scalar_length(int64_t handle);
 int64_t ores_string_starts_with(int64_t text, int64_t prefix);
 /* Binary-safe, no-GC String.contains_literal; operates on bounded UTF-8 byte spans. */
 int64_t ores_string_contains_literal(int64_t haystack, int64_t needle);
