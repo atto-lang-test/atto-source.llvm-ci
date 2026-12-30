@@ -27,6 +27,7 @@ paths=(
   src/main/cpp/oreslang/runtime/NativeContinuationStore.c
   src/main/cpp/oreslang/runtime/NativeAwaitTraceBridge.c
   src/main/cpp/oreslang/runtime/NativeLogicalTrace.c
+  src/main/cpp/oreslang/runtime/NativeActorLogicalFramesV1.c
 )
 check_snapshot() {
   [[ "$(git -C "$root" rev-parse HEAD)" == "$EXPECTED_HEAD" ]] || return 1
@@ -44,7 +45,7 @@ sources=(
   "$rt/NativeOresVM.c" "$rt/NativeActorFuture.c"
   "$rt/SourceActorBootstrap.c" "$rt/NativeExecutionContextStore.c"
   "$rt/NativeContinuationStore.c" "$rt/NativeAwaitTraceBridge.c"
-  "$rt/NativeLogicalTrace.c"
+  "$rt/NativeLogicalTrace.c" "$rt/NativeActorLogicalFramesV1.c"
 )
 work="$(mktemp -d)"
 trap 'rm -rf -- "$work"' EXIT
