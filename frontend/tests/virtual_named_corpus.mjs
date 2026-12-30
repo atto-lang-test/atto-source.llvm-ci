@@ -23,6 +23,7 @@ assert.equal(new Set(cases.map(t => t.id)).size, generic ? 13 : 46);
 const attoc = process.env.ATTOC || './target/debug/attoc';
 const cc = process.env.ATTO_STRUCT_CC;
 const reasons = new Map([
+    ['named omission payload', ['E_ARGUMENT_LABEL', /named omission payload/]],
     ['overlapping generic signature', ['E_DUPLICATE', /duplicate attached method signature/]],
     ['duplicate constructor', ['E_DUPLICATE', /duplicate struct constructor signature/]],
     ['binding nominal identity', ['E_TYPE', /exact nominal owner/]],
@@ -108,6 +109,39 @@ int main(void) { return atto_guest_main() == ${expected}LL && calls == ${trace ?
 }
 
 try {
+    // An explicit hole consumes its source position but supplies no value.
+    const ctor = 'constructor(int x? ??= 40,int y){self.n=x+y;}';
+    const method = 'mtd pick(int x? ??= 40,int y):int{return x+y;}';
+    const guest = (members, args, result='a.n', prelude='') =>
+        'define struct A {int n;} with {' + members + '} fnc main():int{' +
+        prelude + 'const A a=A::make(' + args + ');return ' + result + ';}';
+    const successes = [
+        ['ctor', guest(ctor, 'omit,2')],
+        ['underscore', guest(ctor, '_,y:2')],
+        ['method', guest(ctor+method, '0,0', 'a.pick(_,2)')],
+        ['generic', guest(ctor+'mtd pick<T>(int x? ??= 40,T y):int{return x+2;}', '0,0', 'a.pick(omit,true)')],
+        ['delegate', guest(ctor+'constructor(){constructor(_,2);}', '')],
+        ['formal', guest(ctor+'constructor(int omit){constructor(omit,1);}', '41')],
+        ['local', guest(ctor, 'omit,1', 'a.n', 'const int omit=41;')],
+        ['trailing', guest('constructor(int x){self.n=0;}constructor(int x,int y? ??= 2){self.n=x+y;}', '40,_')],
+        ['method-trailing', guest(ctor+'mtd f(int x):int{return 0;}mtd f(int x,int y? ??= 2):int{return x+y;}', '1,1', 'a.f(40,omit)')],
+    ];
+    for (const [id,source] of successes) {
+        const input = wasm({id:'hole-'+id, source, expect:'return', result:42});
+        if (cc) native(input, 42);
+    }
+    const rejections = [
+        ['required', guest(ctor,'40,_'), 'missing argument'],
+        ['too-wide', guest(ctor,'40,2,_'), 'missing argument'],
+        ['duplicate', guest(ctor,'_,x:4,y:2'), 'duplicate argument'],
+        ['named', guest(ctor,'x:omit,y:2'), 'named omission payload'],
+        ['ambiguous', guest(ctor+'constructor(bool x? ??= true,int y){self.n=y;}','_,2'), 'ambiguous overload'],
+        ['method-required', guest(ctor+method,'1,1','a.pick(40,omit)'), 'missing argument'],
+    ];
+    for (const [id,source,reason] of rejections)
+        wasm({id:'hole-'+id, source, expect:'reject', reason});
+    wasm({id:'hole-unused-trap', source:guest('constructor(int x? ??= 1, int y){self.n=x;}', '_,9223372036854775807+1'), expect:'overflow'});
+    console.log('PASS explicit omissions', successes.length, 'results,', rejections.length, 'diagnostics and one trap');
     let returned = 0, rejected = 0;
     for (const test of cases) {
         const input = wasm(test);
