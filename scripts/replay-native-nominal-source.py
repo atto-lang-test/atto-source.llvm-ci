@@ -191,8 +191,10 @@ def main():
         profile = admitted[0]
         if profile == "cli" and args.platform != "cli":
             raise SystemExit("CLI source root requires --platform=cli")
-        if (args.allow_net_listen or args.allow_net_connect) and profile != "http":
-            raise SystemExit("directional network grants apply to the native HTTP source root")
+        if args.allow_net_connect and profile != "http":
+            raise SystemExit("outbound network grants apply to the native HTTP source root")
+        if args.allow_net_listen and profile not in {"http", "cli"}:
+            raise SystemExit("listen grants require a hosted native source root")
         if args.allow_read and profile != "cli":
             raise SystemExit("--allow-read applies to the native CLI source root")
 
@@ -271,6 +273,7 @@ def main():
     elif profile == "cli":
         carriers = os.environ.get("ATTO_ROOT_CARRIERS", os.environ.get("CARRIERS", "4"))
         command.extend(("--carriers", carriers))
+        command.extend(f"--allow-net-listen={endpoint}" for endpoint in args.allow_net_listen)
         command.extend(f"--allow-read={path}" for path in args.allow_read)
         command.append("--")
         guest_args = args.guest_args

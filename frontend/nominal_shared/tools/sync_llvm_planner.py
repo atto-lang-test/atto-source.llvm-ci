@@ -58,6 +58,8 @@ def adapt_program(text):
                         "if let (true, Some(context)) = (invocation.is_some(), array_context)")
     text = text.replace("if !persistent && let (Some(arrays), Some(context)) = (&failure_arrays, array_context)",
                         "if let (false, Some(arrays), Some(context)) = (persistent, &failure_arrays, array_context)")
+    text = text.replace("if let Guest::Cli(op @ (CliOp::ChannelRead | CliOp::ChannelWrite), args) = pending.as_ref()\n            && let Some(probe) = self.lower.imports.channel_probe",
+                        "if let (Guest::Cli(op @ (CliOp::ChannelRead | CliOp::ChannelWrite), args), Some(probe)) = (pending.as_ref(), self.lower.imports.channel_probe)")
     text = text.replace("crate::functional_pipelines::{LinkedImportKind, LinkedUnit}", "crate::nominal_frontend::{LinkedImportKind, LinkedUnit}")
     text = text.replace("checked_state_loan_and_timer_emit_real_native_object", "checked_state_loan_and_timer_emit_llvm_ir")
     return text.replace('let object = super::super::emit(&program).expect("native actor object");\n        assert!(object.len() > 1000);', '''let llvm = super::super::emit(&program).expect("native actor LLVM IR");
@@ -80,7 +82,7 @@ def main():
         raise SystemExit("sync the matching source-only frontend before refreshing the planner")
     blobs = {}
     files = list(FILES)
-    for candidate in ("nominal_cli_native.rs", "nominal_actor_native.rs", "nominal_actor_v2_native.rs", "nominal_task_native.rs"):
+    for candidate in ("nominal_cli_native.rs", "nominal_actor_native.rs", "nominal_actor_v2_native.rs", "nominal_task_native.rs", "nominal_nio_native.rs"):
         probe = subprocess.run(["git", "-C", str(args.checkout), "cat-file", "-e", f"{commit}:src/{candidate}"],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if probe.returncode == 0:
