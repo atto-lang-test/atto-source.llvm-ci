@@ -1,5 +1,17 @@
 # Experimental integer actor initialization
 
+## Backend integration
+
+The ordinary atto-llvm hosted compiler now lowers typed initialization without editing the frozen frontend. It checks caller expressions via typed helpers and passes a private copy to the pthread startup dispatcher before DATA. The native fixture ran through --emit-llvm and Clang on macOS. Direct Linux ELF publication needs Linux verification. The native.atto example uses one ordinary actor, 1–32 integer fields, a single state assignment and integer mail. Spawns appear in pub fnc main. The conformance driver checks source order, two instances and 11 invalid programs.
+
+Run from the checkout root.
+
+```sh
+python3 compiler/actor-init/native.py llvm
+```
+
+## Initial experimental runner
+
 Closed workers compile through atto-llvm with the pthread runtime and a bounded reply collector. Replay uses a separate C++ driver with ActorOwnedI64Heap. A missing startup assignment is rejected during lowering.
 
 From the repository root, run these commands with Node.js.

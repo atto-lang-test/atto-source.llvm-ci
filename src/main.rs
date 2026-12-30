@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use std::io::{Read as IoRead, Write as IoWrite};
 use std::process::{Command, Stdio};
 
+mod actor_init;
 mod target_native;
 mod portable_diagnostics_v1;
 mod launcher_check;
@@ -1018,6 +1019,11 @@ fn compile_ir_impl_export(
         let candidate = check::check_native_readonly_candidate(&program).map_err(|e| e.to_string())?;
         return native_readonly::emit(&program, &candidate);
     }
+    let mut toks=toks;
+    let startup=actor_init::lower(&mut toks).map_err(|d|d.to_string())?;
+    if startup.is_some() && (profile!=LibraryProfile::Hosted || effect_profile.is_some() || linked_http.is_some() || partitions.is_some() || closed_module::present(&toks)) {
+        return Err("E_INIT_PROFILE: plain hosted actors required".into());
+    }
     let mut program = if closed_module::present(&toks) {
         if profile != LibraryProfile::Hosted || effect_profile.is_some() || linked_http.is_some() || partitions.is_some() {
             return Err("E_UNSUPPORTED_NATIVE_MODULE: incompatible profile".into());
@@ -1085,6 +1091,12 @@ fn compile_ir_impl_export(
             return Err("E_UNSUPPORTED_NATIVE_ACTOR: every actor requires receive".into());
         }
     }
+    let startup_fn=if let Some(plan)=&startup {
+        if typed.actors.len()!=1 || typed.actors[0].inits.len()!=1 {
+            return Err("E_INIT_PROFILE: expected one initialized actor and one field".into());
+        }
+        Some(typed.funcs.iter().position(|f|f.name==plan.start()).ok_or("E_INIT_PROFILE: missing startup")?)
+    } else {None};
     let main = typed.funcs.get(typed.main as usize)
         .ok_or("E_INTERNAL: main index not found")?;
     if !main.params.is_empty() || main.ret != Type::Int {
@@ -1129,7 +1141,20 @@ fn compile_ir_impl_export(
             symbols.push(symbol);
         }
     }
+    if startup.is_some() {
+        out.push_str("declare i32 @atto_actor_spawn_init(i32, ptr, i32)\ndeclare i64 @atto_actor_input(i32)\n");
+    }
     for (idx, func) in typed.funcs.iter().enumerate() {
+        if let Some(order)=startup.as_ref().and_then(|p|p.site(&func.name)) {
+            let params=(0..order.len()).map(|i|format!("i64 %arg{i}")).collect::<Vec<_>>().join(", ");
+            let _=writeln!(out,"define internal i32 @atto_func_{idx}({params}) {{\nentry:\n  %inputs = alloca i64, i32 {}",order.len());
+            for (i,slot) in order.iter().enumerate(){
+                let _=writeln!(out,"  %p{i} = getelementptr i64, ptr %inputs, i32 {slot}\n  store i64 %arg{i}, ptr %p{i}");
+            }
+            let _=writeln!(out,"  %child = call i32 @atto_actor_spawn_init(i32 0, ptr %inputs, i32 {})",order.len());
+            out.push_str("  %bad = icmp eq i32 %child, 0\n  br i1 %bad, label %fail, label %ok\nfail:\n  call void @llvm.trap()\n  unreachable\nok:\n  ret i32 %child\n}\n");
+            continue;
+        }
         let allow_float = profile == LibraryProfile::Hosted && effect_profile.is_none() && partitions.is_none() && !native_actor_mode && qualified_export.is_none();
         let mut emitter = FunctionEmitter::new(&typed, func, allow_float)?;
         if partitions.is_some() { emitter.stable_symbols = Some(&symbols); }
@@ -1155,6 +1180,17 @@ fn compile_ir_impl_export(
         // Each actor receives a fresh instance arena and its state initializers
         // run on its own pthread stack. No static LLVM global stores exist.
         for (idx, actor) in typed.actors.iter().enumerate() {
+            if let (Some(plan),Some(start))=(&startup,startup_fn) {
+                let _=writeln!(out,"define internal void @atto_func_{}() {{\nentry:",typed.funcs.len()+idx);
+                let mut args=Vec::new();
+                for slot in 0..plan.slots {
+                    let _=writeln!(out,"  %v{slot} = call i64 @atto_actor_input(i32 {slot})");
+                    args.push(format!("i64 %v{slot}"));
+                }
+                let _=writeln!(out,"  %initial = call i64 @atto_func_{start}({})",args.join(", "));
+                let _=writeln!(out,"  call void @atto_actor_state_store(i32 {}, i64 %initial)\n  ret void\n}}",actor.inits[0].0);
+                continue;
+            }
             let mut init = TFunc {
                 name: format!("$actor_init_{idx}"),
                 params: Vec::new(), ret: Type::Void, locals: Vec::new(),

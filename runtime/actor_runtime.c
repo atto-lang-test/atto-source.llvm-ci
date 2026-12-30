@@ -60,6 +60,8 @@ typedef struct Actor {
     uint32_t queue_head;
     uint32_t queue_len;
     int closing;
+    uint32_t input_count, input_cursor;
+    int64_t inputs[32];
     Mail messages[ATTO_MAILBOX_CAP];
     TicketSlot receipts[ATTO_TICKET_SLOTS];
     uint64_t next_ticket;
@@ -102,6 +104,8 @@ static void *actor_worker(void *arg) {
     Actor *actor = (Actor *)arg;
     active_actor = actor;
     atto_actor_init(actor->type_id);
+    if (actor->input_cursor != actor->input_count) hard_abort();
+    actor->input_cursor = actor->input_count = 0;
     for (;;) {
         pthread_mutex_lock(&actor->lock);
         while (actor->queue_len == 0 && !actor->closing) {
@@ -133,7 +137,9 @@ static void *actor_worker(void *arg) {
 
 /* Returns zero on failure. Low 16 bits are 1-based registry slot,
  * high 16 bits are generation. No slot reuse before global shutdown. */
-static int32_t actor_spawn_scoped(int32_t type_id, uint64_t tenant) {
+static int32_t actor_spawn_scoped(int32_t type_id, uint64_t tenant,
+                                  const int64_t *values, uint32_t n) {
+    if (n > 32 || (n && !values)) return 0;
     if (active_actor) return 0; /* actor-child spawning not yet admitted */
     pthread_mutex_lock(&registry_lock);
     if (finishing || type_id < 0 || count >= ATTO_MAX_ACTORS) {
@@ -155,6 +161,8 @@ static int32_t actor_spawn_scoped(int32_t type_id, uint64_t tenant) {
     actor->generation = 1u;
     actor->tenant = tenant;
     actor->type_id = type_id;
+    actor->input_count = n;
+    if (n) memcpy(actor->inputs, values, n * sizeof(*values));
     if (pthread_mutex_init(&actor->lock, NULL) != 0) {
         free(actor->arena); free(actor);
         pthread_mutex_unlock(&registry_lock);
@@ -187,15 +195,29 @@ static int32_t actor_spawn_scoped(int32_t type_id, uint64_t tenant) {
     return handle;
 }
 
+/* The caller owns the temporary argument array until this function returns.
+ * The worker consumes the copy in schema order before admitting DATA. */
+int32_t atto_actor_spawn_init(int32_t type_id, const int64_t *values, uint32_t n) {
+    return n ? actor_spawn_scoped(type_id, 0, values, n) : 0;
+}
+
+int64_t atto_actor_input(uint32_t slot) {
+    Actor *a = active_actor;
+    if (!a || slot >= a->input_count || slot != a->input_cursor) hard_abort();
+    int64_t value = a->inputs[a->input_cursor++];
+    a->inputs[slot] = 0;
+    return value;
+}
+
 /* Preserve the compiled local guest ABI; local actors have no proxy authority. */
 int32_t atto_actor_spawn(int32_t type_id) {
-    return actor_spawn_scoped(type_id, 0);
+    return actor_spawn_scoped(type_id, 0, NULL, 0);
 }
 
 /* Trusted host only: tenant comes from authenticated placement, never mail. */
 int32_t atto_host_actor_spawn_scoped(int32_t type_id, uint64_t tenant) {
     if (tenant == 0) return 0;
-    return actor_spawn_scoped(type_id, tenant);
+    return actor_spawn_scoped(type_id, tenant, NULL, 0);
 }
 
 /* Linearization point: the enqueue while holding registry and mailbox locks.
