@@ -13,10 +13,10 @@ p.add_argument('--cxx', required=True)
 p.add_argument('--root', type=Path, required=True)
 p.add_argument('--sanitize', action='store_true')
 a = p.parse_args()
-subprocess.run([sys.executable, str(a.root / 'tests/test_native_http_startup.py')], check=True, timeout=20)
+subprocess.run([sys.executable, '-B', str(a.root / 'tests/test_native_http_startup.py')], check=True, timeout=20)
 with tempfile.TemporaryDirectory(prefix='ores-native-http-') as temporary:
     env = dict(os.environ, ORESLANG_LLVMC=str(Path(a.compiler).resolve()), CLANG=a.clang, CXX=a.cxx,
                SANITIZE='1' if a.sanitize else '0')
     subprocess.run(['bash', str(a.root / 'scripts/build-native-http.sh'), temporary], env=env, check=True, timeout=90)
-    subprocess.run([sys.executable, str(a.root / 'tests/native_http_actor_e2e.py'),
+    subprocess.run([sys.executable, '-B', str(a.root / 'tests/native_http_actor_e2e.py'),
                     '--server', str(Path(temporary) / 'native-http-server')], check=True, timeout=60)
