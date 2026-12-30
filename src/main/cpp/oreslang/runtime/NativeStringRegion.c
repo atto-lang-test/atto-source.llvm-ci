@@ -40,17 +40,20 @@ typedef struct {
     size_t scratch_start, scratch_bytes;
     uint32_t scratch_generation;
     int scratch_active;
+    uint64_t identity;
     int active, mask, diagnostic_lane;
     OutputLane lanes[2];
     _Atomic int failed;
 } Region;
 static _Thread_local Region region;
+static _Atomic uint64_t next_region_identity = 1;
 struct OresDetachedStringRegion {
     String* strings;
     size_t count, capacity, bytes;
     size_t scratch_start, scratch_bytes;
     uint32_t scratch_generation;
     int scratch_active;
+    uint64_t identity;
 };
 
 static int64_t milliseconds(void) {
@@ -170,6 +173,11 @@ int64_t ores_string_region_begin_outputs(int64_t mask) {
     Region *r = &region;
     if (r->active || mask < 0 || mask > 3) return 1;
     memset(r, 0, sizeof *r);
+    uint64_t identity = atomic_load_explicit(&next_region_identity, memory_order_relaxed);
+    do { if (identity == UINT64_MAX) return 1; }
+    while (!atomic_compare_exchange_weak_explicit(&next_region_identity, &identity, identity + 1,
+        memory_order_relaxed, memory_order_relaxed));
+    r->identity = identity;
     atomic_init(&r->failed, 0);
     for (int i = 0; i != 2; ++i) init_lane(&r->lanes[i]);
     r->mask = (int)mask; r->diagnostic_lane = 1;
@@ -554,7 +562,7 @@ OresDetachedStringRegion* ores_string_region_detach(size_t max_bytes, size_t max
         value->owned = owned;
     }
     *detached = (OresDetachedStringRegion){r->strings, r->count, r->capacity, r->bytes,
-        r->scratch_start, r->scratch_bytes, r->scratch_generation, r->scratch_active};
+        r->scratch_start, r->scratch_bytes, r->scratch_generation, r->scratch_active, r->identity};
     r->strings = NULL;
     r->count = r->capacity = r->bytes = 0;
     r->active = 0;
@@ -571,6 +579,7 @@ int ores_string_region_attach(OresDetachedStringRegion** detached) {
     region.scratch_bytes = value->scratch_bytes;
     region.scratch_generation = value->scratch_generation;
     region.scratch_active = value->scratch_active;
+    region.identity = value->identity;
     free(value);
     *detached = NULL;
     return 1;
@@ -582,11 +591,16 @@ void ores_string_region_detached_destroy(OresDetachedStringRegion* detached) {
     free(detached);
 }
 
+static _Atomic uint32_t next_scratch_generation = 1;
 int ores_string_region_scratch_begin(void) {
     Region* r = &region;
-    if (!r->active || r->mask || r->scratch_active || atomic_load(&r->failed)
-            || r->scratch_generation == INT32_MAX) return 0;
-    ++r->scratch_generation;
+    if (!r->active || r->mask || r->scratch_active || atomic_load(&r->failed)) return 0;
+    uint32_t generation = atomic_load_explicit(&next_scratch_generation, memory_order_relaxed);
+    do {
+        if (generation >= INT32_MAX) return 0;
+    } while (!atomic_compare_exchange_weak_explicit(&next_scratch_generation, &generation,
+                generation + 1, memory_order_relaxed, memory_order_relaxed));
+    r->scratch_generation = generation;
     r->scratch_start = r->count;
     r->scratch_bytes = r->bytes;
     r->scratch_active = 1;
@@ -614,4 +628,74 @@ int64_t ores_string_region_end(void) {
     free(r->strings); r->strings = NULL; r->active = 0;
     return atomic_load(&r->failed) || atomic_load(&r->lanes[0].failed) ||
         atomic_load(&r->lanes[1].failed) ? 1 : 0;
+}
+
+struct OresDetachedStringScratch {
+    String* strings;
+    size_t count, bytes, root_count, root_bytes;
+    uint32_t generation;
+    uint64_t root_identity;
+};
+int ores_string_region_scratch_detach(OresDetachedStringScratch** out) {
+    Region* r = &region;
+    if (!r->active || !r->scratch_active || r->mask || atomic_load(&r->failed) || !out || *out) return 0;
+    OresDetachedStringScratch* scratch = calloc(1, sizeof *scratch);
+    if (!scratch) return 0;
+    const size_t count = r->count - r->scratch_start;
+    if (count && !(scratch->strings = calloc(count, sizeof *scratch->strings))) { free(scratch); return 0; }
+    // Borrowed literal/substring spans may point into prior carriers or an
+    // exchange whose authority was moved. Own them before publishing a park.
+    for (size_t i = r->scratch_start; i < r->count; ++i) {
+        String* value = &r->strings[i];
+        if (value->owned) continue;
+        if (!value->size) { value->data = ""; continue; }
+        char* bytes = malloc(value->size);
+        if (!bytes) { free(scratch->strings); free(scratch); return 0; }
+        memcpy(bytes, value->data, value->size);
+        value->data = value->owned = bytes;
+    }
+    for (size_t i = 0; i < count; ++i) {
+        scratch->strings[i] = r->strings[r->scratch_start + i];
+        r->strings[r->scratch_start + i] = (String){0};
+    }
+    scratch->count = count;
+    scratch->bytes = r->bytes - r->scratch_bytes;
+    scratch->root_count = r->scratch_start;
+    scratch->root_bytes = r->scratch_bytes;
+    scratch->generation = r->scratch_generation;
+    scratch->root_identity = r->identity;
+    r->count = r->scratch_start;
+    r->bytes = r->scratch_bytes;
+    r->scratch_active = 0;
+    *out = scratch;
+    return 1;
+}
+int ores_string_region_scratch_attach(OresDetachedStringScratch** in) {
+    Region* r = &region;
+    if (!r->active || r->scratch_active || r->mask || atomic_load(&r->failed) || !in || !*in) return 0;
+    OresDetachedStringScratch* scratch = *in;
+    if (scratch->root_identity != r->identity || scratch->root_count != r->count || scratch->root_bytes != r->bytes
+            || scratch->count > STRING_LIMIT - r->count || scratch->bytes > BYTE_LIMIT - r->bytes) return 0;
+    const size_t total = r->count + scratch->count;
+    if (total > r->capacity) {
+        String* strings = realloc(r->strings, total * sizeof *strings);
+        if (!strings) return 0;
+        r->strings = strings;
+        r->capacity = total;
+    }
+    if (scratch->count) memcpy(r->strings + r->count, scratch->strings, scratch->count * sizeof *r->strings);
+    r->scratch_start = r->count;
+    r->scratch_bytes = r->bytes;
+    r->scratch_generation = scratch->generation;
+    r->scratch_active = 1;
+    r->count += scratch->count;
+    r->bytes += scratch->bytes;
+    free(scratch->strings); free(scratch);
+    *in = NULL;
+    return 1;
+}
+void ores_string_region_scratch_drop(OresDetachedStringScratch* scratch) {
+    if (!scratch) return;
+    for (size_t i = 0; i < scratch->count; ++i) free(scratch->strings[i].owned);
+    free(scratch->strings); free(scratch);
 }

@@ -59,6 +59,12 @@ int32_t ores_record_region_root_detach(OresRecordRegionRootHolder* holder);
 int32_t ores_record_region_root_drop(OresRecordRegionRootHolder* holder);
 int32_t ores_record_region_scratch_begin(void);
 int32_t ores_record_region_scratch_end(void);
+/* A suspended source serve lane detaches only its scratch generation. The
+ * persistent root remains exclusively attachable by the next serialized lane. */
+typedef struct OresDetachedRecordScratch OresDetachedRecordScratch;
+int32_t ores_record_region_scratch_detach(OresDetachedRecordScratch** out);
+int32_t ores_record_region_scratch_attach(OresDetachedRecordScratch** scratch);
+void ores_record_region_scratch_drop(OresDetachedRecordScratch* scratch);
 #ifdef ORESLANG_RECORD_TEST_ALLOC_FAILURE
 void ores_record_test_fail_after(int64_t attempts);
 void ores_record_test_exhaust_generation(void);

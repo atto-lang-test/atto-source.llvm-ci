@@ -364,3 +364,29 @@ int32_t ores_record_region_scratch_end(void) {
     if (!root_holder || !root_holder->scratch.active) return 0;
     return end_region(&root_holder->scratch) == 0;
 }
+
+struct OresDetachedRecordScratch { Region region; uint32_t root_generation; };
+int32_t ores_record_region_scratch_detach(OresDetachedRecordScratch** out) {
+    if (!root_holder || !root_holder->scratch.active || root_holder->scratch.failed || !out || *out) return 0;
+    OresDetachedRecordScratch* scratch = malloc(sizeof *scratch);
+    if (!scratch) return 0;
+    scratch->region = root_holder->scratch;
+    scratch->root_generation = root_holder->root.generation;
+    memset(&root_holder->scratch, 0, sizeof root_holder->scratch);
+    *out = scratch;
+    return 1;
+}
+int32_t ores_record_region_scratch_attach(OresDetachedRecordScratch** in) {
+    if (!root_holder || root_holder->scratch.active || !in || !*in || root_holder->root.failed
+            || (*in)->root_generation != root_holder->root.generation) return 0;
+    OresDetachedRecordScratch* scratch = *in;
+    root_holder->scratch = scratch->region;
+    free(scratch);
+    *in = NULL;
+    return 1;
+}
+void ores_record_region_scratch_drop(OresDetachedRecordScratch* scratch) {
+    if (!scratch) return;
+    (void)end_region(&scratch->region);
+    free(scratch);
+}
