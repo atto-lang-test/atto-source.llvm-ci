@@ -94,7 +94,12 @@ static oreslang::runtime::NativeHttpActorResult finish_active(
             && (!active.awaiting_response || (response && active.response.status))) {
         auto suspended = std::unique_ptr<NativeHttpSuspension>(new (std::nothrow) NativeHttpSuspension);
         if (suspended) {
-            suspended->strings = ores_string_region_detach(65536, 128);
+            // Source actor bodies and typed nominal helpers can construct more
+            // live Strings than the original single-scalar fixture. Keep a
+            // finite per-receive suspension budget and preserve the legacy limit.
+            const std::size_t byte_budget = active.request.metadata ? 8u * 1024 * 1024 : 65536;
+            const std::size_t handle_budget = active.request.metadata ? 8192 : 128;
+            suspended->strings = ores_string_region_detach(byte_budget, handle_budget);
             if (suspended->strings) {
                 suspended->token = active.token;
                 suspended->request = active.request;
@@ -140,7 +145,7 @@ oreslang::runtime::NativeHttpActorResult oreslang::runtime::invoke_native_http_a
     if (!out || (unary && !response) || (pending && *pending) || current_turn || request.method.empty() || request.target.empty() ||
             request.method.size() > ORES_SOURCE_ACTOR_STRING_MAX_BYTES ||
             request.target.size() > ORES_SOURCE_ACTOR_STRING_MAX_BYTES ||
-            request.body.size() > ORES_SOURCE_ACTOR_STRING_MAX_BYTES ||
+            request.body.size() > (request.metadata ? 1024u * 1024 : ORES_SOURCE_ACTOR_STRING_MAX_BYTES) ||
             !ores_native_actor_scheduler_current_data_mail_sequence(scheduler, token.actor, &sequence))
         return NativeHttpActorResult::rejected;
 
