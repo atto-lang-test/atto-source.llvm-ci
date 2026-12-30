@@ -271,13 +271,15 @@ static void rejected_edit_signal() {
     auto a=channel(), b=channel(), c=channel();
     p.put(1,a);
     auto w=p.select_live();
+    unsigned wakes=0;
+    need(w->park([&]() noexcept { ++wakes; }));
     auto h1=c->subscribe_readable_advisory([](const auto&){});
     auto h2=c->subscribe_readable_advisory([](const auto&){});
     need(b->try_write(5));
     must_overflow([&]{ p.put_combination(2,std::array{b,c},1); });
-    need(!w->notified() && b->size()==1 && !b->pending_readers());
+    need(!wakes && !w->notified() && b->size()==1 && !b->pending_readers());
     need(h1.close() && h2.close() && a->try_write(4));
-    need(w->notified() && w->pump() && w->result()->key==1);
+    need(wakes==1 && w->notified() && w->pump() && w->result()->key==1);
 }
 static void overflow_before_sibling() {
     Plan p;
@@ -533,7 +535,59 @@ static void variable_groups() {
     }
     std::cout<<"VARIABLE_GROUPS_PASS widths=63\n";
 }
+static void scheduler_parking() {
+    std::atomic<unsigned> wakes{0};
+    auto enqueue=[&]() noexcept { ++wakes; };
+    Plan p;
+    auto a=channel(), b=channel();
+    auto live=p.select_live();
+    need(live->park(enqueue));
+    try { live->park(enqueue); need(false); } catch (const std::logic_error&) {}
+    p.put_after(1,60000);
+    need(wakes==1 && live->delay_ms() && live->park(enqueue));
+    p.edit([&](Plan& d){ d.remove(1); d.put(2,a); });
+    need(wakes==2 && !live->delay_ms() && live->park(enqueue));
+    auto pinned=p.select();
+    need(pinned->park(enqueue));
+    p.put(2,b);
+    need(wakes==3 && live->park(enqueue));
+    need(a->try_write(7) && wakes==4 && pinned->pump());
+    need(live->cancel() && wakes==5 && !live->park(enqueue));
+    need(b->try_write(8) && wakes==5);
+    p.put(3,a);
+    auto done=p.select();
+    need(!done->park(enqueue) && wakes==5);
+    need(b->try_write(9) && b->try_write(10));
+    p.put_write(2,b,11);
+    auto sender=p.select();
+    need(sender->park(enqueue) && wakes==5);
+    need(b->try_read_result().value==9 && wakes==6 && sender->pump());
+    need(sender->result()->write==Channel::WriteStatus::Written);
+    p.remove(2);
+    need(p.select()->park(enqueue)); // dropping the final handle settles its ticket
+    need(wakes==7 && !a->pending_readers());
+    auto early=p.select();
+    need(a->try_write(12) && early->park(enqueue) && wakes==8 && early->pump());
+
+    for (unsigned i=0;i<256;++i) {
+        Plan group;
+        auto x=channel(), y=channel();
+        group.put_combination(1,std::array{x,y},2);
+        auto w=group.select();
+        wakes=0;
+        std::barrier start(3);
+        std::thread first([&]{ start.arrive_and_wait(); need(x->try_write(1)); });
+        std::thread second([&]{ start.arrive_and_wait(); need(y->try_write(2)); });
+        start.arrive_and_wait();
+        need(w->park(enqueue));
+        first.join();
+        second.join();
+        need(wakes==1 && w->pump() && w->result()->count==2);
+    }
+    std::cout<<"PARK_PASS concurrent_pairs=256\n";
+}
 int main() {
+    scheduler_parking();
     variable_groups();
     arm_handles();
     logical_capacity(); timer_arms();

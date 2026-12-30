@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <functional>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -19,7 +21,7 @@
 namespace oreslang::runtime {
 
 // One scheduler lane owns edits, wait handles, pumping and destruction.
-// Channel producers may be concurrent. Their callbacks only set a wake bit.
+// Channel producers may be concurrent. Their callbacks may enqueue an owner turn.
 // This host adapter allocates on admission. It is not a hard-RT profile.
 template<std::size_t Capacity, std::size_t Waiters,
          std::size_t MaxArms = 256, std::size_t MaxPending = 64>
@@ -131,12 +133,45 @@ private:
         std::uint64_t version = 0;
         std::size_t cursor = 0;
     };
+    // A scheduler ticket belongs to exactly one park attempt. Synchronize
+    // retirement with any in-flight enqueue before releasing scheduler state.
+    struct Wake {
+        std::mutex lock;
+        std::function<void()> enqueue;
+        explicit Wake(std::function<void()> fn) : enqueue(std::move(fn)) {}
+        void finish() noexcept {
+            std::function<void()> fn;
+            {
+                std::lock_guard guard(lock);
+                fn.swap(enqueue);
+                if (fn) fn();
+            }
+        }
+    };
+    struct Signal {
+        std::atomic<bool> raised{false};
+        std::mutex lock;
+        std::weak_ptr<Wake> ticket;
+        void notify() noexcept {
+            std::shared_ptr<Wake> wake;
+            {
+                std::lock_guard guard(lock);
+                raised.store(true,std::memory_order_release);
+                wake=ticket.lock();
+            }
+            if (wake) wake->finish();
+        }
+        void bind(const std::shared_ptr<Wake>& wake) noexcept {
+            std::lock_guard guard(lock);
+            ticket=wake;
+        }
+    };
     // A physical subscription may be shared by old and proposed frames
     // of the same invocation while an edit is being prepared.
     struct Binding {
         // A callback captured before rollback/removal may still run. It
         // must only signal the physical registration that issued it.
-        std::shared_ptr<std::atomic<bool>> signal=std::make_shared<std::atomic<bool>>(false);
+        std::shared_ptr<Signal> signal=std::make_shared<Signal>();
         typename Channel::Subscription sub;
         ~Binding() { sub.close(); }
     };
@@ -169,6 +204,10 @@ public:
         std::optional<ReadyDeadlineKind> policy_error_;
         std::unique_ptr<Frame> frame_;
         std::optional<Result> result_;
+        std::shared_ptr<Wake> parked_;
+        void retire() noexcept {
+            if (auto wake=std::move(parked_)) wake->finish();
+        }
         explicit Wait(bool live) : live_(live) {}
 
         std::unique_ptr<Frame> prepare(const std::shared_ptr<Generation>& generation) {
@@ -205,7 +244,7 @@ public:
                     if (!binding) {
                         binding=std::make_shared<Binding>();
                         auto wake=[signal=binding->signal](const auto&) noexcept {
-                            signal->store(true,std::memory_order_release);
+                            signal->notify();
                         };
                         binding->sub=arm.send ? source->subscribe_writable_advisory(wake)
                                               : source->subscribe_readable_advisory(wake);
@@ -221,6 +260,31 @@ public:
             return next;
         }
     public:
+        ~Wait() { retire(); }
+        // Owner only. The callback may run inline or on any
+        // producer. It must only enqueue, never reenter, wait for the owner
+        // or retain this Wait. Resume with pump() before parking again.
+        // False means terminal or admission rejected.
+        template<class F> bool park(F enqueue) {
+            return park_if(std::move(enqueue),[]() noexcept { return true; });
+        }
+        // Complete all fallible allocation before admitting an external
+        // wake. Admission must never reenter and must unwind on rejection.
+        template<class F,class Admit> bool park_if(F enqueue,Admit admit) {
+            static_assert(std::is_nothrow_invocable_r_v<bool,Admit&>);
+            static_assert(std::is_nothrow_invocable_v<F&>);
+            if (!pending()) return false;
+            if (parked_) throw std::logic_error("wait already parked");
+            auto wake=std::make_shared<Wake>(std::move(enqueue));
+            if (!admit()) return false;
+            parked_=std::move(wake);
+            for (const auto& part:frame_->physical)
+                if (part.binding) part.binding->signal->bind(parked_);
+            // An earlier notification set raised under the binding lock.
+            // A later notification observes the ticket. Both may race here.
+            if (notified()) parked_->finish();
+            return true;
+        }
         Wait(const Wait&) = delete;
         Wait& operator=(const Wait&) = delete;
         bool pending() const noexcept { return bool(frame_); }
@@ -244,21 +308,25 @@ public:
             if (timer_ && std::chrono::steady_clock::now()>=*timer_) return true;
             if (wake_at_ && now_ms()>=*wake_at_) return true;
             for (const auto& part:frame_->physical)
-                if (part.binding && part.binding->signal->load(std::memory_order_acquire)) return true;
+                if (part.binding && part.binding->signal->raised.load(std::memory_order_acquire)) return true;
             return false;
         }
         const std::optional<Result>& result() const noexcept { return result_; }
         bool cancel() {
             if (!frame_) return false;
             frame_.reset();
+            retire();
             return true;
         }
         bool pump() {
             if (!frame_) return false;
+            // Settle even a speculative pump. If the timer already won,
+            // the scheduler rejects publication of that exact spent ticket.
+            retire();
             // Clear before scanning. A racing producer either becomes visible
             // to try_commit_read or leaves a wake for a later owner turn.
             for (const auto& part:frame_->physical)
-                if (part.binding) part.binding->signal->exchange(false,std::memory_order_acq_rel);
+                if (part.binding) part.binding->signal->raised.exchange(false,std::memory_order_acq_rel);
             auto& f = *frame_;
             auto& g = *f.generation;
             const auto n = g.arms.size();
@@ -373,6 +441,9 @@ private:
         // before this point closes only newly acquired registrations.
         generation_ = next;
         for (auto& edit : staged) edit.owner->frame_ = std::move(edit.frame);
+        // Only committed edits invalidate the parked deadline and arm set.
+        // Wake every affected owner before a winning pump can dispatch.
+        for (auto& edit : staged) edit.owner->retire();
         for (auto& edit : staged) {
             // Dispatch from an earlier winner may already have edited the plan.
             const auto& w = edit.owner;
