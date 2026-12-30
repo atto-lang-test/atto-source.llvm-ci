@@ -47,8 +47,35 @@ static void check_detached_region(void) {
     ores_string_region_detached_destroy(f.detached);
 }
 
+static void check_root_scratch(void) {
+    assert(ores_string_region_begin(0) == 0);
+    int64_t persistent = ores_string_literal("persistent", 10);
+    for (unsigned i = 0; i < 1000; ++i) {
+        assert(ores_string_region_scratch_begin());
+        assert(!ores_string_region_scratch_begin());
+        int64_t request = ores_string_literal("request", 7);
+        assert(request != persistent);
+        assert(ores_string_equal(persistent, ores_string_literal("persistent", 10)));
+        assert(ores_string_region_scratch_end());
+    }
+    assert(ores_string_region_scratch_begin());
+    int64_t old = ores_string_literal("old", 3);
+    OresDetachedStringRegion* detached = ores_string_region_detach(64, 8);
+    assert(detached && ores_string_region_attach(&detached));
+    assert(ores_string_equal(old, ores_string_literal("old", 3)));
+    assert(ores_string_region_scratch_end());
+    assert(ores_string_region_scratch_begin());
+    int64_t current = ores_string_literal("new", 3);
+    assert(old != current);
+    assert(!ores_string_equal(old, current));
+    assert(!ores_string_region_is_healthy());
+    assert(!ores_string_region_scratch_end());
+    assert(ores_string_region_end() == 1);
+}
+
 int main(void) {
     check_detached_region();
+    check_root_scratch();
     for (unsigned iteration = 0; iteration != 1000; ++iteration) {
         assert(ores_string_region_begin(0) == 0);
         assert(ores_string_region_begin(0) == 1); /* cannot overwrite live owners */
