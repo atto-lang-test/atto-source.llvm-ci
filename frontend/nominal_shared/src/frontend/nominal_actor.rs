@@ -678,6 +678,7 @@ impl Checker<'_> {
             temporary_field_loans: HashSet::new(),
             temporary_exclusive: HashSet::new(),
             suspension_count: 0,
+            audit: None,
         };
         let (mut instructions, returned) = inner.statements(&mut task_scope, body)?;
         if !returned {
@@ -693,6 +694,13 @@ impl Checker<'_> {
         indexes.sort_unstable();
         if indexes.len() > 64 {
             return Err(error("task capture limit"));
+        }
+        if let Some(audit) = &mut self.audit
+            && (!indexes.is_empty() || inner.local_types[self.locals..].iter().any(|ty| ty.owner()))
+        {
+            audit.unsupported(
+                "task body/owner captures outside bounded scalar task ownership observation",
+            );
         }
         let captures = indexes
             .iter()

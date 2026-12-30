@@ -1375,6 +1375,21 @@ fn cli() -> Result<(), String> {
         return Err("E_QUALIFIED_PROVIDER: expected package version namespace symbol source.atto -o output.ll".into());
     }
 
+    #[cfg(atto_nominal_graph)]
+    if args.first().is_some_and(|mode| mode == "--emit-borrow-report") {
+        if let [_, source, out_flag, output, sha_flag, commit] = args.as_slice() {
+            if out_flag == "--out" && sha_flag == "--compiler-git-sha" {
+                let report = nominal_frontend::borrow_report_file(
+                    std::path::Path::new(source), commit, sha256::hex_digest)?;
+                std::fs::File::create_new(output)
+                    .and_then(|mut file| file.write_all(report.as_bytes()))
+                    .map_err(|error| error.to_string())?;
+                return Ok(());
+            }
+        }
+        return Err("--emit-borrow-report SOURCE.atto --out REPORT --compiler-git-sha SHA".into());
+    }
+
     // Native nominal source graph, with explicit independently lowered LLVM IR.
     // The trusted runtime links this IR as an ordinary AOT object.
     #[cfg(atto_nominal_graph)]

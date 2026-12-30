@@ -49,6 +49,21 @@ pub fn check_file(path: &Path) -> Result<(), String> {
     check(&body, &imports)
 }
 
+/// Report the same checked single-file ownership graph over authenticated source bytes.
+pub fn borrow_report_file(path: &Path, compiler_git_sha: &str, digest: impl Fn(&[u8]) -> String) -> Result<String, String> {
+    if path.extension().and_then(|extension| extension.to_str()) != Some("atto") {
+        return Err("canonical .atto source required".into());
+    }
+    let mut bytes = Vec::new();
+    open_source_file(path)?.take(65537).read_to_end(&mut bytes).map_err(|err| err.to_string())?;
+    let source = std::str::from_utf8(&bytes).map_err(|_| "invalid source UTF-8")?;
+    if module_link::source_with_import_header(source)?.is_some() {
+        return Err("borrow report currently requires a single-file source graph".into());
+    }
+    frontend::nominal::borrow_report(source, path.to_str().ok_or("invalid source path")?,
+        &digest(&bytes), compiler_git_sha, "llvm")
+}
+
 // Resolve source paths through openat directory descriptors with O_NOFOLLOW at
 // EVERY component, not just the leaf. A symlink swap between path validation
 // and open must not redirect compiler input outside the expected tree.

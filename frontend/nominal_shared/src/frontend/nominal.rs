@@ -5,6 +5,9 @@ use crate::functional_pipelines::{LinkedImportKind, LinkedUnit};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+#[path = "nominal_borrow_audit.rs"]
+mod borrow_audit;
+use borrow_audit::Audit;
 #[path = "nominal_http.rs"]
 mod http;
 pub use http::HttpOp;
@@ -3533,6 +3536,7 @@ struct Checker<'a> {
     temporary_field_loans: HashSet<(usize, usize)>,
     temporary_exclusive: HashSet<usize>,
     suspension_count: usize,
+    audit: Option<Audit>,
 }
 impl Checker<'_> {
     fn can_suspend(&self) -> bool {
@@ -3616,6 +3620,23 @@ impl Checker<'_> {
                 return Err(error("cannot consume a borrowed value"));
             }
         }
+        if let Some(audit) = &mut self.audit
+            && formal.loan == Loan::Take
+            && formal.ty.owner()
+            && !matches!(value.value, Value::Local(_))
+        {
+            audit.unsupported("fresh transferred call operand outside observed local-move profile");
+        }
+        if let Some(audit) = &mut self.audit
+            && matches!(formal.loan, Loan::Borrow | Loan::BorrowMut)
+            && formal.ty.owner()
+        {
+            if let Some(root) = value.root {
+                audit.call_borrow(root, exclusive);
+            } else {
+                audit.unsupported("unrooted borrowed call operand");
+            }
+        }
         self.expect_value(value, formal.ty, formal.loan == Loan::Take)
     }
     fn call_arguments(
@@ -3624,7 +3645,9 @@ impl Checker<'_> {
         args: &[Expr],
         formals: &[Formal],
         mut prior_loan: bool,
+        projection: Option<&[bool]>,
     ) -> Result<Vec<Value>, String> {
+        let mark = self.audit.as_ref().map(Audit::call_begin);
         let mut values = Vec::with_capacity(args.len());
         for (arg, formal) in args.iter().zip(formals) {
             let before = self.suspension_count;
@@ -3637,6 +3660,9 @@ impl Checker<'_> {
             prior_loan |=
                 formal.ty.owner() && matches!(formal.loan, Loan::Borrow | Loan::BorrowMut);
             values.push(value);
+        }
+        if let (Some(audit), Some(mark)) = (&mut self.audit, mark) {
+            audit.call_end(mark, projection);
         }
         Ok(values)
     }
@@ -3683,6 +3709,9 @@ impl Checker<'_> {
                 loan_expired: false,
             },
         );
+        if let Some(audit) = &mut self.audit {
+            audit.bind(index, ty, access, loan_root);
+        }
         Ok(index)
     }
     fn local<'a>(scope: &'a Scope, name: &str) -> Result<&'a Binding, String> {
@@ -3703,6 +3732,9 @@ impl Checker<'_> {
     // its loan at the park boundary. A later use fails, while a last use
     // before the boundary does not prevent subsequent owner operations.
     fn expire_local_loans(&mut self, scope: &mut Scope) -> Result<(), String> {
+        if let Some(audit) = &mut self.audit {
+            audit.park(scope, self.loan_control_depth != 0);
+        }
         // The shallow statement joins distinguish terminating branches from
         // fallthrough, but do not yet carry separate break, continue, return
         // and exceptional edge states. Never expire a user loan within such
@@ -3742,6 +3774,9 @@ impl Checker<'_> {
         Ok(())
     }
     fn consume(&mut self, scope: &mut Scope, name: &str) -> Result<TypedValue, String> {
+        if let (Some(audit), Some(binding)) = (&mut self.audit, scope.get(name)) {
+            audit.take(binding);
+        }
         let binding = Self::local(scope, name)?.clone();
         if !binding.ty.owner()
             || binding.access != Access::Own
@@ -4173,6 +4208,11 @@ impl Checker<'_> {
                         "E_LIFETIME: borrowed argument requires a bare stable owner local",
                     ));
                 };
+                if let (Some(audit), Some(binding)) = (&mut self.audit, scope.get(local))
+                    && (binding.moved || binding.loan_expired)
+                {
+                    audit.read(binding);
+                }
                 let binding = Self::local(scope, local)?;
                 if binding.access != Access::Own
                     || binding.ty != borrow.ty
@@ -4207,7 +4247,23 @@ impl Checker<'_> {
         // of the result lifetime. Its ordinary read loan remains active until
         // the statement boundary. The return is a real record handle used only
         // by this checked scalar projection; no owning value is available.
-        let actuals = self.call_arguments(scope, args, &signature.params, false)?;
+        let actuals = self.call_arguments(
+            scope,
+            args,
+            &signature.params,
+            false,
+            Some(
+                &contract
+                    .parameters
+                    .iter()
+                    .flatten()
+                    .map(|formal| {
+                        formal.lifetime == contract.result.lifetime
+                            && formal.ty == contract.result.ty
+                    })
+                    .collect::<Vec<_>>(),
+            ),
+        )?;
         Ok(Some(TypedValue::plain(
             Ty::Int,
             Value::Field(class, field_index, Box::new(Value::Call(index, actuals))),
@@ -4226,6 +4282,38 @@ impl Checker<'_> {
         expr: &Expr,
         immediately_awaited: bool,
     ) -> Result<TypedValue, String> {
+        if let Some(audit) = &mut self.audit {
+            audit.source_node();
+            if !matches!(
+                expr,
+                Expr::Int(_)
+                    | Expr::Bool(_)
+                    | Expr::Text(_)
+                    | Expr::Name(_)
+                    | Expr::Member(..)
+                    | Expr::Call(..)
+                    | Expr::New(..)
+                    | Expr::Prefix(..)
+                    | Expr::Binary(..)
+                    | Expr::Task(..)
+            ) {
+                audit.unsupported("expression outside bounded ownership observation");
+            }
+            if let Expr::Prefix(op, _) = expr
+                && !matches!(
+                    op.as_str(),
+                    "borrow!" | "take!" | "await" | "copy!" | "!" | "not" | "-"
+                )
+            {
+                audit.unsupported("prefix outside bounded ownership observation");
+            }
+            if let Expr::Call(callee, _) = expr
+                && !matches!(callee.as_ref(), Expr::Name(_))
+                && !matches!(callee.as_ref(), Expr::Member(receiver, method) if matches!(receiver.as_ref(), Expr::Name(name) if name == "process") && method == "sleep_async")
+            {
+                audit.unsupported("call outside bounded ownership observation");
+            }
+        }
         let result = match expr {
             Expr::Int(n) => TypedValue::plain(Ty::Int, Value::Int(*n)),
             Expr::Bool(n) => TypedValue::plain(Ty::Bool, Value::Int(i64::from(*n))),
@@ -4250,6 +4338,9 @@ impl Checker<'_> {
             Expr::Name(name) => {
                 if name == "None" {
                     return Err(error("None requires contextual Option type"));
+                }
+                if let (Some(audit), Some(binding)) = (&mut self.audit, scope.get(name)) {
+                    audit.read(binding);
                 }
                 let local = Self::local(scope, name)?;
                 if self
@@ -4507,7 +4598,8 @@ impl Checker<'_> {
                     if arguments.len() != signature.params.len() {
                         return Err(error("explicit constructor arity"));
                     }
-                    let values = self.call_arguments(scope, arguments, &signature.params, false)?;
+                    let values =
+                        self.call_arguments(scope, arguments, &signature.params, false, None)?;
                     return Ok(TypedValue::owned(ty, Value::Call(constructor, values)));
                 }
                 let fields = self.declarations.classes[class].fields.clone();
@@ -4778,7 +4870,22 @@ impl Checker<'_> {
                     self.temporary_exclusive = before_writes;
                 }
                 let before_right = scope.clone();
+                let audit_paths = if matches!(op.as_str(), "&&" | "and" | "||" | "or") {
+                    self.audit.as_mut().map(|audit| {
+                        let (right, skip) = audit.split();
+                        audit.enter(right);
+                        skip
+                    })
+                } else {
+                    None
+                };
                 let rhs = self.expression(scope, right)?;
+                if let (Some(audit), Some(skip)) = (&mut self.audit, audit_paths) {
+                    let right = audit.leave_branch(scope, &before_right);
+                    audit.enter(skip);
+                    let skipped = audit.leave_branch(&before_right, &before_right);
+                    audit.join(right, skipped);
+                }
                 if lhs.ty != rhs.ty {
                     return Err(error("binary operand type mismatch"));
                 }
@@ -5220,7 +5327,8 @@ impl Checker<'_> {
                         if contract.receiver_mut {
                             receiver = self.acquire_write(scope, receiver, &previous_reads)?;
                         }
-                        let arguments = self.call_arguments(scope, args, &contract.params, true)?;
+                        let arguments =
+                            self.call_arguments(scope, args, &contract.params, true, None)?;
                         let mut targets = self
                             .declarations
                             .implements
@@ -5541,6 +5649,9 @@ impl Checker<'_> {
                 .iter()
                 .any(|formal| formal.loan == Loan::Borrow && formal.ty.owner())
         {
+            if let Some(audit) = &mut self.audit {
+                audit.unsupported("source admission rejects a retained borrowed helper before ownership graph lowering");
+            }
             return Err(error(
                 "E_BORROW_SUSP_CALL_REQUIRES_IMMEDIATE_AWAIT: suspending call with borrowed arguments must be directly awaited",
             ));
@@ -5557,6 +5668,7 @@ impl Checker<'_> {
             args,
             &signature.params[actuals.len()..],
             prior_loan,
+            None,
         )?);
         let ty = signature.result;
         if signature.suspends {
@@ -5751,6 +5863,23 @@ impl Checker<'_> {
             if returned {
                 return Err(error("unreachable statement"));
             }
+            if let Some(audit) = &mut self.audit {
+                audit.source_node();
+                if !matches!(
+                    statement,
+                    Stmt::Let(..)
+                        | Stmt::If(..)
+                        | Stmt::Return(..)
+                        | Stmt::Loop(..)
+                        | Stmt::Break
+                        | Stmt::Continue
+                        | Stmt::Try(..)
+                        | Stmt::Throw(..)
+                        | Stmt::Eval(..)
+                ) {
+                    audit.unsupported("statement outside bounded ownership observation");
+                }
+            }
             match statement {
                 Stmt::TupleLet(names, value, flavor) => {
                     result.extend(self.nio_destructure(scope, names, value, *flavor)?)
@@ -5798,6 +5927,12 @@ impl Checker<'_> {
                             "local object binding requires an owner or an admitted scoped loan",
                         ));
                     };
+                    if let Some(audit) = &mut self.audit
+                        && access == Access::Own
+                        && let Value::Local(source) = &value.value
+                    {
+                        audit.next_bind_from = Some(*source);
+                    }
                     let mut expression =
                         self.hoist_numeric_continuations(value.value, &mut result)?;
                     if flavor.rebinds()
@@ -6052,11 +6187,17 @@ impl Checker<'_> {
                 }
                 Stmt::Loop(body) => {
                     self.loan_control_depth += 1;
+                    if let Some(audit) = &mut self.audit {
+                        audit.loop_enter(scope);
+                    }
                     let mut inner = scope.clone();
                     let channel_reads_before = self.channel_reads;
                     let body_local_start = self.locals;
                     self.loop_edges.push(LoopOwnershipEdges::default());
                     let (body, body_terminates) = self.statements(&mut inner, body)?;
+                    if let Some(audit) = &mut self.audit {
+                        audit.loop_exit(&inner);
+                    }
                     let edges = self.loop_edges.pop().expect("checked loop");
                     self.loan_control_depth -= 1;
                     if !body_terminates {
@@ -6081,6 +6222,9 @@ impl Checker<'_> {
                 }
                 Stmt::Continue => {
                     self.record_loop_edge(scope, true)?;
+                    if let Some(audit) = &mut self.audit {
+                        audit.loop_edge(scope, true);
+                    }
                     result.push(Instruction::Continue);
                     returned = true;
                 }
@@ -6101,6 +6245,9 @@ impl Checker<'_> {
                 }
                 Stmt::Break => {
                     self.record_loop_edge(scope, false)?;
+                    if let Some(audit) = &mut self.audit {
+                        audit.loop_edge(scope, false);
+                    }
                     result.push(Instruction::Break);
                     returned = true;
                 }
@@ -6108,7 +6255,14 @@ impl Checker<'_> {
                     self.loan_control_depth += 1;
                     let mut normal = scope.clone();
                     self.exceptional_ownership.push(scope.clone());
+                    if let Some(audit) = &mut self.audit {
+                        audit.try_enter(scope);
+                    }
                     let (body, body_returns) = self.statements(&mut normal, body)?;
+                    let normal_end = self
+                        .audit
+                        .as_mut()
+                        .and_then(|audit| audit.catch_enter(&normal));
                     let mut on_failure = self.exceptional_ownership.pop().expect("checked try");
                     Self::merge_moves(&mut on_failure, &normal);
                     let failure_slot = self.bind(
@@ -6120,6 +6274,10 @@ impl Checker<'_> {
                         None,
                     )?;
                     let (catch, catch_returns) = self.statements(&mut on_failure, catch)?;
+                    if let Some(audit) = &mut self.audit {
+                        let catch_end = audit.leave_branch(&on_failure, scope);
+                        audit.join(normal_end, catch_end);
+                    }
                     self.loan_control_depth -= 1;
                     if !body_returns {
                         Self::merge_moves(scope, &normal);
@@ -6154,6 +6312,11 @@ impl Checker<'_> {
                         return Err(error("panic requires Error(String)"));
                     }
                     let message = self.expression(scope, &args[0])?.expect(Ty::Text, false)?;
+                    if matches!(statement, Stmt::Throw(_))
+                        && let Some(audit) = &mut self.audit
+                    {
+                        audit.throw_edge(scope);
+                    }
                     result.push(if matches!(statement, Stmt::Throw(_)) {
                         Instruction::Throw(message)
                     } else {
@@ -6181,6 +6344,9 @@ impl Checker<'_> {
                         .map(|value| self.hoist_numeric_continuations(value, &mut result))
                         .transpose()?;
                     result.push(Instruction::Return(expression));
+                    if let Some(audit) = &mut self.audit {
+                        audit.return_scope(scope);
+                    }
                     Self::require_consumed_try_writes(scope, 0)?;
                     returned = true;
                 }
@@ -6190,10 +6356,26 @@ impl Checker<'_> {
                     let mut yes_scope = scope.clone();
                     let mut no_scope = scope.clone();
                     let reply_before = self.claimed_http;
+                    let audit_no = self.audit.as_mut().map(|audit| {
+                        let (yes, no) = audit.split();
+                        audit.enter(yes);
+                        no
+                    });
                     let (yes, yes_returns) = self.statements(&mut yes_scope, yes)?;
                     let yes_claimed = self.claimed_http;
                     self.claimed_http = reply_before;
+                    let yes_end = if let (Some(audit), Some(no)) = (&mut self.audit, audit_no) {
+                        let end = audit.leave_branch(&yes_scope, scope);
+                        audit.enter(no);
+                        end
+                    } else {
+                        None
+                    };
                     let (no, no_returns) = self.statements(&mut no_scope, no)?;
+                    if let Some(audit) = &mut self.audit {
+                        let no_end = audit.leave_branch(&no_scope, scope);
+                        audit.join(yes_end, no_end);
+                    }
                     self.claimed_http =
                         (!yes_returns && yes_claimed) || (!no_returns && self.claimed_http);
                     for (name, binding) in scope.iter_mut() {
@@ -6228,6 +6410,13 @@ impl Checker<'_> {
                 }
                 Stmt::Eval(value) => {
                     let value = self.expression(scope, value)?;
+                    if value.ty.owner()
+                        && let Some(audit) = &mut self.audit
+                    {
+                        audit.unsupported(
+                            "discarded owner outside observed local ownership profile",
+                        );
+                    }
                     if matches!(value.ty, Ty::TryWrite(_)) {
                         return Err(error("discarded immediate write outcome"));
                     }
@@ -6262,6 +6451,9 @@ impl Checker<'_> {
                         result.push(Instruction::Eval(value.value));
                     }
                 }
+            }
+            if let Some(audit) = &mut self.audit {
+                audit.statement_end();
             }
         }
         Self::require_consumed_try_writes(scope, block_local_start)?;
@@ -6370,20 +6562,62 @@ impl Checker<'_> {
 }
 
 pub fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
-    checked(source, imports, true)?.ok_or_else(|| error("main is missing"))
+    checked(source, imports, true, None)?.ok_or_else(|| error("main is missing"))
 }
 
 /// Check a source library or actor-only unit through the same type and
 /// ownership checker. This path cannot produce an executable graph without
 /// an actual declared entry, nor silently accept an invalid main.
 pub fn check(source: &str, imports: &[LinkedUnit]) -> Result<(), String> {
-    checked(source, imports, false).map(|_| ())
+    checked(source, imports, false, None).map(|_| ())
+}
+
+struct BorrowReport<'a> {
+    backend: &'a str,
+    compiler_git_sha: &'a str,
+    source_path: &'a str,
+    source_sha256: &'a str,
+    rows: Vec<String>,
+}
+
+/// Analyze the actual single-file nominal graph and export the ownership
+/// effects observed at its checked semantic operations. Reporting never
+/// publishes guest code. Pre-ownership failures do not invent an MIR.
+pub fn borrow_report(
+    source: &str,
+    source_path: &str,
+    source_sha256: &str,
+    compiler_git_sha: &str,
+    backend: &str,
+) -> Result<String, String> {
+    if compiler_git_sha.len() != 40
+        || !compiler_git_sha.bytes().all(|b| b.is_ascii_hexdigit())
+        || source_sha256.len() != 64
+        || !source_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        || !matches!(backend, "llvm" | "cranelift")
+    {
+        return Err(error("invalid borrow report identity"));
+    }
+    let mut report = BorrowReport {
+        backend,
+        compiler_git_sha,
+        source_path,
+        source_sha256,
+        rows: Vec::new(),
+    };
+    let result = checked(source, &[], true, Some(&mut report));
+    if report.rows.is_empty() {
+        result?;
+        return Err(error("no checked functions available for borrow report"));
+    }
+    Ok(report.rows.join("\n") + "\n")
 }
 
 fn checked(
     source: &str,
     imports: &[LinkedUnit],
     require_entry: bool,
+    mut report: Option<&mut BorrowReport<'_>>,
 ) -> Result<Option<Program>, String> {
     let mut graph = ModuleGraph::default();
     let mut root = Parser::new(source)?.unit(false, !require_entry)?;
@@ -6447,7 +6681,7 @@ fn checked(
     let mut uses_codepoints = false;
     let mut uses_array_set = false;
     let mut serve_callbacks = HashSet::new();
-    for signature in &declarations.functions {
+    for (function_index, signature) in declarations.functions.iter().enumerate() {
         let mut checker = Checker {
             declarations: &declarations,
             signature,
@@ -6487,51 +6721,82 @@ fn checked(
             temporary_field_loans: HashSet::new(),
             temporary_exclusive: HashSet::new(),
             suspension_count: 0,
+            audit: report.as_ref().map(|_| Audit::new()),
         };
+        if let Some(audit) = &mut checker.audit
+            && (signature.routine
+                || signature.result.owner() && signature.named_lifetime.is_none()
+                || declarations
+                    .classes
+                    .iter()
+                    .any(|class| class.fields.iter().any(|field| field.ty.owner()))
+                || !declarations.interfaces.is_empty()
+                || signature.actor.is_some()
+                || signature.owner.is_some()
+                || signature.suspends
+                    && signature
+                        .params
+                        .iter()
+                        .any(|formal| formal.ty.owner() && formal.loan != Loan::Take))
+        {
+            audit.unsupported("callable ownership outside bounded source observation; pinned formal suspend proof unavailable");
+        }
         let mut scope = Scope::new();
-        for param in &signature.params {
-            checker.bind(
-                &mut scope,
-                param.name.clone(),
-                param.ty,
-                if param.ty.owner() {
-                    if param.loan == Loan::Take {
-                        Access::Own
-                    } else if param.loan == Loan::BorrowMut {
-                        Access::Write
+        let checked_body = (|| -> Result<Vec<Instruction>, String> {
+            for param in &signature.params {
+                checker.bind(
+                    &mut scope,
+                    param.name.clone(),
+                    param.ty,
+                    if param.ty.owner() {
+                        if param.loan == Loan::Take {
+                            Access::Own
+                        } else if param.loan == Loan::BorrowMut {
+                            Access::Write
+                        } else {
+                            Access::Read
+                        }
                     } else {
-                        Access::Read
-                    }
-                } else {
-                    Access::Copy
-                },
-                if param.loan == Loan::BorrowMut || param.loan == Loan::Take {
-                    BindingFlavor::MutableValue
-                } else {
-                    BindingFlavor::Read
-                },
-                None,
-            )?;
-        }
-        let (mut body, returned) = if let Some(class) = signature.constructor {
-            (
-                checker
-                    .constructor_body(&mut scope, class)
-                    .map_err(|err| format!("{err} in constructor"))?,
-                true,
-            )
-        } else {
-            checker
-                .statements(&mut scope, &signature.body)
-                .map_err(|err| format!("{err} in callable {}", signature.name))?
-        };
-        if !returned {
-            if signature.result != Ty::Void {
-                return Err(error("missing return on a control-flow path"));
+                        Access::Copy
+                    },
+                    if param.loan == Loan::BorrowMut || param.loan == Loan::Take {
+                        BindingFlavor::MutableValue
+                    } else {
+                        BindingFlavor::Read
+                    },
+                    None,
+                )?;
             }
-            body.push(Instruction::Return(None));
+            let (mut body, returned) = if let Some(class) = signature.constructor {
+                (
+                    checker
+                        .constructor_body(&mut scope, class)
+                        .map_err(|err| format!("{err} in constructor"))?,
+                    true,
+                )
+            } else {
+                checker
+                    .statements(&mut scope, &signature.body)
+                    .map_err(|err| format!("{err} in callable {}", signature.name))?
+            };
+            if !returned {
+                if signature.result != Ty::Void {
+                    return Err(error("missing return on a control-flow path"));
+                }
+                body.push(Instruction::Return(None));
+                if let Some(audit) = &mut checker.audit {
+                    audit.return_scope(&scope);
+                }
+            }
+            Checker::require_consumed_try_writes(&scope, 0)?;
+            Ok(body)
+        })();
+        if let (Some(report), Some(audit)) = (&mut report, checker.audit.take()) {
+            let local = checked_body.as_ref().map(|_| ()).map_err(Clone::clone);
+            let row = audit.report(&signature.name, function_index + 1, report, &local);
+            report.rows.push(row);
         }
-        Checker::require_consumed_try_writes(&scope, 0)?;
+        let body = checked_body?;
         functions.push(Function {
             routine: signature.routine,
             suspends: signature.suspends,
@@ -6675,6 +6940,38 @@ mod library_checks {
             let src = main(body);
             assert!(parse(&src, &[]).is_ok(), "{:?}", parse(&src, &[]).err());
         }
+    }
+
+    #[test]
+    fn borrow_report_observes_typed_moves_and_liveness_at_actual_park() {
+        let source = |after: &str, before: &str| {
+            format!(
+                "define class Parcel as pub val int value; end pub susp fnc main(): int {{ val p = new Parcel(21); const view = borrow! p; {before} await process.sleep_async(1); {after} }}"
+            )
+        };
+        let report = |source: &str| {
+            borrow_report(
+                source,
+                "source.atto",
+                &"a".repeat(64),
+                &"b".repeat(40),
+                "cranelift",
+            )
+            .unwrap()
+        };
+        let accepted = report(&source("return n + n;", "val n = view.value;"));
+        assert!(accepted.contains(r#""verdict":"accept""#));
+        assert!(
+            accepted.find(r#""op":"EndBorrow""#).unwrap()
+                < accepted.find(r#""op":"Suspend""#).unwrap()
+        );
+        let rejected = report(&source("return view.value;", ""));
+        assert!(rejected.contains("E_LOAN_SUSPEND"));
+        assert!(
+            rejected.find(r#""op":"Suspend""#).unwrap()
+                < rejected.find(r#""op":"ReadThrough""#).unwrap()
+        );
+        assert!(!rejected.contains(r#""op":"EndBorrow""#));
     }
 
     #[test]

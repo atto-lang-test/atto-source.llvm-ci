@@ -476,6 +476,9 @@ impl Checker<'_> {
         }
         let value = if let Expr::Name(name) = expression {
             if let Ty::TaskFuture(payload) = Self::local(scope, name)?.ty {
+                if let (Some(audit), Some(binding)) = (&mut self.audit, scope.get(name)) {
+                    audit.take_task_result(binding);
+                }
                 let owner = scope.get_mut(name).unwrap();
                 if owner.task_result_consumed || owner.access != Access::Own {
                     return Err(error("task result already consumed"));
