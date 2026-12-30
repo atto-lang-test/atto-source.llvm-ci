@@ -1,8 +1,8 @@
 # Source frontend provenance
 
 Source repository: `atto-lang/atto-source.cranelift` (authorized local Git checkout).
-Pinned source commit: `ed414c797ccaf88481c81065b90224e008ce5d92`.
-Pinned source tree: `264c5a171eee2108dfd79877007936366a98e0b3`.
+Pinned source commit: `f0e26c0ffcb09478bb4248ff11e59466a948dacf`.
+Pinned source tree: `54e7b551ff57ca59b18f9038912eec1294736884`.
 
 This source-only crate carries the checked nominal AST, type and ownership graph,
 HTTP capability declarations, and validated source package graph resolver.
@@ -18,9 +18,9 @@ byte-for-byte at the pinned revision.
 
 | Upstream path | Git blob |
 | --- | --- |
-| `src/frontend/nominal.rs` | `66ec9f13a8f2f8aff3bf9cb474d61b529ee3dccb` |
+| `src/frontend/nominal.rs` | `4e9e3341b14c8a680b9e4aada27b4eff536f9648` |
 | `src/frontend/nominal_http.rs` | `0c1cae3fe0ad1c4f9ff44922d45ae0295c08c234` |
-| `src/frontend/nominal_cli.rs` | `02ae54c3170c7e47cc75fa551de815dc1cffc52b` |
+| `src/frontend/nominal_cli.rs` | `98d895867b570dc29cfdbf76533a4f48f2b5acf8` |
 | `src/frontend.rs` | `17fe052874cd8c4df16638f23efbdff077807cbf` |
 | `src/quoted_source.rs` | `b98689d7cf5e4a7c55c3cb65b7fe98642640bbbe` |
 | `src/functional_pipelines_core.rs` | `d259e9b5d8228b1f3b2648a0f519a8300770be46` |
@@ -38,6 +38,6 @@ The JSON text object source matches atto-common-source `fe680e4707acaea61ef9e2a6
 
 Reproducible refresh using an authorized local source checkout:
 
-    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift ed414c797ccaf88481c81065b90224e008ce5d92 . --alloc-string-source 5848329e3954efc2d05f255d48926325b22fe1a2 --json-text-source fe680e4707acaea61ef9e2a6c487c55782dda3b1
+    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift f0e26c0ffcb09478bb4248ff11e59466a948dacf . --alloc-string-source 5848329e3954efc2d05f255d48926325b22fe1a2 --json-text-source fe680e4707acaea61ef9e2a6c487c55782dda3b1
 
 Use the standalone Cargo manifest for graph and linker tests. This check does not assert that a backend emitted or executed native code.

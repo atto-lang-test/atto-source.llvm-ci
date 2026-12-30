@@ -145,6 +145,8 @@ pub fn check_file(path: &Path) -> Result<(), String> {
         lib = lib.replace("ActorSignature, ActorStateField,", "ERROR_SCHEMA, ActorSignature, ActorStateField,")
     if "pub(crate) use cli::" in nominal:
         lib = lib.replace("ERROR_SCHEMA, ActorSignature,", "ERROR_SCHEMA, IO_ERROR_SCHEMA, DB_ERROR_SCHEMA, SELECT_RESULT_SCHEMA, CliOp, ActorSignature,")
+    if "pub(crate) struct FlatShape" in nominal:
+        lib = lib.replace("Function, HttpOp,", "Function, FlatShape, HttpOp,")
     write("src/lib.rs", lib + source_open)
 
     for path in ("stdlib/core/budget_growth_v2.atto", "stdlib/core/html_text_width_v1.atto",

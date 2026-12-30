@@ -1454,6 +1454,12 @@ pub enum ProcessOp {
     MonotonicNs,
     UnixMs,
 }
+#[derive(Clone, Copy)]
+pub struct FlatShape {
+    pub schema: i64,
+    pub fields: u64,
+    pub text_mask: u64,
+}
 pub enum Value {
     Int(i64),
     Text(String),
@@ -1463,6 +1469,7 @@ pub enum Value {
     Choose(Box<Value>, Box<Value>, Box<Value>),
     New(usize, u64, Vec<Value>),
     Field(usize, usize, Box<Value>),
+    TextField(usize, usize, Box<Value>),
     Call(usize, Vec<Value>),
     Replace(Box<Value>, Box<Value>, Box<Value>),
     TextLength(Box<Value>),
@@ -1477,6 +1484,8 @@ pub enum Value {
     ArrayGetCopy(i64, Box<Value>, Box<Value>),
     ArrayAdd(Box<Value>, Box<Value>),
     ArraySet(Box<Value>, Box<Value>, Box<Value>),
+    FlatArrayAdd(FlatShape, Box<Value>, Box<Value>),
+    FlatArraySet(FlatShape, Box<Value>, Box<Value>, Box<Value>),
     Sum(i64, i64, Option<Box<Value>>),
     SumTest(i64, i64, Box<Value>),
     SumUnwrap(i64, i64, Box<Value>),
@@ -1498,7 +1507,7 @@ pub enum Value {
 pub enum Instruction {
     Let(usize, Value),
     Set(usize, Value),
-    SetField(usize, usize, bool, Value, Value),
+    SetField(usize, usize, Ty, Value, Value),
     For(Vec<Instruction>, Value, Vec<Instruction>, Vec<Instruction>),
     ForEach(usize, usize, usize, Value, Vec<Instruction>),
     Loop(Vec<Instruction>),
@@ -1677,6 +1686,30 @@ impl Declarations {
         let index = types.len();
         types.push(element);
         Ty::Array(index)
+    }
+    fn flat_shape(&self, ty: Ty) -> Option<FlatShape> {
+        let Ty::Class(class) = ty else {
+            return None;
+        };
+        let fields = &self.classes[class].fields;
+        if fields
+            .iter()
+            .any(|f| f.mutable || !matches!(f.ty, Ty::Int | Ty::Bool | Ty::Text))
+        {
+            return None;
+        }
+        let text_mask = fields.iter().enumerate().fold(0, |mask, (index, field)| {
+            if field.ty == Ty::Text {
+                mask | (1 << index)
+            } else {
+                mask
+            }
+        });
+        Some(FlatShape {
+            schema: class as i64 + 1,
+            fields: fields.len() as u64,
+            text_mask,
+        })
     }
     fn array_element(&self, id: usize) -> Ty {
         self.array_types.borrow()[id]
@@ -2805,22 +2838,21 @@ impl Checker<'_> {
                 {
                     return Ok(self.cli_value(Ty::LineStream, CliOp::Stdin, vec![]));
                 }
-                if let Expr::Name(local) = receiver.as_ref() {
-                    if Self::local(scope, local).is_ok_and(|binding| binding.ty == Ty::SelectResult)
-                    {
-                        if name == "index" {
-                            let binding = Self::local(scope, local)?;
-                            return Ok(TypedValue::plain(
-                                Ty::Int,
-                                Value::Field(
-                                    (SELECT_RESULT_SCHEMA - 1) as usize,
-                                    0,
-                                    Box::new(Value::Local(binding.index)),
-                                ),
-                            ));
-                        }
-                        return Err(error("SelectResult.value requires explicit take! transfer"));
+                if let Expr::Name(local) = receiver.as_ref()
+                    && Self::local(scope, local).is_ok_and(|binding| binding.ty == Ty::SelectResult)
+                {
+                    if name == "index" {
+                        let binding = Self::local(scope, local)?;
+                        return Ok(TypedValue::plain(
+                            Ty::Int,
+                            Value::Field(
+                                (SELECT_RESULT_SCHEMA - 1) as usize,
+                                0,
+                                Box::new(Value::Local(binding.index)),
+                            ),
+                        ));
                     }
+                    return Err(error("SelectResult.value requires explicit take! transfer"));
                 }
                 if let Some((index, ty, _)) = self.state_member(receiver, name)? {
                     if ty == Ty::Text {
@@ -2888,7 +2920,11 @@ impl Checker<'_> {
                 }
                 let mut value = TypedValue::borrowed(
                     field.ty,
-                    Value::Field(class, index, Box::new(receiver.value)),
+                    if field.ty == Ty::Text {
+                        Value::TextField(class, index, Box::new(receiver.value))
+                    } else {
+                        Value::Field(class, index, Box::new(receiver.value))
+                    },
                 );
                 if field.ty.owner() {
                     value.root = receiver.root;
@@ -3023,24 +3059,22 @@ impl Checker<'_> {
                 "await" => return self.await_value(scope, operand),
                 "readch" => return self.cli_read(scope, operand),
                 "take!" => {
-                    if let Expr::Member(receiver, field) = operand.as_ref() {
-                        if let Expr::Name(name) = receiver.as_ref() {
-                            if field == "value"
-                                && Self::local(scope, name)
-                                    .is_ok_and(|binding| binding.ty == Ty::SelectResult)
-                            {
-                                let selected = self.consume(scope, name)?;
-                                let (result, _, _) = self.cli_line_type();
-                                return Ok(TypedValue::owned(
-                                    result,
-                                    Value::Field(
-                                        (SELECT_RESULT_SCHEMA - 1) as usize,
-                                        1,
-                                        Box::new(selected.value),
-                                    ),
-                                ));
-                            }
-                        }
+                    if let Expr::Member(receiver, field) = operand.as_ref()
+                        && let Expr::Name(name) = receiver.as_ref()
+                        && field == "value"
+                        && Self::local(scope, name)
+                            .is_ok_and(|binding| binding.ty == Ty::SelectResult)
+                    {
+                        let selected = self.consume(scope, name)?;
+                        let (result, _, _) = self.cli_line_type();
+                        return Ok(TypedValue::owned(
+                            result,
+                            Value::Field(
+                                (SELECT_RESULT_SCHEMA - 1) as usize,
+                                1,
+                                Box::new(selected.value),
+                            ),
+                        ));
                     }
                     let Expr::Name(name) = operand.as_ref() else {
                         return Err(error("take requires a local owner place"));
@@ -3696,11 +3730,21 @@ impl Checker<'_> {
                                 self.uses_array_set = true;
                                 Ok(TypedValue::plain(
                                     Ty::Void,
-                                    Value::ArraySet(
-                                        Box::new(receiver.value),
-                                        Box::new(index),
-                                        Box::new(element),
-                                    ),
+                                    if let Some(shape) = self.declarations.flat_shape(element_type)
+                                    {
+                                        Value::FlatArraySet(
+                                            shape,
+                                            Box::new(receiver.value),
+                                            Box::new(index),
+                                            Box::new(element),
+                                        )
+                                    } else {
+                                        Value::ArraySet(
+                                            Box::new(receiver.value),
+                                            Box::new(index),
+                                            Box::new(element),
+                                        )
+                                    },
                                 ))
                             }
                             "add" => {
@@ -3716,7 +3760,16 @@ impl Checker<'_> {
                                 self.uses_arrays = true;
                                 Ok(TypedValue::plain(
                                     Ty::Void,
-                                    Value::ArrayAdd(Box::new(receiver.value), Box::new(element)),
+                                    if let Some(shape) = self.declarations.flat_shape(element_type)
+                                    {
+                                        Value::FlatArrayAdd(
+                                            shape,
+                                            Box::new(receiver.value),
+                                            Box::new(element),
+                                        )
+                                    } else {
+                                        Value::ArrayAdd(Box::new(receiver.value), Box::new(element))
+                                    },
                                 ))
                             }
                             _ => Err(error(format!("unsupported Array operation {name}"))),
@@ -3920,13 +3973,7 @@ impl Checker<'_> {
                             .expression_expected(scope, value, Some(ty))?
                             .expect(ty, ty.owner())?;
                         let receiver = self.acquire_write(scope, receiver, &before)?;
-                        result.push(Instruction::SetField(
-                            class,
-                            index,
-                            matches!(ty, Ty::Array(_)),
-                            receiver.value,
-                            rhs,
-                        ));
+                        result.push(Instruction::SetField(class, index, ty, receiver.value, rhs));
                     }
                     _ => return Err(error("set requires a mutable local or field place")),
                 },

@@ -246,29 +246,29 @@ impl Checker<'_> {
                 return Ok(Some(self.cli_value(ty, op, args)));
             }
         }
-        if let Expr::Member(outer, endpoint) = receiver.as_ref() {
-            if matches!(outer.as_ref(), Expr::Name(alias) if alias == "stdio") {
-                let channel = match endpoint.as_str() {
-                    "out" | "stdout" => 1,
-                    "err" | "stderr" => 2,
-                    "meta" => 3,
-                    _ => return Err(error("write requires directional output endpoint")),
-                };
-                if self.state_guard.is_some() {
-                    return Err(error("output cannot park in critical state loan"));
-                }
-                let newline = match name.as_str() {
-                    "write_line" => true,
-                    "write" => false,
-                    _ => return Err(error("output endpoint operation")),
-                };
-                let args = self.cli_args(scope, args, &[Ty::Text])?;
-                return Ok(Some(self.cli_value(
-                    Ty::Void,
-                    CliOp::Write(channel, newline),
-                    args,
-                )));
+        if let Expr::Member(outer, endpoint) = receiver.as_ref()
+            && matches!(outer.as_ref(), Expr::Name(alias) if alias == "stdio")
+        {
+            let channel = match endpoint.as_str() {
+                "out" | "stdout" => 1,
+                "err" | "stderr" => 2,
+                "meta" => 3,
+                _ => return Err(error("write requires directional output endpoint")),
+            };
+            if self.state_guard.is_some() {
+                return Err(error("output cannot park in critical state loan"));
             }
+            let newline = match name.as_str() {
+                "write_line" => true,
+                "write" => false,
+                _ => return Err(error("output endpoint operation")),
+            };
+            let args = self.cli_args(scope, args, &[Ty::Text])?;
+            return Ok(Some(self.cli_value(
+                Ty::Void,
+                CliOp::Write(channel, newline),
+                args,
+            )));
         }
         Ok(None)
     }
