@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+frontend=${1:?provide C++ frontend}
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+reject() {
+    printf 'pub fnc main(): int { val List<int> xs = [1, 2]; val List<int> r = %s; return 42; }\n' "$1" >"$root/in.atto"
+    if "$frontend" "$root/in.atto" >"$root/out" 2>"$root/error"; then
+        echo "unexpected acceptance of $1" >&2
+        exit 1
+    fi
+    test ! -s "$root/out"
+    grep -F "$2" "$root/error"
+}
+reject 'list!for x in xs, -> x' E_COMP_BOUNDARY
+reject 'list ! for x in xs, -> x' E_COMP_BOUNDARY
+reject 'list! for x in xs, -> x, -> x' E_COMP_FINAL
+reject 'list! for x in xs, -> x, when true' E_COMP_FINAL
+reject 'list! for x in xs, -> -> x' E_LIST_NAME
+reject 'list! for x in xs, when x, -> x' E_LIST_GUARD
+reject 'list! for x in [x], -> x' E_LIST_SCOPE
+reject 'list! for x in xs, when false, -> missing' E_LIST_SCOPE
+reject 'list! for x in xs, -> x * 2147483647' E_LIST_RANGE
+reject 'list! for x in xs, -> x; val int leak = x' E_LIST_SCOPE
+reject '[x for x in xs]' E_LIST_PROJECTION_FIRST
+reject '[0, x for x in xs]' E_LIST_COMPREHENSION_MIXED
+reject 'std.comp(for x in xs, -> x)' E_LIST_EXPECTED
+reject 'list! when true, -> 42' E_COMP_CLAUSE

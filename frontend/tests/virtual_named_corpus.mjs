@@ -1,4 +1,4 @@
-// node tests/virtual_named_corpus.mjs <named-overloads-v1.json or generic-overloads-v1.json>
+// node tests/virtual_named_corpus.mjs <named, option or generic overload JSON>
 // atto-lang/atto-platform-conformance@27fec7d868c5b43983606018a852c84f04c9c2b1
 // Optionally set ATTO_STRUCT_CC=gcc for native execution and call-order traces.
 import assert from 'node:assert/strict';
@@ -13,13 +13,17 @@ const file = process.argv[2];
 assert.ok(file && process.argv.length === 3 && lstatSync(file).isFile(), 'expected overload corpus');
 const raw = readFileSync(file);
 const hash = createHash('sha256').update(raw).digest('hex');
-const generic = hash === 'c9f64440298c42154bc3e0ed5a88e01b589abfa898658b167f32b1c9b7e74ac9';
-if (!generic) assert.equal(hash,
-    '6c4fb9f00e52b7322347efbadab8e489c51938b5957e0065bffa341a137def38');
+const pins = new Map([
+    ['c9f64440298c42154bc3e0ed5a88e01b589abfa898658b167f32b1c9b7e74ac9', ['struct-generic-overloads-v1',7,6]],
+    ['6c4fb9f00e52b7322347efbadab8e489c51938b5957e0065bffa341a137def38', ['struct-named-overloads-v1',26,20]],
+    ['90b92b44b17f5f00af1b1f35134c09004c5c25fb9ccf62ef2dac68cf90e0809e', ['struct-option-overloads-v1',17,7]],
+]);
+assert.ok(pins.has(hash), 'unexpected corpus digest');
+const [name, positives, negatives] = pins.get(hash);
 const {cases, profile} = JSON.parse(raw);
-assert.equal(profile, generic ? 'struct-generic-overloads-v1' : 'struct-named-overloads-v1');
-assert.equal(cases.length, generic ? 13 : 46);
-assert.equal(new Set(cases.map(t => t.id)).size, generic ? 13 : 46);
+assert.equal(profile, name);
+assert.equal(cases.length, positives+negatives);
+assert.equal(new Set(cases.map(t => t.id)).size, cases.length);
 const attoc = process.env.ATTOC || './target/debug/attoc';
 const cc = process.env.ATTO_STRUCT_CC;
 const reasons = new Map([
@@ -142,6 +146,26 @@ try {
         wasm({id:'hole-'+id, source, expect:'reject', reason});
     wasm({id:'hole-unused-trap', source:guest('constructor(int x? ??= 1, int y){self.n=x;}', '_,9223372036854775807+1'), expect:'overflow'});
     console.log('PASS explicit omissions', successes.length, 'results,', rejections.length, 'diagnostics and one trap');
+    if (profile === 'struct-option-overloads-v1') {
+        const mixed = 'constructor(int x){self.n=3;} constructor(int? x){self.n=39;}';
+        const pair = 'constructor() {self.n=0;} mtd check(int? x? ?= 7 ??= None, bool? y):bool{' +
+            'return (x == Some(7)) && (y == Some(false));}';
+        const probes = [
+            ['mixed',guest(mixed,'Some(0)','a.n+3')],
+            ['plain',guest(mixed,'0','a.n+39')],
+            ['signed',guest('constructor(int? x? ??= -9223372036854775808){if(x==Some(-9223372036854775808)){self.n=42;}else{self.n=0;}}','')],
+            ['required',guest('constructor(int? x ?= 42){if(x==Some(42)){self.n=42;}else{self.n=0;}}','None')],
+            ['method',guest(pair,'','a.check(y:Some(false),x:None) ? 42 : 0')],
+            ['absent',guest(pair,'','a.check(y:Some(false)) ? 0 : 42')],
+            ['priority',guest('constructor(int? x){self.n=42;}constructor(bool? x,int y? ??= 0){self.n=0;}','None')],
+        ];
+        for (const [id,source] of probes) {
+            const input = wasm({id:'option-extra-'+id, source,expect:'return',result:42});
+            if (cc) native(input,42);
+        }
+        wasm({id:'option-payload-trap',source:guest(mixed,'Some(9223372036854775807+1)'),expect:'overflow'});
+        console.log('PASS additional Option cases', probes.length, 'results and one trap');
+    }
     let returned = 0, rejected = 0;
     for (const test of cases) {
         const input = wasm(test);
@@ -151,7 +175,7 @@ try {
             if (cc) native(input, test.result);
         }
     }
-    assert.deepEqual([returned, rejected], generic ? [7,6] : [26,20]);
+    assert.deepEqual([returned, rejected], [positives, negatives]);
     for (const method of [false, true]) {
         const base = method ? 'method' : 'ctor';
         const make = first => {

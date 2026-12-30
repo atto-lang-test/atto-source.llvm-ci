@@ -1,6 +1,6 @@
 """Compile a bounded Atto List<int> guest to a native Linux x86-64 binary.
 
-The shared Java parser and typed emitter run at build time only. LLVM 19
+Choose the native C++ frontend or the shared Java frontend at build time. LLVM 19
 verifies and compiles the IR. The linker needs libc, no JVM or Atto runtime.
 """
 import argparse
@@ -61,7 +61,9 @@ def emit_object(source, output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--compiler-classes", type=Path, required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--frontend", type=Path)
+    mode.add_argument("--compiler-classes", type=Path)
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
@@ -71,9 +73,15 @@ def main():
         parser.error("output path already exists")
     with tempfile.TemporaryDirectory(dir=args.output.absolute().parent) as tmp:
         root = Path(tmp)
-        subprocess.run(["java", "--enable-preview", "-cp", str(args.compiler_classes.resolve()),
-                        "dev.oreslang.parser.ListAot", str(args.source.resolve()), str(root / "ir")],
-                       check=True)
+        if args.frontend:
+            (root / "ir").mkdir()
+            with (root / "ir/guest.ll").open("xb") as ir:
+                subprocess.run([str(args.frontend.resolve()), str(args.source.resolve())],
+                               stdout=ir, check=True)
+        else:
+            subprocess.run(["java", "--enable-preview", "-cp", str(args.compiler_classes.resolve()),
+                            "dev.oreslang.parser.ListAot", str(args.source.resolve()), str(root / "ir")],
+                           check=True)
         obj = root / "guest.o"
         emit_object(root / "ir/guest.ll", obj)
         subprocess.run(["cc", "-pie", str(obj), "-o", str(root / "guest")], check=True)

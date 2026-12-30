@@ -59,11 +59,16 @@ In the [conditional example](../tests/direct_pair_conditional.atto),
 - Only the first pair can be rebound, at most once at entry, to the
   second pair. A pure scalar equality guard is permitted. Imperative
   blocks use `if ... do ... fi`.
-- Calls may forward one selected pair to an earlier function with one
-  final pair. A two-pair entry point may be called by the C peer.
+- Calls may forward the current loan to an earlier function with one
+  or two aggregates. A second read argument may name that same loan or
+  the incoming replacement. Multiple read loans confer no mutable access.
+  [The forwarding example](../tests/direct_pair_loans.atto) also calls
+  ordinary scalar helpers with one to nine u64 inputs. Their arguments
+  may be u64 inputs, decimal literals or projections of the current loan.
+  Helpers use the same export prefix and checked arithmetic.
   The profile excludes general expressions, field mutation, ownership
   transfer, escaping references, methods and separate Atto modules.
-- The native test compares complete IR across 34 generated or checked-in
+- The native test compares complete IR across 36 generated or checked-in
   modules with two alternative loan spellings each. It validates ABI
   behavior across register and stack forwarding against an independent C caller at O0 and O2. Identical IR
   establishes equivalence within this profile. Two more comparisons

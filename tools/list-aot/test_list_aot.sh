@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 driver=$(cd "$(dirname "$0")" && pwd)/build_list_aot.py
-classes=${1:?provide compiled parser classes}
+if [[ ${1:-} == --frontend ]]; then
+    mode=(--frontend "${2:?provide C++ frontend}")
+    shift
+else
+    mode=(--compiler-classes "${1:?provide compiled parser classes}")
+fi
 cases=${2:?provide the Java ci/list-aot/cases directory}
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 build() {
-    python3 "$driver" --compiler-classes "$classes" "$cases/$1.atto" "$dir/$1"
+    python3 "$driver" "${mode[@]}" "$cases/$1.atto" "$dir/$1"
 }
-for id in LC01 LC02 LC03 LC04 LC05 LC06 LC07 pairs reversed shadow; do
+for id in LC01 LC02 LC03 LC04 LC05 LC06 LC07 pairs reversed shadow nested; do
     build "$id"
     expected=42
     if [[ "$id" == reversed ]]; then expected=1; fi
