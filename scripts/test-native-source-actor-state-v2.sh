@@ -5,12 +5,12 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 flags=(-O2)
 if [[ "${SANITIZE:-0}" == 1 ]]; then flags=(-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined); fi
-for kind in actor_state task_io; do
+for kind in actor_state task_io task_scope; do
     "${CLANG:-clang}" "${flags[@]}" -std=c11 -Wall -Wextra -Wpedantic -Werror -I "$root/src/main/cpp" \
         -c "$root/tests/native_source_${kind}_v2_test.c" -o "$work/$kind.o"
     "$root/scripts/build-native-source-cli.sh" "$work/$kind.o" "$work/$kind" >/dev/null
 done
-"${PYTHON:-python3}" - "$work/actor_state/native-cli" "$work/task_io/native-cli" <<'PY'
+"${PYTHON:-python3}" - "$work/actor_state/native-cli" "$work/task_io/native-cli" "$work/task_scope/native-cli" <<'PY'
 import pathlib
 import select
 import subprocess
@@ -19,8 +19,9 @@ import tempfile
 import time
 for carriers in (1,4):
     for trial in range(10):
-        result=subprocess.run([sys.argv[1], '--carriers', str(carriers), '--'], capture_output=True, timeout=10)
-        assert (result.returncode,result.stdout,result.stderr)==(0,b'',b''),(carriers,trial,result)
+        for binary in (sys.argv[1], sys.argv[3]):
+            result=subprocess.run([binary, '--carriers', str(carriers), '--'], capture_output=True, timeout=10)
+            assert (result.returncode,result.stdout,result.stderr)==(0,b'',b''),(binary,carriers,trial,result)
     with tempfile.TemporaryDirectory() as directory:
         path=pathlib.Path(directory).resolve()/'tail'
         path.write_bytes(b'initial\n')
@@ -40,5 +41,5 @@ for carriers in (1,4):
             if child.poll() is None:
                 child.kill()
                 child.wait()
-print('NATIVE_SOURCE_STATEFUL_ACTOR_TASK_IO_V2_PASS=22')
+print('NATIVE_SOURCE_STATEFUL_ACTOR_TASK_IO_V2_PASS=42')
 PY

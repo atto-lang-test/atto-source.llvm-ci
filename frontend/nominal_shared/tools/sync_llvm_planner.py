@@ -92,7 +92,7 @@ def main():
         elif name == "nominal_http_program.rs":
             text = adapt_program(text)
         elif name == "nominal_actor_v2_native.rs":
-            text = text.replace("if let Some(generic) = &actor.generic\n            && generic.v2", 
+            text = text.replace("if let Some(generic) = &actor.generic\n            && generic.v2",
                                 "if let Some(generic) = actor.generic.as_ref().filter(|generic| generic.v2)")
         if "cranelift_object" in text or "cranelift_native" in text or "module.finish().emit()" in text:
             raise SystemExit("unexpected target code generation in planner")

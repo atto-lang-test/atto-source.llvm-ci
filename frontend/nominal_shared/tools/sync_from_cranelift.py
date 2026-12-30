@@ -152,6 +152,8 @@ pub fn check_file(path: &Path) -> Result<(), String> {
         lib = lib.replace("Function, HttpOp,", "Function, FlatShape, HttpOp,")
     if "pub(crate) use generic_actor::" in nominal:
         lib = lib.replace("ActorSignature, ActorStateField,", "ActorValueShape, GenericActorSignature, MAIL_SCHEMA, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA, ActorSignature, ActorStateField,")
+        if "ActorProtocol, ActorValueLayout" in nominal:
+            lib = lib.replace("ActorValueShape,", "ActorProtocol, ActorValueLayout, ActorValueShape,", 1)
     if "pub(crate) struct TaskSignature" in nominal:
         lib = lib.replace("Program, Ty,", "Program, TaskSignature, Ty,")
     write("src/lib.rs", lib + source_open)

@@ -85,6 +85,9 @@ int32_t ores_source_cli_task_spawn_v2(OresSourceTaskPrepareV2 prepare, OresSourc
     uint64_t actor_mask, uint64_t text_mask, uint64_t channel_mask, const OresSourceValueLayoutV2* result_layout,
     int64_t* out_future);
 int32_t ores_source_cli_task_cancel(int64_t future);
+int32_t ores_source_cli_task_scope_begin(int64_t* scope);
+int32_t ores_source_cli_task_scope_finish(int64_t scope, int64_t pc);
+int32_t ores_source_cli_task_scope_result(void);
 int32_t ores_source_cli_task_result_v2(const OresSourceValueAccessV2* access, int64_t* out, OresSourceErrorV1* error);
 #ifdef __cplusplus
 }
