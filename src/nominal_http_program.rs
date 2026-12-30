@@ -1210,6 +1210,7 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
         }
         Guest::Unary(_, value)
         | Guest::Field(_, _, value)
+        | Guest::TextField(_, _, value)
         | Guest::ArraySize(value)
         | Guest::TextLength(value)
         | Guest::TextCodepoints(value)
@@ -1227,13 +1228,15 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
         | Guest::ProductIndex(_, _, lhs, rhs)
         | Guest::SumUnwrapOr(_, lhs, rhs)
         | Guest::ArrayAdd(lhs, rhs)
+        | Guest::FlatArrayAdd(_, lhs, rhs)
         | Guest::StartsWith(lhs, rhs) => {
             local_reads(lhs, reads);
             local_reads(rhs, reads);
         }
         Guest::Choose(condition, yes, no)
         | Guest::Replace(condition, yes, no)
-        | Guest::ArraySet(condition, yes, no) => {
+        | Guest::ArraySet(condition, yes, no)
+        | Guest::FlatArraySet(_, condition, yes, no) => {
             local_reads(condition, reads);
             local_reads(yes, reads);
             local_reads(no, reads);
@@ -2270,6 +2273,7 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
         }
         Guest::Unary(_, value)
         | Guest::Field(_, _, value)
+        | Guest::TextField(_, _, value)
         | Guest::ArraySize(value)
         | Guest::TextLength(value)
         | Guest::TextCodepoints(value)
@@ -2287,11 +2291,15 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
         | Guest::ProductIndex(_, _, a, b)
         | Guest::SumUnwrapOr(_, a, b)
         | Guest::ArrayAdd(a, b)
+        | Guest::FlatArrayAdd(_, a, b)
         | Guest::StartsWith(a, b) => {
             http_expression_ops(a, ops);
             http_expression_ops(b, ops);
         }
-        Guest::Choose(a, b, c) | Guest::Replace(a, b, c) | Guest::ArraySet(a, b, c) => {
+        Guest::Choose(a, b, c)
+        | Guest::Replace(a, b, c)
+        | Guest::ArraySet(a, b, c)
+        | Guest::FlatArraySet(_, a, b, c) => {
             http_expression_ops(a, ops);
             http_expression_ops(b, ops);
             http_expression_ops(c, ops);

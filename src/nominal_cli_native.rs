@@ -5,13 +5,13 @@ use crate::nominal_frontend::{CliOp, DB_ERROR_SCHEMA, IO_ERROR_SCHEMA};
 
 macro_rules! cli_imports {
     ($($field:ident: $symbol:literal, $argc:literal;)+) => {
-        pub(super) struct CliImports<T> { $(pub(super) $field: T,)+ }
+        pub(super) struct CliImports<T> { $(pub(super) $field: T,)+ pub(super) get_text:T, pub(super) set_scalar:T }
         impl CliImports<FuncId> {
             pub(super) fn declare(module: &mut IrModule) -> Result<Self,String> {
-                Ok(Self { $($field: declare(module, $symbol, Linkage::Import, $argc, &[I32])?,)+ })
+                Ok(Self { $($field: declare(module, $symbol, Linkage::Import, $argc, &[I32])?,)+ get_text: declare(module,"ores_record_get_text",Linkage::Import,3,&[I64])?, set_scalar: declare(module,"ores_record_set_scalar",Linkage::Import,4,&[I64])? })
             }
             pub(super) fn references(&self, module: &mut IrModule, ctx: &mut cranelift_codegen::Context) -> CliImports<FuncRef> {
-                CliImports { $($field: module.declare_func_in_func(self.$field, &mut ctx.func),)+ }
+                CliImports { $($field: module.declare_func_in_func(self.$field, &mut ctx.func),)+ get_text:module.declare_func_in_func(self.get_text,&mut ctx.func), set_scalar:module.declare_func_in_func(self.set_scalar,&mut ctx.func) }
             }
         }
     }
@@ -48,6 +48,122 @@ cli_imports! {
     retire_flat: "ores_record_region_retire_flat", 2;
 }
 impl Lower<'_, '_> {
+    pub(super) fn flat_array_write(
+        &mut self,
+        shape: FlatShape,
+        array: &Guest,
+        index: Option<&Guest>,
+        element: &Guest,
+    ) -> Result<Value, String> {
+        let array = self.expression(array)?;
+        let index = index.map(|index| self.expression(index)).transpose()?;
+        let element = self.expression(element)?;
+        let (region, token) = self.array_handle(array)?;
+        if let Some(index) = index {
+            let count = self.array_size(array)?;
+            let valid = self
+                .builder
+                .ins()
+                .icmp(IntCC::UnsignedLessThan, index, count);
+            guard(self.builder, valid, self.fail);
+        }
+        let arrays = self.imports.arrays.as_ref().ok_or("E_NOMINAL_ARRAY_ABI")?;
+        let add = arrays.add;
+        let set = arrays.set;
+        let cli = self
+            .imports
+            .cli
+            .as_ref()
+            .map(|cli| (cli.retain_flat, cli.retire_flat));
+        if let Some((retain, retire)) = cli {
+            let context = self.array_context.ok_or("E_NOMINAL_ARRAY_CONTEXT")?;
+            let active =
+                self.builder
+                    .ins()
+                    .load(I64, MemFlagsData::new(), context, ARRAY_SCRATCH_ACTIVE);
+            let generation = self.builder.ins().ushr_imm_s(array, 32);
+            let current =
+                self.builder
+                    .ins()
+                    .load(I64, MemFlagsData::new(), context, ARRAY_GENERATION);
+            let different = self
+                .builder
+                .ins()
+                .icmp(IntCC::NotEqual, generation, current);
+            let active = self.builder.ins().icmp_imm_s(IntCC::NotEqual, active, 0);
+            let persistent = self.builder.ins().band(different, active);
+            let promote = self.builder.create_block();
+            let ordinary = self.builder.create_block();
+            let done = self.builder.create_block();
+            self.builder
+                .ins()
+                .brif(persistent, promote, &[], ordinary, &[]);
+            self.builder.switch_to_block(promote);
+            self.builder.seal_block(promote);
+            let schema = constant(self.builder, shape.schema);
+            let count = constant(self.builder, shape.fields as i64);
+            let text = constant(self.builder, shape.text_mask as i64);
+            let out = self.cli_stack(1);
+            let status = call(self.builder, retain, &[element, schema, count, text, out]);
+            self.cli_success(status);
+            let retained = self.builder.ins().load(I64, MemFlagsData::new(), out, 0);
+            if let Some(index) = index {
+                let old = self.array_read(array, index)?;
+                self.builder.ins().call(
+                    set.ok_or("E_NOMINAL_ARRAY_SET_ABI")?,
+                    &[region, token, index, retained],
+                );
+                let status = call(self.builder, retire, &[old, schema]);
+                self.cli_success(status);
+            } else {
+                let status = call(self.builder, add, &[region, token, retained]);
+                let success = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 0);
+                let rollback = self.builder.create_block();
+                let admitted = self.builder.create_block();
+                self.builder
+                    .ins()
+                    .brif(success, admitted, &[], rollback, &[]);
+                self.builder.switch_to_block(rollback);
+                self.builder.seal_block(rollback);
+                let status = call(self.builder, retire, &[retained, schema]);
+                self.cli_success(status);
+                self.builder.ins().jump(self.fail, &[]);
+                self.builder.switch_to_block(admitted);
+                self.builder.seal_block(admitted);
+            }
+            self.builder.ins().jump(done, &[]);
+            self.builder.switch_to_block(ordinary);
+            self.builder.seal_block(ordinary);
+            self.write_flat_array_slot(region, token, index, element, add, set)?;
+            self.builder.ins().jump(done, &[]);
+            self.builder.switch_to_block(done);
+            self.builder.seal_block(done);
+        } else {
+            self.writable_array(array)?;
+            self.write_flat_array_slot(region, token, index, element, add, set)?;
+        }
+        Ok(constant(self.builder, 0))
+    }
+    fn write_flat_array_slot(
+        &mut self,
+        region: Value,
+        token: Value,
+        index: Option<Value>,
+        element: Value,
+        add: FuncRef,
+        set: Option<FuncRef>,
+    ) -> Result<(), String> {
+        if let Some(index) = index {
+            self.builder.ins().call(
+                set.ok_or("E_NOMINAL_ARRAY_SET_ABI")?,
+                &[region, token, index, element],
+            );
+        } else {
+            let status = call(self.builder, add, &[region, token, element]);
+            zero_guard(self.builder, status, self.fail);
+        }
+        Ok(())
+    }
     pub(super) fn cli_success(&mut self, status: Value) {
         let ok = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 1);
         guard(self.builder, ok, self.fail);

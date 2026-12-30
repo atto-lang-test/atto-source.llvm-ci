@@ -1,8 +1,8 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift ed414c797cca.
+//! Nominal graph SSA planning pinned from atto-source.cranelift f0e26c0ffcb0.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
-    Binary, Function, HttpOp, Instruction, ProcessOp, Program, Ty, Unary, Value as Guest,
+    Binary, FlatShape, Function, HttpOp, Instruction, ProcessOp, Program, Ty, Unary, Value as Guest,
 };
 use crate::nominal_llvm_ir::IrModule;
 use cranelift_codegen::ir::{
@@ -150,16 +150,20 @@ struct Imports<T> {
 impl Imports<FuncId> {
     fn declare(
         module: &mut IrModule,
-        uses_text: bool,
-        uses_arrays: bool,
-        uses_stdout: bool,
-        uses_process: bool,
-        uses_pop: bool,
-        uses_codepoints: bool,
-        uses_array_set: bool,
-        uses_cli: bool,
+        program: &Program,
         http_ops: Option<&BTreeSet<HttpOp>>,
     ) -> Result<Self, String> {
+        let Program {
+            uses_text,
+            uses_arrays,
+            uses_stdout,
+            uses_process,
+            uses_pop,
+            uses_codepoints,
+            uses_array_set,
+            uses_cli,
+            ..
+        } = *program;
         let http = http_ops
             .map(|used| HttpImports::declare(module, used))
             .transpose()?;
@@ -970,13 +974,21 @@ impl Lower<'_, '_> {
                     self.builder.block_params(join)[0]
                 }
             }
-            Guest::Field(class, field, record) => {
+            Guest::Field(class, field, record) | Guest::TextField(class, field, record) => {
                 let record = self.expression(record)?;
                 let schema = constant(self.builder, *class as i64 + 1);
                 let status = call(self.builder, self.imports.check, &[record, schema]);
                 zero_guard(self.builder, status, self.fail);
                 let index = constant(self.builder, *field as i64);
-                call(self.builder, self.imports.get, &[record, schema, index])
+                let get = if matches!(expr, Guest::TextField(..)) {
+                    self.imports
+                        .cli
+                        .as_ref()
+                        .map_or(self.imports.get, |cli| cli.get_text)
+                } else {
+                    self.imports.get
+                };
+                call(self.builder, get, &[record, schema, index])
             }
             Guest::Call(function, arguments) => {
                 if self.prepared_outputs[*function].is_some() {
@@ -1061,6 +1073,12 @@ impl Lower<'_, '_> {
                 let status = call(self.builder, arrays.add, &[region, token, value]);
                 zero_guard(self.builder, status, self.fail);
                 constant(self.builder, 0)
+            }
+            Guest::FlatArrayAdd(shape, array, element) => {
+                self.flat_array_write(*shape, array, None, element)?
+            }
+            Guest::FlatArraySet(shape, array, index, element) => {
+                self.flat_array_write(*shape, array, Some(index), element)?
             }
             Guest::ArraySet(array, index, element) => {
                 let array = self.expression(array)?;
@@ -1421,12 +1439,12 @@ impl Lower<'_, '_> {
                     self.builder.switch_to_block(join);
                     self.builder.seal_block(join);
                 }
-                Instruction::SetField(class, field, owned_array, receiver, rhs) => {
+                Instruction::SetField(class, field, ty, receiver, rhs) => {
                     let receiver = self.expression(receiver)?;
                     let value = self.expression(rhs)?;
                     let schema = constant(self.builder, *class as i64 + 1);
                     let field = constant(self.builder, *field as i64);
-                    let old = if *owned_array {
+                    let old = if matches!(ty, Ty::Array(_)) {
                         let current =
                             call(self.builder, self.imports.get, &[receiver, schema, field]);
                         let distinct = self.builder.ins().icmp(IntCC::NotEqual, current, value);
@@ -1439,11 +1457,15 @@ impl Lower<'_, '_> {
                     } else {
                         None
                     };
-                    let status = call(
-                        self.builder,
-                        self.imports.set,
-                        &[receiver, schema, field, value],
-                    );
+                    let setter = if matches!(ty, Ty::Int | Ty::Bool) {
+                        self.imports
+                            .cli
+                            .as_ref()
+                            .map_or(self.imports.set, |cli| cli.set_scalar)
+                    } else {
+                        self.imports.set
+                    };
+                    let status = call(self.builder, setter, &[receiver, schema, field, value]);
                     zero_guard(self.builder, status, self.fail);
                     if let Some((old, region, token)) = old {
                         let drop = self
@@ -1519,6 +1541,7 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
         }
         Guest::Unary(_, value)
         | Guest::Field(_, _, value)
+        | Guest::TextField(_, _, value)
         | Guest::ArraySize(value)
         | Guest::TextLength(value)
         | Guest::TextCodepoints(value)
@@ -1535,6 +1558,7 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
         | Guest::ProductIndex(_, _, left, right)
         | Guest::SumUnwrapOr(_, left, right)
         | Guest::ArrayAdd(left, right)
+        | Guest::FlatArrayAdd(_, left, right)
         | Guest::StartsWith(left, right) => {
             collect_expr(left, texts, calls);
             collect_expr(right, texts, calls);
@@ -1545,7 +1569,8 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
         }
         Guest::Choose(condition, yes, no)
         | Guest::Replace(condition, yes, no)
-        | Guest::ArraySet(condition, yes, no) => {
+        | Guest::ArraySet(condition, yes, no)
+        | Guest::FlatArraySet(_, condition, yes, no) => {
             collect_expr(condition, texts, calls);
             collect_expr(yes, texts, calls);
             collect_expr(no, texts, calls);
@@ -2060,18 +2085,7 @@ pub(crate) fn emit_with_address_sanitizer(
     }
     let operations =
         (hosted && !program.uses_cli).then(|| http_program::operations(program, &reachable));
-    let imports = Imports::declare(
-        &mut module,
-        program.uses_text,
-        program.uses_arrays,
-        program.uses_stdout,
-        program.uses_process,
-        program.uses_pop,
-        program.uses_codepoints,
-        program.uses_array_set,
-        program.uses_cli,
-        operations.as_ref(),
-    )?;
+    let imports = Imports::declare(&mut module, program, operations.as_ref())?;
     let mut texts = BTreeMap::new();
     for (index, (text, ())) in literals.into_iter().enumerate() {
         let id = module
