@@ -1,4 +1,4 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift c634ebbeb03d.
+//! Nominal graph SSA planning pinned from atto-source.cranelift c034a9f21dd3.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
@@ -22,7 +22,7 @@ mod cli;
 use cli::CliImports;
 #[path = "nominal_actor_native.rs"]
 mod generic_actor;
-use generic_actor::GenericActorImports;
+use generic_actor::{GenericActorImports, TaskImports};
 
 const I64: cranelift_codegen::ir::Type = types::I64;
 const I32: cranelift_codegen::ir::Type = types::I32;
@@ -152,6 +152,7 @@ struct Imports<T> {
     http: Option<HttpImports<T>>,
     cli: Option<CliImports<T>>,
     generic_actor: Option<GenericActorImports<T>>,
+    task: Option<TaskImports<T>>,
 }
 impl Imports<FuncId> {
     fn declare(
@@ -218,6 +219,9 @@ impl Imports<FuncId> {
             .iter()
             .any(|actor| actor.generic.is_some())
             .then(|| GenericActorImports::declare(module))
+            .transpose()?;
+        let task = (!program.tasks.is_empty())
+            .then(|| TaskImports::declare(module))
             .transpose()?;
         let mut import = |name, count, ty| declare(module, name, Linkage::Import, count, &[ty]);
         let text = if uses_text {
@@ -309,6 +313,7 @@ impl Imports<FuncId> {
             http,
             cli,
             generic_actor,
+            task,
         })
     }
     fn references(
@@ -322,11 +327,13 @@ impl Imports<FuncId> {
             .generic_actor
             .as_ref()
             .map(|actor| actor.references(module, ctx));
+        let task = self.task.as_ref().map(|task| task.references(module, ctx));
         let mut reference = |id| module.declare_func_in_func(id, &mut ctx.func);
         Imports {
             http,
             cli,
             generic_actor,
+            task,
             begin: reference(self.begin),
             end: reference(self.end),
             new: reference(self.new),
@@ -409,6 +416,7 @@ struct FunctionGraph<'a> {
     prepared: &'a [Option<PreparedOutput>],
     serve: &'a BTreeMap<usize, (FuncId, FuncId)>,
     inline: &'a BTreeSet<usize>,
+    tasks: &'a BTreeMap<usize, (FuncId, FuncId, FuncId)>,
 }
 fn serve_refs(
     module: &mut IrModule,
@@ -430,12 +438,33 @@ fn serve_refs(
         .collect()
 }
 
+fn task_refs(
+    module: &mut IrModule,
+    ctx: &mut cranelift_codegen::Context,
+    graph: &FunctionGraph<'_>,
+) -> BTreeMap<usize, (FuncRef, FuncRef, FuncRef)> {
+    graph
+        .tasks
+        .iter()
+        .map(|(index, (init, resume, retire))| {
+            (
+                *index,
+                (
+                    module.declare_func_in_func(*init, &mut ctx.func),
+                    module.declare_func_in_func(*resume, &mut ctx.func),
+                    module.declare_func_in_func(*retire, &mut ctx.func),
+                ),
+            )
+        })
+        .collect()
+}
 struct Lower<'a, 'b> {
     builder: &'a mut FunctionBuilder<'b>,
     imports: Imports<FuncRef>,
     functions: Vec<Option<FuncRef>>,
     prepared_outputs: Vec<Option<PreparedOutput>>,
     serve_callbacks: BTreeMap<usize, (FuncRef, FuncRef)>,
+    task_callbacks: BTreeMap<usize, (FuncRef, FuncRef, FuncRef)>,
     texts: BTreeMap<String, cranelift_codegen::ir::GlobalValue>,
     locals: LocalStorage,
     array_context: Option<Value>,
@@ -1160,6 +1189,9 @@ impl Lower<'_, '_> {
             }
             Guest::Http(op, args) => self.http_operation(*op, args)?,
             Guest::Cli(op, args) => self.cli_operation(*op, args)?,
+            Guest::TaskSpawn(index, shape, actor_mask, text_mask, captures) => {
+                self.task_spawn(*index, *shape, *actor_mask, *text_mask, captures)?
+            }
             Guest::CliStaticSelect(..) => {
                 return Err("E_CLI_STATIC_SELECT_REQUIRES_CONTINUATION".into());
             }
@@ -1634,7 +1666,7 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
                 collect_expr(arm, texts, calls);
             }
         }
-        Guest::Cli(_, args) | Guest::Http(_, args) => {
+        Guest::TaskSpawn(_, _, _, _, args) | Guest::Cli(_, args) | Guest::Http(_, args) => {
             for arg in args {
                 collect_expr(arg, texts, calls);
             }
@@ -1754,6 +1786,7 @@ fn emit_function(
         })
         .collect();
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
+    let task_callbacks = task_refs(module, &mut ctx, graph);
     let mut fbctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
     let entry = builder.create_block();
@@ -1787,6 +1820,7 @@ fn emit_function(
         functions: refs,
         prepared_outputs: graph.prepared.to_vec(),
         serve_callbacks,
+        task_callbacks,
         texts,
         locals: LocalStorage::Ssa(locals),
         array_context,
@@ -2043,6 +2077,11 @@ pub(crate) fn emit_with_address_sanitizer(
     validate_calls(&edges, &program.functions)?;
     let mut reachable = vec![false; program.functions.len()];
     let mut pending = vec![program.entry];
+    for task in &program.tasks {
+        let mut called = Vec::new();
+        collect_code(&task.function.body, &mut literals, &mut called);
+        pending.extend(called);
+    }
     while let Some(index) = pending.pop() {
         if !reachable[index] {
             reachable[index] = true;
@@ -2191,11 +2230,37 @@ pub(crate) fn emit_with_address_sanitizer(
         )?;
         serve_callbacks.insert(*index, (step, retire));
     }
+    let mut task_ids = BTreeMap::new();
+    for index in 0..program.tasks.len() {
+        let init = declare(
+            &mut module,
+            &format!("atto_task_init_{index}"),
+            Linkage::Local,
+            2,
+            &[I64],
+        )?;
+        let resume = declare(
+            &mut module,
+            &format!("atto_task_resume_{index}"),
+            Linkage::Local,
+            3,
+            &[I64],
+        )?;
+        let retire = declare(
+            &mut module,
+            &format!("atto_task_retire_{index}"),
+            Linkage::Local,
+            1,
+            &[],
+        )?;
+        task_ids.insert(index, (init, resume, retire));
+    }
     let graph = FunctionGraph {
         ids: &ids,
         prepared: &prepared_outputs,
         serve: &serve_callbacks,
         inline: &inline_outputs,
+        tasks: &task_ids,
     };
     for (index, function) in program.functions.iter().enumerate() {
         if ids[index].is_some() {

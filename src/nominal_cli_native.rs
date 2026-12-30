@@ -417,7 +417,8 @@ impl Lower<'_, '_> {
             | CliOp::Select(..)
             | CliOp::Write(..)
             | CliOp::ActorAwaitRequest(_)
-            | CliOp::ActorAwaitDone => {
+            | CliOp::ActorAwaitDone
+            | CliOp::TaskAwait => {
                 return Err("E_CLI_OPERATION_REQUIRES_CONTINUATION".into());
             }
             CliOp::ActorSpawn(_)

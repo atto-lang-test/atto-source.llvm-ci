@@ -379,3 +379,73 @@ pub(super) fn emit_descriptors(
         .map_err(|e| e.to_string())?;
     Ok(())
 }
+
+pub(super) struct TaskImports<T> {
+    spawn: T,
+    pub(super) storage: T,
+    pub(super) capture: T,
+    pub(super) await_task: T,
+    pub(super) result: T,
+}
+impl TaskImports<FuncId> {
+    pub(super) fn declare(module: &mut IrModule) -> Result<Self, String> {
+        let mut import = |symbol, argc| declare(module, symbol, Linkage::Import, argc, &[I32]);
+        Ok(Self {
+            spawn: import("ores_source_cli_task_spawn", 9)?,
+            storage: import("ores_source_cli_task_storage", 4)?,
+            capture: import("ores_source_cli_task_capture", 3)?,
+            await_task: import("ores_source_cli_task_await", 2)?,
+            result: import("ores_source_cli_task_result", 2)?,
+        })
+    }
+    pub(super) fn references(
+        &self,
+        module: &mut IrModule,
+        ctx: &mut cranelift_codegen::Context,
+    ) -> TaskImports<FuncRef> {
+        let mut r = |id| module.declare_func_in_func(id, &mut ctx.func);
+        TaskImports {
+            spawn: r(self.spawn),
+            storage: r(self.storage),
+            capture: r(self.capture),
+            await_task: r(self.await_task),
+            result: r(self.result),
+        }
+    }
+}
+impl Lower<'_, '_> {
+    pub(super) fn task_spawn(
+        &mut self,
+        index: usize,
+        shape: ActorValueShape,
+        actor_mask: u64,
+        text_mask: u64,
+        captures: &[Guest],
+    ) -> Result<Value, String> {
+        let mut values = Vec::new();
+        for capture in captures {
+            values.push(self.expression(capture)?);
+        }
+        let (init, resume, retire) = *self.task_callbacks.get(&index).ok_or("E_TASK_CALLBACK")?;
+        let function = self.imports.task.as_ref().ok_or("E_TASK_RUNTIME")?.spawn;
+        let init = self.builder.ins().func_addr(I64, init);
+        let resume = self.builder.ins().func_addr(I64, resume);
+        let retire = self.builder.ins().func_addr(I64, retire);
+        let operands = if values.is_empty() {
+            constant(self.builder, 0)
+        } else {
+            self.cli_stack_values(&values)
+        };
+        let count = constant(self.builder, values.len() as i64);
+        let actor_mask = constant(self.builder, actor_mask as i64);
+        let text_mask = constant(self.builder, text_mask as i64);
+        let shape_slot = self.cli_stack(5);
+        store_shape(self.builder, shape_slot, 0, shape);
+        Ok(self.http_out(
+            function,
+            vec![
+                init, resume, retire, operands, count, actor_mask, text_mask, shape_slot,
+            ],
+        ))
+    }
+}

@@ -175,6 +175,7 @@ struct RootLower<'a, 'b, 'p> {
     inline_offsets: BTreeMap<usize, i32>,
     inline_active: Vec<usize>,
     lane_callback: bool,
+    task_result: Option<Value>,
 }
 impl RootLower<'_, '_, '_> {
     fn return_status(&mut self, status: i64) {
@@ -344,6 +345,38 @@ impl RootLower<'_, '_, '_> {
     }
     fn await_value(&mut self, ty: Ty, expression: &Guest) -> Result<Value, String> {
         let (pc, resume) = self.resumes.add(self.lower.builder)?;
+        if let Guest::Cli(CliOp::TaskAwait, args) = expression {
+            let [future] = args.as_slice() else {
+                return Err("E_TASK_AWAIT_ARITY".into());
+            };
+            let future = self.lower.expression(future)?;
+            let pc = constant(self.lower.builder, pc);
+            let function = self
+                .lower
+                .imports
+                .task
+                .as_ref()
+                .ok_or("E_TASK_RUNTIME")?
+                .await_task;
+            let status = call(self.lower.builder, function, &[future, pc]);
+            self.await_stage(status, resume);
+            let function = self
+                .lower
+                .imports
+                .task
+                .as_ref()
+                .ok_or("E_TASK_RUNTIME")?
+                .result;
+            let out = self.lower.cli_stack(1);
+            let error = self.lower.cli_stack(2);
+            let status = call(self.lower.builder, function, &[out, error]);
+            self.lower.http_status(status);
+            return Ok(self
+                .lower
+                .builder
+                .ins()
+                .load(I64, MemFlagsData::new(), out, 0));
+        }
         if let Guest::Cli(op @ (CliOp::ActorAwaitRequest(_) | CliOp::ActorAwaitDone), args) =
             expression
         {
@@ -709,12 +742,30 @@ impl RootLower<'_, '_, '_> {
                     self.inline_output(*function, args)?;
                 }
                 Instruction::Return(None) => {
+                    if let Some(out) = self.task_result {
+                        let zero = constant(self.lower.builder, 0);
+                        self.lower
+                            .builder
+                            .ins()
+                            .store(MemFlagsData::new(), zero, out, 0);
+                        self.return_status(ROOT_COMPLETED);
+                        return Ok(true);
+                    }
                     self.retire_lane_arrays();
                     self.end_scratch()?;
                     self.return_status(ROOT_COMPLETED);
                     return Ok(true);
                 }
                 Instruction::Return(Some(value)) => {
+                    if let Some(out) = self.task_result {
+                        let value = self.lower.expression(value)?;
+                        self.lower
+                            .builder
+                            .ins()
+                            .store(MemFlagsData::new(), value, out, 0);
+                        self.return_status(ROOT_COMPLETED);
+                        return Ok(true);
+                    }
                     if self.lane_callback {
                         return Err("E_HTTP_SERVE_NONVOID_RETURN".into());
                     }
@@ -860,6 +911,7 @@ fn emit_root(
     let refs = imports.references(module, &mut ctx);
     let functions = refs_for_helpers(module, &mut ctx, graph.ids);
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
+    let task_callbacks = task_refs(module, &mut ctx, graph);
     let text = refs_for_text(module, &mut ctx, texts);
     let mut fbctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -918,6 +970,7 @@ fn emit_root(
         functions,
         prepared_outputs: graph.prepared.to_vec(),
         serve_callbacks,
+        task_callbacks,
         texts: text,
         locals: LocalStorage::Root(storage, 0),
         array_context,
@@ -937,6 +990,7 @@ fn emit_root(
         inline_offsets,
         inline_active: Vec::new(),
         lane_callback: false,
+        task_result: None,
     };
     if !root
         .statements(&function.body)
@@ -1048,6 +1102,7 @@ fn emit_serve_lane(
     let refs = imports.references(module, &mut ctx);
     let functions = refs_for_helpers(module, &mut ctx, graph.ids);
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
+    let task_callbacks = task_refs(module, &mut ctx, graph);
     let text = refs_for_text(module, &mut ctx, texts);
     let mut fbctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -1101,6 +1156,7 @@ fn emit_serve_lane(
         functions,
         prepared_outputs: graph.prepared.to_vec(),
         serve_callbacks,
+        task_callbacks,
         texts: text,
         locals: LocalStorage::Root(storage, 0),
         array_context,
@@ -1120,6 +1176,7 @@ fn emit_serve_lane(
         inline_offsets,
         inline_active: Vec::new(),
         lane_callback: true,
+        task_result: None,
     };
     if !lane
         .statements(&function.body)
@@ -1300,7 +1357,8 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
                 reads.remove(local);
             }
         }
-        Guest::Cli(_, args)
+        Guest::TaskSpawn(_, _, _, _, args)
+        | Guest::Cli(_, args)
         | Guest::Call(_, args)
         | Guest::New(_, _, args)
         | Guest::ArrayNew(args)
@@ -1966,6 +2024,7 @@ fn emit_actor<'a>(
     let failure_record_end = refs.end;
     let functions = refs_for_helpers(module, &mut ctx, graph.ids);
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
+    let task_callbacks = task_refs(module, &mut ctx, graph);
     let actor_text_refs = refs_for_text(module, &mut ctx, texts);
     let mut fbctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -2021,6 +2080,7 @@ fn emit_actor<'a>(
         functions,
         prepared_outputs: graph.prepared.to_vec(),
         serve_callbacks,
+        task_callbacks,
         texts: actor_text_refs,
         locals: LocalStorage::Ssa(locals),
         array_context,
@@ -2124,6 +2184,7 @@ fn emit_actor<'a>(
         let refs = imports.references(module, &mut ctx);
         let functions = refs_for_helpers(module, &mut ctx, graph.ids);
         let serve_callbacks = serve_refs(module, &mut ctx, graph);
+        let task_callbacks = task_refs(module, &mut ctx, graph);
         let text = refs_for_text(module, &mut ctx, texts);
         let mut fbctx = FunctionBuilderContext::new();
         let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -2147,6 +2208,7 @@ fn emit_actor<'a>(
             functions,
             prepared_outputs: graph.prepared.to_vec(),
             serve_callbacks,
+            task_callbacks,
             texts: text,
             locals: LocalStorage::Ssa(locals),
             array_context: None,
@@ -2362,7 +2424,8 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
                 http_expression_ops(arm, ops);
             }
         }
-        Guest::Cli(_, args)
+        Guest::TaskSpawn(_, _, _, _, args)
+        | Guest::Cli(_, args)
         | Guest::Call(_, args)
         | Guest::New(_, _, args)
         | Guest::ArrayNew(args)
@@ -2424,6 +2487,191 @@ pub(super) fn operations(program: &Program, reachable: &[bool]) -> BTreeSet<Http
     }
     ops
 }
+fn emit_task(
+    module: &mut IrModule,
+    imports: &Imports<FuncId>,
+    graph: &FunctionGraph<'_>,
+    program: &Program,
+    index: usize,
+    texts: &BTreeMap<String, cranelift_module::DataId>,
+) -> Result<(), String> {
+    let task = &program.tasks[index];
+    let function = &task.function;
+    let (init, resume, retire) = *graph.tasks.get(&index).ok_or("E_TASK_CALLBACK")?;
+    let (layout, inline_offsets) =
+        RootLayout::for_function(function, imports.arrays.is_some(), program, graph)?;
+    let step = declare(
+        module,
+        &format!("atto_task_step_{index}"),
+        Linkage::Local,
+        3,
+        &[I64],
+    )?;
+    let mut ctx = module.make_context();
+    ctx.func.signature = module
+        .declarations()
+        .get_function_decl(step)
+        .signature
+        .clone();
+    let refs = imports.references(module, &mut ctx);
+    let functions = refs_for_helpers(module, &mut ctx, graph.ids);
+    let serve_callbacks = serve_refs(module, &mut ctx, graph);
+    let task_callbacks = task_refs(module, &mut ctx, graph);
+    let texts = refs_for_text(module, &mut ctx, texts);
+    let mut fbctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+    let entry = b.create_block();
+    let dispatch = b.create_block();
+    let start = b.create_block();
+    let fail = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    b.seal_block(entry);
+    let params = b.block_params(entry).to_vec();
+    let context = params[0];
+    let pc = params[1];
+    let out = params[2];
+    one_guard(&mut b, out, fail);
+    let storage = root_storage(
+        &mut b,
+        refs.task.as_ref().ok_or("E_TASK_RUNTIME")?.storage,
+        context,
+        layout,
+        fail,
+    );
+    let array_context = layout
+        .array_offset
+        .map(|offset| b.ins().iadd_imm_s(storage, i64::from(offset)));
+    let depth = constant(&mut b, 0);
+    b.ins().jump(dispatch, &[]);
+    b.switch_to_block(start);
+    let initialized = b
+        .ins()
+        .load(I64, MemFlagsData::new(), storage, layout.initialized);
+    zero_guard(&mut b, initialized, fail);
+    let one = constant(&mut b, 1);
+    b.ins()
+        .store(MemFlagsData::new(), one, storage, layout.initialized);
+    if let Some(arrays) = array_context {
+        init_array_context(&mut b, arrays);
+    }
+    let mut lower = Lower {
+        builder: &mut b,
+        imports: refs,
+        functions,
+        prepared_outputs: graph.prepared.to_vec(),
+        serve_callbacks,
+        task_callbacks,
+        texts,
+        locals: LocalStorage::Root(storage, 0),
+        array_context,
+        actor_heap: None,
+        depth,
+        breaks: Vec::new(),
+        fail,
+        exception: fail,
+    };
+    let capture = lower.imports.task.as_ref().ok_or("E_TASK_RUNTIME")?.capture;
+    for (ordinal, (local, _)) in task.captures.iter().enumerate() {
+        let ordinal = constant(lower.builder, ordinal as i64);
+        let value = lower.http_out(capture, vec![context, ordinal]);
+        lower.store_local(*local, value)?;
+    }
+    let mut root = RootLower {
+        lower,
+        context,
+        storage,
+        layout,
+        resumes: ResumeTable::new(),
+        program,
+        inline_offsets,
+        inline_active: Vec::new(),
+        lane_callback: false,
+        task_result: Some(out),
+    };
+    if !root.statements(&function.body)? {
+        return Err("E_TASK_MISSING_TERMINATOR".into());
+    }
+    root.resumes.dispatch(&mut b, dispatch, start, pc, fail);
+    b.switch_to_block(fail);
+    b.seal_block(fail);
+    let failed = constant(&mut b, ROOT_FAILED);
+    b.ins().return_(&[failed]);
+    b.finalize(module.target_config());
+    module
+        .define_function(step, &mut ctx)
+        .map_err(|e| e.to_string())?;
+    for (id, is_init) in [(init, true), (resume, false)] {
+        let mut ctx = module.make_context();
+        ctx.func.signature = module
+            .declarations()
+            .get_function_decl(id)
+            .signature
+            .clone();
+        let step = module.declare_func_in_func(step, &mut ctx.func);
+        let mut fbctx = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+        let entry = b.create_block();
+        let fail = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let args = b.block_params(entry).to_vec();
+        let (pc, out) = if is_init {
+            (constant(&mut b, 0), args[1])
+        } else {
+            let valid = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, args[1], 0);
+            guard(&mut b, valid, fail);
+            (args[1], args[2])
+        };
+        let result = call(&mut b, step, &[args[0], pc, out]);
+        b.ins().return_(&[result]);
+        b.switch_to_block(fail);
+        b.seal_block(fail);
+        let failed = constant(&mut b, ROOT_FAILED);
+        b.ins().return_(&[failed]);
+        b.finalize(module.target_config());
+        module
+            .define_function(id, &mut ctx)
+            .map_err(|e| e.to_string())?;
+    }
+    let mut ctx = module.make_context();
+    ctx.func.signature = module
+        .declarations()
+        .get_function_decl(retire)
+        .signature
+        .clone();
+    let refs = imports.references(module, &mut ctx);
+    let mut fbctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+    let entry = b.create_block();
+    let done = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    b.seal_block(entry);
+    let context = b.block_params(entry)[0];
+    let storage = root_storage(
+        &mut b,
+        refs.task.as_ref().ok_or("E_TASK_RUNTIME")?.storage,
+        context,
+        layout,
+        done,
+    );
+    if let (Some(offset), Some(arrays)) = (layout.array_offset, &refs.arrays) {
+        let context = b.ins().iadd_imm_s(storage, i64::from(offset));
+        close_arrays(&mut b, arrays, context);
+    }
+    b.ins().jump(done, &[]);
+    b.switch_to_block(done);
+    b.seal_block(done);
+    b.ins().return_(&[]);
+    b.finalize(module.target_config());
+    module
+        .define_function(retire, &mut ctx)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 pub(super) fn emit_entries(
     module: &mut IrModule,
     imports: &Imports<FuncId>,
@@ -2435,6 +2683,9 @@ pub(super) fn emit_entries(
     if program.uses_cli {
         if !program.actors.is_empty() {
             generic_actor::emit_descriptors(module, imports, graph, program)?;
+        }
+        for index in 0..program.tasks.len() {
+            emit_task(module, imports, graph, program, index, texts)?;
         }
         return Ok(());
     }
