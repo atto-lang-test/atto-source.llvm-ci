@@ -34,6 +34,24 @@ define class Registry as
 end
 """
 POSITIVE = {
+    "structured-owning-result": """define class Owner as
+        pub val Array<int> values;
+    end
+    fnc make(bool left):Owner {
+      if left do
+        val Array<int> values=new Array<int>();
+        values.add(42);
+        return new Owner(take! values);
+      fi
+      val Array<int> values=new Array<int>();
+      values.add(19);
+      return new Owner(take! values);
+    }
+    pub fnc main():int {
+      val Owner a=make(true);
+      val Owner b=make(false);
+      return a.values.get(0)+(b.values.get(0)-19);
+    }""",
     "consumed-nominal-formal": TARGET + """pub fnc main():int {
         val Registry registry = new Registry();
         val Target target = new Target(20);
