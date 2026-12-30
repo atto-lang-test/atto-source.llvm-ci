@@ -65,6 +65,12 @@ int main() {
         }
         {
             Program p = class_program("Counter");
+            p.classes.front().methods.push_back(ClassMethod{"read", 0, true, false});
+            // A declared slot without a lowered body must not resolve.
+            expect_rejection(std::move(p), "declared compiler-owned native method has no body");
+        }
+        {
+            Program p = class_program("Counter");
             Function malformed;
             malformed.name = "Counter.read";
             malformed.method_owner = "Counter";
