@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,37 @@ STANDALONE_RUNTIME = (
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def source_digest(path):
+    # Match the compiler's POSIX no-follow admission when witnessing the
+    # entry bytes. The adapter must not read a redirected source first.
+    descriptor = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        components = path.parts[1:]
+        for index, component in enumerate(components):
+            if component in (".", ".."):
+                raise SystemExit("source path traversal is unsupported")
+            final = index == len(components) - 1
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+            flags |= os.O_NONBLOCK if final else os.O_DIRECTORY
+            following = os.open(component, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = following
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > 1024 * 1024:
+            raise SystemExit("source must be a bounded regular file")
+        hasher = hashlib.sha256()
+        remaining = 1024 * 1024 + 1
+        while remaining:
+            block = os.read(descriptor, min(remaining, 65536))
+            if not block:
+                return hasher.hexdigest()
+            hasher.update(block)
+            remaining -= len(block)
+        raise SystemExit("source exceeds 1 MiB limit")
+    finally:
+        os.close(descriptor)
 
 
 def git_identity(root):
@@ -131,9 +163,9 @@ def main():
     cache.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="atto-llvm-ir-", dir=cache) as scratch:
         llvm_ir = Path(scratch) / "guest.ll"
-        source_hash = digest(source)
+        source_hash = source_digest(source)
         run([compiler, "--emit-nominal-llvm-v1", source, "-o", llvm_ir])
-        if digest(source) != source_hash:
+        if source_digest(source) != source_hash:
             raise SystemExit("source entry changed during compilation")
         ir = llvm_ir.read_bytes()
         ir_hash = hashlib.sha256(ir).hexdigest()
@@ -208,4 +240,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except subprocess.CalledProcessError as failure:
+        raise SystemExit(failure.returncode)
+    except OSError as failure:
+        raise SystemExit(str(failure))
