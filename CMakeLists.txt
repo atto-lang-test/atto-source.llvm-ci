@@ -3877,6 +3877,9 @@ if(BUILD_TESTING)
         PROPERTIES TIMEOUT 120)
 
     if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # Each native HTTP guest compiles and links its full C/C++ runtime
+        # inside a fixed 90-second build budget. Prevent concurrent heavy
+        # compiler/linker tests from consuming that per-guest budget.
         foreach(mode IN ITEMS release sanitizer)
             set(native_http_extra)
             if(mode STREQUAL "sanitizer")
@@ -3886,13 +3889,13 @@ if(BUILD_TESTING)
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_http_build_and_test.py"
                     --compiler "$<TARGET_FILE:oreslang-llvmc>" --clang "${ORE_RT_AOT_CLANG}"
                     --cxx "${ORE_RT_AOT_CXX}" --root "${CMAKE_CURRENT_SOURCE_DIR}" ${native_http_extra})
-            set_tests_properties(native_http_compiled_actor_${mode} PROPERTIES TIMEOUT 180)
+            set_tests_properties(native_http_compiled_actor_${mode} PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
             foreach(profile IN ITEMS terminal isolated unary serial reentrant serial-timer concurrent-timer)
                 add_test(NAME native_http_compiled_actor_${profile}_${mode}
                     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_http_build_and_test.py"
                         --compiler "$<TARGET_FILE:oreslang-llvmc>" --clang "${ORE_RT_AOT_CLANG}"
                         --cxx "${ORE_RT_AOT_CXX}" --root "${CMAKE_CURRENT_SOURCE_DIR}" --profile ${profile} ${native_http_extra})
-                set_tests_properties(native_http_compiled_actor_${profile}_${mode} PROPERTIES TIMEOUT 180)
+                set_tests_properties(native_http_compiled_actor_${profile}_${mode} PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
             endforeach()
         endforeach()
         add_test(NAME native_http_actor_descriptor_inventory
