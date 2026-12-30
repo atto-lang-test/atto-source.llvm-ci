@@ -647,6 +647,9 @@ enum class ActorExecutionDomain { Shared, Isolated };
 
 struct ActorDecl {
     std::string name;
+    // Linked symbol identities may be prefixed for uniqueness. Preserve the
+    // stable source-qualified HTTP actor name for runtime handler resolution.
+    std::string qualified_http_name;
     ActorExecutionDomain execution_domain = ActorExecutionDomain::Shared;
     // The scalar ActorRef API remains int-only. String ingress is a distinct
     // hosted DATA entry with an invocation-owned String region.

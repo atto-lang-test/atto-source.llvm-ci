@@ -168,7 +168,11 @@ public:
             if (unit.functions.count("init")) fail(unit, "native module init hook requires initialization lowering");
             if (!unit.program.cooperative_loops.empty())
                 fail(unit, "native linked suspend functions require module continuation lowering");
-            if (index && !unit.program.actors.empty())
+            if (index && std::any_of(unit.program.actors.begin(), unit.program.actors.end(),
+                    [&](const ActorDecl& actor) {
+                        return unit.program.module.empty() || actor.ingress != ActorIngress::MailString ||
+                               !actor.claims_http_exchange || !actor.http_response;
+                    }))
                 fail(unit, "native imported actor declarations require typed module actor placement lowering");
             for (const auto& forwarder : unit.program.http_response_forwarders)
                 binding_name(unit, forwarder.name);
@@ -226,6 +230,9 @@ public:
                     expression(unit, actor.http_response->body.get());
                 }
                 qualify_function(unit, actor.on_message);
+                if (actor.http_response && !unit.program.module.empty())
+                    actor.qualified_http_name = unit.program.module + "." + actor.name;
+                if (index) actor.name = unit.prefix + actor.name;
                 linked.actors.push_back(std::move(actor));
             }
         }

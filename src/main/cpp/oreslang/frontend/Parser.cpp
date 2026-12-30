@@ -15249,6 +15249,7 @@ private:
                     fn.name.rfind("oreslang_owned_i64_region_", 0) == 0 ||
                     fn.name.rfind("ores_actor_i64_heap_", 0) == 0 ||
                     fn.name.rfind("oreslang_source_actor_", 0) == 0 ||
+                    fn.name.rfind("oreslang_source_http_", 0) == 0 ||
                     fn.name.rfind("oreslang_source_task_", 0) == 0 ||
                     fn.name.rfind("oreslang_source_continuation_", 0) == 0 ||
                     fn.name.rfind("oreslang_actor_", 0) == 0 ||
@@ -17250,6 +17251,14 @@ void resolve_and_validate_program(Program& program) {
             "NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED: verified namespace AST requires typed cross-unit lowering");
     if (!program.imports.empty())
         throw std::runtime_error("native imports require filesystem module resolution");
+    std::unordered_set<std::string> http_actor_names;
+    for (auto& actor : program.actors) {
+        if (!actor.http_response) continue;
+        if (actor.qualified_http_name.empty())
+            actor.qualified_http_name = program.module.empty() ? actor.name : program.module + "." + actor.name;
+        if (!http_actor_names.insert(actor.qualified_http_name).second)
+            throw std::runtime_error("duplicate source-qualified HTTP actor name '" + actor.qualified_http_name + "'");
+    }
     resolve_native_methods(program);
     resolve_native_sums(program);
     resolve_future_pipeline_contracts(program);
