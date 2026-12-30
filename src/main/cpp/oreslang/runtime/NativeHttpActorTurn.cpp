@@ -23,6 +23,7 @@ struct HttpActorTurn {
     NativeHttpResponseHeaders headers{};
     std::size_t header_bytes = 0;
     bool accepts_response = false;
+    bool unary = false;
     oreslang::runtime::NativeHttpTextResponse response{};
 };
 
@@ -65,9 +66,10 @@ oreslang::runtime::NativeHttpActorResult oreslang::runtime::invoke_native_http_a
         NativeHttpExchange::Token token, OresNativeActorLogicalFramesV1* frames,
         OresActorI64Heap* heap, OresActorTurn turn, OresSourceActorMessage receive,
         NativeHttpRequestView request,
-        NativeHttpResponseHeaders& headers, std::int64_t* out, NativeHttpTextResponse* response) {
+        NativeHttpResponseHeaders& headers, std::int64_t* out, NativeHttpTextResponse* response,
+        bool unary) {
     std::uint64_t sequence = 0;
-    if (!out || current_turn || request.method.empty() || request.target.empty() ||
+    if (!out || (unary && !response) || current_turn || request.method.empty() || request.target.empty() ||
             request.method.size() > ORES_SOURCE_ACTOR_STRING_MAX_BYTES ||
             request.target.size() > ORES_SOURCE_ACTOR_STRING_MAX_BYTES ||
             request.body.size() > ORES_SOURCE_ACTOR_STRING_MAX_BYTES ||
@@ -85,30 +87,24 @@ oreslang::runtime::NativeHttpActorResult oreslang::runtime::invoke_native_http_a
     HttpActorTurn active{scheduler, exchange, token, sequence,
         std::string_view(ticket.data(), static_cast<std::size_t>(end - ticket.data())), request};
     active.accepts_response = response != nullptr;
+    active.unary = unary;
     const HttpActorTurnScope scope(active);
     std::int64_t result = 0;
     const bool invoked = oreslang_source_actor_frame_invoke_string(scheduler, token.actor, frames,
         heap, turn, receive, active.ticket.data(), active.ticket.size(), &result);
     if (active.invalid_body_text) return NativeHttpActorResult::invalid_body_text;
-    if (!invoked || !active.claimed) return NativeHttpActorResult::rejected;
+    if (!invoked || !active.claimed || (unary && !active.response.status))
+        return NativeHttpActorResult::rejected;
     headers = std::move(active.headers);
     if (response) *response = std::move(active.response);
     *out = result;
     return NativeHttpActorResult::completed;
 }
 
-extern "C" int oreslang_source_actor_frame_http_claim(
-        std::int64_t ticket, std::int64_t* method, std::int64_t* target) noexcept {
-    auto* turn = authenticated_turn();
-    if (!turn || turn->claimed || !method || !target || method == target)
+static int claim_request(HttpActorTurn* turn, std::int64_t* method,
+                         std::int64_t* target) noexcept {
+    if (turn->claimed || !method || !target || method == target)
         return 0;
-    const char* ticket_bytes = nullptr;
-    std::size_t ticket_size = 0;
-    if (!ores_string_region_view(ticket, &ticket_bytes, &ticket_size) ||
-            ticket_size != turn->ticket.size() ||
-            std::string_view(ticket_bytes, ticket_size) != turn->ticket)
-        return 0;
-
     const auto method_handle = ores_string_literal(turn->request.method.data(), turn->request.method.size());
     const auto target_handle = ores_string_literal(turn->request.target.data(), turn->request.target.size());
     if (!method_handle || !target_handle || !turn->exchange.claim(turn->token))
@@ -117,6 +113,26 @@ extern "C" int oreslang_source_actor_frame_http_claim(
     *method = method_handle;
     *target = target_handle;
     return 1;
+}
+
+extern "C" int oreslang_source_actor_frame_http_claim(
+        std::int64_t ticket, std::int64_t* method, std::int64_t* target) noexcept {
+    auto* turn = authenticated_turn();
+    if (!turn || turn->unary) return 0;
+    const char* ticket_bytes = nullptr;
+    std::size_t ticket_size = 0;
+    if (!ores_string_region_view(ticket, &ticket_bytes, &ticket_size) ||
+            ticket_size != turn->ticket.size() ||
+            std::string_view(ticket_bytes, ticket_size) != turn->ticket)
+        return 0;
+
+    return claim_request(turn, method, target);
+}
+
+extern "C" int oreslang_source_actor_frame_http_claim_unary(
+        std::int64_t* method, std::int64_t* target) noexcept {
+    auto* turn = authenticated_turn();
+    return turn && turn->unary ? claim_request(turn, method, target) : 0;
 }
 
 extern "C" int oreslang_source_actor_frame_http_body_text(std::int64_t* out) noexcept {
@@ -139,7 +155,7 @@ extern "C" int oreslang_source_actor_frame_http_body_text(std::int64_t* out) noe
 extern "C" int oreslang_source_actor_frame_http_set_header(
         std::int64_t name, std::int64_t value) noexcept {
     auto* turn = authenticated_turn();
-    if (!turn || !turn->claimed || turn->response.status) return 0;
+    if (!turn || turn->unary || !turn->claimed || turn->response.status) return 0;
 
     const char* name_bytes = nullptr;
     const char* value_bytes = nullptr;
@@ -176,10 +192,9 @@ extern "C" int oreslang_source_actor_frame_http_set_header(
     }
 }
 
-extern "C" int oreslang_source_actor_frame_http_respond(
-        std::int64_t status, std::int64_t content_type, std::int64_t body) noexcept {
-    auto* turn = authenticated_turn();
-    if (!turn || !turn->claimed || !turn->accepts_response || turn->response.status ||
+static int stage_response(HttpActorTurn* turn, std::int64_t status,
+                          std::int64_t content_type, std::int64_t body) noexcept {
+    if (!turn->claimed || !turn->accepts_response || turn->response.status ||
             status < 200 || status > 599)
         return 0;
     const char* type_data = nullptr;
@@ -200,9 +215,21 @@ extern "C" int oreslang_source_actor_frame_http_respond(
     }
 }
 
+extern "C" int oreslang_source_actor_frame_http_respond(
+        std::int64_t status, std::int64_t content_type, std::int64_t body) noexcept {
+    auto* turn = authenticated_turn();
+    return turn && !turn->unary ? stage_response(turn, status, content_type, body) : 0;
+}
+
+extern "C" int oreslang_source_actor_frame_http_return(
+        std::int64_t status, std::int64_t content_type, std::int64_t body) noexcept {
+    auto* turn = authenticated_turn();
+    return turn && turn->unary ? stage_response(turn, status, content_type, body) : 0;
+}
+
 extern "C" int oreslang_source_actor_frame_http_end_after_response() noexcept {
     auto* turn = authenticated_turn();
-    if (!turn || !turn->claimed || !turn->response.status || turn->response.end_actor_after_response)
+    if (!turn || turn->unary || !turn->claimed || !turn->response.status || turn->response.end_actor_after_response)
         return 0;
     turn->response.end_actor_after_response = true;
     return 1;

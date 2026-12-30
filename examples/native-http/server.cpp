@@ -34,6 +34,13 @@ extern "C" int64_t oreslang_actor_HttpWorker_receive_string(OresActorI64Heap*, u
 extern "C" int32_t oreslang_actor_HttpWorker_http_terminal();
 extern "C" int32_t oreslang_actor_HttpWorker_http_execution_domain();
 extern "C" int64_t oreslang_actor_HttpWorker_http_heap_slots();
+// Unmodified adapters and compiler artifacts remain compatible with ordinary
+// ingress. Only the additive authenticated metadata enables a typed turn.
+#if defined(__APPLE__)
+extern "C" int32_t oreslang_actor_HttpWorker_http_unary() __attribute__((weak_import));
+#else
+extern "C" int32_t oreslang_actor_HttpWorker_http_unary() __attribute__((weak));
+#endif
 using namespace oreslang::runtime;
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -170,6 +177,8 @@ class Server {
     OresNativeWakeTicket listener_watch{}, retry_watch{};
     std::uint64_t retry_generation = 0;
     const bool terminal_actor = oreslang_actor_HttpWorker_http_terminal() == 1;
+    const bool unary_actor = oreslang_actor_HttpWorker_http_unary &&
+        oreslang_actor_HttpWorker_http_unary() == 1;
     const bool isolated_actor = oreslang_actor_HttpWorker_http_execution_domain() == 1;
     const std::int64_t heap_slots = oreslang_actor_HttpWorker_http_heap_slots();
     std::atomic<std::uint64_t> private_control_turns{0};
@@ -406,7 +415,8 @@ public:
         NativeHttpResponseHeaders headers;
         NativeHttpTextResponse reply;
         const auto outcome = invoke_native_http_actor(s.worker_scheduler(a), c.exchange, token, a.frames,
-                a.heap, turn, oreslang_actor_HttpWorker_receive_string, request, headers, &completion, &reply);
+                a.heap, turn, oreslang_actor_HttpWorker_receive_string, request, headers,
+                &completion, &reply, s.unary_actor);
         const bool served = outcome == NativeHttpActorResult::completed;
         const bool invalid_text = outcome == NativeHttpActorResult::invalid_body_text;
         if (invalid_text) ++a.invalid_body_text;

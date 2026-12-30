@@ -627,6 +627,7 @@ struct ActorDecl {
     // hosted DATA entry with an invocation-owned String region.
     ActorIngress ingress = ActorIngress::LegacyI64;
     bool claims_http_exchange = false;
+    bool unary_http = false; // typed request ingress and exactly one returned response
     std::string http_body_binding;
     std::vector<ActorHttpHeaderWrite> http_header_writes;
     std::unique_ptr<ActorHttpResponse> http_response;

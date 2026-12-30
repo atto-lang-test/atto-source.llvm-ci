@@ -140,21 +140,49 @@ async def exercise_terminal(port):
     await asyncio.gather(*(client(i) for i in range(4)))
     return 40, 0
 
+async def exercise_unary(port):
+    # A single pooled incarnation repeatedly receives typed requests and
+    # returns a distinct response to each correlated caller.
+    accepted, _ = await exercise_terminal(port)
+    reader, writer = await asyncio.open_connection('127.0.0.1', port)
+    try:
+        writer.write(b'POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n\xc0\xaf')
+        await writer.drain()
+        status, headers, body = await response(reader)
+        if status != 400 or 'x-guest-aot' in headers or body != b'400\n':
+            raise AssertionError((status, headers, body))
+        payload = 'unary:é😀'.encode()
+        writer.write(b'POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: '
+                     + str(len(payload)).encode() + b'\r\nConnection: close\r\n\r\n' + payload)
+        await writer.drain()
+        status, headers, body = await response(reader)
+        if status != 200 or headers.get('x-guest-aot') != '1' or body != payload:
+            raise AssertionError((status, headers, body))
+    finally:
+        writer.close()
+        await writer.wait_closed()
+    return accepted + 2, 0
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--server', type=Path, required=True)
     parser.add_argument('--carriers', type=int, choices=range(1, 65), default=4)
     parser.add_argument('--terminal', action='store_true', help='verify compiled terminal worker on repeatedly retired one-slot actor')
+    parser.add_argument('--unary', action='store_true', help='verify typed unary responses from a reused incarnation')
     parser.add_argument('--isolated', action='store_true', help='verify two isolated terminal workers on distinct private carriers')
     args = parser.parse_args()
     if args.isolated and not args.terminal:
         parser.error('--isolated requires --terminal')
-    actor_count = 2 if args.isolated else 1 if args.terminal else 128
+    if args.unary and args.terminal:
+        parser.error('--unary and --terminal are separate receive modes')
+    actor_count = 2 if args.isolated else 1 if args.terminal or args.unary else 128
     with tempfile.TemporaryFile(mode='w+') as log:
         process = subprocess.Popen([str(args.server.resolve()), '0', str(actor_count), str(args.carriers)], stdout=subprocess.PIPE, stderr=log, text=True)
         try:
             port = wait_for_listener(process)
-            accepted, malformed = asyncio.run(exercise_terminal(port) if args.terminal else exercise(port))
+            workload = exercise_unary if args.unary else exercise_terminal if args.terminal else exercise
+            accepted, malformed = asyncio.run(workload(port))
             process.send_signal(signal.SIGTERM)
             out, _ = process.communicate(timeout=20)
             log.seek(0); errors = log.read()

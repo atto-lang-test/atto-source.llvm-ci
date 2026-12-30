@@ -3117,7 +3117,7 @@ public:
                 wrapped_module = true;
             } else {
                 if (accept("class")) { auto cls = class_declaration(); cls.exported = exported; remember_class_scalar_fields(cls); program.classes.push_back(std::move(cls)); }
-                else if (token_.text == "actor" || token_.text == "shared" || token_.text == "isolated")
+                else if (token_.text == "actor" || token_.text == "shared" || token_.text == "isolated" || token_.text == "unary")
                     program.actors.push_back(actor_with_domain());
                 else if (accept_transform_pipe_modifier()) {
                     require("actor");
@@ -3369,7 +3369,7 @@ public:
                     built_in_actor_threads_enum();
                 }
                 else if (accept("class")) { auto cls = class_declaration(); cls.exported = public_class; remember_class_scalar_fields(cls); program.classes.push_back(std::move(cls)); }
-                else if (token_.text == "actor" || token_.text == "shared" || token_.text == "isolated")
+                else if (token_.text == "actor" || token_.text == "shared" || token_.text == "isolated" || token_.text == "unary")
                     program.actors.push_back(actor_with_domain());
                 else if (accept_transform_pipe_modifier()) {
                     require("actor");
@@ -4568,18 +4568,21 @@ private:
     }
 
     ActorDecl actor_with_domain() {
-        const bool isolated = accept("isolated");
-        if (!isolated) accept("shared");
+        const bool unary_http = accept("unary");
+        if (unary_http) require("http");
+        const bool isolated = !unary_http && accept("isolated");
+        if (!isolated && !unary_http) accept("shared");
         require("actor");
-        auto actor = actor_declaration();
+        auto actor = actor_declaration(unary_http);
         actor.execution_domain = isolated ? ActorExecutionDomain::Isolated : ActorExecutionDomain::Shared;
         if (isolated && !actor.http_response)
             fail("NATIVE_ISOLATED_ACTOR_UNSUPPORTED: isolated execution currently requires the hosted HTTP actor ABI");
         return actor;
     }
 
-    ActorDecl actor_declaration() {
+    ActorDecl actor_declaration(bool unary_http = false) {
         ActorDecl actor;
+        actor.unary_http = unary_http;
         actor.offset = token_.offset;
         actor.name = nominal_declaration_name();
         if (callable_nominal_name(actor.name))
@@ -4587,7 +4590,13 @@ private:
         if (entry_builtin_name(actor.name))
             fail("builtin Entry is compiler-owned and cannot be declared as a nominal actor type");
         std::optional<ScalarType> declared_payload;
-        if (accept("receives")) {
+        if (unary_http) {
+            require("receives"); require("HttpRequest");
+            require("sends"); require("HttpResponse");
+            // Physical DATA callback carries an internal authentication token;
+            // the source expression grammar admits only HttpRequest access.
+            declared_payload = ScalarType::String;
+        } else if (accept("receives")) {
             if (accept("int")) declared_payload = ScalarType::I64;
             else if (accept("String")) declared_payload = ScalarType::String;
             else fail("NATIVE_ACTOR_RECEIVES_TYPE_UNSUPPORTED: native DATA admits int or String");
@@ -4656,7 +4665,8 @@ private:
                 fail("NATIVE_ACTOR_INGRESS_UNSUPPORTED: native actor receive requires one inline ActorMail binding");
             require("<");
             ScalarType payload_type = ScalarType::I64;
-            if (accept("String")) payload_type = ScalarType::String;
+            if (unary_http) { require("HttpRequest"); payload_type = ScalarType::String; }
+            else if (accept("String")) payload_type = ScalarType::String;
             else if (!accept("int"))
                 fail("NATIVE_ACTOR_RECEIVES_TYPE_UNSUPPORTED: native DATA admits int or String");
             if (declared_payload && *declared_payload != payload_type)
@@ -4667,7 +4677,7 @@ private:
                 fail("native ActorMail binding shadows actor self or a field");
             require(")");
             require_return_separator();
-            require("void");
+            require(unary_http ? "HttpResponse" : "void");
             if (actor.fields.empty() && payload_type == ScalarType::I64)
                 fail("native ActorMail<T> receive and actor outputs require typed message and mailbox lowering; the scalar receive requires at least one scalar field");
             actor.ingress = payload_type == ScalarType::String ? ActorIngress::MailString : ActorIngress::MailI64;
@@ -4677,6 +4687,7 @@ private:
             payload.scalar_type = payload_type;
             method.parameters.push_back(std::move(payload));
         } else {
+            if (unary_http) fail("native unary HTTP actor requires typed inline receive");
             if (declared_payload == ScalarType::String)
                 fail("NATIVE_ACTOR_RECEIVES_TYPE_MISMATCH: String ingress requires inline receive(ActorMail<String>)");
             if (actor.fields.empty()) fail("actor requires at least one scalar field");
@@ -4685,12 +4696,17 @@ private:
         }
         require("{");
         actor_handler_active_ = true;
+        actor_unary_http_active_ = unary_http;
         struct HandlerScope {
             bool& active;
+            bool& unary;
             std::string& mail;
             std::string& http_exchange;
-            ~HandlerScope() { active = false; mail.clear(); http_exchange.clear(); }
-        } handler_scope{actor_handler_active_, actor_mail_binding_, actor_http_exchange_binding_};
+            ~HandlerScope() { active = false; unary = false; mail.clear(); http_exchange.clear(); }
+        } handler_scope{actor_handler_active_, actor_unary_http_active_, actor_mail_binding_, actor_http_exchange_binding_};
+        if (unary_http)
+            return parse_unary_http_receive(std::move(actor), std::move(method), names,
+                                            suspends_receive, braced);
         if (!hosted_socket.empty()) {
             require("return");
             require("await");
@@ -4752,6 +4768,36 @@ private:
         }
         return parse_actor_handler_body(
             std::move(actor), std::move(method), names, suspends_actor, suspends_receive, braced);
+    }
+
+    ActorDecl parse_unary_http_receive(ActorDecl actor, Function method,
+                                      const std::unordered_set<std::string>& names,
+                                      bool suspends_receive, bool braced) {
+        actor.claims_http_exchange = true;
+        if (accept("val")) {
+            if (!suspends_receive) fail("unary HTTP body read requires susp receive");
+            accept("String");
+            actor.http_body_binding = identifier();
+            if (actor.http_body_binding == "self" || actor.http_body_binding == actor_mail_binding_ ||
+                    names.count(actor.http_body_binding))
+                fail("native unary HTTP body binding shadows a live binding");
+            require("="); require("await");
+            require(actor_mail_binding_); require("."); require("value");
+            require("."); require("body_text"); require("("); require(")"); require(";");
+        }
+        // A returned text response is the sole reply operation of this
+        // profile. There is no guest claim, response Future, or explicit
+        // respond/send capability available inside a unary receive.
+        require_return_marker();
+        require("http"); require("."); require("response"); require("(");
+        actor.http_response = std::make_unique<ActorHttpResponse>();
+        actor.http_response->status = expression(); require(",");
+        actor.http_response->content_type = expression(); require(",");
+        actor.http_response->body = expression(); require(")"); require(";");
+        require("}"); require(braced ? "}" : "end");
+        method.result = make_expression(Expression::Kind::Integer, method.offset);
+        actor.on_message = std::move(method);
+        return actor;
     }
 
     std::string parse_actor_http_body(const std::unordered_set<std::string>& names) {
@@ -13134,6 +13180,13 @@ private:
             if (!accept(".") || !accept("value"))
                 fail("NATIVE_ACTOR_MAIL_VALUE_REQUIRED: only ActorMail<T>.value can be used");
             auto payload = make_expression(Expression::Kind::Variable, offset);
+            if (actor_unary_http_active_) {
+                require(".");
+                if (accept("method")) payload->name = native_http_method_slot;
+                else if (accept("target")) payload->name = native_http_target_slot;
+                else fail("native unary HTTP request supports nonescaping method, target and body_text");
+                return payload;
+            }
             payload->name = "$actor_mail_payload";
             return payload;
         }
@@ -16342,6 +16395,7 @@ private:
     bool external_class_receiver_mutable_ = false;
     // Inside a native actor on_message body: `self.field` names the actor field.
     bool actor_handler_active_ = false;
+    bool actor_unary_http_active_ = false;
     std::string actor_mail_binding_;
     std::string actor_http_exchange_binding_;
     bool native_iterator_projection_ = false;

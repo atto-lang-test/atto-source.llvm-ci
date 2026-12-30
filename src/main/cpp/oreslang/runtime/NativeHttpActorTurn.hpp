@@ -34,7 +34,7 @@ NativeHttpActorResult invoke_native_http_actor(
     OresActorI64Heap* heap, OresActorTurn turn, OresSourceActorMessage receive,
     NativeHttpRequestView request,
     NativeHttpResponseHeaders& headers, std::int64_t* out,
-    NativeHttpTextResponse* response = nullptr);
+    NativeHttpTextResponse* response = nullptr, bool unary = false);
 
 } // namespace oreslang::runtime
 
@@ -42,6 +42,13 @@ NativeHttpActorResult invoke_native_http_actor(
 // claims the exchange. Neither handle is an HttpExchange or an address.
 extern "C" int oreslang_source_actor_frame_http_claim(
     std::int64_t ticket, std::int64_t* method, std::int64_t* target) noexcept;
+// A typed unary request has an authenticated receive envelope, rather than
+// a source-visible ticket. Its reply is staged and published only on success.
+extern "C" int oreslang_source_actor_frame_http_claim_unary(
+    std::int64_t* method, std::int64_t* target) noexcept;
+extern "C" int oreslang_source_actor_frame_http_return(
+    std::int64_t status, std::int64_t content_type, std::int64_t body) noexcept;
+
 extern "C" int oreslang_source_actor_frame_http_set_header(
     std::int64_t name, std::int64_t value) noexcept;
 extern "C" int oreslang_source_actor_frame_http_body_text(std::int64_t* out) noexcept;

@@ -2468,6 +2468,10 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                     llvm::Function::ExternalLinkage, prefix + "http_terminal", module);
                 llvm::IRBuilder<> metadata(llvm::BasicBlock::Create(context, "entry", terminal));
                 metadata.CreateRet(metadata.getInt32(actor.http_response->end_after_response ? 1 : 0));
+                auto* unary = llvm::Function::Create(llvm::FunctionType::get(i32, {}, false),
+                    llvm::Function::ExternalLinkage, prefix + "http_unary", module);
+                llvm::IRBuilder<> unary_metadata(llvm::BasicBlock::Create(context, "entry", unary));
+                unary_metadata.CreateRet(unary_metadata.getInt32(actor.unary_http ? 1 : 0));
                 auto* execution_domain = llvm::Function::Create(llvm::FunctionType::get(i32, {}, false),
                     llvm::Function::ExternalLinkage, prefix + "http_execution_domain", module);
                 llvm::IRBuilder<> domain_metadata(llvm::BasicBlock::Create(context, "entry", execution_domain));
@@ -4910,12 +4914,18 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             {builder.CreatePointerCast(pslot, native_ptr)}), "actor.frame.load");
         values.emplace(param, pslot);
         if (actor.claims_http_exchange) {
-            auto claim = module.getOrInsertFunction("oreslang_source_actor_frame_http_claim",
-                llvm::FunctionType::get(i32, {i64, native_ptr, native_ptr}, false));
             auto* method_slot = builder.CreateAlloca(i64, nullptr, "http.exchange.method");
             auto* target_slot = builder.CreateAlloca(i64, nullptr, "http.exchange.target");
-            auto* ticket = builder.CreateLoad(i64, pslot, "http.exchange.ticket");
-            guard_frame(builder.CreateCall(claim, {ticket, method_slot, target_slot}), "http.exchange.claim");
+            if (actor.unary_http) {
+                auto claim = module.getOrInsertFunction("oreslang_source_actor_frame_http_claim_unary",
+                    llvm::FunctionType::get(i32, {native_ptr, native_ptr}, false));
+                guard_frame(builder.CreateCall(claim, {method_slot, target_slot}), "http.unary.claim");
+            } else {
+                auto claim = module.getOrInsertFunction("oreslang_source_actor_frame_http_claim",
+                    llvm::FunctionType::get(i32, {i64, native_ptr, native_ptr}, false));
+                auto* ticket = builder.CreateLoad(i64, pslot, "http.exchange.ticket");
+                guard_frame(builder.CreateCall(claim, {ticket, method_slot, target_slot}), "http.exchange.claim");
+            }
             values.emplace(native_http_method_slot, method_slot);
             values.emplace(native_http_target_slot, target_slot);
         }
@@ -4997,7 +5007,9 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             builder.CreateStore(value, values.at(write.field));
         }
         if (actor.http_response) {
-            auto respond = module.getOrInsertFunction("oreslang_source_actor_frame_http_respond",
+            auto respond = module.getOrInsertFunction(actor.unary_http
+                    ? "oreslang_source_actor_frame_http_return"
+                    : "oreslang_source_actor_frame_http_respond",
                 llvm::FunctionType::get(i32, {i64, i64, i64}, false));
             auto* status = lower(*actor.http_response->status, builder, i64, values, emptyFields, declarations);
             // A forwarder's arguments evaluate before its constant body.
