@@ -54,6 +54,10 @@ def main():
     if "mod stream;" in nominal:
         stream = read("src/frontend/nominal_stream.rs")
         write("src/frontend/nominal_stream.rs", stream.replace("pub(crate)", "pub"))
+    if "mod purity;" in nominal:
+        purity = read("src/frontend/nominal_purity.rs")
+        write("src/frontend/nominal_purity.rs", purity.replace("pub(crate)", "pub")
+              .replace("crate::nominal_frontend::check", "crate::check"))
 
     lexer = read("src/frontend.rs")
     helpers = [
