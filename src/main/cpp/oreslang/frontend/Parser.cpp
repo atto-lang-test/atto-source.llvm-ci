@@ -4724,6 +4724,7 @@ private:
                     for (const auto& field : result.fields)
                         if (field.constructor_argument)
                             fail("initialize must assign every uninitialized fixed class field exactly once");
+                    // The typed initializer consumed its own body and closer.
                     continue;
                 }
                 require("{");
@@ -6038,6 +6039,12 @@ private:
             do {
                 if (token_.text == "@")
                     fail("native @Default parameter annotation requires checked literal, Option and ownership ABI lowering");
+                // 'structural' and 'tuple' stay ordinary names in a name slot.
+                if (token_.text == "structural" &&
+                        (peek_next().text == "(" || peek_next().text == "tuple"))
+                    fail("native structural positional tuple requires verified readonly-width and nonescape lowering");
+                if (token_.text == "(" || (token_.text == "tuple" && peek_next().text == "("))
+                    fail("native positional tuple parameter requires verified readonly-slot and optional-tail lowering");
                 Parameter parameter;
                 bool name_first = false;
                 if (token_.kind == Kind::Identifier) {
@@ -6133,6 +6140,9 @@ private:
         if (prefix_result && (token_.text == ":" || token_.text == "->"))
             fail("E_RETURN_ANNOTATION: native duplicate callable return annotation");
         if (arrow_return_type) require("->");
+        if (!prefix_result && (token_.text == "tuple" || token_.text == "structural") &&
+                (peek_next().text == "(" || peek_next().text == "tuple"))
+            fail("native positional tuple return requires verified tuple ABI lowering");
         if (!prefix_result) {
         value.returns_void = accept("void");
         if (!value.returns_void) {
@@ -14150,6 +14160,15 @@ private:
                 "native exceptional-control boundary unsupported: "
                 "typed unwind, defer/finally, recover and supervisor lowering required"
                 " at byte " + std::to_string(token_.offset));
+        }
+        if (token_.text == "nb") {
+            Lexer lookahead = lexer_;
+            const Token next = lookahead.next();
+            if (next.text == "cpu" || next.text == "gpu")
+                throw std::runtime_error(
+                    "native nb execution-region graph lowering unsupported: "
+                    "async suspension, ownership and nonparking actor continuations "
+                    "required at byte " + std::to_string(token_.offset));
         }
         // Syntactic admission is a safety boundary: rejecting actor/channel
         // keywords also means no unverified borrowed reference can enter a

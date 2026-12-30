@@ -247,17 +247,28 @@ if(ORESLANG_ACTOR_REGION_HOST_ONLY)
     endif()
     find_package(Threads REQUIRED)
     foreach(level IN ITEMS 0 2)
-        foreach(kind IN ITEMS adapter supervisor)
+        foreach(kind IN ITEMS adapter supervisor guest-bridge)
             set(target "oreslang-actor-region-v1-${kind}-O${level}")
             if(kind STREQUAL "adapter")
                 set(test_file tests/actor_region_v1_test.c)
-            else()
+                set(runtime_sources
+                    src/main/cpp/oreslang/runtime/ActorRegionV1.c
+                    src/main/cpp/oreslang/runtime/ActorArena.c)
+            elseif(kind STREQUAL "supervisor")
                 set(test_file tests/actor_region_v1_fault_supervisor_test.c)
+                set(runtime_sources
+                    src/main/cpp/oreslang/runtime/ActorRegionV1.c
+                    src/main/cpp/oreslang/runtime/ActorArena.c)
+            else()
+                set(test_file tests/actor_region_guest_v1_bridge_test.c)
+                set(runtime_sources
+                    src/main/cpp/oreslang/runtime/ActorRegionGuestV1.c
+                    src/main/cpp/oreslang/runtime/ActorRegionV1.c
+                    src/main/cpp/oreslang/runtime/ActorArena.c)
             endif()
             add_executable(${target}
                 ${test_file}
-                src/main/cpp/oreslang/runtime/ActorRegionV1.c
-                src/main/cpp/oreslang/runtime/ActorArena.c)
+                ${runtime_sources})
             target_include_directories(${target} PRIVATE
                 "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
             target_compile_features(${target} PRIVATE c_std_11)
@@ -2626,6 +2637,12 @@ if(BUILD_TESTING)
     set_tests_properties(native_int_array_model_differential PROPERTIES TIMEOUT 90)
 
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_test(NAME native_tuple_v2_compiler_owned_gate
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_tuple_v2_gate.py"
+            "$<TARGET_FILE:oreslang-llvmc>")
+    set_tests_properties(native_tuple_v2_compiler_owned_gate PROPERTIES TIMEOUT 45)
+
     # Native compiler must not reinterpret nominal Result signatures as int,
     # emit partial IR, or silently admit an unsupported sum representation.
     add_test(NAME native_result_typed_source_fail_closed
@@ -8163,6 +8180,25 @@ if(BUILD_TESTING)
             PROPERTIES TIMEOUT 45)
     endif()
 
+
+    # Compiler-facing adapter prototype: compact offsets are guest values;
+    # generation/domain/turn proofs stay in a trusted TLS sidecar. This proves
+    # the ABI contract only, not actual LLVM/.atto lowering.
+    add_executable(oreslang-native-actor-region-guest-v1-test
+        tests/actor_region_guest_v1_bridge_test.c
+        src/main/cpp/oreslang/runtime/ActorRegionGuestV1.c
+        src/main/cpp/oreslang/runtime/ActorRegionV1.c
+        src/main/cpp/oreslang/runtime/ActorArena.c)
+    target_include_directories(oreslang-native-actor-region-guest-v1-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_features(oreslang-native-actor-region-guest-v1-test PRIVATE c_std_11)
+    target_compile_options(oreslang-native-actor-region-guest-v1-test PRIVATE
+        -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+    add_test(NAME native_actor_region_guest_v1_sidecar_contract_host_only
+        COMMAND oreslang-native-actor-region-guest-v1-test)
+    set_tests_properties(native_actor_region_guest_v1_sidecar_contract_host_only
+        PROPERTIES TIMEOUT 45)
+
     # Real checked .atto source -> validated LLVM function IR -> native Clang
     # executable linked with ActorRegionV1 and the production ActorArena.c.
     # This is a narrow compiler-backed guest slice; not full general AOT.
@@ -12645,3 +12681,59 @@ if(BUILD_TESTING)
         COMMAND oreslang-native-i64-channel-c-abi-test)
 endif()
 
+
+# Structural positional tuple v2: native lowering is not implemented yet.
+# Keep a positive scalar execution control and require a semantic compiler
+# rejection rather than treating arbitrary parse failure as conformance.
+if(BUILD_TESTING)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_test(NAME native_structural_tuple_v2_failclosed
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_structural_tuple_v2_gate.py"
+            "$<TARGET_FILE:oreslang-llvmc>")
+    set_tests_properties(native_structural_tuple_v2_failclosed PROPERTIES TIMEOUT 90)
+    add_test(NAME native_structural_tuple_v2_harness_selftest
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_structural_tuple_v2_gate.py")
+    set_tests_properties(native_structural_tuple_v2_harness_selftest PROPERTIES TIMEOUT 90)
+
+endif()
+
+# Host-only DOP f32 region + typed i64 graph integration. This is not
+# source-level `cpu {}` lowering, an actor-carrier worker, or GPU execution.
+if(BUILD_TESTING)
+  find_package(Threads REQUIRED)
+  foreach(graph_test execution_graph_v1_test execution_graph_v1_admission_security_test)
+    add_executable(${graph_test} "tests/${graph_test}.cpp")
+    target_include_directories(${graph_test} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(${graph_test} PRIVATE
+      $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+    target_link_libraries(${graph_test} PRIVATE Threads::Threads)
+    add_test(NAME ${graph_test} COMMAND ${graph_test})
+    set_tests_properties(${graph_test} PROPERTIES TIMEOUT 25)
+  endforeach()
+  add_executable(oreslang-dop-owned-graph-bridge-test tests/dop_graph_cpu_integration_v1_test.cpp)
+  target_include_directories(oreslang-dop-owned-graph-bridge-test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+  target_compile_options(oreslang-dop-owned-graph-bridge-test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+  target_link_libraries(oreslang-dop-owned-graph-bridge-test PRIVATE Threads::Threads)
+  add_test(NAME dop_owned_f32_cpu_host_i64_graph_bridge
+    COMMAND oreslang-dop-owned-graph-bridge-test)
+  set_tests_properties(dop_owned_f32_cpu_host_i64_graph_bridge PROPERTIES TIMEOUT 25)
+endif()
+
+# Real frontend refusal gate: unsupported guest cpu/gpu/nb syntax must not
+# emit any native IR. Source-free classifier tests are recorded separately.
+if(BUILD_TESTING)
+  find_package(Python3 COMPONENTS Interpreter REQUIRED)
+  add_test(NAME cpu_gpu_nb_source_fail_closed
+    COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/cpu_gpu_nb_admission.py"
+      --compiler "$<TARGET_FILE:oreslang-llvmc>")
+  set_tests_properties(cpu_gpu_nb_source_fail_closed PROPERTIES TIMEOUT 150)
+  add_test(NAME cpu_gpu_nb_diagnostic_refusal_classifier
+    COMMAND "${Python3_EXECUTABLE}"
+      "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cpu_gpu_nb_admission.py")
+  set_tests_properties(cpu_gpu_nb_diagnostic_refusal_classifier PROPERTIES TIMEOUT 15)
+endif()
