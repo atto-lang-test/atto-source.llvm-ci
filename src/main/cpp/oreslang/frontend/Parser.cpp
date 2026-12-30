@@ -13659,6 +13659,11 @@ private:
             scalar_children(e, [&](const Expression& child) { pending.push_back(&child); });
             switch (e.kind) {
                 case Kind::Integer: case Kind::Boolean: case Kind::String: case Kind::Variable:
+                // Explicit local reads and checked loans do not mutate the
+                // referent. The ordinary ownership pass validates every loan.
+                case Kind::Field: case Kind::Borrow: case Kind::BorrowMut:
+                case Kind::Copy: case Kind::DeepCopy:
+                case Kind::SumConstruct: case Kind::SumAccess:
                 case Kind::Negate: case Kind::Abs: case Kind::LogicalNot: case Kind::Add:
                 case Kind::Subtract: case Kind::Multiply: case Kind::Remainder: case Kind::Modulo:
                 case Kind::BitAnd: case Kind::BitXor: case Kind::BitOr: case Kind::Equal:
@@ -13668,6 +13673,20 @@ private:
                 case Kind::ShiftUnsignedRight: case Kind::Divide: case Kind::DivideQuantity:
                 case Kind::CheckedI32: case Kind::CheckRefinement:
                     continue;
+                case Kind::Take:
+                    // A scalar field move has no object mutation; the ordinary
+                    // ownership join still must reject divergent move state.
+                    if (e.left && e.left->kind == Kind::Field &&
+                        e.left->resolved_class.empty() &&
+                        e.left->resolved_type != ScalarType::String) continue;
+                    reject();
+                    break;
+                case Kind::ArrayCall:
+                    if (e.name == "get" || e.name == "get_copy" ||
+                        e.name == "size" || e.name == "contains_literal")
+                        continue;
+                    reject();
+                    break;
                 case Kind::Call: break;
                 default: reject();
             }
@@ -13677,21 +13696,65 @@ private:
             if (slot == entry->second.end() || !slot->second.target) reject();
             const auto& fn = *slot->second.target;
             if (!seen.insert(&fn).second) continue;
-            if (!fn.result || fn.foreign_import || fn.async_source_i64 || fn.scalar_while ||
-                fn.bounded_actor_churn || !fn.statements.empty() || !fn.early_returns.empty() ||
+            if (fn.returns_void)
+                throw std::runtime_error("void call cannot be used as an int expression at byte "
+                    + std::to_string(e.offset));
+            if ((!fn.result && fn.statements.empty() && fn.early_returns.empty()) ||
+                fn.foreign_import || fn.async_source_i64 || fn.scalar_while ||
+                fn.bounded_actor_churn ||
                 !fn.actor_spawns.empty() || !fn.source_tasks.empty() || !fn.future_pipelines.empty() ||
                 !fn.actor_task_await_name.empty() || !fn.ready_await_actor.empty() ||
                 !fn.done_await_actor.empty() || !fn.ready_future_name.empty() ||
                 !fn.actor_sends.empty() || !fn.actor_stops.empty() || !fn.actor_actions.empty() ||
                 !fn.actor_field_writes.empty() || fn.caught_throw_value || !fn.caught_throw_defers.empty() ||
-                !fn.method_owner.empty() || !fn.return_class.empty()) reject();
-            for (const auto& local : fn.locals) {
+                !fn.return_class.empty()) reject();
+            auto add = [&](const std::unique_ptr<Expression>& expression) {
+                if (expression) pending.push_back(expression.get());
+            };
+            // A val owns scalar storage that can be loaned, but that fact
+            // does not establish mutation. Its initializer must pass this
+            // same proof, and explicit mutable bindings remain excluded.
+            auto immutable_local = [&](const LocalBinding& local) {
                 if (!local.initializer || local.heap_owned || local.native_box_i64 || local.int_array ||
-                    !local.class_name.empty() || local.assignable || local.owner_mutable ||
+                    !local.class_name.empty() || local.assignable ||
                     !local.task_await_name.empty() || !local.future_await_name.empty()) reject();
-                pending.push_back(local.initializer.get());
+                add(local.initializer);
+            };
+            for (const auto& local : fn.locals) immutable_local(local);
+            for (const auto& guard : fn.early_returns) {
+                add(guard.condition);
+                add(guard.lhs);
+                add(guard.rhs);
+                add(guard.result);
             }
-            pending.push_back(fn.result.get());
+            // Pure helper functions may contain ordinary control flow.
+            // Inspect both arms without granting write/defer/loop effects.
+            std::vector<const Statement*> statements;
+            for (const auto& statement : fn.statements) statements.push_back(&statement);
+            while (!statements.empty()) {
+                const auto& statement = *statements.back();
+                statements.pop_back();
+                switch (statement.kind) {
+                    case Statement::Kind::Conditional:
+                        add(statement.condition);
+                        add(statement.condition_lhs);
+                        add(statement.condition_rhs);
+                        for (const auto& child : statement.then_statements) statements.push_back(&child);
+                        for (const auto& child : statement.else_statements) statements.push_back(&child);
+                        break;
+                    case Statement::Kind::Return:
+                    case Statement::Kind::Call:
+                        add(statement.expression);
+                        break;
+                    case Statement::Kind::ScopedLocal:
+                        if (!statement.branch_local) reject();
+                        immutable_local(*statement.branch_local);
+                        break;
+                    default:
+                        reject();
+                }
+            }
+            add(fn.result);
         }
     }
 
