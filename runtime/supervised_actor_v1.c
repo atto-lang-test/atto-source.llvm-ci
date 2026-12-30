@@ -43,6 +43,18 @@ void atto_supervised_reply_end(int32_t index, int64_t reply) {
  * Serial and ordinary actors both use the single-consumer pthread mailbox. */
 int32_t atto_supervised_run(int32_t stages, int32_t serial, int64_t value) {
     if (stages < 1 || stages > 8 || (serial != 0 && serial != 1)) return 1;
+    /* The entire chain is known before the first pthread is started. */
+    const char *limit = getenv("ATTO_WORKERS_MAX_CHILDREN");
+    if (limit) {
+        if (limit[0] < '1' || limit[0] > '8' || limit[1] != 0) {
+            fputs("E_SPAWN_POLICY\n", stderr);
+            return 1;
+        }
+        if (stages > limit[0] - '0') {
+            fputs("E_SPAWN_QUOTA\n", stderr);
+            return 1;
+        }
+    }
     int32_t refs[8];
     for (int32_t i = 0; i < stages; ++i) {
         refs[i] = atto_actor_spawn(i);
