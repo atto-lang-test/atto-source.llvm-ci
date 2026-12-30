@@ -4,9 +4,9 @@ fnc dynamic_shl(int x, int n): int { return x <<< n; }
 fnc dynamic_lshr(int x, int n): int { return x >>> n; }
 fnc dynamic_ashr(int x, int n): int { return x ashr n; }
 fnc dynamic_shift_checks(): int {
-  if dynamic_shl(1, 63) neq (-9223372036854775807 - 1) then return 14; fi
-  if dynamic_lshr(-1, 1) neq 9223372036854775807 then return 15; fi
-  if dynamic_ashr(-64, 3) neq -8 then return 16; fi
+  if dynamic_shl(1, 63) neq (-9223372036854775807 - 1) do return 14; fi
+  if dynamic_lshr(-1, 1) neq 9223372036854775807 do return 15; fi
+  if dynamic_ashr(-64, 3) neq -8 do return 16; fi
   return 0;
 }
 
