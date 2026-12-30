@@ -9,7 +9,7 @@ compiler, clang = sys.argv[1:]
 positive = [
     "if false do return 0; elif true do return 42; else do return 1; fi",
     "if false do return 0; elif false do return 1; else return 42; fi",
-    "if true do return 42; elif (1 / 0) eq 1 do return 2; else do return 3; fi",
+    "if true do return 42; elif divide(0) eq 1 do return 2; else do return 3; fi",
     "if false do elif false do else do fi return 42;",
     "if false do return 1; else do if true then return 42; else return 0; fi fi",
     "if false do return 1; else do\nif true do return 42; else return 0; fi fi",
@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory() as directory:
     root = Path(directory)
     for body in positive + negative:
         source = root / "guest.atto"
-        source.write_text("pub fnc main(): int { " + body + " }")
+        source.write_text("fnc divide(int x): int { return 1 / x; } pub fnc main(): int { " + body + " }")
         result = subprocess.run([compiler, source], capture_output=True, timeout=30)
         if body in negative:
             assert result.returncode != 0 and not result.stdout, (body, result.stderr)
