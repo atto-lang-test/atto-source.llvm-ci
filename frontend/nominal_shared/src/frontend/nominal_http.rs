@@ -340,7 +340,7 @@ impl Checker<'_> {
                 return Err(error("handler.dispatch arity"));
             };
             let before = self.temporary_loans.clone();
-            let mut exchange = self.expression_expected(scope, arg, Some(Ty::HttpExchange))?;
+            let mut exchange = self.argument_value(scope, arg, Ty::HttpExchange, true)?;
             if !matches!(exchange.access, Access::Write | Access::Own) {
                 if matches!(arg, Expr::Name(name) if Self::local(scope, name)?.access == Access::Write)
                 {
@@ -439,6 +439,19 @@ impl Checker<'_> {
             (Ty::HttpExchange, "abort") => (HttpOp::Abort, Ty::Void, &[], true),
             _ => return Err(error(format!("unknown typed HTTP method {name}"))),
         };
+        // A terminal response future retains the exchange right. Creating
+        // it from an exclusive formal would let the borrowed capability
+        // escape the synchronous call; independent Futures remain valid.
+        if matches!(op, HttpOp::Respond | HttpOp::RespondBytes)
+            && receiver.access != Access::Own
+            && !receiver.place.is_some_and(|place| {
+                scope
+                    .values()
+                    .any(|binding| binding.index == place && binding.access == Access::Own)
+            })
+        {
+            return Err(error("terminal response requires an owned HttpExchange"));
+        }
         let values = self.http_args(scope, args, formals)?;
         if write {
             receiver = self.acquire_write(scope, receiver, previous_reads)?;

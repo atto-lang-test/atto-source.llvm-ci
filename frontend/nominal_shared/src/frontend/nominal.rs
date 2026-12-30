@@ -503,6 +503,15 @@ impl Parser {
                 } else {
                     args.push(self.expr(0, depth + 1)?);
                 }
+                let actual = match args.last().expect("parsed argument") {
+                    Expr::NamedArg(_, value) => value.as_ref(),
+                    other => other,
+                };
+                if matches!(actual, Expr::Prefix(op, _) if op == "mut") {
+                    return Err(error(
+                        "E_CALLSITE_MUT_REQUIRES_BORROW: use borrow! for a mutable formal",
+                    ));
+                }
                 if args.len() > MAX_ARGUMENTS {
                     return Err(error("argument limit"));
                 }
@@ -3329,6 +3338,55 @@ impl Checker<'_> {
     fn expect_value(&self, value: TypedValue, expected: Ty, own: bool) -> Result<Value, String> {
         self.coerce(value, expected)?.expect(expected, own)
     }
+    fn argument_value(
+        &mut self,
+        scope: &mut Scope,
+        arg: &Expr,
+        expected: Ty,
+        exclusive: bool,
+    ) -> Result<TypedValue, String> {
+        if exclusive
+            && let Expr::Prefix(op, operand) = arg
+            && op == "borrow!"
+        {
+            let previous_reads = self.temporary_loans.clone();
+            let inner = self.expression_expected(scope, operand, Some(expected))?;
+            return self.acquire_write(scope, inner, &previous_reads);
+        }
+        self.expression_expected(scope, arg, Some(expected))
+    }
+    fn call_argument(
+        &mut self,
+        scope: &mut Scope,
+        arg: &Expr,
+        formal: &Formal,
+    ) -> Result<Value, String> {
+        let previous_reads = self.temporary_loans.clone();
+        let exclusive = formal.loan == Loan::BorrowMut;
+        let mut value = self.argument_value(scope, arg, formal.ty, exclusive)?;
+        if exclusive && value.access != Access::Write {
+            // An incoming writable loan may be forwarded without inventing
+            // a new mutable right for a bare owning value.
+            if matches!(arg, Expr::Name(name) if Self::local(scope, name)?.access == Access::Write)
+            {
+                value = self.acquire_write(scope, value, &previous_reads)?;
+            } else {
+                return Err(error(format!(
+                    "mutable formal {} requires an exclusive borrow!",
+                    formal.name
+                )));
+            }
+        }
+        if formal.loan == Loan::Take {
+            if value.access == Access::Write {
+                return Err(error("cannot consume an exclusive loan"));
+            }
+            if value.access == Access::Read {
+                return Err(error("cannot consume a borrowed value"));
+            }
+        }
+        self.expect_value(value, formal.ty, formal.loan == Loan::Take)
+    }
     fn bind(
         &mut self,
         scope: &mut Scope,
@@ -4023,15 +4081,7 @@ impl Checker<'_> {
                     }
                     let mut values = Vec::new();
                     for (arg, formal) in arguments.iter().zip(&signature.params) {
-                        let value = self.expression_expected(scope, arg, Some(formal.ty))?;
-                        if formal.loan == Loan::BorrowMut && value.access != Access::Write {
-                            return Err(error("constructor mutable formal requires explicit loan"));
-                        }
-                        values.push(self.expect_value(
-                            value,
-                            formal.ty,
-                            formal.loan == Loan::Take,
-                        )?);
+                        values.push(self.call_argument(scope, arg, formal)?);
                     }
                     return Ok(TypedValue::owned(ty, Value::Call(constructor, values)));
                 }
@@ -4742,24 +4792,7 @@ impl Checker<'_> {
                         }
                         let mut arguments = Vec::new();
                         for (arg, formal) in args.iter().zip(&contract.params) {
-                            let before = self.temporary_loans.clone();
-                            let mut value =
-                                self.expression_expected(scope, arg, Some(formal.ty))?;
-                            if formal.loan == Loan::BorrowMut && value.access != Access::Write {
-                                if matches!(arg, Expr::Name(name) if Self::local(scope, name)?.access == Access::Write)
-                                {
-                                    value = self.acquire_write(scope, value, &before)?;
-                                } else {
-                                    return Err(error(
-                                        "mutable interface formal requires exclusive loan",
-                                    ));
-                                }
-                            }
-                            arguments.push(self.expect_value(
-                                value,
-                                formal.ty,
-                                formal.loan == Loan::Take,
-                            )?);
+                            arguments.push(self.call_argument(scope, arg, formal)?);
                         }
                         let mut targets = self
                             .declarations
@@ -5052,6 +5085,23 @@ impl Checker<'_> {
         if signature.suspends && self.state_guard.is_some() {
             return Err(error("suspending helper in state guard"));
         }
+        if signature
+            .params
+            .iter()
+            .any(|formal| formal.loan == Loan::BorrowMut)
+        {
+            // This bounded frontend does not prove exclusive loans remain
+            // pinned and nonescaping throughout a suspending call frame
+            // or a blocking routine's implicit park.
+            if signature.suspends {
+                return Err(error("exclusive call loan cannot cross suspension"));
+            }
+            if signature.routine {
+                return Err(error(
+                    "exclusive call loan requires proof of nonparking routine",
+                ));
+            }
+        }
         if signature.routine && !self.signature.routine {
             return Err(error("fnc cannot call blocking routine"));
         }
@@ -5059,29 +5109,7 @@ impl Checker<'_> {
             return Err(error("call arity mismatch"));
         }
         for (arg, formal) in args.iter().zip(&signature.params[actuals.len()..]) {
-            let previous_reads = self.temporary_loans.clone();
-            let mut value = self.expression_expected(scope, arg, Some(formal.ty))?;
-            if formal.loan == Loan::BorrowMut && value.access != Access::Write {
-                // A proven exclusive incoming loan can be forwarded to a
-                // compatible exclusive formal. A bare owning value cannot
-                // acquire a new mutable loan by this rule.
-                if matches!(arg, Expr::Name(name) if Self::local(scope, name)?.access == Access::Write)
-                {
-                    value = self.acquire_write(scope, value, &previous_reads)?;
-                } else {
-                    return Err(error(format!(
-                        "mutable formal {} requires explicit exclusive argument",
-                        formal.name
-                    )));
-                }
-            }
-            if formal.loan != Loan::BorrowMut
-                && value.access == Access::Write
-                && formal.loan == Loan::Take
-            {
-                return Err(error("cannot consume an exclusive loan"));
-            }
-            actuals.push(self.expect_value(value, formal.ty, formal.loan == Loan::Take)?);
+            actuals.push(self.call_argument(scope, arg, formal)?);
         }
         let ty = signature.result;
         if signature.suspends {
@@ -6048,6 +6076,137 @@ mod library_checks {
         return;
       }
     end"#;
+
+    #[test]
+    fn mutable_formals_resolve_borrow_operator_without_forging_authority() {
+        let declarations = r#"
+          define class Cell as
+            pub let int value = 0;
+          end
+          define interface Writer as
+            pub write(mut Cell target): int;
+          end
+          define class SetWriter implements Writer as
+            pub write(mut Cell target): int {
+              set target.value <- 42;
+              return target.value;
+            }
+          end
+          define class CtorProbe as
+            pub val int snapshot;
+            pub constructor(mut Cell target) {
+              self.snapshot = target.value;
+            }
+          end
+          fnc change(mut Cell target): void {
+            set target.value <- 42;
+            return;
+          }
+          fnc inspect(borrow! Cell target): int { return target.value; }
+          fnc conflict(mut Cell target, borrow! Cell other): int {
+            return target.value + other.value;
+          }
+          fnc reverse(borrow! Cell other, mut Cell target): int {
+            return target.value + other.value;
+          }
+        "#;
+        let main = |body: &str| format!("{declarations} pub fnc main(): int {{ {body} }}");
+        let positive = main(
+            r#"
+          val cell = new Cell();
+          change(borrow! cell);
+          val writer = new SetWriter();
+          writer.write(borrow! cell);
+          val Writer interface_writer = new SetWriter();
+          interface_writer.write(borrow! cell);
+          val probe = new CtorProbe(borrow! cell);
+          val independent = new Cell();
+          conflict(borrow! cell, borrow! independent);
+          return inspect(borrow! cell);
+        "#,
+        );
+        assert!(check(&positive, &[]).is_ok(), "{:?}", check(&positive, &[]));
+        let legacy = main("val cell = new Cell(); change(borrow! mut cell); return cell.value;");
+        assert!(check(&legacy, &[]).is_ok(), "{:?}", check(&legacy, &[]));
+        for body in [
+            "val cell = new Cell(); change(mut cell); return cell.value;",
+            "val cell = new Cell(); conflict(mut cell, borrow! cell); return 0;",
+        ] {
+            let diagnostic = check(&main(body), &[]).unwrap_err();
+            assert!(
+                diagnostic.contains("E_CALLSITE_MUT_REQUIRES_BORROW"),
+                "{diagnostic}"
+            );
+        }
+        for body in [
+            "val cell = new Cell(); change(cell); return cell.value;",
+            "val cell = new Cell(); val view = borrow! cell; change(borrow! view); return 0;",
+            "val cell = new Cell(); conflict(borrow! cell, borrow! cell); return 0;",
+            "val cell = new Cell(); reverse(borrow! cell, borrow! cell); return 0;",
+            "val cell = new Cell(); val view = borrow! cell; val Writer writer = new SetWriter(); writer.write(borrow! cell); return 0;",
+            "val cell = new Cell(); val view = borrow! cell; val probe = new CtorProbe(borrow! cell); return 0;",
+        ] {
+            assert!(check(&main(body), &[]).is_err(), "{body}");
+        }
+        let escape = format!(
+            "{declarations} fnc escape(mut Cell target): Cell {{ return target; }} pub fnc main(): int {{ return 0; }}"
+        );
+        assert!(check(&escape, &[]).is_err());
+        let suspend = format!(
+            "{declarations} susp fnc park(mut Cell target): int {{ await process.sleep_async(1); return target.value; }} pub susp fnc main(): int {{ val cell = new Cell(); return await park(borrow! cell); }}"
+        );
+        let diagnostic = check(&suspend, &[]).unwrap_err();
+        assert!(
+            diagnostic.contains("exclusive call loan cannot cross suspension"),
+            "{diagnostic}"
+        );
+        let future = r#"
+          fnc response(mut HttpExchange exchange): Future<void> {
+            return exchange.respond(200, "text/plain", "ok");
+          }
+          define actor Echo as
+            susp receive(ActorMail<String> mail): void {
+              val exchange = http.claim(mail.value);
+              await response(borrow! exchange);
+              return;
+            }
+          end
+        "#;
+        let diagnostic = check(future, &[]).unwrap_err();
+        assert!(
+            diagnostic.contains("terminal response requires an owned HttpExchange"),
+            "{diagnostic}"
+        );
+        let independent_future = format!(
+            r#"{declarations}
+              fnc response(mut Cell target, take! HttpExchange mut exchange): Future<void> {{
+                set target.value <- 42;
+                return exchange.respond(200, "text/plain", "ok");
+              }}
+              define actor Echo as
+                susp receive(ActorMail<String> mail): void {{
+                  val exchange = http.claim(mail.value);
+                  val cell = new Cell();
+                  await response(borrow! cell, take! exchange);
+                  return;
+                }}
+              end
+            "#,
+        );
+        assert!(
+            check(&independent_future, &[]).is_ok(),
+            "{:?}",
+            check(&independent_future, &[])
+        );
+        let routine = format!(
+            "{declarations} routine log_value(mut Cell target): void {{ stdio.println(target.value); return; }} pub routine main(): int {{ val cell = new Cell(); log_value(borrow! cell); return 0; }}"
+        );
+        let diagnostic = check(&routine, &[]).unwrap_err();
+        assert!(
+            diagnostic.contains("exclusive call loan requires proof of nonparking routine"),
+            "{diagnostic}"
+        );
+    }
 
     #[test]
     fn explicit_use_namespace_retains_the_file_namespace() {
