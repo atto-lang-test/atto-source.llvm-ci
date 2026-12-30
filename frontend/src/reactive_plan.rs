@@ -12,6 +12,9 @@ pub fn uses_signals(tokens: &[lexer::Token]) -> bool {
 
 type R<T> = Result<T, &'static str>;
 struct Parser {
+    // Strings in this closed profile can only originate at literal sites.
+    // Equal decoded literals share a slot, never exposed as an integer.
+    strings: BTreeMap<String, i64>,
     tokens: std::vec::IntoIter<lexer::Tok>,
 }
 fn id(s: &str) -> lexer::Tok {
@@ -55,12 +58,19 @@ impl Parser {
         }
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Payload {
+    Int,
+    Bool,
+    Text,
+}
+
 #[derive(Clone, Copy)]
 struct Binding {
     slot: usize,
     read: bool,
     write: bool,
-    boolean: bool,
+    payload: Payload,
 }
 
 #[derive(Clone, Copy)]
@@ -80,19 +90,37 @@ pub enum Op {
 }
 
 impl Parser {
-    fn literal(&mut self, boolean: bool) -> R<i64> {
-        if !boolean {
-            return self.number();
-        }
-        match self.next()? {
-            Ident(v) if v == "true" => Ok(1),
-            Ident(v) if v == "false" => Ok(0),
-            _ => Err("expected bool"),
+    fn payload(&mut self) -> R<Payload> {
+        self.take(&[Lt])?;
+        let kind = match self.next()? {
+            Ident(t) if t == "int" => Payload::Int,
+            Ident(t) if t == "bool" => Payload::Bool,
+            Ident(t) if t == "string" => Payload::Text,
+            _ => return Err("unsupported signal payload"),
+        };
+        self.take(&[Gt])?;
+        Ok(kind)
+    }
+    fn literal(&mut self, payload: Payload) -> R<i64> {
+        match payload {
+            Payload::Int => self.number(),
+            Payload::Bool => match self.next()? {
+                Ident(v) if v == "true" => Ok(1),
+                Ident(v) if v == "false" => Ok(0),
+                _ => Err("expected bool"),
+            },
+            Payload::Text => match self.next()? {
+                Str(v) if v.len() <= lexer::MAX_STRING_BYTES => {
+                    let slot = self.strings.len() as i64;
+                    Ok(*self.strings.entry(v).or_insert(slot))
+                }
+                _ => Err("expected bounded string literal"),
+            },
         }
     }
-    fn read_slot(&mut self, names: &BTreeMap<String, Binding>, boolean: bool) -> R<usize> {
+    fn read_slot(&mut self, names: &BTreeMap<String, Binding>, payload: Payload) -> R<usize> {
         let b = names.get(&self.name()?).ok_or("unknown input")?;
-        if !b.read || b.boolean != boolean {
+        if !b.read || b.payload != payload {
             return Err("invalid read or input type");
         }
         self.take(&[Dot, id("get"), LParen, RParen])?;
@@ -260,12 +288,12 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
     if tokens.len() > 2048 {
         return Err("token limit");
     }
-    // The shared lexer strips separators. Check only actual integer spans,
+    // Check numeric separators and the shared string escape subset at token spans,
     // using its one-based Unicode scalar positions and CRLF convention.
     let mut chars = normalized.chars().peekable();
     let (mut line, mut col) = (1, 1);
     for t in &tokens {
-        if !matches!(t.tok, Int(_)) {
+        if !matches!(t.tok, Int(_) | Str(_)) {
             continue;
         }
         while (line, col) < (t.pos.line, t.pos.col) {
@@ -275,6 +303,24 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
             } else {
                 col += 1;
             }
+        }
+        if matches!(t.tok, Str(_)) {
+            let quote = chars.next().ok_or("invalid string position")?;
+            col += 1;
+            loop {
+                let ch = chars.next().ok_or("unterminated string")?;
+                col += 1;
+                if ch == quote {
+                    break;
+                }
+                if ch == '\\' {
+                    if !matches!(chars.next(), Some('n' | 'r' | 't' | '\\' | '"' | '\'')) {
+                        return Err("unsupported reactive string escape");
+                    }
+                    col += 1;
+                }
+            }
+            continue;
         }
         let mut length = 0;
         let mut separator = false;
@@ -295,6 +341,7 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
         }
     }
     let mut p = Parser {
+        strings: BTreeMap::new(),
         tokens: tokens
             .into_iter()
             .map(|t| t.tok)
@@ -349,7 +396,7 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
         }
         if first == id("return") {
             let b = names.get(&p.name()?).ok_or("unknown result")?;
-            if !b.read || b.boolean || !pending.is_empty() {
+            if !b.read || b.payload != Payload::Int || !pending.is_empty() {
                 return Err("unreadable result or unobserved computed");
             }
             p.take(&[Dot, id("get"), LParen, RParen, Semi, RBrace, Eof])?;
@@ -363,50 +410,56 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
             if slot >= 64 || names.contains_key(&key) {
                 return Err("duplicate or excessive locals");
             }
+            let annotation = if p.tokens.as_slice().first() == Some(&Colon) {
+                p.take(&[Colon])?;
+                let kind = p.next()?;
+                let payload = if kind == id("Effect") {
+                    None
+                } else {
+                    Some(p.payload()?)
+                };
+                Some((kind, payload))
+            } else {
+                None
+            };
             p.take(&[Assign])?;
             let mut b = Binding {
                 slot,
                 read: false,
                 write: false,
-                boolean: false,
+                payload: Payload::Int,
             };
             match p.next()? {
                 Ident(s) if s == "Signal" => {
-                    p.take(&[Lt])?;
-                    b.boolean = match p.next()? {
-                        Ident(t) if t == "int" => false,
-                        Ident(t) if t == "bool" => true,
-                        _ => return Err("unsupported signal type"),
-                    };
-                    p.take(&[Gt, LParen])?;
-                    schedule.ops.push(Op::Cell(slot, p.literal(b.boolean)?));
+                    b.payload = p.payload()?;
+                    p.take(&[LParen])?;
+                    schedule.ops.push(Op::Cell(slot, p.literal(b.payload)?));
                     b.read = true;
                     b.write = true;
                 }
                 Ident(s) if s == "Computed" && sinks.is_empty() => {
-                    p.take(&[Lt])?;
-                    b.boolean = match p.next()? {
-                        Ident(t) if t == "int" => false,
-                        Ident(t) if t == "bool" => true,
-                        _ => return Err("unsupported computed type"),
-                    };
-                    p.take(&[Gt, LParen, Pipe, Pipe, Arrow])?;
-                    if b.boolean {
-                        let source = p.read_slot(&names, false)?;
-                        if derived.contains(&source) {
-                            return Err("predicate requires integer signal");
+                    b.payload = p.payload()?;
+                    p.take(&[LParen, Pipe, Pipe, Arrow])?;
+                    if b.payload == Payload::Text {
+                        return Err("unsupported computed string");
+                    }
+                    if b.payload == Payload::Bool {
+                        let input = names.get(&p.name()?).ok_or("unknown predicate input")?;
+                        let source = input.slot;
+                        if !input.read || derived.contains(&source) {
+                            return Err("predicate requires readable signal");
                         }
-                        p.take(&[id("eq")])?;
-                        let literal = p.number()?;
+                        p.take(&[Dot, id("get"), LParen, RParen, id("eq")])?;
+                        let literal = p.literal(input.payload)?;
                         inputs.insert(source);
                         schedule.define(slot, Op::Equal(slot, source, literal));
                     } else if p.tokens.as_slice().first() == Some(&LBrace) {
                         p.take(&[LBrace, id("if")])?;
-                        let flag = p.read_slot(&names, true)?;
+                        let flag = p.read_slot(&names, Payload::Bool)?;
                         p.take(&[id("then"), id("return")])?;
-                        let a = p.read_slot(&names, false)?;
+                        let a = p.read_slot(&names, Payload::Int)?;
                         p.take(&[Semi, id("fi"), id("return")])?;
-                        let b = p.read_slot(&names, false)?;
+                        let b = p.read_slot(&names, Payload::Int)?;
                         p.take(&[Semi, RBrace])?;
                         for input in [flag, a, b] {
                             pending.remove(&input);
@@ -414,11 +467,11 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
                         inputs.extend([flag, a, b]);
                         schedule.define(slot, Op::Choose(slot, flag, a, b));
                     } else {
-                        let input = p.read_slot(&names, false)?;
+                        let input = p.read_slot(&names, Payload::Int)?;
                         match p.next()? {
                             Star => schedule.define(slot, Op::Product(slot, input, p.number()?)),
                             Plus => {
-                                let other = p.read_slot(&names, false)?;
+                                let other = p.read_slot(&names, Payload::Int)?;
                                 inputs.insert(other);
                                 pending.remove(&other);
                                 schedule.define(slot, Op::Sum(slot, input, other));
@@ -439,8 +492,7 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
                     let src = names.get(&p.name()?).ok_or("unknown computation")?;
 
                     if !sink.write
-                        || sink.boolean
-                        || src.boolean
+                        || sink.payload != src.payload
                         || inputs.contains(&sink.slot)
                         || !derived.contains(&src.slot)
                         || !sinks.insert(sink.slot)
@@ -470,6 +522,23 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
                 _ => return Err("invalid constructor"),
             }
             p.take(&[RParen, Semi])?;
+            if let Some((kind, payload)) = annotation {
+                let actual = if handles.contains_key(&slot) {
+                    (id("Effect"), None)
+                } else {
+                    let name = match (b.read, b.write) {
+                        (true, true) => "Signal",
+                        (true, false) if derived.contains(&b.slot) => "Computed",
+                        (true, false) => "ReadSignal",
+                        (false, true) => "WriteSignal",
+                        _ => return Err("invalid binding"),
+                    };
+                    (id(name), Some(b.payload))
+                };
+                if (kind, payload) != actual {
+                    return Err("reactive capability or payload mismatch");
+                }
+            }
             names.insert(key, b);
         } else if let Ident(key) = first {
             if !pending.is_empty() {
@@ -490,7 +559,7 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
                     p.take(&[LParen])?;
                     "assign"
                 }
-                Ident(m) if m == "update" && b.read && !b.boolean => {
+                Ident(m) if m == "update" && b.read && b.payload == Payload::Int => {
                     p.take(&[LParen, Pipe])?;
                     let arg = p.name()?;
                     p.take(&[Pipe, Arrow, id(&arg), Plus])?;
@@ -498,7 +567,7 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
                 }
                 _ => return Err("unsupported mutation"),
             };
-            let v = p.literal(b.boolean)?;
+            let v = p.literal(b.payload)?;
             p.take(&[RParen, Semi])?;
             schedule.ops.push(if op == "assign" {
                 Op::Assign(b.slot, v)
