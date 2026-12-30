@@ -979,6 +979,7 @@ std::unique_ptr<Expression> clone_native_expression(const Expression& source) {
     auto result = make_expression(source.kind, source.offset);
     result->integer = source.integer;
     result->boolean = source.boolean;
+    result->identity_comparison = source.identity_comparison;
     result->resolved_type = source.resolved_type;
     result->cast_target = source.cast_target;
     result->resolved_class = source.resolved_class;
@@ -3704,6 +3705,12 @@ private:
     bool is_sum_name(const std::string& name) const {
         return name.rfind("Option<", 0) == 0 || name.rfind("Result<", 0) == 0;
     }
+    static bool is_shared_name(const std::string& name) {
+        return name.rfind("Shared<", 0) == 0;
+    }
+    static std::string shared_payload(const std::string& name) {
+        return name.substr(7, name.size() - 8);
+    }
     static bool sum_variant(std::string_view name) { return name == "Some" || name == "None" || name == "Ok" || name == "Err"; }
 
     bool at_type_only_introducer() const {
@@ -5319,8 +5326,10 @@ private:
                 else if (accept("const")) literal_const = field.final_field = true;
                 else field.final_field = val_alias = accept("val");
             }
+            const auto mut_offset = token_.offset;
             const bool explicit_mut = accept("mut");
-            if (val_alias && explicit_mut) fail("duplicate mut class field qualifier");
+            if (val_alias && explicit_mut)
+                std::fprintf(stderr, "warning[redundant_mut] byte=%zu: 'val' already implies mutable contents\n", mut_offset);
             // A bare type-first class field is VAL: one fixed slot and a
             // mutable referent. LET, CONST and FINAL retain distinct meanings.
             const bool implicit_val = !legacy_let && !literal_const &&
@@ -5366,6 +5375,17 @@ private:
                 require(")");
                 class_field_terminator(initializer_end);
             } else {
+                if (token_.text == "Shared" && peek_next().text == "<") {
+                    if (!field.final_field || literal_const || explicit_mut)
+                        fail("native Shared<T> field requires a fixed readonly slot");
+                    field.shared_class = shared_payload(type_identifier());
+                    field.mutable_referent = false;
+                    field.name = identifier();
+                    if (!seen.insert(field.name).second)
+                        fail("duplicate class field '" + field.name + "'");
+                    require(";"); field.constructor_argument = true;
+                    result.fields.push_back(std::move(field)); continue;
+                }
                 if (token_.text == "Array") fail("native Array<int> field requires mut referent capability");
                 if (token_.text != "Option" && token_.text != "Result" && token_.text != "int" && token_.text != "bool" && token_.text != "String" && token_.text != "string") {
                     if (!field.final_field || literal_const) fail("expected val or final for native nested class field");
@@ -6619,6 +6639,11 @@ private:
                         [&](const GenericParameter& p) { return p.name == type; });
                     if (generic) parameter.generic_type = type;
                     else if (is_sum_name(type)) parameter.sum_type = type;
+                    else if (is_shared_name(type)) {
+                        if (parameter.mode == Parameter::Mode::BorrowMut)
+                            fail("native Shared<T> does not permit mutable borrowing");
+                        parameter.shared_class = shared_payload(type);
+                    }
                     else parameter.class_name = type;
                 }
                 if (token_.text == "?")
@@ -6674,6 +6699,8 @@ private:
                 const bool generic = std::any_of(value.generic_parameters.begin(),
                     value.generic_parameters.end(),
                     [&](const GenericParameter& p) { return p.name == type; });
+                if (is_shared_name(type))
+                    fail("native Shared<T> return ABI is not implemented");
                 if (is_sum_name(type)) value.return_sum = type;
                 else if (!generic) value.return_class = type;
                 value.return_type = ScalarType::I64;
@@ -7326,6 +7353,14 @@ private:
                 } else require("int");
                 require(">"); require("("); require(")");
                 binding.int_array = binding.owner_mutable = true;
+            } else if ((token_.text == "val" || token_.text == "const") &&
+                    peek_next().text == "Shared") {
+                advance();
+                const auto type = type_identifier();
+                if (!is_shared_name(type)) fail("expected Shared<T> local type");
+                binding.shared_class = shared_payload(type);
+                binding.name = identifier();
+                require("="); binding.initializer = expression();
             } else if (token_.text == "val" && [&] {
                     // An inferred owned Array<String> is admitted only
                     // for String.split_literal(String); the result has a
@@ -7761,6 +7796,11 @@ private:
             else if (type_only_nominals_.count(type))
                 fail("TYPE_ALIAS_KIND_MISMATCH: trait/interface cannot be a scalar branch local");
             else if (is_sum_name(type)) local->sum_type = type;
+            else if (is_shared_name(type)) {
+                if (mutable_slot) fail("native Shared<T> requires a fixed local slot");
+                local->shared_class = shared_payload(type);
+                local->owner_mutable = false;
+            }
             else {
                 if (mutable_slot && (!ordered_root || !explicit_mutable ||
                         value.name != "main" || !value.parameters.empty() ||
@@ -11339,14 +11379,16 @@ private:
 
     std::unique_ptr<Expression> equality() {
         auto left = comparison();
-        while (token_.text == "==" || token_.text == "eq" ||
+        while (token_.text == "==" || token_.text == "eq" || token_.text == "is" ||
                 token_.text == "!=" || token_.text == "neq" ||
                 token_.text == "!eq") {
             const auto offset = token_.offset;
-            const bool equal = token_.text == "==" || token_.text == "eq";
+            const bool identity = token_.text == "is";
+            const bool equal = identity || token_.text == "==" || token_.text == "eq";
             advance();
             auto expr = make_expression(
                 equal ? Expression::Kind::Equal : Expression::Kind::NotEqual, offset);
+            expr->identity_comparison = identity;
             expr->left = std::move(left);
             expr->right = comparison();
             left = std::move(expr);
@@ -13620,6 +13662,12 @@ private:
         if (token_.text == "any" || token_.text == "unknown")
             fail("native opaque any/unknown unsupported: dynamic tag, ownership and capability-safe lowering required");
         auto name = identifier();
+        if (name == "Shared" && accept("<")) {
+            auto payload = identifier();
+            if (module_names_.count(payload) && accept(".")) payload += "." + identifier();
+            require(">");
+            return "Shared<" + payload + ">";
+        }
         if ((name == "Option" || name == "Result") && accept("<")) {
             NativeSumType type; type.kind = name == "Option" ? NativeSumType::Kind::Option : NativeSumType::Kind::Result;
             auto payload = [&]() -> ScalarType {
@@ -15246,6 +15294,10 @@ private:
                             const auto* field = constructor_field(*cls, i);
                             if (field && field->int_array && arg->kind == Expression::Kind::Take &&
                                     arg->left && arg->left->kind == Expression::Kind::Variable) {
+                                validate_expression(*arg, params, functions);
+                                continue;
+                            }
+                            if (field && !field->shared_class.empty()) {
                                 validate_expression(*arg, params, functions);
                                 continue;
                             }

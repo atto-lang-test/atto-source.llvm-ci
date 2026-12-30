@@ -66,6 +66,8 @@ struct Expression {
     // Source-only unresolved name-bearing argument. Pair-aware binding must
     // prove the effective key/type before any native scalar emission.
     bool named_pun = false;
+    // Source identity comparison, checked independently of value equality.
+    bool identity_comparison = false;
     mutable ScalarType resolved_type = ScalarType::I64;
     ScalarType cast_target = ScalarType::I64; // checked, identity-only native scalar cast
     mutable std::string resolved_class;
@@ -113,7 +115,7 @@ struct Expression {
 inline std::optional<ScalarType> closed_recur_operand(
         const Expression& e, const std::vector<std::string>& scope, unsigned depth = 0) {
     using K = Expression::Kind;
-    if (depth > 32 || e.native_box_read || e.named_pun || !e.resolved_class.empty() ||
+    if (depth > 32 || e.native_box_read || e.named_pun || e.identity_comparison || !e.resolved_class.empty() ||
         !e.sum_type.empty() || !e.arguments.empty() || !e.argument_names.empty() ||
         !e.type_arguments.empty() || e.type_arguments_present || e.trap_origin ||
         e.pipeline_stage || e.condition || e.condition_lhs || e.condition_rhs ||
@@ -210,6 +212,7 @@ struct Parameter {
     enum class Passing { Automatic, Direct };
     Passing passing = Passing::Automatic;
     bool rebindable = false;
+    std::string shared_class; // frozen nominal payload, opaque handle ABI
 };
 
 // Immutable, lexical i64 slot with initializer-before-publication semantics.
@@ -244,6 +247,7 @@ struct LocalBinding {
     std::string future_await_name;
     bool assignable = false; // mutable lexical slot, distinct from referent capability
     bool explicit_factory_take = false; // direct owned class result, not a place move or record view loan
+    std::string shared_class;
 };
 
 struct ClassField {
@@ -260,6 +264,7 @@ struct ClassField {
     ScalarType array_element_type = ScalarType::I64;
     std::string array_record_class;
     std::string sum_type;
+    std::string shared_class;
 };
 
 struct ClassMethod {

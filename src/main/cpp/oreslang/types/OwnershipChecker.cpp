@@ -971,6 +971,10 @@ void validate_i64_ownership(Program& program) {
                             reject(*arg, "nested constructor requires a live unique complete class owner");
                         owner.moved = true; continue;
                     }
+                    if (field && !field->shared_class.empty()) {
+                        check_value(*arg, locals, functions);
+                        continue;
+                    }
                     if (!field || !field->int_array) { validate_scalar(*arg); continue; }
                     const Expression* source = arg.get();
                     if (source->kind == Expression::Kind::Take && source->left) source = source->left.get();

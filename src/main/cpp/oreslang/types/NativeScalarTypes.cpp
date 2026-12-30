@@ -8,7 +8,7 @@
 
 namespace oreslang {
 namespace {
-enum class Kind { Int, Bool, String, Class, Array, Sum, Void, NativeBoxI64 };
+enum class Kind { Int, Bool, String, Class, Shared, Array, Sum, Void, NativeBoxI64 };
 struct Type {
     Kind kind = Kind::Int;
     std::string name;
@@ -18,6 +18,7 @@ using Locals = std::unordered_map<std::string, Type>;
 Type scalar(bool boolean) { return {boolean ? Kind::Bool : Kind::Int, {}}; }
 Type scalar(ScalarType type) { return {type == ScalarType::String ? Kind::String : type == ScalarType::Bool ? Kind::Bool : Kind::Int, {}}; }
 Type declared_field_type(const ClassField& field) {
+    if (!field.shared_class.empty()) return {Kind::Shared, field.shared_class};
     if (!field.sum_type.empty()) return {Kind::Sum, field.sum_type};
     if (!field.class_name.empty()) return {Kind::Class, field.class_name};
     if (!field.int_array) return scalar(field.scalar_type);
@@ -30,6 +31,7 @@ Type constructor_parameter_type(const ClassDecl& cls, std::size_t index) {
         ? ScalarType::I64 : cls.constructor_parameter_types.at(index));
 }
 Type parameter_type(const Parameter& p) {
+    if (!p.shared_class.empty()) return {Kind::Shared, p.shared_class};
     if (!p.sum_type.empty()) return {Kind::Sum, p.sum_type};
     return p.class_name.empty() ? scalar(p.scalar_type) : Type{Kind::Class, p.class_name};
 }
@@ -44,6 +46,7 @@ Type local_type(const LocalBinding& local) {
             throw std::runtime_error("malformed affine Box<int> local");
         return {Kind::NativeBoxI64, {}};
     }
+    if (!local.shared_class.empty()) return {Kind::Shared, local.shared_class};
     if (!local.sum_type.empty()) return {Kind::Sum, local.sum_type};
     if (local.int_array && local.array_element_type != ScalarType::I64 &&
             local.array_element_type != ScalarType::String)
@@ -54,6 +57,17 @@ Type local_type(const LocalBinding& local) {
 }
 [[noreturn]] void fail(std::size_t offset, const std::string& detail) {
     throw std::runtime_error("native scalar type mismatch: " + detail + " at byte " + std::to_string(offset));
+}
+bool owns_shared_result(const Expression& expression) {
+    using E = Expression::Kind;
+    if (expression.kind == E::Conditional)
+        return owns_shared_result(*expression.when_true) &&
+               owns_shared_result(*expression.when_false);
+    return expression.kind == E::Share || expression.kind == E::Take;
+}
+void require_shared_owner(const Expression& expression, Type target) {
+    if (target.kind == Kind::Shared && !owns_shared_result(expression))
+        fail(expression.offset, "Shared<T> owner requires explicit share! or take!");
 }
 void require(Type actual, Type expected, std::size_t offset, const std::string& detail) {
     if (!(actual == expected)) fail(offset, detail);
@@ -73,6 +87,16 @@ void validate_native_scalar_types(const Program& program) {
         for (const auto& leaf : layouts.at(name).leaves)
             if (!leaf.field->final_field || leaf.field->int_array) fail(0, "record collections require immutable scalar/String fields");
         return *classes.at(name);
+    };
+    // This bounded profile keeps immutable handles inside the root record
+    // region. It admits fresh flat frozen values and aliases only; writable
+    // objects and transfer to actor roots need independent ownership lowering.
+    auto frozen_shared_payload = [&](const std::string& name, std::size_t offset) {
+        if (!classes.count(name)) fail(offset, "unknown Shared<T> payload '" + name + "'");
+        for (const auto& field : classes.at(name)->fields)
+            if (!field.final_field || field.mutable_referent || field.int_array ||
+                    !field.class_name.empty() || !field.shared_class.empty())
+                fail(offset, "native Shared<T> requires a flat deeply frozen class");
     };
     for (const auto& fn : program.functions)
         functions.emplace(native_function_slot(fn.name, fn.parameters.size()), &fn);
@@ -130,6 +154,11 @@ void validate_native_scalar_types(const Program& program) {
                     require(argument, scalar(ScalarType::String), e.offset, "stdio requires string, int or bool");
                     e.resolved_type = ScalarType::String;
                 }
+                for (const auto& argument : e.arguments) {
+                    const auto type = expression(*argument, locals);
+                    if (type.kind != Kind::Int && type.kind != Kind::Bool && type.kind != Kind::String)
+                        fail(argument->offset, "stdio requires string, int or bool");
+                }
                 return {Kind::Void, {}};
             }
             case E::Variable: {
@@ -145,7 +174,27 @@ void validate_native_scalar_types(const Program& program) {
                 return it->second;
             }
             case E::Field: return field_type(expression(*e.left, locals), e.name, e.offset);
-            case E::Copy: case E::Take: case E::Share: case E::Borrow: case E::BorrowMut:
+            case E::Share: {
+                const auto operand = expression(*e.left, locals);
+                if (operand.kind == Kind::Shared) return operand;
+                if (operand.kind != Kind::Class) return operand; // existing scalar sharing
+                if (e.left->kind != E::RecordConstruct)
+                    fail(e.offset, "native sharing of an existing unique owner requires move/freeze lowering");
+                frozen_shared_payload(operand.name, e.offset);
+                return {Kind::Shared, operand.name};
+            }
+            case E::BorrowMut: {
+                const auto operand = expression(*e.left, locals);
+                if (operand.kind == Kind::Shared) fail(e.offset, "Shared<T> cannot be mutably borrowed");
+                return operand;
+            }
+            case E::Copy: {
+                const auto operand = expression(*e.left, locals);
+                if (operand.kind == Kind::Shared)
+                    fail(e.offset, "Shared<T> aliases require share!, not copy!");
+                return operand;
+            }
+            case E::Take: case E::Borrow:
                 return expression(*e.left, locals);
             case E::DeepCopy: {
                 const auto operand = expression(*e.left, locals);
@@ -183,6 +232,11 @@ void validate_native_scalar_types(const Program& program) {
             }
             case E::Equal: case E::NotEqual: {
                 auto left = expression(*e.left, locals), right = expression(*e.right, locals);
+                if (e.identity_comparison) {
+                    if (e.kind != E::Equal || left.kind != Kind::Shared || !(left == right))
+                        fail(e.offset, "identity comparison requires matching Shared<T> types");
+                    return scalar(true);
+                }
                 if (!(left == right) || (left.kind != Kind::Int && left.kind != Kind::Bool && left.kind != Kind::String)) fail(e.offset, "equality operand types");
                 return scalar(true);
             }
@@ -288,8 +342,11 @@ void validate_native_scalar_types(const Program& program) {
                     if (field.int_array && !field.constructor_argument)
                         fail(e.offset, "owning return constructor requires explicit array arguments");
                 if (e.arguments.size() != cls.constructor_parameters.size()) fail(e.offset, "record constructor argument arity mismatch");
-                for (std::size_t i = 0; i < e.arguments.size(); ++i)
-                    require(expression(*e.arguments[i], locals), constructor_parameter_type(cls, i), e.offset, "record constructor argument type mismatch");
+                for (std::size_t i = 0; i < e.arguments.size(); ++i) {
+                    const auto expected = constructor_parameter_type(cls, i);
+                    require(expression(*e.arguments[i], locals), expected, e.offset, "record constructor argument type mismatch");
+                    require_shared_owner(*e.arguments[i], expected);
+                }
                 return {Kind::Class, cls.name};
             }
             case E::Call: {
@@ -301,8 +358,12 @@ void validate_native_scalar_types(const Program& program) {
                         slot = 0;
                         while (slot < fn.parameters.size() && fn.parameters[slot].name != e.argument_names[i]) ++slot;
                     }
-                    require(expression(*e.arguments[i], locals), parameter_type(fn.parameters.at(slot)),
+                    const auto& formal = fn.parameters.at(slot);
+                    const auto expected = parameter_type(formal);
+                    require(expression(*e.arguments[i], locals), expected,
                             e.arguments[i]->offset, "argument bool/int/nominal type differs from parameter");
+                    if (formal.mode == Parameter::Mode::Value)
+                        require_shared_owner(*e.arguments[i], expected);
                 }
                 return result_type(fn);
             }
@@ -328,8 +389,14 @@ void validate_native_scalar_types(const Program& program) {
     // Constructor slots currently have explicit int types. Bool literals can
     // initialize bool fields; integer bit patterns cannot become boolean storage.
     for (const auto& cls : program.classes) {
-        for (const auto& field : cls.fields)
+        for (const auto& field : cls.fields) {
             if (!field.array_record_class.empty()) (void)immutable_record(field.array_record_class);
+            if (!field.shared_class.empty()) {
+                frozen_shared_payload(field.shared_class, 0);
+                if (!field.final_field || field.mutable_referent)
+                    fail(0, "Shared<T> field must be fixed and readonly");
+            }
+        }
         Locals parameters;
         if (!cls.constructor_parameter_types.empty() && cls.constructor_parameter_types.size() != cls.constructor_parameters.size())
             throw std::runtime_error("native constructor type/parameter arity mismatch");
@@ -343,8 +410,20 @@ void validate_native_scalar_types(const Program& program) {
     std::function<void(const Function&, Locals)> function;
     function = [&](const Function& fn, Locals locals) {
         if (!fn.return_class.empty() && !owned_result(fn.return_class)) (void)immutable_record(fn.return_class);
-        for (const auto& parameter : fn.parameters) locals.emplace(parameter.name, parameter_type(parameter));
+        for (const auto& parameter : fn.parameters) {
+            if (!parameter.shared_class.empty()) {
+                frozen_shared_payload(parameter.shared_class, fn.offset);
+                if (parameter.mode == Parameter::Mode::BorrowMut)
+                    fail(fn.offset, "Shared<T> cannot be mutably borrowed");
+            }
+            locals.emplace(parameter.name, parameter_type(parameter));
+        }
         for (const auto& binding : fn.locals) {
+            if (!binding.shared_class.empty()) {
+                frozen_shared_payload(binding.shared_class, binding.offset);
+                if (binding.assignable || binding.owner_mutable)
+                    fail(binding.offset, "native Shared<T> requires a fixed readonly local");
+            }
             if (binding.record_view) {
                 if (owned_result(binding.class_name)) {
                     std::function<bool(const Expression&)> owning_call_tree = [&](const Expression& e) {
@@ -363,11 +442,14 @@ void validate_native_scalar_types(const Program& program) {
                         ? scalar(false)
                         : discarded_effect ? Type{Kind::Void, {}} : local_type(binding),
                         binding.offset, "local initializer type");
+                require_shared_owner(*binding.initializer, local_type(binding));
             }
             for (std::size_t i = 0; i < binding.constructor_arguments.size(); ++i) {
                 const auto& cls = *classes.at(binding.class_name);
                 const auto& arg = binding.constructor_arguments[i];
-                require(expression(*arg, locals), constructor_parameter_type(cls, i), arg->offset, "constructor parameter type mismatch");
+                const auto expected = constructor_parameter_type(cls, i);
+                require(expression(*arg, locals), expected, arg->offset, "constructor parameter type mismatch");
+                require_shared_owner(*arg, expected);
             }
             locals.emplace(binding.name, local_type(binding));
         }
@@ -405,6 +487,11 @@ void validate_native_scalar_types(const Program& program) {
                     statements(item.then_statements, body);
                 } else if (item.kind == Statement::Kind::ScopedLocal) {
                     const auto& binding = *item.branch_local;
+                    if (!binding.shared_class.empty()) {
+                        frozen_shared_payload(binding.shared_class, binding.offset);
+                        if (binding.assignable || binding.owner_mutable)
+                            fail(binding.offset, "native Shared<T> requires a fixed readonly local");
+                    }
                     if (binding.explicit_factory_take) {
                         const bool root = std::any_of(fn.statements.begin(), fn.statements.end(),
                             [&](const Statement& statement) { return &statement == &item; });
@@ -424,7 +511,11 @@ void validate_native_scalar_types(const Program& program) {
                         } else (void)immutable_record(binding.class_name);
                     }
                     if (!binding.array_record_class.empty()) (void)immutable_record(binding.array_record_class);
-                    if (binding.initializer) require(expression(*binding.initializer, scope), local_type(binding), binding.offset, "branch local initializer");
+                    if (binding.initializer) {
+                        const auto expected = local_type(binding);
+                        require(expression(*binding.initializer, scope), expected, binding.offset, "branch local initializer");
+                        require_shared_owner(*binding.initializer, expected);
+                    }
                     scope.emplace(binding.name, local_type(binding));
                 } else if (item.kind == Statement::Kind::Conditional) {
                     if (item.condition) require(expression(*item.condition, scope), scalar(true), item.offset, "condition requires bool");

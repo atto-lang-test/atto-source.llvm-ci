@@ -190,6 +190,7 @@ public:
                 for (const auto& name : cls.constructor_parameters) binding_name(unit, name);
                 for (auto& field : cls.fields) {
                     if (!field.class_name.empty()) field.class_name = class_type(unit, field.class_name);
+                    if (!field.shared_class.empty()) field.shared_class = class_type(unit, field.shared_class);
                     if (!field.array_record_class.empty()) field.array_record_class = class_type(unit, field.array_record_class);
                     expression(unit, field.initializer_expression.get());
                 }
@@ -668,6 +669,7 @@ private:
                const std::unordered_set<std::string>& lexical_names) {
         binding_name(unit, binding.name);
         if (!binding.class_name.empty()) binding.class_name = class_type(unit, binding.class_name, binding.new_class);
+        if (!binding.shared_class.empty()) binding.shared_class = class_type(unit, binding.shared_class);
         if (!binding.array_record_class.empty()) binding.array_record_class = class_type(unit, binding.array_record_class);
         expression(unit, binding.initializer.get(), lexical_names);
         for (auto& arg : binding.constructor_arguments) expression(unit, arg.get(), lexical_names);
@@ -706,6 +708,7 @@ private:
         for (auto& parameter : fn.parameters) {
             binding_name(unit, parameter.name);
             if (!parameter.class_name.empty()) parameter.class_name = class_type(unit, parameter.class_name);
+            if (!parameter.shared_class.empty()) parameter.shared_class = class_type(unit, parameter.shared_class);
         }
         for (auto& binding : fn.locals) {
             local(unit, binding, lexical_names);
