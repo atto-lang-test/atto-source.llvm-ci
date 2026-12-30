@@ -5351,7 +5351,7 @@ if(BUILD_TESTING)
     oreslang_contract_test(reject_native_http_response_future_escape
         source-http-response-future-escape-reject.atto --diagnostic "expected 'await'")
     oreslang_contract_test(reject_native_http_response_await_with_live_code
-        source-http-response-post-await-reject.atto --diagnostic "native HTTP response await must end the receive")
+        source-http-response-post-await-reject.atto --diagnostic "native HTTP response await supports only terminal self.end and return")
     oreslang_contract_test(reject_native_http_body_forged_exchange
         source-http-body-forged-exchange-reject.atto --diagnostic "native HTTP body read requires the exchange claimed by this receive")
     oreslang_contract_test(reject_native_http_private_response_helper

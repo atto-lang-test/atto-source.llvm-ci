@@ -4647,7 +4647,8 @@ private:
                 field.offset = token_.offset;
                 field.field_mutable = accept("let");
                 if (!field.field_mutable) require("val");
-                require("int"); // invocation-independent actor heap storage
+                if (!accept("int"))
+                    fail("native actor state with non-scalar fields requires sealed handle_state lowering with checked owning storage");
                 const auto name = identifier();
                 field.name = "$state." + name;
                 if (!names.insert(field.name).second) fail("duplicate sealed actor state field");
@@ -4959,9 +4960,14 @@ private:
             }
             actor.http_response = parse_actor_http_response(names);
             if (accept("self")) {
-                require("."); require("end"); require("("); require(")"); require(";");
+                require(".");
+                if (!accept("end"))
+                    fail("native HTTP response await supports only terminal self.end and return");
+                require("("); require(")"); require(";");
                 actor.http_response->end_after_response = true;
             }
+            if (token_.text != "}" && token_.text != "return")
+                fail("native HTTP response await supports only terminal self.end and return");
             break;
         }
         if (!actor.claims_http_exchange || !actor.http_response)
@@ -8351,6 +8357,27 @@ private:
             *tail = branch_arm(false, true);
         };
 
+        auto braced_tail = [&](Statement& root) {
+            auto* tail = &root.else_statements;
+            for (std::size_t count = 0; accept("elif"); ++count) {
+                if (count == 16) fail("native elif chain exceeds 16 arms");
+                Statement next;
+                next.kind = Statement::Kind::Conditional;
+                next.offset = token_.offset;
+                next.condition = expression();
+                require("{");
+                next.then_statements = branch_arm(false, false);
+                close_brace_arm();
+                tail->push_back(std::move(next));
+                tail = &tail->back().else_statements;
+            }
+            if (accept("else")) {
+                require("{");
+                *tail = branch_arm(false, false);
+                close_brace_arm();
+            }
+        };
+
         branch_arm = [&](bool finally_scope, bool then_scope) {
             if (++statement_depth > 16) fail("native structured statement depth exceeds 16");
             struct Depth { std::size_t& n; ~Depth() { --n; } } depth{statement_depth};
@@ -8462,7 +8489,7 @@ private:
                         keyword_tail(statement, do_header);
                     } else {
                         require("{"); statement.then_statements = branch_arm(false, false); close_brace_arm();
-                        if (accept("else")) { require("{"); statement.else_statements = branch_arm(false, false); close_brace_arm(); }
+                        braced_tail(statement);
                     }
                     close_conditional(then_form, active_keyword_if);
                     actions.push_back(std::move(statement)); continue;
@@ -9341,8 +9368,8 @@ private:
                     // aggregate returns. Protected try and legacy braced
                     // class-return guards retain their existing admission.
                     const bool full_conditional = !terminal_try_finally &&
-                        (then_form || (token_.text == "else" && value.return_class.empty()));
-                    if (!full_conditional && token_.text == "else")
+                        (then_form || ((token_.text == "else" || token_.text == "elif") && value.return_class.empty()));
+                    if (!full_conditional && (token_.text == "else" || token_.text == "elif"))
                         fail("native guarded return cannot take an else branch in this context");
                     if (full_conditional) {
                         promote_scalar_return_guards();
@@ -9352,11 +9379,7 @@ private:
                         Statement terminal; terminal.kind = Statement::Kind::Return; terminal.offset = offset;
                         terminal.expression = std::move(guard.result); conditional.then_statements.push_back(std::move(terminal));
                         if (then_form) keyword_tail(conditional, do_header);
-                        else if (accept("else")) {
-                            require("{");
-                            conditional.else_statements = branch_arm(false, false);
-                            close_brace_arm();
-                        }
+                        else braced_tail(conditional);
                         close_conditional(then_form, active_keyword_if);
                         value.statements.push_back(std::move(conditional));
                     } else {
@@ -9379,11 +9402,7 @@ private:
                     conditional.then_statements = branch_arm(false, then_form);
                     if (!then_form) close_brace_arm();
                     if (then_form) keyword_tail(conditional, do_header);
-                    else if (accept("else")) {
-                        require("{");
-                        conditional.else_statements = branch_arm(false, false);
-                        close_brace_arm();
-                    }
+                    else braced_tail(conditional);
                     close_conditional(then_form, active_keyword_if);
                     value.statements.push_back(std::move(conditional));
                 }
@@ -14543,6 +14562,20 @@ private:
                 case Kind::CheckedI32: case Kind::CheckRefinement:
                 case Kind::SumConstruct: case Kind::SumAccess:
                     continue;
+                case Kind::Take:
+                    // A scalar field transfer is a checked ownership action;
+                    // defer it to the predecessor join instead of masking a
+                    // divergent move diagnostic with the effect screen.
+                    if (e.left && e.left->kind == Kind::Field && e.left->resolved_class.empty() &&
+                            e.left->resolved_type != ScalarType::String) continue;
+                    reject();
+                    break;
+                case Kind::Copy:
+                    // A checked scalar copy from a live read borrow has no
+                    // observable effect and does not transfer its owner.
+                    if (e.resolved_class.empty() && e.resolved_type != ScalarType::String) continue;
+                    reject();
+                    break;
                 case Kind::ArrayCall:
                     // Native checked collection reads and immutable string
                     // queries are observable only through their returned
@@ -14563,6 +14596,8 @@ private:
             if (slot == entry->second.end() || !slot->second.target) reject();
             const auto& fn = *slot->second.target;
             if (!seen.insert(&fn).second) continue;
+            if (fn.returns_void)
+                throw std::runtime_error("void call cannot be used as an int expression at byte " + std::to_string(e.offset));
             if (!fn.result || fn.foreign_import || fn.async_source_i64 || fn.scalar_while ||
                 fn.bounded_actor_churn ||
                 !fn.actor_spawns.empty() || !fn.source_tasks.empty() || !fn.future_pipelines.empty() ||
@@ -14572,6 +14607,15 @@ private:
                 !fn.actor_field_writes.empty() || fn.caught_throw_value || !fn.caught_throw_defers.empty() ||
                 !fn.return_class.empty()) reject();
             std::unordered_set<std::string> scalar_locals, array_locals, class_locals;
+            // A mutable loan explicitly granted by a checked call may write
+            // its scalar referent. The branch emitter evaluates only the
+            // selected call and the ordinary ownership checker proves the
+            // call-scoped loan's exclusivity and retirement.
+            for (const auto& parameter : fn.parameters) {
+                if (parameter.mode != Parameter::Mode::BorrowMut || parameter.int_array || parameter.takes_owner || !parameter.shared_class.empty()) continue;
+                if (!parameter.class_name.empty()) class_locals.insert(parameter.name);
+                else if (parameter.scalar_type == ScalarType::I64 || parameter.scalar_type == ScalarType::Bool) scalar_locals.insert(parameter.name);
+            }
             auto admit_local_array_write = [&](const Expression& call) {
                 if (call.kind != Kind::ArrayCall ||
                         (call.name != "add" && call.name != "set") || !call.left) reject();
