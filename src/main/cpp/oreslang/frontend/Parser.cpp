@@ -14538,9 +14538,6 @@ private:
         using Kind = Expression::Kind;
         std::vector<const Expression*> pending{&root};
         std::unordered_set<const Function*> seen;
-        // Effect proof of writes to newly allocated, function-local arrays.
-        // No caller-owned receiver or direct arm-side mutation is admitted.
-        std::unordered_set<const Expression*> local_array_operations;
         while (!pending.empty()) {
             const Expression& e = *pending.back();
             pending.pop_back();
@@ -14551,7 +14548,11 @@ private:
             scalar_children(e, [&](const Expression& child) { pending.push_back(&child); });
             switch (e.kind) {
                 case Kind::Integer: case Kind::Boolean: case Kind::String: case Kind::Variable:
+                // Explicit local reads and checked loans do not mutate the
+                // referent. The ordinary ownership pass validates every loan.
                 case Kind::Field: case Kind::Borrow: case Kind::BorrowMut:
+                case Kind::Copy: case Kind::DeepCopy:
+                case Kind::SumConstruct: case Kind::SumAccess:
                 case Kind::Negate: case Kind::Abs: case Kind::LogicalNot: case Kind::Add:
                 case Kind::Subtract: case Kind::Multiply: case Kind::Remainder: case Kind::Modulo:
                 case Kind::BitAnd: case Kind::BitXor: case Kind::BitOr: case Kind::Equal:
@@ -14560,30 +14561,20 @@ private:
                 case Kind::Conditional: case Kind::Cast: case Kind::ShiftLeft: case Kind::ShiftRight:
                 case Kind::ShiftUnsignedRight: case Kind::Divide: case Kind::DivideQuantity:
                 case Kind::CheckedI32: case Kind::CheckRefinement:
-                case Kind::SumConstruct: case Kind::SumAccess:
                     continue;
                 case Kind::Take:
-                    // A scalar field transfer is a checked ownership action;
-                    // defer it to the predecessor join instead of masking a
-                    // divergent move diagnostic with the effect screen.
-                    if (e.left && e.left->kind == Kind::Field && e.left->resolved_class.empty() &&
-                            e.left->resolved_type != ScalarType::String) continue;
-                    reject();
-                    break;
-                case Kind::Copy:
-                    // A checked scalar copy from a live read borrow has no
-                    // observable effect and does not transfer its owner.
-                    if (e.resolved_class.empty() && e.resolved_type != ScalarType::String) continue;
+                    // A scalar field move has no object mutation; the ordinary
+                    // ownership join still must reject divergent move state.
+                    if (e.left && e.left->kind == Kind::Field &&
+                        e.left->resolved_class.empty() &&
+                        e.left->resolved_type != ScalarType::String) continue;
                     reject();
                     break;
                 case Kind::ArrayCall:
-                    // Native checked collection reads and immutable string
-                    // queries are observable only through their returned
-                    // value (or their existing bounds/type failure).
-                    if (local_array_operations.count(&e) || e.name == "to_string" ||
-                            e.name == "get" || e.name == "get_copy" ||
-                            e.name == "contains_literal" || e.name == "starts_with" ||
-                            e.name == "replace_literal")
+                    if (e.name == "get" || e.name == "get_copy" ||
+                        e.name == "size" || e.name == "contains_literal" ||
+                        e.name == "to_string" || e.name == "starts_with" ||
+                        e.name == "replace_literal")
                         continue;
                     reject();
                     break;
@@ -14597,8 +14588,10 @@ private:
             const auto& fn = *slot->second.target;
             if (!seen.insert(&fn).second) continue;
             if (fn.returns_void)
-                throw std::runtime_error("void call cannot be used as an int expression at byte " + std::to_string(e.offset));
-            if (!fn.result || fn.foreign_import || fn.async_source_i64 || fn.scalar_while ||
+                throw std::runtime_error("void call cannot be used as an int expression at byte "
+                    + std::to_string(e.offset));
+            if ((!fn.result && fn.statements.empty() && fn.early_returns.empty()) ||
+                fn.foreign_import || fn.async_source_i64 || fn.scalar_while ||
                 fn.bounded_actor_churn ||
                 !fn.actor_spawns.empty() || !fn.source_tasks.empty() || !fn.future_pipelines.empty() ||
                 !fn.actor_task_await_name.empty() || !fn.ready_await_actor.empty() ||
@@ -14606,95 +14599,53 @@ private:
                 !fn.actor_sends.empty() || !fn.actor_stops.empty() || !fn.actor_actions.empty() ||
                 !fn.actor_field_writes.empty() || fn.caught_throw_value || !fn.caught_throw_defers.empty() ||
                 !fn.return_class.empty()) reject();
-            std::unordered_set<std::string> scalar_locals, array_locals, class_locals;
-            // A mutable loan explicitly granted by a checked call may write
-            // its scalar referent. The branch emitter evaluates only the
-            // selected call and the ordinary ownership checker proves the
-            // call-scoped loan's exclusivity and retirement.
-            for (const auto& parameter : fn.parameters) {
-                if (parameter.mode != Parameter::Mode::BorrowMut || parameter.int_array || parameter.takes_owner || !parameter.shared_class.empty()) continue;
-                if (!parameter.class_name.empty()) class_locals.insert(parameter.name);
-                else if (parameter.scalar_type == ScalarType::I64 || parameter.scalar_type == ScalarType::Bool) scalar_locals.insert(parameter.name);
-            }
-            auto admit_local_array_write = [&](const Expression& call) {
-                if (call.kind != Kind::ArrayCall ||
-                        (call.name != "add" && call.name != "set") || !call.left) reject();
-                const auto place = native_place(*call.left);
-                if (!(place.second.empty() ? array_locals.count(place.first) :
-                      class_locals.count(place.first))) reject();
-                local_array_operations.insert(&call);
-            };
-            auto inspect_local = [&](const LocalBinding& local) {
-                if (local.heap_owned || local.native_box_i64 ||
-                    (!local.class_name.empty() && !local.record_view && !local.new_class) ||
-                    !local.task_await_name.empty() || !local.future_await_name.empty()) reject();
-                if (local.new_class) {
-                    class_locals.insert(local.name);
-                    for (const auto& argument : local.constructor_arguments)
-                        pending.push_back(argument.get());
-                    return;
-                }
-                if (local.int_array) {
-                    array_locals.insert(local.name);
-                    if (local.initializer) {
-                        if (local.initializer->kind != Kind::ArrayCall ||
-                                local.initializer->name != "split_literal") reject();
-                        local_array_operations.insert(local.initializer.get());
-                        pending.push_back(local.initializer.get());
-                    }
-                    return;
-                }
-                if (!local.initializer) reject();
-                if (local.name.rfind("$effect", 0) == 0)
-                    admit_local_array_write(*local.initializer);
-                if (local.class_name.empty()) scalar_locals.insert(local.name);
-                pending.push_back(local.initializer.get());
-            };
-            for (const auto& local : fn.locals) inspect_local(local);
-            auto push = [&](const std::unique_ptr<Expression>& expression) {
+            auto add = [&](const std::unique_ptr<Expression>& expression) {
                 if (expression) pending.push_back(expression.get());
             };
+            // A val owns scalar storage that can be loaned, but that fact
+            // does not establish mutation. Its initializer must pass this
+            // same proof, and explicit mutable bindings remain excluded.
+            auto immutable_local = [&](const LocalBinding& local) {
+                if (!local.initializer || local.heap_owned || local.native_box_i64 || local.int_array ||
+                    !local.class_name.empty() || local.assignable ||
+                    !local.task_await_name.empty() || !local.future_await_name.empty()) reject();
+                add(local.initializer);
+            };
+            for (const auto& local : fn.locals) immutable_local(local);
             for (const auto& guard : fn.early_returns) {
-                push(guard.condition); push(guard.lhs); push(guard.rhs); push(guard.result);
+                add(guard.condition);
+                add(guard.lhs);
+                add(guard.rhs);
+                add(guard.result);
             }
-            std::vector<const Statement*> actions;
-            for (auto statement = fn.statements.rbegin(); statement != fn.statements.rend(); ++statement)
-                actions.push_back(&*statement);
-            while (!actions.empty()) {
-                const auto& statement = *actions.back();
-                actions.pop_back();
-                if (statement.kind == Statement::Kind::ScopedLocal)
-                    inspect_local(*statement.branch_local);
-                else if (statement.kind == Statement::Kind::Return)
-                    push(statement.expression);
-                else if (statement.kind == Statement::Kind::ScalarWrite) {
-                    if (!scalar_locals.count(statement.receiver)) reject();
-                    push(statement.expression); // purely local scalar update
-                } else if (statement.kind == Statement::Kind::FieldWrite) {
-                    if (!class_locals.count(statement.receiver)) reject();
-                    push(statement.expression);
-                } else if (statement.kind == Statement::Kind::Call) {
-                    admit_local_array_write(*statement.expression);
-                    push(statement.expression);
-                } else if (statement.kind == Statement::Kind::Conditional ||
-                        statement.kind == Statement::Kind::ForIndex ||
-                        statement.kind == Statement::Kind::ForEach ||
-                        statement.kind == Statement::Kind::Loop) {
-                    if (statement.kind == Statement::Kind::ForIndex)
-                        inspect_local(*statement.branch_local);
-                    if (statement.kind == Statement::Kind::ForEach)
-                        push(statement.expression); // checked synchronous read iteration
-                    push(statement.condition); push(statement.condition_lhs); push(statement.condition_rhs);
-                    push(statement.loop_step);
-                    for (auto arm = statement.then_statements.rbegin(); arm != statement.then_statements.rend(); ++arm)
-                        actions.push_back(&*arm);
-                    for (auto arm = statement.else_statements.rbegin(); arm != statement.else_statements.rend(); ++arm)
-                        actions.push_back(&*arm);
-                } else if (statement.kind != Statement::Kind::Break &&
-                           statement.kind != Statement::Kind::Continue)
-                    reject(); // no externally observable writes, IO, or suspension
+            // Pure helper functions may contain ordinary control flow.
+            // Inspect both arms without granting write/defer/loop effects.
+            std::vector<const Statement*> statements;
+            for (const auto& statement : fn.statements) statements.push_back(&statement);
+            while (!statements.empty()) {
+                const auto& statement = *statements.back();
+                statements.pop_back();
+                switch (statement.kind) {
+                    case Statement::Kind::Conditional:
+                        add(statement.condition);
+                        add(statement.condition_lhs);
+                        add(statement.condition_rhs);
+                        for (const auto& child : statement.then_statements) statements.push_back(&child);
+                        for (const auto& child : statement.else_statements) statements.push_back(&child);
+                        break;
+                    case Statement::Kind::Return:
+                    case Statement::Kind::Call:
+                        add(statement.expression);
+                        break;
+                    case Statement::Kind::ScopedLocal:
+                        if (!statement.branch_local) reject();
+                        immutable_local(*statement.branch_local);
+                        break;
+                    default:
+                        reject();
+                }
             }
-            pending.push_back(fn.result.get());
+            add(fn.result);
         }
     }
 
