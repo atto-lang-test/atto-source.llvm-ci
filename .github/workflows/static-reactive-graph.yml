@@ -16,6 +16,7 @@ on:
       - "tests/fixtures/reactive-main.atto"
       - "tests/fixtures/reactive-multi.atto"
       - "tests/fixtures/reactive-diamond.atto"
+      - "tests/fixtures/reactive-branch.atto"
       - 'src/main/cpp/oreslang/runtime/StaticReactiveGraph.hpp'
       - 'tests/static_reactive_graph_test.cpp'
       - '.github/workflows/static-reactive-graph.yml'
@@ -70,6 +71,9 @@ jobs:
           run_guest 42 < "$multi"
           diamond=tests/fixtures/reactive-diamond.atto
           run_guest 42 < "$diamond"
+          branch=tests/fixtures/reactive-branch.atto
+          run_guest 42 < "$branch"
+          sed 's/return result/mode.set(0); return result/' "$branch" | run_guest 70
           sed 's/count.set(3);/count.set(9223372036854775807); count.set(3);/' "$diamond" | run_guest 42
           sed 's/count.set(3);/count.set(1400000000000000000);/' "$diamond" | run_guest 70
           sed 's/return second/return first/' "$multi" | run_guest 14
@@ -157,6 +161,18 @@ jobs:
           pair "$multi" 42
           diamond=tests/fixtures/reactive-diamond.atto
           pair "$diamond" 42
+          branch=tests/fixtures/reactive-branch.atto
+          pair "$branch" 42
+          branch_case() {
+            sed "s/return result/$1 return result/" "$branch" > branch-case.atto
+            pair branch-case.atto "$2"
+          }
+          branch_case 'result.set(9); primary.set(9223372036854775806);' 9
+          branch_case 'fallback.set(15);' 45
+          branch_case 'primary.set(11); mode.set(0);' 22
+          branch_case 'result.set(9); primary.set(21); mode.set(0);' 9
+          branch_case 'primary.set(21); mode.set(0); primary.set(22);' 44
+          branch_case 'sync.dispose(); mode.set(0);' 42
           diamond_case() {
             sed "$1" "$diamond" > variant.atto
             pair variant.atto "$2"
@@ -196,6 +212,10 @@ jobs:
             test ! -e bad.wasm
             test ! -e bad.ll
           }
+          for change in 's/mode.set(1)/enabled.set(true)/' 's/primary.get()/enabled.get()/' 's/if enabled.get()/if left.get()/' 's/mode.read_only()/mode.write_only()/' 's/eq 0/eq true/'; do
+            sed "$change" "$branch" > bad.atto
+            reject_graph
+          done
           for change in 's/sync.dispose/count.dispose/' 's/batch(||/batch(()/' 's/five.get/sync.get/' 's/sync.dispose()/sync.dispose(1)/'; do
             sed "$change" "$diamond" > bad.atto
             reject_graph

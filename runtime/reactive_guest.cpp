@@ -11,6 +11,7 @@ using Slot = std::uint32_t;
 // stores versioned values and one last observed version per unique sink.
 struct Frame {
     Graph graph;
+    bool demand[64]{};
     Graph::Read reads[64];
     Graph::Write writes[64];
     std::uint64_t seen[64]{};
@@ -23,7 +24,8 @@ void check(Graph::Status status) {
     if (status != Graph::Status::ok) fail();
 }
 V read_slot(Frame* f, Slot slot) {
-    if (slot >= 64) fail();
+    if (slot >= 128) fail();
+    if (slot >= 64) return f->demand[slot - 64];
     V result{};
     std::uint64_t version{};
     check(f->graph.read(f->reads[slot], result, version));
@@ -33,11 +35,19 @@ V read_slot(Frame* f, Slot slot) {
 extern "C" {
 V atto_guest(Frame*);
 void cell(Frame* f, Slot dst, V initial) {
-    if (dst >= 64) fail();
+    if (dst >= 128) fail();
+    if (dst >= 64) {
+        f->demand[dst - 64] = initial != 0;
+        return;
+    }
     check(f->graph.source(initial, f->reads[dst], f->writes[dst]));
 }
 void assign(Frame* f, Slot dst, V next) {
-    if (dst >= 64) fail();
+    if (dst >= 128) fail();
+    if (dst >= 64) {
+        f->demand[dst - 64] = next != 0;
+        return;
+    }
     check(f->graph.commit(std::array{Graph::Change{f->writes[dst], next}}));
 }
 void choose_cell(Frame* f, Slot dst, Slot flag, Slot yes, Slot no) {

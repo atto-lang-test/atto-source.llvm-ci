@@ -15,9 +15,19 @@ define i64 @atto_guest(ptr %g) {
 ",
     );
 
-    for op in parse(source)? {
+    let mut guards = Vec::new();
+    for (i, op) in parse(source)?.into_iter().enumerate() {
         ir += &match op {
             Op::Cell(d, v) => format!("  call void @cell(ptr %g,i32 {d},i64 {v})\n"),
+            Op::Equal(d,s,k) => format!("  %v{i} = call i64 @value(ptr %g,i32 {s})\n  %p{i} = icmp eq i64 %v{i}, {k}\n  %b{i} = zext i1 %p{i} to i64\n  call void @assign(ptr %g,i32 {d},i64 %b{i})\n"),
+            Op::If(s,v) => {
+                guards.push(i);
+                format!("  %v{i} = call i64 @value(ptr %g,i32 {s})\n  %p{i} = icmp eq i64 %v{i}, {}\n  br i1 %p{i}, label %yes{i}, label %end{i}\nyes{i}:\n",i32::from(v))
+            }
+            Op::EndIf => {
+                let start = guards.pop().ok_or("unbalanced reactive guard")?;
+                format!("  br label %end{start}\nend{start}:\n")
+            }
             Op::Choose(d, f, a, b) => {
                 format!("  call void @choose_cell(ptr %g,i32 {d},i32 {f},i32 {a},i32 {b})\n")
             }
@@ -31,6 +41,9 @@ define i64 @atto_guest(ptr %g) {
             Op::Increase(d, v) => format!("  call void @increase(ptr %g,i32 {d},i64 {v})\n"),
             Op::Return(d) => format!("  %r = call i64 @value(ptr %g,i32 {d})\n  ret i64 %r\n}}\n"),
         };
+    }
+    if !guards.is_empty() {
+        return Err("unclosed reactive guard");
     }
     Ok(ir)
 }

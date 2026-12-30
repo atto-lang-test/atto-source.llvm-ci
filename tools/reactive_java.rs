@@ -7,6 +7,9 @@ fn emit(source: &str) -> Result<String, &'static str> {
     for op in parse(source)? {
         match op {
             Op::Cell(d, v) => out += &format!("long v{d} = {v}L;\n"),
+            Op::Equal(d, s, k) => out += &format!("v{d} = v{s} == {k}L ? 1 : 0;\n"),
+            Op::If(s, v) => out += &format!("if (v{s} == {}) {{\n", i32::from(v)),
+            Op::EndIf => out += "}\n",
             Op::Product(d, s, k) => out += &format!("v{d} = Math.multiplyExact(v{s}, {k}L);\n"),
             Op::Sum(d, a, b) => out += &format!("v{d} = Math.addExact(v{a}, v{b});\n"),
             Op::Choose(d, f, a, b) => out += &format!("v{d} = v{f} != 0 ? v{a} : v{b};\n"),

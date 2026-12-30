@@ -66,6 +66,9 @@ struct Binding {
 #[derive(Clone, Copy)]
 pub enum Op {
     Cell(usize, i64),
+    Equal(usize, usize, i64),
+    If(usize, bool),
+    EndIf,
     Sum(usize, usize, usize),
     Notify(usize, usize),
     Product(usize, usize, i64),
@@ -122,6 +125,7 @@ struct Schedule {
     formulas: Vec<Op>,
     effects: Vec<(usize, usize)>,
     dirty: BTreeSet<usize>,
+    scratch: BTreeSet<usize>,
     ops: Vec<Op>,
 }
 
@@ -133,27 +137,92 @@ impl Schedule {
     }
 
     fn invalidate(&mut self, input: usize) {
-        self.dirty.insert(input);
+        // A previously skipped arm can still be dirty. Only propagate the
+        // current write, never an unrelated dormant invalidation.
+        let mut affected = BTreeSet::from([input]);
         for &op in &self.formulas {
             let (d, a, b, c) = dependencies(op);
-            if [a, b, c].iter().any(|v| self.dirty.contains(v)) {
+            if [a, b, c].iter().any(|v| affected.contains(v)) {
+                affected.insert(d);
                 self.dirty.insert(d);
             }
         }
-        self.dirty.remove(&input);
     }
 
     fn refresh(&mut self, mut needed: BTreeSet<usize>) {
-        // Mark backwards, evaluate forwards. Shared ancestors run once.
+        // Distinguish unconditional reads from potential reads. A selector
+        // demands its flag and exactly one arm. A second consumer may still
+        // demand the other arm independently.
+        let mut certain = needed.clone();
         for &op in self.formulas.iter().rev() {
             let (d, a, b, c) = dependencies(op);
             if needed.contains(&d) && self.dirty.contains(&d) {
                 needed.extend([a, b, c]);
+                if certain.contains(&d) {
+                    certain.insert(a);
+                    if !matches!(op, Op::Choose(..)) {
+                        certain.extend([b, c]);
+                    }
+                }
+            }
+        }
+        // Equality predicates only read raw integer cells. Their inputs
+        // cannot throw, and their results must precede demand propagation.
+        for &op in &self.formulas {
+            if let Op::Equal(d, ..) = op {
+                if needed.contains(&d) && self.dirty.remove(&d) {
+                    self.ops.push(op);
+                }
+            }
+        }
+        let conditional: BTreeSet<_> = needed
+            .difference(&certain)
+            .copied()
+            .filter(|d| self.dirty.contains(d))
+            .collect();
+        // Compiler-only demand bits occupy slots 64..128. Reset once per
+        // refresh and OR incoming demands before evaluating shared ancestors.
+        for &d in &conditional {
+            self.ops.push(if self.scratch.insert(d) {
+                Op::Cell(64 + d, 0)
+            } else {
+                Op::Assign(64 + d, 0)
+            });
+        }
+        for &op in self.formulas.iter().rev() {
+            let (d, a, b, c) = dependencies(op);
+            if !needed.contains(&d) || !self.dirty.contains(&d) {
+                continue;
+            }
+            let guarded = conditional.contains(&d);
+            if guarded {
+                self.ops.push(Op::If(64 + d, true));
+            }
+            if matches!(op, Op::Choose(..)) {
+                for (arm, value) in [(b, true), (c, false)] {
+                    if conditional.contains(&arm) {
+                        self.ops
+                            .extend([Op::If(a, value), Op::Assign(64 + arm, 1), Op::EndIf]);
+                    }
+                }
+            } else {
+                for input in BTreeSet::from([a, b, c]) {
+                    if conditional.contains(&input) {
+                        self.ops.push(Op::Assign(64 + input, 1));
+                    }
+                }
+            }
+            if guarded {
+                self.ops.push(Op::EndIf);
             }
         }
         for &op in &self.formulas {
             let d = dependencies(op).0;
-            if needed.contains(&d) && self.dirty.remove(&d) {
+            if conditional.contains(&d) {
+                // The branch might be skipped, so keep its invalidation
+                // until a later unconditional refresh can prove it clean.
+                self.ops.extend([Op::If(64 + d, true), op, Op::EndIf]);
+            } else if needed.contains(&d) && self.dirty.remove(&d) {
                 self.ops.push(op);
             }
         }
@@ -175,7 +244,7 @@ impl Schedule {
 
 fn dependencies(op: Op) -> (usize, usize, usize, usize) {
     match op {
-        Op::Product(d, a, _) => (d, a, a, a),
+        Op::Product(d, a, _) | Op::Equal(d, a, _) => (d, a, a, a),
         Op::Sum(d, a, b) => (d, a, b, b),
         Op::Choose(d, a, b, c) => (d, a, b, c),
         _ => unreachable!("only formulas have dependencies"),
@@ -315,8 +384,23 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
                     b.write = true;
                 }
                 Ident(s) if s == "Computed" && sinks.is_empty() => {
-                    p.take(&[Lt, id("int"), Gt, LParen, Pipe, Pipe, Arrow])?;
-                    if p.tokens.as_slice().first() == Some(&LBrace) {
+                    p.take(&[Lt])?;
+                    b.boolean = match p.next()? {
+                        Ident(t) if t == "int" => false,
+                        Ident(t) if t == "bool" => true,
+                        _ => return Err("unsupported computed type"),
+                    };
+                    p.take(&[Gt, LParen, Pipe, Pipe, Arrow])?;
+                    if b.boolean {
+                        let source = p.read_slot(&names, false)?;
+                        if derived.contains(&source) {
+                            return Err("predicate requires integer signal");
+                        }
+                        p.take(&[id("eq")])?;
+                        let literal = p.number()?;
+                        inputs.insert(source);
+                        schedule.define(slot, Op::Equal(slot, source, literal));
+                    } else if p.tokens.as_slice().first() == Some(&LBrace) {
                         p.take(&[LBrace, id("if")])?;
                         let flag = p.read_slot(&names, true)?;
                         p.take(&[id("then"), id("return")])?;
@@ -324,9 +408,8 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
                         p.take(&[Semi, id("fi"), id("return")])?;
                         let b = p.read_slot(&names, false)?;
                         p.take(&[Semi, RBrace])?;
-                        // Inactive arms must not force evaluation of a computed.
-                        if derived.contains(&a) || derived.contains(&b) {
-                            return Err("selector requires signal arms");
+                        for input in [flag, a, b] {
+                            pending.remove(&input);
                         }
                         inputs.extend([flag, a, b]);
                         schedule.define(slot, Op::Choose(slot, flag, a, b));
@@ -357,6 +440,7 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
 
                     if !sink.write
                         || sink.boolean
+                        || src.boolean
                         || inputs.contains(&sink.slot)
                         || !derived.contains(&src.slot)
                         || !sinks.insert(sink.slot)
@@ -439,6 +523,11 @@ pub fn scalar_body(source: &str) -> R<String> {
     for op in parse(source)? {
         match op {
             Op::Cell(d, v) => code += &format!("let int rx{d} = {v};\n"),
+            Op::Equal(d, s, k) => {
+                code += &format!("if rx{s} eq {k} then rx{d} = 1; else rx{d} = 0; fi\n")
+            }
+            Op::If(s, v) => code += &format!("if rx{s} eq {} then\n", i32::from(v)),
+            Op::EndIf => code += "fi\n",
             Op::Product(d, s, k) => code += &format!("rx{d} = rx{s} * {k};\n"),
             Op::Sum(d, a, b) => code += &format!("rx{d} = rx{a} + rx{b};\n"),
             Op::Choose(d, f, a, b) => {
