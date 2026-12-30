@@ -630,6 +630,7 @@ struct ActorDecl {
     ActorIngress ingress = ActorIngress::LegacyI64;
     bool claims_http_exchange = false;
     bool unary_http = false; // typed request ingress and exactly one returned response
+    bool serial_receive = false; // one logical receive permit across suspension
     std::string http_body_binding;
     std::vector<ActorHttpHeaderWrite> http_header_writes;
     std::unique_ptr<ActorHttpResponse> http_response;

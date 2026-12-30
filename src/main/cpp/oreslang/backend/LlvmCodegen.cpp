@@ -2476,6 +2476,10 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                     llvm::Function::ExternalLinkage, prefix + "http_terminal", module);
                 llvm::IRBuilder<> metadata(llvm::BasicBlock::Create(context, "entry", terminal));
                 metadata.CreateRet(metadata.getInt32(actor.http_response->end_after_response ? 1 : 0));
+                auto* receive_mode = llvm::Function::Create(llvm::FunctionType::get(i32, {}, false),
+                    llvm::Function::ExternalLinkage, prefix + "http_receive_mode", module);
+                llvm::IRBuilder<> mode_metadata(llvm::BasicBlock::Create(context, "entry", receive_mode));
+                mode_metadata.CreateRet(mode_metadata.getInt32(actor.serial_receive ? 1 : 0));
                 auto* unary = llvm::Function::Create(llvm::FunctionType::get(i32, {}, false),
                     llvm::Function::ExternalLinkage, prefix + "http_unary", module);
                 llvm::IRBuilder<> unary_metadata(llvm::BasicBlock::Create(context, "entry", unary));

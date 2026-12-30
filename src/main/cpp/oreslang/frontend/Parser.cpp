@@ -3116,10 +3116,6 @@ public:
             }
             if (exported && token_.text != "class" && token_.text != "module")
                 fail("native public declaration requires supported nominal lowering");
-            if (accept("serial")) {
-                require("actor");
-                fail("native serial actor requires shared HTTP/message lane lowering");
-            }
             if (accept("module")) {
                 if (!local_class_kinds.empty())
                     fail("NATIVE_KIND_SCOPE_UNSUPPORTED: custom declaration descriptors do not enter modules");
@@ -3136,7 +3132,7 @@ public:
                 wrapped_module = true;
             } else {
                 if (accept("class")) { auto cls = class_declaration(); cls.exported = exported; remember_class_scalar_fields(cls); program.classes.push_back(std::move(cls)); }
-                else if (token_.text == "actor" || token_.text == "shared" || token_.text == "isolated" || token_.text == "unary")
+                else if (token_.text == "actor" || token_.text == "shared" || token_.text == "isolated" || token_.text == "unary" || token_.text == "serial")
                     program.actors.push_back(actor_with_domain());
                 else if (accept_transform_pipe_modifier()) {
                     require("actor");
@@ -3378,17 +3374,13 @@ public:
                     continue;
                 }
                 if (public_class && token_.text != "class") fail("native pub define currently supports only class declarations");
-                if (accept("serial")) {
-                    require("actor");
-                    fail("native serial actor requires shared HTTP/message lane lowering");
-                }
                 if (accept("enum")) {
                     if (token_.text != "MaxActorThreads")
                         fail("native user-defined tagged enum requires ADT layout and constructor lowering; expected 'MaxActorThreads'");
                     built_in_actor_threads_enum();
                 }
                 else if (accept("class")) { auto cls = class_declaration(); cls.exported = public_class; remember_class_scalar_fields(cls); program.classes.push_back(std::move(cls)); }
-                else if (token_.text == "actor" || token_.text == "shared" || token_.text == "isolated" || token_.text == "unary")
+                else if (token_.text == "actor" || token_.text == "shared" || token_.text == "isolated" || token_.text == "unary" || token_.text == "serial")
                     program.actors.push_back(actor_with_domain());
                 else if (accept_transform_pipe_modifier()) {
                     require("actor");
@@ -4587,12 +4579,16 @@ private:
     }
 
     ActorDecl actor_with_domain() {
-        const bool unary_http = accept("unary");
+        const bool serial_receive = accept("serial");
+        const bool unary_http = !serial_receive && accept("unary");
         if (unary_http) require("http");
         const bool isolated = !unary_http && accept("isolated");
         if (!isolated && !unary_http) accept("shared");
         require("actor");
         auto actor = actor_declaration(unary_http);
+        actor.serial_receive = serial_receive;
+        if (serial_receive && !actor.http_response)
+            fail("native serial actor requires shared HTTP/message lane lowering");
         actor.execution_domain = isolated ? ActorExecutionDomain::Isolated : ActorExecutionDomain::Shared;
         if (isolated && !actor.http_response)
             fail("NATIVE_ISOLATED_ACTOR_UNSUPPORTED: isolated execution currently requires the hosted HTTP actor ABI");
@@ -14278,6 +14274,14 @@ private:
                 !fn.actor_field_writes.empty() || fn.caught_throw_value || !fn.caught_throw_defers.empty() ||
                 !fn.return_class.empty()) reject();
             std::unordered_set<std::string> scalar_locals, array_locals, class_locals;
+            auto admit_local_array_write = [&](const Expression& call) {
+                if (call.kind != Kind::ArrayCall ||
+                        (call.name != "add" && call.name != "set") || !call.left) reject();
+                const auto place = native_place(*call.left);
+                if (!(place.second.empty() ? array_locals.count(place.first) :
+                      class_locals.count(place.first))) reject();
+                local_array_operations.insert(&call);
+            };
             auto inspect_local = [&](const LocalBinding& local) {
                 if (local.heap_owned || local.native_box_i64 ||
                     (!local.class_name.empty() && !local.record_view && !local.new_class) ||
@@ -14299,6 +14303,8 @@ private:
                     return;
                 }
                 if (!local.initializer) reject();
+                if (local.name.rfind("$effect", 0) == 0)
+                    admit_local_array_write(*local.initializer);
                 if (local.class_name.empty()) scalar_locals.insert(local.name);
                 pending.push_back(local.initializer.get());
             };
@@ -14326,14 +14332,7 @@ private:
                     if (!class_locals.count(statement.receiver)) reject();
                     push(statement.expression);
                 } else if (statement.kind == Statement::Kind::Call) {
-                    const auto& call = *statement.expression;
-                    if (call.kind != Kind::ArrayCall ||
-                            (call.name != "add" && call.name != "set") || !call.left)
-                        reject();
-                    const auto place = native_place(*call.left);
-                    if (!(place.second.empty() ? array_locals.count(place.first) :
-                          class_locals.count(place.first))) reject();
-                    local_array_operations.insert(&call);
+                    admit_local_array_write(*statement.expression);
                     push(statement.expression);
                 } else if (statement.kind == Statement::Kind::Conditional ||
                         statement.kind == Statement::Kind::ForIndex ||
