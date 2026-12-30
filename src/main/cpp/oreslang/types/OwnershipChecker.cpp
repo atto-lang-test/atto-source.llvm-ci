@@ -1187,7 +1187,7 @@ void validate_i64_ownership(Program& program) {
                 if (!class_fields.count(binding.class_name))
                     throw std::runtime_error("native scoped value has unknown class");
                 const bool owning = layouts.requires_owned_result(binding.class_name);
-                if (owning && !binding.explicit_factory_take && (!class_arrays.at(binding.class_name).empty() || !binding.record_view ||
+                if (owning && !binding.explicit_factory_take && !binding.projected_array_loan && (!class_arrays.at(binding.class_name).empty() || !binding.record_view ||
                         !binding.initializer ||
                         (binding.initializer->kind != Expression::Kind::Call &&
                          (binding.initializer->kind != Expression::Kind::RecordConstruct ||
@@ -1195,6 +1195,11 @@ void validate_i64_ownership(Program& program) {
                     throw std::runtime_error("native scoped owned class requires a direct scalar-field factory or fresh flat constructor");
                 entry.mode = (owning || binding.explicit_factory_take) ? Mode::Value : Mode::Borrow;
                 entry.record_view = !owning && !binding.explicit_factory_take;
+                if (binding.projected_array_loan) {
+                    entry.mode = binding.owner_mutable ? Mode::BorrowMut : Mode::Borrow;
+                    entry.record_view = false;
+                    entry.incoming_borrow = true; // confined to the lexical element loan
+                }
                 entry.mutable_paths = layouts.mutable_paths(binding.class_name);
                 entry.subobjects = layouts.at(binding.class_name).subobjects;
                 entry.class_fields = class_fields.at(binding.class_name);
@@ -1204,10 +1209,20 @@ void validate_i64_ownership(Program& program) {
             }
             return entry;
         };
+        auto release_element_scope = [&](const std::string& name, Locals& state) {
+            auto found = state.find(name);
+            if (found == state.end() || found->second.element_loan_root.empty()) return;
+            release({found->second.element_loan_root,
+                found->second.mode == Mode::BorrowMut, false, found->second.class_name, {}}, state);
+            found->second.element_loan_root.clear();
+        };
         auto scoped_effects = [&](const std::vector<Statement>& body, Locals& state) {
             for (const auto& action : body) check_effect(action, state);
-            for (const auto& action : body) if (action.kind == Statement::Kind::ScopedLocal)
-                state.erase(action.branch_local->name);
+            for (auto action = body.rbegin(); action != body.rend(); ++action) {
+                if (action->kind != Statement::Kind::ScopedLocal) continue;
+                release_element_scope(action->branch_local->name, state);
+                state.erase(action->branch_local->name);
+            }
         };
         check_effect = [&](const Statement& stmt, Locals& state) {
             if (stmt.kind == Statement::Kind::Break ||
@@ -1287,6 +1302,10 @@ void validate_i64_ownership(Program& program) {
                             throw std::runtime_error("structured return ownership transfer requires terminal-edge analysis");
                     }
                 }
+                // Branch-local projection loans end on this terminal edge.
+                // Release leaf-most lexical loans first, before removing aliases.
+                for (const auto& entry : taken)
+                    if (!root_names.count(entry.first)) release_element_scope(entry.first, taken);
                 Locals exit;
                 for (const auto& name : root_names) exit.emplace(name, taken.at(name));
                 for (const auto& loan : iteration_loans) if (exit.count(loan.first)) {
@@ -1336,6 +1355,28 @@ void validate_i64_ownership(Program& program) {
                 if (state.count(local.name))
                     throw std::runtime_error("ownership violation: branch local shadows live owner at byte " +
                         std::to_string(local.offset));
+                if (local.projected_array_loan) {
+                    if (!local.initializer || !local.initializer->left ||
+                            !local.initializer->left->indexed_projection ||
+                            local.initializer->left->resolved_class != local.class_name ||
+                            local.assignable || std::any_of(function.statements.begin(), function.statements.end(),
+                                [&](const Statement& item) { return &item == &stmt; }))
+                        throw std::runtime_error("native scoped array element loan requires a checked nested lexical scope");
+                    const auto& projection = *local.initializer->left;
+                    if (!projection.left || projection.arguments.size() != 1 ||
+                            (local.initializer->kind != Expression::Kind::Borrow &&
+                             local.initializer->kind != Expression::Kind::BorrowMut))
+                        reject(projection, "invalid scoped array element loan");
+                    check_value(*projection.arguments.front(), state, functions);
+                    const bool exclusive = local.initializer->kind == Expression::Kind::BorrowMut;
+                    auto& owner = array_owner(*projection.left, state, exclusive);
+                    if (exclusive) owner.exclusive_loan = true;
+                    else ++owner.shared_loans;
+                    auto entry = scoped_entry(local);
+                    entry.element_loan_root = native_place(*projection.left).first;
+                    state.emplace(local.name, std::move(entry));
+                    return;
+                }
                 if (local.explicit_factory_take) {
                     // Independently authenticate this bounded root-only profile.
                     // The existing factory ABI transfers array handles directly

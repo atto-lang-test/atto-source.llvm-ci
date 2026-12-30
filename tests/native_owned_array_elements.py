@@ -47,6 +47,31 @@ POSITIVE = {
         if tree.nodes[1].key eq 20 do return tree.nodes[1].read(); fi
         return 1;
     }""",
+    "scoped-index-loan": MUTABLE_NODE + TREE + """pub fnc main():int {
+        val Tree tree=new Tree();
+        tree.nodes.add(new Node()); tree.append();
+        if tree.nodes.size eq 2 do
+          val current=borrow! mut tree.nodes[1];
+          current.change(20);
+          set current.key <- 20;
+        fi
+        return tree.nodes[1].read();
+    }""",
+    "scoped-loan-early-return": MUTABLE_NODE + TREE + """
+        fnc mutate(mut Tree tree):int {
+          if tree.nodes.size eq 1 do
+            val current=borrow! mut tree.nodes[0];
+            current.change(20);
+            return 1;
+          fi
+          return 0;
+        }
+        pub fnc main():int {
+          val Tree tree=new Tree(); tree.append();
+          val int result=mutate(mut tree);
+          if result eq 1 do return tree.nodes[0].read(); fi
+          return 0;
+        }""",
     "flat-mutable-element": """define class Key as pub let int value=0; end
         pub fnc main():int {
           val Array<Key> values=new Array<Key>();
@@ -76,6 +101,23 @@ NEGATIVE = {
     "conflicting-argument-read": MUTABLE_NODE + TREE + """pub fnc main():int {
         val Tree tree=new Tree(); tree.append();
         tree.nodes[0].change(tree.nodes[0].key); return 42;
+    }""",
+    "scoped-loan-growth-conflict": MUTABLE_NODE + TREE + """pub fnc main():int {
+        val Tree tree=new Tree(); tree.append();
+        if tree.nodes.size eq 1 do
+          val current=borrow! mut tree.nodes[0];
+          tree.append();
+          current.change(20);
+        fi
+        return 42;
+    }""",
+    "scoped-readonly-loan-write": MUTABLE_NODE + TREE + """pub fnc main():int {
+        val Tree tree=new Tree(); tree.append();
+        if tree.nodes.size eq 1 do
+          val current=borrow! tree.nodes[0];
+          current.change(20);
+        fi
+        return 42;
     }""",
     "private-element-field": NODE.replace("pub let int key", "let int key") + TREE + """
         pub fnc main():int {val Tree tree=new Tree(); tree.append(); return tree.nodes[0].key;}

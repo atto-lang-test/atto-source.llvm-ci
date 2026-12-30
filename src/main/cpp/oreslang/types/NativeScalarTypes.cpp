@@ -535,6 +535,11 @@ void validate_native_scalar_types(const Program& program) {
                                 !layouts.at(binding.class_name).subobjects.empty() ||
                                 !binding.initializer || binding.initializer->kind != Expression::Kind::Call)
                             fail(binding.offset, "E_ORDERED_OWNER_PROFILE: requires exact flat root factory result");
+                    } else if (binding.projected_array_loan) {
+                        if (!binding.initializer || !binding.initializer->left ||
+                                !binding.initializer->left->indexed_projection ||
+                                !binding.initializer->left->array_element_loan)
+                            fail(binding.offset, "scoped projected loan requires a typed array element");
                     } else if (!binding.class_name.empty()) {
                         if (owned_result(binding.class_name)) {
                             if (layouts.at(binding.class_name).owns_arrays || !binding.initializer ||

@@ -3850,10 +3850,21 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             ? llvm::BasicBlock::Create(context, "exit.cleanup", function) : nullptr;
         llvm::Value* structured_snapshot = structured_returns && !fn.returns_void
             ? builder.CreateAlloca(i64, nullptr, "return.snapshot.slot") : nullptr;
-        struct ScopedSlot { std::string name; llvm::Value* address; std::size_t bytes; std::vector<std::string> fields; std::vector<std::string> subobjects; llvm::Value* array_shadow = nullptr; std::vector<std::string> owned_fields; };
+        struct ScopedSlot {
+            std::string name;
+            llvm::Value* address;
+            std::size_t bytes;
+            std::vector<std::string> fields;
+            std::vector<std::string> subobjects;
+            llvm::Value* array_shadow = nullptr;
+            std::vector<std::string> owned_fields;
+            llvm::Value* element_loan_token = nullptr;
+            const ClassDecl* element_loan_class = nullptr;
+            bool mutable_element_loan = false;
+        };
         auto scoped_value = [&](const LocalBinding& local, llvm::Value* init) {
             const bool record = !local.class_name.empty();
-            const bool owned_record = record && class_owns_result(local.class_name);
+            const bool owned_record = record && !local.projected_array_loan && class_owns_result(local.class_name);
             llvm::Type* shape = record ? static_cast<llvm::Type*>(class_types.at(local.class_name)) : i64;
             const std::size_t bytes = record ? record_classes.at(local.class_name)->fields.size() * 8 : 8;
             // Allocate once per native invocation, never on every back-edge.
@@ -3954,6 +3965,18 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             if (record) {
                 const auto& cls = *record_classes.at(local.class_name);
                 llvm::Value* schema = nullptr;
+                if (local.projected_array_loan) {
+                    const auto& projection = *local.initializer->left;
+                    init = lower(projection, builder, i64, storage, field_storage, declarations, &region_moves);
+                    result.element_loan_token = init;
+                    result.element_loan_class = &cls;
+                    result.mutable_element_loan = local.owner_mutable;
+                    if (class_owns_arrays(local.class_name)) {
+                        class_array_regions.emplace(local.name, receiver_array_region(*projection.left, &region_moves));
+                        for (const auto& field : cls.fields)
+                            if (field.int_array) array_field_keys.insert(field_key(local.name, field.name));
+                    }
+                }
                 if (owned_record) {
                     if (class_owns_arrays(local.class_name) || !local.initializer)
                         throw std::runtime_error("unchecked scoped owned class factory");
@@ -3994,6 +4017,19 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             return result;
         };
         auto finish_scope = [&](const ScopedSlot& slot) {
+            if (slot.element_loan_token && slot.mutable_element_loan) {
+                const auto& cls = *slot.element_loan_class;
+                auto write_field = module.getOrInsertFunction("ores_record_set",
+                    llvm::FunctionType::get(i64, {i64,i64,i64,i64}, false));
+                auto* schema = llvm::ConstantInt::get(i64, record_schemas.at(cls.name));
+                for (std::size_t k = 0; k < cls.fields.size(); ++k) {
+                    const auto& field = cls.fields[k];
+                    if (field.final_field || field.int_array) continue;
+                    auto* value = builder.CreateLoad(i64, field_storage.at(field_key(slot.name, field.name)));
+                    builder.CreateCall(write_field, {slot.element_loan_token, schema,
+                        llvm::ConstantInt::get(i64, k), value});
+                }
+            }
             if (!slot.owned_fields.empty()) {
                 for (auto it = slot.owned_fields.rbegin(); it != slot.owned_fields.rend(); ++it) {
                     auto* address = field_storage.at(*it);
@@ -4032,6 +4068,10 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 array_names.erase(slot.name);
                 array_failure_places.erase(slot.name);
             }
+            if (slot.element_loan_token) {
+                class_array_regions.erase(slot.name);
+                for (const auto& key : slot.fields) array_field_keys.erase(key);
+            }
         };
         auto end_scope = [&](const ScopedSlot& slot) {
             finish_scope(slot);
@@ -4056,6 +4096,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         // Only lexical, synchronous scalar loop backedges are admitted.
         // The source validator prohibits scoped owners, calls and suspension.
         std::vector<std::pair<llvm::BasicBlock*, llvm::BasicBlock*>> loop_targets;
+        std::vector<std::size_t> loop_scope_starts;
         lower_arm = [&](const std::vector<Statement>& arm) {
             const auto scope_start = active_scopes.size();
             for (const auto& action : arm) {
@@ -4068,7 +4109,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                     continue;
                 }
                 const LocalBinding& local = *action.branch_local;
-                llvm::Value* init = (local.initializer && !local.int_array && !class_owns_result(local.class_name))
+                llvm::Value* init = (local.initializer && !local.int_array && !local.projected_array_loan && !class_owns_result(local.class_name))
                     ? lower(*local.initializer, builder, i64,
                         storage, field_storage, declarations, &region_moves) : nullptr;
                 active_scopes.push_back(scoped_value(local, init));
@@ -4084,6 +4125,8 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                     stmt.kind == Statement::Kind::Continue) {
                 if (loop_targets.empty())
                     throw std::runtime_error("native break/continue has no lexical loop");
+                for (std::size_t k = active_scopes.size(); k > loop_scope_starts.back(); --k)
+                    finish_scope(active_scopes[k - 1]);
                 builder.CreateBr(stmt.kind == Statement::Kind::Break
                     ? loop_targets.back().second
                     : loop_targets.back().first);
@@ -4098,7 +4141,9 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 builder.CreateBr(body);
                 builder.SetInsertPoint(body);
                 loop_targets.emplace_back(header, exit);
+                loop_scope_starts.push_back(active_scopes.size());
                 lower_arm(stmt.then_statements);
+                loop_scope_starts.pop_back();
                 loop_targets.pop_back();
                 if (!native_block_has_terminator(builder.GetInsertBlock()))
                     builder.CreateBr(header);
@@ -4221,7 +4266,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             if (native_block_has_terminator(builder.GetInsertBlock())) break;
             if (stmt.kind == Statement::Kind::ScopedLocal) {
                 const auto& local = *stmt.branch_local;
-                auto* value = (local.initializer && !local.int_array && !local.explicit_factory_take && !class_owns_result(local.class_name))
+                auto* value = (local.initializer && !local.int_array && !local.explicit_factory_take && !local.projected_array_loan && !class_owns_result(local.class_name))
                     ? lower(*local.initializer, builder, i64, storage, field_storage, declarations, &region_moves)
                     : nullptr;
                 ordered_root_scopes.push_back(scoped_value(local, value));

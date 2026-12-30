@@ -325,6 +325,20 @@ void resolve_native_methods(Program& program) {
                 // Its initializer executes before the new name is in scope.
                 expression(local.initializer.get());
                 infer_class_result(local);
+                if (local.inferred_scalar && !local.assignable && local.initializer &&
+                        (local.initializer->kind == Expression::Kind::Borrow ||
+                         local.initializer->kind == Expression::Kind::BorrowMut) &&
+                        local.initializer->left && local.initializer->left->indexed_projection) {
+                    const auto element = nominal(*local.initializer->left);
+                    if (element.empty())
+                        throw std::runtime_error("native scoped array element loan requires a nominal element");
+                    local.class_name = element;
+                    local.inferred_scalar = false;
+                    local.projected_array_loan = true;
+                    local.owner_mutable = local.initializer->kind == Expression::Kind::BorrowMut;
+                    local.record_view = !local.owner_mutable;
+                    local.initializer->left->array_element_loan = true;
+                }
                 for (auto& arg : local.constructor_arguments) expression(arg.get());
                 shadowed.insert(local.name);
                 if (local.class_name.empty()) owners.erase(local.name);
