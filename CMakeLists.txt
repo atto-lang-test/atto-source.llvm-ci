@@ -9615,7 +9615,7 @@ if(BUILD_TESTING)
     target_include_directories(oreslang-native-persistent-actor-map-test PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
     target_compile_options(oreslang-native-persistent-actor-map-test PRIVATE
-        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror -UNDEBUG>)
     add_test(NAME native_persistent_actor_map_host_prototype
         COMMAND oreslang-native-persistent-actor-map-test)
     set_tests_properties(native_persistent_actor_map_host_prototype
@@ -9629,7 +9629,7 @@ if(BUILD_TESTING)
     target_include_directories(oreslang-native-actor-message-boundary-test PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
     target_compile_options(oreslang-native-actor-message-boundary-test PRIVATE
-        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror -UNDEBUG>)
     add_test(NAME native_actor_data_control_boundary_host_prototype
         COMMAND oreslang-native-actor-message-boundary-test)
     set_tests_properties(native_actor_data_control_boundary_host_prototype
