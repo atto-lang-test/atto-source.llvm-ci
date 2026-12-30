@@ -13,8 +13,9 @@ Changes from the pinned sources are limited to public visibility for the typed
 frontend interface, extraction of the required lexer/source graph definitions,
 removal of scalar backend-only linkage entry points, and provision of
 `parse_file(&Path)` using the original bounded/no-follow reader and full
-source Unicode control admission. Compiler-owned library sources are copied
-byte-for-byte at the pinned revision.
+source Unicode control admission. Compiler-owned library source bytes are
+verified against the pinned frontend and embedded from the canonical root
+standard library tracked in `vendor/atto-stdlib/lock.json`.
 
 | Upstream path | Git blob |
 | --- | --- |
@@ -40,7 +41,7 @@ The allocation String source matches atto-common-source `5848329e3954efc2d05f255
 
 The JSON text object source matches atto-common-source `fe680e4707acaea61ef9e2a6c487c55782dda3b1`, SHA-256 `15dc738ffc789b0884ff8d4895e542d6f6e299125f8096ae48d188a38f4ab8f2`.
 
-Reproducible refresh using an authorized local source checkout:
+After synchronizing the root shared-library lock, reproducibly refresh using an authorized local source checkout:
 
     python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift 992a96eaab20620995ee678a19e3f2a2d8c5988a . --alloc-string-source 5848329e3954efc2d05f255d48926325b22fe1a2 --json-text-source fe680e4707acaea61ef9e2a6c487c55782dda3b1
 

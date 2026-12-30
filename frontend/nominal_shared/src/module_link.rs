@@ -37,10 +37,10 @@ fn library_source(specifier: &str) -> Option<&'static str> {
     let selector = selector.strip_suffix(".atto").unwrap_or(selector);
     match selector {
         "core/budget_growth_v2" | "alloc/budget_growth_v2" =>
-            Some(include_str!("../stdlib/core/budget_growth_v2.atto")),
+            Some(include_str!("../../../stdlib/core/budget_growth_v2.atto")),
         "core/html_text_width_v1" | "std/html_text_width_v1" =>
-            Some(include_str!("../stdlib/core/html_text_width_v1.atto")),
-        "core/utf8_width_v1" => Some(include_str!("../stdlib/core/utf8_width_v1.atto")),
+            Some(include_str!("../../../stdlib/core/html_text_width_v1.atto")),
+        "core/utf8_width_v1" => Some(include_str!("../../../stdlib/core/utf8_width_v1.atto")),
         // These compiler-owned namespace interfaces carry only a trusted
         // typed provider binding. Their operations require native admission.
         "std/fs" => Some("define pub module fs as end"),
@@ -49,8 +49,8 @@ fn library_source(specifier: &str) -> Option<&'static str> {
         "std/rx"=>Some("define pub module rx as end"),
         "std/flow"=>Some("define pub module flow as end"),
         "std/db/sqlite" => Some("define pub module sqlite as end"),
-        "std/json_text_object" => Some(include_str!("../stdlib/std/json_text_object.atto")),
-        "alloc/string" => Some(include_str!("../stdlib/alloc/string.atto")),
+        "std/json_text_object" => Some(include_str!("../../../stdlib/std/json_text_object.atto")),
+        "alloc/string" => Some(include_str!("../../../stdlib/alloc/string.atto")),
         _ => None,
     }
 }
