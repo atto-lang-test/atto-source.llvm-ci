@@ -2,6 +2,7 @@
 #include "NativeSourceActorReplyV1.h"
 #include "NativeSourceTransferV2.hpp"
 #include "NativeSourceMixedSelectV2.h"
+#include "NativeSourcePipeV1.h"
 #include "NativeOresVM.h"
 #include "NativeRecordRegion.h"
 #include "NativeStringRegion.h"
@@ -245,7 +246,7 @@ struct Statement {
             sqlite3_finalize(statement);
     }
 };
-enum class PendingKind { none, read, write, actor_spawn, actor_request, actor_done, task_join, channel_read, channel_write, mixed_select, task_scope, task_children };
+enum class PendingKind { none, read, write, actor_spawn, actor_request, actor_done, task_join, channel_read, channel_write, mixed_select, task_scope, task_children, pipe_graph, pipe_emit, pipe_retire };
 struct Pending {
     PendingKind kind = PendingKind::none;
     int64_t pc = 0, stream = 0, plan = 0, future = 0, owner_task = 0;
@@ -319,14 +320,24 @@ struct Request {
     std::optional<ores::source_transfer::FrozenValue> payload_v2, reply_v2;
     std::optional<Failure> error;
     int64_t error_phase = 0;
-    bool started = false, completed = false, abandoned = false;
+    bool started = false, completed = false, abandoned = false, pipe = false;
     OresNativeWakeTicket waiter{};
 };
 struct LocalActor {
     OresNativeActorRef ref{};
+    int64_t id = 0, owner_task = 0;
     const OresSourceGenericActorDescriptorV1 *descriptor = nullptr;
     bool stopped = false;
     const OresSourceGenericActorDescriptorV2 *descriptor_v2 = nullptr;
+    const OresSourcePipeActorDescriptorV1 *descriptor_pipe = nullptr;
+    int64_t graph = 0, pipe_mail = 0;
+    size_t stage_index = 0;
+    bool pipe_busy = false, pipe_cancelled = false, stop_requested = false, scratch_records = false, scratch_strings = false, scratch_arrays = false;
+    uint64_t pipe_generation = 0;
+    Pending pipe_pending;
+    OresNativeRetainedDataTicket pipe_retained{};
+    OresNativeWakeTicket pipe_ticket{};
+    std::set<int64_t> actor_authority;
     std::vector<ores::source_transfer::FrozenValue> init_values;
     bool prepared = false, initialized = false, init_completed = false, spawn_consumed = false, retired = false;
     bool termination_failed = false;
@@ -339,6 +350,20 @@ struct LocalActor {
     uint64_t storage_size = 0, storage_alignment = 0;
     std::map<int64_t, std::unique_ptr<Database>> connections;
     std::map<int64_t, std::unique_ptr<Statement>> statements;
+};
+struct PipeEdge {
+    size_t capacity = 0;
+    std::deque<ores::source_transfer::FrozenValue> queue;
+};
+struct PipeGraph {
+    int64_t id = 0, owner_task = 0, stream = 0;
+    std::vector<int64_t> stages;
+    std::vector<PipeEdge> edges;
+    std::optional<Failure> error;
+    OresNativeWakeTicket waiter{};
+    bool input_eof = false, completed = false, consumed = false, stdin_wait = false, stdout_wait = false;
+    std::string output;
+    size_t output_offset = 0;
 };
 struct TaskScope {
     int64_t owner_task = 0;
@@ -411,11 +436,13 @@ struct OresSourceRootContextV1 {
     std::mutex mailbox_mutex;
     std::vector<OresSourceGenericActorDescriptorV1> descriptors;
     std::vector<OresSourceGenericActorDescriptorV2> descriptors_v2;
+    std::vector<OresSourcePipeActorDescriptorV1> pipe_descriptors;
     std::map<int64_t, LocalActor> actors;
     std::map<int64_t, std::unique_ptr<Request>> requests;
     std::map<int64_t, std::unique_ptr<OresSourceTaskContextV1>> tasks;
     std::map<int64_t, LocalChannel> channels;
     std::map<int64_t, TaskScope> scopes;
+    std::map<int64_t, PipeGraph> pipe_graphs;
     std::vector<int64_t> scope_stack;
     std::map<int, int64_t> output_owners;
     size_t next_actor_slot = 1;
@@ -735,6 +762,37 @@ bool load_descriptors(OresSourceRootContextV1 &context) {
     return true;
 #endif
 }
+bool load_pipe_descriptors(OresSourceRootContextV1 &context) {
+#if !defined(ORES_SOURCE_HAS_PIPE_ACTORS) || !ORES_SOURCE_HAS_PIPE_ACTORS
+    (void)context;
+    return true;
+#else
+    const auto count = oreslang_source_pipe_actor_count_v1();
+    if (count > max_local_actors)
+        return false;
+    std::set<std::string> names;
+    for (uint64_t i = 0; i < count; ++i) {
+        OresSourcePipeActorDescriptorV1 descriptor{};
+        if (!oreslang_source_pipe_actor_descriptor_v1(i, sizeof descriptor, &descriptor) ||
+            descriptor.abi_version != ORES_SOURCE_PIPE_ACTOR_ABI_V1 || descriptor.struct_size != sizeof descriptor ||
+            !descriptor.name_utf8 || !descriptor.name_bytes || descriptor.name_bytes > 1024 ||
+            descriptor.init_count > 16 || (descriptor.init_actor_mask >> descriptor.init_count) ||
+            (descriptor.init_count && (!descriptor.init || !descriptor.init_shapes)) || !descriptor.prepare ||
+            !descriptor.receive || !descriptor.resume || !descriptor.cancel || !descriptor.retire ||
+            !descriptor.scratch_begin || !descriptor.scratch_end ||
+            !ores::source_transfer::valid_layout(descriptor.input) || !ores::source_transfer::valid_layout(descriptor.output))
+            return false;
+        std::string name(descriptor.name_utf8, descriptor.name_bytes);
+        if (!valid_text(name) || !names.insert(std::move(name)).second)
+            return false;
+        for (uint64_t j = 0; j < descriptor.init_count; ++j)
+            if (!ores::source_transfer::valid_layout(descriptor.init_shapes[j]))
+                return false;
+        context.pipe_descriptors.push_back(descriptor);
+    }
+    return true;
+#endif
+}
 void publish_waiter(OresSourceRootContextV1 &context, OresNativeWakeTicket &ticket,
                     OresNativeWakeOutcome outcome = ORES_NATIVE_WAKE_READY) {
     if (!ticket.slot_generation)
@@ -845,6 +903,8 @@ void cancel_task_locked(OresSourceRootContextV1 &context, OresSourceTaskContextV
         const auto request = context.requests.find(task.pending.future);
         if (request != context.requests.end())
             request->second->waiter = {};
+    } else if (task.pending.kind == PendingKind::pipe_graph) {
+        context.pipe_graphs.at(task.pending.future).waiter = {};
     } else if (task.pending.kind == PendingKind::task_children) {
         task.children_waiter = {};
     } else if (task.pending.kind == PendingKind::task_scope) {
@@ -869,6 +929,8 @@ void abandon_task_pending_locked(OresSourceRootContextV1 &context, OresSourceTas
             else
                 request->second->abandoned = true;
         }
+    } else if (task.pending.kind == PendingKind::pipe_graph) {
+        context.pipe_graphs.at(task.pending.future).waiter = {};
     } else if (task.pending.kind == PendingKind::task_children) {
         task.children_waiter = {};
     } else if (task.pending.kind == PendingKind::task_scope) {
@@ -886,10 +948,237 @@ void abandon_task_pending_locked(OresSourceRootContextV1 &context, OresSourceTas
     }
     task.pending = {};
 }
+void notify_pipe_graph_locked(OresSourceRootContextV1 &context, int64_t graph_id) {
+    if (!graph_id)
+        return;
+    auto &graph = context.pipe_graphs.at(graph_id);
+    if (graph.waiter.slot_generation) {
+        const auto ticket = graph.waiter;
+        graph.waiter = {};
+        (void)ores_native_actor_scheduler_publish_wake(context.scheduler, ticket, ORES_NATIVE_WAKE_READY);
+    }
+}
+void cancel_pipe_invocation_locked(OresSourceRootContextV1 &context, LocalActor &actor) {
+    actor.pipe_cancelled = true;
+    if (actor.pipe_pending.kind == PendingKind::actor_request) {
+        const auto request = context.requests.find(actor.pipe_pending.future);
+        if (request != context.requests.end())
+            request->second->waiter = {};
+    }
+    if (actor.pipe_ticket.slot_generation)
+        (void)ores_native_actor_scheduler_publish_wake(context.scheduler, actor.pipe_ticket, ORES_NATIVE_WAKE_CANCELLED);
+}
+void fail_pipe_graph_locked(OresSourceRootContextV1 &context, PipeGraph &graph, Failure error) {
+    if (!graph.error)
+        graph.error = std::move(error);
+    for (auto &edge : graph.edges)
+        edge.queue.clear();
+    if (!graph.output_offset) {
+        graph.output.clear();
+        const auto writer = context.output_owners.find(context.stdio[1]);
+        if (writer != context.output_owners.end() && writer->second == graph.owner_task)
+            context.output_owners.erase(writer);
+    }
+    for (const auto stage : graph.stages) {
+        auto &actor = context.actors.at(stage);
+        if (actor.pipe_busy)
+            cancel_pipe_invocation_locked(context, actor);
+    }
+    notify_pipe_graph_locked(context, graph.id);
+}
+bool pipe_busy(const OresSourceRootContextV1 &context, const PipeGraph &graph) {
+    for (const auto stage : graph.stages)
+        if (context.actors.at(stage).pipe_busy)
+            return true;
+    return false;
+}
+void wake_pipe_producer_locked(OresSourceRootContextV1 &context, PipeGraph &graph, size_t edge) {
+    if (!edge)
+        return;
+    auto &actor = context.actors.at(graph.stages.at(edge - 1));
+    if (actor.pipe_pending.kind == PendingKind::pipe_emit && actor.pipe_ticket.slot_generation)
+        (void)ores_native_actor_scheduler_publish_wake(context.scheduler, actor.pipe_ticket, ORES_NATIVE_WAKE_READY);
+}
+bool admit_pipe_stage_locked(OresSourceRootContextV1 &context, PipeGraph &graph, size_t stage) {
+    auto &actor = context.actors.at(graph.stages[stage]);
+    auto &input = graph.edges[stage];
+    if (actor.pipe_busy || actor.stop_requested || actor.stopped || input.queue.empty())
+        return false;
+    auto request = std::make_unique<Request>();
+    request->id = context.new_handle();
+    request->actor = actor.id;
+    request->pipe = true;
+    request->payload_v2 = std::move(input.queue.front());
+    const auto id = request->id;
+    auto *bound = request.get();
+    context.requests.emplace(id, std::move(request));
+    if (ores_native_actor_scheduler_try_send_receipted(context.scheduler, actor.ref, static_cast<uint64_t>(id),
+                                                       &bound->sequence) != ORES_NATIVE_SEND_ACCEPTED) {
+        context.requests.erase(id);
+        fail_pipe_graph_locked(context, graph, io_failure(EIO, "pipeline stage admission failed"));
+        return false;
+    }
+    actor.pipe_busy = true;
+    actor.pipe_mail = id;
+    actor.pipe_cancelled = false;
+    input.queue.pop_front();
+    wake_pipe_producer_locked(context, graph, stage);
+    return true;
+}
+bool drain_pipe_output_locked(OresSourceRootContextV1 &context, PipeGraph &graph) {
+    auto &edge = graph.edges.back();
+    bool progress = false;
+    if (graph.output.empty() && !edge.queue.empty()) {
+        graph.output = std::move(edge.queue.front().text);
+        if (graph.output.size() > max_output_record + 1) {
+            fail_pipe_graph_locked(context, graph, io_failure(EOVERFLOW, "pipeline output record exceeds bound"));
+            return false;
+        }
+        graph.output_offset = 0;
+        edge.queue.pop_front();
+        wake_pipe_producer_locked(context, graph, graph.edges.size() - 1);
+        progress = true;
+    }
+    if (graph.output.empty()) {
+        graph.stdout_wait = false;
+        return progress;
+    }
+    const auto descriptor = context.stdio[1];
+    const auto owner = context.output_owners.find(descriptor);
+    if (owner != context.output_owners.end() && owner->second != graph.owner_task) {
+        graph.stdout_wait = true;
+        return progress;
+    }
+    context.output_owners.emplace(descriptor, graph.owner_task);
+    for (unsigned attempt = 0; attempt < 16 && graph.output_offset < graph.output.size(); ++attempt) {
+        const auto count = ::write(descriptor, graph.output.data() + graph.output_offset,
+                                   graph.output.size() - graph.output_offset);
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            graph.stdout_wait = true;
+            return progress;
+        }
+        if (count <= 0) {
+            context.output_owners.erase(descriptor);
+            graph.output.clear();
+            graph.output_offset = 0;
+            fail_pipe_graph_locked(context, graph, io_failure(count < 0 ? errno : EIO, "pipeline output failed"));
+            return progress;
+        }
+        progress = true;
+        graph.output_offset += static_cast<size_t>(count);
+    }
+    if (graph.output_offset == graph.output.size()) {
+        context.output_owners.erase(descriptor);
+        graph.output.clear();
+        graph.output_offset = 0;
+        graph.stdout_wait = false;
+    } else
+        graph.stdout_wait = true;
+    return progress;
+}
+bool complete_pipe_graph_locked(OresSourceRootContextV1 &context, Pending &pending) {
+    auto &graph = context.pipe_graphs.at(pending.future);
+    graph.waiter = {};
+    graph.stdin_wait = false;
+    graph.stdout_wait = false;
+    if (!graph.error) {
+        for (const auto stage : graph.stages) {
+            const auto &actor = context.actors.at(stage);
+            if (actor.init_error || actor.stopped || actor.stop_requested) {
+                fail_pipe_graph_locked(context, graph, io_failure(EIO, "pipeline stage did not become ready"));
+                break;
+            }
+            if (!actor.init_completed)
+                return false;
+        }
+    }
+    if (!graph.error) {
+        for (unsigned pass = 0; pass < 64; ++pass) {
+            bool progress = drain_pipe_output_locked(context, graph);
+            if (graph.error)
+                break;
+            auto &first = graph.edges.front();
+            while (!graph.input_eof && first.queue.size() < first.capacity) {
+                auto line = poll_line(context.streams.at(graph.stream));
+                if (!line) {
+                    graph.stdin_wait = true;
+                    break;
+                }
+                progress = true;
+                graph.stdin_wait = false;
+                if (line->kind == ORES_SOURCE_LINE_ERROR) {
+                    fail_pipe_graph_locked(context, graph, line->error);
+                    break;
+                }
+                if (line->kind == ORES_SOURCE_LINE_EOF) {
+                    graph.input_eof = true;
+                    graph.stdin_wait = false;
+                    break;
+                }
+                ores::source_transfer::FrozenValue value;
+                value.text = std::move(line->text);
+                first.queue.push_back(std::move(value));
+            }
+            if (graph.error)
+                break;
+            for (size_t stage = graph.stages.size(); stage-- > 0;) {
+                if (admit_pipe_stage_locked(context, graph, stage))
+                    progress = true;
+                if (graph.error)
+                    break;
+            }
+            if (!progress || graph.error)
+                break;
+        }
+    }
+    if (graph.error) {
+        if (!graph.output.empty())
+            (void)drain_pipe_output_locked(context, graph);
+        graph.completed = graph.output.empty() && !pipe_busy(context, graph);
+    }
+    else if (graph.input_eof && graph.output.empty() && !pipe_busy(context, graph))
+        graph.completed = std::all_of(graph.edges.begin(), graph.edges.end(), [](const PipeEdge &edge) { return edge.queue.empty(); });
+    pending.completed = graph.completed;
+    return pending.completed;
+}
+bool complete_pipe_emit_locked(OresSourceRootContextV1 &context, Pending &pending) {
+    auto &graph = context.pipe_graphs.at(pending.future);
+    if (graph.error) {
+        pending.completed = true;
+        return true;
+    }
+    auto &edge = graph.edges.at(static_cast<size_t>(pending.stream));
+    if (edge.queue.size() >= edge.capacity)
+        return false;
+    require(pending.value.has_value());
+    edge.queue.push_back(std::move(*pending.value));
+    pending.value.reset();
+    pending.completed = true;
+    notify_pipe_graph_locked(context, graph.id);
+    return true;
+}
+bool pipe_children_done(const OresSourceRootContextV1 &context, int64_t owner) {
+    for (const auto &[id, actor] : context.actors) {
+        (void)id;
+        if (actor.descriptor_pipe && actor.owner_task == owner &&
+            !ores_native_actor_scheduler_poll_done(context.scheduler, actor.ref))
+            return false;
+    }
+    return true;
+}
 bool complete_local_pending_locked(OresSourceRootContextV1 &context, Pending &pending) {
     if (pending.completed)
         return true;
     switch (pending.kind) {
+    case PendingKind::pipe_graph:
+        return complete_pipe_graph_locked(context, pending);
+    case PendingKind::pipe_emit:
+        return complete_pipe_emit_locked(context, pending);
+    case PendingKind::pipe_retire:
+        pending.completed = pipe_children_done(context, pending.future);
+        break;
     case PendingKind::task_scope:
         pending.completed = scope_finished(context, context.scopes.at(pending.future));
         break;
@@ -928,13 +1217,25 @@ bool complete_local_pending_locked(OresSourceRootContextV1 &context, Pending &pe
 bool local_pending(PendingKind kind) {
     return kind == PendingKind::actor_spawn || kind == PendingKind::actor_request || kind == PendingKind::actor_done ||
            kind == PendingKind::task_join || kind == PendingKind::channel_read || kind == PendingKind::channel_write ||
-           kind == PendingKind::mixed_select || kind == PendingKind::task_scope || kind == PendingKind::task_children;
+           kind == PendingKind::mixed_select || kind == PendingKind::task_scope || kind == PendingKind::task_children ||
+           kind == PendingKind::pipe_graph || kind == PendingKind::pipe_emit || kind == PendingKind::pipe_retire;
 }
 void arm_local_pending_locked(OresSourceRootContextV1 &context, Pending &pending, OresNativeWakeTicket ticket) {
     if (complete_local_pending_locked(context, pending)) {
         publish_waiter(context, ticket);
         return;
     }
+    if (pending.kind == PendingKind::pipe_graph) {
+        auto &graph = context.pipe_graphs.at(pending.future);
+        graph.waiter = ticket;
+        if (graph.stdout_wait)
+            require(ores_native_actor_scheduler_arm_wake_io(context.scheduler, ticket, context.stdio[1], ORES_NATIVE_IO_WRITABLE));
+        else if (graph.stdin_wait)
+            require(ores_native_actor_scheduler_arm_wake_io(context.scheduler, ticket, context.stdio[0], ORES_NATIVE_IO_READABLE));
+        return;
+    }
+    if (pending.kind == PendingKind::pipe_emit)
+        return;
     if (pending.kind == PendingKind::task_scope) {
         auto &scope = context.scopes.at(pending.future);
         require(!scope.waiter.slot_generation);
@@ -1016,8 +1317,10 @@ void actor_detach(LocalActor &actor) {
 bool actor_drop(OresSourceGenericActorContextV1 &invocation) {
     auto &actor = *invocation.actor;
     bool success = true;
-    if (actor.prepared)
-        success = actor.descriptor_v2->retire(&invocation, actor.initialized ? 1 : 0) == ORES_SOURCE_ROOT_COMPLETED;
+    if (actor.prepared) {
+        const auto retire = actor.descriptor_pipe ? actor.descriptor_pipe->retire : actor.descriptor_v2->retire;
+        success = retire(&invocation, actor.initialized ? 1 : 0) == ORES_SOURCE_ROOT_COMPLETED;
+    }
     actor.statements.clear();
     actor.connections.clear();
     require(ores_record_region_root_detach(actor.records));
@@ -1032,7 +1335,12 @@ bool actor_drop(OresSourceGenericActorContextV1 &invocation) {
 bool stop_actor_locked(OresSourceRootContextV1 &context, LocalActor &actor) {
     if (actor.stopped)
         return false;
-    if (actor.descriptor_v2 && !actor.retired &&
+    if (actor.descriptor_pipe && actor.pipe_busy) {
+        actor.stop_requested = true;
+        cancel_pipe_invocation_locked(context, actor);
+        return true;
+    }
+    if ((actor.descriptor_v2 || actor.descriptor_pipe) && !actor.retired &&
         !ores_native_actor_scheduler_publish_control(context.scheduler, actor.ref, 0))
         return false;
     if (!ores_native_actor_scheduler_stop_sealed(context.scheduler, actor.ref))
@@ -1050,29 +1358,32 @@ void actor_init_v2(OresSourceRootContextV1 &context, size_t slot) {
     {
         std::lock_guard<std::mutex> guard(context.mailbox_mutex);
         actor = actor_for_slot_locked(context, slot);
-        require(actor && actor->descriptor_v2 && !actor->init_completed);
+        require(actor && (actor->descriptor_v2 || actor->descriptor_pipe) && !actor->init_completed);
     }
     require(!active && !active_actor && !active_task &&
             ores_native_actor_scheduler_is_current_actor(context.scheduler, actor->ref));
     actor_attach(*actor, true);
     OresSourceGenericActorContextV1 invocation{&context, actor, nullptr};
     active_actor = &invocation;
-    const auto &descriptor = *actor->descriptor_v2;
+    const auto prepare = actor->descriptor_pipe ? actor->descriptor_pipe->prepare : actor->descriptor_v2->prepare;
+    const auto init = actor->descriptor_pipe ? actor->descriptor_pipe->init : actor->descriptor_v2->init;
+    const auto init_count = actor->descriptor_pipe ? actor->descriptor_pipe->init_count : actor->descriptor_v2->init_count;
+    const auto *init_shapes = actor->descriptor_pipe ? actor->descriptor_pipe->init_shapes : actor->descriptor_v2->init_shapes;
     bool success = false;
     try {
-        actor->prepared = descriptor.prepare(&invocation, &actor->access) == ORES_SOURCE_OP_OK;
+        actor->prepared = prepare(&invocation, &actor->access) == ORES_SOURCE_OP_OK;
         if (actor->prepared) {
             std::array<int64_t, 16> arguments{};
             success = true;
-            for (uint64_t i = 0; i < descriptor.init_count; ++i) {
-                if (!ores::source_transfer::thaw(descriptor.init_shapes[i], &actor->access,
+            for (uint64_t i = 0; i < init_count; ++i) {
+                if (!ores::source_transfer::thaw(init_shapes[i], &actor->access,
                                                 actor->init_values[i], arguments[i])) {
                     success = false;
                     break;
                 }
             }
-            if (success && descriptor.init)
-                success = descriptor.init(&invocation, arguments.data(), descriptor.init_count) == ORES_SOURCE_ROOT_COMPLETED;
+            if (success && init)
+                success = init(&invocation, arguments.data(), init_count) == ORES_SOURCE_ROOT_COMPLETED;
         }
     } catch (const std::exception &) {
         success = false;
@@ -1095,6 +1406,7 @@ void actor_init_v2(OresSourceRootContextV1 &context, size_t slot) {
             require(stop_actor_locked(context, *actor));
     }
     publish_waiter(context, actor->init_waiter);
+    notify_pipe_graph_locked(context, actor->graph);
 }
 void actor_control_v2(void *raw, size_t slot, uint64_t payload) {
     auto &context = *static_cast<OresSourceRootContextV1 *>(raw);
@@ -1103,7 +1415,7 @@ void actor_control_v2(void *raw, size_t slot, uint64_t payload) {
     {
         std::lock_guard<std::mutex> guard(context.mailbox_mutex);
         actor = actor_for_slot_locked(context, slot);
-        require(actor && actor->descriptor_v2 && actor->stopped);
+        require(actor && (actor->descriptor_v2 || actor->descriptor_pipe) && actor->stopped);
     }
     if (actor->retired)
         return;
@@ -1125,6 +1437,7 @@ void actor_control_v2(void *raw, size_t slot, uint64_t payload) {
         actor->init_error = io_failure(ECANCELED, "actor stopped before initialization");
         publish_waiter(context, actor->init_waiter);
     }
+    notify_pipe_graph_locked(context, actor->graph);
     for (auto &[id, request] : context.requests) {
         (void)id;
         if (context.actors.at(request->actor).ref.actor_slot == slot && !request->completed)
@@ -1177,6 +1490,117 @@ void actor_receive_v2(OresSourceRootContextV1 &context, LocalActor &actor, Reque
     if (request.abandoned)
         context.requests.erase(request.id);
 }
+void arm_pipe_actor(OresSourceRootContextV1 &context, LocalActor &actor) {
+    require(actor.pipe_generation != UINT64_MAX);
+    OresNativeWakeTicket ticket{};
+    const auto generation = ++actor.pipe_generation;
+    require(ores_native_actor_scheduler_reserve_wake(context.scheduler, actor.ref, actor.ref, 1,
+                                                     generation, 1, generation, &ticket));
+    require(ores_native_actor_scheduler_transfer_wake(context.scheduler, ticket));
+    if (!actor.pipe_retained.execution_id)
+        require(ores_native_actor_scheduler_retain_current_data(context.scheduler, &actor.pipe_retained));
+    std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+    actor.pipe_ticket = ticket;
+    if (actor.pipe_cancelled || actor.stop_requested || context.pipe_graphs.at(actor.graph).error)
+        require(ores_native_actor_scheduler_publish_wake(context.scheduler, ticket, ORES_NATIVE_WAKE_CANCELLED) ==
+                ORES_NATIVE_WAKE_PUBLISHED);
+    else
+        arm_local_pending_locked(context, actor.pipe_pending, ticket);
+}
+void finish_pipe_actor(OresSourceRootContextV1 &context, LocalActor &actor, Request &request, bool success) {
+    if (actor.pipe_retained.execution_id) {
+        require(ores_native_actor_scheduler_complete_retained_data(context.scheduler, actor.pipe_retained));
+        actor.pipe_retained = {};
+    }
+    std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+    if (actor.pipe_pending.kind == PendingKind::actor_request) {
+        const auto waiting = context.requests.find(actor.pipe_pending.future);
+        if (waiting != context.requests.end()) {
+            waiting->second->waiter = {};
+            if (waiting->second->completed)
+                context.requests.erase(waiting);
+            else
+                waiting->second->abandoned = true;
+        }
+    }
+    actor.pipe_pending = {};
+    actor.pipe_busy = false;
+    actor.pipe_mail = 0;
+    context.requests.erase(request.id);
+    auto &graph = context.pipe_graphs.at(actor.graph);
+    if (!success || actor.pipe_cancelled)
+        fail_pipe_graph_locked(context, graph, io_failure(EIO, "pipeline stage receive failed or cancelled"));
+    if (actor.stop_requested && !actor.stopped)
+        require(stop_actor_locked(context, actor));
+    notify_pipe_graph_locked(context, graph.id);
+}
+void actor_receive_pipe(OresSourceRootContextV1 &context, LocalActor &actor, Request &request,
+                        bool resume, bool cancelled) {
+    require(actor.initialized && actor.descriptor_pipe && actor.pipe_busy && actor.pipe_mail == request.id);
+    {
+        std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+        cancelled = cancelled || actor.pipe_cancelled || actor.stop_requested || context.pipe_graphs.at(actor.graph).error.has_value();
+    }
+    actor_attach(actor, false);
+    OresSourceGenericActorContextV1 invocation{&context, &actor, &request};
+    active_actor = &invocation;
+    const auto &descriptor = *actor.descriptor_pipe;
+    int64_t status = ORES_SOURCE_ROOT_FAILED;
+    try {
+        if (!resume) {
+            actor.scratch_records = ores_record_region_scratch_begin_exclusive();
+            actor.scratch_strings = actor.scratch_records && ores_string_region_scratch_begin();
+            actor.scratch_arrays = actor.scratch_strings && descriptor.scratch_begin(&invocation) == ORES_SOURCE_OP_OK;
+            int64_t input = 0;
+            if (!cancelled && actor.scratch_arrays && request.payload_v2 &&
+                ores::source_transfer::thaw(descriptor.input, &actor.access, *request.payload_v2, input))
+                status = descriptor.receive(&invocation, request.id, input);
+            request.payload_v2.reset();
+        } else if (!cancelled)
+            status = descriptor.resume(&invocation, request.id, actor.pipe_pending.pc);
+        else
+            descriptor.cancel(&invocation, request.id);
+    } catch (const std::exception &) {
+        status = ORES_SOURCE_ROOT_FAILED;
+    }
+    if (status == ORES_SOURCE_ROOT_SUSPENDED && actor.pipe_pending.kind != PendingKind::none && !actor.pipe_pending.completed) {
+        active_actor = nullptr;
+        actor_detach(actor);
+        arm_pipe_actor(context, actor);
+        return;
+    }
+    bool success = status == ORES_SOURCE_ROOT_COMPLETED && actor.pipe_pending.kind == PendingKind::none;
+    if (actor.scratch_arrays && descriptor.scratch_end(&invocation) != ORES_SOURCE_OP_OK)
+        success = false;
+    if (actor.scratch_strings && !ores_string_region_scratch_end())
+        success = false;
+    if (actor.scratch_records && !ores_record_region_scratch_end())
+        success = false;
+    actor.scratch_arrays = actor.scratch_strings = actor.scratch_records = false;
+    active_actor = nullptr;
+    actor_detach(actor);
+    finish_pipe_actor(context, actor, request, success);
+}
+void actor_pipe_wake(OresSourceRootContextV1 &context, size_t slot, OresNativeWakeTicket ticket, OresNativeWakeOutcome outcome) {
+    LocalActor *actor = nullptr;
+    Request *request = nullptr;
+    bool cancelled = false, complete = false;
+    {
+        std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+        actor = actor_for_slot_locked(context, slot);
+        require(actor && actor->descriptor_pipe && actor->pipe_busy && actor->pipe_ticket.slot_generation == ticket.slot_generation &&
+                actor->pipe_generation == ticket.continuation_generation);
+        actor->pipe_ticket = {};
+        request = context.requests.at(actor->pipe_mail).get();
+        cancelled = outcome != ORES_NATIVE_WAKE_READY || actor->pipe_cancelled || actor->stop_requested ||
+                    context.pipe_graphs.at(actor->graph).error.has_value();
+        complete = !cancelled && complete_local_pending_locked(context, actor->pipe_pending);
+    }
+    if (cancelled || complete)
+        actor_receive_pipe(context, *actor, *request, true, cancelled);
+    else
+        arm_pipe_actor(context, *actor);
+}
 void actor_turn(OresSourceRootContextV1 &context, size_t slot, uint64_t payload) {
     Request *request = nullptr;
     LocalActor *actor = nullptr;
@@ -1193,6 +1617,10 @@ void actor_turn(OresSourceRootContextV1 &context, size_t slot, uint64_t payload)
         request->started = true;
     }
     require(!active && !active_actor && !active_task);
+    if (actor->descriptor_pipe) {
+        actor_receive_pipe(context, *actor, *request, false, false);
+        return;
+    }
     if (actor->descriptor_v2) {
         actor_receive_v2(context, *actor, *request);
         return;
@@ -1385,6 +1813,12 @@ OresSourceRootContextV1 *request_caller(int64_t &task_id, Pending *&pending) {
         pending = &context->pending;
         return context;
     }
+    if (active_actor && active_actor->actor->descriptor_pipe && active_actor->request &&
+        ores_native_actor_scheduler_is_current_actor(active_actor->owner->scheduler, active_actor->actor->ref)) {
+        task_id = -active_actor->actor->id;
+        pending = &active_actor->actor->pipe_pending;
+        return active_actor->owner;
+    }
     if (active_task && !active_task->completed && !active_task->owner->retiring &&
         ores_native_actor_scheduler_is_current_actor(active_task->owner->scheduler, active_task->owner->root)) {
         task_id = active_task->id;
@@ -1417,6 +1851,20 @@ void task_arm(OresSourceTaskContextV1 &task) {
     task.ticket = ticket;
     arm_readiness(context, task.pending, ticket);
 }
+void cancel_task_pipes_locked(OresSourceRootContextV1 &context, int64_t owner) {
+    for (auto &[id, graph] : context.pipe_graphs) {
+        (void)id;
+        if (graph.owner_task == owner && !graph.consumed) {
+            graph.waiter = {};
+            fail_pipe_graph_locked(context, graph, io_failure(ECANCELED, "pipeline owner cancelled"));
+        }
+    }
+    for (auto &[id, actor] : context.actors) {
+        (void)id;
+        if (actor.descriptor_pipe && actor.owner_task == owner && !actor.stopped && !actor.stop_requested)
+            require(stop_actor_locked(context, actor));
+    }
+}
 void task_finish(OresSourceTaskContextV1 &task, bool success, int64_t result) {
     auto &context = *task.owner;
     if (!task.scope_stack.empty())
@@ -1434,6 +1882,21 @@ void task_finish(OresSourceTaskContextV1 &task, bool success, int64_t result) {
     }
     if (task.retire && task.guest_prepared)
         task.retire(&task);
+    {
+        std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+        require(pipe_children_done(context, task.id));
+        for (auto graph = context.pipe_graphs.begin(); graph != context.pipe_graphs.end();) {
+            if (graph->second.owner_task == task.id) {
+                for (const auto stage : graph->second.stages)
+                    context.actors.at(stage).graph = 0;
+                const auto stream = context.streams.find(graph->second.stream);
+                if (stream != context.streams.end())
+                    stream->second.lease = 0;
+                graph = context.pipe_graphs.erase(graph);
+            } else
+                ++graph;
+        }
+    }
     if (task.scratch) {
         (void)ores_record_region_scratch_end();
         (void)ores_string_region_scratch_end();
@@ -1536,10 +1999,13 @@ void task_turn(OresSourceTaskContextV1 &task, bool resume, bool cancelled) {
         bool descendants_pending = false;
         {
             std::lock_guard<std::mutex> guard(context.mailbox_mutex);
-            if (!children_finished(context, task.id)) {
+            const bool pipe_pending = !pipe_children_done(context, task.id);
+            if (pipe_pending || !children_finished(context, task.id)) {
                 cancel_task_locked(context, task);
+                if (pipe_pending)
+                    cancel_task_pipes_locked(context, task.id);
                 abandon_task_pending_locked(context, task);
-                task.pending.kind = PendingKind::task_children;
+                task.pending.kind = pipe_pending ? PendingKind::pipe_retire : PendingKind::task_children;
                 task.pending.future = task.id;
                 task.pending.owner_task = task.id;
                 descendants_pending = true;
@@ -1580,6 +2046,13 @@ bool mark_readiness_failure(OresSourceRootContextV1 &context, Pending &pending) 
         const auto owner = context.output_owners.find(pending.fd);
         if (owner != context.output_owners.end() && owner->second == pending.owner_task)
             context.output_owners.erase(owner);
+    } else if (pending.kind == PendingKind::pipe_graph) {
+        std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+        auto &graph = context.pipe_graphs.at(pending.future);
+        graph.waiter = {};
+        fail_pipe_graph_locked(context, graph, io_failure(EIO, "pipeline readiness failed"));
+        pending.completed = false;
+        return true;
     } else if (pending.kind == PendingKind::mixed_select) {
         size_t chosen = pending.mixed_arms.size();
         for (size_t offset = 0; offset < pending.mixed_arms.size(); ++offset) {
@@ -1769,7 +2242,11 @@ void data(void *raw, size_t slot, uint64_t payload) {
 }
 void wake(void *raw, size_t slot, OresNativeWakeTicket ticket, OresNativeWakeOutcome outcome) {
     auto &context = *static_cast<OresSourceRootContextV1 *>(raw);
-    require(slot == 0 && ores_native_actor_scheduler_is_current_wake(context.scheduler, ticket));
+    require(ores_native_actor_scheduler_is_current_wake(context.scheduler, ticket));
+    if (slot) {
+        actor_pipe_wake(context, slot, ticket, outcome);
+        return;
+    }
     if (ticket.continuation_slot != 1) {
         require(ticket.continuation_slot > 2);
         task_wake(context, ticket, outcome);
@@ -1842,7 +2319,7 @@ int run(OresSourceRootContextV1 &context) {
     OresNativeVMConfig config{};
     OresNativeVMWakeConfig wakes{};
     OresNativeVMTaskConfig tasks{};
-    require(load_descriptors(context));
+    require(load_descriptors(context) && load_pipe_descriptors(context));
     for (auto &domain : config.domains) {
         domain.actor_slots = 1;
         domain.mailbox_capacity = 1;
@@ -1852,7 +2329,7 @@ int run(OresSourceRootContextV1 &context) {
     }
     auto &main = config.domains[ORES_NATIVE_VM_MAIN];
     main.carrier_workers = context.config.carriers;
-    if (!context.descriptors.empty() || !context.descriptors_v2.empty()) {
+    if (!context.descriptors.empty() || !context.descriptors_v2.empty() || !context.pipe_descriptors.empty()) {
         main.actor_slots = max_local_actors + 1;
         main.mailbox_capacity = max_handles;
         main.on_failure = child_failure;
@@ -2246,7 +2723,7 @@ std::optional<DatabaseAuthority> current_database(bool retirement = false) {
     if (active_task && (!active_task->owner->retiring || retirement) &&
         ores_native_actor_scheduler_is_current_actor(active_task->owner->scheduler, active_task->owner->root))
         return DatabaseAuthority{active_task->owner, &active_task->connections, &active_task->statements};
-    if (active_actor && active_actor->actor->descriptor_v2 &&
+    if (active_actor && (active_actor->actor->descriptor_v2 || active_actor->actor->descriptor_pipe) &&
         ores_native_actor_scheduler_is_current_actor(active_actor->owner->scheduler, active_actor->actor->ref))
         return DatabaseAuthority{active_actor->owner, &active_actor->actor->connections, &active_actor->actor->statements};
     return std::nullopt;
@@ -2471,6 +2948,7 @@ extern "C" int32_t ores_source_cli_actor_spawn(uint64_t descriptor, const int64_
         return ORES_SOURCE_OP_DENIED;
     }
     LocalActor entry;
+    entry.id = id;
     entry.ref = actor;
     entry.descriptor = &context->descriptors[descriptor];
     context->actors.emplace(id, std::move(entry));
@@ -2482,7 +2960,8 @@ extern "C" int32_t ores_source_cli_actor_request(int64_t actor, int64_t payload,
     Pending *pending = nullptr;
     auto *context = request_caller(task_id, pending);
     if (!context || !out_future || pending->kind != PendingKind::none ||
-        (task_id && !active_task->actor_authority.count(actor)))
+        (task_id > 0 && !active_task->actor_authority.count(actor)) ||
+        (task_id < 0 && !active_actor->actor->actor_authority.count(actor)))
         return ORES_SOURCE_OP_DENIED;
     std::lock_guard<std::mutex> guard(context->mailbox_mutex);
     const auto found = context->actors.find(actor);
@@ -2566,34 +3045,46 @@ extern "C" int32_t ores_source_cli_actor_request_result(OresSourceRequestReceipt
     return ORES_SOURCE_OP_OK;
 }
 extern "C" int32_t ores_source_cli_actor_stop(int64_t actor) {
-    auto *context = current();
-    if (!context)
+    int64_t caller_id = 0;
+    Pending *pending = nullptr;
+    auto *context = request_caller(caller_id, pending);
+    if (!context || caller_id < 0)
         return ORES_SOURCE_OP_DENIED;
     std::lock_guard<std::mutex> guard(context->mailbox_mutex);
     const auto found = context->actors.find(actor);
-    if (found == context->actors.end() || !stop_actor_locked(*context, found->second))
+    if (found == context->actors.end() || found->second.owner_task != caller_id || !stop_actor_locked(*context, found->second))
         return ORES_SOURCE_OP_DENIED;
     return ORES_SOURCE_OP_OK;
 }
 extern "C" int32_t ores_source_cli_actor_await_done(int64_t actor, int64_t pc) {
-    auto *context = current();
-    if (!context || pc <= 0 || context->pending.kind != PendingKind::none)
+    int64_t caller_id = 0;
+    Pending *pending = nullptr;
+    auto *context = request_caller(caller_id, pending);
+    if (!context || caller_id < 0 || pc <= 0 || pending->kind != PendingKind::none)
         return ORES_SOURCE_AWAIT_DENIED;
     std::lock_guard<std::mutex> guard(context->mailbox_mutex);
     const auto found = context->actors.find(actor);
-    if (found == context->actors.end() || !found->second.stopped)
+    if (found == context->actors.end() || found->second.owner_task != caller_id ||
+        (!found->second.stopped && !found->second.stop_requested))
         return ORES_SOURCE_AWAIT_DENIED;
-    context->pending.kind = PendingKind::actor_done;
-    context->pending.future = actor;
-    context->pending.pc = pc;
-    return complete_local_pending_locked(*context, context->pending) ? ORES_SOURCE_AWAIT_READY : ORES_SOURCE_AWAIT_PARKED;
+    pending->kind = PendingKind::actor_done;
+    pending->future = actor;
+    pending->pc = pc;
+    pending->owner_task = caller_id;
+    return complete_local_pending_locked(*context, *pending) ? ORES_SOURCE_AWAIT_READY : ORES_SOURCE_AWAIT_PARKED;
 }
 extern "C" int32_t ores_source_cli_actor_done_result(void) {
-    auto *context = current();
-    if (!context || context->pending.kind != PendingKind::actor_done || !context->pending.completed)
+    int64_t caller_id = 0;
+    Pending *pending = nullptr;
+    auto *context = request_caller(caller_id, pending);
+    if (!context || caller_id < 0 || pending->kind != PendingKind::actor_done || !pending->completed)
         return ORES_SOURCE_OP_DENIED;
-    const auto failed = context->actors.at(context->pending.future).termination_failed;
-    context->pending = {};
+    std::lock_guard<std::mutex> guard(context->mailbox_mutex);
+    const auto &actor = context->actors.at(pending->future);
+    if (actor.owner_task != caller_id)
+        return ORES_SOURCE_OP_DENIED;
+    const auto failed = actor.termination_failed;
+    *pending = {};
     return failed ? ORES_SOURCE_OP_DENIED : ORES_SOURCE_OP_OK;
 }
 extern "C" int32_t ores_source_cli_task_spawn(OresSourceTaskInitV1 init, OresSourceTaskResumeV1 resume,
@@ -2722,6 +3213,7 @@ extern "C" int32_t ores_source_cli_actor_spawn_v2(uint64_t descriptor, const int
             return ORES_SOURCE_OP_DENIED;
     std::lock_guard<std::mutex> guard(context->mailbox_mutex);
     const auto id = context->new_handle();
+    entry.id = id;
     entry.ref = ores_native_actor_scheduler_spawn(context->scheduler, context->next_actor_slot);
     if (!entry.ref.scheduler_domain)
         return ORES_SOURCE_OP_DENIED;
@@ -2776,7 +3268,8 @@ extern "C" int32_t ores_source_cli_actor_request_v2(int64_t actor_id, uint64_t p
     Pending *pending = nullptr;
     auto *context = request_caller(task_id, pending);
     if (!context || !out_future || pending->kind != PendingKind::none ||
-        (task_id && !active_task->actor_authority.count(actor_id)))
+        (task_id > 0 && !active_task->actor_authority.count(actor_id)) ||
+        (task_id < 0 && !active_actor->actor->actor_authority.count(actor_id)))
         return ORES_SOURCE_OP_DENIED;
     const OresSourceActorProtocolV2 *signature = nullptr;
     {
@@ -2859,7 +3352,7 @@ extern "C" int32_t ores_source_cli_actor_request_result_v2(const OresSourceValue
 }
 extern "C" int32_t ores_source_cli_actor_storage_v2(OresSourceGenericActorContextV1 *invocation, uint64_t bytes,
                                                      uint64_t alignment, void **out) {
-    if (!invocation || invocation != active_actor || !invocation->actor->descriptor_v2 || !out || !bytes ||
+    if (!invocation || invocation != active_actor || (!invocation->actor->descriptor_v2 && !invocation->actor->descriptor_pipe) || !out || !bytes ||
         bytes > 64u * 1024 * 1024 || alignment < sizeof(void *) || alignment > 4096 || (alignment & (alignment - 1)) ||
         !ores_native_actor_scheduler_is_current_actor(invocation->owner->scheduler, invocation->actor->ref))
         return ORES_SOURCE_OP_DENIED;
@@ -2883,7 +3376,7 @@ extern "C" int32_t ores_source_cli_task_spawn_v2(OresSourceTaskPrepareV2 prepare
     int64_t caller_id = 0;
     Pending *caller_pending = nullptr;
     auto *context = request_caller(caller_id, caller_pending);
-    if (!context || caller_pending->kind != PendingKind::none || !prepare || !init || !resume || !layout || !out_future || (count && !captures) || count > 16 ||
+    if (!context || caller_id < 0 || caller_pending->kind != PendingKind::none || !prepare || !init || !resume || !layout || !out_future || (count && !captures) || count > 16 ||
         (actor_mask & text_mask) || (actor_mask & channel_mask) || (text_mask & channel_mask) ||
         ((actor_mask | text_mask | channel_mask) >> count) || !ores::source_transfer::valid_layout(*layout) ||
         context->tasks.size() >= max_local_tasks)
@@ -3182,7 +3675,7 @@ extern "C" int32_t ores_source_cli_task_scope_begin(int64_t *out) {
     int64_t caller_id = 0;
     Pending *pending = nullptr;
     auto *context = request_caller(caller_id, pending);
-    if (!context || !out || pending->kind != PendingKind::none)
+    if (!context || caller_id < 0 || !out || pending->kind != PendingKind::none)
         return ORES_SOURCE_OP_DENIED;
     auto &stack = caller_id ? active_task->scope_stack : context->scope_stack;
     if (stack.size() >= 32)
@@ -3308,4 +3801,179 @@ extern "C" int32_t ores_source_cli_stream_close(int64_t lease) {
     context.streams.at(found->second.stream).lease = 0;
     context.stream_leases.erase(found);
     return ORES_SOURCE_OP_OK;
+}
+namespace {
+bool same_pipe_layout(const OresSourceValueLayoutV2 &a, uint64_t ai, const OresSourceValueLayoutV2 &b, uint64_t bi) {
+    const auto &left = a.nodes[ai];
+    const auto &right = b.nodes[bi];
+    if (left.kind != right.kind || left.schema != right.schema || left.child_count != right.child_count ||
+        left.writable_fields != right.writable_fields)
+        return false;
+    for (uint64_t i = 0; i < left.child_count; ++i)
+        if (!same_pipe_layout(a, a.edges[left.child_begin + i], b, b.edges[right.child_begin + i]))
+            return false;
+    return true;
+}
+} // namespace
+extern "C" int32_t ores_source_cli_pipe_spawn(uint64_t descriptor, const int64_t *args, uint64_t count,
+    const OresSourceValueAccessV2 *access, uint64_t mailbox_capacity, int64_t *out_actor) {
+    const auto caller = io_caller();
+    if (!caller || !out_actor || mailbox_capacity != 1 || (count && !args) ||
+        descriptor >= caller.root->pipe_descriptors.size() || caller.root->next_actor_slot > max_local_actors)
+        return ORES_SOURCE_OP_DENIED;
+    auto &context = *caller.root;
+    const auto &signature = context.pipe_descriptors[descriptor];
+    if (count != signature.init_count)
+        return ORES_SOURCE_OP_DENIED;
+    LocalActor entry;
+    entry.owner_task = caller.task;
+    entry.descriptor_pipe = &signature;
+    entry.init_values.resize(count);
+    for (uint64_t i = 0; i < count; ++i) {
+        if (signature.init_actor_mask & (UINT64_C(1) << i)) {
+            std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+            const auto actor = context.actors.find(args[i]);
+            if (actor == context.actors.end() || actor->second.stopped || !actor->second.initialized ||
+                (caller.task && !active_task->actor_authority.count(args[i])))
+                return ORES_SOURCE_OP_DENIED;
+            entry.actor_authority.insert(args[i]);
+        }
+        if (!ores::source_transfer::freeze(signature.init_shapes[i], access, args[i], entry.init_values[i]))
+            return ORES_SOURCE_OP_DENIED;
+    }
+    std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+    const auto id = context.new_handle();
+    entry.id = id;
+    entry.ref = ores_native_actor_scheduler_spawn(context.scheduler, context.next_actor_slot);
+    if (!entry.ref.scheduler_domain)
+        return ORES_SOURCE_OP_DENIED;
+    ++context.next_actor_slot;
+    if (!ores_native_actor_scheduler_bind_supervisor(context.scheduler, context.root, entry.ref)) {
+        require(ores_native_actor_scheduler_stop_sealed(context.scheduler, entry.ref));
+        return ORES_SOURCE_OP_DENIED;
+    }
+    auto &actor = context.actors.emplace(id, std::move(entry)).first->second;
+    if (ores_native_actor_scheduler_try_send(context.scheduler, actor.ref, 0) != ORES_NATIVE_SEND_ACCEPTED) {
+        actor.init_completed = true;
+        actor.init_error = io_failure(EAGAIN, "pipeline stage initialization admission failed");
+        require(stop_actor_locked(context, actor));
+    }
+    if (caller.task)
+        active_task->actor_authority.insert(id);
+    *out_actor = id;
+    return ORES_SOURCE_OP_OK;
+}
+extern "C" int32_t ores_source_cli_pipe_open(int64_t stream, const int64_t *actors, uint64_t stage_count,
+    const uint64_t *capacities, uint64_t capacity_count, int64_t *out_graph, OresSourceErrorV1 *error) {
+    const auto caller = io_caller();
+    if (!caller || !actors || !capacities || !out_graph || !error || !stage_count || stage_count > 16 ||
+        capacity_count != stage_count + 1 || !owns_stream(caller, stream))
+        return ORES_SOURCE_OP_DENIED;
+    auto &context = *caller.root;
+    std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+    auto &endpoint = context.streams.at(stream);
+    if (endpoint.lease || !endpoint.stdin_stream)
+        return failure(io_failure(EINVAL, "pipeline source stream unavailable"), error);
+    PipeGraph graph;
+    graph.owner_task = caller.task;
+    graph.stream = stream;
+    std::set<int64_t> unique;
+    const OresSourceValueLayoutV2 *previous = nullptr;
+    for (uint64_t i = 0; i < stage_count; ++i) {
+        const auto found = context.actors.find(actors[i]);
+        if (found == context.actors.end() || !found->second.descriptor_pipe || found->second.graph ||
+            found->second.owner_task != caller.task || !unique.insert(actors[i]).second)
+            return failure(io_failure(EINVAL, "pipeline stage capability invalid"), error);
+        const auto &signature = *found->second.descriptor_pipe;
+        if ((!previous && signature.input.nodes[signature.input.root].kind != ORES_SOURCE_VALUE_STRING) ||
+            (previous && !same_pipe_layout(*previous, previous->root, signature.input, signature.input.root)))
+            return failure(io_failure(EINVAL, "pipeline edge type mismatch"), error);
+        previous = &signature.output;
+        graph.stages.push_back(actors[i]);
+    }
+    if (!previous || previous->nodes[previous->root].kind != ORES_SOURCE_VALUE_STRING)
+        return failure(io_failure(EINVAL, "pipeline sink requires String"), error);
+    for (uint64_t i = 0; i < capacity_count; ++i) {
+        if (!capacities[i] || capacities[i] > 32)
+            return failure(io_failure(EOVERFLOW, "pipeline edge capacity exceeded"), error);
+        PipeEdge edge;
+        edge.capacity = static_cast<size_t>(capacities[i]);
+        graph.edges.push_back(std::move(edge));
+    }
+    const auto id = context.new_handle();
+    graph.id = id;
+    context.pipe_graphs.emplace(id, std::move(graph));
+    for (uint64_t i = 0; i < stage_count; ++i) {
+        auto &actor = context.actors.at(actors[i]);
+        actor.graph = id;
+        actor.stage_index = static_cast<size_t>(i);
+    }
+    endpoint.lease = id;
+    *out_graph = id;
+    return ORES_SOURCE_OP_OK;
+}
+extern "C" int32_t ores_source_cli_pipe_await_done(int64_t graph_id, int64_t pc) {
+    const auto caller = io_caller();
+    if (!caller || pc <= 0 || caller.pending->kind != PendingKind::none)
+        return ORES_SOURCE_AWAIT_DENIED;
+    auto &context = *caller.root;
+    std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+    const auto found = context.pipe_graphs.find(graph_id);
+    if (found == context.pipe_graphs.end() || found->second.owner_task != caller.task || found->second.consumed)
+        return ORES_SOURCE_AWAIT_DENIED;
+    auto &pending = *caller.pending;
+    pending.kind = PendingKind::pipe_graph;
+    pending.future = graph_id;
+    pending.owner_task = caller.task;
+    pending.pc = pc;
+    return complete_local_pending_locked(context, pending) ? ORES_SOURCE_AWAIT_READY : ORES_SOURCE_AWAIT_PARKED;
+}
+extern "C" int32_t ores_source_cli_pipe_done_result(OresSourceErrorV1 *error) {
+    const auto caller = io_caller();
+    if (!caller || !error || caller.pending->kind != PendingKind::pipe_graph || !caller.pending->completed)
+        return ORES_SOURCE_OP_DENIED;
+    auto &context = *caller.root;
+    std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+    auto &graph = context.pipe_graphs.at(caller.pending->future);
+    if (graph.consumed || !graph.completed || graph.owner_task != caller.task)
+        return ORES_SOURCE_OP_DENIED;
+    graph.consumed = true;
+    context.streams.at(graph.stream).lease = 0;
+    *caller.pending = {};
+    return graph.error ? failure(*graph.error, error) : ORES_SOURCE_OP_OK;
+}
+extern "C" int32_t ores_source_cli_pipe_emit(int64_t mail, int64_t value, int64_t pc) {
+    if (!active_actor || !active_actor->actor->descriptor_pipe || !active_actor->request ||
+        active_actor->request->id != mail || pc <= 0)
+        return ORES_SOURCE_AWAIT_DENIED;
+    auto &invocation = *active_actor;
+    auto &actor = *invocation.actor;
+    auto &context = *invocation.owner;
+    if (!ores_native_actor_scheduler_is_current_actor(context.scheduler, actor.ref) ||
+        actor.pipe_pending.kind != PendingKind::none)
+        return ORES_SOURCE_AWAIT_DENIED;
+    ores::source_transfer::FrozenValue frozen;
+    if (!ores::source_transfer::freeze(actor.descriptor_pipe->output, &actor.access, value, frozen))
+        return ORES_SOURCE_AWAIT_DENIED;
+    std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+    if (actor.pipe_cancelled || actor.stop_requested || context.pipe_graphs.at(actor.graph).error)
+        return ORES_SOURCE_AWAIT_DENIED;
+    auto &pending = actor.pipe_pending;
+    pending.kind = PendingKind::pipe_emit;
+    pending.pc = pc;
+    pending.future = actor.graph;
+    pending.stream = static_cast<int64_t>(actor.stage_index + 1);
+    pending.value = std::move(frozen);
+    return complete_local_pending_locked(context, pending) ? ORES_SOURCE_AWAIT_READY : ORES_SOURCE_AWAIT_PARKED;
+}
+extern "C" int32_t ores_source_cli_pipe_emit_result(void) {
+    if (!active_actor || !active_actor->actor->descriptor_pipe || !active_actor->request)
+        return ORES_SOURCE_OP_DENIED;
+    auto &actor = *active_actor->actor;
+    auto &context = *active_actor->owner;
+    std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+    if (actor.pipe_pending.kind != PendingKind::pipe_emit || !actor.pipe_pending.completed)
+        return ORES_SOURCE_OP_DENIED;
+    actor.pipe_pending = {};
+    return context.pipe_graphs.at(actor.graph).error ? ORES_SOURCE_OP_DENIED : ORES_SOURCE_OP_OK;
 }
