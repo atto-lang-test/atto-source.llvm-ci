@@ -2970,6 +2970,16 @@ if(BUILD_TESTING)
             --compiler "$<TARGET_FILE:oreslang-llvmc>"
             --clang "${ORE_SOURCE_I64_CLANG}")
     set_tests_properties(native_alias_extension_method_aot PROPERTIES TIMEOUT 120)
+    # `extension mtd (int self)`: compile, link and run, with exact diagnostics.
+    add_test(NAME native_scalar_extension_methods
+        COMMAND "${CMAKE_COMMAND}"
+            "-DCOMPILER=$<TARGET_FILE:oreslang-llvmc>"
+            "-DCLANG=${ORE_SOURCE_I64_CLANG}"
+            "-DRUNTIME=${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/oreslang/runtime/NativeIntArrayRegion.c;${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/oreslang/runtime/NativeStringRegion.c;${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/oreslang/runtime/NativeRecordRegion.c"
+            "-DINCLUDE=${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp"
+            "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/scalar-extension-methods"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/extension_methods_scalar_v1.cmake")
+    set_tests_properties(native_scalar_extension_methods PROPERTIES TIMEOUT 180)
     # Exact compiler -> LLVM -> Clang -> OS conformance from the shared TSV.
     add_test(NAME native_shared_type_declaration_conformance
         COMMAND "${Python3_EXECUTABLE}"
