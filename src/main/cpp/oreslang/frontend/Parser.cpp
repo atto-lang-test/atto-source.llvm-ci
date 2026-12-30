@@ -274,13 +274,13 @@ public:
         if (ch == '@') {
             const auto decorator = source_.substr(at_ + 1);
             if (decorator.substr(0, 15) == "ActorMiddleware" &&
-                    (decorator.size() == 15 || !identifier_part(decorator[15]))) {
+                    !identifier_part_at(decorator, 15)) {
                 throw std::runtime_error(
                     "native @ActorMiddleware requires typed actor-turn middleware "
                     "continuation and trusted proof lowering; not implemented");
             }
             if (decorator.substr(0, 20) == "SupervisorMiddleware" &&
-                    (decorator.size() == 20 || !identifier_part(decorator[20]))) {
+                    !identifier_part_at(decorator, 20)) {
                 throw std::runtime_error(
                     "native @SupervisorMiddleware requires trusted supervisor "
                     "policy binding; not allowed on an actor");
@@ -1930,27 +1930,6 @@ public:
         require("}");
         if (token_.kind != Kind::End) fail("native continuation requires standalone main");
 
-    /** Native scalar on_message(int) is not the new unary/stream protocol.
-     * Reject these forms explicitly rather than silently compiling a
-     * declaration as an ordinary fixed-int actor or losing its transport. */
-    void reject_unsupported_actor_family_prefix() {
-        std::string role;
-        std::string transport;
-        if (accept("unary")) role = "unary";
-        else if (accept("stream")) role = "stream";
-        if (accept("http")) transport = "http";
-        else if (accept("tcp")) transport = "tcp";
-        else if (accept("websocket")) transport = "websocket";
-        if (role.empty() && transport.empty()) return;
-        if (!accept("actor")) {
-            fail("native actor role/transport must immediately precede actor");
-        }
-        fail("native " + role + (role.empty() || transport.empty() ? "" : " ")
-                + transport + " actor requires typed unary/stream source dispatch, "
-                "response ownership and transport adapter lowering; unsupported in native scalar frontend");
-    }
-
-    Program parse() {
         Program program;
         program.native_continuation = std::move(task);
         return program;
@@ -2652,6 +2631,26 @@ public:
             fail("E_VERIFY_UNSUPPORTED: strict refinement profile required");
         parse_verified_functions(program, false);
         return program;
+    }
+
+    /** Native scalar on_message(int) is not the new unary/stream protocol.
+     * Reject these forms explicitly rather than silently compiling a
+     * declaration as an ordinary fixed-int actor or losing its transport. */
+    void reject_unsupported_actor_family_prefix() {
+        std::string role;
+        std::string transport;
+        if (accept("unary")) role = "unary";
+        else if (accept("stream")) role = "stream";
+        if (accept("http")) transport = "http";
+        else if (accept("tcp")) transport = "tcp";
+        else if (accept("websocket")) transport = "websocket";
+        if (role.empty() && transport.empty()) return;
+        if (!accept("actor")) {
+            fail("native actor role/transport must immediately precede actor");
+        }
+        fail("native " + role + (role.empty() || transport.empty() ? "" : " ")
+                + transport + " actor requires typed unary/stream source dispatch, "
+                "response ownership and transport adapter lowering; unsupported in native scalar frontend");
     }
 
     Program parse(bool protocol_actor_library = false) {
