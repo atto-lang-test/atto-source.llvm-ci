@@ -405,6 +405,71 @@ if(ATTO_FAILURE_OBSERVER_HOST_ONLY)
   set_tests_properties(native_supervisor_control_host_only PROPERTIES TIMEOUT 20)
   return()
 endif()
+# Fast source-local retirement integration without LLVM SDK, Rust or guest
+# frontend. Uses the SAME production native heap and retirement test as the
+# full CTest suite. Does not authorize any cross-organization source mirroring
+# and does not prove compiled guest .atto/AOT behavior.
+option(ATTO_ACTOR_RETIREMENT_HOST_ONLY
+  "Build only the real native actor retirement / receive-fence host test" OFF)
+if(ATTO_ACTOR_RETIREMENT_HOST_ONLY)
+  include(CTest)
+  if(NOT BUILD_TESTING)
+    message(FATAL_ERROR "Native actor retirement gate requires BUILD_TESTING=ON")
+  endif()
+  find_package(Threads REQUIRED)
+  add_executable(atto_actor_retirement_host_test
+    tests/native_actor_retirement_barrier_test.cpp
+    src/main/cpp/oreslang/runtime/ActorOwnedI64Heap.c)
+  target_include_directories(atto_actor_retirement_host_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+  target_compile_features(atto_actor_retirement_host_test PRIVATE
+    c_std_11 cxx_std_17)
+  target_compile_options(atto_actor_retirement_host_test PRIVATE
+    -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  target_compile_definitions(atto_actor_retirement_host_test PRIVATE
+    ORESLANG_NATIVE_SOURCE_CLEANUP_TEST_PEER=1)
+  target_link_libraries(atto_actor_retirement_host_test PRIVATE Threads::Threads)
+  add_test(NAME native_actor_done_resource_quiescence
+    COMMAND atto_actor_retirement_host_test)
+  set_tests_properties(native_actor_done_resource_quiescence PROPERTIES TIMEOUT 30)
+
+  # The same full-suite production registry test also checks one-shot runtime
+  # binding, token exhaustion, quarantine, and concurrent lease retirement.
+  # Keep both targets in the host-only SDK-free sanitizer workflow.
+  add_executable(atto_actor_resource_registry_host_test
+    tests/actor_resource_registry_test.cpp)
+  target_include_directories(atto_actor_resource_registry_host_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+  target_compile_features(atto_actor_resource_registry_host_test PRIVATE
+    cxx_std_17)
+  target_compile_options(atto_actor_resource_registry_host_test PRIVATE
+    -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  target_link_libraries(atto_actor_resource_registry_host_test PRIVATE
+    Threads::Threads)
+  add_test(NAME native_actor_resource_registry_quiescence
+    COMMAND atto_actor_resource_registry_host_test)
+  set_tests_properties(native_actor_resource_registry_quiescence
+    PROPERTIES TIMEOUT 30)
+
+  # Exercise the same production ActorGroup STOP/close and physical DONE
+  # regression as the full suite. This detects lost stop dispatch receipts
+  # and protects against callback/notification races without an LLVM SDK.
+  add_executable(atto_actor_group_lifecycle_host_test
+    tests/actor_group_lifecycle_test.cpp)
+  target_include_directories(atto_actor_group_lifecycle_host_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+  target_compile_features(atto_actor_group_lifecycle_host_test PRIVATE
+    cxx_std_17)
+  target_compile_options(atto_actor_group_lifecycle_host_test PRIVATE
+    -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+  target_link_libraries(atto_actor_group_lifecycle_host_test PRIVATE
+    Threads::Threads)
+  add_test(NAME native_actor_group_managed_worker_readiness
+    COMMAND atto_actor_group_lifecycle_host_test)
+  set_tests_properties(native_actor_group_managed_worker_readiness
+    PROPERTIES TIMEOUT 30)
+  return()
+endif()
 
 # Standalone host access-grant regression (no LLVM toolchain or guest proof).
 option(ATTO_ACTOR_ACCESS_HOST_ONLY
