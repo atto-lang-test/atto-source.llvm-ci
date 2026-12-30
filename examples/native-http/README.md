@@ -63,6 +63,18 @@ before the next request on that lane. Shutdown flushes admitted writes
 before draining scheduler work. The report counts DATA and WAKE completions
 separately from the number of HTTP responses.
 
+The terminal worker demonstrates a fresh request actor. Its receive awaits the
+response and calls `self.end()`. The generated terminal action runs only after
+the authenticated response WAKE settles the retained receive. The supervising
+transport actor reclaims the physically stopped leaf after heap and frame
+retirement, then installs a fresh generation for the next request.
+
+```sh
+ORESLANG_HTTP_WORKER_SOURCE=examples/native-http/terminal_worker.atto \
+  scripts/build-native-http.sh build/native-http-terminal
+python3 tests/native_http_actor_e2e.py --server build/native-http-terminal/native-http-server --terminal --carriers 1
+```
+
 Only one callback executes per actor. Different actors run in parallel on the
 carrier pool. Actor fields persist across requests. Both the reactor and actors
 are native; guest handler code is LLVM-generated machine code. Every valid

@@ -2328,6 +2328,14 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             // one handler ABI (ordinary or task-backed).
             if (cortex_m_target) actorInit->addFnAttr(llvm::Attribute::NoUnwind);
             actorInits.emplace(actor.name, actorInit);
+            if (actor.http_response) {
+                // The transport admits a fresh actor for terminal self.end.
+                // The source action itself is committed only on the response WAKE.
+                auto* terminal = llvm::Function::Create(llvm::FunctionType::get(i32, {}, false),
+                    llvm::Function::ExternalLinkage, prefix + "http_terminal", module);
+                llvm::IRBuilder<> metadata(llvm::BasicBlock::Create(context, "entry", terminal));
+                metadata.CreateRet(metadata.getInt32(actor.http_response->end_after_response ? 1 : 0));
+            }
             if (actor.hosted_socket_deadline_ns) {
                 auto* resume_type = llvm::FunctionType::get(i64, {i64}, false);
                 auto* resume = llvm::Function::Create(resume_type,
@@ -4751,6 +4759,11 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             if (!body)
                 body = lower(*actor.http_response->body, builder, i64, values, emptyFields, declarations);
             guard_frame(builder.CreateCall(respond, {status, content_type, body}), "http.exchange.respond");
+            if (actor.http_response->end_after_response) {
+                auto terminal = module.getOrInsertFunction("oreslang_source_actor_frame_http_end_after_response",
+                    llvm::FunctionType::get(i32, {}, false));
+                guard_frame(builder.CreateCall(terminal), "http.exchange.end_after_response");
+            }
         }
         llvm::Value* result = lower(*actor.on_message.result, builder, i64, values,
             emptyFields, declarations);

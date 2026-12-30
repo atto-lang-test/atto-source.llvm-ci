@@ -199,3 +199,11 @@ extern "C" int oreslang_source_actor_frame_http_respond(
         return 0;
     }
 }
+
+extern "C" int oreslang_source_actor_frame_http_end_after_response() noexcept {
+    auto* turn = authenticated_turn();
+    if (!turn || !turn->claimed || !turn->response.status || turn->response.end_actor_after_response)
+        return 0;
+    turn->response.end_actor_after_response = true;
+    return 1;
+}

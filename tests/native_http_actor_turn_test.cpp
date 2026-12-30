@@ -35,6 +35,7 @@ static std::int64_t receive(OresActorI64Heap*, std::uint64_t, std::uint64_t, std
     assert(oreslang_source_actor_frame_store_string(incoming));
     assert(oreslang_source_actor_frame_load_string(&ticket));
 
+    assert(!oreslang_source_actor_frame_http_end_after_response());
     assert(!oreslang_source_actor_frame_http_set_header(text("X-Preclaim"), text("denied")));
     std::int64_t body = -15;
     assert(!oreslang_source_actor_frame_http_body_text(&body));
@@ -49,6 +50,7 @@ static std::int64_t receive(OresActorI64Heap*, std::uint64_t, std::uint64_t, std
     }
 
     assert(oreslang_source_actor_frame_http_claim(ticket, &method, &target));
+    assert(!oreslang_source_actor_frame_http_end_after_response());
     assert(ores_string_equal(method, text("GET")));
     assert(ores_string_equal(target, text("/test")));
     if (invalid_body) {
@@ -71,6 +73,8 @@ static std::int64_t receive(OresActorI64Heap*, std::uint64_t, std::uint64_t, std
     assert(!oreslang_source_actor_frame_http_respond(200, text("text/plain\r\nInjected: yes"), text("bad type")));
     assert(oreslang_source_actor_frame_http_respond(201, text("text/plain; charset=utf-8"), text("ready")));
     assert(!oreslang_source_actor_frame_http_respond(200, text("text/plain"), text("duplicate")));
+    assert(oreslang_source_actor_frame_http_end_after_response());
+    assert(!oreslang_source_actor_frame_http_end_after_response());
     assert(!oreslang_source_actor_frame_http_set_header(text("X-Late"), text("denied")));
     const char* bytes = nullptr;
     std::size_t length = 0;
@@ -102,17 +106,17 @@ static void deliver(void* opaque, std::size_t slot, std::uint64_t payload) {
         headers, &result, &response);
     if (reject) {
         assert(outcome == NativeHttpActorResult::rejected && result == -17 && headers.front().first == "before");
-        assert(response.status == 503 && response.body == "unchanged");
+        assert(response.status == 503 && response.body == "unchanged" && !response.end_actor_after_response);
         assert(fixture.exchange.reject_unclaimed(token));
     } else if (invalid_body) {
         assert(outcome == NativeHttpActorResult::invalid_body_text);
-        assert(result == -17 && headers.front().first == "before" && response.status == 503);
+        assert(result == -17 && headers.front().first == "before" && response.status == 503 && !response.end_actor_after_response);
         assert(fixture.exchange.complete(token));
     } else {
         assert(outcome == NativeHttpActorResult::completed && result == 42);
         assert(headers.size() == 1 && headers.front().first == "x-proof" && headers.front().second == "new");
         assert(response.status == 201 && response.content_type == "text/plain; charset=utf-8");
-        assert(response.body == "ready");
+        assert(response.body == "ready" && response.end_actor_after_response);
         assert(fixture.exchange.complete(token));
     }
     assert(!ores_string_region_is_healthy());

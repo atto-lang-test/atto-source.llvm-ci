@@ -3723,6 +3723,34 @@ int ores_native_actor_scheduler_wait_done(OresNativeActorScheduler* s,
     return success;
 }
 
+static int reclaim_leaf_locked(OresNativeActorScheduler* s, ActorLane* a) {
+    const uint64_t next = ores_execution_restart(&a->authority);
+    if (next) {
+        /* Preserve the authority mutex, monotonic turn sequence and fixed
+         * ring allocations; scrub prior incarnation data and receipts. */
+        memset(a->messages, 0, s->per_actor_capacity * sizeof(uint64_t));
+        memset(a->mail_sequences, 0, s->per_actor_capacity * sizeof(uint64_t));
+        a->head = a->tail = a->queued = 0;
+        a->task_head = a->task_tail = a->task_queued = 0;
+        a->wake_cursor = 0;
+        a->has_control = a->control_is_failure = 0;
+        a->control_payload = 0;
+        a->supervisor = (OresNativeActorRef){0};
+        a->supervisor_bound = a->failure_state = a->panic_fenced = 0;
+        a->failure = (OresNativeActorTerminalFailure){0};
+        a->accepted_user_messages = a->processed_user_messages = a->abandoned_user_messages = 0;
+        a->requested_terminal_kind = 0;
+        a->terminal_valid = 0;
+        a->terminal = (OresNativeActorTerminalState){0};
+        a->allocation_domain = (OresNativeAllocationDomainRef){0};
+        a->last_carrier1 = 0; /* no prior-incarnation affinity hint */
+        a->generation = next;
+        a->spawned = a->retired = 0;
+        RQ_VALIDATE(s);
+    }
+    return next != 0;
+}
+
 /* Opt-in trusted VM leaf reclamation. The caller separately confirms host
  * finalizers and owns VM registration. No TASK/WAKE profile is admitted
  * until its external continuation ownership can be proven. */
@@ -3750,33 +3778,57 @@ int ores_native_actor_scheduler_reclaim_supervised_leaf_v1(
             if (a->rq_in[k] || a->rq_next[k] != RQ_NIL || a->rq_prev[k] != RQ_NIL)
                 ok = 0;
     }
-    const uint64_t next = ok ? ores_execution_restart(&a->authority) : 0;
-    if (next) {
-        /* Preserve the authority mutex, monotonic turn sequence and fixed
-         * ring allocations; scrub prior incarnation data and receipts. */
-        memset(a->messages, 0, s->per_actor_capacity * sizeof(uint64_t));
-        memset(a->mail_sequences, 0, s->per_actor_capacity * sizeof(uint64_t));
-        a->head = a->tail = a->queued = 0;
-        a->task_head = a->task_tail = a->task_queued = 0;
-        a->wake_cursor = 0;
-        a->has_control = a->control_is_failure = 0;
-        a->control_payload = 0;
-        a->supervisor = (OresNativeActorRef){0};
-        a->supervisor_bound = a->failure_state = a->panic_fenced = 0;
-        a->failure = (OresNativeActorTerminalFailure){0};
-        a->accepted_user_messages = a->processed_user_messages = a->abandoned_user_messages = 0;
-        a->requested_terminal_kind = 0;
-        a->terminal_valid = 0;
-        a->terminal = (OresNativeActorTerminalState){0};
-        a->allocation_domain = (OresNativeAllocationDomainRef){0};
-        a->last_carrier1 = 0; /* no prior-incarnation affinity hint */
-        a->generation = next;
-        a->spawned = a->retired = 0;
-        RQ_VALIDATE(s);
-    }
+    const int reclaimed = ok && reclaim_leaf_locked(s, a);
     unlock(s);
-    return next != 0;
+    return reclaimed;
 }
+
+/* A bound supervisor can reclaim a normally stopped leaf on its own CONTROL
+ * carrier after trusted external heap/frame finalization. WAKE and retained
+ * DATA are supported only after all scheduler-owned escrow is empty. */
+int ores_native_actor_scheduler_reclaim_stopped_leaf_v1(
+        OresNativeActorScheduler* s, OresNativeActorRef supervisor, OresNativeActorRef actor) {
+    if (!s || executing_kind != TURN_CONTROL ||
+            !ores_native_actor_scheduler_is_current_actor(s, supervisor)) return 0;
+    lock(s);
+    int ok = !s->retired && s->wake_callback && s->cleanup_callback && !s->task_callback
+        && matching(s, supervisor) && matching(s, actor)
+        && supervisor.actor_slot != actor.actor_slot;
+    ActorLane* a = ok ? &s->actors[actor.actor_slot] : NULL;
+    if (ok) ok = a->retired && a->terminal_valid
+        && a->terminal.kind == ORES_NATIVE_TERMINATION_STOPPED && a->supervisor_bound
+        && a->supervisor.scheduler_domain == supervisor.scheduler_domain
+        && a->supervisor.actor_slot == supervisor.actor_slot
+        && a->supervisor.generation == supervisor.generation
+        && !a->failure_state && a->failure_next == RQ_NIL
+        && a->failure_tail == RQ_NIL && !a->active && !a->carrier_owner_valid
+        && !lane_has_work(a) && !a->wake_live && !a->wake_ready && !a->retained_live
+        && !a->retained_in_callback && !a->cleanup_reserved && !a->cleanup_ready
+        && !a->cleanup_running && !a->cleanup_failed && !a->resource_loans && !a->done_waiters
+        && !a->critical_slot1 && !a->closing_channel1;
+    if (ok) {
+        for (size_t i = 0; i < s->actor_count; ++i) {
+            const ActorLane* child = &s->actors[i];
+            if (child->spawned && child->supervisor_bound
+                    && child->supervisor.scheduler_domain == actor.scheduler_domain
+                    && child->supervisor.actor_slot == actor.actor_slot
+                    && child->supervisor.generation == actor.generation) { ok = 0; break; }
+        }
+        for (int k = 0; k < TURN_CLASSES; ++k)
+            if (a->rq_in[k] || a->rq_next[k] != RQ_NIL || a->rq_prev[k] != RQ_NIL) ok = 0;
+        for (size_t k = 0; k < ORES_NATIVE_WAKE_CREDITS_PER_ACTOR; ++k) {
+            const WakeCredit* w = &a->wakes[k];
+            if (w->state != WAKE_EMPTY || w->timer || w->io_watch || w->channel_queue ||
+                    w->critical_slot1 || s->scalar_join.waiter == w) ok = 0;
+        }
+        for (size_t k = 0; k < s->per_actor_capacity; ++k)
+            if (a->retained[k].state != RETAINED_EMPTY || a->retained[k].execution_id) ok = 0;
+    }
+    const int reclaimed = ok && reclaim_leaf_locked(s, a);
+    unlock(s);
+    return reclaimed;
+}
+
 void ores_native_actor_scheduler_retire(OresNativeActorScheduler* s) {
     if (!s) abort();
     lock(s);

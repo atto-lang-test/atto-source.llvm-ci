@@ -122,16 +122,35 @@ async def exercise(port):
     writer.close(); await writer.wait_closed()
     return 2006 + len(valid), len(malformed) + 2
 
+async def exercise_terminal(port):
+    async def client(index):
+        reader, writer = await asyncio.open_connection('127.0.0.1', port)
+        try:
+            for sequence in range(10):
+                payload = f'{index}:{sequence}'.encode()
+                writer.write(b'POST /echo HTTP/1.1\r\nHost: localhost\r\nContent-Length: '
+                             + str(len(payload)).encode() + b'\r\n\r\n' + payload)
+                await writer.drain()
+                status, headers, body = await response(reader)
+                if status != 200 or headers.get('x-guest-aot') != '1' or body != payload:
+                    raise AssertionError((status, headers, body))
+        finally:
+            writer.close()
+            await writer.wait_closed()
+    await asyncio.gather(*(client(i) for i in range(4)))
+    return 40, 0
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--server', type=Path, required=True)
     parser.add_argument('--carriers', type=int, choices=range(1, 65), default=4)
+    parser.add_argument('--terminal', action='store_true', help='verify compiled terminal worker on repeatedly retired one-slot actor')
     args = parser.parse_args()
     with tempfile.TemporaryFile(mode='w+') as log:
-        process = subprocess.Popen([str(args.server.resolve()), '0', '128', str(args.carriers)], stdout=subprocess.PIPE, stderr=log, text=True)
+        process = subprocess.Popen([str(args.server.resolve()), '0', '1' if args.terminal else '128', str(args.carriers)], stdout=subprocess.PIPE, stderr=log, text=True)
         try:
             port = wait_for_listener(process)
-            accepted, malformed = asyncio.run(exercise(port))
+            accepted, malformed = asyncio.run(exercise_terminal(port) if args.terminal else exercise(port))
             process.send_signal(signal.SIGTERM)
             out, _ = process.communicate(timeout=20)
             log.seek(0); errors = log.read()
@@ -139,15 +158,18 @@ def main():
             metrics = json.loads(out.strip())
             for key in ('accepted', 'completed'):
                 if metrics[key] != accepted: raise AssertionError((key, metrics))
-            if (metrics['invalid_body_text'] != 1 or metrics['response_await_ready'] != accepted - 1
-                    or metrics['guest_scheduler_completed'] != 2 * accepted - 1 or metrics['response_await_failed']):
+            invalid = 0 if args.terminal else 1
+            if (metrics['invalid_body_text'] != invalid or metrics['response_await_ready'] != accepted - invalid
+                    or metrics['guest_scheduler_completed'] != 2 * accepted - invalid or metrics['response_await_failed']):
                 raise AssertionError(metrics)
-            if metrics['bad_frames'] != malformed or metrics['transport_errors'] != 0 or metrics['actors_used'] != 128:
+            if metrics['bad_frames'] != malformed or metrics['transport_errors'] != 0 or metrics['actors_used'] != (1 if args.terminal else 128):
                 raise AssertionError(metrics)
             if (metrics['scheduler_carriers'] != args.carriers or metrics['pending_io_watches']
-                    or metrics['transport_io_turns'] <= 0 or metrics['transport_control_turns'] <= 0
+                    or metrics['pending_timers'] or metrics['transport_io_turns'] <= 0 or metrics['transport_control_turns'] <= 0
                     or metrics['scheduler_completed'] != metrics['guest_scheduler_completed']
-                        + metrics['transport_io_turns'] + metrics['transport_control_turns']):
+                        + metrics['transport_io_turns'] + metrics['transport_control_turns'] + metrics['transport_timer_turns']):
+                raise AssertionError(metrics)
+            if metrics['fresh_restarts'] != (accepted - 1 if args.terminal else 0):
                 raise AssertionError(metrics)
             print('PASS compiled native HTTP actor ownership:', json.dumps(metrics, sort_keys=True))
         finally:

@@ -4567,8 +4567,12 @@ private:
                     (token_.text == "val" && peek_next().text == "Future"))) {
                 if (!suspends_receive) fail("native HTTP response await requires susp receive");
                 actor.http_response = parse_actor_http_response(names);
+                if (accept("self")) {
+                    require("."); require("end"); require("("); require(")"); require(";");
+                    actor.http_response->end_after_response = true;
+                }
                 if (token_.text != "}" && token_.text != "return")
-                    fail("native HTTP response await must end the receive");
+                    fail("native HTTP response await supports only terminal self.end and return");
                 break;
             }
             if (actor.claims_http_exchange &&

@@ -14,6 +14,7 @@ struct NativeHttpTextResponse {
     int status = 0;
     std::string content_type;
     std::string body;
+    bool end_actor_after_response = false;
 };
 
 struct NativeHttpRequestView {
@@ -46,3 +47,7 @@ extern "C" int oreslang_source_actor_frame_http_set_header(
 extern "C" int oreslang_source_actor_frame_http_body_text(std::int64_t* out) noexcept;
 extern "C" int oreslang_source_actor_frame_http_respond(
     std::int64_t status, std::int64_t content_type, std::int64_t body) noexcept;
+
+// Compiler-owned terminal action recorded under the same authenticated DATA
+// claim; the transport may execute it only on the matching response WAKE.
+extern "C" int oreslang_source_actor_frame_http_end_after_response() noexcept;

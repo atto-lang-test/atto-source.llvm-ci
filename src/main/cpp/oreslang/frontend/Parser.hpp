@@ -600,6 +600,7 @@ struct ActorHttpHeaderWrite {
 };
 
 struct ActorHttpResponse {
+    bool end_after_response = false;
     std::string forwarder;
     std::unique_ptr<Expression> status;
     std::unique_ptr<Expression> content_type;

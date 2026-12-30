@@ -114,6 +114,12 @@ OresNativeActorRef ores_native_actor_scheduler_spawn_ready(
  * external finalization and serialize registration. No TASK/WAKE support. */
 int ores_native_actor_scheduler_reclaim_supervised_leaf_v1(
     OresNativeActorScheduler* scheduler, OresNativeActorRef actor);
+/* Trusted normal-STOP leaf reclamation from the bound supervisor's currently
+ * authenticated CONTROL turn. Requires empty WAKE/retained DATA escrow, no
+ * tasks or children, and no physical owner or waiters. The trusted caller
+ * completes external actor heap/frame finalization before invoking this gate. */
+int ores_native_actor_scheduler_reclaim_stopped_leaf_v1(
+    OresNativeActorScheduler* scheduler, OresNativeActorRef supervisor, OresNativeActorRef actor);
 /* Send succeeds only after atomic admission to a live, generation-matched
  * actor mailbox. It does NOT promise execution or successful processing.
  * No guest callback, blocking wait, or memory allocation occurs here.
