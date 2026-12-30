@@ -6991,6 +6991,16 @@ private:
                     literal_const_class_owner = !mutable_value;
                     }
                 }
+            } else if (token_.text == "let" && [&] {
+                    Lexer look = lexer_;
+                    return look.next().text == "mut" && look.next().kind == Kind::Identifier &&
+                        look.next().text == "=";
+                }()) {
+                require("let"); require("mut");
+                binding.name = identifier(); require("=");
+                binding.assignable = true; binding.owner_mutable = true;
+                binding.inferred_scalar = true;
+                binding.initializer = expression();
             } else if (token_.text == "let" &&
                     // `let name = expr` / `let name: T = expr` is a mutable scalar
                     // binding (Java accepts inferred let); the scalar path below
@@ -13296,6 +13306,27 @@ private:
             // untagged handles and class/sum variables even though the backend
             // physically represents them with an i64. An explicit nominal
             // binding must retain the nominal type and ownership contract.
+            auto checked_call_loan_argument = [&](const Expression& call, std::size_t index) {
+                if (call.kind != Expression::Kind::Call) return false;
+                const auto& argument = *call.arguments.at(index);
+                if (argument.kind != Expression::Kind::Borrow && argument.kind != Expression::Kind::BorrowMut)
+                    return false;
+                const auto target = std::find_if(program.functions.begin(), program.functions.end(),
+                    [&](const Function& candidate) {
+                        return candidate.name == call.name && candidate.parameters.size() == call.arguments.size();
+                    });
+                if (target == program.functions.end()) return false;
+                std::size_t parameter = index;
+                if (!call.argument_names.empty() && !call.argument_names.at(index).empty()) {
+                    parameter = 0;
+                    while (parameter < target->parameters.size() &&
+                            target->parameters[parameter].name != call.argument_names.at(index)) ++parameter;
+                }
+                if (parameter == target->parameters.size()) return false;
+                const auto mode = target->parameters[parameter].mode;
+                return argument.left && ((argument.kind == Expression::Kind::Borrow && mode == Parameter::Mode::Borrow) ||
+                    (argument.kind == Expression::Kind::BorrowMut && mode == Parameter::Mode::BorrowMut));
+            };
             std::function<void(const Expression&, std::size_t)> check_inferred_scalar_shape;
             check_inferred_scalar_shape = [&](const Expression& expr, std::size_t depth) {
                 require_expression_depth(depth, expr);
@@ -13340,7 +13371,12 @@ private:
                 child(expr.left); child(expr.right); child(expr.condition);
                 child(expr.condition_lhs); child(expr.condition_rhs);
                 child(expr.when_true); child(expr.when_false);
-                for (const auto& arg : expr.arguments) child(arg);
+                // A checked borrowed argument is not the scalar result. Its
+                // nominal and loan provenance are verified by the ownership
+                // and typed-call passes, so do not mistake a receiver for an
+                // inferred machine-word alias.
+                for (std::size_t i = 0; i < expr.arguments.size(); ++i)
+                    if (!checked_call_loan_argument(expr, i)) child(expr.arguments[i]);
             };
 
             auto class_scalars = [&](const std::string& owner, const std::string& type) {
@@ -13529,7 +13565,8 @@ private:
                                 child(expr.left); child(expr.right); child(expr.condition);
                                 child(expr.condition_lhs); child(expr.condition_rhs);
                                 child(expr.when_true); child(expr.when_false);
-                                for (const auto& arg : expr.arguments) child(arg);
+                                for (std::size_t i = 0; i < expr.arguments.size(); ++i)
+                                    if (!checked_call_loan_argument(expr, i)) child(expr.arguments[i]);
                             };
                             check_scope(check_scope, *local.initializer);
                             local.scalar_type = validate_scalar_expression(

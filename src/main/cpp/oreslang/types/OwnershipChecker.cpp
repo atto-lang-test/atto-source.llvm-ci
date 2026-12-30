@@ -917,16 +917,16 @@ void validate_i64_ownership(Program& program) {
                 types::validate_future_pipeline_chain(future->plans);
             } else if (binding.record_view) {
                 check_value(*binding.initializer, locals, functions);
-                const bool owning = !class_arrays.at(binding.class_name).empty();
+                const bool owning = layouts.requires_owned_result(binding.class_name);
                 if (binding.explicit_factory_take) {
                     const auto& init = *binding.initializer;
                     if (!owning || init.kind != Expression::Kind::Call)
-                        reject(init, "explicit factory take requires an owned array-containing class result");
+                        reject(init, "explicit factory take requires an owned class result");
                     const auto called = functions.find(native_function_slot(init.name, init.arguments.size()));
                     if (called == functions.end() || called->second->return_class != binding.class_name)
                         reject(init, "explicit factory take requires matching nominal class result");
                 }
-                if (owning && !binding.owner_mutable)
+                if (!class_arrays.at(binding.class_name).empty() && !binding.owner_mutable)
                     throw std::runtime_error("owning class result requires val or let mut owner");
                 entry.record_view = !owning;
                 entry.mode = owning ? Mode::Value : Mode::Borrow;
@@ -1072,7 +1072,12 @@ void validate_i64_ownership(Program& program) {
             if (!binding.class_name.empty()) {
                 if (!class_fields.count(binding.class_name))
                     throw std::runtime_error("native scoped value has unknown class");
-                entry.mode = Mode::Borrow; entry.record_view = true;
+                const bool owning = layouts.requires_owned_result(binding.class_name);
+                if (owning && (!class_arrays.at(binding.class_name).empty() || !binding.record_view ||
+                        !binding.initializer || binding.initializer->kind != Expression::Kind::Call))
+                    throw std::runtime_error("native scoped owned class requires a direct scalar-field factory");
+                entry.mode = owning ? Mode::Value : Mode::Borrow;
+                entry.record_view = !owning;
                 entry.mutable_paths = layouts.mutable_paths(binding.class_name);
                 entry.subobjects = layouts.at(binding.class_name).subobjects;
                 entry.class_fields = class_fields.at(binding.class_name);
@@ -1439,7 +1444,7 @@ void validate_i64_ownership(Program& program) {
         }
         const Locals cfg_entry = locals;
         const bool owning_return = class_arrays.count(function.return_class) &&
-            !class_arrays.at(function.return_class).empty();
+            layouts.requires_owned_result(function.return_class);
         // Leaf records snapshot into root storage. Owning aggregates instead
         // move their array owners into a caller-provided region before cleanup.
         std::function<void(const Expression&, Locals&)> check_return;

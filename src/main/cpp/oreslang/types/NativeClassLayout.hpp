@@ -87,6 +87,13 @@ public:
             throw std::runtime_error("unknown native class type '" + name + "'");
         return found->second;
     }
+    // Mutable identity-bearing values must return into an exclusive caller
+    // destination. Immutable leaf records may retain the existing snapshot ABI.
+    bool requires_owned_result(const std::string& name) const {
+        const auto& layout = at(name);
+        return layout.owns_arrays || std::any_of(layout.leaves.begin(), layout.leaves.end(),
+            [](const NativeClassLeaf& leaf) { return !leaf.field->final_field; });
+    }
     const ClassDecl& source(const std::string& name) const { return *classes_.at(name); }
     std::unordered_set<std::string> mutable_paths(const std::string& name) const {
         std::unordered_set<std::string> result;

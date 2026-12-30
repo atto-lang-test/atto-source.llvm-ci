@@ -334,7 +334,8 @@ llvm::Value* lower(const Expression& expr,
             if (!moves || !moves->record_classes || !moves->record_schemas)
                 throw std::runtime_error("record construction lacks typed root region");
             const auto& cls = *moves->record_classes->at(expr.name);
-            if (moves->layouts->at(expr.name).owns_arrays) throw std::runtime_error("owning constructor requires destination ownership");
+            if (moves->layouts->requires_owned_result(expr.name))
+                throw std::runtime_error("owning constructor requires destination ownership");
             std::unordered_map<std::string, llvm::Value*> parameters;
             for (std::size_t i = 0; i < expr.arguments.size(); ++i) {
                 const auto* original = constructor_field(moves->layouts->source(expr.name), i);
@@ -1836,13 +1837,16 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
     auto class_owns_arrays = [&](const std::string& name) {
         return flat_classes.count(name) && layouts.at(name).owns_arrays;
     };
+    auto class_owns_result = [&](const std::string& name) {
+        return flat_classes.count(name) && layouts.requires_owned_result(name);
+    };
     for (const auto& type : source.sum_types)
         if (type.value_type == ScalarType::String || (type.kind == NativeSumType::Kind::Result && type.error_type == ScalarType::String)) string_runtime = true;
     const bool owning_result_runtime = std::any_of(source.functions.begin(), source.functions.end(),
-        [&](const Function& f) { return class_owns_arrays(f.return_class); });
+        [&](const Function& f) { return class_owns_result(f.return_class); });
     std::function<void(const Expression*)> scan_string = [&](const Expression* e) {
         if (!e) return;
-        if (e->kind == Expression::Kind::RecordConstruct && !class_owns_arrays(e->name)) record_runtime = true;
+        if (e->kind == Expression::Kind::RecordConstruct && !class_owns_result(e->name)) record_runtime = true;
         if (e->kind == Expression::Kind::String || e->resolved_type == ScalarType::String) string_runtime = true;
         if (e->kind == Expression::Kind::Console) {
             string_runtime = true;
@@ -1871,12 +1875,12 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         for (const auto& child : s.else_statements) scan_statement(child);
     };
     auto scan_function = [&](const Function& fn) {
-        if (!fn.return_class.empty() && !class_owns_arrays(fn.return_class)) record_runtime = true;
+        if (!fn.return_class.empty() && !class_owns_result(fn.return_class)) record_runtime = true;
         if (fn.return_type == ScalarType::String) string_runtime = true;
         for (const auto& p : fn.parameters) if (p.scalar_type == ScalarType::String) string_runtime = true;
         for (const auto& local : fn.locals) {
             if (local.int_array) array_owners = true;
-            if (!local.array_record_class.empty() || (local.record_view && !class_owns_arrays(local.class_name))) record_runtime = true;
+            if (!local.array_record_class.empty() || (local.record_view && !class_owns_result(local.class_name))) record_runtime = true;
             if (local.int_array && local.array_element_type == ScalarType::String) string_runtime = true;
             scan_string(local.initializer.get());
             for (const auto& arg : local.constructor_arguments) scan_string(arg.get());
@@ -2460,7 +2464,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 argument_types.push_back(native_ptr);
             }
         class_array_parameters.emplace(native_function_slot(fn.name, fn.parameters.size()), hidden);
-        const bool owning = class_owns_arrays(fn.return_class);
+        const bool owning = class_owns_result(fn.return_class);
         owning_results.emplace(native_function_slot(fn.name, fn.parameters.size()), owning);
         if (owning) { argument_types.push_back(native_ptr); argument_types.push_back(native_ptr); }
         llvm::FunctionType* signature = llvm::FunctionType::get(
@@ -2478,7 +2482,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 if (!param.class_name.empty() && class_has_arrays.at(param.class_name))
                     ++frozen_hidden_regions;
             const std::size_t frozen_result_slots =
-                class_owns_arrays(specialization->return_class) ? 2 : 0;
+                class_owns_result(specialization->return_class) ? 2 : 0;
             if (hidden.size() != frozen_hidden_regions ||
                 (owning ? 2u : 0u) != frozen_result_slots ||
                 signature->getNumParams() !=
@@ -2920,7 +2924,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 lexical_slots.push_back({binding.name, slot, false, 8, true});
                 continue;
             }
-            if (binding.record_view && class_owns_arrays(binding.class_name)) {
+            if (binding.record_view && class_owns_result(binding.class_name)) {
                 const auto& cls = *record_classes.at(binding.class_name);
                 auto* shape = class_types.at(binding.class_name);
                 auto* slot = builder.CreateAlloca(shape, nullptr, binding.name + ".owned.result");
@@ -2943,12 +2947,12 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 }
                 RegionMoveLowering call_moves = region_moves;
                 call_moves.result_destination = slot;
-                call_moves.result_region = array_region;
+                call_moves.result_region = array_region ? array_region : llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(native_ptr));
                 lower(*binding.initializer, builder, i64, storage, field_storage, declarations, &call_moves);
                 for (const auto& key : owned_fields)
                     builder.CreateStore(builder.CreateLoad(i64, field_storage.at(key)), array_failure_places.at(key));
                 storage.emplace(binding.name, slot);
-                class_array_regions.emplace(binding.name, array_region);
+                if (!owned_fields.empty()) class_array_regions.emplace(binding.name, array_region);
                 register_subobjects(binding.name, binding.class_name, slot);
                 lexical_slots.push_back({binding.name, slot, false, bytes, false, std::move(owned_fields)});
                 continue;
@@ -3335,6 +3339,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         struct ScopedSlot { std::string name; llvm::Value* address; std::size_t bytes; std::vector<std::string> fields; std::vector<std::string> subobjects; llvm::Value* array_shadow = nullptr; };
         auto scoped_value = [&](const LocalBinding& local, llvm::Value* init) {
             const bool record = !local.class_name.empty();
+            const bool owned_record = record && class_owns_result(local.class_name);
             llvm::Type* shape = record ? static_cast<llvm::Type*>(class_types.at(local.class_name)) : i64;
             const std::size_t bytes = record ? record_classes.at(local.class_name)->fields.size() * 8 : 8;
             // Allocate once per native invocation, never on every back-edge.
@@ -3387,12 +3392,24 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             }
             if (record) {
                 const auto& cls = *record_classes.at(local.class_name);
-                auto* schema = llvm::ConstantInt::get(i64, record_schemas.at(cls.name));
-                builder.CreateCall(record_check, {init, schema});
+                llvm::Value* schema = nullptr;
+                if (owned_record) {
+                    if (class_owns_arrays(local.class_name) || !local.initializer)
+                        throw std::runtime_error("unchecked scoped owned class factory");
+                    RegionMoveLowering call_moves = region_moves;
+                    call_moves.result_destination = slot;
+                    call_moves.result_region = llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(native_ptr));
+                    lower(*local.initializer, builder, i64, storage, field_storage, declarations, &call_moves);
+                } else {
+                    schema = llvm::ConstantInt::get(i64, record_schemas.at(cls.name));
+                    builder.CreateCall(record_check, {init, schema});
+                }
                 for (std::size_t i = 0; i < cls.fields.size(); ++i) {
-                    auto* value = builder.CreateCall(record_get, {init, schema, llvm::ConstantInt::get(i64, i)});
                     auto* address = builder.CreateStructGEP(class_types.at(local.class_name), slot, static_cast<unsigned>(i));
-                    builder.CreateStore(value, address);
+                    if (!owned_record) {
+                        auto* value = builder.CreateCall(record_get, {init, schema, llvm::ConstantInt::get(i64, i)});
+                        builder.CreateStore(value, address);
+                    }
                     const auto key = field_key(local.name, cls.fields[i].name);
                     if (!field_storage.emplace(key, address).second) throw std::runtime_error("scoped record field collision");
                     result.fields.push_back(key);
@@ -3461,7 +3478,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                     continue;
                 }
                 const LocalBinding& local = *action.branch_local;
-                llvm::Value* init = (local.initializer && !local.int_array)
+                llvm::Value* init = (local.initializer && !local.int_array && !class_owns_result(local.class_name))
                     ? lower(*local.initializer, builder, i64,
                         storage, field_storage, declarations, &region_moves) : nullptr;
                 active_scopes.push_back(scoped_value(local, init));
@@ -3614,7 +3631,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             if (native_block_has_terminator(builder.GetInsertBlock())) break;
             if (stmt.kind == Statement::Kind::ScopedLocal) {
                 const auto& local = *stmt.branch_local;
-                auto* value = (local.initializer && !local.int_array)
+                auto* value = (local.initializer && !local.int_array && !class_owns_result(local.class_name))
                     ? lower(*local.initializer, builder, i64, storage, field_storage, declarations, &region_moves)
                     : nullptr;
                 ordered_root_scopes.push_back(scoped_value(local, value));
@@ -3889,7 +3906,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 builder.SetInsertPoint(join); auto* value = builder.CreatePHI(i64, 2);
                 value->addIncoming(a, a_exit); value->addIncoming(b, b_exit); return value;
             }
-            if (!array_region || !array_failure)
+            if (class_owns_arrays(fn.return_class) && (!array_region || !array_failure))
                 throw std::runtime_error("owning return lacks local cleanup authority");
             const auto& cls = *record_classes.at(fn.return_class);
             auto* shape = class_types.at(fn.return_class);
@@ -3948,6 +3965,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                     builder.CreateStore(value, destination);
                 }
             }
+            if (count == 0) return llvm::ConstantInt::get(i64, 0);
             auto* status = builder.CreateCall(arrayTransferMany, {array_region, result_region,
                 llvm::ConstantInt::get(i64, count), destinations, sources});
             auto* ok = llvm::BasicBlock::Create(context, "owning.return.transferred", function);

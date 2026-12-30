@@ -18,6 +18,19 @@ void resolve_native_methods(Program& program) {
             if (!seen_slots.insert(native_function_slot(method.static_member ? native_static_member_name(cls.name, method.name) : method.name, method.arity)).second)
                 throw std::runtime_error("duplicate compiler-owned native method slot");
     }
+    std::unordered_map<std::string, const Function*> functions;
+    for (const auto& fn : program.functions)
+        functions.emplace(native_function_slot(fn.name, fn.parameters.size()), &fn);
+    auto infer_class_result = [&](LocalBinding& binding) {
+        if (!binding.inferred_scalar || !binding.initializer ||
+                binding.initializer->kind != Expression::Kind::Call) return;
+        const auto& call = *binding.initializer;
+        const auto target = functions.find(native_function_slot(call.name, call.arguments.size()));
+        if (target == functions.end() || target->second->return_class.empty()) return;
+        binding.class_name = target->second->return_class;
+        binding.inferred_scalar = false;
+        binding.record_view = true;
+    };
     for (auto& fn : program.functions) {
         if (fn.static_member && fn.method_owner.empty())
             throw std::runtime_error("static member has no nominal owner");
@@ -139,6 +152,7 @@ void resolve_native_methods(Program& program) {
             for (auto& item : stmt.array_commit_values) expression(item.get());
             if (stmt.branch_local) {
                 expression(stmt.branch_local->initializer.get());
+                infer_class_result(*stmt.branch_local);
                 lexical_names.insert(stmt.branch_local->name);
                 if (!stmt.branch_local->class_name.empty()) owners.emplace(stmt.branch_local->name, stmt.branch_local->class_name);
             }
@@ -154,6 +168,7 @@ void resolve_native_methods(Program& program) {
         for (auto& local : fn.locals) {
             expression(local.initializer.get());
             for (auto& arg : local.constructor_arguments) expression(arg.get());
+            infer_class_result(local);
             lexical_names.insert(local.name);
             if (!local.class_name.empty()) owners.emplace(local.name, local.class_name);
             if (local.int_array) arrays.emplace(local.name, &local);

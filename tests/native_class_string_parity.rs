@@ -274,6 +274,18 @@ fn main() {
           pub fnc main():int{touch();let int value=42;value=true?value+1:value+2;return value==43?0:1;}"#, ""),
         ("ordered-root-sum-reassignment", r#"fnc touch():void{return;}pub fnc main():int{touch();let Option<int> selected=None;selected=Some(42);let Result<String,bool> checked=Err(false);checked=Ok("yes");return selected.unwrap()==42&&checked.unwrap()=="yes"?0:1;}"#, ""),
         ("ordered-root-string-and-bool-reassignment", r#"fnc touch():void{return;}pub fnc main():int{touch();let String label="before";let bool enabled=false;label="after";enabled=true;return enabled&&label=="after"?0:1;}"#, ""),
+        ("mutable-scalar-factory-independent-owners", r#"define class Counter as
+          let int value=start;constructor(int start){return;}
+          pub static fnc open(int start):Counter{return new Counter(start);}
+          pub add(mut self,int n):void{self.value=self.value+n;return;}
+          pub read():int{return self.value;}end
+          pub fnc main():int{let mut first=Counter.open(40);let mut second=Counter.open(9);first.add(2);return first.read()==42&&second.read()==9?0:1;}"#, ""),
+        ("mutable-scalar-factory-scoped", r#"define class Counter as
+          let int value=start;constructor(int start){return;}
+          pub static fnc open(int start):Counter{return new Counter(start);}
+          pub add(mut self,int n):void{self.value=self.value+n;return;}
+          pub read():int{return self.value;}end
+          pub fnc main():int{let int result=0;if true do let mut counter=Counter.open(40);counter.add(2);result=counter.read();fi return result==42?0:1;}"#, ""),
         ("ordered-immutable-record-result", r#"define class Info as pub val int code;pub get():int{return self.code;}end fnc touch():void{return;}fnc produce():Info{touch();val Info value=new Info(42);return value;}pub fnc main():int{val Info result=produce();return result.get()==42?0:1;}"#, ""),
         ("ordered-local-scopes-do-not-leak", r#"fnc touch():void{return;}pub fnc main():int{touch();let int total=0;for(let int index=0;index<2;index=index+1){let int local=index;local=local+1;total=total+local;}if total==3 do let int local=39;total=total+local;fi return total==42?0:1;}"#, ""),
         ("contextual-pattern-function-and-parameter", "fnc pattern(int pattern):int{return pattern;}pub fnc main():int{return pattern(42)==42?0:1;}", ""),
@@ -1109,7 +1121,7 @@ fn main() {
         ("record-return-deferred-owner-reuse", "define class Item as pub val int code;end fnc observe(borrow Item value):void{return;}fnc bad(bool first):Item{val Item value=new Item(42);defer observe(rt borrow value);return first?value:value;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("record-return-integer-forgery", "define class Item as pub val int code;end fnc bad():Item{return 42;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("record-return-wrong-nominal", "define class A as pub val int code;end define class B as pub val int code;end fnc bad():A{return new B(1);}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
-        ("record-return-mutable-identity", "define class Item as pub let int code=42;end fnc bad():Item{return new Item();}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
+        ("record-return-mutable-identity", "define class Item as pub let int code=42;end fnc bad(borrow Item item):Item{return item;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("record-return-borrowed-array-owner", "define class ArrayOwnerFixture as val Array<int> values;end fnc bad(borrow ArrayOwnerFixture value):ArrayOwnerFixture{return value;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("record-return-incoming-borrow", "define class Item as pub val int code;end fnc bad(borrow Item value):Item{return value;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("record-return-moved-local", "define class Item as pub val int code;end fnc bad():Item{let mut Item value=new Item(1);let mut Item moved=rt take value;return value;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
@@ -1321,7 +1333,7 @@ fn main() {
             "owning-result-by-value-call" => Some("by-value class parameter"),
             "record-return-integer-forgery" | "record-return-wrong-nominal" |
             "record-return-handle-as-int" => Some("return type"),
-            "record-return-mutable-identity" => Some("immutable scalar/String fields"),
+            "record-return-mutable-identity" => Some("record return requires"),
             "record-return-borrowed-array-owner" | "record-return-incoming-borrow" |
             "record-return-moved-local" => Some("record return requires"),
             "record-return-not-os-status" => Some("OS entrypoint requires"),
