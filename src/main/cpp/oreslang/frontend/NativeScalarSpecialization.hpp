@@ -424,7 +424,7 @@ inline std::string plan_native_aot_function_symbol(
     const auto* target = image.find_direct(native_function_slot(fn.name, fn.parameters.size()));
     if (target) verify_native_i64_direct_target(fn, *target);
     const std::size_t source_arity =
-        native_source_value_arity(fn.parameters.size(), !fn.method_owner.empty());
+        native_source_value_arity(fn.parameters.size(), !fn.method_owner.empty() && !fn.static_member);
     const std::string symbol = (family_size > 1
         ? native_function_slot(base, source_arity) : base) +
         (target ? target->emitted_suffix : std::string{});

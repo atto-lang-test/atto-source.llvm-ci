@@ -267,6 +267,7 @@ struct ClassMethod {
     std::size_t arity = 0; // source arguments, excludes hidden self
     bool public_member = false;
     bool mutable_receiver = false;
+    bool static_member = false;
 };
 
 struct ClassDecl {
@@ -532,6 +533,7 @@ struct Function {
     std::size_t offset = 0;
     bool exported = false;
     std::string method_owner; // compiler-owned class method privilege, never source syntax
+    bool static_member = false; // no hidden receiver; retains nominal visibility
     bool native_internal = false; // linker-owned private imported implementation
     bool foreign_import = false; // exact approved C symbol, declaration-only, never guest-implemented
     // Explicit compiler-owned host C u32 trampoline, never the guest i64 ABI.

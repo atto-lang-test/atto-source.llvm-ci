@@ -588,15 +588,30 @@ private:
         response.content_type->offset = response.status->offset;
         response.content_type->name = forwarder->second->content_type;
     }
-    void expression(const Unit& unit, Expression* expr) {
+    void expression(const Unit& unit, Expression* expr,
+                    const std::unordered_set<std::string>& lexical_names = {}) {
         if (!expr) return;
-        expression(unit, expr->left.get()); expression(unit, expr->right.get());
-        expression(unit, expr->condition.get()); expression(unit, expr->condition_lhs.get()); expression(unit, expr->condition_rhs.get());
-        expression(unit, expr->when_true.get()); expression(unit, expr->when_false.get());
-        for (auto& arg : expr->arguments) expression(unit, arg.get());
+        expression(unit, expr->left.get(), lexical_names); expression(unit, expr->right.get(), lexical_names);
+        expression(unit, expr->condition.get(), lexical_names); expression(unit, expr->condition_lhs.get(), lexical_names); expression(unit, expr->condition_rhs.get(), lexical_names);
+        expression(unit, expr->when_true.get(), lexical_names); expression(unit, expr->when_false.get(), lexical_names);
+        for (auto& arg : expr->arguments) expression(unit, arg.get(), lexical_names);
         if (expr->kind == Expression::Kind::RecordConstruct) {
             expr->name = class_type(unit, expr->name, true);
             return;
+        }
+        // Preserve nominal static receivers through module linking. Local
+        // value receivers continue through the ordinary typed method resolver.
+        if (expr->kind == Expression::Kind::ArrayCall && expr->left &&
+                expr->left->kind == Expression::Kind::Variable &&
+                !lexical_names.count(expr->left->name)) {
+            const auto& receiver = expr->left->name;
+            if (unit.classes.count(receiver) || unit.class_imports.count(receiver)) {
+                expr->left->name = class_type(unit, receiver);
+            } else {
+                const auto dot = receiver.find('.');
+                if (dot != std::string::npos && unit.dependencies.count(receiver.substr(0, dot)))
+                    expr->left->name = class_type(unit, receiver);
+            }
         }
         if (expr->kind != Expression::Kind::Call) return;
         const auto dot = expr->name.find('.');
@@ -642,42 +657,60 @@ private:
             fail(unit, "private imported constructor is not accessible");
         return target.prefix + member->first;
     }
-    void local(const Unit& unit, LocalBinding& binding) {
+    void local(const Unit& unit, LocalBinding& binding,
+               const std::unordered_set<std::string>& lexical_names) {
         binding_name(unit, binding.name);
         if (!binding.class_name.empty()) binding.class_name = class_type(unit, binding.class_name, binding.new_class);
         if (!binding.array_record_class.empty()) binding.array_record_class = class_type(unit, binding.array_record_class);
-        expression(unit, binding.initializer.get());
-        for (auto& arg : binding.constructor_arguments) expression(unit, arg.get());
+        expression(unit, binding.initializer.get(), lexical_names);
+        for (auto& arg : binding.constructor_arguments) expression(unit, arg.get(), lexical_names);
     }
-    void statement(const Unit& unit, Statement& stmt) {
-        if (stmt.branch_local) local(unit, *stmt.branch_local);
-        expression(unit, stmt.expression.get());
-        expression(unit, stmt.condition.get()); expression(unit, stmt.condition_lhs.get()); expression(unit, stmt.condition_rhs.get());
-        expression(unit, stmt.loop_step.get());
-        expression(unit, stmt.array_commit_length.get());
-        for (auto& value : stmt.array_commit_values) expression(unit, value.get());
-        for (auto& arm : stmt.then_statements) statement(unit, arm);
-        for (auto& arm : stmt.else_statements) statement(unit, arm);
+    void statement(const Unit& unit, Statement& stmt,
+                   std::unordered_set<std::string>& lexical_names) {
+        auto child_names = lexical_names;
+        if (stmt.branch_local) {
+            local(unit, *stmt.branch_local, lexical_names);
+            if (stmt.kind == Statement::Kind::ScopedLocal) lexical_names.insert(stmt.branch_local->name);
+            child_names.insert(stmt.branch_local->name);
+        }
+        expression(unit, stmt.expression.get(), lexical_names);
+        const auto& condition_names = stmt.kind == Statement::Kind::ForIndex ? child_names : lexical_names;
+        expression(unit, stmt.condition.get(), condition_names);
+        expression(unit, stmt.condition_lhs.get(), condition_names);
+        expression(unit, stmt.condition_rhs.get(), condition_names);
+        expression(unit, stmt.loop_step.get(), condition_names);
+        expression(unit, stmt.array_commit_length.get(), lexical_names);
+        for (auto& value : stmt.array_commit_values) expression(unit, value.get(), lexical_names);
+        for (auto& arm : stmt.then_statements) statement(unit, arm, child_names);
+        auto else_names = lexical_names;
+        for (auto& arm : stmt.else_statements) statement(unit, arm, else_names);
     }
     void qualify_function(const Unit& unit, Function& fn) {
         binding_name(unit, fn.name);
+        std::unordered_set<std::string> lexical_names;
+        for (const auto& parameter : fn.parameters) lexical_names.insert(parameter.name);
         if (!fn.return_class.empty()) fn.return_class = class_type(unit, fn.return_class);
         if (!fn.method_owner.empty()) fn.method_owner = class_type(unit, fn.method_owner);
         for (auto& parameter : fn.parameters) {
             binding_name(unit, parameter.name);
             if (!parameter.class_name.empty()) parameter.class_name = class_type(unit, parameter.class_name);
         }
-        for (auto& binding : fn.locals) local(unit, binding);
-        for (auto& stmt : fn.statements) statement(unit, stmt);
-        for (auto& stmt : fn.caught_throw_defers) statement(unit, stmt);
-        for (auto& guard : fn.early_returns) {
-            expression(unit, guard.condition.get()); expression(unit, guard.lhs.get()); expression(unit, guard.rhs.get()); expression(unit, guard.result.get());
+        for (auto& binding : fn.locals) {
+            local(unit, binding, lexical_names);
+            lexical_names.insert(binding.name);
         }
-        for (auto& send : fn.actor_sends) expression(unit, send.payload.get());
-        for (auto& write : fn.actor_field_writes) expression(unit, write.expression.get());
+        for (auto& stmt : fn.statements) statement(unit, stmt, lexical_names);
+        auto catch_names = lexical_names;
+        if (!fn.catch_binding.empty()) catch_names.insert(fn.catch_binding);
+        for (auto& stmt : fn.caught_throw_defers) statement(unit, stmt, catch_names);
+        for (auto& guard : fn.early_returns) {
+            expression(unit, guard.condition.get(), lexical_names); expression(unit, guard.lhs.get(), lexical_names); expression(unit, guard.rhs.get(), lexical_names); expression(unit, guard.result.get(), lexical_names);
+        }
+        for (auto& send : fn.actor_sends) expression(unit, send.payload.get(), lexical_names);
+        for (auto& write : fn.actor_field_writes) expression(unit, write.expression.get(), lexical_names);
         for (const auto& spawn : fn.actor_spawns) binding_name(unit, spawn.name);
         if (!fn.catch_binding.empty()) binding_name(unit, fn.catch_binding);
-        expression(unit, fn.caught_throw_value.get()); expression(unit, fn.result.get());
+        expression(unit, fn.caught_throw_value.get(), lexical_names); expression(unit, fn.result.get(), lexical_names);
     }
 };
 } // namespace

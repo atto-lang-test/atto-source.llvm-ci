@@ -4709,6 +4709,23 @@ private:
             if (!publicly_visible) accept("private");
             if (token_.text == "abstract")
                 fail("NATIVE_PRIVATE_ABSTRACT_UNSUPPORTED: abstract method slots cannot lower as scalar fields or methods; no IR emitted");
+            if (accept("static")) {
+                require("fnc");
+                auto method = function(result.name, publicly_visible, true);
+                ClassMethod signature;
+                signature.name = method.name.substr(native_static_member_name(result.name, "").size());
+                signature.arity = method.parameters.size();
+                signature.public_member = publicly_visible;
+                signature.static_member = true;
+                if (signature.name == "new" || signature.name == "make")
+                    fail("static constructor alias is reserved for native construction");
+                for (const auto& prior : result.methods)
+                    if (prior.static_member && prior.name == signature.name && prior.arity == signature.arity)
+                        fail("duplicate native static member name/arity");
+                result.methods.push_back(std::move(signature));
+                methods_.push_back(std::move(method));
+                continue;
+            }
             // 'mtd' and legacy 'fnc' are contextual class
             // method introducers only when followed by a callable name and
             // then '(' or '<'. A bare method literally named mtd() or
@@ -4751,7 +4768,7 @@ private:
                 signature.public_member = publicly_visible;
                 signature.mutable_receiver = method.parameters.front().mode == Parameter::Mode::BorrowMut;
                 for (const auto& prior : result.methods)
-                    if (prior.name == signature.name && prior.arity == signature.arity)
+                    if (!prior.static_member && prior.name == signature.name && prior.arity == signature.arity)
                         fail("duplicate native method name/arity '" + signature.name +
                              "/" + std::to_string(signature.arity) +
                              "' (self receiver does not count toward arity)");
@@ -5326,7 +5343,7 @@ private:
         signature.mutable_receiver =
             method.parameters.front().mode == Parameter::Mode::BorrowMut;
         for (const auto& prior : found->methods)
-            if (prior.name == signature.name && prior.arity == signature.arity)
+            if (!prior.static_member && prior.name == signature.name && prior.arity == signature.arity)
                 fail("NATIVE_MTD_DUPLICATE_SLOT: duplicate receiver method name/arity");
         found->methods.push_back(std::move(signature));
         methods_.push_back(std::move(method));
@@ -5910,9 +5927,9 @@ private:
         }
     }
 
-    Function function(std::string owner = {}, bool visible = false) {
+    Function function(std::string owner = {}, bool visible = false, bool static_member = false) {
         struct Restore { std::string& target; std::string prior; ~Restore() { target = std::move(prior); } } restore{method_scope_, method_scope_};
-        method_scope_ = owner;
+        method_scope_ = static_member ? std::string{} : owner;
         struct RestoreReceivers { std::unordered_set<std::string>& target; std::unordered_set<std::string> prior; ~RestoreReceivers() { target = std::move(prior); } } restore_receivers{class_receivers_, std::move(class_receivers_)};
         class_receivers_.clear();
         struct RestoreBoxReceivers {
@@ -5930,6 +5947,7 @@ private:
         Function value;
         bool prefix_result = false;
         value.method_owner = owner;
+        value.static_member = static_member;
         const bool alias_extension = extension_header_active_;
         value.offset = alias_extension ? extension_offset_ : token_.offset;
         if (alias_extension) {
@@ -6066,7 +6084,9 @@ private:
                 fail("native async/foreign return prefix requires separate ABI qualification");
             consume_scalar_return_prefix(value);
         }
-        value.name = owner.empty() ? identifier() : owner + "." + identifier();
+        const auto member_name = identifier();
+        value.name = owner.empty() ? member_name : static_member
+            ? native_static_member_name(owner, member_name) : owner + "." + member_name;
         if (types::protected_core_identity(value.name))
             fail("E_PRELUDE_SPOOF: callable cannot replace compiler-owned core identity");
         if (native_reserved_io_callable_name(value.name))
@@ -6117,7 +6137,7 @@ private:
             self.mode = Parameter::Mode::Value;
             value.parameters.push_back(std::move(self));
         }
-        if (!owner.empty()) {
+        if (!owner.empty() && !static_member) {
             Parameter receiver;
             receiver.name = "self"; receiver.class_name = owner;
             receiver.mode = external_class_receiver_mutable_
