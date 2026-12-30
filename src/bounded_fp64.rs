@@ -8,6 +8,8 @@ struct Lower<'a> {
     tokens: &'a [Token],
     at: usize,
     owner: String,
+    selector: Option<String>,
+    checked: bool,
     len: usize,
     ir: String,
     next: usize,
@@ -63,7 +65,7 @@ impl Lower<'_> {
         self.at += 1;
         Ok(format!("0x{:016X}", (if neg { -v } else { v }).to_bits()))
     }
-    fn index(&mut self, read: bool) -> R<i64> {
+    fn index(&mut self, read: bool) -> R<String> {
         self.require(Tok::Ident(self.owner.clone()))?;
         let end = if read && self.eat(Tok::Dot) {
             self.require(Tok::Ident("get".into()))?;
@@ -73,12 +75,23 @@ impl Lower<'_> {
             self.require(Tok::LBracket)?;
             Tok::RBracket
         };
+        if matches!(self.peek(),Tok::Ident(n) if self.selector.as_ref()==Some(n)) {
+            self.at += 1;
+            self.require(end)?;
+            // This closed profile has only early returns. The first dynamic
+            // access dominates subsequent accesses, but not earlier returns.
+            if !self.checked {
+                writeln!(self.ir,"  %valid = icmp ult i64 %index, {}\n  br i1 %valid, label %inside, label %bounds\nbounds:\n  store i64 1, ptr %status, align 8\n  ret i64 0\ninside:\n  %cellRuntime = getelementptr inbounds [{} x double], ptr %buf, i64 0, i64 %index",self.len,self.len).unwrap();
+                self.checked = true;
+            }
+            return Ok("Runtime".into());
+        }
         let i = self.integer()?;
         self.require(end)?;
         if i < 0 || i >= self.len as i64 {
             return Err("E_LAYOUT_BOUNDS: index outside logical length".into());
         }
-        Ok(i)
+        Ok(i.to_string())
     }
     fn value(&mut self, expr: String) -> String {
         let name = format!("%v{}", self.next);
@@ -142,12 +155,13 @@ impl Lower<'_> {
         }
         self.require(Tok::Semi)?;
         self.len = cells.len();
-        writeln!(
-            self.ir,
-            "define i64 @atto_fp64_run() {{\nentry:\n  %buf = alloca [{} x double], align 8",
-            self.len
-        )
-        .unwrap();
+        // Private hosted test ABI, status is separate from every i64 result.
+        if self.selector.is_some() {
+            self.ir.push_str("define i64 @atto_fp64_probe(i64 %index, ptr %status) {\nentry:\n  store i64 0, ptr %status, align 8\n");
+        } else {
+            self.ir.push_str("define i64 @atto_fp64_run() {\nentry:\n");
+        }
+        writeln!(self.ir, "  %buf = alloca [{} x double], align 8", self.len).unwrap();
         for (i, v) in cells.iter().enumerate() {
             writeln!(self.ir,"  %cell{i} = getelementptr inbounds [{} x double], ptr %buf, i64 0, i64 {i}\n  store double {v}, ptr %cell{i}, align 8",self.len).unwrap();
         }
@@ -189,6 +203,9 @@ impl Lower<'_> {
         self.require(Tok::RBrace)?;
         self.require(Tok::Eof)?;
         writeln!(self.ir, "  ret i64 {rc}\n}}").unwrap();
+        if self.selector.is_some() {
+            return Ok(self.ir);
+        }
         self.ir.push_str("define i32 @main() {\nentry:\n  %x = call i64 @atto_fp64_run()\n  %code = trunc i64 %x to i32\n  ret i32 %code\n}\n");
         Ok(self.ir)
     }
@@ -199,16 +216,30 @@ pub fn try_lower(tokens: &[Token]) -> R<Option<String>> {
         tokens,
         at: 0,
         owner: String::new(),
+        selector: None,
+        checked: false,
         len: 0,
         ir: String::new(),
         next: 0,
         budget: 0,
     };
     p.word("pub");
-    if !(p.word("fnc")
-        && p.word("main")
-        && p.eat(Tok::LParen)
-        && p.eat(Tok::RParen)
+    if !p.word("fnc") {
+        return Ok(None);
+    }
+    if p.word("probe") {
+        if !p.eat(Tok::LParen) || !p.word("int") {
+            return Ok(None);
+        }
+        let Tok::Ident(name) = p.peek() else {
+            return Ok(None);
+        };
+        p.selector = Some(name.clone());
+        p.at += 1;
+    } else if !(p.word("main") && p.eat(Tok::LParen)) {
+        return Ok(None);
+    }
+    if !(p.eat(Tok::RParen)
         && (p.eat(Tok::Colon) || p.eat(Tok::Arrow))
         && p.word("int")
         && p.eat(Tok::LBrace)
@@ -225,6 +256,11 @@ pub fn try_lower(tokens: &[Token]) -> R<Option<String>> {
     };
     if name == "_" || atto_compiler::parser::is_reserved(name) {
         return Err("E_RESERVED: invalid array name".into());
+    }
+    if let Some(s) = &p.selector {
+        if s == name || s == "_" || atto_compiler::parser::is_reserved(s) {
+            return Err("E_RESERVED: invalid selector".into());
+        }
     }
     p.owner = name.clone();
     p.at += 1;
