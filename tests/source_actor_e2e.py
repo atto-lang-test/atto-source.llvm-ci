@@ -6,6 +6,7 @@ import re
 import hashlib
 import subprocess
 import tempfile
+import sys
 
 # Every safety assertion below is part of the CI gate: never silently remove it.
 if not __debug__:
@@ -29,7 +30,8 @@ def expected_prefix_last(name, actor_index, processed):
         for n in range(1, processed + 1):
             value = 2 * (value + n)
         return value
-    if name == "source-actor-two-owned-heaps.ores":
+    if name in {"source-actor-two-owned-heaps.ores",
+                "source-actor-two-owned-heaps.atto"}:
         value = 0
         start = 1 if actor_index == 0 else 5
         for n in range(start, start + processed):
@@ -45,38 +47,187 @@ def expected_prefix_last(name, actor_index, processed):
         return sum(sequences[actor_index][:processed])
     return sum([1, 2][:processed])
 
+def parse_native_decimal(value, *, signed=False):
+    """Parse only bounded, canonical ASCII C uint64_t/int64_t output."""
+    assert isinstance(value, str) and value, ("empty native integer", value)
+    negative = signed and value.startswith("-")
+    digits = value[1:] if negative else value
+    assert digits and len(digits) <= 20 and digits.isascii() and digits.isdecimal(), (
+        "invalid or oversized native integer", value)
+    assert (len(digits) == 1 or not digits.startswith("0")) and (
+        not negative or digits != "0"), ("noncanonical native integer", value)
+    number = int(value)
+    if signed:
+        assert -(1 << 63) <= number <= (1 << 63) - 1, (
+            "native signed integer overflow", value)
+    else:
+        assert 0 <= number <= (1 << 64) - 1, (
+            "native unsigned integer overflow", value)
+    return number
+
+
 def parse_actor_receipt(line):
-    """Strictly parse the complete current native stop receipt."""
+    """Strictly parse native actor completion, matching the C fprintf ABI."""
+    assert line.isascii(), ("non-ASCII actor receipt", line)
     parts = line.split()
     marker = "SOURCE_ACTOR_SPAWN_STOP_VERIFIED"
-    assert parts and parts[0] == marker, ("missing actor receipt marker", line)
-    expected = {
-        "constructor_on_worker", "released", "ready",
-        "accepted", "processed", "abandoned", "last",
-        # Failed-receive accounting (#1819): turns that completed, turns
-        # that failed, and the last typed failure code.
-        "successful", "failed", "failure_code",
-    }
+    assert parts and parts[0] == marker and line == " ".join(parts), (
+        "noncanonical actor receipt framing", line)
+    order = (
+        "constructor_on_worker", "released", "ready", "accepted",
+        "processed", "abandoned", "last", "successful", "failed", "failure_code",
+    )
     fields = {}
     for field in parts[1:]:
         key, sep, value = field.partition("=")
-        assert sep and key in expected and key not in fields, (
-            "invalid actor receipt field", field)
-        signed = key == "last" and value.startswith("-")
-        digits = value[1:] if signed else value
-        assert digits and digits.isascii() and digits.isdecimal(), (
-            "invalid integer actor receipt", field)
-        fields[key] = int(value)
-    assert set(fields) == expected, ("missing actor receipt fields", fields)
+        assert sep and key in order and key not in fields, (
+            "unknown or repeated actor receipt field", field)
+        fields[key] = parse_native_decimal(value, signed=key == "last")
+    assert tuple(fields) == order, ("missing or reordered actor receipt fields", fields)
     assert fields["released"] == 1, ("native actor release not verified", fields)
     assert fields["constructor_on_worker"] in (0, 1), fields
     assert fields["ready"] in (0, 1), ("invalid readiness receipt", fields)
-    # Immediate stop can win before initialization begins. It must never
-    # claim readiness or execute DATA in that canceled startup incarnation.
+    assert fields["successful"] + fields["failed"] == fields["processed"], fields
+    assert (fields["failed"] == 0) == (fields["failure_code"] == 0), fields
+    # Immediate stop may win before initialization. Preserve cancellation.
     if fields["constructor_on_worker"] == 0:
         assert fields["ready"] == fields["processed"] == fields["last"] == 0, fields
     return fields
 
+
+def parse_native_control_receipt(line, marker, expected, dynamic=()):
+    """Parse one complete C runtime control trace, rejecting prefix forgeries."""
+    assert line.isascii(), ("non-ASCII native control trace", line)
+    parts = line.split()
+    assert parts and parts[0] == marker and line == " ".join(parts), (
+        "noncanonical native control trace", line)
+    order = (*expected, *dynamic)
+    assert len(set(order)) == len(order), ("duplicate expected control field", order)
+    fields = {}
+    for field in parts[1:]:
+        key, sep, value = field.partition("=")
+        assert sep and key in order and key not in fields, (
+            "extra or duplicate native control field", field)
+        fields[key] = parse_native_decimal(value)
+    assert tuple(fields) == order, ("missing/reordered native control fields", fields)
+    for key, required in expected.items():
+        assert fields[key] == required, (
+            "native control field value mismatch", marker, key, fields)
+    return fields
+
+
+PANIC_CALL = "  call void @oreslang_source_actor_panic()"
+
+
+def split_panic_exits(ir, name):
+    """Blank out panic-exit blocks (keeping line numbers) and return them as
+    (label line index, instruction lines)."""
+    lines = ir.splitlines()
+    label = re.compile(r"^[A-Za-z0-9_.$-]+:(?:\s*;.*)?$")
+    exits = []
+    for index, line in enumerate(lines):
+        if line != PANIC_CALL:
+            continue
+        start = next((i for i in range(index, -1, -1) if label.match(lines[i])), None)
+        end = next((i for i in range(index, len(lines))
+                    if not lines[i].strip() or lines[i] == "}" or label.match(lines[i])), None)
+        assert start is not None and end is not None, (name, "malformed panic exit", index)
+        exits.append((start, lines[start + 1:end]))
+        lines[start:end] = [""] * (end - start)
+    return "\n".join(lines), exits
+
+
+def verify_native_owned_ir(ir, name):
+    """Prove two issued three-word native tokens and subsequent LIFO drops.
+
+    A message constant "i64 3" is not ownership evidence. Every ownership
+    event must appear in one defined LLVM function, in causal instruction
+    order; mismatched tokens or extra/dropped operations fail closed.
+
+    A panic exit (a block calling oreslang_source_actor_panic) leaves the
+    handler early. It must drop exactly the tokens issued so far, in LIFO
+    order, before reporting the panic. The normal path is checked without them.
+    """
+    original_lines = ir.splitlines()
+    ir, panic_exits = split_panic_exits(ir, name)
+    alloca = re.compile(
+        r"^\s*%([A-Za-z_.$][A-Za-z0-9_.$-]*\.actor\.owned\.token)"
+        r"\s*=\s*alloca\s+\[3 x i64\](?:,\s*align\s+\d+)?\s*$"
+    )
+    call = re.compile(
+        r"^\s*(?:%[\w.$-]+ = call i32 @|call void @)(ores_actor_i64_heap_scoped_(?:try_new|drop))"
+        r"\((.*)\)\s*$"
+    )
+    last_pointer = re.compile(r"(?:^|,)\s*ptr\s+%([A-Za-z_.$][A-Za-z0-9_.$-]*)\s*$")
+    events = []
+    current_function = None
+    for number, line in enumerate(ir.splitlines(), start=1):
+        if line.lstrip().startswith("define "):
+            assert current_function is None, (name, "nested LLVM function", number)
+            current_function = number
+        elif line.strip() == "}" and current_function is not None:
+            current_function = None
+        allocation = alloca.fullmatch(line)
+        if allocation is not None:
+            assert current_function is not None, (name, "token outside function", number)
+            events.append((current_function, "alloca", allocation.group(1)))
+        if "@ores_actor_i64_heap_scoped_" in line and "call " in line:
+            matched = call.fullmatch(line)
+            assert current_function is not None and matched is not None, (
+                name, "malformed native ownership call", number, line)
+            token = last_pointer.search(matched.group(2))
+            assert token is not None, (
+                name, "ownership call missing explicit token", number, line)
+            operation = "new" if matched.group(1).endswith("_new") else "drop"
+            assert ("call i32 @" in line) == (operation == "new"), (name, line)
+            events.append((current_function, operation, token.group(1)))
+    allocs = [(owner, token) for owner, kind, token in events if kind == "alloca"]
+    assert len(allocs) == 2 and allocs[0][1] != allocs[1][1], (
+        name, "expected two distinct three-word actor-native token allocas", allocs)
+    owner, first = allocs[0]
+    other_owner, second = allocs[1]
+    assert owner == other_owner, (name, "owned tokens split across functions", allocs)
+    expected = [
+        (owner, "alloca", first),
+        (owner, "new", first),
+        (owner, "alloca", second),
+        (owner, "new", second),
+        (owner, "drop", second),
+        (owner, "drop", first),
+    ]
+    assert events == expected, (
+        name, "native owned tokens must be issued then dropped exactly once in LIFO order",
+        events, expected)
+    allocation_denials = 0
+    for start, body in panic_exits:
+        label = original_lines[start].split(":")[0]
+        if label.startswith("init.denied"):
+            assert body == [PANIC_CALL, "  ret void"], (name, body)
+            continue
+        # Handlers are straight-line code printed in lowering order, so tokens
+        # issued above a panic exit are the ones live in it.
+        above = "\n".join(ir.splitlines()[:start])
+        live = [token for token in (first, second) if re.search(
+            r"^\s*%[\w.$-]+ = call i32 @ores_actor_i64_heap_scoped_try_new\(.*ptr\s+%"
+            + re.escape(token) + r"\)\s*$", above, re.M)]
+        if label.startswith("alloc.denied"):
+            allocation_denials += 1
+            assert len(live) == allocation_denials, (name, label, live)
+            live.pop()  # The failed allocation never initialized its output.
+        dropped = []
+        for line in body[:body.index(PANIC_CALL)]:
+            matched = call.fullmatch(line)
+            token = last_pointer.search(matched.group(2)) if matched else None
+            assert token is not None and matched.group(1).endswith("_drop"), (
+                name, "unexpected instruction in panic exit", line)
+            dropped.append(token.group(1))
+        assert dropped == live[::-1], (
+            name, "panic exit must drop exactly the live tokens in LIFO order",
+            dropped, live[::-1])
+        assert [line.strip() for line in body[body.index(PANIC_CALL) + 1:]] == ["ret i64 0"], (
+            name, "panic exit must return right after reporting", body)
+
+    assert allocation_denials == 2, (name, "missing allocation failure exits")
 
 # Canonical source bytes are also pinned in oreslang-platform-conformance
 # fixtures/mailbox-linearizability-v1/manifest.json. This pins the actual
@@ -133,6 +284,8 @@ def main():
         ("source-actor-scoped-owned-i64.ores", 1, 8, 1004),
         ("source-actor-two-owned-heaps.ores", 2, 4, None),
         ("actor-logical-frame-aot-two-actors.atto", 2, 1, None),
+        # Canonical .atto extension must execute through the same real compiler.
+        ("source-actor-two-owned-heaps.atto", 2, 4, None),
         ("source-actor-interleaved-stop.ores", 2, None, None),
         ("source-actor-heap-turnover.ores", 3, None, None),
         ("source-actor-send-moved-value.ores", 1, 2, 3),
@@ -144,7 +297,7 @@ def main():
         "source-actor-late-spawn-duplicate-reject.atto": "duplicate actor reference",
         "source-actor-late-spawn-await-reject.atto": "late actor spawn requires straight-line synchronous root actor bootstrap",
         "source-actor-pipe-unlowered-reject.ores":
-            "NATIVE_ACTOR_PIPE_UNSUPPORTED: typed actor pipe requires guest port, mailbox and supervisor lowering",
+            "NATIVE_ACTOR_PIPE_UNSUPPORTED: typed continuous pipe/rpipe requires guest port, mailbox, checked error completion and supervisor lowering",
         "source-actor-transform-pipe-unlowered-reject.ores":
             "native transform-pipe actor requires typed pipeline role and transport lowering",
         "source-actor-pipeline-bidirectional.ores":
@@ -255,6 +408,7 @@ def main():
             flags = ["--experimental-owned-int"] if name in {
                 "source-actor-scoped-owned-i64.ores",
                 "source-actor-two-owned-heaps.ores",
+                "source-actor-two-owned-heaps.atto",
             } else []
             guest = run([args.compiler, *flags, str(fixtures / name)])
             assert guest.returncode == 0, (name, guest.stderr)
@@ -276,17 +430,9 @@ def main():
             if name in {
                 "source-actor-scoped-owned-i64.ores",
                 "source-actor-two-owned-heaps.ores",
+                "source-actor-two-owned-heaps.atto",
             }:
-                assert guest.stdout.count(
-                    "call void @ores_actor_i64_heap_scoped_new(") == 2, name
-                assert guest.stdout.count(
-                    "call void @ores_actor_i64_heap_scoped_drop(") == 2, name
-                # One actor-native heap for the retained field plus two
-                # reusable temporary slots. Immediate stop may abandon queued
-                # DATA, so runtime repeat-turn proof belongs to dedicated host
-                # tests; this source gate pins the generated bounded reserve.
-                assert "i64 3" in guest.stdout, (
-                    name, "actor heap needs bounded local slot reserve")
+                verify_native_owned_ir(guest.stdout, name)
             if name in {"source-actor-await-ready.ores",
                         "source-actor-await-worker.ores",
                         "source-actor-future-void-ready.ores"}:
@@ -329,6 +475,12 @@ def main():
             )
             assert not any(x in guest.stdout for x in forbidden), (
                 name, "legacy source actor pointer runtime callsite detected")
+            assert "call i64 @ores_actor_i64_heap_field_read(" not in guest.stdout, name
+            assert "call void @ores_actor_i64_heap_field_write(" not in guest.stdout, name
+            if name == "source-actor-counter-four-mailbox.ores":
+                for op in ("init", "read", "write"):
+                    assert f"call i32 @ores_actor_i64_heap_field_try_{op}(" in guest.stdout, name
+                assert guest.stdout.count(PANIC_CALL) >= 2, name
             ll = pathlib.Path(temp, name + ".ll")
             ll.write_text(guest.stdout)
             exe = pathlib.Path(temp, name + ".guest")
@@ -351,11 +503,60 @@ def main():
             ]
             linked = run(command)
             assert linked.returncode == 0, (name, linked.stderr)
+            if sys.platform == "linux" and name == "source-actor-two-owned-heaps.ores":
+                budget = fixtures / "actor-frame-budget.atto"
+                source = budget.read_text()
+                for literal, reason in [
+                    ("@ActorFrameBudget(17)", "exceeds native actor frame limit"),
+                    ("@ActorLifetimeFrameBudget(0)", "requires 1..64"),
+                    ("@ActorLifetimeFrameBudget(65)", "requires 1..64"),
+                    ("@ActorFrameBudget(1) @ActorFrameBudget(2)", "duplicate actor frame budget"),
+                ]:
+                    bad = pathlib.Path(temp, "invalid-budget.atto")
+                    bad.write_text(source.replace("@ActorFrameBudget(0)", literal, 1))
+                    denied = run([args.compiler, str(bad)])
+                    assert denied.returncode == 1 and reason in denied.stderr and not denied.stdout.strip(), (
+                        literal, denied.returncode, denied.stderr)
+                compiled = run([args.compiler, str(budget)])
+                assert compiled.returncode == 0, compiled.stderr
+                assert compiled.stdout.count("call void @oreslang_source_actor_frame_configure(") == 2
+                quota_ir = pathlib.Path(temp, "budget.ll")
+                quota_ir.write_text(compiled.stdout)
+                quota_exe = pathlib.Path(temp, "budget")
+                quota = run([str(quota_ir) if part == str(ll) else part for part in command[:-2]] + [
+                    str(root / "tests" / "generated_actor_frame_budget.c"),
+                    "-Wl,--wrap=main", "-o", str(quota_exe)])
+                assert quota.returncode == 0, quota.stderr
+                marker = "GENERATED_FRAME_BUDGET_PASS panics=2 peer=42"
+                for trial in range(20):
+                    result = run([str(quota_exe)])
+                    assert result.returncode == 0 and result.stdout.splitlines() == [marker], (
+                        trial, result.returncode, result.stdout, result.stderr)
+                    assert "runtime error:" not in result.stderr, result.stderr
+                print(marker, "runs=20", flush=True)
+
+                # Relink the exact same IR. Interpose only main and the drop observer.
+                probe = pathlib.Path(temp, "generated-actor-heap-denial")
+                injected = run(command[:-2] + [
+                    str(root / "tests" / "generated_actor_heap_denial.c"),
+                    "-Wl,--wrap=main", "-Wl,--wrap=ores_actor_i64_heap_scoped_drop",
+                    "-o", str(probe)])
+                assert injected.returncode == 0, injected.stderr
+                proof = run([str(probe)])
+                marker = "GENERATED_ACTOR_HEAP_DENIAL_PASS cases=5 sibling=42"
+                assert proof.returncode == 0 and proof.stdout.splitlines() == [marker], (
+                    name, proof.returncode, proof.stdout, proof.stderr)
+                assert "runtime error:" not in proof.stderr, proof.stderr
+                print(marker, flush=True)
             executed = run([str(exe)])
             expected_exit = 42 if name == "actor-logical-frame-aot-two-actors.atto" else 43
             assert executed.returncode == expected_exit, (name, executed.returncode, executed.stderr)
             vm_lines = [line for line in executed.stderr.splitlines()
                         if "SOURCE_ACTOR_VM_ROUTING_VERIFIED" in line]
+            assert len(vm_lines) == 1, (name, vm_lines)
+            parse_native_control_receipt(
+                vm_lines[0], "SOURCE_ACTOR_VM_ROUTING_VERIFIED",
+                {"domains": 4, "main": 1, "cold_carriers": 0, "root_slot": 63})
             assert len(vm_lines) == 1 and (
                 "domains=4 main=1 cold_carriers=0" in vm_lines[0]), (
                 name, vm_lines)
@@ -370,12 +571,20 @@ def main():
                 trace_lines = [line for line in executed.stderr.splitlines()
                                if "SOURCE_AWAIT_READY_TRACE_PASS" in line]
                 assert len(trace_lines) == 1, (name, trace_lines)
-                assert "execution_id_persisted=1 fresh_resume=1 root_slot=63" in trace_lines[0], trace_lines[0]
+                parse_native_control_receipt(
+                    trace_lines[0], "SOURCE_AWAIT_READY_TRACE_PASS",
+                    {"outcome": 2, "execution_id_persisted": 1,
+                     "fresh_resume": 1, "root_slot": 63},
+                    dynamic=("source_token",))
             if name == "source-actor-await-done.ores":
                 trace_lines = [line for line in executed.stderr.splitlines()
                                if "SOURCE_AWAIT_DONE_TRACE_PASS" in line]
                 assert len(trace_lines) == 1, (name, trace_lines)
-                assert "terminal_ack=1 execution_id_persisted=1 fresh_resume=1 root_slot=63" in trace_lines[0], trace_lines[0]
+                parse_native_control_receipt(
+                    trace_lines[0], "SOURCE_AWAIT_DONE_TRACE_PASS",
+                    {"terminal_ack": 1, "execution_id_persisted": 1,
+                     "fresh_resume": 1, "root_slot": 63},
+                    dynamic=("source_token",))
             lines = [line for line in executed.stderr.splitlines()
                      if "SOURCE_ACTOR_SPAWN_STOP_VERIFIED" in line]
             assert len(lines) == actors, (name, lines)
@@ -406,7 +615,8 @@ def main():
                     name, "two live actors maximum, all physically retired", group)
                 assert all(r["failed"] == 0 and r["successful"] == r["processed"]
                            and r["failure_code"] == 0 for r in receipts), (name, receipts)
-            if name == "source-actor-two-owned-heaps.ores":
+            if name in {"source-actor-two-owned-heaps.ores",
+                "source-actor-two-owned-heaps.atto"}:
                 assert [r["last"] for r in receipts] == [
                     expected_prefix_last(name, i, r["processed"])
                     for i, r in enumerate(receipts)
