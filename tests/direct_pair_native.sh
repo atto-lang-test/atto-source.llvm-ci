@@ -385,6 +385,19 @@ ordinary_reject() {
     fi
 }
 src=$(dirname "$0")/direct_pair_conditional.atto
+"$compiler" "$src" > "$tmp/default-profile.ll"
+"$compiler" --library-profile=std "$src" > "$tmp/hosted-profile.ll"
+cmp "$tmp/default-profile.ll" "$tmp/hosted-profile.ll"
+"$compiler" --check --library-profile=std "$src" > "$tmp/check-profile.ll"
+test ! -s "$tmp/check-profile.ll"
+ordinary_reject --library-profile=core "$src"
+grep -qi freestanding "$tmp/rejected.err"
+ordinary_reject --allocator-provider=bounded-arena "$src"
+grep -qi freestanding "$tmp/rejected.err"
+ordinary_reject --target=wasm32 --library-profile=std "$src"
+ordinary_reject --target=wasm32 --library-profile=core "$src"
+ordinary_reject --library-profile=std --library-profile=std "$src"
+echo 'PASS hosted std default, no core or allocator bypass'
 for option in --target=wasm32 --target=aarch64-unknown-linux-gnu --strict-aot --tree-shake; do
     ordinary_reject "$option" "$src"
 done

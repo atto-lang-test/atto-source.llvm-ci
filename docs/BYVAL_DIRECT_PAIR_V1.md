@@ -6,7 +6,9 @@ one explicit `byval` formal. On glibc Linux x86-64 use
 `oreslang-llvmc tests/direct_pair_conditional.atto`. Cross-compilation
 requires `--target=x86_64-unknown-linux-gnu`. Use `--check` alone for
 source validation without output. These functions retain the
-`atto_pair_` export prefix. Additional compiler profiles are rejected.
+`atto_pair_` export prefix. Explicit `--library-profile=std` selects the same admitted hosted profile
+as the default. The closed module imports no units. A hosted core profile,
+freestanding targets and allocator-provider overrides are rejected.
 
 The original experimental entry point remains available for comparisons
 and modules containing only automatic read loans. Other ordinary modules
