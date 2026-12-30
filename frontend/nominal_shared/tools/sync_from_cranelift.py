@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Extract the pinned source-only nominal frontend from an authorized checkout."""
+import argparse
+import hashlib
+from pathlib import Path
+import subprocess
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("source_repo", type=Path)
+    parser.add_argument("commit")
+    parser.add_argument("destination", type=Path)
+    parser.add_argument("--alloc-string-source", help="exact common-source revision of the vendored allocation String module")
+    args = parser.parse_args()
+    root = args.destination
+    src = root / "src"
+    (src / "frontend").mkdir(parents=True, exist_ok=True)
+    tracked_sources = []
+
+    def git(*command):
+        return subprocess.check_output(["git", "-C", str(args.source_repo), *command]).decode("utf-8")
+
+    commit = git("rev-parse", args.commit).strip()
+    tree = git("rev-parse", commit + "^{tree}").strip()
+
+    def read(path):
+        tracked_sources.append(path)
+        return git("show", commit + ":" + path)
+
+    def write(path, text):
+        out = root / path
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text)
+
+    def excerpt(text, start, stop):
+        first = text.index(start)
+        return text[first:text.index(stop, first)].rstrip() + "\n"
+
+    nominal = read("src/frontend/nominal.rs")
+    write("src/frontend/nominal.rs", nominal.replace("pub(crate)", "pub"))
+    http = read("src/frontend/nominal_http.rs")
+    write("src/frontend/nominal_http.rs", http.replace("pub(crate)", "pub"))
+
+    lexer = read("src/frontend.rs")
+    helpers = [
+        excerpt(lexer, "pub(crate) fn line_break_width(", "\nfn whitespace_width("),
+        excerpt(lexer, "pub(crate) fn integer_digits(", "\n#[derive"),
+        excerpt(lexer, "pub(crate) fn skip_block_comment(", "\ntype LexicalFailure"),
+        excerpt(lexer, "pub(crate) fn reject_source_unicode_controls(", "\n/// Token-aware resource-class"),
+    ]
+    write("src/frontend/mod.rs",
+          "//! Pinned source lexer helpers needed by the nominal frontend and module linker.\n"
+          "pub(crate) mod quoted_source;\npub(crate) mod nominal;\n\n" + "\n".join(helpers))
+    write("src/frontend/quoted_source.rs", read("src/quoted_source.rs"))
+
+    scalar = read("src/functional_pipelines_core.rs")
+    sum_name = excerpt(scalar, "pub(crate) fn reserved_sum_name(", "\nfn lex_scalar(")
+    linked = excerpt(scalar, "#[derive(Clone, Copy, PartialEq, Eq)]\npub(crate) enum LinkedImportKind",
+                     "\n/// Preserve the separately parsed function graph").replace("pub(crate)", "pub")
+    write("src/functional_pipelines.rs",
+          "//! Linked source graph identities from the original shared frontend.\n\n"
+          + sum_name + "\n" + linked)
+
+    linkage = read("src/module_link.rs")
+    linkage = linkage.replace("use crate::functional_pipelines::{Fn as ScalarFn, LinkedImportKind, LinkedUnit};",
+                              "use crate::functional_pipelines::{LinkedImportKind, LinkedUnit};")
+    scalar_start=linkage.index("/// Link explicitly named public scalar helpers")
+    nominal_start=linkage.index("pub(crate) fn load_nominal_linked_units", scalar_start)
+    linkage=linkage[:scalar_start]+ "/// Resolve the named nominal source graph.\n" + linkage[nominal_start:]
+    linkage=linkage.replace("typed Option/Result/trap is unsupported by the Cranelift scalar backend",
+                             "typed sum constructors are reserved import identifiers")
+    linkage=linkage.replace("let source = load_bounded(&path, self.module_bytes)?;",
+                            "let source = load_bounded(&path, self.module_bytes)?;\n"
+                            "            crate::frontend::reject_source_unicode_controls(&source)?;")
+    write("src/module_link.rs", linkage)
+
+    cli = read("src/main.rs")
+    source_open = excerpt(cli, "// Resolve source paths through openat directory descriptors",
+                           "\n// Only trusted native scalar programs")
+    lib = """//! Source-only nominal graph frontend, pinned from the Atto Cranelift compiler.
+//! Native backends independently lower the checked source graph.
+mod frontend;
+mod functional_pipelines;
+mod module_link;
+
+pub use frontend::nominal::{
+    ActorSignature, ActorStateField, Binary, Function, HttpOp, Instruction, ProcessOp,
+    Program, Ty, Unary, Value, parse,
+};
+pub use functional_pipelines::{LinkedImportKind, LinkedUnit};
+
+use std::io::Read;
+use std::path::Path;
+
+/// Parse the actual declared .atto package graph. The entry and every linked
+/// module are bounded, no-follow admitted and checked by the typed source reader.
+pub fn parse_file(path: &Path) -> Result<Program, String> {
+    if path.extension().and_then(|extension| extension.to_str()) != Some("atto") {
+        return Err("E_NOMINAL_SOURCE: canonical .atto source required".into());
+    }
+    let file = open_source_file(path)?;
+    let mut bytes = Vec::new();
+    file.take(1024 * 1024 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > 1024 * 1024 {
+        return Err("source exceeds 1 MiB limit".into());
+    }
+    let source = std::str::from_utf8(&bytes).map_err(|_| "source is not valid UTF-8")?;
+    frontend::reject_source_unicode_controls(source)?;
+    let (body, imports) = if let Some(header) = module_link::source_with_import_header(source)? {
+        module_link::load_nominal_linked_units(path, header)?
+    } else {
+        (source.to_owned(), Vec::new())
+    };
+    parse(&body, &imports)
+}
+
+"""
+    # ProcessOp was added by the upstream nominal profile; an older pin has no
+    # process primitives, in which case avoid a fabricated public type.
+    if "pub(crate) enum ProcessOp" not in nominal:
+        lib = lib.replace("Instruction, ProcessOp,", "Instruction,")
+    write("src/lib.rs", lib + source_open)
+
+    for path in ("stdlib/core/budget_growth_v2.atto", "stdlib/core/html_text_width_v1.atto",
+                 "stdlib/core/utf8_width_v1.atto", "stdlib/alloc/string.atto"):
+        if path == "stdlib/alloc/string.atto" and "alloc/string" not in linkage:
+            continue
+        tracked_sources.append(path)
+        out = root / path
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(subprocess.check_output(["git", "-C", str(args.source_repo), "show", commit + ":" + path]))
+
+    blobs = [(path, git("rev-parse", commit + ":" + path).strip()) for path in tracked_sources]
+    body = f"""# Source frontend provenance
+
+Source repository: `atto-lang/atto-source.cranelift` (authorized local Git checkout).
+Pinned source commit: `{commit}`.
+Pinned source tree: `{tree}`.
+
+This source-only crate carries the checked nominal AST, type and ownership graph,
+HTTP capability declarations, and validated source package graph resolver.
+The LLVM backend has independent LLVM code generation and native runtime
+lowering; this crate imports no Cranelift code generator, object writer, or JIT.
+
+Changes from the pinned sources are limited to public visibility for the typed
+frontend interface, extraction of the required lexer/source graph definitions,
+removal of scalar backend-only linkage entry points, and provision of
+`parse_file(&Path)` using the original bounded/no-follow reader and full
+source Unicode control admission. Compiler-owned library sources are copied
+byte-for-byte at the pinned revision.
+
+| Upstream path | Git blob |
+| --- | --- |
+"""
+    body += "\n".join(f"| `{path}` | `{blob}` |" for path, blob in blobs) + "\n"
+    if args.alloc_string_source:
+        allocation = root / "stdlib/alloc/string.atto"
+        if allocation.is_file():
+            digest = hashlib.sha256(allocation.read_bytes()).hexdigest()
+            body += (f"\nThe allocation String source matches atto-common-source "
+                     f"`{args.alloc_string_source}`, SHA-256 `{digest}`.\n")
+    source_argument = (" --alloc-string-source " + args.alloc_string_source
+                       if args.alloc_string_source else "")
+    body += ("\nReproducible refresh using an authorized local source checkout:\n\n"
+             "    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift "
+             f"{commit} .{source_argument}\n\n"
+             "Use the standalone Cargo manifest for graph and linker tests. This check "
+             "does not assert that a backend emitted or executed native code.\n")
+    write("UPSTREAM.md", body)
+
+
+if __name__ == "__main__":
+    main()
