@@ -525,14 +525,18 @@ impl RootLower<'_, '_, '_> {
                     return Ok(true);
                 }
                 Instruction::Return(Some(value)) => {
-                    let result = self.lower.expression(value)?;
-                    let runtime = self
+                    if self.lane_callback {
+                        return Err("E_HTTP_SERVE_NONVOID_RETURN".into());
+                    }
+                    let value = self.lower.expression(value)?;
+                    let set_exit = self
                         .lower
                         .imports
                         .http
                         .as_ref()
-                        .ok_or("E_HTTP_ROOT_RUNTIME")?;
-                    let status = call(self.lower.builder, runtime.root_set_exit_code, &[result]);
+                        .ok_or("E_HTTP_ROOT_RUNTIME")?
+                        .set_exit_code;
+                    let status = call(self.lower.builder, set_exit, &[value]);
                     self.lower.http_status(status);
                     self.end_scratch()?;
                     self.return_status(ROOT_COMPLETED);
@@ -1040,6 +1044,7 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
         Guest::Binary(_, lhs, rhs)
         | Guest::ArrayGet(lhs, rhs)
         | Guest::ArrayGetCopy(_, lhs, rhs)
+        | Guest::ProductIndex(_, _, lhs, rhs)
         | Guest::SumUnwrapOr(_, lhs, rhs)
         | Guest::ArrayAdd(lhs, rhs)
         | Guest::StartsWith(lhs, rhs) => {
@@ -1060,6 +1065,7 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
         Guest::Call(_, args)
         | Guest::New(_, _, args)
         | Guest::ArrayNew(args)
+        | Guest::Product(_, args)
         | Guest::Http(_, args) => {
             for arg in args {
                 local_reads(arg, reads);
@@ -2084,6 +2090,7 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
         Guest::Binary(_, a, b)
         | Guest::ArrayGet(a, b)
         | Guest::ArrayGetCopy(_, a, b)
+        | Guest::ProductIndex(_, _, a, b)
         | Guest::SumUnwrapOr(_, a, b)
         | Guest::ArrayAdd(a, b)
         | Guest::StartsWith(a, b) => {
@@ -2101,7 +2108,10 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
                 http_expression_ops(arg, ops);
             }
         }
-        Guest::Call(_, args) | Guest::New(_, _, args) | Guest::ArrayNew(args) => {
+        Guest::Call(_, args)
+        | Guest::New(_, _, args)
+        | Guest::ArrayNew(args)
+        | Guest::Product(_, args) => {
             for arg in args {
                 http_expression_ops(arg, ops);
             }
@@ -2152,8 +2162,8 @@ fn http_statement_ops(code: &[Instruction], ops: &mut BTreeSet<HttpOp>) {
 }
 pub(super) fn operations(program: &Program, reachable: &[bool]) -> BTreeSet<HttpOp> {
     let mut ops = BTreeSet::new();
-    for (function, live) in program.functions.iter().zip(reachable) {
-        if *live {
+    for (index, function) in program.functions.iter().enumerate() {
+        if reachable[index] {
             http_statement_ops(&function.body, &mut ops);
         }
     }

@@ -1376,7 +1376,7 @@ fn cli() -> Result<(), String> {
     if args.first().is_some_and(|a| a == "--emit-nominal-llvm-v1" || a == "--check-nominal-source-v1") {
         match args.as_slice() {
             [mode, src] if mode == "--check-nominal-source-v1" => {
-                nominal_frontend::parse_file(std::path::Path::new(src))?;
+                nominal_frontend::check_file(std::path::Path::new(src))?;
                 return Ok(());
             }
             [mode, src, flag, out] if mode == "--emit-nominal-llvm-v1" && flag == "-o" => {
