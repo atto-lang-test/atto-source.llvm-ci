@@ -889,6 +889,7 @@ impl Parser {
                     body,
                 });
             } else {
+                let suspends = self.eat("susp") || self.eat("suspends");
                 let static_method = self.eat("static");
                 if static_method {
                     self.need("fnc")?;
@@ -898,6 +899,7 @@ impl Parser {
                 let method = self.name()?;
                 let mut function = self.function(method, member_public, !static_method, false)?;
                 function.static_method = static_method;
+                function.suspends = suspends;
                 methods.push(function);
                 if methods.len() >= MAX_FUNCTIONS {
                     return Err(error("method limit"));
@@ -1375,6 +1377,7 @@ pub enum Value {
     ToText(Ty, Box<Value>),
     Process(ProcessOp),
     Http(HttpOp, Vec<Value>),
+    HttpServe(usize, Box<Value>, Box<Value>, Box<Value>),
     Await(Ty, Box<Value>),
     StateGuard(Vec<Instruction>, Box<Value>),
     ActorInline(Vec<Instruction>, Box<Value>),
@@ -1415,6 +1418,7 @@ pub struct Program {
     pub uses_http: bool,
     pub uses_pop: bool,
     pub actors: Vec<ActorSignature>,
+    pub serve_callbacks: Vec<usize>,
 }
 struct TypedValue {
     ty: Ty,
@@ -2194,6 +2198,7 @@ struct Checker<'a> {
     uses_process: bool,
     uses_http: bool,
     uses_pop: bool,
+    serve_callbacks: HashSet<usize>,
     claimed_http: bool,
     state_guard: Option<(String, bool)>,
     actor_member_stack: Vec<String>,
@@ -3914,6 +3919,7 @@ pub fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
     let mut uses_process = false;
     let mut uses_http = false;
     let mut uses_pop = false;
+    let mut serve_callbacks = HashSet::new();
     for signature in &declarations.functions {
         let mut checker = Checker {
             declarations: &declarations,
@@ -3926,6 +3932,7 @@ pub fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
             uses_process: false,
             uses_http: false,
             uses_pop: false,
+            serve_callbacks: HashSet::new(),
             claimed_http: false,
             state_guard: None,
             actor_member_stack: Vec::new(),
@@ -3994,6 +4001,7 @@ pub fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
         uses_process |= checker.uses_process;
         uses_http |= checker.uses_http;
         uses_pop |= checker.uses_pop;
+        serve_callbacks.extend(checker.serve_callbacks);
     }
     Ok(Program {
         functions,
@@ -4006,5 +4014,10 @@ pub fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
         uses_http,
         uses_pop,
         actors: declarations.actors,
+        serve_callbacks: {
+            let mut callbacks: Vec<_> = serve_callbacks.into_iter().collect();
+            callbacks.sort_unstable();
+            callbacks
+        },
     })
 }

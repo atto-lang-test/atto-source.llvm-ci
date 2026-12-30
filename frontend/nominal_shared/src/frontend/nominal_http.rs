@@ -222,6 +222,49 @@ impl Checker<'_> {
         args: &[Expr],
         previous_reads: &HashSet<usize>,
     ) -> Result<TypedValue, String> {
+        if receiver.ty == Ty::HttpServer && name == "serve" {
+            let [dispatcher, Expr::Text(method), lanes] = args else {
+                return Err(error(
+                    "HttpServer.serve requires receiver, literal callback name and lane count",
+                ));
+            };
+            let dispatcher = self.expression(scope, dispatcher)?;
+            let Ty::Class(class) = dispatcher.ty else {
+                return Err(error("HttpServer.serve callback receiver must be nominal"));
+            };
+            let callback = self
+                .declarations
+                .method_names
+                .get(&(class, method.clone(), 1))
+                .copied()
+                .ok_or_else(|| error("HttpServer.serve callback not found"))?;
+            let signature = &self.declarations.functions[callback];
+            if !signature.suspends
+                || signature.result != Ty::Void
+                || !signature.public
+                || signature.params.len() != 2
+                || signature.params[0].loan != Loan::Borrow
+                || signature.params[1].ty != Ty::HttpExchange
+                || signature.params[1].loan != Loan::Take
+            {
+                return Err(error(
+                    "HttpServer.serve requires public suspending read receiver and consuming exchange callback",
+                ));
+            }
+            let lanes = self.expression(scope, lanes)?.expect(Ty::Int, false)?;
+            self.serve_callbacks.insert(callback);
+            self.uses_http = true;
+            let future = self.declarations.future_type(Ty::Void);
+            return Ok(TypedValue::owned(
+                future,
+                Value::HttpServe(
+                    callback,
+                    Box::new(receiver.value),
+                    Box::new(dispatcher.value),
+                    Box::new(lanes),
+                ),
+            ));
+        }
         if receiver.ty == Ty::HttpHandler && name == "dispatch" {
             let [arg] = args else {
                 return Err(error("handler.dispatch arity"));
