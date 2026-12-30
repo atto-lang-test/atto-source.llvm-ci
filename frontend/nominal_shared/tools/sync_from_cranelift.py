@@ -45,6 +45,9 @@ def main():
     if "mod cli;" in nominal:
         cli = read("src/frontend/nominal_cli.rs")
         write("src/frontend/nominal_cli.rs", cli.replace("pub(crate)", "pub"))
+    if "mod generic_actor;" in nominal:
+        actor = read("src/frontend/nominal_actor.rs")
+        write("src/frontend/nominal_actor.rs", actor.replace("pub(crate)", "pub"))
 
     lexer = read("src/frontend.rs")
     helpers = [
@@ -147,6 +150,8 @@ pub fn check_file(path: &Path) -> Result<(), String> {
         lib = lib.replace("ERROR_SCHEMA, ActorSignature,", "ERROR_SCHEMA, IO_ERROR_SCHEMA, DB_ERROR_SCHEMA, SELECT_RESULT_SCHEMA, CliOp, ActorSignature,")
     if "pub(crate) struct FlatShape" in nominal:
         lib = lib.replace("Function, HttpOp,", "Function, FlatShape, HttpOp,")
+    if "pub(crate) use generic_actor::" in nominal:
+        lib = lib.replace("ActorSignature, ActorStateField,", "ActorValueShape, GenericActorSignature, MAIL_SCHEMA, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA, ActorSignature, ActorStateField,")
     write("src/lib.rs", lib + source_open)
 
     for path in ("stdlib/core/budget_growth_v2.atto", "stdlib/core/html_text_width_v1.atto",

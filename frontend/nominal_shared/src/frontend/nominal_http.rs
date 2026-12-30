@@ -368,6 +368,12 @@ impl Checker<'_> {
         } else {
             self.expression(scope, expression)?
         };
+        if matches!(
+            value.ty,
+            Ty::SpawnFuture(_) | Ty::RequestFuture(_) | Ty::DoneFuture
+        ) {
+            return self.generic_await(value);
+        }
         let Ty::Future(index) = value.ty else {
             return Err(error("await requires Future<T>"));
         };

@@ -43,6 +43,12 @@ pub enum CliOp {
     ColumnText(i64),
     StatementClose(i64),
     ConnectionClose(i64),
+    ActorSpawn(usize),
+    ActorRequest,
+    ActorAwaitRequest(i64),
+    ActorStageReply(i64),
+    ActorStop,
+    ActorAwaitDone,
 }
 impl Ty {
     pub(super) fn cli_receiver(self) -> bool {

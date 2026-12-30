@@ -11,6 +11,11 @@ pub use http::HttpOp;
 #[path = "nominal_cli.rs"]
 mod cli;
 pub use cli::{CliOp, DB_ERROR_SCHEMA, IO_ERROR_SCHEMA, SELECT_RESULT_SCHEMA};
+#[path = "nominal_actor.rs"]
+mod generic_actor;
+pub use generic_actor::{
+    ActorValueShape, GenericActorSignature, MAIL_SCHEMA, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA,
+};
 
 const MAX_SOURCE: usize = 64 * 1024;
 const MAX_TOKENS: usize = 32768;
@@ -65,8 +70,10 @@ fn lex(source: &str) -> Result<Vec<String>, String> {
             while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
                 at += 1;
             }
-            if matches!(&source[begin..at], "borrow" | "share" | "take" | "copy")
-                && bytes.get(at) == Some(&b'!')
+            if matches!(
+                &source[begin..at],
+                "borrow" | "share" | "take" | "copy" | "stop"
+            ) && bytes.get(at) == Some(&b'!')
                 && bytes.get(at + 1) != Some(&b'=')
             {
                 at += 1;
@@ -169,6 +176,8 @@ struct RawFunction {
 #[derive(Clone)]
 struct RawActor {
     name: String,
+    public: bool,
+    contract: Option<(TypeSyntax, TypeSyntax)>,
     isolated: bool,
     serial: bool,
     unary: bool,
@@ -194,6 +203,7 @@ enum Expr {
     Choose(Box<Expr>, Box<Expr>, Box<Expr>),
     StateGuard(bool, String, Vec<Stmt>, Option<Box<Expr>>),
     Sleep(i64),
+    Spawn(TypeSyntax, Vec<Expr>),
     List(Vec<Expr>),
     SelectPlan(Box<Expr>),
     SelectStatic(TypeSyntax, Vec<(Expr, String, Expr)>),
@@ -558,6 +568,9 @@ impl Parser {
             let result = self.expr(0, depth + 1)?;
             self.need(")")?;
             result
+        } else if self.eat("spawn") {
+            let actor = self.ty(0)?;
+            Expr::Spawn(actor, self.arguments(depth + 1)?)
         } else if self.eat("new") {
             let ty = self.ty(0)?;
             Expr::New(ty, self.arguments(depth + 1)?)
@@ -573,6 +586,7 @@ impl Parser {
                 | "mut"
                 | "await"
                 | "readch"
+                | "stop!"
         ) {
             let mut op = self.peek().to_owned();
             self.at += 1;
@@ -1010,41 +1024,50 @@ impl Parser {
             methods,
         })
     }
-    fn actor(&mut self) -> Result<RawActor, String> {
+    fn actor(&mut self, public: bool) -> Result<RawActor, String> {
         let isolated = self.eat("isolated");
         let serial = if isolated { false } else { self.eat("serial") };
-        let unary = if !isolated && !serial && self.eat("unary") {
-            self.need("http")?;
-            true
-        } else {
-            false
-        };
+        let unary = !isolated && !serial && self.eat("unary");
+        let http_unary = unary && self.eat("http");
         if !isolated && !serial && !unary {
             self.eat("shared");
         }
         self.need("actor")?;
         let name = self.name()?;
-        if self.eat("receives") {
-            let received = self.ty(0)?;
-            let expected = if unary { "HttpRequest" } else { "String" };
-            if received.name.as_slice() != [expected] || !received.args.is_empty() {
-                return Err(error("unsupported HTTP actor payload"));
+        let received = if self.eat("receives") {
+            Some(self.ty(0)?)
+        } else {
+            None
+        };
+        let sent = if self.eat("sends") {
+            Some(self.ty(0)?)
+        } else {
+            None
+        };
+        let contract = if http_unary {
+            if received
+                .as_ref()
+                .is_none_or(|ty| ty.name.as_slice() != ["HttpRequest"] || !ty.args.is_empty())
+                || sent
+                    .as_ref()
+                    .is_none_or(|ty| ty.name.as_slice() != ["HttpResponse"] || !ty.args.is_empty())
+            {
+                return Err(error("unary HTTP actor requires explicit HTTP contract"));
             }
-        } else if unary {
-            return Err(error(
-                "unary HTTP actor requires explicit receives HttpRequest",
-            ));
-        }
-        if self.eat("sends") {
-            let sent = self.ty(0)?;
-            if !unary || sent.name.as_slice() != ["HttpResponse"] || !sent.args.is_empty() {
-                return Err(error("unsupported HTTP actor sends effect"));
-            }
-        } else if unary {
-            return Err(error(
-                "unary HTTP actor requires explicit sends HttpResponse",
-            ));
-        }
+            None
+        } else if received
+            .as_ref()
+            .is_some_and(|ty| ty.name.as_slice() != ["String"] || !ty.args.is_empty())
+            || unary
+            || sent.is_some()
+        {
+            let (Some(request), Some(reply)) = (received, sent) else {
+                return Err(error("generic actor requires nominal receives and sends"));
+            };
+            Some((request, reply))
+        } else {
+            None
+        };
         self.need("as")?;
         let mut fields = Vec::new();
         if self.eat("state") {
@@ -1161,6 +1184,8 @@ impl Parser {
         };
         Ok(RawActor {
             name,
+            public,
+            contract,
             isolated,
             serial,
             unary,
@@ -1243,7 +1268,7 @@ impl Parser {
                     self.peek(),
                     "actor" | "isolated" | "serial" | "unary" | "shared"
                 ) {
-                    actors.push(self.actor()?);
+                    actors.push(self.actor(public)?);
                 } else {
                     self.need("class")?;
                     classes.push(self.class(public)?);
@@ -1387,6 +1412,13 @@ pub enum Ty {
     SelectCase,
     SelectPlan,
     SelectResult,
+    ActorRef(usize),
+    GenericMail(usize),
+    SpawnFuture(usize),
+    RequestFuture(usize),
+    DoneFuture,
+    RequestError,
+    ReplyError,
 }
 pub const ERROR_SCHEMA: i64 = 1 << 25;
 
@@ -1413,6 +1445,11 @@ impl Ty {
                 | Self::SqliteStatement
                 | Self::SelectPlan
                 | Self::SelectResult
+                | Self::SpawnFuture(_)
+                | Self::RequestFuture(_)
+                | Self::DoneFuture
+                | Self::RequestError
+                | Self::ReplyError
         )
     }
 }
@@ -1654,6 +1691,7 @@ pub struct ActorStateField {
 }
 pub struct ActorSignature {
     pub name: String,
+    pub generic: Option<GenericActorSignature>,
     pub isolated: bool,
     pub serial: bool,
     pub unary: bool,
@@ -1682,6 +1720,8 @@ struct Declarations {
     result_types: RefCell<Vec<(Ty, Ty)>>,
     future_types: RefCell<Vec<Ty>>,
     actors: Vec<ActorSignature>,
+    actor_names: HashMap<(usize, String), usize>,
+    unary_requests: HashMap<usize, Ty>,
 }
 impl Declarations {
     fn array_type(&self, element: Ty) -> Ty {
@@ -1791,6 +1831,12 @@ impl Declarations {
                 };
                 return Ok(self.future_type(self.resolve_type(unit, payload)?));
             }
+            if name == "ActorRef" {
+                let [actor] = ty.args.as_slice() else {
+                    return Err(error("ActorRef requires one actor"));
+                };
+                return Ok(Ty::ActorRef(self.actor_index(unit, actor)?));
+            }
             if name == "ActorMail" {
                 let [payload] = ty.args.as_slice() else {
                     return Err(error("ActorMail requires one payload"));
@@ -1798,7 +1844,8 @@ impl Declarations {
                 return match self.resolve_type(unit, payload)? {
                     Ty::Text => Ok(Ty::ActorMailString),
                     Ty::HttpRequest => Ok(Ty::ActorMailHttpRequest),
-                    _ => Err(error("unsupported HTTP ActorMail payload")),
+                    Ty::Class(id) => Ok(Ty::GenericMail(id)),
+                    _ => Err(error("unsupported ActorMail payload")),
                 };
             }
             if name == "Option" {
@@ -1817,7 +1864,7 @@ impl Declarations {
                 };
                 let success = self.resolve_type(unit, success)?;
                 let failure = self.resolve_type(unit, failure)?;
-                if success == Ty::Void || failure == Ty::Void {
+                if failure == Ty::Void {
                     return Err(error("void Result payload"));
                 }
                 return Ok(self.result_type(success, failure));
@@ -1854,6 +1901,8 @@ impl Declarations {
                     "HttpResponse" => Some(Ty::HttpResponse),
                     "Error" => Some(Ty::Error),
                     "IoError" => Some(Ty::IoError),
+                    "RequestError" => Some(Ty::RequestError),
+                    "ReplyError" => Some(Ty::ReplyError),
                     "SelectCase" => Some(Ty::SelectCase),
                     "SelectPlan" => Some(Ty::SelectPlan),
                     "SelectResult" => Some(Ty::SelectResult),
@@ -1940,7 +1989,14 @@ impl Declarations {
                         | Ty::LineStream
                         | Ty::SelectCase
                         | Ty::SelectPlan
-                        | Ty::SelectResult => false,
+                        | Ty::SelectResult
+                        | Ty::ActorRef(_)
+                        | Ty::GenericMail(_)
+                        | Ty::SpawnFuture(_)
+                        | Ty::RequestFuture(_)
+                        | Ty::DoneFuture
+                        | Ty::RequestError
+                        | Ty::ReplyError => false,
                     }
             });
             visiting.remove(&index);
@@ -2073,6 +2129,8 @@ impl Declarations {
             result_types: RefCell::new(Vec::new()),
             future_types: RefCell::new(Vec::new()),
             actors: Vec::new(),
+            actor_names: HashMap::new(),
+            unary_requests: HashMap::new(),
         };
         for (unit, module) in result.units.iter().enumerate() {
             for class in &module.classes {
@@ -2092,6 +2150,17 @@ impl Declarations {
                     public: class.public,
                     fields: Vec::new(),
                 });
+            }
+        }
+        for (unit, module) in result.units.iter().enumerate() {
+            for actor in &module.actors {
+                if result
+                    .actor_names
+                    .insert((unit, actor.name.clone()), result.actor_names.len())
+                    .is_some()
+                {
+                    return Err(error("duplicate actor declaration"));
+                }
             }
         }
         for (unit, module) in result.units.iter().enumerate() {
@@ -2208,6 +2277,22 @@ impl Declarations {
             }
         }
         for unit in 0..result.units.len() {
+            for class in result.units[unit].classes.clone() {
+                let id = result.class_names[&(unit, class.name)];
+                for interface in &class.implements {
+                    if interface.name.as_slice() == ["UnaryRequest"] {
+                        let [reply] = interface.args.as_slice() else {
+                            return Err(error("UnaryRequest requires one reply shape"));
+                        };
+                        let reply = result.resolve_type(unit, reply)?;
+                        if result.unary_requests.insert(id, reply).is_some() {
+                            return Err(error("duplicate UnaryRequest contract"));
+                        }
+                    }
+                }
+            }
+        }
+        for unit in 0..result.units.len() {
             for function in result.units[unit].functions.clone() {
                 result.register_function(unit, None, function)?;
             }
@@ -2253,16 +2338,49 @@ impl Declarations {
                 }
                 let id = result.actors.len();
                 let index = result.functions.len();
+                let generic = if let Some((request, reply)) = actor.contract {
+                    if actor.isolated
+                        || !actor.fields.is_empty()
+                        || actor.init.is_some()
+                        || !actor.members.is_empty()
+                        || actor.receive.suspends
+                    {
+                        return Err(error(
+                            "generic actor state/lifecycle or suspension requires extended native profile",
+                        ));
+                    }
+                    let Ty::Class(message) = result.resolve_type(unit, &request)? else {
+                        return Err(error("UnaryRequest payload must be nominal class"));
+                    };
+                    let reply = result.resolve_type(unit, &reply)?;
+                    if result.unary_requests.get(&message) != Some(&reply) {
+                        return Err(error(
+                            "actor declared reply differs from nominal UnaryRequest contract",
+                        ));
+                    }
+                    Some(GenericActorSignature {
+                        message,
+                        reply,
+                        payload_shape: result.actor_value_shape(Ty::Class(message))?,
+                        reply_shape: result.actor_value_shape(reply)?,
+                    })
+                } else {
+                    None
+                };
                 let mut receive = actor.receive;
                 receive.name = format!("$actor_{id}");
                 result.register_function(unit, None, receive)?;
                 let signature = &mut result.functions[index];
-                let expected = if actor.unary {
+                let expected = if let Some(generic) = &generic {
+                    Ty::GenericMail(generic.message)
+                } else if actor.unary {
                     Ty::ActorMailHttpRequest
                 } else {
                     Ty::ActorMailString
                 };
-                let returned = if actor.unary {
+                let returned = if let Some(generic) = &generic {
+                    if actor.unary { generic.reply } else { Ty::Void }
+                } else if actor.unary {
                     Ty::HttpResponse
                 } else {
                     Ty::Void
@@ -2271,7 +2389,7 @@ impl Declarations {
                     || signature.params[0].ty != expected
                     || signature.result != returned
                 {
-                    return Err(error("HTTP actor receive signature mismatch"));
+                    return Err(error("actor receive signature mismatch"));
                 }
                 signature.actor = Some(id);
                 let mut fields = Vec::new();
@@ -2305,6 +2423,7 @@ impl Declarations {
                 };
                 result.actors.push(ActorSignature {
                     name: qualified,
+                    generic,
                     isolated: actor.isolated,
                     serial: actor.serial,
                     unary: actor.unary,
@@ -2321,6 +2440,9 @@ impl Declarations {
             for class in result.units[unit].classes.clone() {
                 let id = result.class_names[&(unit, class.name)];
                 for interface in class.implements {
+                    if interface.name.as_slice() == ["UnaryRequest"] {
+                        continue;
+                    }
                     let Ty::Interface(interface) = result.resolve_type(unit, &interface)? else {
                         return Err(error("implements requires interface"));
                     };
@@ -2810,6 +2932,7 @@ impl Checker<'_> {
             Expr::Int(n) => TypedValue::plain(Ty::Int, Value::Int(*n)),
             Expr::Bool(n) => TypedValue::plain(Ty::Bool, Value::Int(i64::from(*n))),
             Expr::Text(s) => TypedValue::plain(Ty::Text, Value::Text(s.clone())),
+            Expr::Spawn(actor, args) => return self.generic_spawn(scope, actor, args),
             Expr::List(_) => return Err(error("contextual descriptor list required")),
             Expr::SelectPlan(plan) => return self.cli_select_plan(scope, plan),
             Expr::SelectStatic(ty, arms) => return self.cli_select_static(scope, ty, arms),
@@ -2876,6 +2999,15 @@ impl Checker<'_> {
                 let receiver = self.expression(scope, receiver)?;
                 if receiver.ty.http_receiver() {
                     return self.http_member(receiver, name);
+                }
+                if let Ty::GenericMail(class) = receiver.ty {
+                    if name != "value" {
+                        return Err(error("unknown ActorMail member"));
+                    }
+                    return Ok(TypedValue::borrowed(
+                        Ty::Class(class),
+                        Value::Field((MAIL_SCHEMA - 1) as usize, 1, Box::new(receiver.value)),
+                    ));
                 }
                 if receiver.ty == Ty::Text && name == "length" {
                     return Ok(TypedValue::plain(
@@ -3065,6 +3197,7 @@ impl Checker<'_> {
                 }
                 "await" => return self.await_value(scope, operand),
                 "readch" => return self.cli_read(scope, operand),
+                "stop!" => return self.generic_stop(scope, operand),
                 "take!" => {
                     if let Expr::Member(receiver, field) = operand.as_ref()
                         && let Expr::Name(name) = receiver.as_ref()
@@ -3606,6 +3739,9 @@ impl Checker<'_> {
                         } else {
                             TypedValue::plain(ty, value)
                         });
+                    }
+                    if matches!(receiver.ty, Ty::ActorRef(_) | Ty::GenericMail(_)) {
+                        return self.generic_actor_method(scope, receiver, name, args);
                     }
                     if receiver.ty.cli_receiver() {
                         return self.cli_method(scope, receiver, name, args, &previous_reads);
