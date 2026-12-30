@@ -1748,7 +1748,8 @@ public:
             if (identifier() != name) fail("native channel task requires its own channel endpoint");
         };
 
-        continuation_main_header();
+        const bool returns_void = continuation_main_header();
+        continuation_void_root_ = returns_void;
         if (token_.text == "val") {
             Lexer probe = lexer_;
             (void)probe.next(); // binding name
@@ -1767,9 +1768,16 @@ public:
             ContinuationLocals scalars;
             std::unordered_set<std::string> seen{continuation_gate_};
             parse_continuation_statements(task.root, true, scalars, seen);
-            require("return"); task.root.result = continuation_scalar(scalars); require(";");
+            if (returns_void) {
+                if (accept("return")) require(";");
+                task.root.result = make_expression(Expression::Kind::Integer, token_.offset);
+            } else {
+                require("return"); task.root.result = continuation_scalar(scalars); require(";");
+            }
             return finish_continuation_program(std::move(task));
         }
+        if (returns_void)
+            fail("native void continuation root with a structured child requires explicit join/result lowering");
         std::string channel;
         if (has_channel) {
             task.data_channel = true;
@@ -2069,11 +2077,16 @@ public:
         std::string owner;
     };
 
-    void continuation_main_header() {
-        require("pub"); require("suspends"); require("fnc"); require("main");
-        require("("); require(")"); require(":"); require("int");
+    bool continuation_main_header() {
+        require("pub");
+        if (!accept("susp")) require("suspends");
+        require("fnc"); require("main");
+        require("("); require(")"); require(":");
+        const bool returns_void = accept("void");
+        if (!returns_void) require("int");
         if (accept("using")) { require("io"); require(","); require("suspend"); }
         require("{");
+        return returns_void;
     }
 
     Program parse_native_iterator() {
@@ -2098,7 +2111,7 @@ public:
             fail("native async gen* requires scheduler-owned async iterator continuation lowering with a source consumer");
         program.child.result = make_expression(Expression::Kind::Integer, token_.offset);
 
-        continuation_main_header();
+        if (continuation_main_header()) fail("native iterator root requires an int result");
         require("val"); require("AsyncIterator"); require("<"); require("int"); require(">");
         const IteratorContext consumer{identifier()};
         require("=");
@@ -2183,7 +2196,9 @@ public:
                 if (!root) fail("native continuation child must preserve its terminal return");
                 if (continuation_join_required_ && !continuation_join_seen_)
                     fail("native structured scope cannot return from a guard before joining its child");
-                auto value = continuation_scalar(locals);
+                auto value = continuation_void_root_
+                    ? make_expression(Expression::Kind::Integer, token_.offset)
+                    : continuation_scalar(locals);
                 require(";");
                 if (token_.text != "}") fail("unreachable statement after critical return");
                 append_continuation_step(activation, {Operation::CriticalReturn, {}, std::move(value)});
@@ -2231,7 +2246,9 @@ public:
                 (void)probe.next(); // result name
                 if (probe.next().text == "=" && probe.next().text == "await") return;
             }
-            if (!declare && (token_.kind != Kind::Identifier || peek_next().text != "=")) return;
+            const bool explicit_update = !declare && accept("set");
+            if (!declare && !explicit_update &&
+                    (token_.kind != Kind::Identifier || peek_next().text != "=")) return;
             const bool mutable_local = token_.text == "let";
             if (declare) { advance(); require("int"); }
             auto name = identifier();
@@ -2240,7 +2257,8 @@ public:
             } else if (!locals.count(name) || !locals.at(name).writable) {
                 fail("native continuation assignment requires a mutable local");
             }
-            require("=");
+            if (explicit_update) require_binding_arrow();
+            else require("=");
             auto value = continuation_scalar(locals);
             require(";");
             if (declare) locals.emplace(name, ContinuationLocal{mutable_local});
@@ -2319,7 +2337,7 @@ public:
             const ContinuationLocals& locals, ScalarType result = ScalarType::I64) {
         auto value = expression();
         auto is_scalar = [&](auto&& self, Expression& node, unsigned depth) -> bool {
-            if (depth == 64) return false;
+            if (depth == 64 || node.identity_comparison) return false;
             const Expression* field = &node;
             if (node.kind == Expression::Kind::ArrayCall && node.name == "unwrap"
                 && node.arguments.empty() && node.left && node.left->name == "value")
@@ -6436,7 +6454,10 @@ private:
                 fail("native suspends declaration requires suspension-aware borrow checking and LLVM continuation lowering");
             advance();
             require("fnc"); require("main"); value.name = "main";
-            require("("); require(")"); require(":"); require("int"); require("{");
+            require("("); require(")"); require(":");
+            if (accept("void"))
+                fail("native suspended void root requires continuation-aware module, ownership and effect lowering");
+            require("int"); require("{");
             const auto binding = token_.text;
             if (binding != "val" && binding != "let" && binding != "const")
                 fail("E_UNSUPPORTED: closed root requires a typed TaskFuture or Future binding");
@@ -16399,6 +16420,7 @@ private:
     std::string actor_mail_binding_;
     std::string actor_http_exchange_binding_;
     bool native_iterator_projection_ = false;
+    bool continuation_void_root_ = false;
     bool continuation_join_required_ = false;
     bool continuation_join_seen_ = false;
     std::string continuation_gate_;
@@ -16611,9 +16633,12 @@ bool native_continuation_ahead(std::string_view source) {
     const auto effect = scan.next();
     if (matches(effect, "async"))
         return matches(scan.next(), "gen") && matches(scan.next(), "*");
-    if (!exported || !matches(effect, "suspends")) return false;
-    for (auto word : {"fnc", "main", "(", ")", ":", "int"})
+    if (!exported || (!matches(effect, "suspends") && !matches(effect, "susp"))) return false;
+    for (auto word : {"fnc", "main", "(", ")", ":"})
         if (!matches(scan.next(), word)) return false;
+    const auto result = scan.next();
+    const bool returns_void = matches(result, "void");
+    if (!returns_void && !matches(result, "int")) return false;
     auto token = scan.next();
     if (matches(token, "using")) {
         for (auto word : {"io", ",", "suspend"})
@@ -16622,6 +16647,7 @@ bool native_continuation_ahead(std::string_view source) {
     }
     if (!matches(token, "{")) return false;
     token = scan.next();
+    if (returns_void && (matches(token, "return") || matches(token, "}"))) return true;
     if (matches(token, "sleep_blocking")) return true;
     if (matches(token, "while") || matches(token, "if")) return true;
     if (matches(token, "rt")) return matches(scan.next(), "cooperate");
