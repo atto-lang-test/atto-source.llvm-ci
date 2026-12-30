@@ -62,7 +62,15 @@ function expr(node) {
     case 'selected': return op('selected','%receipt',a);
     case 'member': return op('member','%receipt',a,+(b==='bool01'));
     case 'start': return op('start',a,+b);
-    case 'join': return op('join',expr(a));
+    case 'join': {
+      // Joins in this checked profile occur only at statement boundaries
+      // or as a complete initializer. Locals already live in the owner frame.
+      const ticket=expr(a), resume='@resume'+id++;
+      const status=op('suspend',ticket,resume);
+      out.push('  ret i64 '+status,'}',
+        'define internal i64 '+resume+'(ptr %ctx, i64 %joined) uwtable {');
+      return '%joined';
+    }
     case 'static': {
       const slot=temporary--;
       op('plan',slot);

@@ -16,7 +16,7 @@ function run(cmd,args,ok=true){
   assert.equal(r.status,ok?0:1,cmd+' '+args.join(' ')+' '+r.stderr);
   return r;
 }
-function guest(file,{value,reject,error}){
+function guest(file,{value,reject,error,stop=false}){
   const r=run(process.execPath,['tools/select-v1/emit.mjs',js,file],!reject);
   if (reject) {
     assert.equal(r.stdout,'');
@@ -26,12 +26,14 @@ function guest(file,{value,reject,error}){
   }
   writeFileSync(path('guest.ll'),r.stdout);
   run(process.env.LLC||'llc',['-filetype=obj','-relocation-model=pic',path('guest.ll'),'-o',path('guest.o')]);
-  run(cxx,[path('guest.o'),path('runtime.o'),'-pthread','-o',path('guest')]);
-  const result=run(path('guest'),[],!error);
+  run(cxx,[path('guest.o'),path('runtime.o'),path('scheduler.o'),'-pthread','-o',path('guest')]);
+  const result=run(path('guest'),stop?['--stop-on-park']:[],!error);
   if (error) assert.equal(result.stderr.trim(),error);
   else assert.equal(result.stdout.trim(),String(value),file);
 }
 try {
+  run(process.env.CC||'gcc',['-std=c11','-O1','-pthread','-Isrc/main/cpp','-c',
+    'src/main/cpp/oreslang/runtime/NativeActorScheduler.c','-o',path('scheduler.o')]);
   run(cxx,['-std=c++20','-Wall','-Wextra','-Werror','-O1','-Isrc/main/cpp','-c',
     'tools/select-v1/runtime.cpp','-o',path('runtime.o')]);
   const cases=JSON.parse(readFileSync(join(dir,'cases.json'),'utf8'));
@@ -47,6 +49,14 @@ try {
   const prefix='pub susp fnc main(): int { val Channel<int> a = Channel.new<int>(1); val SelectPlan<int> p = SelectPlan.new<int>(); ';
   const wait='const Future<Selection<int>> f = select live from p; ';
   for (const [body,expected] of [
+    ['p.put(1,a); p.put_after(2,60000); '+wait+'await f; return 99;', {stop:true,error:'E_SELECT_STOPPED'}],
+    ['writech a,40; p.put_after(1,30); await select from p; p.put_after(1,30); '+
+     'const Selection<int> t = await select from p; p.clear(); p.put(2,a); '+
+     'const Selection<int> r = await select from p; return r.value + r.key;', {value:42}],
+    ['p.put_after(1,30); await select from p; return 9223372036854775807 + 1;', {error:'E_I64_OVERFLOW'}],
+    ['p.put_after(1,10); const Future<Selection<int>> sibling = select from p; '+
+     'p.remove(1); p.put_after(41,50); const Selection<int> r = await select from p; '+
+     'const Selection<int> s = await sibling; return r.key + s.key;', {value:42}],
     ['writech a,1; writech a,2; '+wait+'await f; return 0;', {error:'E_LIVE_WRITE_WOULD_BLOCK'}],
     ['p.put_after(1,0); await select from p; return 9223372036854775807 + 1;', {error:'E_I64_OVERFLOW'}],
     ['val SelectPlan<int> q = SelectPlan.new<int>(); val Channel<int> b = Channel.new<int>(1); '+

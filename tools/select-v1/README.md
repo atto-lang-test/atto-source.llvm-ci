@@ -12,19 +12,20 @@ Only actual endpoints and notification buffers are retained at admission.
 node tools/select-v1/test.mjs ../atto-source.js ../atto-platform-conformance/fixtures/select-plans/typed-v1
 ```
 
-Use LLC and CXX to specify the executables. For a single input run
+Use LLC, CC and CXX to specify the executables. For a single input run
 
 ```sh
 node tools/select-v1/emit.mjs ../atto-source.js input.atto >guest.ll &&
 llc -filetype=obj -relocation-model=pic guest.ll -o guest.o &&
-g++ -std=c++20 -O1 -pthread -Isrc/main/cpp tools/select-v1/runtime.cpp guest.o -o guest &&
+gcc -std=c11 -O1 -pthread -Isrc/main/cpp -c src/main/cpp/oreslang/runtime/NativeActorScheduler.c -o scheduler.o &&
+g++ -std=c++20 -O1 -pthread -Isrc/main/cpp tools/select-v1/runtime.cpp scheduler.o guest.o -o guest &&
 ./guest
 ```
 
 The emitter consumes the checked structured frontend directly. Each guest
 has an LLVM entry point and separate functions for arm projections. Branches
 guard reads and arithmetic. The trusted C++ ABI uses NativeDynamicI64ReadPlan
-and one owner thread. It prints the full signed result. No JS runtime is
+and one actor lane. It prints the full signed result. No JS runtime is
 linked into the guest. Each draft publishes once. A receipt resolves its
 projection by plan, version and key. All pending handles drain after a
 mutation before a later cancellation can run. Contending invocations are
@@ -39,11 +40,23 @@ Unchanged descriptors and pinned snapshots keep that instant. Disabling
 an arm withdraws the wake without pausing elapsed time. A past deadline
 is level-triggered until removed.
 
-The standalone test driver sleeps until the nearest deadline when the
-awaited wait has a timer. Without a producer or active timer it reports
-E_LIVE_SELECT_NO_PRODUCER. Production actor scheduling, external producers,
-unbuffered rendezvous, ownership transfers and normal CLI integration
-remain outside this profile.
+Each await ends its current LLVM function and passes the following
+continuation to the actor driver. The checked profile permits await at
+statement boundaries and in complete initializers. Locals persist in the
+actor frame. Already settled selections resume in a loop on the same turn.
+For a pending timed selection the driver parks the earliest active timer,
+retains the original DATA envelope and returns the worker to the scheduler.
+The WAKE callback authenticates the envelope and wake generation, drains
+ready selections and resumes the saved function once the join is settled.
+
+The test flag `--stop-on-park` seals the actor at its first actual park.
+The retained cleanup callback cancels pending waits and clears the frame
+before the scheduler acknowledges abandonment. The driver checks outstanding
+wake and DATA credits before teardown. It reports E_SELECT_STOPPED for that
+test path. A pending join without a timer reports E_LIVE_SELECT_NO_PRODUCER
+because this closed driver has no external producers. Production CLI
+integration, external producers, unbuffered rendezvous and ownership
+transfer remain outside this profile.
 
 The frontend recognizes a contextual ArmHandle type. Capture it for an
 existing key, including a disabled arm. Both emitters reject missing keys
