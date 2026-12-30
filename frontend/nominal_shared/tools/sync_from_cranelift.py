@@ -48,6 +48,9 @@ def main():
     if "mod generic_actor;" in nominal:
         actor = read("src/frontend/nominal_actor.rs")
         write("src/frontend/nominal_actor.rs", actor.replace("pub(crate)", "pub"))
+    if "mod stream;" in nominal:
+        stream = read("src/frontend/nominal_stream.rs")
+        write("src/frontend/nominal_stream.rs", stream.replace("pub(crate)", "pub"))
 
     lexer = read("src/frontend.rs")
     helpers = [
@@ -154,6 +157,8 @@ pub fn check_file(path: &Path) -> Result<(), String> {
         lib = lib.replace("ActorSignature, ActorStateField,", "ActorValueShape, GenericActorSignature, MAIL_SCHEMA, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA, ActorSignature, ActorStateField,")
         if "ActorProtocol, ActorValueLayout" in nominal:
             lib = lib.replace("ActorValueShape,", "ActorProtocol, ActorValueLayout, ActorValueShape,", 1)
+    if "pub(crate) use stream::StreamStage" in nominal:
+        lib = lib.replace("Instruction,", "Instruction, StreamStage,", 1)
     if "pub(crate) struct TaskSignature" in nominal:
         lib = lib.replace("Program, Ty,", "Program, TaskSignature, Ty,")
     write("src/lib.rs", lib + source_open)

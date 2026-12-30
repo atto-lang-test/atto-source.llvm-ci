@@ -9,6 +9,9 @@ pub const SELECT_RESULT_SCHEMA: i64 = (1 << 25) + 3;
 pub(super) enum Provider {
     Fs,
     Sqlite,
+    Stream,
+    Rx,
+    Flow,
 }
 impl Provider {
     pub(super) fn ty(self, name: &str) -> Option<Ty> {
@@ -34,6 +37,7 @@ pub enum CliOp {
     Plan,
     PlanClose,
     Read(i64, i64),
+    TryRead(i64, i64, i64),
     Select(i64, i64),
     Write(i64, bool),
     SqliteOpen(i64),
@@ -60,6 +64,10 @@ pub enum CliOp {
     ActorStateSet(usize, i64),
     ChannelRead,
     ChannelWrite,
+    StreamSubscribe,
+    StreamRequest(i64),
+    StreamNext(i64, i64),
+    StreamClose,
 }
 impl Ty {
     pub(super) fn cli_receiver(self) -> bool {
@@ -168,6 +176,20 @@ impl Checker<'_> {
             Value::ChannelNew(layout, Box::new(capacity)),
         ))
     }
+    pub(super) fn cli_try_read(
+        &mut self,
+        scope: &mut Scope,
+        stream: &Expr,
+    ) -> Result<TypedValue, String> {
+        if self.state_guard.is_some() {
+            return Err(error("checked read outside critical guard"));
+        }
+        let stream = self.cli_stream(scope, stream)?;
+        let (line, result, option) = self.cli_line_type();
+        let ty = self.declarations.option_type(line);
+        let outer = Declarations::sum_schema(ty).unwrap();
+        Ok(self.cli_value(ty, CliOp::TryRead(result, option, outer), vec![stream]))
+    }
     pub(super) fn cli_read(
         &mut self,
         scope: &mut Scope,
@@ -234,7 +256,9 @@ impl Checker<'_> {
             let endpoint = self.expression(scope, &arm.endpoint)?;
             let (kind, payload) = if arm.future {
                 match endpoint.ty {
-                    Ty::TaskReady(id) => (3, self.declarations.future_types.borrow()[id]),
+                    Ty::TaskReady(id) | Ty::Future(id) => {
+                        (3, self.declarations.future_types.borrow()[id])
+                    }
                     _ => return Err(error("select await requires owned task result receipt")),
                 }
             } else {
@@ -261,6 +285,7 @@ impl Checker<'_> {
         let mut selected = Vec::new();
         let mut moved = scope.clone();
         self.temporary_loans.clear();
+        self.temporary_field_loans.clear();
         self.temporary_exclusive.clear();
         for (arm, payload) in arms.iter().zip(payloads) {
             let mut arm_scope = scope.clone();
@@ -282,6 +307,7 @@ impl Checker<'_> {
             selected.push((local, value));
             Self::merge_moves(&mut moved, &arm_scope);
             self.temporary_loans.clear();
+            self.temporary_field_loans.clear();
             self.temporary_exclusive.clear();
         }
         Self::merge_moves(scope, &moved);

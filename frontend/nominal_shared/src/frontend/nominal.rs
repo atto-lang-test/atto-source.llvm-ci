@@ -13,10 +13,13 @@ mod cli;
 pub use cli::{CliOp, DB_ERROR_SCHEMA, IO_ERROR_SCHEMA, SELECT_RESULT_SCHEMA};
 #[path = "nominal_actor.rs"]
 mod generic_actor;
+#[path = "nominal_stream.rs"]
+mod stream;
 pub use generic_actor::{
     ActorProtocol, ActorValueLayout, ActorValueShape, GenericActorSignature, MAIL_SCHEMA,
     REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA,
 };
+pub use stream::StreamStage;
 
 const MAX_SOURCE: usize = 64 * 1024;
 const MAX_TOKENS: usize = 32768;
@@ -89,12 +92,12 @@ fn lex(source: &str) -> Result<Vec<String>, String> {
             }
         } else if source[at..].starts_with(">>>") {
             at += 3;
-        } else if ["->", "<-", "==", "!=", "<=", ">=", "&&", "||", "++"]
+        } else if ["->", "<-", "==", "!=", "<=", ">=", "&&", "||", "++", "|>"]
             .iter()
             .any(|op| source[at..].starts_with(op))
         {
             at += 2;
-        } else if b"(){}[]:;,<>.+-*/!?=^|&".contains(&bytes[at]) {
+        } else if b"(){}[]:;,<>.+-*/!?=^|&#".contains(&bytes[at]) {
             at += 1;
         } else {
             return Err(error(format!("unexpected lexical token at byte {at}")));
@@ -208,6 +211,9 @@ enum Expr {
     Spawn(TypeSyntax, Vec<Expr>),
     Task(TypeSyntax, Vec<Stmt>),
     List(Vec<Expr>),
+    Lambda(String, bool, Box<Expr>),
+    NamedArg(String, Box<Expr>),
+    Symbol(String),
     SelectPlan(Box<Expr>),
     SelectStatic(TypeSyntax, Vec<SelectArmSyntax>),
     ChannelNew(TypeSyntax, Box<Expr>),
@@ -459,7 +465,17 @@ impl Parser {
         let mut args = Vec::new();
         if self.peek() != ")" {
             loop {
-                args.push(self.expr(0, depth + 1)?);
+                if self
+                    .tokens
+                    .get(self.at + 1)
+                    .is_some_and(|token| token == ":")
+                {
+                    let name = self.name()?;
+                    self.need(":")?;
+                    args.push(Expr::NamedArg(name, Box::new(self.expr(0, depth + 1)?)));
+                } else {
+                    args.push(self.expr(0, depth + 1)?);
+                }
                 if args.len() > MAX_ARGUMENTS {
                     return Err(error("argument limit"));
                 }
@@ -542,6 +558,30 @@ impl Parser {
                 return Err(error("timer duration exceeds native bound"));
             }
             Expr::Sleep(duration)
+        } else if self.peek() == "|"
+            || (self.peek() == "susp"
+                && self
+                    .tokens
+                    .get(self.at + 1)
+                    .is_some_and(|token| token == "|"))
+        {
+            let asynchronous = self.eat("susp");
+            self.need("|")?;
+            let name = self.name()?;
+            self.need("|")?;
+            self.need("->")?;
+            let body = if self.eat("{") {
+                self.need("return")?;
+                let body = self.expr(0, depth + 1)?;
+                self.need(";")?;
+                self.need("}")?;
+                body
+            } else {
+                self.expr(0, depth + 1)?
+            };
+            Expr::Lambda(name, asynchronous, Box::new(body))
+        } else if self.eat("#") {
+            Expr::Symbol(self.name()?)
         } else if self.peek() == "await"
             && self
                 .tokens
@@ -642,6 +682,9 @@ impl Parser {
             let body = self.statements(&["}"], depth + 1)?;
             self.need("}")?;
             Expr::Task(result, body)
+        } else if self.eat("try") {
+            self.need("readch")?;
+            Expr::Prefix("try readch".into(), Box::new(self.expr(8, depth + 1)?))
         } else if self.eat("spawn") {
             let actor = self.ty(0)?;
             Expr::Spawn(actor, self.arguments(depth + 1)?)
@@ -723,7 +766,7 @@ impl Parser {
                 continue;
             }
             let level = match self.peek() {
-                "||" | "or" => 1,
+                "||" | "or" | "|>" => 1,
                 "&&" | "and" => 2,
                 "==" | "!=" | "eq" | "neq" | "is" => 3,
                 "<" | "<=" | ">" | ">=" => 4,
@@ -1475,6 +1518,9 @@ impl ModuleGraph {
             parsed.provider = match unit.exported_name.as_str() {
                 "fs" => Some(cli::Provider::Fs),
                 "sqlite" => Some(cli::Provider::Sqlite),
+                "stream" => Some(cli::Provider::Stream),
+                "rx" => Some(cli::Provider::Rx),
+                "flow" => Some(cli::Provider::Flow),
                 _ => None,
             };
             Self::validate_export(&parsed, unit)?;
@@ -1570,6 +1616,12 @@ pub enum Ty {
     TaskReady(usize),
     CallFuture(usize),
     Channel(usize),
+    StreamPlan(usize),
+    FlowSource,
+    FlowSubscription,
+    StreamFuture(usize),
+    StreamCloseFuture,
+    StreamSinkFuture,
     RequestError,
     ReplyError,
 }
@@ -1604,6 +1656,12 @@ impl Ty {
                 | Self::DoneFuture
                 | Self::TaskFuture(_)
                 | Self::TaskReady(_)
+                | Self::StreamPlan(_)
+                | Self::FlowSource
+                | Self::FlowSubscription
+                | Self::StreamFuture(_)
+                | Self::StreamCloseFuture
+                | Self::StreamSinkFuture
                 | Self::CallFuture(_)
                 | Self::RequestError
                 | Self::ReplyError
@@ -1698,6 +1756,7 @@ pub enum Value {
     CliMixedSelect(Vec<(i64, Value)>, Vec<(usize, Value)>, i64, i64),
     SuspCall(usize, Vec<Value>),
     TrapAwait(i64, Box<Value>),
+    StreamSink(Box<Value>, Vec<StreamStage>, usize, i64, bool, i64, i64),
     HttpServe(usize, Box<Value>, Box<Value>, Box<Value>),
     Await(Ty, Box<Value>),
     StateGuard(Vec<Instruction>, Box<Value>),
@@ -1726,9 +1785,19 @@ pub enum Instruction {
     If(Value, Vec<Instruction>, Vec<Instruction>),
     Eval(Value),
 }
+pub fn loop_can_exit(body: &[Instruction]) -> bool {
+    body.iter().any(|instruction| match instruction {
+        Instruction::Break => true,
+        Instruction::If(_, yes, no) | Instruction::Try(yes, _, no) => {
+            loop_can_exit(yes) || loop_can_exit(no)
+        }
+        _ => false,
+    })
+}
 pub struct Function {
     pub routine: bool,
     pub suspends: bool,
+    pub spawns_tasks: bool,
     pub actor: Option<usize>,
     pub result: Ty,
     pub parameters: usize,
@@ -2199,6 +2268,12 @@ impl Declarations {
                         | Ty::TaskReady(_)
                         | Ty::CallFuture(_)
                         | Ty::Channel(_)
+                        | Ty::StreamPlan(_)
+                        | Ty::FlowSource
+                        | Ty::FlowSubscription
+                        | Ty::StreamFuture(_)
+                        | Ty::StreamCloseFuture
+                        | Ty::StreamSinkFuture
                         | Ty::SpawnFuture(_)
                         | Ty::RequestFuture(_)
                         | Ty::RequestFutureV2(_)
@@ -2789,6 +2864,7 @@ struct Binding {
     access: Access,
     index: usize,
     moved: bool,
+    moved_fields: HashSet<usize>,
     task_result_consumed: bool,
     flavor: BindingFlavor,
     loan_root: Option<usize>,
@@ -2807,6 +2883,7 @@ struct Checker<'a> {
     uses_cli: bool,
     tail_initial_reads: usize,
     tasks: Vec<TaskSignature>,
+    stream_plans: Vec<Option<stream::StreamPlan>>,
     task_base: usize,
     capture_limit: Option<usize>,
     external_reads: HashSet<usize>,
@@ -2823,6 +2900,7 @@ struct Checker<'a> {
     member_suspends: Option<bool>,
     loop_depth: usize,
     temporary_loans: HashSet<usize>,
+    temporary_field_loans: HashSet<(usize, usize)>,
     temporary_exclusive: HashSet<usize>,
 }
 impl Checker<'_> {
@@ -2832,6 +2910,12 @@ impl Checker<'_> {
     fn coerce(&self, value: TypedValue, expected: Ty) -> Result<TypedValue, String> {
         if value.ty == expected {
             return Ok(value);
+        }
+        if let (Ty::TaskReady(payload), Ty::Future(expected_payload)) = (value.ty, expected)
+            && payload == expected_payload
+            && value.access == Access::Own
+        {
+            return Ok(TypedValue::owned(expected, value.value));
         }
         if let (Ty::Class(class), Ty::Interface(interface)) = (value.ty, expected) {
             if !self.declarations.implements.contains(&(class, interface))
@@ -2890,6 +2974,7 @@ impl Checker<'_> {
                 access,
                 index,
                 moved: false,
+                moved_fields: HashSet::new(),
                 task_result_consumed: false,
                 flavor,
                 loan_root,
@@ -2910,7 +2995,12 @@ impl Checker<'_> {
         let binding = Self::local(scope, name)?.clone();
         if !binding.ty.owner()
             || binding.access != Access::Own
+            || !binding.moved_fields.is_empty()
             || self.temporary_loans.contains(&binding.index)
+            || self
+                .temporary_field_loans
+                .iter()
+                .any(|(root, _)| *root == binding.index)
             || self.temporary_exclusive.contains(&binding.index)
             || scope
                 .values()
@@ -2935,6 +3025,10 @@ impl Checker<'_> {
         }
         if let Some(root) = value.root {
             if previous_reads.contains(&root)
+                || self
+                    .temporary_field_loans
+                    .iter()
+                    .any(|(owner, _)| *owner == root)
                 || self.temporary_exclusive.contains(&root)
                 || scope
                     .values()
@@ -3253,6 +3347,9 @@ impl Checker<'_> {
             Expr::Task(ty, body) => return self.generic_task(scope, ty, body),
             Expr::ChannelNew(ty, capacity) => return self.cli_channel_new(scope, ty, capacity),
             Expr::List(_) => return Err(error("contextual descriptor list required")),
+            Expr::Lambda(..) | Expr::NamedArg(..) | Expr::Symbol(..) => {
+                return Err(error("contextual stream factory argument required"));
+            }
             Expr::SelectPlan(plan) => return self.cli_select_plan(scope, plan),
             Expr::SelectStatic(ty, arms) => return self.cli_select_static(scope, ty, arms),
             Expr::Name(name) => {
@@ -3260,6 +3357,9 @@ impl Checker<'_> {
                     return Err(error("None requires contextual Option type"));
                 }
                 let local = Self::local(scope, name)?;
+                if !local.moved_fields.is_empty() {
+                    return Err(error("partially moved record used as whole"));
+                }
                 if self.capture_limit.is_some_and(|limit| local.index < limit) {
                     self.external_reads.insert(local.index);
                 }
@@ -3326,7 +3426,31 @@ impl Checker<'_> {
                         vec![Value::Int(index as i64)],
                     ));
                 }
-                let receiver = self.expression(scope, receiver)?;
+                let direct = if let Expr::Name(local) = receiver.as_ref() {
+                    Self::local(scope, local)
+                        .ok()
+                        .filter(|b| matches!(b.ty, Ty::Class(_)))
+                        .cloned()
+                } else {
+                    None
+                };
+                let receiver = if let Some(binding) = &direct
+                    && !binding.moved_fields.is_empty()
+                {
+                    let root = binding.loan_root.unwrap_or(binding.index);
+                    if self.temporary_exclusive.contains(&root) {
+                        return Err(error("read conflicts with exclusive object loan"));
+                    }
+                    self.temporary_loans.insert(root);
+                    let mut value = TypedValue::borrowed(binding.ty, Value::Local(binding.index));
+                    value.root = Some(root);
+                    value.place = Some(binding.index);
+                    value.writable = binding.access == Access::Write
+                        || (binding.access == Access::Own && binding.flavor.writable());
+                    value
+                } else {
+                    self.expression(scope, receiver)?
+                };
                 if receiver.ty.http_receiver() {
                     return self.http_member(receiver, name);
                 }
@@ -3387,6 +3511,12 @@ impl Checker<'_> {
                     .enumerate()
                     .find(|(_, field)| field.name == *name)
                     .ok_or_else(|| error(format!("unknown field {name}")))?;
+                if direct
+                    .as_ref()
+                    .is_some_and(|binding| binding.moved_fields.contains(&index))
+                {
+                    return Err(error("use after field move"));
+                }
                 if !field.public && self.signature.owner != Some(class) {
                     return Err(error("private field"));
                 }
@@ -3533,6 +3663,7 @@ impl Checker<'_> {
                 }
                 "await" => return self.await_value(scope, operand),
                 "readch" => return self.cli_read(scope, operand),
+                "try readch" => return self.cli_try_read(scope, operand),
                 "stop!" => return self.generic_stop(scope, operand),
                 "trap!" => {
                     let value = self.expression(scope, operand)?;
@@ -3581,17 +3712,28 @@ impl Checker<'_> {
                             .enumerate()
                             .find(|(_, f)| f.name == *field)
                             .ok_or_else(|| error("unknown moved field"))?;
+                        let binding = Self::local(scope, name)?;
                         if !field.ty.owner()
-                            || fields.iter().filter(|f| f.ty.owner()).count() != 1
                             || (!field.public && self.signature.owner != Some(class))
+                            || binding.access != Access::Own
+                            || binding.moved_fields.contains(&index)
+                            || self.temporary_loans.contains(&binding.index)
+                            || self.temporary_exclusive.contains(&binding.index)
+                            || self.temporary_field_loans.contains(&(binding.index, index))
+                            || scope
+                                .values()
+                                .any(|other| other.loan_root == Some(binding.index))
                         {
-                            return Err(error("field move requires sole accessible owning field"));
+                            return Err(error(
+                                "field move requires exclusive disjoint owner projection",
+                            ));
                         }
                         let ty = field.ty;
-                        let owner = self.consume(scope, name)?;
+                        let owner = Value::Local(binding.index);
+                        scope.get_mut(name).unwrap().moved_fields.insert(index);
                         return Ok(TypedValue::owned(
                             ty,
-                            Value::Field(class, index, Box::new(owner.value)),
+                            Value::Field(class, index, Box::new(owner)),
                         ));
                     }
                     let Expr::Name(name) = operand.as_ref() else {
@@ -3627,7 +3769,23 @@ impl Checker<'_> {
                     TypedValue::owned(Ty::Shared(class), inner.value)
                 }
                 "borrow!" => {
+                    let before = self.temporary_loans.clone();
                     let mut inner = self.expression(scope, operand)?;
+                    if let Expr::Member(receiver, field) = operand.as_ref()
+                        && let Expr::Name(name) = receiver.as_ref()
+                        && let Ok(binding) = Self::local(scope, name)
+                        && binding.access == Access::Own
+                        && let Ty::Class(class) = binding.ty
+                        && let Some(root) = inner.root
+                        && let Some(index) = self.declarations.classes[class]
+                            .fields
+                            .iter()
+                            .position(|f| f.name == *field)
+                        && !before.contains(&root)
+                    {
+                        self.temporary_loans.remove(&root);
+                        self.temporary_field_loans.insert((root, index));
+                    }
                     if !inner.ty.owner() {
                         return Err(error("borrow requires an object"));
                     }
@@ -3664,6 +3822,9 @@ impl Checker<'_> {
                 _ => return Err(error("mutable loan or unsupported prefix")),
             },
             Expr::Binary(op, left, right) => {
+                if op == "|>" {
+                    return self.stream_pipe(scope, left, right);
+                }
                 let short_circuit = matches!(op.as_str(), "&&" | "and" | "||" | "or");
                 let before_reads = self.temporary_loans.clone();
                 let before_writes = self.temporary_exclusive.clone();
@@ -3891,6 +4052,9 @@ impl Checker<'_> {
         args: &[Expr],
     ) -> Result<TypedValue, String> {
         let unit = self.signature.unit;
+        if let Some(value) = self.stream_global(scope, callee, args)? {
+            return Ok(value);
+        }
         if let Expr::Name(name) = callee
             && let Some(actor) = self.signature.actor
             && self.declarations.actors[actor]
@@ -4140,6 +4304,12 @@ impl Checker<'_> {
                         } else {
                             TypedValue::plain(ty, value)
                         });
+                    }
+                    if matches!(
+                        receiver.ty,
+                        Ty::StreamPlan(_) | Ty::FlowSource | Ty::FlowSubscription
+                    ) {
+                        return self.stream_method(scope, receiver, name, args);
                     }
                     if matches!(
                         receiver.ty,
@@ -4444,6 +4614,10 @@ impl Checker<'_> {
         for (name, binding) in scope {
             if let Some(other) = alternate.get(name) {
                 binding.moved |= other.moved;
+                binding
+                    .moved_fields
+                    .extend(other.moved_fields.iter().copied());
+                binding.task_result_consumed |= other.task_result_consumed;
             }
         }
     }
@@ -4454,8 +4628,10 @@ impl Checker<'_> {
     ) -> Result<(Vec<Instruction>, bool), String> {
         let mut result = Vec::new();
         let mut returned = false;
-        for statement in body {
+        let statement_count = body.len();
+        for (statement_index, statement) in body.iter().enumerate() {
             self.temporary_loans.clear();
+            self.temporary_field_loans.clear();
             self.temporary_exclusive.clear();
             if returned {
                 return Err(error("unreachable statement"));
@@ -4560,6 +4736,7 @@ impl Checker<'_> {
                         self.statements(&mut loop_scope, std::slice::from_ref(init.as_ref()))?;
                     Self::merge_moves(scope, &loop_scope);
                     self.temporary_loans.clear();
+                    self.temporary_field_loans.clear();
                     self.temporary_exclusive.clear();
                     let before = loop_scope.clone();
                     let condition = self
@@ -4586,7 +4763,9 @@ impl Checker<'_> {
                     for (name, original) in before {
                         if original.ty.owner()
                             && (loop_scope[&name].moved != original.moved
-                                || body_scope[&name].moved != original.moved)
+                                || body_scope[&name].moved != original.moved
+                                || body_scope[&name].moved_fields != original.moved_fields
+                                || loop_scope[&name].moved_fields != original.moved_fields)
                         {
                             return Err(error("loop-carried owner move has no ownership join"));
                         }
@@ -4656,10 +4835,14 @@ impl Checker<'_> {
                     let (body, _) = self.statements(&mut inner, body)?;
                     self.loop_depth -= 1;
                     for (name, original) in scope.iter() {
-                        if original.ty.owner() && inner[name].moved != original.moved {
+                        if original.ty.owner()
+                            && (inner[name].moved != original.moved
+                                || inner[name].moved_fields != original.moved_fields)
+                        {
                             return Err(error("loop-carried owner moved"));
                         }
                     }
+                    returned = statement_index + 1 == statement_count && !loop_can_exit(&body);
                     result.push(Instruction::Loop(body));
                 }
                 Stmt::Continue => {
@@ -4769,9 +4952,17 @@ impl Checker<'_> {
                     for (name, binding) in scope.iter_mut() {
                         if !yes_returns {
                             binding.moved |= yes_scope[name].moved;
+                            binding
+                                .moved_fields
+                                .extend(yes_scope[name].moved_fields.iter().copied());
+                            binding.task_result_consumed |= yes_scope[name].task_result_consumed;
                         }
                         if !no_returns {
                             binding.moved |= no_scope[name].moved;
+                            binding
+                                .moved_fields
+                                .extend(no_scope[name].moved_fields.iter().copied());
+                            binding.task_result_consumed |= no_scope[name].task_result_consumed;
                         }
                     }
                     returned = yes_returns && no_returns;
@@ -4833,6 +5024,7 @@ impl Checker<'_> {
         }
         for (at, stmt) in self.signature.body.iter().enumerate() {
             self.temporary_loans.clear();
+            self.temporary_field_loans.clear();
             self.temporary_exclusive.clear();
             match stmt {
                 Stmt::InitField(name, value) => {
@@ -4983,6 +5175,7 @@ fn checked(
             uses_cli: false,
             tail_initial_reads: 0,
             tasks: Vec::new(),
+            stream_plans: vec![],
             task_base: tasks.len(),
             capture_limit: None,
             external_reads: HashSet::new(),
@@ -4999,6 +5192,7 @@ fn checked(
             member_suspends: None,
             loop_depth: 0,
             temporary_loans: HashSet::new(),
+            temporary_field_loans: HashSet::new(),
             temporary_exclusive: HashSet::new(),
         };
         let mut scope = Scope::new();
@@ -5047,6 +5241,7 @@ fn checked(
         functions.push(Function {
             routine: signature.routine,
             suspends: signature.suspends,
+            spawns_tasks: !checker.tasks.is_empty(),
             actor: signature.actor,
             result: signature.result,
             parameters: signature.params.len(),

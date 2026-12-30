@@ -386,6 +386,9 @@ impl Checker<'_> {
                 | Ty::TaskFuture(_)
                 | Ty::TaskReady(_)
                 | Ty::CallFuture(_)
+                | Ty::StreamFuture(_)
+                | Ty::StreamCloseFuture
+                | Ty::StreamSinkFuture
         ) {
             return self.generic_await(value);
         }
@@ -396,6 +399,23 @@ impl Checker<'_> {
             return Err(error("await requires owned future"));
         }
         let result = self.declarations.future_types.borrow()[index];
+        if self
+            .declarations
+            .actors
+            .iter()
+            .any(|actor| actor.generic.is_some())
+            || self.uses_cli
+        {
+            let value = Value::Await(
+                result,
+                Box::new(Value::Cli(CliOp::TaskAwait, vec![value.value])),
+            );
+            return Ok(if result.owner() {
+                TypedValue::owned(result, value)
+            } else {
+                TypedValue::plain(result, value)
+            });
+        }
         self.uses_http = true;
         if result == Ty::Text {
             self.uses_text = true;

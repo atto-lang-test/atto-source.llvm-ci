@@ -1,8 +1,8 @@
 # Source frontend provenance
 
 Source repository: `atto-lang/atto-source.cranelift` (authorized local Git checkout).
-Pinned source commit: `f498c7e15d90afc5d3cdbda75f4430532983516d`.
-Pinned source tree: `cd7730db8249fd96fa2719ecd7cd14c5a343b808`.
+Pinned source commit: `1cc6bec984fd3e0c2cd50e6c1c0575ca5c596e63`.
+Pinned source tree: `8f91893abff6afb02298d1155aeb3908264d813e`.
 
 This source-only crate carries the checked nominal AST, type and ownership graph,
 HTTP capability declarations, and validated source package graph resolver.
@@ -18,14 +18,15 @@ byte-for-byte at the pinned revision.
 
 | Upstream path | Git blob |
 | --- | --- |
-| `src/frontend/nominal.rs` | `39029589e6a89edd77694687ed7a2dd35f287ff7` |
-| `src/frontend/nominal_http.rs` | `1af74c0d890f4c2ce93e9ef8c0e816f6465211a4` |
-| `src/frontend/nominal_cli.rs` | `e860c2ac31f88c3a680b40ff393529289365e1de` |
-| `src/frontend/nominal_actor.rs` | `788280f0905864bf85913f112d784b7755cb684e` |
+| `src/frontend/nominal.rs` | `cd3e1c22883bdd3d6a9d509e7804fc68a272131e` |
+| `src/frontend/nominal_http.rs` | `70d815917d42af5d9d5a8b7540fdd6cdb59f7ccd` |
+| `src/frontend/nominal_cli.rs` | `00a0f637ef374c2c31851e7468fbb21312bee0cd` |
+| `src/frontend/nominal_actor.rs` | `f1e0b8c5c15dea886209f413c48bd1754d72f77c` |
+| `src/frontend/nominal_stream.rs` | `63030cfcb02ff44645a9ac26d613fa1f18817838` |
 | `src/frontend.rs` | `17fe052874cd8c4df16638f23efbdff077807cbf` |
 | `src/quoted_source.rs` | `b98689d7cf5e4a7c55c3cb65b7fe98642640bbbe` |
 | `src/functional_pipelines_core.rs` | `d259e9b5d8228b1f3b2648a0f519a8300770be46` |
-| `src/module_link.rs` | `2201e0f096f22a1ff3df854ca0ffae3815f0eb8d` |
+| `src/module_link.rs` | `ff3154336eb4cbfd4d92c48aa75432745613f1a5` |
 | `src/main.rs` | `9f56ce8f4326990c5d34a9dad06d9bac8384c433` |
 | `stdlib/core/budget_growth_v2.atto` | `c42b30cbd7c417a27d9aa95941c9a27e3a7e1a87` |
 | `stdlib/core/html_text_width_v1.atto` | `9ca030338f9d1010929fddab60a0c927a11c7784` |
@@ -39,6 +40,6 @@ The JSON text object source matches atto-common-source `fe680e4707acaea61ef9e2a6
 
 Reproducible refresh using an authorized local source checkout:
 
-    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift f498c7e15d90afc5d3cdbda75f4430532983516d . --alloc-string-source 5848329e3954efc2d05f255d48926325b22fe1a2 --json-text-source fe680e4707acaea61ef9e2a6c487c55782dda3b1
+    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift 1cc6bec984fd3e0c2cd50e6c1c0575ca5c596e63 . --alloc-string-source 5848329e3954efc2d05f255d48926325b22fe1a2 --json-text-source fe680e4707acaea61ef9e2a6c487c55782dda3b1
 
 Use the standalone Cargo manifest for graph and linker tests. This check does not assert that a backend emitted or executed native code.

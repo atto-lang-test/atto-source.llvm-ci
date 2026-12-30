@@ -570,6 +570,7 @@ impl Checker<'_> {
             uses_cli: true,
             tail_initial_reads: 0,
             tasks: Vec::new(),
+            stream_plans: vec![],
             task_base: self.task_base + self.tasks.len(),
             capture_limit: Some(self.locals),
             external_reads: HashSet::new(),
@@ -586,6 +587,7 @@ impl Checker<'_> {
             member_suspends: None,
             loop_depth: 0,
             temporary_loans: HashSet::new(),
+            temporary_field_loans: HashSet::new(),
             temporary_exclusive: HashSet::new(),
         };
         let (mut instructions, returned) = inner.statements(&mut task_scope, body)?;
@@ -630,11 +632,13 @@ impl Checker<'_> {
         self.uses_pop |= inner.uses_pop;
         self.uses_codepoints |= inner.uses_codepoints;
         self.uses_array_set |= inner.uses_array_set;
+        let spawns_tasks = !inner.tasks.is_empty();
         self.tasks.extend(inner.tasks);
         let index = self.task_base + self.tasks.len();
         let function = Function {
             routine: false,
             suspends: true,
+            spawns_tasks,
             actor: None,
             result,
             parameters: 0,
@@ -691,6 +695,22 @@ impl Checker<'_> {
             } else {
                 TypedValue::plain(ty, value)
             });
+        }
+        if value.ty == Ty::StreamSinkFuture {
+            return Ok(TypedValue::plain(
+                Ty::Void,
+                Value::Await(Ty::Void, Box::new(value.value)),
+            ));
+        }
+        if value.ty == Ty::StreamCloseFuture {
+            return Ok(TypedValue::plain(Ty::Void, value.value));
+        }
+        if let Ty::StreamFuture(id) = value.ty {
+            let ty = Ty::Result(id);
+            return Ok(TypedValue::owned(
+                ty,
+                Value::Await(ty, Box::new(value.value)),
+            ));
         }
         let (ty, op) = match value.ty {
             Ty::SpawnFuture(actor) => {
