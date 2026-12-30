@@ -219,6 +219,106 @@ public:
         const std::shared_ptr<Lane> lane_;
         Wait(bool live,std::shared_ptr<Lane> lane) : live_(live), lane_(std::move(lane)) {}
 
+        // Frames and their arbiters are private to one scheduler lane. Close
+        // can race from another thread, so linearize the entire match under
+        // the same channel lock order used by buffered combinations.
+        bool multi(std::size_t index,std::int64_t tick) {
+            auto& f=*frame_;
+            auto& g=*f.generation;
+            const auto& a=g.arms[index];
+            if (a.policy->next_eligible(tick).kind!=ReadyDeadlineKind::ready) return false;
+            struct Offer { std::shared_ptr<Wait> sender; std::size_t slot=0; };
+            std::array<Offer,64> chosen{};
+            {
+                const auto width=a.sources.size();
+                std::array<typename Channel::State*,64> order{};
+                for (std::size_t i=0;i<width;++i) order[i]=a.sources[i]->state_.get();
+                std::sort(order.begin(),order.begin()+width,std::less<const void*>{});
+                std::array<std::unique_lock<std::mutex>,64> locks;
+                for (std::size_t i=0;i<width;++i) locks[i]=std::unique_lock(order[i]->mutex);
+
+                // A sender with several send arms contributes at most once.
+                // Prefer free senders, then try to reassign earlier inputs.
+                std::array<bool,64> seen{};
+                auto assign=[&](auto&& self,std::size_t i)->bool {
+                    auto& ch=*a.sources[i];
+                    if (seen[i] || ch.state_->closed) return false;
+                    seen[i]=true;
+                    const auto& read=f.physical[f.offsets[index]+i].binding->sub;
+                    if (!ch.matches_locked(read,Channel::WaitKind::Read)) return false;
+                    for (bool displace:{false,true}) for (auto& ref:lane_->offers) {
+                        auto w=ref.lock();
+                        if (!w || w.get()==this || !w->pending()) continue;
+                        std::size_t old=0;
+                        while (old<width && chosen[old].sender!=w) ++old;
+                        if ((old<width)!=displace || (displace && seen[old])) continue;
+                        auto& sf=*w->frame_;
+                        auto& sg=*sf.generation;
+                        const auto n=sg.arms.size();
+                        for (std::size_t k=0;k<n;++k) {
+                            const auto j=(sg.cursor+k)%n;
+                            const auto& send=sg.arms[j];
+                            if (sf.disabled[j] || !send.send || send.sources.front().get()!=&ch) continue;
+                            const auto& write=sf.physical[sf.offsets[j]].binding->sub;
+                            if (!ch.matches_locked(write,Channel::WaitKind::Write)) continue;
+                            if (displace && !self(self,old)) break;
+                            chosen[i]={std::move(w),j};
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                std::size_t count=0;
+                for (std::size_t i=0;i<width && count<a.quorum;++i) {
+                    seen.fill(false);
+                    if (assign(assign,i)) ++count;
+                }
+                if (count!=a.quorum || !a.policy->try_commit(tick,true)) return false;
+                Result receipt{a.key,index,g.version};
+                for (std::size_t i=0;i<width;++i) {
+                    const auto& [w,j]=chosen[i];
+                    if (!w) continue;
+                    auto& sg=*w->frame_->generation;
+                    const auto& send=sg.arms[j];
+                    receipt.parts[receipt.count++]={i,*send.send};
+                    w->result_=Result{send.key,j,sg.version};
+                    w->result_->write=Channel::WriteStatus::Written;
+                    sg.cursor=(j+1)%sg.arms.size();
+                }
+                result_=receipt;
+                g.cursor=(index+1)%g.arms.size();
+            }
+            // Revoke losers outside all locks before any owner can resume.
+            frame_.reset();
+            for (auto& offer:chosen) if (offer.sender) offer.sender->frame_.reset();
+            for (auto& offer:chosen) if (offer.sender) offer.sender->retire();
+            retire();
+            return true;
+        }
+
+        bool notify_groups(Channel* ch,std::int64_t tick) {
+            for (auto& ref:lane_->offers) {
+                auto peer=ref.lock();
+                if (!peer || peer.get()==this || !peer->pending()) continue;
+                auto& f=*peer->frame_;
+                auto& g=*f.generation;
+                const auto n=g.arms.size();
+                for (std::size_t k=0;k<n;++k) {
+                    const auto j=(g.cursor+k)%n;
+                    const auto& other=g.arms[j];
+                    if (f.disabled[j] || other.deadline) continue;
+                    if (std::none_of(other.sources.begin(),other.sources.end(),
+                        [&](const auto& src){return src.get()==ch;})) continue;
+                    if (!other.make && !other.send) return false; // earlier ordinary pair
+                    if (other.make && peer->multi(j,tick)) {
+                        if (!pending()) return true;
+                        break;
+                    }
+                }
+            }
+            return false;
+        }
+
         // Outer registration is reserved. A peer has its own arbiter, and
         // only this lane can mutate either frame. No offer is buffered.
         std::shared_ptr<Wait> pair(const Arm& arm,const typename Channel::Subscription& sub,Result& out) {
@@ -397,6 +497,15 @@ public:
                 const auto i=(g.cursor+k)%n;
                 if (f.disabled[i]) continue;
                 const auto& a=g.arms[i];
+                if (a.make && a.sources.front()->domain()) {
+                    const auto gate=gates[i];
+                    if (gate.kind==ReadyDeadlineKind::future) {
+                        if (!wake_at_ || gate.tick<*wake_at_) wake_at_=gate.tick;
+                    } else if (multi(i,tick)) return true;
+                    continue;
+                }
+                if (a.send && a.sources.front()->domain() &&
+                    notify_groups(a.sources.front().get(),tick)) return true;
                 Result out{a.key,i,g.version};
                 std::shared_ptr<Wait> peer;
                 typename Channel::NotificationBatch batch;
@@ -595,8 +704,9 @@ private:
 private:
     void replace(Arm next) {
         for (const auto& ch:next.sources) {
+            if (next.make && bool(ch->domain())!=bool(next.sources.front()->domain()))
+                throw std::invalid_argument("mixed buffered and unbuffered compound group");
             if (!ch->domain()) continue;
-            if (next.make) throw std::invalid_argument("unbuffered compound group");
             if (ch->domain()!=lane_.get()) throw std::invalid_argument("foreign rendezvous lane");
         }
         auto arms=generation_->arms;

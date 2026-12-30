@@ -3,7 +3,7 @@
 From the LLVM checkout, use Node 22+, LLVM 19 llc, and a C++20 compiler.
 The frontend checkout needs the structured lowerLiveSelectV1 export in
 atto-source.js #1391. The fixture checkout needs the 27-case typed-v1
-manifest in atto-platform-conformance #2461. The JS checkout supplies 10 shared rendezvous cases and 16
+manifest in atto-platform-conformance #2461. The JS checkout supplies 15 shared rendezvous cases and 16
 additional handle and width regressions, including the highest legal ordinal.
 The native emitter passes an immutable array of slot numbers to the runtime.
 Only actual endpoints and notification buffers are retained at admission.
@@ -61,8 +61,10 @@ return value;
 ```
 
 An immediate writech needs an already waiting reader. Otherwise it reports
-E_LIVE_WRITE_WOULD_BLOCK. Compound groups require buffered endpoints.
-The JavaScript emitter runs the same single-endpoint handoffs. Native
+E_LIVE_WRITE_WOULD_BLOCK. Groups may use all buffered or all unbuffered inputs. Each selected
+unbuffered input needs a distinct pending sender. The matcher may reassign
+a flexible sender to satisfy a quorum. No partial match consumes a value.
+The JavaScript emitter runs the same handoffs. Native
 hosts share a Plan::Lane across participating plans and construct the
 channel with that lane. Raw queue probes never accept a handoff.
 

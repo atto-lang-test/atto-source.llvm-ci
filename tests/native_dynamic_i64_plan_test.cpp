@@ -640,7 +640,101 @@ static void rendezvous() {
     }
     std::cout<<"RENDEZVOUS_PASS close_races=128\n";
 }
+static void multi_rendezvous() {
+    using P=oreslang::runtime::NativeDynamicI64ReadPlan<1,5,4,4>;
+    auto lane=std::make_shared<P::Lane>();
+    for (unsigned mask=0;mask<512;++mask) for (unsigned q=1;q<=3;++q) {
+        std::array<std::shared_ptr<P::Channel>,3> cs;
+        for (auto& c:cs) c=std::make_shared<P::Channel>(lane);
+        std::array<P,3> plans{P(lane),P(lane),P(lane)};
+        std::array<P::Handle,3> writers;
+        for (unsigned i=0;i<3;++i) {
+            for (unsigned j=0;j<3;++j) if (mask&(1u<<(3*i+j)))
+                plans[i].put_write(j,cs[j],3*i+j);
+            writers[i]=plans[i].select_live();
+        }
+        auto possible=[&](auto&& self,unsigned j,unsigned left,unsigned used)->bool {
+            if (!left) return true;
+            if (j==3) return false;
+            for (unsigned i=0;i<3;++i) if (!(used&(1u<<i)) && (mask&(1u<<(3*i+j))) &&
+                self(self,j+1,left-1,used|(1u<<i))) return true;
+            return self(self,j+1,left,used);
+        };
+        P p(lane);
+        p.put_combination(1,cs,q);
+        auto w=p.select();
+        need(bool(w->result())==possible(possible,0,q,0));
+        unsigned used=0;
+        if (auto& r=w->result()) {
+            need(r->count==q);
+            for (unsigned k=0;k<q;++k) {
+                auto [j,v]=r->parts[k];
+                need(v>=0 && v<9 && unsigned(v)%3==j && (mask&(1u<<v)));
+                need(!k || r->parts[k-1].index<j);
+                need(!(used&(1u<<(v/3))));
+                used|=1u<<(v/3);
+            }
+        } else need(w->cancel());
+        for (unsigned i=0;i<3;++i) {
+            need(writers[i]->cancel()==!(used&(1u<<i)));
+            if (used&(1u<<i)) need(writers[i]->result()->write==P::Channel::WriteStatus::Written);
+        }
+        for (auto& c:cs) need(!c->pending_readers() && !c->pending_writers() && !c->size());
+    }
+    auto a=std::make_shared<P::Channel>(lane),b=std::make_shared<P::Channel>(lane);
+    P read(lane),left(lane),right(lane);
+    read.put_combination(1,std::array{a,b},2);
+    auto w=read.select_live();
+    unsigned wakes=0;
+    need(w->park([&]() noexcept { ++wakes; }));
+    left.put_write(1,a,1); left.put_write(2,b,2);
+    auto x=left.select();
+    need(w->pending() && x->pending() && !wakes);
+    auto y=right.select_live();
+    right.put_write(3,a,40);
+    need(wakes==1 && w->result()->parts[0].value==40 && w->result()->parts[1].value==2);
+    need(x->result()->key==2 && y->result()->key==3);
+    for (int round=0;round<64;++round) {
+        auto u=std::make_shared<P::Channel>(lane),v=std::make_shared<P::Channel>(lane);
+        P receivers(lane),one(lane),two(lane);
+        receivers.put_combination(1,std::array{u,v},2);
+        one.put_write(2,u,40);
+        two.put_write(3,v,2);
+        auto r=receivers.select(), s=one.select();
+        std::barrier gate(2);
+        std::thread closer([&]{ gate.arrive_and_wait(); v->close(); });
+        gate.arrive_and_wait();
+        auto t=two.select();
+        closer.join();
+        if (t->pending()) t->pump();
+        if (r->pending()) r->pump();
+        if (r->result()) {
+            need(r->result()->count==2 && s->result() && t->result());
+            need(s->result()->write==P::Channel::WriteStatus::Written &&
+                 t->result()->write==P::Channel::WriteStatus::Written);
+        } else {
+            need(r->exhausted() && t->result() && t->result()->write==P::Channel::WriteStatus::Closed);
+            need(s->pending() && s->cancel());
+        }
+        need(!u->pending_writers() && !v->pending_writers() && !u->pending_readers() && !v->pending_readers());
+    }
+    std::vector<std::shared_ptr<P::Channel>> sources;
+    std::vector<std::unique_ptr<P>> owners;
+    std::vector<P::Handle> senders;
+    for (int i=0;i<64;++i) {
+        sources.push_back(std::make_shared<P::Channel>(lane));
+        owners.push_back(std::make_unique<P>(lane));
+        owners.back()->put_write(3,sources.back(),i);
+        senders.push_back(owners.back()->select());
+    }
+    read.put_group(1,sources,64);
+    auto wide=read.select();
+    need(wide->result() && wide->result()->count==64);
+    for (int i=0;i<64;++i) need(senders[i]->result() && wide->result()->parts[i].value==i);
+    std::cout<<"MULTI_RENDEZVOUS_PASS graphs=1536\n";
+}
 int main() {
+    multi_rendezvous();
     rendezvous();
     scheduler_parking();
     variable_groups();
