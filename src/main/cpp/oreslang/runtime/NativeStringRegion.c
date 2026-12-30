@@ -42,6 +42,10 @@ typedef struct {
     _Atomic int failed;
 } Region;
 static _Thread_local Region region;
+struct OresDetachedStringRegion {
+    String* strings;
+    size_t count, capacity, bytes;
+};
 
 static int64_t milliseconds(void) {
     struct timespec now;
@@ -505,6 +509,48 @@ void ores_string_panic_flush(void) {
     if (!r->active) return;
     finish_lanes(r);
 }
+OresDetachedStringRegion* ores_string_region_detach(size_t max_bytes, size_t max_handles) {
+    Region* r = &region;
+    if (!r->active || r->mask || atomic_load(&r->failed)
+            || r->count > max_handles || r->bytes > max_bytes) return NULL;
+    OresDetachedStringRegion* detached = malloc(sizeof *detached);
+    if (!detached) return NULL;
+    // Literal and substring spans may refer to the previous native stack.
+    // Own borrowed spans before that stack retires, preserving handle indices.
+    for (size_t i = 0; i < r->count; ++i) {
+        String* value = &r->strings[i];
+        if (value->owned) continue;
+        if (!value->size) { value->data = ""; continue; }
+        char* owned = malloc(value->size);
+        if (!owned) { free(detached); return NULL; }
+        memcpy(owned, value->data, value->size);
+        value->data = owned;
+        value->owned = owned;
+    }
+    *detached = (OresDetachedStringRegion){r->strings, r->count, r->capacity, r->bytes};
+    r->strings = NULL;
+    r->count = r->capacity = r->bytes = 0;
+    r->active = 0;
+    return detached;
+}
+int ores_string_region_attach(OresDetachedStringRegion** detached) {
+    if (!detached || !*detached || region.active || ores_string_region_begin(0)) return 0;
+    OresDetachedStringRegion* value = *detached;
+    region.strings = value->strings;
+    region.count = value->count;
+    region.capacity = value->capacity;
+    region.bytes = value->bytes;
+    free(value);
+    *detached = NULL;
+    return 1;
+}
+void ores_string_region_detached_destroy(OresDetachedStringRegion* detached) {
+    if (!detached) return;
+    for (size_t i = 0; i < detached->count; ++i) free(detached->strings[i].owned);
+    free(detached->strings);
+    free(detached);
+}
+
 int64_t ores_string_region_end(void) {
     Region *r = &region;
     if (!r->active) return 1;

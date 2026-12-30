@@ -25,6 +25,13 @@ struct HttpActorTurn {
     bool accepts_response = false;
     bool unary = false;
     oreslang::runtime::NativeHttpTextResponse response{};
+    bool can_suspend = false, resuming = false;
+    OresNativeWakeTicket wake{};
+    OresNativeRetainedDataTicket retained{};
+    std::array<std::int64_t, 32> locals{};
+    std::uint32_t initialized = 0;
+    std::uint64_t delay_ns = 0;
+    std::int64_t resume_pc = 0;
 };
 
 thread_local HttpActorTurn* current_turn;
@@ -36,10 +43,17 @@ struct HttpActorTurnScope {
 
 HttpActorTurn* authenticated_turn() noexcept {
     auto* turn = current_turn;
-    std::uint64_t sequence = 0;
-    if (!turn || !ores_native_actor_scheduler_current_data_mail_sequence(
-            turn->scheduler, turn->token.actor, &sequence) || sequence != turn->sequence)
-        return nullptr;
+    if (!turn) return nullptr;
+    if (turn->resuming) {
+        if (!ores_native_actor_scheduler_is_current_wake(turn->scheduler, turn->wake)
+                || !ores_native_actor_scheduler_is_current_retained_data(turn->scheduler, turn->retained))
+            return nullptr;
+    } else {
+        std::uint64_t sequence = 0;
+        if (!ores_native_actor_scheduler_current_data_mail_sequence(
+                turn->scheduler, turn->token.actor, &sequence) || sequence != turn->sequence)
+            return nullptr;
+    }
     return turn;
 }
 
@@ -61,15 +75,54 @@ bool valid_header_value(std::string_view value) noexcept {
 }
 } // namespace
 
+static oreslang::runtime::NativeHttpActorResult finish_active(
+        HttpActorTurn& active, bool invoked, std::int64_t result, bool owns_region,
+        oreslang::runtime::NativeHttpResponseHeaders& headers, std::int64_t* out,
+        oreslang::runtime::NativeHttpTextResponse* response,
+        std::unique_ptr<oreslang::runtime::NativeHttpSuspension>* pending) {
+    using oreslang::runtime::NativeHttpActorResult;
+    using oreslang::runtime::NativeHttpSuspension;
+    if (active.resume_pc && invoked && active.claimed && !active.invalid_body_text
+            && !active.response.status && !result && owns_region && pending) {
+        auto suspended = std::unique_ptr<NativeHttpSuspension>(new (std::nothrow) NativeHttpSuspension);
+        if (suspended) {
+            suspended->strings = ores_string_region_detach(65536, 128);
+            if (suspended->strings) {
+                suspended->token = active.token;
+                suspended->request = active.request;
+                suspended->headers = std::move(active.headers);
+                suspended->header_bytes = active.header_bytes;
+                suspended->body_consumed = active.body_consumed;
+                suspended->unary = active.unary;
+                suspended->locals = active.locals;
+                suspended->initialized = active.initialized;
+                suspended->delay_ns = active.delay_ns;
+                suspended->resume_pc = active.resume_pc;
+                *pending = std::move(suspended);
+                *out = 0;
+                return NativeHttpActorResult::suspended;
+            }
+        }
+    }
+    if (owns_region && ores_string_region_end()) invoked = false;
+    if (active.invalid_body_text) return NativeHttpActorResult::invalid_body_text;
+    if (!invoked || !active.claimed || active.resume_pc || (active.unary && !active.response.status))
+        return NativeHttpActorResult::rejected;
+    headers = std::move(active.headers);
+    if (response) *response = std::move(active.response);
+    *out = result;
+    return NativeHttpActorResult::completed;
+}
+
 oreslang::runtime::NativeHttpActorResult oreslang::runtime::invoke_native_http_actor(
         OresNativeActorScheduler* scheduler, NativeHttpExchange& exchange,
         NativeHttpExchange::Token token, OresNativeActorLogicalFramesV1* frames,
         OresActorI64Heap* heap, OresActorTurn turn, OresSourceActorMessage receive,
         NativeHttpRequestView request,
         NativeHttpResponseHeaders& headers, std::int64_t* out, NativeHttpTextResponse* response,
-        bool unary) {
+        bool unary, std::unique_ptr<NativeHttpSuspension>* pending) {
     std::uint64_t sequence = 0;
-    if (!out || (unary && !response) || current_turn || request.method.empty() || request.target.empty() ||
+    if (!out || (unary && !response) || (pending && *pending) || current_turn || request.method.empty() || request.target.empty() ||
             request.method.size() > ORES_SOURCE_ACTOR_STRING_MAX_BYTES ||
             request.target.size() > ORES_SOURCE_ACTOR_STRING_MAX_BYTES ||
             request.body.size() > ORES_SOURCE_ACTOR_STRING_MAX_BYTES ||
@@ -88,17 +141,55 @@ oreslang::runtime::NativeHttpActorResult oreslang::runtime::invoke_native_http_a
         std::string_view(ticket.data(), static_cast<std::size_t>(end - ticket.data())), request};
     active.accepts_response = response != nullptr;
     active.unary = unary;
+    active.can_suspend = pending != nullptr;
     const HttpActorTurnScope scope(active);
     std::int64_t result = 0;
-    const bool invoked = oreslang_source_actor_frame_invoke_string(scheduler, token.actor, frames,
-        heap, turn, receive, active.ticket.data(), active.ticket.size(), &result);
-    if (active.invalid_body_text) return NativeHttpActorResult::invalid_body_text;
-    if (!invoked || !active.claimed || (unary && !active.response.status))
+    if (!pending) {
+        const bool invoked = oreslang_source_actor_frame_invoke_string(scheduler, token.actor, frames,
+            heap, turn, receive, active.ticket.data(), active.ticket.size(), &result);
+        return finish_active(active, invoked, result, false, headers, out, response, pending);
+    }
+    if (ores_string_region_begin(0)) return NativeHttpActorResult::rejected;
+    const auto handle = ores_string_literal(active.ticket.data(), active.ticket.size());
+    const bool invoked = handle && oreslang_source_actor_frame_invoke_string_handle(
+        scheduler, token.actor, frames, heap, turn, receive, handle, &result);
+    return finish_active(active, invoked, result, true, headers, out, response, pending);
+}
+
+oreslang::runtime::NativeHttpActorResult oreslang::runtime::resume_native_http_actor(
+        OresNativeActorScheduler* scheduler, NativeHttpExchange& exchange,
+        OresNativeWakeTicket wake, OresNativeRetainedDataTicket retained,
+        OresNativeActorLogicalFramesV1* frames, OresActorI64Heap* heap,
+        OresActorTurn turn, OresSourceActorMessage resume,
+        std::unique_ptr<NativeHttpSuspension>& pending,
+        NativeHttpResponseHeaders& headers, std::int64_t* out,
+        NativeHttpTextResponse* response) {
+    if (!pending || !resume || !out || !response || current_turn
+            || pending->token.actor.scheduler_domain != retained.actor.scheduler_domain
+            || pending->token.actor.actor_slot != retained.actor.actor_slot
+            || pending->token.actor.generation != retained.actor.generation
+            || !ores_native_actor_scheduler_is_current_wake(scheduler, wake)
+            || !ores_native_actor_scheduler_is_current_retained_data(scheduler, retained)
+            || !ores_string_region_attach(&pending->strings))
         return NativeHttpActorResult::rejected;
-    headers = std::move(active.headers);
-    if (response) *response = std::move(active.response);
-    *out = result;
-    return NativeHttpActorResult::completed;
+    const auto pc = pending->resume_pc;
+    HttpActorTurn active{scheduler, exchange, pending->token, 0, {}, pending->request};
+    active.resuming = active.can_suspend = active.accepts_response = active.claimed = true;
+    active.wake = wake;
+    active.retained = retained;
+    active.body_consumed = pending->body_consumed;
+    active.unary = pending->unary;
+    active.headers = std::move(pending->headers);
+    active.header_bytes = pending->header_bytes;
+    active.locals = pending->locals;
+    active.initialized = pending->initialized;
+    const HttpActorTurnScope scope(active);
+    std::int64_t result = 0;
+    const bool invoked = oreslang_source_actor_frame_invoke_http_resume(
+        scheduler, active.token.actor, wake, retained, frames, heap, turn, resume, pc, &result);
+    const auto outcome = finish_active(active, invoked, result, true, headers, out, response, &pending);
+    if (outcome != NativeHttpActorResult::suspended) pending.reset();
+    return outcome;
 }
 
 static int claim_request(HttpActorTurn* turn, std::int64_t* method,
@@ -137,7 +228,7 @@ extern "C" int oreslang_source_actor_frame_http_claim_unary(
 
 extern "C" int oreslang_source_actor_frame_http_body_text(std::int64_t* out) noexcept {
     auto* turn = authenticated_turn();
-    if (!turn || !turn->claimed || !out || turn->body_consumed || turn->response.status) return 0;
+    if (!turn || !turn->claimed || !out || turn->body_consumed || turn->response.status || turn->resume_pc) return 0;
     turn->body_consumed = true;
     const auto body = turn->request.body;
     if (!ores_source_actor_string_valid_utf8(body.data(), body.size())) {
@@ -155,7 +246,7 @@ extern "C" int oreslang_source_actor_frame_http_body_text(std::int64_t* out) noe
 extern "C" int oreslang_source_actor_frame_http_set_header(
         std::int64_t name, std::int64_t value) noexcept {
     auto* turn = authenticated_turn();
-    if (!turn || turn->unary || !turn->claimed || turn->response.status) return 0;
+    if (!turn || turn->unary || !turn->claimed || turn->response.status || turn->resume_pc) return 0;
 
     const char* name_bytes = nullptr;
     const char* value_bytes = nullptr;
@@ -194,7 +285,7 @@ extern "C" int oreslang_source_actor_frame_http_set_header(
 
 static int stage_response(HttpActorTurn* turn, std::int64_t status,
                           std::int64_t content_type, std::int64_t body) noexcept {
-    if (!turn->claimed || !turn->accepts_response || turn->response.status ||
+    if (!turn->claimed || !turn->accepts_response || turn->response.status || turn->resume_pc ||
             status < 200 || status > 599)
         return 0;
     const char* type_data = nullptr;
@@ -232,5 +323,34 @@ extern "C" int oreslang_source_actor_frame_http_end_after_response() noexcept {
     if (!turn || turn->unary || !turn->claimed || !turn->response.status || turn->response.end_actor_after_response)
         return 0;
     turn->response.end_actor_after_response = true;
+    return 1;
+}
+
+extern "C" int oreslang_source_actor_frame_http_store_local(
+        std::uint64_t index, std::int64_t value) noexcept {
+    auto* turn = authenticated_turn();
+    if (!turn || !turn->can_suspend || turn->resume_pc || index >= turn->locals.size()) return 0;
+    turn->locals[index] = value;
+    turn->initialized |= (1u << index);
+    return 1;
+}
+
+extern "C" int oreslang_source_actor_frame_http_load_local(
+        std::uint64_t index, std::int64_t* out) noexcept {
+    auto* turn = authenticated_turn();
+    if (!turn || !turn->resuming || !out || turn->resume_pc || index >= turn->locals.size()
+            || !(turn->initialized & (1u << index))) return 0;
+    *out = turn->locals[index];
+    return 1;
+}
+
+extern "C" int oreslang_source_actor_frame_http_suspend_timer(
+        std::uint64_t delay_ns, std::int64_t resume_pc) noexcept {
+    auto* turn = authenticated_turn();
+    if (!turn || !turn->can_suspend || !turn->claimed || turn->response.status
+            || turn->resume_pc || resume_pc <= 0 || resume_pc > INT32_MAX
+            || delay_ns > 30000000000ull) return 0;
+    turn->delay_ns = delay_ns;
+    turn->resume_pc = resume_pc;
     return 1;
 }

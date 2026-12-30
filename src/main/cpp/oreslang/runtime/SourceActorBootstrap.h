@@ -35,6 +35,13 @@ int oreslang_source_actor_frame_invoke_string_handle(
     OresNativeActorLogicalFramesV1* frames, OresActorI64Heap* heap,
     OresActorTurn heap_turn, OresSourceActorMessage receive,
     int64_t region_handle, int64_t* out);
+/* Resume a validated compiler segment on its retained DATA receipt and WAKE. */
+int oreslang_source_actor_frame_invoke_http_resume(
+    OresNativeActorScheduler* scheduler, OresNativeActorRef actor,
+    OresNativeWakeTicket wake, OresNativeRetainedDataTicket retained,
+    OresNativeActorLogicalFramesV1* frames, OresActorI64Heap* heap,
+    OresActorTurn turn, OresSourceActorMessage resume, int64_t pc, int64_t* out);
+
 /* Generated callbacks for the capture-free, actor-owned Task<int> profile.
  * A producer reports checked arithmetic failure with 0 and no result. */
 typedef int (*OresSourceActorTaskBody)(int64_t* result);

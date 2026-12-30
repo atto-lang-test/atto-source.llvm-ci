@@ -1,7 +1,10 @@
 #pragma once
 #include "oreslang/runtime/NativeHttpExchange.hpp"
 #include "oreslang/runtime/SourceActorStringIngress.h"
+#include <array>
+#include <memory>
 #include <string>
+#include "oreslang/runtime/NativeStringRegionInternal.h"
 #include <string_view>
 #include <utility>
 #include <vector>
@@ -23,7 +26,26 @@ struct NativeHttpRequestView {
     std::string_view body;
 };
 
-enum class NativeHttpActorResult { rejected, invalid_body_text, completed };
+enum class NativeHttpActorResult { rejected, invalid_body_text, completed, suspended };
+
+struct NativeHttpSuspension {
+    NativeHttpExchange::Token token{};
+    NativeHttpRequestView request{};
+    NativeHttpResponseHeaders headers;
+    std::size_t header_bytes = 0;
+    bool body_consumed = false;
+    bool unary = false;
+    std::array<std::int64_t, 32> locals{};
+    std::uint32_t initialized = 0;
+    std::uint64_t delay_ns = 0;
+    std::int64_t resume_pc = 0;
+    OresDetachedStringRegion* strings = nullptr;
+
+    ~NativeHttpSuspension() { ores_string_region_detached_destroy(strings); }
+    NativeHttpSuspension() = default;
+    NativeHttpSuspension(const NativeHttpSuspension&) = delete;
+    NativeHttpSuspension& operator=(const NativeHttpSuspension&) = delete;
+};
 
 // The adapter owns the complete request bytes until completion is reclaimed.
 // The String handles live only in the DATA callback. A body read decodes the
@@ -34,7 +56,17 @@ NativeHttpActorResult invoke_native_http_actor(
     OresActorI64Heap* heap, OresActorTurn turn, OresSourceActorMessage receive,
     NativeHttpRequestView request,
     NativeHttpResponseHeaders& headers, std::int64_t* out,
-    NativeHttpTextResponse* response = nullptr, bool unary = false);
+    NativeHttpTextResponse* response = nullptr, bool unary = false,
+    std::unique_ptr<NativeHttpSuspension>* pending = nullptr);
+
+NativeHttpActorResult resume_native_http_actor(
+    OresNativeActorScheduler* scheduler, NativeHttpExchange& exchange,
+    OresNativeWakeTicket wake, OresNativeRetainedDataTicket retained,
+    OresNativeActorLogicalFramesV1* frames, OresActorI64Heap* heap,
+    OresActorTurn turn, OresSourceActorMessage resume,
+    std::unique_ptr<NativeHttpSuspension>& pending,
+    NativeHttpResponseHeaders& headers, std::int64_t* out,
+    NativeHttpTextResponse* response);
 
 } // namespace oreslang::runtime
 
@@ -58,3 +90,12 @@ extern "C" int oreslang_source_actor_frame_http_respond(
 // Compiler-owned terminal action recorded under the same authenticated DATA
 // claim; the transport may execute it only on the matching response WAKE.
 extern "C" int oreslang_source_actor_frame_http_end_after_response() noexcept;
+
+// Compiler-lowered live locals and positive static continuation PC. No source
+// program can access another receive's frame or suspend after staging a response.
+extern "C" int oreslang_source_actor_frame_http_store_local(
+    std::uint64_t index, std::int64_t value) noexcept;
+extern "C" int oreslang_source_actor_frame_http_load_local(
+    std::uint64_t index, std::int64_t* out) noexcept;
+extern "C" int oreslang_source_actor_frame_http_suspend_timer(
+    std::uint64_t delay_ns, std::int64_t resume_pc) noexcept;
