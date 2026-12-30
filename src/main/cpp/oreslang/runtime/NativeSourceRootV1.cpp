@@ -1741,7 +1741,7 @@ void arm_pipe_actor(OresSourceRootContextV1 &context, LocalActor &actor) {
         arm_local_pending_locked(context, actor.pipe_pending, ticket);
 }
 void finish_pipe_actor(OresSourceRootContextV1 &context, LocalActor &actor, Request &request,
-                       bool success, bool cancelled) {
+                       bool success, bool cancelled, bool ordinary_throw) {
     if (actor.pipe_retained.execution_id) {
         require(ores_native_actor_scheduler_complete_retained_data(context.scheduler, actor.pipe_retained));
         actor.pipe_retained = {};
@@ -1763,7 +1763,7 @@ void finish_pipe_actor(OresSourceRootContextV1 &context, LocalActor &actor, Requ
     const auto mail_id = request.id;
     context.requests.erase(mail_id);
     auto &graph = context.pipe_graphs.at(actor.graph);
-    if (!success && !cancelled && !actor.pipe_cancelled && actor.under_workers) {
+    if (!success && !ordinary_throw && !cancelled && !actor.pipe_cancelled && actor.under_workers) {
         mark_worker_panic_locked(actor, static_cast<uint64_t>(mail_id));
         actor.stop_requested = true;
     }
@@ -1809,17 +1809,21 @@ void actor_receive_pipe(OresSourceRootContextV1 &context, LocalActor &actor, Req
         arm_pipe_actor(context, actor);
         return;
     }
-    bool success = status == ORES_SOURCE_ROOT_COMPLETED && actor.pipe_pending.kind == PendingKind::none;
+    bool healthy = actor.pipe_pending.kind == PendingKind::none;
     if (actor.scratch_arrays && descriptor.scratch_end(&invocation) != ORES_SOURCE_OP_OK)
-        success = false;
+        healthy = false;
     if (actor.scratch_strings && !ores_string_region_scratch_end())
-        success = false;
+        healthy = false;
     if (actor.scratch_records && !ores_record_region_scratch_end())
-        success = false;
+        healthy = false;
+    const bool success = healthy && status == ORES_SOURCE_ROOT_COMPLETED;
+    // A source throw on a pipe stage is handled as a checked graph
+    // failure. Explicit panic or an unhealthy teardown is terminal.
+    const bool ordinary_throw = healthy && status == ORES_SOURCE_ROOT_THROWN;
     actor.scratch_arrays = actor.scratch_strings = actor.scratch_records = false;
     active_actor = nullptr;
     actor_detach(actor);
-    finish_pipe_actor(context, actor, request, success, cancelled);
+    finish_pipe_actor(context, actor, request, success, cancelled, ordinary_throw);
 }
 void actor_pipe_wake(OresSourceRootContextV1 &context, size_t slot, OresNativeWakeTicket ticket, OresNativeWakeOutcome outcome) {
     LocalActor *actor = nullptr;
@@ -4255,12 +4259,17 @@ extern "C" int32_t ores_source_cli_task_result_v2(const OresSourceValueAccessV2 
         return ORES_SOURCE_OP_DENIED;
     std::lock_guard<std::mutex> guard(context->mailbox_mutex);
     const auto found = context->tasks.find(pending->future);
-    if (found == context->tasks.end() || !found->second->completed || !found->second->result_layout || found->second->owner_task != caller_id)
+    if (found == context->tasks.end() || !found->second->completed || found->second->owner_task != caller_id)
         return ORES_SOURCE_OP_DENIED;
     const auto &task = *found->second;
     int32_t status = ORES_SOURCE_OP_OK;
-    if (task.result_v2) {
+    if (task.result_layout && task.result_v2) {
         if (!ores::source_transfer::thaw(*task.result_layout, access, *task.result_v2, *out))
+            return ORES_SOURCE_OP_DENIED;
+    } else if (!task.result_layout && task.result) {
+        // The recursive-provider caller can join an authenticated flat task
+        // in the same source graph, just as mixed selection already can.
+        if (!materialize(*task.result, *out))
             return ORES_SOURCE_OP_DENIED;
     } else if (task.error && publish_failure(*task.error, *error))
         status = ORES_SOURCE_OP_ERROR;

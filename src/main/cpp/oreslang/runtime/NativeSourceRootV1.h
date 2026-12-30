@@ -8,7 +8,10 @@ extern "C" {
  * continuation ticket is exposed to guest values. All values are checked
  * context-owned capability handles or checked invocation String handles. */
 typedef struct OresSourceRootContextV1 OresSourceRootContextV1;
-enum { ORES_SOURCE_ROOT_FAILED = 0, ORES_SOURCE_ROOT_SUSPENDED = 1, ORES_SOURCE_ROOT_COMPLETED = 2 };
+/* THROWN is a stage callback's graph-handled source exception, distinct
+ * from panic/fatal failure. Root/task callbacks retain their existing ABI. */
+enum { ORES_SOURCE_ROOT_FAILED = 0, ORES_SOURCE_ROOT_SUSPENDED = 1,
+       ORES_SOURCE_ROOT_COMPLETED = 2, ORES_SOURCE_ROOT_THROWN = 3 };
 enum { ORES_SOURCE_OP_DENIED = 0, ORES_SOURCE_OP_OK = 1, ORES_SOURCE_OP_ERROR = 2 };
 enum { ORES_SOURCE_AWAIT_DENIED = 0, ORES_SOURCE_AWAIT_READY = 1, ORES_SOURCE_AWAIT_PARKED = 2 };
 enum { ORES_SOURCE_LINE_EOF = 0, ORES_SOURCE_LINE_VALUE = 1, ORES_SOURCE_LINE_ERROR = 2 };
