@@ -126,7 +126,9 @@ def main():
     parser = argparse.ArgumentParser(
         description="LLVM AOT source server-profile replay adapter"
     )
-    parser.add_argument("--check", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--check", action="store_true")
+    modes.add_argument("--build-only", action="store_true", help="publish exact native executable path without running it")
     parser.add_argument("--platform", default="server", choices=["server", "cli"])
     parser.add_argument("--allow-net", choices=["127.0.0.1:0"])
     parser.add_argument("--allow-read", action="append", default=[])
@@ -248,6 +250,9 @@ def main():
                 )
                 receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
             print(f"ATTO_LLVM_NATIVE_BUILD_RECEIPT {receipt_path}", file=sys.stderr)
+    if args.build_only:
+        print(binary)
+        return
     command = [str(binary)]
     if profile == "http":
         # The linked runtime provides the physical scheduler capacity. The
