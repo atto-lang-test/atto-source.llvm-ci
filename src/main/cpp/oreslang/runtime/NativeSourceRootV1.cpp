@@ -3171,10 +3171,16 @@ extern "C" int32_t ores_source_cli_sleep_result(OresSourceErrorV1 *error) {
     return net_void_result(PendingKind::sleep, error);
 }
 extern "C" int32_t ores_source_cli_take_operation_failure(OresSourceErrorV1 *out) {
-    const auto caller = io_caller();
-    if (!caller || !out)
+    int64_t caller_id = 0;
+    Pending *pending = nullptr;
+    auto *context = request_caller(caller_id, pending);
+    if (!context || !out)
         return -1;
-    auto &failure = caller.task ? active_task->operation_failure : caller.root->terminal_failure;
+    // A stage may trap an ordinary source exception, but cannot access
+    // its root or task's operation-failure sidecar.
+    if (caller_id < 0)
+        return 0;
+    auto &failure = caller_id ? active_task->operation_failure : context->terminal_failure;
     if (!failure)
         return 0;
     if (!publish_failure(*failure, *out))
