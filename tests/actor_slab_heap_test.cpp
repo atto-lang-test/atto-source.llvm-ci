@@ -515,12 +515,22 @@ static void width_preflight() {
         ActorSlabHeap rejected(config(64 * 1024, 64 * 1024, capacity));
         REQUIRE(!rejected.ok());
     }
-    auto c = config(64 * 1024, 4096);
+    // Logical 4 KiB slab pages may share a larger physical OS page. A
+    // hosted mapping must reject a budget below the physical commit unit.
+    const long os_page = ::sysconf(_SC_PAGESIZE);
+    REQUIRE(os_page > 0);
+    const auto minimum_commit = std::max(ActorSlabHeap::kPageBytes,
+                                         static_cast<std::size_t>(os_page));
+    const auto reserve = std::max<std::size_t>(64 * 1024, minimum_commit);
+    ActorSlabHeap below_page(config(reserve, minimum_commit - 1));
+    REQUIRE(!below_page.ok());
+
+    auto c = config(reserve, minimum_commit);
     c.commit_granule = std::numeric_limits<std::size_t>::max();
     ActorSlabHeap heap(c);
     REQUIRE(heap.ok());
     REQUIRE(heap.allocate(16));
-    REQUIRE(heap.stats().committed_bytes == 4096);
+    REQUIRE(heap.stats().committed_bytes == minimum_commit);
     const auto before = heap.stats();
     REQUIRE(heap.allocate(64 * 1024).status == SlabStatus::OutOfMemory);
     REQUIRE(heap.stats().live_objects == before.live_objects);
