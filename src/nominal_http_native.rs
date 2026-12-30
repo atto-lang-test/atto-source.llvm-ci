@@ -12,6 +12,8 @@ pub(super) struct HttpImports<T> {
     operations: BTreeMap<HttpOp, Binding<T>>,
     pub(super) root_storage: T,
     pub(super) root_set_exit_code: T,
+    pub(super) root_parent_storage: T,
+    pub(super) serve: T,
     pub(super) request_begin: T,
     pub(super) request_end: T,
     pub(super) accept: T,
@@ -98,7 +100,8 @@ fn operation_spec(op: HttpOp) -> Option<(&'static str, usize, bool)> {
         WriteText => ("ores_source_http_exchange_write_text", 2, true),
         Finish => ("ores_source_http_exchange_finish", 1, true),
         Abort => ("ores_source_http_exchange_abort", 1, false),
-        MailValue | Accept | Shutdown | Sleep | Cooperate => return None,
+        Shutdown => ("ores_source_http_server_shutdown_future", 2, true),
+        MailValue | Accept | Sleep | Cooperate => return None,
     })
 }
 impl HttpImports<FuncId> {
@@ -139,6 +142,8 @@ impl HttpImports<FuncId> {
             operations,
             root_storage: import("ores_source_http_root_storage", 4)?,
             root_set_exit_code: import("ores_source_http_root_set_exit_code", 1)?,
+            root_parent_storage: import("ores_source_http_root_parent_storage", 4)?,
+            serve: import("ores_source_http_server_serve", 6)?,
             request_begin: import("ores_source_http_root_request_begin", 1)?,
             request_end: import("ores_source_http_root_request_end", 1)?,
             accept: import("ores_source_http_server_accept", 2)?,
@@ -192,6 +197,8 @@ impl HttpImports<FuncId> {
                 .collect(),
             root_storage: reference(self.root_storage),
             root_set_exit_code: reference(self.root_set_exit_code),
+            root_parent_storage: reference(self.root_parent_storage),
+            serve: reference(self.serve),
             request_begin: reference(self.request_begin),
             request_end: reference(self.request_end),
             accept: reference(self.accept),

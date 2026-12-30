@@ -63,27 +63,112 @@ struct RootLayout {
     array_offset: Option<i32>,
 }
 impl RootLayout {
-    fn for_function(function: &Function, arrays: bool) -> Result<Self, String> {
-        let locals = i32::try_from(function.locals * 8).map_err(|e| e.to_string())?;
+    fn for_function(
+        function: &Function,
+        arrays: bool,
+        program: &Program,
+        graph: &FunctionGraph<'_>,
+    ) -> Result<(Self, BTreeMap<usize, i32>), String> {
+        let mut locals = i32::try_from(function.locals * 8).map_err(|e| e.to_string())?;
+        let mut inline_offsets = BTreeMap::new();
+        for index in graph.inline {
+            inline_offsets.insert(*index, locals);
+            locals = locals
+                .checked_add(
+                    i32::try_from(program.functions[*index].locals * 8)
+                        .map_err(|e| e.to_string())?,
+                )
+                .ok_or("E_HTTP_ROOT_INLINE_STORAGE")?;
+        }
         let array_offset = locals + 24;
-        Ok(Self {
-            bytes: i64::from(array_offset + if arrays { ARRAY_CONTEXT_BYTES } else { 0 }),
-            wait: locals,
-            scratch: locals + 8,
-            initialized: locals + 16,
-            array_offset: arrays.then_some(array_offset),
-        })
+        Ok((
+            Self {
+                bytes: i64::from(array_offset + if arrays { ARRAY_CONTEXT_BYTES } else { 0 }),
+                wait: locals,
+                scratch: locals + 8,
+                initialized: locals + 16,
+                array_offset: arrays.then_some(array_offset),
+            },
+            inline_offsets,
+        ))
     }
 }
 
-struct RootLower<'a, 'b> {
+fn begin_array_scratch(builder: &mut FunctionBuilder<'_>, context: Value, fail: Block) {
+    let active = builder
+        .ins()
+        .load(I64, MemFlagsData::new(), context, ARRAY_SCRATCH_ACTIVE);
+    zero_guard(builder, active, fail);
+    let count = builder
+        .ins()
+        .load(I64, MemFlagsData::new(), context, ARRAY_COUNT);
+    let opened = builder
+        .ins()
+        .load(I64, MemFlagsData::new(), context, REGION_COUNT);
+    builder
+        .ins()
+        .store(MemFlagsData::new(), count, context, ARRAY_MARK_COUNT);
+    builder
+        .ins()
+        .store(MemFlagsData::new(), opened, context, ARRAY_MARK_REGIONS);
+    let generation = builder
+        .ins()
+        .load(I64, MemFlagsData::new(), context, ARRAY_GENERATION);
+    let admitted =
+        builder
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedLessThan, generation, i64::from(i32::MAX));
+    guard(builder, admitted, fail);
+    let next = builder.ins().iadd_imm_s(generation, 1);
+    builder
+        .ins()
+        .store(MemFlagsData::new(), next, context, ARRAY_GENERATION);
+    let one = constant(builder, 1);
+    builder
+        .ins()
+        .store(MemFlagsData::new(), one, context, ARRAY_SCRATCH_ACTIVE);
+}
+fn end_array_scratch(
+    builder: &mut FunctionBuilder<'_>,
+    arrays: &ArrayImports<FuncRef>,
+    context: Value,
+) {
+    let active = builder
+        .ins()
+        .load(I64, MemFlagsData::new(), context, ARRAY_SCRATCH_ACTIVE);
+    let retire = builder.create_block();
+    let done = builder.create_block();
+    builder.ins().brif(active, retire, &[], done, &[]);
+    builder.switch_to_block(retire);
+    builder.seal_block(retire);
+    let count = builder
+        .ins()
+        .load(I64, MemFlagsData::new(), context, ARRAY_MARK_COUNT);
+    let opened = builder
+        .ins()
+        .load(I64, MemFlagsData::new(), context, ARRAY_MARK_REGIONS);
+    retire_arrays_to(builder, arrays, context, count, opened);
+    let zero = constant(builder, 0);
+    builder
+        .ins()
+        .store(MemFlagsData::new(), zero, context, ARRAY_SCRATCH_ACTIVE);
+    builder.ins().jump(done, &[]);
+    builder.switch_to_block(done);
+    builder.seal_block(done);
+}
+
+struct RootLower<'a, 'b, 'p> {
     lower: Lower<'a, 'b>,
     context: Value,
     storage: Value,
     layout: RootLayout,
     resumes: ResumeTable,
+    program: &'p Program,
+    inline_offsets: BTreeMap<usize, i32>,
+    inline_active: Vec<usize>,
+    lane_callback: bool,
 }
-impl RootLower<'_, '_> {
+impl RootLower<'_, '_, '_> {
     fn return_status(&mut self, status: i64) {
         let status = constant(self.lower.builder, status);
         self.lower.builder.ins().return_(&[status]);
@@ -124,54 +209,23 @@ impl RootLower<'_, '_> {
             self.layout.scratch,
         );
         if let Some(context) = self.lower.array_context {
-            let count =
-                self.lower
-                    .builder
-                    .ins()
-                    .load(I64, MemFlagsData::new(), context, ARRAY_COUNT);
-            let opened =
-                self.lower
-                    .builder
-                    .ins()
-                    .load(I64, MemFlagsData::new(), context, REGION_COUNT);
-            self.lower
-                .builder
-                .ins()
-                .store(MemFlagsData::new(), count, context, ARRAY_MARK_COUNT);
-            self.lower.builder.ins().store(
-                MemFlagsData::new(),
-                opened,
-                context,
-                ARRAY_MARK_REGIONS,
-            );
-            let previous =
-                self.lower
-                    .builder
-                    .ins()
-                    .load(I64, MemFlagsData::new(), context, ARRAY_GENERATION);
-            let admitted = self.lower.builder.ins().icmp_imm_s(
-                IntCC::UnsignedLessThan,
-                previous,
-                i64::from(i32::MAX),
-            );
-            guard(self.lower.builder, admitted, self.lower.fail);
-            let generation = self.lower.builder.ins().iadd_imm_s(previous, 1);
-            self.lower.builder.ins().store(
-                MemFlagsData::new(),
-                generation,
-                context,
-                ARRAY_GENERATION,
-            );
-            self.lower.builder.ins().store(
-                MemFlagsData::new(),
-                active,
-                context,
-                ARRAY_SCRATCH_ACTIVE,
-            );
+            begin_array_scratch(self.lower.builder, context, self.lower.fail);
         }
         Ok(())
     }
+    fn retire_lane_arrays(&mut self) {
+        if self.lane_callback {
+            if let (Some(context), Some(arrays)) =
+                (self.lower.array_context, &self.lower.imports.arrays)
+            {
+                end_array_scratch(self.lower.builder, arrays, context);
+            }
+        }
+    }
     fn end_scratch(&mut self) -> Result<(), String> {
+        if self.lane_callback {
+            return Ok(());
+        }
         let active = self.lower.builder.ins().load(
             I64,
             MemFlagsData::new(),
@@ -255,6 +309,7 @@ impl RootLower<'_, '_> {
             .brif(parked, park, &[], rejected, &[]);
         self.lower.builder.switch_to_block(park);
         self.lower.builder.seal_block(park);
+        self.retire_lane_arrays();
         self.return_status(ROOT_SUSPENDED);
         self.lower.builder.switch_to_block(rejected);
         self.lower.builder.seal_block(rejected);
@@ -399,6 +454,43 @@ impl RootLower<'_, '_> {
         self.lower.http_status(status);
         Ok(())
     }
+    fn inline_output(&mut self, index: usize, args: &[Guest]) -> Result<(), String> {
+        if self.lane_callback {
+            return Err("E_HTTP_SERVE_INLINE_OUTPUT_OWNERSHIP".into());
+        }
+        if self.inline_active.contains(&index) {
+            return Err("E_HTTP_ROOT_INLINE_RECURSION".into());
+        }
+        let function = &self.program.functions[index];
+        if function.result != Ty::Void
+            || function.parameters != args.len()
+            || !matches!(function.body.last(), Some(Instruction::Return(None)))
+        {
+            return Err("E_HTTP_ROOT_INLINE_OUTPUT_PROFILE".into());
+        }
+        let offset = *self
+            .inline_offsets
+            .get(&index)
+            .ok_or("E_HTTP_ROOT_INLINE_STORAGE")?;
+        let values = args
+            .iter()
+            .map(|value| self.lower.expression(value))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.inline_active.push(index);
+        let caller = std::mem::replace(
+            &mut self.lower.locals,
+            LocalStorage::Root(self.storage, offset),
+        );
+        for (index, value) in values.into_iter().enumerate() {
+            self.lower.store_local(index, value)?;
+        }
+        if self.statements(&function.body[..function.body.len() - 1])? {
+            return Err("E_HTTP_ROOT_INLINE_EARLY_RETURN".into());
+        }
+        self.lower.locals = caller;
+        self.inline_active.pop();
+        Ok(())
+    }
     fn statements(&mut self, code: &[Instruction]) -> Result<bool, String> {
         for instruction in code {
             match instruction {
@@ -421,7 +513,13 @@ impl RootLower<'_, '_> {
                     let value = self.lower.call_guest(*function, args)?;
                     self.println_value(output.ty, output.stderr, value)?;
                 }
+                Instruction::Eval(Guest::Call(function, args))
+                    if self.inline_offsets.contains_key(function) =>
+                {
+                    self.inline_output(*function, args)?;
+                }
                 Instruction::Return(None) => {
+                    self.retire_lane_arrays();
                     self.end_scratch()?;
                     self.return_status(ROOT_COMPLETED);
                     return Ok(true);
@@ -545,15 +643,16 @@ fn root_storage(
 fn emit_root(
     module: &mut IrModule,
     imports: &Imports<FuncId>,
-    ids: &[Option<FuncId>],
-    prepared_outputs: &[Option<PreparedOutput>],
-    function: &Function,
+    graph: &FunctionGraph<'_>,
+    program: &Program,
     texts: &BTreeMap<String, cranelift_module::DataId>,
 ) -> Result<(), String> {
+    let function = &program.functions[program.entry];
     if function.parameters != 0 || !matches!(function.result, Ty::Void | Ty::Int) {
         return Err("E_HTTP_ROOT_SIGNATURE".into());
     }
-    let layout = RootLayout::for_function(function, imports.arrays.is_some())?;
+    let (layout, inline_offsets) =
+        RootLayout::for_function(function, imports.arrays.is_some(), program, graph)?;
     let step = declare(module, "atto_http_root_step_v1", Linkage::Local, 2, &[I64])?;
     let mut ctx = module.make_context();
     ctx.func.signature = module
@@ -562,7 +661,8 @@ fn emit_root(
         .signature
         .clone();
     let refs = imports.references(module, &mut ctx);
-    let functions = refs_for_helpers(module, &mut ctx, ids);
+    let functions = refs_for_helpers(module, &mut ctx, graph.ids);
+    let serve_callbacks = serve_refs(module, &mut ctx, graph);
     let text = refs_for_text(module, &mut ctx, texts);
     let mut fbctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -606,9 +706,10 @@ fn emit_root(
         builder: &mut builder,
         imports: refs,
         functions,
-        prepared_outputs: prepared_outputs.to_vec(),
+        prepared_outputs: graph.prepared.to_vec(),
+        serve_callbacks,
         texts: text,
-        locals: LocalStorage::Root(storage),
+        locals: LocalStorage::Root(storage, 0),
         array_context,
         actor_heap: None,
         depth,
@@ -622,8 +723,15 @@ fn emit_root(
         storage,
         layout,
         resumes: ResumeTable::new(),
+        program,
+        inline_offsets,
+        inline_active: Vec::new(),
+        lane_callback: false,
     };
-    if !root.statements(&function.body)? {
+    if !root
+        .statements(&function.body)
+        .map_err(|error| format!("{error} in root main"))?
+    {
         return Err("E_HTTP_ROOT_MISSING_TERMINATOR".into());
     }
     let resumes = root.resumes;
@@ -675,8 +783,184 @@ fn emit_root(
             .define_function(id, &mut ctx)
             .map_err(|e| e.to_string())?;
     }
-    emit_root_retire(module, imports, layout)
+    emit_root_retire(module, imports, layout)?;
+    for index in &program.serve_callbacks {
+        emit_serve_lane(module, imports, graph, program, *index, layout, texts)?;
+    }
+    Ok(())
 }
+fn emit_serve_lane(
+    module: &mut IrModule,
+    imports: &Imports<FuncId>,
+    graph: &FunctionGraph<'_>,
+    program: &Program,
+    index: usize,
+    parent_layout: RootLayout,
+    texts: &BTreeMap<String, cranelift_module::DataId>,
+) -> Result<(), String> {
+    let function = &program.functions[index];
+    if function.parameters != 2
+        || !function.suspends
+        || function.result != Ty::Void
+        || !matches!(function.local_types[0], Ty::Class(_))
+        || function.local_types[1] != Ty::HttpExchange
+        || function.local_types.iter().skip(2).any(|ty| {
+            !matches!(
+                ty,
+                Ty::Int
+                    | Ty::Text
+                    | Ty::Bool
+                    | Ty::HttpExchange
+                    | Ty::HttpServer
+                    | Ty::HttpHandler
+                    | Ty::Future(_)
+            )
+        })
+    {
+        return Err("E_HTTP_SERVE_LANE_LOCAL_OWNERSHIP".into());
+    }
+    let (layout, inline_offsets) = RootLayout::for_function(function, false, program, graph)?;
+    let (step, retire) = *graph.serve.get(&index).ok_or("E_HTTP_SERVE_CALLBACK")?;
+    let mut ctx = module.make_context();
+    ctx.func.signature = module
+        .declarations()
+        .get_function_decl(step)
+        .signature
+        .clone();
+    let refs = imports.references(module, &mut ctx);
+    let functions = refs_for_helpers(module, &mut ctx, graph.ids);
+    let serve_callbacks = serve_refs(module, &mut ctx, graph);
+    let text = refs_for_text(module, &mut ctx, texts);
+    let mut fbctx = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+    let entry = builder.create_block();
+    let dispatch = builder.create_block();
+    let start = builder.create_block();
+    let fail = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    builder.seal_block(entry);
+    let context = builder.block_params(entry)[0];
+    let receiver = builder.block_params(entry)[1];
+    let exchange = builder.block_params(entry)[2];
+    let pc = builder.block_params(entry)[3];
+    let http = refs.http.as_ref().ok_or("E_HTTP_SERVE_RUNTIME")?;
+    let storage = root_storage(&mut builder, http.root_storage, context, layout, fail);
+    let array_context = if let Some(offset) = parent_layout.array_offset {
+        let parent = root_storage(
+            &mut builder,
+            http.root_parent_storage,
+            context,
+            parent_layout,
+            fail,
+        );
+        let table = builder.ins().iadd_imm_s(parent, i64::from(offset));
+        begin_array_scratch(&mut builder, table, fail);
+        Some(table)
+    } else {
+        None
+    };
+    let depth = constant(&mut builder, 0);
+    builder.ins().jump(dispatch, &[]);
+    builder.switch_to_block(start);
+    let initialized = builder
+        .ins()
+        .load(I64, MemFlagsData::new(), storage, layout.initialized);
+    zero_guard(&mut builder, initialized, fail);
+    let one = constant(&mut builder, 1);
+    builder
+        .ins()
+        .store(MemFlagsData::new(), one, storage, layout.initialized);
+    builder
+        .ins()
+        .store(MemFlagsData::new(), receiver, storage, 0);
+    builder
+        .ins()
+        .store(MemFlagsData::new(), exchange, storage, 8);
+    let lower = Lower {
+        builder: &mut builder,
+        imports: refs,
+        functions,
+        prepared_outputs: graph.prepared.to_vec(),
+        serve_callbacks,
+        texts: text,
+        locals: LocalStorage::Root(storage, 0),
+        array_context,
+        actor_heap: None,
+        depth,
+        breaks: Vec::new(),
+        fail,
+        exception: fail,
+    };
+    let mut lane = RootLower {
+        lower,
+        context,
+        storage,
+        layout,
+        resumes: ResumeTable::new(),
+        program,
+        inline_offsets,
+        inline_active: Vec::new(),
+        lane_callback: true,
+    };
+    if !lane
+        .statements(&function.body)
+        .map_err(|error| format!("{error} in serve callback {index}"))?
+    {
+        return Err("E_HTTP_SERVE_LANE_TERMINATOR".into());
+    }
+    let resumes = lane.resumes;
+    resumes.dispatch(&mut builder, dispatch, start, pc, fail);
+    builder.switch_to_block(fail);
+    builder.seal_block(fail);
+    let failed = constant(&mut builder, ROOT_FAILED);
+    builder.ins().return_(&[failed]);
+    builder.finalize(module.target_config());
+    module
+        .define_function(step, &mut ctx)
+        .map_err(|e| e.to_string())?;
+    // On cancellation/failure the adapter retires the exact lane before
+    // admitting another physical dispatch. An active compiler array mark
+    // can therefore belong only to this terminating segment.
+    let mut ctx = module.make_context();
+    ctx.func.signature = module
+        .declarations()
+        .get_function_decl(retire)
+        .signature
+        .clone();
+    let refs = imports.references(module, &mut ctx);
+    let mut fbctx = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+    let entry = builder.create_block();
+    let done = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    builder.seal_block(entry);
+    if let (Some(offset), Some(arrays)) = (parent_layout.array_offset, &refs.arrays) {
+        let context = builder.block_params(entry)[0];
+        let parent = root_storage(
+            &mut builder,
+            refs.http
+                .as_ref()
+                .ok_or("E_HTTP_SERVE_RUNTIME")?
+                .root_parent_storage,
+            context,
+            parent_layout,
+            done,
+        );
+        let table = builder.ins().iadd_imm_s(parent, i64::from(offset));
+        end_array_scratch(&mut builder, arrays, table);
+    }
+    builder.ins().jump(done, &[]);
+    builder.switch_to_block(done);
+    builder.seal_block(done);
+    builder.ins().return_(&[]);
+    builder.finalize(module.target_config());
+    module
+        .define_function(retire, &mut ctx)
+        .map_err(|e| e.to_string())
+}
+
 fn emit_root_retire(
     module: &mut IrModule,
     imports: &Imports<FuncId>,
@@ -736,6 +1020,11 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
         }
         Guest::Local(index) => {
             reads.insert(*index);
+        }
+        Guest::HttpServe(_, server, receiver, lanes) => {
+            for value in [server, receiver, lanes] {
+                local_reads(value, reads);
+            }
         }
         Guest::Unary(_, value)
         | Guest::Field(_, _, value)
@@ -1404,8 +1693,7 @@ fn actor_symbol(name: &str, index: usize) -> String {
 fn emit_actor<'a>(
     module: &mut IrModule,
     imports: &Imports<FuncId>,
-    ids: &[Option<FuncId>],
-    prepared_outputs: &[Option<PreparedOutput>],
+    graph: &FunctionGraph<'_>,
     actor: &'a ActorSignature,
     program: &Program,
     texts: &BTreeMap<String, cranelift_module::DataId>,
@@ -1431,7 +1719,8 @@ fn emit_actor<'a>(
     let refs = imports.references(module, &mut ctx);
     let failure_arrays = refs.arrays;
     let failure_record_end = refs.end;
-    let functions = refs_for_helpers(module, &mut ctx, ids);
+    let functions = refs_for_helpers(module, &mut ctx, graph.ids);
+    let serve_callbacks = serve_refs(module, &mut ctx, graph);
     let actor_text_refs = refs_for_text(module, &mut ctx, texts);
     let mut fbctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -1485,7 +1774,8 @@ fn emit_actor<'a>(
         builder: &mut builder,
         imports: refs,
         functions,
-        prepared_outputs: prepared_outputs.to_vec(),
+        prepared_outputs: graph.prepared.to_vec(),
+        serve_callbacks,
         texts: actor_text_refs,
         locals: LocalStorage::Ssa(locals),
         array_context,
@@ -1538,7 +1828,10 @@ fn emit_actor<'a>(
         loaded_mail
     };
     emitter.lower.store_local(0, incoming)?;
-    if !emitter.statements(&function.body, &BTreeSet::new())? {
+    if !emitter
+        .statements(&function.body, &BTreeSet::new())
+        .map_err(|error| format!("{error} in actor {}", actor.name))?
+    {
         return Err("E_HTTP_ACTOR_MISSING_TERMINATOR".into());
     }
     let resumes = emitter.resumes;
@@ -1584,7 +1877,8 @@ fn emit_actor<'a>(
             .signature
             .clone();
         let refs = imports.references(module, &mut ctx);
-        let functions = refs_for_helpers(module, &mut ctx, ids);
+        let functions = refs_for_helpers(module, &mut ctx, graph.ids);
+        let serve_callbacks = serve_refs(module, &mut ctx, graph);
         let text = refs_for_text(module, &mut ctx, texts);
         let mut fbctx = FunctionBuilderContext::new();
         let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -1606,7 +1900,8 @@ fn emit_actor<'a>(
             builder: &mut builder,
             imports: refs,
             functions,
-            prepared_outputs: prepared_outputs.to_vec(),
+            prepared_outputs: graph.prepared.to_vec(),
+            serve_callbacks,
             texts: text,
             locals: LocalStorage::Ssa(locals),
             array_context: None,
@@ -1760,6 +2055,11 @@ fn emit_actor<'a>(
 
 fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
     match value {
+        Guest::HttpServe(_, server, receiver, lanes) => {
+            for value in [server, receiver, lanes] {
+                http_expression_ops(value, ops);
+            }
+        }
         Guest::StateGuard(body, value) | Guest::ActorInline(body, value) => {
             http_statement_ops(body, ops);
             http_expression_ops(value, ops);
@@ -1862,30 +2162,14 @@ pub(super) fn operations(program: &Program, reachable: &[bool]) -> BTreeSet<Http
 pub(super) fn emit_entries(
     module: &mut IrModule,
     imports: &Imports<FuncId>,
-    ids: &[Option<FuncId>],
-    prepared_outputs: &[Option<PreparedOutput>],
+    graph: &FunctionGraph<'_>,
     program: &Program,
     texts: &BTreeMap<String, cranelift_module::DataId>,
 ) -> Result<(), String> {
-    emit_root(
-        module,
-        imports,
-        ids,
-        prepared_outputs,
-        &program.functions[program.entry],
-        texts,
-    )?;
+    emit_root(module, imports, graph, program, texts)?;
     let mut descriptors = Vec::new();
     for actor in &program.actors {
-        descriptors.push(emit_actor(
-            module,
-            imports,
-            ids,
-            prepared_outputs,
-            actor,
-            program,
-            texts,
-        )?);
+        descriptors.push(emit_actor(module, imports, graph, actor, program, texts)?);
     }
     crate::http_actor_native::emit_descriptor_table(module, &descriptors)
 }
@@ -1984,6 +2268,42 @@ mod tests {
                 > 1000
         );
         let invalid = valid.replace("suspends checkpoint", "checkpoint");
+        assert!(nominal_frontend::parse(&invalid, &[]).is_err());
+    }
+    #[test]
+    fn serve_callback_descriptor_keeps_read_receiver_and_owned_request() {
+        let valid = r#"
+            define actor Worker as
+              receive(ActorMail<String> mail): void {
+                val request = http.claim(mail.value);
+                request.abort();
+                return;
+              }
+            end
+            define class Dispatcher as
+              val HttpServer server;
+              pub constructor(take! HttpServer server) { self.server = take! server; }
+              pub susp dispatch(self, take! HttpExchange mut request): void {
+                await request.respond(200, "text/plain", "ok");
+                return;
+              }
+              pub serve(int lanes): Future<void> { return self.server.serve(self, "dispatch", lanes); }
+            end
+            pub susp fnc main(): void {
+              val server = http.listen("127.0.0.1", 0, 8, 1024, 1000);
+              val dispatcher = new Dispatcher(take! server);
+              await dispatcher.serve(2);
+              return;
+            }"#;
+        let program = nominal_frontend::parse(valid, &[]).expect("typed serve callback");
+        assert_eq!(program.serve_callbacks.len(), 1);
+        assert!(
+            super::super::emit(&program)
+                .expect("native serve callback")
+                .len()
+                > 1000
+        );
+        let invalid = valid.replace("dispatch(self,", "dispatch(mut self,");
         assert!(nominal_frontend::parse(&invalid, &[]).is_err());
     }
 }
