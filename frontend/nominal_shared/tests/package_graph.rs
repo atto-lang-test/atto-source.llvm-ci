@@ -1,4 +1,4 @@
-use atto_nominal_source::parse_file;
+use atto_nominal_source::{check_file, parse_file};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -109,4 +109,18 @@ fn linked_symlink_is_not_admitted_as_an_export() {
     std::os::unix::fs::symlink(alternate, exported).unwrap();
     let failure = error(&fixture.path("src/main.atto"));
     assert!(failure.contains("denied") || failure.contains("symlink"), "{failure}");
+}
+
+#[test]
+fn actor_only_source_is_checked_without_an_executable_entry() {
+    let fixture = Fixture::new();
+    let source = fixture.write("actor.atto", r#"define actor Echo as
+      susp receive(ActorMail<String> mail): void {
+        val request = http.claim(mail.value);
+        await request.respond(200, "text/plain", "echo");
+        return;
+      }
+    end"#);
+    assert!(check_file(&source).is_ok());
+    assert!(parse_file(&source).is_err());
 }

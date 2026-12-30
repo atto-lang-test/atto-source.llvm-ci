@@ -6,7 +6,7 @@ mod module_link;
 
 pub use frontend::nominal::{
     ActorSignature, ActorStateField, Binary, Function, HttpOp, Instruction, ProcessOp,
-    Program, Ty, Unary, Value, parse,
+    Program, Ty, Unary, Value, check, parse,
 };
 pub use functional_pipelines::{LinkedImportKind, LinkedUnit};
 
@@ -16,6 +16,11 @@ use std::path::Path;
 /// Parse the actual declared .atto package graph. The entry and every linked
 /// module are bounded, no-follow admitted and checked by the typed source reader.
 pub fn parse_file(path: &Path) -> Result<Program, String> {
+    let (body, imports) = read_graph(path)?;
+    parse(&body, &imports)
+}
+
+fn read_graph(path: &Path) -> Result<(String, Vec<LinkedUnit>), String> {
     if path.extension().and_then(|extension| extension.to_str()) != Some("atto") {
         return Err("E_NOMINAL_SOURCE: canonical .atto source required".into());
     }
@@ -34,7 +39,14 @@ pub fn parse_file(path: &Path) -> Result<Program, String> {
     } else {
         (source.to_owned(), Vec::new())
     };
-    parse(&body, &imports)
+    Ok((body, imports))
+}
+
+/// Validate a declaration-only unit through the same package graph and
+/// complete source ownership/type checker, without fabricating an entry.
+pub fn check_file(path: &Path) -> Result<(), String> {
+    let (body, imports) = read_graph(path)?;
+    check(&body, &imports)
 }
 
 // Resolve source paths through openat directory descriptors with O_NOFOLLOW at
