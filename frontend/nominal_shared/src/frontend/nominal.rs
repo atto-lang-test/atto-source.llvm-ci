@@ -2249,6 +2249,13 @@ impl Declarations {
             _ => None,
         }
     }
+    fn byte_option_schema(&self, ty: Ty) -> Option<i64> {
+        if matches!(ty, Ty::Option(index) if self.option_types.borrow()[index] == Ty::Bytes) {
+            Self::sum_schema(ty)
+        } else {
+            None
+        }
+    }
     fn sum_payload(&self, ty: Ty, success: bool) -> Result<Ty, String> {
         match ty {
             Ty::Option(index) if success => Ok(self.option_types.borrow()[index]),
@@ -3393,7 +3400,14 @@ impl Checker<'_> {
             self.external_reads.insert(binding.index);
         }
         scope.get_mut(name).expect("checked binding").moved = true;
-        Ok(TypedValue::owned(binding.ty, Value::Local(binding.index)))
+        let value = Value::Local(binding.index);
+        if binding.flavor.rebinds()
+            && let Some(schema) = self.declarations.byte_option_schema(binding.ty)
+        {
+            self.uses_nio = true;
+            return Ok(self.cli_value(binding.ty, CliOp::ByteOptionTake(schema), vec![value]));
+        }
+        Ok(TypedValue::owned(binding.ty, value))
     }
     fn acquire_write(
         &mut self,
@@ -5112,7 +5126,8 @@ impl Checker<'_> {
                 matches!(field.ty, Ty::Int | Ty::Bool)
                     || (!field.mutable && (matches!(field.ty, Ty::Channel(_)) || matches!(field.ty, Ty::Array(array) if self.declarations.array_element(array).persistent_array_element())))
             }),
-            Ty::Interface(_) | Ty::Shared(_) | Ty::Option(_) | Ty::Result(_) => false,
+            Ty::Option(_) => self.declarations.byte_option_schema(ty).is_some(),
+            Ty::Interface(_) | Ty::Shared(_) | Ty::Result(_) => false,
             _ => true,
         }
         };
@@ -5255,13 +5270,47 @@ impl Checker<'_> {
                             "local object binding requires an owner or an admitted scoped loan",
                         ));
                     };
-                    let expression = self.hoist_numeric_continuations(value.value, &mut result)?;
+                    let mut expression =
+                        self.hoist_numeric_continuations(value.value, &mut result)?;
+                    if flavor.rebinds()
+                        && access == Access::Own
+                        && let Some(schema) = self.declarations.byte_option_schema(ty)
+                    {
+                        self.uses_nio = true;
+                        self.uses_cli = true;
+                        expression = Value::Cli(CliOp::ByteOptionNew(schema), vec![expression]);
+                    }
                     let index = self.bind(scope, name.clone(), ty, access, *flavor, root)?;
                     result.push(Instruction::Let(index, expression));
                 }
                 Stmt::Set(target, value) => match target {
                     Expr::Name(name) => {
-                        let binding = Self::local(scope, name)?.clone();
+                        let binding = scope
+                            .get(name)
+                            .ok_or_else(|| error(format!("unbound name {name}")))?
+                            .clone();
+                        if binding.flavor.rebinds()
+                            && binding.access == Access::Own
+                            && let Some(schema) = self.declarations.byte_option_schema(binding.ty)
+                        {
+                            if scope
+                                .values()
+                                .any(|other| other.loan_root == Some(binding.index))
+                            {
+                                return Err(error("byte option rebind conflicts with live loan"));
+                            }
+                            let rhs = self
+                                .expression_expected(scope, value, Some(binding.ty))?
+                                .expect(binding.ty, true)?;
+                            result.push(Instruction::Eval(Value::Cli(
+                                CliOp::ByteOptionSet(schema),
+                                vec![Value::Local(binding.index), rhs],
+                            )));
+                            scope.get_mut(name).unwrap().moved = false;
+                            self.uses_nio = true;
+                            self.uses_cli = true;
+                            continue;
+                        }
                         if binding.ty == Ty::Bytes
                             && binding.flavor.rebinds()
                             && binding.access == Access::Own
@@ -5294,7 +5343,7 @@ impl Checker<'_> {
                             self.uses_cli = true;
                             continue;
                         }
-                        if !binding.flavor.rebinds() || binding.ty.owner() {
+                        if binding.moved || !binding.flavor.rebinds() || binding.ty.owner() {
                             return Err(error("set requires a rebindable scalar"));
                         }
                         let value = self.expression(scope, value)?.expect(binding.ty, false)?;
@@ -6056,6 +6105,34 @@ mod library_checks {
         assert!(check(&source("take! item", missing), &[]).is_err());
         let duplicated = exhaustive.replace("on Closed(owner)", "on Full(owner)");
         assert!(check(&source("take! item", &duplicated), &[]).is_err());
+    }
+    #[test]
+    fn byte_option_rebind_requires_move_and_independent_slot() {
+        let source = r#"pub susp fnc main(): int {
+          let Option<Bytes> carry = None;
+          set carry <- Some(Bytes.from_list([42]));
+          val held = take! carry;
+          set carry <- None;
+          val original = (take! held).unwrap();
+          if original.byte_at(0) != 42 do return 1; fi
+          original.close();
+          return 0;
+        }"#;
+        assert!(check(source, &[]).is_ok(), "{:?}", check(source, &[]));
+        assert!(
+            check(
+                &source.replace("set carry <- None;", "carry.is_some();"),
+                &[]
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                &source.replace("let Option<Bytes>", "val Option<Bytes>"),
+                &[]
+            )
+            .is_err()
+        );
     }
     #[test]
     fn byte_owners_and_socket_halves_do_not_alias() {

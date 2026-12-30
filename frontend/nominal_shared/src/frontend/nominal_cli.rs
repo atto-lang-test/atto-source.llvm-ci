@@ -30,6 +30,9 @@ impl Provider {
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum CliOp {
     Bytes(BytesOp, u64),
+    ByteOptionNew(i64),
+    ByteOptionTake(i64),
+    ByteOptionSet(i64),
     Nio(NioOp),
     ArgsCount,
     Arg,
