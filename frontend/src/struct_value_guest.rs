@@ -4,7 +4,7 @@
 //! Never use the identity-bearing class ABI or an interpreter.
 use crate::{ast::*, parser::{Parser, StructWithTarget, MAX_PARAMS, STRUCT_MAKE_PREFIX}, lexer::Token, Diagnostic, Pos};
 use std::collections::{BTreeMap, BTreeSet};
-use crate::parser::{supplied_slots, supplied_value, omitted_slots};
+use crate::parser::{attached_arguments, omitted_slots};
 
 type R<T> = Result<T, Diagnostic>;
 type Slots = BTreeMap<String, String>;
@@ -344,11 +344,12 @@ impl MainLower<'_> {
     // independently validates every emitted expression and argument.
     fn select_method(&self, owner: usize, name: &str, source: &[Expr], pos: Pos) -> R<(&MethodEntry, Vec<Expr>, Vec<usize>)> {
         let family = self.decls[owner].methods.iter().filter(|m| m.name == name).map(|m| m.params.as_slice());
-        let mut slots = supplied_slots(source, family, pos)?;
-        let mut args = source.iter().map(|a| self.expr(supplied_value(a))).collect::<R<Vec<_>>>()?;
+        let (mut slots, values) = attached_arguments(source, family, pos,
+            |n| self.scalars.contains_key(n) || self.values.contains_key(n))?;
+        let mut args = values.into_iter().map(|a| self.expr(a)).collect::<R<Vec<_>>>()?;
         let types = args.iter().map(|arg| self.scalar_type(arg)).collect::<R<Vec<_>>>()?;
         let mut arity = false;
-        let candidates = self.methods.range((owner, name.to_owned(), args.len())..=(owner, name.to_owned(), MAX_PARAMS))
+        let candidates = self.methods.range((owner, name.to_owned(), source.len())..=(owner, name.to_owned(), MAX_PARAMS))
             .flat_map(|(_, entries)| entries).filter_map(|entry| {
                 let missing = omitted_slots(&slots, entry.parameter_types.len(), &entry.defaults)?;
                 arity = true;
@@ -480,10 +481,11 @@ impl MainLower<'_> {
         let writable = self.writable_bindings.contains(&pos);
         // Select by original nominal identities before expanding any scalar slots.
         let original = &self.source_decls[owner];
-        let mut slots = supplied_slots(args, original.constructors.iter().map(|(_, c)| c.params.as_slice()), pos)?;
+        let (mut slots, values) = attached_arguments(args,
+            original.constructors.iter().map(|(_, c)| c.params.as_slice()), pos,
+            |n| self.scalars.contains_key(n) || self.values.contains_key(n))?;
         let mut actual = Vec::new();
-        for arg in args {
-            let arg = supplied_value(arg);
+        for arg in values {
             if let ExprKind::Call(callee, items) = &arg.kind {
                 if let Some(n) = callee.strip_prefix(crate::parser::STRUCT_SHAPE_PREFIX) {
                     let child = self.source_decls.iter().position(|d| d.name == n)
@@ -505,6 +507,7 @@ impl MainLower<'_> {
         let mut candidates = Vec::new();
         let mut same_arity = false;
         for (i, (_, c)) in original.constructors.iter().enumerate() {
+            if c.params.len() < args.len() { continue; }
             let Some(missing) = omitted_slots(&slots, c.params.len(), &original.ctor_defaults[i]) else { continue; };
             same_arity = true;
             let mut compatible = true;
@@ -571,10 +574,11 @@ impl MainLower<'_> {
                     .ok_or_else(|| denied(pos, "missing delegation arguments"))?;
                 let next = &decl.constructors[target].1;
                 let defaults = &decl.ctor_defaults[target];
-                let mut slots = supplied_slots(args, decl.constructors.iter().map(|(_, c)| c.params.as_slice()), pos)?;
+                let (mut slots, mut args) = attached_arguments(args,
+                    decl.constructors.iter().map(|(_, c)| c.params.as_slice()), pos,
+                    |n| params.contains_key(n))?;
                 let missing = omitted_slots(&slots, next.params.len(), defaults)
                     .ok_or_else(|| denied(pos, "invalid delegation arity"))?;
-                let mut args = args.iter().map(supplied_value).collect::<Vec<_>>();
                 for slot in missing {
                     slots.push(slot);
                     args.push(defaults.get(&slot).ok_or_else(|| denied(pos, "missing delegation default"))?);

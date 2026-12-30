@@ -290,6 +290,7 @@ pub(crate) fn attached_overload<T>(
 }
 
 // A label is private syntax metadata, never a source-callable function.
+const STRUCT_HOLE: &str = "\0attached_hole";
 const STRUCT_LABEL: &str = "\0attached_arg:";
 pub(crate) fn supplied_value(arg: &Expr) -> &Expr {
     match &arg.kind {
@@ -338,6 +339,39 @@ pub(crate) fn supplied_slots<'a>(
     Ok(slots)
 }
 
+// Validate labels and duplicates before removing holes. Retain the original
+// argument count as a lower bound on candidate width, including trailing holes.
+// A local or formal named omit or _ remains an ordinary argument.
+pub(crate) fn attached_arguments<'a, 'p>(
+    args: &'a [Expr], family: impl Iterator<Item = &'p [Param]>, pos: Pos,
+    bound: impl Fn(&str) -> bool,
+) -> R<(Vec<usize>, Vec<&'a Expr>)> {
+    let slots = supplied_slots(args, family, pos)?;
+    let mut supplied = Vec::new();
+    let mut values = Vec::new();
+    for (slot, arg) in slots.into_iter().zip(args) {
+        let value = supplied_value(arg);
+        let value = match &value.kind {
+            ExprKind::Call(marker, inner) if marker == STRUCT_HOLE => {
+                let [var @ Expr { kind: ExprKind::Var(name), .. }] = inner.as_slice() else {
+                    return Err(Diagnostic::new(arg.pos, "E_SYNTAX", "invalid omission marker"));
+                };
+                if !bound(name) {
+                    if matches!(&arg.kind, ExprKind::Call(m, _) if m.starts_with(STRUCT_LABEL)) {
+                        return Err(Diagnostic::new(arg.pos, "E_ARGUMENT_LABEL", "named omission payload"));
+                    }
+                    continue;
+                }
+                var
+            }
+            _ => value,
+        };
+        supplied.push(slot);
+        values.push(value);
+    }
+    Ok((supplied, values))
+}
+
 pub(crate) fn omitted_slots(slots: &[usize], count: usize, defaults: &SlotDefaults) -> Option<Vec<usize>> {
     if count > MAX_PARAMS || defaults.keys().any(|&slot| slot >= count) { return None; }
     let mut supplied = [false; MAX_PARAMS];
@@ -380,8 +414,10 @@ impl StructWithTarget {
                 continue;
             };
             if !ctor.body.is_empty() { return Err(invalid()); }
-            let slots = supplied_slots(args, self.constructors.iter().map(|(_, c)| c.params.as_slice()), ctor.pos)?;
-            let types = args.iter().map(|arg| match &supplied_value(arg).kind {
+            let (slots, values) = attached_arguments(args,
+                self.constructors.iter().map(|(_, c)| c.params.as_slice()), ctor.pos,
+                |name| ctor.params.iter().any(|p| p.name == name))?;
+            let types = values.iter().map(|arg| match &arg.kind {
                 ExprKind::Int(_) => Ok(Type::Int),
                 ExprKind::Bool(_) => Ok(Type::Bool),
                 ExprKind::Var(name) => ctor.params.iter().find(|p| p.name == *name).map(|p| p.ty).ok_or_else(invalid),
@@ -389,7 +425,7 @@ impl StructWithTarget {
             }).collect::<R<Vec<_>>>()?;
             let candidates = self.constructors.iter().enumerate().filter_map(|(j, (_, target))| {
                 let count = target.params.len();
-                (omitted_slots(&slots, count, &self.ctor_defaults[j]).is_some()
+                (count >= args.len() && omitted_slots(&slots, count, &self.ctor_defaults[j]).is_some()
                     && slots.iter().zip(&types).all(|(&slot, ty)| target.params[slot].ty == *ty))
                     .then_some((j, count == types.len()))
             });
@@ -4318,8 +4354,15 @@ impl Parser {
                 }
                 let arg_pos = self.pos();
                 let exclusive = self.eat_word("mut");
+                // Only a bare positional token can be a hole. Preserve its
+                // identifier until the caller's lexical scope is available.
+                let hole = self.struct_target && !exclusive
+                    && matches!(self.word_at(0), Some("omit" | "_"))
+                    && matches!(self.peek_at(1), Tok::Comma | Tok::RParen);
                 let arg = self.parse_expr()?;
-                let arg = if exclusive {
+                let arg = if hole {
+                    Expr { kind: ExprKind::Call(STRUCT_HOLE.into(), vec![arg]), pos: arg_pos }
+                } else if exclusive {
                     Expr { kind: ExprKind::Call("$mut_arg".to_string(), vec![arg]), pos: arg_pos }
                 } else { arg };
                 args.push(if let Some((label, pos)) = label {
