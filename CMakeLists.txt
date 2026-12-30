@@ -2038,6 +2038,83 @@ if(BUILD_TESTING)
     add_test(NAME native_tenant_domain_trusted_host_admission
         COMMAND oreslang-native-tenant-domain-host-test)
     set_tests_properties(native_tenant_domain_trusted_host_admission PROPERTIES TIMEOUT 45)
+
+    # Host-policy substrate only; actual guest host-I/O boundaries are not lowered.
+    add_executable(oreslang-native-scoped-policy-test
+        contracts/v1/scoped_permission_policy_test.cpp)
+    target_include_directories(oreslang-native-scoped-policy-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/contracts/v1")
+    target_compile_options(oreslang-native-scoped-policy-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+    add_test(NAME scoped_permission_host_policy_substrate
+        COMMAND oreslang-native-scoped-policy-test)
+    set_tests_properties(scoped_permission_host_policy_substrate PROPERTIES TIMEOUT 15)
+
+    add_executable(oreslang-native-pinned-tcp-test
+        contracts/v1/scoped_tcp_boundary_test.cpp)
+    target_include_directories(oreslang-native-pinned-tcp-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/contracts/v1")
+    target_compile_options(oreslang-native-pinned-tcp-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+    add_test(NAME native_pinned_tcp_host_boundary COMMAND oreslang-native-pinned-tcp-test)
+    set_tests_properties(native_pinned_tcp_host_boundary PROPERTIES TIMEOUT 15)
+    # Host-only: Linux descriptor-relative scoped openat2, not guest lowering.
+    add_executable(oreslang-native-scoped-file-test
+        contracts/v1/scoped_file_boundary_test.cpp)
+    target_include_directories(oreslang-native-scoped-file-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/contracts/v1")
+    target_compile_options(oreslang-native-scoped-file-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+    add_test(NAME native_scoped_file_host_boundary COMMAND oreslang-native-scoped-file-test)
+    set_tests_properties(native_scoped_file_host_boundary PROPERTIES TIMEOUT 15)
+
+    # 52 real C++ HOST policy vectors; no guest lowering or runtime report.
+    add_executable(oreslang-native-scoped-policy-oracle
+        contracts/v1/native_scoped_policy_oracle.cpp)
+    target_include_directories(oreslang-native-scoped-policy-oracle PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/contracts/v1")
+    target_compile_options(oreslang-native-scoped-policy-oracle PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_test(NAME native_scoped_host_permissions_52
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/contracts/v1/verify_native_policy_vectors.py"
+            --binary $<TARGET_FILE:oreslang-native-scoped-policy-oracle>)
+    set_tests_properties(native_scoped_host_permissions_52 PROPERTIES TIMEOUT 120)
+
+    # Native host-only reference for P0 named signed-64 arithmetic. This
+    # verifies integer rules, not guest syntax lowering or LLVM backend parity.
+    add_executable(oreslang-strict-signed64-oracle-test
+        tests/strict_signed64_oracle_test.cpp)
+    target_include_directories(oreslang-strict-signed64-oracle-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(oreslang-strict-signed64-oracle-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror>)
+    add_test(NAME native_strict_signed64_reference
+        COMMAND oreslang-strict-signed64-oracle-test)
+    set_tests_properties(native_strict_signed64_reference PROPERTIES TIMEOUT 15)
+
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    add_test(NAME native_math_unary_precision_contract
+        COMMAND "${Python3_EXECUTABLE}"
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_math_unary_precision_contract.py" -v)
+    set_tests_properties(native_math_unary_precision_contract PROPERTIES TIMEOUT 15)
+
+
+    # Optional MCP developer control M0: source-free native host contract only.
+    # This test does not compile or execute an AttoLang guest, emit per-program
+    # AOT descriptors or serve a real MCP transport. Disabled by default.
+    add_executable(oreslang-native-mcp-m0-host-test
+        tests/native_mcp_dev_control_m0_test.cpp)
+    target_include_directories(oreslang-native-mcp-m0-host-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(oreslang-native-mcp-m0-host-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror -UNDEBUG>)
+    add_test(NAME native_mcp_m0_read_only_host_policy_not_guest
+        COMMAND oreslang-native-mcp-m0-host-test)
+    set_tests_properties(native_mcp_m0_read_only_host_policy_not_guest
+        PROPERTIES TIMEOUT 20)
+
     # Compiler-level trait projection contract: closed-world HasFuture dispatch
     # for native ActorRef readiness and its one-shot Future<void> token.
     # Independently runnable without LLVM libraries or a guest scheduler.
@@ -2252,6 +2329,20 @@ if(BUILD_TESTING)
         COMMAND oreslang-realtime-analysis-test)
     set_tests_properties(native_realtime_transitive_effect_analysis PROPERTIES TIMEOUT 15)
 
+
+    # CGL Linux compatibility gate: read-only OS observation, not scheduler
+    # admission, CPU reservation or a realtime performance certificate.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(oreslang-native-cgl-host-admission-test
+            tests/native_cgl_host_admission_test.cpp)
+        target_include_directories(oreslang-native-cgl-host-admission-test PRIVATE
+            "src/main/cpp")
+        target_compile_options(oreslang-native-cgl-host-admission-test PRIVATE
+            -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+        add_test(NAME native_cgl_linux_host_admission
+            COMMAND oreslang-native-cgl-host-admission-test)
+        set_tests_properties(native_cgl_linux_host_admission PROPERTIES TIMEOUT 15)
+    endif()
     # Oreslang core synchronization, not Java/JVM locks. The C11 gate itself
     # is freestanding and nonparking; pthreads are used only in this test.
     find_package(Threads REQUIRED)
@@ -2362,6 +2453,66 @@ if(BUILD_TESTING)
             "$<TARGET_FILE:oreslang-llvmc>"
             "${CMAKE_CURRENT_SOURCE_DIR}/contracts/v1/cpu-gpu-nb-unsupported-v1.json")
     set_tests_properties(native_cpu_gpu_nb_domain_fail_closed PROPERTIES TIMEOUT 90)
+
+    # Generated, verifiable LLVM IR for the primitive scalar ABI only.
+    # Compiled guest std/assert linking is a separate milestone.
+    add_executable(oreslang-assert-scalar-ir-driver
+        tests/native_assert_scalar_ir_driver.cpp
+        src/main/cpp/oreslang/backend/NativeAssertScalarIR.cpp)
+    target_include_directories(oreslang-assert-scalar-ir-driver PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    # External LLVM headers can emit unused-parameter warnings under GCC's
+    # -Wextra; keep -Werror for our source, not third-party development headers.
+    target_include_directories(oreslang-assert-scalar-ir-driver SYSTEM PRIVATE
+        "${LLVM_INCLUDE_DIRS}")
+    target_link_libraries(oreslang-assert-scalar-ir-driver PRIVATE ${ORE_LLVM_LIBS})
+    target_compile_options(oreslang-assert-scalar-ir-driver PRIVATE
+        -Wall -Wextra -Wpedantic -Werror)
+    add_test(NAME native_assert_scalar_ir_module_verifies
+        COMMAND oreslang-assert-scalar-ir-driver)
+
+    # Merely emitting a verified module is insufficient: the generated IR must
+    # execute the actual hostile ABI differential suite under both -O0 and -O2.
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    find_program(ORE_ASSERT_IR_CLANG NAMES
+        clang++-${LLVM_VERSION_MAJOR} clang++-21 clang++-20 clang++-19
+        clang++-18 clang++-17 clang++-16 clang++)
+    if(ORE_ASSERT_IR_CLANG)
+        if(LLVM_VERSION_MAJOR LESS 15)
+            set(ORE_ASSERT_PTR_MODE typed)
+        else()
+            set(ORE_ASSERT_PTR_MODE opaque)
+        endif()
+        foreach(ORE_ASSERT_OPT IN ITEMS 0 2)
+            add_test(NAME native_assert_scalar_ir_execute_O${ORE_ASSERT_OPT}
+                COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_assert_scalar_ir_execute.py"
+                    --driver "$<TARGET_FILE:oreslang-assert-scalar-ir-driver>"
+                    --clang "${ORE_ASSERT_IR_CLANG}"
+                    --source-root "${CMAKE_CURRENT_SOURCE_DIR}"
+                    --opt "${ORE_ASSERT_OPT}"
+                    --pointer-mode "${ORE_ASSERT_PTR_MODE}")
+            set_tests_properties(native_assert_scalar_ir_execute_O${ORE_ASSERT_OPT}
+                PROPERTIES TIMEOUT 240)
+        endforeach()
+    else()
+        message(WARNING "No clang++: native Assert IR executable ABI checks cannot pass")
+        add_test(NAME native_assert_scalar_ir_requires_clang
+            COMMAND "${CMAKE_COMMAND}" -E false)
+    endif()
+
+
+    # Host-only native std/error nominal value substrate. No guest lowering.
+    add_executable(oreslang-native-core-error-test
+        tests/native_core_error_test.cpp)
+    target_include_directories(oreslang-native-core-error-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(oreslang-native-core-error-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+    add_test(NAME native_core_error_catalog_and_ancestry_host_only
+        COMMAND oreslang-native-core-error-test)
+    set_tests_properties(native_core_error_catalog_and_ancestry_host_only
+        PROPERTIES TIMEOUT 20)
     # HOST-ONLY closed Result<void,ArrayError> nominal/tag and exhaustive
     # pattern proof. This is not guest source Result/match lowering.
     add_executable(oreslang-native-array-result-contract-test
@@ -2564,6 +2715,14 @@ if(BUILD_TESTING)
         COMMAND "${ORES_RUST_TEST_HARNESS_BIN}"
             nominal-type-binders "$<TARGET_FILE:oreslang-llvmc>")
     set_tests_properties(native_nominal_type_binder_boundary PROPERTIES TIMEOUT 35)
+
+    # Unsupported guest Option/Result APIs must not emit LLVM IR.
+    add_test(NAME native_functional_composition_admission
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_functional_composition_admission.py"
+            --compiler "$<TARGET_FILE:oreslang-llvmc>"
+            --fixtures "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+    set_tests_properties(native_functional_composition_admission PROPERTIES TIMEOUT 90)
     add_test(NAME native_scalar_generic_contract_harness_selftest
         COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_scalar_generic_contract.py")
@@ -2733,6 +2892,16 @@ if(BUILD_TESTING)
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_scalar_zero_smoke.sh"
             "$<TARGET_FILE:oreslang-llvmc>")
     set_tests_properties(native_scalar_zero_smoke PROPERTIES TIMEOUT 120)
+
+    # Real .atto compiled positive control and negative host-I/O source admission.
+    # This is fail-closed unsupported-surface evidence, NOT runtime parity.
+    add_test(NAME llvm_atto_unsupported_host_permissions_fail_closed
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_permissions_guest_failclosed.py"
+            --compiler "$<TARGET_FILE:oreslang-llvmc>"
+            --clang "${ORE_SOURCE_I64_CLANG}")
+    set_tests_properties(llvm_atto_unsupported_host_permissions_fail_closed
+        PROPERTIES TIMEOUT 120)
     # Source-executable Java-style signed integer remainder subset:
     # nonzero positive/negative i64 literals only. MIN % -1 is lowered
     # without LLVM srem poison; dynamic/zero divisors still fail closed.
@@ -2764,6 +2933,19 @@ if(BUILD_TESTING)
             --compiler "$<TARGET_FILE:oreslang-llvmc>"
             --clang "${ORE_SOURCE_I64_CLANG}")
     set_tests_properties(native_tree_shaking_direct_calls PROPERTIES TIMEOUT 120)
+
+    add_test(NAME native_core_error_catalog_manifest_sync
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_core_error_catalog_sync.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/contracts/v1/error-catalog.json"
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/oreslang/runtime/NativeCoreError.hpp")
+    set_tests_properties(native_core_error_catalog_manifest_sync
+        PROPERTIES TIMEOUT 20)
+    add_test(NAME native_core_error_catalog_manifest_adversarial
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_core_error_catalog_sync.py")
+    set_tests_properties(native_core_error_catalog_manifest_adversarial
+        PROPERTIES TIMEOUT 20)
     # Self-test for a measurement-only compile benchmark. No performance
     # threshold is asserted in CI: runner timing is not reproducible.
     add_test(NAME native_compile_benchmark_harness_selftest
@@ -11288,6 +11470,15 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
             "${CMAKE_CURRENT_SOURCE_DIR}")
     set_tests_properties(atto_redis_llvm_native_actor_guest_scalar
         PROPERTIES TIMEOUT 110)
+
+    add_test(NAME atto_redis_llvm_native_actor_guest_batched
+        COMMAND bash
+            "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test-atto-redis-native-batch-llvm.sh"
+            "$<TARGET_FILE:oreslang-llvmc>"
+            "${ORE_REDIS_CLANG}"
+            "${CMAKE_CURRENT_SOURCE_DIR}")
+    set_tests_properties(atto_redis_llvm_native_actor_guest_batched
+        PROPERTIES TIMEOUT 120)
 endif()
 
 # Host-only persistence sidecar model: NOT .ores actor source execution or durable storage.
@@ -12120,4 +12311,210 @@ if(BUILD_TESTING)
     target_link_libraries(atto-native-channel-callback-fence-test PRIVATE Threads::Threads)
     add_test(NAME atto_native_channel_callback_fence COMMAND atto-native-channel-callback-fence-test)
     set_tests_properties(atto_native_channel_callback_fence PROPERTIES TIMEOUT 30)
+
 endif()
+
+# Host-only native actor hot-upgrade epoch/pin proof.
+# Does NOT establish source actor migration, protected workers, PIC or ORC JIT.
+if(BUILD_TESTING)
+    find_package(Threads REQUIRED)
+    add_executable(oreslang-actor-hot-upgrade-gate-test
+        tests/actor_hot_upgrade_gate_test.cpp)
+    target_include_directories(oreslang-actor-hot-upgrade-gate-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_link_libraries(oreslang-actor-hot-upgrade-gate-test PRIVATE Threads::Threads)
+    target_compile_options(oreslang-actor-hot-upgrade-gate-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror -UNDEBUG>)
+    add_test(NAME native_actor_hot_upgrade_epoch_gate_host_only
+        COMMAND oreslang-actor-hot-upgrade-gate-test)
+    set_tests_properties(native_actor_hot_upgrade_epoch_gate_host_only
+        PROPERTIES TIMEOUT 20)
+endif()
+
+# Trusted POSIX fixture ONLY: two offline AOT-compiled PIC modules, an ABI
+# incompatible module, and generation-pinned dynamic loader host regression.
+# Not a production dynamic code loader, sandbox or cryptographic artifact gate.
+if(BUILD_TESTING AND UNIX)
+    find_package(Threads REQUIRED)
+    add_library(oreslang-test-hot-image-old MODULE
+        tests/fixtures/hot_aot_image_old.cpp)
+    add_library(oreslang-test-hot-image-new MODULE
+        tests/fixtures/hot_aot_image_new.cpp)
+    add_library(oreslang-test-hot-image-incompatible MODULE
+        tests/fixtures/hot_aot_image_incompatible.cpp)
+    foreach(image_target IN ITEMS
+            oreslang-test-hot-image-old
+            oreslang-test-hot-image-new
+            oreslang-test-hot-image-incompatible)
+        target_compile_options(${image_target} PRIVATE
+            $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+        set_target_properties(${image_target} PROPERTIES
+            POSITION_INDEPENDENT_CODE ON)
+    endforeach()
+    add_executable(oreslang-test-hot-aot-pic-host
+        tests/native_hot_aot_pic_loader_host_test.cpp)
+    target_link_libraries(oreslang-test-hot-aot-pic-host PRIVATE
+        ${CMAKE_DL_LIBS} Threads::Threads)
+    target_compile_options(oreslang-test-hot-aot-pic-host PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror -UNDEBUG>)
+    add_test(NAME native_hot_aot_pic_loader_host_only
+        COMMAND oreslang-test-hot-aot-pic-host
+            "$<TARGET_FILE:oreslang-test-hot-image-old>"
+            "$<TARGET_FILE:oreslang-test-hot-image-new>"
+            "$<TARGET_FILE:oreslang-test-hot-image-incompatible>")
+    set_tests_properties(native_hot_aot_pic_loader_host_only
+        PROPERTIES TIMEOUT 20)
+endif()
+
+# Independent checkpoint envelope oracle, host-only; no guest qualification.
+if(BUILD_TESTING)
+    find_package(OpenSSL QUIET COMPONENTS Crypto)
+    if(OpenSSL_FOUND)
+        foreach(target IN ITEMS checkpoint-wire-oracle checkpoint-wire-oracle-optimized)
+            add_executable(${target} tests/checkpoint_wire_oracle.cpp)
+            target_compile_features(${target} PRIVATE cxx_std_17)
+            target_link_libraries(${target} PRIVATE OpenSSL::Crypto)
+            target_compile_options(${target} PRIVATE
+                $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror>)
+        endforeach()
+        target_compile_definitions(checkpoint-wire-oracle-optimized PRIVATE NDEBUG)
+        target_compile_options(checkpoint-wire-oracle-optimized PRIVATE
+            $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-O2>)
+        add_test(NAME actor_checkpoint_v1_wire_oracle COMMAND checkpoint-wire-oracle)
+        add_test(NAME actor_checkpoint_v1_wire_oracle_optimized COMMAND checkpoint-wire-oracle-optimized)
+    else()
+        add_test(NAME actor_checkpoint_v1_wire_oracle COMMAND ${CMAKE_COMMAND} -E false)
+        add_test(NAME actor_checkpoint_v1_wire_oracle_optimized COMMAND ${CMAKE_COMMAND} -E false)
+    endif()
+    set_tests_properties(actor_checkpoint_v1_wire_oracle actor_checkpoint_v1_wire_oracle_optimized
+        PROPERTIES TIMEOUT 30 LABELS "host-only;formal")
+endif()
+
+# Standalone checkpoint v1 host parity against the Java/Python golden.
+# Native SHA-256 is an injected host provider; no crypto implementation or
+# POSIX dependency is introduced into the freestanding actor/core substrate.
+if(BUILD_TESTING)
+    find_package(OpenSSL QUIET COMPONENTS Crypto)
+    if(OpenSSL_FOUND)
+        add_executable(oreslang-native-actor-checkpoint-v1-test
+            tests/native_actor_checkpoint_v1_test.cpp)
+        target_include_directories(oreslang-native-actor-checkpoint-v1-test PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+        target_link_libraries(oreslang-native-actor-checkpoint-v1-test PRIVATE
+            OpenSSL::Crypto)
+        target_compile_options(oreslang-native-actor-checkpoint-v1-test PRIVATE
+            $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror -UNDEBUG>)
+        add_test(NAME native_actor_checkpoint_v1_canonical_wire_host_only
+            COMMAND oreslang-native-actor-checkpoint-v1-test)
+        set_tests_properties(native_actor_checkpoint_v1_canonical_wire_host_only
+            PROPERTIES TIMEOUT 25)
+    else()
+        message(STATUS "OpenSSL Crypto unavailable: skipping host checkpoint checksum parity test")
+    endif()
+endif()
+
+# Trusted-host scalar hot-upgrade transaction proof only. This exercises
+# real native generation leases, deterministic scalar checkpoint/restore and
+# rollback, not compiled .ores actor code or sandboxed AOT executable loading.
+if(BUILD_TESTING AND OpenSSL_FOUND)
+    find_package(Threads REQUIRED)
+    add_executable(oreslang-native-counter-upgrade-proof-test
+        tests/native_counter_hot_upgrade_proof_test.cpp)
+    target_include_directories(oreslang-native-counter-upgrade-proof-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_link_libraries(oreslang-native-counter-upgrade-proof-test PRIVATE
+        OpenSSL::Crypto Threads::Threads)
+    target_compile_options(oreslang-native-counter-upgrade-proof-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror -UNDEBUG>)
+    add_test(NAME native_counter_hot_upgrade_transaction_host_only
+        COMMAND oreslang-native-counter-upgrade-proof-test)
+    set_tests_properties(native_counter_hot_upgrade_transaction_host_only
+        PROPERTIES TIMEOUT 20)
+endif()
+
+# Source-independent upgrade state machine regression (host-only).
+if(BUILD_TESTING)
+    add_executable(actor-hot-upgrade-model tests/actor_hot_upgrade_transaction_model.cpp)
+    target_compile_features(actor-hot-upgrade-model PRIVATE cxx_std_17)
+    target_compile_options(actor-hot-upgrade-model PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror>)
+    add_test(NAME actor_hot_upgrade_model COMMAND actor-hot-upgrade-model)
+    set_tests_properties(actor_hot_upgrade_model PROPERTIES TIMEOUT 25 LABELS "host-only;formal")
+endif()
+
+# Independent scalar checkpoint wire oracle; no guest qualification.
+if(BUILD_TESTING)
+    find_package(OpenSSL QUIET COMPONENTS Crypto)
+    if(OpenSSL_FOUND)
+        foreach(target IN ITEMS scalar-wire-oracle scalar-wire-oracle-optimized)
+            add_executable(${target} tests/scalar_wire_oracle.cpp)
+            target_compile_features(${target} PRIVATE cxx_std_17)
+            target_link_libraries(${target} PRIVATE OpenSSL::Crypto)
+            target_compile_options(${target} PRIVATE
+                $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror>)
+        endforeach()
+        target_compile_definitions(scalar-wire-oracle-optimized PRIVATE NDEBUG)
+        target_compile_options(scalar-wire-oracle-optimized PRIVATE
+            $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-O2>)
+        add_test(NAME source_actor_checkpoint_v1_wire_oracle COMMAND scalar-wire-oracle)
+        add_test(NAME source_actor_checkpoint_v1_wire_oracle_optimized COMMAND scalar-wire-oracle-optimized)
+    else()
+        add_test(NAME source_actor_checkpoint_v1_wire_oracle COMMAND ${CMAKE_COMMAND} -E false)
+        add_test(NAME source_actor_checkpoint_v1_wire_oracle_optimized COMMAND ${CMAKE_COMMAND} -E false)
+    endif()
+    set_tests_properties(source_actor_checkpoint_v1_wire_oracle
+        source_actor_checkpoint_v1_wire_oracle_optimized PROPERTIES TIMEOUT 30 LABELS "host-only;formal")
+endif()
+
+# Native parity for Java evaluator's ORESAS01 scalar actor-state payload.
+# This validates serialization only; executable-image provenance and actor
+# routing remain separate production gates.
+if(BUILD_TESTING AND OpenSSL_FOUND)
+    add_executable(oreslang-native-source-actor-checkpoint-v1-test
+        tests/native_source_actor_checkpoint_v1_test.cpp)
+    target_include_directories(oreslang-native-source-actor-checkpoint-v1-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_link_libraries(oreslang-native-source-actor-checkpoint-v1-test PRIVATE
+        OpenSSL::Crypto)
+    target_compile_options(oreslang-native-source-actor-checkpoint-v1-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror -UNDEBUG>)
+    add_test(NAME native_source_actor_checkpoint_v1_java_parity_host_only
+        COMMAND oreslang-native-source-actor-checkpoint-v1-test)
+    set_tests_properties(native_source_actor_checkpoint_v1_java_parity_host_only
+        PROPERTIES TIMEOUT 20)
+endif()
+
+# Serialized route models; explicit checks remain enabled in both builds.
+if(BUILD_TESTING)
+    foreach(target IN ITEMS logical-actor-route-model logical-actor-route-model-optimized)
+        add_executable(${target} tests/logical_actor_route_models.cpp)
+        target_compile_features(${target} PRIVATE cxx_std_17)
+        target_compile_options(${target} PRIVATE
+            $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror>)
+    endforeach()
+    target_compile_definitions(logical-actor-route-model-optimized PRIVATE NDEBUG)
+    target_compile_options(logical-actor-route-model-optimized PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-O2>)
+    add_test(NAME logical_actor_route_model COMMAND logical-actor-route-model cross)
+    add_test(NAME logical_actor_route_model_optimized COMMAND logical-actor-route-model-optimized cross)
+    add_test(NAME logical_actor_route_upgrade_model COMMAND logical-actor-route-model route)
+    add_test(NAME logical_actor_route_upgrade_model_optimized COMMAND logical-actor-route-model-optimized route)
+    set_tests_properties(logical_actor_route_model logical_actor_route_model_optimized
+        logical_actor_route_upgrade_model logical_actor_route_upgrade_model_optimized
+        PROPERTIES TIMEOUT 60 LABELS "host-only;formal")
+endif()
+
+if(BUILD_TESTING)
+    add_executable(oreslang-native-i64-channel-c-abi-test
+        tests/native_i64_channel_c_abi_test.cpp
+        src/main/cpp/oreslang/runtime/NativeSelectAbi.cpp
+        src/main/cpp/oreslang/runtime/NativeI64ChannelAbi.cpp)
+    target_include_directories(oreslang-native-i64-channel-c-abi-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_features(oreslang-native-i64-channel-c-abi-test PRIVATE cxx_std_17)
+    target_compile_options(oreslang-native-i64-channel-c-abi-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror -UNDEBUG>)
+    add_test(NAME native_i64_channel_c_abi_bridge
+        COMMAND oreslang-native-i64-channel-c-abi-test)
+endif()
+
