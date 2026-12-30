@@ -6851,10 +6851,18 @@ private:
                     if (parameter.rebindable && parameter.passing!=Parameter::Passing::Direct)
                         fail("E_BYVAL_MODE: unsupported rebind prefix");
                 }
-                const bool explicit_mutable_formal = accept("mut");
+                if (token_.text == "take") {
+                    const auto marker_offset = token_.offset + token_.text.size();
+                    advance();
+                    if (token_.text != "!" || token_.offset != marker_offset)
+                        fail("native ownership transfer formal requires attached take!");
+                    advance();
+                    parameter.takes_owner = true;
+                }
+                const bool explicit_mutable_formal = !parameter.takes_owner && accept("mut");
                 if (explicit_mutable_formal) {
                     parameter.mode = Parameter::Mode::BorrowMut;
-                } else if (token_.text == "borrow") {
+                } else if (!parameter.takes_owner && token_.text == "borrow") {
                     const auto marker_offset = token_.offset + token_.text.size();
                     advance();
                     // Canonical attached bang is an alias for the existing
@@ -6901,6 +6909,8 @@ private:
                 }
                 if (explicit_mutable_formal && parameter.class_name.empty())
                     fail("native mut formal requires a nominal class referent");
+                if (parameter.takes_owner && parameter.class_name.empty())
+                    fail("native take! formal requires a nominal class owner");
                 if (token_.text == "?")
                     fail("E_OPTION_TYPE_ABI_UNSUPPORTED: 'T? name' is a required Option<T> "
                          "slot, not omittable; versioned Option payload ABI is not implemented");

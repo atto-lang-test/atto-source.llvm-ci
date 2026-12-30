@@ -349,6 +349,7 @@ void validate_native_scalar_types(const Program& program) {
                     if (!index && element.kind == Kind::Class &&
                             e.arguments[i]->kind != E::RecordConstruct &&
                             e.arguments[i]->kind != E::Call && e.arguments[i]->kind != E::Conditional &&
+                            !(e.name == "add" && e.arguments[i]->kind == E::Take) &&
                             !(e.arguments[i]->kind == E::ArrayCall && e.arguments[i]->name == "get"))
                         fail(e.offset, "record arrays require a new immutable record or existing array element");
                     require(expression(*e.arguments[i], locals), index ? scalar(false) : element,

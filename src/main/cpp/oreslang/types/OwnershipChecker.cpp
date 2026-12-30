@@ -252,9 +252,28 @@ void check_call(const Expression& expr, Locals& locals, const Functions& functio
         // mutable/shared loans even if its formal slot is numerically lower.
         const Parameter& parameter = parameters[formal];
         if (parameter.mode == Mode::Value) {
-            if (!parameter.class_name.empty())
-                reject(argument, "ownership violation: by-value class parameters require move/drop lowering");
-            check_value(argument, locals, functions);
+            if (!parameter.class_name.empty()) {
+                if (!parameter.takes_owner)
+                    reject(argument, "ownership violation: by-value class parameters require move/drop lowering");
+                if (argument.kind == Expression::Kind::Take && argument.left &&
+                        argument.left->kind == Expression::Kind::Variable) {
+                    auto& source = local(*argument.left, locals);
+                    if (source.class_name != parameter.class_name || source.mode != Mode::Value ||
+                            source.moved || source.exclusive_loan || source.shared_loans ||
+                            !source.moved_fields.empty() || !source.class_array_fields.empty() ||
+                            source.final_fields.size() != source.class_fields.size())
+                        reject(argument, "ownership violation: take! call requires a live unique flat fixed-field owner");
+                    source.moved = true;
+                } else if (argument.kind == Expression::Kind::RecordConstruct &&
+                        argument.name == parameter.class_name) {
+                    for (const auto& arg : argument.arguments) check_value(*arg, locals, functions);
+                } else {
+                    reject(argument, "ownership violation: consuming nominal argument requires a fresh value or explicit take! owner");
+                }
+                argument.consumed_class_argument = true;
+            } else {
+                check_value(argument, locals, functions);
+            }
         } else {
             // Bounded forwarding of an existing class formal normalizes to
             // an explicit reloan. A mutable destination requires an already
@@ -822,9 +841,13 @@ void validate_i64_ownership(Program& program) {
             if (!param.class_name.empty()) {
                 if (!class_fields.count(param.class_name))
                     throw std::runtime_error("unknown parameter class '" + param.class_name + "'");
-                if (param.mode == Mode::Value)
+                if (param.mode == Mode::Value && (!param.takes_owner ||
+                        layouts.requires_owned_result(param.class_name) ||
+                        !layouts.at(param.class_name).subobjects.empty()))
                     throw std::runtime_error("ownership violation: by-value class parameter '" +
-                        param.name + "' requires exclusive borrow or proven move/drop lowering");
+                        param.name + "' requires take! and a proven flat fixed-field ownership layout");
+                if (param.takes_owner && param.mode != Mode::Value)
+                    throw std::runtime_error("ownership violation: take! class formal cannot be borrowed");
             }
             LocalOwnership entry;
             entry.mode = param.mode;
@@ -903,6 +926,19 @@ void validate_i64_ownership(Program& program) {
             if (!arity || call.arguments.size() != arity)
                 reject(call, "native array effect requires add(value) or set(index,value)");
             const auto& argument = *call.arguments.back();
+            if (call.name == "add" && argument.kind == Expression::Kind::Take && argument.left &&
+                    argument.left->kind == Expression::Kind::Variable) {
+                auto& owner = local(*argument.left, state);
+                if (!owner.class_name.empty()) {
+                    if (owner.mode != Mode::Value || owner.moved || owner.exclusive_loan || owner.shared_loans ||
+                            !owner.moved_fields.empty() || layouts.requires_owned_result(owner.class_name) ||
+                            !layouts.at(owner.class_name).subobjects.empty())
+                        reject(argument, "ownership violation: array append take! requires a live flat fixed-field nominal owner");
+                    owner.moved = true;
+                    array_owner(*call.left, state, true);
+                    return;
+                }
+            }
             if (call.name == "add" && argument.kind == Expression::Kind::RecordConstruct &&
                     layouts.requires_owned_result(argument.name)) {
                 const auto& cls = layouts.source(argument.name);
@@ -1701,6 +1737,10 @@ void validate_i64_ownership(Program& program) {
                 return;
             }
             if (expr.kind == Expression::Kind::Field) {
+                if (expr.array_element_field_read && expr.left && expr.left->indexed_projection) {
+                    add_effects(*expr.left, operations);
+                    return;
+                }
                 if (potential_string_length(expr, cfg_entry)) {
                     add_effects(*expr.left, operations); return;
                 }
@@ -1716,7 +1756,9 @@ void validate_i64_ownership(Program& program) {
             }
             if (expr.kind == Expression::Kind::Take && expr.left) {
                 if (expr.left->kind == Expression::Kind::Variable) {
-                    operations.push_back({OpKind::Move, expr.left->name});
+                    const auto owner = cfg_entry.find(expr.left->name);
+                    operations.push_back({owner != cfg_entry.end() && !owner->second.class_name.empty()
+                        ? OpKind::MoveObject : OpKind::Move, expr.left->name});
                     return;
                 }
                 if (expr.left->kind == Expression::Kind::Field) {

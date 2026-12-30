@@ -1209,7 +1209,32 @@ llvm::Value* lower(const Expression& expr,
                 ordered_source[target] = expr.arguments[i].get();
                 // Emit instructions in source order, not in formal-slot order.
                 const auto& argument = *expr.arguments[i];
-                if (argument.left && argument.left->array_element_loan &&
+                if (argument.consumed_class_argument) {
+                    if (!moves || argument.resolved_class.empty() ||
+                            moves->layouts->requires_owned_result(argument.resolved_class) ||
+                            !moves->layouts->at(argument.resolved_class).subobjects.empty())
+                        throw std::runtime_error("consuming nominal call lacks proven fixed-field ownership layout");
+                    if (argument.kind == Expression::Kind::Take && argument.left &&
+                            argument.left->kind == Expression::Kind::Variable) {
+                        ordered[target] = builder.CreatePointerCast(storage.at(argument.left->name),
+                            callee->getFunctionType()->getParamType(target));
+                    } else if (argument.kind == Expression::Kind::RecordConstruct) {
+                        const auto& cls = *moves->record_classes->at(argument.resolved_class);
+                        auto* token = lower(argument, builder, i64, storage, field_storage, functions, moves);
+                        auto* schema = llvm::ConstantInt::get(i64, moves->record_schemas->at(cls.name));
+                        builder.CreateCall(moves->record_check, {token, schema});
+                        auto* shape = llvm::StructType::get(builder.getContext(), std::vector<llvm::Type*>(cls.fields.size(), i64));
+                        auto* slot = entry_alloca(builder, shape, nullptr, "consumed.class.storage");
+                        for (std::size_t k = 0; k < cls.fields.size(); ++k) {
+                            auto* value = builder.CreateCall(moves->record_get,
+                                {token, schema, llvm::ConstantInt::get(i64, k)}, "consumed.class.field");
+                            builder.CreateStore(value, builder.CreateStructGEP(shape, slot, static_cast<unsigned>(k)));
+                        }
+                        ordered[target] = builder.CreatePointerCast(slot, callee->getFunctionType()->getParamType(target));
+                    } else {
+                        throw std::runtime_error("unsupported consumed nominal call source");
+                    }
+                } else if (argument.left && argument.left->array_element_loan &&
                         (argument.kind == Expression::Kind::Borrow || argument.kind == Expression::Kind::BorrowMut)) {
                     const auto& element = *argument.left;
                     if (!moves || !element.indexed_projection || element.resolved_class.empty())

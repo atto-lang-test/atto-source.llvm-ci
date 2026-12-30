@@ -25,7 +25,22 @@ MUTABLE_NODE = NODE.replace("end", """pub change(mut self)(int value):void {
     }
     pub read():int {return self.key+self.child.get(0);}
 end""")
+TARGET = """define class Target as pub val int id; end
+define class Registry as
+  pub val Array<Target> targets = new Array<Target>();
+  pub append(mut self)(take! Target target):void {
+    self.targets.add(take! target); return;
+  }
+end
+"""
 POSITIVE = {
+    "consumed-nominal-formal": TARGET + """pub fnc main():int {
+        val Registry registry = new Registry();
+        val Target target = new Target(20);
+        registry.append(take! target);
+        registry.append(new Target(22));
+        return registry.targets[0].id + registry.targets[1].id;
+    }""",
     "cross-region": NODE + TREE + """pub fnc main():int {
         val Tree tree=new Tree();
         tree.nodes.add(new Node());
@@ -80,6 +95,18 @@ POSITIVE = {
         }""",
 }
 NEGATIVE = {
+    "implicit-nominal-owner": TARGET + """pub fnc main():int {
+        val Registry registry=new Registry(); val Target target=new Target(42);
+        registry.append(target); return 42;
+    }""",
+    "moved-nominal-owner": TARGET + """pub fnc main():int {
+        val Registry registry=new Registry(); val Target target=new Target(42);
+        registry.append(take! target); return target.id;
+    }""",
+    "duplicate-nominal-transfer": TARGET + """pub fnc main():int {
+        val Registry registry=new Registry(); val Target target=new Target(42);
+        registry.append(take! target); registry.append(take! target); return 42;
+    }""",
     "implicit-child-alias": EXPLICIT + """pub fnc main():int {
         val Array<Node> values=new Array<Node>();
         val Array<int> child=new Array<int>();
