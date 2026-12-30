@@ -101,7 +101,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
-          test "$(git hash-object formal/partial-write-retirement-reference.mjs)" = '0ee9570552898ad4bfd4316f8c73af110437711d'
+          test "$(git hash-object formal/partial-write-retirement-reference.mjs)" = 'db2a3a32ac223a2bfed40b3f923d95747ca06694'
           node formal/partial-write-retirement-reference.mjs
           git diff --exit-code HEAD --
           git log -1 --format='EXECUTED_SOURCE_HEAD_TREE %H %T'
