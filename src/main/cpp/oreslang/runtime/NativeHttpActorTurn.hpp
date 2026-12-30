@@ -35,7 +35,18 @@ struct NativeHttpRequestView {
     const NativeHttpRequestMetadata* metadata = nullptr;
 };
 
-enum class NativeHttpActorResult { rejected, invalid_body_text, completed, suspended };
+enum class NativeHttpActorResult { rejected, invalid_body_text, completed, suspended, response_suspended };
+
+enum class NativeHttpFutureKind { none, body_text, response };
+
+// These opaque capability tokens are retained only by one authenticated
+// invocation. They cannot be borrowed from another actor's exchange.
+struct NativeHttpSourceCapabilities {
+    std::int64_t exchange = 0, future = 0, future_string = 0;
+    NativeHttpFutureKind future_kind = NativeHttpFutureKind::none;
+    bool future_awaited = false;
+    bool response_published = false;
+};
 
 struct NativeHttpSuspension {
     NativeHttpExchange::Token token{};
@@ -44,6 +55,8 @@ struct NativeHttpSuspension {
     std::size_t header_bytes = 0;
     bool body_consumed = false;
     bool unary = false;
+    bool awaiting_response = false;
+    NativeHttpSourceCapabilities source{};
     std::array<std::int64_t, 32> locals{};
     std::uint32_t initialized = 0;
     std::uint64_t delay_ns = 0;
