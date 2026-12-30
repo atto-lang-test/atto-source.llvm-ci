@@ -2674,7 +2674,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             const auto actor = std::find_if(source.actors.begin(), source.actors.end(),
                 [&](const ActorDecl& a) { return a.name == spawn.actor_type; });
             auto* fields = llvm::ConstantInt::get(i64,
-                actor->fields.size() + actor->on_message.locals.size());
+                atto::actor_image_v1::slot_capacity(*actor));
             const auto continuation = actorTaskResumes.find(spawn.actor_type);
             llvm::Value* ref;
             const auto name = spawn.name + ".actor.checked.id";
@@ -4680,7 +4680,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 img::flags(actor), img::fnv1a64(img::supervisor_protocol_canonical(actor)),
                 // Heap slots the runtime opens: fields plus handler-owned
                 // temporaries (must match the spawn lowering above).
-                actor.fields.size() + actor.on_message.locals.size()};
+                img::slot_capacity(actor)};
             std::vector<llvm::Constant*> init;
             for (std::uint64_t v : values) init.push_back(llvm::ConstantInt::get(i64, v));
             auto* descriptor = new llvm::GlobalVariable(module, words, true,

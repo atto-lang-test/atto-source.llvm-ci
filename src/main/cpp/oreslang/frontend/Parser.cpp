@@ -4511,7 +4511,8 @@ private:
         // An explicit method marker does not authorize runtime ingress.
         // The legacy on_message ABI cannot authenticate ActorMail<T>.
         auto explicit_receive = [&]() {
-            return token_.text == "mtd" && peek_next().text == "receive";
+            return (token_.text == "mtd" || token_.text == "susp" || token_.text == "suspends") &&
+                peek_next().text == "receive";
         };
         if (token_.text == "receive" || explicit_receive()) {
             fail("native actor receive/private abstract slots unsupported: ActorMail<T>, explicit/implicit Self receiver, originating-slot authority and trusted mailbox virtual dispatch lowering required; no IR may be emitted; native ActorMail<T> receive and actor outputs require typed message and mailbox lowering; unsupported");
@@ -4553,7 +4554,6 @@ private:
             fail("NATIVE_ACTOR_INGRESS_UNSUPPORTED: native actor receive/private abstract slots unsupported: receive/private abstract hooks require compiler-owned mailbox dispatch; no IR emitted");
         if (token_.text == "receive" || at_private_abstract_member())
             fail("native actor receive/private abstract slots unsupported: ActorMail<T>, explicit/implicit Self receiver, originating-slot authority and trusted mailbox virtual dispatch lowering required; no IR may be emitted");
-        if (actor.fields.empty()) fail("actor requires at least one scalar field");
         Function method;
         method.offset = token_.offset;
         method.exported = accept("pub");

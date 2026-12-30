@@ -16,7 +16,7 @@
 //   [0] magic "ATTOACT1"  [1] abi_version = 1  [2] field_count
 //   [3] state_schema_id   [4] protocol_id      [5] flags
 //   [6] supervisor_protocol_id (CONTROL contract between actor and parent)
-//   [7] slot_capacity (heap slots: fields + handler-owned temporaries)
+//   [7] slot_capacity (at least one physical slot)
 #include "oreslang/frontend/Parser.hpp"
 
 #include <cstdint>
@@ -33,6 +33,13 @@ inline constexpr std::uint64_t kMagic = 0x3154434F4F545441ull; // "ATTOACT1" (LE
 inline constexpr std::uint64_t kAbiVersion = 1;
 inline constexpr std::uint64_t kFlagTaskProfile = 1ull << 0;   // suspending Task<int> receiver
 inline constexpr std::size_t kWords = 8;
+
+// A heap requires positive capacity even when its source schema is empty.
+// Leave the spare slot uninitialized and inaccessible as an actor field.
+inline std::size_t slot_capacity(const ActorDecl& actor) {
+    const auto slots = actor.fields.size() + actor.on_message.locals.size();
+    return slots == 0 ? 1 : slots;
+}
 
 inline std::uint64_t fnv1a64(std::string_view bytes) {
     std::uint64_t h = 0xcbf29ce484222325ull;
