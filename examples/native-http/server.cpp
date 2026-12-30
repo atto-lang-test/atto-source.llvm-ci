@@ -31,6 +31,8 @@
 #include <limits>
 #include <poll.h>
 #include <iostream>
+#include <sstream>
+#include <set>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -456,8 +458,8 @@ struct Actor {
     std::size_t index = 0;
     const OresSourceHttpActorDescriptorV1* descriptor = nullptr;
     bool fresh = false;
-    OresNativeActorScheduler* private_scheduler = nullptr;
-    OresNativeActorRef private_supervisor{};
+    OresNativeActorScheduler* worker_pool = nullptr;
+    OresNativeActorRef pool_supervisor{};
     bool reclaim_pending = false;
     std::atomic<bool> reclaim_ready{false};
     OresNativeActorRef ref{};
@@ -470,6 +472,18 @@ struct Actor {
     std::size_t peak_live_receives = 0;
     std::uint64_t responses_ready = 0, responses_failed = 0, timer_turns = 0, abandoned_receives = 0, cleanup_turns = 0, cancelled_wakes = 0;
     std::uint64_t invalid_body_text = 0;
+};
+struct CarrierProfile {
+    std::size_t control, shared = 0, isolated = 0;
+    std::string receipt;
+    bool split() const { return shared != 0; }
+};
+struct SourceWorkerDomain {
+    OresNativeActorScheduler* scheduler = nullptr;
+    OresNativeActorRef supervisor{};
+    BoundedMpscQueue<std::size_t, 2048> reclaim_queue;
+    std::atomic<bool> control_queued{false};
+    std::atomic<std::uint64_t> reclaim_turns{0};
 };
 class Server {
     static constexpr std::size_t max_connections = 1024;
@@ -519,10 +533,9 @@ class Server {
     std::uint64_t request_timeout_ns = 15000000000ull;
     std::atomic<std::uint64_t> source_active_count{0}, source_accepted_count{0}, source_completed_count{0}, source_rejected_count{0}, source_peak_count{0};
     unsigned bound_port = 0;
-    OresNativeActorScheduler* source_private_pool = nullptr;
-    OresNativeActorRef source_private_supervisor{};
-    BoundedMpscQueue<std::size_t, 2048> private_reclaim_queue;
-    std::atomic<bool> private_control_queued{false};
+    CarrierProfile carrier_profile;
+    Fd receipt_fd;
+    SourceWorkerDomain source_shared, source_private;
     std::array<OresNativeActorRef, watch_shard_count> watch_shards{};
     http_client::Pool client_pool;
     std::set<unsigned> listener_grants;
@@ -572,9 +585,16 @@ class Server {
     std::uint64_t accepted = 0, completed = 0, bad_frames = 0, mailbox_retries = 0, fresh_restarts = 0;
     std::uint64_t queue_ns = 0, actor_ns = 0, completion_ns = 0, exchange_ns = 0, errors = 0;
 public:
-    Server(unsigned port, std::size_t count, std::size_t carriers,
+    Server(unsigned port, std::size_t count, CarrierProfile profile,
            const std::vector<http_client::Endpoint>& connect_grants, std::set<unsigned> listen_grants)
-        : listener_grants(std::move(listen_grants)), actors(count) {
+        : carrier_profile(std::move(profile)), listener_grants(std::move(listen_grants)), actors(count) {
+        const auto carriers = carrier_profile.control;
+        if (!source_root_mode && carrier_profile.split())
+            throw std::invalid_argument("split carrier profile requires a compiled source root");
+        if (!carrier_profile.receipt.empty()) {
+            receipt_fd.set(::open(carrier_profile.receipt.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600));
+            system_check(receipt_fd.get() >= 0, "open carrier topology receipt");
+        }
         for (const auto& endpoint : connect_grants) (void)client_pool.grant(endpoint);
         if (receive_mode < 0 || receive_mode > 1) throw std::invalid_argument("invalid HTTP receive mode");
         if (heap_slots < 0 || heap_slots > 64) throw std::invalid_argument("invalid compiled actor heap layout");
@@ -618,11 +638,21 @@ public:
             auto& private_domain = vm_config.domains[ORES_NATIVE_VM_TRUSTED_PRIVATE];
             private_domain.actor_slots = count + 1;
             private_domain.mailbox_capacity = 128;
-            private_domain.carrier_workers = carriers;
-            private_domain.on_message = deliver;
-            private_domain.on_control = source_private_control;
-            private_domain.on_failure = source_private_panic;
-            wake_config.domains[ORES_NATIVE_VM_TRUSTED_PRIVATE] = source_private_wake;
+            private_domain.carrier_workers = carrier_profile.split() ? carrier_profile.isolated : carriers;
+            private_domain.on_message = source_worker_deliver<true>;
+            private_domain.on_control = source_worker_control<true>;
+            private_domain.on_failure = source_worker_panic<true>;
+            wake_config.domains[ORES_NATIVE_VM_TRUSTED_PRIVATE] = source_worker_wake<true>;
+            if (carrier_profile.split()) {
+                auto& shared_domain = vm_config.domains[ORES_NATIVE_VM_SHARED];
+                shared_domain.actor_slots = count + 1;
+                shared_domain.mailbox_capacity = 128;
+                shared_domain.carrier_workers = carrier_profile.shared;
+                shared_domain.on_message = source_worker_deliver<false>;
+                shared_domain.on_control = source_worker_control<false>;
+                shared_domain.on_failure = source_worker_panic<false>;
+                wake_config.domains[ORES_NATIVE_VM_SHARED] = source_worker_wake<false>;
+            }
         }
         vm = ores_native_vm_open_with_wakes(&vm_config, &wake_config);
         if (!vm) throw std::runtime_error("native VM allocation failed");
@@ -643,13 +673,8 @@ public:
             root_context.owner = this;
             root_context.actor = source_root;
             for (std::size_t i = 0; i < serve_lanes.size(); ++i) { serve_lanes[i].owner = this; serve_lanes[i].actor = source_root; serve_lanes[i].lane_index = i + 1; }
-            source_private_pool = ores_native_vm_host_scheduler(vm, ORES_NATIVE_VM_TRUSTED_PRIVATE);
-            require(source_private_pool != nullptr);
-            require(ores_native_actor_scheduler_configure_retained_cleanup(source_private_pool, cancel_response));
-            require(ores_native_actor_scheduler_configure_timers(source_private_pool, max_connections + 1));
-            require(ores_native_actor_scheduler_configure_io(source_private_pool, max_connections + 1));
-            source_private_supervisor = ores_native_actor_scheduler_spawn(source_private_pool, count);
-            require(source_private_supervisor.scheduler_domain != 0);
+            configure_source_worker_domain<true>(count);
+            if (carrier_profile.split()) configure_source_worker_domain<false>(count);
         }
         for (std::size_t i = 0; i < count; ++i) {
             auto& a = actors[i];
@@ -662,12 +687,12 @@ public:
                 // A distinct scheduler per isolated worker, with a local
                 // trusted supervisor. The same private carrier runs DATA,
                 // response WAKE and supervisor CONTROL. No reactor thread.
-                a.private_scheduler = ores_native_actor_scheduler_open_with_wakes(
+                a.worker_pool = ores_native_actor_scheduler_open_with_wakes(
                     2, 128, 1, private_deliver, private_control, private_panic, private_wake, &a);
-                require(a.private_scheduler);
-                require(ores_native_actor_scheduler_configure_retained_cleanup(a.private_scheduler, private_cancel));
-                require(ores_native_actor_scheduler_configure_timers(a.private_scheduler, ORES_NATIVE_WAKE_CREDITS_PER_ACTOR));
-                a.private_supervisor = ores_native_actor_scheduler_spawn(a.private_scheduler, 1);
+                require(a.worker_pool);
+                require(ores_native_actor_scheduler_configure_retained_cleanup(a.worker_pool, private_cancel));
+                require(ores_native_actor_scheduler_configure_timers(a.worker_pool, ORES_NATIVE_WAKE_CREDITS_PER_ACTOR));
+                a.pool_supervisor = ores_native_actor_scheduler_spawn(a.worker_pool, 1);
             }
             spawn_worker(a);
         }
@@ -676,6 +701,13 @@ public:
             std::cout << "LISTENING port=" << bound_port << " pid=" << getpid()
                       << " actors=" << count << " carriers=" << carriers
                       << " execution_domain=" << (isolated_actor ? "isolated" : "shared") << std::endl;
+        }
+        if (carrier_profile.split()) {
+            for (auto* pool : {scheduler, source_shared.scheduler, source_private.scheduler}) {
+                if (!carrier_profile.receipt.empty())
+                    require(ores_native_actor_scheduler_enable_carrier_observation(pool));
+                require(ores_native_actor_scheduler_prestart_carriers(pool));
+            }
         }
     }
 #if defined(ORES_NATIVE_HTTP_SOURCE_ROOT)
@@ -1030,10 +1062,12 @@ public:
                 a.reclaim_pending = false;
             } else {
                 if (!ores_native_actor_scheduler_poll_done(worker_scheduler(a), a.ref)) continue;
-                if (a.private_scheduler) {
+                if (a.worker_pool) {
                     a.reclaim_pending = true;
-                    require(private_reclaim_queue.try_push(a.index));
-                    notify_private_control();
+                    auto& domain = a.worker_pool == source_private.scheduler ? source_private : source_shared;
+                    require(a.worker_pool == domain.scheduler);
+                    require(domain.reclaim_queue.try_push(a.index));
+                    notify_worker_control(domain);
                     continue;
                 }
                 reclaim_worker(a);
@@ -1047,8 +1081,11 @@ public:
         if (allocated_workers >= actors.size()) return false;
         auto& a = actors[allocated_workers];
         if (handler.descriptor->execution_domain == ORES_SOURCE_HTTP_ISOLATED) {
-            a.private_scheduler = source_private_pool;
-            a.private_supervisor = source_private_supervisor;
+            a.worker_pool = source_private.scheduler;
+            a.pool_supervisor = source_private.supervisor;
+        } else if (carrier_profile.split()) {
+            a.worker_pool = source_shared.scheduler;
+            a.pool_supervisor = source_shared.supervisor;
         }
         a.descriptor = handler.descriptor;
         a.fresh = !handler.pool_size;
@@ -1272,19 +1309,19 @@ public:
             scheduler = nullptr;
         }
         for (auto& a : actors) {
-            if (a.private_scheduler && !source_root_mode) {
-                ores_native_actor_scheduler_retire(a.private_scheduler);
-                require(ores_native_actor_scheduler_drain(a.private_scheduler));
-                require(ores_native_actor_scheduler_try_destroy(a.private_scheduler));
+            if (a.worker_pool && !source_root_mode) {
+                ores_native_actor_scheduler_retire(a.worker_pool);
+                require(ores_native_actor_scheduler_drain(a.worker_pool));
+                require(ores_native_actor_scheduler_try_destroy(a.worker_pool));
             }
             retire_heap(a);
         }
     }
     OresNativeActorScheduler* worker_scheduler(const Actor& a) const {
-        return a.private_scheduler ? a.private_scheduler : scheduler;
+        return a.worker_pool ? a.worker_pool : scheduler;
     }
     OresNativeActorRef worker_supervisor(const Actor& a) const {
-        return a.private_scheduler ? a.private_supervisor : source_root_mode ? source_root : transport;
+        return a.worker_pool ? a.pool_supervisor : source_root_mode ? source_root : transport;
     }
     void spawn_worker(Actor& a) {
         auto* pool = worker_scheduler(a);
@@ -1292,9 +1329,9 @@ public:
         const std::size_t limit = a.fresh || a.descriptor->receive_mode == ORES_SOURCE_HTTP_SERIAL
             ? 1 : ORES_NATIVE_WAKE_CREDITS_PER_ACTOR - 1;
         a.ref = ores_native_actor_scheduler_spawn_with_receive_limit(
-            pool, a.private_scheduler && !source_root_mode ? 0 : a.index, limit);
+            pool, a.worker_pool && !source_root_mode ? 0 : a.index, limit);
         require(a.ref.scheduler_domain != 0);
-        if (source_root_mode || a.fresh || a.private_scheduler)
+        if (source_root_mode || a.fresh || a.worker_pool)
             require(ores_native_actor_scheduler_bind_supervisor(pool, worker_supervisor(a), a.ref));
     }
     void reclaim_worker(Actor& a) {
@@ -1360,38 +1397,65 @@ public:
             if (!lane.watch.slot_generation && (lane.active || lane.pending.has_ready())) notify_control();
         }
     }
-    void notify_private_control() {
-        if (!private_control_queued.exchange(true, std::memory_order_acq_rel))
-            require(ores_native_actor_scheduler_publish_control(source_private_pool, source_private_supervisor, 0));
+    template<bool isolated> SourceWorkerDomain& source_domain() {
+        return isolated ? source_private : source_shared;
     }
-    static void source_private_control(void* raw, std::size_t slot, std::uint64_t payload) {
+    template<bool isolated> void configure_source_worker_domain(std::size_t count) {
+        auto& domain = source_domain<isolated>();
+        domain.scheduler = ores_native_vm_host_scheduler(vm,
+            isolated ? ORES_NATIVE_VM_TRUSTED_PRIVATE : ORES_NATIVE_VM_SHARED);
+        require(domain.scheduler != nullptr);
+        require(ores_native_actor_scheduler_configure_retained_cleanup(domain.scheduler, source_worker_cancel<isolated>));
+        require(ores_native_actor_scheduler_configure_timers(domain.scheduler, max_connections + 1));
+        require(ores_native_actor_scheduler_configure_io(domain.scheduler, max_connections + 1));
+        domain.supervisor = ores_native_actor_scheduler_spawn(domain.scheduler, count);
+        require(domain.supervisor.scheduler_domain != 0);
+    }
+    void notify_worker_control(SourceWorkerDomain& domain) {
+        if (!domain.control_queued.exchange(true, std::memory_order_acq_rel))
+            require(ores_native_actor_scheduler_publish_control(domain.scheduler, domain.supervisor, 0));
+    }
+    template<bool isolated> static void source_worker_control(void* raw, std::size_t slot, std::uint64_t payload) {
         auto& s = *static_cast<Server*>(raw);
+        auto& domain = s.source_domain<isolated>();
         require(slot == s.actors.size() && payload == 0);
-        require(ores_native_actor_scheduler_is_current_actor(s.source_private_pool, s.source_private_supervisor));
-        s.private_control_queued.store(false, std::memory_order_release);
+        require(ores_native_actor_scheduler_is_current_actor(domain.scheduler, domain.supervisor));
+        domain.control_queued.store(false, std::memory_order_release);
         std::size_t index;
-        for (std::size_t count = 0; count < 64 && s.private_reclaim_queue.try_pop(index); ++count) {
+        for (std::size_t count = 0; count < 64 && domain.reclaim_queue.try_pop(index); ++count) {
             auto& a = s.actors.at(index);
-            require(a.private_scheduler == s.source_private_pool);
+            require(a.worker_pool == domain.scheduler);
             s.reclaim_worker(a);
-            s.private_control_turns.fetch_add(1, std::memory_order_relaxed);
+            domain.reclaim_turns.fetch_add(1, std::memory_order_relaxed);
             a.reclaim_ready.store(true, std::memory_order_release);
         }
-        if (s.private_reclaim_queue.has_ready()) s.notify_private_control();
+        if (domain.reclaim_queue.has_ready()) s.notify_worker_control(domain);
         s.notify_control();
     }
-    static void source_private_panic(void* raw, std::size_t slot, OresNativeActorTerminalFailure failure) {
+    template<bool isolated> static void source_worker_panic(void* raw, std::size_t slot, OresNativeActorTerminalFailure failure) {
         auto& s = *static_cast<Server*>(raw);
         require(slot == s.actors.size() && failure.child.actor_slot < s.actors.size());
+        require(ores_native_actor_scheduler_is_current_actor(s.source_domain<isolated>().scheduler,
+            s.source_domain<isolated>().supervisor));
         // Source startup and receive failures are contained by the exchange
         // admission path. An unexpected scheduler-level failure is fatal so
         // no stale actor capability can be recycled.
         std::abort();
     }
-    static void source_private_wake(void* raw, std::size_t slot, OresNativeWakeTicket ticket, OresNativeWakeOutcome outcome) {
+    template<bool isolated> static void source_worker_deliver(void* raw, std::size_t slot, std::uint64_t payload) {
         auto& s = *static_cast<Server*>(raw);
-        require(slot < s.actors.size());
+        require(slot < s.actors.size() && s.actors[slot].worker_pool == s.source_domain<isolated>().scheduler);
+        deliver(raw, slot, payload);
+    }
+    template<bool isolated> static void source_worker_wake(void* raw, std::size_t slot, OresNativeWakeTicket ticket, OresNativeWakeOutcome outcome) {
+        auto& s = *static_cast<Server*>(raw);
+        require(slot < s.actors.size() && s.actors[slot].worker_pool == s.source_domain<isolated>().scheduler);
         resume_response(raw, slot, ticket, outcome);
+    }
+    template<bool isolated> static int source_worker_cancel(void* raw, std::size_t slot, OresNativeRetainedDataTicket ticket) {
+        auto& s = *static_cast<Server*>(raw);
+        require(slot < s.actors.size() && s.actors[slot].worker_pool == s.source_domain<isolated>().scheduler);
+        return cancel_response(raw, slot, ticket);
     }
     static void private_deliver(void* raw, std::size_t slot, std::uint64_t payload) {
         auto& a = *static_cast<Actor*>(raw);
@@ -1401,7 +1465,7 @@ public:
     static void private_control(void* raw, std::size_t slot, std::uint64_t payload) {
         auto& a = *static_cast<Actor*>(raw);
         require(slot == 1 && payload == 0);
-        require(ores_native_actor_scheduler_is_current_actor(a.private_scheduler, a.private_supervisor));
+        require(ores_native_actor_scheduler_is_current_actor(a.worker_pool, a.pool_supervisor));
         a.owner->reclaim_worker(a);
         a.owner->private_control_turns.fetch_add(1, std::memory_order_relaxed);
         a.reclaim_ready.store(true, std::memory_order_release);
@@ -2157,9 +2221,9 @@ public:
                     a.reclaim_pending = false;
                 } else {
                     if (!a.wire_done || !ores_native_actor_scheduler_poll_done(worker_scheduler(a), a.ref)) continue;
-                    if (a.private_scheduler) {
+                    if (a.worker_pool) {
                         a.reclaim_pending = true;
-                        require(ores_native_actor_scheduler_publish_control(a.private_scheduler, a.private_supervisor, 0));
+                        require(ores_native_actor_scheduler_publish_control(a.worker_pool, a.pool_supervisor, 0));
                         continue;
                     }
                     reclaim_worker(a);
@@ -2484,6 +2548,98 @@ public:
 #endif
         if (io_completions.has_ready() || completions.has_ready() || post_response_completions.has_ready()) notify_control();
     }
+    void write_topology_receipt() {
+        if (carrier_profile.receipt.empty()) return;
+        struct PoolInfo {
+            const char* name;
+            OresNativeActorScheduler* scheduler;
+            std::uint64_t domain;
+            std::size_t configured;
+        };
+        const std::array<PoolInfo, 3> pools{{
+            {"control", scheduler, transport.scheduler_domain, carrier_profile.control},
+            {"shared", source_shared.scheduler, source_shared.supervisor.scheduler_domain, carrier_profile.shared},
+            {"isolated", source_private.scheduler, source_private.supervisor.scheduler_domain, carrier_profile.isolated},
+        }};
+        std::ostringstream out;
+        out << "{\"topology\":\"split-control-shared-coarse-isolated\",\"configured\":{";
+        for (std::size_t i = 0; i < pools.size(); ++i) {
+            const auto& pool = pools[i];
+            out << (i ? "," : "") << '"' << pool.name << "\":" << pool.configured;
+        }
+        out << "},\"started\":{";
+        for (std::size_t i = 0; i < pools.size(); ++i) {
+            const auto& pool = pools[i];
+            out << (i ? "," : "") << '"' << pool.name << "\":"
+                << ores_native_actor_scheduler_started_carriers(pool.scheduler);
+        }
+        out << "},\"pools\":{";
+        bool drained = true;
+        std::set<std::uint64_t> identities, os_thread_ids;
+        for (std::size_t i = 0; i < pools.size(); ++i) {
+            const auto& pool = pools[i];
+            const auto started_count = ores_native_actor_scheduler_started_carriers(pool.scheduler);
+            std::vector<OresNativeCarrierObservation> observations(started_count);
+            std::size_t peak_running = 0;
+            require(started_count == pool.configured &&
+                ores_native_actor_scheduler_observe_carriers(pool.scheduler, observations.data(), started_count, &peak_running));
+            std::uint64_t turns = 0, data_turns = 0, wake_turns = 0, control_turns_count = 0;
+            std::uint64_t io_polls = 0, io_parks = 0, timer_polls = 0;
+            for (const auto& carrier : observations) {
+                require(carrier.thread_identity && identities.insert(carrier.thread_identity).second);
+                if (carrier.os_thread_id) require(os_thread_ids.insert(carrier.os_thread_id).second);
+                turns += carrier.turns;
+                data_turns += carrier.data_turns;
+                wake_turns += carrier.wake_turns;
+                control_turns_count += carrier.control_turns;
+                io_polls += carrier.io_polls;
+                io_parks += carrier.io_parks;
+                timer_polls += carrier.timer_polls;
+            }
+            const auto admissions = ores_native_actor_scheduler_accepted(pool.scheduler);
+            const auto completions_count = ores_native_actor_scheduler_completed(pool.scheduler);
+            const auto pending_io = ores_native_actor_scheduler_pending_io_watches(pool.scheduler);
+            const auto pending_timers = ores_native_actor_scheduler_pending_timers(pool.scheduler);
+            const auto reclaims = i == 1 ? source_shared.reclaim_turns.load(std::memory_order_relaxed)
+                : i == 2 ? source_private.reclaim_turns.load(std::memory_order_relaxed) : 0;
+            drained = drained && admissions == completions_count && !pending_io && !pending_timers;
+            out << (i ? "," : "") << '"' << pool.name << "\":{\"domain\":" << pool.domain
+                << ",\"configured\":" << pool.configured << ",\"started\":" << started_count
+                << ",\"turns\":" << turns << ",\"data_turns\":" << data_turns
+                << ",\"wake_turns\":" << wake_turns << ",\"control_turns\":" << control_turns_count
+                << ",\"reclaims\":" << reclaims
+                << ",\"io_polls\":" << io_polls << ",\"io_parks\":" << io_parks
+                << ",\"timer_polls\":" << timer_polls << ",\"peak_running\":" << peak_running
+                << ",\"accepted\":" << admissions << ",\"completed\":" << completions_count
+                << ",\"rejected\":" << ores_native_actor_scheduler_rejected(pool.scheduler)
+                << ",\"pending_io\":" << pending_io << ",\"pending_timers\":" << pending_timers
+                << ",\"carrier_ids\":[";
+            for (std::size_t k = 0; k < observations.size(); ++k)
+                out << (k ? "," : "") << observations[k].thread_identity;
+            out << "],\"carriers\":[";
+            for (std::size_t k = 0; k < observations.size(); ++k) {
+                const auto& carrier = observations[k];
+                out << (k ? "," : "") << "{\"id\":" << carrier.thread_identity
+                    << ",\"os_thread_id\":" << carrier.os_thread_id
+                    << ",\"turns\":" << carrier.turns << ",\"data_turns\":" << carrier.data_turns
+                    << ",\"wake_turns\":" << carrier.wake_turns << ",\"control_turns\":" << carrier.control_turns
+                    << ",\"io_polls\":" << carrier.io_polls << ",\"io_parks\":" << carrier.io_parks
+                    << ",\"timer_polls\":" << carrier.timer_polls << '}';
+            }
+            out << "]}";
+        }
+        out << "},\"drained\":" << (drained ? "true" : "false") << "}\n";
+        const auto json = out.str();
+        std::size_t offset = 0;
+        while (offset != json.size()) {
+            const auto written = ::write(receipt_fd.get(), json.data() + offset, json.size() - offset);
+            if (written < 0 && errno == EINTR) continue;
+            system_check(written > 0, "write carrier topology receipt");
+            offset += static_cast<std::size_t>(written);
+        }
+        system_check(::close(receipt_fd.release()) == 0, "close carrier topology receipt");
+        if (!drained) throw std::runtime_error("carrier topology retirement failed");
+    }
     int run(const sigset_t& shutdown_signals) {
 #if defined(ORES_NATIVE_HTTP_SOURCE_ROOT)
         const int stdout_flags = fcntl(STDOUT_FILENO, F_GETFL);
@@ -2508,11 +2664,17 @@ public:
             done_condition.wait_for(lock, std::chrono::milliseconds(10));
         }
         require(ores_native_actor_scheduler_drain(scheduler));
-        require(ores_native_actor_scheduler_drain(source_private_pool));
+        require(ores_native_actor_scheduler_drain(source_private.scheduler));
+        if (source_shared.scheduler) require(ores_native_actor_scheduler_drain(source_shared.scheduler));
         ores_native_vm_retire(vm);
         require(ores_native_actor_scheduler_drain(scheduler));
+        if (carrier_profile.split()) {
+            require(ores_native_actor_scheduler_drain(source_shared.scheduler));
+            require(ores_native_actor_scheduler_drain(source_private.scheduler));
+        }
         require(fcntl(STDOUT_FILENO, F_SETFL, stdout_flags) == 0);
         require(fcntl(STDERR_FILENO, F_SETFL, stderr_flags) == 0);
+        write_topology_receipt();
         return source_exit;
 #else
         // The process supervisor waits for SIGTERM/SIGINT. All accept/read/write,
@@ -2533,13 +2695,13 @@ public:
         const auto shared_carriers = ores_native_actor_scheduler_started_carriers(scheduler);
         std::size_t isolated_carriers = 0;
         std::uint64_t isolated_turns = 0;
-        for (auto& a : actors) if (a.private_scheduler) {
-            require(ores_native_actor_scheduler_drain(a.private_scheduler));
-            isolated_carriers += ores_native_actor_scheduler_started_carriers(a.private_scheduler);
-            ores_native_actor_scheduler_retire(a.private_scheduler);
-            require(ores_native_actor_scheduler_drain(a.private_scheduler));
-            require(ores_native_actor_scheduler_pending_timers(a.private_scheduler) == 0);
-            isolated_turns += ores_native_actor_scheduler_completed(a.private_scheduler);
+        for (auto& a : actors) if (a.worker_pool) {
+            require(ores_native_actor_scheduler_drain(a.worker_pool));
+            isolated_carriers += ores_native_actor_scheduler_started_carriers(a.worker_pool);
+            ores_native_actor_scheduler_retire(a.worker_pool);
+            require(ores_native_actor_scheduler_drain(a.worker_pool));
+            require(ores_native_actor_scheduler_pending_timers(a.worker_pool) == 0);
+            isolated_turns += ores_native_actor_scheduler_completed(a.worker_pool);
         }
         ores_native_vm_retire(vm);
         require(ores_native_actor_scheduler_drain(scheduler));
@@ -2598,6 +2760,29 @@ unsigned number(const char* text, unsigned maximum) {
     std::string s(text); std::size_t consumed = 0; auto n = std::stoul(s, &consumed);
     if (consumed != s.size() || n > maximum) throw std::invalid_argument("invalid numeric argument");
     return static_cast<unsigned>(n);
+}
+CarrierProfile carrier_profile_from_environment(unsigned control) {
+    CarrierProfile profile{control, 0, 0, {}};
+    const auto* control_env = std::getenv("ATTO_CONTROL_CARRIERS");
+    const auto* shared_env = std::getenv("ATTO_SHARED_CARRIERS");
+    const auto* isolated_env = std::getenv("ATTO_ISOLATED_CARRIERS");
+    const auto* receipt = std::getenv("ATTO_SCHEDULER_RECEIPT");
+    if (!control_env && !shared_env && !isolated_env && !receipt) return profile;
+    if (!control_env || !shared_env || !isolated_env || std::getenv("ATTO_ROOT_CARRIERS"))
+        throw std::invalid_argument("split carrier profile requires the three carrier counts without ATTO_ROOT_CARRIERS");
+    if (number(control_env, 64) != control)
+        throw std::invalid_argument("positional CARRIERS must equal ATTO_CONTROL_CARRIERS");
+    profile.shared = number(shared_env, 64);
+    profile.isolated = number(isolated_env, 64);
+    if (!profile.shared || !profile.isolated)
+        throw std::invalid_argument("split carrier profile requires positive counts");
+    if (control + profile.shared + profile.isolated > 64)
+        throw std::invalid_argument("split carrier profile exceeds aggregate carrier quota of 64");
+    if (receipt) {
+        if (*receipt != '/') throw std::invalid_argument("ATTO_SCHEDULER_RECEIPT must be an absolute path");
+        profile.receipt = receipt;
+    }
+    return profile;
 }
 } // namespace
 #if defined(ORES_NATIVE_HTTP_SOURCE_ROOT)
@@ -3047,7 +3232,8 @@ int main(int argc, char** argv) {
                 listen_grants.insert(number(std::string(endpoint.substr(loopback.size())).c_str(), 65535));
             } else throw std::invalid_argument("unknown network permission option");
         }
-        auto server = std::make_unique<Server>(port, actors, carriers, connect_grants, std::move(listen_grants));
+        auto server = std::make_unique<Server>(port, actors, carrier_profile_from_environment(carriers),
+            connect_grants, std::move(listen_grants));
         return server->run(shutdown_signals);
     } catch (const std::exception& e) { std::cerr << e.what() << std::endl; return 1; }
 }
