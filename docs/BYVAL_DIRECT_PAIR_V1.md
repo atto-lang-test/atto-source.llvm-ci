@@ -84,3 +84,17 @@ to earlier read functions. Each operand runs once in source order.
 Multiplication binds more tightly than addition. The [distance example](../tests/direct_pair_distance.atto) computes the sum of two squares.
 An unsigned overflow in either operation traps in this profile. The native peer exercises
 the exact maximum and an overflowing sum at O0 and O2.
+
+## Comparing call costs
+
+Run `sh tests/direct_pair_benchmark.sh "$COMPILER" "$(command -v llc)"`
+on Linux x86-64 with GNU objcopy. This compares the three source modes
+for a two-word register argument and an eight-word stack argument.
+The same explicit anchor selects the aggregate profile for all three.
+Each independent C caller links without LTO and verifies its checksum.
+The script checks nonempty machine text and identical IR and text bytes.
+It reports the median of seven two-million-iteration loops per mode after
+one warm-up. Each iteration includes preparing the argument, the external
+call, checked addition and checksum accumulation. Timings are observations
+on that host. They do not measure a pointer-only baseline, and the test
+places no threshold on execution time.
