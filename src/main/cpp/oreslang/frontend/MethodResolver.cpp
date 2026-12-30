@@ -28,6 +28,8 @@ void resolve_native_methods(Program& program) {
             const auto owner = classes.find(fn.method_owner);
             if (owner == classes.end() || fn.parameters.empty()
                     || fn.parameters.front().name != "self"
+                    || (fn.parameters.front().mode != Parameter::Mode::Borrow &&
+                        fn.parameters.front().mode != Parameter::Mode::BorrowMut)
                     || fn.parameters.front().class_name != fn.method_owner)
                 throw std::runtime_error("invalid compiler-owned method receiver");
             const std::string prefix = fn.method_owner + ".";
@@ -63,17 +65,13 @@ void resolve_native_methods(Program& program) {
         std::unordered_map<std::string, const LocalBinding*> arrays;
         for (const auto& parameter : fn.parameters)
             if (!parameter.class_name.empty()) owners.emplace(parameter.name, parameter.class_name);
-        for (const auto& binding : fn.locals)
-            if (!binding.class_name.empty()) owners.emplace(binding.name, binding.class_name);
-        for (const auto& binding : fn.locals) if (binding.int_array) arrays.emplace(binding.name, &binding);
-        // Parameters and function-owned locals are live for the whole method.
+        // A binding becomes visible after its initializer and constructor arguments.
         // Structured branch locals are added when their declaration is visited
         // and revoked at the lexical scope boundary, never precollected from
         // sibling or future branches. Native local callable values remain
         // unsupported: a shadowed method name fails closed.
         std::unordered_set<std::string> shadowed;
         for (const auto& parameter : fn.parameters) shadowed.insert(parameter.name);
-        for (const auto& binding : fn.locals) shadowed.insert(binding.name);
         std::function<std::string(const Expression&)> nominal = [&](const Expression& expr) -> std::string {
             if (expr.kind == Expression::Kind::Variable) return owners.count(expr.name) ? owners.at(expr.name) : std::string{};
             if (expr.kind != Expression::Kind::Field || !expr.left) return {};
@@ -88,6 +86,27 @@ void resolve_native_methods(Program& program) {
             expression(expr->condition.get()); expression(expr->condition_lhs.get()); expression(expr->condition_rhs.get());
             expression(expr->when_true.get()); expression(expr->when_false.get());
             for (auto& arg : expr->arguments) expression(arg.get());
+            // Recheck prequalified calls in linked IR, including a second
+            // resolver pass on previously lowered methods.
+            if (expr->kind == Expression::Kind::Call) {
+                const auto dot = expr->name.rfind('.');
+                if (dot != std::string::npos && classes.count(expr->name.substr(0, dot))) {
+                    const auto& owner = *classes.at(expr->name.substr(0, dot));
+                    const auto member = expr->name.substr(dot + 1);
+                    for (const auto& slot : owner.methods) {
+                        if (slot.name != member || expr->arguments.empty() ||
+                                slot.arity != expr->arguments.size() - 1) continue;
+                        if (!slot.public_member && fn.method_owner != owner.name)
+                            throw std::runtime_error("private instance method is not accessible");
+                        const auto& loan = expr->arguments.front();
+                        if (!loan || !loan->left || nominal(*loan->left) != owner.name ||
+                                loan->kind != (slot.mutable_receiver ? Expression::Kind::BorrowMut : Expression::Kind::Borrow))
+                            throw std::runtime_error("invalid prequalified method receiver");
+                        return;
+                    }
+                    throw std::runtime_error("invalid prequalified method slot");
+                }
+            }
             if (expr->kind == Expression::Kind::Call && !fn.method_owner.empty()) {
                 const auto cls = classes.find(fn.method_owner);
                 if (cls == classes.end())
@@ -163,7 +182,7 @@ void resolve_native_methods(Program& program) {
         };
         statement = [&](Statement& stmt) {
             if (stmt.kind == Statement::Kind::ForEach) {
-                if (!stmt.branch_local) throw std::runtime_error("native foreach missing compiler-owned iterator");
+                if (!stmt.branch_local || !stmt.expression) throw std::runtime_error("native foreach missing compiler-owned iterator");
                 auto& iterator = *stmt.branch_local;
                 const auto& source = *stmt.expression;
                 if (source.kind == Expression::Kind::Variable && arrays.count(source.name)) {
@@ -223,6 +242,7 @@ void resolve_native_methods(Program& program) {
                 auto& local = *stmt.branch_local;
                 // Its initializer executes before the new name is in scope.
                 expression(local.initializer.get());
+                for (auto& arg : local.constructor_arguments) expression(arg.get());
                 shadowed.insert(local.name);
                 if (local.class_name.empty()) owners.erase(local.name);
                 else owners.insert_or_assign(local.name, local.class_name);
@@ -240,6 +260,11 @@ void resolve_native_methods(Program& program) {
         for (auto& local : fn.locals) {
             expression(local.initializer.get());
             for (auto& arg : local.constructor_arguments) expression(arg.get());
+            shadowed.insert(local.name);
+            if (!local.class_name.empty()) owners.insert_or_assign(local.name, local.class_name);
+            else owners.erase(local.name);
+            if (local.int_array) arrays.insert_or_assign(local.name, &local);
+            else arrays.erase(local.name);
         }
         for (auto& item : fn.statements) statement(item);
         for (auto& item : fn.caught_throw_defers) statement(item);

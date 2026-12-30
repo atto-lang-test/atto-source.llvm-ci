@@ -34,13 +34,13 @@ for marker in '^?=' 'return?='; do
   run_guest "$marker [0,42] candidate(8); return 42;" 42
 done
 for marker in '^?' 'return?'; do
-  run_source "fnc probe(int x): bool { return x eq 42; } fnc chosen(int x): bool { $marker probe(x); return false; } pub fnc main(): int { if chosen(42) then return 42; fi return 1; }" 42
-  run_source "fnc probe(int x): bool { return x eq 42; } fnc chosen(int x): bool { $marker probe(x); return true; } pub fnc main(): int { if chosen(0) then return 42; fi return 1; }" 42
+  run_source "fnc probe(int x): bool { return x eq 42; } fnc chosen(int x): bool { $marker probe(x); return false; } pub fnc main(): int { if chosen(42) do return 42; fi return 1; }" 42
+  run_source "fnc probe(int x): bool { return x eq 42; } fnc chosen(int x): bool { $marker probe(x); return true; } pub fnc main(): int { if chosen(0) do return 42; fi return 1; }" 42
 done
 labels="$(seq -s, 0 63)"
 for marker in '^?=' 'return?='; do
-  run_source "fnc probe(int x): bool { return x eq 42; } fnc chosen(int x): bool { $marker false probe(x); return true; } pub fnc main(): int { if chosen(0) then return 1; fi return 42; }" 42
-  run_source "fnc probe(int x): bool { return x eq 42; } fnc chosen(int x): bool { $marker [false,true] probe(x); return true; } pub fnc main(): int { if chosen(0) then return 1; fi return 42; }" 42
+  run_source "fnc probe(int x): bool { return x eq 42; } fnc chosen(int x): bool { $marker false probe(x); return true; } pub fnc main(): int { if chosen(0) do return 1; fi return 42; }" 42
+  run_source "fnc probe(int x): bool { return x eq 42; } fnc chosen(int x): bool { $marker [false,true] probe(x); return true; } pub fnc main(): int { if chosen(0) do return 1; fi return 42; }" 42
   run_guest "$marker [$labels] candidate(62); return 1;" 63
 done
 # A simple early-return guard must not be reordered behind a later nested CFG.
@@ -49,7 +49,7 @@ for arg in 0 1 2 3; do
   run_source "fnc choose(int x): int { if x eq 0 { return 40; } if x eq 1 { return 41; } if x < 3 { if x eq 2 { return 42; } } return 43; } pub fnc main(): int { return choose($arg); }" "$expected"
 done
 run_source "fnc choose(int x): int { if x < 2 { return 42; } if x < 3 { if x eq 1 { return 1; } } return 0; } pub fnc main(): int { return choose(1); }" 42
-run_source "fnc choose(int x): int { if x eq 1 { return 42; } if x eq 1 then return 1; else return 0; fi } pub fnc main(): int { return choose(1); }" 42
+run_source "fnc choose(int x): int { if x eq 1 { return 42; } if x eq 1 do return 1; else return 0; fi } pub fnc main(): int { return choose(1); }" 42
 test "$runs" = 64
 negatives=0
 for body in '^ ? 42; return 1;' 'return ? 42; return 1;' '^? = 42 42; return 1;' '^?=[] 42; return 1;' 'return?=[42,42] 42; return 1;' '^?=[1,true] 42; return 1;' '^?=[1,] 42; return 1;' '^? true; return 1;' '^?=false 0; return 1;' '^? 0;' '^?;' 'return ^? 42;'; do

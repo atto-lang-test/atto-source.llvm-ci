@@ -20,7 +20,7 @@ function execute(c,expected,exit){
   assert.equal(c.source.split(header).length,2,c.id);
   assert.match(expected,/^-?\d+$/);
   const source=c.source.replace(header,'fnc selector_value(): int {')+
-    '\npub fnc main(): int { if selector_value() eq '+expected+' then return 0; fi return 17; }\n';
+    '\npub fnc main(): int { if selector_value() eq '+expected+' do return 0; fi return 17; }\n';
   writeFileSync(input,source);
   const emitted=run(compiler,['--target=host',input]);
   assert.ok(emitted.trim(),c.id);

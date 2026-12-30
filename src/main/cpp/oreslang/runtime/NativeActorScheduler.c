@@ -333,6 +333,7 @@ static _Thread_local int running_caller_driver;
 static _Thread_local int executing_retained_valid;
 static _Thread_local OresNativeRetainedDataTicket executing_retained_ticket;
 static _Thread_local int executing_kind = -1;
+static _Thread_local int executing_guest_task;
 static _Thread_local OresNativeActorRef executing_actor;
 static _Thread_local OresExecutionClaim executing_claim;
 static _Thread_local uint64_t executing_data_mail_sequence;
@@ -1069,7 +1070,11 @@ static void run_carrier(CarrierSlot* slot,
              * when STOP or PANIC won before their physical turn. */
             if (task_cancelled)
                 s->task_cancel_callback(s->context, i, payload);
-            else s->task_callback(s->context, i, payload);
+            else {
+                executing_guest_task = 1;
+                s->task_callback(s->context, i, payload);
+                executing_guest_task = 0;
+            }
         } else s->callback(s->context, i, payload);
         const OresNativeWakeTicket suspend_ticket = executing_suspend_ticket;
         const int suspend_valid = executing_suspend_valid;
@@ -3464,6 +3469,35 @@ static void abandon_queued_data_locked(
 }
 
 static void activate_retained_cleanup_locked(OresNativeActorScheduler*, size_t);
+static void fence_panic_locked(OresNativeActorScheduler* s, OresNativeActorRef actor) {
+    if (s->actors[actor.actor_slot].panic_fenced) return;
+    s->actors[actor.actor_slot].panic_fenced = 1;
+    abandon_queued_data_locked(s, actor);
+    const size_t i = (size_t)actor.actor_slot;
+    drop_lane_waits_locked(s, i);
+    activate_retained_cleanup_locked(s, i);
+    /* An orphaned frame cannot be certified as unwound. Report
+     * quarantine instead of blocking drain on a suppressed wake. */
+    if (s->actors[i].retained_live && !s->cleanup_callback) {
+        s->actors[i].cleanup_failed = 1;
+        pthread_cond_broadcast(&s->drained);
+    }
+    if (!s->outstanding) pthread_cond_broadcast(&s->drained);
+}
+
+/* Only a physical source turn can close itself here. STOP may already
+ * own retirement, but the active claim still pins this incarnation. */
+int ores_native_actor_scheduler_fence_current_panic(
+        OresNativeActorScheduler* s, OresNativeActorRef actor) {
+    if ((executing_kind != TURN_DATA && executing_kind != TURN_WAKE && !executing_guest_task)
+            || !ores_native_actor_scheduler_is_current_actor(s, actor)) return 0;
+    lock(s);
+    const int ok = matching(s, actor) && s->actors[actor.actor_slot].active;
+    if (ok) fence_panic_locked(s, actor);
+    unlock(s);
+    return ok;
+}
+
 int ores_native_actor_scheduler_publish_failure(
     OresNativeActorScheduler* s, OresNativeActorRef parent,
     OresNativeActorTerminalFailure failure) {
@@ -3482,18 +3516,7 @@ int ores_native_actor_scheduler_publish_failure(
     /* An authenticated panic closes DATA before attempting CONTROL. A
      * retired supervisor or resource denial cannot reopen the child. */
     if (ok && failure.kind == ORES_NATIVE_CONTROL_PANIC) {
-        s->actors[failure.child.actor_slot].panic_fenced = 1;
-        abandon_queued_data_locked(s, failure.child);
-        const size_t i = (size_t)failure.child.actor_slot;
-        drop_lane_waits_locked(s, i);
-        activate_retained_cleanup_locked(s, i);
-        /* An orphaned frame cannot be certified as unwound. Report
-         * quarantine instead of blocking drain on a suppressed wake. */
-        if (s->actors[i].retained_live && !s->cleanup_callback) {
-            s->actors[i].cleanup_failed = 1;
-            pthread_cond_broadcast(&s->drained);
-        }
-        if (!s->outstanding) pthread_cond_broadcast(&s->drained);
+        fence_panic_locked(s, failure.child);
     }
     ok = ok && !s->actors[parent.actor_slot].retired
         && accepted_capacity_available(s)

@@ -100,9 +100,9 @@ fnc philox_stage_4(int a8, int b8, int c8, int d8, int k8, int l8, int lane) -> 
   val int b10 = philox_mul_low(3449720151,c9);
   val int c10 = philox_xor3(philox_mul_high(3528531795,a9),d9,l9);
   val int d10 = philox_mul_low(3528531795,a9);
-  if lane eq 0 then return a10; fi
-  if lane eq 1 then return b10; fi
-  if lane eq 2 then return c10; fi
+  if lane eq 0 do return a10; fi
+  if lane eq 1 do return b10; fi
+  if lane eq 2 do return c10; fi
   return d10;
 }
 fnc philox_stage_3(int a6, int b6, int c6, int d6, int k6, int l6, int lane) -> int {
@@ -166,69 +166,69 @@ fnc philox_stage_0(int a0, int b0, int c0, int d0, int k0, int l0, int lane) -> 
   return philox_stage_1(a2,b2,c2,d2,k2,l2,lane);
 }
 pub fnc philox_word_at(int a0, int b0, int c0, int d0, int k0, int l0, int lane) -> int {
-  if philox_word_valid(a0) eq false then return -1; fi
-  if philox_word_valid(b0) eq false then return -1; fi
-  if philox_word_valid(c0) eq false then return -1; fi
-  if philox_word_valid(d0) eq false then return -1; fi
-  if philox_word_valid(k0) eq false then return -1; fi
-  if philox_word_valid(l0) eq false then return -1; fi
-  if lane < 0 then return -1; fi
-  if lane > 3 then return -1; fi
+  if philox_word_valid(a0) eq false do return -1; fi
+  if philox_word_valid(b0) eq false do return -1; fi
+  if philox_word_valid(c0) eq false do return -1; fi
+  if philox_word_valid(d0) eq false do return -1; fi
+  if philox_word_valid(k0) eq false do return -1; fi
+  if philox_word_valid(l0) eq false do return -1; fi
+  if lane < 0 do return -1; fi
+  if lane > 3 do return -1; fi
   return philox_stage_0(a0,b0,c0,d0,k0,l0,lane);
 }
 
 // Budget-decomposed scalar-only projection; -1 is a test sentinel, not a production RNG API.
 fnc philox_test_group_0(): int {
-  if philox_word_at(0,0,0,0,0,0,0) neq 1713891541 then return 1; fi
-  if philox_word_at(0,0,0,0,0,0,1) neq 3781805453 then return 2; fi
-  if philox_word_at(0,0,0,0,0,0,2) neq 3159862348 then return 3; fi
-  if philox_word_at(0,0,0,0,0,0,3) neq 2600524760 then return 4; fi
-  if philox_word_at(4294967295,4294967295,4294967295,4294967295,4294967295,4294967295,0) neq 1083123565 then return 5; fi
-  if philox_word_at(4294967295,4294967295,4294967295,4294967295,4294967295,4294967295,1) neq 1103641358 then return 6; fi
+  if philox_word_at(0,0,0,0,0,0,0) neq 1713891541 do return 1; fi
+  if philox_word_at(0,0,0,0,0,0,1) neq 3781805453 do return 2; fi
+  if philox_word_at(0,0,0,0,0,0,2) neq 3159862348 do return 3; fi
+  if philox_word_at(0,0,0,0,0,0,3) neq 2600524760 do return 4; fi
+  if philox_word_at(4294967295,4294967295,4294967295,4294967295,4294967295,4294967295,0) neq 1083123565 do return 5; fi
+  if philox_word_at(4294967295,4294967295,4294967295,4294967295,4294967295,4294967295,1) neq 1103641358 do return 6; fi
   return 42;
 }
 fnc philox_test_group_1(): int {
-  if philox_word_at(4294967295,4294967295,4294967295,4294967295,4294967295,4294967295,2) neq 2718681030 then return 7; fi
-  if philox_word_at(4294967295,4294967295,4294967295,4294967295,4294967295,4294967295,3) neq 1834242557 then return 8; fi
-  if philox_word_at(608135816,2242054355,320440878,57701188,2752067618,698298832,0) neq 3513581065 then return 9; fi
-  if philox_word_at(608135816,2242054355,320440878,57701188,2752067618,698298832,1) neq 2499661035 then return 10; fi
-  if philox_word_at(608135816,2242054355,320440878,57701188,2752067618,698298832,2) neq 1342301216 then return 11; fi
-  if philox_word_at(608135816,2242054355,320440878,57701188,2752067618,698298832,3) neq 605187745 then return 12; fi
+  if philox_word_at(4294967295,4294967295,4294967295,4294967295,4294967295,4294967295,2) neq 2718681030 do return 7; fi
+  if philox_word_at(4294967295,4294967295,4294967295,4294967295,4294967295,4294967295,3) neq 1834242557 do return 8; fi
+  if philox_word_at(608135816,2242054355,320440878,57701188,2752067618,698298832,0) neq 3513581065 do return 9; fi
+  if philox_word_at(608135816,2242054355,320440878,57701188,2752067618,698298832,1) neq 2499661035 do return 10; fi
+  if philox_word_at(608135816,2242054355,320440878,57701188,2752067618,698298832,2) neq 1342301216 do return 11; fi
+  if philox_word_at(608135816,2242054355,320440878,57701188,2752067618,698298832,3) neq 605187745 do return 12; fi
   return 42;
 }
 fnc philox_test_group_2(): int {
-  if philox_word_at(-1,0,0,0,0,0,0) neq -1 then return 13; fi
-  if philox_word_at(4294967296,0,0,0,0,0,0) neq -1 then return 14; fi
-  if philox_word_at(0,-1,0,0,0,0,0) neq -1 then return 15; fi
-  if philox_word_at(0,4294967296,0,0,0,0,0) neq -1 then return 16; fi
-  if philox_word_at(0,0,-1,0,0,0,0) neq -1 then return 17; fi
-  if philox_word_at(0,0,4294967296,0,0,0,0) neq -1 then return 18; fi
+  if philox_word_at(-1,0,0,0,0,0,0) neq -1 do return 13; fi
+  if philox_word_at(4294967296,0,0,0,0,0,0) neq -1 do return 14; fi
+  if philox_word_at(0,-1,0,0,0,0,0) neq -1 do return 15; fi
+  if philox_word_at(0,4294967296,0,0,0,0,0) neq -1 do return 16; fi
+  if philox_word_at(0,0,-1,0,0,0,0) neq -1 do return 17; fi
+  if philox_word_at(0,0,4294967296,0,0,0,0) neq -1 do return 18; fi
   return 42;
 }
 fnc philox_test_group_3(): int {
-  if philox_word_at(0,0,0,-1,0,0,0) neq -1 then return 19; fi
-  if philox_word_at(0,0,0,4294967296,0,0,0) neq -1 then return 20; fi
-  if philox_word_at(0,0,0,0,-1,0,0) neq -1 then return 21; fi
-  if philox_word_at(0,0,0,0,4294967296,0,0) neq -1 then return 22; fi
-  if philox_word_at(0,0,0,0,0,-1,0) neq -1 then return 23; fi
-  if philox_word_at(0,0,0,0,0,4294967296,0) neq -1 then return 24; fi
+  if philox_word_at(0,0,0,-1,0,0,0) neq -1 do return 19; fi
+  if philox_word_at(0,0,0,4294967296,0,0,0) neq -1 do return 20; fi
+  if philox_word_at(0,0,0,0,-1,0,0) neq -1 do return 21; fi
+  if philox_word_at(0,0,0,0,4294967296,0,0) neq -1 do return 22; fi
+  if philox_word_at(0,0,0,0,0,-1,0) neq -1 do return 23; fi
+  if philox_word_at(0,0,0,0,0,4294967296,0) neq -1 do return 24; fi
   return 42;
 }
 fnc philox_test_group_4(): int {
-  if philox_word_at(0,0,0,0,0,0,-1) neq -1 then return 25; fi
-  if philox_word_at(0,0,0,0,0,0,4) neq -1 then return 26; fi
+  if philox_word_at(0,0,0,0,0,0,-1) neq -1 do return 25; fi
+  if philox_word_at(0,0,0,0,0,0,4) neq -1 do return 26; fi
   return 42;
 }
 pub fnc main(): int {
   val int result0 = philox_test_group_0();
-  if result0 neq 42 then return result0; fi
+  if result0 neq 42 do return result0; fi
   val int result1 = philox_test_group_1();
-  if result1 neq 42 then return result1; fi
+  if result1 neq 42 do return result1; fi
   val int result2 = philox_test_group_2();
-  if result2 neq 42 then return result2; fi
+  if result2 neq 42 do return result2; fi
   val int result3 = philox_test_group_3();
-  if result3 neq 42 then return result3; fi
+  if result3 neq 42 do return result3; fi
   val int result4 = philox_test_group_4();
-  if result4 neq 42 then return result4; fi
+  if result4 neq 42 do return result4; fi
   return 42;
 }

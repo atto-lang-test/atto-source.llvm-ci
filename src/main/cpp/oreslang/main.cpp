@@ -1,3 +1,4 @@
+#include "oreslang/frontend/NativeDependencyV1.hpp"
 #include "oreslang/frontend/ClosedMetadataScalarV1.hpp"
 #include "oreslang/backend/LlvmCodegen.hpp"
 #include "oreslang/backend/CheckedI32Source.hpp"
@@ -439,142 +440,6 @@ static int print_native_analysis_v0(const oreslang::Program& ast) {
     return any_unknown ? 2 : 0;
 }
 
-/**
- * Compiler-owned, native-subset effect observation. This deliberately reuses
- * the same AST walker as hard-RT admission rather than introducing a lexical
- * second parser. It does NOT prove absence of undeclared effects or implement
- * full-language exception effects; unknown targets/recursive closure fail 2.
- * No guest code is executed and no generated IR is written.
- */
-static int run_native_effect_analysis(const oreslang::Program& program,
-                                      std::ostream& output) {
-    using namespace oreslang;
-    namespace detail = oreslang::realtime_detail;
-    if (!program.actors.empty() || !program.cooperative_loops.empty() ||
-        !program.generators.empty() || program.functions.empty() ||
-        program.functions.size() > detail::kMaxRealtimeFunctions) {
-        std::cerr << "ANALYZE INCONCLUSIVE: native callable coverage unavailable or over budget\n";
-        return 2;
-    }
-
-    struct Row {
-        const Function* function;
-        detail::DirectFacts direct;
-        FunctionEffects transitive{};
-    };
-    std::vector<Row> rows;
-    rows.reserve(program.functions.size());
-    std::unordered_map<std::string, std::size_t> indices;
-    std::size_t edges = 0;
-    for (const auto& function : program.functions) {
-        // Native class method invocations use receiver/owner identities; the
-        // current effect call walker has only name/arity keys. Do not map them
-        // onto free functions and accidentally certify the wrong call target.
-        if (!function.method_owner.empty()) {
-            std::cerr << "ANALYZE INCONCLUSIVE: class method target identity is not closed\n";
-            return 2;
-        }
-        const std::string key = detail::function_key(function.name, function.parameters.size());
-        if (!indices.emplace(key, rows.size()).second) {
-            std::cerr << "ANALYZE INCONCLUSIVE: overloaded native callable identity is ambiguous\n";
-            return 2;
-        }
-        if (edges > detail::kMaxRealtimeCallEdges) {
-            std::cerr << "ANALYZE INCONCLUSIVE: callable edge budget exceeded\n";
-            return 2;
-        }
-        auto facts = detail::direct_facts(
-            function, detail::kMaxRealtimeCallEdges - edges, &program);
-        if (facts.call_budget_exceeded || !facts.effects.valid() ||
-            !facts.bounded_calls || !facts.bounded_cleanup ||
-            facts.unsupported_runtime) {
-            std::cerr << "ANALYZE INCONCLUSIVE: effect graph contains unsupported native semantics\n";
-            return 2;
-        }
-        edges += facts.calls.size();
-        rows.push_back(Row{&function, std::move(facts), {}});
-    }
-
-    std::vector<unsigned char> visited(rows.size(), 0);
-    std::string reason;
-    std::function<bool(std::size_t, std::size_t)> close =
-        [&](std::size_t index, std::size_t depth) -> bool {
-        if (depth > detail::kMaxRealtimeCallDepth || visited[index] == 1) {
-            reason = "recursive or over-depth callable effects have unknown closure";
-            return false;
-        }
-        if (visited[index] == 2) return true;
-        visited[index] = 1;
-        FunctionEffects effects = rows[index].direct.effects;
-        if (rows[index].function->caught_throw_value) {
-            // The admitted native try/catch form consumes its one direct
-            // throw in the same invocation. The direct facts collector must
-            // still record the control transfer for strict hard-RT admission,
-            // but callers must not inherit a nonexistent escaping throw.
-            // The parser separately rejects nested/uncaught throw forms.
-            effects.bits &= ~static_cast<std::uint32_t>(FunctionEffect::Throw);
-        }
-        for (const auto& call : rows[index].direct.calls) {
-            const auto target = indices.find(call);
-            if (target == indices.end()) {
-                reason = "unresolved native call effects";
-                return false;
-            }
-            if (!close(target->second, depth + 1)) return false;
-            effects = effects.united(rows[target->second].transitive);
-            if (!effects.valid()) {
-                reason = "unknown or invalid transitive effects";
-                return false;
-            }
-        }
-        rows[index].transitive = effects;
-        visited[index] = 2;
-        return true;
-    };
-    for (std::size_t i = 0; i < rows.size(); ++i) {
-        if (!close(i, 1)) {
-            std::cerr << "ANALYZE INCONCLUSIVE: " << reason << '\n';
-            return 2;
-        }
-    }
-
-    std::size_t warnings = 0;
-    std::size_t shown = 0;
-    std::size_t handled_throws = 0;
-    for (const auto& row : rows) {
-        if (row.function->caught_throw_value) {
-            ++handled_throws;
-            output << "EFFECT NOTE ";
-            print_safe_diagnostic(output, row.function->name, 120);
-            output << ": local caught throw; not an escaping may-throw effect\n";
-        }
-        output << "EFFECT OBSERVED ";
-        print_safe_diagnostic(output, row.function->name, 120);
-        output << "/" << row.function->parameters.size()
-               << " direct_bits=" << row.direct.effects.bits
-               << " escaping_transitive_bits=" << row.transitive.bits << '\n';
-        for (const auto [bit, word] : {
-            std::pair{FunctionEffect::Throw, "throw"},
-            std::pair{FunctionEffect::Raise, "raise"},
-            std::pair{FunctionEffect::Panic, "panic"}}) {
-            if (!row.transitive.has(bit) || row.function->declared_effects.has(bit))
-                continue;
-            ++warnings;
-            if (shown++ >= 100) continue;
-            output << "EFFECT WARNING ";
-            print_safe_diagnostic(output, row.function->name, 120);
-            output << ": may " << word
-                      << "; declaration optional, not an effect-free certificate\n";
-        }
-    }
-    output << "ANALYZE ADVISORY backend=llvm schema=1 scope=native-ast"
-           << " inspected=" << rows.size() << " warnings=" << warnings
-           << " handled_throws=" << handled_throws
-           << " shown=" << std::min(shown, std::size_t{100})
-           << "; no full-language effect, guest execution, or runtime proof\n";
-    return 0;
-}
-
 // This deliberately narrow strict AOT admission path proves *static scalar
 // call graph closure* before LLVM IR emission. It is not proof of actor heaps,
 // complete guest AOT, whole-program no-GC, WCET, or linker/FFI reachability.
@@ -907,6 +772,29 @@ static void require_actor_region_v1_aot_graph(const oreslang::Program& program) 
 }
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "--native-dep-v1")
+        return oreslang::native_dep_v1::run(argc, argv);
+    // Explicit local cross-compilation to one target. No execution or linking.
+    if (argc>1 && std::string_view(argv[1])=="--experimental-byval-ir-v1") {
+        try {
+            if (argc!=4 || std::string_view(argv[2])!="x86_64-unknown-linux-gnu" ||
+                std::filesystem::path(argv[3]).extension()!=".atto")
+                throw std::invalid_argument("usage: --experimental-byval-ir-v1 x86_64-unknown-linux-gnu source.atto");
+            constexpr std::size_t limit=16384;
+            const auto id=capture_source_identity(argv[3],limit,"byval input too large");
+            const auto source=read_regular_source(argv[3],limit,"byval input too large",nullptr,&id);
+            require_valid_source_utf8(source);
+            const auto ir=oreslang::emit_direct_pair_module(source);
+            std::cout<<ir;
+            std::cout.flush();
+            return std::cout?0:1;
+        } catch (const std::exception& e) {
+            print_safe_diagnostic(std::cerr,e.what(),512);
+            std::cerr<<'\n';
+            return 2;
+        }
+    }
+
     // Local build tool only. The caller supplies trusted pins, never a guest.
     if (argc>1 && std::string_view(argv[1])=="--experimental-scalar-link-v1") {
         using namespace oreslang::package_interface;
@@ -1521,9 +1409,7 @@ int main(int argc, char** argv) {
     bool bounded_allocator_provider = false;
     bool rt_check_only = false;
     bool analyze_only = false;
-    bool analyze_effects = false;
     bool frontend_check_only = false;
-    bool analyze_requested = false;
     bool gpu_g1_kernel_ir = false;
     bool gpu_g1_other_option = false;
     bool rt_entry_seen = false;
@@ -1651,14 +1537,9 @@ int main(int argc, char** argv) {
         } else if (arg == "--analyze") {
             if (analyze_only) { std::cerr << "duplicate analyze option\n"; return 2; }
             analyze_only = true;
-            if (analyze_effects) { std::cerr << "duplicate analyze option\n"; return 2; }
-            analyze_effects = true;
         } else if (arg == "--check") {
             if (frontend_check_only) { std::cerr << "duplicate check option\n"; return 2; }
             frontend_check_only = true;
-        } else if (arg == "--analyze") {
-            if (analyze_requested) { std::cerr << "duplicate analyze option\n"; return 2; }
-            analyze_requested = true;
         } else if (arg == "--gpu-g1-kernel-ir") {
             if (gpu_g1_kernel_ir) { std::cerr << "duplicate gpu-g1-kernel-ir option\n"; return 2; }
             gpu_g1_kernel_ir = true;
@@ -1872,16 +1753,6 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    // The advisory analysis mode is non-executing/non-writing. Do not permit
-    // reporting/output modes to mutate files or imply a stronger qualification.
-    if (analyze_effects && (rt_check_only || native_hard_rt_profile ||
-        rt_report_seen || rt_entry_seen || constraint_descriptors_only ||
-        tree_shake || !tree_shake_roots.empty() ||
-        wasm32_target || cortex_m_target || experimental_owned_int ||
-        experimental_rt_scalar_loop || bounded_allocator_provider)) {
-        std::cerr << "--analyze currently requires the plain host native subset; incompatible options\n";
-        return 2;
-    }
     // The versioned scalar ABI is deliberately isolated from other experimental
     // selectors and cannot silently fall back to the legacy or multi-kind ABI.
     if (atto_scalar_actor_abi) {
@@ -1906,7 +1777,7 @@ int main(int argc, char** argv) {
         experimental_static_ffi_i64 || static_ffi_i64_capability || actor_region_v1_guest ||
         actor_region_v2_guest || tenant_vm_guest || native_hard_rt_profile || rt_check_only ||
         rt_entry_seen || rt_report_seen || constraint_descriptors_only || frontend_check_only ||
-        analyze_requested || gpu_g1_kernel_ir || verify_actor_source_set_only ||
+        gpu_g1_kernel_ir || verify_actor_source_set_only ||
         verify_actor_headers_only || expected_source_set_seen || source_log_manifest_seen ||
         sealed_scalar_aot || sealed_class_fields_aot || actor_region_v1_aot || isolate_entry_seen ||
         bounded_allocator_provider || freestanding || build_profile != BuildProfile::Dev)) {
@@ -1919,7 +1790,7 @@ int main(int argc, char** argv) {
          experimental_pointer_int_aot || experimental_static_ffi_i64 ||
          static_ffi_i64_capability || actor_region_v1_guest || actor_region_v2_guest ||
          native_hard_rt_profile || rt_check_only || rt_report_seen || rt_entry_seen ||
-         frontend_check_only || analyze_requested || gpu_g1_kernel_ir ||
+         frontend_check_only || gpu_g1_kernel_ir ||
          verify_actor_source_set_only || verify_actor_headers_only || expected_source_set_seen ||
          constraint_descriptors_only || tree_shake || !tree_shake_roots.empty() ||
          source_log_manifest_seen || isolate_entry_seen || bounded_allocator_provider ||
@@ -1953,14 +1824,6 @@ int main(int argc, char** argv) {
         std::cerr << "TENANTVM_UNTRUSTED_SANDBOX_UNAVAILABLE: "
                      "no certified process/verified-memory sandbox for native "
                      "or wasm32 source tenant guests; no IR emitted\n";
-        return 2;
-    }
-    // Do not promote frontend admission into typed effect certification.  A
-    // formatter using --analyze must never observe a false successful check.
-    if (analyze_requested) {
-        std::cerr << "LLVM compiler --analyze is unsupported: typed throws/raises/panics "
-                     "and transitive effect diagnostics are not implemented; "
-                     "use atto test --effects for advisory lexical scanning\n";
         return 2;
     }
     if (frontend_check_only &&
@@ -2134,6 +1997,26 @@ int main(int argc, char** argv) {
             path, kMaxSourceBytes, source_overflow,
             &source_identity, &expected_source_identity);
         require_valid_source_utf8(text);
+        // A closed direct-ABI module has no imports, top-level execution,
+        // effects, main, or hidden parameters. Do not bypass other modes:
+        // admit only the ordinary source, --check and one target selector.
+        if (oreslang::has_direct_pair_formal(text)) {
+            bool supported_host=false;
+#if defined(__linux__) && defined(__x86_64__) && defined(__LP64__) && defined(__GLIBC__)
+            supported_host=true;
+#endif
+            for (int i=1; i<argc; ++i) {
+                const std::string_view option(argv[i]);
+                if (argv[i]!=path && option!="--check" && option!="--target=host" &&
+                    option!="--target=x86_64-unknown-linux-gnu")
+                    throw std::runtime_error("E_BYVAL_PROFILE: incompatible compiler option");
+            }
+            if (!frontend_check_only && hosted_linux_triple.empty() && !supported_host)
+                throw std::runtime_error("E_BYVAL_TARGET: unsupported host ABI");
+            const auto module=oreslang::emit_direct_pair_module(text);
+            if (!frontend_check_only) std::cout << module;
+            return 0;
+        }
         // Independently identity-check and bound the on-disk manifest. A
         // source-controlled JSON file does not become trusted runtime input
         // merely by matching the .atto filename: the compiler revalidates
@@ -2400,19 +2283,6 @@ int main(int argc, char** argv) {
             // This is after the real parser, linker and type/ownership gates.
             // Never emit IR or execute guest code in the analysis path.
             return print_native_analysis_v0(ast);
-        }
-        if (analyze_effects) {
-            // Determine whether the whole AST effect graph is even closed
-            // before attempting native codegen. Buffer findings so an IR
-            // admission rejection can NEVER leave a success receipt behind.
-            std::ostringstream diagnostic_buffer;
-            const int result = run_native_effect_analysis(ast, diagnostic_buffer);
-            if (result != 0) return result;
-            (void)oreslang::emit_verified_llvm_ir(
-                ast, wasm32_target, cortex_m_target, bounded_allocator_provider);
-            std::cout << diagnostic_buffer.str();
-            std::cout.flush();
-            return 0;
         }
 
         if (constraint_descriptors_only) {

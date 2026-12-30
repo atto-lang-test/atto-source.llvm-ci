@@ -27,24 +27,6 @@ Program class_program(const std::string& name) {
     p.classes.push_back(std::move(cls));
     return p;
 }
-
-Function method_body(const std::string& owner, const std::string& name, std::size_t arity) {
-    Function fn;
-    fn.name = owner + "." + name;
-    fn.method_owner = owner;
-    fn.exported = true;
-    Parameter self;
-    self.name = "self";
-    self.class_name = owner;
-    self.mode = Parameter::Mode::Borrow;
-    fn.parameters.push_back(std::move(self));
-    for (std::size_t i = 0; i < arity; ++i) {
-        Parameter value;
-        value.name = "value" + std::to_string(i);
-        fn.parameters.push_back(std::move(value));
-    }
-    return fn;
-}
 }
 
 int main() {
@@ -67,9 +49,18 @@ int main() {
             Program p = class_program("Counter");
             p.classes.front().methods.push_back(ClassMethod{"read", 0, true, false});
             p.classes.front().methods.push_back(ClassMethod{"read", 1, true, false});
+            for (std::size_t arity : {0u, 1u}) {
+                auto& fn = p.functions.emplace_back();
+                fn.name = "Counter.read";
+                fn.method_owner = "Counter";
+                fn.exported = true;
+                auto& self = fn.parameters.emplace_back();
+                self.name = "self";
+                self.mode = Parameter::Mode::Borrow;
+                self.class_name = "Counter";
+                if (arity) fn.parameters.emplace_back().name = "n";
+            }
             // Distinct arities form distinct compiler-owned static slots.
-            p.functions.push_back(method_body("Counter", "read", 0));
-            p.functions.push_back(method_body("Counter", "read", 1));
             resolve_native_methods(p);
         }
         {
