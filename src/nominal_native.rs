@@ -1,4 +1,4 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift 13da23bbc95f.
+//! Nominal graph SSA planning pinned from atto-source.cranelift 9e42b816ca6c.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
@@ -285,7 +285,7 @@ impl Imports<FuncId> {
         let arrays = if let Some((drop, end)) = array_void {
             Some(ArrayImports {
                 begin: import(
-                    if uses_cli {
+                    if uses_cli || http.as_ref().is_some_and(|http| http.client.is_some()) {
                         "oreslang_int_array_try_region_open_cli"
                     } else {
                         "oreslang_int_array_try_region_open"

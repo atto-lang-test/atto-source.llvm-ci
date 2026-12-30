@@ -131,6 +131,8 @@ def main():
     modes.add_argument("--build-only", action="store_true", help="publish exact native executable path without running it")
     parser.add_argument("--platform", default="server", choices=["server", "cli"])
     parser.add_argument("--allow-net", choices=["127.0.0.1:0"])
+    parser.add_argument("--allow-net-listen", action="append", default=[])
+    parser.add_argument("--allow-net-connect", action="append", default=[])
     parser.add_argument("--allow-read", action="append", default=[])
     parser.add_argument("source", type=Path)
     parser.add_argument("guest_args", nargs=argparse.REMAINDER)
@@ -189,6 +191,8 @@ def main():
         profile = admitted[0]
         if profile == "cli" and args.platform != "cli":
             raise SystemExit("CLI source root requires --platform=cli")
+        if (args.allow_net_listen or args.allow_net_connect) and profile != "http":
+            raise SystemExit("directional network grants apply to the native HTTP source root")
         if args.allow_read and profile != "cli":
             raise SystemExit("--allow-read applies to the native CLI source root")
 
@@ -260,6 +264,10 @@ def main():
         actors = os.environ.get("ATTO_SOURCE_HTTP_ACTORS", "256")
         carriers = os.environ.get("ATTO_ROOT_CARRIERS", os.environ.get("CARRIERS", "4"))
         command.extend(("0", actors, carriers))
+        if args.allow_net:
+            command.append(f"--allow-net={args.allow_net}")
+        command.extend(f"--allow-net-listen={endpoint}" for endpoint in args.allow_net_listen)
+        command.extend(f"--allow-net-connect={endpoint}" for endpoint in args.allow_net_connect)
     elif profile == "cli":
         carriers = os.environ.get("ATTO_ROOT_CARRIERS", os.environ.get("CARRIERS", "4"))
         command.extend(("--carriers", carriers))
