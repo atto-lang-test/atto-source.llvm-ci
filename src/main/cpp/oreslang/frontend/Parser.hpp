@@ -68,6 +68,7 @@ struct Expression {
     bool named_pun = false;
     // Source identity comparison, checked independently of value equality.
     bool identity_comparison = false;
+    mutable bool owned_array_element = false; // fresh typed owning construction in Array.add
     mutable bool string_length_access = false; // published by nominal type validation
 
     mutable ScalarType resolved_type = ScalarType::I64;

@@ -82,8 +82,12 @@ void validate_native_scalar_types(const Program& program) {
     for (const auto& cls : program.classes) classes.emplace(cls.name, &cls);
     const NativeClassLayouts layouts(program);
     auto owned_result = [&](const std::string& name) { return classes.count(name) && layouts.requires_owned_result(name); };
-    auto immutable_record = [&](const std::string& name) -> const ClassDecl& {
+    auto nominal_record = [&](const std::string& name) -> const ClassDecl& {
         if (!classes.count(name)) fail(0, "unknown record class '" + name + "'");
+        return *classes.at(name);
+    };
+    auto immutable_record = [&](const std::string& name) -> const ClassDecl& {
+        (void)nominal_record(name);
         for (const auto& leaf : layouts.at(name).leaves)
             if (!leaf.field->final_field || leaf.field->int_array) fail(0, "record collections require immutable scalar/String fields");
         return *classes.at(name);
@@ -325,7 +329,15 @@ void validate_native_scalar_types(const Program& program) {
                 }
                 if (owner.kind != Kind::Array) fail(e.offset, "array receiver");
                 const Type element = owner.name == "String" ? scalar(ScalarType::String) : owner.name == "int" ? scalar(false)
-                    : Type{Kind::Class, immutable_record(owner.name).name};
+                    : Type{Kind::Class, nominal_record(owner.name).name};
+                if (element.kind == Kind::Class && owned_result(element.name)) {
+                    if (e.name != "add" || e.arguments.size() != 1 ||
+                            e.arguments.front()->kind != E::RecordConstruct ||
+                            !layouts.at(element.name).subobjects.empty())
+                        fail(e.offset, "owning class array currently requires a fresh flat element append");
+                    e.arguments.front()->owned_array_element = true;
+                    e.owned_array_element = true;
+                }
                 for (std::size_t i = 0; i < e.arguments.size(); ++i) {
                     const bool index = (e.name == "get" ||
                         e.name == "get_copy" || e.name == "set") && i == 0;
@@ -348,12 +360,12 @@ void validate_native_scalar_types(const Program& program) {
             case E::ArrayConstruct:
                 if (!e.arguments.empty() || e.left || e.right)
                     fail(e.offset, "invalid fresh Array<T> expression");
-                if (e.name != "int" && e.name != "String") (void)immutable_record(e.name);
+                if (e.name != "int" && e.name != "String") (void)nominal_record(e.name);
                 return {Kind::Array, e.name};
             case E::RecordConstruct: {
                 const bool owning = owned_result(e.name);
                 const auto& cls = owning ? *classes.at(e.name) : immutable_record(e.name);
-                if (owning) for (const auto& field : cls.fields)
+                if (owning && !e.owned_array_element) for (const auto& field : cls.fields)
                     if (field.int_array && !field.constructor_argument)
                         fail(e.offset, "owning return constructor requires explicit array arguments");
                 if (e.arguments.size() != cls.constructor_parameters.size()) fail(e.offset, "record constructor argument arity mismatch");
@@ -405,7 +417,7 @@ void validate_native_scalar_types(const Program& program) {
     // initialize bool fields; integer bit patterns cannot become boolean storage.
     for (const auto& cls : program.classes) {
         for (const auto& field : cls.fields) {
-            if (!field.array_record_class.empty()) (void)immutable_record(field.array_record_class);
+            if (!field.array_record_class.empty()) (void)nominal_record(field.array_record_class);
             if (!field.shared_class.empty()) {
                 frozen_shared_payload(field.shared_class, 0);
                 if (!field.final_field || field.mutable_referent)
@@ -449,7 +461,7 @@ void validate_native_scalar_types(const Program& program) {
                         fail(binding.offset, "owning class result requires a named call binding");
                 } else (void)immutable_record(binding.class_name);
             }
-            if (!binding.array_record_class.empty()) (void)immutable_record(binding.array_record_class);
+            if (!binding.array_record_class.empty()) (void)nominal_record(binding.array_record_class);
             if (binding.initializer) {
                 const bool discarded_effect = binding.name.rfind("$effect", 0) == 0 &&
                     binding.initializer->kind == Expression::Kind::Console;
@@ -527,7 +539,7 @@ void validate_native_scalar_types(const Program& program) {
                                 fail(binding.offset, "scoped owned class result requires a direct scalar-field factory or fresh flat constructor");
                         } else (void)immutable_record(binding.class_name);
                     }
-                    if (!binding.array_record_class.empty()) (void)immutable_record(binding.array_record_class);
+                    if (!binding.array_record_class.empty()) (void)nominal_record(binding.array_record_class);
                     if (binding.initializer) {
                         const auto expected = local_type(binding);
                         require(expression(*binding.initializer, scope), expected, binding.offset, "branch local initializer");

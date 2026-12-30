@@ -3835,6 +3835,10 @@ if(BUILD_TESTING)
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_shared_identity.py"
                 --compiler "$<TARGET_FILE:oreslang-llvmc>" --clang "${ORE_CLANG}" ${native_method_extra})
         set_tests_properties(native_source_shared_identity_${mode} PROPERTIES TIMEOUT 240)
+        add_test(NAME native_source_owned_array_elements_${mode}
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_owned_array_elements.py"
+                --compiler "$<TARGET_FILE:oreslang-llvmc>" --clang "${ORE_CLANG}" ${native_method_extra})
+        set_tests_properties(native_source_owned_array_elements_${mode} PROPERTIES TIMEOUT 180)
     endforeach()
 
     # Real .atto compiler -> LLVM IR -> native OS process, plus negative
