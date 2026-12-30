@@ -218,6 +218,35 @@ int64_t ores_string_literal(const char *data, int64_t size) {
     if (size < 0 || (size && !data)) { atomic_store(&region.failed, 1); return 0; }
     return publish((String){data, (size_t)size, NULL});
 }
+int64_t ores_string_scalar_length(int64_t handle) {
+    const String value = lookup(handle);
+    if (atomic_load(&region.failed)) return 0;
+    const unsigned char* bytes = (const unsigned char*)value.data;
+    size_t offset = 0;
+    int64_t scalars = 0;
+    while (offset < value.size) {
+        const unsigned char lead = bytes[offset++];
+        ++scalars;
+        if (lead < 0x80) continue;
+        unsigned rest;
+        if (lead >= 0xc2 && lead <= 0xdf) rest = 1;
+        else if (lead >= 0xe0 && lead <= 0xef) rest = 2;
+        else if (lead >= 0xf0 && lead <= 0xf4) rest = 3;
+        else goto invalid;
+        if (rest > value.size - offset) goto invalid;
+        // Reject non-shortest encodings, surrogates and values beyond U+10FFFF.
+        if ((lead == 0xe0 && bytes[offset] < 0xa0) ||
+                (lead == 0xed && bytes[offset] > 0x9f) ||
+                (lead == 0xf0 && bytes[offset] < 0x90) ||
+                (lead == 0xf4 && bytes[offset] > 0x8f)) goto invalid;
+        for (unsigned i = 0; i < rest; ++i)
+            if ((bytes[offset++] & 0xc0) != 0x80) goto invalid;
+    }
+    return scalars;
+invalid:
+    atomic_store(&region.failed, 1);
+    return 0;
+}
 int64_t ores_string_concat(int64_t left, int64_t right) {
     String a = lookup(left), b = lookup(right);
     if (atomic_load(&region.failed)) return 0;
