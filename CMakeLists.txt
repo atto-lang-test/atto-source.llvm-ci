@@ -3807,7 +3807,7 @@ if(BUILD_TESTING)
                     --compiler "$<TARGET_FILE:oreslang-llvmc>" --clang "${ORE_RT_AOT_CLANG}"
                     --cxx "${ORE_RT_AOT_CXX}" --root "${CMAKE_CURRENT_SOURCE_DIR}" ${native_http_extra})
             set_tests_properties(native_http_compiled_actor_${mode} PROPERTIES TIMEOUT 180)
-            foreach(profile IN ITEMS terminal isolated unary)
+            foreach(profile IN ITEMS terminal isolated unary serial reentrant)
                 add_test(NAME native_http_compiled_actor_${profile}_${mode}
                     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_http_build_and_test.py"
                         --compiler "$<TARGET_FILE:oreslang-llvmc>" --clang "${ORE_RT_AOT_CLANG}"
@@ -5770,6 +5770,20 @@ if(BUILD_TESTING)
         COMMAND oreslang-native-retained-data-order-test)
     set_tests_properties(native_actor_retained_data_blocks_later_mail
         PROPERTIES TIMEOUT 25)
+
+    # Explicit receive limits preserve serial behavior or admit independent
+    # suspended logical invocations on the same exclusive physical lane.
+    add_executable(oreslang-native-reentrant-data-test
+        tests/native_actor_reentrant_data_test.c
+        src/main/cpp/oreslang/runtime/NativeActorScheduler.c)
+    target_include_directories(oreslang-native-reentrant-data-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(oreslang-native-reentrant-data-test PRIVATE
+        -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+    target_link_libraries(oreslang-native-reentrant-data-test PRIVATE Threads::Threads)
+    add_test(NAME native_actor_reentrant_receive_permits
+        COMMAND oreslang-native-reentrant-data-test)
+    set_tests_properties(native_actor_reentrant_receive_permits PROPERTIES TIMEOUT 25)
 
     # A Future that resumes normally must release a previously reserved
     # STOP cleanup credit without counting an unexecuted cleanup callback.
