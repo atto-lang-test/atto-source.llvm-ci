@@ -1805,6 +1805,13 @@ fn direct_output(code: &[Instruction]) -> bool {
 }
 
 pub(crate) fn emit(program: &Program) -> Result<String, String> {
+    emit_with_address_sanitizer(program, false)
+}
+
+pub(crate) fn emit_with_address_sanitizer(
+    program: &Program,
+    sanitize_address: bool,
+) -> Result<String, String> {
     let mut module = IrModule::new();
     if module.target_config().pointer_type() != I64 {
         return Err("E_NOMINAL_TARGET: 64-bit hosted target required".into());
@@ -1994,5 +2001,5 @@ pub(crate) fn emit(program: &Program) -> Result<String, String> {
             ids[program.entry].ok_or("E_NOMINAL_ENTRY")?,
         )?;
     }
-    module.finish_llvm()
+    module.finish_llvm(sanitize_address)
 }

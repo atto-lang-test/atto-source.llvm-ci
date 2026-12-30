@@ -1379,16 +1379,23 @@ fn cli() -> Result<(), String> {
                 nominal_frontend::check_file(std::path::Path::new(src))?;
                 return Ok(());
             }
-            [mode, src, flag, out] if mode == "--emit-nominal-llvm-v1" && flag == "-o" => {
+            [mode, src, flag, out, options @ ..] if mode == "--emit-nominal-llvm-v1" && flag == "-o" => {
+                let sanitize_address = match options {
+                    [] => false,
+                    [option] if option == "--sanitize-address" => true,
+                    _ => return Err("E_ARGS: unknown nominal LLVM emission option".into()),
+                };
                 let program = nominal_frontend::parse_file(std::path::Path::new(src))?;
-                let ir = nominal_native::emit(&program)?;
+                let ir = if sanitize_address {
+                    nominal_native::emit_with_address_sanitizer(&program, true)?
+                } else { nominal_native::emit(&program)? };
                 let (stage, mut file) = OutputStage::create(std::path::Path::new(src), std::path::Path::new(out))?;
                 file.write_all(ir.as_bytes()).map_err(|e| format!("E_OUTPUT: {e}"))?;
                 file.flush().map_err(|e| format!("E_OUTPUT: {e}"))?;
                 drop(file);
                 return stage.publish();
             }
-            _ => return Err("E_ARGS: --emit-nominal-llvm-v1 source.atto -o output.ll or --check-nominal-source-v1 source.atto".into()),
+            _ => return Err("E_ARGS: --emit-nominal-llvm-v1 source.atto -o output.ll [--sanitize-address] or --check-nominal-source-v1 source.atto".into()),
         }
     }
 

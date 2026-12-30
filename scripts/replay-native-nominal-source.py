@@ -164,7 +164,10 @@ def main():
     with tempfile.TemporaryDirectory(prefix="atto-llvm-ir-", dir=cache) as scratch:
         llvm_ir = Path(scratch) / "guest.ll"
         source_hash = source_digest(source)
-        run([compiler, "--emit-nominal-llvm-v1", source, "-o", llvm_ir])
+        emit_args = [compiler, "--emit-nominal-llvm-v1", source, "-o", llvm_ir]
+        if sanitized:
+            emit_args.append("--sanitize-address")
+        run(emit_args)
         if source_digest(source) != source_hash:
             raise SystemExit("source entry changed during compilation")
         ir = llvm_ir.read_bytes()
@@ -225,6 +228,8 @@ def main():
                     clang=clang_version.splitlines()[0],
                     cxx=cxx_version.splitlines()[0],
                     sanitized=sanitized,
+                    guest_llvm_address_sanitizer=sanitized,
+                    runtime_address_undefined_sanitizer=sanitized,
                     hosted=hosted,
                 )
                 receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")

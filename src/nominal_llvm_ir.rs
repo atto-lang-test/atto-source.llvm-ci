@@ -133,7 +133,7 @@ impl IrModule {
     fn data_name(&self, id: DataId) -> Result<String, String> {
         symbol(self.declarations.get_data_decl(id).name.as_deref())
     }
-    pub(crate) fn finish_llvm(&self) -> Result<String, String> {
+    pub(crate) fn finish_llvm(&self, sanitize_address: bool) -> Result<String, String> {
         let mut out = String::from("; Atto verified nominal graph to LLVM IR\n");
         for (id, decl) in self.declarations.get_data_objects() {
             let data = self.data.get(&id).ok_or("undefined LLVM data")?;
@@ -176,7 +176,7 @@ impl IrModule {
                     intrinsics: &mut intrinsics,
                     temp: 0,
                 };
-                emitter.emit(&self.function_name(id)?, decl.linkage)?;
+                emitter.emit(&self.function_name(id)?, decl.linkage, sanitize_address)?;
             } else {
                 if decl.linkage != Linkage::Import {
                     return Err(format!("missing body for {}", self.function_name(id)?));
@@ -322,7 +322,7 @@ impl Emitter<'_> {
         }
         Ok(incoming)
     }
-    fn emit(&mut self, name: &str, linkage: Linkage) -> Result<(), String> {
+    fn emit(&mut self, name: &str, linkage: Linkage, sanitize_address: bool) -> Result<(), String> {
         let entry = self
             .function
             .layout
@@ -341,9 +341,14 @@ impl Emitter<'_> {
         } else {
             ""
         };
+        let attributes = if sanitize_address {
+            " sanitize_address"
+        } else {
+            ""
+        };
         writeln!(
             self.out,
-            "define {link}{} {name}({params}) {{",
+            "define {link}{} {name}({params}){attributes} {{",
             result_type(&self.function.signature)?
         )
         .unwrap();
@@ -720,7 +725,12 @@ mod tests {
         b.ins().return_(&[code]);
         b.finalize(module.target_config());
         module.define_function(main, &mut context).unwrap();
-        let llvm = module.finish_llvm().unwrap();
+        let llvm = module.finish_llvm(false).unwrap();
+        assert!(!llvm.contains("sanitize_address"));
+        assert!(module
+            .finish_llvm(true)
+            .unwrap()
+            .contains("sanitize_address"));
         assert!(llvm.contains("llvm.sadd.with.overflow.i64"));
         assert!(llvm.contains("phi i64"));
         let output =

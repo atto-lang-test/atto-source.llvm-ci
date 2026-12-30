@@ -9,6 +9,11 @@ atto-llvm --emit-nominal-llvm-v1 /absolute/path/main.atto -o main.ll
 clang -O2 -c -x ir main.ll -o main.o
 ```
 
+For diagnostic builds, append `--sanitize-address` to IR emission and compile
+with Clang `-fsanitize=address`. This explicitly marks the guest LLVM
+functions for address instrumentation, while the shared C/C++ runtime can
+independently use address and undefined-behavior checks.
+
 Hosted HTTP linking uses the shared native source-supervisor runtime and its
 versioned root and actor descriptor ABI. Synchronous nominal sources have an
 ordinary compiled `main` entry. The existing scalar Rust and C++ LLVM entrypoints
