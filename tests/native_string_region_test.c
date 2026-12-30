@@ -47,8 +47,66 @@ static void check_detached_region(void) {
     ores_string_region_detached_destroy(f.detached);
 }
 
+static void check_root_scratch(void) {
+    assert(ores_string_region_begin(0) == 0);
+    int64_t persistent = ores_string_literal("persistent", 10);
+    for (unsigned i = 0; i < 1000; ++i) {
+        assert(ores_string_region_scratch_begin());
+        assert(!ores_string_region_scratch_begin());
+        int64_t request = ores_string_literal("request", 7);
+        assert(request != persistent);
+        assert(ores_string_equal(persistent, ores_string_literal("persistent", 10)));
+        assert(ores_string_region_scratch_end());
+    }
+    assert(ores_string_region_scratch_begin());
+    int64_t old = ores_string_literal("old", 3);
+    OresDetachedStringRegion* detached = ores_string_region_detach(64, 8);
+    assert(detached && ores_string_region_attach(&detached));
+    assert(ores_string_equal(old, ores_string_literal("old", 3)));
+    assert(ores_string_region_scratch_end());
+    assert(ores_string_region_scratch_begin());
+    int64_t current = ores_string_literal("new", 3);
+    assert(old != current);
+    assert(!ores_string_equal(old, current));
+    assert(!ores_string_region_is_healthy());
+    assert(!ores_string_region_scratch_end());
+    assert(ores_string_region_end() == 1);
+}
+
+static void check_interleaved_scratch(void) {
+    assert(ores_string_region_begin(0) == 0);
+    int64_t persistent = ores_string_literal("root", 4);
+    OresDetachedStringScratch *first = NULL, *second = NULL;
+    assert(ores_string_region_scratch_begin());
+    char first_bytes[] = "alpha";
+    int64_t a = ores_string_literal(first_bytes, 5);
+    assert(ores_string_region_scratch_detach(&first));
+    memset(first_bytes, 'x', sizeof first_bytes);
+    assert(ores_string_region_scratch_begin());
+    int64_t b = ores_string_literal("beta", 4);
+    assert(b != a);
+    assert(!ores_string_region_scratch_attach(&first));
+    assert(ores_string_region_scratch_detach(&second));
+    OresDetachedStringRegion* root = ores_string_region_detach(64, 8);
+    assert(root && ores_string_region_begin(0) == 0);
+    assert(ores_string_literal("root", 4));
+    assert(!ores_string_region_scratch_attach(&first));
+    assert(ores_string_region_end() == 0);
+    assert(ores_string_region_attach(&root));
+    assert(ores_string_region_scratch_attach(&second) && !second);
+    assert(ores_string_equal(b, ores_string_literal("beta", 4)));
+    assert(ores_string_equal(persistent, ores_string_literal("root", 4)));
+    assert(ores_string_region_scratch_end());
+    assert(ores_string_region_scratch_attach(&first) && !first);
+    assert(ores_string_equal(a, ores_string_literal("alpha", 5)));
+    assert(ores_string_region_scratch_end());
+    assert(ores_string_region_end() == 0);
+}
+
 int main(void) {
     check_detached_region();
+    check_root_scratch();
+    check_interleaved_scratch();
     for (unsigned iteration = 0; iteration != 1000; ++iteration) {
         assert(ores_string_region_begin(0) == 0);
         assert(ores_string_region_begin(0) == 1); /* cannot overwrite live owners */

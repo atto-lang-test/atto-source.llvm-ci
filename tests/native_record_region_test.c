@@ -118,6 +118,39 @@ static void root_holder_profile(void) {
     require(ores_record_region_root_drop(holder) == 1);
 }
 
+static void interleaved_scratch_profile(void) {
+    OresRecordRegionRootHolder *holder = NULL, *other = NULL;
+    OresDetachedRecordScratch *first = NULL, *second = NULL;
+    const int64_t a = 11, b = 22, root = 33;
+    require(ores_record_region_root_create(&holder) == 1);
+    require(ores_record_region_root_attach(holder) == 1);
+    const int64_t persistent = ores_record_new(1, 1, &root);
+    require(ores_record_region_scratch_begin() == 1);
+    const int64_t first_record = ores_record_new(1, 1, &a);
+    require(ores_record_region_scratch_detach(&first) == 1);
+    require(ores_record_region_scratch_begin() == 1);
+    const int64_t second_record = ores_record_new(1, 1, &b);
+    require(first_record != second_record);
+    require(ores_record_region_scratch_attach(&first) == 0);
+    require(ores_record_region_scratch_detach(&second) == 1);
+    require(ores_record_region_root_detach(holder) == 1);
+    require(ores_record_region_root_create(&other) == 1);
+    require(ores_record_region_root_attach(other) == 1);
+    require(ores_record_region_scratch_attach(&first) == 0);
+    require(ores_record_region_root_detach(other) == 1);
+    require(ores_record_region_root_drop(other) == 1);
+    require(ores_record_region_root_attach(holder) == 1);
+    require(ores_record_region_scratch_attach(&second) == 1 && !second);
+    require(ores_record_get(second_record, 1, 0) == b);
+    require(ores_record_get(persistent, 1, 0) == root);
+    require(ores_record_region_scratch_end() == 1);
+    require(ores_record_region_scratch_attach(&first) == 1 && !first);
+    require(ores_record_get(first_record, 1, 0) == a);
+    require(ores_record_region_scratch_end() == 1);
+    require(ores_record_region_root_detach(holder) == 1);
+    require(ores_record_region_root_drop(holder) == 1);
+}
+
 typedef struct {
     int id;
     int* order;
@@ -341,6 +374,7 @@ int main(void) {
     require(ores_record_new(1, 2, values) == 0);
     require(ores_record_region_end() == 1);
     root_holder_profile();
+    interleaved_scratch_profile();
     record_resource_profile();
     ores_record_test_exhaust_generation();
     OresRecordRegionRootHolder* exhausted = NULL;

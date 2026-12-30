@@ -35,8 +35,17 @@ enum {
  * no-output String region before these callbacks; request scratch has its
  * own record generation. The compiler retires native array scratch marks
  * and may not store scratch values into persistent root storage. */
+typedef int64_t (*OresSourceHttpServeStepV1)(OresSourceHttpRootContextV1* context,
+    int64_t receiver, int64_t exchange, int64_t resume_pc);
+typedef void (*OresSourceHttpServeRetireV1)(OresSourceHttpRootContextV1* context);
+int32_t ores_source_http_root_parent_storage(OresSourceHttpRootContextV1* context,
+    uint64_t bytes, uint64_t alignment, void** storage_out);
 int32_t ores_source_http_root_storage(OresSourceHttpRootContextV1* context,
     uint64_t bytes, uint64_t alignment, void** storage_out);
+/* A typed scalar main return is staged once by the authenticated root.
+ * Successful completion publishes its low eight bits as a POSIX exit status.
+ * A failing or cancelled root follows the runtime failure policy. */
+int32_t ores_source_http_root_set_exit_code(int64_t code);
 int32_t ores_source_http_root_request_begin(OresSourceHttpRootContextV1* context);
 int32_t ores_source_http_root_request_end(OresSourceHttpRootContextV1* context);
 
@@ -48,12 +57,20 @@ int32_t ores_source_http_listen(OresSourceStringHandleV1 host, int64_t port,
     OresSourceHttpHandleV1* server_out);
 int32_t ores_source_http_server_port(OresSourceHttpHandleV1 server, int64_t* value_out);
 int32_t ores_source_http_server_active(OresSourceHttpHandleV1 server, int64_t* value_out);
+int32_t ores_source_http_server_accepted(OresSourceHttpHandleV1 server, int64_t* value_out);
+int32_t ores_source_http_server_completed(OresSourceHttpHandleV1 server, int64_t* value_out);
+int32_t ores_source_http_server_rejected(OresSourceHttpHandleV1 server, int64_t* value_out);
+int32_t ores_source_http_server_peak_active(OresSourceHttpHandleV1 server, int64_t* value_out);
 int32_t ores_source_http_server_accept(OresSourceHttpHandleV1 server, int64_t resume_pc);
 int32_t ores_source_http_accept_result(OresSourceHttpHandleV1 server,
     OresSourceHttpHandleV1* exchange_out);
 int32_t ores_source_http_server_shutdown(OresSourceHttpHandleV1 server,
     int64_t timeout_ms, int64_t resume_pc);
 int32_t ores_source_http_shutdown_result(OresSourceHttpHandleV1 server);
+int32_t ores_source_http_server_shutdown_future(OresSourceHttpHandleV1 server, int64_t timeout_ms, OresSourceHttpHandleV1* future_out);
+int32_t ores_source_http_server_serve(OresSourceHttpHandleV1 server, int64_t receiver,
+    int64_t lanes, OresSourceHttpServeStepV1 step, OresSourceHttpServeRetireV1 retire,
+    OresSourceHttpHandleV1* future_out);
 
 /* Handler names resolve only against the validated immutable compiler
  * descriptor inventory. pooled moves/reconfigures the owned handler on
@@ -156,6 +173,10 @@ int32_t ores_source_http_future_discard(OresSourceHttpHandleV1 future);
  * may block a carrier. */
 int32_t ores_source_http_root_println(OresSourceStringHandleV1 value, int64_t resume_pc);
 int32_t ores_source_http_root_println_result(void);
+int32_t ores_source_http_root_log(OresSourceStringHandleV1 value, int64_t resume_pc);
+int32_t ores_source_http_actor_println(OresSourceStringHandleV1 value, int64_t resume_pc);
+int32_t ores_source_http_actor_log(OresSourceStringHandleV1 value, int64_t resume_pc);
+int32_t ores_source_http_actor_println_result(void);
 
 #ifdef __cplusplus
 }

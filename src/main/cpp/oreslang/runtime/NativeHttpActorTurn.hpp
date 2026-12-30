@@ -13,28 +13,61 @@ namespace oreslang::runtime {
 
 using NativeHttpResponseHeaders = std::vector<std::pair<std::string, std::string>>;
 
+enum class NativeHttpWireAction { fixed, stream_start, stream_chunk, stream_finish, abort };
+
 struct NativeHttpTextResponse {
     int status = 0;
     std::string content_type;
     std::string body;
     bool end_actor_after_response = false;
+    NativeHttpWireAction action = NativeHttpWireAction::fixed;
+};
+
+struct NativeHttpRequestMetadata {
+    std::vector<std::string> path;
+    NativeHttpResponseHeaders headers, params, query;
+    std::string operation_id, request_id, server_timing;
+    std::int64_t pipeline_id = 0, contract_id = 0;
+    std::uint64_t admitted_ns = 0, accept_ready_ns = 0, http_queued_ns = 0, move_to_claim_ns = 0;
+    std::uint64_t mailbox_admitted_ns = 0;
+    bool measure_timing = false;
 };
 
 struct NativeHttpRequestView {
     std::string_view method;
     std::string_view target;
     std::string_view body;
+    NativeHttpRequestMetadata* metadata = nullptr;
 };
 
-enum class NativeHttpActorResult { rejected, invalid_body_text, completed, suspended };
+enum class NativeHttpActorResult { rejected, invalid_body_text, completed, suspended, response_suspended };
+
+enum class NativeHttpFutureKind { none, body_text, body_bytes, response, stream };
+
+// These opaque capability tokens are retained only by one authenticated
+// invocation. They cannot be borrowed from another actor's exchange.
+struct NativeHttpSourceCapabilities {
+    std::int64_t exchange = 0, future = 0, future_string = 0;
+    NativeHttpFutureKind future_kind = NativeHttpFutureKind::none;
+    bool future_awaited = false;
+    bool future_wire_ready = false;
+    bool response_published = false, streaming = false;
+    bool output_ready = false;
+    std::size_t body_cursor = 0, chunk_start = 0, chunk_size = 0;
+};
 
 struct NativeHttpSuspension {
     NativeHttpExchange::Token token{};
+    std::uint64_t execution_id = 0;
     NativeHttpRequestView request{};
     NativeHttpResponseHeaders headers;
     std::size_t header_bytes = 0;
     bool body_consumed = false;
     bool unary = false;
+    bool awaiting_response = false, wire_final = true, cooperate = false;
+    int output_channel = 0;
+    std::string output_text;
+    NativeHttpSourceCapabilities source{};
     std::array<std::int64_t, 32> locals{};
     std::uint32_t initialized = 0;
     std::uint64_t delay_ns = 0;
@@ -99,3 +132,4 @@ extern "C" int oreslang_source_actor_frame_http_load_local(
     std::uint64_t index, std::int64_t* out) noexcept;
 extern "C" int oreslang_source_actor_frame_http_suspend_timer(
     std::uint64_t delay_ns, std::int64_t resume_pc) noexcept;
+extern "C" int oreslang_source_actor_frame_http_suspend_cooperate(std::int64_t resume_pc) noexcept;

@@ -9,6 +9,9 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* Copies a runtime-owned byte span into the active String region. */
+int64_t ores_string_region_owned_copy(const char* data, size_t size);
+
 typedef enum {
     ORES_STRING_VIEWS_OK = 0,
     ORES_STRING_VIEWS_LIMIT = 1,
@@ -25,6 +28,14 @@ typedef struct OresDetachedStringRegion OresDetachedStringRegion;
 OresDetachedStringRegion* ores_string_region_detach(size_t max_bytes, size_t max_handles);
 int ores_string_region_attach(OresDetachedStringRegion** detached);
 void ores_string_region_detached_destroy(OresDetachedStringRegion* detached);
+// Bounded root request scratch. Only no-output regions may enter scratch.
+// Each scope uses a new generation; discarded handles cannot alias later data.
+int ores_string_region_scratch_begin(void);
+int ores_string_region_scratch_end(void);
+typedef struct OresDetachedStringScratch OresDetachedStringScratch;
+int ores_string_region_scratch_detach(OresDetachedStringScratch** out);
+int ores_string_region_scratch_attach(OresDetachedStringScratch** scratch);
+void ores_string_region_scratch_drop(OresDetachedStringScratch* scratch);
 /* Atomically append n non-owning slices of one live String. All bounds,
  * byte/count budgets, and backing metadata allocation are validated BEFORE
  * any new handle is published. On nonzero status out_handles[] and visible
