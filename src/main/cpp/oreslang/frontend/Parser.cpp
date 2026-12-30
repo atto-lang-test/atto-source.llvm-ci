@@ -921,6 +921,7 @@ bool native_async_i64_tree(
 }
 
 struct NativeCallSignature {
+    const Function* target = nullptr;
     std::vector<std::string> parameters;
     std::vector<GenericParameter> generics;
     std::vector<std::string> parameter_generic_types;
@@ -3239,6 +3240,16 @@ public:
             }
         }
         for (auto& method : methods_) program.functions.push_back(std::move(method));
+        if (!value_arm_helpers_.empty()) {
+            // This first profile is standalone and scalar-only. No package,
+            // actor or externally visible closure ABI can be manufactured.
+            if (wrapped_module || !program.module.empty() || !program.namespace_name.empty() ||
+                !program.imports.empty() || !program.namespace_imports.empty() ||
+                !program.exports.empty() || !program.classes.empty() || !program.actors.empty())
+                fail("NATIVE_VALUE_ARM_SCOPE_UNSUPPORTED: standalone scalar compilation unit required");
+            for (auto& helper : value_arm_helpers_)
+                program.functions.push_back(std::move(helper));
+        }
         if (!tuple_pattern_helpers_.empty()) {
             // This first profile is standalone and scalar-only. No package,
             // actor or externally visible closure ABI can be manufactured.
@@ -10591,6 +10602,75 @@ private:
         return value;
     }
 
+    template<class Visit>
+    static void scalar_children(const Expression& e, Visit visit) {
+        for (const auto* child : {e.left.get(), e.right.get(), e.condition.get(),
+                 e.condition_lhs.get(), e.condition_rhs.get(), e.when_true.get(), e.when_false.get()})
+            if (child) visit(*child);
+        for (const auto& arg : e.arguments) if (arg) visit(*arg);
+    }
+
+    // Keep ordered prefixes inside a private scalar call on the selected edge.
+    // Capture only bare variables. Never hoist an initializer or checked operation.
+    std::unique_ptr<Expression> value_arm() {
+        using Kind = Expression::Kind;
+        Function helper;
+        helper.offset = token_.offset;
+        auto end = [&] { return token_.text == "elif" || token_.text == "else" || token_.text == "fi"; };
+        for (;;) {
+            if (end()) fail("value arm requires a final expression");
+            LocalBinding local;
+            local.offset = token_.offset;
+            if (accept("const")) {
+                require("int");
+                local.name = identifier();
+                require("=");
+                local.initializer = expression();
+                require(";");
+            } else {
+                auto value = expression();
+                bool comma = accept(",");
+                bool semi = !comma && accept(";");
+                if ((!comma && !semi) || (semi && end())) {
+                    if (helper.locals.empty()) return value;
+                    helper.result = std::move(value);
+                    break;
+                }
+                local.name = "$atto_discard$" + std::to_string(helper.locals.size());
+                local.initializer = std::move(value);
+                local.inferred_scalar = true;
+            }
+            if (helper.locals.size() >= 32) fail("native value arm prefix limit exceeded");
+            helper.locals.push_back(std::move(local));
+        }
+        if (value_arm_helpers_.size() >= 128) fail("native value arm helper limit exceeded");
+        helper.name = "$atto_value_arm$" + std::to_string(value_arm_helpers_.size());
+        auto call = make_expression(Kind::Call, helper.offset);
+        call->name = helper.name;
+        std::unordered_set<std::string> bound;
+        auto capture = [&](auto&& self, const Expression& e, std::size_t depth) -> void {
+            require_expression_depth(depth, e);
+            if (e.kind == Kind::Variable && bound.insert(e.name).second) {
+                if (helper.parameters.size() >= 8) fail("native value arm capture limit exceeded");
+                Parameter param;
+                param.name = e.name;
+                helper.parameters.push_back(std::move(param));
+                auto arg = make_expression(Kind::Variable, e.offset);
+                arg->name = e.name;
+                call->arguments.push_back(std::move(arg));
+            }
+            scalar_children(e, [&](const Expression& child) { self(self, child, depth + 1); });
+        };
+        for (const auto& local : helper.locals) {
+            capture(capture, *local.initializer, 1);
+            if (!bound.insert(local.name).second) fail("duplicate native value arm binding");
+        }
+        capture(capture, *helper.result, 1);
+        call->argument_names.resize(call->arguments.size());
+        value_arm_helpers_.push_back(std::move(helper));
+        return call;
+    }
+
     std::unique_ptr<Expression> conditional() {
         const std::size_t parser_limit = macro_const_parse_depth_ != 0
                 ? kMaxNativeExpressionDepth + 16 : kMaxNativeExpressionDepth;
@@ -10619,7 +10699,7 @@ private:
                 fail("value if/ifnot/unless branch must produce a value; use 'do if' for control flow");
             auto result = make_expression(Expression::Kind::Conditional, offset);
             result->condition = std::move(predicate);
-            result->when_true = expression();
+            result->when_true = value_arm();
             auto* tail = result.get();
             // The existing typed conditional join checks both arms and emits
             // only the selected runtime arm. Extend that tree rather than
@@ -10633,14 +10713,14 @@ private:
                 require("then");
                 if (token_.text == "break" || token_.text == "continue" || token_.text == "return")
                     fail("value if/ifnot/unless branch must produce a value; use 'do if' for control flow");
-                next->when_true = expression();
+                next->when_true = value_arm();
                 tail->when_false = std::move(next);
                 tail = tail->when_false.get();
             }
             require("else");
             if (token_.text == "break" || token_.text == "continue" || token_.text == "return")
                 fail("value if/ifnot/unless branch must produce a value; use 'do if' for control flow");
-            tail->when_false = expression();
+            tail->when_false = value_arm();
             require("fi");
             return result;
         }
@@ -13439,6 +13519,58 @@ private:
         return type == ScalarType::String ? "string" : type == ScalarType::Bool ? "bool" : "int";
     }
 
+    // Inspect even statically dead edges. Resolve each overload by name and
+    // arity, following recursive call graphs without recursion on the host.
+    static void check_conditional_effects(const Expression& root, const NativeSignatures& functions) {
+        using Kind = Expression::Kind;
+        std::vector<const Expression*> pending{&root};
+        std::unordered_set<const Function*> seen;
+        while (!pending.empty()) {
+            const Expression& e = *pending.back();
+            pending.pop_back();
+            auto reject = [&] {
+                throw std::runtime_error("E_IF_EFFECT: value conditional requires proven pure scalar expressions at byte "
+                    + std::to_string(e.offset));
+            };
+            scalar_children(e, [&](const Expression& child) { pending.push_back(&child); });
+            switch (e.kind) {
+                case Kind::Integer: case Kind::Boolean: case Kind::String: case Kind::Variable:
+                case Kind::Negate: case Kind::Abs: case Kind::LogicalNot: case Kind::Add:
+                case Kind::Subtract: case Kind::Multiply: case Kind::Remainder: case Kind::Modulo:
+                case Kind::BitAnd: case Kind::BitXor: case Kind::BitOr: case Kind::Equal:
+                case Kind::NotEqual: case Kind::Less: case Kind::LessEqual: case Kind::Greater:
+                case Kind::GreaterEqual: case Kind::LogicalAnd: case Kind::LogicalOr: case Kind::LogicalXor:
+                case Kind::Conditional: case Kind::Cast: case Kind::ShiftLeft: case Kind::ShiftRight:
+                case Kind::ShiftUnsignedRight: case Kind::Divide: case Kind::DivideQuantity:
+                case Kind::CheckedI32: case Kind::CheckRefinement:
+                    continue;
+                case Kind::Call: break;
+                default: reject();
+            }
+            auto entry = functions.find(e.name);
+            if (entry == functions.end()) reject();
+            auto slot = entry->second.find(e.arguments.size());
+            if (slot == entry->second.end() || !slot->second.target) reject();
+            const auto& fn = *slot->second.target;
+            if (!seen.insert(&fn).second) continue;
+            if (!fn.result || fn.foreign_import || fn.async_source_i64 || fn.scalar_while ||
+                fn.bounded_actor_churn || !fn.statements.empty() || !fn.early_returns.empty() ||
+                !fn.actor_spawns.empty() || !fn.source_tasks.empty() || !fn.future_pipelines.empty() ||
+                !fn.actor_task_await_name.empty() || !fn.ready_await_actor.empty() ||
+                !fn.done_await_actor.empty() || !fn.ready_future_name.empty() ||
+                !fn.actor_sends.empty() || !fn.actor_stops.empty() || !fn.actor_actions.empty() ||
+                !fn.actor_field_writes.empty() || fn.caught_throw_value || !fn.caught_throw_defers.empty() ||
+                !fn.method_owner.empty() || !fn.return_class.empty()) reject();
+            for (const auto& local : fn.locals) {
+                if (!local.initializer || local.heap_owned || local.native_box_i64 || local.int_array ||
+                    !local.class_name.empty() || local.assignable || local.owner_mutable ||
+                    !local.task_await_name.empty() || !local.future_await_name.empty()) reject();
+                pending.push_back(local.initializer.get());
+            }
+            pending.push_back(fn.result.get());
+        }
+    }
+
     static ScalarType validate_scalar_expression(
             const Expression& expr,
             const std::unordered_map<std::string, ScalarType>& variables,
@@ -13781,6 +13913,7 @@ private:
                 if (when_true != when_false)
                     throw std::runtime_error("ternary arms require a common scalar type at byte " +
                         std::to_string(expr.offset));
+                check_conditional_effects(expr, functions);
                 return when_true;
             }
         }
@@ -14103,6 +14236,7 @@ private:
             if (fn.name == "main" && functions.count("main"))
                 throw std::runtime_error("duplicate native entrypoint 'main'; main cannot be overloaded");
             NativeCallSignature signature;
+            signature.target = &fn;
             signature.generics = fn.generic_parameters;
             for (const auto& param : fn.parameters) {
                 signature.parameters.push_back(param.name);
@@ -15494,6 +15628,7 @@ private:
     std::unordered_map<std::string,
         std::unordered_map<std::string, ScalarType>> public_class_fields_;
     std::vector<Function> methods_;
+    std::vector<Function> value_arm_helpers_;
     std::vector<Function> tuple_pattern_helpers_;
     std::vector<Function> leading_scalar_helpers_;
     std::vector<Function> closed_nullary_helpers_;
