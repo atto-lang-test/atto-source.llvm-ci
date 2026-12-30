@@ -774,6 +774,19 @@ fn main() {
         ("named-borrows-distinguish-array-regions", named_source.as_str(), ""),
         ("readonly-nested-child-retains-read-access", r#"define class Data as pub val Array<int> values;pub read():int{return self.values.get(0);}end define class Outer as pub final Data child;end
           pub fnc main():int{val Array<int> values=new Array<int>();values.add(42);val Data child=new Data(values);val Outer outer=new Outer(child);return outer.child.read()==42&&outer.child.values.size==1?0:1;}"#, ""),
+        ("owned-nominal-option-payload", r#"define class Owner as pub val Array<int> values;end
+          fnc make(bool selected):Option<Owner>{if !selected do return None;fi val Array<int> values=new Array<int>();values.add(42);return Some(new Owner(take! values));}
+          pub fnc main():int{val Option<Owner> no=make(false);val Option<Owner> yes=make(true);val bool present=yes.is_some();val Owner owner=yes.unwrap();if no.is_none()&&present do return owner.values.get(0)==42?0:1;fi return 1;}"#, ""),
+        ("structured-owning-class-return", r#"define class ArrayOwnerFixture as pub val Array<int> values;end
+          fnc make():ArrayOwnerFixture{val Array<int> values=new Array<int>();values.add(42);val ArrayOwnerFixture box=new ArrayOwnerFixture(take! values);for(let int index=0;index<1;index=index+1){return box;}return box;}
+          pub fnc main():int{val result=make();return result.values.get(0)==42?0:1;}"#, ""),
+        ("iteration-mutable-record-read-loan", r#"define class Item as pub let int value=42;end
+          pub fnc main():int{val Array<Item> a=new Array<Item>();a.add(new Item());let int total=0;for(const n of a){set total <- total+n.value;}return total==42?0:1;}"#, ""),
+        ("mutable-record-array-exclusive-projection", r#"define class Item as pub let int value=1;end
+          pub fnc main():int{val Array<Item> a=new Array<Item>();a.add(new Item());if a.size==1 do val item=borrow! mut a[0];set item.value <- 42;fi return a.get(0).value==42?0:1;}"#, ""),
+        ("pure-nominal-local-factory-in-value-arm", r#"define class Value as pub val int code;end
+          fnc fresh():Value{val Value owner=new Value(42);return owner;}
+          pub fnc main():int{val Value owner=true?fresh():new Value(99);return owner.code==42?0:1;}"#, ""),
     ];
     let mut comparisons = 0;
     let mut strict_comparisons = 0;
@@ -1085,7 +1098,7 @@ fn main() {
         ("sum-wrong-constructor-arity", "pub fnc main():int{val Option<int> item=Some(1,2);return 0;}".to_owned(), foo.to_owned()),
         ("sum-no-inferred-none", "pub fnc main():int{val item=None;return 0;}".to_owned(), foo.to_owned()),
         ("sum-no-nominal-shadow", "define class Option as val int value;end pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
-        ("sum-owned-class-payload-boundary", "define class ArrayOwnerFixture as val Array<int> values;end fnc bad():Option<ArrayOwnerFixture>{return None;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
+        ("sum-owned-class-wrong-payload", "define class Owner as pub val Array<int> values;end define class Other as pub val int value;end fnc bad():Option<Owner>{return Some(new Other(42));}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("sum-nested-payload-boundary", "fnc bad():Option<Option<int>>{return None;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("sum-not-os-status", "pub fnc main():Option<int>{return Some(0);}".to_owned(), foo.to_owned()),
         ("sum-constructor-cannot-reinterpret-scalar", "define class ArrayOwnerFixture as val Option<int> item;constructor(int item){self.item=item;}end pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
@@ -1124,7 +1137,7 @@ fn main() {
         ("structured-return-wrong-type", r#"pub fnc main():int{for(let int index=0;index<1;index=index+1){return true;}return 0;}"#.to_owned(), foo.to_owned()),
         ("structured-return-ownership-transfer", r#"pub fnc main():int{val external_value:int=42;for(let int index=0;index<1;index=index+1){return rt take external_value;}return 0;}"#.to_owned(), foo.to_owned()),
         ("late-defer-after-conditional-return", r#"fnc cleanup():void{return;}pub fnc main():int{for(let int index=0;index<1;index=index+1){return 0;}defer cleanup();return 0;}"#.to_owned(), foo.to_owned()),
-        ("structured-owning-class-return", r#"define class ArrayOwnerFixture as pub val Array<int> values;end fnc bad():ArrayOwnerFixture{val Array<int> values=new Array<int>();val ArrayOwnerFixture box=new ArrayOwnerFixture(values);for(let int index=0;index<1;index=index+1){return box;}return box;}pub fnc main():int{return 0;}"#.to_owned(), foo.to_owned()),
+        ("structured-borrowed-class-return", r#"define class ArrayOwnerFixture as pub val Array<int> values;end fnc bad(borrow ArrayOwnerFixture box):ArrayOwnerFixture{for(let int index=0;index<1;index=index+1){return box;}return box;}pub fnc main():int{return 0;}"#.to_owned(), foo.to_owned()),
 
         ("iteration-backedge-consumes-scalar-owner", r#"fnc consume(int value):void{return;}pub fnc main():int{val Array<int> values=new Array<int>();values.add(1);val outer:int=42;for(const item of values){consume(rt take outer);}return 0;}"#.to_owned(), foo.to_owned()),
         ("iteration-record-alias-without-borrow", r#"define class Item as pub val int value;end pub fnc main():int{val Array<Item> a=new Array<Item>();for(const item of a){val Item other=item;}return 0;}"#.to_owned(), foo.to_owned()),
@@ -1136,7 +1149,7 @@ fn main() {
         ("iteration-local-scope-escape", r#"pub fnc main():int{val Array<int> a=new Array<int>();for(const n of a){val int x=n;}return x;}"#.to_owned(), foo.to_owned()),
         ("iteration-element-shadow", r#"pub fnc main():int{val Array<int> a=new Array<int>();val int n=0;for(const n of a){}return 0;}"#.to_owned(), foo.to_owned()),
         ("iteration-nested-shadow", r#"pub fnc main():int{val Array<int> a=new Array<int>();for(const n of a){for(const n of a){}}return 0;}"#.to_owned(), foo.to_owned()),
-        ("iteration-mutable-record", r#"define class Item as pub let int value=1;end pub fnc main():int{val Array<Item> a=new Array<Item>();for(const n of a){stdio.println(n.value);}return 0;}"#.to_owned(), foo.to_owned()),
+        ("iteration-read-loan-mutation", r#"define class Item as pub let int value=1;end pub fnc main():int{val Array<Item> a=new Array<Item>();a.add(new Item());for(const n of a){set n.value <- 42;}return 0;}"#.to_owned(), foo.to_owned()),
         ("scoped-mutable-record-snapshot", r#"define class Item as pub let int value=1;end pub fnc main():int{val Item i=new Item();if(true){val Item j=i;}else{}fi return 0;}"#.to_owned(), foo.to_owned()),
         ("iteration-element-write", r#"define class Item as pub val int value;end pub fnc main():int{val Array<Item> a=new Array<Item>();for(const n of a){n.value=2;}return 0;}"#.to_owned(), foo.to_owned()),
         ("iteration-break-without-cleanup", r#"pub fnc main():int{val Array<int> a=new Array<int>();for(const n of a){break;}return 0;}"#.to_owned(), foo.to_owned()),
@@ -1176,7 +1189,7 @@ fn main() {
         ("shared-class-array-mutation", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc bad(borrow ArrayOwnerFixture owner):void{owner.values.add(1);return;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("constructor-array-borrowed-field", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc bad(borrow ArrayOwnerFixture owner):int{val ArrayOwnerFixture other=new ArrayOwnerFixture(owner.values);return 0;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("class-array-by-value-escape", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc bad(ArrayOwnerFixture owner):int{return owner.values.size;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
-        ("mutable-record-array", "define class Item as pub let int value=1; end pub fnc main():int{val Array<Item> a=new Array<Item>();return 0;}".to_owned(), foo.to_owned()),
+        ("mutable-record-array-implicit-owner-alias", "define class Item as pub let int value=1;end pub fnc main():int{val Array<Item> a=new Array<Item>();val Item item=new Item();a.add(item);return 0;}".to_owned(), foo.to_owned()),
         ("record-array-integer-forgery", "define class Item as pub val int value; end pub fnc main():int{val Array<Item> a=new Array<Item>();a.add(1);return 0;}".to_owned(), foo.to_owned()),
         ("record-array-wrong-nominal-type", "define class A as pub val int value; end define class B as pub val int value; end pub fnc main():int{val Array<A> a=new Array<A>();a.add(new B(1));return 0;}".to_owned(), foo.to_owned()),
         ("record-array-handle-return", "define class Item as pub val int value; end pub fnc main():int{val Array<Item> a=new Array<Item>();a.add(new Item(1));return a.get(0);}".to_owned(), foo.to_owned()),
@@ -1373,6 +1386,10 @@ fn main() {
             "adt-conditional-result-scalar-false" => Some(
                 "native conditional sum branches must resolve to the same declared sum type"),
             "sum-contract-not-int-result" => Some("contract requires int return"),
+            "sum-owned-class-wrong-payload" => Some("exact declared nominal or scalar authority"),
+            "structured-borrowed-class-return" => Some("record return requires a live transferable owner"),
+            "iteration-read-loan-mutation" => Some("cannot mutate through shared class borrow"),
+            "mutable-record-array-implicit-owner-alias" => Some("class is non-Copy"),
             "sum-fallback-inline-conditional-effect-unimplemented" |
             "lazy-conditional-stdio-unimplemented" => Some("E_IF_EFFECT"),
             "owning-return-duplicate-array" => Some("live unique array"),
