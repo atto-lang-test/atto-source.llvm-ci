@@ -49,7 +49,7 @@ try {
   const prefix='pub susp fnc main(): int { val Channel<int> a = Channel.new<int>(1); val SelectPlan<int> p = SelectPlan.new<int>(); ';
   const wait='const Future<Selection<int>> f = select live from p; ';
   const {rendezvousCases}=await import(pathToFileURL(resolve(js,'tests/fixtures/select-source-v2/rendezvous-cases.mjs')));
-  assert.equal(rendezvousCases.length,15);
+  assert.equal(rendezvousCases.length,18);
   for (const c of rendezvousCases) {
     writeFileSync(path('rendezvous.atto'),c.source);
     guest(path('rendezvous.atto'),c);

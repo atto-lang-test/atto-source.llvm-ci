@@ -591,7 +591,7 @@ static void rendezvous() {
     auto a=std::make_shared<Channel>(lane), b=channel();
     Plan send(lane), read(lane), foreign(std::make_shared<Plan::Lane>());
     try { foreign.put(1,a); need(false); } catch (const std::invalid_argument&) {}
-    try { read.put_combination(1,std::array{a,b},1); need(false); } catch (const std::invalid_argument&) {}
+    try { foreign.put_combination(1,std::array{b,a},1); need(false); } catch (const std::invalid_argument&) {}
     need(!a->try_write(9) && !a->size());
     send.put_write(1,a,42);
     read.put(2,a);
@@ -733,7 +733,76 @@ static void multi_rendezvous() {
     for (int i=0;i<64;++i) need(senders[i]->result() && wide->result()->parts[i].value==i);
     std::cout<<"MULTI_RENDEZVOUS_PASS graphs=1536\n";
 }
+static void mixed_groups() {
+    auto lane=std::make_shared<Plan::Lane>();
+    for (unsigned queues=1;queues<7;++queues) for (unsigned ready=0;ready<8;++ready)
+    for (unsigned q=1;q<=3;++q) {
+        Plan p(lane);
+        std::array<std::shared_ptr<Channel>,3> cs;
+        std::array<Plan,3> sends{Plan(lane),Plan(lane),Plan(lane)};
+        std::array<Plan::Handle,3> waits;
+        unsigned available=0;
+        for (unsigned i=0;i<3;++i) {
+            cs[i]=(queues&(1u<<i)) ? channel() : std::make_shared<Channel>(lane);
+            if (!(ready&(1u<<i))) continue;
+            ++available;
+            if (queues&(1u<<i)) need(cs[i]->try_write(i));
+            else {
+                sends[i].put_write(1,cs[i],i);
+                waits[i]=sends[i].select();
+            }
+        }
+        p.put_combination(1,cs,q);
+        auto r=p.select();
+        need(bool(r->result())==(available>=q));
+        if (r->pending()) need(r->cancel());
+        unsigned rank=0;
+        for (unsigned i=0;i<3;++i) {
+            const bool offered=ready&(1u<<i);
+            const bool won=offered && available>=q && rank<q;
+            if (won) {
+                const auto& part=r->result()->parts[rank++];
+                need(part.index==i && part.value==i);
+            }
+            if (waits[i]) need(waits[i]->cancel()==!won);
+            else if (offered) need(cs[i]->size()==unsigned(!won));
+            need(!cs[i]->pending_readers() && !cs[i]->pending_writers());
+        }
+    }
+    // A released queue slot may wake a writer only after both winners retire.
+    auto a=channel(),z=std::make_shared<Channel>(lane);
+    need(a->try_write(40) && a->try_write(7));
+    Plan reader(lane),sender(lane);
+    reader.put_combination(1,std::array{a,z},2);
+    auto r=reader.select();
+    int wakes=0;
+    auto sub=a->subscribe_writable([&](const auto&){
+        ++wakes;
+        need(r->result() && !a->pending_readers() && !z->pending_writers());
+    });
+    sender.put_write(2,z,2);
+    auto w=sender.select();
+    need(wakes==1 && w->result() && sub.close() && a->try_read().value()==7);
+    for (int i=0;i<64;++i) {
+        auto b=channel(), c=std::make_shared<Channel>(lane);
+        need(b->try_write(42));
+        reader.put_combination(1,std::array{c,b},2);
+        sender.put_write(2,c,0);
+        auto group=reader.select_live();
+        std::barrier gate(2);
+        std::thread closer([&]{gate.arrive_and_wait(); c->close();});
+        gate.arrive_and_wait();
+        auto offer=sender.select();
+        closer.join();
+        if (group->pending()) group->pump();
+        if (offer->pending()) offer->pump();
+        if (group->result()) need(!b->size() && offer->result()->write==Channel::WriteStatus::Written);
+        else need(group->exhausted() && b->try_read().value()==42 && offer->result()->write==Channel::WriteStatus::Closed);
+    }
+    std::cout<<"MIXED_GROUP_PASS masks=144 close_races=64\n";
+}
 int main() {
+    mixed_groups();
     multi_rendezvous();
     rendezvous();
     scheduler_parking();

@@ -222,13 +222,15 @@ public:
         // Frames and their arbiters are private to one scheduler lane. Close
         // can race from another thread, so linearize the entire match under
         // the same channel lock order used by buffered combinations.
-        bool multi(std::size_t index,std::int64_t tick) {
+        bool multi(std::size_t index,std::int64_t tick,Wait* trigger=nullptr) {
             auto& f=*frame_;
             auto& g=*f.generation;
             const auto& a=g.arms[index];
             if (a.policy->next_eligible(tick).kind!=ReadyDeadlineKind::ready) return false;
             struct Offer { std::shared_ptr<Wait> sender; std::size_t slot=0; };
             std::array<Offer,64> chosen{};
+            std::array<bool,64> buffered{};
+            auto& batches=static_cast<Group&>(*f.groups[index]).batches;
             {
                 const auto width=a.sources.size();
                 std::array<typename Channel::State*,64> order{};
@@ -271,11 +273,42 @@ public:
                 std::size_t count=0;
                 for (std::size_t i=0;i<width && count<a.quorum;++i) {
                     seen.fill(false);
-                    if (assign(assign,i)) ++count;
+                    auto& ch=*a.sources[i];
+                    if (ch.domain()) {
+                        if (assign(assign,i)) ++count;
+                    } else if (ch.state_->count && ch.matches_locked(
+                            f.physical[f.offsets[index]+i].binding->sub,Channel::WaitKind::Read)) {
+                        buffered[i]=true;
+                        ++count;
+                    }
                 }
-                if (count!=a.quorum || !a.policy->try_commit(tick,true)) return false;
+                if (count!=a.quorum) return false;
+                // A sender may only initiate a handoff that includes itself.
+                if (trigger && std::none_of(chosen.begin(),chosen.end(),
+                    [trigger](const auto& o){return o.sender.get()==trigger;})) return false;
+                // Capture all queue notifications before spending credit or
+                // advancing a single head. All locks remain held through commit.
+                std::size_t batch=0;
+                try {
+                    for (std::size_t i=0;i<width;++i) if (buffered[i]) {
+                        auto& ch=*a.sources[i];
+                        auto& s=*ch.state_;
+                        ch.capture_locked(s.closed && s.count==1 ? s.readers : s.writers,batches[batch++]);
+                    }
+                } catch (...) {
+                    for (auto& b:batches) b=typename Channel::NotificationBatch{};
+                    throw;
+                }
+                if (!a.policy->try_commit(tick,true)) std::terminate();
                 Result receipt{a.key,index,g.version};
                 for (std::size_t i=0;i<width;++i) {
+                    if (buffered[i]) {
+                        auto& s=*a.sources[i]->state_;
+                        receipt.parts[receipt.count++]={i,s.values[s.head]};
+                        s.head=(s.head+1)%Capacity;
+                        --s.count;
+                        continue;
+                    }
                     const auto& [w,j]=chosen[i];
                     if (!w) continue;
                     auto& sg=*w->frame_->generation;
@@ -288,11 +321,13 @@ public:
                 result_=receipt;
                 g.cursor=(index+1)%g.arms.size();
             }
+            auto notifications=std::move(f.groups[index]);
             // Revoke losers outside all locks before any owner can resume.
             frame_.reset();
             for (auto& offer:chosen) if (offer.sender) offer.sender->frame_.reset();
             for (auto& offer:chosen) if (offer.sender) offer.sender->retire();
             retire();
+            notifications->dispatch();
             return true;
         }
 
@@ -310,10 +345,7 @@ public:
                     if (std::none_of(other.sources.begin(),other.sources.end(),
                         [&](const auto& src){return src.get()==ch;})) continue;
                     if (!other.make && !other.send) return false; // earlier ordinary pair
-                    if (other.make && peer->multi(j,tick)) {
-                        if (!pending()) return true;
-                        break;
-                    }
+                    if (other.make && peer->multi(j,tick,this)) return true;
                 }
             }
             return false;
@@ -497,7 +529,8 @@ public:
                 const auto i=(g.cursor+k)%n;
                 if (f.disabled[i]) continue;
                 const auto& a=g.arms[i];
-                if (a.make && a.sources.front()->domain()) {
+                if (a.make && std::any_of(a.sources.begin(),a.sources.end(),
+                        [](const auto& c){return c->domain()!=nullptr;})) {
                     const auto gate=gates[i];
                     if (gate.kind==ReadyDeadlineKind::future) {
                         if (!wake_at_ || gate.tick<*wake_at_) wake_at_=gate.tick;
@@ -704,8 +737,6 @@ private:
 private:
     void replace(Arm next) {
         for (const auto& ch:next.sources) {
-            if (next.make && bool(ch->domain())!=bool(next.sources.front()->domain()))
-                throw std::invalid_argument("mixed buffered and unbuffered compound group");
             if (!ch->domain()) continue;
             if (ch->domain()!=lane_.get()) throw std::invalid_argument("foreign rendezvous lane");
         }
