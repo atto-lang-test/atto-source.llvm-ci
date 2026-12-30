@@ -29,6 +29,7 @@ struct NativeHttpRequestMetadata {
     std::string operation_id, request_id, server_timing;
     std::int64_t pipeline_id = 0, contract_id = 0;
     std::uint64_t admitted_ns = 0, accept_ready_ns = 0, http_queued_ns = 0, move_to_claim_ns = 0;
+    std::uint64_t mailbox_admitted_ns = 0;
     bool measure_timing = false;
 };
 
@@ -51,6 +52,7 @@ struct NativeHttpSourceCapabilities {
     bool future_awaited = false;
     bool future_wire_ready = false;
     bool response_published = false, streaming = false;
+    bool output_ready = false;
     std::size_t body_cursor = 0, chunk_start = 0, chunk_size = 0;
 };
 
@@ -63,6 +65,8 @@ struct NativeHttpSuspension {
     bool body_consumed = false;
     bool unary = false;
     bool awaiting_response = false, wire_final = true, cooperate = false;
+    int output_channel = 0;
+    std::string output_text;
     NativeHttpSourceCapabilities source{};
     std::array<std::int64_t, 32> locals{};
     std::uint32_t initialized = 0;

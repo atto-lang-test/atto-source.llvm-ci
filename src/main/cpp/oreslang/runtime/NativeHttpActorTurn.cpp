@@ -34,6 +34,8 @@ struct HttpActorTurn {
     oreslang::runtime::NativeHttpTextResponse response{};
     bool can_suspend = false, resuming = false;
     bool awaiting_response = false, cooperate = false;
+    int output_channel = 0;
+    std::string output_text{};
     oreslang::runtime::NativeHttpSourceCapabilities source{};
     std::int64_t unary_response_handle = 0;
     oreslang::runtime::NativeHttpTextResponse unary_response{};
@@ -120,6 +122,8 @@ static oreslang::runtime::NativeHttpActorResult finish_active(
                 suspended->source = active.source;
                 suspended->awaiting_response = active.awaiting_response;
                 suspended->cooperate = active.cooperate;
+                suspended->output_channel = active.output_channel;
+                suspended->output_text = std::move(active.output_text);
                 suspended->wire_final = !active.awaiting_response || response->action == NativeHttpWireAction::fixed
                     || response->action == NativeHttpWireAction::stream_finish || response->action == NativeHttpWireAction::abort;
                 suspended->locals = active.locals;
@@ -135,7 +139,7 @@ static oreslang::runtime::NativeHttpActorResult finish_active(
     if (owns_region && ores_string_region_end()) invoked = false;
     if (active.invalid_body_text) return NativeHttpActorResult::invalid_body_text;
     if (!invoked || !active.claimed || active.resume_pc || (active.unary && !active.response.status)
-            || active.source.future || (active.source.streaming && !active.source.response_published && !active.response.status))
+            || active.source.future || active.source.output_ready || (active.source.streaming && !active.source.response_published && !active.response.status))
         return NativeHttpActorResult::rejected;
     if (!active.source.response_published) headers = std::move(active.headers);
     if (response) *response = std::move(active.response);
@@ -236,6 +240,7 @@ oreslang::runtime::NativeHttpActorResult oreslang::runtime::resume_native_http_a
     active.body_consumed = pending->body_consumed;
     active.unary = pending->unary;
     active.source = pending->source;
+    if (pending->output_channel) active.source.output_ready = true;
     if (pending->awaiting_response) {
         active.source.future_wire_ready = true;
         if (pending->wire_final) active.source.response_published = true;
@@ -266,7 +271,7 @@ static int claim_request(HttpActorTurn* turn, std::int64_t* method,
     if (auto* metadata = turn->request.metadata; metadata && metadata->measure_timing) {
         const auto claimed = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count());
-        metadata->move_to_claim_ns = claimed - metadata->admitted_ns;
+        metadata->move_to_claim_ns = claimed - metadata->mailbox_admitted_ns;
         const auto startup = static_cast<double>(claimed - metadata->accept_ready_ns) / 1000000.0;
         const auto transfer = static_cast<double>(metadata->move_to_claim_ns) / 1000000.0;
         char timing[128];
@@ -849,5 +854,35 @@ extern "C" int32_t ores_source_http_actor_impl_future_take_bytes(int64_t future,
     if (count) std::memcpy(destination, turn->request.body.data() + turn->source.chunk_start, count);
     *out = count;
     clear_future(*turn);
+    return ORES_HTTP_OK;
+}
+
+namespace {
+int source_actor_output(int64_t value, int64_t resume_pc, int channel) {
+    auto* turn = authenticated_turn();
+    std::string_view text;
+    if (!turn || !turn->can_suspend || !turn->claimed || turn->resume_pc || turn->response.status
+            || turn->source.future || turn->source.output_ready || resume_pc <= 0 || resume_pc > INT32_MAX
+            || !string_view_of(value, text)) return ORES_HTTP_AWAIT_DENIED;
+    if (text.size() > 65536) return ORES_HTTP_AWAIT_THROW;
+    try {
+        turn->output_text = text;
+        turn->output_text += '\n';
+        turn->output_channel = channel;
+        turn->resume_pc = resume_pc;
+        return ORES_HTTP_AWAIT_PARKED;
+    } catch (const std::bad_alloc&) { return ORES_HTTP_AWAIT_THROW; }
+}
+}
+extern "C" int32_t ores_source_http_actor_println(int64_t value, int64_t resume_pc) {
+    return source_actor_output(value, resume_pc, 1);
+}
+extern "C" int32_t ores_source_http_actor_log(int64_t value, int64_t resume_pc) {
+    return source_actor_output(value, resume_pc, 2);
+}
+extern "C" int32_t ores_source_http_actor_println_result(void) {
+    auto* turn = authenticated_turn();
+    if (!turn || !turn->source.output_ready) return ORES_HTTP_DENIED;
+    turn->source.output_ready = false;
     return ORES_HTTP_OK;
 }

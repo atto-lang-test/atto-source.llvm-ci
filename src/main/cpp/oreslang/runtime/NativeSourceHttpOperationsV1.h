@@ -160,6 +160,10 @@ int32_t ores_source_http_future_discard(OresSourceHttpHandleV1 future);
  * may block a carrier. */
 int32_t ores_source_http_root_println(OresSourceStringHandleV1 value, int64_t resume_pc);
 int32_t ores_source_http_root_println_result(void);
+int32_t ores_source_http_root_log(OresSourceStringHandleV1 value, int64_t resume_pc);
+int32_t ores_source_http_actor_println(OresSourceStringHandleV1 value, int64_t resume_pc);
+int32_t ores_source_http_actor_log(OresSourceStringHandleV1 value, int64_t resume_pc);
+int32_t ores_source_http_actor_println_result(void);
 
 #ifdef __cplusplus
 }

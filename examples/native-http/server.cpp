@@ -92,7 +92,7 @@ struct OresSourceHttpRootContextV1 {
     std::string future_bytes;
     std::size_t body_offset = 0;
     std::string output;
-    std::size_t output_offset = 0;
+    int output_channel = 0;
     void* storage = nullptr;
     std::uint64_t storage_size = 0, storage_alignment = 0;
 };
@@ -391,8 +391,8 @@ bool initialize_source_metadata(Connection& c) {
     }
     m.request_id = request_uuid();
     m.admitted_ns = now();
-    m.accept_ready_ns = c.parsed;
     m.http_queued_ns = m.admitted_ns;
+    m.accept_ready_ns = m.http_queued_ns;
     m.measure_timing = true;
     return true;
 }
@@ -462,11 +462,26 @@ class Server {
     static constexpr std::size_t watch_shard_count = max_connections / watches_per_shard;
     static constexpr std::uint64_t listener_slot = max_connections + 1;
     static constexpr std::uint64_t retry_slot = max_connections + 2;
+    static constexpr std::uint64_t output_slot = max_connections + 3;
     struct IoCompletion {
         OresNativeWakeTicket ticket;
         OresNativeWakeOutcome outcome;
         std::uint32_t events;
     };
+    struct OutputItem {
+        OresNativeActorScheduler* target;
+        OresNativeWakeTicket wake;
+        std::string bytes;
+        std::size_t offset = 0;
+        bool root = false;
+    };
+    struct OutputLane {
+        BoundedMpscQueue<OutputItem*, 2048> pending;
+        std::unique_ptr<OutputItem> active;
+        OresNativeWakeTicket watch{};
+        std::uint64_t generation = 0;
+    };
+    std::array<OutputLane, 2> output_lanes;
     OresNativeActorRef transport{}, source_root{};
     OresSourceHttpRootContextV1 root_context{};
     BoundedMpscQueue<std::uint64_t, 2048> root_accept_queue;
@@ -588,7 +603,7 @@ public:
         scheduler = ores_native_vm_host_scheduler(vm, ORES_NATIVE_VM_MAIN);
         require(scheduler != nullptr);
         require(ores_native_actor_scheduler_configure_timers(scheduler, max_connections + 1));
-        require(ores_native_actor_scheduler_configure_io(scheduler, max_connections + 1));
+        require(ores_native_actor_scheduler_configure_io(scheduler, max_connections + (source_root_mode ? 3 : 1)));
         require(ores_native_actor_scheduler_configure_retained_cleanup(scheduler, cancel_response));
         transport = ores_native_actor_scheduler_spawn(scheduler, count);
         require(transport.scheduler_domain != 0);
@@ -685,7 +700,7 @@ public:
         } else if (ctx.staged == RootAwait::shutdown && transport_done.load(std::memory_order_acquire)) {
             publish_root_wait(ctx.staged, ORES_NATIVE_WAKE_READY);
         } else if (ctx.staged == RootAwait::output) {
-            if (!ores_native_actor_scheduler_arm_wake_io(scheduler, ctx.park_ticket, STDOUT_FILENO, ORES_NATIVE_IO_WRITABLE))
+            if (!queue_output(ctx.output_channel, scheduler, ctx.park_ticket, std::move(ctx.output), true))
                 publish_root_wait(ctx.staged, ORES_NATIVE_WAKE_FAILED);
         } else if (ctx.staged == RootAwait::response && root_response_done.load(std::memory_order_acquire)) {
             publish_root_wait(ctx.staged, root_response_outcome.load(std::memory_order_acquire));
@@ -760,16 +775,6 @@ public:
             require(ores_string_region_begin(0) == 0);
             require(ores_record_region_root_create(&ctx.records));
             require(ores_record_region_root_attach(ctx.records));
-        }
-        if (resume && wake_outcome == ORES_NATIVE_WAKE_READY && ctx.resumed == RootAwait::output) {
-            const auto output_status = flush_source_output();
-            if (output_status == ORES_HTTP_AWAIT_PARKED) {
-                ctx.staged = RootAwait::output;
-                park_source_root();
-                current_source_root = nullptr;
-                return;
-            }
-            if (output_status != ORES_HTTP_AWAIT_READY) wake_outcome = ORES_NATIVE_WAKE_FAILED;
         }
         if (resume && wake_outcome != ORES_NATIVE_WAKE_READY && ctx.resumed != RootAwait::response) {
             retire_root(external_stop.load(std::memory_order_acquire));
@@ -892,7 +897,7 @@ public:
         if (created) spawn_worker(a);
         if (a.fresh) { a.reserved = true; a.wire_done.store(false, std::memory_order_release); }
         c.actor = index;
-        c.metadata.admitted_ns = now();
+        c.metadata.mailbox_admitted_ns = now();
         if (!c.exchange.enqueue(a.ref)) return ORES_HTTP_DENIED;
         const auto token = c.exchange.token();
         require(token.generation <= (UINT64_MAX >> 10));
@@ -1025,30 +1030,14 @@ public:
         if (transport_done.load(std::memory_order_acquire)) return ORES_HTTP_AWAIT_READY;
         return stage_root_wait(RootAwait::shutdown, pc) ? ORES_HTTP_AWAIT_PARKED : ORES_HTTP_AWAIT_DENIED;
     }
-    int flush_source_output() {
+    int source_println(std::string_view text, std::int64_t pc, int channel = 1) {
         auto& ctx = root_context;
-        while (ctx.output_offset < ctx.output.size()) {
-            const auto n = ::write(STDOUT_FILENO, ctx.output.data() + ctx.output_offset, ctx.output.size() - ctx.output_offset);
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                if (errno == EAGAIN || errno == EWOULDBLOCK) return ORES_HTTP_AWAIT_PARKED;
-                return ORES_HTTP_AWAIT_THROW;
-            }
-            if (!n) return ORES_HTTP_AWAIT_DENIED;
-            ctx.output_offset += static_cast<std::size_t>(n);
-        }
-        ctx.output.clear();
-        ctx.output_offset = 0;
-        return ORES_HTTP_AWAIT_READY;
-    }
-    int source_println(std::string_view text, std::int64_t pc) {
-        auto& ctx = root_context;
-        if (!source_root_authorized() || !ctx.output.empty() || text.size() > 65536) return ORES_HTTP_AWAIT_DENIED;
+        if (!source_root_authorized() || !ctx.output.empty() || ctx.output_channel || text.size() > 65536
+                || !stage_root_wait(RootAwait::output, pc)) return ORES_HTTP_AWAIT_DENIED;
         ctx.output = text;
         ctx.output += '\n';
-        const auto status = flush_source_output();
-        if (status == ORES_HTTP_AWAIT_PARKED && !stage_root_wait(RootAwait::output, pc)) return ORES_HTTP_AWAIT_DENIED;
-        return status;
+        ctx.output_channel = channel;
+        return ORES_HTTP_AWAIT_PARKED;
     }
     std::uint64_t source_active() const { return source_active_count.load(std::memory_order_acquire); }
     std::uint64_t source_accepted() const { return source_accepted_count.load(std::memory_order_acquire); }
@@ -1112,6 +1101,63 @@ public:
         retire_heap(a);
         require(ores_native_actor_scheduler_reclaim_stopped_leaf_v1(
             worker_scheduler(a), worker_supervisor(a), a.ref));
+    }
+    bool queue_output(int channel, OresNativeActorScheduler* target, OresNativeWakeTicket wake,
+            std::string bytes, bool root) {
+        if (!source_root_mode || channel < 1 || channel > 2 || bytes.size() > 65537) return false;
+        auto item = std::unique_ptr<OutputItem>(new (std::nothrow) OutputItem{target, wake, std::move(bytes), 0, root});
+        if (!item || !output_lanes[static_cast<std::size_t>(channel - 1)].pending.try_push(item.get())) return false;
+        (void)item.release();
+        notify_control();
+        return true;
+    }
+    void finish_output(OutputLane& lane, OresNativeWakeOutcome outcome) {
+        require(lane.active != nullptr);
+        auto item = std::move(lane.active);
+#if defined(ORES_NATIVE_HTTP_SOURCE_ROOT)
+        if (item->root) {
+            std::lock_guard<std::mutex> lock(root_wait_mutex);
+            if (root_wait_kind == RootAwait::output && same_io(root_wait, item->wake)) {
+                root_wait = {};
+                root_wait_kind = RootAwait::none;
+                require(ores_native_actor_scheduler_publish_wake(item->target, item->wake, outcome) == ORES_NATIVE_WAKE_PUBLISHED);
+            }
+            return;
+        }
+#endif
+        const auto result = ores_native_actor_scheduler_publish_wake(item->target, item->wake, outcome);
+        require(result == ORES_NATIVE_WAKE_PUBLISHED || result == ORES_NATIVE_WAKE_TARGET_RETIRED
+            || result == ORES_NATIVE_WAKE_PRODUCER_RETIRED);
+    }
+    void flush_outputs() {
+        for (std::size_t channel = 0; channel < output_lanes.size(); ++channel) {
+            auto& lane = output_lanes[channel];
+            if (lane.watch.slot_generation) continue;
+            const int fd = static_cast<int>(channel) + STDOUT_FILENO;
+            for (std::size_t attempt = 0; attempt < 16; ++attempt) {
+                if (!lane.active) {
+                    OutputItem* item = nullptr;
+                    if (!lane.pending.try_pop(item)) break;
+                    lane.active.reset(item);
+                }
+                auto& item = *lane.active;
+                const auto n = ::write(fd, item.bytes.data() + item.offset, item.bytes.size() - item.offset);
+                if (n < 0) {
+                    if (errno == EINTR) continue;
+                    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                        require(lane.generation != UINT64_MAX);
+                        lane.watch = arm_io(transport, output_slot + channel, ++lane.generation, fd, ORES_NATIVE_IO_WRITABLE, false);
+                        break;
+                    }
+                    finish_output(lane, ORES_NATIVE_WAKE_FAILED);
+                    continue;
+                }
+                if (!n) { finish_output(lane, ORES_NATIVE_WAKE_FAILED); continue; }
+                item.offset += static_cast<std::size_t>(n);
+                if (item.offset == item.bytes.size()) finish_output(lane, ORES_NATIVE_WAKE_READY);
+            }
+            if (!lane.watch.slot_generation && (lane.active || lane.pending.has_ready())) notify_control();
+        }
     }
     void notify_private_control() {
         if (!private_control_queued.exchange(true, std::memory_order_acq_rel))
@@ -1266,7 +1312,7 @@ public:
         s.notify_control();
     }
     void notify_control() {
-        if (transport_done.load(std::memory_order_acquire)) return;
+        if (transport_done.load(std::memory_order_acquire) && (!source_root_mode || root_done.load(std::memory_order_acquire))) return;
         if (!control_queued.exchange(true, std::memory_order_acq_rel)) {
             if (!ores_native_actor_scheduler_publish_control(scheduler, transport, 0))
                 require(transport_done.load(std::memory_order_acquire));
@@ -1355,6 +1401,12 @@ public:
     void arm_receive_timer(Actor& a, PendingResponse& waiting) {
         require(waiting.invocation != nullptr);
         auto* pool = worker_scheduler(a);
+        if (waiting.invocation->output_channel) {
+            if (!queue_output(waiting.invocation->output_channel, pool, waiting.wake,
+                    std::move(waiting.invocation->output_text), false))
+                require(ores_native_actor_scheduler_publish_wake(pool, waiting.wake, ORES_NATIVE_WAKE_FAILED) == ORES_NATIVE_WAKE_PUBLISHED);
+            return;
+        }
         if (waiting.invocation->cooperate) {
             require(ores_native_actor_scheduler_publish_wake(pool, waiting.wake, ORES_NATIVE_WAKE_READY) == ORES_NATIVE_WAKE_PUBLISHED);
             return;
@@ -1972,6 +2024,8 @@ public:
             source_accepted_count.fetch_add(1, std::memory_order_release);
             const auto active = source_active_count.fetch_add(1, std::memory_order_release) + 1;
             source_peak_count.store(std::max(source_peak_count.load(std::memory_order_relaxed), active), std::memory_order_release);
+            c.metadata.http_queued_ns = now();
+            c.metadata.accept_ready_ns = now();
             require(root_accept_queue.try_push(i));
         }
         publish_root_wait(RootAwait::accept, ORES_NATIVE_WAKE_READY);
@@ -2063,6 +2117,15 @@ public:
         IoCompletion event{};
         for (std::size_t count = 0; count < 64 && io_completions.try_pop(event); ++count) {
             ++io_completions_consumed;
+            if (source_root_mode && event.ticket.continuation_slot >= output_slot && event.ticket.continuation_slot < output_slot + output_lanes.size()) {
+                auto& lane = output_lanes[event.ticket.continuation_slot - output_slot];
+                if (!same_io(lane.watch, event.ticket)) continue;
+                lane.watch = {};
+                if (event.outcome != ORES_NATIVE_WAKE_READY || (event.events & ORES_NATIVE_IO_ERROR)) {
+                    if (lane.active) finish_output(lane, ORES_NATIVE_WAKE_FAILED);
+                }
+                continue;
+            }
             if (event.ticket.continuation_slot == retry_slot) {
                 if (same_io(retry_watch, event.ticket)) retry_watch = {};
                 continue;
@@ -2109,7 +2172,10 @@ public:
     }
     void control_turn() {
         ++control_turns;
-        if (transport_done.load(std::memory_order_acquire)) return;
+        if (transport_done.load(std::memory_order_acquire)) {
+            if (source_root_mode) { process_io(); flush_outputs(); if (io_completions.has_ready()) notify_control(); }
+            return;
+        }
         if (!started) {
             if (source_root_mode && !listener_ready.load(std::memory_order_acquire)) {
                 if (!stop_requested.load(std::memory_order_acquire)) return;
@@ -2129,6 +2195,7 @@ public:
             }
         }
         process_io();
+        if (source_root_mode) flush_outputs();
         complete_ready();
         complete_post_response_ready();
         if (!closing && pending_dispatches) {
@@ -2161,7 +2228,10 @@ public:
     int run(const sigset_t& shutdown_signals) {
 #if defined(ORES_NATIVE_HTTP_SOURCE_ROOT)
         const int stdout_flags = fcntl(STDOUT_FILENO, F_GETFL);
+        const int stderr_flags = fcntl(STDERR_FILENO, F_GETFL);
         require(stdout_flags >= 0 && fcntl(STDOUT_FILENO, F_SETFL, stdout_flags | O_NONBLOCK) == 0);
+        require(stderr_flags >= 0 && fcntl(STDERR_FILENO, F_SETFL, stderr_flags | O_NONBLOCK) == 0);
+        require(::signal(SIGPIPE, SIG_IGN) != SIG_ERR);
         require(ores_native_actor_scheduler_try_send(scheduler, source_root, 0) == ORES_NATIVE_SEND_ACCEPTED);
         while (!root_done.load(std::memory_order_acquire) || !transport_done.load(std::memory_order_acquire)) {
             sigset_t pending;
@@ -2183,6 +2253,7 @@ public:
         ores_native_vm_retire(vm);
         require(ores_native_actor_scheduler_drain(scheduler));
         require(fcntl(STDOUT_FILENO, F_SETFL, stdout_flags) == 0);
+        require(fcntl(STDERR_FILENO, F_SETFL, stderr_flags) == 0);
         return source_exit;
 #else
         // The process supervisor waits for SIGTERM/SIGINT. All accept/read/write,
@@ -2623,8 +2694,15 @@ extern "C" int32_t ores_source_http_root_println(OresSourceStringHandleV1 value,
     auto* server = root_server(); std::string_view text;
     return server && root_text(value, text) ? server->source_println(text, pc) : ORES_HTTP_AWAIT_DENIED;
 }
+extern "C" int32_t ores_source_http_root_log(OresSourceStringHandleV1 value, int64_t pc) {
+    auto* server = root_server(); std::string_view text;
+    return server && root_text(value, text) ? server->source_println(text, pc, 2) : ORES_HTTP_AWAIT_DENIED;
+}
 extern "C" int32_t ores_source_http_root_println_result(void) {
-    return root_server() && current_source_root->output.empty() ? ORES_HTTP_OK : ORES_HTTP_DENIED;
+    if (!root_server() || !current_source_root->output_channel || current_source_root->resumed != RootAwait::output) return ORES_HTTP_DENIED;
+    current_source_root->output_channel = 0;
+    current_source_root->output.clear();
+    return ORES_HTTP_OK;
 }
 #endif
 int main(int argc, char** argv) {
