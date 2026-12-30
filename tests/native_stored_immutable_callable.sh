@@ -18,7 +18,11 @@ import { readFileSync } from 'node:fs';
 const [path,...counts]=process.argv.slice(2);
 const [calls,captures,arity]=counts.map(Number);
 const ir=readFileSync(path,'utf8');
-const sym='(?:"\\$atto_stored_scalar\\$0"|\\$atto_stored_scalar\\$0)';
+// Leading-result consts over plain integer literals use the compiler's
+// existing leading-scalar lane, which passes captured literals directly.
+const leading=ir.includes('$atto_leading_scalar$0');
+const lane=leading?'atto_leading_scalar':'atto_stored_scalar';
+const sym='(?:"\\$'+lane+'\\$0"|\\$'+lane+'\\$0)';
 const defs=[...ir.matchAll(new RegExp('^define (?:internal|private) i64 @'+sym+'\\(([^\\n]*)\\)(?: !atto\\.source\\.routine_id\\.v1 ![0-9]+)? \\{$','gm'))];
 assert.equal(defs.length,1);
 const params=defs[0][1]?defs[0][1].split(', '):[];
@@ -30,7 +34,8 @@ const guest=guests[0][1];
 const invocations=[...guest.matchAll(new RegExp('^\\s*%[A-Za-z0-9$._-]+ = call i64 @'+sym+'\\(([^\\n]*)\\)$','gm'))];
 assert.equal(invocations.length,calls);
 for(const invocation of invocations){const operands=invocation[1]?invocation[1].split(', '):[];assert.equal(operands.length,arity+captures);}
-for(let i=0;i<captures;i++){
+if(leading)assert.ok(!ir.includes('$atto_snapshot_'));
+else for(let i=0;i<captures;i++){
   const slot='%"?\\$atto_snapshot_'+i+'\\.stack\\.owned"?';
   const stores=[...guest.matchAll(new RegExp('^\\s*store i64 [^,]+, (?:ptr|i64\\*) '+slot+'(?:, align [0-9]+)?$','gm'))];
   assert.equal(stores.length,1); assert.ok(stores[0].index<invocations[0].index);
