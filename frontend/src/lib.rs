@@ -19,6 +19,7 @@ pub mod directed_pipe;
 pub mod generator_cfg;
 pub mod generator_frame;
 pub mod lexer;
+pub mod reactive_plan;
 /// Declaration-only architecture metadata preview; not executable admission.
 pub mod architecture_metadata_v1;
 pub mod parser;
@@ -85,7 +86,12 @@ fn compile_target(source: &str, native_c: bool, isolated: bool) -> Result<Vec<u8
             format!("source exceeds {SOURCE_CAP} UTF-8 bytes"),
         ));
     }
-    let toks = lexer::lex(source)?;
+    let toks = reactive_plan::lex_for_dispatch(source)?;
+    if reactive_plan::uses_signals(&toks) {
+        if native_c || isolated { return Err(Diagnostic::new(toks[0].pos, "E_REACTIVE_PROFILE", "browser profile required")); }
+        let scalar = reactive_plan::scalar_body(source).map_err(|e| Diagnostic::new(toks[0].pos, "E_REACTIVE_INT", e))?;
+        return compile_target(&scalar, false, false);
+    }
     if contextual_specialization::present(&toks) && (native_c || isolated) {
         return Err(Diagnostic::new(toks[0].pos, "E_CONTEXT_PROFILE", "contextual specialization is only implemented in the browser Wasm frontend profile"));
     }
