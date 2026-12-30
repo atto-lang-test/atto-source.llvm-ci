@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""Refresh the LLVM SSA planner from an exact authorized source checkout.
+
+This copies checked graph construction only. The LLVM backend's verifier,
+module collector, target IR emitter, sanitizer option, and CLI remain local.
+The selected typed source extraction and planner must reference the same SHA.
+"""
+import argparse
+from pathlib import Path
+import re
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[3]
+FILES = ("nominal_native.rs", "nominal_http_native.rs", "nominal_http_program.rs")
+
+
+def replace_once(text, old, new):
+    if text.count(old) != 1:
+        raise SystemExit(f"upstream planner changed expected boundary: {old[:80]}")
+    return text.replace(old, new)
+
+
+def adapt_native(text, commit):
+    text = replace_once(text, "//! Independent native code generation for the synchronous nominal graph.",
+                        f"//! Nominal graph SSA planning pinned from atto-source.cranelift {commit[:12]}.")
+    text = replace_once(text, "pub(crate) fn emit(program: &Program) -> Result<Vec<u8>, String> {", """pub(crate) fn emit(program: &Program) -> Result<String, String> {
+    emit_with_address_sanitizer(program, false)
+}
+
+pub(crate) fn emit_with_address_sanitizer(program: &Program, sanitize_address: bool) -> Result<String, String> {""")
+    native_start = text.index("    let mut flags = settings::builder();")
+    native_end = text.index("    if module.target_config()", native_start)
+    text = text[:native_start] + "    let mut module = IrModule::new();\n" + text[native_end:]
+    return replace_once(text, "module.finish().emit().map_err(|e| e.to_string())", "module.finish_llvm(sanitize_address)")
+
+
+def adapt_program(text):
+    # The source graph toolchain uses Rust 2024 let chains. The existing
+    # LLVM production CLI remains on Rust 2021, with equivalent guards.
+    old = """if self.lane_callback
+            && let (Some(context), Some(arrays)) =
+                (self.lower.array_context, &self.lower.imports.arrays)
+        {
+            end_array_scratch(self.lower.builder, arrays, context);
+        }"""
+    new = """if self.lane_callback {
+            if let (Some(context), Some(arrays)) = (self.lower.array_context, &self.lower.imports.arrays) {
+                end_array_scratch(self.lower.builder, arrays, context);
+            }
+        }"""
+    if old in text:
+        text = replace_once(text, old, new)
+    text = text.replace("checked_state_loan_and_timer_emit_real_native_object", "checked_state_loan_and_timer_emit_llvm_ir")
+    return text.replace('let object = super::super::emit(&program).expect("native actor object");\n        assert!(object.len() > 1000);', '''let llvm = super::super::emit(&program).expect("native actor LLVM IR");
+        assert!(llvm.contains("define i64 @oreslang_source_http_main_init"));
+        assert!(llvm.contains("@oreslang_source_actor_frame_http_suspend_timer"));''')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("checkout", type=Path)
+    parser.add_argument("commit")
+    args = parser.parse_args()
+    def git(*arguments):
+        return subprocess.check_output(["git", "-C", str(args.checkout), *arguments], text=True).strip()
+    commit = git("rev-parse", args.commit + "^{commit}")
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        parser.error("an exact source commit is required")
+    source_witness = (ROOT / "frontend/nominal_shared/UPSTREAM.md").read_text()
+    if commit not in source_witness:
+        raise SystemExit("sync the matching source-only frontend before refreshing the planner")
+    blobs = {}
+    for name in FILES:
+        upstream = subprocess.check_output(["git", "-C", str(args.checkout), "show", f"{commit}:src/{name}"], text=True)
+        blobs[name] = git("rev-parse", f"{commit}:src/{name}")
+        text = upstream.replace("ObjectModule", "IrModule")
+        text = text.replace("use cranelift_codegen::settings::{self, Configurable};\n", "")
+        text = text.replace("Module, default_libcall_names", "").replace("Linkage, };", "Linkage};")
+        text = text.replace("use cranelift_object::{ObjectBuilder, IrModule};", "use crate::nominal_llvm_ir::IrModule;")
+        if name == "nominal_native.rs":
+            text = adapt_native(text, commit)
+        elif name == "nominal_http_program.rs":
+            text = adapt_program(text)
+        if "cranelift_object" in text or "cranelift_native" in text or "module.finish().emit()" in text:
+            raise SystemExit("unexpected target code generation in planner")
+        destination = ROOT / "src" / name
+        destination.write_text(text)
+        subprocess.run(["rustfmt", "--edition", "2021", "--config", "skip_children=true", str(destination)], check=True)
+    descriptor = git("rev-parse", f"{commit}:src/http_actor_native.rs")
+    doc_path = ROOT / "frontend/nominal_shared/LLVM_GRAPH.md"
+    doc = doc_path.read_text()
+    doc = re.sub(r"`[0-9a-f]{40}` \(tree\n`[0-9a-f]{40}`\)", f"`{commit}` (tree\n`{git('rev-parse', commit + '^{tree}')}`)", doc, count=1)
+    for name, blob in blobs.items():
+        doc = re.sub(rf"(`src/{re.escape(name)}` \| `)[0-9a-f]{{40}}(`)", rf"\g<1>{blob}\2", doc, count=1)
+    expected_descriptor = re.search(r"`src/http_actor_native.rs` \(descriptor subsection\) \| `([0-9a-f]{40})`", doc)
+    if not expected_descriptor or expected_descriptor.group(1) != descriptor:
+        raise SystemExit("HTTP descriptor upstream changed: review and update the local descriptor subsection")
+    doc_path.write_text(doc)
+    print(f"SYNC_LLVM_PLANNER={commit}")
+
+if __name__ == "__main__":
+    main()
