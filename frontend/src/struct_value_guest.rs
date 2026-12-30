@@ -5,6 +5,7 @@
 use crate::{ast::*, parser::{Parser, StructWithTarget, MAX_PARAMS, STRUCT_MAKE_PREFIX}, lexer::Token, Diagnostic, Pos};
 use std::collections::{BTreeMap, BTreeSet};
 use crate::parser::{attached_arguments, omitted_slots};
+use crate::parser::attached_options::{Input, SlotDefaults};
 
 type R<T> = Result<T, Diagnostic>;
 type Slots = BTreeMap<String, String>;
@@ -305,6 +306,9 @@ fn flatten_declarations(source: &[StructWithTarget], names: &[(String, Pos)]) ->
                 m.body = body;
             }
         }
+        for ((_, c), defaults) in d.constructors.iter_mut().zip(&d.ctor_defaults) {
+            if defaults.has_options() { c.params = defaults.physical(&c.params, c.pos)?; }
+        }
     }
     Ok(result)
 }
@@ -313,7 +317,7 @@ struct MethodEntry {
     function: String,
     arity: usize,
     parameter_types: Vec<Type>,
-    defaults: BTreeMap<usize, Expr>,
+    defaults: SlotDefaults,
     result: Type,
     mutable_index: Option<usize>,
 }
@@ -342,27 +346,51 @@ impl MainLower<'_> {
     // Resolve overloads by exact static scalar types; this is not a
     // coercion or evaluation pass. The ordinary typed compiler still
     // independently validates every emitted expression and argument.
+    fn option_input<'e>(&self, arg: &'e Expr) -> (Input, Option<&'e Expr>) {
+        match &arg.kind {
+            ExprKind::Var(n) if n == "None" && !self.scalars.contains_key(n) && !self.values.contains_key(n)
+                => (Input::None, None),
+            ExprKind::Call(n, args) if n == "Some" && args.len() == 1
+                && !self.scalars.contains_key(n) && !self.values.contains_key(n)
+                => (Input::Some, Some(&args[0])),
+            _ => (Input::Plain, Some(arg)),
+        }
+    }
+
     fn select_method(&self, owner: usize, name: &str, source: &[Expr], pos: Pos) -> R<(&MethodEntry, Vec<Expr>, Vec<usize>)> {
         let family = self.decls[owner].methods.iter().filter(|m| m.name == name).map(|m| m.params.as_slice());
         let (mut slots, values) = attached_arguments(source, family, pos,
             |n| self.scalars.contains_key(n) || self.values.contains_key(n))?;
-        let mut args = values.into_iter().map(|a| self.expr(a)).collect::<R<Vec<_>>>()?;
+        let mut inputs = Vec::new();
+        let mut args = Vec::new();
+        for value in values {
+            let (input, payload) = self.option_input(value);
+            inputs.push(input);
+            args.push(match payload {
+                Some(e) => self.expr(e)?,
+                None => Expr { kind: ExprKind::Bool(false), pos: value.pos },
+            });
+        }
         let types = args.iter().map(|arg| self.scalar_type(arg)).collect::<R<Vec<_>>>()?;
         let mut arity = false;
         let candidates = self.methods.range((owner, name.to_owned(), source.len())..=(owner, name.to_owned(), MAX_PARAMS))
             .flat_map(|(_, entries)| entries).filter_map(|entry| {
                 let missing = omitted_slots(&slots, entry.parameter_types.len(), &entry.defaults)?;
                 arity = true;
-                slots.iter().zip(&types).all(|(&i, ty)| entry.parameter_types[i] == *ty)
+                slots.iter().zip(&types).zip(&inputs).all(|((&i, ty), &input)|
+                    entry.defaults.accepts(i, entry.parameter_types[i], *ty, input))
                     .then_some(((entry, missing), types.len() == entry.parameter_types.len()))
             });
         let (entry, missing) = crate::parser::attached_overload(candidates, pos, "method")?
             .ok_or_else(|| Diagnostic::new(pos, if arity { "E_TYPE" } else { "E_ARITY" },
                 if arity { "method argument type mismatch" } else { "missing argument or invalid method arity" }))?;
         for slot in missing {
-            args.push(entry.defaults.get(&slot).ok_or_else(|| denied(pos, "missing method default"))?.clone());
+            args.push(entry.defaults.values.get(&slot).ok_or_else(|| denied(pos, "missing method default"))?.clone());
             slots.push(slot);
         }
+        let flags = entry.defaults.materialize(&slots, &inputs, pos, |i, e| args[i] = e)?;
+        slots.extend(args.len()..args.len() + flags.len());
+        args.extend(flags);
         Ok((entry, args, slots))
     }
 
@@ -386,7 +414,14 @@ impl MainLower<'_> {
         let mut actual = Vec::new();
         let order = (0..fields.len()).chain(slots.iter().map(|i| i + fields.len()));
         for slot in order {
-            let ty = if slot < fields.len() { fields[slot].1 } else { entry.parameter_types[slot - fields.len()] };
+            let ty = if slot < fields.len() {
+                fields[slot].1
+            } else if slot < entry.arity {
+                // Trailing slots are compiler-private presence and omission bits.
+                entry.parameter_types.get(slot - fields.len()).copied().unwrap_or(Type::Bool)
+            } else {
+                return Err(denied(pos, "invalid method adapter slot"));
+            };
             params.push(Param { name: internal("slot", idx, slot), ty, mutable: false,
                 exclusive: false, omittable: false, pos });
         }
@@ -485,7 +520,18 @@ impl MainLower<'_> {
             original.constructors.iter().map(|(_, c)| c.params.as_slice()), pos,
             |n| self.scalars.contains_key(n) || self.values.contains_key(n))?;
         let mut actual = Vec::new();
+        let mut inputs = Vec::new();
         for arg in values {
+            let (input, payload) = self.option_input(arg);
+            inputs.push(input);
+            if input != Input::Plain {
+                let e = match payload {
+                    Some(e) => self.expr(e)?,
+                    None => Expr { kind: ExprKind::Bool(false), pos: arg.pos },
+                };
+                actual.push((None, Some(self.scalar_type(&e)?), vec![e]));
+                continue;
+            }
             if let ExprKind::Call(callee, items) = &arg.kind {
                 if let Some(n) = callee.strip_prefix(crate::parser::STRUCT_SHAPE_PREFIX) {
                     let child = self.source_decls.iter().position(|d| d.name == n)
@@ -511,11 +557,12 @@ impl MainLower<'_> {
             let Some(missing) = omitted_slots(&slots, c.params.len(), &original.ctor_defaults[i]) else { continue; };
             same_arity = true;
             let mut compatible = true;
-            for (&slot, (owner, ty, _)) in slots.iter().zip(&actual) {
+            for ((&slot, (owner, ty, _)), &input) in slots.iter().zip(&actual).zip(&inputs) {
                 let p = &c.params[slot];
                 compatible &= match p.ty {
                     Type::Named(_) => *owner == Some(nominal_owner(p.ty, self.type_names, self.source_decls, p.pos)?),
-                    _ => owner.is_none() && *ty == Some(p.ty),
+                    _ => owner.is_none() && ty.is_some_and(|t|
+                        original.ctor_defaults[i].accepts(slot, p.ty, t, input)),
                 };
             }
             if compatible { candidates.push(((i, missing), c.params.len() == actual.len())); }
@@ -529,7 +576,12 @@ impl MainLower<'_> {
         let defaults = &original.ctor_defaults[selected];
         for slot in missing {
             slots.push(slot);
-            actual.push((None, Some(original.constructors[selected].1.params[slot].ty), vec![defaults.get(&slot).ok_or_else(|| denied(pos, "missing constructor default"))?.clone()]));
+            actual.push((None, Some(original.constructors[selected].1.params[slot].ty), vec![defaults.values.get(&slot).ok_or_else(|| denied(pos, "missing constructor default"))?.clone()]));
+        }
+        let flags = defaults.materialize(&slots, &inputs, pos, |i, e| actual[i].2 = vec![e])?;
+        for flag in flags {
+            slots.push(actual.len());
+            actual.push((None, Some(Type::Bool), vec![flag]));
         }
         // Resolve original nominal slots before flattening, then preserve the
         // lexical order of whole products and their internal scalar leaves.
@@ -581,7 +633,7 @@ impl MainLower<'_> {
                     .ok_or_else(|| denied(pos, "invalid delegation arity"))?;
                 for slot in missing {
                     slots.push(slot);
-                    args.push(defaults.get(&slot).ok_or_else(|| denied(pos, "missing delegation default"))?);
+                    args.push(defaults.values.get(&slot).ok_or_else(|| denied(pos, "missing delegation default"))?);
                 }
                 charge_expansion(&mut self.expansion_nodes,
                     args.iter().fold(0usize, |n, a| n.saturating_add(expression_cost(a)).saturating_add(4)), pos)?;
@@ -899,7 +951,11 @@ pub(crate) fn lower(tokens: Vec<Token>) -> R<Program> {
             fields.insert(name.clone(), local.clone());
             flat.push(Param { omittable: false, name: local, ty: *ty, mutable: false, exclusive: false, pos: m.pos });
         }
-        for (j, p) in m.params.iter().enumerate() {
+        let physical = decl.method_defaults[method_index].physical(&m.params, m.pos)?;
+        if physical.len() + decl.fields.len() > MAX_PARAMS {
+            return Err(denied(m.pos, "expanded method parameter limit"));
+        }
+        for (j, p) in physical.iter().enumerate() {
             let local = internal("param", i, j);
             params.insert(p.name.clone(), local.clone());
             flat.push(Param { omittable: false, name: local, ty: p.ty, mutable: false, exclusive: false, pos: p.pos });
@@ -910,7 +966,7 @@ pub(crate) fn lower(tokens: Vec<Token>) -> R<Program> {
             defaults: decl.method_defaults[method_index].clone(),
             mutable_index: is_mutable.then_some(method_index) };
         let overloads = methods.entry((owner, m.name.clone(), m.params.len())).or_insert_with(Vec::new);
-        if overloads.iter().any(|prior: &MethodEntry| prior.parameter_types == entry.parameter_types) {
+        if overloads.iter().any(|prior: &MethodEntry| prior.parameter_types == entry.parameter_types && prior.defaults.same_shape(&entry.defaults)) {
             return Err(denied(m.pos, "duplicate exact attached method parameter signature"));
         }
         overloads.push(entry);

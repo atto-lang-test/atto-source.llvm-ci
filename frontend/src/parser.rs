@@ -8,7 +8,8 @@
 use crate::ast::*;
 
 // Literal defaults keyed by original formal index, before nominal flattening.
-type SlotDefaults = std::collections::BTreeMap<usize, Expr>;
+pub(crate) mod attached_options;
+use attached_options::SlotDefaults;
 use crate::diag::{Diagnostic, Pos};
 use crate::lexer::{Tok, Token};
 
@@ -277,7 +278,9 @@ pub(crate) fn attached_overload<T>(
     for (candidate, complete) in candidates {
         if complete {
             if exact.replace(candidate).is_some() {
-                return Err(Diagnostic::new(pos, "E_DUPLICATE", format!("duplicate {kind} signature")));
+                // Duplicates are rejected at declaration time. A supplied
+                // None can match distinct fully supplied Option signatures.
+                return Err(Diagnostic::new(pos, "E_AMBIGUOUS", format!("ambiguous {kind} overload")));
             }
         } else if omitted.replace(candidate).is_some() {
             tied = true;
@@ -373,7 +376,7 @@ pub(crate) fn attached_arguments<'a, 'p>(
 }
 
 pub(crate) fn omitted_slots(slots: &[usize], count: usize, defaults: &SlotDefaults) -> Option<Vec<usize>> {
-    if count > MAX_PARAMS || defaults.keys().any(|&slot| slot >= count) { return None; }
+    if count > MAX_PARAMS || defaults.values.keys().any(|&slot| slot >= count) { return None; }
     let mut supplied = [false; MAX_PARAMS];
     for &slot in slots {
         if slot >= count || supplied[slot] { return None; }
@@ -382,7 +385,7 @@ pub(crate) fn omitted_slots(slots: &[usize], count: usize, defaults: &SlotDefaul
     let mut missing = Vec::new();
     for (slot, present) in supplied[..count].iter().enumerate() {
         if !present {
-            defaults.get(&slot)?;
+            defaults.values.get(&slot)?;
             missing.push(slot);
         }
     }
@@ -398,6 +401,9 @@ impl StructWithTarget {
         let invalid = || Diagnostic::new(self.pos, "E_STRUCT_INIT", "invalid or cyclic scalar constructor delegation");
         if self.delegations.len() != self.constructors.len() { return Err(invalid()); }
         if self.delegations.iter().all(Option::is_none) { return Ok(None); }
+        if self.ctor_defaults.iter().any(SlotDefaults::has_options) {
+            return Err(unsupported(self.pos, "Option delegation needs explicit tag forwarding"));
+        }
         if self.constructors.len() > MAX_CONSTRUCTORS {
             return Err(Diagnostic::new(self.pos, "E_SOURCE_LIMIT", "scalar delegation constructor family exceeds rank certificate limit"));
         }
@@ -1188,11 +1194,12 @@ impl Parser {
             if !(scalar_params(&params) || allow_nominal && params.iter().all(|p| matches!(p.ty, Type::Int | Type::Bool | Type::Named(_)))) {
                 return Err(unsupported(pos, "unsupported attached constructor parameters"));
             }
-            if out.constructors.iter().any(|(_, ctor)| same_params(&ctor.params, &params)) {
+            if out.constructors.iter().zip(&out.ctor_defaults).any(|((_, ctor), d)|
+                same_params(&ctor.params, &params) && d.same_shape(&defaults)) {
                 return Err(Diagnostic::new(pos, "E_DUPLICATE", "duplicate struct constructor signature"));
             }
             let delegated = *self.peek() == Tok::LBrace && self.word_at(1) == Some("constructor");
-            let (body, delegate) = if delegated {
+            let (mut body, delegate) = if delegated {
                 if !allow_nominal { return Err(unsupported(pos, "delegation outside attached value guest profile")); }
                 self.expect(Tok::LBrace, "'{'")?;
                 self.expect_word("constructor")?;
@@ -1201,8 +1208,12 @@ impl Parser {
                 self.expect(Tok::RBrace, "'}' immediately after delegation")?;
                 (Vec::new(), Some(args))
             } else { (self.parse_block()?, None) };
+            if defaults.has_options() && (!scalar_params(&params) || out.fields.iter().any(|(_,t)|matches!(t,Type::Named(_)))) {
+                return Err(unsupported(pos,"Option constructors with nested products"));
+            }
+            defaults.rewrite(&params, &mut body)?;
             if delegate.is_none() && (!allow_nominal || (scalar_params(&params) && out.fields.iter().all(|(_, t)| matches!(t, Type::Int | Type::Bool)))) {
-                Self::prove_struct_constructor(&out.fields, &params, &body, pos)?;
+                Self::prove_struct_constructor(&out.fields, &defaults.physical(&params, pos)?, &body, pos)?;
             }
             out.ctor_defaults.push(defaults);
             out.constructors.push((public, Constructor { pos, params, body }));
@@ -1267,10 +1278,15 @@ impl Parser {
                 if !scalar_params(&params) || !matches!(ret, Type::Int | Type::Bool | Type::Void) {
                     return Err(unsupported(pos, "non-scalar attached method signature"));
                 }
-                if out.methods.iter().any(|m| m.name == name && same_params(&m.params, &params)) {
+                if out.methods.iter().zip(&out.method_defaults).any(|(m,d)|
+                    m.name == name && same_params(&m.params, &params) && d.same_shape(&defaults)) {
                     return Err(Diagnostic::new(pos, "E_DUPLICATE", "duplicate attached method signature"));
                 }
-                let body = self.parse_block()?;
+                let mut body = self.parse_block()?;
+                if mutable_receiver && defaults.has_options() {
+                    return Err(unsupported(pos,"mutable method with Option parameters"));
+                }
+                defaults.rewrite(&params, &mut body)?;
                 if mutable_receiver { out.mutable_methods.push(out.methods.len()); }
                 out.method_defaults.push(defaults);
                 out.methods.push(Method { name: name.clone(), pos, public, is_static: false, mutable_receiver: false, params, ret, body });
@@ -1775,7 +1791,7 @@ impl Parser {
     }
 
     fn parse_formals(&mut self, allow_omittable: bool, attached: bool) -> R<(Vec<Param>, SlotDefaults)> {
-        let mut defaults = SlotDefaults::new();
+        let mut defaults = SlotDefaults::default();
         let mut params: Vec<Param> = Vec::new();
         if *self.peek() != Tok::RParen {
             loop {
@@ -2002,22 +2018,34 @@ impl Parser {
         let name_first = matches!(self.peek(), Tok::Ident(_))
             && (*self.peek_at(1) == Tok::Colon
                 || (*self.peek_at(1) == Tok::Question && *self.peek_at(2) == Tok::Colon));
-        let (name, pos, ty, mutable, omittable) = if name_first {
+        let (name, pos, ty, mutable, omittable, option) = if name_first {
             let (name, pos) = self.ident("a parameter name")?;
             let omittable = self.eat(&Tok::Question);
             self.expect(Tok::Colon, "':' after parameter name")?;
-            let ty = self.parse_type()?;
+            let (ty, option) = self.attached_type(attached)?;
             let mutable = self.eat_word("mut");
-            (name, pos, ty, mutable, omittable)
+            (name, pos, ty, mutable, omittable, option)
         } else {
-            let ty = self.parse_type()?;
+            let (ty, option) = self.attached_type(attached)?;
             let mutable = self.eat_word("mut");
             let (name, pos) = self.ident("a parameter name")?;
-            let omittable = self.eat(&Tok::Question);
-            (name, pos, ty, mutable, omittable)
+            // A contiguous ?= or ?? starts a supplied-None clause.
+            // The independent omission marker in x? ??= is a separate token.
+            let clause = option && matches!(self.peek_at(1), Tok::Assign | Tok::Question)
+                && self.toks.get(self.i + 1).is_some_and(|t|
+                    t.pos.line == self.pos().line && t.pos.col == self.pos().col + 1);
+            let omittable = !clause && self.eat(&Tok::Question);
+            (name, pos, ty, mutable, omittable, option)
         };
         if exclusive && mutable {
             return Err(Diagnostic::new(pos, "E_SYNTAX", "duplicate mut formal"));
+        }
+        if option {
+            if mutable || exclusive {
+                return Err(unsupported(pos, "mutable Option argument"));
+            }
+            self.option_policy(ty, omittable, slot, defaults)?;
+            return self.finish_param(name, ty, false, false, false, false, pos);
         }
         if attached && omittable {
             if mutable || exclusive || !matches!(ty, Type::Int | Type::Bool) {
@@ -2041,7 +2069,7 @@ impl Parser {
                 _ => return Err(Diagnostic::new(at, "E_TYPE", "expected a matching scalar literal default")),
             };
             self.advance();
-            defaults.insert(slot, Expr { kind, pos: at });
+            defaults.values.insert(slot, Expr { kind, pos: at });
             // The value guest materializes omitted slots before the scalar ABI.
             return self.finish_param(name, ty, false, false, false, false, pos);
         }
