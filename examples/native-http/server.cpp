@@ -13,6 +13,7 @@
 #include "oreslang/runtime/NativeHttpActorTurn.hpp"
 #include "oreslang/runtime/NativeHttpExchange.hpp"
 #include "oreslang/runtime/BoundedMpscQueue.hpp"
+#include "oreslang/runtime/NativeHttpAcceptInbox.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -520,8 +521,8 @@ class Server {
     [[maybe_unused]] std::int64_t serve_receiver = 0;
     [[maybe_unused]] std::size_t serve_lane_count = 0;
     [[maybe_unused]] bool serve_running = false, serve_failed = false;
-    BoundedMpscQueue<std::uint64_t, 2048> root_accept_queue;
     std::mutex root_wait_mutex, root_admission_mutex;
+    oreslang::runtime::NativeHttpAcceptInbox root_accept_queue{root_wait_mutex};
     [[maybe_unused]] bool root_admission_closed = false;
     std::atomic<bool> root_done{false}, external_stop{false};
     [[maybe_unused]] int source_exit = 0;
@@ -719,14 +720,17 @@ public:
         require(next_source_handle != INT64_MAX);
         return ++next_source_handle;
     }
-    void publish_root_wait(OresSourceHttpRootContextV1& ctx, RootAwait kind, OresNativeWakeOutcome outcome) {
-        std::lock_guard<std::mutex> lock(root_wait_mutex);
+    void publish_root_wait_locked(OresSourceHttpRootContextV1& ctx, RootAwait kind, OresNativeWakeOutcome outcome) {
         if (ctx.wait_kind != kind) return;
         const auto ticket = ctx.wait_ticket;
         ctx.wait_ticket = {};
         ctx.wait_kind = RootAwait::none;
         require(ores_native_actor_scheduler_publish_wake(scheduler, ticket, outcome)
             == ORES_NATIVE_WAKE_PUBLISHED);
+    }
+    void publish_root_wait(OresSourceHttpRootContextV1& ctx, RootAwait kind, OresNativeWakeOutcome outcome) {
+        std::lock_guard<std::mutex> lock(root_wait_mutex);
+        publish_root_wait_locked(ctx, kind, outcome);
     }
     bool stage_root_wait(RootAwait kind, std::int64_t pc) {
         auto& ctx = *current_source_root;
@@ -2320,9 +2324,14 @@ public:
             source_peak_count.store(std::max(source_peak_count.load(std::memory_order_relaxed), active), std::memory_order_release);
             c.metadata.http_queued_ns = now();
             c.metadata.accept_ready_ns = now();
-            require(root_accept_queue.try_push(i));
+            // Admission precedes waiter publication. Keep the inbox push
+            // and the notification in the same waiter critical section so
+            // a direct accept cannot consume this item, then park a newer
+            // accept that receives the old item's wake.
+            require(root_accept_queue.push_and_publish(i, [&] {
+                publish_root_wait_locked(root_context, RootAwait::accept, ORES_NATIVE_WAKE_READY);
+            }));
         }
-        publish_root_wait(root_context, RootAwait::accept, ORES_NATIVE_WAKE_READY);
 #else
         if (!terminal_actor) c.actor = next_actor++ % actors.size();
         dispatch(i);
