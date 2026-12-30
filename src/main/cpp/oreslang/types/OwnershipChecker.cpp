@@ -1,5 +1,6 @@
 #include "oreslang/types/OwnershipChecker.hpp"
 #include "oreslang/types/ActorSendOrder.hpp"
+#include "oreslang/types/NativeOwnershipJoin.hpp"
 #include "oreslang/types/PointerIntOwnership.hpp"
 #include "oreslang/types/NativeClassLayout.hpp"
 #include "oreslang/frontend/CallableSelector.hpp"
@@ -22,48 +23,9 @@ namespace {
 using Mode = Parameter::Mode;
 using Functions = std::unordered_map<std::string, const Function*>;
 
-struct LocalOwnership {
-    Mode mode = Mode::Value;
-    bool moved = false;
-    bool heap_owned = false; // Experimental region slots cannot transfer ownership yet.
-    bool native_box_i64 = false; // non-Copy Box<int> with compiler-validated .get
-    bool int_array = false; // Non-copy lexical array; no borrows or escapes.
-    bool record_view = false; // readonly materialized value, not an incoming loan
-    bool mutable_owner = false; // lexical let mut or exclusive borrowed parameter
-    bool assignable = false; // lexical slot replacement, not referent mutation
-    std::size_t shared_loans = 0;
-    bool exclusive_loan = false;
-    // A subset of the aggregate loan counts identifies direct scalar slots
-    // in a uniquely owned flat class. All other loans remain root-wide.
-    std::unordered_map<std::string, std::size_t> direct_shared_loans;
-    std::unordered_set<std::string> direct_exclusive_loans;
-    std::string class_name;
-    std::unordered_set<std::string> mutable_paths;
-    std::unordered_map<std::string, std::string> subobjects;
-    std::unordered_set<std::string> class_fields;
-    std::unordered_set<std::string> class_array_fields;
-    std::unordered_set<std::string> final_fields;
-    std::unordered_set<std::string> public_fields;
-    // Primitive i64 class fields can be moved and later restored by a write.
-    std::unordered_set<std::string> moved_fields;
-};
-using Locals = std::unordered_map<std::string, LocalOwnership>;
-
-bool same_affine_state(const Locals& left, const Locals& right) {
-    if (left.size() != right.size()) return false;
-    for (const auto& item : left) {
-        const auto found = right.find(item.first);
-        if (found == right.end()) return false;
-        if (item.second.moved != found->second.moved ||
-                item.second.moved_fields != found->second.moved_fields ||
-                item.second.shared_loans != found->second.shared_loans ||
-                item.second.exclusive_loan != found->second.exclusive_loan ||
-                item.second.direct_shared_loans != found->second.direct_shared_loans ||
-                item.second.direct_exclusive_loans != found->second.direct_exclusive_loans)
-            return false;
-    }
-    return true;
-}
+using LocalOwnership = native_ownership::LocalOwnership;
+using Locals = native_ownership::Locals;
+using native_ownership::same_affine_state;
 
 [[noreturn]] void reject(const Expression& expr, const std::string& reason) {
     throw std::runtime_error(reason + " at byte " + std::to_string(expr.offset));
@@ -208,7 +170,7 @@ Loan acquire(const Expression& expr, Mode expected, Locals& locals) {
             (exclusive && (root_shared || source.direct_shared_loans.count(projection)));
     }
     if (conflict)
-        reject(expr, "conflicting active native borrow of '" + root->name + "'");
+        reject(expr, "E_BORROW: conflicting active native borrow of '" + root->name + "'");
     if (exclusive) {
         source.exclusive_loan = true;
         if (direct) source.direct_exclusive_loans.insert(projection);
@@ -265,7 +227,7 @@ void check_call(const Expression& expr, Locals& locals, const Functions& functio
     std::size_t positional = 0;
     bool named_seen = false;
     for (std::size_t i = 0; i < expr.arguments.size(); ++i) {
-        const Expression& argument = *expr.arguments[i];
+        Expression& argument = *expr.arguments[i];
         const std::string label = expr.argument_names.empty()
                 ? std::string{} : expr.argument_names[i];
         std::size_t formal = positional;
@@ -294,8 +256,30 @@ void check_call(const Expression& expr, Locals& locals, const Functions& functio
                 reject(argument, "ownership violation: by-value class parameters require move/drop lowering");
             check_value(argument, locals, functions);
         } else {
-            // Acquire first so malformed loans preserve precise diagnostics
-            // for temporaries and missing explicit 'rt borrow' markers.
+            // Bounded implicit forwarding of an existing class formal.
+            // Normalize to the exact explicit loan operation before checking;
+            // never mint authority for owners, local views, scalar values,
+            // mutable destinations, hidden array regions or unproven places.
+            if (parameter.mode == Mode::Borrow && !parameter.class_name.empty() &&
+                    argument.kind == Expression::Kind::Variable) {
+                const auto source = locals.find(argument.name);
+                if (source != locals.end() && source->second.incoming_borrow &&
+                    source->second.mode != Mode::Value && !source->second.record_view &&
+                    !source->second.class_name.empty() &&
+                    source->second.class_array_fields.empty() && !argument.native_box_read) {
+                    auto original = std::make_unique<Expression>(std::move(argument));
+                    Expression normalized{};
+                    normalized.kind = Expression::Kind::Borrow;
+                    normalized.offset = original->offset;
+                    normalized.resolved_type = original->resolved_type;
+                    normalized.resolved_class = original->resolved_class;
+                    normalized.sum_type = original->sum_type;
+                    normalized.left = std::move(original);
+                    argument = std::move(normalized);
+                }
+            }
+            // Identical lifetime, alias, type and moved-state checks for both
+            // spellings. The normalized node also drives ordinary LLVM lowering.
             Loan loan = acquire(argument, parameter.mode, locals);
             const auto& source = locals.at(loan.name);
             // A class-field projection supplies a borrowed i64 pointer,
@@ -323,11 +307,13 @@ void check_value(const Expression& expr, Locals& locals, const Functions& functi
             return;
         case Expression::Kind::Console:
             check_value(*expr.left, locals, functions);
+            for (const auto& arg : expr.arguments)
+                check_value(*arg, locals, functions);
             return;
         case Expression::Kind::Variable: {
             LocalOwnership& source = local(expr, locals);
             if (source.moved)
-                reject(expr, "use of explicitly moved int '" + expr.name + "'");
+                reject(expr, "E_MOVED: use of explicitly moved int '" + expr.name + "'");
             if (source.exclusive_loan)
                 reject(expr, "read conflicts with active mutable borrow of '" + expr.name + "'");
             if (source.native_box_i64 && !expr.native_box_read)
@@ -381,6 +367,8 @@ void check_value(const Expression& expr, Locals& locals, const Functions& functi
         case Expression::Kind::Cast: // Cast is checked static identity, but operand may move.
         case Expression::Kind::Abs:
         case Expression::Kind::Negate:
+        case Expression::Kind::CheckedI32:
+        case Expression::Kind::CheckRefinement:
         case Expression::Kind::LogicalNot:
             check_value(*expr.left, locals, functions);
             return;
@@ -424,11 +412,14 @@ void check_value(const Expression& expr, Locals& locals, const Functions& functi
         case Expression::Kind::Subtract:
         case Expression::Kind::Multiply:
         case Expression::Kind::Divide:
+        case Expression::Kind::DivideQuantity:
         case Expression::Kind::Remainder:
         case Expression::Kind::ShiftLeft:
         case Expression::Kind::ShiftRight:
         case Expression::Kind::ShiftUnsignedRight:
         case Expression::Kind::Modulo:
+        case Expression::Kind::BitAnd:
+        case Expression::Kind::BitOr:
         case Expression::Kind::BitXor:
         case Expression::Kind::Equal:
         case Expression::Kind::NotEqual:
@@ -531,11 +522,14 @@ void check_pure_guard(const Expression& expr, Locals& locals, const Functions& f
         case Expression::Kind::Subtract:
         case Expression::Kind::Multiply:
         case Expression::Kind::Divide:
+        case Expression::Kind::DivideQuantity:
         case Expression::Kind::Remainder:
         case Expression::Kind::ShiftLeft:
         case Expression::Kind::ShiftRight:
         case Expression::Kind::ShiftUnsignedRight:
         case Expression::Kind::Modulo:
+        case Expression::Kind::BitAnd:
+        case Expression::Kind::BitOr:
         case Expression::Kind::BitXor:
         case Expression::Kind::Equal:
         case Expression::Kind::NotEqual:
@@ -578,6 +572,9 @@ void check_pure_guard(const Expression& expr, Locals& locals, const Functions& f
         case Expression::Kind::BorrowMut:
         case Expression::Kind::Console:
             reject(expr, "native guarded condition must be pure and cannot move, call or borrow");
+        case Expression::Kind::CheckedI32:
+        case Expression::Kind::CheckRefinement:
+            break;
     }
     reject(expr, "unsupported guarded condition");
 }
@@ -625,6 +622,8 @@ void check_caught_throw_scalar_read(const Expression& expr, Locals& locals,
         case Expression::Kind::ShiftRight:
         case Expression::Kind::ShiftUnsignedRight:
         case Expression::Kind::Modulo:
+        case Expression::Kind::BitAnd:
+        case Expression::Kind::BitOr:
         case Expression::Kind::BitXor:
         case Expression::Kind::Equal:
         case Expression::Kind::NotEqual:
@@ -779,6 +778,7 @@ void validate_i64_ownership(Program& program) {
             }
             LocalOwnership entry;
             entry.mode = param.mode;
+            entry.incoming_borrow = param.mode != Mode::Value;
             // By-value scalar parameters own data that may be lent exclusively;
             // their identifiers remain read-only. Borrowed parameters retain
             // caller loans. Const locals do not gain referent mutability.
@@ -1042,7 +1042,8 @@ void validate_i64_ownership(Program& program) {
             if (!binding.class_name.empty()) {
                 if (!class_fields.count(binding.class_name))
                     throw std::runtime_error("native scoped value has unknown class");
-                entry.mode = Mode::Borrow; entry.record_view = true;
+                entry.mode = binding.explicit_factory_take ? Mode::Value : Mode::Borrow;
+                entry.record_view = !binding.explicit_factory_take;
                 entry.mutable_paths = layouts.mutable_paths(binding.class_name);
                 entry.subobjects = layouts.at(binding.class_name).subobjects;
                 entry.class_fields = class_fields.at(binding.class_name);
@@ -1176,7 +1177,33 @@ void validate_i64_ownership(Program& program) {
                 if (state.count(local.name))
                     throw std::runtime_error("ownership violation: branch local shadows live owner at byte " +
                         std::to_string(local.offset));
-                if (local.int_array && local.initializer) {
+                if (local.explicit_factory_take) {
+                    // Independently authenticate this bounded root-only profile.
+                    // The existing factory ABI transfers array handles directly
+                    // into caller-owned storage; never reinterpret an i64 result.
+                    const bool ordered_root = std::any_of(function.statements.begin(),
+                        function.statements.end(), [&](const Statement& item) { return &item == &stmt; });
+                    if (!ordered_root || function.name != "main" || !function.parameters.empty() ||
+                            function.returns_void || function.return_type != ScalarType::I64 ||
+                            !function.return_class.empty() || !local.owner_mutable ||
+                            local.assignable || !local.record_view || local.class_name.empty() ||
+                            !class_arrays.count(local.class_name) ||
+                            class_arrays.at(local.class_name).empty() ||
+                            !layouts.at(local.class_name).subobjects.empty() ||
+                            !local.initializer || local.initializer->kind != Expression::Kind::Call)
+                        throw std::runtime_error("E_ORDERED_OWNER_PROFILE: requires flat owned factory in native main");
+                    const auto& init = *local.initializer;
+                    const auto called = functions.find(native_function_slot(init.name, init.arguments.size()));
+                    if (called == functions.end() || called->second->return_class != local.class_name)
+                        reject(init, "E_ORDERED_OWNER_PROFILE: matching nominal owned result required");
+                    // First slice: no owner-taking argument, nested call or
+                    // effectful evaluation. Ordinary scalar literal arguments.
+                    for (const auto& arg : init.arguments)
+                        if (arg->kind != Expression::Kind::Integer &&
+                                arg->kind != Expression::Kind::Boolean)
+                            reject(*arg, "E_ORDERED_OWNER_PROFILE: literal factory arguments required");
+                    check_value(init, state, functions);
+                } else if (local.int_array && local.initializer) {
                     const Expression& split = *local.initializer;
                     if (local.array_element_type != ScalarType::String ||
                             split.kind != Expression::Kind::ArrayCall ||

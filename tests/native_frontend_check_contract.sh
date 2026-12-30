@@ -52,7 +52,17 @@ test ! -s "$tmp/out"
 
 # Negative tests must reject through a normal compiler exit, NOT a crash.
 expect_reject 1 'oreslang-llvmc:' "$compiler" --check "$tmp/bad.atto"
-expect_reject 2 'typed throws/raises/panics' "$compiler" --analyze "$tmp/good.atto"
+# --analyze prints a versioned record. An unresolved effect closure must stay
+# inconclusive (exit 2) and must never emit LLVM IR.
+status=0
+"$compiler" --analyze "$tmp/good.atto" > "$tmp/out" 2> "$tmp/err" || status=$?
+test "$status" -eq 2
+grep -Fq 'ORES-ANALYZE-V0' "$tmp/out"
+grep -Fq 'status=inconclusive' "$tmp/out"
+if grep -Fq 'define ' "$tmp/out"; then
+  echo '--analyze emitted LLVM IR' >&2
+  exit 1
+fi
 expect_reject 2 '--check is frontend-only' "$compiler" --check --rt-check "$tmp/good.atto"
 expect_reject 2 '--check is frontend-only' "$compiler" --check --tree-shake "$tmp/good.atto"
 expect_reject 2 '--check is frontend-only' "$compiler" --check --constraint-descriptors "$tmp/good.atto"
