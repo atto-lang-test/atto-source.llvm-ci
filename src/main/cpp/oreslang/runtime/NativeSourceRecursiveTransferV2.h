@@ -71,6 +71,8 @@ uint64_t oreslang_source_actor_count_v2(void);
 int32_t oreslang_source_actor_descriptor_v2(uint64_t index, uint64_t out_size, OresSourceGenericActorDescriptorV2*);
 int32_t ores_source_cli_actor_spawn_v2(uint64_t descriptor, const int64_t* args, uint64_t count,
                                       const OresSourceValueAccessV2* access, int64_t* out_future);
+int32_t ores_source_cli_actor_spawn_under_workers_v2(uint64_t descriptor, const int64_t* args, uint64_t count,
+                                      const OresSourceValueAccessV2* access, int64_t* out_future);
 int32_t ores_source_cli_actor_await_spawn_v2(int64_t future, int64_t pc);
 int32_t ores_source_cli_actor_spawn_result_v2(int64_t* actor, OresSourceErrorV1* error);
 int32_t ores_source_cli_actor_request_v2(int64_t actor, uint64_t protocol, int64_t payload,

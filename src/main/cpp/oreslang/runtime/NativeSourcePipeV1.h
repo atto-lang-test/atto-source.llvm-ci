@@ -32,6 +32,8 @@ int32_t oreslang_source_pipe_actor_descriptor_v1(uint64_t index, uint64_t out_si
  * graph cannot admit DATA until all stage Ready receipts have committed. */
 int32_t ores_source_cli_pipe_spawn(uint64_t descriptor, const int64_t* args, uint64_t count,
     const OresSourceValueAccessV2* access, uint64_t mailbox_capacity, int64_t* out_actor);
+int32_t ores_source_cli_pipe_spawn_under_workers_v1(uint64_t descriptor, const int64_t* args, uint64_t count,
+    const OresSourceValueAccessV2* access, uint64_t mailbox_capacity, int64_t* out_actor);
 /* The verified source graph is linear: stdin String stream, stages in
  * source order, stdout String sink. Edge capacities count stage_count+1;
  * source and sink edges default to one, explicitly buffered edges are

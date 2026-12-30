@@ -300,12 +300,30 @@ struct Pending {
 };
 struct ProcessOptions {
     size_t carriers = 4;
+    size_t workers_max_children = max_local_actors;
+    bool require_explicit_supervisor = false;
     std::vector<std::string> arguments;
     std::set<std::string> allowed_paths;
     std::vector<std::string> network_listen_grants;
 };
 ProcessOptions options(int argc, char **argv) {
     ProcessOptions result;
+    if (const char *strict = std::getenv("ATTO_REQUIRE_EXPLICIT_SUPERVISOR")) {
+        const std::string_view value(strict);
+        if (value != "0" && value != "1")
+            throw std::runtime_error("E_SPAWN_POLICY: invalid ATTO_REQUIRE_EXPLICIT_SUPERVISOR");
+        result.require_explicit_supervisor = value == "1";
+    }
+    if (const char *quota = std::getenv("ATTO_WORKERS_MAX_CHILDREN")) {
+        size_t parsed = 0;
+        for (const char c : std::string_view(quota)) {
+            if (c < '0' || c > '9' || (parsed = parsed * 10 + static_cast<size_t>(c - '0')) > max_local_actors)
+                throw std::runtime_error("E_SPAWN_POLICY: invalid ATTO_WORKERS_MAX_CHILDREN");
+        }
+        if (!parsed)
+            throw std::runtime_error("E_SPAWN_POLICY: invalid ATTO_WORKERS_MAX_CHILDREN");
+        result.workers_max_children = parsed;
+    }
     int i = 1;
     for (; i < argc; ++i) {
         const std::string_view arg(argv[i]);
@@ -367,7 +385,7 @@ struct LocalActor {
     OresNativeActorRef ref{};
     int64_t id = 0, owner_task = 0;
     const OresSourceGenericActorDescriptorV1 *descriptor = nullptr;
-    bool stopped = false;
+    bool stopped = false, under_workers = false;
     const OresSourceGenericActorDescriptorV2 *descriptor_v2 = nullptr;
     const OresSourcePipeActorDescriptorV1 *descriptor_pipe = nullptr;
     int64_t graph = 0, pipe_mail = 0;
@@ -464,6 +482,9 @@ struct OresSourceRootContextV1 {
     OresNativeVM *vm = nullptr;
     OresNativeActorScheduler *scheduler = nullptr;
     OresNativeActorRef root{};
+    // A separate runtime-owned CONTROL lane under the process root. It has
+    // no guest descriptor, DATA inbox admission or actor-local guest state.
+    OresNativeActorRef workers{};
     OresNativeRetainedDataTicket retained{};
     OresNativeWakeTicket ticket{};
     uint64_t generation = 0;
@@ -1440,6 +1461,37 @@ bool actor_drop(OresSourceGenericActorContextV1 &invocation) {
     actor.storage = nullptr;
     return success;
 }
+// Validate the authenticated source-root/task supervisor authority and
+// count live children until the scheduler's physical DONE receipt. This is
+// called with mailbox_mutex held, using the same admission/shutdown fence.
+bool spawn_parent_locked(OresSourceRootContextV1 &context, bool under_workers, OresNativeActorRef &parent) {
+    if (context.retiring || context.cancellation.load(std::memory_order_acquire))
+        return false;
+    if (!under_workers) {
+        if (context.config.require_explicit_supervisor) {
+            context.terminal_failure = io_failure(EPERM, "E_SUPERVISOR_REQUIRED: select the owning supervisor explicitly");
+            return false;
+        }
+        parent = context.root;
+        return true;
+    }
+    if (!context.workers.scheduler_domain || ores_native_actor_scheduler_poll_done(context.scheduler, context.workers)) {
+        context.terminal_failure = io_failure(EPERM, "E_SUPERVISOR_SELECTION: workers supervisor is unavailable");
+        return false;
+    }
+    size_t live = 0;
+    for (const auto &[id, actor] : context.actors) {
+        (void)id;
+        if (actor.under_workers && !ores_native_actor_scheduler_poll_done(context.scheduler, actor.ref))
+            ++live;
+    }
+    if (live >= context.config.workers_max_children) {
+        context.terminal_failure = io_failure(EAGAIN, "E_SPAWN_QUOTA: workers child limit");
+        return false;
+    }
+    parent = context.workers;
+    return true;
+}
 bool stop_actor_locked(OresSourceRootContextV1 &context, LocalActor &actor) {
     if (actor.stopped)
         return false;
@@ -1776,11 +1828,14 @@ void actor_turn(OresSourceRootContextV1 &context, size_t slot, uint64_t payload)
 }
 void child_failure(void *raw, size_t slot, OresNativeActorTerminalFailure terminal) {
     auto &context = *static_cast<OresSourceRootContextV1 *>(raw);
-    require(slot == 0);
+    require(slot == context.root.actor_slot ||
+            (context.workers.scheduler_domain && slot == context.workers.actor_slot));
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
     for (auto &[handle, actor] : context.actors) {
-        if (actor.ref.actor_slot != terminal.child.actor_slot || actor.ref.generation != terminal.child.generation)
+        if (actor.ref.actor_slot != terminal.child.actor_slot || actor.ref.generation != terminal.child.generation
+                || actor.ref.scheduler_domain != terminal.child.scheduler_domain)
             continue;
+        require(slot == (actor.under_workers ? context.workers.actor_slot : context.root.actor_slot));
         actor.stopped = true;
         for (auto &[id, request] : context.requests) {
             (void)id;
@@ -2285,11 +2340,11 @@ void detach(OresSourceRootContextV1 &context) {
     require(context.strings != nullptr);
 }
 void retire(OresSourceRootContextV1 &context, bool success) {
-    context.retiring = true;
     {
         std::lock_guard<std::mutex> guard(context.mailbox_mutex);
-        for (auto &[id, actor] : context.actors) {
-            (void)id;
+        context.retiring = true;
+        for (auto it = context.actors.rbegin(); it != context.actors.rend(); ++it) {
+            auto &actor = it->second;
             if (!actor.stopped) {
                 require(stop_actor_locked(context, actor));
                 success = false;
@@ -2520,7 +2575,7 @@ int run(OresSourceRootContextV1 &context) {
     auto &main = config.domains[ORES_NATIVE_VM_MAIN];
     main.carrier_workers = context.config.carriers;
     if (!context.descriptors.empty() || !context.descriptors_v2.empty() || !context.pipe_descriptors.empty()) {
-        main.actor_slots = max_local_actors + 1;
+        main.actor_slots = max_local_actors + 2;
         main.mailbox_capacity = max_handles;
         main.on_failure = child_failure;
         main.on_control = actor_control_v2;
@@ -2542,8 +2597,13 @@ int run(OresSourceRootContextV1 &context) {
     require(ores_native_actor_scheduler_configure_timers(context.scheduler, profile_task_limit + 1));
     require(ores_native_actor_scheduler_configure_io(context.scheduler, profile_task_limit + 1));
     context.root = ores_native_actor_scheduler_spawn(context.scheduler, 0);
-    require(context.root.scheduler_domain &&
-            ores_native_actor_scheduler_try_send(context.scheduler, context.root, 0) ==
+    require(context.root.scheduler_domain);
+    if (main.actor_slots > 1) {
+        context.workers = ores_native_actor_scheduler_spawn(context.scheduler, max_local_actors + 1);
+        require(context.workers.scheduler_domain &&
+                ores_native_actor_scheduler_bind_supervisor(context.scheduler, context.root, context.workers));
+    }
+    require(ores_native_actor_scheduler_try_send(context.scheduler, context.root, 0) ==
                 ORES_NATIVE_SEND_ACCEPTED);
     std::unique_lock<std::mutex> lock(context.finish_mutex);
     while (!context.done) {
@@ -2593,6 +2653,11 @@ int run(OresSourceRootContextV1 &context) {
         context.finished.wait_for(retirement_lock, std::chrono::milliseconds(10));
     }
     require(ores_native_actor_scheduler_drain(context.scheduler));
+    if (context.workers.scheduler_domain) {
+        require(ores_native_actor_scheduler_stop_sealed(context.scheduler, context.workers));
+        require(ores_native_actor_scheduler_drain(context.scheduler));
+        require(ores_native_actor_scheduler_poll_done(context.scheduler, context.workers));
+    }
     require(ores_native_actor_scheduler_pending_io_watches(context.scheduler) == 0);
     require(ores_native_actor_scheduler_pending_timers(context.scheduler) == 0);
     ores_native_vm_retire(context.vm);
@@ -3355,30 +3420,42 @@ int main(int argc, char **argv) {
         return 1;
     }
 }
-extern "C" int32_t ores_source_cli_actor_spawn(uint64_t descriptor, const int64_t *arguments,
-                                                uint64_t count, int64_t *out) {
+static int32_t spawn_actor_v1(uint64_t descriptor, const int64_t *arguments,
+                              uint64_t count, int64_t *out, bool under_workers) {
     auto *context = current();
     (void)arguments;
     if (!context || !out || descriptor >= context->descriptors.size() || count ||
         context->next_actor_slot > max_local_actors)
         return ORES_SOURCE_OP_DENIED;
     std::lock_guard<std::mutex> guard(context->mailbox_mutex);
+    OresNativeActorRef parent{};
+    if (!spawn_parent_locked(*context, under_workers, parent))
+        return ORES_SOURCE_OP_DENIED;
     const auto id = context->new_handle();
     const auto actor = ores_native_actor_scheduler_spawn(context->scheduler, context->next_actor_slot);
     if (!actor.scheduler_domain)
         return ORES_SOURCE_OP_DENIED;
     ++context->next_actor_slot;
-    if (!ores_native_actor_scheduler_bind_supervisor(context->scheduler, context->root, actor)) {
+    if (!ores_native_actor_scheduler_bind_supervisor(context->scheduler, parent, actor)) {
         require(ores_native_actor_scheduler_stop_sealed(context->scheduler, actor));
         return ORES_SOURCE_OP_DENIED;
     }
     LocalActor entry;
     entry.id = id;
+    entry.under_workers = under_workers;
     entry.ref = actor;
     entry.descriptor = &context->descriptors[descriptor];
     context->actors.emplace(id, std::move(entry));
     *out = id;
     return ORES_SOURCE_OP_OK;
+}
+extern "C" int32_t ores_source_cli_actor_spawn(uint64_t descriptor, const int64_t *arguments,
+                                                uint64_t count, int64_t *out) {
+    return spawn_actor_v1(descriptor, arguments, count, out, false);
+}
+extern "C" int32_t ores_source_cli_actor_spawn_under_workers_v1(uint64_t descriptor, const int64_t *arguments,
+                                                                 uint64_t count, int64_t *out) {
+    return spawn_actor_v1(descriptor, arguments, count, out, true);
 }
 extern "C" int32_t ores_source_cli_actor_request(int64_t actor, int64_t payload, int64_t *out_future) {
     int64_t task_id = 0;
@@ -3627,8 +3704,8 @@ extern "C" int32_t ores_source_cli_task_result(int64_t *out, OresSourceErrorV1 *
     *pending = {};
     return status;
 }
-extern "C" int32_t ores_source_cli_actor_spawn_v2(uint64_t descriptor, const int64_t *args, uint64_t count,
-                                                   const OresSourceValueAccessV2 *access, int64_t *out_future) {
+static int32_t spawn_actor_v2(uint64_t descriptor, const int64_t *args, uint64_t count,
+                              const OresSourceValueAccessV2 *access, int64_t *out_future, bool under_workers) {
     auto *context = current();
     if (!context || !out_future || descriptor >= context->descriptors_v2.size() ||
         context->next_actor_slot > max_local_actors || (count && !args))
@@ -3643,13 +3720,17 @@ extern "C" int32_t ores_source_cli_actor_spawn_v2(uint64_t descriptor, const int
         if (!ores::source_transfer::freeze_owned(signature.init_shapes[i], access, args[i], entry.init_values[i]))
             return ORES_SOURCE_OP_DENIED;
     std::lock_guard<std::mutex> guard(context->mailbox_mutex);
+    OresNativeActorRef parent{};
+    if (!spawn_parent_locked(*context, under_workers, parent))
+        return ORES_SOURCE_OP_DENIED;
     const auto id = context->new_handle();
     entry.id = id;
+    entry.under_workers = under_workers;
     entry.ref = ores_native_actor_scheduler_spawn(context->scheduler, context->next_actor_slot);
     if (!entry.ref.scheduler_domain)
         return ORES_SOURCE_OP_DENIED;
     ++context->next_actor_slot;
-    if (!ores_native_actor_scheduler_bind_supervisor(context->scheduler, context->root, entry.ref)) {
+    if (!ores_native_actor_scheduler_bind_supervisor(context->scheduler, parent, entry.ref)) {
         require(ores_native_actor_scheduler_stop_sealed(context->scheduler, entry.ref));
         return ORES_SOURCE_OP_DENIED;
     }
@@ -3661,6 +3742,14 @@ extern "C" int32_t ores_source_cli_actor_spawn_v2(uint64_t descriptor, const int
     }
     *out_future = id;
     return ORES_SOURCE_OP_OK;
+}
+extern "C" int32_t ores_source_cli_actor_spawn_v2(uint64_t descriptor, const int64_t *args, uint64_t count,
+                                                   const OresSourceValueAccessV2 *access, int64_t *out_future) {
+    return spawn_actor_v2(descriptor, args, count, access, out_future, false);
+}
+extern "C" int32_t ores_source_cli_actor_spawn_under_workers_v2(uint64_t descriptor, const int64_t *args, uint64_t count,
+                                                                const OresSourceValueAccessV2 *access, int64_t *out_future) {
+    return spawn_actor_v2(descriptor, args, count, access, out_future, true);
 }
 extern "C" int32_t ores_source_cli_actor_await_spawn_v2(int64_t future, int64_t pc) {
     auto *context = current();
@@ -4415,8 +4504,8 @@ bool same_pipe_layout(const OresSourceValueLayoutV2 &a, uint64_t ai, const OresS
     return true;
 }
 } // namespace
-extern "C" int32_t ores_source_cli_pipe_spawn(uint64_t descriptor, const int64_t *args, uint64_t count,
-    const OresSourceValueAccessV2 *access, uint64_t mailbox_capacity, int64_t *out_actor) {
+static int32_t spawn_pipe(uint64_t descriptor, const int64_t *args, uint64_t count,
+    const OresSourceValueAccessV2 *access, uint64_t mailbox_capacity, int64_t *out_actor, bool under_workers) {
     const auto caller = io_caller();
     if (!caller || !out_actor || mailbox_capacity != 1 || (count && !args) ||
         descriptor >= caller.root->pipe_descriptors.size() || caller.root->next_actor_slot > max_local_actors)
@@ -4442,13 +4531,17 @@ extern "C" int32_t ores_source_cli_pipe_spawn(uint64_t descriptor, const int64_t
             return ORES_SOURCE_OP_DENIED;
     }
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+    OresNativeActorRef parent{};
+    if (!spawn_parent_locked(context, under_workers, parent))
+        return ORES_SOURCE_OP_DENIED;
     const auto id = context.new_handle();
     entry.id = id;
+    entry.under_workers = under_workers;
     entry.ref = ores_native_actor_scheduler_spawn(context.scheduler, context.next_actor_slot);
     if (!entry.ref.scheduler_domain)
         return ORES_SOURCE_OP_DENIED;
     ++context.next_actor_slot;
-    if (!ores_native_actor_scheduler_bind_supervisor(context.scheduler, context.root, entry.ref)) {
+    if (!ores_native_actor_scheduler_bind_supervisor(context.scheduler, parent, entry.ref)) {
         require(ores_native_actor_scheduler_stop_sealed(context.scheduler, entry.ref));
         return ORES_SOURCE_OP_DENIED;
     }
@@ -4462,6 +4555,14 @@ extern "C" int32_t ores_source_cli_pipe_spawn(uint64_t descriptor, const int64_t
         active_task->actor_authority.insert(id);
     *out_actor = id;
     return ORES_SOURCE_OP_OK;
+}
+extern "C" int32_t ores_source_cli_pipe_spawn(uint64_t descriptor, const int64_t *args, uint64_t count,
+    const OresSourceValueAccessV2 *access, uint64_t mailbox_capacity, int64_t *out_actor) {
+    return spawn_pipe(descriptor, args, count, access, mailbox_capacity, out_actor, false);
+}
+extern "C" int32_t ores_source_cli_pipe_spawn_under_workers_v1(uint64_t descriptor, const int64_t *args, uint64_t count,
+    const OresSourceValueAccessV2 *access, uint64_t mailbox_capacity, int64_t *out_actor) {
+    return spawn_pipe(descriptor, args, count, access, mailbox_capacity, out_actor, true);
 }
 extern "C" int32_t ores_source_cli_pipe_open(int64_t stream, const int64_t *actors, uint64_t stage_count,
     const uint64_t *capacities, uint64_t capacity_count, int64_t *out_graph, OresSourceErrorV1 *error) {

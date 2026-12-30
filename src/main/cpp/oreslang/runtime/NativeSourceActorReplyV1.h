@@ -45,6 +45,8 @@ int32_t oreslang_source_actor_descriptor_v1(uint64_t index, uint64_t out_size, O
 /* Spawn is immediately ready for stateless, no-init descriptors. Nontrivial
  * actor initialization needs its own checked scheduling/ready transition. */
 int32_t ores_source_cli_actor_spawn(uint64_t descriptor, const int64_t* arguments, uint64_t count, int64_t* out);
+/* Explicit runtime-authenticated workers supervisor under the process root. */
+int32_t ores_source_cli_actor_spawn_under_workers_v1(uint64_t descriptor, const int64_t* arguments, uint64_t count, int64_t* out);
 int32_t ores_source_cli_actor_request(int64_t actor, int64_t payload, int64_t* out_future);
 int32_t ores_source_cli_actor_stage_reply(int64_t mail, int64_t reply, OresSourceErrorV1* error);
 int32_t ores_source_cli_actor_await_request(int64_t future, int64_t pc);
