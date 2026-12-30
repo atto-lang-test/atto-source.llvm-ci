@@ -1220,7 +1220,12 @@ public:
                     fail("E_BYVAL_BORROW: expected attached borrow! and whitespace");
                 advance();
         };
-        std::unordered_map<std::string,unsigned> completed;
+        struct Signature {
+            unsigned prefix;
+            Parameter loan;
+            atto::direct_pair::Plan plan;
+        };
+        std::unordered_map<std::string,Signature> completed;
         // Build layouts from earlier complete definitions only. Every leaf
         // must be a u64, so flattening preserves offsets and alignment.
         // Count leaves before expansion to bound repeated nested fields.
@@ -1252,8 +1257,8 @@ public:
                 if (!fields.insert(field).second)
                     fail("E_BYVAL_LAYOUT: duplicate field");
                 require(";");
-                if (layout.paths.size()+(nested ? nested->paths.size() : 1)>2)
-                    fail("E_BYVAL_LAYOUT: more than two u64 leaves");
+                if (layout.paths.size()+(nested ? nested->paths.size() : 1)>8)
+                    fail("E_BYVAL_LAYOUT: more than eight u64 leaves");
                 if (nested) {
                     if (nested->depth>=4) fail("E_BYVAL_LAYOUT: nesting exceeds four levels");
                     layout.depth=std::max(layout.depth,nested->depth+1);
@@ -1265,12 +1270,12 @@ public:
             layouts.emplace(type,std::move(layout));
         } while (token_.text=="define");
         const auto& paths=layouts.at(type).paths;
-        if (paths.size()!=2) fail("E_BYVAL_LAYOUT: root requires two u64 leaves");
-        const auto& first=paths[0];
-        const auto& second=paths[1];
-        bool checked_sum=false;
+        if (paths.size()<2) fail("E_BYVAL_LAYOUT: root requires at least two u64 leaves");
+        bool checked_sum=false, checked_product=false;
         std::unordered_set<std::string> symbols;
-        std::string ir="target triple = \"x86_64-unknown-linux-gnu\"\n%Pair = type { i64, i64 }\n";
+        std::string ir="target triple = \"x86_64-unknown-linux-gnu\"\n%Pair = type { i64";
+        for (std::size_t i=1; i<paths.size(); ++i) ir+=", i64";
+        ir+=" }\n";
         do {
             require("fnc");
             auto symbol=name();
@@ -1300,7 +1305,7 @@ public:
                 return accept(word);
             };
             const bool rebindable=modifier("rebind");
-            // In this closed profile the declared pair has two u64 fields,
+            // In this closed profile the declared aggregate has only u64 leaves,
             // no identity or drop glue, no escaping operations and only
             // synchronous reads. AUTO can therefore select the same direct
             // layout as required by byval. Never generalize by size alone.
@@ -1385,7 +1390,7 @@ public:
             }
             if (conditional) require("fi");
             if (!accept("return")) fail("E_BYVAL_ACCESS: expected a read-only return");
-            const auto plan=atto::direct_pair::Plan::classify(atto::direct_pair::Target::sysv64,count);
+            const auto plan=atto::direct_pair::Plan::classify(atto::direct_pair::Target::sysv64,count,static_cast<unsigned>(paths.size()));
             // A second integer pair fits only if four GPRs remained before
             // the first pair. A failed pair allocation cannot split or free
             // enough registers for the next pair. Both loans remain live.
@@ -1407,10 +1412,13 @@ public:
                     const auto callee=completed.find(source);
                     if (callee==completed.end() || bindings.count(source))
                         fail("E_BYVAL_CALLEE: expected earlier unshadowed definition");
-                    const auto target=atto::direct_pair::Plan::classify(
-                        atto::direct_pair::Target::sysv64,callee->second);
+                    const auto& contract=callee->second;
+                    if (contract.loan.mode!=Parameter::Mode::Borrow ||
+                        contract.loan.class_name!=first_formal.class_name)
+                        fail("E_BYVAL_ORIGIN: incompatible read loan");
+                    const auto& target=contract.plan;
                     std::string args;
-                    for (unsigned i=0; i<callee->second; ++i) {
+                    for (unsigned i=0; i<contract.prefix; ++i) {
                         args+="i64 "+scalar_operand()+", ";
                         require(",");
                     }
@@ -1438,39 +1446,65 @@ public:
                     require(".");
                     auto field=name();
                     while (accept(".")) field+="."+name();
-                    if (field!=first && field!=second) fail("E_BYVAL_FIELD: unknown member");
+                    const auto member=std::find(paths.begin(),paths.end(),field);
+                    if (member==paths.end()) fail("E_BYVAL_FIELD: unknown member");
                     if (active_stack) {
                         ir+=" %addr"+suffix+" = getelementptr %Pair, ptr %p, i32 0, i32 ";
-                        ir+=field==first?"0":"1";
+                        ir+=std::to_string(member-paths.begin());
                         ir+="\n %value"+suffix+" = load i64, ptr %addr"+suffix+", align 8\n";
                         return "%value"+suffix;
                     }
-                    return field==first?"%x":"%y";
+                    return member==paths.begin()?"%x":"%y";
                 } else {
                     const auto scalar=scalars.find(source);
-                    if (scalar==scalars.end() || (token_.text!=";" && token_.text!="+"))
+                    if (scalar==scalars.end() || (token_.text!=";" && token_.text!="+" && token_.text!="*"))
                         fail("E_BYVAL_ORIGIN: wrong root");
                     return "%a"+std::to_string(scalar->second);
                 }
             };
-            const auto lhs=operand("");
-            if (accept("+")) {
-                const auto rhs=operand(".rhs");
-                checked_sum=true;
-                ir+=" %sum = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 "+lhs+", i64 "+rhs+")\n";
-                ir+=" %overflow = extractvalue { i64, i1 } %sum, 1\n"
-                    " br i1 %overflow, label %overflow.trap, label %ok\n"
-                    "overflow.trap:\n call void @llvm.trap()\n unreachable\n"
-                    "ok:\n %total = extractvalue { i64, i1 } %sum, 0\n ret i64 %total\n";
-            } else ir+=" ret i64 "+lhs+"\n";
+            // Emit a separate continuation for each checked operation.
+            // No later operand executes on an overflow path.
+            unsigned serial=0, operation=0;
+            auto read_operand=[&]() {
+                const auto index=serial++;
+                return operand(index==0 ? std::string{} : "."+std::to_string(index));
+            };
+            auto arithmetic=[&](bool multiply,const std::string& lhs,const std::string& rhs) {
+                if (multiply) checked_product=true;
+                else checked_sum=true;
+                const auto id=std::to_string(++operation);
+                const std::string op=multiply?"umul":"uadd";
+                ir+=" %arith"+id+" = call { i64, i1 } @llvm."+op+".with.overflow.i64(i64 "+lhs+", i64 "+rhs+")\n";
+                ir+=" %overflow"+id+" = extractvalue { i64, i1 } %arith"+id+", 1\n";
+                ir+=" br i1 %overflow"+id+", label %trap"+id+", label %ok"+id+"\n";
+                ir+="trap"+id+":\n call void @llvm.trap()\n unreachable\nok"+id+":\n";
+                ir+=" %total"+id+" = extractvalue { i64, i1 } %arith"+id+", 0\n";
+                return "%total"+id;
+            };
+            auto product=[&]() {
+                auto value=read_operand();
+                while (accept("*")) {
+                    const auto rhs=read_operand();
+                    value=arithmetic(true,value,rhs);
+                }
+                return value;
+            };
+            auto result=product();
+            while (accept("+")) {
+                const auto rhs=product();
+                result=arithmetic(false,result,rhs);
+            }
+            ir+=" ret i64 "+result+"\n";
             require(";"); require("}");
             // The current call grammar accepts one final aggregate only.
-            if (!two_pairs) completed.emplace(symbol,count);
+            if (!two_pairs) completed.emplace(symbol,Signature{count,first_formal,plan});
             ir+="}\n";
         } while (token_.kind!=Kind::End);
         if (checked_sum)
-            ir+="declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64, i64)\n"
-                "declare void @llvm.trap()\n";
+            ir+="declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64, i64)\n";
+        if (checked_product)
+            ir+="declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)\n";
+        if (checked_product || checked_sum) ir+="declare void @llvm.trap()\n";
         return ir;
     }
 
