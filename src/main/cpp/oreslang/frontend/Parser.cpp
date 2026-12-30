@@ -7451,6 +7451,37 @@ private:
             return event;
         };
 
+        // All keyword statement paths (including a leading return) share a
+        // single fi. Nest the else edges to keep later predicates lazy.
+        auto keyword_tail = [&](Statement& root, bool do_header) {
+            auto* tail = &root.else_statements;
+            for (std::size_t count = 0; token_.text == "elif"; ++count) {
+                if (count == 16) fail("native elif chain exceeds 16 arms");
+                Statement next;
+                next.kind = Statement::Kind::Conditional;
+                next.offset = token_.offset;
+                require("elif");
+                next.condition = expression();
+                if (token_.text == ";") require(";");
+                require(do_header ? "do" : "then");
+                next.then_statements = branch_arm(false, true);
+                tail->push_back(std::move(next));
+                tail = &tail->back().else_statements;
+            }
+            const auto else_offset = token_.offset;
+            if (!accept("else")) return;
+            const auto same_line = [&](std::size_t from, std::size_t to) {
+                return source_.substr(from, to - from).find_first_of("\r\n") == std::string_view::npos;
+            };
+            if (do_header && token_.text == "do" && same_line(else_offset, token_.offset)) {
+                const auto next = peek_next();
+                const bool nested = (next.text == "if" || next.text == "ifnot" || next.text == "unless")
+                    && same_line(token_.offset, next.offset);
+                if (!nested) require("do");
+            }
+            *tail = branch_arm(false, true);
+        };
+
         branch_arm = [&](bool finally_scope, bool then_scope) {
             if (++statement_depth > 16) fail("native structured statement depth exceeds 16");
             struct Depth { std::size_t& n; ~Depth() { --n; } } depth{statement_depth};
@@ -7553,30 +7584,13 @@ private:
                         inverted->left = std::move(statement.condition);
                         statement.condition = std::move(inverted);
                     }
+                    const bool do_header = token_.text == "do" || (token_.text == ";" && peek_next().text == "do");
                     const bool then_form = accept_keyword_if_header();
-                    if (explicit_do_if && !then_form)
+                    if (explicit_do_if && (!then_form || do_header))
                         fail("do if/ifnot/unless requires 'then' and a final 'fi'");
                     if (then_form) {
                         statement.then_statements = branch_arm(false, true);
-                        // Canonical Atto `elif` shares one final fi.
-                        // Lower it to the ordinary path-sensitive nested
-                        // conditional AST; no duplicate condition evaluation.
-                        auto* tail = &statement.else_statements;
-                        for (std::size_t count = 0; token_.text == "elif"; ++count) {
-                            if (count == 16)
-                                fail("native elif chain exceeds 16 arms");
-                            Statement next;
-                            next.kind = Statement::Kind::Conditional;
-                            next.offset = token_.offset;
-                            require("elif");
-                            next.condition = expression();
-                            if (!accept_keyword_if_header())
-                                fail("native elif requires a 'do' header");
-                            next.then_statements = branch_arm(false, true);
-                            tail->push_back(std::move(next));
-                            tail = &tail->back().else_statements;
-                        }
-                        if (accept("else")) *tail = branch_arm(false, true);
+                        keyword_tail(statement, do_header);
                     } else {
                         require("{"); statement.then_statements = branch_arm(false, false); close_brace_arm();
                         if (accept("else")) { require("{"); statement.else_statements = branch_arm(false, false); close_brace_arm(); }
@@ -8433,8 +8447,9 @@ private:
                 }
                 if (terminal_try_finally && !native_pure_scalar_tree(*condition))
                     fail("native protected try guard requires a pure nonthrowing bool expression");
+                const bool do_header = token_.text == "do" || (token_.text == ";" && peek_next().text == "do");
                 const bool then_form = accept_keyword_if_header();
-                if (explicit_do_if && !then_form)
+                if (explicit_do_if && (!then_form || do_header))
                     fail("do if/ifnot/unless requires 'then' and a final 'fi'");
                 if (!then_form) require("{");
                 // In a void function `if c do return; fi` is an ordinary conditional
@@ -8469,10 +8484,11 @@ private:
                         conditional.condition = std::move(guard.condition);
                         Statement terminal; terminal.kind = Statement::Kind::Return; terminal.offset = offset;
                         terminal.expression = std::move(guard.result); conditional.then_statements.push_back(std::move(terminal));
-                        if (accept("else")) {
-                            if (!then_form) require("{");
-                            conditional.else_statements = branch_arm(false, then_form);
-                            if (!then_form) close_brace_arm();
+                        if (then_form) keyword_tail(conditional, do_header);
+                        else if (accept("else")) {
+                            require("{");
+                            conditional.else_statements = branch_arm(false, false);
+                            close_brace_arm();
                         }
                         close_conditional(then_form, active_keyword_if);
                         value.statements.push_back(std::move(conditional));
@@ -8495,10 +8511,11 @@ private:
                     conditional.condition = std::move(condition);
                     conditional.then_statements = branch_arm(false, then_form);
                     if (!then_form) close_brace_arm();
-                    if (accept("else")) {
-                        if (!then_form) require("{");
-                        conditional.else_statements = branch_arm(false, then_form);
-                        if (!then_form) close_brace_arm();
+                    if (then_form) keyword_tail(conditional, do_header);
+                    else if (accept("else")) {
+                        require("{");
+                        conditional.else_statements = branch_arm(false, false);
+                        close_brace_arm();
                     }
                     close_conditional(then_form, active_keyword_if);
                     value.statements.push_back(std::move(conditional));
