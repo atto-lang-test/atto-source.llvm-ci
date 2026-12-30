@@ -14,7 +14,8 @@ pub use cli::{CliOp, DB_ERROR_SCHEMA, IO_ERROR_SCHEMA, SELECT_RESULT_SCHEMA};
 #[path = "nominal_actor.rs"]
 mod generic_actor;
 pub use generic_actor::{
-    ActorValueShape, GenericActorSignature, MAIL_SCHEMA, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA,
+    ActorProtocol, ActorValueLayout, ActorValueShape, GenericActorSignature, MAIL_SCHEMA,
+    REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA,
 };
 
 const MAX_SOURCE: usize = 64 * 1024;
@@ -72,7 +73,7 @@ fn lex(source: &str) -> Result<Vec<String>, String> {
             }
             if matches!(
                 &source[begin..at],
-                "borrow" | "share" | "take" | "copy" | "stop"
+                "borrow" | "share" | "take" | "copy" | "stop" | "throw" | "trap"
             ) && bytes.get(at) == Some(&b'!')
                 && bytes.get(at + 1) != Some(&b'=')
             {
@@ -185,6 +186,7 @@ struct RawActor {
     fields: Vec<RawField>,
     receive_effects: (bool, bool),
     init: Option<(RawFunction, (bool, bool))>,
+    retire: Option<(RawFunction, (bool, bool))>,
     members: Vec<(RawFunction, (bool, bool))>,
 }
 
@@ -207,7 +209,16 @@ enum Expr {
     Task(TypeSyntax, Vec<Stmt>),
     List(Vec<Expr>),
     SelectPlan(Box<Expr>),
-    SelectStatic(TypeSyntax, Vec<(Expr, String, Expr)>),
+    SelectStatic(TypeSyntax, Vec<SelectArmSyntax>),
+    ChannelNew(TypeSyntax, Box<Expr>),
+}
+#[derive(Clone, Debug)]
+struct SelectArmSyntax {
+    future: bool,
+    endpoint: Expr,
+    annotation: Option<TypeSyntax>,
+    binding: String,
+    arm: Expr,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum BindingFlavor {
@@ -233,7 +244,11 @@ enum Stmt {
     ForEach(String, Expr, Vec<Stmt>),
     Loop(Vec<Stmt>),
     Break,
+    Continue,
     Panic(Expr),
+    Throw(Expr),
+    ActorMatch(Expr, Vec<(TypeSyntax, String, Vec<Stmt>)>),
+    WriteChannel(Expr, Expr),
     Cooperate,
     Try(Vec<Stmt>, String, Vec<Stmt>),
     Return(Option<Expr>),
@@ -344,6 +359,26 @@ impl Parser {
         Ok(name)
     }
     fn ty(&mut self, depth: usize) -> Result<TypeSyntax, String> {
+        let first = self.single_ty(depth)?;
+        if !self.eat("|") {
+            return Ok(first);
+        }
+        let mut members = vec![first];
+        loop {
+            members.push(self.single_ty(depth + 1)?);
+            if members.len() > 16 {
+                return Err(error("type union limit"));
+            }
+            if !self.eat("|") {
+                break;
+            }
+        }
+        Ok(TypeSyntax {
+            name: vec!["$union".into()],
+            args: members,
+        })
+    }
+    fn single_ty(&mut self, depth: usize) -> Result<TypeSyntax, String> {
         if depth > MAX_DEPTH {
             return Err(error("type nesting limit"));
         }
@@ -527,14 +562,30 @@ impl Parser {
                 let mut arms = Vec::new();
                 while self.peek() != terminator {
                     self.need("when")?;
-                    self.need("readch")?;
-                    let stream = self.expr(0, depth + 1)?;
+                    let future = self.eat("await");
+                    if !future {
+                        self.need("readch")?;
+                    }
+                    let endpoint = self.expr(0, depth + 1)?;
                     self.need(":")?;
                     self.eat("val");
-                    let name = self.name()?;
+                    let saved = self.at;
+                    let candidate = self.ty(0)?;
+                    let (annotation, binding) = if self.peek() == "->" {
+                        self.at = saved;
+                        (None, self.name()?)
+                    } else {
+                        (Some(candidate), self.name()?)
+                    };
                     self.need("->")?;
                     let arm = self.expr(0, depth + 1)?;
-                    arms.push((stream, name, arm));
+                    arms.push(SelectArmSyntax {
+                        future,
+                        endpoint,
+                        annotation,
+                        binding,
+                        arm,
+                    });
                     if arms.len() > 32 {
                         return Err(error("select arm limit"));
                     }
@@ -569,6 +620,20 @@ impl Parser {
             let result = self.expr(0, depth + 1)?;
             self.need(")")?;
             result
+        } else if self.peek() == "Channel"
+            && self
+                .tokens
+                .get(self.at + 1)
+                .is_some_and(|token| token == "<")
+        {
+            let channel = self.ty(0)?;
+            self.need(".")?;
+            self.need("bounded")?;
+            let mut args = self.arguments(depth + 1)?;
+            if args.len() != 1 {
+                return Err(error("Channel.bounded arity"));
+            }
+            Expr::ChannelNew(channel, Box::new(args.pop().unwrap()))
         } else if self.eat("task") {
             self.need("<")?;
             let result = self.ty(0)?;
@@ -596,6 +661,7 @@ impl Parser {
                 | "await"
                 | "readch"
                 | "stop!"
+                | "trap!"
         ) {
             let mut op = self.peek().to_owned();
             self.at += 1;
@@ -839,6 +905,41 @@ impl Parser {
             } else if self.eat("break") {
                 self.need(";")?;
                 Stmt::Break
+            } else if self.eat("continue") {
+                self.need(";")?;
+                Stmt::Continue
+            } else if self.eat("throw!") {
+                let value = self.expr(0, 0)?;
+                self.need(";")?;
+                Stmt::Throw(value)
+            } else if self.eat("writech") {
+                let channel = self.expr(0, 0)?;
+                self.need(",")?;
+                let value = self.expr(0, 0)?;
+                self.need(";")?;
+                Stmt::WriteChannel(channel, value)
+            } else if self.eat("do") {
+                self.need("match")?;
+                self.need("<")?;
+                self.need("void")?;
+                self.need(">")?;
+                let target = self.expr(0, 0)?;
+                self.need("over")?;
+                let mut arms = Vec::new();
+                while !self.eat("end") {
+                    self.need("is")?;
+                    let ty = self.ty(0)?;
+                    self.need("as")?;
+                    let name = self.name()?;
+                    self.need("->")?;
+                    self.need("{")?;
+                    let body = self.statements(&["}"], depth + 1)?;
+                    self.need("}")?;
+                    self.eat(",");
+                    arms.push((ty, name, body));
+                }
+                self.need(";")?;
+                Stmt::ActorMatch(target, arms)
             } else if self.eat("try") {
                 self.need("{")?;
                 let body = self.statements(&["}"], depth + 1)?;
@@ -1090,8 +1191,11 @@ impl Parser {
                 };
                 let ty = self.ty(0)?;
                 let name = self.name()?;
-                self.need("=")?;
-                let init = self.expr(0, 0)?;
+                let init = if self.eat("=") {
+                    Some(self.expr(0, 0)?)
+                } else {
+                    None
+                };
                 self.need(";")?;
                 if fields.len() == MAX_FIELDS
                     || fields.iter().any(|field: &RawField| field.name == name)
@@ -1104,14 +1208,20 @@ impl Parser {
                     public: false,
                     mutable,
                     writable_ref: false,
-                    init: Some(init),
+                    init,
                 });
             }
         }
-        let init = if self.eat("on_start") {
+        let init = if self.eat("on_start") || self.eat("init") {
             let (params, _) = self.parameters(false)?;
-            self.need(":")?;
-            let result = self.ty(0)?;
+            let result = if self.eat(":") {
+                self.ty(0)?
+            } else {
+                TypeSyntax {
+                    name: vec!["void".into()],
+                    args: vec![],
+                }
+            };
             let effects = self.actor_effects()?;
             self.need("{")?;
             let body = self.statements(&["}"], 0)?;
@@ -1139,6 +1249,7 @@ impl Parser {
             if self.eat("receive") {
                 break suspends;
             }
+            self.eat("private");
             self.eat("fnc");
             let name = self.name()?;
             let (params, _) = self.parameters(false)?;
@@ -1179,6 +1290,31 @@ impl Parser {
         self.need("{")?;
         let body = self.statements(&["}"], 0)?;
         self.need("}")?;
+        let retire = if self.eat("tear_down") {
+            let (params, _) = self.parameters(false)?;
+            self.need(":")?;
+            let result = self.ty(0)?;
+            let effects = self.actor_effects()?;
+            self.need("{")?;
+            let body = self.statements(&["}"], 0)?;
+            self.need("}")?;
+            Some((
+                RawFunction {
+                    name: "$tear_down".into(),
+                    public: false,
+                    receiver_mut: false,
+                    routine: false,
+                    suspends: false,
+                    static_method: false,
+                    params,
+                    result,
+                    body,
+                },
+                effects,
+            ))
+        } else {
+            None
+        };
         self.need("end")?;
         let receive = RawFunction {
             name: "$receive".into(),
@@ -1202,6 +1338,7 @@ impl Parser {
             fields,
             receive_effects,
             init,
+            retire,
             members,
         })
     }
@@ -1423,10 +1560,16 @@ pub enum Ty {
     SelectResult,
     ActorRef(usize),
     GenericMail(usize),
+    UnionMail(usize),
+    Union(usize),
     SpawnFuture(usize),
     RequestFuture(usize),
+    RequestFutureV2(usize),
     DoneFuture,
     TaskFuture(usize),
+    TaskReady(usize),
+    CallFuture(usize),
+    Channel(usize),
     RequestError,
     ReplyError,
 }
@@ -1457,8 +1600,11 @@ impl Ty {
                 | Self::SelectResult
                 | Self::SpawnFuture(_)
                 | Self::RequestFuture(_)
+                | Self::RequestFutureV2(_)
                 | Self::DoneFuture
                 | Self::TaskFuture(_)
+                | Self::TaskReady(_)
+                | Self::CallFuture(_)
                 | Self::RequestError
                 | Self::ReplyError
         )
@@ -1547,6 +1693,11 @@ pub enum Value {
     Cli(CliOp, Vec<Value>),
     CliStaticSelect(i64, i64, Vec<Value>, Vec<(usize, Value)>),
     TaskSpawn(usize, ActorValueShape, u64, u64, Vec<Value>),
+    TaskSpawnV2(usize, ActorValueLayout, u64, u64, u64, Vec<Value>),
+    ChannelNew(ActorValueLayout, Box<Value>),
+    CliMixedSelect(Vec<(i64, Value)>, Vec<(usize, Value)>, i64, i64),
+    SuspCall(usize, Vec<Value>),
+    TrapAwait(i64, Box<Value>),
     HttpServe(usize, Box<Value>, Box<Value>, Box<Value>),
     Await(Ty, Box<Value>),
     StateGuard(Vec<Instruction>, Box<Value>),
@@ -1567,7 +1718,9 @@ pub enum Instruction {
     ForEach(usize, usize, usize, Value, Vec<Instruction>),
     Loop(Vec<Instruction>),
     Break,
+    Continue,
     Panic(Value),
+    Throw(Value),
     Try(Vec<Instruction>, usize, Vec<Instruction>),
     Return(Option<Value>),
     If(Value, Vec<Instruction>, Vec<Instruction>),
@@ -1586,6 +1739,7 @@ pub struct Function {
 pub struct TaskSignature {
     pub function: Function,
     pub captures: Vec<(usize, Ty)>,
+    pub layout: Option<ActorValueLayout>,
 }
 pub struct Program {
     pub functions: Vec<Function>,
@@ -1602,6 +1756,7 @@ pub struct Program {
     pub uses_array_set: bool,
     pub actors: Vec<ActorSignature>,
     pub tasks: Vec<TaskSignature>,
+    pub channels: Vec<ActorValueLayout>,
     pub serve_callbacks: Vec<usize>,
 }
 struct TypedValue {
@@ -1705,6 +1860,7 @@ pub struct ActorStateField {
     pub ty: Ty,
     pub mutable: bool,
     pub initial: Value,
+    pub has_initial: bool,
 }
 pub struct ActorSignature {
     pub name: String,
@@ -1715,6 +1871,8 @@ pub struct ActorSignature {
     pub function: usize,
     pub fields: Vec<ActorStateField>,
     pub init: Option<usize>,
+    pub retire: Option<usize>,
+    retire_effects: (bool, bool),
     receive_effects: (bool, bool),
     init_effects: (bool, bool),
     members: Vec<(RawFunction, (bool, bool))>,
@@ -1736,6 +1894,8 @@ struct Declarations {
     option_types: RefCell<Vec<Ty>>,
     result_types: RefCell<Vec<(Ty, Ty)>>,
     future_types: RefCell<Vec<Ty>>,
+    union_types: RefCell<Vec<Vec<Ty>>>,
+    channel_types: RefCell<Vec<Ty>>,
     actors: Vec<ActorSignature>,
     actor_names: HashMap<(usize, String), usize>,
     unary_requests: HashMap<usize, Ty>,
@@ -1842,6 +2002,30 @@ impl Declarations {
     }
     fn resolve_type(&self, unit: usize, ty: &TypeSyntax) -> Result<Ty, String> {
         if let [name] = ty.name.as_slice() {
+            if name == "$union" {
+                let mut members = Vec::new();
+                for member in &ty.args {
+                    let member = self.resolve_type(unit, member)?;
+                    if members.contains(&member) {
+                        return Err(error("duplicate union member"));
+                    }
+                    members.push(member);
+                }
+                let mut types = self.union_types.borrow_mut();
+                if let Some(id) = types.iter().position(|x| *x == members) {
+                    return Ok(Ty::Union(id));
+                }
+                let id = types.len();
+                types.push(members);
+                return Ok(Ty::Union(id));
+            }
+            if name == "Channel" {
+                let [payload] = ty.args.as_slice() else {
+                    return Err(error("Channel requires payload type"));
+                };
+                let payload = self.resolve_type(unit, payload)?;
+                return Ok(self.channel_type(payload));
+            }
             if name == "Future" {
                 let [payload] = ty.args.as_slice() else {
                     return Err(error("Future requires one payload"));
@@ -1862,6 +2046,7 @@ impl Declarations {
                     Ty::Text => Ok(Ty::ActorMailString),
                     Ty::HttpRequest => Ok(Ty::ActorMailHttpRequest),
                     Ty::Class(id) => Ok(Ty::GenericMail(id)),
+                    Ty::Union(id) => Ok(Ty::UnionMail(id)),
                     _ => Err(error("unsupported ActorMail payload")),
                 };
             }
@@ -2009,8 +2194,14 @@ impl Declarations {
                         | Ty::SelectResult
                         | Ty::ActorRef(_)
                         | Ty::GenericMail(_)
+                        | Ty::UnionMail(_)
+                        | Ty::Union(_)
+                        | Ty::TaskReady(_)
+                        | Ty::CallFuture(_)
+                        | Ty::Channel(_)
                         | Ty::SpawnFuture(_)
                         | Ty::RequestFuture(_)
+                        | Ty::RequestFutureV2(_)
                         | Ty::DoneFuture
                         | Ty::TaskFuture(_)
                         | Ty::RequestError
@@ -2146,6 +2337,8 @@ impl Declarations {
             option_types: RefCell::new(Vec::new()),
             result_types: RefCell::new(Vec::new()),
             future_types: RefCell::new(Vec::new()),
+            union_types: RefCell::new(Vec::new()),
+            channel_types: RefCell::new(Vec::new()),
             actors: Vec::new(),
             actor_names: HashMap::new(),
             unary_requests: HashMap::new(),
@@ -2358,29 +2551,78 @@ impl Declarations {
                 let index = result.functions.len();
                 let generic = if let Some((request, reply)) = actor.contract {
                     if actor.isolated
-                        || !actor.fields.is_empty()
-                        || actor.init.is_some()
-                        || !actor.members.is_empty()
+                        || actor.members.iter().any(|(member, _)| member.suspends)
                         || actor.receive.suspends
                     {
                         return Err(error(
-                            "generic actor state/lifecycle or suspension requires extended native profile",
+                            "generic actor isolation/member suspension profile unavailable",
                         ));
                     }
-                    let Ty::Class(message) = result.resolve_type(unit, &request)? else {
-                        return Err(error("UnaryRequest payload must be nominal class"));
-                    };
+                    let message = result.resolve_type(unit, &request)?;
                     let reply = result.resolve_type(unit, &reply)?;
-                    if result.unary_requests.get(&message) != Some(&reply) {
+                    let requests = result.union_members(message);
+                    let allowed = result.union_members(reply);
+                    let mut protocols = Vec::new();
+                    for request in requests {
+                        let Ty::Class(class) = request else {
+                            return Err(error("UnaryRequest payload must be nominal"));
+                        };
+                        let response = *result
+                            .unary_requests
+                            .get(&class)
+                            .ok_or_else(|| error("nominal UnaryRequest required"))?;
+                        if !allowed.contains(&response) {
+                            return Err(error(
+                                "declared actor reply differs from nominal contract",
+                            ));
+                        }
+                        protocols.push(ActorProtocol {
+                            message: class,
+                            reply: response,
+                            payload_layout: result.actor_value_layout(request)?,
+                            reply_layout: result.actor_value_layout(response)?,
+                        });
+                    }
+                    if allowed
+                        .iter()
+                        .any(|ty| !protocols.iter().any(|protocol| protocol.reply == *ty))
+                    {
+                        return Err(error("unused actor sends contract"));
+                    }
+                    if actor.unary && protocols.iter().any(|p| p.reply != reply) {
                         return Err(error(
-                            "actor declared reply differs from nominal UnaryRequest contract",
+                            "unary actor union needs compatible single return type",
                         ));
                     }
+                    let init_types = if let Some((init, _)) = &actor.init {
+                        init.params
+                            .iter()
+                            .map(|param| result.resolve_type(unit, &param.ty))
+                            .collect::<Result<Vec<_>, _>>()?
+                    } else {
+                        vec![]
+                    };
+                    let init_layouts = init_types
+                        .iter()
+                        .map(|ty| result.actor_value_layout(*ty))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let payload_shape = result.actor_value_shape(message).ok();
+                    let reply_shape = result.actor_value_shape(reply).ok();
+                    let v2 = protocols.len() != 1
+                        || payload_shape.is_none()
+                        || reply_shape.is_none()
+                        || !actor.fields.is_empty()
+                        || actor.init.is_some()
+                        || actor.retire.is_some();
                     Some(GenericActorSignature {
                         message,
                         reply,
-                        payload_shape: result.actor_value_shape(Ty::Class(message))?,
-                        reply_shape: result.actor_value_shape(reply)?,
+                        protocols,
+                        init_types,
+                        init_layouts,
+                        payload_shape,
+                        reply_shape,
+                        v2,
                     })
                 } else {
                     None
@@ -2390,7 +2632,11 @@ impl Declarations {
                 result.register_function(unit, None, receive)?;
                 let signature = &mut result.functions[index];
                 let expected = if let Some(generic) = &generic {
-                    Ty::GenericMail(generic.message)
+                    match generic.message {
+                        Ty::Class(class) => Ty::GenericMail(class),
+                        Ty::Union(id) => Ty::UnionMail(id),
+                        _ => unreachable!(),
+                    }
                 } else if actor.unary {
                     Ty::ActorMailHttpRequest
                 } else {
@@ -2413,10 +2659,19 @@ impl Declarations {
                 let mut fields = Vec::new();
                 for field in actor.fields {
                     let ty = result.resolve_type(unit, &field.ty)?;
+                    let has_initial = field.init.is_some();
                     let initial = match (ty, field.init) {
                         (Ty::Int, Some(Expr::Int(value))) => Value::Int(value),
                         (Ty::Bool, Some(Expr::Bool(value))) => Value::Int(i64::from(value)),
                         (Ty::Text, Some(Expr::Text(value))) => Value::Text(value),
+                        (Ty::Option(_), Some(Expr::Name(name)))
+                            if generic.as_ref().is_some_and(|g| g.v2) && name == "None" =>
+                        {
+                            Value::Int(0)
+                        }
+                        (Ty::Class(_), None) if generic.as_ref().is_some_and(|g| g.v2) => {
+                            Value::Int(0)
+                        }
                         _ => return Err(error("unsupported actor state initial value")),
                     };
                     fields.push(ActorStateField {
@@ -2424,6 +2679,7 @@ impl Declarations {
                         ty,
                         mutable: field.mutable,
                         initial,
+                        has_initial,
                     });
                 }
                 let (init, init_effects) = if let Some((mut function, effects)) = actor.init {
@@ -2431,8 +2687,23 @@ impl Declarations {
                     function.name = format!("$actor_init_{id}");
                     result.register_function(unit, None, function)?;
                     let signature = &mut result.functions[index];
-                    if signature.result != Ty::Void || !signature.params.is_empty() {
+                    if signature.result != Ty::Void
+                        || (generic.is_none() && !signature.params.is_empty())
+                    {
                         return Err(error("actor on_start must be void without parameters"));
+                    }
+                    signature.actor = Some(id);
+                    (Some(index), effects)
+                } else {
+                    (None, (false, false))
+                };
+                let (retire, retire_effects) = if let Some((mut function, effects)) = actor.retire {
+                    let index = result.functions.len();
+                    function.name = format!("$actor_retire_{id}");
+                    result.register_function(unit, None, function)?;
+                    let signature = &mut result.functions[index];
+                    if signature.result != Ty::Void || !signature.params.is_empty() {
+                        return Err(error("actor tear_down signature"));
                     }
                     signature.actor = Some(id);
                     (Some(index), effects)
@@ -2448,6 +2719,8 @@ impl Declarations {
                     function: index,
                     fields,
                     init,
+                    retire,
+                    retire_effects,
                     receive_effects: actor.receive_effects,
                     init_effects,
                     members: actor.members,
@@ -2516,6 +2789,7 @@ struct Binding {
     access: Access,
     index: usize,
     moved: bool,
+    task_result_consumed: bool,
     flavor: BindingFlavor,
     loan_root: Option<usize>,
 }
@@ -2541,6 +2815,8 @@ struct Checker<'a> {
     uses_array_set: bool,
     serve_callbacks: HashSet<usize>,
     claimed_http: bool,
+    reply_protocol: Option<usize>,
+    state_taken: HashSet<usize>,
     state_guard: Option<(String, bool)>,
     actor_member_stack: Vec<String>,
     member_effects: Option<(bool, bool)>,
@@ -2614,6 +2890,7 @@ impl Checker<'_> {
                 access,
                 index,
                 moved: false,
+                task_result_consumed: false,
                 flavor,
                 loan_root,
             },
@@ -2901,11 +3178,18 @@ impl Checker<'_> {
         body: &[Stmt],
         result: Option<&Expr>,
     ) -> Result<TypedValue, String> {
+        let generic = self.signature.actor.is_some_and(|actor| {
+            self.declarations.actors[actor]
+                .generic
+                .as_ref()
+                .is_some_and(|g| g.v2)
+        });
         if self.state_guard.is_some()
             || scope.contains_key(name)
             || name == "self"
-            || !Self::guard_statements_allowed(name, body)
-            || result.is_some_and(|expr| !Self::guard_expression_allowed(expr))
+            || (!generic
+                && (!Self::guard_statements_allowed(name, body)
+                    || result.is_some_and(|expr| !Self::guard_expression_allowed(expr))))
         {
             return Err(error("critical state loans cannot nest, escape or suspend"));
         }
@@ -2917,6 +3201,8 @@ impl Checker<'_> {
         let effects = self.member_effects.unwrap_or_else(|| {
             if self.signature.name.starts_with("$actor_init_") {
                 declared.init_effects
+            } else if self.signature.name.starts_with("$actor_retire_") {
+                declared.retire_effects
             } else {
                 declared.receive_effects
             }
@@ -2925,6 +3211,7 @@ impl Checker<'_> {
             return Err(error("critical state loan lacks the declared effect"));
         }
         self.state_guard = Some((name.to_owned(), write));
+        self.state_taken.clear();
         let lowered = (|| {
             let mut guard_scope = scope.clone();
             let (instructions, returned) = self.statements(&mut guard_scope, body)?;
@@ -2935,17 +3222,25 @@ impl Checker<'_> {
                 Some(value) => self.expression(&mut guard_scope, value)?,
                 None => TypedValue::plain(Ty::Void, Value::Int(0)),
             };
-            if !matches!(output.ty, Ty::Void | Ty::Int | Ty::Bool | Ty::Text) {
-                return Err(error(
-                    "critical state arm must return copied scalar or String",
-                ));
+            if !self.state_taken.is_empty() {
+                return Err(error("critical state take requires slot reinitialization"));
             }
-            Ok(TypedValue::plain(
-                output.ty,
-                Value::StateGuard(instructions, Box::new(output.value)),
-            ))
+            if !matches!(output.ty, Ty::Void | Ty::Int | Ty::Bool | Ty::Text)
+                && (!generic || output.access != Access::Own)
+            {
+                return Err(error("critical state arm cannot leak borrowed state"));
+            }
+            Self::merge_moves(scope, &guard_scope);
+            let ty = output.ty;
+            let value = Value::StateGuard(instructions, Box::new(output.value));
+            Ok(if ty.owner() {
+                TypedValue::owned(ty, value)
+            } else {
+                TypedValue::plain(ty, value)
+            })
         })();
         self.state_guard = None;
+        self.state_taken.clear();
         lowered
     }
 
@@ -2956,6 +3251,7 @@ impl Checker<'_> {
             Expr::Text(s) => TypedValue::plain(Ty::Text, Value::Text(s.clone())),
             Expr::Spawn(actor, args) => return self.generic_spawn(scope, actor, args),
             Expr::Task(ty, body) => return self.generic_task(scope, ty, body),
+            Expr::ChannelNew(ty, capacity) => return self.cli_channel_new(scope, ty, capacity),
             Expr::List(_) => return Err(error("contextual descriptor list required")),
             Expr::SelectPlan(plan) => return self.cli_select_plan(scope, plan),
             Expr::SelectStatic(ty, arms) => return self.cli_select_static(scope, ty, arms),
@@ -3010,7 +3306,15 @@ impl Checker<'_> {
                     }
                     return Err(error("SelectResult.value requires explicit take! transfer"));
                 }
-                if let Some((index, ty, _)) = self.state_member(receiver, name)? {
+                if let Some((index, ty, mutable)) = self.state_member(receiver, name)? {
+                    if self.signature.actor.is_some_and(|id| {
+                        self.declarations.actors[id]
+                            .generic
+                            .as_ref()
+                            .is_some_and(|g| g.v2)
+                    }) {
+                        return self.generic_state_read(index, ty, mutable);
+                    }
                     if ty == Ty::Text {
                         return Err(error(
                             "String state must be copied out of the critical loan",
@@ -3025,6 +3329,12 @@ impl Checker<'_> {
                 let receiver = self.expression(scope, receiver)?;
                 if receiver.ty.http_receiver() {
                     return self.http_member(receiver, name);
+                }
+                if let Ty::UnionMail(union) = receiver.ty {
+                    if name != "value" {
+                        return Err(error("unknown union ActorMail member"));
+                    }
+                    return Ok(TypedValue::borrowed(Ty::Union(union), receiver.value));
                 }
                 if let Ty::GenericMail(class) = receiver.ty {
                     if name != "value" {
@@ -3224,7 +3534,26 @@ impl Checker<'_> {
                 "await" => return self.await_value(scope, operand),
                 "readch" => return self.cli_read(scope, operand),
                 "stop!" => return self.generic_stop(scope, operand),
+                "trap!" => {
+                    let value = self.expression(scope, operand)?;
+                    if !matches!(value.value, Value::Await(..)) {
+                        return Err(error("trap! requires awaited result"));
+                    }
+                    let ty = self.declarations.result_type(value.ty, Ty::Error);
+                    return Ok(TypedValue::owned(
+                        ty,
+                        Value::TrapAwait(
+                            Declarations::sum_schema(ty).unwrap(),
+                            Box::new(value.value),
+                        ),
+                    ));
+                }
                 "take!" => {
+                    if let Expr::Member(receiver, field) = operand.as_ref()
+                        && let Some((index, ty, mutable)) = self.state_member(receiver, field)?
+                    {
+                        return self.generic_state_take(index, ty, mutable);
+                    }
                     if let Expr::Member(receiver, field) = operand.as_ref()
                         && let Expr::Name(name) = receiver.as_ref()
                         && field == "value"
@@ -3240,6 +3569,29 @@ impl Checker<'_> {
                                 1,
                                 Box::new(selected.value),
                             ),
+                        ));
+                    }
+                    if let Expr::Member(receiver, field) = operand.as_ref()
+                        && let Expr::Name(name) = receiver.as_ref()
+                        && let Ty::Class(class) = Self::local(scope, name)?.ty
+                    {
+                        let fields = &self.declarations.classes[class].fields;
+                        let (index, field) = fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, f)| f.name == *field)
+                            .ok_or_else(|| error("unknown moved field"))?;
+                        if !field.ty.owner()
+                            || fields.iter().filter(|f| f.ty.owner()).count() != 1
+                            || (!field.public && self.signature.owner != Some(class))
+                        {
+                            return Err(error("field move requires sole accessible owning field"));
+                        }
+                        let ty = field.ty;
+                        let owner = self.consume(scope, name)?;
+                        return Ok(TypedValue::owned(
+                            ty,
+                            Value::Field(class, index, Box::new(owner.value)),
                         ));
                     }
                     let Expr::Name(name) = operand.as_ref() else {
@@ -3454,7 +3806,11 @@ impl Checker<'_> {
         let result_ty = self
             .declarations
             .resolve_type(self.signature.unit, &member.result)?;
-        if !matches!(result_ty, Ty::Void | Ty::Bool | Ty::Int | Ty::Text) {
+        let generic = self.declarations.actors[actor]
+            .generic
+            .as_ref()
+            .is_some_and(|g| g.v2);
+        if !generic && !matches!(result_ty, Ty::Void | Ty::Bool | Ty::Int | Ty::Text) {
             return Err(error(
                 "native actor member currently requires scalar result",
             ));
@@ -3465,17 +3821,25 @@ impl Checker<'_> {
             let ty = self
                 .declarations
                 .resolve_type(self.signature.unit, &param.ty)?;
-            if ty.owner() || param.loan != Loan::Default {
+            if (!generic && ty.owner())
+                || (param.loan != Loan::Default && (!generic || param.loan != Loan::Take))
+            {
                 return Err(error(
                     "native actor member currently requires scalar parameters",
                 ));
             }
-            let value = self.expression(scope, arg)?.expect(ty, false)?;
+            let value = self
+                .expression_expected(scope, arg, Some(ty))?
+                .expect(ty, ty.owner())?;
             let slot = self.bind(
                 &mut member_scope,
                 param.name.clone(),
                 ty,
-                Access::Copy,
+                if ty.owner() {
+                    Access::Own
+                } else {
+                    Access::Copy
+                },
                 BindingFlavor::Read,
                 None,
             )?;
@@ -3503,14 +3867,16 @@ impl Checker<'_> {
             let value = match result {
                 Some(value) => self
                     .expression_expected(&mut member_scope, &value, Some(result_ty))?
-                    .expect(result_ty, false)?,
+                    .expect(result_ty, result_ty.owner())?,
                 None if result_ty == Ty::Void => Value::Int(0),
                 None => return Err(error("actor member missing return")),
             };
-            Ok(TypedValue::plain(
-                result_ty,
-                Value::ActorInline(prefix, Box::new(value)),
-            ))
+            let value = Value::ActorInline(prefix, Box::new(value));
+            Ok(if result_ty.owner() {
+                TypedValue::owned(result_ty, value)
+            } else {
+                TypedValue::plain(result_ty, value)
+            })
         })();
         self.member_effects = previous_effects;
         self.member_suspends = previous_suspend;
@@ -3525,6 +3891,15 @@ impl Checker<'_> {
         args: &[Expr],
     ) -> Result<TypedValue, String> {
         let unit = self.signature.unit;
+        if let Expr::Name(name) = callee
+            && let Some(actor) = self.signature.actor
+            && self.declarations.actors[actor]
+                .members
+                .iter()
+                .any(|(member, _)| member.name == *name && member.params.len() == args.len())
+        {
+            return self.actor_member_call(scope, name, args);
+        }
         if let Some(value) = self.cli_global(scope, callee, args)? {
             return Ok(value);
         }
@@ -3766,7 +4141,10 @@ impl Checker<'_> {
                             TypedValue::plain(ty, value)
                         });
                     }
-                    if matches!(receiver.ty, Ty::ActorRef(_) | Ty::GenericMail(_)) {
+                    if matches!(
+                        receiver.ty,
+                        Ty::ActorRef(_) | Ty::GenericMail(_) | Ty::UnionMail(_) | Ty::TaskFuture(_)
+                    ) {
                         return self.generic_actor_method(scope, receiver, name, args);
                     }
                     if receiver.ty.cli_receiver() {
@@ -4007,6 +4385,9 @@ impl Checker<'_> {
             _ => return Err(error("unsupported callable expression")),
         };
         let signature = &self.declarations.functions[index];
+        if signature.suspends && self.state_guard.is_some() {
+            return Err(error("suspending helper in state guard"));
+        }
         if signature.routine && !self.signature.routine {
             return Err(error("fnc cannot call blocking routine"));
         }
@@ -4039,6 +4420,19 @@ impl Checker<'_> {
             actuals.push(self.expect_value(value, formal.ty, formal.loan == Loan::Take)?);
         }
         let ty = signature.result;
+        if signature.suspends {
+            if !self.can_suspend() {
+                return Err(error("suspending call requires suspendable owner"));
+            }
+            let Ty::Future(id) = self.declarations.future_type(ty) else {
+                unreachable!()
+            };
+            self.uses_cli = true;
+            return Ok(TypedValue::owned(
+                Ty::CallFuture(id),
+                Value::SuspCall(index, actuals),
+            ));
+        }
         let value = Value::Call(index, actuals);
         Ok(if ty.owner() {
             TypedValue::owned(ty, value)
@@ -4121,6 +4515,20 @@ impl Checker<'_> {
                                     "state write requires an exclusive critical-write loan",
                                 ));
                             }
+                            if self.signature.actor.is_some_and(|id| {
+                                self.declarations.actors[id]
+                                    .generic
+                                    .as_ref()
+                                    .is_some_and(|g| g.v2)
+                            }) {
+                                let rhs = self
+                                    .expression_expected(scope, value, Some(ty))?
+                                    .expect(ty, ty.owner())?;
+                                result.push(Instruction::Eval(
+                                    self.generic_state_set(index, ty, rhs)?.value,
+                                ));
+                                continue;
+                            }
                             let rhs = self.expression(scope, value)?.expect(ty, false)?;
                             let op = if ty == Ty::Text {
                                 HttpOp::StateWriteText
@@ -4160,7 +4568,9 @@ impl Checker<'_> {
                     let mut body_scope = loop_scope.clone();
                     let reads_before = self.tail_initial_reads;
                     let body_local_start = self.locals;
+                    self.loop_depth += 1;
                     let (body, _) = self.statements(&mut body_scope, body)?;
+                    self.loop_depth -= 1;
                     let scoped_ingress = self.tail_initial_reads != reads_before;
                     if scoped_ingress
                         && cli::rebinds_outer_text(&body, body_local_start, &self.local_types)
@@ -4252,6 +4662,23 @@ impl Checker<'_> {
                     }
                     result.push(Instruction::Loop(body));
                 }
+                Stmt::Continue => {
+                    if self.loop_depth == 0 {
+                        return Err(error("continue outside loop"));
+                    }
+                    result.push(Instruction::Continue);
+                    returned = true;
+                }
+                Stmt::ActorMatch(target, arms) => {
+                    let (code, terminates) = self.lower_actor_match(scope, target, arms)?;
+                    result.extend(code);
+                    returned = terminates;
+                }
+                Stmt::WriteChannel(channel, value) => {
+                    result.push(Instruction::Eval(
+                        self.cli_write_channel(scope, channel, value)?.value,
+                    ));
+                }
                 Stmt::Break => {
                     if self.loop_depth == 0 {
                         return Err(error("break outside loop"));
@@ -4296,7 +4723,7 @@ impl Checker<'_> {
                         Box::new(Value::Http(HttpOp::Cooperate, Vec::new())),
                     )));
                 }
-                Stmt::Panic(expression) => {
+                Stmt::Panic(expression) | Stmt::Throw(expression) => {
                     let Expr::New(ty, args) = expression else {
                         return Err(error("panic requires an Error"));
                     };
@@ -4306,7 +4733,11 @@ impl Checker<'_> {
                         return Err(error("panic requires Error(String)"));
                     }
                     let message = self.expression(scope, &args[0])?.expect(Ty::Text, false)?;
-                    result.push(Instruction::Panic(message));
+                    result.push(if matches!(statement, Stmt::Throw(_)) {
+                        Instruction::Throw(message)
+                    } else {
+                        Instruction::Panic(message)
+                    });
                     returned = true;
                 }
                 Stmt::InitField(_, _) => {
@@ -4328,8 +4759,13 @@ impl Checker<'_> {
                     let condition = self.expression(scope, condition)?.expect(Ty::Bool, false)?;
                     let mut yes_scope = scope.clone();
                     let mut no_scope = scope.clone();
+                    let reply_before = self.claimed_http;
                     let (yes, yes_returns) = self.statements(&mut yes_scope, yes)?;
+                    let yes_claimed = self.claimed_http;
+                    self.claimed_http = reply_before;
                     let (no, no_returns) = self.statements(&mut no_scope, no)?;
+                    self.claimed_http =
+                        (!yes_returns && yes_claimed) || (!no_returns && self.claimed_http);
                     for (name, binding) in scope.iter_mut() {
                         if !yes_returns {
                             binding.moved |= yes_scope[name].moved;
@@ -4555,6 +4991,8 @@ fn checked(
             uses_array_set: false,
             serve_callbacks: HashSet::new(),
             claimed_http: false,
+            reply_protocol: None,
+            state_taken: HashSet::new(),
             state_guard: None,
             actor_member_stack: Vec::new(),
             member_effects: None,
@@ -4628,6 +5066,18 @@ fn checked(
         uses_array_set |= checker.uses_array_set;
         serve_callbacks.extend(checker.serve_callbacks);
     }
+    let channels = declarations
+        .channel_types
+        .borrow()
+        .iter()
+        .map(|ty| declarations.actor_value_layout(*ty))
+        .collect::<Result<Vec<_>, _>>()?;
+    uses_arrays |= declarations
+        .actors
+        .iter()
+        .any(|actor| actor.generic.as_ref().is_some_and(|g| g.v2))
+        || tasks.iter().any(|task| task.layout.is_some())
+        || !channels.is_empty();
     Ok(entry.map(|entry| Program {
         functions,
         entry,
@@ -4643,6 +5093,7 @@ fn checked(
         uses_array_set,
         actors: declarations.actors,
         tasks,
+        channels,
         serve_callbacks: {
             let mut callbacks: Vec<_> = serve_callbacks.into_iter().collect();
             callbacks.sort_unstable();

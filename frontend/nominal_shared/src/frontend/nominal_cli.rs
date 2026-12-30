@@ -44,12 +44,22 @@ pub enum CliOp {
     StatementClose(i64),
     ConnectionClose(i64),
     ActorSpawn(usize),
+    ActorSpawnV2(usize),
+    ActorAwaitSpawn,
     ActorRequest,
+    ActorRequestV2(usize),
     ActorAwaitRequest(i64),
+    ActorAwaitRequestV2(i64),
     ActorStageReply(i64),
+    ActorStageReplyV2(i64),
     ActorStop,
     ActorAwaitDone,
     TaskAwait,
+    TaskCancel,
+    ActorStateGet(usize, i64, bool),
+    ActorStateSet(usize, i64),
+    ChannelRead,
+    ChannelWrite,
 }
 impl Ty {
     pub(super) fn cli_receiver(self) -> bool {
@@ -116,6 +126,48 @@ impl Checker<'_> {
         }
         Ok(stream.value)
     }
+    pub(super) fn cli_write_channel(
+        &mut self,
+        scope: &mut Scope,
+        channel: &Expr,
+        value: &Expr,
+    ) -> Result<TypedValue, String> {
+        if !self.can_suspend() || self.state_guard.is_some() {
+            return Err(error("writech requires suspendable channel owner"));
+        }
+        let channel = self.expression(scope, channel)?;
+        let Ty::Channel(id) = channel.ty else {
+            return Err(error("writech requires Channel"));
+        };
+        let ty = self.declarations.channel_types.borrow()[id];
+        let value = self
+            .expression_expected(scope, value, Some(ty))?
+            .expect(ty, ty.owner())?;
+        let pending = self.cli_value(Ty::Void, CliOp::ChannelWrite, vec![channel.value, value]);
+        Ok(TypedValue::plain(
+            Ty::Void,
+            Value::Await(Ty::Void, Box::new(pending.value)),
+        ))
+    }
+    pub(super) fn cli_channel_new(
+        &mut self,
+        scope: &mut Scope,
+        ty: &TypeSyntax,
+        capacity: &Expr,
+    ) -> Result<TypedValue, String> {
+        let ty = self.declarations.resolve_type(self.signature.unit, ty)?;
+        let Ty::Channel(id) = ty else {
+            return Err(error("Channel type expected"));
+        };
+        let payload = self.declarations.channel_types.borrow()[id];
+        let layout = self.declarations.actor_value_layout(payload)?;
+        let capacity = self.expression(scope, capacity)?.expect(Ty::Int, false)?;
+        self.uses_cli = true;
+        Ok(TypedValue::plain(
+            ty,
+            Value::ChannelNew(layout, Box::new(capacity)),
+        ))
+    }
     pub(super) fn cli_read(
         &mut self,
         scope: &mut Scope,
@@ -124,7 +176,21 @@ impl Checker<'_> {
         if !self.can_suspend() || self.state_guard.is_some() {
             return Err(error("readch requires suspendable callable"));
         }
-        let stream = self.cli_stream(scope, stream)?;
+        let stream = self.expression(scope, stream)?;
+        if let Ty::Channel(id) = stream.ty {
+            let ty = self.declarations.channel_types.borrow()[id];
+            let value = self.cli_value(ty, CliOp::ChannelRead, vec![stream.value]);
+            let awaited = Value::Await(ty, Box::new(value.value));
+            return Ok(if ty.owner() {
+                TypedValue::owned(ty, awaited)
+            } else {
+                TypedValue::plain(ty, awaited)
+            });
+        }
+        if !matches!(stream.ty, Ty::TextTail | Ty::LineStream) {
+            return Err(error("readch requires stream or channel"));
+        }
+        let stream = stream.value;
         let (ty, result, option) = self.cli_line_type();
         let pending = self.cli_value(ty, CliOp::Read(result, option), vec![stream]);
         Ok(TypedValue::owned(
@@ -154,7 +220,7 @@ impl Checker<'_> {
         &mut self,
         scope: &mut Scope,
         ty: &TypeSyntax,
-        arms: &[(Expr, String, Expr)],
+        arms: &[SelectArmSyntax],
     ) -> Result<TypedValue, String> {
         if !self.can_suspend() || self.state_guard.is_some() {
             return Err(error("await select requires suspendable callable"));
@@ -162,25 +228,56 @@ impl Checker<'_> {
         let ty = self.declarations.resolve_type(self.signature.unit, ty)?;
         let (line, result, option) = self.cli_line_type();
         let mut streams = Vec::new();
-        for (stream, _, _) in arms {
-            streams.push(self.cli_stream(scope, stream)?);
+        let mut payloads = Vec::new();
+        let mut mixed = false;
+        for arm in arms {
+            let endpoint = self.expression(scope, &arm.endpoint)?;
+            let (kind, payload) = if arm.future {
+                match endpoint.ty {
+                    Ty::TaskReady(id) => (3, self.declarations.future_types.borrow()[id]),
+                    _ => return Err(error("select await requires owned task result receipt")),
+                }
+            } else {
+                match endpoint.ty {
+                    Ty::LineStream | Ty::TextTail => (1, line),
+                    Ty::Channel(id) => (2, self.declarations.channel_types.borrow()[id]),
+                    _ => return Err(error("select read requires stream or channel")),
+                }
+            };
+            if kind != 1 {
+                mixed = true;
+            }
+            if let Some(annotation) = &arm.annotation
+                && self
+                    .declarations
+                    .resolve_type(self.signature.unit, annotation)?
+                    != payload
+            {
+                return Err(error("select arm payload annotation mismatch"));
+            }
+            streams.push((kind, endpoint.value));
+            payloads.push(payload);
         }
         let mut selected = Vec::new();
         let mut moved = scope.clone();
         self.temporary_loans.clear();
         self.temporary_exclusive.clear();
-        for (_, name, arm) in arms {
+        for (arm, payload) in arms.iter().zip(payloads) {
             let mut arm_scope = scope.clone();
             let local = self.bind(
                 &mut arm_scope,
-                name.clone(),
-                line,
-                Access::Own,
+                arm.binding.clone(),
+                payload,
+                if payload.owner() {
+                    Access::Own
+                } else {
+                    Access::Copy
+                },
                 BindingFlavor::Read,
                 None,
             )?;
             let value = self
-                .expression_expected(&mut arm_scope, arm, Some(ty))?
+                .expression_expected(&mut arm_scope, &arm.arm, Some(ty))?
                 .expect(ty, ty.owner())?;
             selected.push((local, value));
             Self::merge_moves(&mut moved, &arm_scope);
@@ -190,7 +287,16 @@ impl Checker<'_> {
         Self::merge_moves(scope, &moved);
         self.uses_cli = true;
         self.uses_text = true;
-        let value = Value::CliStaticSelect(result, option, streams, selected);
+        let value = if mixed {
+            Value::CliMixedSelect(streams, selected, result, option)
+        } else {
+            Value::CliStaticSelect(
+                result,
+                option,
+                streams.into_iter().map(|(_, v)| v).collect(),
+                selected,
+            )
+        };
         Ok(if ty.owner() {
             TypedValue::owned(ty, value)
         } else {

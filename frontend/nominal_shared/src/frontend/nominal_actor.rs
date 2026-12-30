@@ -13,13 +13,120 @@ pub struct ActorValueShape {
     pub bool_mask: u64,
     pub kind: u32,
 }
-pub struct GenericActorSignature {
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+pub struct ActorValueNode {
+    pub kind: u32,
+    pub schema: i64,
+    pub child_begin: u64,
+    pub child_count: u64,
+    pub writable_fields: u64,
+}
+#[derive(Clone, Eq, PartialEq, Ord, PartialOrd)]
+pub struct ActorValueLayout {
+    pub nodes: Vec<ActorValueNode>,
+    pub edges: Vec<u64>,
+    pub root: u64,
+}
+pub struct ActorProtocol {
     pub message: usize,
     pub reply: Ty,
-    pub payload_shape: ActorValueShape,
-    pub reply_shape: ActorValueShape,
+    pub payload_layout: ActorValueLayout,
+    pub reply_layout: ActorValueLayout,
+}
+pub struct GenericActorSignature {
+    pub message: Ty,
+    pub reply: Ty,
+    pub payload_shape: Option<ActorValueShape>,
+    pub reply_shape: Option<ActorValueShape>,
+    pub protocols: Vec<ActorProtocol>,
+    pub init_types: Vec<Ty>,
+    pub init_layouts: Vec<ActorValueLayout>,
+    pub v2: bool,
 }
 impl Declarations {
+    pub(super) fn union_members(&self, ty: Ty) -> Vec<Ty> {
+        if let Ty::Union(index) = ty {
+            self.union_types.borrow()[index].clone()
+        } else {
+            vec![ty]
+        }
+    }
+    pub(super) fn channel_type(&self, payload: Ty) -> Ty {
+        let mut types = self.channel_types.borrow_mut();
+        if let Some(id) = types.iter().position(|ty| *ty == payload) {
+            return Ty::Channel(id);
+        }
+        let id = types.len();
+        types.push(payload);
+        Ty::Channel(id)
+    }
+    pub(super) fn actor_value_layout(&self, ty: Ty) -> Result<ActorValueLayout, String> {
+        fn visit(
+            d: &Declarations,
+            ty: Ty,
+            stack: &mut Vec<Ty>,
+            layout: &mut ActorValueLayout,
+        ) -> Result<u64, String> {
+            if stack.contains(&ty) || stack.len() > 32 || layout.nodes.len() >= 512 {
+                return Err(error("recursive or excessive Sendable value shape"));
+            }
+            stack.push(ty);
+            let (kind, schema, children, writable_fields) = match ty {
+                Ty::Int => (1, 0, vec![], 0),
+                Ty::Bool => (2, 0, vec![], 0),
+                Ty::Text => (3, 0, vec![], 0),
+                Ty::Void => (5, 0, vec![], 0),
+                Ty::Class(id) => {
+                    let fields = &d.classes[id].fields;
+                    let writable = fields.iter().enumerate().fold(0u64, |mask, (i, f)| {
+                        if f.mutable { mask | 1 << i } else { mask }
+                    });
+                    (
+                        4,
+                        id as i64 + 1,
+                        fields.iter().map(|f| f.ty).collect(),
+                        writable,
+                    )
+                }
+                Ty::Option(id) => (
+                    6,
+                    Declarations::sum_schema(ty).unwrap(),
+                    vec![d.option_types.borrow()[id]],
+                    0,
+                ),
+                Ty::Result(id) => {
+                    let (ok, err) = d.result_types.borrow()[id];
+                    (7, Declarations::sum_schema(ty).unwrap(), vec![ok, err], 0)
+                }
+                Ty::Array(id) => (8, 0, vec![d.array_element(id)], 0),
+                _ => return Err(error("non-Sendable actor/task transfer shape")),
+            };
+            let mut edges = Vec::new();
+            for child in children {
+                edges.push(visit(d, child, stack, layout)?);
+            }
+            let child_begin = layout.edges.len() as u64;
+            let child_count = edges.len() as u64;
+            layout.edges.extend(edges);
+            let index = layout.nodes.len() as u64;
+            layout.nodes.push(ActorValueNode {
+                kind,
+                schema,
+                child_begin,
+                child_count,
+                writable_fields,
+            });
+            stack.pop();
+            Ok(index)
+        }
+        let mut layout = ActorValueLayout {
+            nodes: vec![],
+            edges: vec![],
+            root: 0,
+        };
+        layout.root = visit(self, ty, &mut vec![], &mut layout)?;
+        Ok(layout)
+    }
     pub(super) fn actor_index(&self, unit: usize, ty: &TypeSyntax) -> Result<usize, String> {
         if !ty.args.is_empty() {
             return Err(error("generic actor name"));
@@ -85,6 +192,161 @@ impl Declarations {
     }
 }
 impl Checker<'_> {
+    fn state_option_schema(&self, ty: Ty) -> Result<i64, String> {
+        if let Ty::Option(id) = ty {
+            if self.declarations.option_types.borrow()[id] != Ty::SqliteConnection {
+                return Err(error(
+                    "actor state Option payload requires explicit persistent capability layout",
+                ));
+            }
+            Ok(Declarations::sum_schema(ty).unwrap())
+        } else {
+            Ok(0)
+        }
+    }
+    pub(super) fn generic_state_read(
+        &mut self,
+        index: usize,
+        ty: Ty,
+        mutable: bool,
+    ) -> Result<TypedValue, String> {
+        if self.state_taken.contains(&index) {
+            return Err(error("state read after take"));
+        }
+        let schema = self.state_option_schema(ty)?;
+        let root = MAX_LOCALS + index;
+        let op = CliOp::ActorStateGet(index, schema, false);
+        let mut value = self.cli_value(ty, op, vec![]);
+        if ty.owner() {
+            value.access = Access::Read;
+            value.root = Some(root);
+            value.place = Some(root);
+            value.writable = mutable && self.state_guard.as_ref().is_some_and(|(_, write)| *write);
+            self.temporary_loans.insert(root);
+        }
+        Ok(value)
+    }
+    pub(super) fn generic_state_take(
+        &mut self,
+        index: usize,
+        ty: Ty,
+        mutable: bool,
+    ) -> Result<TypedValue, String> {
+        if !self.signature.actor.is_some_and(|id| {
+            self.declarations.actors[id]
+                .generic
+                .as_ref()
+                .is_some_and(|g| g.v2)
+        }) || !mutable
+            || !ty.owner()
+            || !self.state_guard.as_ref().is_some_and(|(_, write)| *write)
+            || self.temporary_loans.contains(&(MAX_LOCALS + index))
+            || !self.state_taken.insert(index)
+        {
+            return Err(error("state take requires exclusive owned field"));
+        }
+        let schema = self.state_option_schema(ty)?;
+        Ok(self.cli_value(ty, CliOp::ActorStateGet(index, schema, true), vec![]))
+    }
+    pub(super) fn generic_state_set(
+        &mut self,
+        index: usize,
+        ty: Ty,
+        value: Value,
+    ) -> Result<TypedValue, String> {
+        let schema = self.state_option_schema(ty)?;
+        self.state_taken.remove(&index);
+        Ok(self.cli_value(Ty::Void, CliOp::ActorStateSet(index, schema), vec![value]))
+    }
+    pub(super) fn lower_actor_match(
+        &mut self,
+        scope: &mut Scope,
+        target: &Expr,
+        arms: &[(TypeSyntax, String, Vec<Stmt>)],
+    ) -> Result<(Vec<Instruction>, bool), String> {
+        let actor = self
+            .signature
+            .actor
+            .ok_or_else(|| error("actor protocol match outside receive"))?;
+        let contract = self.declarations.actors[actor]
+            .generic
+            .as_ref()
+            .ok_or_else(|| error("actor protocol match contract"))?;
+        let receiver = self.expression(scope, target)?;
+        if receiver.ty != contract.message || !matches!(receiver.ty, Ty::Union(_)) {
+            return Err(error("protocol match requires typed union mail"));
+        }
+        if arms.len() != contract.protocols.len() {
+            return Err(error("nonexhaustive actor message match"));
+        }
+        let local = self.bind(
+            scope,
+            format!("$mail_match{}", self.locals),
+            receiver.ty,
+            Access::Copy,
+            BindingFlavor::Read,
+            None,
+        )?;
+        let mut code = vec![Instruction::Let(local, receiver.value)];
+        let mut chain = vec![Instruction::Panic(Value::Text(
+            "invalid actor protocol".into(),
+        ))];
+        let mut seen = HashSet::new();
+        let mut all_return = true;
+        let mut continuing_reply = false;
+        let before = self.claimed_http;
+        let mut moved = scope.clone();
+        for (ty, name, body) in arms.iter().rev() {
+            let Ty::Class(class) = self.declarations.resolve_type(self.signature.unit, ty)? else {
+                return Err(error("nominal protocol match arm"));
+            };
+            let ordinal = contract
+                .protocols
+                .iter()
+                .position(|p| p.message == class)
+                .ok_or_else(|| error("unknown actor message arm"))?;
+            if !seen.insert(ordinal) {
+                return Err(error("duplicate actor message arm"));
+            }
+            self.reply_protocol = Some(ordinal);
+            self.claimed_http = before;
+            let mut arm_scope = scope.clone();
+            let index = self.bind(
+                &mut arm_scope,
+                name.clone(),
+                Ty::Class(class),
+                Access::Read,
+                BindingFlavor::Read,
+                None,
+            )?;
+            let mut selected = vec![Instruction::Let(
+                index,
+                Value::Field((MAIL_SCHEMA - 1) as usize, 1, Box::new(Value::Local(local))),
+            )];
+            let (body, returned) = self.statements(&mut arm_scope, body)?;
+            selected.extend(body);
+            all_return &= returned;
+            if !returned {
+                Self::merge_moves(&mut moved, &arm_scope);
+                continuing_reply |= self.claimed_http;
+            }
+            let tag = Value::Field((MAIL_SCHEMA - 1) as usize, 2, Box::new(Value::Local(local)));
+            chain = vec![Instruction::If(
+                Value::Binary(
+                    Binary::Eq,
+                    Box::new(tag),
+                    Box::new(Value::Int(ordinal as i64)),
+                ),
+                selected,
+                chain,
+            )];
+        }
+        self.reply_protocol = None;
+        self.claimed_http = continuing_reply;
+        Self::merge_moves(scope, &moved);
+        code.extend(chain);
+        Ok((code, all_return))
+    }
     pub(super) fn generic_spawn(
         &mut self,
         scope: &mut Scope,
@@ -92,13 +354,29 @@ impl Checker<'_> {
         args: &[Expr],
     ) -> Result<TypedValue, String> {
         let id = self.declarations.actor_index(self.signature.unit, actor)?;
-        if self.declarations.actors[id].generic.is_none() || !args.is_empty() {
-            return Err(error(
-                "native generic spawn requires verified stateless descriptor",
-            ));
+        let contract = self.declarations.actors[id]
+            .generic
+            .as_ref()
+            .ok_or_else(|| error("generic actor spawn contract"))?;
+        if args.len() != contract.init_types.len() {
+            return Err(error("actor init arity"));
         }
-        let _ = scope;
-        Ok(self.cli_value(Ty::SpawnFuture(id), CliOp::ActorSpawn(id), vec![]))
+        let mut operands = Vec::new();
+        for (arg, ty) in args.iter().zip(&contract.init_types) {
+            operands.push(
+                self.expression_expected(scope, arg, Some(*ty))?
+                    .expect(*ty, ty.owner())?,
+            );
+        }
+        Ok(self.cli_value(
+            Ty::SpawnFuture(id),
+            if contract.v2 {
+                CliOp::ActorSpawnV2(id)
+            } else {
+                CliOp::ActorSpawn(id)
+            },
+            operands,
+        ))
     }
     pub(super) fn generic_stop(
         &mut self,
@@ -119,6 +397,33 @@ impl Checker<'_> {
         args: &[Expr],
     ) -> Result<TypedValue, String> {
         match receiver.ty {
+            Ty::TaskFuture(payload) => {
+                let place = receiver
+                    .place
+                    .ok_or_else(|| error("task control requires local owner"))?;
+                let name_of_owner = scope
+                    .iter()
+                    .find(|(_, b)| b.index == place && b.access == Access::Own)
+                    .map(|(name, _)| name.clone())
+                    .ok_or_else(|| error("task control requires owned handle"))?;
+                if !args.is_empty() {
+                    return Err(error("task control arity"));
+                }
+                match name {
+                    "get_ready" => {
+                        let owner = scope.get_mut(&name_of_owner).unwrap();
+                        if owner.task_result_consumed {
+                            return Err(error("task result already consumed"));
+                        }
+                        owner.task_result_consumed = true;
+                        Ok(TypedValue::owned(Ty::TaskReady(payload), receiver.value))
+                    }
+                    "cancel_task" => {
+                        Ok(self.cli_value(Ty::Void, CliOp::TaskCancel, vec![receiver.value]))
+                    }
+                    _ => Err(error("unknown task control method")),
+                }
+            }
             Ty::ActorRef(actor) => {
                 let contract = self.declarations.actors[actor]
                     .generic
@@ -129,19 +434,34 @@ impl Checker<'_> {
                         let [message] = args else {
                             return Err(error("actor request arity"));
                         };
-                        let payload_type = Ty::Class(contract.message);
-                        let reply = contract.reply;
-                        let message = self
-                            .expression_expected(scope, message, Some(payload_type))?
-                            .expect(payload_type, true)?;
+                        let message = self.expression(scope, message)?;
+                        let Ty::Class(class) = message.ty else {
+                            return Err(error("actor request requires nominal owner"));
+                        };
+                        let (ordinal, protocol) = contract
+                            .protocols
+                            .iter()
+                            .enumerate()
+                            .find(|(_, p)| p.message == class)
+                            .ok_or_else(|| error("message outside actor receives contract"))?;
+                        let reply = protocol.reply;
+                        let message = message.expect(Ty::Class(class), true)?;
                         let Ty::Result(result) =
                             self.declarations.result_type(reply, Ty::RequestError)
                         else {
                             unreachable!()
                         };
                         Ok(self.cli_value(
-                            Ty::RequestFuture(result),
-                            CliOp::ActorRequest,
+                            if contract.v2 {
+                                Ty::RequestFutureV2(result)
+                            } else {
+                                Ty::RequestFuture(result)
+                            },
+                            if contract.v2 {
+                                CliOp::ActorRequestV2(ordinal)
+                            } else {
+                                CliOp::ActorRequest
+                            },
                             vec![receiver.value, message],
                         ))
                     }
@@ -156,7 +476,7 @@ impl Checker<'_> {
                     )),
                 }
             }
-            Ty::GenericMail(class) if name == "respond_with" => {
+            Ty::GenericMail(_) | Ty::UnionMail(_) if name == "respond_with" => {
                 let actor = self
                     .signature
                     .actor
@@ -166,13 +486,17 @@ impl Checker<'_> {
                     .generic
                     .as_ref()
                     .ok_or_else(|| error("generic reply contract"))?;
-                if signature.unary || contract.message != class || self.claimed_http {
+                if signature.unary || self.claimed_http {
                     return Err(error("duplicate or wrong-mode explicit reply"));
                 }
                 let [reply] = args else {
                     return Err(error("respond_with arity"));
                 };
-                let expected = contract.reply;
+                let ordinal = self
+                    .reply_protocol
+                    .or_else(|| (contract.protocols.len() == 1).then_some(0))
+                    .ok_or_else(|| error("union mail reply requires narrowed protocol"))?;
+                let expected = contract.protocols[ordinal].reply;
                 let reply = self
                     .expression_expected(scope, reply, Some(expected))?
                     .expect(expected, expected.owner())?;
@@ -181,7 +505,11 @@ impl Checker<'_> {
                 let mail = Value::Field((MAIL_SCHEMA - 1) as usize, 0, Box::new(receiver.value));
                 Ok(self.cli_value(
                     result,
-                    CliOp::ActorStageReply(Declarations::sum_schema(result).unwrap()),
+                    if contract.v2 {
+                        CliOp::ActorStageReplyV2(Declarations::sum_schema(result).unwrap())
+                    } else {
+                        CliOp::ActorStageReply(Declarations::sum_schema(result).unwrap())
+                    },
                     vec![mail, reply],
                 ))
             }
@@ -198,7 +526,8 @@ impl Checker<'_> {
             return Err(error("task admission requires suspendable owner scope"));
         }
         let result = self.declarations.resolve_type(self.signature.unit, ty)?;
-        let shape = self.declarations.actor_value_shape(result)?;
+        let shape = self.declarations.actor_value_shape(result).ok();
+        let layout = self.declarations.actor_value_layout(result)?;
         let signature = Signature {
             name: "$task".into(),
             unit: self.signature.unit,
@@ -216,7 +545,10 @@ impl Checker<'_> {
             .iter()
             .filter(|(_, binding)| {
                 !binding.moved
-                    && matches!(binding.ty, Ty::Int | Ty::Bool | Ty::Text | Ty::ActorRef(_))
+                    && matches!(
+                        binding.ty,
+                        Ty::Int | Ty::Bool | Ty::Text | Ty::ActorRef(_) | Ty::Channel(_)
+                    )
             })
             .map(|(name, binding)| {
                 let mut binding = binding.clone();
@@ -246,6 +578,8 @@ impl Checker<'_> {
             uses_array_set: false,
             serve_callbacks: HashSet::new(),
             claimed_http: false,
+            reply_protocol: None,
+            state_taken: HashSet::new(),
             state_guard: None,
             actor_member_stack: vec![],
             member_effects: None,
@@ -275,11 +609,14 @@ impl Checker<'_> {
             .collect::<Vec<_>>();
         let mut actor_mask = 0u64;
         let mut text_mask = 0u64;
+        let mut channel_mask = 0u64;
         for (bit, (index, ty)) in captures.iter().enumerate() {
             if matches!(ty, Ty::ActorRef(_)) {
                 actor_mask |= 1 << bit;
             } else if *ty == Ty::Text {
                 text_mask |= 1 << bit;
+            } else if matches!(ty, Ty::Channel(_)) {
+                channel_mask |= 1 << bit;
             }
             if self.capture_limit.is_some_and(|limit| *index < limit) {
                 self.external_reads.insert(*index);
@@ -305,35 +642,78 @@ impl Checker<'_> {
             local_types: inner.local_types,
             body: instructions,
         };
-        self.tasks.push(TaskSignature { function, captures });
+        let v2 = shape.is_none()
+            || channel_mask != 0
+            || self
+                .declarations
+                .actors
+                .iter()
+                .any(|actor| actor.generic.as_ref().is_some_and(|g| g.v2));
+        self.tasks.push(TaskSignature {
+            function,
+            captures,
+            layout: v2.then(|| layout.clone()),
+        });
         let Ty::Future(payload) = self.declarations.future_type(result) else {
             unreachable!()
         };
         Ok(TypedValue::owned(
             Ty::TaskFuture(payload),
-            Value::TaskSpawn(
-                index,
-                shape,
-                actor_mask,
-                text_mask,
-                indexes.into_iter().map(Value::Local).collect(),
-            ),
+            if v2 {
+                Value::TaskSpawnV2(
+                    index,
+                    layout,
+                    actor_mask,
+                    text_mask,
+                    channel_mask,
+                    indexes.into_iter().map(Value::Local).collect(),
+                )
+            } else {
+                Value::TaskSpawn(
+                    index,
+                    shape.unwrap(),
+                    actor_mask,
+                    text_mask,
+                    indexes.into_iter().map(Value::Local).collect(),
+                )
+            },
         ))
     }
     pub(super) fn generic_await(&mut self, value: TypedValue) -> Result<TypedValue, String> {
         if value.access != Access::Own {
             return Err(error("await requires owned actor future"));
         }
+        if let Ty::CallFuture(index) = value.ty {
+            let ty = self.declarations.future_types.borrow()[index];
+            let value = Value::Await(ty, Box::new(value.value));
+            return Ok(if ty.owner() {
+                TypedValue::owned(ty, value)
+            } else {
+                TypedValue::plain(ty, value)
+            });
+        }
         let (ty, op) = match value.ty {
             Ty::SpawnFuture(actor) => {
-                return Ok(TypedValue::plain(Ty::ActorRef(actor), value.value));
+                if self.declarations.actors[actor]
+                    .generic
+                    .as_ref()
+                    .is_some_and(|g| g.v2)
+                {
+                    (Ty::ActorRef(actor), CliOp::ActorAwaitSpawn)
+                } else {
+                    return Ok(TypedValue::plain(Ty::ActorRef(actor), value.value));
+                }
             }
             Ty::RequestFuture(result) => (
                 Ty::Result(result),
                 CliOp::ActorAwaitRequest(Declarations::sum_schema(Ty::Result(result)).unwrap()),
             ),
+            Ty::RequestFutureV2(result) => (
+                Ty::Result(result),
+                CliOp::ActorAwaitRequestV2(Declarations::sum_schema(Ty::Result(result)).unwrap()),
+            ),
             Ty::DoneFuture => (Ty::Void, CliOp::ActorAwaitDone),
-            Ty::TaskFuture(payload) => (
+            Ty::TaskFuture(payload) | Ty::TaskReady(payload) => (
                 self.declarations.future_types.borrow()[payload],
                 CliOp::TaskAwait,
             ),
