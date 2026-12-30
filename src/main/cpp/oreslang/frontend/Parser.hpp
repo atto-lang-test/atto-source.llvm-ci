@@ -33,6 +33,7 @@ struct NativeSumType {
     // Result<_, Error>: the error slot holds a sanitized trap message and is
     // minted only by `trap` (spec ch. 7); source cannot construct or read it.
     bool trap_error = false;
+    std::string value_class{}; // exact nominal success payload; no implicit i64 coercion
 };
 
 struct GenericTypeArgument {
@@ -101,6 +102,7 @@ struct Expression {
     std::vector<GenericTypeArgument> type_arguments;
     bool type_arguments_present = false;
     mutable std::string sum_type;
+    mutable std::string nominal_sum_payload; // resolver-verified affine success class
     // Records a compiler-produced caller-side trap; never collapse this to
     // an ordinary Some constructor without independently proving its operand.
     bool trap_origin = false;

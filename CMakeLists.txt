@@ -3839,6 +3839,10 @@ if(BUILD_TESTING)
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_owned_array_elements.py"
                 --compiler "$<TARGET_FILE:oreslang-llvmc>" --clang "${ORE_CLANG}" ${native_method_extra})
         set_tests_properties(native_source_owned_array_elements_${mode} PROPERTIES TIMEOUT 180)
+        add_test(NAME native_source_owned_nominal_sum_${mode}
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_owned_nominal_sum_source.py"
+                --compiler "$<TARGET_FILE:oreslang-llvmc>" --clang "${ORE_CLANG}" ${native_method_extra})
+        set_tests_properties(native_source_owned_nominal_sum_${mode} PROPERTIES TIMEOUT 180)
     endforeach()
 
     # Real .atto compiler -> LLVM IR -> native OS process, plus negative
@@ -10510,6 +10514,18 @@ if(BUILD_TESTING)
     target_link_libraries(oreslang-native-record-region-test PRIVATE Threads::Threads)
     add_test(NAME native_record_region_generation_quota_cleanup COMMAND oreslang-native-record-region-test)
     set_tests_properties(native_record_region_generation_quota_cleanup PROPERTIES TIMEOUT 30)
+
+    add_executable(oreslang-native-owned-nominal-sum-test
+        tests/native_owned_nominal_sum_test.c
+        src/main/cpp/oreslang/runtime/NativeOwnedNominalSum.c
+        src/main/cpp/oreslang/runtime/NativeRecordRegion.c
+        src/main/cpp/oreslang/runtime/NativeIntArrayRegion.c)
+    target_include_directories(oreslang-native-owned-nominal-sum-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_features(oreslang-native-owned-nominal-sum-test PRIVATE c_std_11)
+    target_compile_options(oreslang-native-owned-nominal-sum-test PRIVATE
+        $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+    add_test(NAME native_owned_nominal_sum_forests COMMAND oreslang-native-owned-nominal-sum-test)
+    set_tests_properties(native_owned_nominal_sum_forests PROPERTIES TIMEOUT 30)
 
     # Execute the source-level negative mutations as a separate native HOST
     # evidence class. Never treat this as guest compiler/actor parity.

@@ -176,7 +176,12 @@ public:
                 fail(unit, "native imported actor declarations require typed module actor placement lowering");
             for (const auto& forwarder : unit.program.http_response_forwarders)
                 binding_name(unit, forwarder.name);
-            for (const auto& type : unit.program.sum_types) {
+            for (const auto& source_type : unit.program.sum_types) {
+                auto type = source_type;
+                if (!type.value_class.empty()) {
+                    type.value_class = class_type(unit, type.value_class);
+                    type.name = native_sum_name(type.kind, type.value_type, type.error_type, type.trap_error, type.value_class);
+                }
                 try { merge_native_sum_descriptor(linked.sum_types, type); }
                 catch (const std::runtime_error& error) { fail(unit, error.what()); }
             }
@@ -195,6 +200,7 @@ public:
                 for (auto& field : cls.fields) {
                     if (!field.class_name.empty()) field.class_name = class_type(unit, field.class_name);
                     if (!field.shared_class.empty()) field.shared_class = class_type(unit, field.shared_class);
+                    if (!field.sum_type.empty()) field.sum_type = sum_type(unit, field.sum_type);
                     if (!field.array_record_class.empty()) field.array_record_class = class_type(unit, field.array_record_class);
                     expression(unit, field.initializer_expression.get());
                 }
@@ -697,11 +703,19 @@ private:
             fail(unit, "private imported constructor is not accessible");
         return target.prefix + member->first;
     }
+    std::string sum_type(const Unit& unit, const std::string& name) {
+        const auto found = std::find_if(unit.program.sum_types.begin(), unit.program.sum_types.end(),
+            [&](const NativeSumType& type) { return type.name == name; });
+        if (found == unit.program.sum_types.end() || found->value_class.empty()) return name;
+        return native_sum_name(found->kind, found->value_type, found->error_type, found->trap_error,
+            class_type(unit, found->value_class));
+    }
     void local(const Unit& unit, LocalBinding& binding,
                const std::unordered_set<std::string>& lexical_names) {
         binding_name(unit, binding.name);
         if (!binding.class_name.empty()) binding.class_name = class_type(unit, binding.class_name, binding.new_class);
         if (!binding.shared_class.empty()) binding.shared_class = class_type(unit, binding.shared_class);
+        if (!binding.sum_type.empty()) binding.sum_type = sum_type(unit, binding.sum_type);
         if (!binding.array_record_class.empty()) binding.array_record_class = class_type(unit, binding.array_record_class);
         expression(unit, binding.initializer.get(), lexical_names);
         for (auto& arg : binding.constructor_arguments) expression(unit, arg.get(), lexical_names);
@@ -731,6 +745,7 @@ private:
         std::unordered_set<std::string> lexical_names;
         for (const auto& parameter : fn.parameters) lexical_names.insert(parameter.name);
         if (!fn.return_class.empty()) fn.return_class = class_type(unit, fn.return_class);
+        if (!fn.return_sum.empty()) fn.return_sum = sum_type(unit, fn.return_sum);
         if (!fn.method_owner.empty()) {
             for (const auto& cls : unit.program.classes)
                 if (cls.name == fn.method_owner)
@@ -741,6 +756,7 @@ private:
             binding_name(unit, parameter.name);
             if (!parameter.class_name.empty()) parameter.class_name = class_type(unit, parameter.class_name);
             if (!parameter.shared_class.empty()) parameter.shared_class = class_type(unit, parameter.shared_class);
+            if (!parameter.sum_type.empty()) parameter.sum_type = sum_type(unit, parameter.sum_type);
         }
         for (auto& binding : fn.locals) {
             local(unit, binding, lexical_names);

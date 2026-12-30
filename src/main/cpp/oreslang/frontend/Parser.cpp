@@ -7618,6 +7618,13 @@ private:
                 } else require("int");
                 require(">"); require("("); require(")");
                 binding.int_array = binding.owner_mutable = true;
+            } else if (token_.text == "val" &&
+                    (peek_next().text == "Option" || peek_next().text == "Result")) {
+                advance();
+                binding.sum_type = type_identifier();
+                if (!is_sum_name(binding.sum_type)) fail("expected tagged sum local type");
+                binding.name = identifier();
+                require("="); binding.initializer = expression();
             } else if ((token_.text == "val" || token_.text == "const") &&
                     peek_next().text == "Shared") {
                 advance();
@@ -13914,13 +13921,21 @@ private:
     void reject_unlowered_result_type() {
         if (token_.text != "Result") return;
         Lexer look = lexer_;
-        const auto open = look.next(), value = look.next(), comma = look.next(),
-                   error = look.next(), close = look.next();
+        const auto open = look.next(), value = look.next();
+        auto comma = look.next();
+        if (comma.text == "." && module_names_.count(std::string(value.text))) {
+            if (look.next().kind != Kind::Identifier)
+                fail("expected qualified nominal sum payload");
+            comma = look.next();
+        }
+        const auto error = look.next(), close = look.next();
         const auto scalar = [](std::string_view t) {
             return t == "int" || t == "bool" || t == "String" || t == "string";
         };
+        const bool nominal = value.kind == Kind::Identifier && !reserved(value.text) && value.text != "void";
         if (open.text == "<" && comma.text == "," && close.text == ">" &&
-                scalar(value.text) && (scalar(error.text) || error.text == "Error"))
+                ((scalar(value.text) && (scalar(error.text) || error.text == "Error")) ||
+                 (nominal && scalar(error.text))))
             return;
         require("Result");
         require("<");
@@ -13991,7 +14006,18 @@ private:
             if (type.kind == NativeSumType::Kind::Result &&
                     token_.text == "void")
                 fail("native Result<void,E> requires tagged zero-payload and nominal error lowering");
-            type.value_type = payload(); name += "<" + std::string(scalar_name(type.value_type));
+            if (token_.text == "int" || token_.text == "bool" ||
+                    token_.text == "String" || token_.text == "string") {
+                type.value_type = payload();
+                name += "<" + std::string(scalar_name(type.value_type));
+            } else {
+                type.value_class = identifier();
+                if (module_names_.count(type.value_class) && accept("."))
+                    type.value_class += "." + identifier();
+                if (token_.text == "<")
+                    fail("native sum class/compound payload requires ownership and lifetime lowering");
+                name += "<" + type.value_class;
+            }
             if (type.kind == NativeSumType::Kind::Result) {
                 require(",");
                 if (accept("Error")) {
@@ -17285,6 +17311,7 @@ void resolve_and_validate_program(Program& program) {
     }
     resolve_native_methods(program);
     resolve_native_sums(program);
+    resolve_native_methods(program);
     resolve_future_pipeline_contracts(program);
     Parser::validate_complete(program);
     validate_i64_ownership(program);

@@ -3,6 +3,7 @@
 #include "oreslang/types/NativeOwnershipJoin.hpp"
 #include "oreslang/types/PointerIntOwnership.hpp"
 #include "oreslang/types/NativeClassLayout.hpp"
+#include "oreslang/types/NativeSumTypes.hpp"
 #include "oreslang/frontend/CallableSelector.hpp"
 #include "oreslang/types/OwnershipCfg.hpp"
 
@@ -40,6 +41,44 @@ LocalOwnership& local(const Expression& expr, Locals& locals) {
 
 void check_value(const Expression& expr, Locals& locals, const Functions& functions);
 void check_pure_guard(const Expression& expr, Locals& locals, const Functions& functions);
+
+void consume_nominal_owner(const Expression& value, Locals& locals) {
+    if (value.kind != Expression::Kind::Variable)
+        reject(value, "nominal ownership transfer requires a named owner");
+    auto& owner = local(value, locals);
+    if ((owner.class_name.empty() && !owner.int_array && !owner.nominal_sum_owner) ||
+            owner.mode != Mode::Value || owner.moved || owner.exclusive_loan || owner.shared_loans ||
+            !owner.moved_fields.empty())
+        reject(value, "nominal transfer requires a live unique complete owner");
+    owner.moved = true;
+}
+
+void check_nominal_payload(const Expression& value, Locals& locals, const Functions& functions) {
+    if (value.kind == Expression::Kind::RecordConstruct) {
+        for (const auto& argument : value.arguments) {
+            if (argument->kind == Expression::Kind::RecordConstruct) {
+                check_nominal_payload(*argument, locals, functions);
+            } else if (argument->kind == Expression::Kind::ArrayConstruct) {
+                continue; // exact owning constructor field independently checked
+            } else if (argument->kind == Expression::Kind::Take && argument->left &&
+                    argument->left->kind == Expression::Kind::Variable) {
+                auto& owner = local(*argument->left, locals);
+                if (!owner.class_name.empty() || owner.int_array || owner.nominal_sum_owner)
+                    consume_nominal_owner(*argument->left, locals);
+                else check_value(*argument, locals, functions);
+            } else {
+                check_value(*argument, locals, functions);
+            }
+        }
+    } else if (value.kind == Expression::Kind::Take && value.left &&
+            value.left->kind == Expression::Kind::Variable) {
+        consume_nominal_owner(*value.left, locals);
+    } else if (value.kind == Expression::Kind::Call || value.kind == Expression::Kind::SumAccess) {
+        check_value(value, locals, functions);
+    } else {
+        reject(value, "nominal sum requires a fresh success payload or explicit take!");
+    }
+}
 
 LocalOwnership& checked_field(const std::string& receiver, const std::string& field,
                                std::size_t offset, Locals& locals) {
@@ -374,6 +413,8 @@ void check_value(const Expression& expr, Locals& locals, const Functions& functi
                 reject(expr, "ownership violation: native Array<int> is non-Copy and cannot escape");
             if (!source.class_name.empty())
                 reject(expr, "ownership violation: class is non-Copy; use an explicit borrow");
+            if (source.nominal_sum_owner)
+                reject(expr, "ownership violation: nominal sum owner requires a query, unwrap or explicit take!");
             return;
         }
         case Expression::Kind::Field: {
@@ -432,6 +473,11 @@ void check_value(const Expression& expr, Locals& locals, const Functions& functi
             check_value(*expr.left, locals, functions);
             return;
         case Expression::Kind::Take: {
+            if (expr.left && expr.left->kind == Expression::Kind::Variable &&
+                    local(*expr.left, locals).nominal_sum_owner) {
+                consume_nominal_owner(*expr.left, locals);
+                return;
+            }
             if (expr.left && expr.left->native_box_read)
                 reject(expr, "ATTO_BOX_MAIN_V1_REJECT: taking Box<int>.get() is not a Box move");
             // The bounded class subset has only trivially destructible i64
@@ -548,7 +594,28 @@ void check_value(const Expression& expr, Locals& locals, const Functions& functi
         case Expression::Kind::ArrayConstruct:
             reject(expr, "native fresh Array<T> requires an ownership-aware constructor destination");
         case Expression::Kind::SumConstruct:
+            if (!expr.nominal_sum_payload.empty() && (expr.name == "Some" || expr.name == "Ok")) {
+                if (expr.arguments.size() != 1)
+                    reject(expr, "nominal success payload requires one owner");
+                check_nominal_payload(*expr.arguments.front(), locals, functions);
+                return;
+            }
+            for (const auto& arg : expr.arguments) check_value(*arg, locals, functions);
+            return;
         case Expression::Kind::SumAccess:
+            if (!expr.nominal_sum_payload.empty() && expr.left &&
+                    expr.left->kind == Expression::Kind::Variable) {
+                auto& owner = local(*expr.left, locals);
+                if (!owner.nominal_sum_owner || owner.moved || owner.exclusive_loan)
+                    reject(expr, "nominal sum operation requires live owned tagged value");
+                const bool query = expr.name == "is_some" || expr.name == "is_none" ||
+                    expr.name == "is_ok" || expr.name == "is_err";
+                if (!query) consume_nominal_owner(*expr.left, locals);
+            } else if (expr.left) {
+                check_value(*expr.left, locals, functions);
+            }
+            for (const auto& arg : expr.arguments) check_value(*arg, locals, functions);
+            return;
         case Expression::Kind::RecordConstruct:
             if (expr.left) check_value(*expr.left, locals, functions);
             for (const auto& arg : expr.arguments) check_value(*arg, locals, functions);
@@ -859,6 +926,8 @@ void validate_i64_ownership(Program& program) {
             // Parameter bindings are val slots even for exclusive loans.
             // Referent capability does not grant identifier reassignment.
             entry.class_name = param.class_name;
+            if (!param.sum_type.empty() && !native_sum(program, param.sum_type).value_class.empty())
+                throw std::runtime_error("nominal sum parameter requires explicit borrowed or consuming ABI");
             if (!param.class_name.empty()) {
                 entry.mutable_paths = layouts.mutable_paths(param.class_name);
                 entry.subobjects = layouts.at(param.class_name).subobjects;
@@ -965,6 +1034,10 @@ void validate_i64_ownership(Program& program) {
             entry.mutable_owner = binding.owner_mutable;
             entry.assignable = binding.assignable;
             entry.class_name = binding.class_name;
+            entry.nominal_sum_owner = !binding.sum_type.empty() &&
+                !native_sum(program, binding.sum_type).value_class.empty();
+            if (entry.nominal_sum_owner && (binding.assignable || !binding.initializer))
+                throw std::runtime_error("nominal sum owner requires a fixed binding and checked initializer");
             if (binding.native_box_i64) {
                 if (!binding.heap_owned || binding.assignable || binding.owner_mutable ||
                         binding.new_class || binding.move_class || binding.int_array ||
@@ -1043,9 +1116,11 @@ void validate_i64_ownership(Program& program) {
                 }
                 if (!class_arrays.at(binding.class_name).empty() && !binding.owner_mutable)
                     throw std::runtime_error("owning class result requires val or let mut owner");
-                entry.record_view = !owning;
-                entry.mode = owning ? Mode::Value : Mode::Borrow;
-                entry.mutable_owner = owning && binding.owner_mutable;
+                const bool consumed_sum = binding.initializer->kind == Expression::Kind::SumAccess &&
+                    !binding.initializer->nominal_sum_payload.empty();
+                entry.record_view = !owning && !consumed_sum;
+                entry.mode = owning || consumed_sum ? Mode::Value : Mode::Borrow;
+                entry.mutable_owner = (owning || consumed_sum) && binding.owner_mutable;
                 entry.mutable_paths = layouts.mutable_paths(binding.class_name);
                 entry.subobjects = layouts.at(binding.class_name).subobjects;
                 entry.class_fields = class_fields.at(binding.class_name);
@@ -1328,7 +1403,8 @@ void validate_i64_ownership(Program& program) {
             if (stmt.kind == Statement::Kind::Return) {
                 Locals taken = state;
                 if (stmt.expression) {
-                    if (!function.return_class.empty()) {
+                    if (!function.return_class.empty() || (!function.return_sum.empty() &&
+                            !native_sum(program, function.return_sum).value_class.empty())) {
                         // Transfer only on the terminal edge. The untaken
                         // sibling must retain all of its original owners.
                         check_return(*stmt.expression, taken);

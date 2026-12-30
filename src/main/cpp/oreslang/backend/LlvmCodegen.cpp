@@ -117,6 +117,8 @@ struct RegionMoveLowering {
     const std::unordered_map<std::string, llvm::Value*>* iterator_item_tags = nullptr;
     bool ordered_owner_status = false;
     std::function<llvm::Value*(const Expression&, llvm::Value*, llvm::Value*)> add_owned_element;
+    std::function<llvm::Value*(const Expression&, const NativeSumType&)> pack_nominal_sum;
+    const std::unordered_map<std::string, const NativeSumType*>* nominal_sum_owners = nullptr;
 };
 
 llvm::Value* receiver_array_region(const Expression& receiver, const RegionMoveLowering* moves) {
@@ -298,6 +300,11 @@ llvm::Value* lower(const Expression& expr,
                     {llvm::ConstantInt::get(i64, moves->record_schemas->at(expr.sum_type)),
                      llvm::ConstantInt::get(i64, 3), fields}, "trap.result");
             }
+            if (!type.value_class.empty() && (expr.name == "Some" || expr.name == "Ok")) {
+                if (!moves->pack_nominal_sum)
+                    throw std::runtime_error("nominal sum success construction lacks owned payload lowering");
+                return moves->pack_nominal_sum(*expr.arguments.front(), type);
+            }
             const bool option = type.kind == NativeSumType::Kind::Option;
             const std::size_t count = option ? 2 : 3;
             const bool error = expr.name == "Err";
@@ -315,6 +322,60 @@ llvm::Value* lower(const Expression& expr,
         case Expression::Kind::SumAccess: {
             const auto& type = native_sum(*moves->sum_program, expr.sum_type);
             auto* handle = lower(*expr.left, builder, i64, storage, field_storage, functions, moves);
+            if (!type.value_class.empty() && (expr.name == "unwrap" || expr.name == "expect")) {
+                if (!moves || !moves->layouts || !moves->record_classes)
+                    throw std::runtime_error("nominal unwrap lacks typed result ownership");
+                const auto& cls = *moves->record_classes->at(type.value_class);
+                const bool owning = moves->layouts->requires_owned_result(cls.name);
+                const bool owns_arrays = moves->layouts->at(cls.name).owns_arrays;
+                if (owning && !moves->result_destination)
+                    throw std::runtime_error("nominal owning unwrap requires explicit destination");
+                auto* module = builder.GetInsertBlock()->getModule();
+                auto* pointer = native_pointer_type(builder.getContext(), builder.getInt8Ty());
+                auto* destination = owning ? moves->result_destination
+                    : entry_alloca(builder, i64, llvm::ConstantInt::get(i64, cls.fields.size()), "nominal.unwrap.fields");
+                llvm::Value* region = owns_arrays ? moves->result_region
+                    : llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(pointer));
+                if (!region) throw std::runtime_error("nominal unwrap has no destination array region");
+                auto* indices = entry_alloca(builder, i64, llvm::ConstantInt::get(i64, cls.fields.size()), "nominal.unwrap.children");
+                std::size_t count = 0;
+                for (std::size_t k = 0; k < cls.fields.size(); ++k)
+                    if (cls.fields[k].int_array)
+                        builder.CreateStore(llvm::ConstantInt::get(i64, k), builder.CreateGEP(i64, indices,
+                            llvm::ConstantInt::get(i64, count++)));
+                auto take = module->getOrInsertFunction("ores_owned_sum_take",
+                    llvm::FunctionType::get(builder.getInt32Ty(),
+                        {i64,i64,i64,i64,i64,i64,pointer,pointer,i64,pointer}, false));
+                auto* schema = llvm::ConstantInt::get(i64, moves->record_schemas->at(cls.name));
+                const bool option = type.kind == NativeSumType::Kind::Option;
+                auto* status = builder.CreateCall(take, {handle, llvm::ConstantInt::get(i64, moves->record_schemas->at(type.name)),
+                    llvm::ConstantInt::get(i64, option ? 2 : 3), llvm::ConstantInt::get(i64, option ? 1 : 0), schema,
+                    llvm::ConstantInt::get(i64, cls.fields.size()), region, destination,
+                    llvm::ConstantInt::get(i64, count), indices}, "nominal.unwrap.status");
+                auto* function = builder.GetInsertBlock()->getParent();
+                auto* ok = llvm::BasicBlock::Create(builder.getContext(), "nominal.unwrap.taken", function);
+                auto* denied = llvm::BasicBlock::Create(builder.getContext(), "nominal.unwrap.denied", function);
+                builder.CreateCondBr(builder.CreateICmpEQ(status, builder.getInt32(0)), ok, denied);
+                builder.SetInsertPoint(denied);
+                if (moves->resource_failure && moves->array_failure_status) {
+                    auto* resource = llvm::BasicBlock::Create(builder.getContext(), "nominal.unwrap.resource.failure", function);
+                    auto* invalid = llvm::BasicBlock::Create(builder.getContext(), "nominal.unwrap.invalid", function);
+                    builder.CreateCondBr(builder.CreateICmpULE(status, builder.getInt32(2)), resource, invalid);
+                    builder.SetInsertPoint(resource);
+                    builder.CreateStore(status, moves->array_failure_status);
+                    builder.CreateBr(moves->resource_failure);
+                    builder.SetInsertPoint(invalid);
+                }
+                auto panic = module->getOrInsertFunction("abort", llvm::FunctionType::get(builder.getVoidTy(), false));
+                builder.CreateCall(panic);
+                builder.CreateUnreachable();
+                builder.SetInsertPoint(ok);
+                if (expr.left->kind == Expression::Kind::Variable)
+                    builder.CreateStore(llvm::ConstantInt::get(i64, 0), storage.at(expr.left->name));
+                if (owning) return llvm::ConstantInt::get(i64, 0);
+                return builder.CreateCall(moves->record_new,
+                    {schema, llvm::ConstantInt::get(i64, cls.fields.size()), destination}, "nominal.unwrap.record");
+            }
             const bool expect = expr.name == "expect";
             llvm::Value* fallback = expr.arguments.empty() || expect ? nullptr : lower(*expr.arguments[0], builder, i64, storage, field_storage, functions, moves);
             const auto schema = moves->record_schemas->at(expr.sum_type);
@@ -322,7 +383,15 @@ llvm::Value* lower(const Expression& expr,
             const bool option = type.kind == NativeSumType::Kind::Option;
             if (expr.name == "is_some" || expr.name == "is_none" || expr.name == "is_ok" || expr.name == "is_err") {
                 const auto selected = expr.name == "is_some" || expr.name == "is_err" ? 1 : 0;
-                return builder.CreateZExt(builder.CreateICmpEQ(tag, llvm::ConstantInt::get(i64, selected)), i64);
+                auto* value = builder.CreateZExt(builder.CreateICmpEQ(tag, llvm::ConstantInt::get(i64, selected)), i64);
+                if (!type.value_class.empty() && expr.left->kind != Expression::Kind::Variable) {
+                    auto* module = builder.GetInsertBlock()->getModule();
+                    auto drop = module->getOrInsertFunction("ores_owned_sum_drop",
+                        llvm::FunctionType::get(builder.getInt32Ty(), {i64,i64,i64,i64}, false));
+                    builder.CreateCall(drop, {handle, llvm::ConstantInt::get(i64, schema),
+                        llvm::ConstantInt::get(i64, option ? 2 : 3), llvm::ConstantInt::get(i64, option ? 1 : 0)});
+                }
+                return value;
             }
             const auto selected = option ? 1 : 0;
             auto* function = builder.GetInsertBlock()->getParent();
@@ -749,6 +818,14 @@ llvm::Value* lower(const Expression& expr,
         case Expression::Kind::Share:
             return lower(*expr.left, builder, i64, storage, field_storage, functions, moves);
         case Expression::Kind::Take: {
+            if (moves && moves->nominal_sum_owners && expr.left &&
+                    expr.left->kind == Expression::Kind::Variable &&
+                    moves->nominal_sum_owners->count(expr.left->name)) {
+                auto* slot = storage.at(expr.left->name);
+                auto* value = builder.CreateLoad(i64, slot, "nominal.sum.moved");
+                builder.CreateStore(llvm::ConstantInt::get(i64, 0), slot);
+                return value;
+            }
             // Native owned-int transfer reads the scalar before destroying
             // the old heap allocation. It then disables the exit-time drop.
             // Field takes of trivially destructible i64 stay simple loads.
@@ -2937,6 +3014,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             bool int_array = false;
             std::vector<std::string> owned_array_fields;
             bool actor_region_object = false;
+            const NativeSumType* nominal_sum = nullptr;
         };
         std::vector<LocalSlot> lexical_slots;
         std::unordered_map<std::string, llvm::Value*> owned_live_flags;
@@ -2994,7 +3072,8 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             for (const auto& arg : expression->arguments) count_fresh_arrays(arg.get());
         };
         for (const auto& local : fn.locals)
-            if (local.initializer && local.initializer->owned_array_element)
+            if (local.initializer && (local.initializer->owned_array_element ||
+                    (local.initializer->kind == Expression::Kind::SumConstruct && !local.initializer->nominal_sum_payload.empty())))
                 count_fresh_arrays(local.initializer.get());
         count_fresh_arrays(fn.result.get());
         for (const auto& guard : fn.early_returns) count_fresh_arrays(guard.result.get());
@@ -3215,7 +3294,180 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         region_moves.frozen_scalar_dispatch = &frozen_i64_dispatch;
         region_moves.frozen_scalar_callees = &frozen_scalar_callees;
         region_moves.frozen_scalar_symbols = &frozen_scalar_symbols;
+        using ConstructorValues = std::unordered_map<std::string, llvm::Value*>;
+        using ConstructorOwners = std::unordered_map<std::string, std::string>;
+        const ConstructorValues no_fields;
+        auto owner_place = [&](const std::string& key) {
+            return storage.count(key) ? require_native_entry(storage, key, "owning return local storage")
+                : require_native_entry(field_storage, key, "owning return projected storage");
+        };
+        std::function<void(const Expression&, const ClassDecl&, ConstructorValues&, ConstructorOwners&)> collect_constructor;
+        collect_constructor = [&](const Expression& construct, const ClassDecl& flattened,
+                                    ConstructorValues& values, ConstructorOwners& owners) {
+            for (std::size_t i = 0; i < construct.arguments.size(); ++i) {
+                const auto* original = constructor_field(layouts.source(flattened.name), i);
+                const auto& argument = *construct.arguments[i];
+                const auto& child = argument.kind == Expression::Kind::Take ? *argument.left : argument;
+                if (original && !original->class_name.empty()) {
+                    const auto& nested = *record_classes.at(original->class_name);
+                    ConstructorValues nested_values;
+                    ConstructorOwners nested_owners;
+                    if (child.kind == Expression::Kind::RecordConstruct)
+                        collect_constructor(child, nested, nested_values, nested_owners);
+                    for (const auto& leaf : nested.fields) {
+                        const auto key = field_key(original->name, leaf.name);
+                        llvm::Value* value = nullptr;
+                        if (child.kind == Expression::Kind::RecordConstruct) {
+                            if (leaf.int_array) {
+                                const auto& owner = require_native_entry(nested_owners, leaf.name,
+                                    "inline nested constructor array owner");
+                                value = builder.CreateLoad(i64, owner_place(owner));
+                                owners.emplace(key, owner);
+                            } else {
+                                value = lower(*leaf.initializer_expression, builder, i64, nested_values,
+                                    no_fields, declarations, &region_moves);
+                            }
+                        } else {
+                            const auto source = field_key(child.name, leaf.name);
+                            value = builder.CreateLoad(i64, field_storage.at(source));
+                            if (leaf.int_array) owners.emplace(key, source);
+                        }
+                        auto* slot = builder.CreateAlloca(i64, nullptr, "nested.return.argument");
+                        builder.CreateStore(value, slot);
+                        values.emplace(key, slot);
+                    }
+                    continue;
+                }
+                llvm::Value* value = nullptr;
+                if (original && original->int_array && child.kind == Expression::Kind::ArrayConstruct) {
+                    const auto owner = "$inline.array." + std::to_string(next_array_shadow);
+                    value = new_checked_array(owner);
+                    storage.emplace(owner, array_failure_places.at(owner));
+                    owners.emplace(original->name, owner);
+                } else {
+                    if (original && original->int_array) owners.emplace(original->name, child.name);
+                    value = lower(argument, builder, i64, storage, field_storage, declarations, &region_moves);
+                }
+                auto* address = builder.CreateAlloca(i64, nullptr, "owning.return.argument");
+                builder.CreateStore(value, address);
+                values.emplace(flattened.constructor_parameters.at(i), address);
+            }
+        };
 
+        std::unordered_map<std::string, const NativeSumType*> nominal_sum_owners;
+        region_moves.nominal_sum_owners = &nominal_sum_owners;
+        region_moves.pack_nominal_sum = [&](const Expression& input, const NativeSumType& sum) -> llvm::Value* {
+            const auto& cls = *record_classes.at(sum.value_class);
+            const Expression& payload = input.kind == Expression::Kind::Take ? *input.left : input;
+            auto* values = entry_alloca(builder, i64, llvm::ConstantInt::get(i64, cls.fields.size()), "nominal.sum.payload");
+            auto* indices = entry_alloca(builder, i64, llvm::ConstantInt::get(i64, cls.fields.size()), "nominal.sum.indices");
+            auto* source_places = entry_alloca(builder, loan_ptr, llvm::ConstantInt::get(i64, cls.fields.size()), "nominal.sum.sources");
+            auto* dest_places = entry_alloca(builder, loan_ptr, llvm::ConstantInt::get(i64, cls.fields.size()), "nominal.sum.destinations");
+            ConstructorValues parameters;
+            ConstructorOwners sources;
+            if (payload.kind == Expression::Kind::RecordConstruct)
+                collect_constructor(payload, cls, parameters, sources);
+            else if (payload.kind != Expression::Kind::Variable && payload.kind != Expression::Kind::Call &&
+                    payload.kind != Expression::Kind::SumAccess)
+                throw std::runtime_error("nominal sum payload lacks owning constructor or factory");
+            const bool direct_call = payload.kind == Expression::Kind::Call || payload.kind == Expression::Kind::SumAccess;
+            const std::size_t count = std::count_if(cls.fields.begin(), cls.fields.end(),
+                [](const ClassField& field) { return field.int_array; });
+            llvm::Value* dedicated_region = llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(native_ptr));
+            auto fail_with = [&](llvm::Value* status) {
+                if (array_failure && array_failure_status) {
+                    builder.CreateStore(status, array_failure_status);
+                    builder.CreateBr(array_failure);
+                } else {
+                    auto panic = module.getOrInsertFunction("abort", llvm::FunctionType::get(builder.getVoidTy(), false));
+                    builder.CreateCall(panic); builder.CreateUnreachable();
+                }
+            };
+            std::vector<llvm::Value*> cleanup_shadows;
+            std::size_t index = 0;
+            for (std::size_t k = 0; k < cls.fields.size(); ++k) {
+                const auto& field = cls.fields[k];
+                auto* address = builder.CreateGEP(i64, values, llvm::ConstantInt::get(i64, k));
+                if (field.int_array) {
+                    builder.CreateStore(llvm::ConstantInt::get(i64, 0), address);
+                    builder.CreateStore(llvm::ConstantInt::get(i64, k),
+                        builder.CreateGEP(i64, indices, llvm::ConstantInt::get(i64, index)));
+                    if (!direct_call) {
+                        const auto key = payload.kind == Expression::Kind::Variable
+                            ? field_key(payload.name, field.name) : sources.at(field.name);
+                        builder.CreateStore(owner_place(key), builder.CreateGEP(loan_ptr, source_places,
+                            llvm::ConstantInt::get(i64, index)));
+                        builder.CreateStore(address, builder.CreateGEP(loan_ptr, dest_places,
+                            llvm::ConstantInt::get(i64, index)));
+                        cleanup_shadows.push_back(array_failure_places.at(key));
+                    }
+                    ++index;
+                } else if (!direct_call) {
+                    auto* value = payload.kind == Expression::Kind::Variable
+                        ? builder.CreateLoad(i64, field_storage.at(field_key(payload.name, field.name)))
+                        : lower(*field.initializer_expression, builder, i64, parameters, no_fields, declarations, &region_moves);
+                    builder.CreateStore(value, address);
+                }
+            }
+            if (count) {
+                auto* out = entry_alloca(builder, native_ptr, nullptr, "nominal.sum.region.out");
+                auto* status = builder.CreateCall(arrayOpen, {out}, "nominal.sum.open.status");
+                auto* ok = llvm::BasicBlock::Create(context, "nominal.sum.region.open", function);
+                auto* denied = llvm::BasicBlock::Create(context, "nominal.sum.region.denied", function);
+                builder.CreateCondBr(builder.CreateICmpEQ(status, builder.getInt32(0)), ok, denied);
+                builder.SetInsertPoint(denied); fail_with(status);
+                builder.SetInsertPoint(ok); dedicated_region = builder.CreateLoad(native_ptr, out);
+            }
+            if (direct_call) {
+                if (layouts.requires_owned_result(cls.name)) {
+                    RegionMoveLowering payload_moves = region_moves;
+                    payload_moves.result_destination = values;
+                    payload_moves.result_region = dedicated_region;
+                    payload_moves.ordered_owner_status = false;
+                    auto* status = lower(payload, builder, i64, storage, field_storage, declarations, &payload_moves);
+                    auto* ok = llvm::BasicBlock::Create(context, "nominal.sum.payload.ready", function);
+                    auto* denied = llvm::BasicBlock::Create(context, "nominal.sum.payload.denied", function);
+                    builder.CreateCondBr(builder.CreateICmpEQ(status, llvm::ConstantInt::get(i64, 0)), ok, denied);
+                    builder.SetInsertPoint(denied);
+                    if (count) builder.CreateCall(arrayClose, {dedicated_region});
+                    fail_with(builder.CreateTrunc(status, builder.getInt32Ty()));
+                    builder.SetInsertPoint(ok);
+                } else {
+                    auto* record = lower(payload, builder, i64, storage, field_storage, declarations, &region_moves);
+                    for (std::size_t k = 0; k < cls.fields.size(); ++k) {
+                        auto* value = builder.CreateCall(record_get,
+                            {record, llvm::ConstantInt::get(i64, record_schemas.at(cls.name)), llvm::ConstantInt::get(i64, k)});
+                        builder.CreateStore(value, builder.CreateGEP(i64, values, llvm::ConstantInt::get(i64, k)));
+                    }
+                }
+            } else if (count) {
+                if (!array_region) throw std::runtime_error("nominal sum payload source has no lexical region");
+                auto* status = builder.CreateCall(arrayTransferMany, {array_region, dedicated_region,
+                    llvm::ConstantInt::get(i64, count), dest_places, source_places}, "nominal.sum.transfer.status");
+                auto* ok = llvm::BasicBlock::Create(context, "nominal.sum.transferred", function);
+                auto* denied = llvm::BasicBlock::Create(context, "nominal.sum.transfer.denied", function);
+                builder.CreateCondBr(builder.CreateICmpEQ(status, builder.getInt32(0)), ok, denied);
+                builder.SetInsertPoint(denied);
+                builder.CreateCall(arrayClose, {dedicated_region});
+                fail_with(status);
+                builder.SetInsertPoint(ok);
+                for (auto* shadow : cleanup_shadows) builder.CreateStore(llvm::ConstantInt::get(i64, 0), shadow);
+            }
+            const bool option = sum.kind == NativeSumType::Kind::Option;
+            auto pack = module.getOrInsertFunction("ores_owned_sum_pack",
+                llvm::FunctionType::get(i64,{i64,i64,i64,i64,i64,native_ptr,native_ptr,i64,native_ptr},false));
+            auto* handle = builder.CreateCall(pack, {
+                llvm::ConstantInt::get(i64, record_schemas.at(sum.name)), llvm::ConstantInt::get(i64, option ? 2 : 3),
+                llvm::ConstantInt::get(i64, option ? 1 : 0), llvm::ConstantInt::get(i64, record_schemas.at(cls.name)),
+                llvm::ConstantInt::get(i64, cls.fields.size()), values, dedicated_region,
+                llvm::ConstantInt::get(i64, count), indices}, "nominal.sum.owner");
+            auto* ok = llvm::BasicBlock::Create(context, "nominal.sum.packed", function);
+            auto* denied = llvm::BasicBlock::Create(context, "nominal.sum.pack.denied", function);
+            builder.CreateCondBr(builder.CreateICmpNE(handle, llvm::ConstantInt::get(i64, 0)), ok, denied);
+            builder.SetInsertPoint(denied); fail_with(builder.getInt32(2));
+            builder.SetInsertPoint(ok);
+            return handle;
+        };
         std::unordered_map<std::string, llvm::Value*> source_task_handles;
         for (const auto& task : fn.source_tasks) {
             if (!has_source_tasks || !task.result)
@@ -3560,7 +3812,13 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 builder.CreateStore(initial, slot);
             }
             storage.emplace(binding.name, slot);
-            lexical_slots.push_back({binding.name, slot, binding.heap_owned, 8});
+            const auto* sum = binding.sum_type.empty() ? nullptr : &native_sum(source, binding.sum_type);
+            if (sum && !sum->value_class.empty()) {
+                nominal_sum_owners.emplace(binding.name, sum);
+                lexical_slots.push_back({binding.name, slot, binding.heap_owned, 8, false, {}, false, sum});
+            } else {
+                lexical_slots.push_back({binding.name, slot, binding.heap_owned, 8});
+            }
         }
         std::vector<const Statement*> deferred_effects;
         auto lower_effect = [&](const Statement& effect) {
@@ -3727,69 +3985,11 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 throw std::runtime_error("unsupported native conditional arm");
             }
         };
-        using ConstructorValues = std::unordered_map<std::string, llvm::Value*>;
-        using ConstructorOwners = std::unordered_map<std::string, std::string>;
-        const ConstructorValues no_fields;
-        auto owner_place = [&](const std::string& key) {
-            return storage.count(key) ? require_native_entry(storage, key, "owning return local storage")
-                : require_native_entry(field_storage, key, "owning return projected storage");
-        };
-        std::function<void(const Expression&, const ClassDecl&, ConstructorValues&, ConstructorOwners&)> collect_constructor;
-        collect_constructor = [&](const Expression& construct, const ClassDecl& flattened,
-                                    ConstructorValues& values, ConstructorOwners& owners) {
-            for (std::size_t i = 0; i < construct.arguments.size(); ++i) {
-                const auto* original = constructor_field(layouts.source(flattened.name), i);
-                const auto& argument = *construct.arguments[i];
-                const auto& child = argument.kind == Expression::Kind::Take ? *argument.left : argument;
-                if (original && !original->class_name.empty()) {
-                    const auto& nested = *record_classes.at(original->class_name);
-                    ConstructorValues nested_values;
-                    ConstructorOwners nested_owners;
-                    if (child.kind == Expression::Kind::RecordConstruct)
-                        collect_constructor(child, nested, nested_values, nested_owners);
-                    for (const auto& leaf : nested.fields) {
-                        const auto key = field_key(original->name, leaf.name);
-                        llvm::Value* value = nullptr;
-                        if (child.kind == Expression::Kind::RecordConstruct) {
-                            if (leaf.int_array) {
-                                const auto& owner = require_native_entry(nested_owners, leaf.name,
-                                    "inline nested constructor array owner");
-                                value = builder.CreateLoad(i64, owner_place(owner));
-                                owners.emplace(key, owner);
-                            } else {
-                                value = lower(*leaf.initializer_expression, builder, i64, nested_values,
-                                    no_fields, declarations, &region_moves);
-                            }
-                        } else {
-                            const auto source = field_key(child.name, leaf.name);
-                            value = builder.CreateLoad(i64, field_storage.at(source));
-                            if (leaf.int_array) owners.emplace(key, source);
-                        }
-                        auto* slot = builder.CreateAlloca(i64, nullptr, "nested.return.argument");
-                        builder.CreateStore(value, slot);
-                        values.emplace(key, slot);
-                    }
-                    continue;
-                }
-                llvm::Value* value = nullptr;
-                if (original && original->int_array && child.kind == Expression::Kind::ArrayConstruct) {
-                    const auto owner = "$inline.array." + std::to_string(next_array_shadow);
-                    value = new_checked_array(owner);
-                    storage.emplace(owner, array_failure_places.at(owner));
-                    owners.emplace(original->name, owner);
-                } else {
-                    if (original && original->int_array) owners.emplace(original->name, child.name);
-                    value = lower(argument, builder, i64, storage, field_storage, declarations, &region_moves);
-                }
-                auto* address = builder.CreateAlloca(i64, nullptr, "owning.return.argument");
-                builder.CreateStore(value, address);
-                values.emplace(flattened.constructor_parameters.at(i), address);
-            }
-        };
         std::function<llvm::Value*(const Expression&)> lower_return;
         lower_return = [&](const Expression& expr) -> llvm::Value* {
             if (!owning_return) return lower(expr, builder, i64, storage, field_storage, declarations, &region_moves);
-            if (expr.kind == Expression::Kind::Call) {
+            if (expr.kind == Expression::Kind::Call ||
+                    (expr.kind == Expression::Kind::SumAccess && !expr.nominal_sum_payload.empty())) {
                 RegionMoveLowering forwarding = region_moves;
                 forwarding.result_destination = result_destination;
                 forwarding.result_region = result_region;
@@ -4548,7 +4748,21 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             for (auto it = ordered_root_scopes.rbegin(); it != ordered_root_scopes.rend(); ++it)
                 finish_scope(*it);
             for (auto it = lexical_slots.rbegin(); it != lexical_slots.rend(); ++it) {
-                if (it->actor_region_object) {
+                if (it->nominal_sum) {
+                    auto* handle = builder.CreateLoad(i64, it->address, "nominal.sum.drop.handle");
+                    auto* do_drop = llvm::BasicBlock::Create(context, "nominal.sum.drop.live", function);
+                    auto* next = llvm::BasicBlock::Create(context, "nominal.sum.drop.next", function);
+                    builder.CreateCondBr(builder.CreateICmpNE(handle, llvm::ConstantInt::get(i64, 0)), do_drop, next);
+                    builder.SetInsertPoint(do_drop);
+                    auto drop = module.getOrInsertFunction("ores_owned_sum_drop",
+                        llvm::FunctionType::get(builder.getInt32Ty(), {i64,i64,i64,i64}, false));
+                    const bool option = it->nominal_sum->kind == NativeSumType::Kind::Option;
+                    builder.CreateCall(drop, {handle, llvm::ConstantInt::get(i64, record_schemas.at(it->nominal_sum->name)),
+                        llvm::ConstantInt::get(i64, option ? 2 : 3), llvm::ConstantInt::get(i64, option ? 1 : 0)});
+                    builder.CreateStore(llvm::ConstantInt::get(i64, 0), it->address);
+                    builder.CreateBr(next); builder.SetInsertPoint(next);
+                    native_lifetime_end(builder, it->address, it->bytes);
+                } else if (it->actor_region_object) {
                     auto* i32 = llvm::Type::getInt32Ty(context);
                     llvm::Value* offset = builder.CreateLoad(i32, it->address,
                         it->name + ".actor.region.drop.offset");

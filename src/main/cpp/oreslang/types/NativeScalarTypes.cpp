@@ -130,7 +130,11 @@ void validate_native_scalar_types(const Program& program) {
                 const bool option = type.kind == NativeSumType::Kind::Option;
                 if ((option && e.name != "Some" && e.name != "None") || (!option && e.name != "Ok" && e.name != "Err") ||
                         e.arguments.size() != (e.name == "None" ? 0u : 1u)) fail(e.offset, "sum variant/payload arity");
-                if (!e.arguments.empty()) require(expression(*e.arguments[0], locals), scalar(e.name == "Err" ? type.error_type : type.value_type), e.offset, "sum payload type");
+                if (!e.arguments.empty()) {
+                    const Type payload = e.name == "Err" ? scalar(type.error_type) :
+                        type.value_class.empty() ? scalar(type.value_type) : Type{Kind::Class, type.value_class};
+                    require(expression(*e.arguments[0], locals), payload, e.offset, "sum payload type");
+                }
                 return {Kind::Sum, type.name};
             }
             case E::SumAccess: {
@@ -143,7 +147,7 @@ void validate_native_scalar_types(const Program& program) {
                     fail(e.offset, "sum member or payload arity");
                 if (e.name == "expect") require(expression(*e.arguments.at(0), locals), scalar(ScalarType::String), e.offset, "expect message type");
                 if (e.name == "unwrap_or") require(expression(*e.arguments.at(0), locals), scalar(type.value_type), e.offset, "sum fallback type");
-                return query ? scalar(true) : scalar(type.value_type);
+                return query ? scalar(true) : type.value_class.empty() ? scalar(type.value_type) : Type{Kind::Class, type.value_class};
             }
             case E::Integer: return scalar(false);
             case E::Boolean: return scalar(true);
@@ -424,6 +428,8 @@ void validate_native_scalar_types(const Program& program) {
     for (const auto& cls : program.classes) {
         for (const auto& field : cls.fields) {
             if (!field.array_record_class.empty()) (void)nominal_record(field.array_record_class);
+            if (!field.sum_type.empty() && !native_sum(program, field.sum_type).value_class.empty())
+                fail(0, "nominal sum class field requires affine payload field cleanup");
             if (!field.shared_class.empty()) {
                 frozen_shared_payload(field.shared_class, 0);
                 if (!field.final_field || field.mutable_referent)
@@ -461,6 +467,7 @@ void validate_native_scalar_types(const Program& program) {
                 if (owned_result(binding.class_name)) {
                     std::function<bool(const Expression&)> owning_call_tree = [&](const Expression& e) {
                         return e.kind == Expression::Kind::Call ||
+                            (e.kind == Expression::Kind::SumAccess && !e.nominal_sum_payload.empty()) ||
                             (e.kind == Expression::Kind::Conditional && owning_call_tree(*e.when_true) && owning_call_tree(*e.when_false));
                     };
                     if (!binding.initializer || !owning_call_tree(*binding.initializer))
@@ -520,6 +527,8 @@ void validate_native_scalar_types(const Program& program) {
                     statements(item.then_statements, body);
                 } else if (item.kind == Statement::Kind::ScopedLocal) {
                     const auto& binding = *item.branch_local;
+                    if (!binding.sum_type.empty() && !native_sum(program, binding.sum_type).value_class.empty())
+                        fail(binding.offset, "scoped nominal sum requires lexical affine payload cleanup");
                     if (!binding.shared_class.empty()) {
                         frozen_shared_payload(binding.shared_class, binding.offset);
                         if (binding.assignable || binding.owner_mutable)

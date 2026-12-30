@@ -21,6 +21,7 @@ struct LocalOwnership {
     bool heap_owned = false; // Experimental region slots cannot transfer ownership yet.
     bool native_box_i64 = false; // non-Copy Box<int> with compiler-validated .get
     bool int_array = false; // Non-copy lexical array; no borrows or escapes.
+    bool nominal_sum_owner = false; // affine success-payload resource, even when absent
     bool record_view = false; // readonly materialized value, not an incoming loan
     bool mutable_owner = false; // lexical let mut or exclusive borrowed parameter
     bool assignable = false; // lexical slot replacement, not referent mutation
@@ -57,6 +58,7 @@ inline bool same_affine_state(const Locals& left, const Locals& right) {
             a.heap_owned != b.heap_owned ||
             a.native_box_i64 != b.native_box_i64 ||
             a.int_array != b.int_array ||
+            a.nominal_sum_owner != b.nominal_sum_owner ||
             a.record_view != b.record_view ||
             a.mutable_owner != b.mutable_owner ||
             a.assignable != b.assignable ||

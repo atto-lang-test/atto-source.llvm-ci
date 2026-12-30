@@ -100,6 +100,9 @@ void resolve_native_methods(Program& program) {
         for (const auto& parameter : fn.parameters) shadowed.insert(parameter.name);
         std::function<std::string(const Expression&)> nominal = [&](const Expression& expr) -> std::string {
             if (expr.kind == Expression::Kind::Variable) return owners.count(expr.name) ? owners.at(expr.name) : std::string{};
+            if (expr.kind == Expression::Kind::SumAccess && !expr.nominal_sum_payload.empty() &&
+                    expr.name == "unwrap")
+                return expr.nominal_sum_payload;
             if (expr.kind == Expression::Kind::ArrayCall && expr.indexed_projection && expr.left) {
                 const auto& array = *expr.left;
                 if (array.kind == Expression::Kind::Variable && arrays.count(array.name))
