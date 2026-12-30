@@ -451,6 +451,21 @@ impl Checker<'_> {
                 values,
             ));
         }
+        // The request-actor provider authenticates the root continuation.
+        // A pipeline stage has a separate authenticated task-capable ABI
+        // above. Do not accept a request spawn that could outlive or execute
+        // outside its supported source-root admission authority.
+        if selection == SupervisorSelection::Workers
+            && (self.signature.name != "main"
+                || self.signature.unit + 1 != self.declarations.units.len()
+                || self.signature.owner.is_some()
+                || !self.signature.public
+                || !self.signature.params.is_empty())
+        {
+            return Err(error(
+                "E_SUPERVISOR_SELECTION: request actor worker admission requires the source root main",
+            ));
+        }
         if capacity.is_some() {
             return Err(error(
                 "mailbox resource policy not supported on request actor profile",

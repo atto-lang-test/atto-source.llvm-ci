@@ -6960,6 +6960,7 @@ mod library_checks {
             "val child = await spawn AddService() under workers with { supervisor = workers; };",
             "val child = await spawn AddService() with { supervisor = workers; supervisor = workers; };",
             "val workers = 42; val child = await spawn AddService() under workers;",
+            "val pending = task<int> { val child = await spawn AddService() under workers; stop! child; await child.get_done(); return 0; }; return await pending;",
         ] {
             let failure = check(&source(body), &[]).unwrap_err();
             assert!(
@@ -6967,6 +6968,11 @@ mod library_checks {
                 "{body}: {failure}"
             );
         }
+        let helper = format!(
+            "{actor} susp fnc make(): int {{ val child = await spawn AddService() under workers; stop! child; await child.get_done(); return 0; }} pub susp fnc main(): int {{ return await make(); }}"
+        );
+        let failure = check(&helper, &[]).unwrap_err();
+        assert!(failure.contains("E_SUPERVISOR_SELECTION"), "{failure}");
     }
 
     #[test]
