@@ -73,7 +73,7 @@ def main():
                 call = "calc(" + ",".join(map(literal, args)) + ")"
                 body = ("return " + call + ";") if answer is None else (
                     "if " + call + " neq " + literal(answer) +
-                    " then return 1; fi return 0;")
+                    " do return 1; fi return 0;")
                 source = ("fnc calc(int a,int b,int c): int { return " + expression +
                           "; }\npub fnc main(): int { " + body + " }\n")
                 file = root / f"case-{int(expanded)}-{idx}.atto"

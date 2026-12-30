@@ -3,7 +3,7 @@ on:
   push:
     branches: ['test/decl-id-census-20261207','formal/decl-id-wire-framing-20261208']
   pull_request:
-    paths: ['src/incremental_declaration_id.rs','tests/identity_census.rs','tests/identity_census.sh','tests/identity_negative_census.rs','tests/run_identity_negative_census.sh','verification/formal/identity-wire-framing.smt2','verification/formal/run-identity-wire-framing.sh','.github/workflows/identity-census.yml']
+    paths: ['src/incremental_declaration_id.rs','tests/identity_census.rs','tests/identity_census.sh','tests/identity_negative_census.rs','tests/identity_unicode_census.rs','tests/run_identity_negative_census.sh','verification/formal/identity-wire-framing.smt2','verification/formal/run-identity-wire-framing.sh','.github/workflows/identity-census.yml']
 permissions:
   contents: read
 jobs:
@@ -15,17 +15,29 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - name: Verify exact checkout
+      - name: Execute exact shared declaration encoder corpora
         env:
           EXPECTED_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
-          test "$(git write-tree)" = "$(git rev-parse HEAD^{tree})"
           test -z "$(git status --porcelain --untracked-files=all)"
-          git log -1 --format='SOURCE_HEAD_TREE %H %T'
-      - name: Execute real encoder census and negative controls
-        run: rustc --version && bash tests/identity_census.sh && bash tests/run_identity_negative_census.sh
+          rustc --version
+          bash tests/identity_census.sh
+          bash tests/run_identity_negative_census.sh
+          test "$(git hash-object --no-filters tests/identity_unicode_census.rs)" = ea3db64ff21384cae2114f57a00e2a834a44be18
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          for mode in debug release; do
+            flags=()
+            if [[ "$mode" == release ]]; then flags+=(-O); fi
+            rustc --edition=2021 --test "${flags[@]}" tests/identity_unicode_census.rs -o "$work/census"
+            "$work/census" --list | grep -Fx 'every_unicode_scalar_name: test'
+            "$work/census" --nocapture | tee "$work/result"
+            grep -Fx 'DECL_ID_UNICODE accepted=1112031 controls=33 invalid_scalars=2048 widths=[95, 1920, 61440, 1048576]' "$work/result"
+          done
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain --untracked-files=all)"
       - name: Install pinned Ubuntu solver and check wire proof
         run: |
           set -euo pipefail
