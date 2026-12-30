@@ -3,6 +3,9 @@
  * Actor/continuation transfer is intentionally not part of this ABI yet.
  */
 #define _POSIX_C_SOURCE 200809L
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1
+#endif
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE 1
 #endif
@@ -207,6 +210,10 @@ static String lookup(int64_t handle) {
     }
     return r->strings[handle - 1];
 }
+int32_t ores_string_region_is_healthy(void) {
+    return region.active && !atomic_load(&region.failed);
+}
+
 int64_t ores_string_literal(const char *data, int64_t size) {
     if (size < 0 || (size && !data)) { atomic_store(&region.failed, 1); return 0; }
     return publish((String){data, (size_t)size, NULL});
@@ -247,6 +254,32 @@ int64_t ores_string_equal(int64_t left, int64_t right) {
     if (atomic_load(&region.failed)) return 0;
     return a.size == b.size && (!a.size || memcmp(a.data, b.data, a.size) == 0);
 }
+
+int64_t ores_string_starts_with(int64_t text, int64_t prefix) {
+    String haystack = lookup(text), needle = lookup(prefix);
+    if (atomic_load(&region.failed)) return 0;
+    return needle.size <= haystack.size &&
+        (!needle.size || memcmp(haystack.data, needle.data, needle.size) == 0);
+}
+
+/* needle is nonempty. The match and all subsequent offsets refer only to
+ * the original, immutable bytes, so replacements cannot match themselves. */
+static const char *next_match(const char *text, size_t length, String needle) {
+    if (needle.size > length) return NULL;
+#if defined(__linux__) || defined(__APPLE__)
+    return memmem(text, length, needle.data, needle.size);
+#else
+    const size_t last = length - needle.size;
+    size_t from = 0;
+    while (from <= last) {
+        const char *at = memchr(text + from, (unsigned char)needle.data[0], last - from + 1);
+        if (!at || memcmp(at, needle.data, needle.size) == 0) return at;
+        from = (size_t)(at - text) + 1;
+    }
+    return NULL;
+#endif
+}
+
 /* Immutable length-delimited substring predicate, including embedded NUL.
  * No malloc, pointer escape, mutation or implicit zero-terminator semantics.
  * Empty needle matches, mirroring ordinary String contains semantics.
@@ -255,18 +288,7 @@ int64_t ores_string_contains_literal(int64_t haystack, int64_t needle) {
     String text = lookup(haystack), pattern = lookup(needle);
     if (atomic_load(&region.failed)) return 0;
     if (pattern.size == 0) return 1;
-    if (pattern.size > text.size) return 0;
-    size_t start = 0;
-    const size_t last = text.size - pattern.size;
-    while (start <= last) {
-        const char *at = memchr(text.data + start,
-            (unsigned char)pattern.data[0], last - start + 1);
-        if (!at) return 0;
-        const size_t found = (size_t)(at - text.data);
-        if (memcmp(at, pattern.data, pattern.size) == 0) return 1;
-        start = found + 1;
-    }
-    return 0;
+    return next_match(text.data, text.size, pattern) != NULL;
 }
 
 static size_t next_literal(String source, String needle, size_t from) {
