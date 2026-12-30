@@ -328,6 +328,9 @@ void oreslang_source_actor_request_stop_id(OresSourceActorId actor);
  * This consumes the ID's lifetime: all subsequent operations fail closed. */
 void oreslang_source_actor_join_done_id(OresSourceActorId actor);
 void oreslang_source_actor_stop_id(OresSourceActorId actor);
+/* Trusted outer-main ABI for a READY synchronous scalar actor. Fence new
+ * admission, drain accepted DATA on its carrier, then join physical DONE. */
+void oreslang_source_actor_graceful_stop_id(OresSourceActorId actor);
 /* Same root CONTROL Future/continuation lifecycle as the legacy await API,
  * but the callback's argument is the original minted by-value actor ID.
  * No C void* -> i64 conversion occurs anywhere in the checked ABI. */
