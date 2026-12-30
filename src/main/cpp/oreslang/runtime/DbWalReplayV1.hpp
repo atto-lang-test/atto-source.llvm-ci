@@ -76,6 +76,8 @@ public:
                     || (bytes[5] == 2 && value_size != 0))
                 throw std::invalid_argument("WAL invalid replay length");
             const std::size_t frame_size = 26U + key_size + value_size + 4U;
+            if (frame_size > bytes.size())
+                throw std::invalid_argument("WAL replay frame exceeds buffer");
             if (frame_size > remaining) {
                 result.incomplete_tail = true;
                 break;

@@ -40,7 +40,11 @@ for level in 0 2; do
     const x=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));
     if(x.failed!==0 || x.passed!==2 || x.certified_guest_passes!==0)
       process.exit(1);
-    if(x.observations.some(o=>o.status!=="local-executed-observation"))
+    if(!Array.isArray(x.observations) || x.observations.length!==2 ||
+       x.observations.some(o=>o.status!=="local-executed-observation") ||
+       new Set(x.observations.map(o=>o.name)).size!==2 ||
+       !x.observations.some(o=>o.name==="smoke") ||
+       !x.observations.some(o=>o.name==="contract_failure"))
       process.exit(1);
   ' "$receipt"; then
     echo "core-four: O$level compiled guest receipts incomplete" >&2
@@ -50,9 +54,9 @@ for level in 0 2; do
   fi
   printf 'CORE_FOUR_LLVM_LOCAL_GUEST_PASS|head=%s|O%s|fixtures=2|compilation=real|source_model=no\n' "$EXPECTED_HEAD" "$level"
 done
-# The compiler's *own* ownership checker must refuse invalid Atto
-# even if core/cell returns an unrelated "safe" integer-state policy.
-# A rejection must emit zero LLVM IR, not a partial function/module header.
+# Each compiler ownership negative must reach its own checker diagnostic.
+# Do not turn an earlier guest failure into a skipped negative.
+# A generic error that merely names the fixture is NOT proof.
 for name in borrow-use-after-take borrow-escape borrow-conflicting-loans; do
   src="$root/tests/fixtures/core-four-v1/$name.atto"
   [[ -f "$src" ]] || { echo "missing ownership fixture: $name" >&2; exit 65; }
@@ -67,22 +71,16 @@ for name in borrow-use-after-take borrow-escape borrow-conflicting-loans; do
     continue
   fi
   case "$name" in
-    borrow-use-after-take)
-      # A generic error mentioning borrow-use-after-take.atto is NOT proof.
-      grep -Fqi 'use of explicitly moved int' "$negative_log" || {
-        echo "core ownership use-after-move diagnostic missing: $name" >&2; cat "$negative_log" >&2; failed=1; continue;
-      } ;;
-    borrow-escape)
-      # Require the checker-specific return/loan rule, not the fixture name.
-      grep -Fqi 'borrowed reference may only be passed to a borrowed parameter' "$negative_log" || {
-        echo "core ownership borrow-escape diagnostic missing: $name" >&2; cat "$negative_log" >&2; failed=1; continue;
-      } ;;
-    borrow-conflicting-loans)
-      grep -Fqi 'conflicting active native borrow' "$negative_log" || {
-        echo "core ownership shared/mutable conflict diagnostic missing: $name" >&2;
-        cat "$negative_log" >&2; failed=1; continue;
-      } ;;
+    borrow-use-after-take) diagnostic='use of explicitly moved int' ;;
+    borrow-escape) diagnostic='borrowed reference may only be passed to a borrowed parameter' ;;
+    borrow-conflicting-loans) diagnostic='conflicting active native borrow' ;;
   esac
+  cat "$negative_log" >&2
+  if ! grep -Fqi "$diagnostic" "$negative_log"; then
+    echo "core ownership diagnostic missing: $name" >&2
+    failed=1
+    continue
+  fi
   printf 'CORE_FOUR_LLVM_BORROW_COMPILER_NEGATIVE|head=%s|case=%s|IR=NONE\n' "$EXPECTED_HEAD" "$name"
 done
 if [[ "$failed" != 0 ]]; then

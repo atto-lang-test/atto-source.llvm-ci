@@ -6,17 +6,32 @@ use std::process::{Command, Stdio};
 
 mod target_native;
 mod portable_diagnostics_v1;
+mod launcher_check;
+mod closed_module;
 /// Experimental compiler metadata identity, not resolver or cache authority.
 pub mod incremental_declaration_id;
 mod owned_unwind;
 mod effect_check;
 mod native_readonly;
-mod sequence_index_guest;
-// Explicit host-side experimental API; no default CLI activation.
-pub mod incremental_core;
 // Experimental host-only native object cache; not enabled by the CLI.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod incremental_objects;
+mod sequence_index_guest;
+mod regex_guest;
+mod reactive_int;
+use atto_compiler::reactive_plan;
+// Explicit host-side experimental API; no default CLI activation.
+pub mod incremental_core;
+mod sha256;
+mod compiler_cache_key;
+mod compiler_artifact_receipt;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod compiler_artifact_store;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod compiler_cache_key_policy;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod compiler_cache_ledger;
+mod qualified_provider;
 
 use atto_compiler::ast::{BinOp, Type};
 use atto_compiler::check::{self, Import, TExpr, TFunc, TProgram, TStmt, TE};
@@ -25,6 +40,7 @@ fn scalar_type(t: Type) -> Result<&'static str, String> {
     match t {
         Type::Int => Ok("i64"),
         Type::Bool => Ok("i1"),
+        Type::Float => Ok("double"),
         Type::Void => Ok("void"),
         // A generation checked capability, never an address or raw state pointer.
         Type::ActorRef(_) => Ok("i32"),
@@ -76,6 +92,8 @@ struct FunctionEmitter<'a> {
     terminated: bool,
     block_name: String,
     slots: Vec<Type>,
+    // Explicitly scoped hosted scalar FP64; actor/core/cache profiles unchanged.
+    allow_float: bool,
     // Only copied scalar parameters whose slots are never written use incoming SSA.
     direct_params: Vec<bool>,
     stable_symbols: Option<&'a [String]>,
@@ -85,9 +103,12 @@ struct FunctionEmitter<'a> {
 }
 
 impl<'a> FunctionEmitter<'a> {
-    fn new(program: &'a TProgram, func: &'a TFunc) -> Result<Self, String> {
+    fn new(program: &'a TProgram, func: &'a TFunc, allow_float: bool) -> Result<Self, String> {
         let mut slots = func.params.clone();
         slots.extend(func.locals.iter().copied());
+        if !allow_float && (func.ret == Type::Float || slots.contains(&Type::Float)) {
+            return Err("E_UNSUPPORTED_NATIVE_TYPE: float outside hosted scalar profile".into());
+        }
         for t in &slots {
             if scalar_type(*t)? == "void" {
                 return Err("E_UNSUPPORTED_NATIVE_TYPE: void local".into());
@@ -100,7 +121,7 @@ impl<'a> FunctionEmitter<'a> {
         Self::scan_parameter_writes(&func.body, &mut direct_params);
         Ok(Self {
             program, func, out: String::new(), counter: 0,
-            terminated: false, block_name: String::new(), slots, direct_params, stable_symbols: None, direct_callees: Default::default(),
+            terminated: false, block_name: String::new(), slots, allow_float, direct_params, stable_symbols: None, direct_callees: Default::default(),
             loop_targets: Vec::new(),
         })
     }
@@ -196,8 +217,25 @@ impl<'a> FunctionEmitter<'a> {
     }
 
     fn expr(&mut self, expr: &TE) -> Result<String, String> {
+        if expr.ty == Type::Float && !self.allow_float {
+            return Err("E_UNSUPPORTED_NATIVE_TYPE: float outside hosted scalar profile".into());
+        }
         match &expr.e {
             TExpr::I64(n) => Ok(n.to_string()),
+            // Exact binary64 literal encoding, including signed zero and subnormals.
+            TExpr::F64(n) => Ok(format!("0x{:016X}", n.to_bits())),
+            TExpr::FNeg(value) => {
+                let x = self.expr(value)?;
+                let tmp = self.id("v");
+                self.instr(format!("%{tmp} = fneg double {x}"));
+                Ok(format!("%{tmp}"))
+            }
+            TExpr::IntToFloat(value) => {
+                let x = self.expr(value)?;
+                let tmp = self.id("v");
+                self.instr(format!("%{tmp} = sitofp i64 {x} to double"));
+                Ok(format!("%{tmp}"))
+            }
             TExpr::Bool(b) => Ok(if *b { "true" } else { "false" }.to_string()),
             TExpr::Local(slot) => {
                 let idx = *slot as usize;
@@ -229,6 +267,20 @@ impl<'a> FunctionEmitter<'a> {
                 let a = self.expr(lhs)?;
                 let b = self.expr(rhs)?;
                 let ty = scalar_type(lhs.ty)?;
+                if ty == "double" {
+                    // No fast-math or contraction flags: retain IEEE ordered comparisons,
+                    // with unordered not-equal matching the existing Wasm scalar semantics.
+                    let operation = match op {
+                        BinOp::Add => "fadd", BinOp::Sub => "fsub", BinOp::Mul => "fmul",
+                        BinOp::Eq => "fcmp oeq", BinOp::Ne => "fcmp une",
+                        BinOp::Lt => "fcmp olt", BinOp::Le => "fcmp ole",
+                        BinOp::Gt => "fcmp ogt", BinOp::Ge => "fcmp oge",
+                        _ => return Err("E_UNSUPPORTED_NATIVE_FLOAT_OP: only add/sub/mul and comparisons".into()),
+                    };
+                    let tmp = self.id("v");
+                    self.instr(format!("%{tmp} = {operation} double {a}, {b}"));
+                    return Ok(format!("%{tmp}"));
+                }
                 match op {
                     BinOp::Add | BinOp::Sub | BinOp::Mul => {
                         if ty != "i64" {
@@ -626,7 +678,7 @@ impl<'a> FunctionEmitter<'a> {
             if idx < self.func.params.len() {
                 self.instr(format!("store {llty} %arg{idx}, ptr %local{idx}"));
             } else {
-                let zero = if ty == Type::Bool { "false" } else { "0" };
+                let zero = match ty { Type::Bool => "false", Type::Float => "0x0000000000000000", _ => "0" };
                 self.instr(format!("store {llty} {zero}, ptr %local{idx}"));
             }
         }
@@ -863,21 +915,52 @@ fn compile_ir_with_effect_profile(
     source: &str, profile: LibraryProfile,
     effect_profile: Option<effect_check::Profile>,
 ) -> Result<String, String> {
+    compile_hosted_ir(source, profile, effect_profile, false)
+}
+
+fn compile_hosted_ir(
+    source: &str, profile: LibraryProfile,
+    effect_profile: Option<effect_check::Profile>, executable: bool,
+) -> Result<String, String> {
+    if profile == LibraryProfile::Hosted && effect_profile.is_none()
+        && source.len() <= atto_compiler::SOURCE_CAP
+    {
+        if let Some(plan) = atto_compiler::regex_pattern_v1::try_plan(source)
+            .map_err(|e| e.to_string())?
+        {
+            if executable && plan.export() != "main" {
+                return Err("E_ENTRY: regex library export requires --emit-llvm or a zero-argument main".into());
+            }
+            return Ok(regex_guest::emit(&plan));
+        }
+    }
     compile_ir_impl(source, profile, effect_profile, None)
 }
 
 fn compile_ir_impl(
     source: &str, profile: LibraryProfile,
     effect_profile: Option<effect_check::Profile>,
-    mut partitions: Option<&mut Vec<String>>,
+    partitions: Option<&mut Vec<String>>,
 ) -> Result<String, String> {
+    compile_ir_impl_export(source, profile, effect_profile, partitions, None)
+}
+
+fn compile_ir_impl_export(
+    source: &str, profile: LibraryProfile,
+    effect_profile: Option<effect_check::Profile>,
+    mut partitions: Option<&mut Vec<String>>,
+    qualified_export: Option<&str>,
+) -> Result<String, String> {
+    if qualified_export.is_some() && (partitions.is_some() || profile != LibraryProfile::FreestandingCore || effect_profile.is_some()) {
+        return Err("E_QUALIFIED_PROVIDER: closed core export required".into());
+    }
     if partitions.is_some() && (profile != LibraryProfile::FreestandingCore || effect_profile.is_some()) {
         return Err("E_INCREMENTAL_OBJECT: closed core profile required".into());
     }
     if source.len() > atto_compiler::SOURCE_CAP {
         return Err("E_SOURCE_LIMIT: native Atto input exceeds 64 KiB".into());
     }
-    let toks = atto_compiler::lexer::lex(source).map_err(|e|e.to_string())?;
+    let toks = reactive_plan::lex_for_dispatch(source).map_err(|e|e.to_string())?;
     if atto_compiler::directed_pipe::unlowered_pos(&toks).is_some() {
         return Err("E_UNSUPPORTED_CONTINUOUS_PIPE: typed source/sink DATA graph needs native guest transport and PipeHandle".into());
     }
@@ -902,6 +985,14 @@ fn compile_ir_impl(
     if profile == LibraryProfile::FreestandingCore {
         admit_freestanding_tokens(&toks)?;
     }
+    if reactive_plan::uses_signals(&toks) {
+        if profile != LibraryProfile::Hosted || effect_profile.is_some()
+            || partitions.is_some() || qualified_export.is_some()
+            || source.lines().next() == Some("// atto-ownership: borrow-default-v1") {
+            return Err("E_REACTIVE_INT: incompatible compilation profile".into());
+        }
+        return reactive_int::compile(source).map_err(|e| format!("E_REACTIVE_INT: {e}"));
+    }
     // The closed hosted sequence profile must never bypass strict effect or
     // freestanding/partition gates. Other source retains the normal path.
     if profile == LibraryProfile::Hosted && effect_profile.is_none() && partitions.is_none()
@@ -917,16 +1008,26 @@ fn compile_ir_impl(
         if profile != LibraryProfile::Hosted || effect_profile.is_some() || linked_http.is_some() {
             return Err("E_NATIVE_READONLY: incompatible library/effect profile".into());
         }
+        // Parse the original tokens directly; target-link rewrites must not
+        // erase declarations before the closed profile's admission proof.
         // Check original parsed declarations; target-link rewrites must not
         // remove unsupported declarations before whole-profile admission.
-        let program = atto_compiler::parser::Parser::new(toks).parse_program()
+        let program = atto_compiler::parser::Parser::native_readonly(toks).parse_program()
             .map_err(|e| e.to_string())?;
         native_readonly::admit_source(&program)?;
         let candidate = check::check_native_readonly_candidate(&program).map_err(|e| e.to_string())?;
         return native_readonly::emit(&program, &candidate);
     }
-    let mut program = if target_native::requires_target_link(&toks) {
+    let mut program = if closed_module::present(&toks) {
+        if profile != LibraryProfile::Hosted || effect_profile.is_some() || linked_http.is_some() || partitions.is_some() {
+            return Err("E_UNSUPPORTED_NATIVE_MODULE: incompatible profile".into());
+        }
+        closed_module::lower(&toks)?
+    } else if target_native::requires_target_link(&toks) {
         target_native::lower(&toks)?
+    } else if profile == LibraryProfile::FreestandingCore && effect_profile.is_none() {
+        atto_compiler::parser::Parser::parse_freestanding_named_literals(toks)
+            .map_err(|e|e.to_string())?
     } else {
         atto_compiler::parser::Parser::new(toks).parse_program()
             .map_err(|e|e.to_string())?
@@ -1029,7 +1130,8 @@ fn compile_ir_impl(
         }
     }
     for (idx, func) in typed.funcs.iter().enumerate() {
-        let mut emitter = FunctionEmitter::new(&typed, func)?;
+        let allow_float = profile == LibraryProfile::Hosted && effect_profile.is_none() && partitions.is_none() && !native_actor_mode && qualified_export.is_none();
+        let mut emitter = FunctionEmitter::new(&typed, func, allow_float)?;
         if partitions.is_some() { emitter.stable_symbols = Some(&symbols); }
         let (body, direct_callees) = emitter.emit_with_callees(idx)?;
         if let Some(parts) = partitions.as_deref_mut() {
@@ -1060,7 +1162,7 @@ fn compile_ir_impl(
                     TStmt::GlobalSet(*slot, value.clone())).collect(),
             };
             init.body.push(TStmt::Return(None));
-            out.push_str(&FunctionEmitter::new(&typed, &init)?
+            out.push_str(&FunctionEmitter::new(&typed, &init, false)?
                 .emit(typed.funcs.len() + idx)?);
             out.push('\n');
         }
@@ -1103,10 +1205,14 @@ fn compile_ir_impl(
     let entry_symbol = if partitions.is_some() {
         symbols.get(typed.main as usize).cloned().ok_or("E_INCREMENTAL_OBJECT: missing entry symbol")?
     } else { format!("atto_func_{}",typed.main) };
-    let _ = writeln!(out,
-        "define i32 @main() {{\nentry:\n  %answer = call i64 @{entry_symbol}()\n{}  %code = trunc i64 %answer to i32\n  ret i32 %code\n}}\n",
-        finish
-    );
+    if let Some(export) = qualified_export {
+        let _ = writeln!(out, "define i64 @{export}() {{\nentry:\n  %answer = call i64 @{entry_symbol}()\n  ret i64 %answer\n}}\n");
+    } else {
+        let _ = writeln!(out,
+            "define i32 @main() {{\nentry:\n  %answer = call i64 @{entry_symbol}()\n{}  %code = trunc i64 %answer to i32\n  ret i32 %code\n}}\n",
+            finish
+        );
+    }
     if let Some(parts) = partitions {
         let mut wrapper = core_prelude;
         wrapper.push_str(declarations.get(&entry_symbol)
@@ -1235,6 +1341,26 @@ fn cli() -> Result<(), String> {
         return result.map_err(|e| e.to_string());
     }
 
+    // Restricted trusted-host provider export. Explicit IR only, no executable main.
+    if args.first().is_some_and(|v| v == "--emit-qualified-provider-ir-v1") {
+        if let [_, package, version, namespace, symbol, src, flag, out] = args.as_slice() {
+            if flag != "-o" || !src.ends_with(".atto") {
+                return Err("E_QUALIFIED_PROVIDER: expected source.atto -o output.ll".into());
+            }
+            let mut bytes = Vec::new();
+            std::fs::File::open(src).map_err(|e|e.to_string())?
+                .take(4097).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
+            let source = std::str::from_utf8(&bytes).map_err(|_|"E_QUALIFIED_PROVIDER: invalid UTF-8")?;
+            let ir = qualified_provider::compile(source, package, version, namespace, symbol)?;
+            let (stage, mut file) = OutputStage::create(std::path::Path::new(src),std::path::Path::new(out))?;
+            file.write_all(ir.as_bytes()).map_err(|e|e.to_string())?;
+            file.flush().map_err(|e|e.to_string())?;
+            drop(file);
+            return stage.publish();
+        }
+        return Err("E_QUALIFIED_PROVIDER: expected package version namespace symbol source.atto -o output.ll".into());
+    }
+
     // Isolated library ABI: explicit IR only, never an executable main.
     if let [src, flag, out, mode] = args.as_slice() {
         if flag == "-o" && (mode == "--owned-unwind-v1" || mode == "--growing-array-host-backed-v1") {
@@ -1281,7 +1407,7 @@ fn cli() -> Result<(), String> {
         return Err("E_SOURCE: input must have the .atto extension".into());
     }
     let content = std::fs::read_to_string(src).map_err(|e|format!("E_INPUT: {e}"))?;
-    let ir = compile_ir_with_effect_profile(&content, profile, effect_profile)?;
+    let ir = compile_hosted_ir(&content, profile, effect_profile, !emit_only)?;
     let (staged, mut stage_file) = OutputStage::create(
         std::path::Path::new(src), std::path::Path::new(out)
     )?;
@@ -1296,10 +1422,17 @@ fn cli() -> Result<(), String> {
     // path; even compiler failure cannot damage the previous output artifact.
     // No Wasm runtime, guest interpreter, dynamic language VM, or collector.
     let native_actor_mode = ir.contains("define void @atto_actor_init(i32 %kind)");
-    let mut compiler = Command::new("clang");
+    let reactive = ir.lines().any(|line| line == "define i64 @atto_guest(ptr %g) {");
+    let mut compiler = Command::new(if reactive { "clang++" } else { "clang" });
     compiler.args(["-x", "ir", "-O2", "-o"])
         .arg(&staged.temp)
         .arg("-");
+    if reactive {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        compiler.args(["-x", "c++", "-std=c++17", "-I"])
+            .arg(root.join("src/main/cpp"))
+            .arg(root.join("runtime/reactive_guest.cpp"));
+    }
     if native_actor_mode {
         let runtime = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("runtime/actor_runtime.c");
@@ -1329,8 +1462,20 @@ fn cli() -> Result<(), String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(not(target_arch = "wasm32"))]
+    if args.first().is_some_and(|a| a == "--machine-v1") {
+        use atto_compiler::machine_v1::{compile, Target};
+        if let Err(error) = compile(&args, Target::Llvm) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.first().is_some_and(|a| a == "--diagnostic-format=jsonl") {
         std::process::exit(portable_diagnostics_v1::run(&args));
+    }
+    if args.first().is_some_and(|a| a == "--check" || a == "--permission-check=runtime") {
+        std::process::exit(launcher_check::run(&args));
     }
     if let Err(e) = cli() {
         eprintln!("{e}");
@@ -1588,7 +1733,204 @@ mod incoming_scalar_ssa_tests {
 #[cfg(test)]
 mod native_readonly_tests {
     use super::*;
+    const INIT: &str = "// atto-ownership: borrow-default-v1
+define class Parcel as
+    pub let int value = 0;
+    pub constructor(int x, int y) { self.value=x*10+y; }
+end
+define class Stamp as pub let int code = 1; end
+fnc get(Parcel p): int { return p.value; }
+pub fnc main(): int {
+    let p=Parcel::new(4,1);
+    let s=Stamp::new();
+    return get(p)+s.code;
+}";
+
+    #[test]
+    fn native_parameterized_construction_keeps_factory_identity() {
+        let ir = compile_ir(INIT).unwrap();
+        assert_eq!(ir, compile_ir(&INIT.replace("Parcel::new", "new Parcel")).unwrap());
+        assert!(ir.contains("root_objects=2 root_payload_bytes=16"));
+        assert!(ir.contains("call i64 @atto_ro_mul(i64 4, i64 10)"));
+        for args in ["()", "(4)", "(true,1)", "(4,1,0)"] {
+            assert!(compile_ir(&INIT.replace("(4,1)", args)).is_err());
+        }
+    }
+
+    #[test]
+    fn native_checked_field_defaults_precede_constructor_writes() {
+        let source = INIT.replace("value = 0", "value = 98 + 1")
+            .replace("code = 1", "code = 3 * 2 - 5");
+        let ir = compile_ir(&source).unwrap();
+        assert_eq!(ir, compile_ir(&source.replace("Parcel::new", "new Parcel")
+            .replace("Stamp::new", "new Stamp")).unwrap());
+        let first = ir.find("call i64 @atto_ro_add(i64 98, i64 1)").unwrap();
+        assert!(first < ir.find("call i64 @atto_ro_mul(i64 4, i64 10)").unwrap());
+        assert!(ir.contains("call i64 @atto_ro_mul(i64 3, i64 2)"));
+        for invalid in ["x", "self.value", "get(self)", "true", "3 / 2"] {
+            assert!(compile_ir(&source.replace("98 + 1", invalid)).is_err(), "{invalid}");
+        }
+        assert!(compile_ir(&source.replace("let int value", "val int value")).is_err());
+    }
+
+    #[test]
+    fn native_factory_rechecks_source_permissions_and_arity() {
+        use atto_compiler::{ast::FieldMode, lexer, parser::Parser};
+        let mut source = Parser::new(lexer::lex(INIT).unwrap()).parse_program().unwrap();
+        let candidate = check::check_native_readonly_candidate(&source).unwrap();
+        assert!(native_readonly::emit(&source, &candidate).is_ok());
+        source.classes[0].fields[0].mode = FieldMode::Final;
+        assert!(native_readonly::emit(&source, &candidate).unwrap_err().contains("field assignment"));
+        source.classes[0].fields[0].mode = FieldMode::Constructor;
+        source.classes[0].ctor.as_mut().unwrap().params.pop();
+        assert!(native_readonly::emit(&source, &candidate).unwrap_err().contains("source constructor arity"));
+    }
+
+    const BRANCH: &str = "// atto-ownership: borrow-default-v1
+define class Ticket as
+    pub final int value;
+    pub final int stamp = 2;
+    pub constructor(int x) {
+        if x > 0 do self.value=x*10;
+        elif x eq 0 do self.value=41;
+        else self.value=42; fi
+    }
+end
+pub fnc main(): int { let t=Ticket::new(4); return t.value+t.stamp; }";
+
+    #[test]
+    fn native_final_initialized_by_every_arm_without_default_store() {
+        let ir = compile_ir(BRANCH).unwrap();
+        assert_eq!(ir, compile_ir(&BRANCH.replace("Ticket::new", "new Ticket")).unwrap());
+        assert!(ir.contains("root_objects=1 root_payload_bytes=16"));
+        assert_eq!(ir.matches("store i64 ").count(), 4);
+        assert!(!ir.contains("store i64 0,"));
+        let nested = BRANCH.replace("self.value=41;",
+            "if x < 1 do self.value=41; else self.value=40; fi");
+        assert!(compile_ir(&nested).is_ok());
+        let all = BRANCH.replace("stamp = 2", "stamp")
+            .replace("42; fi", "42; fi self.stamp=2;");
+        assert!(compile_ir(&all).is_ok());
+        assert!(compile_ir(&BRANCH.replace("stamp = 2", "stamp")).is_err());
+    }
+
+    #[test]
+    fn native_final_tracks_highest_field_and_checks_unused_classes() {
+        let fields = (0..31).map(|i| format!("pub final int f{i} = 1; ")).collect::<String>();
+        let source = BRANCH.replace("pub final int stamp = 2;", "")
+            .replace("pub final int value;", &format!("{fields}pub final int value;"))
+            .replace("+t.stamp", "+t.f30");
+        assert!(compile_ir(&source).unwrap().contains("root_payload_bytes=256"));
+        let unused = source.replace("let t=Ticket::new(4); return t.value+t.f30;", "return 0;");
+        assert!(compile_ir(&unused).is_ok());
+        let err = compile_ir(&unused.replace("else self.value=42;", "")).unwrap_err();
+        assert!(err.contains("not initialized on every constructor path"), "{err}");
+        assert!(compile_ir(&source.replace("value;", "value; pub final int extra=0;")).is_err());
+    }
+
+    #[test]
+    fn native_deferred_final_rejects_partial_paths_and_self_escape() {
+        let helper = "\nfnc take_ticket(Ticket t): int { return t.value; }";
+        assert!(compile_ir(&format!("{BRANCH}{helper}")).is_ok());
+        let start = BRANCH.find("if x").unwrap();
+        let end = BRANCH.find("42; fi").unwrap() + "42; fi".len();
+        for body in [
+            "", "if x > 0 do self.value=1; fi",
+            "if x > 0 do self.value=1; fi self.value=2;",
+            "self.value=1; if x > 0 do self.value=2; fi",
+            "if x > 0 do self.value=1; else if x < 0 do self.value=2; fi fi",
+            "self.value=self.value+1;", "self.value=take_ticket(self);",
+            "self.stamp=3; self.value=1;",
+        ] {
+            let mut s = BRANCH.to_string();
+            s.replace_range(start..end, body);
+            s.push_str(helper);
+            assert!(compile_ir(&s).is_err(), "{body}");
+        }
+        assert!(compile_ir(&BRANCH.replace("pub final int value;", "pub val int value;")).is_err());
+        assert!(compile_ir(&BRANCH.replace("pub final int value;", "pub final mut int value;")).is_err());
+    }
+
+    #[test]
+    fn native_two_final_fields_match_path_counts_for_all_256_placements() {
+        // Each of four source positions can write neither, either, or both fields.
+        let writes = ["", "self.value=40;", "self.stamp=2;", "self.value=40; self.stamp=2;"];
+        let template = BRANCH.replace("stamp = 2", "stamp");
+        let start = template.find("if x").unwrap();
+        let end = template.find("42; fi").unwrap() + "42; fi".len();
+        let mut accepted = 0;
+        for bits in 0..256usize {
+            let [before, yes, no, after] = [0, 2, 4, 6].map(|shift| (bits >> shift) & 3);
+            // Count writes independently along each concrete path.
+            let valid = [yes, no].iter().all(|&arm| [1, 2].iter().all(|&field|
+                [before, arm, after].iter().filter(|&&mask| mask & field != 0).count() == 1));
+            let mut source = template.clone();
+            source.replace_range(start..end, &format!("{} if x > 0 do {} else {} fi {}",
+                writes[before], writes[yes], writes[no], writes[after]));
+            let result = compile_ir(&source);
+            assert_eq!(result.is_ok(), valid, "{source} {:?}", result.err());
+            accepted += usize::from(valid);
+        }
+        assert_eq!(accepted, 9);
+    }
+
+    #[test]
+    fn native_constructor_reads_only_definitely_initialized_fields() {
+        let source = "// atto-ownership: borrow-default-v1
+define class Rectangle as
+    pub final int width;
+    pub final int height;
+    pub final int area;
+    pub constructor(int x, int y) {
+        if x > 0 do self.width=x; else self.width=1; fi
+        if self.width > 1 do self.height=y; else self.height=2; fi
+        self.area=self.width*self.height;
+    }
+end
+pub fnc main(): int { let r=Rectangle::new(6,7); return r.area; }";
+        let ir = compile_ir(source).unwrap();
+        assert_eq!(ir, compile_ir(&source.replace("Rectangle::new", "new Rectangle")).unwrap());
+        assert!(ir.matches("load i64, ptr").count() >= 4);
+        for invalid in [
+            source.replace("else self.width=1;", ""),
+            source.replace("self.width=x;", "self.width=self.width;"),
+            source.replace("self.width > 1", "self.height > 1"),
+            source.replace("self.width*self.height", "self.width+self.area"),
+            source.replace("else self.width=1;", "elif self.width > 0 do self.width=1; else self.width=2;"),
+        ] {
+            assert!(compile_ir(&invalid).unwrap_err().contains("before definite initialization"), "{invalid}");
+        }
+        // A declaration initializer is visible before the first constructor write.
+        assert!(compile_ir(&INIT.replace("x*10+y", "self.value+x")).is_ok());
+    }
+
+    #[test]
+    fn native_constructor_cannot_escape_or_repeat_writes() {
+        for body in [
+            "self.value=x; self.value=y;",
+            "self.value=get(self);",
+            "stdio.println(y); self.value=x;",
+            "self.value=x/y;",
+        ] {
+            assert!(compile_ir(&INIT.replace("self.value=x*10+y;", body)).is_err(), "{body}");
+        }
+    }
     const SOURCE: &str = "// atto-ownership: borrow-default-v1\ndefine class Parcel as pub let int padding = 99; pub let int value = 21; end\nfnc get(Parcel p): int { return p.value; }\nfnc forward(Parcel p): int { return get(p); }\npub fnc main(): int { let p = new Parcel(); return forward(p) + get(p); }";
+
+    #[test]
+    fn native_virtual_new_preserves_allocation_count_and_admission() {
+        let qualified = SOURCE.replace("new Parcel()", "Parcel::new()");
+        let ir = compile_ir(&qualified).unwrap();
+        assert_eq!(ir, compile_ir(SOURCE).unwrap());
+        let two = qualified.replace("return forward(p) + get(p);",
+            "let q = Parcel::new(); return forward(p) + get(q);");
+        let pair = compile_ir(&two).unwrap();
+        assert_eq!(pair.matches("alloca ").count(), 2);
+        assert!(pair.contains("root_objects=2 root_payload_bytes=32"));
+        for invalid in ["Parcel::make()", "Parcel::new(1)", "Missing::new()"] {
+            assert!(compile_ir(&qualified.replace("Parcel::new()", invalid)).is_err());
+        }
+    }
 
     #[test]
     fn native_readonly_pointer_is_incoming_ssa_and_root_object_is_allocated_once() {
@@ -1624,7 +1966,7 @@ mod native_readonly_tests {
             SOURCE.replace("return get(p);", "return get(new Parcel());"),
             SOURCE.replace("return p.value;", "p.value = 42; return p.value;"),
             SOURCE.replace("return forward(p) + get(p);", "return forward(new Parcel());"),
-            SOURCE.replace("int padding = 99", "int padding = 98 + 1"),
+            SOURCE.replace("int padding = 99", "int padding = 198 / 2"),
         ] {
             assert!(compile_ir(&s).is_err(), "{s}");
         }
@@ -1657,5 +1999,25 @@ mod native_mixed_scalar_ssa_tests {
         ] {
             assert!(compile_ir(&bad).is_err(), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod hosted_fp64_tests {
+    use super::*;
+    #[test]
+    fn hosted_fp64_lowers_exact_literals_and_arithmetic() {
+        let source = "pub fnc main(): int { val float a = 1.5; val float b = -0.25; val float c = a*b + 2.0; if c neq 1.625 then return 7; fi return 42; }";
+        let ir = compile_ir(source).expect("hosted scalar float");
+        for token in ["0x3FF8000000000000", "fneg double", "fmul double", "fadd double", "fcmp une double", "alloca double"] {
+            assert!(ir.contains(token), "missing {token}: {ir}");
+        }
+        assert!(!ir.contains(" fast "));
+        assert!(compile_ir_with_profile(source, LibraryProfile::FreestandingCore).is_err());
+    }
+    #[test]
+    fn unsupported_float_division_and_immutable_write_remain_rejected() {
+        assert!(compile_ir("pub fnc main(): int { val float a = 1.0 / 2.0; return 42; }").is_err());
+        assert!(compile_ir("pub fnc main(): int { val float a = 1.0; set a <- 2.0; return 42; }").is_err());
     }
 }
