@@ -672,6 +672,8 @@ struct ActorDecl {
     // The scalar ActorRef API remains int-only. String ingress is a distinct
     // hosted DATA entry with an invocation-owned String region.
     ActorIngress ingress = ActorIngress::LegacyI64;
+    // Retain an explicit receives header independently from the ABI ingress.
+    std::optional<ScalarType> declared_mail_payload;
     bool claims_http_exchange = false;
     bool unary_http = false; // typed request ingress and exactly one returned response
     bool serial_receive = false; // one logical receive permit across suspension

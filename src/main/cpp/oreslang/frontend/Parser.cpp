@@ -4623,6 +4623,7 @@ private:
             if (token_.text == "receives")
                 fail("NATIVE_ACTOR_RECEIVES_DUPLICATE: duplicate receives clause");
         }
+        actor.declared_mail_payload = declared_payload;
         if (token_.text == "sends")
             fail("NATIVE_ACTOR_SENDS_EFFECT_UNSUPPORTED: transitive message effect checking is not implemented");
         if (token_.text == "receives")
