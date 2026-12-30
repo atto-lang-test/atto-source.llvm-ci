@@ -15,6 +15,8 @@
 #include "oreslang/types/NativeHasFutureContract.hpp"
 
 namespace oreslang {
+bool has_direct_pair_formal(std::string_view source);
+std::string emit_direct_pair_module(std::string_view source);
 
 // Deliberately restricted native scalar expression AST. The source type system
 // distinguishes int and bool even though the initial same-module ABI canonicalizes
@@ -204,6 +206,10 @@ struct Parameter {
     // Append to preserve the existing positional aggregate member order.
     std::string structural_contract{};
     std::vector<StructuralField> structural_fields{};
+    // ABI placement and binding reassignment are independent of loan mode.
+    enum class Passing { Automatic, Direct };
+    Passing passing = Passing::Automatic;
+    bool rebindable = false;
 };
 
 // Immutable, lexical i64 slot with initializer-before-publication semantics.

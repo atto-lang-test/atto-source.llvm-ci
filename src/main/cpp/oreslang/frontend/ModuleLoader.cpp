@@ -506,6 +506,9 @@ private:
         if (unit.dependencies.count(name) || unit.class_imports.count(name) || unit.function_imports.count(name))
             fail(unit, "native module import binding cannot be shadowed: '" + name + "'");
     }
+    // Set only during qualification of a method body. Preserve lexical
+    // families until the receiver resolver checks scope, arity and loans.
+    std::unordered_set<std::string> lexical_methods;
     void expression(const Unit& unit, Expression* expr) {
         if (!expr) return;
         expression(unit, expr->left.get()); expression(unit, expr->right.get());
@@ -516,7 +519,7 @@ private:
             expr->name = class_type(unit, expr->name, true);
             return;
         }
-        if (expr->kind != Expression::Kind::Call) return;
+        if (expr->kind != Expression::Kind::Call || lexical_methods.count(expr->name)) return;
         const auto dot = expr->name.find('.');
         const Unit* target = &unit;
         std::string member = expr->name;
@@ -580,7 +583,12 @@ private:
     void qualify_function(const Unit& unit, Function& fn) {
         binding_name(unit, fn.name);
         if (!fn.return_class.empty()) fn.return_class = class_type(unit, fn.return_class);
-        if (!fn.method_owner.empty()) fn.method_owner = class_type(unit, fn.method_owner);
+        if (!fn.method_owner.empty()) {
+            for (const auto& cls : unit.program.classes)
+                if (cls.name == fn.method_owner)
+                    for (const auto& method : cls.methods) lexical_methods.insert(method.name);
+            fn.method_owner = class_type(unit, fn.method_owner);
+        }
         for (auto& parameter : fn.parameters) {
             binding_name(unit, parameter.name);
             if (!parameter.class_name.empty()) parameter.class_name = class_type(unit, parameter.class_name);
@@ -596,6 +604,7 @@ private:
         for (const auto& spawn : fn.actor_spawns) binding_name(unit, spawn.name);
         if (!fn.catch_binding.empty()) binding_name(unit, fn.catch_binding);
         expression(unit, fn.caught_throw_value.get()); expression(unit, fn.result.get());
+        lexical_methods.clear();
     }
 };
 } // namespace

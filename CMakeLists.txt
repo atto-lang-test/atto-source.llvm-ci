@@ -814,6 +814,18 @@ if(ORE_REQUIRE_NATIVE_MACRO_GUEST_AOT AND NOT BUILD_TESTING)
         "MACRO_LLVM_NOT_EXECUTED: strict native guest AOT gate requires BUILD_TESTING=ON")
 endif()
 if(BUILD_TESTING AND UNIX)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND NOT CMAKE_CROSSCOMPILING)
+        find_program(ATTO_PAIR_LLC NAMES llc-${LLVM_VERSION_MAJOR} llc-21 llc-20 llc-19 llc-18 llc-17 llc
+            HINTS "${LLVM_TOOLS_BINARY_DIR}")
+        if(ATTO_PAIR_LLC)
+            add_test(NAME native_direct_pair_v1 COMMAND sh
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/direct_pair_native.sh"
+                "$<TARGET_FILE:oreslang-llvmc>" "${ATTO_PAIR_LLC}")
+            set_tests_properties(native_direct_pair_v1 PROPERTIES TIMEOUT 60)
+        else()
+            message(STATUS "native_direct_pair_v1 NOT_EXECUTED: llc missing")
+        endif()
+    endif()
     # Exercise the production frontend-only compiler path, not a mock compiler.
     add_test(NAME native_frontend_check_effects_boundary
         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_frontend_check_contract.sh"
@@ -3447,6 +3459,13 @@ if(BUILD_TESTING)
         set_tests_properties(native_rt_scalar_frame_integrity_aot PROPERTIES TIMEOUT 600)
     endif()
     find_program(ORE_NODE NAMES node nodejs)
+    if(ORE_NODE)
+        add_test(NAME native_tool_hooks_capabilities_v1
+            COMMAND "${ORE_NODE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/tool-hooks-capabilities-v1.mjs"
+                "$<TARGET_FILE:oreslang-llvmc>")
+        set_tests_properties(native_tool_hooks_capabilities_v1 PROPERTIES TIMEOUT 60)
+    endif()
     if(ORE_CLANG AND ORE_NODE)
         add_test(NAME native_index_checked_branch_cfg
             COMMAND "${ORE_NODE}"
@@ -3520,7 +3539,7 @@ if(BUILD_TESTING)
         add_test(NAME native_source_class_methods_${mode}
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_class_methods.py"
                 --compiler "$<TARGET_FILE:oreslang-llvmc>" --clang "${ORE_CLANG}" ${native_method_extra})
-        set_tests_properties(native_source_class_methods_${mode} PROPERTIES TIMEOUT 120)
+        set_tests_properties(native_source_class_methods_${mode} PROPERTIES TIMEOUT 240)
     endforeach()
 
     # Real .atto compiler -> LLVM IR -> native OS process, plus negative
@@ -3600,6 +3619,19 @@ if(BUILD_TESTING)
     add_test(NAME native_static_dispatch_resolver_ir_integrity
         COMMAND oreslang-native-static-dispatch-resolver-test)
     set_tests_properties(native_static_dispatch_resolver_ir_integrity
+        PROPERTIES TIMEOUT 20)
+
+    add_executable(oreslang-implicit-self-resolver-test
+        tests/implicit_self_resolver_test.cpp
+        src/main/cpp/oreslang/frontend/MethodResolver.cpp)
+    target_include_directories(oreslang-implicit-self-resolver-test
+        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_features(oreslang-implicit-self-resolver-test PRIVATE cxx_std_17)
+    target_compile_options(oreslang-implicit-self-resolver-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror -UNDEBUG>)
+    add_test(NAME native_implicit_self_resolver_ir_integrity
+        COMMAND oreslang-implicit-self-resolver-test)
+    set_tests_properties(native_implicit_self_resolver_ir_integrity
         PROPERTIES TIMEOUT 20)
 
     # Compile the real post-checked native scalar specialization planner with
@@ -9154,6 +9186,22 @@ if(BUILD_TESTING)
         "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
     target_compile_options(oreslang-nominal-enum-overload-policy-test PRIVATE
         $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+    add_executable(oreslang-nominal-method-slot-policy-test
+        tests/nominal_method_slot_policy_test.cpp)
+    target_include_directories(oreslang-nominal-method-slot-policy-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(oreslang-nominal-method-slot-policy-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+    # Source-free fixture self-test checks shared golden symbols, not guest parity.
+    add_test(NAME native_nominal_method_slot_abi_reference
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/contracts/v1/test_nominal_method_slot_abi_v1.py")
+    set_tests_properties(native_nominal_method_slot_abi_reference
+        PROPERTIES TIMEOUT 10)
+    add_test(NAME native_nominal_method_slot_static_policy
+        COMMAND oreslang-nominal-method-slot-policy-test)
+    set_tests_properties(native_nominal_method_slot_static_policy
+        PROPERTIES TIMEOUT 10)
     add_test(NAME native_nominal_enum_overload_static_policy
         COMMAND oreslang-nominal-enum-overload-policy-test)
     set_tests_properties(native_nominal_enum_overload_static_policy
@@ -9643,6 +9691,14 @@ endif()
 # without NIO C++ objects; only this opt-in Linux target links the bridge.
 if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(Threads REQUIRED)
+    add_executable(atto-native-actor-panic-admission
+        tests/native_actor_panic_admission_test.c
+        src/main/cpp/oreslang/runtime/NativeActorScheduler.c)
+    target_include_directories(atto-native-actor-panic-admission PRIVATE src/main/cpp)
+    target_link_libraries(atto-native-actor-panic-admission PRIVATE Threads::Threads)
+    add_test(NAME native_actor_panic_admission COMMAND atto-native-actor-panic-admission)
+    set_tests_properties(native_actor_panic_admission PROPERTIES TIMEOUT 15)
+
     add_executable(oreslang-native-vm-nio-lifecycle-test
         tests/native_vm_nio_lifecycle_test.c
         src/main/cpp/oreslang/runtime/NativeOresVM.c

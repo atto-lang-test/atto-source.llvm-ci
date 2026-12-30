@@ -992,7 +992,7 @@ fn compile_ir_impl_export(
         // erase declarations before the closed profile's admission proof.
         // Check original parsed declarations; target-link rewrites must not
         // remove unsupported declarations before whole-profile admission.
-        let program = atto_compiler::parser::Parser::new(toks).parse_program()
+        let program = atto_compiler::parser::Parser::native_readonly(toks).parse_program()
             .map_err(|e| e.to_string())?;
         native_readonly::admit_source(&program)?;
         let candidate = check::check_native_readonly_candidate(&program).map_err(|e| e.to_string())?;
@@ -1704,7 +1704,204 @@ mod incoming_scalar_ssa_tests {
 #[cfg(test)]
 mod native_readonly_tests {
     use super::*;
+    const INIT: &str = "// atto-ownership: borrow-default-v1
+define class Parcel as
+    pub let int value = 0;
+    pub constructor(int x, int y) { self.value=x*10+y; }
+end
+define class Stamp as pub let int code = 1; end
+fnc get(Parcel p): int { return p.value; }
+pub fnc main(): int {
+    let p=Parcel::new(4,1);
+    let s=Stamp::new();
+    return get(p)+s.code;
+}";
+
+    #[test]
+    fn native_parameterized_construction_keeps_factory_identity() {
+        let ir = compile_ir(INIT).unwrap();
+        assert_eq!(ir, compile_ir(&INIT.replace("Parcel::new", "new Parcel")).unwrap());
+        assert!(ir.contains("root_objects=2 root_payload_bytes=16"));
+        assert!(ir.contains("call i64 @atto_ro_mul(i64 4, i64 10)"));
+        for args in ["()", "(4)", "(true,1)", "(4,1,0)"] {
+            assert!(compile_ir(&INIT.replace("(4,1)", args)).is_err());
+        }
+    }
+
+    #[test]
+    fn native_checked_field_defaults_precede_constructor_writes() {
+        let source = INIT.replace("value = 0", "value = 98 + 1")
+            .replace("code = 1", "code = 3 * 2 - 5");
+        let ir = compile_ir(&source).unwrap();
+        assert_eq!(ir, compile_ir(&source.replace("Parcel::new", "new Parcel")
+            .replace("Stamp::new", "new Stamp")).unwrap());
+        let first = ir.find("call i64 @atto_ro_add(i64 98, i64 1)").unwrap();
+        assert!(first < ir.find("call i64 @atto_ro_mul(i64 4, i64 10)").unwrap());
+        assert!(ir.contains("call i64 @atto_ro_mul(i64 3, i64 2)"));
+        for invalid in ["x", "self.value", "get(self)", "true", "3 / 2"] {
+            assert!(compile_ir(&source.replace("98 + 1", invalid)).is_err(), "{invalid}");
+        }
+        assert!(compile_ir(&source.replace("let int value", "val int value")).is_err());
+    }
+
+    #[test]
+    fn native_factory_rechecks_source_permissions_and_arity() {
+        use atto_compiler::{ast::FieldMode, lexer, parser::Parser};
+        let mut source = Parser::new(lexer::lex(INIT).unwrap()).parse_program().unwrap();
+        let candidate = check::check_native_readonly_candidate(&source).unwrap();
+        assert!(native_readonly::emit(&source, &candidate).is_ok());
+        source.classes[0].fields[0].mode = FieldMode::Final;
+        assert!(native_readonly::emit(&source, &candidate).unwrap_err().contains("field assignment"));
+        source.classes[0].fields[0].mode = FieldMode::Constructor;
+        source.classes[0].ctor.as_mut().unwrap().params.pop();
+        assert!(native_readonly::emit(&source, &candidate).unwrap_err().contains("source constructor arity"));
+    }
+
+    const BRANCH: &str = "// atto-ownership: borrow-default-v1
+define class Ticket as
+    pub final int value;
+    pub final int stamp = 2;
+    pub constructor(int x) {
+        if x > 0 do self.value=x*10;
+        elif x eq 0 do self.value=41;
+        else self.value=42; fi
+    }
+end
+pub fnc main(): int { let t=Ticket::new(4); return t.value+t.stamp; }";
+
+    #[test]
+    fn native_final_initialized_by_every_arm_without_default_store() {
+        let ir = compile_ir(BRANCH).unwrap();
+        assert_eq!(ir, compile_ir(&BRANCH.replace("Ticket::new", "new Ticket")).unwrap());
+        assert!(ir.contains("root_objects=1 root_payload_bytes=16"));
+        assert_eq!(ir.matches("store i64 ").count(), 4);
+        assert!(!ir.contains("store i64 0,"));
+        let nested = BRANCH.replace("self.value=41;",
+            "if x < 1 do self.value=41; else self.value=40; fi");
+        assert!(compile_ir(&nested).is_ok());
+        let all = BRANCH.replace("stamp = 2", "stamp")
+            .replace("42; fi", "42; fi self.stamp=2;");
+        assert!(compile_ir(&all).is_ok());
+        assert!(compile_ir(&BRANCH.replace("stamp = 2", "stamp")).is_err());
+    }
+
+    #[test]
+    fn native_final_tracks_highest_field_and_checks_unused_classes() {
+        let fields = (0..31).map(|i| format!("pub final int f{i} = 1; ")).collect::<String>();
+        let source = BRANCH.replace("pub final int stamp = 2;", "")
+            .replace("pub final int value;", &format!("{fields}pub final int value;"))
+            .replace("+t.stamp", "+t.f30");
+        assert!(compile_ir(&source).unwrap().contains("root_payload_bytes=256"));
+        let unused = source.replace("let t=Ticket::new(4); return t.value+t.f30;", "return 0;");
+        assert!(compile_ir(&unused).is_ok());
+        let err = compile_ir(&unused.replace("else self.value=42;", "")).unwrap_err();
+        assert!(err.contains("not initialized on every constructor path"), "{err}");
+        assert!(compile_ir(&source.replace("value;", "value; pub final int extra=0;")).is_err());
+    }
+
+    #[test]
+    fn native_deferred_final_rejects_partial_paths_and_self_escape() {
+        let helper = "\nfnc take_ticket(Ticket t): int { return t.value; }";
+        assert!(compile_ir(&format!("{BRANCH}{helper}")).is_ok());
+        let start = BRANCH.find("if x").unwrap();
+        let end = BRANCH.find("42; fi").unwrap() + "42; fi".len();
+        for body in [
+            "", "if x > 0 do self.value=1; fi",
+            "if x > 0 do self.value=1; fi self.value=2;",
+            "self.value=1; if x > 0 do self.value=2; fi",
+            "if x > 0 do self.value=1; else if x < 0 do self.value=2; fi fi",
+            "self.value=self.value+1;", "self.value=take_ticket(self);",
+            "self.stamp=3; self.value=1;",
+        ] {
+            let mut s = BRANCH.to_string();
+            s.replace_range(start..end, body);
+            s.push_str(helper);
+            assert!(compile_ir(&s).is_err(), "{body}");
+        }
+        assert!(compile_ir(&BRANCH.replace("pub final int value;", "pub val int value;")).is_err());
+        assert!(compile_ir(&BRANCH.replace("pub final int value;", "pub final mut int value;")).is_err());
+    }
+
+    #[test]
+    fn native_two_final_fields_match_path_counts_for_all_256_placements() {
+        // Each of four source positions can write neither, either, or both fields.
+        let writes = ["", "self.value=40;", "self.stamp=2;", "self.value=40; self.stamp=2;"];
+        let template = BRANCH.replace("stamp = 2", "stamp");
+        let start = template.find("if x").unwrap();
+        let end = template.find("42; fi").unwrap() + "42; fi".len();
+        let mut accepted = 0;
+        for bits in 0..256usize {
+            let [before, yes, no, after] = [0, 2, 4, 6].map(|shift| (bits >> shift) & 3);
+            // Count writes independently along each concrete path.
+            let valid = [yes, no].iter().all(|&arm| [1, 2].iter().all(|&field|
+                [before, arm, after].iter().filter(|&&mask| mask & field != 0).count() == 1));
+            let mut source = template.clone();
+            source.replace_range(start..end, &format!("{} if x > 0 do {} else {} fi {}",
+                writes[before], writes[yes], writes[no], writes[after]));
+            let result = compile_ir(&source);
+            assert_eq!(result.is_ok(), valid, "{source} {:?}", result.err());
+            accepted += usize::from(valid);
+        }
+        assert_eq!(accepted, 9);
+    }
+
+    #[test]
+    fn native_constructor_reads_only_definitely_initialized_fields() {
+        let source = "// atto-ownership: borrow-default-v1
+define class Rectangle as
+    pub final int width;
+    pub final int height;
+    pub final int area;
+    pub constructor(int x, int y) {
+        if x > 0 do self.width=x; else self.width=1; fi
+        if self.width > 1 do self.height=y; else self.height=2; fi
+        self.area=self.width*self.height;
+    }
+end
+pub fnc main(): int { let r=Rectangle::new(6,7); return r.area; }";
+        let ir = compile_ir(source).unwrap();
+        assert_eq!(ir, compile_ir(&source.replace("Rectangle::new", "new Rectangle")).unwrap());
+        assert!(ir.matches("load i64, ptr").count() >= 4);
+        for invalid in [
+            source.replace("else self.width=1;", ""),
+            source.replace("self.width=x;", "self.width=self.width;"),
+            source.replace("self.width > 1", "self.height > 1"),
+            source.replace("self.width*self.height", "self.width+self.area"),
+            source.replace("else self.width=1;", "elif self.width > 0 do self.width=1; else self.width=2;"),
+        ] {
+            assert!(compile_ir(&invalid).unwrap_err().contains("before definite initialization"), "{invalid}");
+        }
+        // A declaration initializer is visible before the first constructor write.
+        assert!(compile_ir(&INIT.replace("x*10+y", "self.value+x")).is_ok());
+    }
+
+    #[test]
+    fn native_constructor_cannot_escape_or_repeat_writes() {
+        for body in [
+            "self.value=x; self.value=y;",
+            "self.value=get(self);",
+            "stdio.println(y); self.value=x;",
+            "self.value=x/y;",
+        ] {
+            assert!(compile_ir(&INIT.replace("self.value=x*10+y;", body)).is_err(), "{body}");
+        }
+    }
     const SOURCE: &str = "// atto-ownership: borrow-default-v1\ndefine class Parcel as pub let int padding = 99; pub let int value = 21; end\nfnc get(Parcel p): int { return p.value; }\nfnc forward(Parcel p): int { return get(p); }\npub fnc main(): int { let p = new Parcel(); return forward(p) + get(p); }";
+
+    #[test]
+    fn native_virtual_new_preserves_allocation_count_and_admission() {
+        let qualified = SOURCE.replace("new Parcel()", "Parcel::new()");
+        let ir = compile_ir(&qualified).unwrap();
+        assert_eq!(ir, compile_ir(SOURCE).unwrap());
+        let two = qualified.replace("return forward(p) + get(p);",
+            "let q = Parcel::new(); return forward(p) + get(q);");
+        let pair = compile_ir(&two).unwrap();
+        assert_eq!(pair.matches("alloca ").count(), 2);
+        assert!(pair.contains("root_objects=2 root_payload_bytes=32"));
+        for invalid in ["Parcel::make()", "Parcel::new(1)", "Missing::new()"] {
+            assert!(compile_ir(&qualified.replace("Parcel::new()", invalid)).is_err());
+        }
+    }
 
     #[test]
     fn native_readonly_pointer_is_incoming_ssa_and_root_object_is_allocated_once() {
@@ -1740,7 +1937,7 @@ mod native_readonly_tests {
             SOURCE.replace("return get(p);", "return get(new Parcel());"),
             SOURCE.replace("return p.value;", "p.value = 42; return p.value;"),
             SOURCE.replace("return forward(p) + get(p);", "return forward(new Parcel());"),
-            SOURCE.replace("int padding = 99", "int padding = 98 + 1"),
+            SOURCE.replace("int padding = 99", "int padding = 198 / 2"),
         ] {
             assert!(compile_ir(&s).is_err(), "{s}");
         }
