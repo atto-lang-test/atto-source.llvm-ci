@@ -5159,7 +5159,15 @@ impl Checker<'_> {
                 for field in fields {
                     let value = if let Some(initial) = field.init {
                         match initial {
-                            Expr::New(..) if matches!(field.ty, Ty::Array(_) | Ty::Class(_)) => {
+                            // Declaration checking has already resolved the element
+                            // type in the owning class's module and checked arity.
+                            // Re-resolving its syntax in the caller's module would
+                            // incorrectly require imports of private element types.
+                            Expr::New(..) if matches!(field.ty, Ty::Array(_)) => {
+                                self.uses_arrays = true;
+                                TypedValue::owned(field.ty, Value::ArrayNew(Vec::new()))
+                            }
+                            Expr::New(..) if matches!(field.ty, Ty::Class(_)) => {
                                 self.expression(scope, &initial)?
                             }
                             Expr::Int(_) | Expr::Bool(_) | Expr::Text(_) | Expr::ChannelNew(..) => {
@@ -7879,6 +7887,37 @@ mod library_checks {
             let failure = check(&source, &[]).unwrap_err();
             assert!(failure.contains("E_DEFAULT_INITIALIZER"), "{failure}");
         }
+    }
+
+    #[test]
+    fn imported_default_array_element_type_is_resolved_in_the_declaration_module() {
+        let imported = |element: &str| LinkedUnit {
+            kind: LinkedImportKind::Module,
+            exported_name: "library".into(),
+            local_name: "library".into(),
+            expected_namespace: None,
+            compiler_owned: false,
+            source: format!(
+                r#"
+                define pub module library as
+                    define class Entry as pub val int value; end
+                    pub define class Box as
+                        val mut Array<Entry> rows = new Array<{element}>();
+                        pub answer(): int {{ return self.rows.size + 42; }}
+                    end
+                end
+            "#
+            ),
+            imports: vec![],
+            source_identity: Some(PathBuf::from("/library.atto")),
+        };
+        let source = "pub fnc main(): int { val b = new library.Box(); return b.answer(); }";
+        assert!(parse(source, &[imported("Entry")]).is_ok());
+        assert!(
+            check(source, &[imported("int")])
+                .unwrap_err()
+                .contains("initializer type mismatch")
+        );
     }
 
     #[test]
