@@ -13,6 +13,16 @@ PAIR = (
 )
 
 POSITIVE = {
+    "atto-neq-and-bang-eq-alias": ("""
+pub fnc main(): int {
+  return (3 eq 3 && 3 neq 4 && 3 !eq 5) ? 42 : 7;
+}
+""", 42),
+    "atto-neq-alias-comment-isolation": ("""
+pub fnc main(): int {
+  return (3 eq 3 && 3 !eq /* alias in block comment: !eq */ 4) ? 42 : 7;
+}
+""", 42),
     "bool-return-call": ("""
 fnc yes(): bool {
   return true;
@@ -149,7 +159,7 @@ fnc touch(borrow mut Pair p): bool {
   return true;
 }
 fnc probe(borrow mut Pair p): bool {
-  return false ^^ touch(rt mut borrow p);
+  return Xor(false, touch(rt mut borrow p));
 }
 pub fnc main(): int {
   let mut Pair p = new Pair();
@@ -160,6 +170,21 @@ pub fnc main(): int {
 }
 
 NEGATIVE = {
+    "atto-reject-spaced-bang-eq-alias": ("""
+pub fnc main(): int {
+  return (3 ! eq 4) ? 42 : 7;
+}
+""", None),
+    "atto-reject-neq-identifier-prefix": ("""
+pub fnc main(): int {
+  return (3 !equivalent 4) ? 42 : 7;
+}
+""", None),
+    "atto-reject-cross-type-word-equality": ("""
+pub fnc main(): int {
+  return (true eq 1) ? 42 : 7;
+}
+""", "equality operands require the same scalar type"),
     "reject-int-ternary-condition": ("""
 pub fnc main(): int {
   return 1 ? 42 : 7;
@@ -249,15 +274,14 @@ def execute(cmd):
 
 
 def compile_and_run(root, name, source, expected, compiler, clang, sanitize):
-    src = root / (name + ".ores")
+    src = root / (name + (".atto" if name.startswith("atto-") else ".ores"))
     src.write_text(source, encoding="utf-8")
     produced = execute([compiler, "--tree-shake", str(src)])
     if "define class" in source:
-        # Main's conservative tree shaker deliberately rejects classes until
-        # constructor roots are modeled. Still execute the unshaken program.
-        assert produced.returncode != 0 and not produced.stdout, name
-        assert "rejects class declarations until class initializer roots are modeled" in produced.stderr, (name, produced.stderr)
-        produced = execute([compiler, str(src)])
+        # Class programs keep every declaration until constructor roots are
+        # modeled, so shaking must leave the emitted IR unchanged.
+        unshaken = execute([compiler, str(src)])
+        assert unshaken.returncode == 0 and unshaken.stdout == produced.stdout, (name, unshaken.stderr)
     assert produced.returncode == 0 and produced.stdout, (name, produced.stderr)
 
     ll = root / (name + ".ll")
@@ -291,12 +315,14 @@ def main():
             compile_and_run(root, name, source, expected, a.compiler, a.clang, a.sanitize)
 
         for name, (source, diagnostic) in NEGATIVE.items():
-            src = root / (name + ".ores")
+            src = root / (name + (".atto" if name.startswith("atto-") else ".ores"))
             src.write_text(source, encoding="utf-8")
             rejected = execute([a.compiler, str(src)])
             assert rejected.returncode != 0 and not rejected.stdout, (
                 name, rejected.returncode, rejected.stdout)
-            assert diagnostic in rejected.stderr, (name, diagnostic, rejected.stderr)
+            assert rejected.stderr.strip(), (name, "empty rejection diagnostic")
+            if diagnostic is not None:
+                assert diagnostic in rejected.stderr, (name, diagnostic, rejected.stderr)
 
     print(
         "PASS:",
