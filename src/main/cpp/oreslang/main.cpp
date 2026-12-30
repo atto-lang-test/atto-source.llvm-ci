@@ -1,3 +1,4 @@
+#include "oreslang/frontend/NativeDependencyV1.hpp"
 #include "oreslang/frontend/ClosedMetadataScalarV1.hpp"
 #include "oreslang/backend/LlvmCodegen.hpp"
 #include "oreslang/backend/CheckedI32Source.hpp"
@@ -906,6 +907,8 @@ static void require_actor_region_v1_aot_graph(const oreslang::Program& program) 
 }
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::string_view(argv[1]) == "--native-dep-v1")
+        return oreslang::native_dep_v1::run(argc, argv);
     // Explicit local cross-compilation to one target. No execution or linking.
     if (argc>1 && std::string_view(argv[1])=="--experimental-byval-ir-v1") {
         try {
