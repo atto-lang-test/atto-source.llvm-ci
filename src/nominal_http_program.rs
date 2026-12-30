@@ -426,7 +426,20 @@ impl RootLower<'_, '_> {
                     self.return_status(ROOT_COMPLETED);
                     return Ok(true);
                 }
-                Instruction::Return(Some(_)) => return Err("E_HTTP_ROOT_NONVOID_RETURN".into()),
+                Instruction::Return(Some(value)) => {
+                    let result = self.lower.expression(value)?;
+                    let runtime = self
+                        .lower
+                        .imports
+                        .http
+                        .as_ref()
+                        .ok_or("E_HTTP_ROOT_RUNTIME")?;
+                    let status = call(self.lower.builder, runtime.root_set_exit_code, &[result]);
+                    self.lower.http_status(status);
+                    self.end_scratch()?;
+                    self.return_status(ROOT_COMPLETED);
+                    return Ok(true);
+                }
                 Instruction::Loop(body) => {
                     let header = self.lower.builder.create_block();
                     let exit = self.lower.builder.create_block();
@@ -537,7 +550,7 @@ fn emit_root(
     function: &Function,
     texts: &BTreeMap<String, cranelift_module::DataId>,
 ) -> Result<(), String> {
-    if function.parameters != 0 || function.result != Ty::Void || !function.suspends {
+    if function.parameters != 0 || !matches!(function.result, Ty::Void | Ty::Int) {
         return Err("E_HTTP_ROOT_SIGNATURE".into());
     }
     let layout = RootLayout::for_function(function, imports.arrays.is_some())?;
@@ -1837,10 +1850,12 @@ fn http_statement_ops(code: &[Instruction], ops: &mut BTreeSet<HttpOp>) {
         }
     }
 }
-pub(super) fn operations(program: &Program) -> BTreeSet<HttpOp> {
+pub(super) fn operations(program: &Program, reachable: &[bool]) -> BTreeSet<HttpOp> {
     let mut ops = BTreeSet::new();
-    for function in &program.functions {
-        http_statement_ops(&function.body, &mut ops);
+    for (function, live) in program.functions.iter().zip(reachable) {
+        if *live {
+            http_statement_ops(&function.body, &mut ops);
+        }
     }
     ops
 }

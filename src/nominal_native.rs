@@ -1710,12 +1710,6 @@ fn emit_wrapper(
 }
 
 pub(crate) fn emit(program: &Program) -> Result<String, String> {
-    let hosted = program.root_suspends || program.uses_http || !program.actors.is_empty();
-    if hosted && (!program.root_suspends || program.actors.is_empty()) {
-        return Err(
-            "E_HTTP_SOURCE_GRAPH: source supervisor and actor declarations are required".into(),
-        );
-    }
     let mut module = IrModule::new();
     if module.target_config().pointer_type() != I64 {
         return Err("E_NOMINAL_TARGET: 64-bit hosted target required".into());
@@ -1735,14 +1729,29 @@ pub(crate) fn emit(program: &Program) -> Result<String, String> {
     validate_calls(&edges, &program.functions)?;
     let mut reachable = vec![false; program.functions.len()];
     let mut pending = vec![program.entry];
-    for actor in &program.actors {
-        pending.push(actor.function);
-        pending.extend(actor.init);
-    }
     while let Some(index) = pending.pop() {
         if !reachable[index] {
             reachable[index] = true;
             pending.extend(edges[index].iter().copied());
+        }
+    }
+    // Declaration admission and execution are distinct. A synchronous
+    // package consumer uses the source-supervisor lane only if its reachable
+    // code needs authenticated HTTP metadata/capabilities.
+    let hosted = program.root_suspends || !http_program::operations(program, &reachable).is_empty();
+    if hosted && program.actors.is_empty() {
+        return Err("E_HTTP_SOURCE_GRAPH: source actor declarations are required".into());
+    }
+    if hosted {
+        for actor in &program.actors {
+            pending.push(actor.function);
+            pending.extend(actor.init);
+        }
+        while let Some(index) = pending.pop() {
+            if !reachable[index] {
+                reachable[index] = true;
+                pending.extend(edges[index].iter().copied());
+            }
         }
     }
     let prepared_outputs = program
@@ -1760,7 +1769,7 @@ pub(crate) fn emit(program: &Program) -> Result<String, String> {
     if program.uses_stdout {
         literals.insert("\n".into(), ());
     }
-    let operations = hosted.then(|| http_program::operations(program));
+    let operations = hosted.then(|| http_program::operations(program, &reachable));
     let imports = Imports::declare(
         &mut module,
         program.uses_text,

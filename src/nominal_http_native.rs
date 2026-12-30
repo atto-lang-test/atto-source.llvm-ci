@@ -11,6 +11,7 @@ struct Binding<T> {
 pub(super) struct HttpImports<T> {
     operations: BTreeMap<HttpOp, Binding<T>>,
     pub(super) root_storage: T,
+    pub(super) root_set_exit_code: T,
     pub(super) request_begin: T,
     pub(super) request_end: T,
     pub(super) accept: T,
@@ -137,6 +138,7 @@ impl HttpImports<FuncId> {
         Ok(Self {
             operations,
             root_storage: import("ores_source_http_root_storage", 4)?,
+            root_set_exit_code: import("ores_source_http_root_set_exit_code", 1)?,
             request_begin: import("ores_source_http_root_request_begin", 1)?,
             request_end: import("ores_source_http_root_request_end", 1)?,
             accept: import("ores_source_http_server_accept", 2)?,
@@ -189,6 +191,7 @@ impl HttpImports<FuncId> {
                 })
                 .collect(),
             root_storage: reference(self.root_storage),
+            root_set_exit_code: reference(self.root_set_exit_code),
             request_begin: reference(self.request_begin),
             request_end: reference(self.request_end),
             accept: reference(self.accept),
