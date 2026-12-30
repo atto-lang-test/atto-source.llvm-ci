@@ -8,7 +8,9 @@ use cranelift_codegen::{
     isa::{CallConv, TargetFrontendConfig},
     settings, verifier, Context,
 };
-use cranelift_module::{DataDescription, DataId, FuncId, Init, Linkage, ModuleDeclarations};
+use cranelift_module::{
+    DataDescription, DataId, FuncId, Init, Linkage, ModuleDeclarations, ModuleRelocTarget,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
@@ -98,6 +100,13 @@ impl IrModule {
             tls: decl.tls,
         })
     }
+    pub(crate) fn declare_data_in_data(
+        &self,
+        id: DataId,
+        data: &mut DataDescription,
+    ) -> ir::GlobalValue {
+        data.import_global_value(ModuleRelocTarget::user(1, id.as_u32()))
+    }
     pub(crate) fn define_function(
         &mut self,
         id: FuncId,
@@ -114,12 +123,7 @@ impl IrModule {
         Ok(())
     }
     pub(crate) fn define_data(&mut self, id: DataId, data: &DataDescription) -> Result<(), String> {
-        if !data.function_relocs.is_empty()
-            || !data.data_relocs.is_empty()
-            || data.custom_section.is_some()
-            || data.used
-            || matches!(data.init, Init::Uninitialized)
-        {
+        if data.custom_section.is_some() || data.used || matches!(data.init, Init::Uninitialized) {
             return Err("unsupported LLVM graph data relocation or section".into());
         }
         if self.data.insert(id, data.clone()).is_some() {
@@ -133,6 +137,111 @@ impl IrModule {
     fn data_name(&self, id: DataId) -> Result<String, String> {
         symbol(self.declarations.get_data_decl(id).name.as_deref())
     }
+    fn data_initializer(&self, data: &DataDescription) -> Result<String, String> {
+        let size = data.init.size();
+        if data.function_relocs.is_empty() && data.data_relocs.is_empty() {
+            let init = match &data.init {
+                Init::Zeros { .. } => "zeroinitializer".into(),
+                Init::Bytes { contents } => bytes_literal(contents),
+                Init::Uninitialized => return Err("undefined LLVM data contents".into()),
+            };
+            return Ok(format!("[{size} x i8] {init}"));
+        }
+        let bytes = match &data.init {
+            Init::Zeros { size } => vec![0; *size],
+            Init::Bytes { contents } => contents.to_vec(),
+            Init::Uninitialized => return Err("undefined LLVM relocated data".into()),
+        };
+        let mut relocations = BTreeMap::new();
+        for &(offset, reference) in &data.function_relocs {
+            let target = data
+                .function_decls
+                .get(reference)
+                .ok_or("unknown LLVM function relocation")?;
+            let ModuleRelocTarget::User {
+                namespace: 0,
+                index,
+            } = *target
+            else {
+                return Err("unsupported LLVM function relocation target".into());
+            };
+            let function = FuncId::from_u32(index);
+            if !self
+                .declarations
+                .get_functions()
+                .any(|(id, _)| id == function)
+            {
+                return Err("unknown LLVM function relocation target".into());
+            }
+            if relocations
+                .insert(offset as usize, self.function_name(function)?)
+                .is_some()
+            {
+                return Err("duplicate LLVM data relocation".into());
+            }
+        }
+        for &(offset, reference, addend) in &data.data_relocs {
+            let target = data
+                .data_decls
+                .get(reference)
+                .ok_or("unknown LLVM data relocation")?;
+            let ModuleRelocTarget::User {
+                namespace: 1,
+                index,
+            } = *target
+            else {
+                return Err("unsupported LLVM data relocation target".into());
+            };
+            let id = DataId::from_u32(index);
+            if !self
+                .declarations
+                .get_data_objects()
+                .any(|(candidate, _)| candidate == id)
+            {
+                return Err("unknown LLVM data relocation target".into());
+            }
+            let name = self.data_name(id)?;
+            let address = if addend == 0 {
+                name
+            } else {
+                format!("getelementptr (i8, ptr {name}, i64 {addend})")
+            };
+            if relocations.insert(offset as usize, address).is_some() {
+                return Err("duplicate LLVM data relocation".into());
+            }
+        }
+        // Packed storage preserves the original exact byte offsets, including
+        // all padding. LLVM produces the native symbol fixups directly.
+        let mut fields = Vec::new();
+        let mut values = Vec::new();
+        let mut cursor = 0;
+        for (offset, target) in relocations {
+            let end = offset
+                .checked_add(8)
+                .ok_or("LLVM relocation range overflow")?;
+            if offset < cursor || end > size || bytes[offset..end].iter().any(|&byte| byte != 0) {
+                return Err("overlapping, nonzero or out-of-range LLVM data relocation".into());
+            }
+            if offset > cursor {
+                let ty = format!("[{} x i8]", offset - cursor);
+                values.push(format!("{ty} {}", bytes_literal(&bytes[cursor..offset])));
+                fields.push(ty);
+            }
+            fields.push("ptr".into());
+            values.push(format!("ptr {target}"));
+            cursor = end;
+        }
+        if cursor < size {
+            let ty = format!("[{} x i8]", size - cursor);
+            values.push(format!("{ty} {}", bytes_literal(&bytes[cursor..])));
+            fields.push(ty);
+        }
+        Ok(format!(
+            "<{{ {} }}> <{{ {} }}>",
+            fields.join(", "),
+            values.join(", ")
+        ))
+    }
     pub(crate) fn finish_llvm(&self, sanitize_address: bool) -> Result<String, String> {
         let mut out = String::from("; Atto verified nominal graph to LLVM IR\n");
         for (id, decl) in self.declarations.get_data_objects() {
@@ -141,18 +250,7 @@ impl IrModule {
                 return Err("unsupported LLVM data linkage".into());
             }
             let name = self.data_name(id)?;
-            let size = data.init.size();
-            let init = match &data.init {
-                Init::Zeros { .. } => "zeroinitializer".into(),
-                Init::Bytes { contents } => format!(
-                    "c\"{}\"",
-                    contents
-                        .iter()
-                        .map(|b| format!("\\{b:02X}"))
-                        .collect::<String>()
-                ),
-                Init::Uninitialized => unreachable!(),
-            };
+            let init = self.data_initializer(data)?;
             let linkage = if decl.linkage == Linkage::Local {
                 "internal "
             } else {
@@ -161,7 +259,7 @@ impl IrModule {
             let storage = if decl.writable { "global" } else { "constant" };
             writeln!(
                 out,
-                "{name} = {linkage}{storage} [{size} x i8] {init}, align {}",
+                "{name} = {linkage}{storage} {init}, align {}",
                 data.align.unwrap_or(1)
             )
             .unwrap();
@@ -196,6 +294,15 @@ impl IrModule {
         }
         Ok(out)
     }
+}
+fn bytes_literal(bytes: &[u8]) -> String {
+    format!(
+        "c\"{}\"",
+        bytes
+            .iter()
+            .map(|byte| format!("\\{byte:02X}"))
+            .collect::<String>()
+    )
 }
 fn symbol(name: Option<&str>) -> Result<String, String> {
     let name = name.ok_or("unnamed LLVM graph symbol")?;
