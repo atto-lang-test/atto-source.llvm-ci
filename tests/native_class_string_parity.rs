@@ -877,6 +877,7 @@ fn main() {
             .arg(PathBuf::from(&runtime).parent().unwrap().join("NativeIntArrayRegion.c"))
             .arg(PathBuf::from(&runtime).parent().unwrap().join("NativeStringSplit.c"))
             .arg(PathBuf::from(&runtime).parent().unwrap().join("NativeRecordRegion.c"))
+            .arg(PathBuf::from(&runtime).parent().unwrap().join("NativeOwnedNominalSum.c"))
             .arg("-pthread")
             .arg("-o")
             .arg(&binary));
@@ -1003,6 +1004,8 @@ fn main() {
         let owning_int = r#"define class ArrayOwnerFixture as pub val Array<int> values;end
           fnc create():ArrayOwnerFixture{val Array<int> a=new Array<int>();a.add(42);return new ArrayOwnerFixture(a);}
           pub routine main():int{val ArrayOwnerFixture value=create();return value.values.get(0)==42?0:1;}"#;
+        let owning_option = native_only.iter()
+            .find(|case| case.0 == "owned-nominal-option-payload").unwrap().1;
         for (case_index, (source, expected)) in [
             (include_str!("fixtures/native-class-string/ordered-routing-locals.ores"), "enter;enter;initialize;finish;done;"),
             (include_str!("fixtures/native-class-string/routing-option-capture.ores"), ""),
@@ -1011,6 +1014,7 @@ fn main() {
             (include_str!("fixtures/native-class-string/typed-array-iteration.ores"), "foo\nid\n"),
             (scalar_record, ""),
             (owning_int, ""),
+            (owning_option, ""),
             (include_str!("fixtures/native-class-string/record-return.ores"), "segment\nlocal\n"),
             (include_str!("fixtures/native-class-string/owned-aggregate-return.ores"), "/foo/:id\nid\n"),
         ].into_iter().enumerate() {
