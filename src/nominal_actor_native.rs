@@ -3,10 +3,12 @@
 use super::*;
 use crate::nominal_frontend::{
     ActorValueShape, CliOp, MAIL_SCHEMA, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA,
+    SupervisorSelection,
 };
 
 pub(super) struct GenericActorImports<T> {
     spawn: T,
+    spawn_workers: T,
     request: T,
     stage: T,
     pub(super) await_request: T,
@@ -20,6 +22,7 @@ impl GenericActorImports<FuncId> {
         let mut import = |symbol, argc| declare(module, symbol, Linkage::Import, argc, &[I32]);
         Ok(Self {
             spawn: import("ores_source_cli_actor_spawn", 4)?,
+            spawn_workers: import("ores_source_cli_actor_spawn_under_workers_v1", 4)?,
             request: import("ores_source_cli_actor_request", 3)?,
             stage: import("ores_source_cli_actor_stage_reply", 3)?,
             await_request: import("ores_source_cli_actor_await_request", 2)?,
@@ -37,6 +40,7 @@ impl GenericActorImports<FuncId> {
         let mut r = |id| module.declare_func_in_func(id, &mut ctx.func);
         GenericActorImports {
             spawn: r(self.spawn),
+            spawn_workers: r(self.spawn_workers),
             request: r(self.request),
             stage: r(self.stage),
             await_request: r(self.await_request),
@@ -59,11 +63,14 @@ impl Lower<'_, '_> {
             .as_ref()
             .ok_or("E_GENERIC_ACTOR_RUNTIME")?;
         match op {
-            CliOp::ActorSpawn(index) => {
+            CliOp::ActorSpawn(index, selection) => {
                 if !args.is_empty() {
                     return Err("E_GENERIC_ACTOR_SPAWN_ARITY".into());
                 }
-                let function = runtime.spawn;
+                let function = match selection {
+                    SupervisorSelection::Workers => runtime.spawn_workers,
+                    SupervisorSelection::InheritedLegacy => runtime.spawn,
+                };
                 let index = constant(self.builder, index as i64);
                 let zero = constant(self.builder, 0);
                 Ok(self.http_out(function, vec![index, zero, zero]))

@@ -3,6 +3,7 @@
 use super::*;
 use crate::nominal_frontend::{
     ActorValueLayout, CliOp, MAIL_SCHEMA, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA,
+    SupervisorSelection,
 };
 use cranelift_module::DataId;
 
@@ -13,6 +14,7 @@ macro_rules! v2_imports{($($field:ident:$symbol:literal,$argc:literal;)+)=>{
 };}
 v2_imports! {
     spawn:"ores_source_cli_actor_spawn_v2",5;
+    spawn_workers:"ores_source_cli_actor_spawn_under_workers_v2",5;
     await_spawn:"ores_source_cli_actor_await_spawn_v2",2;
     spawn_result:"ores_source_cli_actor_spawn_result_v2",2;
     request:"ores_source_cli_actor_request_v2",5;
@@ -41,6 +43,7 @@ v2_imports! {
 }
 #[derive(Clone)]
 pub(super) struct PipeImports<T> {
+    spawn_workers: T,
     pub(super) spawn: T,
     pub(super) open: T,
     pub(super) await_done: T,
@@ -90,6 +93,7 @@ impl PipeImports<FuncId> {
         let mut import = |name, count| declare(module, name, Linkage::Import, count, &[I32]);
         Ok(Self {
             spawn: import("ores_source_cli_pipe_spawn", 6)?,
+            spawn_workers: import("ores_source_cli_pipe_spawn_under_workers_v1", 6)?,
             open: import("ores_source_cli_pipe_open", 7)?,
             await_done: import("ores_source_cli_pipe_await_done", 2)?,
             done_result: import("ores_source_cli_pipe_done_result", 1)?,
@@ -105,6 +109,7 @@ impl PipeImports<FuncId> {
         let mut r = |id| module.declare_func_in_func(id, &mut ctx.func);
         PipeImports {
             spawn: r(self.spawn),
+            spawn_workers: r(self.spawn_workers),
             open: r(self.open),
             await_done: r(self.await_done),
             done_result: r(self.done_result),
@@ -463,9 +468,14 @@ impl Lower<'_, '_> {
         &mut self,
         index: usize,
         capacity: i64,
+        selection: SupervisorSelection,
         args: &[Value],
     ) -> Result<Value, String> {
-        let function = self.imports.pipe.as_ref().ok_or("E_PIPE_RUNTIME")?.spawn;
+        let pipe = self.imports.pipe.as_ref().ok_or("E_PIPE_RUNTIME")?;
+        let function = match selection {
+            SupervisorSelection::Workers => pipe.spawn_workers,
+            SupervisorSelection::InheritedLegacy => pipe.spawn,
+        };
         let count = constant(self.builder, args.len() as i64);
         let ptr = if args.is_empty() {
             constant(self.builder, 0)
@@ -619,8 +629,12 @@ impl Lower<'_, '_> {
                 };
                 self.actor_state_set(index, schema, *value)
             }
-            CliOp::ActorSpawnV2(index) => {
-                let function = self.imports.v2.as_ref().ok_or("E_V2_RUNTIME")?.spawn;
+            CliOp::ActorSpawnV2(index, selection) => {
+                let runtime = self.imports.v2.as_ref().ok_or("E_V2_RUNTIME")?;
+                let function = match selection {
+                    SupervisorSelection::Workers => runtime.spawn_workers,
+                    SupervisorSelection::InheritedLegacy => runtime.spawn,
+                };
                 let access = self.value_access()?;
                 let ptr = if args.is_empty() {
                     constant(self.builder, 0)

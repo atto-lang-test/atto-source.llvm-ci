@@ -232,7 +232,7 @@ enum Expr {
     Choose(Box<Expr>, Box<Expr>, Box<Expr>),
     StateGuard(bool, String, Vec<Stmt>, Option<Box<Expr>>),
     Sleep(i64),
-    Spawn(TypeSyntax, Vec<Expr>, Option<i64>),
+    Spawn(TypeSyntax, Vec<Expr>, Option<i64>, SupervisorSelection),
     PipeBuffer(TypeSyntax, Box<Expr>),
     Task(TypeSyntax, Vec<Stmt>),
     List(Vec<Expr>),
@@ -244,6 +244,14 @@ enum Expr {
     ChannelNew(TypeSyntax, Box<Expr>),
     TryChannelWrite(Box<Expr>, Box<Expr>),
 }
+/// Hosted migration profile: selection is resolved authority, not a value
+/// that the guest can fabricate or send through a DATA channel.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum SupervisorSelection {
+    InheritedLegacy,
+    Workers,
+}
+
 #[derive(Clone, Debug)]
 struct SelectArmSyntax {
     future: bool,
@@ -784,27 +792,71 @@ impl Parser {
         } else if self.eat("spawn") {
             let actor = self.ty(0)?;
             let args = self.arguments(depth + 1)?;
-            let mailbox_capacity = if self.eat("with") {
+            let mut selection = SupervisorSelection::InheritedLegacy;
+            let mut mailbox_capacity = None;
+            if self.eat("under") {
+                self.need("workers").map_err(|_| {
+                    error("E_SUPERVISOR_SELECTION: only the trusted workers supervisor is admitted")
+                })?;
+                selection = SupervisorSelection::Workers;
+            }
+            if self.eat("with") {
                 self.need("{")?;
-                self.need("resources")?;
-                self.need("{")?;
-                self.need("mailbox_capacity")?;
-                self.need("=")?;
-                let capacity = self.expr(0, depth + 1)?;
-                self.need(";")?;
-                self.need("}")?;
-                self.need("}")?;
-                let Expr::Int(capacity) = capacity else {
-                    return Err(error("mailbox capacity must be a positive static integer"));
-                };
-                if !(1..=1024).contains(&capacity) {
-                    return Err(error("mailbox capacity bound"));
+                let mut options = false;
+                while !self.eat("}") {
+                    options = true;
+                    if self.eat("supervisor") {
+                        if selection != SupervisorSelection::InheritedLegacy {
+                            return Err(error(
+                                "E_SUPERVISOR_SELECTION: duplicate supervisor selection",
+                            ));
+                        }
+                        self.need("=")?;
+                        self.need("workers").map_err(|_| error("E_SUPERVISOR_SELECTION: only the trusted workers supervisor is admitted"))?;
+                        self.need(";")?;
+                        selection = SupervisorSelection::Workers;
+                    } else if self.eat("resources") {
+                        if mailbox_capacity.is_some() {
+                            return Err(error("duplicate actor resources"));
+                        }
+                        self.need("{")?;
+                        self.need("mailbox_capacity")?;
+                        self.need("=")?;
+                        let capacity = self.expr(0, depth + 1)?;
+                        self.need(";")?;
+                        self.need("}")?;
+                        let Expr::Int(capacity) = capacity else {
+                            return Err(error(
+                                "mailbox capacity must be a positive static integer",
+                            ));
+                        };
+                        if !(1..=1024).contains(&capacity) {
+                            return Err(error("mailbox capacity bound"));
+                        }
+                        mailbox_capacity = Some(capacity);
+                    } else {
+                        return Err(error("E_SUPERVISOR_SELECTION: unsupported spawn option"));
+                    }
                 }
-                Some(capacity)
-            } else {
-                None
-            };
-            Expr::Spawn(actor, args, mailbox_capacity)
+                if !options {
+                    return Err(error("empty spawn options"));
+                }
+            }
+            match std::env::var("ATTO_REQUIRE_EXPLICIT_SUPERVISOR") {
+                Ok(value) if value == "1" && selection == SupervisorSelection::InheritedLegacy => {
+                    return Err(error(
+                        "E_SUPERVISOR_REQUIRED: select the owning supervisor explicitly",
+                    ));
+                }
+                Ok(value) if value == "0" || value == "1" => {}
+                Err(std::env::VarError::NotPresent) => {}
+                _ => {
+                    return Err(error(
+                        "E_SPAWN_POLICY: invalid ATTO_REQUIRE_EXPLICIT_SUPERVISOR",
+                    ));
+                }
+            }
+            Expr::Spawn(actor, args, mailbox_capacity, selection)
         } else if self.peek() == "Stream"
             && self.tokens.get(self.at + 1).is_some_and(|v| v == ".")
             && self
@@ -4331,8 +4383,8 @@ impl Checker<'_> {
             Expr::Int(n) => TypedValue::plain(Ty::Int, Value::Int(*n)),
             Expr::Bool(n) => TypedValue::plain(Ty::Bool, Value::Int(i64::from(*n))),
             Expr::Text(s) => TypedValue::plain(Ty::Text, Value::Text(s.clone())),
-            Expr::Spawn(actor, args, capacity) => {
-                return self.generic_spawn(scope, actor, args, *capacity);
+            Expr::Spawn(actor, args, capacity, selection) => {
+                return self.generic_spawn(scope, actor, args, *capacity, *selection);
             }
             Expr::PipeBuffer(..) => {
                 return Err(error("buffer must be connected into a typed actor pipe"));
@@ -6885,6 +6937,37 @@ mod library_checks {
         return;
       }
     end"#;
+
+    #[test]
+    fn spawn_supervisor_selection_is_explicit_and_authenticated() {
+        let actor = r#"
+          define class AddRequest implements UnaryRequest<int> as
+            pub val int value;
+          end
+          define unary actor AddService receives AddRequest sends int as
+            receive(ActorMail<AddRequest> mail): int { return mail.value.value; }
+          end
+        "#;
+        let source = |body: &str| format!("{actor} pub susp fnc main(): int {{ {body} }}");
+        for selection in ["under workers", "with { supervisor = workers; }"] {
+            let body = format!(
+                "val child = await spawn AddService() {selection}; stop! child; await child.get_done(); return 0;"
+            );
+            assert!(parse(&source(&body), &[]).is_ok(), "{selection}");
+        }
+        for body in [
+            "val child = await spawn AddService() under root;",
+            "val child = await spawn AddService() under workers with { supervisor = workers; };",
+            "val child = await spawn AddService() with { supervisor = workers; supervisor = workers; };",
+            "val workers = 42; val child = await spawn AddService() under workers;",
+        ] {
+            let failure = check(&source(body), &[]).unwrap_err();
+            assert!(
+                failure.contains("E_SUPERVISOR_SELECTION"),
+                "{body}: {failure}"
+            );
+        }
+    }
 
     #[test]
     fn suspending_calls_cannot_defer_shared_loans() {

@@ -388,10 +388,49 @@ impl Checker<'_> {
         actor: &TypeSyntax,
         args: &[Expr],
         capacity: Option<i64>,
+        selection: SupervisorSelection,
     ) -> Result<TypedValue, String> {
+        if selection == SupervisorSelection::Workers {
+            let unit_index = self.signature.unit;
+            let unit = &self.declarations.units[unit_index];
+            if self.signature.actor.is_some()
+                || scope.contains_key("workers")
+                || unit.imports.contains_key("workers")
+                || unit
+                    .module
+                    .as_ref()
+                    .is_some_and(|(name, _)| name == "workers")
+                || self
+                    .declarations
+                    .class_names
+                    .contains_key(&(unit_index, "workers".into()))
+                || self
+                    .declarations
+                    .actor_names
+                    .contains_key(&(unit_index, "workers".into()))
+                || self
+                    .declarations
+                    .interface_names
+                    .contains_key(&(unit_index, "workers".into()))
+                || self
+                    .declarations
+                    .function_names
+                    .keys()
+                    .any(|(u, name, _)| *u == unit_index && name == "workers")
+            {
+                return Err(error(
+                    "E_SUPERVISOR_SELECTION: trusted workers supervisor is unavailable or shadowed",
+                ));
+            }
+        }
         let id = self.declarations.actor_index(self.signature.unit, actor)?;
         if let Some(pipe) = &self.declarations.actors[id].pipe {
             let capacity = capacity.unwrap_or(1);
+            if capacity != 1 {
+                return Err(error(
+                    "stage mailbox resource profile requires capacity one",
+                ));
+            }
             if args.len() != pipe.init_types.len() {
                 return Err(error("stage init arity"));
             }
@@ -408,7 +447,7 @@ impl Checker<'_> {
                 .count();
             return Ok(self.cli_value(
                 Ty::ActorRef(id),
-                CliOp::PipeSpawn(ordinal, capacity),
+                CliOp::PipeSpawn(ordinal, capacity, selection),
                 values,
             ));
         }
@@ -439,9 +478,10 @@ impl Checker<'_> {
                         .iter()
                         .filter(|a| a.generic.is_some())
                         .count(),
+                    selection,
                 )
             } else {
-                CliOp::ActorSpawn(id)
+                CliOp::ActorSpawn(id, selection)
             },
             operands,
         ))

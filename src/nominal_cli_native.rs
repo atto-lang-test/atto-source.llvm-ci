@@ -439,8 +439,8 @@ impl Lower<'_, '_> {
             self.builder.seal_block(join);
             return Ok(self.builder.block_params(join)[0]);
         }
-        if let CliOp::PipeSpawn(index, capacity) = op {
-            return self.pipe_spawn(index, capacity, &args);
+        if let CliOp::PipeSpawn(index, capacity, selection) = op {
+            return self.pipe_spawn(index, capacity, selection, &args);
         }
         if matches!(
             op,
@@ -454,7 +454,7 @@ impl Lower<'_, '_> {
         }
         if matches!(
             op,
-            CliOp::ActorSpawn(_)
+            CliOp::ActorSpawn(..)
                 | CliOp::ActorRequest
                 | CliOp::ActorStageReply(_)
                 | CliOp::ActorStop
@@ -463,7 +463,7 @@ impl Lower<'_, '_> {
         }
         if matches!(
             op,
-            CliOp::ActorSpawnV2(_)
+            CliOp::ActorSpawnV2(..)
                 | CliOp::ActorRequestV2(_)
                 | CliOp::ActorStageReplyV2(_)
                 | CliOp::ActorStateGet(..)
@@ -548,7 +548,7 @@ impl Lower<'_, '_> {
             | CliOp::ActorAwaitRequest(_)
             | CliOp::ActorAwaitDone
             | CliOp::TaskAwait
-            | CliOp::ActorSpawnV2(_)
+            | CliOp::ActorSpawnV2(..)
             | CliOp::ActorAwaitSpawn
             | CliOp::ActorRequestV2(_)
             | CliOp::ActorAwaitRequestV2(_)
@@ -565,7 +565,7 @@ impl Lower<'_, '_> {
                 return Err("E_CLI_OPERATION_REQUIRES_CONTINUATION".into());
             }
             CliOp::TryRead(..)
-            | CliOp::ActorSpawn(_)
+            | CliOp::ActorSpawn(..)
             | CliOp::ActorRequest
             | CliOp::ActorStageReply(_)
             | CliOp::ActorStop
