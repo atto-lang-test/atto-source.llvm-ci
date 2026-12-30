@@ -109,7 +109,7 @@ function program(name,rows,body){
  const lines=rows.map(([args,want],i)=>{
   const call=name+'('+args+')';
   const bad=typeof want==='boolean'?(want?'!'+call:call):call+' != '+want;
-  return '  if '+bad+' then return '+(i+1)+'; fi';
+  return '  if '+bad+' do return '+(i+1)+'; fi';
  });
  return body+'\npub fnc main(): int {\n'+lines.join('\n')+'\n  return 0;\n}\n';
 }

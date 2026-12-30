@@ -44,6 +44,13 @@ jobs:
           test "$(git -C _credit_oracle rev-parse HEAD)" = 1088f0f762dc633658a552b7ef59fc105333b8b5
           oracle="$GITHUB_WORKSPACE/_credit_oracle/formal/ReactorCreditTraceV2.mjs"
           test "$(git hash-object "$oracle")" = 6a56bd6eada3ae85c4b04ef2b3c39779e9cc9d67
+          src=tests/async_io_epoll_trace_v2_test.cpp
+          test "$(git hash-object "$src")" = 1af21d42dbfe598893a5dfc1c54ec6a247d5d3ff
+          for name in AsyncIoEpollOperation AsyncIoOperationLifecycle AsyncIoCompletionGate NonblockingTcpLinux; do
+            file="src/main/cpp/oreslang/runtime/$name.hpp"
+            test "$(git hash-object "$file")" = "$(git rev-parse "HEAD:$file")"
+            git ls-tree HEAD "$file"
+          done
           operation=tests/async_io_epoll_operation_test.cpp
           test "$(git hash-object "$operation")" = '599d8ca31937a8d5556218494bbab578f1e2ca32'
           src=tests/async_io_epoll_trace_v2_test.cpp
@@ -94,7 +101,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
-          test "$(git hash-object formal/partial-write-retirement-reference.mjs)" = '0ee9570552898ad4bfd4316f8c73af110437711d'
+          test "$(git hash-object formal/partial-write-retirement-reference.mjs)" = 'db2a3a32ac223a2bfed40b3f923d95747ca06694'
           node formal/partial-write-retirement-reference.mjs
           git diff --exit-code HEAD --
           git log -1 --format='EXECUTED_SOURCE_HEAD_TREE %H %T'
