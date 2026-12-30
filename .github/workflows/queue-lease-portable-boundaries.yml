@@ -32,9 +32,9 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           git log -1 --format='SOURCE_HEAD_TREE %H %T'
-          test "$(git hash-object --no-filters contracts/queue-delivery-v1/lease-guards.atto)" = 3618b3090f30a25c727d47538b811ed82bd87175
+          test "$(git hash-object --no-filters contracts/queue-delivery-v1/lease-guards.atto)" = b31fbd523c66d76f6e1383bfcb75dd5ace7151bc
           test "$(git hash-object --no-filters contracts/queue-delivery-v1/boundary-guests.mjs)" = 5d77157e763d7bf6d90f0fcfb0247d176b1b4cfb
-          test "$(git hash-object --no-filters tests/queue-lease-native-boundaries.mjs)" = 46af9eaf1eb57e5189210972b7145a300417c5eb
+          test "$(git hash-object --no-filters tests/queue-lease-native-boundaries.mjs)" = bb19b49c7e1de4f9a46512d119e24cb6a2f9dede
           test "$(git hash-object --no-filters tests/llvm-full-width-observer.mjs)" = bb0b5564e3cf4293ede2f2dee222afe342c6a071
           test "$(git hash-object --no-filters tests/observer-test.mjs)" = d7f84b53abbd07bab300e19f1b3b5a180aaf9d05
       - name: Execute observer self-test (synthetic IR only)
@@ -55,5 +55,5 @@ jobs:
           set -euo pipefail
           node --version
           node tests/queue-lease-native-boundaries.mjs llvm "$PWD/build/oreslang-llvmc" | tee "$RUNNER_TEMP/results"
-          grep -Fx 'QUEUE_LEASE_NATIVE_BOUNDARY_PASS mode=llvm cases=140 admitted=51 guests=20 wrong_oracle_controls=4 executions=48 digest=1f8cea124e320fac' "$RUNNER_TEMP/results"
+          grep -Fx 'QUEUE_LEASE_NATIVE_BOUNDARY_PASS mode=llvm cases=140 admitted=51 guests=20 wrong_oracle_controls=4 executions=48 digest=34c3ea5d9e731370' "$RUNNER_TEMP/results"
           git diff --exit-code HEAD --
