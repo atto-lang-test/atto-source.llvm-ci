@@ -8,6 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CHANNEL_FUTURES: &str = include_str!("fixtures/native-continuation-channel-futures.atto");
+const CHANNEL_JOIN_CYCLE: &str = include_str!("fixtures/native-closed-channel-join-cycle.atto");
 
 const RECEIVE_ORDER: &str = r#"pub suspends fnc main(): int {
     val Channel<int> values = Channel.new<int>(0);
@@ -444,8 +445,55 @@ fn critical_socket_wait(guest: &Path, scalar_child: bool, modes: &[&str]) {
     }
 }
 
+fn closed_join(harness: &Harness, work: &Path) {
+    for opt in ["0", "2"] {
+        for (source, expected) in [
+            (CHANNEL_JOIN_CYCLE.to_owned(), "child -channel-> root -join-> child"),
+            (CHANNEL_JOIN_CYCLE.replace("    val int joined", "    await sleep(10ms);\n    val int joined"),
+                "root -join-> child -channel-> root"),
+        ] {
+            let guest = harness.compile(work, &source, opt);
+            let output = collect(Command::new(&guest).arg("--single-threaded")
+                .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap());
+            assert_eq!(output.status.code(), Some(125), "{output:?}");
+            assert_eq!(output.stderr, format!("DeadlockDetectedError: {expected}\n").as_bytes());
+            assert!(output.stdout.is_empty());
+            let parallel = collect(Command::new(guest).args(["--carriers=2", "--scheduler-mode=3"])
+                .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap());
+            assert_eq!(parallel.status.code(), Some(125), "{parallel:?}");
+            assert!(matches!(parallel.stderr.as_slice(),
+                b"DeadlockDetectedError: root -join-> child -channel-> root\n" |
+                b"DeadlockDetectedError: child -channel-> root -join-> child\n"), "{parallel:?}");
+            assert!(parallel.stdout.is_empty());
+        }
+        let control = CHANNEL_JOIN_CYCLE.replace(
+            "    val int joined = await child;\n    val Future<void> sent = nb writech data, 42;\n    await sent;",
+            "    val Future<void> sent = nb writech data, 42;\n    await sent;\n    val int joined = await child;",
+        );
+        let guest = harness.compile(work, &control, opt);
+        let output = collect(Command::new(guest).arg("--single-threaded")
+            .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap());
+        assert_eq!(output.status.code(), Some(42), "{output:?}");
+        assert!(output.stdout.is_empty() && output.stderr.is_empty(), "{output:?}");
+
+        // An already-submitted rendezvous send can unblock the child even
+        // while the parent has joined it. Queued operations are tested
+        // before recording a dependency on a future action by the peer.
+        let preissued = control.replace("    await sent;\n    val int joined = await child;",
+            "    val int joined = await child;\n    await sent;");
+        let guest = harness.compile(work, &preissued, opt);
+        let output = collect(Command::new(guest).arg("--single-threaded")
+            .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap());
+        assert_eq!(output.status.code(), Some(42), "{output:?}");
+        assert!(output.stdout.is_empty() && output.stderr.is_empty(), "{output:?}");
+
+    }
+}
+
 fn main() {
-    let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let mut args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let closed_join_only = args.last().is_some_and(|arg| arg == Path::new("--closed-join"));
+    if closed_join_only { args.pop(); }
     let [compiler, clang, auditor, driver]: [PathBuf; 4] = args.try_into().unwrap();
     let harness = Harness {
         compiler,
@@ -454,6 +502,37 @@ fn main() {
         driver,
     };
     let work = Scratch::new();
+    if closed_join_only {
+        closed_join(&harness, &work.0);
+        return;
+    }
+    // Long compiler-emitted ROOT loop, no source-level explicit cooperate.
+    // The child must run while the root is executing on one caller carrier.
+    let automatic = COOPERATIVE_LOOP.replace("1700", "32768").replace("rt cooperate;", "");
+    assert!(!automatic.contains("rt cooperate"));
+    for opt in ["0", "2"] {
+        let guest = harness.compile(&work.0, &automatic, opt);
+        for quantum in [128u32, 512, 2048] {
+            let flag = format!("--scheduler-quantum={quantum}");
+            for modes in [&["--single-threaded"][..], &["--carriers=2", "--scheduler-mode=3"]] {
+                let output = collect(Command::new(&guest).args(modes)
+                    .args(["--report-waits", flag.as_str()])
+                    .stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap());
+                assert_eq!(output.status.code(), Some(42), "{opt} {quantum} {modes:?} {output:?}");
+                assert!(output.stdout.is_empty());
+                let report = String::from_utf8(output.stderr).unwrap();
+                let line = report.lines().find(|s| s.starts_with("timer_wakes=3 io_wakes=0 cooperations=")).expect(&report);
+                let actual: u32 = line.rsplit('=').next().unwrap().parse().unwrap();
+                // Time-triggered polls may increase this count; no exact wall-clock claim.
+                assert!(actual >= (32768 - 1) / quantum, "{opt} {quantum} {modes:?} {report}");
+                if modes == ["--single-threaded"] {
+                    assert!(report.contains("sibling_started_during_cooperation=1"), "{report}");
+                    assert!(report.contains("caller_carrier=1 spawned_carriers=0"), "{report}");
+                }
+                println!("AUTOMATIC_ROOT_LOOP_PASS opt={opt} quantum={quantum} modes={modes:?} cooperations={actual}");
+            }
+        }
+    }
     for opt in ["0", "2"] {
         for (source, cooperations) in [(SCALAR_CHILD, 0), (TIMED_CHILD, 1)] {
             let guest = harness.compile(&work.0, source, opt);
