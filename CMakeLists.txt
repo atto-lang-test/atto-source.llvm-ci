@@ -2337,6 +2337,11 @@ if(BUILD_TESTING)
                 "CXX=${ATTO_SOURCE_CLI_CLANGXX}" "PYTHON=${Python3_EXECUTABLE}"
                 bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test-native-source-cli-root.sh")
         set_tests_properties(native_source_cli_root_abi PROPERTIES TIMEOUT 60)
+        add_test(NAME native_source_channel_probe_v2_abi
+            COMMAND ${CMAKE_COMMAND} -E env "CLANG=${ATTO_SOURCE_CLI_CLANG}"
+                "CXX=${ATTO_SOURCE_CLI_CLANGXX}"
+                bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test-native-source-channel-probe-v2.sh")
+        set_tests_properties(native_source_channel_probe_v2_abi PROPERTIES TIMEOUT 60)
         add_test(NAME native_source_actor_reply_abi
             COMMAND ${CMAKE_COMMAND} -E env "CLANG=${ATTO_SOURCE_CLI_CLANG}"
                 "CXX=${ATTO_SOURCE_CLI_CLANGXX}" "PYTHON=${Python3_EXECUTABLE}"
