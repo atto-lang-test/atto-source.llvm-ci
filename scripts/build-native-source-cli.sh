@@ -14,12 +14,13 @@ if [[ "${SANITIZE:-0}" == 1 ]]; then flags=(-O1 -g -fno-omit-frame-pointer -fsan
 runtime=()
 # On Mach-O a direct weak import in the executable still needs a defining
 # object. Admit the complete optional descriptor inventory at native link.
-actor_symbols="$(nm -g "$object" | awk '$2 == "T" && $3 ~ /^_?oreslang_source_actor_(count|descriptor)_v1$/ {count++} END {print count+0}')"
+actor_symbols="$(nm -g "$object" | awk '$2 == "T" && $3 ~ /^_?oreslang_source_actor_(count|descriptor)_v[12]$/ {print substr($3,length($3),1)}' | sort | tr '\n' ' ')"
 actor_flag=-DORES_SOURCE_HAS_GENERIC_ACTORS=0
 case "$actor_symbols" in
-    0) ;;
-    2) actor_flag=-DORES_SOURCE_HAS_GENERIC_ACTORS=1 ;;
-    *) printf 'incomplete generic source actor descriptor inventory\n' >&2; exit 2 ;;
+    '') ;;
+    '1 1 ') actor_flag=-DORES_SOURCE_HAS_GENERIC_ACTORS=1 ;;
+    '2 2 ') actor_flag=-DORES_SOURCE_HAS_GENERIC_ACTORS_V2=1 ;;
+    *) printf 'incomplete or mixed generic source actor descriptor inventory\n' >&2; exit 2 ;;
 esac
 for name in NativeActorScheduler ActorOwnedI64Heap NativeOresVM NativeActorFuture SourceActorBootstrap \
     NativeExecutionContextStore NativeContinuationStore NativeAwaitTraceBridge NativeLogicalTrace \
@@ -28,7 +29,7 @@ for name in NativeActorScheduler ActorOwnedI64Heap NativeOresVM NativeActorFutur
     runtime+=("$output/$name.o")
 done
 "$cxx" "${flags[@]}" "$actor_flag" -std=c++17 -Wall -Wextra -Wpedantic -Werror -pthread -I "$root/src/main/cpp" \
-    "$root/src/main/cpp/oreslang/runtime/NativeSourceRootV1.cpp" "$object" "${runtime[@]}" -lsqlite3 -o "$output/native-cli"
+    "$root/src/main/cpp/oreslang/runtime/NativeSourceRootV1.cpp" "$root/src/main/cpp/oreslang/runtime/NativeSourceTransferV2.cpp" "$object" "${runtime[@]}" -lsqlite3 -o "$output/native-cli"
 python3 - "$root" "$output" "$object" "$clang" "$cxx" "${SANITIZE:-0}" <<'PY_RECEIPT'
 import hashlib
 import json
