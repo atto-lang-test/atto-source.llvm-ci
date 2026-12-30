@@ -1,6 +1,6 @@
 //! Native provider calls for owned Bytes and asynchronous socket capabilities.
 use super::*;
-use crate::nominal_frontend::{BytesOp, NioOp, NIO_PAIR_SCHEMA};
+use crate::nominal_frontend::{BytesOp, CliOp, NioOp, NIO_PAIR_SCHEMA};
 
 macro_rules! nio_imports {
     ($($field:ident: $name:literal, $arity:literal;)+) => {
@@ -96,6 +96,90 @@ impl Lower<'_, '_> {
         }
         Ok(value)
     }
+    // A rebindable Option<Bytes> owns one fixed checked record slot. Its
+    // payload is a byte-owner capability independent of record scratch.
+    // A take materializes an immutable sum and empties the slot before the
+    // caller can rebind; a subsequent assignment cannot alias the moved sum.
+    pub(super) fn byte_option_operation(
+        &mut self,
+        op: CliOp,
+        schema: i64,
+        args: Vec<Value>,
+    ) -> Result<Value, String> {
+        let [slot, rest @ ..] = args.as_slice() else {
+            return Err("E_BYTE_OPTION_ARITY".into());
+        };
+        let index = constant(self.builder, 1);
+        let schema_value = constant(self.builder, schema);
+        let tag = self.sum_tag(schema, *slot);
+        let payload = call(
+            self.builder,
+            self.imports.get,
+            &[*slot, schema_value, index],
+        );
+        let absent = self.builder.ins().icmp_imm_s(IntCC::Equal, tag, 0);
+        let no_payload = self.builder.ins().icmp_imm_s(IntCC::Equal, payload, 0);
+        let shape_valid = self.builder.ins().icmp(IntCC::Equal, absent, no_payload);
+        guard(self.builder, shape_valid, self.fail);
+        if matches!(op, CliOp::ByteOptionNew(_)) {
+            if !rest.is_empty() {
+                return Err("E_BYTE_OPTION_ARITY".into());
+            }
+            return self.allocate_record(schema, 3, &[tag, payload]);
+        }
+        let (new_tag, new_payload, result) = if matches!(op, CliOp::ByteOptionTake(_)) {
+            if !rest.is_empty() {
+                return Err("E_BYTE_OPTION_ARITY".into());
+            }
+            let result = self.allocate_record(schema, 0, &[tag, payload])?;
+            let zero = constant(self.builder, 0);
+            (zero, zero, result)
+        } else {
+            let [new] = rest else {
+                return Err("E_BYTE_OPTION_ARITY".into());
+            };
+            let new_tag = self.sum_tag(schema, *new);
+            let new_payload = call(self.builder, self.imports.get, &[*new, schema_value, index]);
+            let absent = self.builder.ins().icmp_imm_s(IntCC::Equal, new_tag, 0);
+            let no_payload = self.builder.ins().icmp_imm_s(IntCC::Equal, new_payload, 0);
+            let shape_valid = self.builder.ins().icmp(IntCC::Equal, absent, no_payload);
+            guard(self.builder, shape_valid, self.fail);
+            let retire = self.builder.create_block();
+            let continuation = self.builder.create_block();
+            self.builder.ins().brif(tag, retire, &[], continuation, &[]);
+            self.builder.switch_to_block(retire);
+            self.builder.seal_block(retire);
+            let distinct = self
+                .builder
+                .ins()
+                .icmp(IntCC::NotEqual, payload, new_payload);
+            guard(self.builder, distinct, self.fail);
+            let close = self
+                .imports
+                .nio
+                .as_ref()
+                .ok_or("E_NIO_RUNTIME")?
+                .close_bytes;
+            let status = call(self.builder, close, &[payload]);
+            self.cli_success(status);
+            self.builder.ins().jump(continuation, &[]);
+            self.builder.switch_to_block(continuation);
+            self.builder.seal_block(continuation);
+            (new_tag, new_payload, constant(self.builder, 0))
+        };
+        let setter = self.imports.cli.as_ref().ok_or("E_CLI_RUNTIME")?.set_scalar;
+        let status = call(
+            self.builder,
+            setter,
+            &[*slot, schema_value, index, new_payload],
+        );
+        zero_guard(self.builder, status, self.fail);
+        let zero = constant(self.builder, 0);
+        let status = call(self.builder, setter, &[*slot, schema_value, zero, new_tag]);
+        zero_guard(self.builder, status, self.fail);
+        Ok(result)
+    }
+
     pub(super) fn nio_operation(&mut self, op: NioOp, args: Vec<Value>) -> Result<Value, String> {
         if op != NioOp::Split {
             return Err("E_NIO_OPERATION_REQUIRES_CONTINUATION".into());

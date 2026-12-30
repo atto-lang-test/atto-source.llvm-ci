@@ -381,6 +381,12 @@ impl Lower<'_, '_> {
         for operand in operands {
             args.push(self.expression(operand)?);
         }
+        if let CliOp::ByteOptionNew(schema)
+        | CliOp::ByteOptionTake(schema)
+        | CliOp::ByteOptionSet(schema) = op
+        {
+            return self.byte_option_operation(op, schema, args);
+        }
         if op == CliOp::TaskDiscard {
             let function = self
                 .imports
@@ -531,7 +537,10 @@ impl Lower<'_, '_> {
                 self.cli_success(status);
                 return Ok(constant(self.builder, 0));
             }
-            CliOp::Bytes(..)
+            CliOp::ByteOptionNew(_)
+            | CliOp::ByteOptionTake(_)
+            | CliOp::ByteOptionSet(_)
+            | CliOp::Bytes(..)
             | CliOp::Nio(..)
             | CliOp::Read(..)
             | CliOp::Select(..)
