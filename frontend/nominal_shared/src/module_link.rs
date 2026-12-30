@@ -82,8 +82,7 @@ fn parse_import_line(line: &str) -> Result<NamedImport, String> {
     let (name, path) = remainder
         .split_once(" from ")
         .ok_or("E_LINK_IMPORT_SYNTAX")?;
-    let explicit_export = name.split_once(" as ");
-    let (mut exported_name, local_name) = explicit_export.unwrap_or((name, name));
+    let (exported_name, local_name) = name.split_once(" as ").unwrap_or((name, name));
     if !valid_identifier(exported_name) || !valid_identifier(local_name) {
         return Err("E_LINK_IMPORT_NAME".into());
     }
@@ -124,8 +123,7 @@ fn parse_import_line(line: &str) -> Result<NamedImport, String> {
             return Err("E_LIBRARY_PROFILE_UNSUPPORTED: namespace must match its compiler-owned library unit".into());
         }
         let unit_name=unit.rsplit('.').next().ok_or("E_LIBRARY_PROFILE_UNSUPPORTED")?;
-        if explicit_export.is_some() && unit_name!=exported_name{return Err("E_LIBRARY_PROFILE_UNSUPPORTED: namespace selector does not match its compiler-owned unit".into());}
-        exported_name=unit_name;
+        if unit_name!=exported_name{return Err("E_LIBRARY_PROFILE_UNSUPPORTED: namespace selector does not match its compiler-owned unit".into());}
         canonical = format!("atto.{layer}/{}", unit.replace('.', "/"));
         &canonical
     } else {
@@ -940,13 +938,14 @@ mod tests {
     use super::*;
     #[test]
     fn hosted_http_namespace_alias_resolves_verified_unit() {
-        for spelling in ["import namespace client from std.http;", "import ns client from std.http;", "import namespace http as client from std.http;", "import client from std.http;"] {
+        for spelling in ["import namespace http as client from std.http;", "import ns http as client from std.http;", "import http as client from std.http;"] {
             let import=parse_import_line(spelling).expect("canonical namespace alias");
             assert_eq!(import.exported_name,"http");
             assert_eq!(import.local_name,"client");
             assert!(import.library_source.is_some());
         }
         assert!(parse_import_line("import namespace fs as client from std.http;").is_err());
+        assert!(parse_import_line("import namespace client from std.http;").is_err());
         assert!(parse_import_line("import namespace client from std.unregistered;").is_err());
     }
     #[test]
