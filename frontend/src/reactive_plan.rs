@@ -1,7 +1,7 @@
 // Hosted, straight-line integer signals. Both entry points use this parser.
 use crate::lexer;
 use lexer::Tok::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub fn uses_signals(tokens: &[lexer::Token]) -> bool {
     tokens.windows(3).any(|w| {
@@ -95,13 +95,29 @@ impl Parser {
     }
 }
 
+// Keep the ordinary lexer unchanged for non-reactive sources.
+pub fn lex_for_dispatch(source: &str) -> Result<Vec<lexer::Token>, crate::diag::Diagnostic> {
+    if source.contains(['\r', '\u{85}', '\u{2028}', '\u{2029}']) {
+        if let Ok(tokens) = lexer::lex(&normalize_lines(source)) {
+            if uses_signals(&tokens) {
+                return Ok(tokens);
+            }
+        }
+    }
+    lexer::lex(source)
+}
+
+fn normalize_lines(source: &str) -> String {
+    source
+        .replace("\r\n", "\n")
+        .replace(['\r', '\u{85}', '\u{2028}', '\u{2029}'], "\n")
+}
+
 pub fn parse(source: &str) -> R<Vec<Op>> {
     if source.contains('\0') {
         return Err("NUL in source");
     }
-    let normalized = source
-        .replace("\r\n", "\n")
-        .replace(['\r', '\u{85}', '\u{2028}', '\u{2029}'], "\n");
+    let normalized = normalize_lines(source);
     let tokens = lexer::lex(&normalized).map_err(|_| "lexical error")?;
     if tokens.len() > 2048 {
         return Err("token limit");
@@ -148,8 +164,12 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
             .into_iter(),
     };
     let mut names = BTreeMap::<String, Binding>::new();
-    let mut derived = None;
-    let mut effect = false;
+    // Declaration order is topological. Every leaf must have a direct
+    // observer before mutation, so eager evaluation never visits dead nodes.
+    let mut derived = BTreeSet::new();
+    let mut pending = BTreeSet::new();
+    let mut inputs = BTreeSet::new();
+    let mut sinks = BTreeSet::new();
     let mut ops = Vec::new();
     p.take(&[
         id("pub"),
@@ -165,7 +185,7 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
         let first = p.next()?;
         if first == id("return") {
             let b = names.get(&p.name()?).ok_or("unknown result")?;
-            if !b.read || b.boolean || (derived.is_some() && !effect) {
+            if !b.read || b.boolean || !pending.is_empty() {
                 return Err("unreadable result or unobserved computed");
             }
             p.take(&[Dot, id("get"), LParen, RParen, Semi, RBrace, Eof])?;
@@ -198,7 +218,7 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
                     b.read = true;
                     b.write = true;
                 }
-                Ident(s) if s == "Computed" && derived.is_none() => {
+                Ident(s) if s == "Computed" && sinks.is_empty() => {
                     p.take(&[Lt, id("int"), Gt, LParen, Pipe, Pipe, Arrow])?;
                     if p.tokens.as_slice().first() == Some(&LBrace) {
                         p.take(&[LBrace, id("if")])?;
@@ -208,33 +228,41 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
                         p.take(&[Semi, id("fi"), id("return")])?;
                         let b = p.read_slot(&names, false)?;
                         p.take(&[Semi, RBrace])?;
-                        derived = Some((slot, [flag, a, b]));
+                        // Inactive arms must not force evaluation of a computed.
+                        if derived.contains(&a) || derived.contains(&b) {
+                            return Err("selector requires signal arms");
+                        }
+                        inputs.extend([flag, a, b]);
                         ops.push(Op::Choose(slot, flag, a, b));
                     } else {
                         let input = p.read_slot(&names, false)?;
                         p.take(&[Star])?;
                         let factor = p.number()?;
-                        derived = Some((slot, [input; 3]));
+                        inputs.insert(input);
+                        pending.remove(&input);
                         ops.push(Op::Product(slot, input, factor));
                     }
+                    derived.insert(slot);
+                    pending.insert(slot);
                     b.read = true;
                 }
-                Ident(s) if s == "Effect" && !effect => {
+                Ident(s) if s == "Effect" => {
                     p.take(&[LParen, Pipe, Pipe, Arrow, LBrace])?;
                     let sink = names.get(&p.name()?).ok_or("unknown sink")?;
                     p.take(&[Dot, id("set"), LParen])?;
                     let src = names.get(&p.name()?).ok_or("unknown computation")?;
-                    let (computed, input) = derived.ok_or("missing computed")?;
+
                     if !sink.write
                         || sink.boolean
-                        || input.contains(&sink.slot)
-                        || src.slot != computed
+                        || inputs.contains(&sink.slot)
+                        || !derived.contains(&src.slot)
+                        || !sinks.insert(sink.slot)
                     {
                         return Err("invalid effect or feedback");
                     }
                     p.take(&[Dot, id("get"), LParen, RParen, RParen, Semi, RBrace])?;
-                    ops.push(Op::Observe(computed, sink.slot));
-                    effect = true;
+                    ops.push(Op::Observe(src.slot, sink.slot));
+                    pending.remove(&src.slot);
                 }
                 Ident(s) => {
                     b = *names.get(&s).ok_or("unknown view")?;
@@ -254,7 +282,7 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
             p.take(&[RParen, Semi])?;
             names.insert(key, b);
         } else if let Ident(key) = first {
-            if derived.is_some() && !effect {
+            if !pending.is_empty() {
                 return Err("write before computed observation");
             }
             let b = names.get(&key).ok_or("unknown target")?;
@@ -288,29 +316,29 @@ pub fn parse(source: &str) -> R<Vec<Op>> {
     }
 }
 
-// Straight-line graphs have no escaping handles. Inline the one observed
-// expression after writes, forwarding only changed results to the sink.
+// Straight-line graphs have no escaping handles. Inline observed
+// expressions after writes, forwarding only changed results to the sink.
 // Identifiers and operators here are compiler-generated, never guest text.
 pub fn scalar_body(source: &str) -> R<String> {
     let mut code = String::from("pub fnc main(): int {\n");
-    let mut formula = None;
-    let mut effect = None;
+    let mut formulas = String::new();
+    let mut effects = Vec::new();
     for op in parse(source)? {
         match op {
             Op::Cell(d, v) => code += &format!("let int rx{d} = {v};\n"),
             Op::Product(d, s, k) => {
                 let compute = format!("rx{d} = rx{s} * {k};\n");
                 code += &format!("let int rx{d} = 0;\n{compute}");
-                formula = Some(compute);
+                formulas += &compute;
             }
             Op::Choose(d, f, a, b) => {
                 let compute = format!("if rx{f} eq 1 then rx{d} = rx{a}; else rx{d} = rx{b}; fi\n");
                 code += &format!("let int rx{d} = 0;\n{compute}");
-                formula = Some(compute);
+                formulas += &compute;
             }
             Op::Observe(s, d) => {
-                code += &format!("rx{d} = rx{s};\nlet int previous = rx{s};\n");
-                effect = Some((s, d));
+                code += &format!("rx{d} = rx{s};\nlet int previous{d} = rx{s};\n");
+                effects.push((s, d));
             }
             Op::Assign(d, v) | Op::Increase(d, v) => {
                 let rhs = if matches!(op, Op::Increase(..)) {
@@ -319,14 +347,17 @@ pub fn scalar_body(source: &str) -> R<String> {
                     v.to_string()
                 };
                 code += &format!("rx{d} = {rhs};\n");
-                if let Some((src, sink)) = effect {
-                    code += formula.as_deref().ok_or("missing computed")?;
+                code += &formulas;
+                for (src, sink) in &effects {
                     code += &format!(
-                        "if previous neq rx{src} then previous = rx{src}; rx{sink} = rx{src}; fi\n"
+                        "if previous{sink} neq rx{src} then previous{sink} = rx{src}; rx{sink} = rx{src}; fi\n"
                     );
                 }
             }
             Op::Return(d) => code += &format!("return rx{d};\n}}"),
+        }
+        if code.len() > 65536 {
+            return Err("reactive expansion limit");
         }
     }
     Ok(code)

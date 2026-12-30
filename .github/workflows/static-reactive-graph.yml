@@ -14,6 +14,7 @@ on:
       - "frontend/src/lexer.rs"
       - "frontend/src/diag.rs"
       - "tests/fixtures/reactive-main.atto"
+      - "tests/fixtures/reactive-multi.atto"
       - 'src/main/cpp/oreslang/runtime/StaticReactiveGraph.hpp'
       - 'tests/static_reactive_graph_test.cpp'
       - '.github/workflows/static-reactive-graph.yml'
@@ -64,6 +65,11 @@ jobs:
             fi
           }
           run_guest 42 < "$src"
+          multi=tests/fixtures/reactive-multi.atto
+          run_guest 42 < "$multi"
+          sed 's/return second/return first/' "$multi" | run_guest 14
+          sed 's/count.set(7);/count.set(7); second.set(11); count.set(7);/' "$multi" | run_guest 11
+          sed 's/count.set(7);/count.set(2000000000000000000);/' "$multi" | run_guest 70
           sed '/writer.set/d; /count.update/d' "$src" | run_guest 20
           sed 's/20/6/;s/n + 1/n + 3/;s/\* 2/* 5/' "$src" | run_guest 45
           sed 's/count.update.*/result.set(7); writer.set(20);/' "$src" | run_guest 7
@@ -142,13 +148,26 @@ jobs:
             ' "$2"
           }
           pair tests/fixtures/reactive-main.atto 42
+          multi=tests/fixtures/reactive-multi.atto
+          pair "$multi" 42
+          sed 's/return second/return first/' "$multi" > first.atto
+          pair first.atto 14
+          sed 's/count.set(7);/count.set(7); first.set(9); second.set(11); count.set(7);/' "$multi" > equal.atto
+          pair equal.atto 11
+          sed 's/return second/return first/' equal.atto > first.atto
+          pair first.atto 9
+          sed 's/\* 3/* 0/;s/count.set(7);/second.set(11); count.set(7);/' "$multi" > cutoff.atto
+          pair cutoff.atto 11
+          sed 's/return second/return first/' cutoff.atto > first.atto
+          pair first.atto 14
+          printf 'pub fnc main(): int { // ignored\342\200\250const x = Signal<int>(42);\nreturn x.get(); }' > lines.atto
+          pair lines.atto 42
           pair "$switch" 42
           sed '/writer.set/d' "$switch" > active.atto
           pair active.atto 80
           sed 's/primary.set(80);/result.set(9); primary.set(80);/; /fallback.update/d' "$switch" > inactive.atto
           pair inactive.atto 9
-          for change in 's/true/1/' 's/false/0/' 's/flag.get/primary.get/' 's/primary.get/flag.get/' 's/flag.get/writer.get/' 's/writer.set/flag.set/' 's/result.set/enabled.set/' 's/result.get/flag.get/'; do
-            sed "$change" "$switch" > bad.atto
+          reject_graph() {
             if target/debug/atto-llvm bad.atto -o bad.ll --emit-llvm 2> diag; then exit 1; fi
             grep -q E_REACTIVE_INT diag
             if ./rx-wasm bad.atto bad.wasm 2> diag; then exit 1; fi
@@ -158,4 +177,12 @@ jobs:
             test ! -s rejected.java
             test ! -e bad.wasm
             test ! -e bad.ll
+          }
+          for change in 's/second.set/first.set/' 's/second.set/count.set/' 's/sixfold.get/doubled.get/' 's/doubled.get() \* 3/first.get() * 3/'; do
+            sed "$change" "$multi" > bad.atto
+            reject_graph
+          done
+          for change in 's/true/1/' 's/false/0/' 's/flag.get/primary.get/' 's/primary.get/flag.get/' 's/flag.get/writer.get/' 's/writer.set/flag.set/' 's/result.set/enabled.set/' 's/result.get/flag.get/'; do
+            sed "$change" "$switch" > bad.atto
+            reject_graph
           done

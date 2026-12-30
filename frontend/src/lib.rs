@@ -86,7 +86,7 @@ fn compile_target(source: &str, native_c: bool, isolated: bool) -> Result<Vec<u8
             format!("source exceeds {SOURCE_CAP} UTF-8 bytes"),
         ));
     }
-    let toks = lexer::lex(source)?;
+    let toks = reactive_plan::lex_for_dispatch(source)?;
     if reactive_plan::uses_signals(&toks) {
         if native_c || isolated { return Err(Diagnostic::new(toks[0].pos, "E_REACTIVE_PROFILE", "browser profile required")); }
         let scalar = reactive_plan::scalar_body(source).map_err(|e| Diagnostic::new(toks[0].pos, "E_REACTIVE_INT", e))?;

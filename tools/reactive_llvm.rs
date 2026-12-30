@@ -1,5 +1,5 @@
 // Standalone trusted integer profile. Uses the repository frontend lexer.
-// Only a fixed DAG with one observed multiplication and one effect is admitted.
+// Admits bounded, observed graphs with distinct terminal sinks.
 #[allow(dead_code)]
 #[path = "../frontend/src/diag.rs"]
 mod diag;

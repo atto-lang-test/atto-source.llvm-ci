@@ -940,7 +940,7 @@ fn compile_ir_impl_export(
     if source.len() > atto_compiler::SOURCE_CAP {
         return Err("E_SOURCE_LIMIT: native Atto input exceeds 64 KiB".into());
     }
-    let toks = atto_compiler::lexer::lex(source).map_err(|e|e.to_string())?;
+    let toks = reactive_plan::lex_for_dispatch(source).map_err(|e|e.to_string())?;
     if atto_compiler::directed_pipe::unlowered_pos(&toks).is_some() {
         return Err("E_UNSUPPORTED_CONTINUOUS_PIPE: typed source/sink DATA graph needs native guest transport and PipeHandle".into());
     }
