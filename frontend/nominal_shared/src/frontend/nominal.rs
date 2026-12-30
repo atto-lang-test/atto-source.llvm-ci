@@ -390,6 +390,25 @@ impl Parser {
         if depth > MAX_DEPTH {
             return Err(error("type nesting limit"));
         }
+        if self.eat("(") {
+            let mut elements = vec![self.ty(depth + 1)?];
+            while self.eat(",") {
+                if elements.len() == MAX_FIELDS {
+                    return Err(error("tuple type arity limit"));
+                }
+                elements.push(self.ty(depth + 1)?);
+            }
+            self.need(")")?;
+            if elements.len() < 2 {
+                return Err(error(
+                    "tuple type needs at least two elements in this profile",
+                ));
+            }
+            return Ok(TypeSyntax {
+                name: vec!["$product".into()],
+                args: elements,
+            });
+        }
         let name = self.path()?;
         let mut args = Vec::new();
         if self.eat("<") {
@@ -2155,6 +2174,22 @@ impl Declarations {
     }
     fn resolve_type(&self, unit: usize, ty: &TypeSyntax) -> Result<Ty, String> {
         if let [name] = ty.name.as_slice() {
+            if name == "$product" {
+                let elements = ty
+                    .args
+                    .iter()
+                    .map(|ty| self.resolve_type(unit, ty))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let first = *elements.first().ok_or_else(|| error("empty tuple type"))?;
+                if !matches!(first, Ty::Text | Ty::Int | Ty::Bool)
+                    || elements.iter().any(|ty| *ty != first)
+                {
+                    return Err(error(
+                        "native dynamic tuple profile requires homogeneous Copy scalars",
+                    ));
+                }
+                return Ok(self.product_type(first, elements.len()));
+            }
             if name == "$union" {
                 let mut members = Vec::new();
                 for member in &ty.args {
