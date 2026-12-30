@@ -143,7 +143,7 @@ inline std::vector<std::uint64_t> field_table(const ActorDecl& actor) {
 
 inline std::uint64_t flags(const ActorDecl& actor) {
     return (actor.on_message.actor_task_await_name.empty() ? 0 : kFlagTaskProfile) |
-        (actor.execution_domain == ActorExecutionDomain::Isolated ? kFlagIsolatedHosted : 0);
+        (actor.execution_domain == oreslang::ActorExecutionDomain::Isolated ? kFlagIsolatedHosted : 0);
 }
 
 } // namespace atto::actor_image_v1
