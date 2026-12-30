@@ -302,6 +302,7 @@ struct ProcessOptions {
     size_t carriers = 4;
     size_t workers_max_children = max_local_actors;
     bool require_explicit_supervisor = false;
+    std::optional<std::string> workers_receipt;
     std::vector<std::string> arguments;
     std::set<std::string> allowed_paths;
     std::vector<std::string> network_listen_grants;
@@ -315,6 +316,8 @@ ProcessOptions options(int argc, char **argv) {
         result.require_explicit_supervisor = value == "1";
     }
     if (const char *quota = std::getenv("ATTO_WORKERS_MAX_CHILDREN")) {
+        if (quota[0] < '1' || quota[0] > '9')
+            throw std::runtime_error("E_SPAWN_POLICY: invalid ATTO_WORKERS_MAX_CHILDREN");
         size_t parsed = 0;
         for (const char c : std::string_view(quota)) {
             if (c < '0' || c > '9' || (parsed = parsed * 10 + static_cast<size_t>(c - '0')) > max_local_actors)
@@ -323,6 +326,13 @@ ProcessOptions options(int argc, char **argv) {
         if (!parsed)
             throw std::runtime_error("E_SPAWN_POLICY: invalid ATTO_WORKERS_MAX_CHILDREN");
         result.workers_max_children = parsed;
+    }
+    if (const char *receipt = std::getenv("ATTO_WORKERS_RECEIPT")) {
+        if (receipt[0] != '/')
+            throw std::runtime_error("E_SPAWN_POLICY: invalid ATTO_WORKERS_RECEIPT");
+        result.workers_receipt = absolute_path(receipt);
+        if (!result.workers_receipt)
+            throw std::runtime_error("E_SPAWN_POLICY: invalid ATTO_WORKERS_RECEIPT");
     }
     int i = 1;
     for (; i < argc; ++i) {
@@ -386,6 +396,9 @@ struct LocalActor {
     int64_t id = 0, owner_task = 0;
     const OresSourceGenericActorDescriptorV1 *descriptor = nullptr;
     bool stopped = false, under_workers = false;
+    uint64_t terminal_kind = ORES_NATIVE_CONTROL_STOPPED;
+    uint64_t terminal_correlation = 0;
+    bool terminal_finalized = false, terminal_published = false, terminal_delivered = false;
     const OresSourceGenericActorDescriptorV2 *descriptor_v2 = nullptr;
     const OresSourcePipeActorDescriptorV1 *descriptor_pipe = nullptr;
     int64_t graph = 0, pipe_mail = 0;
@@ -485,6 +498,7 @@ struct OresSourceRootContextV1 {
     // A separate runtime-owned CONTROL lane under the process root. It has
     // no guest descriptor, DATA inbox admission or actor-local guest state.
     OresNativeActorRef workers{};
+    bool workers_terminal_delivered = false;
     OresNativeRetainedDataTicket retained{};
     OresNativeWakeTicket ticket{};
     uint64_t generation = 0;
@@ -1492,9 +1506,40 @@ bool spawn_parent_locked(OresSourceRootContextV1 &context, bool under_workers, O
     parent = context.workers;
     return true;
 }
+bool same_actor_ref(OresNativeActorRef a, OresNativeActorRef b) {
+    return a.scheduler_domain && a.scheduler_domain == b.scheduler_domain
+        && a.actor_slot == b.actor_slot && a.generation == b.generation;
+}
+// Called under the source admission mutex before any DATA or guest handle
+// is published. Worker-owned children also register their exact parent in
+// the VM's finalization/terminal receipt authority.
+OresNativeActorRef spawn_registered_actor_locked(OresSourceRootContextV1 &context,
+                                                 OresNativeActorRef parent, bool under_workers) {
+    OresNativeActorRef actor{};
+    if (under_workers) {
+        actor = ores_native_vm_spawn_supervised(context.vm, ORES_NATIVE_VM_MAIN,
+                                               context.next_actor_slot, parent);
+    } else {
+        actor = ores_native_actor_scheduler_spawn(context.scheduler, context.next_actor_slot);
+        if (actor.scheduler_domain)
+            require(ores_native_actor_scheduler_bind_supervisor(context.scheduler, parent, actor));
+    }
+    if (actor.scheduler_domain)
+        ++context.next_actor_slot;
+    return actor;
+}
+void mark_worker_panic_locked(LocalActor &actor, uint64_t correlation) {
+    if (!actor.under_workers || actor.terminal_kind == ORES_NATIVE_CONTROL_PANIC)
+        return;
+    actor.terminal_kind = ORES_NATIVE_CONTROL_PANIC;
+    actor.terminal_correlation = correlation;
+}
 bool stop_actor_locked(OresSourceRootContextV1 &context, LocalActor &actor) {
     if (actor.stopped)
         return false;
+    if (actor.under_workers && actor.terminal_kind != ORES_NATIVE_CONTROL_PANIC
+            && (context.cancellation.load(std::memory_order_acquire) || actor.pipe_cancelled))
+        actor.terminal_kind = ORES_NATIVE_CONTROL_CANCELLED;
     if (actor.descriptor_pipe && actor.pipe_busy) {
         actor.stop_requested = true;
         cancel_pipe_invocation_locked(context, actor);
@@ -1564,6 +1609,8 @@ void actor_init_v2(OresSourceRootContextV1 &context, size_t slot) {
         actor->retired = true;
         actor->init_error = io_failure(EIO, "actor initialization failed");
         if (!actor->stopped)
+            mark_worker_panic_locked(*actor, 0);
+        if (!actor->stopped)
             require(stop_actor_locked(context, *actor));
     }
     publish_waiter(context, actor->init_waiter);
@@ -1594,6 +1641,8 @@ void actor_control_v2(void *raw, size_t slot, uint64_t payload) {
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
     actor->retired = true;
     actor->termination_failed = !success;
+    if (!success)
+        mark_worker_panic_locked(*actor, 0);
     if (!actor->init_completed) {
         actor->init_completed = true;
         actor->init_error = io_failure(ECANCELED, "actor stopped before initialization");
@@ -1645,6 +1694,11 @@ void actor_receive_v2(OresSourceRootContextV1 &context, LocalActor &actor, Reque
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
     if (!success || !request.reply_v2) {
         fail_request(context, request, ORES_SOURCE_REQUEST_REPLY_ERROR, io_failure(EIO, "actor receive failed or omitted reply"));
+        if (!success && actor.under_workers) {
+            mark_worker_panic_locked(actor, static_cast<uint64_t>(request.id));
+            if (!actor.stopped)
+                require(stop_actor_locked(context, actor));
+        }
     } else {
         request.payload_v2.reset();
         request.completed = true;
@@ -1670,7 +1724,8 @@ void arm_pipe_actor(OresSourceRootContextV1 &context, LocalActor &actor) {
     else
         arm_local_pending_locked(context, actor.pipe_pending, ticket);
 }
-void finish_pipe_actor(OresSourceRootContextV1 &context, LocalActor &actor, Request &request, bool success) {
+void finish_pipe_actor(OresSourceRootContextV1 &context, LocalActor &actor, Request &request,
+                       bool success, bool cancelled) {
     if (actor.pipe_retained.execution_id) {
         require(ores_native_actor_scheduler_complete_retained_data(context.scheduler, actor.pipe_retained));
         actor.pipe_retained = {};
@@ -1689,8 +1744,13 @@ void finish_pipe_actor(OresSourceRootContextV1 &context, LocalActor &actor, Requ
     actor.pipe_pending = {};
     actor.pipe_busy = false;
     actor.pipe_mail = 0;
-    context.requests.erase(request.id);
+    const auto mail_id = request.id;
+    context.requests.erase(mail_id);
     auto &graph = context.pipe_graphs.at(actor.graph);
+    if (!success && !cancelled && !actor.pipe_cancelled && actor.under_workers) {
+        mark_worker_panic_locked(actor, static_cast<uint64_t>(mail_id));
+        actor.stop_requested = true;
+    }
     if (!success || actor.pipe_cancelled)
         fail_pipe_graph_locked(context, graph, io_failure(EIO, "pipeline stage receive failed or cancelled"));
     if (actor.stop_requested && !actor.stopped)
@@ -1743,7 +1803,7 @@ void actor_receive_pipe(OresSourceRootContextV1 &context, LocalActor &actor, Req
     actor.scratch_arrays = actor.scratch_strings = actor.scratch_records = false;
     active_actor = nullptr;
     actor_detach(actor);
-    finish_pipe_actor(context, actor, request, success);
+    finish_pipe_actor(context, actor, request, success, cancelled);
 }
 void actor_pipe_wake(OresSourceRootContextV1 &context, size_t slot, OresNativeWakeTicket ticket, OresNativeWakeOutcome outcome) {
     LocalActor *actor = nullptr;
@@ -1817,6 +1877,11 @@ void actor_turn(OresSourceRootContextV1 &context, size_t slot, uint64_t payload)
         if (status != ORES_SOURCE_ROOT_COMPLETED || !records_healthy || !strings_healthy || !request->reply) {
             fail_request(context, *request, ORES_SOURCE_REQUEST_REPLY_ERROR,
                          io_failure(EIO, "actor receive failed or omitted reply"));
+            if (actor->under_workers && (status != ORES_SOURCE_ROOT_COMPLETED || !records_healthy || !strings_healthy)) {
+                mark_worker_panic_locked(*actor, static_cast<uint64_t>(request->id));
+                if (!actor->stopped)
+                    require(stop_actor_locked(context, *actor));
+            }
         } else {
             request->completed = true;
             request->payload = {};
@@ -1831,11 +1896,28 @@ void child_failure(void *raw, size_t slot, OresNativeActorTerminalFailure termin
     require(slot == context.root.actor_slot ||
             (context.workers.scheduler_domain && slot == context.workers.actor_slot));
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+    if (same_actor_ref(context.workers, terminal.child)) {
+        require(slot == context.root.actor_slot && terminal.kind == ORES_NATIVE_CONTROL_STOPPED
+            && !context.workers_terminal_delivered
+            && ores_native_actor_scheduler_poll_done(context.scheduler, terminal.child)
+            && same_actor_ref(ores_native_vm_supervisor_of(context.vm, ORES_NATIVE_VM_MAIN, terminal.child), context.root));
+        context.workers_terminal_delivered = true;
+        context.finished.notify_all();
+        return;
+    }
     for (auto &[handle, actor] : context.actors) {
-        if (actor.ref.actor_slot != terminal.child.actor_slot || actor.ref.generation != terminal.child.generation
-                || actor.ref.scheduler_domain != terminal.child.scheduler_domain)
+        if (!same_actor_ref(actor.ref, terminal.child))
             continue;
         require(slot == (actor.under_workers ? context.workers.actor_slot : context.root.actor_slot));
+        if (actor.under_workers) {
+            require(actor.terminal_finalized && actor.terminal_published && !actor.terminal_delivered
+                && actor.stopped && terminal.kind == actor.terminal_kind
+                && terminal.correlation == actor.terminal_correlation
+                && ores_native_actor_scheduler_poll_done(context.scheduler, actor.ref)
+                && same_actor_ref(ores_native_vm_supervisor_of(context.vm, ORES_NATIVE_VM_MAIN, actor.ref), context.workers));
+            actor.terminal_delivered = true;
+            context.finished.notify_all();
+        }
         actor.stopped = true;
         for (auto &[id, request] : context.requests) {
             (void)id;
@@ -1843,6 +1925,95 @@ void child_failure(void *raw, size_t slot, OresNativeActorTerminalFailure termin
                 fail_request(context, *request, ORES_SOURCE_REQUEST_REPLY_ERROR, io_failure(EIO, "actor failure"));
         }
         break;
+    }
+}
+// The existing launcher's retirement observation publishes authenticated
+// receipts only. Policy/CONTROL dispatch runs on the supervisor's carrier.
+void publish_worker_notices(OresSourceRootContextV1 &context) {
+    std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+    for (auto &[handle, actor] : context.actors) {
+        (void)handle;
+        if (!actor.under_workers || actor.terminal_published || !actor.stopped
+                || !ores_native_actor_scheduler_poll_done(context.scheduler, actor.ref))
+            continue;
+        require(!(actor.descriptor_v2 || actor.descriptor_pipe) || actor.retired);
+        require(!actor.records && !actor.strings && !actor.storage);
+        if (!actor.terminal_finalized) {
+            require(ores_native_vm_confirm_supervised_finalized(context.vm, ORES_NATIVE_VM_MAIN, actor.ref));
+            actor.terminal_finalized = true;
+        }
+        OresNativeActorTerminalFailure terminal{actor.terminal_kind, actor.ref,
+            actor.terminal_kind == ORES_NATIVE_CONTROL_PANIC ? static_cast<uint64_t>(EIO) : 0,
+            actor.terminal_correlation};
+        actor.terminal_published = ores_native_vm_publish_supervised_failure(
+            context.vm, ORES_NATIVE_VM_MAIN, terminal);
+    }
+}
+std::string actor_receipt_identity(OresNativeActorRef actor) {
+    return "{\"domain\":" + std::to_string(actor.scheduler_domain)
+        + ",\"slot\":" + std::to_string(actor.actor_slot)
+        + ",\"generation\":" + std::to_string(actor.generation) + "}";
+}
+// Optional trusted-host evidence, written after the VM and all CONTROL
+// callbacks have retired. Never writes to the guest's stdout/stderr.
+void write_workers_receipt(const OresSourceRootContextV1 &context) {
+    if (!context.config.workers_receipt)
+        return;
+    std::string text = "{\"root\":" + actor_receipt_identity(context.root)
+        + ",\"workers\":" + actor_receipt_identity(context.workers)
+        + ",\"workers_terminal_delivered\":" + (context.workers_terminal_delivered ? "true" : "false")
+        + ",\"children\":[";
+    bool first = true;
+    for (const auto &[handle, actor] : context.actors) {
+        if (!actor.under_workers)
+            continue;
+        require(actor.terminal_finalized && actor.terminal_published && actor.terminal_delivered);
+        if (!first)
+            text += ',';
+        first = false;
+        const char *kind = actor.terminal_kind == ORES_NATIVE_CONTROL_PANIC ? "panic"
+            : actor.terminal_kind == ORES_NATIVE_CONTROL_CANCELLED ? "cancelled" : "stopped";
+        text += "{\"handle\":" + std::to_string(handle)
+            + ",\"child\":" + actor_receipt_identity(actor.ref)
+            + ",\"parent\":" + actor_receipt_identity(context.workers)
+            + ",\"kind\":\"" + kind + "\",\"correlation\":" + std::to_string(actor.terminal_correlation)
+            + ",\"physical_done\":true,\"finalized\":true,\"delivered\":true}";
+    }
+    text += "]}\n";
+
+    const std::string &path = *context.config.workers_receipt;
+    Fd directory(::open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (!directory)
+        throw std::runtime_error("worker supervisor receipt directory");
+    size_t index = 1;
+    for (;;) {
+        const auto next = path.find('/', index);
+        const std::string name = path.substr(index, next == std::string::npos ? next : next - index);
+        if (next == std::string::npos) {
+            const int fd = ::openat(directory.get(), name.c_str(),
+                                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (fd < 0)
+                throw std::runtime_error("worker supervisor receipt open");
+            size_t offset = 0;
+            while (offset < text.size()) {
+                const auto count = ::write(fd, text.data() + offset, text.size() - offset);
+                if (count < 0 && errno == EINTR)
+                    continue;
+                if (count <= 0)
+                    break;
+                offset += static_cast<size_t>(count);
+            }
+            if (::close(fd) != 0 || offset != text.size()) {
+                (void)::unlinkat(directory.get(), name.c_str(), 0);
+                throw std::runtime_error("worker supervisor receipt write");
+            }
+            return;
+        }
+        Fd child(::openat(directory.get(), name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (!child)
+            throw std::runtime_error("worker supervisor receipt directory");
+        directory = std::move(child);
+        index = next + 1;
     }
 }
 bool complete_pending(OresSourceRootContextV1 &context, Pending &pending) {
@@ -2599,15 +2770,18 @@ int run(OresSourceRootContextV1 &context) {
     context.root = ores_native_actor_scheduler_spawn(context.scheduler, 0);
     require(context.root.scheduler_domain);
     if (main.actor_slots > 1) {
-        context.workers = ores_native_actor_scheduler_spawn(context.scheduler, max_local_actors + 1);
-        require(context.workers.scheduler_domain &&
-                ores_native_actor_scheduler_bind_supervisor(context.scheduler, context.root, context.workers));
+        context.workers = ores_native_vm_spawn_supervised(context.vm, ORES_NATIVE_VM_MAIN,
+                                                          max_local_actors + 1, context.root);
+        require(context.workers.scheduler_domain);
     }
     require(ores_native_actor_scheduler_try_send(context.scheduler, context.root, 0) ==
                 ORES_NATIVE_SEND_ACCEPTED);
     std::unique_lock<std::mutex> lock(context.finish_mutex);
     while (!context.done) {
         context.finished.wait_for(lock, std::chrono::milliseconds(10));
+        lock.unlock();
+        publish_worker_notices(context);
+        lock.lock();
         sigset_t pending;
         require(sigpending(&pending) == 0);
         if (!context.cancellation.load(std::memory_order_acquire) &&
@@ -2627,6 +2801,7 @@ int run(OresSourceRootContextV1 &context) {
     // transferred wake/timer credits. Keep the VM alive through every
     // authenticated child terminal receipt, including a parked scope join.
     for (;;) {
+        publish_worker_notices(context);
         bool settled = true;
         {
             std::lock_guard<std::mutex> guard(context.mailbox_mutex);
@@ -2640,7 +2815,8 @@ int run(OresSourceRootContextV1 &context) {
             if (settled) {
                 for (const auto &[id, actor] : context.actors) {
                     (void)id;
-                    if (!ores_native_actor_scheduler_poll_done(context.scheduler, actor.ref)) {
+                    if (!ores_native_actor_scheduler_poll_done(context.scheduler, actor.ref)
+                            || (actor.under_workers && !actor.terminal_delivered)) {
                         settled = false;
                         break;
                     }
@@ -2654,15 +2830,21 @@ int run(OresSourceRootContextV1 &context) {
     }
     require(ores_native_actor_scheduler_drain(context.scheduler));
     if (context.workers.scheduler_domain) {
-        require(ores_native_actor_scheduler_stop_sealed(context.scheduler, context.workers));
+        require(ores_native_vm_stop_sealed(context.vm, ORES_NATIVE_VM_MAIN, context.workers));
         require(ores_native_actor_scheduler_drain(context.scheduler));
         require(ores_native_actor_scheduler_poll_done(context.scheduler, context.workers));
+        require(ores_native_vm_confirm_supervised_finalized(context.vm, ORES_NATIVE_VM_MAIN, context.workers));
+        require(ores_native_vm_publish_supervised_failure(context.vm, ORES_NATIVE_VM_MAIN,
+            OresNativeActorTerminalFailure{ORES_NATIVE_CONTROL_STOPPED, context.workers, 0, 0}));
+        require(ores_native_actor_scheduler_drain(context.scheduler));
+        require(context.workers_terminal_delivered);
     }
     require(ores_native_actor_scheduler_pending_io_watches(context.scheduler) == 0);
     require(ores_native_actor_scheduler_pending_timers(context.scheduler) == 0);
     ores_native_vm_retire(context.vm);
     require(ores_native_vm_close(context.vm));
     context.vm = nullptr;
+    write_workers_receipt(context);
     return context.exit_code;
 }
 } // namespace
@@ -3432,14 +3614,9 @@ static int32_t spawn_actor_v1(uint64_t descriptor, const int64_t *arguments,
     if (!spawn_parent_locked(*context, under_workers, parent))
         return ORES_SOURCE_OP_DENIED;
     const auto id = context->new_handle();
-    const auto actor = ores_native_actor_scheduler_spawn(context->scheduler, context->next_actor_slot);
+    const auto actor = spawn_registered_actor_locked(*context, parent, under_workers);
     if (!actor.scheduler_domain)
         return ORES_SOURCE_OP_DENIED;
-    ++context->next_actor_slot;
-    if (!ores_native_actor_scheduler_bind_supervisor(context->scheduler, parent, actor)) {
-        require(ores_native_actor_scheduler_stop_sealed(context->scheduler, actor));
-        return ORES_SOURCE_OP_DENIED;
-    }
     LocalActor entry;
     entry.id = id;
     entry.under_workers = under_workers;
@@ -3554,7 +3731,12 @@ extern "C" int32_t ores_source_cli_actor_stop(int64_t actor) {
         return ORES_SOURCE_OP_DENIED;
     std::lock_guard<std::mutex> guard(context->mailbox_mutex);
     const auto found = context->actors.find(actor);
-    if (found == context->actors.end() || found->second.owner_task != caller_id || !stop_actor_locked(*context, found->second))
+    if (found == context->actors.end() || found->second.owner_task != caller_id)
+        return ORES_SOURCE_OP_DENIED;
+    if (found->second.under_workers && found->second.stopped
+            && found->second.terminal_kind == ORES_NATIVE_CONTROL_PANIC)
+        return ORES_SOURCE_OP_OK;
+    if (!stop_actor_locked(*context, found->second))
         return ORES_SOURCE_OP_DENIED;
     return ORES_SOURCE_OP_OK;
 }
@@ -3726,14 +3908,9 @@ static int32_t spawn_actor_v2(uint64_t descriptor, const int64_t *args, uint64_t
     const auto id = context->new_handle();
     entry.id = id;
     entry.under_workers = under_workers;
-    entry.ref = ores_native_actor_scheduler_spawn(context->scheduler, context->next_actor_slot);
+    entry.ref = spawn_registered_actor_locked(*context, parent, under_workers);
     if (!entry.ref.scheduler_domain)
         return ORES_SOURCE_OP_DENIED;
-    ++context->next_actor_slot;
-    if (!ores_native_actor_scheduler_bind_supervisor(context->scheduler, parent, entry.ref)) {
-        require(ores_native_actor_scheduler_stop_sealed(context->scheduler, entry.ref));
-        return ORES_SOURCE_OP_DENIED;
-    }
     auto &actor = context->actors.emplace(id, std::move(entry)).first->second;
     if (ores_native_actor_scheduler_try_send(context->scheduler, actor.ref, 0) != ORES_NATIVE_SEND_ACCEPTED) {
         actor.init_completed = true;
@@ -4537,14 +4714,9 @@ static int32_t spawn_pipe(uint64_t descriptor, const int64_t *args, uint64_t cou
     const auto id = context.new_handle();
     entry.id = id;
     entry.under_workers = under_workers;
-    entry.ref = ores_native_actor_scheduler_spawn(context.scheduler, context.next_actor_slot);
+    entry.ref = spawn_registered_actor_locked(context, parent, under_workers);
     if (!entry.ref.scheduler_domain)
         return ORES_SOURCE_OP_DENIED;
-    ++context.next_actor_slot;
-    if (!ores_native_actor_scheduler_bind_supervisor(context.scheduler, parent, entry.ref)) {
-        require(ores_native_actor_scheduler_stop_sealed(context.scheduler, entry.ref));
-        return ORES_SOURCE_OP_DENIED;
-    }
     auto &actor = context.actors.emplace(id, std::move(entry)).first->second;
     if (ores_native_actor_scheduler_try_send(context.scheduler, actor.ref, 0) != ORES_NATIVE_SEND_ACCEPTED) {
         actor.init_completed = true;
