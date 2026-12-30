@@ -40,6 +40,7 @@ fn library_source(specifier: &str) -> Option<&'static str> {
         "core/html_text_width_v1" | "std/html_text_width_v1" =>
             Some(include_str!("../stdlib/core/html_text_width_v1.atto")),
         "core/utf8_width_v1" => Some(include_str!("../stdlib/core/utf8_width_v1.atto")),
+        "std/json_text_object" => Some(include_str!("../stdlib/std/json_text_object.atto")),
         "alloc/string" => Some(include_str!("../stdlib/alloc/string.atto")),
         _ => None,
     }
@@ -860,8 +861,8 @@ impl SourceGraph<'_> {
                 return Err("E_LINK_SOURCE_GRAPH_LIMIT".into());
             }
             if let Some(text) = import.library_source {
-                if self.module_bytes == MAX_MODULE_BYTES && import.specifier.contains("alloc/string") {
-                    return Err("E_LIBRARY_PROFILE_UNSUPPORTED: alloc/string requires typed nominal lowering".into());
+                if self.module_bytes == MAX_MODULE_BYTES && (import.specifier.contains("alloc/string") || import.specifier.contains("std/json_text_object")) {
+                    return Err("E_LIBRARY_PROFILE_UNSUPPORTED: compiler-owned nominal module requires typed nominal lowering".into());
                 }
                 units.push(LinkedUnit {
                     kind: import.kind,

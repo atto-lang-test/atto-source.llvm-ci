@@ -12,6 +12,7 @@ def main():
     parser.add_argument("commit")
     parser.add_argument("destination", type=Path)
     parser.add_argument("--alloc-string-source", help="exact common-source revision of the vendored allocation String module")
+    parser.add_argument("--json-text-source", help="exact common-source revision of the vendored JSON text object module")
     args = parser.parse_args()
     root = args.destination
     src = root / "src"
@@ -140,8 +141,10 @@ pub fn check_file(path: &Path) -> Result<(), String> {
     write("src/lib.rs", lib + source_open)
 
     for path in ("stdlib/core/budget_growth_v2.atto", "stdlib/core/html_text_width_v1.atto",
-                 "stdlib/core/utf8_width_v1.atto", "stdlib/alloc/string.atto"):
+                 "stdlib/core/utf8_width_v1.atto", "stdlib/alloc/string.atto", "stdlib/std/json_text_object.atto"):
         if path == "stdlib/alloc/string.atto" and "alloc/string" not in linkage:
+            continue
+        if path == "stdlib/std/json_text_object.atto" and "std/json_text_object" not in linkage:
             continue
         tracked_sources.append(path)
         out = root / path
@@ -179,6 +182,13 @@ byte-for-byte at the pinned revision.
                      f"`{args.alloc_string_source}`, SHA-256 `{digest}`.\n")
     source_argument = (" --alloc-string-source " + args.alloc_string_source
                        if args.alloc_string_source else "")
+    if args.json_text_source:
+        json_source = root / "stdlib/std/json_text_object.atto"
+        if json_source.is_file():
+            digest = hashlib.sha256(json_source.read_bytes()).hexdigest()
+            body += (f"\nThe JSON text object source matches atto-common-source "
+                     f"`{args.json_text_source}`, SHA-256 `{digest}`.\n")
+            source_argument += " --json-text-source " + args.json_text_source
     body += ("\nReproducible refresh using an authorized local source checkout:\n\n"
              "    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift "
              f"{commit} .{source_argument}\n\n"

@@ -1307,6 +1307,8 @@ pub enum Ty {
     ActorMailHttpRequest,
     Error,
 }
+pub const ERROR_SCHEMA: i64 = 1 << 25;
+
 impl Ty {
     fn owner(self) -> bool {
         matches!(
@@ -1376,6 +1378,8 @@ pub enum Value {
     Call(usize, Vec<Value>),
     Replace(Box<Value>, Box<Value>, Box<Value>),
     TextLength(Box<Value>),
+    TextCodepoints(Box<Value>),
+    TextFromCodepoints(i64, Box<Value>),
     StartsWith(Box<Value>, Box<Value>),
     ArrayNew(Vec<Value>),
     Product(i64, Vec<Value>),
@@ -1384,6 +1388,7 @@ pub enum Value {
     ArrayGet(Box<Value>, Box<Value>),
     ArrayGetCopy(i64, Box<Value>, Box<Value>),
     ArrayAdd(Box<Value>, Box<Value>),
+    ArraySet(Box<Value>, Box<Value>, Box<Value>),
     Sum(i64, i64, Option<Box<Value>>),
     SumTest(i64, i64, Box<Value>),
     SumUnwrap(i64, i64, Box<Value>),
@@ -1434,6 +1439,8 @@ pub struct Program {
     pub root_suspends: bool,
     pub uses_http: bool,
     pub uses_pop: bool,
+    pub uses_codepoints: bool,
+    pub uses_array_set: bool,
     pub actors: Vec<ActorSignature>,
     pub serve_callbacks: Vec<usize>,
 }
@@ -2232,6 +2239,8 @@ struct Checker<'a> {
     uses_process: bool,
     uses_http: bool,
     uses_pop: bool,
+    uses_codepoints: bool,
+    uses_array_set: bool,
     serve_callbacks: HashSet<usize>,
     claimed_http: bool,
     state_guard: Option<(String, bool)>,
@@ -2703,6 +2712,17 @@ impl Checker<'_> {
                         Value::ArraySize(Box::new(receiver.value)),
                     ));
                 }
+                if receiver.ty == Ty::Error {
+                    let (field, ty) = match name.as_str() {
+                        "code" => (0, Ty::Int),
+                        "message" => (1, Ty::Text),
+                        _ => return Err(error("unknown Error field")),
+                    };
+                    return Ok(TypedValue::plain(
+                        ty,
+                        Value::Field((ERROR_SCHEMA - 1) as usize, field, Box::new(receiver.value)),
+                    ));
+                }
                 let class = match receiver.ty {
                     Ty::Class(id) | Ty::Shared(id) => id,
                     _ => return Err(error("field receiver must be nominal")),
@@ -2758,6 +2778,16 @@ impl Checker<'_> {
                     }
                     self.uses_arrays = true;
                     return Ok(TypedValue::owned(ty, Value::ArrayNew(Vec::new())));
+                }
+                if ty == Ty::Error {
+                    let [message] = arguments.as_slice() else {
+                        return Err(error("Error constructor requires one String"));
+                    };
+                    let message = self.expression(scope, message)?.expect(Ty::Text, false)?;
+                    return Ok(TypedValue::owned(
+                        ty,
+                        Value::Product(ERROR_SCHEMA, vec![Value::Int(0), message]),
+                    ));
                 }
                 let Ty::Class(class) = ty else {
                     return Err(error("new requires nominal class"));
@@ -3232,7 +3262,27 @@ impl Checker<'_> {
                     self.uses_text = true;
                     return Ok(TypedValue::plain(
                         Ty::Void,
-                        Value::Print(value.ty, name == "log", Box::new(value.value)),
+                        Value::Print(value.ty, false, Box::new(value.value)),
+                    ));
+                }
+                if matches!(receiver.as_ref(), Expr::Name(alias) if alias == "String")
+                    && name == "from_codepoints"
+                {
+                    let [points] = args else {
+                        return Err(error("String.from_codepoints arity"));
+                    };
+                    let points_ty = self.declarations.array_type(Ty::Int);
+                    let points = self.expression(scope, points)?.expect(points_ty, false)?;
+                    let result = self.declarations.result_type(Ty::Text, Ty::Error);
+                    self.uses_codepoints = true;
+                    self.uses_arrays = true;
+                    self.uses_text = true;
+                    return Ok(TypedValue::owned(
+                        result,
+                        Value::TextFromCodepoints(
+                            Declarations::sum_schema(result).expect("Result schema"),
+                            Box::new(points),
+                        ),
                     ));
                 }
                 if matches!(receiver.as_ref(), Expr::Name(alias) if alias == "Array")
@@ -3457,6 +3507,29 @@ impl Checker<'_> {
                                 };
                                 self.array_get(scope, receiver, index, false)
                             }
+                            "set" => {
+                                let [index, element] = args else {
+                                    return Err(error("Array.set arity"));
+                                };
+                                let element_type = self.declarations.array_element(kind);
+                                let index =
+                                    self.expression(scope, index)?.expect(Ty::Int, false)?;
+                                let element =
+                                    self.expression_expected(scope, element, Some(element_type))?;
+                                let element =
+                                    self.expect_value(element, element_type, element_type.owner())?;
+                                receiver = self.acquire_write(scope, receiver, &previous_reads)?;
+                                self.uses_arrays = true;
+                                self.uses_array_set = true;
+                                Ok(TypedValue::plain(
+                                    Ty::Void,
+                                    Value::ArraySet(
+                                        Box::new(receiver.value),
+                                        Box::new(index),
+                                        Box::new(element),
+                                    ),
+                                ))
+                            }
                             "add" => {
                                 let [element] = args else {
                                     return Err(error("Array.add arity"));
@@ -3475,6 +3548,18 @@ impl Checker<'_> {
                             }
                             _ => Err(error(format!("unsupported Array operation {name}"))),
                         };
+                    }
+                    if receiver.ty == Ty::Text && name == "codepoints" {
+                        if !args.is_empty() {
+                            return Err(error("String.codepoints arity"));
+                        }
+                        self.uses_codepoints = true;
+                        self.uses_arrays = true;
+                        self.uses_text = true;
+                        return Ok(TypedValue::owned(
+                            self.declarations.array_type(Ty::Int),
+                            Value::TextCodepoints(Box::new(receiver.value)),
+                        ));
                     }
                     if receiver.ty == Ty::Text && name == "starts_with" {
                         let [prefix] = args else {
@@ -4038,6 +4123,8 @@ fn checked(
     let mut uses_process = false;
     let mut uses_http = false;
     let mut uses_pop = false;
+    let mut uses_codepoints = false;
+    let mut uses_array_set = false;
     let mut serve_callbacks = HashSet::new();
     for signature in &declarations.functions {
         let mut checker = Checker {
@@ -4051,6 +4138,8 @@ fn checked(
             uses_process: false,
             uses_http: false,
             uses_pop: false,
+            uses_codepoints: false,
+            uses_array_set: false,
             serve_callbacks: HashSet::new(),
             claimed_http: false,
             state_guard: None,
@@ -4120,6 +4209,8 @@ fn checked(
         uses_process |= checker.uses_process;
         uses_http |= checker.uses_http;
         uses_pop |= checker.uses_pop;
+        uses_codepoints |= checker.uses_codepoints;
+        uses_array_set |= checker.uses_array_set;
         serve_callbacks.extend(checker.serve_callbacks);
     }
     Ok(entry.map(|entry| Program {
@@ -4132,6 +4223,8 @@ fn checked(
         root_suspends,
         uses_http,
         uses_pop,
+        uses_codepoints,
+        uses_array_set,
         actors: declarations.actors,
         serve_callbacks: {
             let mut callbacks: Vec<_> = serve_callbacks.into_iter().collect();
