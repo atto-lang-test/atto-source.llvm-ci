@@ -173,7 +173,11 @@ void validate_native_scalar_types(const Program& program) {
                     fail(e.offset, "ATTO_BOX_MAIN_V1_REJECT: Box<int> cannot escape as a scalar");
                 return it->second;
             }
-            case E::Field: return field_type(expression(*e.left, locals), e.name, e.offset);
+            case E::Field: {
+                const auto owner = expression(*e.left, locals);
+                e.string_length_access = owner.kind == Kind::String && e.name == "length";
+                return e.string_length_access ? scalar(false) : field_type(owner, e.name, e.offset);
+            }
             case E::Share: {
                 const auto operand = expression(*e.left, locals);
                 if (operand.kind == Kind::Shared) return operand;
@@ -335,6 +339,11 @@ void validate_native_scalar_types(const Program& program) {
                 }
                 return e.name == "get" ? element : scalar(false);
             }
+            case E::ArrayConstruct:
+                if (!e.arguments.empty() || e.left || e.right)
+                    fail(e.offset, "invalid fresh Array<T> expression");
+                if (e.name != "int" && e.name != "String") (void)immutable_record(e.name);
+                return {Kind::Array, e.name};
             case E::RecordConstruct: {
                 const bool owning = owned_result(e.name);
                 const auto& cls = owning ? *classes.at(e.name) : immutable_record(e.name);
@@ -506,8 +515,10 @@ void validate_native_scalar_types(const Program& program) {
                     } else if (!binding.class_name.empty()) {
                         if (owned_result(binding.class_name)) {
                             if (layouts.at(binding.class_name).owns_arrays || !binding.initializer ||
-                                    binding.initializer->kind != Expression::Kind::Call)
-                                fail(binding.offset, "scoped owned class result requires a direct scalar-field factory");
+                                    (binding.initializer->kind != Expression::Kind::Call &&
+                                     (binding.initializer->kind != Expression::Kind::RecordConstruct ||
+                                      !layouts.at(binding.class_name).subobjects.empty())))
+                                fail(binding.offset, "scoped owned class result requires a direct scalar-field factory or fresh flat constructor");
                         } else (void)immutable_record(binding.class_name);
                     }
                     if (!binding.array_record_class.empty()) (void)immutable_record(binding.array_record_class);

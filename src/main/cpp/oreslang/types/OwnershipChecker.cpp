@@ -297,6 +297,18 @@ void check_call(const Expression& expr, Locals& locals, const Functions& functio
         release(*it, locals);
 }
 
+bool potential_string_length(const Expression& expr, const Locals& locals) {
+    if (expr.name != "length" || !expr.left) return false;
+    const Expression* root = expr.left.get();
+    while (root->kind == Expression::Kind::Field && root->left) root = root->left.get();
+    if (root->kind != Expression::Kind::Variable) return true;
+    const auto owner = locals.find(root->name);
+    if (owner == locals.end()) return true;
+    const auto place = native_place(expr);
+    return !owner->second.class_fields.count(place.second) &&
+           !owner->second.subobjects.count(place.second);
+}
+
 void check_value(const Expression& expr, Locals& locals, const Functions& functions) {
     switch (expr.kind) {
         case Expression::Kind::ClosedRecur:
@@ -328,6 +340,10 @@ void check_value(const Expression& expr, Locals& locals, const Functions& functi
             return;
         }
         case Expression::Kind::Field: {
+            if (potential_string_length(expr, locals)) {
+                check_value(*expr.left, locals, functions);
+                return; // nominal checker must prove a String receiver
+            }
             if (expr.name == "size" && expr.left &&
                     expr.left->kind == Expression::Kind::Field) {
                 array_owner(*expr.left, locals, false);
@@ -481,6 +497,8 @@ void check_value(const Expression& expr, Locals& locals, const Functions& functi
             check_value(*expr.arguments[0], locals, functions);
             return;
         }
+        case Expression::Kind::ArrayConstruct:
+            reject(expr, "native fresh Array<T> requires an ownership-aware constructor destination");
         case Expression::Kind::SumConstruct:
         case Expression::Kind::SumAccess:
         case Expression::Kind::RecordConstruct:
@@ -569,6 +587,7 @@ void check_pure_guard(const Expression& expr, Locals& locals, const Functions& f
         case Expression::Kind::Call:
         case Expression::Kind::SumConstruct:
         case Expression::Kind::SumAccess:
+        case Expression::Kind::ArrayConstruct:
         case Expression::Kind::RecordConstruct:
         case Expression::Kind::Borrow:
         case Expression::Kind::BorrowMut:
@@ -1032,6 +1051,71 @@ void validate_i64_ownership(Program& program) {
             function.statements.end(), [](const Statement& stmt) {
                 return stmt.kind == Statement::Kind::Conditional;
             });
+        const bool owning_return = class_arrays.count(function.return_class) &&
+            layouts.requires_owned_result(function.return_class);
+        // Leaf records snapshot into root storage. Owning aggregates instead
+        // move their array owners into a caller-provided region before cleanup.
+        std::function<void(const Expression&, const std::string&, Locals&)> check_constructor;
+        check_constructor = [&](const Expression& expr, const std::string& expected, Locals& state) {
+            const auto cls = std::find_if(program.classes.begin(), program.classes.end(),
+                [&](const ClassDecl& c) { return c.name == expr.name; });
+            if (cls == program.classes.end() || cls->name != expected ||
+                    expr.arguments.size() != cls->constructor_parameters.size())
+                reject(expr, "record return type/arity mismatch");
+            for (std::size_t i = 0; i < expr.arguments.size(); ++i) {
+                const auto* field = constructor_field(*cls, i);
+                const auto& arg = *expr.arguments[i];
+                if (field && !field->class_name.empty()) {
+                    const Expression& source = arg.kind == Expression::Kind::Take && arg.left ? *arg.left : arg;
+                    if (source.kind == Expression::Kind::RecordConstruct) {
+                        check_constructor(source, field->class_name, state);
+                        continue;
+                    }
+                    if (source.kind != Expression::Kind::Variable) reject(arg, "nested return constructor requires named class owner or fresh constructor");
+                    auto& owner = local(source, state);
+                    if (owner.class_name != field->class_name || owner.mode != Mode::Value || owner.moved ||
+                            owner.exclusive_loan || owner.shared_loans || !owner.moved_fields.empty())
+                        reject(arg, "nested return constructor requires live unique complete owner");
+                    owner.moved = true; continue;
+                }
+                if (!field || !field->int_array) { check_value(arg, state, functions); continue; }
+                const auto& source = arg.kind == Expression::Kind::Take && arg.left ? *arg.left : arg;
+                if (source.kind == Expression::Kind::ArrayConstruct) continue;
+                if (source.kind != Expression::Kind::Variable)
+                    reject(arg, "owning return constructor requires a named lexical array or fresh array");
+                auto& owner = local(source, state);
+                if (!owner.int_array || owner.mode != Mode::Value || owner.moved || owner.shared_loans || owner.exclusive_loan)
+                    reject(arg, "owning return constructor requires a live unique array");
+                owner.moved = true;
+            }
+        };
+        std::function<void(const Expression&, Locals&)> check_return;
+        check_return = [&](const Expression& expr, Locals& state) {
+            if (!function.return_class.empty() && expr.kind == Expression::Kind::Variable) {
+                auto& owner = local(expr, state);
+                if (owner.class_name != function.return_class || owner.moved || owner.exclusive_loan ||
+                        (owner.mode != Mode::Value && (!owner.record_view || owning_return)) || owner.shared_loans ||
+                        !owner.moved_fields.empty() || (!owning_return && (!owner.class_array_fields.empty() ||
+                        owner.final_fields.size() != owner.class_fields.size())))
+                    reject(expr, "record return requires a live transferable owner or immutable leaf without active loans");
+                if (owner.mode == Mode::Value) owner.moved = true;
+                return;
+            }
+            if (!function.return_class.empty() && expr.kind == Expression::Kind::RecordConstruct) {
+                check_constructor(expr, function.return_class, state);
+                return;
+            }
+            if (!function.return_class.empty() && expr.kind == Expression::Kind::Conditional) {
+                if (expr.condition) check_value(*expr.condition, state, functions);
+                else { check_value(*expr.condition_lhs, state, functions); check_value(*expr.condition_rhs, state, functions); }
+                Locals yes = state, no = state;
+                check_return(*expr.when_true, yes); check_return(*expr.when_false, no);
+                if (!same_affine_state(yes, no)) reject(expr, "record return ternary ownership mismatch");
+                state = std::move(yes);
+                return;
+            }
+            check_value(expr, state, functions);
+        };
         std::vector<Locals> structured_exits;
         std::unordered_set<std::string> root_names;
         for (const auto& item : locals) root_names.insert(item.first);
@@ -1050,8 +1134,11 @@ void validate_i64_ownership(Program& program) {
                     throw std::runtime_error("native scoped value has unknown class");
                 const bool owning = layouts.requires_owned_result(binding.class_name);
                 if (owning && !binding.explicit_factory_take && (!class_arrays.at(binding.class_name).empty() || !binding.record_view ||
-                        !binding.initializer || binding.initializer->kind != Expression::Kind::Call))
-                    throw std::runtime_error("native scoped owned class requires a direct scalar-field factory");
+                        !binding.initializer ||
+                        (binding.initializer->kind != Expression::Kind::Call &&
+                         (binding.initializer->kind != Expression::Kind::RecordConstruct ||
+                          !layouts.at(binding.class_name).subobjects.empty()))))
+                    throw std::runtime_error("native scoped owned class requires a direct scalar-field factory or fresh flat constructor");
                 entry.mode = (owning || binding.explicit_factory_take) ? Mode::Value : Mode::Borrow;
                 entry.record_view = !owning && !binding.explicit_factory_take;
                 entry.mutable_paths = layouts.mutable_paths(binding.class_name);
@@ -1134,12 +1221,20 @@ void validate_i64_ownership(Program& program) {
                 state = std::move(yes); return;
             }
             if (stmt.kind == Statement::Kind::Return) {
-                const Locals before = state;
-                if (stmt.expression) check_value(*stmt.expression, state, functions);
-                if (!same_affine_state(before, state))
-                    throw std::runtime_error("structured return ownership transfer requires terminal-edge analysis");
+                Locals taken = state;
+                if (stmt.expression) {
+                    if (!function.return_class.empty()) {
+                        // Transfer only on the terminal edge. The untaken
+                        // sibling must retain all of its original owners.
+                        check_return(*stmt.expression, taken);
+                    } else {
+                        check_value(*stmt.expression, taken, functions);
+                        if (!same_affine_state(state, taken))
+                            throw std::runtime_error("structured return ownership transfer requires terminal-edge analysis");
+                    }
+                }
                 Locals exit;
-                for (const auto& name : root_names) exit.emplace(name, state.at(name));
+                for (const auto& name : root_names) exit.emplace(name, taken.at(name));
                 for (const auto& loan : iteration_loans) if (exit.count(loan.first)) {
                     if (exit.at(loan.first).shared_loans < loan.second) throw std::runtime_error("internal loop loan accounting");
                     exit.at(loan.first).shared_loans -= loan.second;
@@ -1445,62 +1540,6 @@ void validate_i64_ownership(Program& program) {
                 throw std::runtime_error("native caught throw binding shadows live local");
         }
         const Locals cfg_entry = locals;
-        const bool owning_return = class_arrays.count(function.return_class) &&
-            layouts.requires_owned_result(function.return_class);
-        // Leaf records snapshot into root storage. Owning aggregates instead
-        // move their array owners into a caller-provided region before cleanup.
-        std::function<void(const Expression&, Locals&)> check_return;
-        check_return = [&](const Expression& expr, Locals& state) {
-            if (!function.return_class.empty() && expr.kind == Expression::Kind::Variable) {
-                auto& owner = local(expr, state);
-                if (owner.class_name != function.return_class || owner.moved || owner.exclusive_loan ||
-                        (owner.mode != Mode::Value && (!owner.record_view || owning_return)) || owner.shared_loans ||
-                        !owner.moved_fields.empty() || (!owning_return && (!owner.class_array_fields.empty() ||
-                        owner.final_fields.size() != owner.class_fields.size())))
-                    reject(expr, "record return requires a live transferable owner or immutable leaf without active loans");
-                if (owner.mode == Mode::Value) owner.moved = true;
-                return;
-            }
-            if (!function.return_class.empty() && expr.kind == Expression::Kind::RecordConstruct) {
-                const auto cls = std::find_if(program.classes.begin(), program.classes.end(),
-                    [&](const ClassDecl& c) { return c.name == expr.name; });
-                if (cls == program.classes.end() || cls->name != function.return_class ||
-                        expr.arguments.size() != cls->constructor_parameters.size())
-                    reject(expr, "record return type/arity mismatch");
-                for (std::size_t i = 0; i < expr.arguments.size(); ++i) {
-                    const auto* field = constructor_field(*cls, i);
-                    const auto& arg = *expr.arguments[i];
-                    if (field && !field->class_name.empty()) {
-                        const Expression& source = arg.kind == Expression::Kind::Take && arg.left ? *arg.left : arg;
-                        if (source.kind != Expression::Kind::Variable) reject(arg, "nested return constructor requires named class owner");
-                        auto& owner = local(source, state);
-                        if (owner.class_name != field->class_name || owner.mode != Mode::Value || owner.moved ||
-                                owner.exclusive_loan || owner.shared_loans || !owner.moved_fields.empty())
-                            reject(arg, "nested return constructor requires live unique complete owner");
-                        owner.moved = true; continue;
-                    }
-                    if (!field || !field->int_array) { check_value(arg, state, functions); continue; }
-                    const auto& source = arg.kind == Expression::Kind::Take && arg.left ? *arg.left : arg;
-                    if (source.kind != Expression::Kind::Variable)
-                        reject(arg, "owning return constructor requires a named lexical array");
-                    auto& owner = local(source, state);
-                    if (!owner.int_array || owner.mode != Mode::Value || owner.moved || owner.shared_loans || owner.exclusive_loan)
-                        reject(arg, "owning return constructor requires a live unique array");
-                    owner.moved = true;
-                }
-                return;
-            }
-            if (!function.return_class.empty() && expr.kind == Expression::Kind::Conditional) {
-                if (expr.condition) check_value(*expr.condition, state, functions);
-                else { check_value(*expr.condition_lhs, state, functions); check_value(*expr.condition_rhs, state, functions); }
-                Locals yes = state, no = state;
-                check_return(*expr.when_true, yes); check_return(*expr.when_false, no);
-                if (!same_affine_state(yes, no)) reject(expr, "record return ternary ownership mismatch");
-                state = std::move(yes);
-                return;
-            }
-            check_value(expr, state, functions);
-        };
         // Analyze each taken return independently. Even an explicit scalar
         // rt take in one return branch does not move that value in the
         // fallthrough path, which has a different live ownership state.
@@ -1574,6 +1613,9 @@ void validate_i64_ownership(Program& program) {
                 return;
             }
             if (expr.kind == Expression::Kind::Field) {
+                if (potential_string_length(expr, cfg_entry)) {
+                    add_effects(*expr.left, operations); return;
+                }
                 if (expr.left && expr.left->kind == Expression::Kind::Field && expr.name == "size") {
                     operations.push_back({OpKind::Read, native_place_key(*expr.left)}); return;
                 }
@@ -1613,26 +1655,31 @@ void validate_i64_ownership(Program& program) {
                 operations.push_back({OpKind::Read, cleanup.receiver + "." + cleanup.field});
             add_effects(*cleanup.expression, operations);
         };
+        std::function<void(const Expression&, Ops&)> add_constructor_effects;
+        add_constructor_effects = [&](const Expression& expr, Ops& operations) {
+            const auto cls = std::find_if(program.classes.begin(), program.classes.end(),
+                [&](const ClassDecl& c) { return c.name == expr.name; });
+            for (std::size_t i = 0; i < expr.arguments.size(); ++i) {
+                const auto* field = constructor_field(*cls, i);
+                const auto& arg = *expr.arguments[i];
+                const auto& source = arg.kind == Expression::Kind::Take ? *arg.left : arg;
+                if (field && !field->class_name.empty()) {
+                    if (source.kind == Expression::Kind::RecordConstruct)
+                        add_constructor_effects(source, operations);
+                    else operations.push_back({OpKind::MoveObject, source.name});
+                } else if (field && field->int_array) {
+                    if (source.kind != Expression::Kind::ArrayConstruct)
+                        operations.push_back({OpKind::Move, source.name});
+                } else add_effects(arg, operations);
+            }
+        };
         auto add_return_effects = [&](const Expression& expr, Ops& operations) {
             if (!function.return_class.empty() && expr.kind == Expression::Kind::Variable &&
                     cfg_entry.at(expr.name).mode == Mode::Value)
                 operations.push_back({OpKind::MoveObject, expr.name});
-            else if (!function.return_class.empty() && expr.kind == Expression::Kind::RecordConstruct) {
-                const auto cls = std::find_if(program.classes.begin(), program.classes.end(),
-                    [&](const ClassDecl& c) { return c.name == expr.name; });
-                for (std::size_t i = 0; i < expr.arguments.size(); ++i) {
-                    const auto* field = constructor_field(*cls, i);
-                    const auto& arg = *expr.arguments[i];
-                    if (field && !field->class_name.empty()) {
-                        const auto& source = arg.kind == Expression::Kind::Take ? *arg.left : arg;
-                        operations.push_back({OpKind::MoveObject, source.name});
-                    } else
-                    if (field && field->int_array) {
-                        const auto& source = arg.kind == Expression::Kind::Take ? *arg.left : arg;
-                        operations.push_back({OpKind::Move, source.name});
-                    } else add_effects(arg, operations);
-                }
-            } else add_effects(expr, operations);
+            else if (!function.return_class.empty() && expr.kind == Expression::Kind::RecordConstruct)
+                add_constructor_effects(expr, operations);
+            else add_effects(expr, operations);
         };
         const std::size_t guard_count = function.early_returns.size();
         cfg.blocks.resize(guard_count * 2 + 1);

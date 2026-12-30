@@ -53,7 +53,7 @@ struct Expression {
         Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual,
         LogicalAnd, LogicalOr, LogicalXor,
         Conditional, Cast, ClosedRecur,
-        Call, ArrayCall, RecordConstruct, SumConstruct, SumAccess, Copy, DeepCopy, Take, Share, Borrow, BorrowMut, Field,
+        Call, ArrayCall, ArrayConstruct, RecordConstruct, SumConstruct, SumAccess, Copy, DeepCopy, Take, Share, Borrow, BorrowMut, Field,
         ShiftLeft, ShiftRight, ShiftUnsignedRight, Divide, DivideQuantity, CheckedI32, CheckRefinement
     };
     Kind kind;
@@ -68,6 +68,8 @@ struct Expression {
     bool named_pun = false;
     // Source identity comparison, checked independently of value equality.
     bool identity_comparison = false;
+    mutable bool string_length_access = false; // published by nominal type validation
+
     mutable ScalarType resolved_type = ScalarType::I64;
     ScalarType cast_target = ScalarType::I64; // checked, identity-only native scalar cast
     mutable std::string resolved_class;

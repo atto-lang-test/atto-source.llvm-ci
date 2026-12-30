@@ -603,6 +603,11 @@ private:
         expression(unit, expr->condition.get(), lexical_names); expression(unit, expr->condition_lhs.get(), lexical_names); expression(unit, expr->condition_rhs.get(), lexical_names);
         expression(unit, expr->when_true.get(), lexical_names); expression(unit, expr->when_false.get(), lexical_names);
         for (auto& arg : expr->arguments) expression(unit, arg.get(), lexical_names);
+        if (expr->kind == Expression::Kind::ArrayConstruct) {
+            if (expr->name != "int" && expr->name != "String")
+                expr->name = class_type(unit, expr->name);
+            return;
+        }
         if (expr->kind == Expression::Kind::RecordConstruct) {
             expr->name = class_type(unit, expr->name, true);
             return;

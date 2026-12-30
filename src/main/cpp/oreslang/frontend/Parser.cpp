@@ -980,6 +980,7 @@ std::unique_ptr<Expression> clone_native_expression(const Expression& source) {
     result->integer = source.integer;
     result->boolean = source.boolean;
     result->identity_comparison = source.identity_comparison;
+    result->string_length_access = source.string_length_access;
     result->resolved_type = source.resolved_type;
     result->cast_target = source.cast_target;
     result->resolved_class = source.resolved_class;
@@ -9106,12 +9107,11 @@ private:
                         fail("native protected try return requires nonthrowing scalar/field read");
                     require(";");
                     if (!then_form) close_brace_arm();
-                    // Forward-port #786: braced terminal else uses the same
-                    // typed structured CFG. Keep legacy single return guards
-                    // and protected/class return restrictions unchanged.
-                    const bool full_conditional =
-                        (then_form || token_.text == "else") &&
-                        value.return_class.empty() && !terminal_try_finally;
+                    // Canonical keyword guards use ordered CFG, including
+                    // aggregate returns. Protected try and legacy braced
+                    // class-return guards retain their existing admission.
+                    const bool full_conditional = !terminal_try_finally &&
+                        (then_form || (token_.text == "else" && value.return_class.empty()));
                     if (!full_conditional && token_.text == "else")
                         fail("native guarded return cannot take an else branch in this context");
                     if (full_conditional) {
@@ -12926,6 +12926,15 @@ private:
                     std::to_string(token_.offset));
         }
         if (accept("new")) {
+            if (accept("Array")) {
+                auto expr = make_expression(Expression::Kind::ArrayConstruct, offset);
+                require("<");
+                if (accept("int")) expr->name = "int";
+                else if (accept("String") || accept("string")) expr->name = "String";
+                else expr->name = type_identifier();
+                require(">"); require("("); require(")");
+                return expr;
+            }
             auto expr = make_expression(Expression::Kind::RecordConstruct, offset);
             expr->name = type_identifier();
             require("(");
@@ -14044,6 +14053,10 @@ private:
                 for (const auto& arg : expr.arguments)
                     validate_expression(*arg, parameters, functions, depth + 1);
                 return;
+            case Expression::Kind::ArrayConstruct:
+                if (expr.left || expr.right || !expr.arguments.empty())
+                    throw std::runtime_error("invalid fresh Array<T> expression");
+                return;
             case Expression::Kind::SumConstruct:
             case Expression::Kind::SumAccess:
             case Expression::Kind::RecordConstruct:
@@ -14212,6 +14225,9 @@ private:
         using Kind = Expression::Kind;
         std::vector<const Expression*> pending{&root};
         std::unordered_set<const Function*> seen;
+        // Effect proof of writes to newly allocated, function-local arrays.
+        // No caller-owned receiver or direct arm-side mutation is admitted.
+        std::unordered_set<const Expression*> local_array_operations;
         while (!pending.empty()) {
             const Expression& e = *pending.back();
             pending.pop_back();
@@ -14222,7 +14238,7 @@ private:
             scalar_children(e, [&](const Expression& child) { pending.push_back(&child); });
             switch (e.kind) {
                 case Kind::Integer: case Kind::Boolean: case Kind::String: case Kind::Variable:
-                case Kind::Field: case Kind::Borrow:
+                case Kind::Field: case Kind::Borrow: case Kind::BorrowMut:
                 case Kind::Negate: case Kind::Abs: case Kind::LogicalNot: case Kind::Add:
                 case Kind::Subtract: case Kind::Multiply: case Kind::Remainder: case Kind::Modulo:
                 case Kind::BitAnd: case Kind::BitXor: case Kind::BitOr: case Kind::Equal:
@@ -14231,7 +14247,19 @@ private:
                 case Kind::Conditional: case Kind::Cast: case Kind::ShiftLeft: case Kind::ShiftRight:
                 case Kind::ShiftUnsignedRight: case Kind::Divide: case Kind::DivideQuantity:
                 case Kind::CheckedI32: case Kind::CheckRefinement:
+                case Kind::SumConstruct: case Kind::SumAccess:
                     continue;
+                case Kind::ArrayCall:
+                    // Native checked collection reads and immutable string
+                    // queries are observable only through their returned
+                    // value (or their existing bounds/type failure).
+                    if (local_array_operations.count(&e) ||
+                            e.name == "get" || e.name == "get_copy" ||
+                            e.name == "contains_literal" || e.name == "starts_with" ||
+                            e.name == "replace_literal")
+                        continue;
+                    reject();
+                    break;
                 case Kind::Call: break;
                 default: reject();
             }
@@ -14242,19 +14270,88 @@ private:
             const auto& fn = *slot->second.target;
             if (!seen.insert(&fn).second) continue;
             if (!fn.result || fn.foreign_import || fn.async_source_i64 || fn.scalar_while ||
-                fn.bounded_actor_churn || !fn.statements.empty() || !fn.early_returns.empty() ||
+                fn.bounded_actor_churn ||
                 !fn.actor_spawns.empty() || !fn.source_tasks.empty() || !fn.future_pipelines.empty() ||
                 !fn.actor_task_await_name.empty() || !fn.ready_await_actor.empty() ||
                 !fn.done_await_actor.empty() || !fn.ready_future_name.empty() ||
                 !fn.actor_sends.empty() || !fn.actor_stops.empty() || !fn.actor_actions.empty() ||
                 !fn.actor_field_writes.empty() || fn.caught_throw_value || !fn.caught_throw_defers.empty() ||
-                !fn.return_class.empty() || std::any_of(fn.parameters.begin(), fn.parameters.end(),
-                    [](const Parameter& parameter) { return parameter.mode == Parameter::Mode::BorrowMut; })) reject();
-            for (const auto& local : fn.locals) {
-                if (!local.initializer || local.heap_owned || local.native_box_i64 || local.int_array ||
-                    !local.class_name.empty() || local.assignable || local.owner_mutable ||
+                !fn.return_class.empty()) reject();
+            std::unordered_set<std::string> scalar_locals, array_locals, class_locals;
+            auto inspect_local = [&](const LocalBinding& local) {
+                if (local.heap_owned || local.native_box_i64 ||
+                    (!local.class_name.empty() && !local.record_view && !local.new_class) ||
                     !local.task_await_name.empty() || !local.future_await_name.empty()) reject();
+                if (local.new_class) {
+                    class_locals.insert(local.name);
+                    for (const auto& argument : local.constructor_arguments)
+                        pending.push_back(argument.get());
+                    return;
+                }
+                if (local.int_array) {
+                    array_locals.insert(local.name);
+                    if (local.initializer) {
+                        if (local.initializer->kind != Kind::ArrayCall ||
+                                local.initializer->name != "split_literal") reject();
+                        local_array_operations.insert(local.initializer.get());
+                        pending.push_back(local.initializer.get());
+                    }
+                    return;
+                }
+                if (!local.initializer) reject();
+                if (local.class_name.empty()) scalar_locals.insert(local.name);
                 pending.push_back(local.initializer.get());
+            };
+            for (const auto& local : fn.locals) inspect_local(local);
+            auto push = [&](const std::unique_ptr<Expression>& expression) {
+                if (expression) pending.push_back(expression.get());
+            };
+            for (const auto& guard : fn.early_returns) {
+                push(guard.condition); push(guard.lhs); push(guard.rhs); push(guard.result);
+            }
+            std::vector<const Statement*> actions;
+            for (auto statement = fn.statements.rbegin(); statement != fn.statements.rend(); ++statement)
+                actions.push_back(&*statement);
+            while (!actions.empty()) {
+                const auto& statement = *actions.back();
+                actions.pop_back();
+                if (statement.kind == Statement::Kind::ScopedLocal)
+                    inspect_local(*statement.branch_local);
+                else if (statement.kind == Statement::Kind::Return)
+                    push(statement.expression);
+                else if (statement.kind == Statement::Kind::ScalarWrite) {
+                    if (!scalar_locals.count(statement.receiver)) reject();
+                    push(statement.expression); // purely local scalar update
+                } else if (statement.kind == Statement::Kind::FieldWrite) {
+                    if (!class_locals.count(statement.receiver)) reject();
+                    push(statement.expression);
+                } else if (statement.kind == Statement::Kind::Call) {
+                    const auto& call = *statement.expression;
+                    if (call.kind != Kind::ArrayCall ||
+                            (call.name != "add" && call.name != "set") || !call.left)
+                        reject();
+                    const auto place = native_place(*call.left);
+                    if (!(place.second.empty() ? array_locals.count(place.first) :
+                          class_locals.count(place.first))) reject();
+                    local_array_operations.insert(&call);
+                    push(statement.expression);
+                } else if (statement.kind == Statement::Kind::Conditional ||
+                        statement.kind == Statement::Kind::ForIndex ||
+                        statement.kind == Statement::Kind::ForEach ||
+                        statement.kind == Statement::Kind::Loop) {
+                    if (statement.kind == Statement::Kind::ForIndex)
+                        inspect_local(*statement.branch_local);
+                    if (statement.kind == Statement::Kind::ForEach)
+                        push(statement.expression); // checked synchronous read iteration
+                    push(statement.condition); push(statement.condition_lhs); push(statement.condition_rhs);
+                    push(statement.loop_step);
+                    for (auto arm = statement.then_statements.rbegin(); arm != statement.then_statements.rend(); ++arm)
+                        actions.push_back(&*arm);
+                    for (auto arm = statement.else_statements.rbegin(); arm != statement.else_statements.rend(); ++arm)
+                        actions.push_back(&*arm);
+                } else if (statement.kind != Statement::Kind::Break &&
+                           statement.kind != Statement::Kind::Continue)
+                    reject(); // no externally observable writes, IO, or suspension
             }
             pending.push_back(fn.result.get());
         }
@@ -14324,8 +14421,16 @@ private:
             }
             case Expression::Kind::Field: {
                 if (expr.left) {
-                    auto found = variables.find(native_place_key(expr));
-                    if (found != variables.end()) return found->second;
+                    const Expression* root = expr.left.get();
+                    while (root->kind == Expression::Kind::Field && root->left)
+                        root = root->left.get();
+                    // Named fields retain their declared type (including a
+                    // nominal field named length). String.length also accepts
+                    // non-place String expressions, checked by the nominal pass.
+                    if (root->kind == Expression::Kind::Variable || expr.name != "length") {
+                        auto found = variables.find(native_place_key(expr));
+                        if (found != variables.end()) return found->second;
+                    }
                 }
                 return ScalarType::I64;
             }
@@ -14426,6 +14531,8 @@ private:
                         "native Array.get_copy requires proven Copy<int> and Option<int> sum lowering");
                 return expr.resolved_type = expr.name == "get" ? element : ScalarType::I64;
             }
+            case Expression::Kind::ArrayConstruct:
+                return ScalarType::I64; // nominal ownership validation follows
             case Expression::Kind::RecordConstruct:
                 for (const auto& arg : expr.arguments)
                     validate_scalar_expression(*arg, variables, functions, depth + 1);
@@ -14617,7 +14724,28 @@ private:
                 if (when_true != when_false)
                     throw std::runtime_error("ternary arms require a common scalar type at byte " +
                         std::to_string(expr.offset));
-                check_conditional_effects(expr, functions);
+                // Owning class branches have a separate destination-passing
+                // ABI and affine join proof. Their allocation and move
+                // operations are not scalar value-arm effects.
+                const auto nominal_arm = [&](auto&& self, const Expression& arm) -> bool {
+                    if (arm.kind == Expression::Kind::RecordConstruct) return true;
+                    if (arm.kind == Expression::Kind::Conditional)
+                        return self(self, *arm.when_true) && self(self, *arm.when_false);
+                    if (arm.kind != Expression::Kind::Call) return false;
+                    const auto family = functions.find(arm.name);
+                    if (family == functions.end()) return false;
+                    const auto slot = family->second.find(arm.arguments.size());
+                    return slot != family->second.end() && slot->second.target &&
+                           !slot->second.target->return_class.empty();
+                };
+                if (nominal_arm(nominal_arm, *expr.when_true) &&
+                        nominal_arm(nominal_arm, *expr.when_false)) {
+                    if (expr.condition) check_conditional_effects(*expr.condition, functions);
+                    else {
+                        check_conditional_effects(*expr.condition_lhs, functions);
+                        check_conditional_effects(*expr.condition_rhs, functions);
+                    }
+                } else check_conditional_effects(expr, functions);
                 return when_true;
             }
         }

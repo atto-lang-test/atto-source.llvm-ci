@@ -351,6 +351,8 @@ llvm::Value* lower(const Expression& expr,
             builder.SetInsertPoint(merge); auto* result = builder.CreatePHI(i64, 2);
             result->addIncoming(value, present); result->addIncoming(fallback, absent); return result;
         }
+        case Expression::Kind::ArrayConstruct:
+            throw std::runtime_error("fresh Array<T> requires a checked owner destination");
         case Expression::Kind::RecordConstruct: {
             if (!moves || !moves->record_classes || !moves->record_schemas)
                 throw std::runtime_error("record construction lacks typed root region");
@@ -502,6 +504,12 @@ llvm::Value* lower(const Expression& expr,
             return stored;
         }
         case Expression::Kind::Field:
+            if (expr.string_length_access) {
+                auto runtime = builder.GetInsertBlock()->getModule()->getOrInsertFunction(
+                    "ores_string_scalar_length", llvm::FunctionType::get(i64, {i64}, false));
+                auto* value = lower(*expr.left, builder, i64, storage, field_storage, functions, moves);
+                return builder.CreateCall(runtime, {value}, "string.scalar.length");
+            }
             if (moves && moves->actor_region_fields) {
                 const auto found = moves->actor_region_fields->find(native_place_key(expr));
                 if (found != moves->actor_region_fields->end()) {
@@ -2863,6 +2871,26 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         for (const auto& statement : fn.statements)
             if (statement.kind == Statement::Kind::ArrayCommitFilled)
                 array_owner_count += 4;
+        // Every inline array constructor in a possible return path has its
+        // own initially-zero cleanup shadow. Only the selected path allocates.
+        std::function<void(const Expression*)> count_fresh_arrays = [&](const Expression* expression) {
+            if (!expression) return;
+            if (expression->kind == Expression::Kind::ArrayConstruct) ++array_owner_count;
+            count_fresh_arrays(expression->left.get());
+            count_fresh_arrays(expression->right.get());
+            count_fresh_arrays(expression->when_true.get());
+            count_fresh_arrays(expression->when_false.get());
+            for (const auto& arg : expression->arguments) count_fresh_arrays(arg.get());
+        };
+        count_fresh_arrays(fn.result.get());
+        for (const auto& guard : fn.early_returns) count_fresh_arrays(guard.result.get());
+        std::function<void(const Statement&)> count_return_arrays = [&](const Statement& statement) {
+            if (statement.kind == Statement::Kind::Return)
+                count_fresh_arrays(statement.expression.get());
+            for (const auto& child : statement.then_statements) count_return_arrays(child);
+            for (const auto& child : statement.else_statements) count_return_arrays(child);
+        };
+        for (const auto& statement : fn.statements) count_return_arrays(statement);
         if (array_owner_count > 64)
             throw std::runtime_error("native Array<int> per-function owned handle count exceeds 64");
         // Shadow owners are safe at every allocation failure: unlike class
@@ -3484,6 +3512,140 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 throw std::runtime_error("unsupported native conditional arm");
             }
         };
+        using ConstructorValues = std::unordered_map<std::string, llvm::Value*>;
+        using ConstructorOwners = std::unordered_map<std::string, std::string>;
+        const ConstructorValues no_fields;
+        auto owner_place = [&](const std::string& key) {
+            return storage.count(key) ? require_native_entry(storage, key, "owning return local storage")
+                : require_native_entry(field_storage, key, "owning return projected storage");
+        };
+        std::function<void(const Expression&, const ClassDecl&, ConstructorValues&, ConstructorOwners&)> collect_constructor;
+        collect_constructor = [&](const Expression& construct, const ClassDecl& flattened,
+                                    ConstructorValues& values, ConstructorOwners& owners) {
+            for (std::size_t i = 0; i < construct.arguments.size(); ++i) {
+                const auto* original = constructor_field(layouts.source(flattened.name), i);
+                const auto& argument = *construct.arguments[i];
+                const auto& child = argument.kind == Expression::Kind::Take ? *argument.left : argument;
+                if (original && !original->class_name.empty()) {
+                    const auto& nested = *record_classes.at(original->class_name);
+                    ConstructorValues nested_values;
+                    ConstructorOwners nested_owners;
+                    if (child.kind == Expression::Kind::RecordConstruct)
+                        collect_constructor(child, nested, nested_values, nested_owners);
+                    for (const auto& leaf : nested.fields) {
+                        const auto key = field_key(original->name, leaf.name);
+                        llvm::Value* value = nullptr;
+                        if (child.kind == Expression::Kind::RecordConstruct) {
+                            if (leaf.int_array) {
+                                const auto& owner = require_native_entry(nested_owners, leaf.name,
+                                    "inline nested constructor array owner");
+                                value = builder.CreateLoad(i64, owner_place(owner));
+                                owners.emplace(key, owner);
+                            } else {
+                                value = lower(*leaf.initializer_expression, builder, i64, nested_values,
+                                    no_fields, declarations, &region_moves);
+                            }
+                        } else {
+                            const auto source = field_key(child.name, leaf.name);
+                            value = builder.CreateLoad(i64, field_storage.at(source));
+                            if (leaf.int_array) owners.emplace(key, source);
+                        }
+                        auto* slot = builder.CreateAlloca(i64, nullptr, "nested.return.argument");
+                        builder.CreateStore(value, slot);
+                        values.emplace(key, slot);
+                    }
+                    continue;
+                }
+                llvm::Value* value = nullptr;
+                if (original && original->int_array && child.kind == Expression::Kind::ArrayConstruct) {
+                    const auto owner = "$inline.array." + std::to_string(next_array_shadow);
+                    value = new_checked_array(owner);
+                    storage.emplace(owner, array_failure_places.at(owner));
+                    owners.emplace(original->name, owner);
+                } else {
+                    if (original && original->int_array) owners.emplace(original->name, child.name);
+                    value = lower(argument, builder, i64, storage, field_storage, declarations, &region_moves);
+                }
+                auto* address = builder.CreateAlloca(i64, nullptr, "owning.return.argument");
+                builder.CreateStore(value, address);
+                values.emplace(flattened.constructor_parameters.at(i), address);
+            }
+        };
+        std::function<llvm::Value*(const Expression&)> lower_return;
+        lower_return = [&](const Expression& expr) -> llvm::Value* {
+            if (!owning_return) return lower(expr, builder, i64, storage, field_storage, declarations, &region_moves);
+            if (expr.kind == Expression::Kind::Call) {
+                RegionMoveLowering forwarding = region_moves;
+                forwarding.result_destination = result_destination;
+                forwarding.result_region = result_region;
+                return lower(expr, builder, i64, storage, field_storage, declarations, &forwarding);
+            }
+            if (expr.kind == Expression::Kind::Conditional) {
+                llvm::Value* condition = expr.condition
+                    ? lower(*expr.condition, builder, i64, storage, field_storage, declarations, &region_moves)
+                    : builder.CreateZExt(builder.CreateICmpEQ(
+                        lower(*expr.condition_lhs, builder, i64, storage, field_storage, declarations, &region_moves),
+                        lower(*expr.condition_rhs, builder, i64, storage, field_storage, declarations, &region_moves)), i64);
+                auto* yes = llvm::BasicBlock::Create(context, "owning.return.yes", function);
+                auto* no = llvm::BasicBlock::Create(context, "owning.return.no", function);
+                auto* join = llvm::BasicBlock::Create(context, "owning.return.join", function);
+                builder.CreateCondBr(builder.CreateICmpNE(condition, llvm::ConstantInt::get(i64, 0)), yes, no);
+                builder.SetInsertPoint(yes); auto* a = lower_return(*expr.when_true); auto* a_exit = builder.GetInsertBlock(); builder.CreateBr(join);
+                builder.SetInsertPoint(no); auto* b = lower_return(*expr.when_false); auto* b_exit = builder.GetInsertBlock(); builder.CreateBr(join);
+                builder.SetInsertPoint(join); auto* value = builder.CreatePHI(i64, 2);
+                value->addIncoming(a, a_exit); value->addIncoming(b, b_exit); return value;
+            }
+            if (class_owns_arrays(fn.return_class) && (!array_region || !array_failure))
+                throw std::runtime_error("owning return lacks local cleanup authority");
+            const auto& cls = *record_classes.at(fn.return_class);
+            auto* shape = class_types.at(fn.return_class);
+            ConstructorValues parameters;
+            ConstructorOwners constructor_sources;
+            if (expr.kind == Expression::Kind::RecordConstruct) {
+                collect_constructor(expr, cls, parameters, constructor_sources);
+            } else if (expr.kind != Expression::Kind::Variable) {
+                throw std::runtime_error("unsupported owning aggregate return expression");
+            }
+            const std::size_t count = std::count_if(cls.fields.begin(), cls.fields.end(), [](const ClassField& f) { return f.int_array; });
+            auto* destinations = builder.CreateAlloca(loan_ptr, llvm::ConstantInt::get(i64, count));
+            auto* sources = builder.CreateAlloca(loan_ptr, llvm::ConstantInt::get(i64, count));
+            std::vector<llvm::Value*> shadows;
+            std::size_t position = 0;
+            for (std::size_t i = 0; i < cls.fields.size(); ++i) {
+                const auto& field = cls.fields[i];
+                auto* destination = builder.CreateStructGEP(shape, result_destination, static_cast<unsigned>(i));
+                if (field.int_array) {
+                    std::string source_key;
+                    llvm::Value* source_place = nullptr;
+                    if (expr.kind == Expression::Kind::Variable) {
+                        source_key = field_key(expr.name, field.name);
+                        source_place = require_native_entry(field_storage, source_key, "owning return field storage");
+                    } else {
+                        source_key = require_native_entry(constructor_sources, field.name, "owning return constructor source");
+                        source_place = owner_place(source_key);
+                    }
+                    auto* index = llvm::ConstantInt::get(i64, position++);
+                    builder.CreateStore(destination, builder.CreateGEP(loan_ptr, destinations, index));
+                    builder.CreateStore(source_place, builder.CreateGEP(loan_ptr, sources, index));
+                    shadows.push_back(require_native_entry(array_failure_places, source_key, "owning return cleanup shadow"));
+                } else {
+                    auto* value = expr.kind == Expression::Kind::Variable
+                        ? builder.CreateLoad(i64, field_storage.at(field_key(expr.name, field.name)))
+                        : lower(*field.initializer_expression, builder, i64, parameters, no_fields, declarations, &region_moves);
+                    builder.CreateStore(value, destination);
+                }
+            }
+            if (count == 0) return llvm::ConstantInt::get(i64, 0);
+            auto* status = builder.CreateCall(arrayTransferMany, {array_region, result_region,
+                llvm::ConstantInt::get(i64, count), destinations, sources});
+            auto* ok = llvm::BasicBlock::Create(context, "owning.return.transferred", function);
+            auto* denied = llvm::BasicBlock::Create(context, "owning.return.denied", function);
+            builder.CreateCondBr(builder.CreateICmpEQ(status, llvm::ConstantInt::get(status->getType(), 0)), ok, denied);
+            builder.SetInsertPoint(denied); builder.CreateStore(status, array_failure_status); builder.CreateBr(array_failure);
+            builder.SetInsertPoint(ok);
+            for (auto* shadow : shadows) builder.CreateStore(llvm::ConstantInt::get(i64, 0), shadow);
+            return llvm::ConstantInt::get(i64, 0); // owning ABI publishes through caller storage
+        };
         // Branch-local trivial i64 owners are initialized only along their
         // reached predecessor and end their lifetime before the join. They
         // never enter the enclosing lexical_slots or deferred cleanup list.
@@ -3605,10 +3767,23 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 if (owned_record) {
                     if (class_owns_arrays(local.class_name) || !local.initializer)
                         throw std::runtime_error("unchecked scoped owned class factory");
-                    RegionMoveLowering call_moves = region_moves;
-                    call_moves.result_destination = slot;
-                    call_moves.result_region = llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(native_ptr));
-                    lower(*local.initializer, builder, i64, storage, field_storage, declarations, &call_moves);
+                    if (local.initializer->kind == Expression::Kind::RecordConstruct) {
+                        ConstructorValues values;
+                        ConstructorOwners owners;
+                        collect_constructor(*local.initializer, cls, values, owners);
+                        for (std::size_t i = 0; i < cls.fields.size(); ++i) {
+                            auto* address = builder.CreateStructGEP(class_types.at(local.class_name), slot,
+                                static_cast<unsigned>(i));
+                            auto* value = lower(*cls.fields[i].initializer_expression, builder, i64,
+                                values, no_fields, declarations, &region_moves);
+                            builder.CreateStore(value, address);
+                        }
+                    } else {
+                        RegionMoveLowering call_moves = region_moves;
+                        call_moves.result_destination = slot;
+                        call_moves.result_region = llvm::ConstantPointerNull::get(llvm::cast<llvm::PointerType>(native_ptr));
+                        lower(*local.initializer, builder, i64, storage, field_storage, declarations, &call_moves);
+                    }
                 } else {
                     schema = llvm::ConstantInt::get(i64, record_schemas.at(cls.name));
                     builder.CreateCall(record_check, {init, schema});
@@ -3758,7 +3933,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 return;
             }
             if (stmt.kind == Statement::Kind::Return) {
-                auto* result = stmt.expression ? lower(*stmt.expression, builder, i64, storage, field_storage, declarations, &region_moves) : nullptr;
+                auto* result = stmt.expression ? lower_return(*stmt.expression) : nullptr;
                 if (!fn.returns_void) builder.CreateStore(result, structured_snapshot);
                 // End only the live lexical span stack, LIFO, before dropping
                 // temporary owners and taking the structured cleanup edge.
@@ -4107,100 +4282,6 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         // with only its final return and no registered defer has exactly one
         // exit by construction, so preserve its direct ret IR contract.
         // That fast path still runs the same drop and lifetime cleanup.
-        std::function<llvm::Value*(const Expression&)> lower_return;
-        lower_return = [&](const Expression& expr) -> llvm::Value* {
-            if (!owning_return) return lower(expr, builder, i64, storage, field_storage, declarations, &region_moves);
-            if (expr.kind == Expression::Kind::Call) {
-                RegionMoveLowering forwarding = region_moves;
-                forwarding.result_destination = result_destination;
-                forwarding.result_region = result_region;
-                return lower(expr, builder, i64, storage, field_storage, declarations, &forwarding);
-            }
-            if (expr.kind == Expression::Kind::Conditional) {
-                llvm::Value* condition = expr.condition
-                    ? lower(*expr.condition, builder, i64, storage, field_storage, declarations, &region_moves)
-                    : builder.CreateZExt(builder.CreateICmpEQ(
-                        lower(*expr.condition_lhs, builder, i64, storage, field_storage, declarations, &region_moves),
-                        lower(*expr.condition_rhs, builder, i64, storage, field_storage, declarations, &region_moves)), i64);
-                auto* yes = llvm::BasicBlock::Create(context, "owning.return.yes", function);
-                auto* no = llvm::BasicBlock::Create(context, "owning.return.no", function);
-                auto* join = llvm::BasicBlock::Create(context, "owning.return.join", function);
-                builder.CreateCondBr(builder.CreateICmpNE(condition, llvm::ConstantInt::get(i64, 0)), yes, no);
-                builder.SetInsertPoint(yes); auto* a = lower_return(*expr.when_true); auto* a_exit = builder.GetInsertBlock(); builder.CreateBr(join);
-                builder.SetInsertPoint(no); auto* b = lower_return(*expr.when_false); auto* b_exit = builder.GetInsertBlock(); builder.CreateBr(join);
-                builder.SetInsertPoint(join); auto* value = builder.CreatePHI(i64, 2);
-                value->addIncoming(a, a_exit); value->addIncoming(b, b_exit); return value;
-            }
-            if (class_owns_arrays(fn.return_class) && (!array_region || !array_failure))
-                throw std::runtime_error("owning return lacks local cleanup authority");
-            const auto& cls = *record_classes.at(fn.return_class);
-            auto* shape = class_types.at(fn.return_class);
-            std::unordered_map<std::string, llvm::Value*> parameters;
-            std::unordered_map<std::string, std::string> constructor_sources;
-            if (expr.kind == Expression::Kind::RecordConstruct) {
-                for (std::size_t i = 0; i < expr.arguments.size(); ++i) {
-                    const auto* original = constructor_field(layouts.source(fn.return_class), i);
-                    const auto& argument = *expr.arguments[i];
-                    const auto& child = argument.kind == Expression::Kind::Take ? *argument.left : argument;
-                    if (original && !original->class_name.empty()) {
-                        for (const auto& leaf : layouts.at(original->class_name).leaves) {
-                            const auto key = field_key(original->name, leaf.path);
-                            const auto source = field_key(child.name, leaf.path);
-                            auto* slot = builder.CreateAlloca(i64, nullptr, "nested.return.argument");
-                            builder.CreateStore(builder.CreateLoad(i64, field_storage.at(source)), slot);
-                            parameters.emplace(key, slot); constructor_sources.emplace(key, source);
-                        }
-                        continue;
-                    }
-                    if (original && original->int_array) constructor_sources.emplace(original->name, child.name);
-                    auto* value = lower(*expr.arguments[i], builder, i64, storage, field_storage, declarations, &region_moves);
-                    auto* address = builder.CreateAlloca(i64, nullptr, "owning.return.argument");
-                    builder.CreateStore(value, address); parameters.emplace(cls.constructor_parameters.at(i), address);
-                }
-            } else if (expr.kind != Expression::Kind::Variable) {
-                throw std::runtime_error("unsupported owning aggregate return expression");
-            }
-            const std::size_t count = std::count_if(cls.fields.begin(), cls.fields.end(), [](const ClassField& f) { return f.int_array; });
-            auto* destinations = builder.CreateAlloca(loan_ptr, llvm::ConstantInt::get(i64, count));
-            auto* sources = builder.CreateAlloca(loan_ptr, llvm::ConstantInt::get(i64, count));
-            std::vector<llvm::Value*> shadows;
-            std::size_t position = 0;
-            const std::unordered_map<std::string, llvm::Value*> no_fields;
-            for (std::size_t i = 0; i < cls.fields.size(); ++i) {
-                const auto& field = cls.fields[i];
-                auto* destination = builder.CreateStructGEP(shape, result_destination, static_cast<unsigned>(i));
-                if (field.int_array) {
-                    std::string source_key;
-                    llvm::Value* source_place = nullptr;
-                    if (expr.kind == Expression::Kind::Variable) {
-                        source_key = field_key(expr.name, field.name);
-                        source_place = require_native_entry(field_storage, source_key, "owning return field storage");
-                    } else {
-                        source_key = require_native_entry(constructor_sources, field.name, "owning return constructor source");
-                        source_place = storage.count(source_key) ? require_native_entry(storage, source_key, "owning return local storage") : require_native_entry(field_storage, source_key, "owning return projected storage");
-                    }
-                    auto* index = llvm::ConstantInt::get(i64, position++);
-                    builder.CreateStore(destination, builder.CreateGEP(loan_ptr, destinations, index));
-                    builder.CreateStore(source_place, builder.CreateGEP(loan_ptr, sources, index));
-                    shadows.push_back(require_native_entry(array_failure_places, source_key, "owning return cleanup shadow"));
-                } else {
-                    auto* value = expr.kind == Expression::Kind::Variable
-                        ? builder.CreateLoad(i64, field_storage.at(field_key(expr.name, field.name)))
-                        : lower(*field.initializer_expression, builder, i64, parameters, no_fields, declarations, &region_moves);
-                    builder.CreateStore(value, destination);
-                }
-            }
-            if (count == 0) return llvm::ConstantInt::get(i64, 0);
-            auto* status = builder.CreateCall(arrayTransferMany, {array_region, result_region,
-                llvm::ConstantInt::get(i64, count), destinations, sources});
-            auto* ok = llvm::BasicBlock::Create(context, "owning.return.transferred", function);
-            auto* denied = llvm::BasicBlock::Create(context, "owning.return.denied", function);
-            builder.CreateCondBr(builder.CreateICmpEQ(status, llvm::ConstantInt::get(status->getType(), 0)), ok, denied);
-            builder.SetInsertPoint(denied); builder.CreateStore(status, array_failure_status); builder.CreateBr(array_failure);
-            builder.SetInsertPoint(ok);
-            for (auto* shadow : shadows) builder.CreateStore(llvm::ConstantInt::get(i64, 0), shadow);
-            return llvm::ConstantInt::get(i64, 0); // owning ABI publishes through caller storage
-        };
         auto emit_lexical_cleanup = [&]() {
             // Root lexical locals can be referenced by deferred cleanup.
             // Their lifetimes end after defers, unlike branch temporaries.

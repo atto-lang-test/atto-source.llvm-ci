@@ -258,6 +258,29 @@ fn main() {
         ("initial-array-distinct-name-owning-return", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc build():ArrayOwnerFixture{val Array<int> numbers=new Array<int>();numbers.add(42);return new ArrayOwnerFixture(numbers);}pub fnc main():int{val ArrayOwnerFixture box=build();return box.values.get(0)==42?0:1;}", ""),
         ("ordered-array-distinct-name-owning-return", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc touch():void{return;}fnc build():ArrayOwnerFixture{touch();val Array<int> numbers=new Array<int>();numbers.add(42);return new ArrayOwnerFixture(numbers);}pub fnc main():int{val ArrayOwnerFixture box=build();return box.values.get(0)==42?0:1;}", ""),
         ("ordered-array-moves-through-owning-return", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc touch():void{return;}fnc build():ArrayOwnerFixture{touch();val Array<int> values=new Array<int>();values.add(42);return new ArrayOwnerFixture(values);}pub fnc main():int{val ArrayOwnerFixture box=build();return box.values.get(0)==42?0:1;}", ""),
+        ("string-scalar-length", r#"define class Label as pub val String name;pub final int length=9;end
+          pub fnc main():int{val String text="A\u0000é é😀﷐";val Label label=new Label(text);
+            return text.length==8&&label.name.length==8&&label.length==9&&"".length==0?0:1;}"#, ""),
+        ("inline-array-owning-return", r#"define class Path as pub val mut Array<String> segments;end
+          fnc build():Path{return new Path(new Array<String>());}
+          pub fnc main():int{val Path p=build();p.segments.add("found");return p.segments.get(0) eq "found"?0:1;}"#, ""),
+        ("inline-nested-array-owning-return", r#"define class Path as pub val mut Array<String> segments;pub final int tag=12;end
+          define class Decision as pub val Path path;pub final int status;pub val mut Array<int> codes;end
+          fnc build():Decision{val Array<int> numbers=new Array<int>();numbers.add(30);
+            return new Decision(new Path(new Array<String>()),30,numbers);}
+          pub fnc main():int{val Decision result=build();result.path.segments.add("ok");
+            return result.path.tag+result.status==42&&result.codes.get(0)==30&&result.path.segments.get(0)=="ok"?0:1;}"#, ""),
+        ("ordered-inline-array-guard-and-mutable-constructor", r#"define class Path as pub val mut Array<String> segments;end
+          define class Decision as pub val Path path;pub final int status;end
+          define class Budget as pub let int remaining;end
+          fnc inc(mut Budget b):void{set b.remaining <- b.remaining+1;return;}
+          fnc build(bool early):Decision{if early do return new Decision(new Path(new Array<String>()),42);fi
+            val Budget budget=new Budget(40);inc(mut budget);return new Decision(new Path(new Array<String>()),budget.remaining+1);}
+          pub fnc main():int{val Decision a=build(true);val Decision b=build(false);a.path.segments.add("one");
+            return a.status==42&&b.status==42&&b.path.segments.size==0?0:1;}"#, ""),
+        ("inline-array-guarded-return", r#"define class Path as pub val mut Array<int> segments;pub final int code;end
+          fnc build(bool valid):Path{if valid do return new Path(new Array<int>(),42);fi return new Path(new Array<int>(),0);}
+          pub fnc main():int{val Path a=build(true);val Path b=build(false);a.segments.add(42);return a.code==42&&a.segments.get(0)==42&&b.code==0&&b.segments.size==0?0:1;}"#, ""),
         ("ordered-array-sibling-scopes", "fnc touch():void{return;}pub fnc main():int{touch();if true do val Array<int> values=new Array<int>();values.add(1);fi if true do val Array<String> values=new Array<String>();values.add(\"ok\");if values.get(0)!=\"ok\" do return 1;fi fi return 0;}", ""),
         ("ordered-record-array-loop", "define class EntryValue as pub val int value;end fnc touch():void{return;}pub fnc main():int{touch();let int total=0;for(let int i=0;i<100;i=i+1){val Array<EntryValue> values=new Array<EntryValue>();values.add(new EntryValue(i));val EntryValue entry=values.get(0);total=total+entry.value;}return total==4950?0:1;}", ""),
 
@@ -300,7 +323,7 @@ fn main() {
         ("console-unwrapped-option-scalar", r#"pub routine main():int{val Option<int> item=Some(42);stdio.print(item.unwrap());return 0;}"#, "42"),
         ("sum-zero-false-empty-distinguish-absence", r#"pub routine main():int{val Option<int> zero=Some(0);val Option<bool> no=Some(false);val Option<String> empty=Some("");val Option<int> absent=None;val Result<bool,bool> ok=Ok(false);val Result<bool,bool> err=Err(false);return zero.is_some()&&zero.unwrap()==0&&no.is_some()&&!no.unwrap()&&empty.is_some()&&empty.unwrap()==""&&absent.is_none()&&ok.is_ok()&&!ok.unwrap()&&err.is_err()?0:1;}"#, ""),
         ("sum-typed-parameters-and-returns", r#"fnc relay(Option<int> item):Option<int>{return item;}fnc observe(borrow Option<int> item):int{return item.unwrap_or(7);}fnc result(bool ok):Result<String,int>{return ok?Ok("yes"):Err(0);}pub routine main():int{val Option<int> item=Some(42);val Option<int> copy=relay(item);val Result<String,int> good=result(true);val Result<String,int> bad=result(false);return observe(rt borrow copy)==42&&item.unwrap()==42&&good.unwrap()=="yes"&&bad.unwrap_or("no")=="no"?0:1;}"#, ""),
-        ("sum-fallback-is-eager", r#"fnc fallback():int{stdio.print("fallback;");return 17;}pub routine main():int{val Option<int> yes=Some(42);val Option<int> no=None;val Result<int,String> good=Ok(29);val Result<int,String> bad=Err("missing");return yes.unwrap_or(fallback())==42&&no.unwrap_or(fallback())==17&&good.unwrap_or(fallback())==29&&bad.unwrap_or(fallback())==17?0:1;}"#, "fallback;fallback;fallback;fallback;"),
+        ("sum-fallback-is-eager", r#"fnc fallback():int{stdio.print("fallback;");return 17;}pub routine main():int{val Option<int> yes=Some(42);val Option<int> no=None;val Result<int,String> good=Ok(29);val Result<int,String> bad=Err("missing");val int yes_value=yes.unwrap_or(fallback());val int no_value=no.unwrap_or(fallback());val int good_value=good.unwrap_or(fallback());val int bad_value=bad.unwrap_or(fallback());return yes_value==42&&no_value==17&&good_value==29&&bad_value==17?0:1;}"#, "fallback;fallback;fallback;fallback;"),
         ("sum-fields-and-source-ordered-guards", r#"define class Holder as pub let Option<int> value;pub pattern():Option<int>{return self.value;}pub replace(mut self)(Option<int> value):void{self.value=value;return;}end fnc choose_sum(bool early):Option<int>{if early do return None;fi for(let int index=0;index<2;index=index+1){if index==1 do return Some(index);fi}return None;}pub routine main():int{val Holder pattern=new Holder(None);val Option<int> chosen=choose_sum(false);pattern.replace(Some(42));return pattern.pattern().unwrap()==42&&choose_sum(true).is_none()&&chosen.unwrap()==1?0:1;}"#, ""),
         ("sum-fields-and-contextual-construction", r#"define class Holder as pub val Option<int> missing;pub val Option<bool> available;pub val Result<String,int> result;end pub routine main():int{val Holder holder=new Holder(None,Some(false),Err(0));val Option<int> inferred=Some(9);return holder.missing.is_none()&&holder.available.is_some()&&!holder.available.unwrap()&&holder.result.is_err()&&inferred.unwrap()==9?0:1;}"#, ""),
         ("nested-multiple-children-offsets-and-return-regions", r#"define class Data as pub val Array<int> values;pub val String label;pub read():int{return self.values.get(0);}end
@@ -1130,6 +1153,16 @@ fn main() {
         ("record-return-unknown-type", "fnc bad():Missing{return 0;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("constructor-array-use-after-move", "define class ArrayOwnerFixture as val Array<int> values; end pub fnc main():int{val Array<int> a=new Array<int>();val ArrayOwnerFixture b=new ArrayOwnerFixture(a);return a.size;}".to_owned(), foo.to_owned()),
         ("constructor-array-duplicate-owner", "define class Pair as val Array<int> left;val Array<int> right;end pub fnc main():int{val Array<int> a=new Array<int>();val Pair p=new Pair(a,a);return 0;}".to_owned(), foo.to_owned()),
+        // The broader conditional-expression-v2 effect-aware CFG is still
+        // NOT_IMPLEMENTED. Retain the exact historical inline source as a
+        // no-IR admission check while the eager fallback guest above verifies
+        // all four side effects and payload outcomes independently.
+        ("sum-fallback-inline-conditional-effect-unimplemented", r#"fnc fallback():int{stdio.print("fallback;");return 17;}pub routine main():int{val Option<int> yes=Some(42);val Option<int> no=None;val Result<int,String> good=Ok(29);val Result<int,String> bad=Err("missing");return yes.unwrap_or(fallback())==42&&no.unwrap_or(fallback())==17&&good.unwrap_or(fallback())==29&&bad.unwrap_or(fallback())==17?0:1;}"#.to_owned(), foo.to_owned()),
+        ("conditional-effectful-arm-unimplemented", "pub fnc main(): int { let int n = 0; const int v = true ? { n = n + 1; return 42; } : { n = n + 10; return 7; }; return v + n; }".to_owned(), foo.to_owned()),
+        ("scalar-length-on-int", "pub fnc main(): int {val int n=42;return n.length;}".to_owned(), foo.to_owned()),
+        ("inline-array-element-mismatch", "define class Holder as val mut Array<String> values;end fnc make():Holder{return new Holder(new Array<int>());}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
+        ("inline-array-scalar-escape", "pub fnc main():int{return new Array<int>();}".to_owned(), foo.to_owned()),
+        ("inline-nested-array-duplicate-owner", "define class Child as val mut Array<int> values;end define class Holder as val Child a;val Child b;end fnc make():Holder{val Array<int> data=new Array<int>();return new Holder(new Child(data),new Child(data));}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("constructor-array-element-mismatch", "define class ArrayOwnerFixture as val Array<String> values;end pub fnc main():int{val Array<int> a=new Array<int>();val ArrayOwnerFixture b=new ArrayOwnerFixture(a);return 0;}".to_owned(), foo.to_owned()),
         ("shared-class-array-mutation", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc bad(borrow ArrayOwnerFixture owner):void{owner.values.add(1);return;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("constructor-array-borrowed-field", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc bad(borrow ArrayOwnerFixture owner):int{val ArrayOwnerFixture other=new ArrayOwnerFixture(owner.values);return 0;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
@@ -1331,6 +1364,7 @@ fn main() {
             "adt-conditional-result-scalar-false" => Some(
                 "native conditional sum branches must resolve to the same declared sum type"),
             "sum-contract-not-int-result" => Some("contract requires int return"),
+            "sum-fallback-inline-conditional-effect-unimplemented" => Some("E_IF_EFFECT"),
             "owning-return-duplicate-array" => Some("live unique array"),
             "owning-return-borrowed-field" => Some("named lexical array"),
             "owning-return-deferred-source-reuse" => Some("borrow of moved class"),
