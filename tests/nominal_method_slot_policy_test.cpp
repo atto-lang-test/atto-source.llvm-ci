@@ -66,6 +66,10 @@ int main() {
         "root.Picker", {staticColor, m::ReceiverMode::Mutable}); },
         "static method admitted mutable self receiver");
 
+    denied([] { m::validateReceiverPolicy(static_cast<m::Domain>(255),
+        m::ReceiverMode::Shared); }, "invalid receiver domain");
+    denied([] { m::validateReceiverPolicy(m::Domain::Instance,
+        static_cast<m::ReceiverMode>(255)); }, "invalid receiver mode");
     const m::Slot primitive{m::Domain::Instance,
         signature("choose", {{Kind::Primitive, "int"}}, ids)};
     denied([&] { (void)m::proveLocalSameArityFamilies({primitive, color}, ids); },

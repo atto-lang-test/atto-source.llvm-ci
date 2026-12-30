@@ -814,6 +814,18 @@ if(ORE_REQUIRE_NATIVE_MACRO_GUEST_AOT AND NOT BUILD_TESTING)
         "MACRO_LLVM_NOT_EXECUTED: strict native guest AOT gate requires BUILD_TESTING=ON")
 endif()
 if(BUILD_TESTING AND UNIX)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND NOT CMAKE_CROSSCOMPILING)
+        find_program(ATTO_PAIR_LLC NAMES llc-${LLVM_VERSION_MAJOR} llc-21 llc-20 llc-19 llc-18 llc-17 llc
+            HINTS "${LLVM_TOOLS_BINARY_DIR}")
+        if(ATTO_PAIR_LLC)
+            add_test(NAME native_direct_pair_v1 COMMAND sh
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/direct_pair_native.sh"
+                "$<TARGET_FILE:oreslang-llvmc>" "${ATTO_PAIR_LLC}")
+            set_tests_properties(native_direct_pair_v1 PROPERTIES TIMEOUT 60)
+        else()
+            message(STATUS "native_direct_pair_v1 NOT_EXECUTED: llc missing")
+        endif()
+    endif()
     # Exercise the production frontend-only compiler path, not a mock compiler.
     add_test(NAME native_frontend_check_effects_boundary
         COMMAND sh "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_frontend_check_contract.sh"
@@ -1139,6 +1151,19 @@ if(BUILD_TESTING)
     add_test(NAME native_atto_gpu_kernel_body_hir_host_only
         COMMAND oreslang-native-gpu-kernel-body-hir-test)
     set_tests_properties(native_atto_gpu_kernel_body_hir_host_only
+        PROPERTIES TIMEOUT 30)
+
+    # Offline checked OpenCL source preview, never a device execution receipt.
+    add_executable(oreslang-native-gpu-kernel-opencl-source-test
+        tests/gpu_kernel_opencl_source_test.cpp)
+    target_include_directories(oreslang-native-gpu-kernel-opencl-source-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_features(oreslang-native-gpu-kernel-opencl-source-test PRIVATE cxx_std_20)
+    target_compile_options(oreslang-native-gpu-kernel-opencl-source-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror -UNDEBUG>)
+    add_test(NAME native_atto_gpu_kernel_opencl_source_host_only
+        COMMAND oreslang-native-gpu-kernel-opencl-source-test)
+    set_tests_properties(native_atto_gpu_kernel_opencl_source_host_only
         PROPERTIES TIMEOUT 30)
 
     # Source-declared GPU kernel types -> typed kernel signature *shape*.
@@ -3434,6 +3459,13 @@ if(BUILD_TESTING)
         set_tests_properties(native_rt_scalar_frame_integrity_aot PROPERTIES TIMEOUT 600)
     endif()
     find_program(ORE_NODE NAMES node nodejs)
+    if(ORE_NODE)
+        add_test(NAME native_tool_hooks_capabilities_v1
+            COMMAND "${ORE_NODE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/tool-hooks-capabilities-v1.mjs"
+                "$<TARGET_FILE:oreslang-llvmc>")
+        set_tests_properties(native_tool_hooks_capabilities_v1 PROPERTIES TIMEOUT 60)
+    endif()
     if(ORE_CLANG AND ORE_NODE)
         add_test(NAME native_index_checked_branch_cfg
             COMMAND "${ORE_NODE}"
@@ -9141,7 +9173,6 @@ if(BUILD_TESTING)
         "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
     target_compile_options(oreslang-nominal-enum-overload-policy-test PRIVATE
         $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
-    # Compiler-only nominal method/static slot oracle; not guest dispatch.
     add_executable(oreslang-nominal-method-slot-policy-test
         tests/nominal_method_slot_policy_test.cpp)
     target_include_directories(oreslang-nominal-method-slot-policy-test PRIVATE
@@ -9647,6 +9678,14 @@ endif()
 # without NIO C++ objects; only this opt-in Linux target links the bridge.
 if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     find_package(Threads REQUIRED)
+    add_executable(atto-native-actor-panic-admission
+        tests/native_actor_panic_admission_test.c
+        src/main/cpp/oreslang/runtime/NativeActorScheduler.c)
+    target_include_directories(atto-native-actor-panic-admission PRIVATE src/main/cpp)
+    target_link_libraries(atto-native-actor-panic-admission PRIVATE Threads::Threads)
+    add_test(NAME native_actor_panic_admission COMMAND atto-native-actor-panic-admission)
+    set_tests_properties(native_actor_panic_admission PROPERTIES TIMEOUT 15)
+
     add_executable(oreslang-native-vm-nio-lifecycle-test
         tests/native_vm_nio_lifecycle_test.c
         src/main/cpp/oreslang/runtime/NativeOresVM.c
@@ -12019,6 +12058,20 @@ if(BUILD_TESTING)
     $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror>)
   add_test(NAME continuation_lifetime_and_release_rank_model_ndebug COMMAND continuation_lifetime_reference_ndebug both)
   set_tests_properties(continuation_lifetime_and_release_rank_model_ndebug PROPERTIES TIMEOUT 60 LABELS "host-only;formal")
+endif()
+
+
+# CBC reference and actual LLVM Function projection. Host-only, not guest proof.
+if(BUILD_TESTING AND TARGET oreslang-llvmc)
+    add_executable(atto-cbc-scalar-translation-v1-test tests/cbc_scalar_translation_v1_test.cpp)
+    target_include_directories(atto-cbc-scalar-translation-v1-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    add_test(NAME cbc_scalar_translation_v1_host_only COMMAND atto-cbc-scalar-translation-v1-test)
+    add_executable(atto-cbc-llvm-pure-i8-v1-test tests/cbc_llvm_pure_i8_v1_test.cpp)
+    target_include_directories(atto-cbc-llvm-pure-i8-v1-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_include_directories(atto-cbc-llvm-pure-i8-v1-test SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+    target_link_libraries(atto-cbc-llvm-pure-i8-v1-test PRIVATE ${ORE_LLVM_LIBS})
+    add_test(NAME cbc_llvm_pure_i8_v1_host_only COMMAND atto-cbc-llvm-pure-i8-v1-test)
+    set_tests_properties(cbc_scalar_translation_v1_host_only cbc_llvm_pure_i8_v1_host_only PROPERTIES TIMEOUT 30)
 endif()
 
 # Bounded Ready policy arithmetic substrate, not guest selection support.

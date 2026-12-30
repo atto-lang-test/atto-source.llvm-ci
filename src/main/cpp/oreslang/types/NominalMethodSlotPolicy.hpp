@@ -38,6 +38,9 @@ struct Slot {
 enum class ReceiverMode { None, Shared, Mutable };
 
 inline void validateReceiverPolicy(Domain domain, ReceiverMode receiver) {
+    if (domain != Domain::Instance && domain != Domain::Static) {
+        throw std::invalid_argument("invalid method domain");
+    }
     if (domain == Domain::Static) {
         if (receiver != ReceiverMode::None) {
             throw std::invalid_argument("static method cannot carry a self receiver");

@@ -118,7 +118,7 @@ fn compile_target(source: &str, native_c: bool, isolated: bool) -> Result<Vec<u8
                 Some([lexer::Token { tok: lexer::Tok::Ident(a), .. },
                       lexer::Token { tok: lexer::Tok::Ident(b), .. },
                       lexer::Token { tok: lexer::Tok::Ident(_), .. },
-                      lexer::Token { tok: lexer::Tok::LBrace, .. }])
+                      lexer::Token { tok: lexer::Tok::LBrace | lexer::Tok::Lt, .. }])
                     if a == "define" && b == "struct")) {
             pending_struct = Some(i);
         }
@@ -128,7 +128,7 @@ fn compile_target(source: &str, native_c: bool, isolated: bool) -> Result<Vec<u8
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
                     if let Some(start) = pending_struct.take() {
-                        if matches!(toks.get(i+1).map(|t| &t.tok),
+                        if start == 0 || matches!(toks.get(i+1).map(|t| &t.tok),
                             Some(lexer::Tok::Ident(w)) if w == "with") {
                             if start != 0 {
                                 return Err(Diagnostic::new(toks[start].pos, "E_UNSUPPORTED",

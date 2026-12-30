@@ -71,6 +71,14 @@ AttoLang is the canonical project identity. Use `.atto` source, `atto-*` package
 
 **Evidence gate:** record exact compiler/runtime head and tree, target/toolchain, nonzero executed steps, positive and negative guest results, and explicit passed/failed/unsupported/not-executed states. Host-only CI and `steps=[]` do not establish guest support. README scope is not a feature-completeness claim.
 
+## Compiler ownership correction (migration underway)
+
+**Authoritative Rust language frontend and Rust-to-Wasm code generation:** [`atto-source.rs`](https://github.com/atto-lang/atto-source.rs). **WebAssembly execution and Workers:** [`atto-runtime.wasm`](https://github.com/atto-lang/atto-runtime.wasm). **Native C++/LLVM backend:** this repository.
+
+The `frontend/` directory below is a **frozen legacy 16-blob copy** of a 2026-11-14 Rust compiler snapshot, not a second supported source-to-Wasm compiler. It is retained only while the original Rust LLVM AOT bootstrap is transferred to the canonical Rust repository in [draft #468](https://github.com/atto-lang/atto-source.rs/pull/468). The Rust LLVM AOT emitter, target linker and actor runtime have been copied there with their original Git blob SHAs; compilation against the newer canonical frontend is **NOT_EXECUTED**. The legacy copy must not receive new syntax/parser/type-check changes. Run `bash ci/assert_legacy_frontend_frozen.sh` to verify its exact blobs.
+
+The subsequent cleanup must remove `frontend/` and obsolete Rust LLVM bootstrap entrypoints here **only after** source-local compiler and native guest tests pass and all workflow/script consumers are reconciled. The independent C++/LLVM compiler and its native security checks are retained. No private-source export or new CI permission is authorized.
+
 ## Experimental Rust-hosted native AOT and actor slice
 
 The separate `Cargo.toml`, `frontend/`, `src/main.rs`, `src/target_native.rs`, and `runtime/` path stages an **experimental bounded native compiler and actor runtime** alongside the existing checked C++ LLVM compiler slice. It is not a replacement for the canonical language specification or a claim that both compiler pipelines have identical feature coverage.
@@ -216,3 +224,35 @@ Run executable no-codegen integration evidence with
 `ctest --test-dir build -R native_effect_analysis_no_codegen_cli --output-on-failure`.
 See [LLVM test parity and evidence matrix](docs/ATTO_TEST_LLVM_PARITY.md) and the [runnable native fuzz example](examples/atto-native-fuzz-project/README.md)
 for exact commands and explicit unverified boundaries.
+
+<!-- shared-stdlib:begin -->
+## Shared core, alloc and std source
+
+Portable library code for this compiler is maintained once in
+[atto-lang/atto-common-source/stdlib](https://github.com/atto-lang/atto-common-source/tree/main/stdlib)
+and shared by every `atto-source.*` compiler. The target is that 50–80% of this
+repository's `core`, `alloc` and `std` code comes from there
+([plan](https://github.com/atto-lang/atto-common-source/blob/main/docs/STDLIB_SHARING_PLAN_V1.md)).
+
+* **Write new portable library code in atto-common-source, not here.** That covers
+  algorithms, data structures, policies, codecs and checked arithmetic written in Atto.
+  This repository keeps only compiler-specific code: compiler primitive bindings,
+  runtime adapters, backend-only exports (an `extension`) and workarounds for a
+  language feature this compiler lacks (a `variant_reason` naming the feature).
+* **Files listed in [`vendor/atto-stdlib/lock.json`](vendor/atto-stdlib/lock.json) are
+  pinned copies.** Fix them in atto-common-source, then update the pin. CI rejects
+  local edits to them.
+* Before adding a library file, check whether atto-common-source already has it.
+  Never copy a library file from another compiler. Move it to atto-common-source instead.
+
+```sh
+T=../atto-common-source/tools/atto-stdlib/Cargo.toml
+cargo run -q --manifest-path "$T" -- --compiler . sync --upstream ../atto-common-source --revision <common-commit>
+cargo run -q --manifest-path "$T" -- --compiler . check --upstream ../atto-common-source
+cargo run -q --manifest-path "$T" -- --compiler . ratio --list 20   # shared fraction and largest local files
+```
+
+Pinned at atto-common-source `f3a44e2a`: 54 shared units, 47.1% of library code lines.
+For extensions, variants and the lock format, see
+[shared core, alloc and std source](https://github.com/atto-lang/atto-common-source/blob/main/docs/SHARED_STDLIB.md).
+<!-- shared-stdlib:end -->

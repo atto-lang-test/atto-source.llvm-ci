@@ -1,4 +1,5 @@
 #pragma once
+#include "oreslang/runtime/NativeActorScheduler.h"
 #include "oreslang/runtime/ActorOwnedI64Heap.h"
 #include "oreslang/runtime/NativeLogicalTrace.h"
 #include <stddef.h>
@@ -43,12 +44,14 @@ enum {
 int oreslang_source_actor_ready_status(void* actor);
 
 /* Runtime-only observation. A synchronous DATA callback settles on return.
- * A suspended receiver settles only on WAKE; STOP instead abandons its
+ * A suspended receiver settles on WAKE or a panicking TASK; STOP instead abandons its
  * retained receipt after physical frame cleanup. Failed turns count as
  * processed but never as successful results.
  */
 #define ORES_SOURCE_ACTOR_FAILURE_FRAME UINT64_C(0xA7700001)
 #define ORES_SOURCE_ACTOR_FAILURE_TASK UINT64_C(0xA7700002)
+/* A checked guest failure, such as integer overflow, in a receiver, initializer, task body or resume function. Constructor failure consumes no DATA receipt. */
+#define ORES_SOURCE_ACTOR_FAILURE_PANIC UINT64_C(0xA7700003)
 typedef struct {
     uint64_t processed_callbacks;
     uint64_t successful_messages;
@@ -143,7 +146,8 @@ enum {
     ATTO_ACTOR_CODE_STALE_GENERATION = 2,
     ATTO_ACTOR_CODE_UNSUPPORTED = 3,   /* e.g. suspending Task<int> receiver profile */
     ATTO_ACTOR_CODE_SHAPE_MISMATCH = 4,
-    ATTO_ACTOR_CODE_EXHAUSTED = 5
+    ATTO_ACTOR_CODE_EXHAUSTED = 5,
+    ATTO_ACTOR_CODE_MIGRATION_PENDING = 6 /* an unadopted schema migration is pending */
 };
 
 /* Non-null lease objects are exclusive one-shot transfers and must not be
@@ -156,6 +160,52 @@ int atto_source_actor_publish_code_v1(
     OresSourceActorId actor, OresSourceActorMessage on_message, uint64_t fields,
     AttoActorCodeLeaseV1* lease, uint64_t expected_generation,
     uint64_t* out_generation);
+/* Schema-changing route: like publish_code_v1, but on adoption the actor's
+ * heap is migrated with atto_actor_heap_migrate_v1 (same incarnation) into
+ * new_slots slots whose first new_fields are fields with the given
+ * mutability; `migrate(context, old, n_old, new, n_new)` maps the values.
+ * old_slots must equal the latest published layout. `migrate`, `context`
+ * and `new_field_mutable` must stay valid while `lease` is held. If the
+ * migration fails at adoption, the old heap and route stay live, the lease
+ * is released, and atto_source_actor_route_failure_v1 reports the heap
+ * status (ATTO_ACTOR_HEAP_UPGRADE_*). */
+int atto_source_actor_publish_migration_v1(
+    OresSourceActorId actor, OresSourceActorMessage on_message,
+    uint64_t old_slots, uint64_t new_slots, uint64_t new_fields,
+    const unsigned char* new_field_mutable,
+    AttoActorStateMigrateV1 migrate, void* context,
+    AttoActorCodeLeaseV1* lease, uint64_t expected_generation,
+    uint64_t* out_generation);
+/* Budgeted variant (#662 s3 "reserve ... migration, heap"; atto-cbc21 HU14):
+ * adoption calls atto_actor_heap_migrate_budgeted_v1 with budget_bytes
+ * (UINT64_MAX = unlimited); over budget fails with
+ * ATTO_ACTOR_HEAP_UPGRADE_NO_MEMORY before any allocation or old-heap access.
+ * old_fields (> 0) is the current field count: the old heap is read on the
+ * actor lane before the migration call, so migration evidence exists even
+ * when the migrator never runs. publish_migration_v1 = this with
+ * old_fields 0 and an unlimited budget. */
+int atto_source_actor_publish_migration_budgeted_v1(
+    OresSourceActorId actor, OresSourceActorMessage on_message,
+    uint64_t old_slots, uint64_t old_fields, uint64_t new_slots, uint64_t new_fields,
+    const unsigned char* new_field_mutable,
+    AttoActorStateMigrateV1 migrate, void* context, uint64_t budget_bytes,
+    AttoActorCodeLeaseV1* lease, uint64_t expected_generation,
+    uint64_t* out_generation);
+/* Bytes a migration of this actor's current heap into the given layout
+ * would stage (atto_actor_heap_migrate_staged_bytes_v1); 0 if unknown. */
+uint64_t atto_source_actor_migration_staged_bytes_v1(
+    OresSourceActorId actor, uint64_t new_slots, uint64_t new_fields);
+/* 0 = last migrating adoption succeeded (or none), >0 = heap status of the
+ * failed one, -1 = unknown/stale ID. */
+int atto_source_actor_route_failure_v1(OresSourceActorId actor);
+/* Old-heap field values around the last migrating adoption that reached the
+ * migrator: `before` = the values the migrator was given; `after` = the old
+ * heap re-read after a refusal (valid only then). Returns 1 if recorded and
+ * capacity suffices. Evidence for atto-cbc21 HU07/HU14 old-heap digests. */
+int atto_source_actor_migration_evidence_v1(
+    OresSourceActorId actor, int64_t* before, int64_t* after,
+    uint64_t capacity, uint64_t* out_count, int* out_after_valid);
+
 /* spawn_id variant whose incarnation holds `lease` (may be NULL) on the image
  * that provides `initializer`/`on_message` from birth, so a dynamically
  * loaded image cannot be retired while this incarnation can still run it.
@@ -210,6 +260,13 @@ int oreslang_source_actor_wait_ready_blocking_id(OresSourceActorId actor);
 unsigned oreslang_source_actor_test_blocking_ready_waiters(OresSourceActorId actor);
 int oreslang_source_actor_test_join_claimed(OresSourceActorId actor);
 #endif
+/* Single admission attempt. A missing or retired ID with no live binding
+ * returns INVALID_REF. For a live receiver the scheduler decides under its
+ * lock, including TERMINATED after STOP and UNHEALTHY during a panic fence.
+ * ACCEPTED is zero and promises admission only, never handler completion. */
+OresNativeSendStatus oreslang_source_actor_send_status_id(
+    OresSourceActorId identity, int64_t payload);
+
 /* Returns 1 on admitted message, 0 for invalid/revoked/closed/full.
  * The compiler can use the fail-stop variant until Result lowering exists. */
 int oreslang_source_actor_try_send_id(

@@ -17,9 +17,9 @@ concurrency:
 
 jobs:
   shared-source:
-    uses: atto-lang/atto-common-source/.github/workflows/shared-stdlib-admission.yml@f9980029fe59bc033af6a63bae41fa0cfd5dea35
+    uses: atto-lang/atto-common-source/.github/workflows/shared-stdlib-admission.yml@f3a44e2ab4daa7e8f6672fc6da6d069c56bbf5cb
     with:
-      tool_revision: 'f9980029fe59bc033af6a63bae41fa0cfd5dea35'
+      tool_revision: 'f3a44e2ab4daa7e8f6672fc6da6d069c56bbf5cb'
       require_lock: true
       profile_backend: 'llvm'
   llvm-smoke:
@@ -54,6 +54,10 @@ jobs:
         run: |
           cmake --build build --target oreslang-llvmc --parallel 2
           ctest --test-dir build -R '^native_atto_libraries_v1$' --no-tests=error --output-on-failure
+      - name: Execute verified CFG receipts and native terminal PHI guests
+        env:
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: ctest --test-dir build -R '^native_index_verified_scalar_cfg$' --no-tests=error --output-on-failure
       - name: Compile
         run: cmake --build build --parallel 2
       - name: Execute native application-scalar compiler and guest gate (Rust-only)
