@@ -11,6 +11,8 @@ if [[ "${SANITIZE:-0}" == 1 ]]; then flags=(-O1 -g -fno-omit-frame-pointer -fsan
 "${PYTHON:-python3}" - "$work/runtime/native-cli" <<'PY'
 import subprocess
 import sys
+import select
+import signal
 payload=b''.join(f'{index:03d} café '.encode()+b'x'*1024+b'\n' for index in range(200))
 for carriers in (1,4):
     for trial in range(10):
@@ -25,5 +27,16 @@ for carriers in (1,4):
                 child.kill()
                 child.wait()
             child.stdin.close()
-print('NATIVE_SOURCE_PIPE_V1_PASS=40 rows_per_trial=200 idle_cancellation=20')
+        child=subprocess.Popen([sys.argv[1],'--carriers',str(carriers),'--','signal'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE)
+        try:
+            assert select.select([child.stdout],[],[],5)[0] and child.stdout.readline()==b'ready\n'
+            child.send_signal(signal.SIGTERM)
+            assert child.wait(timeout=10)==143, (carriers,trial,child.stderr.read())
+            assert child.stdout.read()==b'' and child.stderr.read()==b''
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+            child.stdin.close()
+print('NATIVE_SOURCE_PIPE_V1_PASS=60 rows_per_trial=200 idle_cancellation=20 sigterm=20')
 PY

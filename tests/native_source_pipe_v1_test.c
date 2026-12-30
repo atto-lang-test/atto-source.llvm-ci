@@ -1,5 +1,6 @@
 #include "oreslang/runtime/NativeSourcePipeV1.h"
 #include "oreslang/runtime/NativeStringRegionInternal.h"
+#include "oreslang/runtime/NativeStringRegion.h"
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -111,7 +112,10 @@ static int64_t consumed(OresSourceRootContextV1*root){
         require(ores_source_cli_pipe_open(stream,state->stages,2,capacities,3,&state->graph,&error)==1);
     } else if(state->cancel_mode){
         if(state->step==1){int64_t ready=0;require(ores_source_cli_channel_read_result_v2(NULL,&ready)==1&&ready==42);}
-        else if(state->step==2){require(ores_source_cli_task_scope_result()==1&&atomic_load(&task_retired)==1);require(ores_source_cli_actor_stop(state->service)==1);}
+        else if(state->step==2){
+            if(state->cancel_mode==2) require(ores_source_cli_write_result(&error)==1);
+            else {require(ores_source_cli_task_scope_result()==1&&atomic_load(&task_retired)==1);require(ores_source_cli_actor_stop(state->service)==1);}
+        }
         else require(ores_source_cli_actor_done_result()==1);
     } else if(state->step==1){
         require(ores_source_cli_pipe_done_result(&error)==1);
@@ -125,8 +129,8 @@ static int64_t next(OresSourceRootContextV1*root){
     if(state->step==0)status=ores_source_cli_actor_await_spawn_v2(state->service,1);
     else if(state->cancel_mode){
         if(state->step==1)status=ores_source_cli_channel_read_v2(state->ready,2);
-        else if(state->step==2)status=ores_source_cli_task_scope_finish(state->scope,3);
-        else if(state->step==3)status=ores_source_cli_actor_await_done(state->service,4);
+        else if(state->step==2)status=state->cancel_mode==2?ores_source_cli_write(1,ores_string_literal("ready",5),1,3):ores_source_cli_task_scope_finish(state->scope,3);
+        else if(state->step==3)status=state->cancel_mode==2?ores_source_cli_task_await(state->task,4):ores_source_cli_actor_await_done(state->service,4);
         else{require(atomic_load(&task_retired)==1&&atomic_load(&service_calls)==0);return ORES_SOURCE_ROOT_COMPLETED;}
     }
     else if(state->step==1)status=ores_source_cli_pipe_await_done(state->graph,2);
@@ -135,6 +139,6 @@ static int64_t next(OresSourceRootContextV1*root){
     if(status==ORES_SOURCE_AWAIT_PARKED)return ORES_SOURCE_ROOT_SUSPENDED;
     require(status==ORES_SOURCE_AWAIT_READY);return consumed(root);
 }
-int64_t oreslang_source_main_init(OresSourceRootContextV1*root){struct RootState*state=storage(root);int64_t args=0;require(ores_source_cli_args_count(&args)==1);state->cancel_mode=args!=0;require(ores_source_cli_actor_spawn_v2(0,NULL,0,NULL,&state->service)==1);return next(root);}
+int64_t oreslang_source_main_init(OresSourceRootContextV1*root){struct RootState*state=storage(root);int64_t args=0;require(ores_source_cli_args_count(&args)==1);state->cancel_mode=args!=0;if(args){int64_t arg=0;const char*bytes=NULL;size_t length=0;require(ores_source_cli_arg(0,&arg)==1&&ores_string_region_view(arg,&bytes,&length));if(length==6&&!memcmp(bytes,"signal",6))state->cancel_mode=2;}require(ores_source_cli_actor_spawn_v2(0,NULL,0,NULL,&state->service)==1);return next(root);}
 int64_t oreslang_source_main_resume(OresSourceRootContextV1*root,int64_t pc){require(pc==storage(root)->step+1);return consumed(root);}
-void oreslang_source_main_retire(OresSourceRootContextV1*root){require(storage(root)->step==(storage(root)->cancel_mode?4:5));}
+void oreslang_source_main_retire(OresSourceRootContextV1*root){require(storage(root)->cancel_mode==2?storage(root)->step==3:storage(root)->step==(storage(root)->cancel_mode?4:5));}
