@@ -1,4 +1,5 @@
 #pragma once
+#include "oreslang/runtime/NativeActorScheduler.h"
 #include "oreslang/runtime/ActorOwnedI64Heap.h"
 #include "oreslang/runtime/NativeLogicalTrace.h"
 #include <stddef.h>
@@ -43,13 +44,13 @@ enum {
 int oreslang_source_actor_ready_status(void* actor);
 
 /* Runtime-only observation. A synchronous DATA callback settles on return.
- * A suspended receiver settles only on WAKE; STOP instead abandons its
+ * A suspended receiver settles on WAKE or a panicking TASK; STOP instead abandons its
  * retained receipt after physical frame cleanup. Failed turns count as
  * processed but never as successful results.
  */
 #define ORES_SOURCE_ACTOR_FAILURE_FRAME UINT64_C(0xA7700001)
 #define ORES_SOURCE_ACTOR_FAILURE_TASK UINT64_C(0xA7700002)
-/* A checked guest failure, such as integer overflow, in a DATA handler. */
+/* A checked guest failure, such as integer overflow, in a receiver, initializer, task body or resume function. Constructor failure consumes no DATA receipt. */
 #define ORES_SOURCE_ACTOR_FAILURE_PANIC UINT64_C(0xA7700003)
 typedef struct {
     uint64_t processed_callbacks;
@@ -259,6 +260,13 @@ int oreslang_source_actor_wait_ready_blocking_id(OresSourceActorId actor);
 unsigned oreslang_source_actor_test_blocking_ready_waiters(OresSourceActorId actor);
 int oreslang_source_actor_test_join_claimed(OresSourceActorId actor);
 #endif
+/* Single admission attempt. A missing or retired ID with no live binding
+ * returns INVALID_REF. For a live receiver the scheduler decides under its
+ * lock, including TERMINATED after STOP and UNHEALTHY during a panic fence.
+ * ACCEPTED is zero and promises admission only, never handler completion. */
+OresNativeSendStatus oreslang_source_actor_send_status_id(
+    OresSourceActorId identity, int64_t payload);
+
 /* Returns 1 on admitted message, 0 for invalid/revoked/closed/full.
  * The compiler can use the fail-stop variant until Result lowering exists. */
 int oreslang_source_actor_try_send_id(

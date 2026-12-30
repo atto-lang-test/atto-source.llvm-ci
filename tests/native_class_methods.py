@@ -108,6 +108,28 @@ def main():
           pub y(mut self, int n):int{return self.value+n;}end
           pub fnc main():int{let mut ValueCell b=new ValueCell();return b.x(1)+b.y(1);}'''}),
     ])
+    positives.append(('single-body-typed', {'main.atto':'''pub define class ValueCell as
+  final int value;
+  pub initialize(int start):void {self.value=start;}
+  pub read():int{return self.value;}
+end
+pub fnc main():int{let ValueCell v=new ValueCell(42);return v.read();}
+'''}))
+    positives.append(('single-body-assigned', {'main.atto':'''pub define class ValueCell as
+  let int value;
+  pub constructor(int start) {self.value=start;}
+  pub read():int{return self.value;}
+end
+pub fnc main():int{let ValueCell v=new ValueCell(42);return v.read();}
+'''}))
+    linked_main='import module Lib from "./lib";pub fnc main():int{let Lib.ValueCell v=new Lib.ValueCell();return v.answer();}'
+    linked_class="""pub define class ValueCell as let int value=40;
+        read():int{return self.value;} pub answer():int{return read()+2;} end"""
+    for label,outer in [('local-only',''),('over-free','fnc read():int{return 97;}')]:
+        positives.append(('imported-implicit-'+label, {
+            'main.ores':linked_main,
+            'lib.ores':'define module Lib as '+outer+linked_class+' end'}))
+    java_unsupported={'imported-public-class','imported-nominal-identities','imported-data-only-class'}
     # New guest fixtures use .atto; both the native LLVM compiler and the
     # Java reference can run these through the existing differential harness.
     implicit_self = Path(__file__).resolve().parent / 'fixtures' / 'implicit-self'
@@ -117,7 +139,6 @@ def main():
         positives.append(('implicit-' + case, {
             'main.atto': (implicit_self / (case + '.atto')).read_text()
         }))
-    java_unsupported={'imported-public-class','imported-nominal-identities','imported-data-only-class'}
     negatives=[
         ('public-constructor-private-class', 'define class ValueCell as let int value=42;pub constructor(){return;}end pub fnc main():int{return 0;}',{},'public constructor requires a public class'),
         ('field-method-collision', 'define class ValueCell as let int read=42;pub read():int{return 42;}end pub fnc main():int{return 0;}',{},'field/method name collision'),
@@ -211,6 +232,19 @@ def main():
         ('escaped-bound-method', COUNTER+'pub fnc main():int{let Counter c=new Counter();return c.read;}',{},'unknown class field'),
     ]
     negatives.extend([
+        ('imported-wrong-arity',linked_main,{'lib.ores':'define module Lib as fnc read():int{return 40;} '+
+             linked_class.replace('read():int','read(int n):int')+' end'},'wrong implicit call arity'),
+        ('implicit-double-constructor-body', '''pub define class ValueCell as
+  final int value;
+  pub initialize(int start):void {self.value=start;} {return;}
+  pub read():int{return self.value;}
+end
+pub fnc main():int{let ValueCell v=new ValueCell(42);return v.read();}
+''', {},
+         'native scalar constructor must be the last class member'),
+        ('implicit-shared-cannot-mutate',
+         (implicit_self / 'mut-receiver.atto').read_text().replace('answer(mut self)()', 'answer()'), {},
+         "cannot mutably reborrow shared parameter 'self'"),
         ('implicit-wrong-arity-no-free-fallback',
          (implicit_self / 'wrong-arity-no-free-fallback.atto').read_text(), {},
          'wrong implicit call arity'),
@@ -276,9 +310,6 @@ def main():
             (directory/guest_name).write_text(source)
             for path,text in dependencies.items():(directory/path).write_text(text)
             result=run([a.compiler,str(directory/guest_name)])
-            # A parser crash, kill, timeout, or warning-only failure is not
-            # compiler-owned rejection evidence. Match the native frontend's
-            # documented diagnostic prefix and exact nonzero error exit.
             if (result.returncode != 1 or result.stdout or
                     not result.stderr.startswith('oreslang-llvmc: ') or
                     diagnostic not in result.stderr):

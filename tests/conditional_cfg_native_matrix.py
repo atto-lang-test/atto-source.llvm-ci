@@ -95,13 +95,6 @@ pub fnc main(): int {
   return n;
 }
 """, "ownership violation: conditional CFG predecessor ownership mismatch"),
-    "missing-else": (PAIR + """
-pub fnc main(): int {
-  let mut Pair p = new Pair();
-  if (1 eq 1) { p.first = 42; } fi
-  return p.first;
-}
-""", "expected 'else'"),
     "branch-local-construction": (PAIR + """
 pub fnc main(): int {
   if (1 eq 1) { let mut Pair p = new Pair(); } else { } fi
@@ -120,12 +113,12 @@ pub fnc main(): int {
   val y: int = if (1 eq 1) { return 1; } else { return 2; } fi
   return y;
 }
-""", "expected int expression"),
+""", "expected 'then'"),
     "if-as-return-value": ("""
 pub fnc main(): int {
   return if (1 eq 1) { return 1; } else { return 2; } fi;
 }
-""", "expected int expression"),
+""", "expected 'then'"),
     "branch-after-return-guard": (PAIR + """
 pub fnc main(): int {
   let mut Pair p = new Pair();
@@ -259,15 +252,15 @@ pub fnc main(): int {
   guard o is Some { return 1; }
   return 42;
 }
-""", "native guard is Some requires ownership-aware Option narrowing")
+""", "native scalar local requires int, bool or checked scalar alias")
 
 NEGATIVE["guard-class-return-denied"] = ("""
-define class Box as
+define class Crate as
   pub let int value = 42;
 end
-fnc create(int n): Box {
-  guard n > 0 { return new Box(); }
-  return new Box();
+fnc create(int n): Crate {
+  guard n > 0 { return new Crate(); }
+  return new Crate();
 }
 pub fnc main(): int {
   return 42;
@@ -277,6 +270,14 @@ pub fnc main(): int {
 
 # Execute the same Git-blob-identical canonical .atto files registered in all
 # five AttoLang compiler repositories; this runs the actual native frontend.
+POSITIVE["statement-without-else"] = PAIR + """
+pub fnc main(): int {
+  let mut Pair p = new Pair();
+  if (1 eq 1) { p.first = 42; } fi
+  if (1 eq 2) { p.first = 7; } fi
+  return p.first;
+}
+"""
 GUARD_CORPUS = Path(__file__).resolve().parents[1] / "contracts" / "guard-v1"
 POSITIVE["guard-canonical-scalar"] = (GUARD_CORPUS / "canonical-scalar.atto").read_text(encoding="utf-8")
 NEGATIVE["guard-canonical-fallthrough"] = (
