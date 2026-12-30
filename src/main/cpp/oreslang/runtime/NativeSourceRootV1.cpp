@@ -1521,8 +1521,14 @@ OresNativeActorRef spawn_registered_actor_locked(OresSourceRootContextV1 &contex
                                                context.next_actor_slot, parent);
     } else {
         actor = ores_native_actor_scheduler_spawn(context.scheduler, context.next_actor_slot);
-        if (actor.scheduler_domain)
-            require(ores_native_actor_scheduler_bind_supervisor(context.scheduler, parent, actor));
+        if (actor.scheduler_domain
+                && !ores_native_actor_scheduler_bind_supervisor(context.scheduler, parent, actor)) {
+            // Preserve the legacy unpublished-slot failure path. A burned
+            // slot is never reissued without a generation-fenced reclaim.
+            ++context.next_actor_slot;
+            require(ores_native_actor_scheduler_stop_sealed(context.scheduler, actor));
+            return {};
+        }
     }
     if (actor.scheduler_domain)
         ++context.next_actor_slot;
@@ -1898,7 +1904,7 @@ void child_failure(void *raw, size_t slot, OresNativeActorTerminalFailure termin
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
     if (same_actor_ref(context.workers, terminal.child)) {
         require(slot == context.root.actor_slot && terminal.kind == ORES_NATIVE_CONTROL_STOPPED
-            && !context.workers_terminal_delivered
+            && !terminal.failure_code && !terminal.correlation && !context.workers_terminal_delivered
             && ores_native_actor_scheduler_poll_done(context.scheduler, terminal.child)
             && same_actor_ref(ores_native_vm_supervisor_of(context.vm, ORES_NATIVE_VM_MAIN, terminal.child), context.root));
         context.workers_terminal_delivered = true;
@@ -1913,6 +1919,7 @@ void child_failure(void *raw, size_t slot, OresNativeActorTerminalFailure termin
             require(actor.terminal_finalized && actor.terminal_published && !actor.terminal_delivered
                 && actor.stopped && terminal.kind == actor.terminal_kind
                 && terminal.correlation == actor.terminal_correlation
+                && terminal.failure_code == (actor.terminal_kind == ORES_NATIVE_CONTROL_PANIC ? EIO : 0)
                 && ores_native_actor_scheduler_poll_done(context.scheduler, actor.ref)
                 && same_actor_ref(ores_native_vm_supervisor_of(context.vm, ORES_NATIVE_VM_MAIN, actor.ref), context.workers));
             actor.terminal_delivered = true;
@@ -1924,8 +1931,9 @@ void child_failure(void *raw, size_t slot, OresNativeActorTerminalFailure termin
             if (request->actor == handle && !request->started && !request->completed)
                 fail_request(context, *request, ORES_SOURCE_REQUEST_REPLY_ERROR, io_failure(EIO, "actor failure"));
         }
-        break;
+        return;
     }
+    require(false); // A receipt must belong to a registered exact child.
 }
 // The existing launcher's retirement observation publishes authenticated
 // receipts only. Policy/CONTROL dispatch runs on the supervisor's carrier.
@@ -2837,6 +2845,7 @@ int run(OresSourceRootContextV1 &context) {
         require(ores_native_vm_publish_supervised_failure(context.vm, ORES_NATIVE_VM_MAIN,
             OresNativeActorTerminalFailure{ORES_NATIVE_CONTROL_STOPPED, context.workers, 0, 0}));
         require(ores_native_actor_scheduler_drain(context.scheduler));
+        std::lock_guard<std::mutex> guard(context.mailbox_mutex);
         require(context.workers_terminal_delivered);
     }
     require(ores_native_actor_scheduler_pending_io_watches(context.scheduler) == 0);
