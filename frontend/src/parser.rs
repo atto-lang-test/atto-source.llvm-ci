@@ -2426,7 +2426,11 @@ impl Parser {
                 Ok(stmt)
             }
             Some("guard") => self.parse_guard(),
-            Some("if") => self.parse_if(),
+            Some("if") => self.parse_if(false),
+            Some("do") if self.word_at(1) == Some("if") => {
+                self.advance();
+                self.parse_if(true)
+            }
             Some("while") => {
                 self.advance();
                 let cond = self.parse_cond_head()?;
@@ -2682,13 +2686,16 @@ impl Parser {
         })
     }
 
-    fn parse_if(&mut self) -> R<Stmt> {
+    fn parse_if(&mut self, explicit_do: bool) -> R<Stmt> {
         let pos = self.pos();
         self.expect_word("if")?;
         let cond = self.parse_cond_head()?;
         let mut arms = Vec::new();
         let mut otherwise = None;
         let braced = *self.peek() == Tok::LBrace;
+        if explicit_do && braced {
+            return Err(self.expected("'then'"));
+        }
         if braced {
             arms.push((cond, self.parse_block()?));
             loop {
