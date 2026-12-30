@@ -3274,6 +3274,13 @@ struct Binding {
     loan_expired: bool,
 }
 type Scope = HashMap<String, Binding>;
+
+#[derive(Default)]
+struct LoopOwnershipEdges {
+    breaks: Option<Scope>,
+    continues: Option<Scope>,
+}
+
 struct Checker<'a> {
     declarations: &'a Declarations,
     signature: &'a Signature,
@@ -3306,7 +3313,8 @@ struct Checker<'a> {
     actor_member_stack: Vec<String>,
     member_effects: Option<(bool, bool)>,
     member_suspends: Option<bool>,
-    loop_depth: usize,
+    loop_edges: Vec<LoopOwnershipEdges>,
+    exceptional_ownership: Vec<Scope>,
     loan_control_depth: usize,
     temporary_loans: HashSet<usize>,
     temporary_field_loans: HashSet<(usize, usize)>,
@@ -3544,6 +3552,7 @@ impl Checker<'_> {
             self.external_reads.insert(binding.index);
         }
         scope.get_mut(name).expect("checked binding").moved = true;
+        self.record_exceptional_ownership(scope);
         let value = Value::Local(binding.index);
         if binding.flavor.rebinds()
             && let Some(schema) = self.declarations.byte_option_schema(binding.ty)
@@ -4332,6 +4341,7 @@ impl Checker<'_> {
                         let ty = field.ty;
                         let owner = Value::Local(binding.index);
                         scope.get_mut(name).unwrap().moved_fields.insert(index);
+                        self.record_exceptional_ownership(scope);
                         return Ok(TypedValue::owned(
                             ty,
                             Value::Field(class, index, Box::new(owner)),
@@ -5239,7 +5249,9 @@ impl Checker<'_> {
     }
     fn merge_moves(scope: &mut Scope, alternate: &Scope) {
         for (name, binding) in scope {
-            if let Some(other) = alternate.get(name) {
+            if let Some(other) = alternate.get(name)
+                && binding.index == other.index
+            {
                 binding.moved |= other.moved;
                 binding
                     .moved_fields
@@ -5248,6 +5260,47 @@ impl Checker<'_> {
                 Self::merge_loan_expiration(binding, other);
             }
         }
+    }
+    // An ordinary failure may occur after any ownership transfer in a try
+    // body, including a terminating branch. Merge all observed moves into
+    // each active handler's entry state, rather than using only fallthrough.
+    fn record_exceptional_ownership(&mut self, scope: &Scope) {
+        for handler in &mut self.exceptional_ownership {
+            Self::merge_moves(handler, scope);
+        }
+    }
+    fn record_loop_edge(&mut self, scope: &Scope, continuing: bool) -> Result<(), String> {
+        let loop_edges = self
+            .loop_edges
+            .last_mut()
+            .ok_or_else(|| error("loop control outside loop"))?;
+        let edge = if continuing {
+            &mut loop_edges.continues
+        } else {
+            &mut loop_edges.breaks
+        };
+        if let Some(recorded) = edge {
+            Self::merge_moves(recorded, scope);
+        } else {
+            *edge = Some(scope.clone());
+        }
+        Ok(())
+    }
+    fn check_loop_backedge(before: &Scope, after: &Scope) -> Result<(), String> {
+        for (name, original) in before {
+            let Some(next) = after.get(name).filter(|next| next.index == original.index) else {
+                continue;
+            };
+            Self::check_loop_loan(original, next)?;
+            if original.ty.owner()
+                && (next.moved != original.moved
+                    || next.moved_fields != original.moved_fields
+                    || next.task_result_consumed != original.task_result_consumed)
+            {
+                return Err(error("loop-carried owner move has no ownership join"));
+            }
+        }
+        Ok(())
     }
     fn can_scope_channel_loop(
         &self,
@@ -5553,13 +5606,20 @@ impl Checker<'_> {
                     let condition = self
                         .expression(&mut loop_scope, condition)?
                         .expect(Ty::Bool, false)?;
+                    Self::check_loop_backedge(&before, &loop_scope)?;
                     let mut body_scope = loop_scope.clone();
                     let reads_before = self.tail_initial_reads;
                     let channel_reads_before = self.channel_reads;
                     let body_local_start = self.locals;
-                    self.loop_depth += 1;
-                    let (body, _) = self.statements(&mut body_scope, body)?;
-                    self.loop_depth -= 1;
+                    self.loop_edges.push(LoopOwnershipEdges::default());
+                    let (body, body_terminates) = self.statements(&mut body_scope, body)?;
+                    let edges = self.loop_edges.pop().expect("checked loop");
+                    if !body_terminates {
+                        Self::check_loop_backedge(&before, &body_scope)?;
+                    }
+                    if let Some(continuing) = &edges.continues {
+                        Self::check_loop_backedge(&before, continuing)?;
+                    }
                     let scoped_ingress = if self.tail_initial_reads != reads_before {
                         LoopScratch::Tail
                     } else if self.channel_reads != channel_reads_before
@@ -5585,19 +5645,11 @@ impl Checker<'_> {
                     let (step, _) =
                         self.statements(&mut loop_scope, std::slice::from_ref(step.as_ref()))?;
                     self.loan_control_depth -= 1;
-                    // The loop can repeat. No loop condition/body/step may
-                    // consume an owner that survives from a previous iteration.
-                    for (name, original) in before {
-                        Self::check_loop_loan(&original, &loop_scope[&name])?;
-                        Self::check_loop_loan(&original, &body_scope[&name])?;
-                        if original.ty.owner()
-                            && (loop_scope[&name].moved != original.moved
-                                || body_scope[&name].moved != original.moved
-                                || body_scope[&name].moved_fields != original.moved_fields
-                                || loop_scope[&name].moved_fields != original.moved_fields)
-                        {
-                            return Err(error("loop-carried owner move has no ownership join"));
-                        }
+                    // A backedge must preserve live outer owners. A break
+                    // may consume one, so its state is joined at loop exit.
+                    Self::check_loop_backedge(&before, &loop_scope)?;
+                    if let Some(breaking) = &edges.breaks {
+                        Self::merge_moves(scope, breaking);
                     }
                     result.push(Instruction::For(
                         init,
@@ -5644,13 +5696,18 @@ impl Checker<'_> {
                         BindingFlavor::Read,
                         if element.owner() { Some(root) } else { None },
                     )?;
-                    let (body, _) = self.statements(&mut loop_scope, body)?;
+                    self.loop_edges.push(LoopOwnershipEdges::default());
+                    let (body, body_terminates) = self.statements(&mut loop_scope, body)?;
+                    let edges = self.loop_edges.pop().expect("checked loop");
                     self.loan_control_depth -= 1;
-                    for (name, original) in scope.iter() {
-                        Self::check_loop_loan(original, &loop_scope[name])?;
-                        if original.ty.owner() && loop_scope[name].moved != original.moved {
-                            return Err(error("for-of consumes a loop-carried owner"));
-                        }
+                    if !body_terminates {
+                        Self::check_loop_backedge(scope, &loop_scope)?;
+                    }
+                    if let Some(continuing) = &edges.continues {
+                        Self::check_loop_backedge(scope, continuing)?;
+                    }
+                    if let Some(breaking) = &edges.breaks {
+                        Self::merge_moves(scope, breaking);
                     }
                     self.uses_arrays = true;
                     result.push(Instruction::ForEach(
@@ -5666,18 +5723,18 @@ impl Checker<'_> {
                     let mut inner = scope.clone();
                     let channel_reads_before = self.channel_reads;
                     let body_local_start = self.locals;
-                    self.loop_depth += 1;
-                    let (body, _) = self.statements(&mut inner, body)?;
-                    self.loop_depth -= 1;
+                    self.loop_edges.push(LoopOwnershipEdges::default());
+                    let (body, body_terminates) = self.statements(&mut inner, body)?;
+                    let edges = self.loop_edges.pop().expect("checked loop");
                     self.loan_control_depth -= 1;
-                    for (name, original) in scope.iter() {
-                        Self::check_loop_loan(original, &inner[name])?;
-                        if original.ty.owner()
-                            && (inner[name].moved != original.moved
-                                || inner[name].moved_fields != original.moved_fields)
-                        {
-                            return Err(error("loop-carried owner moved"));
-                        }
+                    if !body_terminates {
+                        Self::check_loop_backedge(scope, &inner)?;
+                    }
+                    if let Some(continuing) = &edges.continues {
+                        Self::check_loop_backedge(scope, continuing)?;
+                    }
+                    if let Some(breaking) = &edges.breaks {
+                        Self::merge_moves(scope, breaking);
                     }
                     returned = statement_index + 1 == statement_count && !loop_can_exit(&body);
                     let scoped = self.channel_reads != channel_reads_before
@@ -5691,9 +5748,7 @@ impl Checker<'_> {
                     result.push(Instruction::Loop(body, scoped));
                 }
                 Stmt::Continue => {
-                    if self.loop_depth == 0 {
-                        return Err(error("continue outside loop"));
-                    }
+                    self.record_loop_edge(scope, true)?;
                     result.push(Instruction::Continue);
                     returned = true;
                 }
@@ -5713,22 +5768,17 @@ impl Checker<'_> {
                     ));
                 }
                 Stmt::Break => {
-                    if self.loop_depth == 0 {
-                        return Err(error("break outside loop"));
-                    }
+                    self.record_loop_edge(scope, false)?;
                     result.push(Instruction::Break);
                     returned = true;
                 }
                 Stmt::Try(body, failure, catch) => {
                     self.loan_control_depth += 1;
                     let mut normal = scope.clone();
-                    let mut on_failure = scope.clone();
+                    self.exceptional_ownership.push(scope.clone());
                     let (body, body_returns) = self.statements(&mut normal, body)?;
-                    // A caught error can arise after a suspension in the try
-                    // body. Its expired aliases cannot revive in the catch.
-                    for (name, binding) in &mut on_failure {
-                        Self::merge_loan_expiration(binding, &normal[name]);
-                    }
+                    let mut on_failure = self.exceptional_ownership.pop().expect("checked try");
+                    Self::merge_moves(&mut on_failure, &normal);
                     let failure_slot = self.bind(
                         &mut on_failure,
                         failure.clone(),
@@ -5739,15 +5789,11 @@ impl Checker<'_> {
                     )?;
                     let (catch, catch_returns) = self.statements(&mut on_failure, catch)?;
                     self.loan_control_depth -= 1;
-                    for (name, binding) in scope.iter_mut() {
-                        if !body_returns {
-                            binding.moved |= normal[name].moved;
-                            Self::merge_loan_expiration(binding, &normal[name]);
-                        }
-                        if !catch_returns {
-                            binding.moved |= on_failure[name].moved;
-                            Self::merge_loan_expiration(binding, &on_failure[name]);
-                        }
+                    if !body_returns {
+                        Self::merge_moves(scope, &normal);
+                    }
+                    if !catch_returns {
+                        Self::merge_moves(scope, &on_failure);
                     }
                     returned = body_returns && catch_returns;
                     result.push(Instruction::Try(body, failure_slot, catch));
@@ -6098,7 +6144,8 @@ fn checked(
             actor_member_stack: Vec::new(),
             member_effects: None,
             member_suspends: None,
-            loop_depth: 0,
+            loop_edges: Vec::new(),
+            exceptional_ownership: Vec::new(),
             loan_control_depth: 0,
             temporary_loans: HashSet::new(),
             temporary_field_loans: HashSet::new(),
@@ -6291,6 +6338,45 @@ mod library_checks {
         ] {
             let src = main(body);
             assert!(parse(&src, &[]).is_ok(), "{:?}", parse(&src, &[]).err());
+        }
+    }
+
+    #[test]
+    fn owner_moves_follow_break_continue_and_exception_edges() {
+        let decl = "define class Parcel as pub val int value; end";
+        let main = |body: &str| format!("{decl} pub fnc main(): int {{ {body} }}");
+        for body in [
+            "val p = new Parcel(21); loop { if p.value eq 21 do val q = take! p; break; fi } return p.value + p.value;",
+            "val p = new Parcel(21); try { if p.value eq 21 do val q = take! p; throw! new Error(\"fail\"); fi } catch (e) { return p.value + p.value; } return 0;",
+            "val p = new Parcel(21); try { val q = take! p; throw! new Error(\"fail\"); } catch (e) { return p.value + p.value; }",
+            "val p = new Parcel(21); val values = Array.of(21); for (const item of values) { if item eq 21 do val q = take! p; break; fi } return p.value;",
+        ] {
+            let src = main(body);
+            for failure in [
+                check(&src, &[]).unwrap_err(),
+                parse(&src, &[]).err().unwrap(),
+            ] {
+                assert!(failure.contains("use after move: p"), "{body}: {failure}");
+            }
+        }
+        let continued = main(
+            "val p = new Parcel(21); loop { if p.value eq 21 do val q = take! p; continue; fi break; } return 42;",
+        );
+        let failure = check(&continued, &[]).unwrap_err();
+        assert!(failure.contains("loop-carried owner move"), "{failure}");
+        for body in [
+            "val p = new Parcel(21); loop { val local = new Parcel(p.value); val q = take! local; if q.value eq 21 do break; fi } return p.value + p.value;",
+            "val p = new Parcel(21); try { val local = new Parcel(p.value); val q = take! local; if q.value eq 21 do throw! new Error(\"fail\"); fi } catch (e) { return p.value + p.value; } return 0;",
+            "val p = new Parcel(21); loop { if p.value eq 21 do val q = take! p; break; fi } return 42;",
+            "val p = new Parcel(21); loop { if p.value eq 21 do val q = take! p; return q.value + q.value; fi break; } return p.value + p.value;",
+            "val p = new Parcel(21); try { if p.value eq 21 do val q = take! p; throw! new Error(\"fail\"); fi } catch (e) { return 42; } return 0;",
+        ] {
+            let src = main(body);
+            assert!(
+                parse(&src, &[]).is_ok(),
+                "{body}: {:?}",
+                parse(&src, &[]).err()
+            );
         }
     }
 

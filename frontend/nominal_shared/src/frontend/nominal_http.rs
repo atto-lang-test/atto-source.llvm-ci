@@ -481,7 +481,9 @@ impl Checker<'_> {
                     return Err(error("task result already consumed"));
                 }
                 owner.task_result_consumed = true;
-                TypedValue::owned(Ty::TaskReady(payload), Value::Local(owner.index))
+                let index = owner.index;
+                self.record_exceptional_ownership(scope);
+                TypedValue::owned(Ty::TaskReady(payload), Value::Local(index))
             } else {
                 self.consume(scope, name)?
             }

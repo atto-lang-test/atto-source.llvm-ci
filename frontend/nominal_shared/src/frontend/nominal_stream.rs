@@ -63,6 +63,7 @@ impl Checker<'_> {
                 return Err(error("mail projection requires an unloaned owner"));
             }
             scope.get_mut(local).unwrap().moved_fields.insert(1);
+            self.record_exceptional_ownership(scope);
             return Ok(Some(TypedValue::owned(pipe.input, value)));
         }
         let mut value = TypedValue::borrowed(pipe.input, value);

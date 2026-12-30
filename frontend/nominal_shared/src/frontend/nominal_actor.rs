@@ -484,6 +484,7 @@ impl Checker<'_> {
                             return Err(error("task result already consumed"));
                         }
                         owner.task_result_consumed = true;
+                        self.record_exceptional_ownership(scope);
                         Ok(TypedValue::owned(Ty::TaskReady(payload), receiver.value))
                     }
                     "cancel_task" => {
@@ -669,7 +670,8 @@ impl Checker<'_> {
             actor_member_stack: vec![],
             member_effects: None,
             member_suspends: None,
-            loop_depth: 0,
+            loop_edges: Vec::new(),
+            exceptional_ownership: Vec::new(),
             loan_control_depth: 0,
             temporary_loans: HashSet::new(),
             temporary_field_loans: HashSet::new(),
