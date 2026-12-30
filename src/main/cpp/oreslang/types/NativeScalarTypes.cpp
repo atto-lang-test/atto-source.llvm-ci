@@ -285,6 +285,12 @@ void validate_native_scalar_types(const Program& program) {
                 return scalar(false);
             case E::ArrayCall: {
                 const auto owner = expression(*e.left, locals);
+                if (e.name == "to_string") {
+                    if (!e.arguments.empty() ||
+                            (owner.kind != Kind::String && owner.kind != Kind::Int && owner.kind != Kind::Bool))
+                        fail(e.offset, "native to_string requires int, bool or String");
+                    return scalar(ScalarType::String);
+                }
                 // The parser admits String.contains_literal(String) as a pure,
                 // checked scalar call that reuses the ArrayCall node; type it
                 // here as bool instead of treating the String as an array.
@@ -571,17 +577,53 @@ void validate_native_scalar_types(const Program& program) {
             require(expression(*field.initializer, fields), scalar(false), field.offset, "actor initializer requires int");
             fields.emplace(field.name, scalar(false));
         }
-        if (actor.claims_http_exchange) {
-            fields.emplace(native_http_method_slot, scalar(ScalarType::String));
-            fields.emplace(native_http_target_slot, scalar(ScalarType::String));
-        }
-        if (!actor.http_body_binding.empty())
-            fields.emplace(actor.http_body_binding, scalar(ScalarType::String));
-        for (const auto& header : actor.http_header_writes) {
+        auto check_header = [&](const ActorHttpHeaderWrite& header) {
             require(expression(*header.name, fields), scalar(ScalarType::String),
                     header.name->offset, "HTTP response header name requires String");
             require(expression(*header.value, fields), scalar(ScalarType::String),
                     header.value->offset, "HTTP response header value requires String");
+        };
+        if (actor.sealed_state) {
+            std::function<void(const ActorStateAction&)> check_action = [&](const ActorStateAction& action) {
+                require(expression(*action.expression, fields),
+                        scalar(action.kind == ActorStateAction::Kind::Conditional),
+                        action.offset, "sealed actor state action type");
+                for (const auto& child : action.then_actions) check_action(child);
+                for (const auto& child : action.else_actions) check_action(child);
+            };
+            for (const auto& step : actor.http_steps) {
+                switch (step.kind) {
+                    case ActorHttpStep::Kind::Claim:
+                        fields.emplace(native_http_method_slot, scalar(ScalarType::String));
+                        fields.emplace(native_http_target_slot, scalar(ScalarType::String));
+                        break;
+                    case ActorHttpStep::Kind::Body:
+                        fields.emplace(actor.http_body_binding, scalar(ScalarType::String));
+                        break;
+                    case ActorHttpStep::Kind::Guard: {
+                        const auto& guard = actor.state_guards.at(step.operand);
+                        for (const auto& action : guard.actions) check_action(action);
+                        if (guard.result) {
+                            require(expression(*guard.result, fields), scalar(false),
+                                    guard.result->offset, "sealed actor state guard result requires int");
+                            fields.emplace(guard.result_binding, scalar(false));
+                        }
+                        break;
+                    }
+                    case ActorHttpStep::Kind::Header:
+                        check_header(actor.http_header_writes.at(step.operand)); break;
+                    case ActorHttpStep::Kind::Sleep:
+                        break;
+                }
+            }
+        } else {
+            if (actor.claims_http_exchange) {
+                fields.emplace(native_http_method_slot, scalar(ScalarType::String));
+                fields.emplace(native_http_target_slot, scalar(ScalarType::String));
+            }
+            if (!actor.http_body_binding.empty())
+                fields.emplace(actor.http_body_binding, scalar(ScalarType::String));
+            for (const auto& header : actor.http_header_writes) check_header(header);
         }
         if (actor.http_response) {
             const auto& response = *actor.http_response;

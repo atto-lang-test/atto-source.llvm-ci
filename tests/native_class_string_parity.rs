@@ -258,6 +258,12 @@ fn main() {
         ("initial-array-distinct-name-owning-return", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc build():ArrayOwnerFixture{val Array<int> numbers=new Array<int>();numbers.add(42);return new ArrayOwnerFixture(numbers);}pub fnc main():int{val ArrayOwnerFixture box=build();return box.values.get(0)==42?0:1;}", ""),
         ("ordered-array-distinct-name-owning-return", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc touch():void{return;}fnc build():ArrayOwnerFixture{touch();val Array<int> numbers=new Array<int>();numbers.add(42);return new ArrayOwnerFixture(numbers);}pub fnc main():int{val ArrayOwnerFixture box=build();return box.values.get(0)==42?0:1;}", ""),
         ("ordered-array-moves-through-owning-return", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc touch():void{return;}fnc build():ArrayOwnerFixture{touch();val Array<int> values=new Array<int>();values.add(42);return new ArrayOwnerFixture(values);}pub fnc main():int{val ArrayOwnerFixture box=build();return box.values.get(0)==42?0:1;}", ""),
+        ("builtin-to-string-scalars", r#"pub fnc main():int{val int number=42;val bool yes=true;
+          val String text=to_string(number);val String truth=yes.to_string();val String unchanged=to_string("ok");
+          return text=="42"&&truth=="true"&&unchanged=="ok"&&to_string(-9223372036854775807-1)=="-9223372036854775808"?0:1;}"#, ""),
+        ("source-to-string-overload-precedence", r#"fnc to_string(int value):String{return "declared";}
+          pub fnc main():int{return to_string(42)=="declared"?0:1;}"#, ""),
+        ("variadic-console-typed-variable", r#"pub fnc main():int{val int n=2;stdio.println("a", n);return 0;}"#, "a2\n"),
         ("string-scalar-length", r#"define class Label as pub val String name;pub final int length=9;end
           pub fnc main():int{val String text="A\u0000é é😀﷐";val Label label=new Label(text);
             return text.length==8&&label.name.length==8&&label.length==9&&"".length==0?0:1;}"#, ""),
@@ -727,8 +733,8 @@ fn main() {
         ),
         (
             "lazy-conditional",
-            r#"fnc fail():string{stdio.print("WRONG");return "wrong";}
-          pub fnc main():int{val string x=true ? "yes" : fail();stdio.print(x);return 0;}"#,
+            r#"fnc fail(int n):string{val int overflowed=9223372036854775807+n;return overflowed==0?"wrong":"also wrong";}
+          pub fnc main():int{val string x=true ? "yes" : fail(1);stdio.print(x);return 0;}"#,
             "yes",
         ),
         (
@@ -1158,7 +1164,10 @@ fn main() {
         // no-IR admission check while the eager fallback guest above verifies
         // all four side effects and payload outcomes independently.
         ("sum-fallback-inline-conditional-effect-unimplemented", r#"fnc fallback():int{stdio.print("fallback;");return 17;}pub routine main():int{val Option<int> yes=Some(42);val Option<int> no=None;val Result<int,String> good=Ok(29);val Result<int,String> bad=Err("missing");return yes.unwrap_or(fallback())==42&&no.unwrap_or(fallback())==17&&good.unwrap_or(fallback())==29&&bad.unwrap_or(fallback())==17?0:1;}"#.to_owned(), foo.to_owned()),
+        ("lazy-conditional-stdio-unimplemented", r#"fnc fail():string{stdio.print("WRONG");return "wrong";}
+          pub fnc main():int{val string x=true ? "yes" : fail();stdio.print(x);return 0;}"#.to_owned(), foo.to_owned()),
         ("conditional-effectful-arm-unimplemented", "pub fnc main(): int { let int n = 0; const int v = true ? { n = n + 1; return 42; } : { n = n + 10; return 7; }; return v + n; }".to_owned(), foo.to_owned()),
+        ("builtin-to-string-non-scalar", "pub fnc main():int{val Option<int> n=Some(2);val String text=to_string(n);return 0;}".to_owned(), foo.to_owned()),
         ("scalar-length-on-int", "pub fnc main(): int {val int n=42;return n.length;}".to_owned(), foo.to_owned()),
         ("inline-array-element-mismatch", "define class Holder as val mut Array<String> values;end fnc make():Holder{return new Holder(new Array<int>());}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("inline-array-scalar-escape", "pub fnc main():int{return new Array<int>();}".to_owned(), foo.to_owned()),
@@ -1283,7 +1292,7 @@ fn main() {
         ),
         (
             "variadic-console-type-mismatch",
-            r#"pub fnc main():int{val int n=2;stdio.println("a", n);return 0;}"#.to_owned(),
+            r#"pub fnc main():int{val Option<int> n=Some(2);stdio.println("a", n);return 0;}"#.to_owned(),
             foo.to_owned(),
         ),
         (
@@ -1364,7 +1373,8 @@ fn main() {
             "adt-conditional-result-scalar-false" => Some(
                 "native conditional sum branches must resolve to the same declared sum type"),
             "sum-contract-not-int-result" => Some("contract requires int return"),
-            "sum-fallback-inline-conditional-effect-unimplemented" => Some("E_IF_EFFECT"),
+            "sum-fallback-inline-conditional-effect-unimplemented" |
+            "lazy-conditional-stdio-unimplemented" => Some("E_IF_EFFECT"),
             "owning-return-duplicate-array" => Some("live unique array"),
             "owning-return-borrowed-field" => Some("named lexical array"),
             "owning-return-deferred-source-reuse" => Some("borrow of moved class"),

@@ -601,6 +601,29 @@ enum class ActorIngress { LegacyI64, MailI64, MailString };
 inline constexpr char native_http_method_slot[] = "$http_exchange_method";
 inline constexpr char native_http_target_slot[] = "$http_exchange_target";
 
+// A sealed state loan is synchronous. Actions operate only on the actor's
+// typed scalar state slots and do not survive a receive suspension.
+struct ActorStateAction {
+    enum class Kind { Write, Conditional };
+    Kind kind = Kind::Write;
+    std::size_t offset = 0;
+    std::string field;
+    std::unique_ptr<Expression> expression;
+    std::vector<ActorStateAction> then_actions;
+    std::vector<ActorStateAction> else_actions;
+};
+struct ActorStateGuard {
+    bool writable = false;
+    std::string result_binding;
+    std::vector<ActorStateAction> actions;
+    std::unique_ptr<Expression> result;
+};
+struct ActorHttpStep {
+    enum class Kind { Claim, Body, Guard, Header, Sleep };
+    Kind kind;
+    std::uint64_t operand = 0; // guard/header index or timer nanoseconds
+};
+
 struct ActorHttpHeaderWrite {
     std::unique_ptr<Expression> name;
     std::unique_ptr<Expression> value;
@@ -631,6 +654,12 @@ struct ActorDecl {
     bool claims_http_exchange = false;
     bool unary_http = false; // typed request ingress and exactly one returned response
     bool serial_receive = false; // one logical receive permit across suspension
+    bool sealed_state = false;
+    bool state_read_effect = false;
+    bool state_write_effect = false;
+    std::vector<ActorStateGuard> state_guards;
+    std::vector<ActorHttpStep> http_steps;
+    bool http_timer_continuation = false;
     std::string http_body_binding;
     std::vector<ActorHttpHeaderWrite> http_header_writes;
     std::unique_ptr<ActorHttpResponse> http_response;

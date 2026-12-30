@@ -1,6 +1,7 @@
 #include "oreslang/frontend/MethodResolver.hpp"
 #include "oreslang/frontend/CallableSelector.hpp"
 #include <functional>
+#include <algorithm>
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
@@ -21,6 +22,18 @@ void resolve_native_methods(Program& program) {
     std::unordered_map<std::string, const Function*> functions;
     for (const auto& fn : program.functions)
         functions.emplace(native_function_slot(fn.name, fn.parameters.size()), &fn);
+    auto scalar_to_string = [&](Expression& expr) {
+        if (expr.kind != Expression::Kind::Call || expr.name != "to_string" ||
+                expr.arguments.size() != 1 || functions.count(native_function_slot(expr.name, 1)))
+            return false;
+        if (std::any_of(expr.argument_names.begin(), expr.argument_names.end(),
+                        [](const std::string& name) { return !name.empty(); }))
+            throw std::runtime_error("native to_string requires one positional argument");
+        expr.kind = Expression::Kind::ArrayCall;
+        expr.left = std::move(expr.arguments.front());
+        expr.arguments.clear(); expr.argument_names.clear();
+        return true;
+    };
     auto infer_class_result = [&](LocalBinding& binding) {
         if (!binding.inferred_scalar || !binding.initializer ||
                 binding.initializer->kind != Expression::Kind::Call) return;
@@ -99,6 +112,7 @@ void resolve_native_methods(Program& program) {
             expression(expr->condition.get()); expression(expr->condition_lhs.get()); expression(expr->condition_rhs.get());
             expression(expr->when_true.get()); expression(expr->when_false.get());
             for (auto& arg : expr->arguments) expression(arg.get());
+            if (!shadowed.count(expr->name) && scalar_to_string(*expr)) return;
             // Recheck prequalified calls in linked IR, including a second
             // resolver pass on previously lowered methods.
             if (expr->kind == Expression::Kind::Call) {
@@ -315,5 +329,35 @@ void resolve_native_methods(Program& program) {
         for (auto& write : fn.actor_field_writes) expression(write.expression.get());
         expression(fn.caught_throw_value.get()); expression(fn.result.get());
     }
+    std::function<void(Expression*)> actor_expression = [&](Expression* expr) {
+        if (!expr) return;
+        actor_expression(expr->left.get()); actor_expression(expr->right.get());
+        actor_expression(expr->condition.get()); actor_expression(expr->condition_lhs.get());
+        actor_expression(expr->condition_rhs.get());
+        actor_expression(expr->when_true.get()); actor_expression(expr->when_false.get());
+        for (auto& arg : expr->arguments) actor_expression(arg.get());
+        scalar_to_string(*expr);
+    };
+    std::function<void(ActorStateAction&)> actor_action = [&](ActorStateAction& action) {
+        actor_expression(action.expression.get());
+        for (auto& child : action.then_actions) actor_action(child);
+        for (auto& child : action.else_actions) actor_action(child);
+    };
+    for (auto& actor : program.actors) {
+        for (auto& guard : actor.state_guards) {
+            for (auto& action : guard.actions) actor_action(action);
+            actor_expression(guard.result.get());
+        }
+        for (auto& header : actor.http_header_writes) {
+            actor_expression(header.name.get());
+            actor_expression(header.value.get());
+        }
+        if (actor.http_response) {
+            actor_expression(actor.http_response->status.get());
+            actor_expression(actor.http_response->content_type.get());
+            actor_expression(actor.http_response->body.get());
+        }
+    }
+
 }
 }

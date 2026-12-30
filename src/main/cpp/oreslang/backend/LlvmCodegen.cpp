@@ -544,6 +544,14 @@ llvm::Value* lower(const Expression& expr,
             return builder.CreateLoad(i64, field_storage.at(native_place_key(expr)),
                                       expr.left->name + "." + expr.name + ".read");
         case Expression::Kind::ArrayCall: {
+            if (expr.name == "to_string") {
+                auto* value = lower(*expr.left, builder, i64, storage, field_storage, functions, moves);
+                if (expr.left->resolved_type == ScalarType::String) return value;
+                auto runtime = builder.GetInsertBlock()->getModule()->getOrInsertFunction(
+                    expr.left->resolved_type == ScalarType::Bool ? "ores_string_from_bool" : "ores_string_from_i64",
+                    llvm::FunctionType::get(i64, {i64}, false));
+                return builder.CreateCall(runtime, {value}, "string.convert");
+            }
             if (expr.name == "contains_literal" || expr.name == "starts_with") {
                 if (!expr.left || expr.arguments.size() != 1)
                     throw std::runtime_error("invalid checked String." + expr.name + " lowering");
@@ -4949,6 +4957,231 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
 
         if (actor.hosted_socket_deadline_ns) continue;
         auto* handler = actorHandlers.at(actor.name);
+        if (actor.sealed_state) {
+            // Each segment is a physical actor turn. Heap state is re-read at
+            // entry, and only a compiler-typed invocation frame crosses the
+            // timer. No state guard or mutable state pointer crosses a WAKE.
+            std::vector<std::string> saved;
+            std::size_t split = actor.http_steps.size();
+            for (std::size_t i = 0; i < actor.http_steps.size(); ++i) {
+                const auto& step = actor.http_steps[i];
+                if (step.kind == ActorHttpStep::Kind::Sleep) { split = i; break; }
+                if (step.kind == ActorHttpStep::Kind::Claim) {
+                    saved.push_back(native_http_method_slot); saved.push_back(native_http_target_slot);
+                } else if (step.kind == ActorHttpStep::Kind::Body) saved.push_back(actor.http_body_binding);
+                else if (step.kind == ActorHttpStep::Kind::Guard) {
+                    const auto& guard = actor.state_guards.at(step.operand);
+                    if (!guard.result_binding.empty()) saved.push_back(guard.result_binding);
+                }
+            }
+            if (actor.http_timer_continuation) {
+                if (split == actor.http_steps.size())
+                    throw std::runtime_error("native timer receive has no suspension point");
+                std::unordered_set<std::string> live_after;
+                std::function<void(const Expression*)> read = [&](const Expression* expression) {
+                    if (!expression) return;
+                    if (expression->kind == Expression::Kind::Variable) live_after.insert(expression->name);
+                    read(expression->left.get()); read(expression->right.get());
+                    read(expression->condition.get()); read(expression->condition_lhs.get());
+                    read(expression->condition_rhs.get()); read(expression->when_true.get());
+                    read(expression->when_false.get());
+                    for (const auto& arg : expression->arguments) read(arg.get());
+                };
+                std::function<void(const ActorStateAction&)> reads_action = [&](const ActorStateAction& action) {
+                    read(action.expression.get());
+                    for (const auto& child : action.then_actions) reads_action(child);
+                    for (const auto& child : action.else_actions) reads_action(child);
+                };
+                for (std::size_t i = split + 1; i < actor.http_steps.size(); ++i) {
+                    const auto& step = actor.http_steps[i];
+                    if (step.kind == ActorHttpStep::Kind::Guard) {
+                        const auto& guard = actor.state_guards.at(step.operand);
+                        for (const auto& action : guard.actions) reads_action(action);
+                        read(guard.result.get());
+                    } else if (step.kind == ActorHttpStep::Kind::Header) {
+                        const auto& header = actor.http_header_writes.at(step.operand);
+                        read(header.name.get()); read(header.value.get());
+                    }
+                }
+                read(actor.http_response->status.get()); read(actor.http_response->content_type.get());
+                read(actor.http_response->body.get());
+                saved.erase(std::remove_if(saved.begin(), saved.end(), [&](const std::string& name) {
+                    return !live_after.count(name);
+                }), saved.end());
+                if (saved.size() > 32)
+                    throw std::runtime_error("native timer receive frame exceeds 32 typed invocation slots");
+            }
+            auto* resume = actor.http_timer_continuation
+                ? llvm::Function::Create(handler->getFunctionType(), llvm::Function::ExternalLinkage,
+                    "oreslang_actor_" + actor.name + "_http_resume_string", module)
+                : nullptr;
+            auto emit_segment = [&](llvm::Function* segment, bool resumed) {
+                auto* entry = llvm::BasicBlock::Create(context, "entry", segment);
+                llvm::IRBuilder<> b(entry);
+                auto* denied = llvm::BasicBlock::Create(context, "http.segment.denied", segment);
+                llvm::IRBuilder<> failure(denied);
+                failure.CreateRet(llvm::ConstantInt::get(i64, 0));
+                RegionMoveLowering checked;
+                checked.checked_failure = denied;
+                auto guard_frame = [&](llvm::Value* admitted, const std::string& name) {
+                    auto* ok = llvm::BasicBlock::Create(context, name + ".ok", segment);
+                    b.CreateCondBr(b.CreateICmpNE(admitted, llvm::ConstantInt::get(i32, 0)), ok, denied);
+                    b.SetInsertPoint(ok);
+                };
+                auto args = segment->arg_begin();
+                llvm::Value* heap = &*args++;
+                llvm::Value* domain = &*args++;
+                llvm::Value* epoch = &*args++;
+                llvm::Value* incoming = &*args++;
+                if (resumed) {
+                    auto* valid = llvm::BasicBlock::Create(context, "http.resume.pc.valid", segment);
+                    auto* invalid = llvm::BasicBlock::Create(context, "http.resume.pc.invalid", segment);
+                    b.CreateCondBr(b.CreateICmpEQ(incoming, llvm::ConstantInt::get(i64, 1)), valid, invalid);
+                    b.SetInsertPoint(invalid);
+                    auto panic = module.getOrInsertFunction("oreslang_source_actor_panic",
+                        llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false));
+                    b.CreateCall(panic); b.CreateRet(llvm::ConstantInt::get(i64, 0));
+                    b.SetInsertPoint(valid);
+                }
+                guard_frame(b.CreateCall(actorFramePush), "http.segment.frame.push");
+                llvm::Value* ticket = nullptr;
+                if (!resumed) {
+                    auto* slot = b.CreateAlloca(i64, nullptr, "http.segment.ticket");
+                    guard_frame(b.CreateCall(actorFrameStoreString, {incoming}), "http.segment.frame.store");
+                    guard_frame(b.CreateCall(actorFrameLoadString, {slot}), "http.segment.frame.load");
+                    ticket = b.CreateLoad(i64, slot);
+                }
+                std::unordered_map<std::string, llvm::Value*> values;
+                const std::unordered_map<std::string, llvm::Value*> no_fields;
+                auto slot_for = [&](const std::string& name) {
+                    auto* slot = entry_alloca(b, i64, nullptr, name + ".http.slot");
+                    if (!values.emplace(name, slot).second)
+                        throw std::runtime_error("duplicate typed HTTP receive slot");
+                    return slot;
+                };
+                // A resumed receive sees the latest actor-incarnation state,
+                // including completed critical writes by other receives.
+                for (std::size_t i = 0; i < actor.fields.size(); ++i) {
+                    auto* slot = slot_for(actor.fields[i].name);
+                    guard_frame(b.CreateCall(fieldRead, {heap, domain, epoch,
+                        llvm::ConstantInt::get(i64, i), slot}), "http.state.read");
+                }
+                if (resumed) {
+                    auto load = module.getOrInsertFunction("oreslang_source_actor_frame_http_load_local",
+                        llvm::FunctionType::get(i32, {i64, native_ptr}, false));
+                    for (std::size_t i = 0; i < saved.size(); ++i)
+                        guard_frame(b.CreateCall(load, {llvm::ConstantInt::get(i64, i), slot_for(saved[i])}),
+                            "http.resume.local");
+                }
+                auto value = [&](const Expression& expr) {
+                    return lower(expr, b, i64, values, no_fields, declarations, &checked);
+                };
+                for (std::size_t i = resumed ? split + 1 : 0;
+                        i < (resumed ? actor.http_steps.size() : split); ++i) {
+                    const auto& step = actor.http_steps[i];
+                    switch (step.kind) {
+                        case ActorHttpStep::Kind::Claim: {
+                            auto claim = module.getOrInsertFunction("oreslang_source_actor_frame_http_claim",
+                                llvm::FunctionType::get(i32, {i64, native_ptr, native_ptr}, false));
+                            auto* method = slot_for(native_http_method_slot);
+                            auto* target = slot_for(native_http_target_slot);
+                            guard_frame(b.CreateCall(claim, {ticket, method, target}), "http.segment.claim");
+                            break;
+                        }
+                        case ActorHttpStep::Kind::Body: {
+                            auto body = module.getOrInsertFunction("oreslang_source_actor_frame_http_body_text",
+                                llvm::FunctionType::get(i32, {native_ptr}, false));
+                            guard_frame(b.CreateCall(body, {slot_for(actor.http_body_binding)}), "http.segment.body");
+                            break;
+                        }
+                        case ActorHttpStep::Kind::Guard: {
+                            const auto& state_guard = actor.state_guards.at(step.operand);
+                            std::unordered_set<std::string> writes;
+                            std::function<void(const ActorStateAction&)> action;
+                            action = [&](const ActorStateAction& item) {
+                                if (item.kind == ActorStateAction::Kind::Write) {
+                                    b.CreateStore(value(*item.expression), values.at(item.field));
+                                    writes.insert(item.field);
+                                    return;
+                                }
+                                auto* yes = llvm::BasicBlock::Create(context, "state.guard.yes", segment);
+                                auto* no = llvm::BasicBlock::Create(context, "state.guard.no", segment);
+                                auto* join = llvm::BasicBlock::Create(context, "state.guard.join", segment);
+                                b.CreateCondBr(b.CreateICmpNE(value(*item.expression),
+                                    llvm::ConstantInt::get(i64, 0)), yes, no);
+                                b.SetInsertPoint(yes);
+                                for (const auto& child : item.then_actions) action(child);
+                                b.CreateBr(join);
+                                b.SetInsertPoint(no);
+                                for (const auto& child : item.else_actions) action(child);
+                                b.CreateBr(join);
+                                b.SetInsertPoint(join);
+                            };
+                            for (const auto& item : state_guard.actions) action(item);
+                            if (state_guard.result) {
+                                auto* result = value(*state_guard.result);
+                                b.CreateStore(result, slot_for(state_guard.result_binding));
+                            }
+                            // Commit only checked state writes at the end of
+                            // this critical loan, before releasing the lane.
+                            for (std::size_t field = 0; field < actor.fields.size(); ++field)
+                                if (writes.count(actor.fields[field].name))
+                                    guard_frame(b.CreateCall(fieldWrite, {heap, domain, epoch,
+                                        llvm::ConstantInt::get(i64, field),
+                                        b.CreateLoad(i64, values.at(actor.fields[field].name))}),
+                                        "http.state.write");
+                            break;
+                        }
+                        case ActorHttpStep::Kind::Header: {
+                            const auto& header = actor.http_header_writes.at(step.operand);
+                            auto set_header = module.getOrInsertFunction("oreslang_source_actor_frame_http_set_header",
+                                llvm::FunctionType::get(i32, {i64, i64}, false));
+                            auto* name = value(*header.name);
+                            auto* text = value(*header.value);
+                            guard_frame(b.CreateCall(set_header, {name, text}), "http.segment.header");
+                            break;
+                        }
+                        case ActorHttpStep::Kind::Sleep:
+                            throw std::runtime_error("invalid timer inside compiled HTTP segment");
+                    }
+                }
+                auto healthy = module.getOrInsertFunction("ores_string_region_is_healthy",
+                    llvm::FunctionType::get(i32, {}, false));
+                if (!resumed && actor.http_timer_continuation) {
+                    guard_frame(b.CreateCall(healthy), "http.segment.string.region");
+                    auto store = module.getOrInsertFunction("oreslang_source_actor_frame_http_store_local",
+                        llvm::FunctionType::get(i32, {i64, i64}, false));
+                    for (std::size_t i = 0; i < saved.size(); ++i)
+                        guard_frame(b.CreateCall(store, {llvm::ConstantInt::get(i64, i),
+                            b.CreateLoad(i64, values.at(saved[i]))}), "http.suspend.local");
+                    auto sleep = module.getOrInsertFunction("oreslang_source_actor_frame_http_suspend_timer",
+                        llvm::FunctionType::get(i32, {i64, i64}, false));
+                    guard_frame(b.CreateCall(sleep, {llvm::ConstantInt::get(i64, actor.http_steps[split].operand),
+                        llvm::ConstantInt::get(i64, 1)}), "http.suspend.timer");
+                } else {
+                    const auto& response = *actor.http_response;
+                    auto* status = value(*response.status);
+                    llvm::Value* body = nullptr;
+                    if (!response.forwarder.empty()) body = value(*response.body);
+                    auto* content = value(*response.content_type);
+                    if (!body) body = value(*response.body);
+                    auto respond = module.getOrInsertFunction("oreslang_source_actor_frame_http_respond",
+                        llvm::FunctionType::get(i32, {i64, i64, i64}, false));
+                    guard_frame(b.CreateCall(respond, {status, content, body}), "http.segment.respond");
+                    if (response.end_after_response) {
+                        auto terminal = module.getOrInsertFunction("oreslang_source_actor_frame_http_end_after_response",
+                            llvm::FunctionType::get(i32, {}, false));
+                        guard_frame(b.CreateCall(terminal), "http.segment.end.after.response");
+                    }
+                    guard_frame(b.CreateCall(healthy), "http.segment.string.region");
+                }
+                guard_frame(b.CreateCall(actorFramePop), "http.segment.frame.pop");
+                b.CreateRet(llvm::ConstantInt::get(i64, 0));
+            };
+            emit_segment(handler, false);
+            if (resume) emit_segment(resume, true);
+            continue;
+        }
         llvm::BasicBlock* entry = llvm::BasicBlock::Create(context, "entry", handler);
         llvm::IRBuilder<> builder(entry);
         if (const auto resume = actorTaskResumes.find(actor.name);

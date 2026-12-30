@@ -476,6 +476,12 @@ void check_value(const Expression& expr, Locals& locals, const Functions& functi
             return;
         }
         case Expression::Kind::ArrayCall: {
+            if (expr.name == "to_string") {
+                if (!expr.left || !expr.arguments.empty())
+                    reject(expr, "native to_string requires one value");
+                check_value(*expr.left, locals, functions);
+                return;
+            }
             if (expr.name == "contains_literal" || expr.name == "starts_with" ||
                     expr.name == "replace_literal") {
                 const std::size_t arity = expr.name == "replace_literal" ? 2 : 1;
@@ -1603,7 +1609,7 @@ void validate_i64_ownership(Program& program) {
                 return;
             }
             if (expr.kind == Expression::Kind::ArrayCall) {
-                if (expr.name == "contains_literal" || expr.name == "starts_with" ||
+                if (expr.name == "to_string" || expr.name == "contains_literal" || expr.name == "starts_with" ||
                         expr.name == "replace_literal")
                     add_effects(*expr.left, operations);
                 else

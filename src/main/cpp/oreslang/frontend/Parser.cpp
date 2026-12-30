@@ -4632,11 +4632,28 @@ private:
         }
         require("as");
         const bool braced = accept("{");
-        if (token_.text == "state") {
-            fail("native actor state { ... } requires sealed handle_state lowering; legacy scalar actor fields are not this contract");
-        }
         std::unordered_set<std::string> names;
+        if (accept("state")) {
+            actor.sealed_state = true;
+            require("{");
+            while (token_.text != "}") {
+                if (actor.fields.size() == 16)
+                    fail("native sealed actor field limit exceeded");
+                LocalBinding field;
+                field.offset = token_.offset;
+                field.field_mutable = accept("let");
+                if (!field.field_mutable) require("val");
+                require("int"); // invocation-independent actor heap storage
+                const auto name = identifier();
+                field.name = "$state." + name;
+                if (!names.insert(field.name).second) fail("duplicate sealed actor state field");
+                require("="); field.initializer = expression(); require(";");
+                actor.fields.push_back(std::move(field));
+            }
+            require("}");
+        }
         while (token_.text == "let" || token_.text == "const" || token_.text == "val") {
+            if (actor.sealed_state) fail("sealed actor state cannot mix direct fields");
             if (actor.fields.size() == 16) fail("native actor field limit exceeded (16)");
             LocalBinding field;
             field.offset = token_.offset;
@@ -4701,7 +4718,21 @@ private:
             payload.name = "$actor_mail_payload";
             payload.scalar_type = payload_type;
             method.parameters.push_back(std::move(payload));
+            if (actor.sealed_state && accept("using")) {
+                do {
+                    require("state"); require(".");
+                    if (accept("read")) {
+                        if (actor.state_read_effect) fail("duplicate state.read effect");
+                        actor.state_read_effect = true;
+                    } else {
+                        require("write");
+                        if (actor.state_write_effect) fail("duplicate state.write effect");
+                        actor.state_write_effect = true;
+                    }
+                } while (accept(","));
+            }
         } else {
+            if (actor.sealed_state) fail("sealed state requires canonical receive");
             if (unary_http) fail("native unary HTTP actor requires typed inline receive");
             if (declared_payload == ScalarType::String)
                 fail("NATIVE_ACTOR_RECEIVES_TYPE_MISMATCH: String ingress requires inline receive(ActorMail<String>)");
@@ -4712,13 +4743,22 @@ private:
         require("{");
         actor_handler_active_ = true;
         actor_unary_http_active_ = unary_http;
+        actor_sealed_state_active_ = actor.sealed_state;
         struct HandlerScope {
             bool& active;
             bool& unary;
+            bool& sealed;
             std::string& mail;
             std::string& http_exchange;
-            ~HandlerScope() { active = false; unary = false; mail.clear(); http_exchange.clear(); }
-        } handler_scope{actor_handler_active_, actor_unary_http_active_, actor_mail_binding_, actor_http_exchange_binding_};
+            std::string& guard;
+            ~HandlerScope() { active = false; unary = false; sealed = false; mail.clear(); http_exchange.clear(); guard.clear(); }
+        } handler_scope{actor_handler_active_, actor_unary_http_active_, actor_sealed_state_active_,
+                        actor_mail_binding_, actor_http_exchange_binding_, actor_state_guard_binding_};
+        if (actor.sealed_state) {
+            if (actor.ingress != ActorIngress::MailString || unary_http || !suspends_receive)
+                fail("native sealed state profile requires a suspending hosted String HTTP receive");
+            return parse_guarded_http_receive(std::move(actor), std::move(method), names, braced);
+        }
         if (unary_http)
             return parse_unary_http_receive(std::move(actor), std::move(method), names,
                                             suspends_receive, braced);
@@ -4783,6 +4823,152 @@ private:
         }
         return parse_actor_handler_body(
             std::move(actor), std::move(method), names, suspends_actor, suspends_receive, braced);
+    }
+
+    bool actor_state_guard_ahead() {
+        if (token_.text == "self") {
+            Lexer probe = lexer_;
+            return probe.next().text == "." && probe.next().text == "handle_state";
+        }
+        if (token_.text != "val") return false;
+        Lexer probe = lexer_;
+        auto name = probe.next();
+        if (name.text == "int") name = probe.next();
+        return name.kind == Kind::Identifier && probe.next().text == "=" &&
+               probe.next().text == "self" && probe.next().text == "." &&
+               probe.next().text == "handle_state";
+    }
+
+    std::vector<ActorStateAction> parse_actor_state_actions(
+            bool writable, const std::unordered_set<std::string>& names, unsigned depth = 0) {
+        if (depth >= 8) fail("native sealed state guard nesting budget exceeded");
+        std::vector<ActorStateAction> actions;
+        while (token_.text != "}" && token_.text != "fi" && token_.text != "else" &&
+                token_.text != "return" && token_.text != "^") {
+            if (actions.size() >= 64) fail("native sealed state action budget exceeded");
+            ActorStateAction action;
+            action.offset = token_.offset;
+            if (accept("set")) {
+                if (!writable) fail("E_STATE_MUTATION: critical-read guard cannot write actor state");
+                require(actor_state_guard_binding_); require(".");
+                action.field = "$state." + identifier();
+                if (!names.count(action.field)) fail("unknown sealed state field");
+                require_binding_arrow();
+                action.expression = expression(); require(";");
+            } else if (accept("if")) {
+                action.kind = ActorStateAction::Kind::Conditional;
+                action.expression = expression(); require("do");
+                action.then_actions = parse_actor_state_actions(writable, names, depth + 1);
+                if (accept("else")) action.else_actions = parse_actor_state_actions(writable, names, depth + 1);
+                require("fi");
+            } else fail("native sealed state guard supports only bounded scalar writes and conditions");
+            actions.push_back(std::move(action));
+        }
+        return actions;
+    }
+
+    ActorStateGuard parse_actor_state_guard(const ActorDecl& actor,
+                                             std::unordered_set<std::string>& names) {
+        ActorStateGuard guard;
+        if (accept("val")) {
+            accept("int");
+            guard.result_binding = identifier();
+            if (guard.result_binding == "self" || guard.result_binding == actor_mail_binding_ ||
+                    guard.result_binding == actor_http_exchange_binding_ || names.count(guard.result_binding))
+                fail("actor state guard result shadows a live binding");
+            require("=");
+        }
+        require("self"); require("."); require("handle_state"); require("(");
+        const auto critical_end = token_.offset + token_.text.size();
+        require("critical");
+        if (token_.offset != critical_end) fail("state guard modifier must be contiguous");
+        require("-");
+        if (token_.offset != critical_end + 1) fail("state guard modifier must be contiguous");
+        guard.writable = accept("write");
+        if (!guard.writable) require("read");
+        if (guard.writable ? !actor.state_write_effect : !(actor.state_read_effect || actor.state_write_effect))
+            fail("E_STATE_EFFECT: receive lacks the declared state guard capability");
+        require("|");
+        actor_state_guard_binding_ = identifier();
+        if (actor_state_guard_binding_ == "self" || actor_state_guard_binding_ == actor_mail_binding_ ||
+                actor_state_guard_binding_ == actor_http_exchange_binding_ || names.count(actor_state_guard_binding_))
+            fail("actor state loan binder shadows a live binding");
+        require("|"); require("->"); require("{");
+        guard.actions = parse_actor_state_actions(guard.writable, names);
+        if (!guard.result_binding.empty()) {
+            require_return_marker();
+            guard.result = expression(); require(";");
+        }
+        require("}"); require(")"); require(";");
+        actor_state_guard_binding_.clear();
+        if (!guard.result_binding.empty()) names.insert(guard.result_binding);
+        return guard;
+    }
+
+    ActorDecl parse_guarded_http_receive(ActorDecl actor, Function method,
+                                       std::unordered_set<std::string> names, bool braced) {
+        bool body_seen = false;
+        while (token_.text != "}" && token_.text != "return") {
+            if (actor.http_steps.size() >= 64) fail("native HTTP receive step budget exceeded");
+            if (actor_state_guard_ahead()) {
+                actor.http_steps.push_back({ActorHttpStep::Kind::Guard, actor.state_guards.size()});
+                actor.state_guards.push_back(parse_actor_state_guard(actor, names));
+                continue;
+            }
+            if (!actor.claims_http_exchange) {
+                require("val"); accept("HttpExchange");
+                actor_http_exchange_binding_ = identifier();
+                if (actor_http_exchange_binding_ == "self" ||
+                        actor_http_exchange_binding_ == actor_mail_binding_ ||
+                        names.count(actor_http_exchange_binding_)) fail("shadowed HTTP claim");
+                require("="); require("http"); require("."); require("claim"); require("(");
+                require(actor_mail_binding_); require("."); require("value");
+                require(")"); require(";");
+                actor.claims_http_exchange = true;
+                actor.http_steps.push_back({ActorHttpStep::Kind::Claim});
+                continue;
+            }
+            if (token_.text == "val" && peek_next().text != "Future" && !body_seen) {
+                if (actor.http_timer_continuation)
+                    fail("HTTP body read after timer requires additional continuation lowering");
+                actor.http_body_binding = parse_actor_http_body(names);
+                names.insert(actor.http_body_binding);
+                body_seen = true;
+                actor.http_steps.push_back({ActorHttpStep::Kind::Body});
+                continue;
+            }
+            if (token_.text == "await" && peek_next().text == "sleep") {
+                if (actor.http_timer_continuation) fail("native HTTP profile supports one timer suspension");
+                require("await"); require("sleep"); require("(");
+                const auto delay = duration_literal_ns(); require(")"); require(";");
+                actor.http_timer_continuation = true;
+                actor.http_steps.push_back({ActorHttpStep::Kind::Sleep, delay});
+                continue;
+            }
+            if (token_.text == actor_http_exchange_binding_) {
+                advance(); require("."); require("set_header"); require("(");
+                auto name = expression(); require(","); auto value = expression();
+                require(")"); require(";");
+                actor.http_steps.push_back({ActorHttpStep::Kind::Header, actor.http_header_writes.size()});
+                actor.http_header_writes.push_back({std::move(name), std::move(value)});
+                continue;
+            }
+            actor.http_response = parse_actor_http_response(names);
+            if (accept("self")) {
+                require("."); require("end"); require("("); require(")"); require(";");
+                actor.http_response->end_after_response = true;
+            }
+            break;
+        }
+        if (!actor.claims_http_exchange || !actor.http_response)
+            fail("sealed HTTP receive requires exactly one claim and terminal response");
+        if (actor.http_timer_continuation && actor.http_response->end_after_response)
+            fail("native timer receive terminal actor retirement requires explicit continuation retirement");
+        if (accept("return")) require(";");
+        require("}"); require(braced ? "}" : "end");
+        method.result = make_expression(Expression::Kind::Integer, method.offset);
+        actor.on_message = std::move(method);
+        return actor;
     }
 
     ActorDecl parse_unary_http_receive(ActorDecl actor, Function method,
@@ -13206,6 +13392,8 @@ private:
             if (!accept(".") || !accept("value"))
                 fail("NATIVE_ACTOR_MAIL_VALUE_REQUIRED: only ActorMail<T>.value can be used");
             auto payload = make_expression(Expression::Kind::Variable, offset);
+            if (actor_sealed_state_active_)
+                fail("native sealed HTTP mail payload is only accessible through claim");
             if (actor_unary_http_active_) {
                 require(".");
                 if (accept("method")) payload->name = native_http_method_slot;
@@ -13226,6 +13414,14 @@ private:
             else fail("NATIVE_HTTP_EXCHANGE_OPERATION_UNSUPPORTED: hosted claim supports only method and target");
             return metadata;
         }
+        if (!actor_state_guard_binding_.empty() && token_.text == actor_state_guard_binding_) {
+            advance(); require(".");
+            auto field = make_expression(Expression::Kind::Variable, offset);
+            field->name = "$state." + identifier();
+            return field;
+        }
+        if (actor_handler_active_ && token_.text == "self" && actor_sealed_state_active_)
+            fail("E_STATE_ACCESS: sealed actor state requires a scoped handle_state guard");
         if (actor_handler_active_ && token_.text == "self") {
             advance();
             require(".");
@@ -14249,7 +14445,7 @@ private:
                     // Native checked collection reads and immutable string
                     // queries are observable only through their returned
                     // value (or their existing bounds/type failure).
-                    if (local_array_operations.count(&e) ||
+                    if (local_array_operations.count(&e) || e.name == "to_string" ||
                             e.name == "get" || e.name == "get_copy" ||
                             e.name == "contains_literal" || e.name == "starts_with" ||
                             e.name == "replace_literal")
@@ -14444,6 +14640,12 @@ private:
                         throw std::runtime_error(
                             "named native array/member arguments require checked lowering at byte " +
                             std::to_string(expr.offset));
+                if (expr.name == "to_string") {
+                    if (!expr.left || !expr.arguments.empty())
+                        throw std::runtime_error("native to_string requires one value");
+                    validate_scalar_expression(*expr.left, variables, functions, depth + 1);
+                    return expr.resolved_type = ScalarType::String;
+                }
                 // String.split_literal returns one non-Copy Array<String>
                 // owner. The inferred lexical val binding is the only
                 // admitted place for the opaque native array handle.
@@ -15130,15 +15332,85 @@ private:
             const std::string& parameter = method.parameters.at(0).name;
             if (!fields.insert(parameter).second)
                 throw std::runtime_error("actor parameter shadows field '" + parameter + "'");
-            if (actor.claims_http_exchange) {
-                fields.insert(native_http_method_slot);
-                fields.insert(native_http_target_slot);
-            }
-            if (!actor.http_body_binding.empty() && !fields.insert(actor.http_body_binding).second)
-                throw std::runtime_error("native HTTP body binding shadows a live binding");
-            for (const auto& header : actor.http_header_writes) {
+            auto validate_header = [&](const ActorHttpHeaderWrite& header) {
                 validate_expression(*header.name, fields, functions);
                 validate_expression(*header.value, fields, functions);
+            };
+            if (actor.sealed_state) {
+                if (actor.unary_http || !actor.http_response ||
+                        !method.locals.empty() || !method.actor_field_writes.empty())
+                    throw std::runtime_error("invalid sealed hosted state receive profile");
+                bool claim = false, body = false, timer = false;
+                std::size_t next_guard = 0, next_header = 0;
+                std::function<void(const ActorStateAction&, bool)> validate_action =
+                    [&](const ActorStateAction& action, bool writable) {
+                        if (!action.expression || !native_pure_scalar_tree(*action.expression))
+                            throw std::runtime_error("E_STATE_GUARD_EFFECT: sealed state action must be synchronous pure scalar");
+                        validate_expression(*action.expression, fields, functions);
+                        if (action.kind == ActorStateAction::Kind::Write) {
+                            if (!writable || !mutables.count(action.field))
+                                throw std::runtime_error("E_STATE_MUTATION: invalid sealed actor state write");
+                        } else {
+                            for (const auto& child : action.then_actions) validate_action(child, writable);
+                            for (const auto& child : action.else_actions) validate_action(child, writable);
+                        }
+                    };
+                for (const auto& step : actor.http_steps) {
+                    switch (step.kind) {
+                        case ActorHttpStep::Kind::Claim:
+                            if (claim) throw std::runtime_error("duplicate sealed HTTP claim");
+                            claim = true;
+                            fields.insert(native_http_method_slot); fields.insert(native_http_target_slot);
+                            break;
+                        case ActorHttpStep::Kind::Body:
+                            if (!claim || body || timer || actor.http_body_binding.empty() ||
+                                    !fields.insert(actor.http_body_binding).second)
+                                throw std::runtime_error("invalid sealed HTTP body binding");
+                            body = true;
+                            break;
+                        case ActorHttpStep::Kind::Guard: {
+                            if (step.operand != next_guard || next_guard >= actor.state_guards.size())
+                                throw std::runtime_error("invalid sealed actor guard order");
+                            const auto& guard = actor.state_guards[next_guard++];
+                            if (guard.writable ? !actor.state_write_effect :
+                                    !(actor.state_read_effect || actor.state_write_effect))
+                                throw std::runtime_error("E_STATE_EFFECT: missing state loan capability");
+                            for (const auto& action : guard.actions) validate_action(action, guard.writable);
+                            if (guard.result) {
+                                if (!native_pure_scalar_tree(*guard.result))
+                                    throw std::runtime_error("E_STATE_GUARD_EFFECT: invalid state guard result");
+                                validate_expression(*guard.result, fields, functions);
+                                if (guard.result_binding.empty() || !fields.insert(guard.result_binding).second)
+                                    throw std::runtime_error("invalid state guard result binding");
+                            } else if (!guard.result_binding.empty())
+                                throw std::runtime_error("missing state guard result");
+                            break;
+                        }
+                        case ActorHttpStep::Kind::Header:
+                            if (!claim || step.operand != next_header || next_header >= actor.http_header_writes.size())
+                                throw std::runtime_error("invalid sealed HTTP header order");
+                            validate_header(actor.http_header_writes[next_header++]); break;
+                        case ActorHttpStep::Kind::Sleep:
+                            if (!claim || timer || step.operand == std::numeric_limits<std::uint64_t>::max())
+                                throw std::runtime_error("invalid sealed HTTP timer suspension");
+                            timer = true;
+                            break;
+                    }
+                }
+                if (!claim || timer != actor.http_timer_continuation ||
+                        body != !actor.http_body_binding.empty() ||
+                        next_guard != actor.state_guards.size() || next_header != actor.http_header_writes.size())
+                    throw std::runtime_error("incomplete sealed HTTP receive plan");
+            } else {
+                if (!actor.http_steps.empty() || !actor.state_guards.empty() || actor.http_timer_continuation)
+                    throw std::runtime_error("sealed HTTP plan requires sealed actor state");
+                if (actor.claims_http_exchange) {
+                    fields.insert(native_http_method_slot);
+                    fields.insert(native_http_target_slot);
+                }
+                if (!actor.http_body_binding.empty() && !fields.insert(actor.http_body_binding).second)
+                    throw std::runtime_error("native HTTP body binding shadows a live binding");
+                for (const auto& header : actor.http_header_writes) validate_header(header);
             }
             // Validate in declaration order. An owned actor-handler local
             // becomes visible only AFTER its initializer is fully checked.
@@ -16544,6 +16816,8 @@ private:
     // Inside a native actor on_message body: `self.field` names the actor field.
     bool actor_handler_active_ = false;
     bool actor_unary_http_active_ = false;
+    bool actor_sealed_state_active_ = false;
+    std::string actor_state_guard_binding_;
     std::string actor_mail_binding_;
     std::string actor_http_exchange_binding_;
     bool native_iterator_projection_ = false;

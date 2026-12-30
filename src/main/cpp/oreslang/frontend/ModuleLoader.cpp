@@ -205,6 +205,16 @@ public:
                     binding_name(unit, field.name);
                     expression(unit, field.initializer.get());
                 }
+                std::function<void(ActorStateAction&)> qualify_state_action = [&](ActorStateAction& action) {
+                    expression(unit, action.expression.get());
+                    for (auto& child : action.then_actions) qualify_state_action(child);
+                    for (auto& child : action.else_actions) qualify_state_action(child);
+                };
+                for (auto& guard : actor.state_guards) {
+                    if (!guard.result_binding.empty()) binding_name(unit, guard.result_binding);
+                    for (auto& action : guard.actions) qualify_state_action(action);
+                    expression(unit, guard.result.get());
+                }
                 for (auto& header : actor.http_header_writes) {
                     expression(unit, header.name.get());
                     expression(unit, header.value.get());
@@ -642,6 +652,16 @@ private:
             }
         }
         const auto function = target->functions.find(member);
+        if (!external && member == "to_string" && expr->arguments.size() == 1 &&
+                (function == target->functions.end() || !function->second.count(1))) {
+            if (std::any_of(expr->argument_names.begin(), expr->argument_names.end(),
+                            [](const std::string& name) { return !name.empty(); }))
+                fail(unit, "native to_string requires one positional argument");
+            expr->kind = Expression::Kind::ArrayCall;
+            expr->left = std::move(expr->arguments.front());
+            expr->arguments.clear(); expr->argument_names.clear();
+            return;
+        }
         if (function == target->functions.end() || !function->second.count(expr->arguments.size()))
             fail(unit, "unknown function or wrong call arity '" + expr->name +
                 (function == target->functions.end() ? "': unknown function" : "': call arity mismatch"));
