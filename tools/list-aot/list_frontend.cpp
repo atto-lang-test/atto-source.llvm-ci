@@ -48,7 +48,7 @@ std::vector<Token> lex(const string& s) {
     return result;
 }
 
-enum Kind { Int, Bool, List, BoolList };
+enum Kind { Int, Bool, List, BoolList, Moved };
 struct Value {
     Kind kind;
     string id;
@@ -200,6 +200,7 @@ class Compiler {
         if (peek() == "std") return comprehension(activations, false);
         auto id = name();
         require(scope.count(id) != 0, "E_LIST_SCOPE");
+        require(scope.at(id).kind != Moved, "E_LIST_USE_AFTER_MOVE");
         return scope.at(id);
     }
     Value expr(I activations, int min = 1) {
@@ -213,11 +214,33 @@ class Compiler {
         --depth;
         return out;
     }
+    Value generatorSource(I activations, bool once) {
+        if ((peek() != "take" && peek() != "borrow") || tokens.at(pos+1).text != "!")
+            return expr(activations);
+        bool move = peek() == "take";
+        require(tokens.at(pos).offset + peek().size() == tokens.at(pos+1).offset, "E_COMP_BOUNDARY");
+        pos += 2;
+        require(letter(peek()[0]) && tokens.at(pos+1).text == ",", "E_LIST_OWNER");
+        auto id = name();
+        require(scope.count(id) != 0, "E_LIST_SCOPE");
+        auto src = scope.at(id);
+        require(src.kind != Moved, "E_LIST_USE_AFTER_MOVE");
+        require(src.kind == List || src.kind == BoolList, "E_LIST_ITERABLE");
+        if (move) {
+            require(once, "E_LIST_MOVE_CONTEXT");
+            // Preserve a tombstone across binder extraction and restoration.
+            scope.at(id).kind = Moved;
+        }
+        return src;
+    }
     // Each recursive call owns its scope and one control-flow exit.
     // Capacity counts leaves per activation. Work counts all activations.
-    Value clauses(I activations, I bound, int qualifiers, const string& dest) {
+    Value clauses(I activations, I bound, int qualifiers, const string& dest, bool once = false) {
         if (take("->")) {
             require(qualifiers > 0 && peek()[0] != '"', "E_LIST_PROJECTION");
+            require(peek() != "borrow" || tokens.at(pos+1).text != "!"
+                    || tokens.at(pos+1).offset != tokens.at(pos).offset + peek().size(),
+                    "E_LIST_BORROW_ESCAPE");
             auto item = expr(activations * bound);
             require(item.kind == Int || item.kind == Bool, "E_LIST_PROJECTION");
             require(peek() != ",", "E_COMP_FINAL");
@@ -242,7 +265,7 @@ class Compiler {
         need("for");
         auto binder = name();
         need("in");
-        auto src = expr(activations * bound);
+        auto src = generatorSource(activations * bound, once);
         require(src.kind == List || src.kind == BoolList, "E_LIST_ITERABLE");
         need(",");
         bound *= src.capacity;
@@ -286,7 +309,7 @@ class Compiler {
         require(peek() == "for", "E_COMP_CLAUSE");
         auto dest = fresh();
         emit("store i64 0, ptr " + dest + "n");
-        auto result = clauses(activations,1,0,dest);
+        auto result = clauses(activations,1,0,dest,direct);
         reserve(result);
         if (bang) require(peek() == ";", "E_COMP_FINAL");
         else {

@@ -35,3 +35,14 @@ reject 'std.comprehension(for x in xs, -> x, 2)' E_COMP_FINAL
 reject 'list! for x in xs, when later, for later in [true], -> x' E_LIST_SCOPE
 reject 'list! for x in xs, -> x; val alias = r' E_LIST_DESTINATION
 reject 'list! for x in xs, -> x; val f = list! for x in xs, when false, -> x > 0; val bad = list! for b in f, -> b + 1' E_LIST_OPERAND
+reject 'list! for x in take! xs, for y in xs, -> y' E_LIST_USE_AFTER_MOVE
+reject 'list! for x in take! xs, when xs eq xs, -> x' E_LIST_USE_AFTER_MOVE
+reject 'list! for xs in take! xs, -> xs; val next = list! for y in borrow! xs, -> y' E_LIST_USE_AFTER_MOVE
+reject 'list! for x in take! xs, -> x; val next = list! for y in take! xs, -> y' E_LIST_USE_AFTER_MOVE
+reject 'list! for x in xs, -> x; val List<int> empty = []; val a = list! for y in take! empty, -> y; val b = list! for z in empty, -> z' E_LIST_USE_AFTER_MOVE
+reject 'list! for x in xs, when false, for y in take! xs, -> y' E_LIST_MOVE_CONTEXT
+reject 'list! for x in std.comprehension(for y in take! xs, -> y), -> x' E_LIST_MOVE_CONTEXT
+reject 'list! for x in take! [1, 2], -> x' E_LIST_OWNER
+reject 'list! for x in borrow! xs, for y in borrow! x, -> y' E_LIST_ITERABLE
+reject 'list! for x in borrow! xs, -> borrow! x' E_LIST_BORROW_ESCAPE
+reject 'list! for x in xs, -> borrow! xs' E_LIST_BORROW_ESCAPE

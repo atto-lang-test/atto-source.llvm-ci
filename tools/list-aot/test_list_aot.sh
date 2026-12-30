@@ -13,7 +13,7 @@ trap 'rm -rf "$dir"' EXIT
 build() {
     python3 "$driver" "${mode[@]}" "$cases/$1.atto" "$dir/$1"
 }
-for id in LC01 LC02 LC03 LC04 LC05 LC06 LC07 flags filter empty_flags pairs reversed shadow nested inferred; do
+for id in LC01 LC02 LC03 LC04 LC05 LC06 LC07 flags filter empty_flags pairs reversed shadow nested inferred ownership moved_empty; do
     build "$id"
     expected=42
     if [[ "$id" == reversed ]]; then expected=1; fi
@@ -22,7 +22,7 @@ for id in LC01 LC02 LC03 LC04 LC05 LC06 LC07 flags filter empty_flags pairs reve
     echo "$id exit $result"
     test "$result" -eq "$expected"
 done
-for pair in LC11:E_LIST_GUARD LC12:E_LIST_ITERABLE LC13:E_LIST_PROJECTION LC14:E_LIST_COMPREHENSION_MIXED; do
+for pair in LC11:E_LIST_GUARD LC12:E_LIST_ITERABLE LC13:E_LIST_PROJECTION LC14:E_LIST_COMPREHENSION_MIXED LC15:E_LIST_USE_AFTER_MOVE; do
     id=${pair%:*}
     if build "$id" 2>"$dir/log"; then exit 1; fi
     grep -F "${pair#*:}" "$dir/log"
