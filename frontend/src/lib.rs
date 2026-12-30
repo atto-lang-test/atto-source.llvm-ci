@@ -118,7 +118,7 @@ fn compile_target(source: &str, native_c: bool, isolated: bool) -> Result<Vec<u8
                 Some([lexer::Token { tok: lexer::Tok::Ident(a), .. },
                       lexer::Token { tok: lexer::Tok::Ident(b), .. },
                       lexer::Token { tok: lexer::Tok::Ident(_), .. },
-                      lexer::Token { tok: lexer::Tok::LBrace, .. }])
+                      lexer::Token { tok: lexer::Tok::LBrace | lexer::Tok::Lt, .. }])
                     if a == "define" && b == "struct")) {
             pending_struct = Some(i);
         }

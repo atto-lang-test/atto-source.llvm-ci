@@ -231,6 +231,8 @@ pub struct Parser {
     /// Scope of an explicit generator function body.
     in_generator: bool,
     struct_target: bool,
+    scalar_vars: Vec<(String, Type, bool)>,
+    scalar_owners: std::collections::BTreeSet<String>,
     struct_value_bindings: Option<Vec<Pos>>,
     pattern_constants: std::collections::BTreeMap<String, (bool, Pattern)>,
     named_pattern_enums: std::collections::BTreeMap<String, std::collections::BTreeMap<String, NamedPatternTemplate>>,
@@ -484,6 +486,8 @@ impl Parser {
             fixed_array_slots: false,
             in_generator: false,
             struct_target: false,
+            scalar_vars: Vec::new(),
+            scalar_owners: Default::default(),
             struct_value_bindings: None,
             pattern_constants: Default::default(),
             named_pattern_enums: Default::default(),
@@ -655,6 +659,31 @@ impl Parser {
         ) || self.word_at(n).is_some_and(|w| UNSUPPORTED_TYPES.contains(&w))
     }
 
+    fn scalar_parameter(&mut self) -> R<String> {
+        let (name, pos) = self.ident("a scalar type parameter")?;
+        if matches!(name.as_str(), "int" | "bool" | "boolean" | "void" | "Option" | "Result" | "string" | "String" | "float" | "f64")
+            || UNSUPPORTED_TYPES.contains(&name.as_str())
+            || self.scalar_vars.iter().any(|v| v.0 == name) || self.scalar_owners.contains(&name) {
+            return Err(Diagnostic::new(pos, "E_TYPE", "invalid scalar type parameter"));
+        }
+        Ok(name)
+    }
+
+    fn specialized_owner(&mut self, name: String) -> R<String> {
+        if !self.scalar_owners.contains(&name) { return Ok(name); }
+        self.expect(Tok::Lt, "explicit scalar argument")?;
+        let arg = match self.word_at(0) {
+            Some("int") => "int",
+            Some("bool") => "bool",
+            Some(n) if self.scalar_vars.iter().any(|v| v.0 == n && v.1 == Type::Int) => "int",
+            Some(n) if self.scalar_vars.iter().any(|v| v.0 == n && v.1 == Type::Bool) => "bool",
+            _ => return Err(self.expected("int or bool")),
+        };
+        self.advance();
+        self.expect(Tok::Gt, "'>' after scalar argument")?;
+        Ok(format!("{name}<{arg}>"))
+    }
+
     fn parse_type(&mut self) -> R<Type> {
         self.parse_type_with_return_marker(false)
     }
@@ -667,6 +696,15 @@ impl Parser {
         };
         self.advance();
         let ty = match name.as_str() {
+            n if self.scalar_vars.iter().any(|v| v.0 == n) => {
+                let v = self.scalar_vars.iter_mut().find(|v| v.0 == n).unwrap();
+                v.2 = true;
+                v.1
+            }
+            n if self.scalar_owners.contains(n) => {
+                let owner = self.specialized_owner(name.clone())?;
+                Type::Named(self.type_name(owner, pos))
+            }
             "int" => Type::Int,
             "Array" if self.fixed_array_slots => {
                 self.expect(Tok::Lt, "'<' after Array")?;
@@ -874,16 +912,31 @@ impl Parser {
         let mut decls = Vec::new();
         let mut owners = std::collections::BTreeSet::new();
         loop {
-            if decls.len() >= 16 {
-                return Err(Diagnostic::new(self.pos(), "E_SOURCE_LIMIT", "too many attached nominal owners"));
+            let start = self.i;
+            let generic = self.is_word("define") && *self.peek_at(3) == Tok::Lt;
+            let count = if generic { 2 } else { 1 };
+            if decls.len() + count > 16 {
+                return Err(Diagnostic::new(self.pos(), "E_SOURCE_LIMIT", "too many specialized owners"));
             }
-            let decl = self.parse_struct_with_target_impl(true)?;
-            if !owners.insert(decl.name.clone()) {
-                return Err(Diagnostic::new(decl.pos, "E_DUPLICATE", "duplicate attached nominal owner"));
+            if let Some(name) = self.word_at(2).filter(|_| self.is_word("define")).map(str::to_owned) {
+                if self.scalar_owners.contains(&name) || (generic && owners.contains(&name)) {
+                    return Err(Diagnostic::new(self.pos(), "E_DUPLICATE", "duplicate nominal owner"));
+                }
+                if generic { self.scalar_owners.insert(name); }
             }
-            decls.push(decl);
+            for variant in 0..count {
+                self.i = start;
+                let decl = self.parse_struct_with_target_impl(true, generic.then_some(variant == 1))?;
+                if !owners.insert(decl.name.clone()) {
+                    return Err(Diagnostic::new(decl.pos, "E_DUPLICATE", "duplicate attached nominal owner"));
+                }
+                if self.scalar_owners.contains(&decl.name) {
+                    return Err(Diagnostic::new(decl.pos, "E_DUPLICATE", "duplicate nominal owner"));
+                }
+                decls.push(decl);
+            }
             let next = (self.word_at(0) == Some("define") && self.word_at(1) == Some("struct")
-                && self.word_at(2).is_some() && *self.peek_at(3) == Tok::LBrace)
+                && self.word_at(2).is_some() && matches!(self.peek_at(3), Tok::LBrace | Tok::Lt))
                 || (self.word_at(0) == Some("type") && self.word_at(1).is_some()
                     && *self.peek_at(2) == Tok::Assign && self.word_at(3) == Some("struct")
                     && *self.peek_at(4) == Tok::LBrace);
@@ -893,10 +946,10 @@ impl Parser {
     }
 
     pub fn parse_struct_with_target(&mut self) -> R<StructWithTarget> {
-        self.parse_struct_with_target_impl(false)
+        self.parse_struct_with_target_impl(false, None)
     }
 
-    fn parse_struct_with_target_impl(&mut self, allow_nominal: bool) -> R<StructWithTarget> {
+    fn parse_struct_with_target_impl(&mut self, allow_nominal: bool, variant: Option<bool>) -> R<StructWithTarget> {
         self.struct_target = true;
         let direct = self.eat_word("define");
         if direct { self.expect_word("struct")?; } else { self.expect_word("type")?; }
@@ -905,6 +958,13 @@ impl Parser {
             matches!(name.as_str(), "int" | "bool" | "boolean" | "float" | "f64" | "string" | "String" | "void") {
             return Err(Diagnostic::new(pos, "E_RESERVED_TYPE", "struct name is an intrinsic type"));
         }
+        let name = if let Some(boolean) = variant {
+            self.expect(Tok::Lt, "'<' after generic owner")?;
+            let param = self.scalar_parameter()?;
+            self.expect(Tok::Gt, "'>' after owner parameter")?;
+            self.scalar_vars.push((param, if boolean { Type::Bool } else { Type::Int }, false));
+            format!("{name}<{}>", if boolean { "bool" } else { "int" })
+        } else { name };
         if !direct {
             self.expect(Tok::Assign, "'=' after struct name")?;
             self.expect_word("struct")?;
@@ -947,6 +1007,7 @@ impl Parser {
             }
         }
         self.eat(&Tok::Semi);
+        self.scalar_vars.clear();
         self.struct_target = false;
         out.delegation_plan()?;
         Ok(out)
@@ -1116,29 +1177,59 @@ impl Parser {
                 Some(ty)
             } else { None };
             let (name, pos) = self.ident("a method name")?;
-            self.expect(Tok::LParen, "'(' after method name")?;
-            let (params, defaults) = self.parse_formals(false, allow_nominal)?;
-            let ret = if let Some(ty) = prefixed {
-                if matches!(self.peek(), Tok::Colon | Tok::Arrow) {
-                    return Err(Diagnostic::new(pos, "E_SYNTAX", "duplicate return type"));
+            let scope = self.scalar_vars.len();
+            if allow_nominal && prefixed.is_none() && self.eat(&Tok::Lt) {
+                loop {
+                    let var = self.scalar_parameter()?;
+                    self.scalar_vars.push((var, Type::Int, false));
+                    if self.scalar_vars.len() - scope > 2 {
+                        return Err(Diagnostic::new(pos, "E_SOURCE_LIMIT", "at most two method type parameters"));
+                    }
+                    if !self.eat(&Tok::Comma) { break; }
                 }
-                ty
-            } else {
-                if !(self.eat(&Tok::Colon) || self.eat(&Tok::Arrow)) {
-                    return Err(self.expected("':' or '->' before attached method return type"));
+                self.expect(Tok::Gt, "'>' after method parameters")?;
+            }
+            // Replay only the signature and body. Concrete variants pass through
+            // the same declaration collision, type, default and layout checks.
+            let start = self.i;
+            let variants = 1usize << (self.scalar_vars.len() - scope);
+            if out.methods.len() + out.constructors.len() + variants > MAX_MEMBERS {
+                return Err(Diagnostic::new(pos, "E_SOURCE_LIMIT", "too many specialized members"));
+            }
+            for bits in 0..variants {
+                self.i = start;
+                for (i, v) in self.scalar_vars[scope..].iter_mut().enumerate() {
+                    v.1 = if bits & (1 << i) == 0 { Type::Int } else { Type::Bool };
+                    v.2 = false;
                 }
-                self.parse_type()?
-            };
-            if !scalar_params(&params) || !matches!(ret, Type::Int | Type::Bool | Type::Void) {
-                return Err(unsupported(pos, "non-scalar attached method signature"));
+                self.expect(Tok::LParen, "'(' after method name")?;
+                let (params, defaults) = self.parse_formals(false, allow_nominal)?;
+                if self.scalar_vars[scope..].iter().any(|v| !v.2) {
+                    return Err(Diagnostic::new(pos, "E_TYPE", "uninferable type parameter"));
+                }
+                let ret = if let Some(ty) = prefixed {
+                    if matches!(self.peek(), Tok::Colon | Tok::Arrow) {
+                        return Err(Diagnostic::new(pos, "E_SYNTAX", "duplicate return type"));
+                    }
+                    ty
+                } else {
+                    if !(self.eat(&Tok::Colon) || self.eat(&Tok::Arrow)) {
+                        return Err(self.expected("':' or '->' before attached method return type"));
+                    }
+                    self.parse_type()?
+                };
+                if !scalar_params(&params) || !matches!(ret, Type::Int | Type::Bool | Type::Void) {
+                    return Err(unsupported(pos, "non-scalar attached method signature"));
+                }
+                if out.methods.iter().any(|m| m.name == name && same_params(&m.params, &params)) {
+                    return Err(Diagnostic::new(pos, "E_DUPLICATE", "duplicate attached method signature"));
+                }
+                let body = self.parse_block()?;
+                if mutable_receiver { out.mutable_methods.push(out.methods.len()); }
+                out.method_defaults.push(defaults);
+                out.methods.push(Method { name: name.clone(), pos, public, is_static: false, mutable_receiver: false, params, ret, body });
             }
-            if out.methods.iter().any(|m| m.name == name && same_params(&m.params, &params)) {
-                return Err(Diagnostic::new(pos, "E_DUPLICATE", "duplicate attached method signature"));
-            }
-            let body = self.parse_block()?;
-            if mutable_receiver { out.mutable_methods.push(out.methods.len()); }
-            out.method_defaults.push(defaults);
-            out.methods.push(Method { name, pos, public, is_static: false, mutable_receiver: false, params, ret, body });
+            self.scalar_vars.truncate(scope);
         } else {
             return Err(self.expected("an attached constructor or mtd"));
         }
@@ -2380,6 +2471,7 @@ impl Parser {
             (name, Some(self.parse_type()?))
         } else if matches!(self.peek(), Tok::Ident(_))
             && (matches!(self.peek_at(1), Tok::Ident(_))
+                || (self.word_at(0).is_some_and(|w| self.scalar_owners.contains(w)) && *self.peek_at(1) == Tok::Lt)
                 || (matches!(self.word_at(0), Some("Option" | "Result" | "ActorRef"))
                     && *self.peek_at(1) == Tok::Lt))
         {
@@ -4378,9 +4470,11 @@ impl Parser {
             Tok::Ident(s) => match s.as_str() {
                 // Virtual construction has no receiver or static method lookup.
                 // Keep explicit make's private marker until nominal resolution.
-                _ if *self.peek_at(1) == Tok::ColonColon
-                    && matches!(self.word_at(2), Some("new" | "make")) => {
+                _ if (*self.peek_at(1) == Tok::ColonColon && matches!(self.word_at(2), Some("new" | "make")))
+                    || (self.scalar_owners.contains(&s) && *self.peek_at(1) == Tok::Lt
+                        && *self.peek_at(4) == Tok::ColonColon && self.word_at(5) == Some("make")) => {
                     let (owner, _) = self.ident("a nominal construction owner")?;
+                    let owner = self.specialized_owner(owner)?;
                     self.advance(); // ::
                     let make = self.is_word("make");
                     // This profile admits only attached struct declarations.
