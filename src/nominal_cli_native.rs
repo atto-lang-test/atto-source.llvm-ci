@@ -416,6 +416,9 @@ impl Lower<'_, '_> {
             self.builder.seal_block(join);
             return Ok(self.builder.block_params(join)[0]);
         }
+        if let CliOp::PipeSpawn(index, capacity) = op {
+            return self.pipe_spawn(index, capacity, &args);
+        }
         if matches!(
             op,
             CliOp::ActorSpawn(_)
@@ -515,7 +518,9 @@ impl Lower<'_, '_> {
             | CliOp::ActorStateGet(..)
             | CliOp::ActorStateSet(..)
             | CliOp::ChannelRead
-            | CliOp::ChannelWrite => {
+            | CliOp::ChannelWrite
+            | CliOp::PipeAwaitDone(_)
+            | CliOp::PipeEmit => {
                 return Err("E_CLI_OPERATION_REQUIRES_CONTINUATION".into());
             }
             CliOp::TryRead(..)
@@ -525,7 +530,8 @@ impl Lower<'_, '_> {
             | CliOp::ActorStop
             | CliOp::StreamSubscribe
             | CliOp::StreamRequest(_)
-            | CliOp::StreamClose => unreachable!(),
+            | CliOp::StreamClose
+            | CliOp::PipeSpawn(..) => unreachable!(),
             CliOp::StreamNext(..) => return Err("E_STREAM_NEXT_REQUIRES_CONTINUATION".into()),
         };
         self.cli_checked(function, args, schema, error_schema, has_out)

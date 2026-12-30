@@ -186,6 +186,7 @@ struct RootLower<'a, 'b, 'p> {
     inline_offsets: BTreeMap<usize, i32>,
     inline_active: Vec<usize>,
     lane_callback: bool,
+    pipe_stage: bool,
     task_result: Option<Value>,
     inline_returns: Vec<Block>,
 }
@@ -372,6 +373,37 @@ impl RootLower<'_, '_, '_> {
         }
 
         let (pc, resume) = self.resumes.add(self.lower.builder)?;
+        if let Guest::Cli(op @ (CliOp::PipeEmit | CliOp::PipeAwaitDone(_)), args) = expression {
+            let mut values = vec![];
+            for arg in args {
+                values.push(self.lower.expression(arg)?);
+            }
+            values.push(constant(self.lower.builder, pc));
+            let imports = self.lower.imports.pipe.as_ref().ok_or("E_PIPE_RUNTIME")?;
+            let function = if *op == CliOp::PipeEmit {
+                if !self.pipe_stage {
+                    return Err("E_PIPE_EMIT_CONTEXT".into());
+                }
+                imports.emit
+            } else {
+                imports.await_done
+            };
+            let status = call(self.lower.builder, function, &values);
+            self.await_stage(status, resume);
+            let imports = self.lower.imports.pipe.as_ref().unwrap();
+            if let CliOp::PipeAwaitDone(schema) = op {
+                return self.lower.cli_checked(
+                    imports.done_result,
+                    vec![],
+                    *schema,
+                    crate::nominal_frontend::PIPE_ERROR_SCHEMA,
+                    false,
+                );
+            }
+            let status = call(self.lower.builder, imports.emit_result, &[]);
+            self.lower.cli_success(status);
+            return Ok(constant(self.lower.builder, 0));
+        }
         if let Guest::Cli(CliOp::StreamNext(result, option), args) = expression {
             let [lease] = args.as_slice() else {
                 return Err("E_STREAM_NEXT_ARITY".into());
@@ -1383,6 +1415,10 @@ impl RootLower<'_, '_, '_> {
                         self.return_status(ROOT_COMPLETED);
                         return Ok(true);
                     }
+                    if self.pipe_stage {
+                        self.return_status(ROOT_COMPLETED);
+                        return Ok(true);
+                    }
                     self.retire_lane_arrays();
                     self.end_scratch()?;
                     self.return_status(ROOT_COMPLETED);
@@ -1406,7 +1442,7 @@ impl RootLower<'_, '_, '_> {
                         self.return_status(ROOT_COMPLETED);
                         return Ok(true);
                     }
-                    if self.lane_callback {
+                    if self.lane_callback || self.pipe_stage {
                         return Err("E_HTTP_SERVE_NONVOID_RETURN".into());
                     }
                     let value = self.root_value(value)?;
@@ -1731,6 +1767,7 @@ fn emit_root(
         inline_offsets,
         inline_active: Vec::new(),
         lane_callback: false,
+        pipe_stage: false,
         task_result: None,
         inline_returns: vec![],
     };
@@ -1923,6 +1960,7 @@ fn emit_serve_lane(
         inline_offsets,
         inline_active: Vec::new(),
         lane_callback: true,
+        pipe_stage: false,
         task_result: None,
         inline_returns: vec![],
     };
@@ -2094,6 +2132,12 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
             local_reads(receiver, reads);
             for arg in args {
                 local_reads(arg, reads);
+            }
+        }
+        Guest::PipeOpen(source, actors, _, _) => {
+            local_reads(source, reads);
+            for actor in actors {
+                local_reads(actor, reads);
             }
         }
         Guest::StreamSink(source, stages, _, _, _, _, _) => {
@@ -3193,6 +3237,12 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
                 http_expression_ops(arg, ops);
             }
         }
+        Guest::PipeOpen(source, actors, _, _) => {
+            http_expression_ops(source, ops);
+            for actor in actors {
+                http_expression_ops(actor, ops);
+            }
+        }
         Guest::StreamSink(source, stages, _, _, _, _, _) => {
             http_expression_ops(source, ops);
             for stage in stages {
@@ -3430,6 +3480,7 @@ fn emit_task(
         inline_offsets,
         inline_active: Vec::new(),
         lane_callback: false,
+        pipe_stage: false,
         task_result: Some(out),
         inline_returns: vec![],
     };
@@ -3525,7 +3576,7 @@ pub(super) fn emit_entries(
 ) -> Result<(), String> {
     emit_root(module, imports, graph, program, texts)?;
     if program.uses_cli {
-        if !program.actors.is_empty() {
+        if program.actors.iter().any(|a| a.generic.is_some()) {
             if program
                 .actors
                 .iter()
@@ -3535,6 +3586,9 @@ pub(super) fn emit_entries(
             } else {
                 generic_actor::emit_descriptors(module, imports, graph, program)?;
             }
+        }
+        if program.actors.iter().any(|a| a.pipe.is_some()) {
+            actor_v2::emit_pipe_descriptors(module, imports, graph, program, texts)?;
         }
         for index in 0..program.tasks.len() {
             emit_task(module, imports, graph, program, index, texts)?;
@@ -3548,6 +3602,213 @@ pub(super) fn emit_entries(
     crate::http_actor_native::emit_descriptor_table(module, &descriptors)
 }
 
+/// One persistent stage allocation holds the same typed continuation layout as
+/// a root, plus independent state slots; each receive has its own scratch turn.
+pub(super) fn pipe_storage_layout(
+    program: &Program,
+    graph: &FunctionGraph<'_>,
+    index: usize,
+) -> Result<(i64, i64, i64), String> {
+    let actor = &program.actors[index];
+    let (layout, _) =
+        RootLayout::for_function(&program.functions[actor.function], true, program, graph)?;
+    let offset = i64::from(layout.array_offset.ok_or("E_PIPE_ARRAY_CONTEXT")?);
+    Ok((
+        layout.bytes + (actor.fields.len() * 16) as i64,
+        offset,
+        layout.bytes,
+    ))
+}
+pub(super) fn emit_pipe_receive(
+    module: &mut IrModule,
+    imports: &Imports<FuncId>,
+    graph: &FunctionGraph<'_>,
+    program: &Program,
+    index: usize,
+    texts: &BTreeMap<String, cranelift_module::DataId>,
+) -> Result<(FuncId, FuncId, FuncId), String> {
+    let actor = &program.actors[index];
+    let function = &program.functions[actor.function];
+    let (mut layout, inline_offsets) = RootLayout::for_function(function, true, program, graph)?;
+    layout.bytes += (actor.fields.len() * 16) as i64;
+    let step = declare(
+        module,
+        &format!("atto_pipe_step_{index}"),
+        Linkage::Local,
+        4,
+        &[I64],
+    )?;
+    let mut ctx = module.make_context();
+    ctx.func.signature = module
+        .declarations()
+        .get_function_decl(step)
+        .signature
+        .clone();
+    let refs = imports.references(module, &mut ctx);
+    let functions = refs_for_helpers(module, &mut ctx, graph.ids);
+    let serve_callbacks = serve_refs(module, &mut ctx, graph);
+    let task_callbacks = task_refs(module, &mut ctx, graph);
+    let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
+    let texts = refs_for_text(module, &mut ctx, texts);
+    let mut fbctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+    let entry = b.create_block();
+    let dispatch = b.create_block();
+    let start = b.create_block();
+    let fail = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    b.seal_block(entry);
+    let params = b.block_params(entry).to_vec();
+    let context = params[0];
+    let mail = params[1];
+    let payload = params[2];
+    let pc = params[3];
+    one_guard(&mut b, mail, fail);
+    let storage = root_storage(
+        &mut b,
+        refs.v2.as_ref().ok_or("E_PIPE_RUNTIME")?.actor_storage,
+        context,
+        layout,
+        fail,
+    );
+    let arrays = b.ins().iadd_imm_s(
+        storage,
+        i64::from(layout.array_offset.ok_or("E_PIPE_ARRAY_CONTEXT")?),
+    );
+    let depth = constant(&mut b, 0);
+    b.ins().jump(dispatch, &[]);
+    b.switch_to_block(start);
+    let mut lower = Lower {
+        builder: &mut b,
+        imports: refs,
+        functions,
+        prepared_outputs: graph.prepared.to_vec(),
+        serve_callbacks,
+        task_callbacks,
+        task_v2_prepare,
+        value_layouts,
+        array_access,
+        texts,
+        locals: LocalStorage::Root(storage, 0),
+        array_context: Some(arrays),
+        actor_heap: None,
+        depth,
+        breaks: vec![],
+        continues: vec![],
+        fail,
+        exception: fail,
+    };
+    let zero = constant(lower.builder, 0);
+    let record = lower.allocate_record(
+        crate::nominal_frontend::MAIL_SCHEMA,
+        0,
+        &[mail, payload, zero],
+    )?;
+    lower.store_local(0, record)?;
+    let mut root = RootLower {
+        lower,
+        context,
+        storage,
+        layout,
+        resumes: ResumeTable::new(),
+        program,
+        inline_offsets,
+        inline_active: vec![],
+        lane_callback: false,
+        pipe_stage: true,
+        task_result: None,
+        inline_returns: vec![],
+    };
+    if !root.statements(&function.body)? {
+        return Err("E_PIPE_RECEIVE_MISSING_RETURN".into());
+    }
+    root.resumes.dispatch(&mut b, dispatch, start, pc, fail);
+    b.switch_to_block(fail);
+    b.seal_block(fail);
+    let failed = constant(&mut b, ROOT_FAILED);
+    b.ins().return_(&[failed]);
+    b.finalize(module.target_config());
+    module
+        .define_function(step, &mut ctx)
+        .map_err(|e| e.to_string())?;
+    let receive = declare(
+        module,
+        &format!("atto_pipe_receive_{index}"),
+        Linkage::Local,
+        3,
+        &[I64],
+    )?;
+    let resume = declare(
+        module,
+        &format!("atto_pipe_resume_{index}"),
+        Linkage::Local,
+        3,
+        &[I64],
+    )?;
+    for (id, is_receive) in [(receive, true), (resume, false)] {
+        let mut ctx = module.make_context();
+        ctx.func.signature = module
+            .declarations()
+            .get_function_decl(id)
+            .signature
+            .clone();
+        let step = module.declare_func_in_func(step, &mut ctx.func);
+        let mut fbctx = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+        let entry = b.create_block();
+        let fail = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let args = b.block_params(entry).to_vec();
+        let zero = constant(&mut b, 0);
+        let (payload, pc) = if is_receive {
+            (args[2], zero)
+        } else {
+            let valid = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, args[2], 0);
+            guard(&mut b, valid, fail);
+            (zero, args[2])
+        };
+        let result = call(&mut b, step, &[args[0], args[1], payload, pc]);
+        b.ins().return_(&[result]);
+        b.switch_to_block(fail);
+        b.seal_block(fail);
+        let denied = constant(&mut b, ROOT_FAILED);
+        b.ins().return_(&[denied]);
+        b.finalize(module.target_config());
+        module
+            .define_function(id, &mut ctx)
+            .map_err(|e| e.to_string())?;
+    }
+    // No source defer is admitted in this profile. The scheduler cancels
+    // retained service/emit rights and invokes scratch_end once after retirement.
+    let cancel = declare(
+        module,
+        &format!("atto_pipe_cancel_{index}"),
+        Linkage::Local,
+        2,
+        &[],
+    )?;
+    let mut ctx = module.make_context();
+    ctx.func.signature = module
+        .declarations()
+        .get_function_decl(cancel)
+        .signature
+        .clone();
+    let mut fbctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    b.seal_block(entry);
+    b.ins().return_(&[]);
+    b.finalize(module.target_config());
+    module
+        .define_function(cancel, &mut ctx)
+        .map_err(|e| e.to_string())?;
+    Ok((receive, resume, cancel))
+}
 #[cfg(test)]
 mod tests {
     use crate::nominal_frontend;

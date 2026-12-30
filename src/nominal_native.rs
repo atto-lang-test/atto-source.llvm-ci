@@ -1,4 +1,4 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift 1cc6bec984fd.
+//! Nominal graph SSA planning pinned from atto-source.cranelift 13da23bbc95f.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
@@ -27,7 +27,7 @@ use generic_actor::{GenericActorImports, TaskImports};
 #[path = "nominal_actor_v2_native.rs"]
 mod actor_v2;
 use crate::nominal_frontend::ActorValueLayout;
-use actor_v2::{AccessIds, LayoutData, V2Imports};
+use actor_v2::{AccessIds, LayoutData, PipeImports, V2Imports};
 
 const I64: cranelift_codegen::ir::Type = types::I64;
 const I32: cranelift_codegen::ir::Type = types::I32;
@@ -160,6 +160,7 @@ struct Imports<T> {
     generic_actor: Option<GenericActorImports<T>>,
     task: Option<TaskImports<T>>,
     v2: Option<V2Imports<T>>,
+    pipe: Option<PipeImports<T>>,
 }
 impl Imports<FuncId> {
     fn declare(
@@ -224,17 +225,23 @@ impl Imports<FuncId> {
         let generic_actor = program
             .actors
             .iter()
-            .any(|actor| actor.generic.is_some())
+            .any(|actor| actor.generic.is_some() || actor.pipe.is_some())
             .then(|| GenericActorImports::declare(module))
             .transpose()?;
         let v2 = (program
             .actors
             .iter()
-            .any(|a| a.generic.as_ref().is_some_and(|g| g.v2))
+            .any(|a| a.pipe.is_some() || a.generic.as_ref().is_some_and(|g| g.v2))
             || program.tasks.iter().any(|t| t.layout.is_some())
             || !program.channels.is_empty())
         .then(|| V2Imports::declare(module))
         .transpose()?;
+        let pipe = program
+            .actors
+            .iter()
+            .any(|actor| actor.pipe.is_some())
+            .then(|| PipeImports::declare(module))
+            .transpose()?;
         let task = (!program.tasks.is_empty())
             .then(|| TaskImports::declare(module))
             .transpose()?;
@@ -330,6 +337,7 @@ impl Imports<FuncId> {
             generic_actor,
             task,
             v2,
+            pipe,
         })
     }
     fn references(
@@ -345,6 +353,7 @@ impl Imports<FuncId> {
             .map(|actor| actor.references(module, ctx));
         let task = self.task.as_ref().map(|task| task.references(module, ctx));
         let v2 = self.v2.as_ref().map(|v2| v2.references(module, ctx));
+        let pipe = self.pipe.as_ref().map(|pipe| pipe.references(module, ctx));
         let mut reference = |id| module.declare_func_in_func(id, &mut ctx.func);
         Imports {
             http,
@@ -352,6 +361,7 @@ impl Imports<FuncId> {
             generic_actor,
             task,
             v2,
+            pipe,
             begin: reference(self.begin),
             end: reference(self.end),
             new: reference(self.new),
@@ -1246,6 +1256,9 @@ impl Lower<'_, '_> {
                 self.task_spawn_v2(*index, layout, *actor, *text, *channel, captures)?
             }
             Guest::ChannelNew(layout, capacity) => self.channel_new(layout, capacity)?,
+            Guest::PipeOpen(source, actors, capacities, schema) => {
+                self.pipe_open(source, actors, capacities, *schema)?
+            }
             Guest::CliMixedSelect(..)
             | Guest::SuspCall(..)
             | Guest::TrapAwait(..)
@@ -1753,6 +1766,12 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
         Guest::StateGuard(body, value) | Guest::ActorInline(body, value) => {
             collect_code(body, texts, calls);
             collect_expr(value, texts, calls);
+        }
+        Guest::PipeOpen(source, actors, _, _) => {
+            collect_expr(source, texts, calls);
+            for actor in actors {
+                collect_expr(actor, texts, calls);
+            }
         }
         Guest::StreamSink(source, stages, _, _, _, _, _) => {
             collect_expr(source, texts, calls);
@@ -2326,9 +2345,9 @@ pub(crate) fn emit_with_address_sanitizer(
             || (program.uses_cli && function.suspends)
             || (hosted
                 && (index == program.entry
-                    || function
-                        .actor
-                        .is_some_and(|id| program.actors[id].generic.is_none())
+                    || function.actor.is_some_and(|id| {
+                        program.actors[id].generic.is_none() && program.actors[id].pipe.is_none()
+                    })
                     || program.serve_callbacks.contains(&index)))
         {
             ids.push(None);

@@ -39,6 +39,43 @@ v2_imports! {
     mixed_select:"ores_source_cli_select_mixed_v2",4;
     mixed_result:"ores_source_cli_select_mixed_result_v2",2;
 }
+#[derive(Clone)]
+pub(super) struct PipeImports<T> {
+    pub(super) spawn: T,
+    pub(super) open: T,
+    pub(super) await_done: T,
+    pub(super) done_result: T,
+    pub(super) emit: T,
+    pub(super) emit_result: T,
+}
+impl PipeImports<FuncId> {
+    pub(super) fn declare(module: &mut IrModule) -> Result<Self, String> {
+        let mut import = |name, count| declare(module, name, Linkage::Import, count, &[I32]);
+        Ok(Self {
+            spawn: import("ores_source_cli_pipe_spawn", 6)?,
+            open: import("ores_source_cli_pipe_open", 7)?,
+            await_done: import("ores_source_cli_pipe_await_done", 2)?,
+            done_result: import("ores_source_cli_pipe_done_result", 1)?,
+            emit: import("ores_source_cli_pipe_emit", 3)?,
+            emit_result: import("ores_source_cli_pipe_emit_result", 0)?,
+        })
+    }
+    pub(super) fn references(
+        &self,
+        module: &mut IrModule,
+        ctx: &mut cranelift_codegen::Context,
+    ) -> PipeImports<FuncRef> {
+        let mut r = |id| module.declare_func_in_func(id, &mut ctx.func);
+        PipeImports {
+            spawn: r(self.spawn),
+            open: r(self.open),
+            await_done: r(self.await_done),
+            done_result: r(self.done_result),
+            emit: r(self.emit),
+            emit_result: r(self.emit_result),
+        }
+    }
+}
 #[derive(Clone, Copy)]
 pub(super) struct LayoutData {
     pub(super) nodes: DataId,
@@ -78,6 +115,11 @@ pub(super) fn declare_layouts(
 ) -> Result<BTreeMap<ActorValueLayout, LayoutData>, String> {
     let mut shapes = BTreeSet::new();
     for actor in &program.actors {
+        if let Some(pipe) = &actor.pipe {
+            shapes.insert(pipe.input_layout.clone());
+            shapes.insert(pipe.output_layout.clone());
+            shapes.extend(pipe.init_layouts.iter().cloned());
+        }
         if let Some(generic) = actor.generic.as_ref().filter(|generic| generic.v2) {
             for protocol in &generic.protocols {
                 shapes.insert(protocol.payload_layout.clone());
@@ -275,6 +317,53 @@ impl AccessIds<FuncRef> {
     }
 }
 impl Lower<'_, '_> {
+    pub(super) fn pipe_spawn(
+        &mut self,
+        index: usize,
+        capacity: i64,
+        args: &[Value],
+    ) -> Result<Value, String> {
+        let function = self.imports.pipe.as_ref().ok_or("E_PIPE_RUNTIME")?.spawn;
+        let count = constant(self.builder, args.len() as i64);
+        let ptr = if args.is_empty() {
+            constant(self.builder, 0)
+        } else {
+            self.cli_stack_values(args)
+        };
+        let index = constant(self.builder, index as i64);
+        let capacity = constant(self.builder, capacity);
+        let access = self.value_access()?;
+        Ok(self.http_out(function, vec![index, ptr, count, access, capacity]))
+    }
+    pub(super) fn pipe_open(
+        &mut self,
+        source: &Guest,
+        actors: &[Guest],
+        capacities: &[i64],
+        schema: i64,
+    ) -> Result<Value, String> {
+        let source = self.expression(source)?;
+        let mut refs = vec![];
+        for actor in actors {
+            refs.push(self.expression(actor)?);
+        }
+        let count = constant(self.builder, refs.len() as i64);
+        let actors = self.cli_stack_values(&refs);
+        let caps = capacities
+            .iter()
+            .map(|cap| constant(self.builder, *cap))
+            .collect::<Vec<_>>();
+        let cap_count = constant(self.builder, caps.len() as i64);
+        let caps = self.cli_stack_values(&caps);
+        let function = self.imports.pipe.as_ref().ok_or("E_PIPE_RUNTIME")?.open;
+        self.cli_checked(
+            function,
+            vec![source, actors, count, caps, cap_count],
+            schema,
+            crate::nominal_frontend::PIPE_ERROR_SCHEMA,
+            true,
+        )
+    }
     pub(super) fn value_access(&mut self) -> Result<Value, String> {
         let access = self.array_access.ok_or("E_V2_ARRAY_ACCESS")?;
         let context = self.array_context.ok_or("E_V2_ARRAY_OWNER")?;
@@ -516,7 +605,21 @@ fn callback(
     texts: &BTreeMap<String, DataId>,
 ) -> Result<FuncId, String> {
     let actor = &program.actors[index];
-    let contract = actor.generic.as_ref().ok_or("E_ACTOR_V2_CONTRACT")?;
+    let contract = actor.generic.as_ref();
+    let init_count = if let Some(pipe) = &actor.pipe {
+        pipe.init_types.len()
+    } else {
+        contract.ok_or("E_ACTOR_V2_CONTRACT")?.init_types.len()
+    };
+    let (bytes, array_offset, state_offset) = if actor.pipe.is_some() {
+        http_program::pipe_storage_layout(program, graph, index)?
+    } else {
+        (
+            i64::from(ARRAY_CONTEXT_BYTES) + (actor.fields.len() * 16) as i64,
+            0,
+            i64::from(ARRAY_CONTEXT_BYTES),
+        )
+    };
     let (label, params, result_type) = match kind {
         CallbackKind::Prepare => ("prepare", 2, I32),
         CallbackKind::Init => ("init", 3, I64),
@@ -574,10 +677,7 @@ fn callback(
     let out = b.ins().stack_addr(I64, outslot, 0);
     let zero = constant(&mut b, 0);
     b.ins().store(MemFlagsData::new(), zero, out, 0);
-    let bytes = constant(
-        &mut b,
-        i64::from(ARRAY_CONTEXT_BYTES) + (actor.fields.len() * 16) as i64,
-    );
+    let bytes = constant(&mut b, bytes);
     let align = constant(&mut b, 8);
     let status = call(
         &mut b,
@@ -586,9 +686,10 @@ fn callback(
     );
     let ok = b.ins().icmp_imm_s(IntCC::Equal, status, 1);
     guard(&mut b, ok, fail);
-    let arrays = b.ins().load(I64, MemFlagsData::new(), out, 0);
-    one_guard(&mut b, arrays, fail);
-    let state = b.ins().iadd_imm_s(arrays, i64::from(ARRAY_CONTEXT_BYTES));
+    let storage = b.ins().load(I64, MemFlagsData::new(), out, 0);
+    one_guard(&mut b, storage, fail);
+    let arrays = b.ins().iadd_imm_s(storage, array_offset);
+    let state = b.ins().iadd_imm_s(storage, state_offset);
     let depth = constant(&mut b, 0);
     let mut lower = Lower {
         builder: &mut b,
@@ -624,11 +725,10 @@ fn callback(
                 .store(lower.builder, arrays, args[1]);
         }
         CallbackKind::Init => {
-            let valid = lower.builder.ins().icmp_imm_s(
-                IntCC::Equal,
-                args[2],
-                contract.init_types.len() as i64,
-            );
+            let valid = lower
+                .builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, args[2], init_count as i64);
             guard(lower.builder, valid, fail);
             for (field, source) in actor.fields.iter().enumerate() {
                 if source.has_initial && !matches!(source.ty, Ty::Option(_)) {
@@ -642,11 +742,11 @@ fn callback(
                 }
             }
             if let Some(function) = actor.init {
-                if !contract.init_types.is_empty() {
+                if init_count != 0 {
                     one_guard(lower.builder, args[1], fail);
                 }
                 let mut actuals = vec![depth, arrays];
-                for ordinal in 0..contract.init_types.len() {
+                for ordinal in 0..init_count {
                     actuals.push(lower.builder.ins().load(
                         I64,
                         MemFlagsData::new(),
@@ -661,6 +761,7 @@ fn callback(
             }
         }
         CallbackKind::Receive => {
+            let contract = contract.ok_or("E_ACTOR_V2_CONTRACT")?;
             one_guard(lower.builder, args[1], fail);
             one_guard(lower.builder, args[3], fail);
             one_guard(lower.builder, args[4], fail);
@@ -772,12 +873,17 @@ pub(super) fn emit_descriptors(
     if program
         .actors
         .iter()
-        .any(|actor| !actor.generic.as_ref().is_some_and(|g| g.v2))
+        .any(|actor| actor.pipe.is_none() && !actor.generic.as_ref().is_some_and(|g| g.v2))
     {
         return Err("E_V2_ACTOR_INVENTORY_MIXED".into());
     }
     let mut descriptors = Vec::new();
-    for (index, actor) in program.actors.iter().enumerate() {
+    for (index, actor) in program
+        .actors
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.generic.is_some())
+    {
         let contract = actor.generic.as_ref().unwrap();
         let name = data(
             module,
@@ -815,7 +921,7 @@ pub(super) fn emit_descriptors(
         ]
         .map(|kind| callback(module, imports, graph, program, index, kind, texts));
         let callbacks = callbacks.into_iter().collect::<Result<Vec<_>, _>>()?;
-        descriptors.push((name, protocols, init_shapes, callbacks));
+        descriptors.push((index, name, protocols, init_shapes, callbacks));
     }
     let count = declare(
         module,
@@ -856,8 +962,9 @@ pub(super) fn emit_descriptors(
         .clone();
     let refs = descriptors
         .iter()
-        .map(|(name, protocols, init, callbacks)| {
+        .map(|(index, name, protocols, init, callbacks)| {
             (
+                *index,
                 module.declare_data_in_func(*name, &mut ctx.func),
                 module.declare_data_in_func(*protocols, &mut ctx.func),
                 init.map(|id| module.declare_data_in_func(id, &mut ctx.func)),
@@ -880,8 +987,8 @@ pub(super) fn emit_descriptors(
     let out = b.ins().icmp_imm_s(IntCC::NotEqual, args[2], 0);
     let valid = b.ins().band(size, out);
     guard(&mut b, valid, fail);
-    for (index, (name, protocols, init, callbacks)) in refs.into_iter().enumerate() {
-        let actor = &program.actors[index];
+    for (index, (actor_index, name, protocols, init, callbacks)) in refs.into_iter().enumerate() {
+        let actor = &program.actors[actor_index];
         let contract = actor.generic.as_ref().unwrap();
         let selected = b.ins().icmp_imm_s(IntCC::Equal, args[0], index as i64);
         let write = b.create_block();
@@ -924,6 +1031,227 @@ pub(super) fn emit_descriptors(
             let ptr = b.ins().func_addr(I64, callback);
             b.ins()
                 .store(MemFlagsData::new(), ptr, args[2], 72 + (index as i32 * 8));
+        }
+        let success = b.ins().iconst(I32, 1);
+        b.ins().return_(&[success]);
+        b.switch_to_block(next);
+        b.seal_block(next);
+    }
+    b.ins().jump(fail, &[]);
+    b.switch_to_block(fail);
+    b.seal_block(fail);
+    let denied = b.ins().iconst(I32, 0);
+    b.ins().return_(&[denied]);
+    b.finalize(module.target_config());
+    module
+        .define_function(id, &mut ctx)
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Emit the immutable typed stage descriptor separately from unary request
+/// actors. The runtime validates these source-derived shapes before admission.
+pub(super) fn emit_pipe_descriptors(
+    module: &mut IrModule,
+    imports: &Imports<FuncId>,
+    graph: &FunctionGraph<'_>,
+    program: &Program,
+    texts: &BTreeMap<String, DataId>,
+) -> Result<(), String> {
+    let mut descriptors = Vec::new();
+    for (index, actor) in program.actors.iter().enumerate() {
+        let Some(pipe) = &actor.pipe else { continue };
+        let (receive, resume, cancel) =
+            http_program::emit_pipe_receive(module, imports, graph, program, index, texts)?;
+        let prepare = callback(
+            module,
+            imports,
+            graph,
+            program,
+            index,
+            CallbackKind::Prepare,
+            texts,
+        )?;
+        let init = callback(
+            module,
+            imports,
+            graph,
+            program,
+            index,
+            CallbackKind::Init,
+            texts,
+        )?;
+        let retire = callback(
+            module,
+            imports,
+            graph,
+            program,
+            index,
+            CallbackKind::Retire,
+            texts,
+        )?;
+        let begin = callback(
+            module,
+            imports,
+            graph,
+            program,
+            index,
+            CallbackKind::Begin,
+            texts,
+        )?;
+        let end = callback(
+            module,
+            imports,
+            graph,
+            program,
+            index,
+            CallbackKind::End,
+            texts,
+        )?;
+        let name = data(
+            module,
+            &format!("atto_pipe_name_{index}"),
+            actor.name.as_bytes().to_vec(),
+        )?;
+        let init_shapes = if pipe.init_layouts.is_empty() {
+            None
+        } else {
+            Some(layout_table(
+                module,
+                graph,
+                &format!("atto_pipe_init_layouts_{index}"),
+                &pipe.init_layouts.iter().collect::<Vec<_>>(),
+            )?)
+        };
+        descriptors.push((
+            index,
+            name,
+            init_shapes,
+            [prepare, init, receive, resume, cancel, retire, begin, end],
+        ));
+    }
+    let count = declare(
+        module,
+        "oreslang_source_pipe_actor_count_v1",
+        Linkage::Export,
+        0,
+        &[I64],
+    )?;
+    let mut ctx = module.make_context();
+    ctx.func.signature = module
+        .declarations()
+        .get_function_decl(count)
+        .signature
+        .clone();
+    let mut fbctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+    let entry = b.create_block();
+    b.switch_to_block(entry);
+    b.seal_block(entry);
+    let n = constant(&mut b, descriptors.len() as i64);
+    b.ins().return_(&[n]);
+    b.finalize(module.target_config());
+    module
+        .define_function(count, &mut ctx)
+        .map_err(|e| e.to_string())?;
+    let id = declare(
+        module,
+        "oreslang_source_pipe_actor_descriptor_v1",
+        Linkage::Export,
+        3,
+        &[I32],
+    )?;
+    let mut ctx = module.make_context();
+    ctx.func.signature = module
+        .declarations()
+        .get_function_decl(id)
+        .signature
+        .clone();
+    let mut refs = Vec::new();
+    for (index, name, init, callbacks) in descriptors {
+        let pipe = program.actors[index].pipe.as_ref().unwrap();
+        let mut layouts = vec![];
+        for layout in [&pipe.input_layout, &pipe.output_layout] {
+            let value = *graph.layouts.get(layout).ok_or("E_PIPE_LAYOUT")?;
+            layouts.push((
+                module.declare_data_in_func(value.nodes, &mut ctx.func),
+                module.declare_data_in_func(value.edges, &mut ctx.func),
+            ));
+        }
+        let name = module.declare_data_in_func(name, &mut ctx.func);
+        let init = init.map(|id| module.declare_data_in_func(id, &mut ctx.func));
+        let callbacks = callbacks.map(|id| module.declare_func_in_func(id, &mut ctx.func));
+        refs.push((index, name, init, layouts, callbacks));
+    }
+    let mut fbctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+    let entry = b.create_block();
+    let fail = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    b.seal_block(entry);
+    let args = b.block_params(entry).to_vec();
+    let size = b.ins().icmp_imm_s(IntCC::Equal, args[1], 192);
+    let out = b.ins().icmp_imm_s(IntCC::NotEqual, args[2], 0);
+    let valid = b.ins().band(size, out);
+    guard(&mut b, valid, fail);
+    for (ordinal, (index, name, init, layouts, callbacks)) in refs.into_iter().enumerate() {
+        let actor = &program.actors[index];
+        let pipe = actor.pipe.as_ref().unwrap();
+        let selected = b.ins().icmp_imm_s(IntCC::Equal, args[0], ordinal as i64);
+        let write = b.create_block();
+        let next = b.create_block();
+        b.ins().brif(selected, write, &[], next, &[]);
+        b.switch_to_block(write);
+        b.seal_block(write);
+        for (off, value) in [(0, 1), (4, 192)] {
+            let value = b.ins().iconst(I32, value);
+            b.ins().store(MemFlagsData::new(), value, args[2], off);
+        }
+        let name = b.ins().symbol_value(I64, name);
+        let init = if let Some(init) = init {
+            b.ins().symbol_value(I64, init)
+        } else {
+            constant(&mut b, 0)
+        };
+        let name_len = constant(&mut b, actor.name.len() as i64);
+        let init_count = constant(&mut b, pipe.init_types.len() as i64);
+        let mask = constant(&mut b, pipe.init_actor_mask as i64);
+        for (off, value) in [
+            (8, name),
+            (16, name_len),
+            (104, init),
+            (112, init_count),
+            (120, mask),
+        ] {
+            b.ins().store(MemFlagsData::new(), value, args[2], off);
+        }
+        for (i, (layout, (nodes, edges))) in [&pipe.input_layout, &pipe.output_layout]
+            .into_iter()
+            .zip(layouts)
+            .enumerate()
+        {
+            let offset = 24 + i as i32 * 40;
+            let nodes = b.ins().symbol_value(I64, nodes);
+            let edges = b.ins().symbol_value(I64, edges);
+            let node_count = constant(&mut b, layout.nodes.len() as i64);
+            let edge_count = constant(&mut b, layout.edges.len() as i64);
+            let root = constant(&mut b, layout.root as i64);
+            for (off, value) in [
+                (0, nodes),
+                (8, node_count),
+                (16, edges),
+                (24, edge_count),
+                (32, root),
+            ] {
+                b.ins()
+                    .store(MemFlagsData::new(), value, args[2], offset + off);
+            }
+        }
+        for (i, callback) in callbacks.into_iter().enumerate() {
+            let ptr = b.ins().func_addr(I64, callback);
+            b.ins()
+                .store(MemFlagsData::new(), ptr, args[2], 128 + i as i32 * 8);
         }
         let success = b.ins().iconst(I32, 1);
         b.ins().return_(&[success]);
