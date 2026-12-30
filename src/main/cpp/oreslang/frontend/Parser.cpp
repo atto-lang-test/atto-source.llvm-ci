@@ -1177,7 +1177,8 @@ public:
                     bool verified_namespace_metadata_only = false,
                     std::size_t unsafe_base_offset = 0,
                     bool experimental_pointer_int_aot = false, int language_version = 0,
-                    bool relative_import_unit = false, bool native_continuation = false)
+                    bool relative_import_unit = false, bool native_continuation = false,
+                    bool package_export_unit = false)
         : source_(source),
           lexer_(source, unsafe_base_offset, experimental_pointer_int_aot,
                  native_continuation ? ChannelLexing::ClosedTask : ChannelLexing::Reject),
@@ -1188,7 +1189,7 @@ public:
           language_version_(language_version),
           verified_namespace_metadata_only_(verified_namespace_metadata_only),
           experimental_pointer_int_aot_(experimental_pointer_int_aot),
-          relative_import_unit_(relative_import_unit) {
+          relative_import_unit_(relative_import_unit), package_export_unit_(package_export_unit) {
         if (language_version_ < 0 || language_version_ > 2)
             throw std::runtime_error("E_LANGUAGE_VERSION: expected 1 or 2");
         if (!experimental_pointer_int_aot_) reject_unlowered_with_update();
@@ -2503,6 +2504,7 @@ public:
             // The canonical core/types name is contextual in this header only.
             if (token_.kind == Kind::Identifier && accept("types")) program.namespace_name = "types";
             else program.namespace_name = identifier();
+            while (accept(".")) program.namespace_name += "." + identifier();
             require(";");
         }
         while (token_.text == "import" || token_.text == "export") {
@@ -2539,12 +2541,8 @@ public:
                 require(";");
                 fail("package namespace imports require a verified package-export linker");
             }
-            // Outside the host-only verified-metadata mode, namespace imports stay
-            // fail-closed here; in that mode they are parsed into metadata and
-            // still rejected for compilation below.
-            if (token_.text == "namespace" && !verified_namespace_metadata_only_)
-                fail("NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED: native import namespace requires a verified "
-                     "manifest package index and per-provider linker");
+            // Parse namespace selectors to validate their syntax and collisions;
+            // ordinary execution still rejects their distinct AST records below.
             if (token_.text == "contract")
                 fail("native contract imports require a validated cross-unit linker");
             if (accept("namespace")) {
@@ -2631,13 +2629,9 @@ public:
                 fail("duplicate imported module binding '" + imported.local_name + "'");
             require("from");
             if (accept("pkg")) {
-                if (token_.kind != Kind::String)
-                    fail("package module import requires a quoted package identity");
-                // Module selectors and namespace imports share verified
-                // package identity, never a fallback to a source filename.
-                advance();
-                require(";");
-                fail("package namespace imports require a verified package-export linker");
+                if (imported.selected_class)
+                    fail("E_PACKAGE_SELECTOR_UNSUPPORTED: explicit module export selector required");
+                imported.package_selector = true;
             }
             if (token_.kind != Kind::String) fail("native module import requires a quoted source path");
             imported.path = std::string(token_.text);
@@ -2786,7 +2780,8 @@ public:
                 program.functions.push_back(function({}, exported));
                 continue;
             }
-            if (exported && token_.text != "class") fail("native public module wrapper is not supported in the i64 subset");
+            if (exported && token_.text != "class" && token_.text != "module")
+                fail("native public declaration requires supported nominal lowering");
             if (accept("serial")) {
                 require("actor");
                 fail("native serial actor requires shared HTTP/message lane lowering");
@@ -2797,6 +2792,9 @@ public:
                 if (!defined_type_aliases_.empty() || !forwards_.empty())
                     fail("native module wrapper cannot import file-root forward aliases");
                 program.module = identifier();
+                program.module_exported = exported;
+                if (package_export_unit_ && !exported)
+                    fail("E_PACKAGE_NAMESPACE: package module must be public");
                 if (accept("conforms")) {
                     do program.conforms.push_back(identifier()); while (accept(","));
                 }
@@ -3081,8 +3079,14 @@ public:
                 program.inverted_structs.empty() && !program.inverted_main &&
                 !program.pointer_int_plan && program.cooperative_loops.empty() &&
                 program.generators.empty() && !program.functions.empty();
-            if (!checked_scalar_main && !linked_types)
-                fail("NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED: only standalone checked literal-arithmetic i64 main is native-lowered; multi-file actor namespaces remain gated");
+            const bool checked_package_module = package_export_unit_ && !program.module.empty() &&
+                program.module_exported && program.classes.empty() && program.actors.empty() &&
+                program.sum_types.empty() && program.contracts.empty() && program.conforms.empty() &&
+                program.type_only_declarations.empty() && program.type_constraint_descriptors.empty() &&
+                program.inverted_structs.empty() && !program.inverted_main && !program.pointer_int_plan &&
+                program.cooperative_loops.empty() && program.generators.empty();
+            if (!checked_scalar_main && !linked_types && !checked_package_module)
+                fail("NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED: only standalone checked scalar main and verified scalar package modules are native-lowered");
         }
         if (!provisional_kinds.empty())
             fail("NATIVE_KIND_FORWARD_NOT_ROOT: provisional descriptor was not confirmed at file root");
@@ -13703,6 +13707,7 @@ private:
     bool verified_namespace_metadata_only_ = false;
     bool experimental_pointer_int_aot_ = false;
     bool relative_import_unit_ = false;
+    bool package_export_unit_ = false;
     // Type-only declarations retain source alias identity until checked
     // catalog validation and extension-call rewriting complete.
     bool boolean_alias_used_ = false;
@@ -14021,7 +14026,7 @@ Program parse_verified_namespace_source_unresolved(
 
 Program parse_unresolved_program(std::string_view source, bool experimental_owned_int,
                       bool experimental_rt_scalar_loop, bool experimental_pointer_int_aot,
-                      int language_version, bool relative_import_unit) {
+                      int language_version, bool relative_import_unit, bool package_export_unit) {
     if (!relative_import_unit && !experimental_pointer_int_aot &&
             !experimental_owned_int && !experimental_rt_scalar_loop &&
             native_continuation_ahead(source)) {
@@ -14033,7 +14038,7 @@ Program parse_unresolved_program(std::string_view source, bool experimental_owne
     Program program = Parser(source, experimental_owned_int,
                              experimental_rt_scalar_loop, false, 0,
                              experimental_pointer_int_aot, language_version,
-                             relative_import_unit).parse();
+                             relative_import_unit, false, package_export_unit).parse();
     if (experimental_rt_scalar_loop &&
             (program.functions.size() != 1 || !program.functions.front().scalar_while ||
              !program.classes.empty() || !program.actors.empty() ||

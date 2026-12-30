@@ -2,6 +2,7 @@
 #include "oreslang/frontend/CoreLibrarySources.hpp"
 #include "oreslang/frontend/ImportPathVariables.hpp"
 #include "oreslang/frontend/ProjectRootImport.hpp"
+#include "oreslang/frontend/PathPackageGraph.hpp"
 #include <cstdlib>
 #include "oreslang/types/NativeSumTypes.hpp"
 #include <filesystem>
@@ -23,6 +24,7 @@ struct Unit {
     Program program;
     std::string prefix;
     bool compiler_owned_library = false;
+    std::optional<std::string> package_namespace;
     frontend::CompilerLibraryTier compiler_library_tier =
         frontend::CompilerLibraryTier::Core;
     std::uint32_t admitted_core_provider_bits = 0;
@@ -49,6 +51,7 @@ class Loader {
     int language_version = 0;
     bool stable_local_scalar_modules = false;
     std::uint32_t root_provider_bits = 0;
+    std::optional<frontend::PathPackageGraph> package_graph;
 public:
     Loader(bool owned, bool scalar_loop, bool host,
            std::uint32_t admitted_provider_bits, bool foreign_grant, int language_version,
@@ -58,6 +61,7 @@ public:
           root_provider_bits(admitted_provider_bits) {}
     Program run(const std::string& path, std::string text, SourceIdentity identity) {
         read_bytes = text.size();
+        package_graph = frontend::PathPackageGraph::discover(fs::canonical(path));
         visit(fs::canonical(path), std::move(text), identity, 0, false,
               frontend::CompilerLibraryTier::Core, root_provider_bits);
         // Defense in depth: the old module linker must never silently ignore
@@ -138,7 +142,7 @@ public:
             // Admit it only for already-supported explicit file function imports.
             // Nominal classes, actor state and type/package ownership still need
             // verified namespace v2 linkage and must fail closed here.
-            if (!unit.program.namespace_name.empty() &&
+            if (!unit.package_namespace && !unit.program.namespace_name.empty() &&
                     (!unit.program.module.empty() ||
                      !unit.program.classes.empty() ||
                      !unit.program.actors.empty() ||
@@ -221,6 +225,10 @@ private:
         unit->path = std::move(path); unit->identity = identity;
         unit->prefix = index ? "__ores_module_" + std::to_string(index) + "." : "";
         unit->compiler_owned_library = compiler_owned_library;
+        if (package_graph && !compiler_owned_library) {
+            package_graph->require_source(unit->path);
+            if (index) unit->package_namespace = package_graph->namespace_for(unit->path);
+        }
         unit->compiler_library_tier = compiler_library_tier;
         unit->admitted_core_provider_bits = admitted_core_provider_bits;
         // Compiler-owned core sources are not guest-authored and retain
@@ -229,12 +237,15 @@ private:
         try { unit->program = parse_unresolved_program(
             text, owned, scalar_loop, false,
             unit->compiler_owned_library ? 0 : language_version,
-            /*relative_import_unit=*/index != 0); }
+            /*relative_import_unit=*/index != 0, unit->package_namespace.has_value()); }
         catch (const std::exception& error) {
             // Preserve historical diagnostics for a standalone entry unit.
             if (!index) throw;
             fail(*unit, error.what());
         }
+        if (unit->package_namespace &&
+                (unit->program.namespace_name != *unit->package_namespace || !unit->program.module_exported))
+            fail(*unit, "E_PACKAGE_NAMESPACE: exported module requires its declared namespace and public module");
         if (unit->compiler_owned_library) {
             unit->core_closure =
                 frontend::infer_core_closure_requirements(unit->program);
@@ -268,8 +279,9 @@ private:
             if (++edges > 4096) fail(current, "native import graph exceeds 4096 edges");
             const auto& raw = imported.path;
             std::size_t selected = units.size();
+            std::optional<std::string> selected_namespace;
 
-            if (frontend::is_reserved_compiler_library_import(raw)) {
+            if (!imported.package_selector && frontend::is_reserved_compiler_library_import(raw)) {
                 const auto* library =
                     frontend::find_compiler_library_source(raw, frontend::selected_library_target_os());
                 if (!library) {
@@ -356,84 +368,111 @@ private:
                     fail(current,
                         "freestanding native imports require compiler-owned ores.core/* modules");
 
-                std::string resolved_raw;
-                try {
-                    resolved_raw = frontend::expand_static_import_path(
-                        raw, [&](std::string_view name) -> std::optional<std::string> {
-                            const std::string key(name);
-                            if (const auto found = import_environment.find(key);
-                                    found != import_environment.end())
-                                return found->second;
-                            std::optional<std::string> value;
-                            if (const char* current = std::getenv(key.c_str()))
-                                value = std::string(current);
-                            return import_environment.emplace(key, std::move(value)).first->second;
-                        });
-                } catch (const std::exception& error) {
-                    fail(current, error.what());
-                }
-                if (resolved_raw.rfind("https://", 0) == 0 ||
-                        resolved_raw.rfind("http://", 0) == 0)
-                    fail(current, "remote imports require locked Zed URL admission (not implemented)");
-                // A compiler env variable cannot silently smuggle file://,
-                // java:, ftp:, or another URI scheme into a local import.
-                const auto colon = resolved_raw.find(':');
-                if (colon != std::string::npos && colon > 0) {
-                    const auto first = static_cast<unsigned char>(resolved_raw[0]);
-                    bool scheme = (first >= 'a' && first <= 'z') ||
-                                  (first >= 'A' && first <= 'Z');
-                    for (std::size_t i = 1; scheme && i < colon; ++i) {
-                        const auto ch = static_cast<unsigned char>(resolved_raw[i]);
-                        scheme = (ch >= 'a' && ch <= 'z') ||
-                                 (ch >= 'A' && ch <= 'Z') ||
-                                 (ch >= '0' && ch <= '9') ||
-                                 ch == '+' || ch == '.' || ch == '-';
-                    }
-                    if (scheme)
-                        fail(current, "unsupported import URI scheme");
-                }
                 fs::path dependency;
-                if (resolved_raw.rfind("+/", 0) == 0) {
+                if (imported.package_selector) {
+                    if (!package_graph)
+                        fail(current, "E_PACKAGE_UNDECLARED: no declared package-export graph");
                     try {
-                        dependency = resolve_project_root_import(
-                            current.path, resolved_raw,
-                            [](const fs::path& manifest) {
-                                const auto manifest_path = manifest.string();
-                                const auto expected_manifest = capture_source_identity(
-                                    manifest_path.c_str(), 64u * 1024u,
-                                    "native package manifest exceeds 64 KiB");
-                                auto bytes = read_regular_source(
-                                    manifest_path.c_str(), 64u * 1024u,
-                                    "native package manifest exceeds 64 KiB",
-                                    nullptr, &expected_manifest);
-                                require_valid_source_utf8(bytes);
-                                return bytes;
+                        dependency = package_graph->resolve(current.path, raw);
+                        selected_namespace = package_graph->namespace_for(dependency);
+                        if (!selected_namespace)
+                            fail(current, "E_PACKAGE_NAMESPACE: selected export has no namespace identity");
+                    } catch (const std::exception& error) { fail(current, error.what()); }
+                } else {
+                    if (package_graph && package_graph->is_dependency_source(current.path) && raw.find("${") != std::string::npos)
+                        fail(current, "E_PACKAGE_PATH: dependency imports cannot use ambient environment paths");
+                    std::string resolved_raw;
+                    try {
+                        resolved_raw = frontend::expand_static_import_path(
+                            raw, [&](std::string_view name) -> std::optional<std::string> {
+                                const std::string key(name);
+                                if (const auto found = import_environment.find(key);
+                                        found != import_environment.end())
+                                    return found->second;
+                                std::optional<std::string> value;
+                                if (const char* current = std::getenv(key.c_str()))
+                                    value = std::string(current);
+                                return import_environment.emplace(key, std::move(value)).first->second;
                             });
                     } catch (const std::exception& error) {
                         fail(current, error.what());
                     }
-                } else {
-                    const fs::path source_path(resolved_raw);
-                    const bool absolute_from_env = source_path.is_absolute();
-                    if (!absolute_from_env &&
-                            resolved_raw.rfind("./", 0) != 0 &&
-                            resolved_raw.rfind("../", 0) != 0)
-                        fail(current, "native imports require relative ./ or ../, project-root +/, or an expanded absolute ${NAME} path");
-                    if (absolute_from_env && raw.find("${") == std::string::npos)
-                        fail(current, "native absolute imports require explicit ${NAME} interpolation");
-                    dependency = project_root_import_detail::resolve_native_source_suffix(
-                        absolute_from_env ? source_path : current.path.parent_path() / source_path);
-                    std::error_code error;
-                    dependency = fs::canonical(dependency, error);
-                    if (error) fail(current, "cannot resolve native import '" + raw + "'");
-                    try {
-                        project_root_import_detail::enforce_relative_import_package_boundary(
-                            current.path, dependency, absolute_from_env);
-                    } catch (const std::exception& boundary_error) {
-                        fail(current, boundary_error.what());
+                    if (resolved_raw.rfind("https://", 0) == 0 ||
+                            resolved_raw.rfind("http://", 0) == 0)
+                        fail(current, "remote imports require locked Zed URL admission (not implemented)");
+                    // A compiler env variable cannot silently smuggle file://,
+                    // java:, ftp:, or another URI scheme into a local import.
+                    const auto colon = resolved_raw.find(':');
+                    if (colon != std::string::npos && colon > 0) {
+                        const auto first = static_cast<unsigned char>(resolved_raw[0]);
+                        bool scheme = (first >= 'a' && first <= 'z') ||
+                                      (first >= 'A' && first <= 'Z');
+                        for (std::size_t i = 1; scheme && i < colon; ++i) {
+                            const auto ch = static_cast<unsigned char>(resolved_raw[i]);
+                            scheme = (ch >= 'a' && ch <= 'z') ||
+                                     (ch >= 'A' && ch <= 'Z') ||
+                                     (ch >= '0' && ch <= '9') ||
+                                     ch == '+' || ch == '.' || ch == '-';
+                        }
+                        if (scheme)
+                            fail(current, "unsupported import URI scheme");
                     }
-                }
+                    if (!resolved_raw.empty() && resolved_raw.front() == '+') {
+                        try {
+                            dependency = resolve_project_root_import(
+                                current.path, resolved_raw,
+                                [](const fs::path& manifest) {
+                                    const auto manifest_path = manifest.string();
+                                    const auto expected_manifest = capture_source_identity(
+                                        manifest_path.c_str(), 64u * 1024u,
+                                        "native package manifest exceeds 64 KiB");
+                                    auto bytes = read_regular_source(
+                                        manifest_path.c_str(), 64u * 1024u,
+                                        "native package manifest exceeds 64 KiB",
+                                        nullptr, &expected_manifest);
+                                    require_valid_source_utf8(bytes);
+                                    return bytes;
+                                });
+                        } catch (const std::exception& error) {
+                            fail(current, error.what());
+                        }
+                    } else {
+                        const fs::path source_path(resolved_raw);
+                        const bool absolute_from_env = source_path.is_absolute();
+                        if (!absolute_from_env &&
+                                resolved_raw.rfind("./", 0) != 0 &&
+                                resolved_raw.rfind("../", 0) != 0)
+                            fail(current, "native imports require relative ./ or ../, project-root +, or an expanded absolute ${NAME} path");
+                        if (absolute_from_env && raw.find("${") == std::string::npos)
+                            fail(current, "native absolute imports require explicit ${NAME} interpolation");
+                        dependency = project_root_import_detail::resolve_native_source_suffix(
+                            // Fold ".." as text: through a symlinked folder the disk
+                            // would otherwise choose a different file.
+                            absolute_from_env ? source_path
+                                : (current.path.parent_path() / source_path).lexically_normal(),
+                            current.path.extension() == ".atto");
+                        std::error_code error;
+                        const fs::path spelled = dependency;
+                        dependency = fs::canonical(dependency, error);
+                        if (error) fail(current, "cannot resolve native import '" + raw + "'");
+                        try {
+                            if (absolute_from_env)
+                                project_root_import_detail::require_exact_spelling({}, spelled);
+                            else
+                                project_root_import_detail::require_exact_spelling(
+                                    current.path.parent_path(),
+                                    project_root_import_detail::resolve_native_source_suffix(spelled, current.path.extension() == ".atto")
+                                        .lexically_relative(current.path.parent_path()));
+                            project_root_import_detail::enforce_relative_import_package_boundary(
+                                current.path, dependency, absolute_from_env);
+                        } catch (const std::exception& boundary_error) {
+                            fail(current, boundary_error.what());
+                        }
+                    }
 
+                    if (package_graph && !package_graph->same_owner(current.path, dependency))
+                        fail(current, "E_PACKAGE_UNDECLARED: relative import crosses package boundary");
+                }
                 const auto known = paths.find(dependency.string());
                 selected = known == paths.end() ? units.size() : known->second;
                 if (selected == index) fail(current, "source file cannot import itself");
@@ -452,6 +491,8 @@ private:
                     // not bypass self-edge rejection or duplicate unit identity.
                     for (std::size_t i = 0; i < units.size(); ++i) {
                         if (same_file(units[i]->identity, child_identity)) {
+                            if (package_graph && !package_graph->same_owner(units[i]->path, dependency))
+                                fail(current, "E_PACKAGE_DUPLICATE: source file identity crosses package owners");
                             selected = i;
                             break;
                         }
@@ -470,6 +511,9 @@ private:
             if (imported.local_name == current.program.module)
                 fail(current, "native imported module binding conflicts with containing module");
             const auto& target = *units[selected];
+            if (imported.package_selector &&
+                    (!selected_namespace || target.program.namespace_name != *selected_namespace || !target.program.module_exported))
+                fail(current, "E_PACKAGE_NAMESPACE: selected module's physical source does not own the exported namespace");
             if (imported.selected_function) {
                 const auto found = target.functions.find(imported.selected_module);
                 bool exported = false;

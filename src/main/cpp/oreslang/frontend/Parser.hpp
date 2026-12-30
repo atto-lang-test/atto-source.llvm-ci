@@ -681,6 +681,7 @@ struct ModuleImport {
     std::string local_name;
     std::string path;
     std::size_t offset = 0;
+    bool package_selector = false;
 };
 
 // Syntax-only namespace import. No host, AOT or guest namespace authority is
@@ -800,6 +801,7 @@ struct Program {
     std::vector<ScalarGenerator> generators;
     std::string namespace_name;
     std::string module;
+    bool module_exported = false;
     std::vector<ClassDecl> classes;
     std::vector<ActorDecl> actors;
     std::vector<Function> functions;
@@ -858,7 +860,8 @@ Program parse_unresolved_program(std::string_view source, bool experimental_owne
                                  bool experimental_rt_scalar_loop = false,
                                  bool experimental_pointer_int_aot = false,
                                  int language_version = 0,
-                                 bool relative_import_unit = false);
+                                 bool relative_import_unit = false,
+                                 bool package_export_unit = false);
 // HOST-ONLY preparatory AST: caller must supply already authenticated frozen
 // source bytes, and only the verified package graph may consume the result.
 // Unlike parse_program(), this must never authorize IR or guest execution.

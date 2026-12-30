@@ -48,7 +48,7 @@ def main():
         }, 42),
         ('private-class-storage', {
             'main.ores': 'import module Boxes from "./boxes"; pub fnc main():int{return Boxes.answer();}',
-            'boxes.ores': 'define module Boxes as define class Box as pub let int value=42; end fnc read(borrow Box b):int{return b.value;} pub fnc answer():int{let Box b=new Box();return read(rt borrow b);} end',
+            'boxes.ores': 'define module Boxes as define class LocalBox as pub let int value=42; end fnc read(borrow LocalBox b):int{return b.value;} pub fnc answer():int{let LocalBox b=new LocalBox();return read(rt borrow b);} end',
         }, 42),
         ('borrow-across-module', {
             'main.ores': 'import module Math from "./math"; pub fnc main():int{val n:int=40;return Math.add(rt borrow n);}',
@@ -76,10 +76,10 @@ def main():
     # Compiler-owned core module guest tests: these must execute, not merely parse.
     positives.extend([
         ('core-slice-span-atto', {
-            'main.atto': 'import module slice from "atto.core/slice"; pub fnc main():int{if slice.valid_range(1,2,3) then return 42; fi return 1;}',
+            'main.atto': 'import module slice from "atto.core/slice"; pub fnc main():int{if slice.valid_range(1,2,3) do return 42; fi return 1;}',
         }, 42),
         ('core-iter-cursor-atto', {
-            'main.atto': 'import module iter from "atto.core/iter"; pub fnc main():int{if iter.valid_range(1,2,3) then return 42; fi return 1;}',
+            'main.atto': 'import module iter from "atto.core/iter"; pub fnc main():int{if iter.valid_range(1,2,3) do return 42; fi return 1;}',
         }, 42),
         ('core-cmp-scalar-atto', {
             'main.atto': 'import module cmp from "atto.core/cmp"; pub fnc main():int{return cmp.compare_int(9223372036854775807,0)+41;}',
@@ -194,7 +194,7 @@ def main():
         # verified manifest+lockfile public-export linking is integrated.
         ('package-shorthand-unlinked', "import pkg 'z'; pub fnc main():int{return 0;}", library, 'package namespace imports require a verified package-export linker'),
         ('package-aliased-unlinked', "import pkg 'advanced-math' as math; pub fnc main():int{return 0;}", library, 'package namespace imports require a verified package-export linker'),
-        ('package-module-unlinked', "import module Math from pkg 'z'; pub fnc main():int{return 0;}", library, 'package namespace imports require a verified package-export linker'),
+        ('package-module-unlinked', "import module Math from pkg 'z'; pub fnc main():int{return 0;}", library, 'E_PACKAGE_UNDECLARED'),
         ('package-quoted-required', 'import pkg z; pub fnc main():int{return 0;}', library, 'package namespace import requires a quoted package identity'),
         ('package-alias-required', "import pkg 'advanced-math'; pub fnc main():int{return 0;}", library, 'package namespace import requires explicit as alias'),
 
@@ -217,7 +217,7 @@ def main():
         ('init-hook', 'import module Lib from "./lib"; pub fnc main():int{return Lib.answer();}', 'define module Lib as fnc init():void{return;} pub fnc answer():int{return 42;} end', 'init hook'),
         ('missing-file', 'import module Lib from "./missing"; pub fnc main():int{return 0;}', library, 'cannot resolve native import'),
         ('std-not-faked', 'import module Lib from "std/net"; pub fnc main():int{return 0;}', library, 'native ores.std package resolution remains unsupported'),
-        ('project-root-missing-manifest', 'import module Lib from "+/lib"; pub fnc main():int{return 0;}', library, 'nearest .ores.pkg.toml'),
+        ('project-root-missing-manifest', 'import module Lib from "+/lib"; pub fnc main():int{return 0;}', library, 'nearest .atto.pkg.toml'),
         ('directory', 'import module Lib from "./nested"; pub fnc main():int{return 0;}', library, 'cannot resolve native import'),
         ('unterminated-path', 'import module Lib from "./lib; pub fnc main():int{return 0;}', library, 'unterminated native string'),
         ('unsupported-dependency', 'import module Lib from "./lib"; pub fnc main():int{return 0;}', 'define module Lib as pub async fnc answer():int{return 42;} end', 'native async Future<int> v1 callable must be private'),
@@ -238,9 +238,46 @@ def main():
         'main.ores': 'import module Math from "./math"; pub fnc main():int{return Math.identity<int>(42);}',
         'math.ores': 'define module Math as pub fnc identity<T>(T x):T{return x;} end',
     }, 42))
+    package_root = '[package]\nname = "@acme.demo.app"\nversion = "1.0.0"\n[dependencies]\n"@acme.demo.provider" = { path = "../provider" }\n'
+    package_provider = '[package]\nname = "@acme.demo.provider"\nversion = "1.0.0"\n[namespaces]\n"routing.api" = "provider.atto"\n[exports]\n"public/router" = "routing.api"\n'
+    package_source = 'namespace routing.api; define pub module Router as pub fnc twice(int n):int{return n*2;} fnc hidden():int{return 7;} end'
+    package_main = 'import module Router as route from pkg "@acme.demo.provider/public/router"; pub fnc main():int{return route.twice(21);}'
+    positives.append(('declared-path-package-native', {
+        'application/.atto.pkg.toml': package_root,
+        'application/main.atto': package_main,
+        'provider/.atto.pkg.toml': package_provider,
+        'provider/provider.atto': package_source,
+    }, 42))
     passed = compared = 0
     with tempfile.TemporaryDirectory(prefix='ores-native-imports-') as temporary:
         root = Path(temporary)
+        # Canonical manifest, both project-root spellings, and exact letter case.
+        # A case-insensitive disk finds the misspelled file and must refuse it;
+        # a case-sensitive disk does not find it. Both must reject.
+        directory = root/'atto-portable-paths'
+        for folder in ('src/deep', 'lib', 'dep'): (directory/folder).mkdir(parents=True)
+        (directory/'.atto.pkg.toml').write_text('[package]\nname = "app"\nversion = "1.0.0"\n')
+        (directory/'dep/.atto.pkg.toml').write_text('[package]\nname = "dep"\nversion = "1.0.0"\n')
+        for folder in ('src/deep', 'lib', 'dep'):
+            (directory/folder/'lib.atto').write_text('pub fnc twice(int x): int { return x + x; }\n')
+        if hasattr(os, 'symlink'): (directory/'src/link').symlink_to('../lib')
+        for specifier, accepted in (('+lib/lib.atto', True), ('+/lib/lib', True), ('./deep/lib.atto', True),
+                                    ('../lib/lib.atto', True), ('./link/../deep/lib.atto', True),
+                                    ('./absent/../deep/lib.atto', True), ('./Deep/lib.atto', False), ('./deep/Lib', False),
+                                    ('+Lib/lib.atto', False), ('+dep/lib.atto', False), ('../dep/lib.atto', False)):
+            (directory/'src/main.atto').write_text(
+                'import fnc twice from "' + specifier + '"; pub fnc main(): int { return twice(21); }')
+            result = run([a.compiler, str(directory/'src/main.atto')])
+            if (result.returncode == 0) != accepted or (not accepted and result.stdout):
+                raise AssertionError(('portable path', specifier, result.returncode, result.stderr))
+            if accepted:
+                (directory/'guest.ll').write_text(result.stdout)
+                built = run([a.clang, str(directory/'guest.ll'), '-o', str(directory/'guest')])
+                if built.returncode: raise AssertionError(('portable path link', specifier, built.stderr))
+                if run([str(directory/'guest')]).returncode != 42:
+                    raise AssertionError(('portable path result', specifier))
+            passed += 1
+
         for name, files, expected in positives:
             directory = root/name; directory.mkdir()
             for path, source in files.items():
@@ -279,6 +316,25 @@ def main():
                 if reference.returncode != expected: raise AssertionError(('Java differential', name, reference.returncode, reference.stderr))
                 compared += 1
             passed += 1
+        package_dir = root / 'declared-path-package-native'
+        entry = package_dir / 'application/main.atto'
+        provider = package_dir / 'provider/provider.atto'
+        manifest = package_dir / 'provider/.atto.pkg.toml'
+        for label, source, target, target_manifest, diagnostic in [
+            ('undeclared', package_main.replace('@acme.demo.provider', '@acme.demo.absent'), package_source, package_provider, 'E_PACKAGE_UNDECLARED'),
+            ('not-exported', package_main.replace('public/router', 'provider.atto'), package_source, package_provider, 'E_PACKAGE_NAMESPACE'),
+            ('wrong-namespace', package_main, package_source.replace('routing.api', 'routing.other'), package_provider, 'E_PACKAGE_NAMESPACE'),
+            ('private-module', package_main, package_source.replace('pub module', 'module'), package_provider, 'E_PACKAGE_NAMESPACE'),
+            ('cycle', package_main, package_source, package_provider + '[dependencies]\n"@acme.demo.app" = { path = "../application" }\n', 'E_PACKAGE_CYCLE'),
+            ('private-member', package_main.replace('route.twice(21)', 'route.hidden()'), package_source, package_provider, 'private'),
+        ]:
+            entry.write_text(source)
+            provider.write_text(target)
+            manifest.write_text(target_manifest)
+            denied = run([a.compiler, str(entry)])
+            if not denied.returncode or denied.stdout or diagnostic not in denied.stderr:
+                raise AssertionError(('package import negative', label, denied.stderr))
+            passed += 1
         (root / 'lib.atto').write_text('define module Lib as pub fnc answer():int{return 42;} end')
         # Negative compiler graph cases must emit no LLVM IR, never an
         # apparently successful package graph or partially linked source.
@@ -291,7 +347,7 @@ def main():
             ('too-large', '${repo}/lib', {'repo': 'x' * 4097}, 'invalid import environment variable value'),
             ('root-traversal-variable', '+/${MODULE}', {'MODULE': '../outside'}, 'empty/dot/traversal'),
             ('env-outside-package-denied', '${repo}/lib', {'repo': str(root)}, 'escapes physical package root'),
-            ('env-missing-manifest-denied', '${repo}/lib', {'repo': str(root / 'env-negative-env-missing-manifest-denied')}, 'absolute import requires nearest .ores.pkg.toml'),
+            ('env-missing-manifest-denied', '${repo}/lib', {'repo': str(root / 'env-negative-env-missing-manifest-denied')}, 'absolute import requires nearest .atto.pkg.toml'),
             ('unbraced-dollar-not-alias', '$repo/lib', {'repo': str(root)}, 'native imports require'),
             ('remote-not-verified', 'https://example.test/lib.atto', {}, 'remote imports require locked'),
             ('file-uri-not-source', 'file:///tmp/lib.atto', {}, 'unsupported import URI scheme'),
@@ -314,12 +370,12 @@ def main():
                 raise AssertionError((label, result.returncode, result.stdout[:150], result.stderr))
             passed += 1
 
-        # Extensionless migration twins are ambiguous by policy. They must
-        # fail before LLVM IR is emitted; explicit suffixes remain selectable.
+        # A canonical .atto import selects .atto even beside a legacy twin.
+        # Execute the selected source rather than merely accepting the import.
         for name, main_source, project_root in (
-            ('atto-relative-ambiguous-twins',
+            ('atto-relative-canonical-twins',
              'import module Lib from "./lib"; pub fnc main():int{return Lib.answer();}', False),
-            ('atto-root-ambiguous-twins',
+            ('atto-root-canonical-twins',
              'import module Lib from "+/lib"; pub fnc main():int{return Lib.answer();}', True),
         ):
             directory = root/name; directory.mkdir()
@@ -329,8 +385,12 @@ def main():
             if project_root:
                 (directory/'.ores.pkg.toml').write_text('schema_version = "1"\n')
             result = run([a.compiler, str(directory/'main.atto')])
-            if not result.returncode or result.stdout or 'ambiguous native source import' not in result.stderr:
-                raise AssertionError((name, result.returncode, result.stdout[:150], result.stderr))
+            if result.returncode or not result.stdout:
+                raise AssertionError((name, result.returncode, result.stderr))
+            (directory/'guest.ll').write_text(result.stdout)
+            linked = run([a.clang, str(directory/'guest.ll'), '-O2', '-o', str(directory/'guest')])
+            if linked.returncode or run([str(directory/'guest')]).returncode != 42:
+                raise AssertionError((name, linked.stderr, 'canonical source result'))
             passed += 1
         # Project-root security failures must be compiler failures too, not
         # only host-resolver unit failures. Every case requires zero IR.
@@ -357,7 +417,7 @@ def main():
             (directory/'.ores.pkg.toml').write_text('schema_version = "1"\n')
             (directory/'lib.atto').symlink_to(outside)
             result = run([a.compiler, str(directory/'main.atto')])
-            if not result.returncode or result.stdout or 'escapes physical package root' not in result.stderr:
+            if not result.returncode or result.stdout or 'canonical .atto source entry' not in result.stderr:
                 raise AssertionError(('atto project-root symlink escape', result.returncode,
                                       result.stdout[:150], result.stderr))
             passed += 1
@@ -370,9 +430,12 @@ def main():
                 'define module Lib as pub fnc answer():int{return 42;} end')
             os.link(directory/'lib.atto', directory/'lib.ores')
             result = run([a.compiler, str(directory/'main.atto')])
-            if not result.returncode or result.stdout or 'ambiguous native source import' not in result.stderr:
-                raise AssertionError(('atto hardlink twin ambiguity', result.returncode,
-                                      result.stdout[:150], result.stderr))
+            if result.returncode or not result.stdout:
+                raise AssertionError(('atto hardlink canonical selection', result.returncode, result.stderr))
+            (directory/'guest.ll').write_text(result.stdout)
+            linked = run([a.clang, str(directory/'guest.ll'), '-O2', '-o', str(directory/'guest')])
+            if linked.returncode or run([str(directory/'guest')]).returncode != 42:
+                raise AssertionError(('atto hardlink canonical result', linked.stderr))
             passed += 1
         # Relative ../ is allowed inside the nearest package but cannot
         # cross that package's physical root or enter a nested package.
@@ -431,7 +494,7 @@ def main():
                 'import module Outside from "../outside"; pub fnc main():int{return 0;}')
             (package/'outside.atto').symlink_to(outside)
             result = run([a.compiler, str(package/'app/main.atto')])
-            if not result.returncode or result.stdout or 'escapes physical package root' not in result.stderr:
+            if not result.returncode or result.stdout or 'canonical .atto source entry' not in result.stderr:
                 raise AssertionError(('relative symlink package escape', result.returncode,
                                       result.stdout[:150], result.stderr))
             passed += 1
@@ -443,7 +506,7 @@ def main():
             (directory/'lib.ores').write_text(
                 'define module Lib as pub fnc answer():int{return 42;} end')
             result = run([a.compiler, str(directory/'main.atto')])
-            if not result.returncode or result.stdout or 'ambiguous native source import' not in result.stderr:
+            if not result.returncode or result.stdout or 'canonical .atto source entry' not in result.stderr:
                 raise AssertionError(('relative dangling canonical collision', result.returncode,
                                       result.stdout[:150], result.stderr))
             passed += 1
