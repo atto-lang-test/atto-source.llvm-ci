@@ -30,6 +30,7 @@ STANDALONE_RUNTIME = (
     "NativeRecordRegion",
     "NativeIntArrayRegion",
     "NativeStringRegion",
+    "NativeStringArrayCodec",
     "NativeProcessValues",
 )
 
@@ -89,7 +90,7 @@ def run(command):
     subprocess.run([str(value) for value in command], check=True, stdout=sys.stderr)
 
 
-def build_guest(runtime, target, ir, clang, cxx, sanitized, link_hosted):
+def build_guest(runtime, target, ir, clang, cxx, sanitized, profile):
     target.mkdir(parents=True, exist_ok=True)
     llvm_ir = target / "guest.ll"
     llvm_ir.write_bytes(ir)
@@ -98,15 +99,15 @@ def build_guest(runtime, target, ir, clang, cxx, sanitized, link_hosted):
     if sanitized:
         flags = ["-O1", "-g", "-fno-omit-frame-pointer", "-fsanitize=address,undefined"]
     run([clang, *flags, "-x", "ir", "-c", llvm_ir, "-o", obj])
-    if link_hosted:
-        link_script = runtime / "scripts/build-native-source-http.sh"
+    if profile in ("http", "cli"):
+        link_script = runtime / ("scripts/build-native-source-http.sh" if profile == "http" else "scripts/build-native-source-cli.sh")
         if not link_script.is_file():
             raise SystemExit(f"native HTTP source linker unavailable: {link_script}")
         linked = target / "runtime"
         env = dict(os.environ, CLANG=clang, CXX=cxx, SANITIZE="1" if sanitized else "0")
         subprocess.run(["bash", str(link_script), str(obj), str(linked)],
                        check=True, stdout=sys.stderr, env=env)
-        binary = linked / "native-http-server"
+        binary = linked / ("native-http-server" if profile == "http" else "native-cli")
         runtime_receipt = json.loads((linked / "build-receipt.json").read_text())
     else:
         native = runtime / "src/main/cpp/oreslang/runtime"
@@ -125,9 +126,11 @@ def main():
         description="LLVM AOT source server-profile replay adapter"
     )
     parser.add_argument("--check", action="store_true")
-    parser.add_argument("--platform", default="server", choices=["server"])
+    parser.add_argument("--platform", default="server", choices=["server", "cli"])
     parser.add_argument("--allow-net", choices=["127.0.0.1:0"])
+    parser.add_argument("--allow-read", action="append", default=[])
     parser.add_argument("source", type=Path)
+    parser.add_argument("guest_args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     source = args.source.absolute()
     # Darwin's system temp aliases are symlinks at the filesystem root.
@@ -172,10 +175,19 @@ def main():
             raise SystemExit("source entry changed during compilation")
         ir = llvm_ir.read_bytes()
         ir_hash = hashlib.sha256(ir).hexdigest()
-        hosted = bool(re.search(rb"(?m)^define\b[^\n]*@oreslang_source_http_main_init\(", ir))
-        standalone = bool(re.search(rb"(?m)^define\b[^\n]*@oreslang_nominal_entry_v1\(", ir))
-        if hosted == standalone:
+        exported = {
+            "http": bool(re.search(rb"(?m)^define\b[^\n]*@oreslang_source_http_main_init\(", ir)),
+            "cli": bool(re.search(rb"(?m)^define\b[^\n]*@oreslang_source_main_init\(", ir)),
+            "standalone": bool(re.search(rb"(?m)^define\b[^\n]*@oreslang_nominal_entry_v1\(", ir)),
+        }
+        admitted = [kind for kind, present in exported.items() if present]
+        if len(admitted) != 1:
             raise SystemExit("compiled source must export exactly one native entry ABI")
+        profile = admitted[0]
+        if profile == "cli" and args.platform != "cli":
+            raise SystemExit("CLI source root requires --platform=cli")
+        if args.allow_read and profile != "cli":
+            raise SystemExit("--allow-read applies to the native CLI source root")
 
         # Emit source IR freshly on every execution. Identical verified IR
         # from an exact compiler/runtime snapshot may reuse its linked binary.
@@ -192,7 +204,7 @@ def main():
         locks.mkdir(exist_ok=True)
         with (locks / (key + ".lock")).open("a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            binary = target / ("runtime/native-http-server" if hosted else "native-guest")
+            binary = target / {"http": "runtime/native-http-server", "cli": "runtime/native-cli", "standalone": "native-guest"}[profile]
             reusable = False
             if clean and binary.is_file() and receipt_path.is_file():
                 try:
@@ -205,7 +217,7 @@ def main():
                             prior.get("runtime_commit") == runtime_revision["commit"])
             if not reusable:
                 binary, obj, runtime_receipt = build_guest(
-                    runtime, target, ir, clang, cxx, sanitized, hosted
+                    runtime, target, ir, clang, cxx, sanitized, profile
                 )
                 if clean and (git_identity(compiler_root) != compiler_revision or
                               git_identity(runtime) != runtime_revision or digest(compiler) != compiler_hash):
@@ -230,17 +242,29 @@ def main():
                     sanitized=sanitized,
                     guest_llvm_address_sanitizer=sanitized,
                     runtime_address_undefined_sanitizer=sanitized,
-                    hosted=hosted,
+                    hosted=profile != "standalone",
+                    source_entry_abi=profile,
                 )
                 receipt_path.write_text(json.dumps(receipt, indent=2) + "\n")
             print(f"ATTO_LLVM_NATIVE_BUILD_RECEIPT {receipt_path}", file=sys.stderr)
     command = [str(binary)]
-    if hosted:
+    if profile == "http":
         # The linked runtime provides the physical scheduler capacity. The
         # compiled root still owns listen, actual bound address, and routing.
         actors = os.environ.get("ATTO_SOURCE_HTTP_ACTORS", "256")
         carriers = os.environ.get("ATTO_ROOT_CARRIERS", os.environ.get("CARRIERS", "4"))
         command.extend(("0", actors, carriers))
+    elif profile == "cli":
+        carriers = os.environ.get("ATTO_ROOT_CARRIERS", os.environ.get("CARRIERS", "4"))
+        command.extend(("--carriers", carriers))
+        command.extend(f"--allow-read={path}" for path in args.allow_read)
+        command.append("--")
+        guest_args = args.guest_args
+        if guest_args and guest_args[0] == "--":
+            guest_args = guest_args[1:]
+        command.extend(guest_args)
+    elif args.guest_args:
+        raise SystemExit("standalone nominal root has no process argument capability")
     os.execv(binary, command)
 
 

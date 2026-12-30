@@ -2310,6 +2310,17 @@ if(BUILD_TESTING)
     target_link_libraries(oreslang-native-string-array-codec-test PRIVATE Threads::Threads)
     add_test(NAME native_string_array_codec COMMAND oreslang-native-string-array-codec-test)
     set_tests_properties(native_string_array_codec PROPERTIES TIMEOUT 20)
+    # Actual generic CLI runtime ABI control; no application behavior is hosted here.
+    find_package(SQLite3 QUIET)
+    find_program(ATTO_SOURCE_CLI_CLANG NAMES clang)
+    find_program(ATTO_SOURCE_CLI_CLANGXX NAMES clang++)
+    if(UNIX AND SQLite3_FOUND AND Python3_Interpreter_FOUND AND ATTO_SOURCE_CLI_CLANG AND ATTO_SOURCE_CLI_CLANGXX)
+        add_test(NAME native_source_cli_root_abi
+            COMMAND ${CMAKE_COMMAND} -E env "CLANG=${ATTO_SOURCE_CLI_CLANG}"
+                "CXX=${ATTO_SOURCE_CLI_CLANGXX}" "PYTHON=${Python3_EXECUTABLE}"
+                bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test-native-source-cli-root.sh")
+        set_tests_properties(native_source_cli_root_abi PROPERTIES TIMEOUT 60)
+    endif()
     find_program(ORES_CARGO_EXECUTABLE NAMES cargo REQUIRED)
     set(ORES_RUST_TEST_HARNESS_MANIFEST
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/rust-harness/Cargo.toml")

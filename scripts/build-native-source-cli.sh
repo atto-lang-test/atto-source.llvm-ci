@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Link a compiled generic source-root graph against the VM-owned CLI runtime.
+set -euo pipefail
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+if [[ $# != 2 ]]; then printf 'usage: %s GUEST_OBJECT OUTPUT_DIRECTORY\n' "$0" >&2; exit 2; fi
+object="$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")"
+[[ -f "$object" ]]
+mkdir -p "$2"
+output="$(cd "$2" && pwd -P)"
+clang="${CLANG:-clang}"
+cxx="${CXX:-clang++}"
+flags=(-O2 -g)
+if [[ "${SANITIZE:-0}" == 1 ]]; then flags=(-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined); fi
+runtime=()
+for name in NativeActorScheduler ActorOwnedI64Heap NativeOresVM NativeActorFuture SourceActorBootstrap \
+    NativeExecutionContextStore NativeContinuationStore NativeAwaitTraceBridge NativeLogicalTrace \
+    NativeActorLogicalFramesV1 NativeStringRegion SourceActorStringIngress NativeRecordRegion NativeIntArrayRegion NativeProcessValues NativeStringArrayCodec; do
+    "$clang" "${flags[@]}" -std=c11 -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.c" -o "$output/$name.o"
+    runtime+=("$output/$name.o")
+done
+"$cxx" "${flags[@]}" -std=c++17 -Wall -Wextra -Wpedantic -Werror -pthread -I "$root/src/main/cpp" \
+    "$root/src/main/cpp/oreslang/runtime/NativeSourceRootV1.cpp" "$object" "${runtime[@]}" -lsqlite3 -o "$output/native-cli"
+python3 - "$root" "$output" "$object" "$clang" "$cxx" "${SANITIZE:-0}" <<'PY_RECEIPT'
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+root, output, guest = map(Path, sys.argv[1:4])
+def git(*args):
+    return subprocess.check_output(['git', '-C', str(root), *args], text=True).strip()
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+files = sorted((root / 'src/main/cpp/oreslang/runtime').glob('*')) + [root / 'scripts/build-native-source-cli.sh']
+loader = ['otool', '-L'] if sys.platform == 'darwin' else ['ldd']
+receipt = {
+    'runtime_commit': git('rev-parse', 'HEAD'),
+    'runtime_tree': git('rev-parse', 'HEAD^{tree}'),
+    'runtime_dirty': bool(git('status', '--porcelain')),
+    'runtime_files_sha256': {str(p.relative_to(root)): sha(p) for p in files if p.is_file()},
+    'compiled_source_object': str(guest),
+    'compiled_source_object_sha256': sha(guest),
+    'binary_sha256': sha(output / 'native-cli'),
+    'clang': subprocess.check_output([sys.argv[4], '--version'], text=True).splitlines()[0],
+    'cxx': subprocess.check_output([sys.argv[5], '--version'], text=True).splitlines()[0],
+    'sanitized': sys.argv[6] == '1',
+    'dynamic_dependencies': subprocess.check_output(loader + [str(output / 'native-cli')], text=True).splitlines(),
+}
+(output / 'build-receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')
+PY_RECEIPT
+printf '%s\n' "$output/native-cli"
