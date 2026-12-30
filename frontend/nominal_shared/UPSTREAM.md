@@ -1,8 +1,8 @@
 # Source frontend provenance
 
 Source repository: `atto-lang/atto-source.cranelift` (authorized local Git checkout).
-Pinned source commit: `9fbe66b6a15f7d46dc1d9083decea6c2a675920e`.
-Pinned source tree: `d02a2ac25cf3ab3824278b910716f63fc0f1ea9e`.
+Pinned source commit: `c2970facb4bb3cece22f3c8db94fc2800a66258f`.
+Pinned source tree: `4ba2c34414e54aadaccc52c45c563d293e9e6706`.
 
 This source-only crate carries the checked nominal AST, type and ownership graph,
 HTTP capability declarations, and validated source package graph resolver.
@@ -18,7 +18,7 @@ byte-for-byte at the pinned revision.
 
 | Upstream path | Git blob |
 | --- | --- |
-| `src/frontend/nominal.rs` | `0b8f3b13e080c2dfd6115c8b687d6b5748aa1825` |
+| `src/frontend/nominal.rs` | `a06ab9149e793a714a2eb518ce771ed8d51a041f` |
 | `src/frontend/nominal_http.rs` | `e157965b47477f9dcd76a29e02445d6bfccf07d4` |
 | `src/frontend/nominal_nio.rs` | `ca7f0fac71c3ddc9318b079e11536dd4a342bb47` |
 | `src/frontend/nominal_cli.rs` | `083e6a247dffed895162b9c343ac13e9bf470636` |
@@ -41,6 +41,6 @@ The JSON text object source matches atto-common-source `fe680e4707acaea61ef9e2a6
 
 Reproducible refresh using an authorized local source checkout:
 
-    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift 9fbe66b6a15f7d46dc1d9083decea6c2a675920e . --alloc-string-source 5848329e3954efc2d05f255d48926325b22fe1a2 --json-text-source fe680e4707acaea61ef9e2a6c487c55782dda3b1
+    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift c2970facb4bb3cece22f3c8db94fc2800a66258f . --alloc-string-source 5848329e3954efc2d05f255d48926325b22fe1a2 --json-text-source fe680e4707acaea61ef9e2a6c487c55782dda3b1
 
 Use the standalone Cargo manifest for graph and linker tests. This check does not assert that a backend emitted or executed native code.

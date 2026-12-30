@@ -1554,7 +1554,13 @@ impl Parser {
         Ok((read, write))
     }
     fn unit(mut self, module: bool, allow_library: bool) -> Result<RawUnit, String> {
-        let namespace = if self.eat("namespace") {
+        let namespace_header = if self.eat("use") {
+            self.need("namespace")?;
+            true
+        } else {
+            self.eat("namespace")
+        };
+        let namespace = if namespace_header {
             let value = self.path()?.join(".");
             self.need(";")?;
             Some(value)
@@ -6043,6 +6049,24 @@ mod library_checks {
       }
     end"#;
 
+    #[test]
+    fn explicit_use_namespace_retains_the_file_namespace() {
+        let canonical = "use namespace nats.core; pub fnc main(): int { return 0; }";
+        let alternate = "namespace nats.core; pub fnc main(): int { return 0; }";
+        for source in [canonical, alternate] {
+            let unit = Parser::new(source).unwrap().unit(false, false).unwrap();
+            assert_eq!(unit.namespace.as_deref(), Some("nats.core"));
+            assert!(check(source, &[]).is_ok());
+        }
+        assert!(check("use module nats; pub fnc main(): int { return 0; }", &[]).is_err());
+        assert!(
+            check(
+                "use namespace nats; namespace other; pub fnc main(): int { return 0; }",
+                &[]
+            )
+            .is_err()
+        );
+    }
     #[test]
     fn check_library_validates_actor_without_fabricating_entry() {
         assert!(check(ACTOR, &[]).is_ok());
