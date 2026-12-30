@@ -122,7 +122,8 @@
       "source": "stdlib/core/num.atto",
       "output": "stdlib/core/num.atto",
       "source_sha256": "7ba35ae26b60358530250eeee73a21b5be9613b169bfd1c9eaf35bc69ca51b8f",
-      "output_sha256": "7ba35ae26b60358530250eeee73a21b5be9613b169bfd1c9eaf35bc69ca51b8f"
+      "variant_reason": "Temporary LLVM syntax variant: native set arrows accept only intrinsic int/bool literals (E_OWNERSHIP); preserve legacy arithmetic rebinding until general scalar arrow lowering is supported. atto-common-source#327",
+      "output_sha256": "17dfd928bd2e346c854694988262855929f44c305d06fe9a83542d2ce6d4c08b"
     },
     {
       "source": "stdlib/core/option.atto",
