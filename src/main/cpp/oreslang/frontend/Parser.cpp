@@ -13422,9 +13422,12 @@ private:
         if (token_.text != "set") return false;
         Lexer probe = lexer_;
         if (probe.next().kind != Kind::Identifier) return false;
-        const auto first = probe.next();
-        const auto second = probe.next();
-        return binding_arrow_pair(first, second);
+        auto first = probe.next();
+        if (first.text == ".") {
+            if (probe.next().kind != Kind::Identifier) return false;
+            first = probe.next();
+        }
+        return binding_arrow_pair(first, probe.next());
     }
     void require_binding_arrow() {
         if (!binding_arrow_pair(token_, peek_next()))
@@ -13465,9 +13468,17 @@ private:
     Statement scalar_transfer_set() {
         Statement statement;
         statement.offset = token_.offset;
-        statement.kind = Statement::Kind::ScalarWrite;
         require("set");
-        statement.receiver = identifier();
+        auto target = primary();
+        if (target->kind == Expression::Kind::Variable) {
+            statement.kind = Statement::Kind::ScalarWrite;
+            statement.receiver = target->name;
+        } else if (target->kind == Expression::Kind::Field && target->left &&
+                target->left->kind == Expression::Kind::Variable) {
+            statement.kind = Statement::Kind::FieldWrite;
+            statement.receiver = target->left->name;
+            statement.field = target->name;
+        } else fail("native set-arrow requires a checked scalar slot or direct field");
         require_binding_arrow();
         statement.expression = expression();
         require(";");

@@ -26,6 +26,7 @@ def main():
     p.add_argument('--java-command',nargs='+')
     a=p.parse_args()
     positives=[
+        ('canonical-field-set-arrow', {'main.atto': 'define class Flag as pub let int count=2; end pub fnc main():int{val Flag f=new Flag();set f.count <- f.count+40;return f.count;}'}),
         ('private-field-read', {'main.ores':COUNTER+'pub fnc main():int{let Counter c=new Counter();return c.read()+2;}'}),
         ('mutable-receiver', {'main.ores':COUNTER+'pub fnc main():int{let mut Counter c=new Counter();c.add(2);return c.read();}'}),
         ('private-self-call', {'main.ores':'''define class ValueCell as let int value=42;
@@ -162,6 +163,7 @@ pub fnc main():int{let ValueCell v=new ValueCell(42);return v.read();}
             'main.atto': (implicit_self / (case + '.atto')).read_text()
         }))
     negatives=[
+        ('canonical-private-field-set-arrow', 'define class Flag as let int count=2;end pub fnc main():int{val Flag f=new Flag();set f.count <- 42;return 0;}',{},'private class field'),
         ('public-constructor-private-class', 'define class ValueCell as let int value=42;pub constructor(){return;}end pub fnc main():int{return 0;}',{},'public constructor requires a public class'),
         ('field-method-collision', 'define class ValueCell as let int read=42;pub read():int{return 42;}end pub fnc main():int{return 0;}',{},'field/method name collision'),
         ('split-arrow-not-an-operator', 'define class ValueCell as let int value=42;pub read() - > int{return self.value;}end pub fnc main():int{return 0;}',{},"expected '->'"),
