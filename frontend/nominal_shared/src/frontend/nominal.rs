@@ -1117,7 +1117,9 @@ impl Parser {
                 }
                 let target = self.expr(0, 0)?;
                 self.need("over")?;
-                if self.peek() == "on" {
+                // Channel receipts and typed mail both have an `on` introducer.
+                // Only the type pattern narrows a borrowed message payload.
+                if self.peek() == "on" && !self.tokens.get(self.at + 1).is_some_and(|v| v == "is") {
                     let mut arms = Vec::new();
                     while !self.eat("end") {
                         self.need("on")?;
@@ -1152,9 +1154,13 @@ impl Parser {
                 }
                 let mut arms = Vec::new();
                 while !self.eat("end") {
+                    let explicit = self.eat("on");
                     self.need("is")?;
                     let ty = self.ty(0)?;
                     self.need("as")?;
+                    if explicit {
+                        self.need("val")?;
+                    }
                     let name = self.name()?;
                     self.need("->")?;
                     self.need("{")?;
@@ -1163,7 +1169,7 @@ impl Parser {
                     self.eat(",");
                     arms.push((ty, name, body));
                 }
-                self.need(";")?;
+                self.eat(";");
                 Stmt::ActorMatch(target, arms)
             } else if self.eat("try") {
                 self.need("{")?;
@@ -7357,6 +7363,57 @@ mod library_checks {
             assert!(check(&source(body), &[]).is_err(), "{body}");
         }
     }
+    #[test]
+    fn union_mail_type_patterns_borrow_the_narrowed_request() {
+        let source = r#"define class Ping implements UnaryRequest<int> as
+  pub val int n;
+end
+define class Probe implements UnaryRequest<bool> as
+  pub val bool enabled;
+end
+define serial actor Reader receives Ping | Probe sends int | bool as
+  state { let int count = 0; }
+  init() using state.write {}
+  receive(ActorMail<Ping | Probe> mail): void using state.read {
+    do match mail.value over
+      on is Ping as val request -> { mail.respond_with(request.n).unwrap(); }
+      on is Probe as val request -> { mail.respond_with(request.enabled).unwrap(); }
+    end
+  }
+end
+pub susp fnc main() -> int {
+  val reader = await spawn Reader();
+  val first = await reader.request(new Ping(42));
+  val second = await reader.request(new Probe(true));
+  stop! reader;
+  await reader.get_done();
+  if !second.unwrap() do return 1; fi
+  return first.unwrap();
+}"#;
+        assert!(check(source, &[]).is_ok(), "{:?}", check(source, &[]));
+        let direct = source.replace("on is ", "is ").replace("as val ", "as ");
+        assert!(check(&direct, &[]).is_ok());
+        for (old, new, diagnostic) in [
+            ("as val request", "as request", "expected val"),
+            ("as val request", "as let request", "expected val"),
+            ("on is Ping", "on is Probe", "duplicate actor message arm"),
+            (
+                "respond_with(request.n)",
+                "respond_with(false)",
+                "type mismatch",
+            ),
+            (
+                "mail.respond_with(request.n)",
+                "val stolen = take! request; mail.respond_with(stolen.n)",
+                "take requires an owner",
+            ),
+        ] {
+            let invalid = source.replacen(old, new, 1);
+            let failure = check(&invalid, &[]).err().expect("invalid actor match");
+            assert!(failure.contains(diagnostic), "{invalid}: {failure}");
+        }
+    }
+
     #[test]
     fn immediate_channel_write_is_an_exhaustive_affine_outcome() {
         let source = |payload: &str, action: &str| {
