@@ -1199,8 +1199,8 @@ public:
           language_version_(language_version),
           verified_namespace_metadata_only_(verified_namespace_metadata_only),
           experimental_pointer_int_aot_(experimental_pointer_int_aot),
-          relative_import_unit_(relative_import_unit), legacy_source_(legacy_source),
-          package_export_unit_(package_export_unit) {
+          relative_import_unit_(relative_import_unit), package_export_unit_(package_export_unit),
+          legacy_source_(legacy_source) {
         if (language_version_ < 0 || language_version_ > 2)
             throw std::runtime_error("E_LANGUAGE_VERSION: expected 1 or 2");
         if (!experimental_pointer_int_aot_) reject_unlowered_with_update();
