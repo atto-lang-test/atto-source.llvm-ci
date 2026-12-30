@@ -285,7 +285,7 @@ impl Lower<'_, '_> {
         let valid = self
             .builder
             .ins()
-            .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, status, 0);
+            .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, status, 1);
         guard(self.builder, valid, self.fail);
         let present = self.builder.create_block();
         let absent = self.builder.create_block();
