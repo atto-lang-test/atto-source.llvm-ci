@@ -12737,3 +12737,12 @@ if(BUILD_TESTING)
       "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cpu_gpu_nb_admission.py")
   set_tests_properties(cpu_gpu_nb_diagnostic_refusal_classifier PROPERTIES TIMEOUT 15)
 endif()
+
+if(BUILD_TESTING AND TARGET oreslang-llvmc)
+  add_executable(oreslang-native-ownership-join-test tests/native_ownership_join_test.cpp)
+  target_include_directories(oreslang-native-ownership-join-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+  target_compile_options(oreslang-native-ownership-join-test PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror -UNDEBUG>)
+  add_test(NAME native_ownership_affine_join_complete COMMAND oreslang-native-ownership-join-test)
+  set_tests_properties(native_ownership_affine_join_complete PROPERTIES TIMEOUT 30)
+endif()

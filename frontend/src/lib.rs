@@ -116,6 +116,7 @@ fn compile_observed(source: &str, native_c: bool, isolated: bool, mut observe: i
         }
         return Ok(bytes);
     }
+    parser::Parser::check_named_stage_profile(&toks)?;
     if let Some(pos) = directed_pipe::unlowered_pos(&toks) {
         return Err(Diagnostic::new(pos, "E_UNSUPPORTED_CONTINUOUS_PIPE",
             "typed pipe/rpipe DATA graph is planned but no guest transport or PipeHandle exists"));
