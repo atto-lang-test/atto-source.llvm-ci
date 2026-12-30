@@ -27,7 +27,15 @@ _Static_assert(FIELD_LIMIT <= 32, "writable mask must fit 32 bits");
 _Static_assert(ARENA_LIMIT <= UINT32_MAX, "record offsets must fit 32 bits");
 enum { INITIAL_INDEX = 32, INITIAL_ARENA = 32 * (16 + 2 * 8) };
 
+typedef struct RecordResource {
+    struct RecordResource* next;
+    uint32_t slot;
+    void* context;
+    OresRecordResourceDrop drop;
+} RecordResource;
+
 typedef struct {
+    RecordResource* resources; /* LIFO attachment order, including retired tombstones */
     unsigned char* arena;     /* packed records, 8-byte aligned */
     size_t used, arena_capacity;
     uint32_t* index;          /* slot - 1 -> byte offset in arena */
@@ -226,9 +234,73 @@ int64_t ores_record_get(int64_t handle, int64_t schema, int64_t field) {
     return value;
 }
 
+static RecordResource* find_resource(Region* owner, uint32_t slot) {
+    for (RecordResource* attached = owner->resources; attached; attached = attached->next)
+        if (attached->slot == slot) return attached;
+    return NULL;
+}
+
+int32_t ores_record_resource_attach(int64_t handle, int64_t schema,
+        void* context, OresRecordResourceDrop drop) {
+    RecordHeader header;
+    size_t at;
+    Region* owner;
+    Region* current = current_region();
+    const uint32_t slot = (uint32_t)(uint64_t)handle;
+    if (!context || !drop || !lookup(handle, schema, &header, &at, &owner) ||
+            current != owner || find_resource(owner, slot)) {
+        current->failed = 1;
+        return 0;
+    }
+    RecordResource* attachment = allocation_allowed() ? malloc(sizeof *attachment) : NULL;
+    if (!attachment) { current->failed = 1; return 0; }
+    *attachment = (RecordResource){ owner->resources, slot, context, drop };
+    owner->resources = attachment;
+    return 1;
+}
+
+static RecordResource* require_resource(int64_t handle, int64_t schema,
+        OresRecordResourceDrop drop) {
+    RecordHeader header;
+    size_t at;
+    Region* owner;
+    Region* current = current_region();
+    if (drop && lookup(handle, schema, &header, &at, &owner) && owner == current) {
+        RecordResource* resource = find_resource(owner, (uint32_t)(uint64_t)handle);
+        if (resource && resource->context && resource->drop == drop) return resource;
+    }
+    current->failed = 1;
+    return NULL;
+}
+
+void* ores_record_resource_borrow(int64_t handle, int64_t schema, OresRecordResourceDrop drop) {
+    RecordResource* attachment = require_resource(handle, schema, drop);
+    return attachment ? attachment->context : NULL;
+}
+
+int32_t ores_record_resource_drop(int64_t handle, int64_t schema, OresRecordResourceDrop drop) {
+    RecordResource* attachment = require_resource(handle, schema, drop);
+    if (!attachment) return 0;
+    void* context = attachment->context;
+    attachment->context = NULL;
+    // Retire before calling the native destructor. Even a callback failure
+    // cannot leave a second destruction authority behind.
+    attachment->drop(context);
+    return 1;
+}
+
 static int64_t end_region(Region* r) {
     if (!r->active) return 1;
     const int64_t result = r->failed ? 1 : 0;
+    while (r->resources) {
+        RecordResource* attachment = r->resources;
+        r->resources = attachment->next;
+        void* context = attachment->context;
+        attachment->context = NULL;
+        if (context) attachment->drop(context);
+        memset(attachment, 0, sizeof *attachment);
+        free(attachment);
+    }
     volatile unsigned char* bytes = (volatile unsigned char*)r->arena;
     for (size_t i = 0; i < r->arena_capacity; ++i) bytes[i] = 0;
     volatile unsigned char* slots = (volatile unsigned char*)r->index;

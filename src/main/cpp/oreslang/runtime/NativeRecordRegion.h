@@ -24,6 +24,21 @@ int64_t ores_record_get(int64_t handle, int64_t schema, int64_t field);
 int64_t ores_record_check(int64_t handle, int64_t schema);
 /* Validate exact nominal shape before inspecting a tagged sum payload. */
 int64_t ores_record_check_shape(int64_t handle, int64_t schema, int64_t fields);
+/* Compiler/runtime-private affine resource attachment. Only the record's
+ * current owning generation may attach, borrow or retire this authority.
+ * The destructor identity is part of the checked native resource type.
+ * Attachment transfers the context on success; failure preserves caller
+ * ownership. Retirement invokes the destructor exactly once and leaves
+ * a tombstone until the generation ends, preventing reattachment.
+ * A detached holder or scratch cancellation retires every live resource
+ * before scrubbing record storage. Callbacks must not reenter record APIs. */
+typedef void (*OresRecordResourceDrop)(void* context);
+int32_t ores_record_resource_attach(int64_t handle, int64_t schema,
+    void* context, OresRecordResourceDrop drop);
+void* ores_record_resource_borrow(int64_t handle, int64_t schema,
+    OresRecordResourceDrop drop);
+int32_t ores_record_resource_drop(int64_t handle, int64_t schema,
+    OresRecordResourceDrop drop);
 /* Runtime-owned detachable source-root region. The root holder's lifetime
  * is serialized by the scheduler, and it may be attached to at most one
  * carrier. A holder can be created, attached and detached on different
