@@ -2604,7 +2604,7 @@ extern "C" int32_t ores_source_http_root_storage(OresSourceHttpRootContextV1* ct
 extern "C" int32_t ores_source_http_root_set_exit_code(int64_t code) {
     if (!root_server()) return ORES_HTTP_DENIED;
     auto& ctx = *current_source_root;
-    if (ctx.retiring || ctx.exit_code_set || ctx.staged != RootAwait::none) return ORES_HTTP_DENIED;
+    if (ctx.lane_index || ctx.retiring || ctx.exit_code_set || ctx.staged != RootAwait::none) return ORES_HTTP_DENIED;
     // Match the ordinary native process entry's observable POSIX exit status.
     ctx.exit_code = static_cast<int>(static_cast<uint64_t>(code) & UINT64_C(255));
     ctx.exit_code_set = true;
