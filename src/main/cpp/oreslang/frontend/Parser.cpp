@@ -1196,6 +1196,26 @@ public:
 
     // Opt-in closed profile. No imports, arbitrary expressions or escaping
     // borrows. Bodies only read fields/scalars or forward to earlier checked functions.
+    // Shared by the ordinary callable parser and the closed aggregate
+    // lowerer. A two-token "byval p" or "rebind p" can name a nominal
+    // type. Neither that spelling nor a name-first binding is a modifier.
+    void read_passing_prefix(Parameter& parameter, bool allow_rebind) {
+        auto marker=[&](std::string_view word) {
+            if (token_.kind!=Kind::Identifier || token_.text!=word) return false;
+            auto look=lexer_;
+            if (look.next().kind!=Kind::Identifier) return false;
+            const auto after=look.next();
+            if (after.text=="," || after.text==")") return false;
+            advance();
+            return true;
+        };
+        parameter.rebindable=allow_rebind && marker("rebind");
+        if (marker("byval")) {
+            parameter.passing=Parameter::Passing::Direct;
+            parameter.mode=Parameter::Mode::Borrow;
+        }
+    }
+
     std::string direct_pair_module() {
         auto probe = lexer_;
         auto item = token_;
@@ -1222,7 +1242,8 @@ public:
         };
         struct Signature {
             unsigned prefix;
-            Parameter loan;
+            std::optional<Parameter> loan;
+            std::optional<Parameter> second;
             atto::direct_pair::Plan plan;
         };
         std::unordered_map<std::string,Signature> completed;
@@ -1284,27 +1305,16 @@ public:
             require("(");
             std::unordered_set<std::string> bindings;
             std::unordered_map<std::string,unsigned> scalars;
+            bool scalar_only=false;
             while (accept("u64")) {
                 const auto scalar=name();
                 scalars.emplace(scalar,static_cast<unsigned>(bindings.size()));
                 if (!bindings.insert(scalar).second || bindings.size()>9)
                     fail("E_BYVAL_PREFIX: duplicate or excess scalar");
+                if (token_.text==")") { scalar_only=true; break; }
                 require(",");
             }
             const auto count=static_cast<unsigned>(bindings.size());
-            // A contextual modifier can itself name the pair. In "T p,"
-            // and "T p)" the first token must be the nominal type.
-            auto modifier = [&](std::string_view word) {
-                if (token_.text!=word) return false;
-                if (type==word) {
-                    Lexer look=lexer_;
-                    (void)look.next();
-                    const auto after=look.next();
-                    if (after.text=="," || after.text==")") return false;
-                }
-                return accept(word);
-            };
-            const bool rebindable=modifier("rebind");
             // In this closed profile the declared aggregate has only u64 leaves,
             // no identity or drop glue, no escaping operations and only
             // synchronous reads. AUTO can therefore select the same direct
@@ -1312,9 +1322,7 @@ public:
             auto read_pair_type = [&](bool second_pair) {
                 Parameter formal;
                 formal.mode=Parameter::Mode::Borrow;
-                formal.rebindable=!second_pair && rebindable;
-                formal.passing=modifier("byval") ? Parameter::Passing::Direct :
-                                                 Parameter::Passing::Automatic;
+                read_passing_prefix(formal, !second_pair);
                 if (token_.text=="borrow" && (type!="borrow" || peek_next().text=="!"))
                     read_marker();
                 if (token_.text!=type) {
@@ -1331,13 +1339,16 @@ public:
                 formal.name=name();
                 return formal;
             };
-            const auto first_formal=read_pair_type(false);
-            const auto& root=first_formal.name;
-            if (!bindings.insert(root).second) fail("E_BYVAL_NAME: duplicate parameter");
+            std::optional<Parameter> first_formal;
+            if (!scalar_only) first_formal=read_pair_type(false);
+            const std::string root=first_formal ? first_formal->name : "";
+            if (first_formal && !bindings.insert(root).second) fail("E_BYVAL_NAME: duplicate parameter");
             const bool two_pairs=accept(",");
+            std::optional<Parameter> second_formal;
             std::string replacement;
             if (two_pairs) {
-                replacement=read_pair_type(true).name;
+                second_formal=read_pair_type(true);
+                replacement=second_formal->name;
                 if (!bindings.insert(replacement).second)
                     fail("E_BYVAL_NAME: duplicate replacement parameter");
             }
@@ -1374,11 +1385,11 @@ public:
                 guard=" %change = icmp eq i64 "+lhs+", "+rhs+"\n";
             }
             bool switched=false;
-            if (token_.text=="set" && peek_next().text==root) {
+            if (first_formal && token_.text=="set" && peek_next().text==root) {
                 advance();
                 require(root);
                 if (token_.text==".") fail("E_BYVAL_ACCESS: read-only pair field");
-                if (!first_formal.rebindable) fail("E_BYVAL_FIXED: fixed parameter binding");
+                if (!first_formal->rebindable) fail("E_BYVAL_FIXED: fixed parameter binding");
                 require_binding_arrow();
                 if (token_.text=="borrow" && peek_next().text=="!") read_marker();
                 if (!two_pairs || name()!=replacement)
@@ -1397,13 +1408,60 @@ public:
             const bool active_stack=switched ? plan.second_stack() : plan.stack();
             // Only an initial assignment is admitted. Name the selected SSA
             // inputs directly without modifying the caller's argument slots.
-            const auto signature=conditional ? plan.conditional_formals() :
+            std::string signature;
+            if (scalar_only) {
+                for (unsigned i=0; i<count; ++i) {
+                    if (i) signature+=", ";
+                    signature+="i64 %a"+std::to_string(i);
+                }
+            } else signature=conditional ? plan.conditional_formals() :
                 (two_pairs ? plan.two_pair_formals(switched) : plan.operands(true));
             ir+="define i64 @atto_pair_"+symbol+"("+signature+") {\n";
             if (conditional) ir+=guard+plan.select_pair();
             // Both operands read the same immutable loan. Reuse an ABI
             // conversion but evaluate each call exactly once, left to right.
-            bool converted=false;
+            bool converted[2]={false,false};
+            auto forward_loan=[&](bool second,bool to_stack) -> std::string {
+                // After unconditional rebinding both names designate the same
+                // value. Conditional selection preserves the original right
+                // input, independently of the selected left input.
+                const bool other=second && !switched;
+                const bool from_stack=other ? plan.second_stack() : active_stack;
+                const std::string ptr=other ? (conditional?"%right":"%unused") : "%p";
+                const std::string stem=other ? (conditional?"%r":"%u") : "%";
+                const std::string x=from_stack && other ? "%alt.x" : stem+"x";
+                const std::string y=from_stack && other ? "%alt.y" : stem+"y";
+                const std::string addr=other && !from_stack ? "%alt.p" : ptr;
+                if (from_stack!=to_stack && !converted[other]) {
+                    converted[other]=true;
+                    const std::string slot=other ? "%alt.second" : "%second";
+                    if (to_stack) ir+=" "+addr+" = alloca %Pair, align 8\n";
+                    ir+=" "+slot+" = getelementptr %Pair, ptr "+addr+", i32 0, i32 1\n";
+                    if (to_stack) {
+                        ir+=" store i64 "+x+", ptr "+addr+", align 8\n";
+                        ir+=" store i64 "+y+", ptr "+slot+", align 8\n";
+                    } else {
+                        ir+=" "+x+" = load i64, ptr "+addr+", align 8\n";
+                        ir+=" "+y+" = load i64, ptr "+slot+", align 8\n";
+                    }
+                }
+                return to_stack ? "ptr byval(%Pair) align 8 "+addr : "i64 "+x+", i64 "+y;
+            };
+            auto projection=[&](const std::string& suffix) -> std::string {
+                if (token_.text==";") fail("E_BYVAL_ESCAPE: expected field, cannot return incoming pair");
+                require(".");
+                auto field=name();
+                while (accept(".")) field+="."+name();
+                const auto member=std::find(paths.begin(),paths.end(),field);
+                if (member==paths.end()) fail("E_BYVAL_FIELD: unknown member");
+                if (active_stack) {
+                    ir+=" %addr"+suffix+" = getelementptr %Pair, ptr %p, i32 0, i32 ";
+                    ir+=std::to_string(member-paths.begin());
+                    ir+="\n %value"+suffix+" = load i64, ptr %addr"+suffix+", align 8\n";
+                    return "%value"+suffix;
+                }
+                return member==paths.begin()?"%x":"%y";
+            };
             auto operand=[&](const std::string& suffix) -> std::string {
                 const auto source=name();
                 if (accept("(")) {
@@ -1413,8 +1471,21 @@ public:
                     if (callee==completed.end() || bindings.count(source))
                         fail("E_BYVAL_CALLEE: expected earlier unshadowed definition");
                     const auto& contract=callee->second;
-                    if (contract.loan.mode!=Parameter::Mode::Borrow ||
-                        contract.loan.class_name!=first_formal.class_name)
+                    if (!contract.loan) {
+                        std::string args;
+                        for (unsigned i=0; i<contract.prefix; ++i) {
+                            if (i) { require(","); args+=", "; }
+                            if (first_formal && token_.text==root && peek_next().text==".") {
+                                advance();
+                                args+="i64 "+projection(suffix+".arg"+std::to_string(i));
+                            } else args+="i64 "+scalar_operand();
+                        }
+                        require(")");
+                        ir+=" %result"+suffix+" = call i64 @atto_pair_"+source+"("+args+")\n";
+                        return "%result"+suffix;
+                    }
+                    if (!first_formal || contract.loan->mode!=Parameter::Mode::Borrow ||
+                        contract.loan->class_name!=first_formal->class_name)
                         fail("E_BYVAL_ORIGIN: incompatible read loan");
                     const auto& target=contract.plan;
                     std::string args;
@@ -1426,35 +1497,24 @@ public:
                     if (token_.text!=root || token_.kind!=Kind::Identifier)
                         fail("E_BYVAL_ORIGIN: expected incoming read loan");
                     advance();
-                    require(")");
-                    // Only a change of placement requires materializing or
-                    // decomposing the pair. Stack-to-stack uses LLVM's byval copy.
-                    if (target.stack()!=active_stack && !converted) {
-                        converted=true;
-                        if (target.stack()) ir+=" %p = alloca %Pair, align 8\n";
-                        ir+=" %second = getelementptr %Pair, ptr %p, i32 0, i32 1\n";
-                        if (target.stack())
-                            ir+=" store i64 %x, ptr %p, align 8\n store i64 %y, ptr %second, align 8\n";
-                        else
-                            ir+=" %x = load i64, ptr %p, align 8\n %y = load i64, ptr %second, align 8\n";
+                    args+=forward_loan(false,target.stack());
+                    if (contract.second) {
+                        require(",");
+                        if (contract.second->mode!=Parameter::Mode::Borrow ||
+                            contract.second->class_name!=first_formal->class_name)
+                            fail("E_BYVAL_ORIGIN: incompatible second read loan");
+                        if (token_.text=="borrow" && peek_next().text=="!") read_marker();
+                        const bool other=two_pairs && token_.text==replacement;
+                        if (token_.kind!=Kind::Identifier || (!other && token_.text!=root))
+                            fail("E_BYVAL_ORIGIN: expected live read loan for second argument");
+                        advance();
+                        args+=", "+forward_loan(other,target.second_stack());
                     }
-                    args+=target.stack()?"ptr byval(%Pair) align 8 %p":"i64 %x, i64 %y";
+                    require(")");
                     ir+=" %result"+suffix+" = call i64 @atto_pair_"+source+"("+args+")\n";
                     return "%result"+suffix;
                 } else if (source==root) {
-                    if (token_.text==";") fail("E_BYVAL_ESCAPE: expected field, cannot return incoming pair");
-                    require(".");
-                    auto field=name();
-                    while (accept(".")) field+="."+name();
-                    const auto member=std::find(paths.begin(),paths.end(),field);
-                    if (member==paths.end()) fail("E_BYVAL_FIELD: unknown member");
-                    if (active_stack) {
-                        ir+=" %addr"+suffix+" = getelementptr %Pair, ptr %p, i32 0, i32 ";
-                        ir+=std::to_string(member-paths.begin());
-                        ir+="\n %value"+suffix+" = load i64, ptr %addr"+suffix+", align 8\n";
-                        return "%value"+suffix;
-                    }
-                    return member==paths.begin()?"%x":"%y";
+                    return projection(suffix);
                 } else {
                     const auto scalar=scalars.find(source);
                     if (scalar==scalars.end() || (token_.text!=";" && token_.text!="+" && token_.text!="*"))
@@ -1496,8 +1556,7 @@ public:
             }
             ir+=" ret i64 "+result+"\n";
             require(";"); require("}");
-            // The current call grammar accepts one final aggregate only.
-            if (!two_pairs) completed.emplace(symbol,Signature{count,first_formal,plan});
+            completed.emplace(symbol,Signature{count,first_formal,second_formal,plan});
             ir+="}\n";
         } while (token_.kind!=Kind::End);
         if (checked_sum)
@@ -5964,6 +6023,12 @@ private:
                         name_first = true;
                     }
                 }
+                if (!name_first && (token_.text=="byval" ||
+                        (token_.text=="rebind" && peek_next().text=="byval"))) {
+                    read_passing_prefix(parameter,true);
+                    if (parameter.rebindable && parameter.passing!=Parameter::Passing::Direct)
+                        fail("E_BYVAL_MODE: unsupported rebind prefix");
+                }
                 if (token_.text == "borrow") {
                     const auto marker_offset = token_.offset + token_.text.size();
                     advance();
@@ -6006,6 +6071,10 @@ private:
                 if (!name_first && alias_extension && token_.text == "self")
                     fail("EXTENSION_SELF_SHADOW: explicit extension parameter cannot be named self");
                 if (!name_first) parameter.name = identifier();
+                // The ordinary scalar/class ABI has no independently verified
+                // aggregate layout. Never erase a direct boundary into it.
+                if (parameter.passing==Parameter::Passing::Direct)
+                    fail("E_BYVAL_LAYOUT: direct formal requires a verified struct layout");
                 if (alias_extension && parameter.name == "self")
                     fail("EXTENSION_SELF_SHADOW: explicit extension parameter cannot be named self");
                 if (token_.text == "?")

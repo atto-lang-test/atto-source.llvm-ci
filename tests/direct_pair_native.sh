@@ -536,3 +536,82 @@ C
     done
 done
 echo 'PASS 3-8 word aggregates: 60 native results at O0/O2'
+
+# Mixed scalar helpers, two live read loans and post-call reuse.
+src=$(dirname "$0")/direct_pair_loans.atto
+"$compiler" "$src" > "$tmp/loans.ll"
+equivalent "$src" "$tmp/loans.ll"
+negative 's/pick(1, p, p)/pick(1, p, mut p)/' E_BYVAL_ORIGIN
+negative 's/pick(1, p, p)/pick(1, p, take! p)/' E_BYVAL_ORIGIN
+negative 's/pick(1, p, p)/pick(1, p, share! p)/' E_BYVAL_ORIGIN
+negative 's/pick(1, p, p)/pick(1, p, ghost)/' E_BYVAL_ORIGIN
+negative 's/square(p.x)/square(p)/' E_BYVAL_SCALAR
+negative 's/add(p.x, p.y)/add(p.x, p.z)/' E_BYVAL_FIELD
+echo 'fnc bad(byval int n): int { return n; }' > "$tmp/no-layout.atto"
+ordinary_reject --check "$tmp/no-layout.atto"
+grep -q E_BYVAL_LAYOUT "$tmp/rejected.err" || { cat "$tmp/rejected.err" >&2; exit 1; }
+cat > "$tmp/loans.c" <<'C'
+#include <stdint.h>
+typedef uint64_t U;
+typedef struct { U x,y; } Point;
+extern U atto_pair_relay(U,Point,Point);
+extern U atto_pair_alias_read(Point);
+int main(void) {
+    Point p={3,4}, q={17,23};
+    return atto_pair_relay(1,p,q)!=49 || atto_pair_relay(0,p,q)!=16 ||
+           atto_pair_alias_read(p)!=11;
+}
+C
+for opt in 0 2; do
+    "$llc" -O"$opt" "$tmp/loans.ll" -filetype=obj -relocation-model=pic -o "$tmp/loans.o"
+    "${CC:-cc}" -O"$opt" -fno-lto "$tmp/loans.c" "$tmp/loans.o" -o "$tmp/loans"
+    "$tmp/loans"
+done
+
+# Each caller placement (registers, split across arguments, stack) forwards
+# to each callee placement. Both operands must survive independent conversion.
+cat > "$tmp/routes.atto" <<'ATTO'
+define struct Point as u64 x; u64 y; end
+ATTO
+cat > "$tmp/routes.c" <<'C'
+#include <stdint.h>
+typedef uint64_t U;
+typedef struct { U x,y; } Point;
+int main(void) {
+    Point p={3,0x8000000000000011ULL}, q={4,0x7000000000000022ULL};
+C
+for n in 1 3 5; do
+    prefix=''
+    if [ "$n" -ge 3 ]; then prefix='u64 a, u64 b, '; fi
+    if [ "$n" -eq 5 ]; then prefix="${prefix}u64 c, u64 d, "; fi
+    echo "fnc choose$n(${prefix}u64 flag, rebind byval Point p, Point q): u64 {
+        if flag eq 1 do set p <- q; fi
+        return p.y;
+    }" >> "$tmp/routes.atto"
+done
+for n in 1 3 5; do
+    prefix='' types='' values=''
+    if [ "$n" -ge 3 ]; then prefix='u64 a, u64 b, '; types='U,U,'; values='2,3,'; fi
+    if [ "$n" -eq 5 ]; then prefix="${prefix}u64 c, u64 d, "; types='U,U,U,U,'; values='2,3,4,5,'; fi
+    for dest in 1 3 5; do
+        args=''
+        if [ "$dest" = 3 ]; then args='8,9,'; fi
+        if [ "$dest" = 5 ]; then args='6,7,8,9,'; fi
+        fn=route_${n}_$dest
+        echo "fnc $fn(${prefix}u64 flag, byval Point p, Point q): u64 {
+            return choose$dest(${args}flag,p,q);
+        }" >> "$tmp/routes.atto"
+        echo "extern U atto_pair_$fn(${types}U,Point,Point);
+          if (atto_pair_$fn(${values}1,p,q)!=q.y ||
+              atto_pair_$fn(${values}4294967297ULL,p,q)!=p.y) return $n;" >> "$tmp/routes.c"
+    done
+done
+echo 'return 0; }' >> "$tmp/routes.c"
+"$compiler" "$tmp/routes.atto" > "$tmp/routes.ll"
+equivalent "$tmp/routes.atto" "$tmp/routes.ll"
+for opt in 0 2; do
+    "$llc" -O"$opt" "$tmp/routes.ll" -filetype=obj -relocation-model=pic -o "$tmp/routes.o"
+    "${CC:-cc}" -O"$opt" -fno-lto "$tmp/routes.c" "$tmp/routes.o" -o "$tmp/routes"
+    "$tmp/routes"
+done
+echo 'PASS two-loan calls: 42 native checks, 7 rejects, 4 complete IR comparisons'
