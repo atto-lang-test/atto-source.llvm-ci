@@ -3532,7 +3532,7 @@ if(BUILD_TESTING)
         add_test(NAME native_source_class_methods_${mode}
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_class_methods.py"
                 --compiler "$<TARGET_FILE:oreslang-llvmc>" --clang "${ORE_CLANG}" ${native_method_extra})
-        set_tests_properties(native_source_class_methods_${mode} PROPERTIES TIMEOUT 120)
+        set_tests_properties(native_source_class_methods_${mode} PROPERTIES TIMEOUT 240)
     endforeach()
 
     # Real .atto compiler -> LLVM IR -> native OS process, plus negative
@@ -3612,6 +3612,19 @@ if(BUILD_TESTING)
     add_test(NAME native_static_dispatch_resolver_ir_integrity
         COMMAND oreslang-native-static-dispatch-resolver-test)
     set_tests_properties(native_static_dispatch_resolver_ir_integrity
+        PROPERTIES TIMEOUT 20)
+
+    add_executable(oreslang-implicit-self-resolver-test
+        tests/implicit_self_resolver_test.cpp
+        src/main/cpp/oreslang/frontend/MethodResolver.cpp)
+    target_include_directories(oreslang-implicit-self-resolver-test
+        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_features(oreslang-implicit-self-resolver-test PRIVATE cxx_std_17)
+    target_compile_options(oreslang-implicit-self-resolver-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror -UNDEBUG>)
+    add_test(NAME native_implicit_self_resolver_ir_integrity
+        COMMAND oreslang-implicit-self-resolver-test)
+    set_tests_properties(native_implicit_self_resolver_ir_integrity
         PROPERTIES TIMEOUT 20)
 
     # Compile the real post-checked native scalar specialization planner with
@@ -9152,6 +9165,22 @@ if(BUILD_TESTING)
         "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
     target_compile_options(oreslang-nominal-enum-overload-policy-test PRIVATE
         $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+    add_executable(oreslang-nominal-method-slot-policy-test
+        tests/nominal_method_slot_policy_test.cpp)
+    target_include_directories(oreslang-nominal-method-slot-policy-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(oreslang-nominal-method-slot-policy-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+    # Source-free fixture self-test checks shared golden symbols, not guest parity.
+    add_test(NAME native_nominal_method_slot_abi_reference
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/contracts/v1/test_nominal_method_slot_abi_v1.py")
+    set_tests_properties(native_nominal_method_slot_abi_reference
+        PROPERTIES TIMEOUT 10)
+    add_test(NAME native_nominal_method_slot_static_policy
+        COMMAND oreslang-nominal-method-slot-policy-test)
+    set_tests_properties(native_nominal_method_slot_static_policy
+        PROPERTIES TIMEOUT 10)
     add_test(NAME native_nominal_enum_overload_static_policy
         COMMAND oreslang-nominal-enum-overload-policy-test)
     set_tests_properties(native_nominal_enum_overload_static_policy

@@ -1193,6 +1193,26 @@ public:
 
     // Opt-in closed profile. No imports, arbitrary expressions or escaping
     // borrows. Bodies only read fields/scalars or forward to earlier checked functions.
+    // Shared by the ordinary callable parser and the closed aggregate
+    // lowerer. A two-token "byval p" or "rebind p" can name a nominal
+    // type. Neither that spelling nor a name-first binding is a modifier.
+    void read_passing_prefix(Parameter& parameter, bool allow_rebind) {
+        auto marker=[&](std::string_view word) {
+            if (token_.kind!=Kind::Identifier || token_.text!=word) return false;
+            auto look=lexer_;
+            if (look.next().kind!=Kind::Identifier) return false;
+            const auto after=look.next();
+            if (after.text=="," || after.text==")") return false;
+            advance();
+            return true;
+        };
+        parameter.rebindable=allow_rebind && marker("rebind");
+        if (marker("byval")) {
+            parameter.passing=Parameter::Passing::Direct;
+            parameter.mode=Parameter::Mode::Borrow;
+        }
+    }
+
     std::string direct_pair_module() {
         auto probe = lexer_;
         auto item = token_;
@@ -1217,51 +1237,90 @@ public:
                     fail("E_BYVAL_BORROW: expected attached borrow! and whitespace");
                 advance();
         };
-        std::unordered_map<std::string,unsigned> completed;
-        require("define"); require("struct");
-        const auto type=name();
-        require("as");
-        require("u64"); const auto first=name(); require(";");
-        require("u64"); const auto second=name(); require(";");
-        if (first==second) fail("E_BYVAL_LAYOUT: duplicate field");
-        require("end");
-        std::unordered_set<std::string> symbols;
-        std::string ir="target triple = \"x86_64-unknown-linux-gnu\"\n%Pair = type { i64, i64 }\n";
+        struct Signature {
+            unsigned prefix;
+            std::optional<Parameter> loan;
+            std::optional<Parameter> second;
+            atto::direct_pair::Plan plan;
+        };
+        std::unordered_map<std::string,Signature> signatures;
+        // Build layouts from earlier complete definitions only. Every leaf
+        // must be a u64, so flattening preserves offsets and alignment.
+        // Count leaves before expansion to bound repeated nested fields.
+        struct Layout {
+            std::vector<std::string> paths;
+            unsigned depth=0;
+        };
+        std::unordered_map<std::string,Layout> layouts;
+        std::string type;
         do {
+            require("define"); require("struct");
+            type=name();
+            if (layouts.count(type) || layouts.size()>=16)
+                fail("E_BYVAL_LAYOUT: duplicate or excess struct");
+            require("as");
+            Layout layout;
+            std::unordered_set<std::string> fields;
+            while (!accept("end")) {
+                const bool leaf=accept("u64");
+                const Layout* nested=nullptr;
+                if (!leaf) {
+                    const auto found=layouts.find(std::string(token_.text));
+                    if (found==layouts.end())
+                        fail("E_BYVAL_LAYOUT: expected u64 or earlier complete struct");
+                    nested=&found->second;
+                    advance();
+                }
+                const auto field=name();
+                if (!fields.insert(field).second)
+                    fail("E_BYVAL_LAYOUT: duplicate field");
+                require(";");
+                if (layout.paths.size()+(nested ? nested->paths.size() : 1)>8)
+                    fail("E_BYVAL_LAYOUT: more than eight u64 leaves");
+                if (nested) {
+                    if (nested->depth>=4) fail("E_BYVAL_LAYOUT: nesting exceeds four levels");
+                    layout.depth=std::max(layout.depth,nested->depth+1);
+                    for (const auto& child:nested->paths)
+                        layout.paths.push_back(field+"."+child);
+                } else layout.paths.push_back(field);
+            }
+            if (layout.paths.empty()) fail("E_BYVAL_LAYOUT: empty aggregate");
+            layouts.emplace(type,std::move(layout));
+        } while (token_.text=="define");
+        const auto& paths=layouts.at(type).paths;
+        if (paths.size()<2) fail("E_BYVAL_LAYOUT: root requires at least two u64 leaves");
+        bool checked_sum=false, checked_product=false;
+        std::unordered_map<std::string,std::unordered_set<std::string>> dependencies;
+        std::string ir="target triple = \"x86_64-unknown-linux-gnu\"\n%Pair = type { i64";
+        for (std::size_t i=1; i<paths.size(); ++i) ir+=", i64";
+        ir+=" }\n";
+        // Parse each header with the same grammar in both passes.
+        auto function = [&](bool collect) {
             require("fnc");
             auto symbol=name();
-            if (!symbols.insert(symbol).second || symbols.size()>32)
+            if (collect && (signatures.count(symbol) || signatures.size()>=32))
                 fail("E_BYVAL_SYMBOL: duplicate or excess export");
             require("(");
             std::unordered_set<std::string> bindings;
             std::unordered_map<std::string,unsigned> scalars;
+            bool scalar_only=false;
             while (accept("u64")) {
                 const auto scalar=name();
                 scalars.emplace(scalar,static_cast<unsigned>(bindings.size()));
                 if (!bindings.insert(scalar).second || bindings.size()>9)
                     fail("E_BYVAL_PREFIX: duplicate or excess scalar");
+                if (token_.text==")") { scalar_only=true; break; }
                 require(",");
             }
             const auto count=static_cast<unsigned>(bindings.size());
-            // A contextual modifier can itself name the pair. In "T p,"
-            // and "T p)" the first token must be the nominal type.
-            auto modifier = [&](std::string_view word) {
-                if (token_.text!=word) return false;
-                if (type==word) {
-                    Lexer look=lexer_;
-                    (void)look.next();
-                    const auto after=look.next();
-                    if (after.text=="," || after.text==")") return false;
-                }
-                return accept(word);
-            };
-            const bool rebindable=modifier("rebind");
-            // In this closed profile the declared pair has two u64 fields,
+            // In this closed profile the declared aggregate has only u64 leaves,
             // no identity or drop glue, no escaping operations and only
             // synchronous reads. AUTO can therefore select the same direct
             // layout as required by byval. Never generalize by size alone.
             auto read_pair_type = [&](bool second_pair) {
-                modifier("byval");
+                Parameter formal;
+                formal.mode=Parameter::Mode::Borrow;
+                read_passing_prefix(formal, !second_pair);
                 if (token_.text=="borrow" && (type!="borrow" || peek_next().text=="!"))
                     read_marker();
                 if (token_.text!=type) {
@@ -1274,19 +1333,38 @@ public:
                                        "E_BYVAL_LAYOUT: expected declared pair");
                 }
                 require(type);
+                formal.class_name=type;
+                formal.name=name();
+                return formal;
             };
-            read_pair_type(false);
-            const auto root=name();
-            if (!bindings.insert(root).second) fail("E_BYVAL_NAME: duplicate parameter");
+            std::optional<Parameter> first_formal;
+            if (!scalar_only) first_formal=read_pair_type(false);
+            const std::string root=first_formal ? first_formal->name : "";
+            if (first_formal && !bindings.insert(root).second) fail("E_BYVAL_NAME: duplicate parameter");
             const bool two_pairs=accept(",");
+            std::optional<Parameter> second_formal;
             std::string replacement;
             if (two_pairs) {
-                read_pair_type(true);
-                replacement=name();
+                second_formal=read_pair_type(true);
+                replacement=second_formal->name;
                 if (!bindings.insert(replacement).second)
                     fail("E_BYVAL_NAME: duplicate replacement parameter");
             }
-            require(")"); require(":"); require("u64"); require("{");
+            require(")");
+            if (!accept(":")) require("->"); // canonical formatter output
+            require("u64"); require("{");
+            if (collect) {
+                const auto plan=atto::direct_pair::Plan::classify(atto::direct_pair::Target::sysv64,count,static_cast<unsigned>(paths.size()));
+                signatures.emplace(symbol,Signature{count,first_formal,second_formal,plan});
+                while (token_.kind!=Kind::End && token_.text!="}") {
+                    if (token_.text=="{") fail("E_BYVAL_BODY: nested block");
+                    advance();
+                }
+                require("}");
+                return;
+            }
+            const auto& plan=signatures.at(symbol).plan;
+            auto& calls=dependencies[symbol];
             auto scalar_operand = [&]() -> std::string {
                 if (token_.kind==Kind::Integer) {
                     const auto literal=token_.text;
@@ -1317,11 +1395,11 @@ public:
                 guard=" %change = icmp eq i64 "+lhs+", "+rhs+"\n";
             }
             bool switched=false;
-            if (token_.text=="set" && peek_next().text==root) {
+            if (first_formal && token_.text=="set" && peek_next().text==root) {
                 advance();
                 require(root);
                 if (token_.text==".") fail("E_BYVAL_ACCESS: read-only pair field");
-                if (!rebindable) fail("E_BYVAL_FIXED: fixed parameter binding");
+                if (!first_formal->rebindable) fail("E_BYVAL_FIXED: fixed parameter binding");
                 require_binding_arrow();
                 if (token_.text=="borrow" && peek_next().text=="!") read_marker();
                 if (!two_pairs || name()!=replacement)
@@ -1333,68 +1411,187 @@ public:
             }
             if (conditional) require("fi");
             if (!accept("return")) fail("E_BYVAL_ACCESS: expected a read-only return");
-            const auto plan=atto::direct_pair::Plan::classify(atto::direct_pair::Target::sysv64,count);
             // A second integer pair fits only if four GPRs remained before
             // the first pair. A failed pair allocation cannot split or free
             // enough registers for the next pair. Both loans remain live.
             const bool active_stack=switched ? plan.second_stack() : plan.stack();
             // Only an initial assignment is admitted. Name the selected SSA
             // inputs directly without modifying the caller's argument slots.
-            const auto signature=conditional ? plan.conditional_formals() :
+            std::string signature;
+            if (scalar_only) {
+                for (unsigned i=0; i<count; ++i) {
+                    if (i) signature+=", ";
+                    signature+="i64 %a"+std::to_string(i);
+                }
+            } else signature=conditional ? plan.conditional_formals() :
                 (two_pairs ? plan.two_pair_formals(switched) : plan.operands(true));
             ir+="define i64 @atto_pair_"+symbol+"("+signature+") {\n";
             if (conditional) ir+=guard+plan.select_pair();
-            const auto source=name();
-            if (accept("(")) {
-                // Only completed definitions are callable. Every edge preserves
-                // the read loan and returns a scalar, so there is no escape.
-                const auto callee=completed.find(source);
-                if (callee==completed.end() || bindings.count(source))
-                    fail("E_BYVAL_CALLEE: expected earlier unshadowed definition");
-                const auto target=atto::direct_pair::Plan::classify(
-                    atto::direct_pair::Target::sysv64,callee->second);
-                std::string args;
-                for (unsigned i=0; i<callee->second; ++i) {
-                    args+="i64 "+scalar_operand()+", ";
-                    require(",");
+            // Both operands read the same immutable loan. Reuse an ABI
+            // conversion but evaluate each call exactly once, left to right.
+            bool converted[2]={false,false};
+            auto forward_loan=[&](bool second,bool to_stack) -> std::string {
+                // After unconditional rebinding both names designate the same
+                // value. Conditional selection preserves the original right
+                // input, independently of the selected left input.
+                const bool other=second && !switched;
+                const bool from_stack=other ? plan.second_stack() : active_stack;
+                const std::string ptr=other ? (conditional?"%right":"%unused") : "%p";
+                const std::string stem=other ? (conditional?"%r":"%u") : "%";
+                const std::string x=from_stack && other ? "%alt.x" : stem+"x";
+                const std::string y=from_stack && other ? "%alt.y" : stem+"y";
+                const std::string addr=other && !from_stack ? "%alt.p" : ptr;
+                if (from_stack!=to_stack && !converted[other]) {
+                    converted[other]=true;
+                    const std::string slot=other ? "%alt.second" : "%second";
+                    if (to_stack) ir+=" "+addr+" = alloca %Pair, align 8\n";
+                    ir+=" "+slot+" = getelementptr %Pair, ptr "+addr+", i32 0, i32 1\n";
+                    if (to_stack) {
+                        ir+=" store i64 "+x+", ptr "+addr+", align 8\n";
+                        ir+=" store i64 "+y+", ptr "+slot+", align 8\n";
+                    } else {
+                        ir+=" "+x+" = load i64, ptr "+addr+", align 8\n";
+                        ir+=" "+y+" = load i64, ptr "+slot+", align 8\n";
+                    }
                 }
-                if (token_.text=="borrow" && peek_next().text=="!") read_marker();
-                if (token_.text!=root || token_.kind!=Kind::Identifier)
-                    fail("E_BYVAL_ORIGIN: expected incoming read loan");
-                advance();
-                require(")");
-                // Only a change of placement requires materializing or
-                // decomposing the pair. Stack-to-stack uses LLVM's byval copy.
-                if (target.stack()!=active_stack) {
-                    if (target.stack()) ir+=" %p = alloca %Pair, align 8\n";
-                    ir+=" %second = getelementptr %Pair, ptr %p, i32 0, i32 1\n";
-                    if (target.stack())
-                        ir+=" store i64 %x, ptr %p, align 8\n store i64 %y, ptr %second, align 8\n";
-                    else
-                        ir+=" %x = load i64, ptr %p, align 8\n %y = load i64, ptr %second, align 8\n";
-                }
-                args+=target.stack()?"ptr byval(%Pair) align 8 %p":"i64 %x, i64 %y";
-                ir+=" %result = call i64 @atto_pair_"+source+"("+args+")\n ret i64 %result\n";
-            } else if (source==root) {
+                return to_stack ? "ptr byval(%Pair) align 8 "+addr : "i64 "+x+", i64 "+y;
+            };
+            auto projection=[&](const std::string& suffix) -> std::string {
+                if (token_.text==";") fail("E_BYVAL_ESCAPE: expected field, cannot return incoming pair");
                 require(".");
-                const auto field=name();
-                if (field!=first && field!=second) fail("E_BYVAL_FIELD: unknown member");
+                auto field=name();
+                while (accept(".")) field+="."+name();
+                const auto member=std::find(paths.begin(),paths.end(),field);
+                if (member==paths.end()) fail("E_BYVAL_FIELD: unknown member");
                 if (active_stack) {
-                    ir+=" %addr = getelementptr %Pair, ptr %p, i32 0, i32 ";
-                    ir+=field==first?"0":"1";
-                    ir+="\n %value = load i64, ptr %addr, align 8\n ret i64 %value\n";
-                } else ir+=field==first?" ret i64 %x\n":" ret i64 %y\n";
-            } else {
-                const auto scalar=scalars.find(source);
-                if (scalar==scalars.end() || token_.text!=";")
-                    fail("E_BYVAL_ORIGIN: wrong root");
-                ir+=" ret i64 %a"+std::to_string(scalar->second)+"\n";
+                    ir+=" %addr"+suffix+" = getelementptr %Pair, ptr %p, i32 0, i32 ";
+                    ir+=std::to_string(member-paths.begin());
+                    ir+="\n %value"+suffix+" = load i64, ptr %addr"+suffix+", align 8\n";
+                    return "%value"+suffix;
+                }
+                return member==paths.begin()?"%x":"%y";
+            };
+            auto operand=[&](const std::string& suffix) -> std::string {
+                const auto source=name();
+                if (accept("(")) {
+                    // Resolve against all declarations. Every edge preserves
+                    // the read loan and returns a scalar, so there is no escape.
+                    const auto callee=signatures.find(source);
+                    if (callee==signatures.end() || bindings.count(source))
+                        fail("E_BYVAL_CALLEE: expected unshadowed definition");
+                    calls.insert(source);
+                    const auto& contract=callee->second;
+                    if (!contract.loan) {
+                        std::string args;
+                        for (unsigned i=0; i<contract.prefix; ++i) {
+                            if (i) { require(","); args+=", "; }
+                            if (first_formal && token_.text==root && peek_next().text==".") {
+                                advance();
+                                args+="i64 "+projection(suffix+".arg"+std::to_string(i));
+                            } else args+="i64 "+scalar_operand();
+                        }
+                        require(")");
+                        ir+=" %result"+suffix+" = call i64 @atto_pair_"+source+"("+args+")\n";
+                        return "%result"+suffix;
+                    }
+                    if (!first_formal || contract.loan->mode!=Parameter::Mode::Borrow ||
+                        contract.loan->class_name!=first_formal->class_name)
+                        fail("E_BYVAL_ORIGIN: incompatible read loan");
+                    const auto& target=contract.plan;
+                    std::string args;
+                    for (unsigned i=0; i<contract.prefix; ++i) {
+                        args+="i64 "+scalar_operand()+", ";
+                        require(",");
+                    }
+                    if (token_.text=="borrow" && peek_next().text=="!") read_marker();
+                    if (token_.text!=root || token_.kind!=Kind::Identifier)
+                        fail("E_BYVAL_ORIGIN: expected incoming read loan");
+                    advance();
+                    args+=forward_loan(false,target.stack());
+                    if (contract.second) {
+                        require(",");
+                        if (contract.second->mode!=Parameter::Mode::Borrow ||
+                            contract.second->class_name!=first_formal->class_name)
+                            fail("E_BYVAL_ORIGIN: incompatible second read loan");
+                        if (token_.text=="borrow" && peek_next().text=="!") read_marker();
+                        const bool other=two_pairs && token_.text==replacement;
+                        if (token_.kind!=Kind::Identifier || (!other && token_.text!=root))
+                            fail("E_BYVAL_ORIGIN: expected live read loan for second argument");
+                        advance();
+                        args+=", "+forward_loan(other,target.second_stack());
+                    }
+                    require(")");
+                    ir+=" %result"+suffix+" = call i64 @atto_pair_"+source+"("+args+")\n";
+                    return "%result"+suffix;
+                } else if (source==root) {
+                    return projection(suffix);
+                } else {
+                    const auto scalar=scalars.find(source);
+                    if (scalar==scalars.end() || (token_.text!=";" && token_.text!="+" && token_.text!="*"))
+                        fail("E_BYVAL_ORIGIN: wrong root");
+                    return "%a"+std::to_string(scalar->second);
+                }
+            };
+            // Emit a separate continuation for each checked operation.
+            // No later operand executes on an overflow path.
+            unsigned serial=0, operation=0;
+            auto read_operand=[&]() {
+                const auto index=serial++;
+                return operand(index==0 ? std::string{} : "."+std::to_string(index));
+            };
+            auto arithmetic=[&](bool multiply,const std::string& lhs,const std::string& rhs) {
+                if (multiply) checked_product=true;
+                else checked_sum=true;
+                const auto id=std::to_string(++operation);
+                const std::string op=multiply?"umul":"uadd";
+                ir+=" %arith"+id+" = call { i64, i1 } @llvm."+op+".with.overflow.i64(i64 "+lhs+", i64 "+rhs+")\n";
+                ir+=" %overflow"+id+" = extractvalue { i64, i1 } %arith"+id+", 1\n";
+                ir+=" br i1 %overflow"+id+", label %trap"+id+", label %ok"+id+"\n";
+                ir+="trap"+id+":\n call void @llvm.trap()\n unreachable\nok"+id+":\n";
+                ir+=" %total"+id+" = extractvalue { i64, i1 } %arith"+id+", 0\n";
+                return "%total"+id;
+            };
+            auto product=[&]() {
+                auto value=read_operand();
+                while (accept("*")) {
+                    const auto rhs=read_operand();
+                    value=arithmetic(true,value,rhs);
+                }
+                return value;
+            };
+            auto result=product();
+            while (accept("+")) {
+                const auto rhs=product();
+                result=arithmetic(false,result,rhs);
             }
+            ir+=" ret i64 "+result+"\n";
             require(";"); require("}");
-            // The current call grammar accepts one final aggregate only.
-            if (!two_pairs) completed.emplace(symbol,count);
             ir+="}\n";
-        } while (token_.kind!=Kind::End);
+        };
+        const auto start_lexer=lexer_;
+        const auto start_token=token_;
+        const auto start_end=last_token_end_;
+        do { function(true); } while (token_.kind!=Kind::End);
+        lexer_=start_lexer;
+        token_=start_token;
+        last_token_end_=start_end;
+        do { function(false); } while (token_.kind!=Kind::End);
+
+        // Check even unused exports before releasing any IR. At most 32 passes.
+        std::unordered_set<std::string> resolved;
+        while (resolved.size()<signatures.size()) {
+            const auto before=resolved.size();
+            for (const auto& [caller,targets]:dependencies)
+                if (std::all_of(targets.begin(),targets.end(),
+                                [&](const auto& target){ return resolved.count(target)!=0; }))
+                    resolved.insert(caller);
+            if (resolved.size()==before) fail("E_BYVAL_CALLEE: recursive call cycle");
+        }
+        if (checked_sum)
+            ir+="declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64, i64)\n";
+        if (checked_product)
+            ir+="declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)\n";
+        if (checked_product || checked_sum) ir+="declare void @llvm.trap()\n";
         return ir;
     }
 
@@ -2786,6 +2983,16 @@ public:
                             "duplicate native generator name/arity '" + generator.name +
                             "' at byte " + std::to_string(generator.offset));
                 program.generators.push_back(std::move(generator));
+                continue;
+            }
+            if (token_.kind == Kind::Identifier && accept("impl")) {
+                const auto owner = identifier();
+                require("as");
+                do {
+                    const bool visible = accept("pub");
+                    require("mtd");
+                    parse_owned_method(program, visible, owner, false);
+                } while (!accept("end"));
                 continue;
             }
             // A receiver-first mtd is a declaration, not a standalone function.
@@ -4948,6 +5155,11 @@ private:
             require("self");
         }
         require(")");
+        parse_owned_method(program, exported, owner, mutable_receiver);
+    }
+
+    void parse_owned_method(Program& program, bool exported, const std::string& owner,
+                            bool mutable_receiver) {
         auto found = std::find_if(program.classes.begin(), program.classes.end(),
             [&](const ClassDecl& cls) { return cls.name == owner; });
         if (found == program.classes.end()) {
@@ -5834,6 +6046,12 @@ private:
                         name_first = true;
                     }
                 }
+                if (!name_first && (token_.text=="byval" ||
+                        (token_.text=="rebind" && peek_next().text=="byval"))) {
+                    read_passing_prefix(parameter,true);
+                    if (parameter.rebindable && parameter.passing!=Parameter::Passing::Direct)
+                        fail("E_BYVAL_MODE: unsupported rebind prefix");
+                }
                 if (token_.text == "borrow") {
                     const auto marker_offset = token_.offset + token_.text.size();
                     advance();
@@ -5876,6 +6094,10 @@ private:
                 if (!name_first && alias_extension && token_.text == "self")
                     fail("EXTENSION_SELF_SHADOW: explicit extension parameter cannot be named self");
                 if (!name_first) parameter.name = identifier();
+                // The ordinary scalar/class ABI has no independently verified
+                // aggregate layout. Never erase a direct boundary into it.
+                if (parameter.passing==Parameter::Passing::Direct)
+                    fail("E_BYVAL_LAYOUT: direct formal requires a verified struct layout");
                 if (alias_extension && parameter.name == "self")
                     fail("EXTENSION_SELF_SHADOW: explicit extension parameter cannot be named self");
                 if (token_.text == "?")
@@ -6581,20 +6803,33 @@ private:
                 advance();
                 binding.name = identifier();
                 require("=");
-                binding.initializer = expression();
-                // Keep the owned split-literal path distinct from statically
-                // inferred scalar values; the checked type environment admits
-                // only supported scalar initializers on the latter path.
-                binding.owner_mutable = true;
-                if (binding.initializer &&
-                        binding.initializer->kind == Expression::Kind::ArrayCall &&
-                        binding.initializer->name == "split_literal" &&
-                        binding.initializer->left &&
-                        binding.initializer->arguments.size() == 1) {
-                    binding.int_array = true;
-                    binding.array_element_type = ScalarType::String;
+                // Preserve the nominal owner for a direct constructor. This
+                // uses the same class slot, validation and cleanup as val C x.
+                if (accept("new")) {
+                    binding.owner_mutable = true;
+                    binding.class_name = type_identifier();
+                    require("(");
+                    if (!accept(")")) {
+                        do binding.constructor_arguments.push_back(expression()); while (accept(","));
+                        require(")");
+                    }
+                    binding.new_class = true;
                 } else {
-                    binding.inferred_scalar = true;
+                    binding.initializer = expression();
+                    // Keep the owned split-literal path distinct from statically
+                    // inferred scalar values; the checked type environment admits
+                    // only supported scalar initializers on the latter path.
+                    binding.owner_mutable = true;
+                    if (binding.initializer &&
+                            binding.initializer->kind == Expression::Kind::ArrayCall &&
+                            binding.initializer->name == "split_literal" &&
+                            binding.initializer->left &&
+                            binding.initializer->arguments.size() == 1) {
+                        binding.int_array = true;
+                        binding.array_element_type = ScalarType::String;
+                    } else {
+                        binding.inferred_scalar = true;
+                    }
                 }
             } else if ((token_.text == "val" || token_.text == "const") &&
                     [&] { Lexer look = lexer_; const auto type = look.next();
@@ -14106,6 +14341,41 @@ Program parse_program(std::string_view source, bool experimental_owned_int,
         experimental_rt_scalar_loop, experimental_pointer_int_aot, language_version);
     resolve_and_validate_program(program);
     return program;
+}
+
+// Select only an explicit, complete type-first formal in a struct-led
+// module. Never interpret a comment, string, parameter name or type named
+// byval as the modifier. This probe grants no permission to emit IR.
+bool has_direct_pair_formal(std::string_view source) {
+    if (source.find("byval")==source.npos) return false;
+    Lexer scan(source);
+    const auto word=[](Token t, std::string_view value) {
+        return t.kind==Kind::Identifier && t.text==value;
+    };
+    if (!word(scan.next(),"define") || !word(scan.next(),"struct")) return false;
+    bool parameters=false;
+    Token previous{};
+    for (;;) {
+        const auto token=scan.next();
+        if (token.kind==Kind::End) return false;
+        if (word(token,"fnc")) parameters=true;
+        if (token.kind==Kind::Symbol && (token.text==")" || token.text=="{")) parameters=false;
+        if (parameters && word(token,"byval") &&
+            ((previous.kind==Kind::Symbol && (previous.text=="(" || previous.text==",")) ||
+             word(previous,"rebind"))) {
+            auto look=scan;
+            auto type=look.next();
+            auto name=look.next();
+            if (word(type,"borrow") && name.kind==Kind::Symbol && name.text=="!") {
+                type=look.next();
+                name=look.next();
+            }
+            const auto end=look.next();
+            if (type.kind==Kind::Identifier && name.kind==Kind::Identifier &&
+                end.kind==Kind::Symbol && (end.text=="," || end.text==")")) return true;
+        }
+        previous=token;
+    }
 }
 
 std::string emit_direct_pair_module(std::string_view source) {
