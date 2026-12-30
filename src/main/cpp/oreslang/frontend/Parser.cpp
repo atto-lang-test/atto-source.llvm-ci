@@ -14556,6 +14556,10 @@ private:
                 case Kind::Field: case Kind::Borrow: case Kind::BorrowMut:
                 case Kind::Copy: case Kind::DeepCopy:
                 case Kind::SumConstruct: case Kind::SumAccess:
+                // Native constructors admit only initialized fields and
+                // restricted pure initialization. Their explicit operands are
+                // visited above; ownership admission checks each transfer.
+                case Kind::RecordConstruct: case Kind::ArrayConstruct:
                 case Kind::Negate: case Kind::Abs: case Kind::LogicalNot: case Kind::Add:
                 case Kind::Subtract: case Kind::Multiply: case Kind::Remainder: case Kind::Modulo:
                 case Kind::BitAnd: case Kind::BitXor: case Kind::BitOr: case Kind::Equal:
@@ -14566,11 +14570,10 @@ private:
                 case Kind::CheckedI32: case Kind::CheckRefinement:
                     continue;
                 case Kind::Take:
-                    // A scalar field move has no object mutation; the ordinary
-                    // ownership join still must reject divergent move state.
-                    if (e.left && e.left->kind == Kind::Field &&
-                        e.left->resolved_class.empty() &&
-                        e.left->resolved_type != ScalarType::String) continue;
+                    // A checked place transfer does not mutate its value.
+                    // The ordinary ownership join enforces consistent moves.
+                    if (e.left && (e.left->kind == Kind::Variable ||
+                                   e.left->kind == Kind::Field)) continue;
                     reject();
                     break;
                 case Kind::ArrayCall:
@@ -14600,18 +14603,23 @@ private:
                 !fn.actor_task_await_name.empty() || !fn.ready_await_actor.empty() ||
                 !fn.done_await_actor.empty() || !fn.ready_future_name.empty() ||
                 !fn.actor_sends.empty() || !fn.actor_stops.empty() || !fn.actor_actions.empty() ||
-                !fn.actor_field_writes.empty() || fn.caught_throw_value || !fn.caught_throw_defers.empty() ||
-                !fn.return_class.empty()) reject();
+                !fn.actor_field_writes.empty() || fn.caught_throw_value ||
+                !fn.caught_throw_defers.empty()) reject();
             auto add = [&](const std::unique_ptr<Expression>& expression) {
                 if (expression) pending.push_back(expression.get());
             };
-            // A val owns scalar storage that can be loaned, but that fact
-            // does not establish mutation. Its initializer must pass this
-            // same proof, and explicit mutable bindings remain excluded.
+            // Immutable owner initialization and transfer are allowed; the
+            // initializer and each constructor argument must pass this same
+            // proof. No subsequent field, array or local write is admitted.
             auto immutable_local = [&](const LocalBinding& local) {
-                if (!local.initializer || local.heap_owned || local.native_box_i64 || local.int_array ||
-                    !local.class_name.empty() || local.assignable ||
+                if (local.heap_owned || local.native_box_i64 || local.assignable ||
                     !local.task_await_name.empty() || !local.future_await_name.empty()) reject();
+                if (local.new_class) {
+                    for (const auto& argument : local.constructor_arguments) add(argument);
+                    return;
+                }
+                if (local.move_class) return;
+                if (!local.initializer && !local.int_array) reject();
                 add(local.initializer);
             };
             for (const auto& local : fn.locals) immutable_local(local);
@@ -15030,28 +15038,7 @@ private:
                 if (when_true != when_false)
                     throw std::runtime_error("ternary arms require a common scalar type at byte " +
                         std::to_string(expr.offset));
-                // Owning class branches have a separate destination-passing
-                // ABI and affine join proof. Their allocation and move
-                // operations are not scalar value-arm effects.
-                const auto nominal_arm = [&](auto&& self, const Expression& arm) -> bool {
-                    if (arm.kind == Expression::Kind::RecordConstruct) return true;
-                    if (arm.kind == Expression::Kind::Conditional)
-                        return self(self, *arm.when_true) && self(self, *arm.when_false);
-                    if (arm.kind != Expression::Kind::Call) return false;
-                    const auto family = functions.find(arm.name);
-                    if (family == functions.end()) return false;
-                    const auto slot = family->second.find(arm.arguments.size());
-                    return slot != family->second.end() && slot->second.target &&
-                           !slot->second.target->return_class.empty();
-                };
-                if (nominal_arm(nominal_arm, *expr.when_true) &&
-                        nominal_arm(nominal_arm, *expr.when_false)) {
-                    if (expr.condition) check_conditional_effects(*expr.condition, functions);
-                    else {
-                        check_conditional_effects(*expr.condition_lhs, functions);
-                        check_conditional_effects(*expr.condition_rhs, functions);
-                    }
-                } else check_conditional_effects(expr, functions);
+                check_conditional_effects(expr, functions);
                 return when_true;
             }
         }

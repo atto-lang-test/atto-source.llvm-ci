@@ -129,6 +129,28 @@ fnc inner(): int {
 }
 pub fnc main(): int { return true ? 42 : inner(); }
 """, "E_IF_EFFECT"),
+    "reject-dead-mutating-nominal-factory": ("""
+define class Shelf as
+  pub let mut Array<int> values = new Array<int>();
+end
+fnc fill(): Shelf {
+  val Shelf owner = new Shelf();
+  owner.values.add(42);
+  return owner;
+}
+pub fnc main(): int {
+  val Shelf owner = true ? new Shelf() : fill();
+  return owner.values.size;
+}
+""", "E_IF_EFFECT"),
+    "reject-dead-nominal-constructor-argument-effect": ("""
+define class Value as pub val int code; end
+fnc noisy(): int { stdio.print("wrong"); return 42; }
+pub fnc main(): int {
+  val Value owner = true ? new Value(42) : new Value(noisy());
+  return owner.code;
+}
+""", "E_IF_EFFECT"),
     "reject-empty-arm": ("pub fnc main(): int { return true ? {} : 7; }", "E_VALUE_ARM"),
     "reject-bare-record-arm": ("pub fnc main(): int { return true ? {status: 42} : 7; }", "E_VALUE_ARM"),
     "reject-implicit-tail-arm": ("pub fnc main(): int { return false ? 7 : {42}; }", "E_VALUE_ARM"),
