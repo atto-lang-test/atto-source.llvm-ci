@@ -24,3 +24,9 @@ The profile provides a hosted root and one invocation per child. It does
 not test parallel receives, general async lowering, recovery, cross-node
 routing or concurrent shutdown. Serial and ordinary fixtures have the same
 single-consumer scheduling in this runtime.
+
+The linked program reads `ATTO_WORKERS_MAX_CHILDREN` at startup. The default
+is eight children. A single ASCII digit from 1 through 8 sets a smaller or
+equal limit. Invalid values produce `E_SPAWN_POLICY`. If the entire chain
+cannot fit, the root exits with status 1 and `E_SPAWN_QUOTA` before starting
+any child. This cap applies to one closed group and counts children only.
