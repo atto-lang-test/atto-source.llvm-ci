@@ -13,6 +13,7 @@ typedef struct {
     uint64_t token;
     uint64_t parent_token; // zero for an independently owned lexical place
     uint64_t parent_index;
+    uint64_t parent_ordinal; // original typed constructor leaf order
     uint64_t direct_children;
 } IntArraySlot;
 
@@ -135,7 +136,7 @@ static void validate_region_accounting(const OresNativeIntArrayRegion* region) {
         const IntArraySlot* slot = &region->arrays[i];
         if (slot->token == 0) {
             if (slot->values || slot->capacity || slot->length ||
-                    slot->parent_token || slot->parent_index || slot->direct_children)
+                    slot->parent_token || slot->parent_index || slot->parent_ordinal || slot->direct_children)
                 fail_closed(); /* No abandoned allocation or ownership edge. */
             continue;
         }
@@ -143,7 +144,8 @@ static void validate_region_accounting(const OresNativeIntArrayRegion* region) {
                 slot->length > slot->capacity ||
                 (slot->values == NULL) != (slot->capacity == 0))
             fail_closed();
-        if (!slot->parent_token && slot->parent_index) fail_closed();
+        if (!slot->parent_token && (slot->parent_index || slot->parent_ordinal))
+            fail_closed();
         const IntArraySlot* cursor = slot;
         for (size_t hops = 0; cursor->parent_token; ++hops) {
             if (hops == MAX_ARRAY_SLOTS) fail_closed(); /* cyclic ownership */
@@ -160,6 +162,16 @@ static void validate_region_accounting(const OresNativeIntArrayRegion* region) {
         if (slot->parent_token) {
             const IntArraySlot* parent = find_slot(region, slot->parent_token);
             if (!parent || !parent->direct_children) fail_closed();
+            uint64_t siblings = 0;
+            for (size_t j = 0; j < MAX_ARRAY_SLOTS; ++j) {
+                const IntArraySlot* other = &region->arrays[j];
+                if (other->parent_token != slot->parent_token ||
+                        other->parent_index != slot->parent_index) continue;
+                if (other != slot && other->parent_ordinal == slot->parent_ordinal)
+                    fail_closed();
+                ++siblings;
+            }
+            if (slot->parent_ordinal >= siblings) fail_closed();
         }
         ++live;
         /* capacity is at most 65536, so the bounded sum cannot overflow. */
@@ -357,11 +369,54 @@ OresNativeIntArrayStatus oreslang_int_array_try_add_owned(
     for (uint64_t i = 0; i < child_count; ++i) {
         children[i]->parent_token = parent_handle;
         children[i]->parent_index = index;
+        children[i]->parent_ordinal = i;
         *child_places[i] = 0;
     }
     parent->direct_children += child_count;
     validate_region_accounting(region);
     return ORES_NATIVE_ARRAY_OK;
+}
+
+int oreslang_int_array_try_pop_owned(OresNativeIntArrayRegion* region,
+        OresNativeIntArrayHandle parent_handle, uint64_t expected_children,
+        int64_t* element_out, OresNativeIntArrayHandle children_out[]) {
+    if (!region || !element_out || expected_children > MAX_ARRAY_SLOTS ||
+            (expected_children && !children_out)) fail_closed();
+    validate_region_accounting(region);
+    IntArraySlot* parent = require_slot(region, parent_handle);
+    for (uint64_t i = 0; i < expected_children; ++i)
+        if (children_out[i] || (void*)&children_out[i] == (void*)element_out)
+            fail_closed();
+    if (!parent->length) return 0;
+    const uint64_t index = parent->length - 1;
+    IntArraySlot* children[MAX_ARRAY_SLOTS] = {0};
+    uint64_t found = 0;
+    if (parent->direct_children) {
+        for (size_t i = 0; i < MAX_ARRAY_SLOTS; ++i) {
+            IntArraySlot* child = &region->arrays[i];
+            if (child->parent_token != parent_handle || child->parent_index != index)
+                continue;
+            if (child->parent_ordinal >= expected_children ||
+                    children[child->parent_ordinal]) fail_closed();
+            children[child->parent_ordinal] = child;
+            ++found;
+        }
+    }
+    if (found != expected_children) fail_closed();
+    const int64_t element = parent->values[index];
+    // All outputs and the exact child shape were validated before mutation.
+    for (uint64_t i = 0; i < found; ++i) {
+        children[i]->parent_token = 0;
+        children[i]->parent_index = 0;
+        children[i]->parent_ordinal = 0;
+        children_out[i] = children[i]->token;
+    }
+    parent->direct_children -= found;
+    erase_bytes(&parent->values[index], sizeof(int64_t));
+    --parent->length;
+    *element_out = element;
+    validate_region_accounting(region);
+    return 1;
 }
 
 void oreslang_int_array_add(OresNativeIntArrayRegion* region,
@@ -630,6 +685,36 @@ OresNativeIntArrayStatus oreslang_int_array_try_transfer_many(
     validate_region_accounting(source_region);
     validate_region_accounting(destination_region);
     return ORES_NATIVE_ARRAY_OK;
+}
+
+OresNativeIntArrayStatus oreslang_int_array_try_add_owned_from_region(
+        OresNativeIntArrayRegion* source_region,
+        OresNativeIntArrayRegion* destination_region,
+        OresNativeIntArrayHandle parent, int64_t element,
+        uint64_t child_count, OresNativeIntArrayHandle* const child_places[]) {
+    if (!destination_region || child_count > MAX_ARRAY_SLOTS ||
+            (child_count && (!source_region || !child_places))) fail_closed();
+    if (!child_count || source_region == destination_region)
+        return oreslang_int_array_try_add_owned(destination_region, parent, element,
+            child_count, child_places);
+    (void)require_slot(destination_region, parent);
+    OresNativeIntArrayHandle staged[MAX_ARRAY_SLOTS] = {0};
+    OresNativeIntArrayHandle* staging[MAX_ARRAY_SLOTS];
+    for (uint64_t i = 0; i < child_count; ++i) staging[i] = &staged[i];
+    OresNativeIntArrayStatus status = oreslang_int_array_try_transfer_many(
+        source_region, destination_region, child_count, staging, child_places);
+    if (status != ORES_NATIVE_ARRAY_OK) return status;
+    status = oreslang_int_array_try_add_owned(destination_region, parent, element,
+        child_count, staging);
+    if (status != ORES_NATIVE_ARRAY_OK) {
+        // No owner or capacity changed on failed append. Restoring the
+        // staging forest into its original zeroed places is allocation-free
+        // and fits the exact capacity it released above.
+        if (oreslang_int_array_try_transfer_many(destination_region, source_region,
+                child_count, child_places, staging) != ORES_NATIVE_ARRAY_OK)
+            fail_closed();
+    }
+    return status;
 }
 
 void oreslang_int_array_region_close(OresNativeIntArrayRegion* region) {

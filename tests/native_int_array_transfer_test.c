@@ -166,6 +166,64 @@ static void owned_tree(void) {
     oreslang_int_array_region_close(destination);
 }
 
+static void cross_region_append(void) {
+    OresNativeIntArrayRegion* source = oreslang_int_array_region_open();
+    OresNativeIntArrayRegion* destination = oreslang_int_array_region_open();
+    uint64_t parent = oreslang_int_array_new(destination);
+    uint64_t child = oreslang_int_array_new(source), grandchild = oreslang_int_array_new(source);
+    oreslang_int_array_add(source, grandchild, 42);
+    const uint64_t child_token = child, grandchild_token = grandchild;
+    uint64_t* grandchild_slot[] = {&grandchild};
+    CHECK(oreslang_int_array_try_add_owned(source, child, 7, 1, grandchild_slot) == ORES_NATIVE_ARRAY_OK);
+    CHECK(!grandchild);
+    uint64_t* child_slot[] = {&child};
+    oreslang_int_array_test_fail_after(0);
+    CHECK(oreslang_int_array_try_add_owned_from_region(source, destination, parent, 8, 1, child_slot) ==
+          ORES_NATIVE_ARRAY_NO_MEMORY);
+    oreslang_int_array_test_fail_after(-1);
+    CHECK(child == child_token && oreslang_int_array_length(destination, parent) == 0);
+    CHECK(oreslang_int_array_get(source, child, 0) == 7);
+    CHECK(oreslang_int_array_get(source, grandchild_token, 0) == 42);
+    CHECK(oreslang_int_array_try_add_owned_from_region(source, destination, parent, 8, 1, child_slot) ==
+          ORES_NATIVE_ARRAY_OK);
+    CHECK(!child && oreslang_int_array_get(destination, parent, 0) == 8);
+    oreslang_int_array_region_close(source);
+    CHECK(oreslang_int_array_get(destination, child_token, 0) == 7);
+    CHECK(oreslang_int_array_get(destination, grandchild_token, 0) == 42);
+    oreslang_int_array_drop(destination, parent);
+    oreslang_int_array_region_close(destination);
+}
+
+static void pop_owned(void) {
+    OresNativeIntArrayRegion* region = oreslang_int_array_region_open();
+    uint64_t parent = oreslang_int_array_new(region);
+    uint64_t first = oreslang_int_array_new(region), second = oreslang_int_array_new(region);
+    const uint64_t first_token = first, second_token = second;
+    oreslang_int_array_add(region, first, 19);
+    oreslang_int_array_add(region, second, 23);
+    uint64_t* slots[] = {&second, &first}; // attachment order differs from table order
+    int64_t element = -1;
+    uint64_t children[] = {0, 0};
+    CHECK(!oreslang_int_array_try_pop_owned(region, parent, 2, &element, children));
+    CHECK(element == -1 && !children[0] && !children[1]);
+    CHECK(oreslang_int_array_try_add_owned(region, parent, 7, 2, slots) == ORES_NATIVE_ARRAY_OK);
+    CHECK(!first && !second);
+    oreslang_int_array_add(region, parent, 99);
+    CHECK(oreslang_int_array_try_pop_owned(region, parent, 0, &element, NULL));
+    CHECK(element == 99 && oreslang_int_array_length(region, parent) == 1);
+    oreslang_int_array_test_fail_after(0); // no allocation on pop
+    CHECK(oreslang_int_array_try_pop_owned(region, parent, 2, &element, children));
+    oreslang_int_array_test_fail_after(-1);
+    CHECK(element == 7 && children[0] == second_token && children[1] == first_token);
+    CHECK(!oreslang_int_array_length(region, parent));
+    oreslang_int_array_drop(region, parent);
+    CHECK(oreslang_int_array_get(region, children[0], 0) == 23);
+    CHECK(oreslang_int_array_get(region, children[1], 0) == 19);
+    oreslang_int_array_drop(region, children[0]);
+    oreslang_int_array_drop(region, children[1]);
+    oreslang_int_array_region_close(region);
+}
+
 static void invalid_tree(unsigned which) {
     OresNativeIntArrayRegion* source = oreslang_int_array_region_open();
     OresNativeIntArrayRegion* destination = oreslang_int_array_region_open();
@@ -187,12 +245,18 @@ static void invalid_tree(unsigned which) {
     if (which == 3) (void)oreslang_int_array_try_add_owned(source, parent, 2, 1, borrowed_slot);
     if (which == 4) oreslang_int_array_set(source, parent, 0, 99); // no orphaned children
     if (which == 5) (void)oreslang_int_array_try_transfer_many(source, destination, 1, out, borrowed_slot);
+    int64_t element = -1;
+    uint64_t child_out = alias;
+    if (which == 6) (void)oreslang_int_array_try_pop_owned(source, parent, 0, &element, NULL);
+    if (which == 7) (void)oreslang_int_array_try_pop_owned(source, parent, 1, &element, &child_out);
     _Exit(0);
 }
 
 int main(void) {
     success(); quota(0); quota(1);
     owned_tree();
+    cross_region_append();
+    pop_owned();
     reuse_slots();
     for (unsigned i = 0; i != 8; ++i) {
         pid_t child = fork(); CHECK(child >= 0);
@@ -200,7 +264,7 @@ int main(void) {
         int status = 0; CHECK(waitpid(child, &status, 0) == child);
         CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
     }
-    for (unsigned i = 0; i != 6; ++i) {
+    for (unsigned i = 0; i != 8; ++i) {
         pid_t child = fork(); CHECK(child >= 0);
         if (!child) invalid_tree(i);
         int status = 0; CHECK(waitpid(child, &status, 0) == child);
