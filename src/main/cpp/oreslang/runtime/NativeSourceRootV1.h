@@ -51,6 +51,12 @@ int32_t ores_source_cli_select_plan_close(int64_t plan);
 int32_t ores_source_cli_read_line(int64_t stream, int64_t pc);
 /* Nonparking ready-only read, preserving any partial UTF-8/line state. */
 int32_t ores_source_cli_try_read_line(int64_t stream, int64_t *ready, OresSourceLineReceiptV1 *out);
+/* Exclusive cold subscription. One outstanding demand credit; pending line
+ * receipt remains the existing source I/O ABI. */
+int32_t ores_source_cli_stream_subscribe(int64_t stream, int64_t max_bytes, int64_t *out);
+int32_t ores_source_cli_stream_request(int64_t lease, int64_t credit, OresSourceErrorV1 *error);
+int32_t ores_source_cli_stream_next(int64_t lease, int64_t pc);
+int32_t ores_source_cli_stream_close(int64_t lease);
 int32_t ores_source_cli_select_line(int64_t plan, int64_t pc);
 /* Static select retains its fairness cursor in compiler-owned source storage. */
 int32_t ores_source_cli_select_once(const int64_t *streams, uint64_t count, int64_t cursor, int64_t pc);

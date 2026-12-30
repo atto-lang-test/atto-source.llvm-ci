@@ -200,7 +200,7 @@ struct LineResult {
     Failure error;
 };
 struct Stream {
-    int64_t owner_task = 0;
+    int64_t owner_task = 0, lease = 0;
     bool stdin_stream = false;
     int process_fd = -1;
     Fd file;
@@ -216,6 +216,11 @@ struct Stream {
     int fd() const {
         return stdin_stream ? process_fd : file.get();
     }
+};
+struct StreamLease {
+    int64_t stream = 0, owner_task = 0;
+    size_t max_bytes = max_line;
+    bool credit = false;
 };
 struct Plan {
     std::vector<int64_t> streams;
@@ -244,6 +249,7 @@ enum class PendingKind { none, read, write, actor_spawn, actor_request, actor_do
 struct Pending {
     PendingKind kind = PendingKind::none;
     int64_t pc = 0, stream = 0, plan = 0, future = 0, owner_task = 0;
+    size_t max_read_bytes = max_line;
     std::vector<int64_t> inline_streams;
     size_t inline_cursor = 0;
     std::optional<LineResult> line;
@@ -397,6 +403,7 @@ struct OresSourceRootContextV1 {
     std::atomic<int64_t> next_handle{1};
     int64_t stdin_handle = 0;
     std::map<int64_t, Stream> streams;
+    std::map<int64_t, StreamLease> stream_leases;
     std::map<int64_t, Plan> plans;
     std::map<int64_t, std::unique_ptr<Database>> connections;
     std::map<int64_t, std::unique_ptr<Statement>> statements;
@@ -1266,8 +1273,11 @@ bool complete_pending(OresSourceRootContextV1 &context, Pending &pending) {
             }
         } else {
             pending.line = poll_line(context.streams.at(pending.stream));
-            if (pending.line)
+            if (pending.line) {
+                if (pending.line->kind == ORES_SOURCE_LINE_VALUE && pending.line->text.size() > pending.max_read_bytes)
+                    pending.line = LineResult{ORES_SOURCE_LINE_ERROR, 0, {}, io_failure(EOVERFLOW, "stream item exceeds subscription bound")};
                 pending.completed = true;
+            }
         }
         return pending.completed;
     }
@@ -1428,6 +1438,13 @@ void task_finish(OresSourceTaskContextV1 &task, bool success, int64_t result) {
         (void)ores_record_region_scratch_end();
         (void)ores_string_region_scratch_end();
         task.scratch = false;
+    }
+    for (auto i = context.stream_leases.begin(); i != context.stream_leases.end();) {
+        if (i->second.owner_task == task.id) {
+            context.streams.at(i->second.stream).lease = 0;
+            i = context.stream_leases.erase(i);
+        } else
+            ++i;
     }
     for (auto i = context.plans.begin(); i != context.plans.end();) {
         if (i->second.owner_task == task.id)
@@ -1649,6 +1666,13 @@ void retire(OresSourceRootContextV1 &context, bool success) {
         (void)ores_record_region_scratch_end();
         (void)ores_string_region_scratch_end();
         context.scratch = false;
+    }
+    for (auto i = context.stream_leases.begin(); i != context.stream_leases.end();) {
+        if (!i->second.owner_task) {
+            context.streams.at(i->second.stream).lease = 0;
+            i = context.stream_leases.erase(i);
+        } else
+            ++i;
     }
     for (auto i = context.plans.begin(); i != context.plans.end();) {
         if (!i->second.owner_task)
@@ -2051,7 +2075,7 @@ extern "C" int32_t ores_source_cli_tail_close(int64_t tail, OresSourceErrorV1 *e
     if (!ctx || !error)
         return ORES_SOURCE_OP_DENIED;
     auto i = ctx->streams.find(tail);
-    if (i == ctx->streams.end() || i->second.owner_task != caller.task || i->second.stdin_stream)
+    if (i == ctx->streams.end() || i->second.owner_task != caller.task || i->second.stdin_stream || i->second.lease)
         return ORES_SOURCE_OP_DENIED;
     for (const auto &plan : ctx->plans)
         if (std::find(plan.second.streams.begin(), plan.second.streams.end(), tail) !=
@@ -2068,7 +2092,7 @@ extern "C" int32_t ores_source_cli_select_plan(const int64_t *streams, uint64_t 
     std::set<int64_t> unique;
     for (uint64_t i = 0; i < count; ++i) {
         auto stream = ctx->streams.find(streams[i]);
-        if (stream == ctx->streams.end() || stream->second.owner_task != caller.task ||
+        if (stream == ctx->streams.end() || stream->second.owner_task != caller.task || stream->second.lease ||
             (!stream->second.stdin_stream && !stream->second.initial_released) ||
             !unique.insert(streams[i]).second)
             return ORES_SOURCE_OP_DENIED;
@@ -2091,7 +2115,7 @@ extern "C" int32_t ores_source_cli_read_line(int64_t stream, int64_t pc) {
     if (!ctx || !owns_stream(caller, stream) || pc <= 0 || caller.pending->kind != PendingKind::none)
         return ORES_SOURCE_AWAIT_DENIED;
     const auto &endpoint = ctx->streams.at(stream);
-    if (!endpoint.stdin_stream && !endpoint.initial_released)
+    if (endpoint.lease || (!endpoint.stdin_stream && !endpoint.initial_released))
         return ORES_SOURCE_AWAIT_DENIED;
     caller.pending->kind = PendingKind::read;
     caller.pending->owner_task = caller.task;
@@ -2120,7 +2144,7 @@ extern "C" int32_t ores_source_cli_select_once(const int64_t *streams, uint64_t 
     std::set<int64_t> unique;
     for (uint64_t i = 0; i < count; ++i) {
         auto stream = ctx->streams.find(streams[i]);
-        if (stream == ctx->streams.end() || stream->second.owner_task != caller.task ||
+        if (stream == ctx->streams.end() || stream->second.owner_task != caller.task || stream->second.lease ||
             (!stream->second.stdin_stream && !stream->second.initial_released) ||
             !unique.insert(streams[i]).second)
             return ORES_SOURCE_AWAIT_DENIED;
@@ -3054,7 +3078,7 @@ extern "C" int32_t ores_source_cli_select_mixed_v2(const OresSourceSelectArmV2 *
         case ORES_SOURCE_SELECT_STREAM:
             if (!owns_stream(caller, arm.capability))
                 return ORES_SOURCE_AWAIT_DENIED;
-            if (!context.streams.at(arm.capability).stdin_stream && !context.streams.at(arm.capability).initial_released)
+            if (context.streams.at(arm.capability).lease || (!context.streams.at(arm.capability).stdin_stream && !context.streams.at(arm.capability).initial_released))
                 return ORES_SOURCE_AWAIT_DENIED;
             break;
         case ORES_SOURCE_SELECT_CHANNEL:
@@ -3135,7 +3159,7 @@ extern "C" int32_t ores_source_cli_try_read_line(int64_t stream, int64_t *ready,
     if (!caller || !ready || !out || caller.pending->kind != PendingKind::none || !owns_stream(caller, stream))
         return ORES_SOURCE_OP_DENIED;
     auto &endpoint = caller.root->streams.at(stream);
-    if (!endpoint.stdin_stream && !endpoint.initial_released)
+    if (endpoint.lease || (!endpoint.stdin_stream && !endpoint.initial_released))
         return ORES_SOURCE_OP_DENIED;
     auto line = poll_line(endpoint);
     if (!line) {
@@ -3223,4 +3247,65 @@ extern "C" int32_t ores_source_cli_task_scope_result(void) {
     stack.pop_back();
     *pending = {};
     return healthy ? ORES_SOURCE_OP_OK : ORES_SOURCE_OP_ERROR;
+}
+extern "C" int32_t ores_source_cli_stream_subscribe(int64_t stream, int64_t max_bytes, int64_t *out) {
+    const auto caller = io_caller();
+    if (!caller || !out || max_bytes <= 0 || static_cast<uint64_t>(max_bytes) > max_line ||
+        caller.pending->kind != PendingKind::none || !owns_stream(caller, stream))
+        return ORES_SOURCE_OP_DENIED;
+    auto &context = *caller.root;
+    auto &endpoint = context.streams.at(stream);
+    if (endpoint.lease || (!endpoint.stdin_stream && !endpoint.initial_released))
+        return ORES_SOURCE_OP_DENIED;
+    for (const auto &[id, plan] : context.plans) {
+        (void)id;
+        if (std::find(plan.streams.begin(), plan.streams.end(), stream) != plan.streams.end())
+            return ORES_SOURCE_OP_DENIED;
+    }
+    const auto id = context.new_handle();
+    context.stream_leases.emplace(id, StreamLease{stream, caller.task, static_cast<size_t>(max_bytes), false});
+    endpoint.lease = id;
+    *out = id;
+    return ORES_SOURCE_OP_OK;
+}
+extern "C" int32_t ores_source_cli_stream_request(int64_t lease, int64_t credit, OresSourceErrorV1 *error) {
+    const auto caller = io_caller();
+    if (!caller || !error || caller.pending->kind != PendingKind::none)
+        return ORES_SOURCE_OP_DENIED;
+    const auto found = caller.root->stream_leases.find(lease);
+    if (found == caller.root->stream_leases.end() || found->second.owner_task != caller.task)
+        return ORES_SOURCE_OP_DENIED;
+    if (credit != 1 || found->second.credit)
+        return failure(io_failure(EOVERFLOW, "stream demand exceeds bounded credit"), error);
+    found->second.credit = true;
+    return ORES_SOURCE_OP_OK;
+}
+extern "C" int32_t ores_source_cli_stream_next(int64_t lease, int64_t pc) {
+    const auto caller = io_caller();
+    if (!caller || pc <= 0 || caller.pending->kind != PendingKind::none)
+        return ORES_SOURCE_AWAIT_DENIED;
+    auto &context = *caller.root;
+    const auto found = context.stream_leases.find(lease);
+    if (found == context.stream_leases.end() || found->second.owner_task != caller.task || !found->second.credit)
+        return ORES_SOURCE_AWAIT_DENIED;
+    auto &pending = *caller.pending;
+    found->second.credit = false;
+    pending.kind = PendingKind::read;
+    pending.stream = found->second.stream;
+    pending.max_read_bytes = found->second.max_bytes;
+    pending.pc = pc;
+    pending.owner_task = caller.task;
+    return complete_pending(context, pending) ? ORES_SOURCE_AWAIT_READY : ORES_SOURCE_AWAIT_PARKED;
+}
+extern "C" int32_t ores_source_cli_stream_close(int64_t lease) {
+    const auto caller = io_caller(true);
+    if (!caller || caller.pending->kind != PendingKind::none)
+        return ORES_SOURCE_OP_DENIED;
+    auto &context = *caller.root;
+    const auto found = context.stream_leases.find(lease);
+    if (found == context.stream_leases.end() || found->second.owner_task != caller.task)
+        return ORES_SOURCE_OP_DENIED;
+    context.streams.at(found->second.stream).lease = 0;
+    context.stream_leases.erase(found);
+    return ORES_SOURCE_OP_OK;
 }
