@@ -1,5 +1,6 @@
-// Native integration slice, NOT a compiler for Spin's module graph.
-// All actor calls go through NativeActorScheduler's bounded in-memory mailbox.
+// Native HTTP host for both a single legacy compiled actor and the complete
+// compiler-emitted source supervisor/actor graph. All turns use the bounded
+// VM-owned actor scheduler, including socket readiness and continuations.
 #include "oreslang/runtime/ActorOwnedI64Heap.h"
 #include "oreslang/runtime/NativeActorScheduler.h"
 #include "oreslang/runtime/NativeOresVM.h"
