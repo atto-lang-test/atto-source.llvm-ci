@@ -29,6 +29,8 @@ impl Provider {
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub enum CliOp {
+    Bytes(BytesOp, u64),
+    Nio(NioOp),
     ArgsCount,
     Arg,
     Stdin,
@@ -63,6 +65,7 @@ pub enum CliOp {
     ActorAwaitDone,
     TaskAwait,
     TaskCancel,
+    TaskDiscard,
     ActorStateGet(usize, i64, bool),
     ActorStateSet(usize, i64),
     ActorScalarStateSet(usize),
@@ -263,7 +266,7 @@ impl Checker<'_> {
             .get(alias)?;
         self.declarations.units[unit].provider
     }
-    fn cli_args(
+    pub(super) fn cli_args(
         &mut self,
         scope: &mut Scope,
         args: &[Expr],

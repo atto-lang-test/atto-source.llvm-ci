@@ -1,8 +1,8 @@
 # Source frontend provenance
 
 Source repository: `atto-lang/atto-source.cranelift` (authorized local Git checkout).
-Pinned source commit: `c1472e167155148e1513a85f6d82dccc0c9c490a`.
-Pinned source tree: `68f326368e2fe6c3b6ac3e039d37faed1895c1c3`.
+Pinned source commit: `398ce939d1e0a253a4490ab514d9986597b1cf7d`.
+Pinned source tree: `8c412889ee86eda816a069437ba6c5c70f275c46`.
 
 This source-only crate carries the checked nominal AST, type and ownership graph,
 HTTP capability declarations, and validated source package graph resolver.
@@ -18,10 +18,11 @@ byte-for-byte at the pinned revision.
 
 | Upstream path | Git blob |
 | --- | --- |
-| `src/frontend/nominal.rs` | `ecebadb515b563abb2a84365fa6755e731b51718` |
-| `src/frontend/nominal_http.rs` | `abd7d8d6efba6c59b6e493cde10fa85fdfe725b4` |
-| `src/frontend/nominal_cli.rs` | `75a3c15cfc6b7adadc21976d7cebc72af0659a7e` |
-| `src/frontend/nominal_actor.rs` | `490d9c21487c6f8046b6717341c1802ec8106588` |
+| `src/frontend/nominal.rs` | `993afdc2f5cbe0d828443892893c9beb439d5c35` |
+| `src/frontend/nominal_http.rs` | `e157965b47477f9dcd76a29e02445d6bfccf07d4` |
+| `src/frontend/nominal_nio.rs` | `ca7f0fac71c3ddc9318b079e11536dd4a342bb47` |
+| `src/frontend/nominal_cli.rs` | `158247ef7b3ee89cab3edcf9ab1f0bb23d062cce` |
+| `src/frontend/nominal_actor.rs` | `9cff4ba35f362258252cbb5e6d99916ceef422d7` |
 | `src/frontend/nominal_stream.rs` | `5c9797649d2435431b9120b1debcd7db1fa79ef6` |
 | `src/frontend.rs` | `17fe052874cd8c4df16638f23efbdff077807cbf` |
 | `src/quoted_source.rs` | `b98689d7cf5e4a7c55c3cb65b7fe98642640bbbe` |
@@ -40,6 +41,6 @@ The JSON text object source matches atto-common-source `fe680e4707acaea61ef9e2a6
 
 Reproducible refresh using an authorized local source checkout:
 
-    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift c1472e167155148e1513a85f6d82dccc0c9c490a . --alloc-string-source 5848329e3954efc2d05f255d48926325b22fe1a2 --json-text-source fe680e4707acaea61ef9e2a6c487c55782dda3b1
+    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift 398ce939d1e0a253a4490ab514d9986597b1cf7d . --alloc-string-source 5848329e3954efc2d05f255d48926325b22fe1a2 --json-text-source fe680e4707acaea61ef9e2a6c487c55782dda3b1
 
 Use the standalone Cargo manifest for graph and linker tests. This check does not assert that a backend emitted or executed native code.

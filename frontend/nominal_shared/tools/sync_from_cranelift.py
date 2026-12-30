@@ -42,6 +42,9 @@ def main():
     write("src/frontend/nominal.rs", nominal.replace("pub(crate)", "pub"))
     http = read("src/frontend/nominal_http.rs")
     write("src/frontend/nominal_http.rs", http.replace("pub(crate)", "pub"))
+    if "mod nio;" in nominal:
+        nio = read("src/frontend/nominal_nio.rs")
+        write("src/frontend/nominal_nio.rs", nio.replace("pub(crate)", "pub"))
     if "mod cli;" in nominal:
         cli = read("src/frontend/nominal_cli.rs")
         write("src/frontend/nominal_cli.rs", cli.replace("pub(crate)", "pub"))
@@ -151,6 +154,8 @@ pub fn check_file(path: &Path) -> Result<(), String> {
         lib = lib.replace("ActorSignature, ActorStateField,", "ERROR_SCHEMA, ActorSignature, ActorStateField,")
     if "pub(crate) use cli::" in nominal:
         lib = lib.replace("ERROR_SCHEMA, ActorSignature,", "ERROR_SCHEMA, IO_ERROR_SCHEMA, DB_ERROR_SCHEMA, SELECT_RESULT_SCHEMA, CliOp, ActorSignature,")
+    if "pub(crate) use nio::" in nominal:
+        lib = lib.replace("HttpOp,", "HttpOp, BytesOp, NioOp, NIO_PAIR_SCHEMA,", 1)
     if "pub(crate) enum LoopScratch" in nominal:
         lib = lib.replace("Instruction, StreamStage,", "Instruction, LoopScratch, StreamStage,") if "Instruction, StreamStage," in lib else lib.replace("Instruction,", "Instruction, LoopScratch,", 1)
     if "pub(crate) struct FlatShape" in nominal:
