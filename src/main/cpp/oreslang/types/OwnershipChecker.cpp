@@ -281,7 +281,25 @@ void check_call(const Expression& expr, Locals& locals, const Functions& functio
             }
             // Identical lifetime, alias, type and moved-state checks for both
             // spellings. The normalized node also drives ordinary LLVM lowering.
-            Loan loan = acquire(argument, parameter.mode, locals);
+            Loan loan;
+            if (argument.left && argument.left->kind == Expression::Kind::ArrayCall &&
+                    argument.left->indexed_projection) {
+                const auto& element = *argument.left;
+                if ((argument.kind != Expression::Kind::Borrow && argument.kind != Expression::Kind::BorrowMut) ||
+                        (parameter.mode == Mode::BorrowMut) != (argument.kind == Expression::Kind::BorrowMut) ||
+                        !element.left || element.arguments.size() != 1 || element.resolved_class.empty())
+                    reject(argument, "array element loan requires a typed nominal projection");
+                check_value(*element.arguments.front(), locals, functions);
+                const bool exclusive = parameter.mode == Mode::BorrowMut;
+                auto& owner = array_owner(*element.left, locals, exclusive);
+                const auto place = native_place(*element.left);
+                if (exclusive) owner.exclusive_loan = true;
+                else ++owner.shared_loans;
+                loan = {place.first, exclusive, false, element.resolved_class, {}};
+                element.array_element_loan = true;
+            } else {
+                loan = acquire(argument, parameter.mode, locals);
+            }
             const auto& source = locals.at(loan.name);
             // A class-field projection supplies a borrowed i64 pointer,
             // not a borrowed class pointer. Only proven direct scalar slots
@@ -340,6 +358,10 @@ void check_value(const Expression& expr, Locals& locals, const Functions& functi
             return;
         }
         case Expression::Kind::Field: {
+            if (expr.array_element_field_read && expr.left && expr.left->indexed_projection) {
+                check_value(*expr.left, locals, functions);
+                return;
+            }
             if (potential_string_length(expr, locals)) {
                 check_value(*expr.left, locals, functions);
                 return; // nominal checker must prove a String receiver
@@ -356,6 +378,7 @@ void check_value(const Expression& expr, Locals& locals, const Functions& functi
                         reject(expr, "ownership violation: use-after-move Array<int> owner");
                     if (expr.name != "size")
                         reject(expr, "ownership violation: only Array<int>.size is readable");
+                    array_owner(*expr.left, locals, false);
                     return;
                 }
             }

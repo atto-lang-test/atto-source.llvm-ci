@@ -20,6 +20,11 @@ TREE = """define class Tree as
 end
 """
 EXPLICIT = NODE.replace("child = new Array<int>();", "child;")
+MUTABLE_NODE = NODE.replace("end", """pub change(mut self)(int value):void {
+        set self.key <- value; self.child.add(value+2); return;
+    }
+    pub read():int {return self.key+self.child.get(0);}
+end""")
 POSITIVE = {
     "cross-region": NODE + TREE + """pub fnc main():int {
         val Tree tree=new Tree();
@@ -34,6 +39,13 @@ POSITIVE = {
         tree.nodes.add(new Node(new Array<int>()));
         tree.append();
         return tree.nodes.size + 40;
+    }""",
+    "indexed-mutable-method-and-field": MUTABLE_NODE + TREE + """pub fnc main():int {
+        val Tree tree=new Tree();
+        tree.nodes.add(new Node()); tree.append();
+        tree.nodes[1].change(20);
+        if tree.nodes[1].key eq 20 do return tree.nodes[1].read(); fi
+        return 1;
     }""",
     "flat-mutable-element": """define class Key as pub let int value=0; end
         pub fnc main():int {
@@ -61,6 +73,13 @@ NEGATIVE = {
         val Array<Node> values=new Array<Node>();
         values.add(new Node()); val Node alias=values.get(0); return 42;
     }""",
+    "conflicting-argument-read": MUTABLE_NODE + TREE + """pub fnc main():int {
+        val Tree tree=new Tree(); tree.append();
+        tree.nodes[0].change(tree.nodes[0].key); return 42;
+    }""",
+    "private-element-field": NODE.replace("pub let int key", "let int key") + TREE + """
+        pub fnc main():int {val Tree tree=new Tree(); tree.append(); return tree.nodes[0].key;}
+    """,
     "self-adoption": """define class Node as pub val Array<Node> children; end
         pub fnc main():int {
           val Array<Node> values=new Array<Node>();

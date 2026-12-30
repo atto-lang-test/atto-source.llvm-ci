@@ -331,12 +331,17 @@ void validate_native_scalar_types(const Program& program) {
                 const Type element = owner.name == "String" ? scalar(ScalarType::String) : owner.name == "int" ? scalar(false)
                     : Type{Kind::Class, nominal_record(owner.name).name};
                 if (element.kind == Kind::Class && owned_result(element.name)) {
-                    if (e.name != "add" || e.arguments.size() != 1 ||
-                            e.arguments.front()->kind != E::RecordConstruct ||
-                            !layouts.at(element.name).subobjects.empty())
-                        fail(e.offset, "owning class array currently requires a fresh flat element append");
-                    e.arguments.front()->owned_array_element = true;
-                    e.owned_array_element = true;
+                    if (e.name == "get" && e.indexed_projection && e.array_element_loan) {
+                        if (e.arguments.size() != 1)
+                            fail(e.offset, "array element loan requires one checked index");
+                    } else {
+                        if (e.name != "add" || e.arguments.size() != 1 ||
+                                e.arguments.front()->kind != E::RecordConstruct ||
+                                !layouts.at(element.name).subobjects.empty())
+                            fail(e.offset, "owning array requires a checked element loan or fresh flat append");
+                        e.arguments.front()->owned_array_element = true;
+                        e.owned_array_element = true;
+                    }
                 }
                 for (std::size_t i = 0; i < e.arguments.size(); ++i) {
                     const bool index = (e.name == "get" ||

@@ -13584,7 +13584,18 @@ private:
     std::unique_ptr<Expression> member_postfix(std::unique_ptr<Expression> expr,
                                                std::size_t offset) {
         // Semantic resolution checks each method against its typed receiver.
-        while (accept(".")) {
+        while (token_.text == "." || token_.text == "[") {
+            if (accept("[")) {
+                auto projection = make_expression(Expression::Kind::ArrayCall, offset);
+                projection->name = "get";
+                projection->indexed_projection = true;
+                projection->left = std::move(expr);
+                projection->arguments.push_back(expression());
+                require("]");
+                expr = std::move(projection);
+                continue;
+            }
+            require(".");
             auto field = make_expression(Expression::Kind::Field, offset);
             field->left = std::move(expr);
             if (native_iterator_projection_ && accept("done"))
@@ -14615,6 +14626,10 @@ private:
                 return found == variables.end() ? ScalarType::I64 : found->second;
             }
             case Expression::Kind::Field: {
+                if (expr.array_element_field_read && expr.left && expr.left->indexed_projection) {
+                    validate_scalar_expression(*expr.left, variables, functions, depth + 1);
+                    return expr.resolved_type;
+                }
                 if (expr.left) {
                     const Expression* root = expr.left.get();
                     while (root->kind == Expression::Kind::Field && root->left)

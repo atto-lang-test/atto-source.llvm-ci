@@ -506,6 +506,19 @@ llvm::Value* lower(const Expression& expr,
             return stored;
         }
         case Expression::Kind::Field:
+            if (expr.array_element_field_read && expr.left && expr.left->indexed_projection) {
+                if (!moves || expr.left->resolved_class.empty())
+                    throw std::runtime_error("native array element field lacks nominal projection authority");
+                const auto& cls = *moves->record_classes->at(expr.left->resolved_class);
+                auto field = std::find_if(cls.fields.begin(), cls.fields.end(),
+                    [&](const ClassField& candidate) { return candidate.name == expr.name; });
+                if (field == cls.fields.end() || field->int_array)
+                    throw std::runtime_error("native array element field projection has no scalar leaf");
+                auto* token = lower(*expr.left, builder, i64, storage, field_storage, functions, moves);
+                return builder.CreateCall(moves->record_get,
+                    {token, llvm::ConstantInt::get(i64, moves->record_schemas->at(cls.name)),
+                     llvm::ConstantInt::get(i64, std::distance(cls.fields.begin(), field))}, "array.element.field");
+            }
             if (expr.string_length_access) {
                 auto runtime = builder.GetInsertBlock()->getModule()->getOrInsertFunction(
                     "ores_string_scalar_length", llvm::FunctionType::get(i64, {i64}, false));
@@ -1156,6 +1169,13 @@ llvm::Value* lower(const Expression& expr,
             std::vector<llvm::Value*> ordered(expr.arguments.size(), nullptr);
             std::vector<const Expression*> ordered_source(expr.arguments.size(), nullptr);
             std::vector<bool> filled(expr.arguments.size(), false);
+            struct ElementWriteback {
+                llvm::Value* token;
+                llvm::Value* slot;
+                llvm::StructType* shape;
+                const ClassDecl* cls;
+            };
+            std::vector<ElementWriteback> element_writebacks;
             std::size_t positional = 0;
             bool named_seen = false;
             for (std::size_t i = 0; i < expr.arguments.size(); ++i) {
@@ -1188,15 +1208,41 @@ llvm::Value* lower(const Expression& expr,
                 filled[target] = true;
                 ordered_source[target] = expr.arguments[i].get();
                 // Emit instructions in source order, not in formal-slot order.
-                ordered[target] = lower(*expr.arguments[i], builder, i64,
-                                        storage, field_storage, functions, moves);
+                const auto& argument = *expr.arguments[i];
+                if (argument.left && argument.left->array_element_loan &&
+                        (argument.kind == Expression::Kind::Borrow || argument.kind == Expression::Kind::BorrowMut)) {
+                    const auto& element = *argument.left;
+                    if (!moves || !element.indexed_projection || element.resolved_class.empty())
+                        throw std::runtime_error("native array element borrow lacks checked nominal authority");
+                    const auto& cls = *moves->record_classes->at(element.resolved_class);
+                    auto* token = lower(element, builder, i64, storage, field_storage, functions, moves);
+                    auto* schema = llvm::ConstantInt::get(i64, moves->record_schemas->at(cls.name));
+                    builder.CreateCall(moves->record_check, {token, schema});
+                    auto* shape = llvm::StructType::get(builder.getContext(), std::vector<llvm::Type*>(cls.fields.size(), i64));
+                    auto* slot = entry_alloca(builder, shape, nullptr, "array.element.loan.storage");
+                    for (std::size_t k = 0; k < cls.fields.size(); ++k) {
+                        auto* field = builder.CreateCall(moves->record_get,
+                            {token, schema, llvm::ConstantInt::get(i64, k)}, "array.element.loan.field");
+                        builder.CreateStore(field, builder.CreateStructGEP(shape, slot, static_cast<unsigned>(k)));
+                    }
+                    if (argument.kind == Expression::Kind::BorrowMut)
+                        element_writebacks.push_back({token, slot, shape, &cls});
+                    ordered[target] = builder.CreatePointerCast(slot, callee->getFunctionType()->getParamType(target));
+                } else {
+                    ordered[target] = lower(argument, builder, i64, storage, field_storage, functions, moves);
+                }
             }
             for (std::size_t parameter : hidden) {
                 const auto& arg = *ordered_source.at(parameter);
-                if (!arg.left || (arg.left->kind != Expression::Kind::Variable && arg.left->kind != Expression::Kind::Field) ||
-                        (arg.kind != Expression::Kind::Borrow && arg.kind != Expression::Kind::BorrowMut))
-                    throw std::runtime_error("collection class argument lacks named borrowed provenance");
-                ordered.push_back(moves->class_array_regions->at(native_place_key(*arg.left)));
+                if (!arg.left || (arg.kind != Expression::Kind::Borrow && arg.kind != Expression::Kind::BorrowMut))
+                    throw std::runtime_error("collection class argument lacks checked borrowed provenance");
+                if (arg.left->array_element_loan) {
+                    ordered.push_back(receiver_array_region(*arg.left->left, moves));
+                } else {
+                    if (arg.left->kind != Expression::Kind::Variable && arg.left->kind != Expression::Kind::Field)
+                        throw std::runtime_error("collection class argument lacks named borrowed provenance");
+                    ordered.push_back(moves->class_array_regions->at(native_place_key(*arg.left)));
+                }
             }
             if (owning) {
                 if (!moves->result_destination || !moves->result_region)
@@ -1206,6 +1252,24 @@ llvm::Value* lower(const Expression& expr,
             }
             auto* call = builder.CreateCall(callee, ordered,
                 callee->getReturnType()->isVoidTy() ? "" : "call");
+            // Exclusive call loans freeze the original array root until the
+            // physical call returns. Publish scalar mutations to its same
+            // checked record identity before releasing the source loan.
+            if (!element_writebacks.empty()) {
+                auto* module = builder.GetInsertBlock()->getModule();
+                auto write_field = module->getOrInsertFunction("ores_record_set",
+                    llvm::FunctionType::get(i64, {i64, i64, i64, i64}, false));
+                for (const auto& loan : element_writebacks) {
+                    auto* schema = llvm::ConstantInt::get(i64, moves->record_schemas->at(loan.cls->name));
+                    for (std::size_t k = 0; k < loan.cls->fields.size(); ++k) {
+                        const auto& field = loan.cls->fields[k];
+                        if (field.final_field || field.int_array) continue;
+                        auto* value = builder.CreateLoad(i64,
+                            builder.CreateStructGEP(loan.shape, loan.slot, static_cast<unsigned>(k)));
+                        builder.CreateCall(write_field, {loan.token, schema, llvm::ConstantInt::get(i64, k), value});
+                    }
+                }
+            }
             if (owning && moves->ordered_owner_status) {
                 if (!moves->resource_failure || !moves->array_failure_status)
                     throw std::runtime_error("ordered factory call lacks caller failure cleanup");

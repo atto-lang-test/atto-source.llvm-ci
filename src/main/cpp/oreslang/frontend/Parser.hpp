@@ -68,6 +68,9 @@ struct Expression {
     bool named_pun = false;
     // Source identity comparison, checked independently of value equality.
     bool identity_comparison = false;
+    bool indexed_projection = false; // source Array[index] syntax
+    mutable bool array_element_field_read = false; // checked scalar projection from element
+    mutable bool array_element_loan = false; // checked call-scoped element projection
     mutable bool owned_array_element = false; // fresh typed owning construction in Array.add
     mutable bool string_length_access = false; // published by nominal type validation
 

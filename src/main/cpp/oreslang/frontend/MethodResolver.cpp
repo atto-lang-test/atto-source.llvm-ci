@@ -100,6 +100,18 @@ void resolve_native_methods(Program& program) {
         for (const auto& parameter : fn.parameters) shadowed.insert(parameter.name);
         std::function<std::string(const Expression&)> nominal = [&](const Expression& expr) -> std::string {
             if (expr.kind == Expression::Kind::Variable) return owners.count(expr.name) ? owners.at(expr.name) : std::string{};
+            if (expr.kind == Expression::Kind::ArrayCall && expr.indexed_projection && expr.left) {
+                const auto& array = *expr.left;
+                if (array.kind == Expression::Kind::Variable && arrays.count(array.name))
+                    return arrays.at(array.name)->array_record_class;
+                if (array.kind == Expression::Kind::Field && array.left) {
+                    const auto parent = nominal(*array.left);
+                    if (!parent.empty() && classes.count(parent))
+                        for (const auto& field : classes.at(parent)->fields)
+                            if (field.name == array.name && field.int_array) return field.array_record_class;
+                }
+                return {};
+            }
             if (expr.kind != Expression::Kind::Field || !expr.left) return {};
             const auto parent = nominal(*expr.left);
             if (parent.empty() || !classes.count(parent)) return {};
@@ -112,6 +124,22 @@ void resolve_native_methods(Program& program) {
             expression(expr->condition.get()); expression(expr->condition_lhs.get()); expression(expr->condition_rhs.get());
             expression(expr->when_true.get()); expression(expr->when_false.get());
             for (auto& arg : expr->arguments) expression(arg.get());
+            if (expr->kind == Expression::Kind::ArrayCall && expr->indexed_projection)
+                expr->resolved_class = nominal(*expr);
+            if (expr->kind == Expression::Kind::Field && expr->left &&
+                    expr->left->indexed_projection && !expr->left->resolved_class.empty()) {
+                const auto& cls = *classes.at(expr->left->resolved_class);
+                auto field = std::find_if(cls.fields.begin(), cls.fields.end(),
+                    [&](const ClassField& candidate) { return candidate.name == expr->name; });
+                if (field == cls.fields.end() || field->int_array || !field->class_name.empty() ||
+                        !field->shared_class.empty() || !field->sum_type.empty())
+                    throw std::runtime_error("native element field projection requires a scalar or String leaf");
+                if (!field->public_member && fn.method_owner != cls.name)
+                    throw std::runtime_error("private array element field is not accessible");
+                expr->resolved_type = field->scalar_type;
+                expr->array_element_field_read = true;
+                expr->left->array_element_loan = true;
+            }
             if (!shadowed.count(expr->name) && scalar_to_string(*expr)) return;
             // Recheck prequalified calls in linked IR, including a second
             // resolver pass on previously lowered methods.

@@ -314,9 +314,9 @@ pub fnc main():int{let ValueCell v=new ValueCell(42);return v.read();}
         ('implicit-index-binder-shadows-in-loop',
          (implicit_self / 'index-binder-shadows-in-loop.atto').read_text(), {},
          'unqualified method call is shadowed'),
-        ('implicit-sealed-actor-not-ready',
+        ('implicit-sealed-actor-missing-canonical-receive',
          (implicit_self / 'sealed-actor-not-ready.atto').read_text(), {},
-         'native actor state { ... } requires sealed handle_state lowering'),
+         'sealed state requires canonical receive'),
     ])
     # This must be a real compiler/linker/guest suite, not source-only matching.
     # Normalize and deduplicate optimization levels before invoking any tools.
