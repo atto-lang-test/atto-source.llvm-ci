@@ -150,7 +150,39 @@ try {
         const mixed = 'constructor(int x){self.n=3;} constructor(int? x){self.n=39;}';
         const pair = 'constructor() {self.n=0;} mtd check(int? x? ?= 7 ??= None, bool? y):bool{' +
             'return (x == Some(7)) && (y == Some(false));}';
+        const mutate = args => `define struct A {int n;} with {
+            constructor(){self.n=40;}
+            mut mtd set(int? x? ?= 7 ??= None, bool? y):void{
+                self.n=0;
+                self.n=((x is omitted) && (x==None) && (y==Some(false))) ? 42 :
+                    (((x==Some(7)) && (y==Some(true))) ? 42 :
+                    (((x==Some(40)) && (y==None)) ? 42 : 0));
+            }
+            mut mtd set(int x, bool y):void{self.n=y ? x : 0;}
+        } fnc main():int{val A a=A::make();a.set(${args});return a.n;}`;
+        const nested = args => `define struct P {int left; int right;}
+            define struct A {P p;int n;} with {
+                constructor(P p, int? x? ?= 7 ??= None){
+                    self.p=p;
+                    self.n=(x is omitted) ? 2 : ((x==Some(7)) ? 3 : 4);
+                }
+            } fnc main():int{const P p=P::make{20,20};const A a=A::make(${args});
+                return a.p.left+a.p.right+a.n;}`;
+        const delegate = (args, check) => guest(
+            'constructor(){constructor(40);} constructor(int x){constructor('+args+');}' +
+            'constructor(int? x? ?= 7 ??= None,int y){self.n=('+check+') ? y+2 : 0;}','');
         const probes = [
+            ['delegate-some',delegate('y:x,x:Some(x)','x==Some(40)')],
+            ['delegate-none',delegate('None,x','(x==Some(7)) && !(x is omitted)')],
+            ['delegate-hole',delegate('_,x','(x==None) && (x is omitted)')],
+            ['delegate-named',delegate('y:x','x is omitted')],
+            ['mut-snapshot',mutate('y:None,x:Some(a.n)')],
+            ['mut-absent',mutate('_,Some(false)')],
+            ['mut-default',mutate('None,Some(true)')],
+            ['mut-scalar',mutate('42,true')],
+            ['nested-absent',nested('p')],
+            ['nested-none',nested('x:None,p:P::make{20,19}')],
+            ['nested-some',nested('P::make{20,18},Some(9)')],
             ['mixed',guest(mixed,'Some(0)','a.n+3')],
             ['plain',guest(mixed,'0','a.n+39')],
             ['signed',guest('constructor(int? x? ??= -9223372036854775808){if(x==Some(-9223372036854775808)){self.n=42;}else{self.n=0;}}','')],
@@ -163,8 +195,9 @@ try {
             const input = wasm({id:'option-extra-'+id, source,expect:'return',result:42});
             if (cc) native(input,42);
         }
+        wasm({id:'option-mut-trap',source:mutate('Some(9223372036854775807+1),None'),expect:'overflow'});
         wasm({id:'option-payload-trap',source:guest(mixed,'Some(9223372036854775807+1)'),expect:'overflow'});
-        console.log('PASS additional Option cases', probes.length, 'results and one trap');
+        console.log('PASS additional Option cases', probes.length, 'results and two traps');
     }
     let returned = 0, rejected = 0;
     for (const test of cases) {

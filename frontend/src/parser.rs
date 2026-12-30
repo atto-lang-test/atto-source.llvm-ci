@@ -401,9 +401,6 @@ impl StructWithTarget {
         let invalid = || Diagnostic::new(self.pos, "E_STRUCT_INIT", "invalid or cyclic scalar constructor delegation");
         if self.delegations.len() != self.constructors.len() { return Err(invalid()); }
         if self.delegations.iter().all(Option::is_none) { return Ok(None); }
-        if self.ctor_defaults.iter().any(SlotDefaults::has_options) {
-            return Err(unsupported(self.pos, "Option delegation needs explicit tag forwarding"));
-        }
         if self.constructors.len() > MAX_CONSTRUCTORS {
             return Err(Diagnostic::new(self.pos, "E_SOURCE_LIMIT", "scalar delegation constructor family exceeds rank certificate limit"));
         }
@@ -415,28 +412,13 @@ impl StructWithTarget {
         for (i, args) in self.delegations.iter().enumerate() {
             let ctor = &self.constructors[i].1;
             let Some(args) = args else {
-                Parser::prove_struct_constructor(&self.fields, &ctor.params, &ctor.body, ctor.pos)?;
+                let physical = self.ctor_defaults[i].physical(&ctor.params, ctor.pos)?;
+                Parser::prove_struct_constructor(&self.fields, &physical, &ctor.body, ctor.pos)?;
                 edges.push(None);
                 continue;
             };
             if !ctor.body.is_empty() { return Err(invalid()); }
-            let (slots, values) = attached_arguments(args,
-                self.constructors.iter().map(|(_, c)| c.params.as_slice()), ctor.pos,
-                |name| ctor.params.iter().any(|p| p.name == name))?;
-            let types = values.iter().map(|arg| match &arg.kind {
-                ExprKind::Int(_) => Ok(Type::Int),
-                ExprKind::Bool(_) => Ok(Type::Bool),
-                ExprKind::Var(name) => ctor.params.iter().find(|p| p.name == *name).map(|p| p.ty).ok_or_else(invalid),
-                _ => Err(invalid()),
-            }).collect::<R<Vec<_>>>()?;
-            let candidates = self.constructors.iter().enumerate().filter_map(|(j, (_, target))| {
-                let count = target.params.len();
-                (count >= args.len() && omitted_slots(&slots, count, &self.ctor_defaults[j]).is_some()
-                    && slots.iter().zip(&types).all(|(&slot, ty)| target.params[slot].ty == *ty))
-                    .then_some((j, count == types.len()))
-            });
-            let target = attached_overload(candidates, ctor.pos, "delegated constructor")?
-                .ok_or_else(invalid)?;
+            let (target, _) = self.delegation_edge(i, args)?;
             edges.push(Some(target));
         }
         let ranks = certify(&edges).map_err(|_| invalid())?;
@@ -1208,9 +1190,6 @@ impl Parser {
                 self.expect(Tok::RBrace, "'}' immediately after delegation")?;
                 (Vec::new(), Some(args))
             } else { (self.parse_block()?, None) };
-            if defaults.has_options() && (!scalar_params(&params) || out.fields.iter().any(|(_,t)|matches!(t,Type::Named(_)))) {
-                return Err(unsupported(pos,"Option constructors with nested products"));
-            }
             defaults.rewrite(&params, &mut body)?;
             if delegate.is_none() && (!allow_nominal || (scalar_params(&params) && out.fields.iter().all(|(_, t)| matches!(t, Type::Int | Type::Bool)))) {
                 Self::prove_struct_constructor(&out.fields, &defaults.physical(&params, pos)?, &body, pos)?;
@@ -1283,9 +1262,6 @@ impl Parser {
                     return Err(Diagnostic::new(pos, "E_DUPLICATE", "duplicate attached method signature"));
                 }
                 let mut body = self.parse_block()?;
-                if mutable_receiver && defaults.has_options() {
-                    return Err(unsupported(pos,"mutable method with Option parameters"));
-                }
                 defaults.rewrite(&params, &mut body)?;
                 if mutable_receiver { out.mutable_methods.push(out.methods.len()); }
                 out.method_defaults.push(defaults);
