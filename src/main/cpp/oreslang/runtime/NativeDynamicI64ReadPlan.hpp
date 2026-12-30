@@ -195,6 +195,14 @@ private:
         explicit Frame(std::shared_ptr<Generation> g) : generation(std::move(g)) {}
     };
 public:
+    class Wait;
+    // Single-owner registry, shared by plans on one actor lane. The weak
+    // entries preserve admission order and never keep a cancelled offer alive.
+    class Lane final : public Channel::RendezvousDomain {
+        friend class Wait;
+        friend class NativeDynamicI64ReadPlan;
+        std::vector<std::weak_ptr<Wait>> offers;
+    };
     class Wait final {
         friend class NativeDynamicI64ReadPlan;
         const bool live_;
@@ -208,7 +216,40 @@ public:
         void retire() noexcept {
             if (auto wake=std::move(parked_)) wake->finish();
         }
-        explicit Wait(bool live) : live_(live) {}
+        const std::shared_ptr<Lane> lane_;
+        Wait(bool live,std::shared_ptr<Lane> lane) : live_(live), lane_(std::move(lane)) {}
+
+        // Outer registration is reserved. A peer has its own arbiter, and
+        // only this lane can mutate either frame. No offer is buffered.
+        std::shared_ptr<Wait> pair(const Arm& arm,const typename Channel::Subscription& sub,Result& out) {
+            auto& channel=*arm.sources.front();
+            for (auto& ref:lane_->offers) {
+                auto peer=ref.lock();
+                if (!peer || peer.get()==this || !peer->pending()) continue;
+                auto& f=*peer->frame_;
+                auto& g=*f.generation;
+                const auto n=g.arms.size();
+                for (std::size_t k=0;k<n;++k) {
+                    const auto j=(g.cursor+k)%n;
+                    const auto& other=g.arms[j];
+                    if (f.disabled[j] || other.deadline || other.make ||
+                        bool(arm.send)==bool(other.send) || other.sources.front().get()!=&channel) continue;
+                    const auto& opposite=f.physical[f.offsets[j]].binding->sub;
+                    if (!f.registrations[j].try_win_if([&]{
+                        return arm.send ? channel.claim_pair(opposite,sub) : channel.claim_pair(sub,opposite);
+                    })) continue;
+                    Result receipt{other.key,j,g.version};
+                    auto& sender=arm.send ? out : receipt;
+                    auto& receiver=arm.send ? receipt : out;
+                    sender.write=Channel::WriteStatus::Written;
+                    receiver.read={Channel::ReadStatus::Value,arm.send ? *arm.send : *other.send};
+                    peer->result_=receipt;
+                    g.cursor=(j+1)%n;
+                    return peer;
+                }
+            }
+            return {};
+        }
 
         std::unique_ptr<Frame> prepare(const std::shared_ptr<Generation>& generation) {
             auto next = std::make_unique<Frame>(generation);
@@ -357,6 +398,7 @@ public:
                 if (f.disabled[i]) continue;
                 const auto& a=g.arms[i];
                 Result out{a.key,i,g.version};
+                std::shared_ptr<Wait> peer;
                 typename Channel::NotificationBatch batch;
                 if (!f.registrations[i].try_win_if([&]{
                     if (a.deadline) {
@@ -377,6 +419,11 @@ public:
                         return status==Status::Value;
                     }
                     const auto& sub=f.physical[f.offsets[i]].binding->sub;
+                    if (a.sources.front()->domain()) {
+                        peer=pair(a,sub,out);
+                        if (peer) return true;
+                        // A concurrent close may have won the pair claim.
+                    }
                     if (a.send) {
                         typename Channel::WriteStatus status;
                         if (!a.sources.front()->try_commit_write(sub,*a.send,status,batch)) return false;
@@ -390,6 +437,10 @@ public:
                 g.cursor=(i+1)%n;
                 auto group=std::move(f.groups[i]);
                 frame_.reset();
+                if (peer) {
+                    peer->frame_.reset();
+                    peer->retire();
+                }
                 if (group) group->dispatch();
                 else batch.dispatch();
                 return true;
@@ -406,6 +457,7 @@ public:
 private:
     std::shared_ptr<Generation> generation_ = std::make_shared<Generation>();
     std::vector<std::weak_ptr<Wait>> active_;
+    std::shared_ptr<Lane> lane_;
 
     bool editing_ = false;
     bool draft_ = false;
@@ -418,8 +470,15 @@ private:
             return !wait || !wait->pending();
         });
         if (active_.size() >= MaxPending) throw std::overflow_error("pending wait limit");
-        Handle wait(new Wait(live));
+        Handle wait(new Wait(live,lane_));
         wait->frame_ = wait->prepare(generation_);
+        if (lane_) {
+            std::erase_if(lane_->offers,[](const auto& ref){
+                auto w=ref.lock();
+                return !w || !w->pending();
+            });
+            lane_->offers.push_back(wait);
+        }
         active_.push_back(wait);
         wait->pump();
         return wait;
@@ -452,6 +511,7 @@ private:
     }
 public:
     NativeDynamicI64ReadPlan() = default;
+    explicit NativeDynamicI64ReadPlan(std::shared_ptr<Lane> lane) : lane_(std::move(lane)) {}
     NativeDynamicI64ReadPlan(const NativeDynamicI64ReadPlan&) = delete;
     NativeDynamicI64ReadPlan& operator=(const NativeDynamicI64ReadPlan&) = delete;
     ~NativeDynamicI64ReadPlan() {
@@ -466,7 +526,7 @@ public:
     template<class F> bool edit(F&& apply) {
         static_assert(std::is_void_v<std::invoke_result_t<F&, NativeDynamicI64ReadPlan&>>);
         if (editing_ || draft_) throw std::logic_error("nested plan edit");
-        NativeDynamicI64ReadPlan draft;
+        NativeDynamicI64ReadPlan draft(lane_);
         draft.draft_=true;
         draft.generation_->arms=generation_->arms;
         editing_=true;
@@ -534,6 +594,11 @@ private:
     }
 private:
     void replace(Arm next) {
+        for (const auto& ch:next.sources) {
+            if (!ch->domain()) continue;
+            if (next.make) throw std::invalid_argument("unbuffered compound group");
+            if (ch->domain()!=lane_.get()) throw std::invalid_argument("foreign rendezvous lane");
+        }
         auto arms=generation_->arms;
         auto it=std::find_if(arms.begin(),arms.end(),[&](auto& arm){return arm.key==next.key;});
         if (it!=arms.end()) *it=std::move(next);

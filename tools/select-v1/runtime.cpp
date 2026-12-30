@@ -16,6 +16,7 @@ struct Root;
 using Projection=I(*)(Root*,I);
 using Table=std::map<I,Projection>;
 struct Definition {
+    explicit Definition(const std::shared_ptr<Plan::Lane>& lane) : plan(lane) {}
     Plan plan;
     std::map<I,Table> versions{{0,{}}};
 };
@@ -33,6 +34,7 @@ struct Root {
     Resume resume=nullptr;
     I joining=0;
 
+    std::shared_ptr<Plan::Lane> lane=std::make_shared<Plan::Lane>();
     std::map<I,Source> channels;
     std::map<I,Definition> plans;
     std::map<I,I> locals;
@@ -57,10 +59,22 @@ struct Root {
 extern "C" {
 I at_load(Root* r,I slot) { return r->locals.at(slot); }
 I at_store(Root* r,I slot,I value) { return r->locals[slot]=value; }
-I at_channel(Root* r,I slot,I capacity) { r->channels.emplace(slot,std::make_shared<Ch>(capacity)); return slot; }
-I at_plan(Root* r,I slot) { r->plans.try_emplace(slot); return slot; }
+I at_channel(Root* r,I slot,I capacity) {
+    r->channels.emplace(slot,capacity==0 ? std::make_shared<Ch>(r->lane) : std::make_shared<Ch>(capacity));
+    return slot;
+}
+I at_plan(Root* r,I slot) { r->plans.try_emplace(slot,r->lane); return slot; }
 I at_write(Root* r,I slot,I value) {
-    if (!r->channels.at(slot)->try_write(value)) throw std::runtime_error("E_LIVE_WRITE_WOULD_BLOCK");
+    auto& channel=r->channels.at(slot);
+    if (channel->domain()) {
+        // An immediate write uses the same two-arbiter protocol. Dropping
+        // the temporary wait revokes an unmatched offer before unwinding.
+        Plan sender(r->lane);
+        sender.put_write(0,channel,value);
+        auto w=sender.select();
+        if (!w->result() || w->result()->write!=Ch::WriteStatus::Written)
+            throw std::runtime_error("E_LIVE_WRITE_WOULD_BLOCK");
+    } else if (!channel->try_write(value)) throw std::runtime_error("E_LIVE_WRITE_WOULD_BLOCK");
     r->drain(); return 0;
 }
 I at_put(Root* r,I k,I slot,Projection project) {

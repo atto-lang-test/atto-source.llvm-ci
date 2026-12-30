@@ -53,6 +53,7 @@ private:
         // The storage ring always wraps at Capacity. The logical bound
         // controls admission and writable edges independently per endpoint.
         const std::size_t limit;
+        State() : limit(0) {}
         explicit State(std::size_t n) : limit(n) {
             if (!n || n>Capacity) throw std::invalid_argument("invalid channel capacity");
         }
@@ -202,6 +203,30 @@ public:
         Notify retired_;
     };
 
+    // Zero storage requires an explicit owner lane. Bare try_write/read
+    // have no peer arbiter and therefore cannot consume an offered value.
+    struct RendezvousDomain {};
+    explicit NativeSelectableI64Channel(std::shared_ptr<const RendezvousDomain> domain)
+        : domain_(std::move(domain)), state_(std::make_shared<State>()) {
+        if (!domain_) throw std::invalid_argument("missing rendezvous domain");
+    }
+    const RendezvousDomain* domain() const noexcept { return domain_.get(); }
+
+private:
+    template<std::size_t,std::size_t,std::size_t,std::size_t> friend class NativeDynamicI64ReadPlan;
+    // Called with both owner-only arbiters reserved. Serializes the pair
+    // against close without dispatching callbacks under any commit lock.
+    bool claim_pair(const Subscription& reader,const Subscription& writer) {
+        Notify read,write;
+        std::lock_guard guard(state_->mutex);
+        if (!domain_ || state_->closed || !matches_locked(reader,WaitKind::Read)
+            || !matches_locked(writer,WaitKind::Write)) return false;
+        read=close_locked(state_->readers[reader.index_]);
+        write=close_locked(state_->writers[writer.index_]);
+        return true;
+    }
+
+public:
     NativeSelectableI64Channel()
         : NativeSelectableI64Channel(Capacity) {}
     explicit NativeSelectableI64Channel(std::size_t limit)
@@ -694,6 +719,7 @@ private:
                 "channel notification batch must be empty");
     }
 
+    std::shared_ptr<const RendezvousDomain> domain_;
     std::shared_ptr<State> state_;
 };
 

@@ -5,7 +5,7 @@ import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 const [root,input]=process.argv.slice(2);
 const frontend=await import(pathToFileURL(resolve(root,'src/live-select-compiler-v1.mjs')));
-const unit=frontend.lowerLiveSelectV1(readFileSync(input,'utf8'));
+const unit=frontend.lowerLiveSelectV1(readFileSync(input,'utf8'),{rendezvous:true});
 if (unit.version!==1) throw Error('unsupported select IR');
 const declarations=new Set(), functions=[];
 let out=[], id=0, temporary=-1;

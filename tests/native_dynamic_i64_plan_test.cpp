@@ -586,7 +586,62 @@ static void scheduler_parking() {
     }
     std::cout<<"PARK_PASS concurrent_pairs=256\n";
 }
+static void rendezvous() {
+    auto lane=std::make_shared<Plan::Lane>();
+    auto a=std::make_shared<Channel>(lane), b=channel();
+    Plan send(lane), read(lane), foreign(std::make_shared<Plan::Lane>());
+    try { foreign.put(1,a); need(false); } catch (const std::invalid_argument&) {}
+    try { read.put_combination(1,std::array{a,b},1); need(false); } catch (const std::invalid_argument&) {}
+    need(!a->try_write(9) && !a->size());
+    send.put_write(1,a,42);
+    read.put(2,a);
+    auto first=send.select();
+    auto second=send.select();
+    unsigned wakes=0;
+    need(first->park([&]() noexcept { ++wakes; }));
+    need(!a->try_read() && !a->size() && !wakes);
+    auto r=read.select();
+    need(wakes==1 && r->result()->read.value==42 && first->result()->write==Channel::WriteStatus::Written);
+    need(second->pending() && second->cancel() && !a->pending_writers());
+    auto pinned=read.select(), live=read.select_live();
+    read.put(2,b);
+    need(send.select()->result()->key==1 && pinned->result()->read.value==42 && live->pending());
+    auto waiting=send.select_live();
+    try { read.edit([&](Plan& d){ d.put(2,a); throw 7; }); } catch (int) {}
+    need(waiting->pending() && live->pending());
+    read.put(2,a);
+    need(live->result()->version==read.version() && waiting->result()->key==1);
+    send.put(3,a);
+    auto self=send.select();
+    need(self->pending() && self->cancel());
+    send.remove(3);
+    send.put(3,b);
+    auto loser=send.select();
+    need(b->try_write(5) && loser->pump() && loser->result()->key==3);
+    need(!a->pending_writers() && read.select()->pending());
+    send.remove(3);
+    for (int i=0;i<128;++i) {
+        auto ch=std::make_shared<Channel>(lane);
+        send.put_write(1,ch,i);
+        read.put(2,ch);
+        auto reader=read.select();
+        std::barrier gate(2);
+        std::thread closer([&]{gate.arrive_and_wait(); ch->close();});
+        gate.arrive_and_wait();
+        auto writer=send.select();
+        closer.join();
+        if (reader->pending()) need(reader->pump());
+        if (writer->pending()) need(writer->pump());
+        auto value=reader->result()->read;
+        if (writer->result()->write==Channel::WriteStatus::Written)
+            need(value.status==Channel::ReadStatus::Value && value.value==i);
+        else need(writer->result()->write==Channel::WriteStatus::Closed && value.status==Channel::ReadStatus::Eof);
+        need(!ch->size() && !ch->pending_readers() && !ch->pending_writers());
+    }
+    std::cout<<"RENDEZVOUS_PASS close_races=128\n";
+}
 int main() {
+    rendezvous();
     scheduler_parking();
     variable_groups();
     arm_handles();

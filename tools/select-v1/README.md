@@ -40,6 +40,34 @@ Unchanged descriptors and pinned snapshots keep that instant. Disabling
 an arm withdraws the wake without pausing elapsed time. A past deadline
 is level-triggered until removed.
 
+### Same-lane rendezvous
+
+The paired native emitter opts into zero-capacity channels. A single
+receive and a single send on the same actor lane commit as a pair.
+The channel holds no queued payload. The pending send arm owns a copy
+until a distinct wait matches it. The owner scans peers in admission order,
+skips the current invocation and checks both reservations under the channel
+lock against close. Losing registrations are revoked before waking a parked
+peer. A cancelled or removed arm cannot satisfy a later receive.
+
+```atto
+val Channel<int> jobs = Channel.new<int>(0);
+val SelectPlan<int> sends = SelectPlan.new<int>();
+sends.put_write(1,jobs,40);
+const Future<Selection<int>> sent = select from sends;
+const int value = await select<int> { case jobs >> val x -> x + 2; };
+await sent;
+return value;
+```
+
+An immediate writech needs an already waiting reader. Otherwise it reports
+E_LIVE_WRITE_WOULD_BLOCK. Compound groups require buffered endpoints.
+The JavaScript emitter continues to require positive capacities. Native
+hosts share a Plan::Lane across participating plans and construct the
+channel with that lane. Raw queue probes never accept a handoff.
+
+### Suspension and shutdown
+
 Each await ends its current LLVM function and passes the following
 continuation to the actor driver. The checked profile permits await at
 statement boundaries and in complete initializers. Locals persist in the
@@ -55,7 +83,7 @@ before the scheduler acknowledges abandonment. The driver checks outstanding
 wake and DATA credits before teardown. It reports E_SELECT_STOPPED for that
 test path. A pending join without a timer reports E_LIVE_SELECT_NO_PRODUCER
 because this closed driver has no external producers. Production CLI
-integration, external producers, unbuffered rendezvous and ownership
+integration, external producers, cross-actor handoffs and ownership
 transfer remain outside this profile.
 
 The frontend recognizes a contextual ArmHandle type. Capture it for an
