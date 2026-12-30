@@ -74,7 +74,8 @@ fn lex(source: &str) -> Result<Vec<String>, String> {
         }
         let begin = at;
         if matches!(bytes[at], b'\'' | b'"') {
-            at = quoted_source::scan_quoted(source, at)?;
+            at = quoted_source::scan_quoted(source, at)
+                .map_err(|failure| error(format!("E_SYNTAX: {failure}")))?;
         } else if bytes[at].is_ascii_alphabetic() || bytes[at] == b'_' {
             at += 1;
             while at < bytes.len() && (bytes[at].is_ascii_alphanumeric() || bytes[at] == b'_') {
@@ -471,8 +472,9 @@ impl Parser {
             }
             self.need(",")
                 .map_err(|_| error("E_LIFETIME: Borrow requires lt=name"))?;
-            self.need("lt")
-                .map_err(|_| error("E_LIFETIME: lifetime arguments must be named lt=name"))?;
+            self.need("lt").map_err(|_| {
+                error("E_SYNTAX: E_LIFETIME: lifetime arguments must be named lt=name")
+            })?;
             self.need("=")
                 .map_err(|_| error("E_LIFETIME: expected lt=name"))?;
             let lifetime = self.name()?;
@@ -2257,12 +2259,17 @@ impl TypedValue {
             && matches!(expected, Ty::Future(_))
             && self.access == Access::Read
         {
-            return Err(error("cannot consume a borrowed Future"));
+            return Err(error("E_BORROW: cannot consume a borrowed Future"));
         }
-        if self.ty != expected || (own && expected.owner() && self.access != Access::Own) {
+        if self.ty != expected {
             return Err(error(format!(
-                "type/ownership mismatch: expected {expected:?}, found {:?}",
+                "type mismatch: expected {expected:?}, found {:?}",
                 self.ty
+            )));
+        }
+        if own && expected.owner() && self.access != Access::Own {
+            return Err(error(format!(
+                "E_BORROW: owning {expected:?} result requires an owned value",
             )));
         }
         Ok(self.value)
@@ -4004,7 +4011,7 @@ impl Checker<'_> {
                 value = self.acquire_write(scope, value, &previous_reads)?;
             } else {
                 return Err(error(format!(
-                    "mutable formal {} requires an exclusive borrow!",
+                    "E_BORROW_MUT_REQUIRED: mutable formal {} requires an exclusive borrow!",
                     formal.name
                 )));
             }
@@ -4195,7 +4202,7 @@ impl Checker<'_> {
             )));
         }
         if binding.moved {
-            return Err(error(format!("use after move: {name}")));
+            return Err(error(format!("E_MOVED: use after move: {name}")));
         }
         Ok(binding)
     }
@@ -4262,7 +4269,9 @@ impl Checker<'_> {
                 .values()
                 .any(|other| other.loan_root == Some(binding.index))
         {
-            return Err(error("take requires an owner"));
+            return Err(error(
+                "E_BORROW: take requires an owner without any active loans",
+            ));
         }
         if self
             .capture_limit
@@ -4288,6 +4297,18 @@ impl Checker<'_> {
         previous_reads: &HashSet<usize>,
     ) -> Result<TypedValue, String> {
         if !value.writable || !value.ty.owner() || matches!(value.ty, Ty::Shared(_)) {
+            // A borrowing formal or view cannot be upgraded to a writable
+            // loan. A readonly owner or field instead lacks declared
+            // referent mutability, independently of any outstanding loan.
+            if value.place.is_some_and(|place| {
+                scope
+                    .values()
+                    .any(|binding| binding.index == place && binding.access == Access::Read)
+            }) {
+                return Err(error(
+                    "E_BORROW: a readonly loan cannot acquire exclusive authority",
+                ));
+            }
             return Err(error(
                 "E_MUTABILITY: exclusive loan requires writable object authority",
             ));
@@ -7986,11 +8007,11 @@ mod library_checks {
             ),
             (
                 "val a=new Item(21); return consume(second:a,first:take! a);",
-                "take requires an owner",
+                "E_BORROW",
             ),
             (
                 "val a=new Item(21); return consume(first:take! a,second:a);",
-                "use after move",
+                "E_MOVED",
             ),
             ("return combine(first:4,first:2);", "duplicate"),
             ("return combine(second:2,4);", "positional argument"),
