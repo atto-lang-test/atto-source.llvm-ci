@@ -13,3 +13,21 @@ fn supervised_actor_native_lifecycle() {
         .unwrap();
     assert!(status.success());
 }
+
+#[test]
+fn output_failure_cannot_report_success() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/supervised-actor-v1");
+    let result = Command::new(dir.join("run.sh"))
+        .env("ATTO_LLVM_COMPILER", env!("CARGO_BIN_EXE_atto-llvm"))
+        .arg(dir.join("ordinary.atto"))
+        .stdout(
+            std::fs::File::options()
+                .write(true)
+                .open("/dev/full")
+                .unwrap(),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(result.stderr, b"ready Concurrent\nsent\n");
+}

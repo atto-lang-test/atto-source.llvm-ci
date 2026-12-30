@@ -63,7 +63,10 @@ int32_t atto_supervised_run(int32_t stages, int32_t serial, int64_t value) {
         completions[i].phase = CONSUMED;
         pthread_mutex_unlock(&gate);
     }
-    atto_actor_print_i64(value, 0);
+    /* Only the root writes in this profile. A buffered write can succeed
+     * even when the destination rejects the subsequent flush. */
+    if (printf("%" PRId64, value) < 0 || fflush(stdout) != 0 || ferror(stdout))
+        goto fail;
     fputs("output\n", stderr);
     atto_actor_finish();
     for (int32_t i = 0; i < stages; ++i) fputs("done\n", stderr);
