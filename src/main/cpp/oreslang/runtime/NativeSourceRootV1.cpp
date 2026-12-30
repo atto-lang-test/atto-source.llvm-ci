@@ -472,6 +472,9 @@ struct OresSourceTaskContextV1 {
     OresSourceValueShapeV1 result_shape{};
     std::optional<TransferValue> result;
     std::optional<Failure> error;
+    std::optional<Failure> operation_failure;
+    bool deferred_completion = false, deferred_success = false;
+    int64_t deferred_value = 0;
     OresDetachedStringRegion *strings = nullptr;
     OresRecordRegionRootHolder *records = nullptr;
     void *storage = nullptr;
@@ -1478,20 +1481,20 @@ bool actor_drop(OresSourceGenericActorContextV1 &invocation) {
 // Validate the authenticated source-root/task supervisor authority and
 // count live children until the scheduler's physical DONE receipt. This is
 // called with mailbox_mutex held, using the same admission/shutdown fence.
-bool spawn_parent_locked(OresSourceRootContextV1 &context, bool under_workers, OresNativeActorRef &parent) {
+int32_t spawn_parent_locked(OresSourceRootContextV1 &context, bool under_workers, OresNativeActorRef &parent) {
     if (context.retiring || context.cancellation.load(std::memory_order_acquire))
-        return false;
+        return ORES_SOURCE_OP_DENIED;
     if (!under_workers) {
         if (context.config.require_explicit_supervisor) {
             context.terminal_failure = io_failure(EPERM, "E_SUPERVISOR_REQUIRED: select the owning supervisor explicitly");
-            return false;
+            return ORES_SOURCE_OP_DENIED;
         }
         parent = context.root;
-        return true;
+        return ORES_SOURCE_OP_OK;
     }
     if (!context.workers.scheduler_domain || ores_native_actor_scheduler_poll_done(context.scheduler, context.workers)) {
         context.terminal_failure = io_failure(EPERM, "E_SUPERVISOR_SELECTION: workers supervisor is unavailable");
-        return false;
+        return ORES_SOURCE_OP_DENIED;
     }
     size_t live = 0;
     for (const auto &[id, actor] : context.actors) {
@@ -1500,11 +1503,18 @@ bool spawn_parent_locked(OresSourceRootContextV1 &context, bool under_workers, O
             ++live;
     }
     if (live >= context.config.workers_max_children) {
-        context.terminal_failure = io_failure(EAGAIN, "E_SPAWN_QUOTA: workers child limit");
-        return false;
+        // Resource exhaustion is a checked ordinary failure. A valid
+        // owner may trap it; missing authority/cancellation remains denied.
+        const auto failure = io_failure(EAGAIN, "E_SPAWN_QUOTA: workers child limit");
+        if (active_task) {
+            require(active_task->owner == &context);
+            active_task->operation_failure = failure;
+        } else
+            context.terminal_failure = failure;
+        return ORES_SOURCE_OP_ERROR;
     }
     parent = context.workers;
-    return true;
+    return ORES_SOURCE_OP_OK;
 }
 bool same_actor_ref(OresNativeActorRef a, OresNativeActorRef b) {
     return a.scheduler_domain && a.scheduler_domain == b.scheduler_domain
@@ -2335,8 +2345,11 @@ void task_finish(OresSourceTaskContextV1 &task, bool success, int64_t result) {
         task.result_v2 = std::move(recursive);
     else if (snapshot_value && healthy)
         task.result = std::move(snapshot_value);
+    else if (task.operation_failure && !task.cancelled)
+        task.error = std::move(task.operation_failure);
     else
         task.error = io_failure(ECANCELED, "task failed or cancelled");
+    task.operation_failure.reset();
     task.completed = true;
     abandon_task_pending_locked(context, task);
     require(children_finished(context, task.id));
@@ -2388,7 +2401,18 @@ void task_turn(OresSourceTaskContextV1 &task, bool resume, bool cancelled) {
     task_attach(task, !task.started);
     task.started = true;
     int64_t status = ORES_SOURCE_ROOT_FAILED, value = 0;
-    if (!cancelled && !task.cancelled && !context.retiring && !context.cancellation.load(std::memory_order_acquire)) {
+    const bool stopping = cancelled || task.cancelled || context.retiring
+        || context.cancellation.load(std::memory_order_acquire);
+    if (task.deferred_completion) {
+        // The source callback already finished. The detached task region
+        // still owns its result; never resume its guest frame a second time.
+        if (stopping)
+            task.deferred_success = false;
+        status = task.deferred_success ? ORES_SOURCE_ROOT_COMPLETED : ORES_SOURCE_ROOT_FAILED;
+        value = task.deferred_value;
+        std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+        abandon_task_pending_locked(context, task);
+    } else if (!stopping) {
         try {
             if (!resume) {
                 task.guest_prepared = !task.prepare_v2 || task.prepare_v2(&task, &task.access) == ORES_SOURCE_OP_OK;
@@ -2409,7 +2433,20 @@ void task_turn(OresSourceTaskContextV1 &task, bool resume, bool cancelled) {
             std::lock_guard<std::mutex> guard(context.mailbox_mutex);
             const bool pipe_pending = !pipe_children_done(context, task.id);
             if (pipe_pending || !children_finished(context, task.id)) {
-                cancel_task_locked(context, task);
+                if (!task.deferred_completion) {
+                    task.deferred_completion = true;
+                    task.deferred_success = status == ORES_SOURCE_ROOT_COMPLETED
+                        && task.pending.kind == PendingKind::none;
+                    task.deferred_value = value;
+                }
+                // Closing the task's lexical descendants is not cancellation
+                // of a successful source return. External STOP still revokes
+                // the result before it can be published.
+                for (auto &[id, child] : context.tasks) {
+                    (void)id;
+                    if (child->owner_task == task.id)
+                        cancel_task_locked(context, *child);
+                }
                 if (pipe_pending)
                     cancel_task_pipes_locked(context, task.id);
                 abandon_task_pending_locked(context, task);
@@ -3129,6 +3166,18 @@ extern "C" int32_t ores_source_cli_sleep(int64_t ms, int64_t pc) {
 extern "C" int32_t ores_source_cli_sleep_result(OresSourceErrorV1 *error) {
     return net_void_result(PendingKind::sleep, error);
 }
+extern "C" int32_t ores_source_cli_take_operation_failure(OresSourceErrorV1 *out) {
+    const auto caller = io_caller();
+    if (!caller || !out)
+        return -1;
+    auto &failure = caller.task ? active_task->operation_failure : caller.root->terminal_failure;
+    if (!failure)
+        return 0;
+    if (!publish_failure(*failure, *out))
+        return -1;
+    failure.reset();
+    return 1;
+}
 extern "C" int32_t ores_source_cli_args_count(int64_t *out) {
     const auto caller = io_caller();
     auto *ctx = caller.root;
@@ -3620,8 +3669,9 @@ static int32_t spawn_actor_v1(uint64_t descriptor, const int64_t *arguments,
         return ORES_SOURCE_OP_DENIED;
     std::lock_guard<std::mutex> guard(context->mailbox_mutex);
     OresNativeActorRef parent{};
-    if (!spawn_parent_locked(*context, under_workers, parent))
-        return ORES_SOURCE_OP_DENIED;
+    const auto admission = spawn_parent_locked(*context, under_workers, parent);
+    if (admission != ORES_SOURCE_OP_OK)
+        return admission;
     const auto id = context->new_handle();
     const auto actor = spawn_registered_actor_locked(*context, parent, under_workers);
     if (!actor.scheduler_domain)
@@ -3912,8 +3962,9 @@ static int32_t spawn_actor_v2(uint64_t descriptor, const int64_t *args, uint64_t
             return ORES_SOURCE_OP_DENIED;
     std::lock_guard<std::mutex> guard(context->mailbox_mutex);
     OresNativeActorRef parent{};
-    if (!spawn_parent_locked(*context, under_workers, parent))
-        return ORES_SOURCE_OP_DENIED;
+    const auto admission = spawn_parent_locked(*context, under_workers, parent);
+    if (admission != ORES_SOURCE_OP_OK)
+        return admission;
     const auto id = context->new_handle();
     entry.id = id;
     entry.under_workers = under_workers;
@@ -4718,8 +4769,9 @@ static int32_t spawn_pipe(uint64_t descriptor, const int64_t *args, uint64_t cou
     }
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
     OresNativeActorRef parent{};
-    if (!spawn_parent_locked(context, under_workers, parent))
-        return ORES_SOURCE_OP_DENIED;
+    const auto admission = spawn_parent_locked(context, under_workers, parent);
+    if (admission != ORES_SOURCE_OP_OK)
+        return admission;
     const auto id = context.new_handle();
     entry.id = id;
     entry.under_workers = under_workers;

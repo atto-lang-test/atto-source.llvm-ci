@@ -31,6 +31,10 @@ int32_t ores_source_root_set_exit_code(int64_t code);
  * be allocated outside scratch or explicitly promoted before retirement. */
 int32_t ores_source_root_scratch_begin(OresSourceRootContextV1 *);
 int32_t ores_source_root_scratch_end(OresSourceRootContextV1 *);
+/* Consume a checked provider exception in the active root/task frame.
+ * 1 publishes code and message, 0 indicates no provider exception, -1 is
+ * authority/materialization failure. No stale failure crosses a catch. */
+int32_t ores_source_cli_take_operation_failure(OresSourceErrorV1 *out);
 /* argv excludes executable and trusted launcher options. */
 int32_t ores_source_cli_args_count(int64_t *out);
 int32_t ores_source_cli_arg(int64_t index, int64_t *out);
