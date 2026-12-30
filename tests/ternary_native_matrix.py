@@ -111,6 +111,24 @@ pub fnc main(): int {
   return p.first;
 }
 """, "E_IF_EFFECT"),
+    "reject-dead-transitive-local-write": ("""
+fnc inner(): int {
+  let int local = 1;
+  set local <- 9;
+  return local;
+}
+fnc outer(): int { return inner(); }
+pub fnc main(): int { return true ? 42 : outer(); }
+""", "E_IF_EFFECT"),
+    "reject-dead-transitive-array-write": ("""
+fnc inner(): int {
+  let mut Array<int> items = new Array<int>();
+  items.add(1);
+  items.set(0, 42);
+  return items.get(0);
+}
+pub fnc main(): int { return true ? 42 : inner(); }
+""", "E_IF_EFFECT"),
     "reject-empty-arm": ("pub fnc main(): int { return true ? {} : 7; }", "E_VALUE_ARM"),
     "reject-bare-record-arm": ("pub fnc main(): int { return true ? {status: 42} : 7; }", "E_VALUE_ARM"),
     "reject-implicit-tail-arm": ("pub fnc main(): int { return false ? 7 : {42}; }", "E_VALUE_ARM"),
