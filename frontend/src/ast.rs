@@ -92,6 +92,8 @@ pub struct ActorInterfaceMethod {
 /// Who may assign a field after its initializer ran.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldMode {
+    /// Integer field with no default. Only the checked constructor may initialize it.
+    DeferredFinal,
     /// `name: T = e`, `final ...`, `val`/`const` fields: never reassigned.
     Final,
     /// Class `T name: e`, `mut T name = e`, `let T name = e`: the constructor
@@ -233,6 +235,9 @@ pub enum Stmt {
     Assign {
         name: String,
         value: Expr,
+        /// Written `set name <- value`. The arrow transfers a named source,
+        /// so the checker must not lower one as an ordinary alias.
+        arrow: bool,
         pos: Pos,
     },
     /// `target.field = value`; only `self.field` is admitted by the checker.
