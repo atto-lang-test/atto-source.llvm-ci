@@ -1,5 +1,5 @@
-// node tests/virtual_named_corpus.mjs <path-to-named-overloads-v1.json>
-// atto-lang/atto-platform-conformance@22344e72f28f5d0d0d4ca05d33184eaa4bb5f328
+// node tests/virtual_named_corpus.mjs <named-overloads-v1.json or generic-overloads-v1.json>
+// atto-lang/atto-platform-conformance@27fec7d868c5b43983606018a852c84f04c9c2b1
 // Optionally set ATTO_STRUCT_CC=gcc for native execution and call-order traces.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -10,17 +10,23 @@ import { basename, join } from 'node:path';
 import { runInNewContext } from 'node:vm';
 
 const file = process.argv[2];
-assert.ok(file && process.argv.length === 3 && lstatSync(file).isFile(), 'expected named-overloads-v1.json');
+assert.ok(file && process.argv.length === 3 && lstatSync(file).isFile(), 'expected overload corpus');
 const raw = readFileSync(file);
-assert.equal(createHash('sha256').update(raw).digest('hex'),
+const hash = createHash('sha256').update(raw).digest('hex');
+const generic = hash === 'c9f64440298c42154bc3e0ed5a88e01b589abfa898658b167f32b1c9b7e74ac9';
+if (!generic) assert.equal(hash,
     '6c4fb9f00e52b7322347efbadab8e489c51938b5957e0065bffa341a137def38');
 const {cases, profile} = JSON.parse(raw);
-assert.equal(profile, 'struct-named-overloads-v1');
-assert.equal(cases.length, 46);
-assert.equal(new Set(cases.map(t => t.id)).size, 46);
+assert.equal(profile, generic ? 'struct-generic-overloads-v1' : 'struct-named-overloads-v1');
+assert.equal(cases.length, generic ? 13 : 46);
+assert.equal(new Set(cases.map(t => t.id)).size, generic ? 13 : 46);
 const attoc = process.env.ATTOC || './target/debug/attoc';
 const cc = process.env.ATTO_STRUCT_CC;
 const reasons = new Map([
+    ['overlapping generic signature', ['E_DUPLICATE', /duplicate attached method signature/]],
+    ['duplicate constructor', ['E_DUPLICATE', /duplicate struct constructor signature/]],
+    ['binding nominal identity', ['E_TYPE', /exact nominal owner/]],
+    ['uninferable type parameter', ['E_TYPE', /uninferable type parameter/]],
     ['argument type', ['E_TYPE', /argument type mismatch/]],
     ['missing argument', ['E_ARITY', /missing argument/]],
     ['duplicate argument', ['E_DUPLICATE', /duplicate argument/]],
@@ -111,7 +117,7 @@ try {
             if (cc) native(input, test.result);
         }
     }
-    assert.deepEqual([returned, rejected], [26,20]);
+    assert.deepEqual([returned, rejected], generic ? [7,6] : [26,20]);
     for (const method of [false, true]) {
         const base = method ? 'method' : 'ctor';
         const make = first => {
@@ -126,8 +132,8 @@ try {
         const input = wasm({id:base+'-order', source:make('4 + 9'), expect:'return', result:42});
         if (cc) native(input, 42, true);
     }
-    console.log('PASS named construction: 26 Wasm results, 20 diagnostic checks, 4 evaluation probes');
-    if (cc) console.log('PASS 26 native results and 4 lexical order traces');
+    console.log('PASS', profile, returned, 'Wasm results,', rejected, 'diagnostic checks, 4 evaluation probes');
+    if (cc) console.log('PASS', returned, 'native results and 4 lexical order traces');
 } finally {
     rmSync(work, {recursive:true, force:true});
 }
