@@ -4616,9 +4616,13 @@ private:
             }
             ActorFieldWrite write;
             write.offset = token_.offset;
-            if (accept("self")) require(".");
+            const bool explicit_update = accept("set");
+            if (explicit_update) {
+                require("self"); require(".");
+            } else if (accept("self")) require(".");
             write.field = identifier();
-            require("=");
+            if (explicit_update) require_binding_arrow();
+            else require("=");
             write.expression = expression();
             require(";");
             method.actor_field_writes.push_back(std::move(write));
