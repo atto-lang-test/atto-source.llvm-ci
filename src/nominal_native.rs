@@ -1,4 +1,4 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift f0e26c0ffcb0.
+//! Nominal graph SSA planning pinned from atto-source.cranelift c634ebbeb03d.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
@@ -20,6 +20,9 @@ use http::HttpImports;
 #[path = "nominal_cli_native.rs"]
 mod cli;
 use cli::CliImports;
+#[path = "nominal_actor_native.rs"]
+mod generic_actor;
+use generic_actor::GenericActorImports;
 
 const I64: cranelift_codegen::ir::Type = types::I64;
 const I32: cranelift_codegen::ir::Type = types::I32;
@@ -38,7 +41,9 @@ const ARRAY_SCRATCH_ACTIVE: i32 = 40;
 const ARRAY_REGIONS: i32 = 48;
 const ARRAY_TOKENS: i32 = ARRAY_REGIONS + ROOT_REGION_LIMIT as i32 * 8;
 const ARRAY_GENERATIONS: i32 = ARRAY_TOKENS + ROOT_ARRAY_LIMIT as i32 * 8;
-const ARRAY_CONTEXT_BYTES: i32 = ARRAY_GENERATIONS + ROOT_ARRAY_LIMIT as i32 * 8;
+const ARRAY_CLI_ROOT: i32 = ARRAY_GENERATIONS + ROOT_ARRAY_LIMIT as i32 * 8;
+const ARRAY_CLI_SCRATCH: i32 = ARRAY_CLI_ROOT + 8;
+const ARRAY_CONTEXT_BYTES: i32 = ARRAY_CLI_SCRATCH + 8;
 fn declare(
     module: &mut IrModule,
     name: &str,
@@ -146,6 +151,7 @@ struct Imports<T> {
     process: Option<ProcessImports<T>>,
     http: Option<HttpImports<T>>,
     cli: Option<CliImports<T>>,
+    generic_actor: Option<GenericActorImports<T>>,
 }
 impl Imports<FuncId> {
     fn declare(
@@ -207,6 +213,12 @@ impl Imports<FuncId> {
             None
         };
         let cli = uses_cli.then(|| CliImports::declare(module)).transpose()?;
+        let generic_actor = program
+            .actors
+            .iter()
+            .any(|actor| actor.generic.is_some())
+            .then(|| GenericActorImports::declare(module))
+            .transpose()?;
         let mut import = |name, count, ty| declare(module, name, Linkage::Import, count, &[ty]);
         let text = if uses_text {
             Some(TextImports {
@@ -246,7 +258,15 @@ impl Imports<FuncId> {
         };
         let arrays = if let Some((drop, end)) = array_void {
             Some(ArrayImports {
-                begin: import("oreslang_int_array_try_region_open", 1, I32)?,
+                begin: import(
+                    if uses_cli {
+                        "oreslang_int_array_try_region_open_cli"
+                    } else {
+                        "oreslang_int_array_try_region_open"
+                    },
+                    1,
+                    I32,
+                )?,
                 new: import("oreslang_int_array_try_new", 2, I32)?,
                 add: import("oreslang_int_array_try_add", 3, I32)?,
                 size: import("oreslang_int_array_length", 2, I64)?,
@@ -288,6 +308,7 @@ impl Imports<FuncId> {
             process,
             http,
             cli,
+            generic_actor,
         })
     }
     fn references(
@@ -297,10 +318,15 @@ impl Imports<FuncId> {
     ) -> Imports<FuncRef> {
         let http = self.http.as_ref().map(|http| http.references(module, ctx));
         let cli = self.cli.as_ref().map(|cli| cli.references(module, ctx));
+        let generic_actor = self
+            .generic_actor
+            .as_ref()
+            .map(|actor| actor.references(module, ctx));
         let mut reference = |id| module.declare_func_in_func(id, &mut ctx.func);
         Imports {
             http,
             cli,
+            generic_actor,
             begin: reference(self.begin),
             end: reference(self.end),
             new: reference(self.new),
@@ -1330,7 +1356,7 @@ impl Lower<'_, '_> {
                     let value = self.expression(expr)?;
                     self.store_local(*index, value)?;
                 }
-                Instruction::For(init, condition, step, body) => {
+                Instruction::For(init, condition, step, body, scoped_ingress) => {
                     self.statements(init)?;
                     let header = self.builder.create_block();
                     let loop_body = self.builder.create_block();
@@ -1343,12 +1369,27 @@ impl Lower<'_, '_> {
                         .brif(condition, loop_body, &[], exit, &[]);
                     self.builder.switch_to_block(loop_body);
                     self.builder.seal_block(loop_body);
-                    self.breaks.push(exit);
+                    let scoped = if *scoped_ingress {
+                        Some(self.begin_cli_iteration()?)
+                    } else {
+                        None
+                    };
+                    let cleanup = scoped.map(|_| self.builder.create_block());
+                    self.breaks.push(cleanup.unwrap_or(exit));
                     let terminated = self.statements(body)?;
                     self.breaks.pop();
                     if !terminated {
                         self.statements(step)?;
+                        if let Some(owned) = scoped {
+                            self.end_cli_iteration(owned)?;
+                        }
                         self.builder.ins().jump(header, &[]);
+                    }
+                    if let Some(cleanup) = cleanup {
+                        self.builder.switch_to_block(cleanup);
+                        self.builder.seal_block(cleanup);
+                        self.end_cli_iteration(scoped.expect("scoped cleanup"))?;
+                        self.builder.ins().jump(exit, &[]);
                     }
                     self.builder.seal_block(header);
                     self.builder.switch_to_block(exit);
@@ -1651,7 +1692,7 @@ fn collect_code(code: &[Instruction], texts: &mut BTreeMap<String, ()>, calls: &
                 collect_expr(receiver, texts, calls);
                 collect_expr(value, texts, calls);
             }
-            Instruction::For(init, condition, step, body) => {
+            Instruction::For(init, condition, step, body, _) => {
                 collect_code(init, texts, calls);
                 collect_expr(condition, texts, calls);
                 collect_code(step, texts, calls);
@@ -1865,6 +1906,8 @@ fn init_array_context(builder: &mut FunctionBuilder<'_>, context: Value) {
         ARRAY_MARK_COUNT,
         ARRAY_MARK_REGIONS,
         ARRAY_SCRATCH_ACTIVE,
+        ARRAY_CLI_ROOT,
+        ARRAY_CLI_SCRATCH,
     ] {
         builder
             .ins()
@@ -1965,7 +2008,7 @@ fn direct_output(code: &[Instruction]) -> bool {
         Instruction::If(_, yes, no) | Instruction::Try(yes, _, no) => {
             direct_output(yes) || direct_output(no)
         }
-        Instruction::For(init, _, step, body) => {
+        Instruction::For(init, _, step, body, _) => {
             direct_output(init) || direct_output(step) || direct_output(body)
         }
         Instruction::ForEach(_, _, _, _, body) | Instruction::Loop(body) => direct_output(body),
@@ -2111,7 +2154,9 @@ pub(crate) fn emit_with_address_sanitizer(
             || inline_outputs.contains(&index)
             || (hosted
                 && (index == program.entry
-                    || function.actor.is_some()
+                    || function
+                        .actor
+                        .is_some_and(|id| program.actors[id].generic.is_none())
                     || program.serve_callbacks.contains(&index)))
         {
             ids.push(None);

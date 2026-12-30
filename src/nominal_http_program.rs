@@ -102,7 +102,7 @@ impl RootLayout {
     }
 }
 
-fn begin_array_scratch(builder: &mut FunctionBuilder<'_>, context: Value, fail: Block) {
+pub(super) fn begin_array_scratch(builder: &mut FunctionBuilder<'_>, context: Value, fail: Block) {
     let active = builder
         .ins()
         .load(I64, MemFlagsData::new(), context, ARRAY_SCRATCH_ACTIVE);
@@ -136,7 +136,7 @@ fn begin_array_scratch(builder: &mut FunctionBuilder<'_>, context: Value, fail: 
         .ins()
         .store(MemFlagsData::new(), one, context, ARRAY_SCRATCH_ACTIVE);
 }
-fn end_array_scratch(
+pub(super) fn end_array_scratch(
     builder: &mut FunctionBuilder<'_>,
     arrays: &ArrayImports<FuncRef>,
     context: Value,
@@ -344,6 +344,41 @@ impl RootLower<'_, '_, '_> {
     }
     fn await_value(&mut self, ty: Ty, expression: &Guest) -> Result<Value, String> {
         let (pc, resume) = self.resumes.add(self.lower.builder)?;
+        if let Guest::Cli(op @ (CliOp::ActorAwaitRequest(_) | CliOp::ActorAwaitDone), args) =
+            expression
+        {
+            let [value] = args.as_slice() else {
+                return Err("E_GENERIC_ACTOR_AWAIT_ARITY".into());
+            };
+            let value = self.lower.expression(value)?;
+            let runtime = self
+                .lower
+                .imports
+                .generic_actor
+                .as_ref()
+                .ok_or("E_GENERIC_ACTOR_RUNTIME")?;
+            let function = if matches!(op, CliOp::ActorAwaitDone) {
+                runtime.await_done
+            } else {
+                runtime.await_request
+            };
+            let pc = constant(self.lower.builder, pc);
+            let status = call(self.lower.builder, function, &[value, pc]);
+            self.await_stage(status, resume);
+            if let CliOp::ActorAwaitRequest(schema) = op {
+                return self.lower.generic_request_result(*schema);
+            }
+            let function = self
+                .lower
+                .imports
+                .generic_actor
+                .as_ref()
+                .ok_or("E_GENERIC_ACTOR_RUNTIME")?
+                .done_result;
+            let status = call(self.lower.builder, function, &[]);
+            self.lower.cli_success(status);
+            return Ok(constant(self.lower.builder, 0));
+        }
         if let Guest::Cli(op @ (CliOp::Read(..) | CliOp::Select(..)), args) = expression {
             let (result_schema, option_schema, select) = match op {
                 CliOp::Read(r, o) => (*r, *o, false),
@@ -867,6 +902,15 @@ fn emit_root(
         .store(MemFlagsData::new(), one, storage, layout.initialized);
     if let Some(arrays) = array_context {
         init_array_context(&mut builder, arrays);
+        if program.uses_cli {
+            let scratch = builder.ins().iadd_imm_s(storage, i64::from(layout.scratch));
+            builder
+                .ins()
+                .store(MemFlagsData::new(), context, arrays, ARRAY_CLI_ROOT);
+            builder
+                .ins()
+                .store(MemFlagsData::new(), scratch, arrays, ARRAY_CLI_SCRATCH);
+        }
     }
     let lower = Lower {
         builder: &mut builder,
@@ -1349,7 +1393,7 @@ fn live_before(
             Instruction::Break => live = break_exit.clone(),
             // These general loop/catch forms are not yet suspendable actor
             // control regions. Keep their analysis conservative.
-            Instruction::For(init, condition, step, body) => {
+            Instruction::For(init, condition, step, body, _) => {
                 let header = for_live(condition, step, body, &live);
                 live = live_before(init, &header, break_exit);
             }
@@ -1828,7 +1872,7 @@ impl ActorLower<'_, '_, '_> {
                     self.lower.builder.ins().jump(exit, &[]);
                     return Ok(true);
                 }
-                Instruction::For(init, condition, step, body) => {
+                Instruction::For(init, condition, step, body, _) => {
                     let header_live = for_live(condition, step, body, &live);
                     if self.statements(init, &header_live)? {
                         return Ok(true);
@@ -2352,7 +2396,7 @@ fn http_statement_ops(code: &[Instruction], ops: &mut BTreeSet<HttpOp>) {
                 http_statement_ops(yes, ops);
                 http_statement_ops(no, ops);
             }
-            Instruction::For(init, condition, step, body) => {
+            Instruction::For(init, condition, step, body, _) => {
                 http_statement_ops(init, ops);
                 http_expression_ops(condition, ops);
                 http_statement_ops(step, ops);
@@ -2389,6 +2433,9 @@ pub(super) fn emit_entries(
 ) -> Result<(), String> {
     emit_root(module, imports, graph, program, texts)?;
     if program.uses_cli {
+        if !program.actors.is_empty() {
+            generic_actor::emit_descriptors(module, imports, graph, program)?;
+        }
         return Ok(());
     }
     let mut descriptors = Vec::new();

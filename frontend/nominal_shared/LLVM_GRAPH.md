@@ -36,15 +36,16 @@ code dependency.
 
 The graph planner and descriptor emission were adapted from the same exact
 source revision as the typed frontend, atto-source.cranelift
-`f0e26c0ffcb09478bb4248ff11e59466a948dacf` (tree
-`54e7b551ff57ca59b18f9038912eec1294736884`), updated from the initial 435a83d extraction. Their original blobs are:
+`c634ebbeb03dbf6c668408c92325b12063f95e93` (tree
+`6e9c995042e768a59ef2bda74fe1895e98c6c91c`), updated from the initial 435a83d extraction. Their original blobs are:
 
 | Upstream file | Git blob |
 | --- | --- |
-| `src/nominal_native.rs` | `1f240bd075cd461f9cc57a9b14b5e5ff922a9d30` |
+| `src/nominal_native.rs` | `197b74fa28b4e567a38d3196d31675291d116b83` |
 | `src/nominal_http_native.rs` | `369d1a0301f62efd786296f9dcd2331b64ceaf82` |
-| `src/nominal_http_program.rs` | `1f995e97d10d0e13318e7dc0013174c319355579` |
-| `src/nominal_cli_native.rs` | `fe8f5f8d1177f492222e4ccc7eb888cf4c89dd1b` |
+| `src/nominal_http_program.rs` | `ac2ae05e341a9f70bd0a65ed3c018eadf83061b5` |
+| `src/nominal_cli_native.rs` | `a800e0710fac9241779c39634eaa201b7d0e491a` |
+| `src/nominal_actor_native.rs` | `e1f6c4c556709499761719256234062670438b80` |
 | `src/http_actor_native.rs` (descriptor subsection) | `d9ae06153bf6fb571ce034d94647bfabbbbc2c76` |
 
 The LLVM collector replaces the object module, uses the graph library's own

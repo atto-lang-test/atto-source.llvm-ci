@@ -71,9 +71,11 @@ def main():
         raise SystemExit("sync the matching source-only frontend before refreshing the planner")
     blobs = {}
     files = list(FILES)
-    cli_probe = subprocess.run(["git", "-C", str(args.checkout), "cat-file", "-e", f"{commit}:src/nominal_cli_native.rs"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    if cli_probe.returncode == 0:
-        files.append("nominal_cli_native.rs")
+    for candidate in ("nominal_cli_native.rs", "nominal_actor_native.rs", "nominal_task_native.rs"):
+        probe = subprocess.run(["git", "-C", str(args.checkout), "cat-file", "-e", f"{commit}:src/{candidate}"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if probe.returncode == 0:
+            files.append(candidate)
     for name in files:
         upstream = subprocess.check_output(["git", "-C", str(args.checkout), "show", f"{commit}:src/{name}"], text=True)
         blobs[name] = git("rev-parse", f"{commit}:src/{name}")

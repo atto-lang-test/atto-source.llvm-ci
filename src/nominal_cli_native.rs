@@ -48,6 +48,73 @@ cli_imports! {
     retire_flat: "ores_record_region_retire_flat", 2;
 }
 impl Lower<'_, '_> {
+    pub(super) fn begin_cli_iteration(&mut self) -> Result<Value, String> {
+        let runtime = self.imports.cli.as_ref().ok_or("E_CLI_RUNTIME")?;
+        let begin = runtime.scratch_begin;
+        let arrays = self.array_context.ok_or("E_CLI_SNAPSHOT_ARRAY_CONTEXT")?;
+        let context = self
+            .builder
+            .ins()
+            .load(I64, MemFlagsData::new(), arrays, ARRAY_CLI_ROOT);
+        let flag = self
+            .builder
+            .ins()
+            .load(I64, MemFlagsData::new(), arrays, ARRAY_CLI_SCRATCH);
+        one_guard(self.builder, context, self.fail);
+        one_guard(self.builder, flag, self.fail);
+        let active = self.builder.ins().load(I64, MemFlagsData::new(), flag, 0);
+        let existing = self.builder.create_block();
+        let fresh = self.builder.create_block();
+        let merge = self.builder.create_block();
+        self.builder.append_block_param(merge, I64);
+        self.builder.ins().brif(active, existing, &[], fresh, &[]);
+        self.builder.switch_to_block(existing);
+        self.builder.seal_block(existing);
+        let zero = constant(self.builder, 0);
+        self.builder.ins().jump(merge, &[BlockArg::Value(zero)]);
+        self.builder.switch_to_block(fresh);
+        self.builder.seal_block(fresh);
+        let status = call(self.builder, begin, &[context]);
+        self.cli_success(status);
+        http_program::begin_array_scratch(self.builder, arrays, self.fail);
+        let one = constant(self.builder, 1);
+        self.builder.ins().store(MemFlagsData::new(), one, flag, 0);
+        self.builder.ins().jump(merge, &[BlockArg::Value(one)]);
+        self.builder.switch_to_block(merge);
+        self.builder.seal_block(merge);
+        Ok(self.builder.block_params(merge)[0])
+    }
+    pub(super) fn end_cli_iteration(&mut self, owned: Value) -> Result<(), String> {
+        let runtime = self.imports.cli.as_ref().ok_or("E_CLI_RUNTIME")?;
+        let end = runtime.scratch_end;
+        let arrays = self.array_context.ok_or("E_CLI_SNAPSHOT_ARRAY_CONTEXT")?;
+        let retire = self.builder.create_block();
+        let done = self.builder.create_block();
+        self.builder.ins().brif(owned, retire, &[], done, &[]);
+        self.builder.switch_to_block(retire);
+        self.builder.seal_block(retire);
+        let context = self
+            .builder
+            .ins()
+            .load(I64, MemFlagsData::new(), arrays, ARRAY_CLI_ROOT);
+        let flag = self
+            .builder
+            .ins()
+            .load(I64, MemFlagsData::new(), arrays, ARRAY_CLI_SCRATCH);
+        http_program::end_array_scratch(
+            self.builder,
+            self.imports.arrays.as_ref().ok_or("E_NOMINAL_ARRAY_ABI")?,
+            arrays,
+        );
+        let status = call(self.builder, end, &[context]);
+        self.cli_success(status);
+        let zero = constant(self.builder, 0);
+        self.builder.ins().store(MemFlagsData::new(), zero, flag, 0);
+        self.builder.ins().jump(done, &[]);
+        self.builder.switch_to_block(done);
+        self.builder.seal_block(done);
+        Ok(())
+    }
     pub(super) fn flat_array_write(
         &mut self,
         shape: FlatShape,
@@ -204,7 +271,7 @@ impl Lower<'_, '_> {
         one_guard(self.builder, msg, self.fail);
         self.allocate_record(schema, 0, &[code, msg])
     }
-    fn cli_checked(
+    pub(super) fn cli_checked(
         &mut self,
         function: FuncRef,
         mut args: Vec<Value>,
@@ -305,6 +372,15 @@ impl Lower<'_, '_> {
         for operand in operands {
             args.push(self.expression(operand)?);
         }
+        if matches!(
+            op,
+            CliOp::ActorSpawn(_)
+                | CliOp::ActorRequest
+                | CliOp::ActorStageReply(_)
+                | CliOp::ActorStop
+        ) {
+            return self.generic_actor_operation(op, args);
+        }
         let runtime = self.imports.cli.as_ref().ok_or("E_CLI_RUNTIME")?;
         let (function, schema, error_schema, has_out) = match op {
             CliOp::TailOpen(s) => (runtime.tail_open, s, IO_ERROR_SCHEMA, true),
@@ -337,9 +413,17 @@ impl Lower<'_, '_> {
                 self.cli_success(status);
                 return Ok(constant(self.builder, 0));
             }
-            CliOp::Read(..) | CliOp::Select(..) | CliOp::Write(..) => {
+            CliOp::Read(..)
+            | CliOp::Select(..)
+            | CliOp::Write(..)
+            | CliOp::ActorAwaitRequest(_)
+            | CliOp::ActorAwaitDone => {
                 return Err("E_CLI_OPERATION_REQUIRES_CONTINUATION".into());
             }
+            CliOp::ActorSpawn(_)
+            | CliOp::ActorRequest
+            | CliOp::ActorStageReply(_)
+            | CliOp::ActorStop => unreachable!(),
         };
         self.cli_checked(function, args, schema, error_schema, has_out)
     }
