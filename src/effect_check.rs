@@ -123,6 +123,10 @@ impl Walker {
                     self.effects.insert("state.write");
                     self.expr(value, depth + 1)?;
                 }
+                TStmt::InitializeField(_, value, _) => {
+                    self.expr(value, depth + 1)?;
+                    return Err("E_EFFECT_UNKNOWN: field initialization provenance unverified".into());
+                }
                 TStmt::FieldSet { obj, value, .. } => {
                     // Proven-local/escaped field provenance is not in this
                     // current typed IR. Do not silently model a safe write.

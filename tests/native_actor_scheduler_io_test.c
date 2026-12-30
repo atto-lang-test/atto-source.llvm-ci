@@ -257,13 +257,25 @@ static void test_readiness_wakes_parked_keeper(void) {
 }
 
 static void test_read_with_deadline(void) {
-    Fixture* f = open_fixture(2, 1);
+    Fixture* f = open_fixture_with_capacity(2, 1);
     int sv[2]; pair(sv);
     /* Data wins: the deadline is disarmed. */
     OresNativeWakeTicket t = ticket(f, 3, 3);
-    CHECK(ores_native_actor_scheduler_arm_wake_io(f->s, t, sv[0], ORES_NATIVE_IO_READABLE));
-    CHECK(ores_native_actor_scheduler_arm_wake_timer(f->s, t, 3600ull * 1000 * MS));
+    CHECK(!ores_native_actor_scheduler_arm_wake_io_timeout(
+        f->s, t, sv[0], ORES_NATIVE_IO_READABLE, UINT64_MAX));
+    CHECK(ores_native_actor_scheduler_pending_timers(f->s) == 0);
+    CHECK(ores_native_actor_scheduler_pending_io_watches(f->s) == 0);
+    /* Already-readable descriptors can publish as soon as admission unlocks. */
     CHECK(write(sv[1], "y", 1) == 1);
+    OresNativeWakeTicket holder = ticket(f, 2, 2);
+    CHECK(ores_native_actor_scheduler_arm_wake_timer(f->s, holder, 3600ull * 1000 * MS));
+    CHECK(!ores_native_actor_scheduler_arm_wake_io_timeout(
+        f->s, t, sv[0], ORES_NATIVE_IO_READABLE, 3600ull * 1000 * MS));
+    CHECK(ores_native_actor_scheduler_pending_io_watches(f->s) == 0);
+    CHECK(ores_native_actor_scheduler_pending_timers(f->s) == 1);
+    CHECK(ores_native_actor_scheduler_abort_transferred_wake(f->s, holder));
+    CHECK(ores_native_actor_scheduler_arm_wake_io_timeout(
+        f->s, t, sv[0], ORES_NATIVE_IO_READABLE, 3600ull * 1000 * MS));
     await_wake(f, 3, 2000);
     CHECK(atomic_load(&f->io_events[3]) & ORES_NATIVE_IO_READABLE);
     CHECK(atomic_load(&f->reason[3]) == ORES_NATIVE_REASON_IO_WAIT);
@@ -272,8 +284,8 @@ static void test_read_with_deadline(void) {
     /* Deadline wins: the watch is deregistered, I/O mask is 0. */
     OresNativeWakeTicket d = ticket(f, 4, 4);
     const uint64_t armed = now_ns();
-    CHECK(ores_native_actor_scheduler_arm_wake_io(f->s, d, sv[0], ORES_NATIVE_IO_READABLE));
-    CHECK(ores_native_actor_scheduler_arm_wake_timer(f->s, d, 30 * MS));
+    CHECK(ores_native_actor_scheduler_arm_wake_io_timeout(
+        f->s, d, sv[0], ORES_NATIVE_IO_READABLE, 30 * MS));
     await_wake(f, 4, 2000);
     CHECK(atomic_load(&f->io_events[4]) == 0);
     CHECK(atomic_load(&f->reason[4]) == ORES_NATIVE_REASON_IO_WAIT);
@@ -430,7 +442,7 @@ static void test_many_watches(void) {
 }
 
 static void test_retire_with_armed_watches(void) {
-    Fixture* f = open_fixture(2, 1);
+    Fixture* f = open_fixture(2, 1024);
     int sv[8][2];
     for (int i = 0; i < 8; ++i) {
         pair(sv[i]);

@@ -254,7 +254,7 @@ pub fnc main(): int {
 }
 """, "native scalar local requires int, bool or checked scalar alias")
 
-NEGATIVE["guard-class-return-denied"] = ("""
+POSITIVE["guard-class-return"] = """
 define class Crate as
   pub let int value = 42;
 end
@@ -263,9 +263,11 @@ fnc create(int n): Crate {
   return new Crate();
 }
 pub fnc main(): int {
-  return 42;
+  val Crate guarded = create(0);
+  val Crate fallthrough = create(1);
+  return guarded.value + fallthrough.value - 42;
 }
-""", "structured class return requires ownership-aware exit lowering")
+"""
 
 
 # Execute the same Git-blob-identical canonical .atto files registered in all

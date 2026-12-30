@@ -1050,6 +1050,70 @@ if(BUILD_TESTING)
     add_test(NAME native_source_actor_failure_supervisor_bridge
         COMMAND oreslang-native-source-actor-failure-test)
     set_tests_properties(native_source_actor_failure_supervisor_bridge PROPERTIES TIMEOUT 30)
+    set(native_actor_string_ingress_sources
+        src/main/cpp/oreslang/runtime/ActorOwnedI64Heap.c
+        src/main/cpp/oreslang/runtime/NativeActorScheduler.c
+        src/main/cpp/oreslang/runtime/NativeOresVM.c
+        src/main/cpp/oreslang/runtime/NativeActorFuture.c
+        src/main/cpp/oreslang/runtime/SourceActorBootstrap.c
+        src/main/cpp/oreslang/runtime/SourceActorStringIngress.c
+        src/main/cpp/oreslang/runtime/NativeStringRegion.c
+        src/main/cpp/oreslang/runtime/NativeActorLogicalFramesV1.c
+        src/main/cpp/oreslang/runtime/NativeExecutionContextStore.c
+        src/main/cpp/oreslang/runtime/NativeContinuationStore.c
+        src/main/cpp/oreslang/runtime/NativeAwaitTraceBridge.c
+        src/main/cpp/oreslang/runtime/NativeLogicalTrace.c)
+    add_executable(oreslang-native-actor-string-ingress-test
+        tests/native_actor_string_ingress_test.c ${native_actor_string_ingress_sources})
+    add_executable(oreslang-native-http-actor-turn-test
+        tests/native_http_actor_turn_test.cpp
+        src/main/cpp/oreslang/runtime/NativeHttpActorTurn.cpp
+        src/main/cpp/oreslang/runtime/NativeHttpClientV1.cpp
+        src/main/cpp/oreslang/runtime/NativeRecordRegion.c ${native_actor_string_ingress_sources})
+    add_executable(oreslang-native-http-client-v1-test
+        tests/native_http_client_v1_test.cpp
+        src/main/cpp/oreslang/runtime/NativeHttpClientV1.cpp
+        src/main/cpp/oreslang/runtime/NativeActorScheduler.c)
+    add_executable(oreslang-native-actor-string-state-test
+        tests/native_actor_string_state_test.c
+        src/main/cpp/oreslang/runtime/NativeActorStringState.c
+        src/main/cpp/oreslang/runtime/NativeProcessValues.c
+        ${native_actor_string_ingress_sources})
+    add_executable(oreslang-native-source-http-actor-operations-test
+        tests/native_source_http_actor_operations_test.cpp
+        src/main/cpp/oreslang/runtime/NativeHttpActorTurn.cpp
+        src/main/cpp/oreslang/runtime/NativeHttpClientV1.cpp
+        src/main/cpp/oreslang/runtime/NativeRecordRegion.c
+        src/main/cpp/oreslang/runtime/NativeSourceHttpActorOperationsV1.cpp
+        ${native_actor_string_ingress_sources})
+    foreach(target IN ITEMS oreslang-native-actor-string-ingress-test oreslang-native-http-actor-turn-test
+            oreslang-native-source-http-actor-operations-test oreslang-native-actor-string-state-test
+            oreslang-native-http-client-v1-test)
+        target_include_directories(${target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+        set_target_properties(${target} PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+        target_compile_options(${target} PRIVATE
+            $<$<C_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror -UNDEBUG>)
+        target_link_libraries(${target} PRIVATE Threads::Threads)
+    endforeach()
+    target_compile_features(oreslang-native-http-actor-turn-test PRIVATE cxx_std_17)
+    target_compile_features(oreslang-native-source-http-actor-operations-test PRIVATE cxx_std_17)
+    target_compile_features(oreslang-native-http-client-v1-test PRIVATE cxx_std_17)
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME native_http_client_v1 COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_http_client_v1_origin.py"
+            $<TARGET_FILE:oreslang-native-http-client-v1-test>)
+        set_tests_properties(native_http_client_v1 PROPERTIES TIMEOUT 30)
+    endif()
+    add_test(NAME native_actor_string_state COMMAND oreslang-native-actor-string-state-test)
+    set_tests_properties(native_actor_string_state PROPERTIES TIMEOUT 30)
+    add_test(NAME native_source_http_actor_operations COMMAND oreslang-native-source-http-actor-operations-test)
+    set_tests_properties(native_source_http_actor_operations PROPERTIES TIMEOUT 30)
+    add_test(NAME native_actor_string_mail_checked_ingress
+        COMMAND oreslang-native-actor-string-ingress-test)
+    set_tests_properties(native_actor_string_mail_checked_ingress PROPERTIES TIMEOUT 30)
+    add_test(NAME native_http_actor_turn_claim_and_headers COMMAND oreslang-native-http-actor-turn-test)
+    set_tests_properties(native_http_actor_turn_claim_and_headers PROPERTIES TIMEOUT 30)
     # Static byte/bit/packet match plan host proof, NOT compiled .atto guest AOT.
     add_executable(oreslang-atto-byte-bit-pattern-plan-test
         tests/atto_byte_bit_pattern_plan_test.cpp)
@@ -2252,6 +2316,53 @@ if(BUILD_TESTING)
     target_link_libraries(oreslang-native-string-region-test PRIVATE Threads::Threads)
     add_test(NAME native_string_region_lifetime_and_budgets COMMAND oreslang-native-string-region-test)
     set_tests_properties(native_string_region_lifetime_and_budgets PROPERTIES TIMEOUT 20)
+    add_executable(oreslang-native-string-array-codec-test
+        tests/native_string_array_codec_test.c
+        src/main/cpp/oreslang/runtime/NativeStringArrayCodec.c
+        src/main/cpp/oreslang/runtime/NativeStringRegion.c
+        src/main/cpp/oreslang/runtime/NativeIntArrayRegion.c)
+    target_include_directories(oreslang-native-string-array-codec-test PRIVATE src/main/cpp)
+    set_target_properties(oreslang-native-string-array-codec-test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES)
+    target_compile_options(oreslang-native-string-array-codec-test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic -Werror)
+    target_link_libraries(oreslang-native-string-array-codec-test PRIVATE Threads::Threads)
+    add_test(NAME native_string_array_codec COMMAND oreslang-native-string-array-codec-test)
+    set_tests_properties(native_string_array_codec PROPERTIES TIMEOUT 20)
+    # Actual generic CLI runtime ABI control; no application behavior is hosted here.
+    find_package(SQLite3 QUIET)
+    find_program(ATTO_SOURCE_CLI_CLANG NAMES clang)
+    find_program(ATTO_SOURCE_CLI_CLANGXX NAMES clang++)
+    if(UNIX AND SQLite3_FOUND AND Python3_Interpreter_FOUND AND ATTO_SOURCE_CLI_CLANG AND ATTO_SOURCE_CLI_CLANGXX)
+        add_test(NAME native_source_cli_root_abi
+            COMMAND ${CMAKE_COMMAND} -E env "CLANG=${ATTO_SOURCE_CLI_CLANG}"
+                "CXX=${ATTO_SOURCE_CLI_CLANGXX}" "PYTHON=${Python3_EXECUTABLE}"
+                bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test-native-source-cli-root.sh")
+        set_tests_properties(native_source_cli_root_abi PROPERTIES TIMEOUT 60)
+        add_test(NAME native_source_channel_probe_v2_abi
+            COMMAND ${CMAKE_COMMAND} -E env "CLANG=${ATTO_SOURCE_CLI_CLANG}"
+                "CXX=${ATTO_SOURCE_CLI_CLANGXX}"
+                bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test-native-source-channel-probe-v2.sh")
+        set_tests_properties(native_source_channel_probe_v2_abi PROPERTIES TIMEOUT 60)
+        add_test(NAME native_source_actor_reply_abi
+            COMMAND ${CMAKE_COMMAND} -E env "CLANG=${ATTO_SOURCE_CLI_CLANG}"
+                "CXX=${ATTO_SOURCE_CLI_CLANGXX}" "PYTHON=${Python3_EXECUTABLE}"
+                bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test-native-source-actor-reply.sh")
+        set_tests_properties(native_source_actor_reply_abi PROPERTIES TIMEOUT 60)
+        add_test(NAME native_source_recursive_transfer_abi
+            COMMAND ${CMAKE_COMMAND} -E env "CLANG=${ATTO_SOURCE_CLI_CLANG}"
+                "CXX=${ATTO_SOURCE_CLI_CLANGXX}"
+                bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test-native-source-transfer-v2.sh")
+        set_tests_properties(native_source_recursive_transfer_abi PROPERTIES TIMEOUT 60)
+        add_test(NAME native_source_stateful_actor_task_io_abi
+            COMMAND ${CMAKE_COMMAND} -E env "CLANG=${ATTO_SOURCE_CLI_CLANG}"
+                "CXX=${ATTO_SOURCE_CLI_CLANGXX}" "PYTHON=${Python3_EXECUTABLE}"
+                bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test-native-source-actor-state-v2.sh")
+        set_tests_properties(native_source_stateful_actor_task_io_abi PROPERTIES TIMEOUT 120)
+        add_test(NAME native_source_pipe_actor_abi
+            COMMAND ${CMAKE_COMMAND} -E env "CLANG=${ATTO_SOURCE_CLI_CLANG}"
+                "CXX=${ATTO_SOURCE_CLI_CLANGXX}" "PYTHON=${Python3_EXECUTABLE}"
+                bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test-native-source-pipe-v1.sh")
+        set_tests_properties(native_source_pipe_actor_abi PROPERTIES TIMEOUT 120)
+    endif()
     find_program(ORES_CARGO_EXECUTABLE NAMES cargo REQUIRED)
     set(ORES_RUST_TEST_HARNESS_MANIFEST
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/rust-harness/Cargo.toml")
@@ -3776,7 +3887,19 @@ if(BUILD_TESTING)
                     --compiler "$<TARGET_FILE:oreslang-llvmc>" --clang "${ORE_RT_AOT_CLANG}"
                     --cxx "${ORE_RT_AOT_CXX}" --root "${CMAKE_CURRENT_SOURCE_DIR}" ${native_http_extra})
             set_tests_properties(native_http_compiled_actor_${mode} PROPERTIES TIMEOUT 180)
+            foreach(profile IN ITEMS terminal isolated unary serial reentrant serial-timer concurrent-timer)
+                add_test(NAME native_http_compiled_actor_${profile}_${mode}
+                    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_http_build_and_test.py"
+                        --compiler "$<TARGET_FILE:oreslang-llvmc>" --clang "${ORE_RT_AOT_CLANG}"
+                        --cxx "${ORE_RT_AOT_CXX}" --root "${CMAKE_CURRENT_SOURCE_DIR}" --profile ${profile} ${native_http_extra})
+                set_tests_properties(native_http_compiled_actor_${profile}_${mode} PROPERTIES TIMEOUT 180)
+            endforeach()
         endforeach()
+        add_test(NAME native_http_actor_descriptor_inventory
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_http_actor_descriptor.py"
+                --compiler "$<TARGET_FILE:oreslang-llvmc>" --clang "${ORE_RT_AOT_CLANG}"
+                --cxx "${ORE_RT_AOT_CXX}" --root "${CMAKE_CURRENT_SOURCE_DIR}")
+        set_tests_properties(native_http_actor_descriptor_inventory PROPERTIES TIMEOUT 180)
     endif()
 
     foreach(mode IN ITEMS release sanitizer)
@@ -3788,6 +3911,18 @@ if(BUILD_TESTING)
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_class_methods.py"
                 --compiler "$<TARGET_FILE:oreslang-llvmc>" --clang "${ORE_CLANG}" ${native_method_extra})
         set_tests_properties(native_source_class_methods_${mode} PROPERTIES TIMEOUT 240)
+        add_test(NAME native_source_shared_identity_${mode}
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_shared_identity.py"
+                --compiler "$<TARGET_FILE:oreslang-llvmc>" --clang "${ORE_CLANG}" ${native_method_extra})
+        set_tests_properties(native_source_shared_identity_${mode} PROPERTIES TIMEOUT 240)
+        add_test(NAME native_source_owned_array_elements_${mode}
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_owned_array_elements.py"
+                --compiler "$<TARGET_FILE:oreslang-llvmc>" --clang "${ORE_CLANG}" ${native_method_extra})
+        set_tests_properties(native_source_owned_array_elements_${mode} PROPERTIES TIMEOUT 180)
+        add_test(NAME native_source_owned_nominal_sum_${mode}
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_owned_nominal_sum_source.py"
+                --compiler "$<TARGET_FILE:oreslang-llvmc>" --clang "${ORE_CLANG}" ${native_method_extra})
+        set_tests_properties(native_source_owned_nominal_sum_${mode} PROPERTIES TIMEOUT 180)
     endforeach()
 
     # Real .atto compiler -> LLVM IR -> native OS process, plus negative
@@ -3942,6 +4077,11 @@ if(BUILD_TESTING)
     # This is the scalar/import subset only, NOT Java TestKit/actor parity.
     if(UNIX)
         find_program(ORE_ATTO_BASH NAMES bash REQUIRED)
+        add_test(NAME native_defined_callable_and_public_module_aot
+            COMMAND "${CMAKE_COMMAND}" -E env "CLANG=${ORE_RT_AOT_CLANG}"
+                "${ORE_ATTO_BASH}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test-defined-callable-native.sh"
+                "$<TARGET_FILE:oreslang-llvmc>")
+        set_tests_properties(native_defined_callable_and_public_module_aot PROPERTIES TIMEOUT 45)
         add_test(NAME native_atto_first_source_import_aot_parity
             COMMAND "${ORE_ATTO_BASH}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/atto_first_aot_import_parity.sh"
@@ -5257,6 +5397,31 @@ if(BUILD_TESTING)
     oreslang_contract_test(native_actor_canonical_lifecycle_unsupported
         source-actor-lifecycle-canonical-unsupported.ores
         --diagnostic "native ActorMail<T> receive and actor outputs require typed message and mailbox lowering")
+    oreslang_contract_test(reject_native_scalar_actor_mail_escape
+        source-actor-mail-escape-reject.atto
+        --diagnostic "NATIVE_ACTOR_MAIL_VALUE_REQUIRED")
+    oreslang_contract_test(reject_native_string_mail_legacy_send
+        source-actor-string-legacy-send-reject.atto
+        --diagnostic "NATIVE_ACTOR_STRING_SOURCE_SEND_UNSUPPORTED")
+    oreslang_contract_test(reject_native_string_mail_field_escape
+        source-actor-string-field-escape-reject.atto
+        --diagnostic "actor field requires int")
+    oreslang_contract_test(reject_native_http_claim_forged_ticket
+        source-http-claim-forged-ticket-reject.atto --diagnostic "NATIVE_HTTP_CLAIM_REQUIRES_MAIL")
+    oreslang_contract_test(reject_native_http_claim_escape
+        source-http-claim-escape-reject.atto --diagnostic "NATIVE_HTTP_EXCHANGE_ESCAPE")
+    oreslang_contract_test(native_http_direct_response_await
+        source-http-response-await.atto --ir "call i32 @oreslang_source_actor_frame_http_respond")
+    oreslang_contract_test(reject_native_http_response_future_escape
+        source-http-response-future-escape-reject.atto --diagnostic "expected 'await'")
+    oreslang_contract_test(reject_native_http_response_await_with_live_code
+        source-http-response-post-await-reject.atto --diagnostic "native HTTP response await supports only terminal self.end and return")
+    oreslang_contract_test(reject_native_http_body_forged_exchange
+        source-http-body-forged-exchange-reject.atto --diagnostic "native HTTP body read requires the exchange claimed by this receive")
+    oreslang_contract_test(reject_native_http_private_response_helper
+        source-http-response-private-helper-reject.atto --diagnostic "unknown or private native HTTP response helper")
+    oreslang_contract_test(reject_native_http_helper_forged_exchange
+        source-http-response-helper-forged-exchange-reject.atto --diagnostic "native HTTP response helper requires the exchange claimed by this receive")
     # Optional instance method marker: fnc, method, and no marker all lower
     # Optional instance method marker: fnc, mtd, and no marker all lower
     # to the same native supported on_message(int) handler.
@@ -5698,6 +5863,20 @@ if(BUILD_TESTING)
         COMMAND oreslang-native-retained-data-order-test)
     set_tests_properties(native_actor_retained_data_blocks_later_mail
         PROPERTIES TIMEOUT 25)
+
+    # Explicit receive limits preserve serial behavior or admit independent
+    # suspended logical invocations on the same exclusive physical lane.
+    add_executable(oreslang-native-reentrant-data-test
+        tests/native_actor_reentrant_data_test.c
+        src/main/cpp/oreslang/runtime/NativeActorScheduler.c)
+    target_include_directories(oreslang-native-reentrant-data-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(oreslang-native-reentrant-data-test PRIVATE
+        -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+    target_link_libraries(oreslang-native-reentrant-data-test PRIVATE Threads::Threads)
+    add_test(NAME native_actor_reentrant_receive_permits
+        COMMAND oreslang-native-reentrant-data-test)
+    set_tests_properties(native_actor_reentrant_receive_permits PROPERTIES TIMEOUT 25)
 
     # A Future that resumes normally must release a previously reserved
     # STOP cleanup credit without counting an unexecuted cleanup callback.
@@ -10415,6 +10594,31 @@ if(BUILD_TESTING)
     target_link_libraries(oreslang-native-record-region-test PRIVATE Threads::Threads)
     add_test(NAME native_record_region_generation_quota_cleanup COMMAND oreslang-native-record-region-test)
     set_tests_properties(native_record_region_generation_quota_cleanup PROPERTIES TIMEOUT 30)
+
+    add_executable(oreslang-native-owned-nominal-sum-test
+        tests/native_owned_nominal_sum_test.c
+        src/main/cpp/oreslang/runtime/NativeOwnedNominalSum.c
+        src/main/cpp/oreslang/runtime/NativeRecordRegion.c
+        src/main/cpp/oreslang/runtime/NativeIntArrayRegion.c)
+    target_include_directories(oreslang-native-owned-nominal-sum-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_features(oreslang-native-owned-nominal-sum-test PRIVATE c_std_11)
+    target_compile_options(oreslang-native-owned-nominal-sum-test PRIVATE
+        $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+    add_test(NAME native_owned_nominal_sum_forests COMMAND oreslang-native-owned-nominal-sum-test)
+    set_tests_properties(native_owned_nominal_sum_forests PROPERTIES TIMEOUT 30)
+
+    add_executable(oreslang-native-record-text-retention-test
+        tests/native_record_text_retention_test.c
+        src/main/cpp/oreslang/runtime/NativeRecordRegion.c
+        src/main/cpp/oreslang/runtime/NativeRecordTextRetention.c
+        src/main/cpp/oreslang/runtime/NativeStringRegion.c)
+    target_include_directories(oreslang-native-record-text-retention-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_features(oreslang-native-record-text-retention-test PRIVATE c_std_11)
+    target_compile_options(oreslang-native-record-text-retention-test PRIVATE
+        $<$<C_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+    target_link_libraries(oreslang-native-record-text-retention-test PRIVATE Threads::Threads)
+    add_test(NAME native_record_text_retention COMMAND oreslang-native-record-text-retention-test)
+    set_tests_properties(native_record_text_retention PROPERTIES TIMEOUT 30)
 
     # Execute the source-level negative mutations as a separate native HOST
     # evidence class. Never treat this as guest compiler/actor parity.

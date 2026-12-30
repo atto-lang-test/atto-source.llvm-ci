@@ -102,6 +102,12 @@ int ores_native_actor_scheduler_configure_turn_gate(
 void ores_native_actor_scheduler_signal_turn_gate(OresNativeActorScheduler* scheduler);
 OresNativeActorRef ores_native_actor_scheduler_spawn(
     OresNativeActorScheduler* scheduler, size_t actor_slot);
+/* Trusted host spawn with an immutable, incarnation-scoped DATA receive
+ * limit. One retains the serial permit across suspension; a larger limit
+ * permits independent DATA invocations while others are retained. Physical
+ * callbacks still hold the lane's exclusive execution lease. */
+OresNativeActorRef ores_native_actor_scheduler_spawn_with_receive_limit(
+    OresNativeActorScheduler* scheduler, size_t actor_slot, size_t receive_limit);
 /* Optional Java-parity physical admission: initialize one native pthread and
  * wait for its scheduler-loop receipt BEFORE publishing the first ActorRef.
  * Idle actors reuse that worker; independent runnable lanes grow on demand
@@ -114,6 +120,12 @@ OresNativeActorRef ores_native_actor_scheduler_spawn_ready(
  * external finalization and serialize registration. No TASK/WAKE support. */
 int ores_native_actor_scheduler_reclaim_supervised_leaf_v1(
     OresNativeActorScheduler* scheduler, OresNativeActorRef actor);
+/* Trusted normal-STOP leaf reclamation from the bound supervisor's currently
+ * authenticated CONTROL turn. Requires empty WAKE/retained DATA escrow, no
+ * tasks or children, and no physical owner or waiters. The trusted caller
+ * completes external actor heap/frame finalization before invoking this gate. */
+int ores_native_actor_scheduler_reclaim_stopped_leaf_v1(
+    OresNativeActorScheduler* scheduler, OresNativeActorRef supervisor, OresNativeActorRef actor);
 /* Send succeeds only after atomic admission to a live, generation-matched
  * actor mailbox. It does NOT promise execution or successful processing.
  * No guest callback, blocking wait, or memory allocation occurs here.
@@ -236,8 +248,7 @@ int ores_native_actor_scheduler_complete_retained_data(
     OresNativeActorScheduler* scheduler, OresNativeRetainedDataTicket ticket);
 int ores_native_actor_scheduler_abandon_retained_data(
     OresNativeActorScheduler* scheduler, OresNativeRetainedDataTicket ticket);
-/* Optional bootstrap-only STOP cleanup for exactly one suspended logical
- * handler per actor. Cleanup receives an authenticated actor lease and an
+/* Optional bootstrap-only STOP cleanup for each suspended logical handler. Cleanup receives an authenticated actor lease and an
  * exact retained DATA ticket, but is not a normal guest message. Return 1
  * only AFTER the guest frame, borrows and continuations have physically
  * unwound. Scheduler then acknowledges abandonment under that same lease.
@@ -368,6 +379,14 @@ int ores_native_actor_scheduler_bind_supervisor(
  * closed. Wake mutation APIs fail closed for schedulers without wake support.
  * No guest/user callback runs in these functions.
  */
+/* Trusted metadata-only bootstrap, before any actor incarnation exists.
+ * Retain the default eight credits unless a bounded source host requests
+ * extra continuation slots (8..512). No guest authority to change the quota. */
+int ores_native_actor_scheduler_configure_wake_credits(
+    OresNativeActorScheduler* scheduler, size_t credits);
+int ores_native_actor_scheduler_configure_task_slots(
+    OresNativeActorScheduler* scheduler, size_t slots);
+
 int ores_native_actor_scheduler_reserve_wake(
     OresNativeActorScheduler* scheduler, OresNativeActorRef producer,
     OresNativeActorRef target, uint64_t continuation_slot,

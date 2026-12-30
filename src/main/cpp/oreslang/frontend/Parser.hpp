@@ -33,6 +33,7 @@ struct NativeSumType {
     // Result<_, Error>: the error slot holds a sanitized trap message and is
     // minted only by `trap` (spec ch. 7); source cannot construct or read it.
     bool trap_error = false;
+    std::string value_class{}; // exact nominal success payload; no implicit i64 coercion
 };
 
 struct GenericTypeArgument {
@@ -53,7 +54,7 @@ struct Expression {
         Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual,
         LogicalAnd, LogicalOr, LogicalXor,
         Conditional, Cast, ClosedRecur,
-        Call, ArrayCall, RecordConstruct, SumConstruct, SumAccess, Copy, DeepCopy, Take, Share, Borrow, BorrowMut, Field,
+        Call, ArrayCall, ArrayConstruct, RecordConstruct, SumConstruct, SumAccess, Copy, DeepCopy, Take, Share, Borrow, BorrowMut, Field,
         ShiftLeft, ShiftRight, ShiftUnsignedRight, Divide, DivideQuantity, CheckedI32, CheckRefinement
     };
     Kind kind;
@@ -66,6 +67,19 @@ struct Expression {
     // Source-only unresolved name-bearing argument. Pair-aware binding must
     // prove the effective key/type before any native scalar emission.
     bool named_pun = false;
+    // Source identity comparison, checked independently of value equality.
+    bool identity_comparison = false;
+    bool array_literal = false; // canonical Array.of expression
+    bool indexed_projection = false; // source Array[index] syntax
+    mutable bool temporary_class_loan = false; // fresh typed class result under call-scoped read loan
+    mutable bool native_array_loan = false; // checked lexical call array loan
+    mutable bool consumed_class_argument = false; // checked explicit nominal transfer to a call
+    mutable bool temporary_record_field_read = false; // scalar read of immutable record result
+    mutable bool array_element_field_read = false; // checked scalar projection from element
+    mutable bool array_element_loan = false; // checked call-scoped element projection
+    mutable bool owned_array_element = false; // fresh typed owning construction in Array.add
+    mutable bool string_length_access = false; // published by nominal type validation
+
     mutable ScalarType resolved_type = ScalarType::I64;
     ScalarType cast_target = ScalarType::I64; // checked, identity-only native scalar cast
     mutable std::string resolved_class;
@@ -92,6 +106,7 @@ struct Expression {
     std::vector<GenericTypeArgument> type_arguments;
     bool type_arguments_present = false;
     mutable std::string sum_type;
+    mutable std::string nominal_sum_payload; // resolver-verified affine success class
     // Records a compiler-produced caller-side trap; never collapse this to
     // an ordinary Some constructor without independently proving its operand.
     bool trap_origin = false;
@@ -113,7 +128,7 @@ struct Expression {
 inline std::optional<ScalarType> closed_recur_operand(
         const Expression& e, const std::vector<std::string>& scope, unsigned depth = 0) {
     using K = Expression::Kind;
-    if (depth > 32 || e.native_box_read || e.named_pun || !e.resolved_class.empty() ||
+    if (depth > 32 || e.native_box_read || e.named_pun || e.identity_comparison || !e.resolved_class.empty() ||
         !e.sum_type.empty() || !e.arguments.empty() || !e.argument_names.empty() ||
         !e.type_arguments.empty() || e.type_arguments_present || e.trap_origin ||
         e.pipeline_stage || e.condition || e.condition_lhs || e.condition_rhs ||
@@ -210,6 +225,11 @@ struct Parameter {
     enum class Passing { Automatic, Direct };
     Passing passing = Passing::Automatic;
     bool rebindable = false;
+    std::string shared_class; // frozen nominal payload, opaque handle ABI
+    bool takes_owner = false; // canonical take! nominal formal
+    bool int_array = false; // checked Array<T> formal loan
+    ScalarType array_element_type = ScalarType::I64;
+    std::string array_record_class{};
 };
 
 // Immutable, lexical i64 slot with initializer-before-publication semantics.
@@ -221,6 +241,8 @@ struct LocalBinding {
     bool int_array = false; // non-Copy owned i64-slot array local, no escape
     ScalarType array_element_type = ScalarType::I64; // int value or checked immutable String handle
     std::string array_record_class;
+    bool array_iteration_loan = false; // readonly class element from an active for-of loan
+    bool projected_array_loan = false; // lexical checked element projection
     bool record_view = false; // class-valued initializer: leaf view or uniquely owned array-containing call result
     std::string class_name; // only stack-constructed, bounded multi-field i64 class
     bool new_class = false;
@@ -233,6 +255,7 @@ struct LocalBinding {
     bool field_mutable = false; // actor-owned fields only
     mutable ScalarType scalar_type = ScalarType::I64;
     bool inferred_scalar = false; // resolved by scalar type pass, never assume i64
+    bool inferred_val_referent = false; // val inference retains writable nominal contents
     std::string pending_type_alias; // transparent compile-time alias identity
     std::size_t offset = 0;
     std::string sum_type;
@@ -244,6 +267,7 @@ struct LocalBinding {
     std::string future_await_name;
     bool assignable = false; // mutable lexical slot, distinct from referent capability
     bool explicit_factory_take = false; // direct owned class result, not a place move or record view loan
+    std::string shared_class;
 };
 
 struct ClassField {
@@ -260,6 +284,7 @@ struct ClassField {
     ScalarType array_element_type = ScalarType::I64;
     std::string array_record_class;
     std::string sum_type;
+    std::string shared_class;
 };
 
 struct ClassMethod {
@@ -267,6 +292,7 @@ struct ClassMethod {
     std::size_t arity = 0; // source arguments, excludes hidden self
     bool public_member = false;
     bool mutable_receiver = false;
+    bool static_member = false;
 };
 
 struct ClassDecl {
@@ -532,6 +558,7 @@ struct Function {
     std::size_t offset = 0;
     bool exported = false;
     std::string method_owner; // compiler-owned class method privilege, never source syntax
+    bool static_member = false; // no hidden receiver; retains nominal visibility
     bool native_internal = false; // linker-owned private imported implementation
     bool foreign_import = false; // exact approved C symbol, declaration-only, never guest-implemented
     // Explicit compiler-owned host C u32 trampoline, never the guest i64 ABI.
@@ -587,13 +614,84 @@ inline bool valid_bounded_actor_churn(const Function& fn) {
 /** Frozen scheduler tier, distinct from ActorGroup-wide parallelism. */
 enum class MaxActorThreads : std::uint8_t { LOW = 1, MEDIUM = 2, HIGH = 3 };
 
+enum class ActorIngress { LegacyI64, MailI64, MailString };
+
+inline constexpr char native_http_method_slot[] = "$http_exchange_method";
+inline constexpr char native_http_target_slot[] = "$http_exchange_target";
+
+// A sealed state loan is synchronous. Actions operate only on the actor's
+// typed scalar state slots and do not survive a receive suspension.
+struct ActorStateAction {
+    enum class Kind { Write, Conditional };
+    Kind kind = Kind::Write;
+    std::size_t offset = 0;
+    std::string field;
+    std::unique_ptr<Expression> expression;
+    std::vector<ActorStateAction> then_actions;
+    std::vector<ActorStateAction> else_actions;
+};
+struct ActorStateGuard {
+    bool writable = false;
+    std::string result_binding;
+    std::vector<ActorStateAction> actions;
+    std::unique_ptr<Expression> result;
+};
+struct ActorHttpStep {
+    enum class Kind { Claim, Body, Guard, Header, Sleep };
+    Kind kind;
+    std::uint64_t operand = 0; // guard/header index or timer nanoseconds
+};
+
+struct ActorHttpHeaderWrite {
+    std::unique_ptr<Expression> name;
+    std::unique_ptr<Expression> value;
+};
+
+struct ActorHttpResponse {
+    bool end_after_response = false;
+    std::string forwarder;
+    std::unique_ptr<Expression> status;
+    std::unique_ptr<Expression> content_type;
+    std::unique_ptr<Expression> body;
+};
+
+struct HttpResponseForwarder {
+    std::string name;
+    std::string content_type;
+    bool exported;
+};
+
+enum class ActorExecutionDomain { Shared, Isolated };
+
 struct ActorDecl {
     std::string name;
-    // Contract metadata: native scalar actor transport is always int-only.
-    // Explicit 'sends' remains rejected until transitive effects exist.
-    bool declared_receives_i64 = false;
+    // Linked symbol identities may be prefixed for uniqueness. Preserve the
+    // stable source-qualified HTTP actor name for runtime handler resolution.
+    std::string qualified_http_name;
+    ActorExecutionDomain execution_domain = ActorExecutionDomain::Shared;
+    // The scalar ActorRef API remains int-only. String ingress is a distinct
+    // hosted DATA entry with an invocation-owned String region.
+    ActorIngress ingress = ActorIngress::LegacyI64;
+    // Retain an explicit receives header independently from the ABI ingress.
+    std::optional<ScalarType> declared_mail_payload;
+    bool claims_http_exchange = false;
+    bool unary_http = false; // typed request ingress and exactly one returned response
+    bool serial_receive = false; // one logical receive permit across suspension
+    bool sealed_state = false;
+    bool state_read_effect = false;
+    bool state_write_effect = false;
+    std::vector<ActorStateGuard> state_guards;
+    std::vector<ActorHttpStep> http_steps;
+    bool http_timer_continuation = false;
+    std::string http_body_binding;
+    std::vector<ActorHttpHeaderWrite> http_header_writes;
+    std::unique_ptr<ActorHttpResponse> http_response;
+    // The trusted host supplies the connection per actor incarnation. The
+    // source binding is consumed only by this terminal socket read.
+    std::optional<std::uint64_t> hosted_socket_deadline_ns;
+    bool canonical_receive() const { return ingress != ActorIngress::LegacyI64; }
     std::vector<LocalBinding> fields; // bounded, actor-confined integer slots
-    Function on_message; // exactly one synchronous pub on_message(int): int
+    Function on_message; // one native scalar handler, with an internal i64 ABI
     std::size_t offset = 0;
     MaxActorThreads max_actor_threads = MaxActorThreads::LOW;
     // Native synchronous logical receiver frames. Lifetime 0 means uncapped.
@@ -685,6 +783,7 @@ struct ModuleImport {
     std::string local_name;
     std::string path;
     std::size_t offset = 0;
+    bool package_selector = false;
 };
 
 // Syntax-only namespace import. No host, AOT or guest namespace authority is
@@ -807,8 +906,10 @@ struct Program {
     std::vector<ScalarGenerator> generators;
     std::string namespace_name;
     std::string module;
+    bool module_exported = false;
     std::vector<ClassDecl> classes;
     std::vector<ActorDecl> actors;
+    std::vector<HttpResponseForwarder> http_response_forwarders;
     std::vector<std::shared_ptr<const VerifiedProtocol>> protocols;
     std::vector<std::shared_ptr<const VerifiedProtocolActor>> protocol_actors;
     std::shared_ptr<const VerifiedProtocolGuest> protocol_guest;
@@ -842,6 +943,7 @@ inline bool valid_bounded_actor_churn_program(const Program& source, const Funct
     const auto& handler = actor.on_message;
     return actor.name == fn.bounded_actor_churn->worker.actor_type &&
         !actor.fields.empty() && actor.fields.size() <= 4096 &&
+        actor.ingress != ActorIngress::MailString &&
         handler.locals.size() <= 4096 - actor.fields.size() &&
         !handler.async_source_i64 && !handler.bounded_actor_churn &&
         handler.actor_task_await_name.empty() && handler.source_tasks.empty() &&
@@ -875,7 +977,7 @@ Program parse_unresolved_program(std::string_view source, bool experimental_owne
                                  bool experimental_pointer_int_aot = false,
                                  int language_version = 0,
                                  bool relative_import_unit = false,
-                                 bool legacy_source = false);
+                                 bool legacy_source = false, bool package_export_unit = false);
 // HOST-ONLY preparatory AST: caller must supply already authenticated frozen
 // source bytes, and only the verified package graph may consume the result.
 // Unlike parse_program(), this must never authorize IR or guest execution.

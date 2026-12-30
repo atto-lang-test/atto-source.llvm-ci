@@ -1,6 +1,8 @@
 #pragma once
 #include "oreslang/runtime/NativeActorScheduler.h"
 #include "oreslang/runtime/ActorOwnedI64Heap.h"
+#include "oreslang/runtime/NativeActorLogicalFramesV1.h"
+#include "oreslang/runtime/NativeActorScheduler.h"
 #include "oreslang/runtime/NativeLogicalTrace.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -15,6 +17,31 @@ extern "C" {
 typedef void (*OresSourceActorInit)(OresActorI64Heap*, uint64_t, uint64_t);
 typedef int64_t (*OresSourceActorMessage)(
     OresActorI64Heap*, uint64_t, uint64_t, int64_t);
+
+/* Trusted host adapter for a generated scalar receive. frames belongs to
+ * actor and was opened with owner=actor_slot+1 and incarnation=generation.
+ * The caller owns the matching heap turn until the receive returns. Only the
+ * current DATA turn may invoke the entry. Failure leaves *out unchanged. */
+int oreslang_source_actor_frame_invoke_scalar(
+    OresNativeActorScheduler* scheduler, OresNativeActorRef actor,
+    OresNativeActorLogicalFramesV1* frames, OresActorI64Heap* heap,
+    OresActorTurn heap_turn, OresSourceActorMessage receive,
+    int64_t payload, int64_t* out);
+
+/* String region adapter only. The handle is valid on this carrier until
+ * the synchronous callback returns. A scalar entry cannot claim it. */
+int oreslang_source_actor_frame_invoke_string_handle(
+    OresNativeActorScheduler* scheduler, OresNativeActorRef actor,
+    OresNativeActorLogicalFramesV1* frames, OresActorI64Heap* heap,
+    OresActorTurn heap_turn, OresSourceActorMessage receive,
+    int64_t region_handle, int64_t* out);
+/* Resume a validated compiler segment on its retained DATA receipt and WAKE. */
+int oreslang_source_actor_frame_invoke_http_resume(
+    OresNativeActorScheduler* scheduler, OresNativeActorRef actor,
+    OresNativeWakeTicket wake, OresNativeRetainedDataTicket retained,
+    OresNativeActorLogicalFramesV1* frames, OresActorI64Heap* heap,
+    OresActorTurn turn, OresSourceActorMessage resume, int64_t pc, int64_t* out);
+
 /* Generated callbacks for the capture-free, actor-owned Task<int> profile.
  * A producer reports checked arithmetic failure with 0 and no result. */
 typedef int (*OresSourceActorTaskBody)(int64_t* result);
@@ -251,6 +278,14 @@ OresSourceActorId oreslang_source_actor_spawn_planned_task_id(
     OresSourceActorInit initializer, OresSourceActorTaskBody body,
     OresSourceActorTaskResume resume, uint64_t fields,
     const OresSourceActorTaskStep* steps, uint64_t step_count);
+/* Trusted hosted actor profile. The host grants an exclusive read loan to a
+ * connected stream socket through physical join. It retains descriptor
+ * ownership. Each DATA turn awaits one byte or its relative deadline, then
+ * passes the byte (0..255), timeout (-1), or EOF (-2) to the compiled resume
+ * entry. Invalid descriptors and unavailable pollers reject with ID 0. */
+OresSourceActorId oreslang_source_actor_spawn_host_read_id(
+    OresSourceActorInit initializer, OresSourceActorTaskResume resume,
+    uint64_t fields, int fd, uint64_t timeout_ns);
 int oreslang_source_actor_ready_status_id(OresSourceActorId actor);
 /* Trusted outer host only; returns READY, TERMINATED_BEFORE_READY, or -1
  * for invalid/stale ID, actor carrier, join-claimed, or observer limit.
@@ -259,6 +294,7 @@ int oreslang_source_actor_wait_ready_blocking_id(OresSourceActorId actor);
 #ifdef ORESLANG_SOURCE_ACTOR_TESTING
 unsigned oreslang_source_actor_test_blocking_ready_waiters(OresSourceActorId actor);
 int oreslang_source_actor_test_join_claimed(OresSourceActorId actor);
+uint64_t oreslang_source_actor_test_io_arms(OresSourceActorId actor);
 #endif
 /* Single admission attempt. A missing or retired ID with no live binding
  * returns INVALID_REF. For a live receiver the scheduler decides under its
