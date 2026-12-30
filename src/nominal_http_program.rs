@@ -2,7 +2,7 @@
 //! shared transport runtime alone owns socket readiness and wake admission.
 //! Root and actor continuation PCs represent compiled guest control flow.
 use super::*;
-use crate::nominal_frontend::{ActorSignature, HttpOp};
+use crate::nominal_frontend::{ActorSignature, CliOp, HttpOp, SELECT_RESULT_SCHEMA};
 
 const ROOT_FAILED: i64 = 0;
 const ROOT_SUSPENDED: i64 = 1;
@@ -61,6 +61,7 @@ struct RootLayout {
     scratch: i32,
     initialized: i32,
     array_offset: Option<i32>,
+    select_cursors: i32,
 }
 impl RootLayout {
     fn for_function(
@@ -80,7 +81,13 @@ impl RootLayout {
                 )
                 .ok_or("E_HTTP_ROOT_INLINE_STORAGE")?;
         }
-        let array_offset = locals + 24;
+        let select_cursors = locals + 24;
+        let array_offset = select_cursors
+            + if program.uses_cli {
+                MAX_RESUME_POINTS as i32 * 8
+            } else {
+                0
+            };
         Ok((
             Self {
                 bytes: i64::from(array_offset + if arrays { ARRAY_CONTEXT_BYTES } else { 0 }),
@@ -88,6 +95,7 @@ impl RootLayout {
                 scratch: locals + 8,
                 initialized: locals + 16,
                 array_offset: arrays.then_some(array_offset),
+                select_cursors,
             },
             inline_offsets,
         ))
@@ -193,13 +201,17 @@ impl RootLower<'_, '_, '_> {
             self.layout.scratch,
         );
         zero_guard(self.lower.builder, scratch, self.lower.fail);
-        let runtime = self
-            .lower
-            .imports
-            .http
-            .as_ref()
-            .ok_or("E_HTTP_ROOT_RUNTIME")?;
-        let status = call(self.lower.builder, runtime.request_begin, &[self.context]);
+        let begin = if let Some(cli) = &self.lower.imports.cli {
+            cli.scratch_begin
+        } else {
+            self.lower
+                .imports
+                .http
+                .as_ref()
+                .ok_or("E_HTTP_ROOT_RUNTIME")?
+                .request_begin
+        };
+        let status = call(self.lower.builder, begin, &[self.context]);
         self.lower.http_status(status);
         let active = constant(self.lower.builder, 1);
         self.lower.builder.ins().store(
@@ -263,13 +275,17 @@ impl RootLower<'_, '_, '_> {
                 ARRAY_SCRATCH_ACTIVE,
             );
         }
-        let runtime = self
-            .lower
-            .imports
-            .http
-            .as_ref()
-            .ok_or("E_HTTP_ROOT_RUNTIME")?;
-        let status = call(self.lower.builder, runtime.request_end, &[self.context]);
+        let end = if let Some(cli) = &self.lower.imports.cli {
+            cli.scratch_end
+        } else {
+            self.lower
+                .imports
+                .http
+                .as_ref()
+                .ok_or("E_HTTP_ROOT_RUNTIME")?
+                .request_end
+        };
+        let status = call(self.lower.builder, end, &[self.context]);
         self.lower.http_status(status);
         let zero = constant(self.lower.builder, 0);
         self.lower.builder.ins().store(
@@ -328,6 +344,31 @@ impl RootLower<'_, '_, '_> {
     }
     fn await_value(&mut self, ty: Ty, expression: &Guest) -> Result<Value, String> {
         let (pc, resume) = self.resumes.add(self.lower.builder)?;
+        if let Guest::Cli(op @ (CliOp::Read(..) | CliOp::Select(..)), args) = expression {
+            let (result_schema, option_schema, select) = match op {
+                CliOp::Read(r, o) => (*r, *o, false),
+                CliOp::Select(r, o) => (*r, *o, true),
+                _ => unreachable!(),
+            };
+            let [stream] = args.as_slice() else {
+                return Err("E_CLI_READ_ARITY".into());
+            };
+            self.end_scratch()?;
+            let stream = self.lower.expression(stream)?;
+            let runtime = self.lower.imports.cli.as_ref().ok_or("E_CLI_RUNTIME")?;
+            let function = if select { runtime.select } else { runtime.read };
+            let pc = constant(self.lower.builder, pc);
+            let status = call(self.lower.builder, function, &[stream, pc]);
+            self.await_stage(status, resume);
+            self.begin_scratch()?;
+            let (ordinal, result) = self.lower.cli_line_result(result_schema, option_schema)?;
+            return if select {
+                self.lower
+                    .allocate_record(SELECT_RESULT_SCHEMA, 0, &[ordinal, result])
+            } else {
+                Ok(result)
+            };
+        }
         if let Guest::Http(HttpOp::Accept, args) = expression {
             let [server] = args.as_slice() else {
                 return Err("E_HTTP_ACCEPT_ARITY".into());
@@ -418,6 +459,105 @@ impl RootLower<'_, '_, '_> {
             _ => Err(format!("E_HTTP_ROOT_AWAIT_TYPE {ty:?}")),
         }
     }
+    fn cli_static_select(
+        &mut self,
+        result_schema: i64,
+        option_schema: i64,
+        streams: &[Guest],
+        arms: &[(usize, Guest)],
+    ) -> Result<Value, String> {
+        self.end_scratch()?;
+        let mut operands = Vec::new();
+        for stream in streams {
+            operands.push(self.lower.expression(stream)?);
+        }
+        let (pc, resume) = self.resumes.add(self.lower.builder)?;
+        let cursor_offset = self.layout.select_cursors + (pc as i32 - 1) * 8;
+        let cursor =
+            self.lower
+                .builder
+                .ins()
+                .load(I64, MemFlagsData::new(), self.storage, cursor_offset);
+        let ptr = self.lower.cli_stack_values(&operands);
+        let count = constant(self.lower.builder, operands.len() as i64);
+        let pc = constant(self.lower.builder, pc);
+        let function = self
+            .lower
+            .imports
+            .cli
+            .as_ref()
+            .ok_or("E_CLI_RUNTIME")?
+            .select_once;
+        let status = call(self.lower.builder, function, &[ptr, count, cursor, pc]);
+        self.await_stage(status, resume);
+        self.begin_scratch()?;
+        let (ordinal, result) = self.lower.cli_line_result(result_schema, option_schema)?;
+        let valid = self.lower.builder.ins().icmp_imm_s(
+            IntCC::UnsignedLessThan,
+            ordinal,
+            arms.len() as i64,
+        );
+        guard(self.lower.builder, valid, self.lower.fail);
+        let next = self.lower.builder.ins().iadd_imm_s(ordinal, 1);
+        let count = constant(self.lower.builder, arms.len() as i64);
+        let cursor = self.lower.builder.ins().urem(next, count);
+        self.lower
+            .builder
+            .ins()
+            .store(MemFlagsData::new(), cursor, self.storage, cursor_offset);
+        let join = self.lower.builder.create_block();
+        self.lower.builder.append_block_param(join, I64);
+        for (index, (local, arm)) in arms.iter().enumerate() {
+            let selected = self
+                .lower
+                .builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, ordinal, index as i64);
+            let yes = self.lower.builder.create_block();
+            let no = self.lower.builder.create_block();
+            self.lower.builder.ins().brif(selected, yes, &[], no, &[]);
+            self.lower.builder.switch_to_block(yes);
+            self.lower.builder.seal_block(yes);
+            self.lower.store_local(*local, result)?;
+            let value = self.lower.expression(arm)?;
+            self.lower
+                .builder
+                .ins()
+                .jump(join, &[BlockArg::Value(value)]);
+            self.lower.builder.switch_to_block(no);
+            self.lower.builder.seal_block(no);
+        }
+        self.lower.builder.ins().jump(self.lower.fail, &[]);
+        self.lower.builder.switch_to_block(join);
+        self.lower.builder.seal_block(join);
+        Ok(self.lower.builder.block_params(join)[0])
+    }
+    fn cli_write(&mut self, channel: i64, newline: bool, value: Value) -> Result<(), String> {
+        let (pc, resume) = self.resumes.add(self.lower.builder)?;
+        let channel = constant(self.lower.builder, channel);
+        let newline = constant(self.lower.builder, i64::from(newline));
+        let pc = constant(self.lower.builder, pc);
+        let function = self
+            .lower
+            .imports
+            .cli
+            .as_ref()
+            .ok_or("E_CLI_RUNTIME")?
+            .write;
+        let status = call(self.lower.builder, function, &[channel, value, newline, pc]);
+        self.await_stage(status, resume);
+        let function = self
+            .lower
+            .imports
+            .cli
+            .as_ref()
+            .ok_or("E_CLI_RUNTIME")?
+            .write_result;
+        let error = self.lower.cli_stack(2);
+        let status = call(self.lower.builder, function, &[error]);
+        self.lower.cli_success(status);
+        Ok(())
+    }
     fn println_value(&mut self, ty: Ty, stderr: bool, value: Value) -> Result<(), String> {
         let stdout = self
             .lower
@@ -432,6 +572,9 @@ impl RootLower<'_, '_, '_> {
             _ => return Err("E_HTTP_ROOT_STDOUT_TYPE".into()),
         };
         one_guard(self.lower.builder, text, self.lower.fail);
+        if self.lower.imports.cli.is_some() {
+            return self.cli_write(if stderr { 2 } else { 1 }, true, text);
+        }
         let (pc, resume) = self.resumes.add(self.lower.builder)?;
         let pc = constant(self.lower.builder, pc);
         let runtime = self
@@ -494,6 +637,18 @@ impl RootLower<'_, '_, '_> {
     fn statements(&mut self, code: &[Instruction]) -> Result<bool, String> {
         for instruction in code {
             match instruction {
+                Instruction::Let(index, Guest::CliStaticSelect(result, option, streams, arms))
+                | Instruction::Set(index, Guest::CliStaticSelect(result, option, streams, arms)) => {
+                    let value = self.cli_static_select(*result, *option, streams, arms)?;
+                    self.lower.store_local(*index, value)?;
+                }
+                Instruction::Eval(Guest::Cli(CliOp::Write(channel, newline), args)) => {
+                    let [text] = args.as_slice() else {
+                        return Err("E_CLI_WRITE_ARITY".into());
+                    };
+                    let text = self.lower.expression(text)?;
+                    self.cli_write(*channel, *newline, text)?;
+                }
                 Instruction::Let(index, Guest::Await(ty, future))
                 | Instruction::Set(index, Guest::Await(ty, future)) => {
                     let result = self.await_value(*ty, future)?;
@@ -529,13 +684,16 @@ impl RootLower<'_, '_, '_> {
                         return Err("E_HTTP_SERVE_NONVOID_RETURN".into());
                     }
                     let value = self.lower.expression(value)?;
-                    let set_exit = self
-                        .lower
-                        .imports
-                        .http
-                        .as_ref()
-                        .ok_or("E_HTTP_ROOT_RUNTIME")?
-                        .set_exit_code;
+                    let set_exit = if let Some(cli) = &self.lower.imports.cli {
+                        cli.set_exit_code
+                    } else {
+                        self.lower
+                            .imports
+                            .http
+                            .as_ref()
+                            .ok_or("E_HTTP_ROOT_RUNTIME")?
+                            .set_exit_code
+                    };
                     let status = call(self.lower.builder, set_exit, &[value]);
                     self.lower.http_status(status);
                     self.end_scratch()?;
@@ -681,10 +839,14 @@ fn emit_root(
     let pc = builder.block_params(entry)[1];
     let storage = root_storage(
         &mut builder,
-        refs.http
-            .as_ref()
-            .ok_or("E_HTTP_ROOT_RUNTIME")?
-            .root_storage,
+        if let Some(cli) = &refs.cli {
+            cli.root_storage
+        } else {
+            refs.http
+                .as_ref()
+                .ok_or("E_HTTP_ROOT_RUNTIME")?
+                .root_storage
+        },
         context,
         layout,
         fail,
@@ -748,10 +910,18 @@ fn emit_root(
     module
         .define_function(step, &mut ctx)
         .map_err(|e| e.to_string())?;
-    for (name, parameters) in [
-        ("oreslang_source_http_main_init", 1),
-        ("oreslang_source_http_main_resume", 2),
-    ] {
+    let entries = if program.uses_cli {
+        [
+            ("oreslang_source_main_init", 1),
+            ("oreslang_source_main_resume", 2),
+        ]
+    } else {
+        [
+            ("oreslang_source_http_main_init", 1),
+            ("oreslang_source_http_main_resume", 2),
+        ]
+    };
+    for (name, parameters) in entries {
         let id = declare(module, name, Linkage::Export, parameters, &[I64])?;
         let mut ctx = module.make_context();
         ctx.func.signature = module
@@ -972,7 +1142,11 @@ fn emit_root_retire(
 ) -> Result<(), String> {
     let id = declare(
         module,
-        "oreslang_source_http_main_retire",
+        if imports.cli.is_some() {
+            "oreslang_source_main_retire"
+        } else {
+            "oreslang_source_http_main_retire"
+        },
         Linkage::Export,
         1,
         &[],
@@ -994,10 +1168,14 @@ fn emit_root_retire(
     let context = builder.block_params(entry)[0];
     let storage = root_storage(
         &mut builder,
-        refs.http
-            .as_ref()
-            .ok_or("E_HTTP_ROOT_RUNTIME")?
-            .root_storage,
+        if let Some(cli) = &refs.cli {
+            cli.root_storage
+        } else {
+            refs.http
+                .as_ref()
+                .ok_or("E_HTTP_ROOT_RUNTIME")?
+                .root_storage
+        },
         context,
         layout,
         done,
@@ -1066,7 +1244,17 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
                 local_reads(arg, reads);
             }
         }
-        Guest::Call(_, args)
+        Guest::CliStaticSelect(_, _, streams, arms) => {
+            for stream in streams {
+                local_reads(stream, reads);
+            }
+            for (local, arm) in arms {
+                local_reads(arm, reads);
+                reads.remove(local);
+            }
+        }
+        Guest::Cli(_, args)
+        | Guest::Call(_, args)
         | Guest::New(_, _, args)
         | Guest::ArrayNew(args)
         | Guest::Product(_, args)
@@ -2114,7 +2302,16 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
                 http_expression_ops(arg, ops);
             }
         }
-        Guest::Call(_, args)
+        Guest::CliStaticSelect(_, _, streams, arms) => {
+            for stream in streams {
+                http_expression_ops(stream, ops);
+            }
+            for (_, arm) in arms {
+                http_expression_ops(arm, ops);
+            }
+        }
+        Guest::Cli(_, args)
+        | Guest::Call(_, args)
         | Guest::New(_, _, args)
         | Guest::ArrayNew(args)
         | Guest::Product(_, args) => {
@@ -2183,6 +2380,9 @@ pub(super) fn emit_entries(
     texts: &BTreeMap<String, cranelift_module::DataId>,
 ) -> Result<(), String> {
     emit_root(module, imports, graph, program, texts)?;
+    if program.uses_cli {
+        return Ok(());
+    }
     let mut descriptors = Vec::new();
     for actor in &program.actors {
         descriptors.push(emit_actor(module, imports, graph, actor, program, texts)?);

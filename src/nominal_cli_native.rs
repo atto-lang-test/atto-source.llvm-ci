@@ -1,0 +1,230 @@
+//! Native CLI provider calls. Source owns selection arms, typed sums, SQL,
+//! data and output; the runtime owns checked descriptor capabilities.
+use super::*;
+use crate::nominal_frontend::{CliOp, DB_ERROR_SCHEMA, IO_ERROR_SCHEMA};
+
+macro_rules! cli_imports {
+    ($($field:ident: $symbol:literal, $argc:literal;)+) => {
+        pub(super) struct CliImports<T> { $(pub(super) $field: T,)+ }
+        impl CliImports<FuncId> {
+            pub(super) fn declare(module: &mut IrModule) -> Result<Self,String> {
+                Ok(Self { $($field: declare(module, $symbol, Linkage::Import, $argc, &[I32])?,)+ })
+            }
+            pub(super) fn references(&self, module: &mut IrModule, ctx: &mut cranelift_codegen::Context) -> CliImports<FuncRef> {
+                CliImports { $($field: module.declare_func_in_func(self.$field, &mut ctx.func),)+ }
+            }
+        }
+    }
+}
+cli_imports! {
+    root_storage: "ores_source_root_storage", 4;
+    set_exit_code: "ores_source_root_set_exit_code", 1;
+    scratch_begin: "ores_source_root_scratch_begin", 1;
+    scratch_end: "ores_source_root_scratch_end", 1;
+    args_count: "ores_source_cli_args_count", 1;
+    arg: "ores_source_cli_arg", 2;
+    stdin: "ores_source_cli_stdin", 1;
+    tail_open: "ores_source_cli_tail_open", 4;
+    tail_initial_count: "ores_source_cli_tail_initial_count", 2;
+    tail_initial_at: "ores_source_cli_tail_initial_at", 3;
+    tail_initial_release: "ores_source_cli_tail_initial_release", 1;
+    tail_close: "ores_source_cli_tail_close", 2;
+    plan: "ores_source_cli_select_plan", 3;
+    plan_close: "ores_source_cli_select_plan_close", 1;
+    read: "ores_source_cli_read_line", 2;
+    select: "ores_source_cli_select_line", 2;
+    select_once: "ores_source_cli_select_once", 4;
+    line_result: "ores_source_cli_line_result", 1;
+    write: "ores_source_cli_write", 4;
+    write_result: "ores_source_cli_write_result", 1;
+    sqlite_open: "ores_source_cli_sqlite_open_readonly", 3;
+    prepare: "ores_source_cli_sqlite_prepare", 4;
+    bind_text: "ores_source_cli_sqlite_bind_text", 4;
+    step: "ores_source_cli_sqlite_step", 3;
+    column_text: "ores_source_cli_sqlite_column_text", 4;
+    statement_close: "ores_source_cli_sqlite_statement_close", 2;
+    connection_close: "ores_source_cli_sqlite_connection_close", 2;
+    retain_flat: "ores_record_retain_flat", 5;
+    retire_flat: "ores_record_region_retire_flat", 2;
+}
+impl Lower<'_, '_> {
+    pub(super) fn cli_success(&mut self, status: Value) {
+        let ok = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 1);
+        guard(self.builder, ok, self.fail);
+    }
+    pub(super) fn cli_stack(&mut self, words: usize) -> Value {
+        let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            (words * 8) as u32,
+            3,
+        ));
+        let address = self.builder.ins().stack_addr(I64, slot, 0);
+        let zero = constant(self.builder, 0);
+        for i in 0..words {
+            self.builder
+                .ins()
+                .store(MemFlagsData::new(), zero, address, (i * 8) as i32);
+        }
+        address
+    }
+    pub(super) fn cli_stack_values(&mut self, values: &[Value]) -> Value {
+        let ptr = self.cli_stack(values.len());
+        for (i, value) in values.iter().enumerate() {
+            self.builder
+                .ins()
+                .store(MemFlagsData::new(), *value, ptr, (i * 8) as i32);
+        }
+        ptr
+    }
+    fn cli_error(&mut self, schema: i64, error: Value, offset: i32) -> Result<Value, String> {
+        let code = self
+            .builder
+            .ins()
+            .load(I64, MemFlagsData::new(), error, offset);
+        let msg = self
+            .builder
+            .ins()
+            .load(I64, MemFlagsData::new(), error, offset + 8);
+        one_guard(self.builder, msg, self.fail);
+        self.allocate_record(schema, 0, &[code, msg])
+    }
+    fn cli_checked(
+        &mut self,
+        function: FuncRef,
+        mut args: Vec<Value>,
+        schema: i64,
+        error_schema: i64,
+        has_out: bool,
+    ) -> Result<Value, String> {
+        let out = self.cli_stack(1);
+        let error = self.cli_stack(2);
+        if has_out {
+            args.push(out);
+        }
+        args.push(error);
+        let status = call(self.builder, function, &args);
+        let success = self.builder.create_block();
+        let failure = self.builder.create_block();
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, I64);
+        let valid = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 1);
+        self.builder.ins().brif(valid, success, &[], failure, &[]);
+        self.builder.switch_to_block(success);
+        self.builder.seal_block(success);
+        let tag = constant(self.builder, 1);
+        let payload = if has_out {
+            self.builder.ins().load(I64, MemFlagsData::new(), out, 0)
+        } else {
+            tag
+        };
+        let result = self.allocate_record(schema, 0, &[tag, payload])?;
+        self.builder.ins().jump(join, &[BlockArg::Value(result)]);
+        self.builder.switch_to_block(failure);
+        self.builder.seal_block(failure);
+        let admitted = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 2);
+        guard(self.builder, admitted, self.fail);
+        let payload = self.cli_error(error_schema, error, 0)?;
+        let tag = constant(self.builder, 0);
+        let result = self.allocate_record(schema, 0, &[tag, payload])?;
+        self.builder.ins().jump(join, &[BlockArg::Value(result)]);
+        self.builder.switch_to_block(join);
+        self.builder.seal_block(join);
+        Ok(self.builder.block_params(join)[0])
+    }
+    pub(super) fn cli_line_result(
+        &mut self,
+        result_schema: i64,
+        option_schema: i64,
+    ) -> Result<(Value, Value), String> {
+        let function = self
+            .imports
+            .cli
+            .as_ref()
+            .ok_or("E_CLI_RUNTIME")?
+            .line_result;
+        let receipt = self.cli_stack(5);
+        let status = call(self.builder, function, &[receipt]);
+        self.cli_success(status);
+        let ordinal = self
+            .builder
+            .ins()
+            .load(I64, MemFlagsData::new(), receipt, 0);
+        let kind = self
+            .builder
+            .ins()
+            .load(I64, MemFlagsData::new(), receipt, 8);
+        let good = self
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, kind, 1);
+        let success = self.builder.create_block();
+        let failure = self.builder.create_block();
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, I64);
+        self.builder.ins().brif(good, success, &[], failure, &[]);
+        self.builder.switch_to_block(success);
+        self.builder.seal_block(success);
+        let text = self
+            .builder
+            .ins()
+            .load(I64, MemFlagsData::new(), receipt, 16);
+        let option = self.allocate_record(option_schema, 0, &[kind, text])?;
+        let tag = constant(self.builder, 1);
+        let result = self.allocate_record(result_schema, 0, &[tag, option])?;
+        self.builder.ins().jump(join, &[BlockArg::Value(result)]);
+        self.builder.switch_to_block(failure);
+        self.builder.seal_block(failure);
+        let valid = self.builder.ins().icmp_imm_s(IntCC::Equal, kind, 2);
+        guard(self.builder, valid, self.fail);
+        let error = self.cli_error(IO_ERROR_SCHEMA, receipt, 24)?;
+        let tag = constant(self.builder, 0);
+        let result = self.allocate_record(result_schema, 0, &[tag, error])?;
+        self.builder.ins().jump(join, &[BlockArg::Value(result)]);
+        self.builder.switch_to_block(join);
+        self.builder.seal_block(join);
+        Ok((ordinal, self.builder.block_params(join)[0]))
+    }
+    pub(super) fn cli_operation(&mut self, op: CliOp, operands: &[Guest]) -> Result<Value, String> {
+        let mut args = Vec::new();
+        for operand in operands {
+            args.push(self.expression(operand)?);
+        }
+        let runtime = self.imports.cli.as_ref().ok_or("E_CLI_RUNTIME")?;
+        let (function, schema, error_schema, has_out) = match op {
+            CliOp::TailOpen(s) => (runtime.tail_open, s, IO_ERROR_SCHEMA, true),
+            CliOp::TailClose(s) => (runtime.tail_close, s, IO_ERROR_SCHEMA, false),
+            CliOp::SqliteOpen(s) => (runtime.sqlite_open, s, DB_ERROR_SCHEMA, true),
+            CliOp::Prepare(s) => (runtime.prepare, s, DB_ERROR_SCHEMA, true),
+            CliOp::BindText(s) => (runtime.bind_text, s, DB_ERROR_SCHEMA, false),
+            CliOp::Step(s) => (runtime.step, s, DB_ERROR_SCHEMA, true),
+            CliOp::ColumnText(s) => (runtime.column_text, s, DB_ERROR_SCHEMA, true),
+            CliOp::StatementClose(s) => (runtime.statement_close, s, DB_ERROR_SCHEMA, false),
+            CliOp::ConnectionClose(s) => (runtime.connection_close, s, DB_ERROR_SCHEMA, false),
+            CliOp::ArgsCount => return Ok(self.http_out(runtime.args_count, args)),
+            CliOp::Arg => return Ok(self.http_out(runtime.arg, args)),
+            CliOp::Stdin => return Ok(self.http_out(runtime.stdin, args)),
+            CliOp::TailInitialCount => return Ok(self.http_out(runtime.tail_initial_count, args)),
+            CliOp::TailInitialAt => return Ok(self.http_out(runtime.tail_initial_at, args)),
+            CliOp::Plan => {
+                let function = runtime.plan;
+                let ptr = self.cli_stack_values(&args);
+                let count = constant(self.builder, args.len() as i64);
+                return Ok(self.http_out(function, vec![ptr, count]));
+            }
+            CliOp::TailInitialRelease | CliOp::PlanClose => {
+                let function = if op == CliOp::PlanClose {
+                    runtime.plan_close
+                } else {
+                    runtime.tail_initial_release
+                };
+                let status = call(self.builder, function, &args);
+                self.cli_success(status);
+                return Ok(constant(self.builder, 0));
+            }
+            CliOp::Read(..) | CliOp::Select(..) | CliOp::Write(..) => {
+                return Err("E_CLI_OPERATION_REQUIRES_CONTINUATION".into());
+            }
+        };
+        self.cli_checked(function, args, schema, error_schema, has_out)
+    }
+}
