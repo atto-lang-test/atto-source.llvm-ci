@@ -72,6 +72,14 @@ int ores_actor_i64_heap_try_enter(OresActorI64Heap* heap,
 void ores_actor_i64_heap_leave(OresActorI64Heap* heap, OresActorTurn turn);
 OresActorSlot ores_actor_i64_heap_new(OresActorI64Heap* heap,
                                        OresActorTurn turn, int64_t value);
+/* Nonblocking host ABI for live, scheduler-owned heap pointers. Return 1
+ * on success or 0 on denial or contention, leaving output and payload intact
+ * on failure. The caller supplies private writable output storage. Neither
+ * heap destruction races nor arbitrary native pointers are supported. */
+int ores_actor_i64_heap_try_read(OresActorI64Heap* heap, OresActorTurn turn,
+                                 OresActorSlot slot, int64_t* out);
+int ores_actor_i64_heap_try_write(OresActorI64Heap* heap, OresActorTurn turn,
+                                  OresActorSlot slot, int64_t value);
 int64_t ores_actor_i64_heap_read(OresActorI64Heap* heap,
                                   OresActorTurn turn, OresActorSlot slot);
 void ores_actor_i64_heap_write(OresActorI64Heap* heap,
@@ -82,6 +90,10 @@ void ores_actor_i64_heap_drop(OresActorI64Heap* heap,
 /* Compiler-owned actor-handler temporary ABI: the compiler allocates a
  * three-word token on the native stack and drops it before handler exit.
  * Tokens may not escape across await, FFI, or an actor turn boundary. */
+/* On denial or exhaustion the output is unchanged. Only drop a token
+ * after successful issuance. The caller owns failed-turn cleanup. */
+int ores_actor_i64_heap_scoped_try_new(OresActorI64Heap* heap,
+    uint64_t domain, uint64_t epoch, int64_t value, uint64_t token[3]);
 void ores_actor_i64_heap_scoped_new(OresActorI64Heap* heap,
     uint64_t domain, uint64_t epoch, int64_t value, uint64_t token[3]);
 void ores_actor_i64_heap_scoped_drop(OresActorI64Heap* heap,
@@ -95,9 +107,20 @@ OresActorLoan ores_actor_i64_heap_borrow(OresActorI64Heap* heap,
 void ores_actor_i64_heap_release(OresActorI64Heap* heap, OresActorLoan loan);
 /* Compiler-emitted, serial actor field ABI. Only admitted turns may access
  * fixed-layout owned fields. Field initialization is single-use. */
+/* Trusted constructor ABI. writable must be 0 or 1. A denied operation
+ * leaves the field unchanged and returns zero before the caller panics. */
+int ores_actor_i64_heap_field_try_init(OresActorI64Heap* heap,
+    uint64_t domain, uint64_t epoch, uint64_t index, int64_t initial, int writable);
 void ores_actor_i64_heap_field_init(OresActorI64Heap* heap,
                                     uint64_t domain, uint64_t epoch,
                                     uint64_t index, int64_t initial);
+/* For live runtime-owned heaps. Return zero on denied field access without
+ * changing output, payload or access evidence. The caller must unwind the
+ * failed turn. As in strict access, internal lock exhaustion is fatal. */
+int ores_actor_i64_heap_field_try_read(OresActorI64Heap* heap, uint64_t domain,
+    uint64_t epoch, uint64_t index, int64_t* out);
+int ores_actor_i64_heap_field_try_write(OresActorI64Heap* heap, uint64_t domain,
+    uint64_t epoch, uint64_t index, int64_t value);
 int64_t ores_actor_i64_heap_field_read(OresActorI64Heap* heap,
                                        uint64_t domain, uint64_t epoch,
                                        uint64_t index);
@@ -114,6 +137,71 @@ void ores_actor_i64_heap_retire(OresActorI64Heap* heap);
  * native memory after quiescence. Never call with an invalidated heap pointer.
  * The supervisor is responsible for fencing stale wakeups/callback holders. */
 int ores_actor_i64_heap_try_destroy(OresActorI64Heap* heap);
+
+/* Hot upgrade, memory side (v1). Code-route publication, descriptors and
+ * cohort control live in the deploy layer; these two calls only decide what
+ * happens to the actor's owned state when its code changes.
+ *
+ * Both must run on the actor's own lane between turns: no turn in flight,
+ * no outstanding loan, and no heap admitted on the calling carrier. Neither
+ * performs I/O. Status codes are stable and shared by every backend. */
+typedef enum {
+    ATTO_ACTOR_HEAP_UPGRADE_OK = 0,
+    ATTO_ACTOR_HEAP_UPGRADE_BUSY = 1,      /* turn, loan, or carrier admitted */
+    ATTO_ACTOR_HEAP_UPGRADE_RETIRED = 2,
+    ATTO_ACTOR_HEAP_UPGRADE_IDENTITY = 3,  /* actor id / incarnation mismatch */
+    ATTO_ACTOR_HEAP_UPGRADE_SHAPE = 4,     /* field layout or live temporaries */
+    ATTO_ACTOR_HEAP_UPGRADE_DECLINED = 5,  /* migrate function refused */
+    ATTO_ACTOR_HEAP_UPGRADE_NO_MEMORY = 6
+} AttoActorHeapUpgradeStatus;
+
+/* Same state schema: the new code adopts the heap in place (zero copies).
+ * field_count is the descriptor's field count; the heap must hold either no
+ * initialized fields (first turn not yet run) or exactly field_count. */
+int atto_actor_heap_adopt_v1(OresActorI64Heap* heap, uint64_t actor_id,
+                             uint64_t incarnation, uint64_t field_count);
+
+/* Pure, bounded state transform. Reads old_count old field values and must
+ * write all new_count values. Nonzero return declines the upgrade. It runs
+ * while the old heap is fenced against new turns, so it must not re-enter
+ * any actor heap. */
+typedef int (*AttoActorStateMigrateV1)(void* context,
+                                       const int64_t* old_fields, uint64_t old_count,
+                                       int64_t* new_fields, uint64_t new_count);
+
+/* State schema change: builds a fresh heap (new domain, new_incarnation)
+ * whose first new_field_count slots are initialized fields, with mutability
+ * from new_field_mutable[i] != 0. On OK the old heap is destroyed (scrubbed)
+ * and *out_heap receives the new one; every slot, loan and turn token minted
+ * by the old heap is stale against it. On any other status nothing changed:
+ * the old heap is intact and admissible, and *out_heap is NULL.
+ * Fails closed with SHAPE while non-field temporaries are live, because
+ * their references cannot be translated. If the old heap never ran its first
+ * turn (no fields initialized), the new heap is empty and migrate_fn is not
+ * called: the new code initializes its fields on its first turn. */
+int atto_actor_heap_migrate_v1(OresActorI64Heap* old_heap, uint64_t actor_id,
+                               uint64_t incarnation, uint64_t new_incarnation,
+                               uint64_t new_slot_capacity, uint64_t new_field_count,
+                               const unsigned char* new_field_mutable,
+                               AttoActorStateMigrateV1 migrate_fn, void* context,
+                               OresActorI64Heap** out_heap);
+
+/* Bytes a migration would stage: the fresh heap plus its two scrubbed value
+ * buffers. 0 for invalid arguments. Platform-dependent (slot layout), so
+ * callers derive budgets from it rather than hard-coding sizes. */
+uint64_t atto_actor_heap_migrate_staged_bytes_v1(const OresActorI64Heap* old_heap,
+                                                 uint64_t new_slot_capacity,
+                                                 uint64_t new_field_count);
+
+/* atto_actor_heap_migrate_v1 with a declared staging budget (CBC05, CBC21
+ * HU14). If the staged bytes exceed budget_bytes, returns NO_MEMORY before
+ * allocating or touching the old heap. migrate_v1 is this with no limit. */
+int atto_actor_heap_migrate_budgeted_v1(OresActorI64Heap* old_heap, uint64_t actor_id,
+                               uint64_t incarnation, uint64_t new_incarnation,
+                               uint64_t new_slot_capacity, uint64_t new_field_count,
+                               const unsigned char* new_field_mutable,
+                               AttoActorStateMigrateV1 migrate_fn, void* context,
+                               uint64_t budget_bytes, OresActorI64Heap** out_heap);
 #ifdef __cplusplus
 }
 #endif
