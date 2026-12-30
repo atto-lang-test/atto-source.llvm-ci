@@ -13,6 +13,7 @@
 #include "oreslang/runtime/TargetAbi.hpp"
 #include "oreslang/runtime/SourceContinuation.h"
 #include "oreslang/runtime/SourceActorBootstrap.h"
+#include "oreslang/runtime/NativeSourceHttpSupervisorV1.h"
 #include "oreslang/runtime/SourceCooperationQuantum.h"
 #include "oreslang/runtime/OresIsolateAbi.h"
 #include "oreslang/runtime/SourceIdentityV1.hpp"
@@ -5366,6 +5367,71 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 {actorHeap, currentDomain, currentEpoch, *it});
         guard_frame(builder.CreateCall(actorFramePop), "actor.frame.pop");
         builder.CreateRet(result);
+    }
+
+    // Frozen source-qualified HTTP handler inventory. Only compiled hosted
+    // receive bodies enter this private table; root handler resolution cannot
+    // invent host-side route or actor metadata at invocation time.
+    if (!wasm32_target && !cortex_m_target &&
+            std::any_of(source.actors.begin(), source.actors.end(),
+                [](const ActorDecl& actor) { return actor.http_response != nullptr; })) {
+        auto* descriptor_type = llvm::StructType::create(context, "ores.source.http.actor.descriptor.v1");
+        descriptor_type->setBody({i32, i32, native_ptr, i64, native_ptr, native_ptr, native_ptr,
+                                  i64, i32, i32, i32, i32});
+        std::vector<llvm::Constant*> entries;
+        for (const auto& actor : source.actors) {
+            if (!actor.http_response) continue;
+            if (actor.qualified_http_name.empty())
+                throw std::runtime_error("hosted HTTP actor lacks a verified source-qualified identity");
+            auto* name_data = llvm::ConstantDataArray::getString(context, actor.qualified_http_name, false);
+            auto* name = new llvm::GlobalVariable(module, name_data->getType(), true,
+                llvm::GlobalValue::PrivateLinkage, name_data, "http.actor.source.name");
+            llvm::Constant* resume = llvm::ConstantPointerNull::get(
+                llvm::cast<llvm::PointerType>(native_ptr));
+            if (actor.http_timer_continuation) {
+                resume = module.getFunction("oreslang_actor_" + actor.name + "_http_resume_string");
+                if (!resume) throw std::runtime_error("hosted HTTP actor lacks compiled timer resume entry");
+            }
+            entries.push_back(llvm::ConstantStruct::get(descriptor_type, {
+                llvm::ConstantInt::get(i32, ORES_SOURCE_HTTP_ACTOR_ABI_V1),
+                llvm::ConstantInt::get(i32, sizeof(OresSourceHttpActorDescriptorV1)),
+                name, llvm::ConstantInt::get(i64, actor.qualified_http_name.size()),
+                actorInits.at(actor.name), actorHandlers.at(actor.name), resume,
+                llvm::ConstantInt::get(i64, actor.fields.size() + actor.on_message.locals.size()),
+                llvm::ConstantInt::get(i32, actor.execution_domain == ActorExecutionDomain::Isolated
+                    ? ORES_SOURCE_HTTP_ISOLATED : ORES_SOURCE_HTTP_SHARED),
+                llvm::ConstantInt::get(i32, actor.unary_http ? ORES_SOURCE_HTTP_UNARY : ORES_SOURCE_HTTP_ORDINARY),
+                llvm::ConstantInt::get(i32, actor.serial_receive ? ORES_SOURCE_HTTP_SERIAL : ORES_SOURCE_HTTP_REENTRANT),
+                llvm::ConstantInt::get(i32, actor.http_response->end_after_response ? 1 : 0)}));
+        }
+        auto* table_type = llvm::ArrayType::get(descriptor_type, entries.size());
+        auto* table = new llvm::GlobalVariable(module, table_type, true,
+            llvm::GlobalValue::PrivateLinkage, llvm::ConstantArray::get(table_type, entries),
+            "http.actor.descriptors.v1");
+        auto* count = llvm::Function::Create(llvm::FunctionType::get(i64, {}, false),
+            llvm::Function::ExternalLinkage, "oreslang_source_http_actor_count", module);
+        llvm::IRBuilder<> count_return(llvm::BasicBlock::Create(context, "entry", count));
+        count_return.CreateRet(llvm::ConstantInt::get(i64, entries.size()));
+        auto* descriptor = llvm::Function::Create(llvm::FunctionType::get(i32, {i64, i64, native_ptr}, false),
+            llvm::Function::ExternalLinkage, "oreslang_source_http_actor_descriptor", module);
+        auto* entry = llvm::BasicBlock::Create(context, "entry", descriptor);
+        auto* valid = llvm::BasicBlock::Create(context, "descriptor.valid", descriptor);
+        auto* invalid = llvm::BasicBlock::Create(context, "descriptor.invalid", descriptor);
+        llvm::IRBuilder<> load(entry);
+        auto* index = descriptor->getArg(0);
+        auto* size = descriptor->getArg(1);
+        auto* output = descriptor->getArg(2);
+        auto* accepted = load.CreateAnd(
+            load.CreateICmpULT(index, llvm::ConstantInt::get(i64, entries.size())),
+            load.CreateAnd(load.CreateICmpEQ(size, llvm::ConstantInt::get(i64, sizeof(OresSourceHttpActorDescriptorV1))),
+                load.CreateIsNotNull(output)));
+        load.CreateCondBr(accepted, valid, invalid);
+        load.SetInsertPoint(invalid);
+        load.CreateRet(llvm::ConstantInt::get(i32, 0));
+        load.SetInsertPoint(valid);
+        auto* address = load.CreateInBoundsGEP(table_type, table, {llvm::ConstantInt::get(i64, 0), index});
+        load.CreateStore(load.CreateLoad(descriptor_type, address), output);
+        load.CreateRet(llvm::ConstantInt::get(i32, 1));
     }
 
     // Compiler-generated Wasm guest actor v0. One module instance belongs

@@ -3815,6 +3815,11 @@ if(BUILD_TESTING)
                 set_tests_properties(native_http_compiled_actor_${profile}_${mode} PROPERTIES TIMEOUT 180)
             endforeach()
         endforeach()
+        add_test(NAME native_http_actor_descriptor_inventory
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_http_actor_descriptor.py"
+                --compiler "$<TARGET_FILE:oreslang-llvmc>" --clang "${ORE_RT_AOT_CLANG}"
+                --cxx "${ORE_RT_AOT_CXX}" --root "${CMAKE_CURRENT_SOURCE_DIR}")
+        set_tests_properties(native_http_actor_descriptor_inventory PROPERTIES TIMEOUT 180)
     endif()
 
     foreach(mode IN ITEMS release sanitizer)
