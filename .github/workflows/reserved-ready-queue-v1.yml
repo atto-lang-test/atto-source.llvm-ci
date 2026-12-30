@@ -1,7 +1,7 @@
 name: Reserved ready queue reference
 on:
   pull_request:
-    paths: ['experiments/park-retire-gate-v1/ready_reservation.cpp', 'experiments/park-retire-gate-v1/ready_reservation_model.mjs', 'experiments/park-retire-gate-v1/worker_notification_model.mjs', '.github/workflows/reserved-ready-queue-v1.yml']
+    paths: ['experiments/park-retire-gate-v1/ready_reservation.cpp', 'experiments/park-retire-gate-v1/ready_table.hpp', 'experiments/park-retire-gate-v1/ready_reservation_model.mjs', 'experiments/park-retire-gate-v1/worker_notification_model.mjs', '.github/workflows/reserved-ready-queue-v1.yml']
   workflow_dispatch:
 permissions:
   contents: read
