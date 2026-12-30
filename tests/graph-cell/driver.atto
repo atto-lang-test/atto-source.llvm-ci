@@ -1,20 +1,22 @@
+// Native stdout is a fixed-capacity buffer, so the 2,097,152 valid cells are
+// folded into 256 ordered digests, one per 256 masks, instead of one line each.
+fnc mix(int h, int v): int {
+    val int t = h*1000003+v+130;
+    return t-(t/2147483647)*2147483647;
+}
 pub fnc main(): int {
-    let int mask = 0;
-    while mask < 65536 {
-        let int c = 0;
-        while c < 2 {
-            let int y = 0;
-            while y < 4 {
-                let int x = 0;
-                while x < 4 {
-                    stdio.println(graph_cell(mask,c,y,x));
-                    set x = x+1;
+    for (let int part = 0; part < 256; part = part + 1) {
+        let int h = 0;
+        for (let int low = 0; low < 256; low = low + 1) {
+            for (let int c = 0; c < 2; c = c + 1) {
+                for (let int y = 0; y < 4; y = y + 1) {
+                    for (let int x = 0; x < 4; x = x + 1) {
+                        set h = mix(h,graph_cell(part*256+low,c,y,x));
+                    }
                 }
-                set y = y+1;
             }
-            set c = c+1;
         }
-        set mask = mask+1;
+        stdio.println(h);
     }
     stdio.println(graph_cell(-1,0,0,0));
     stdio.println(graph_cell(65536,0,0,0));

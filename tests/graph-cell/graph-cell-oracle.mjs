@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-export function verifyGraphCell(graphCell){
+// Every valid cell in guest order: mask, channel, row, column.
+export function* expectedCells(){
  const sat=v=>Math.max(-128,Math.min(127,v));
- let cells=0, rejected=0;
  for(let mask=0;mask<65536;mask++){
   const input=Array.from({length:16},(_,i)=>(mask>>i)&1);
   const depth=Array(16).fill(-1), pool=Array(4).fill(-128);
@@ -18,8 +18,14 @@ export function verifyGraphCell(graphCell){
    const d=depth[i],p=pool[Math.floor(i/8)*2+Math.floor((i%4)/2)];
    const a=3*sat(c?-2*d+3*p-1:3*d-2*p+1);
    const q=Math.trunc(a/2)+(a%2===0?0:Math.sign(a));
-   assert.equal(graphCell(BigInt(mask),BigInt(c),BigInt(i>>2),BigInt(i%4)),BigInt(sat(q-2)),`mask=${mask} c=${c} i=${i}`);cells++;
+   yield {mask,c,i,value:sat(q-2)};
   }
+ }
+}
+export function verifyGraphCell(graphCell){
+ let cells=0, rejected=0;
+ for(const {mask,c,i,value} of expectedCells()){
+  assert.equal(graphCell(BigInt(mask),BigInt(c),BigInt(i>>2),BigInt(i%4)),BigInt(value),`mask=${mask} c=${c} i=${i}`);cells++;
  }
  const low=-(1n<<63n),high=(1n<<63n)-1n;
  for(let i=0;i<4;i++)for(const bad of [-1n,[65536n,2n,4n,4n][i],low,high]){

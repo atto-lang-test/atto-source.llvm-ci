@@ -1,23 +1,19 @@
 import assert from 'node:assert/strict';
-import {verifyGraphCell} from './graph-cell-oracle.mjs';
-const TOTAL=2097152+16;
-// Fixed-size test-only receipt buffer, independent of guest output length.
-const values=new Int16Array(TOTAL);
-let count=0,mag=0,digits=0,negative=false;
-for await(const chunk of process.stdin){
- for(const b of chunk){
-  assert.ok(count<TOTAL,'excess output');
-  if(b===45){assert.ok(!negative&&digits===0,'misplaced sign');negative=true;}
-  else if(b>=48&&b<=57){
-   assert.ok(digits<3&&(digits===0||mag!==0),'noncanonical decimal');
-   mag=10*mag+b-48;digits++;assert.ok(mag<=129,'magnitude overflow');
-  }else if(b===10){
-   assert.ok(digits>0&&!(negative&&mag===0),'empty or negative zero');
-   values[count++]=negative?-mag:mag;mag=digits=0;negative=false;
-  }else throw Error('invalid output byte '+b);
- }
+import {expectedCells} from './graph-cell-oracle.mjs';
+// The guest prints one ordered digest per 256 masks, then 16 rejected inputs.
+const BLOCKS=256, REJECTED=16, PRIME=2147483647n;
+let text='';
+for await(const chunk of process.stdin){text+=chunk;assert.ok(text.length<=8192,'excess output');}
+assert.ok(text.endsWith('\n'),'incomplete output');
+const lines=text.slice(0,-1).split('\n');
+assert.equal(lines.length,BLOCKS+REJECTED,'incomplete output');
+for(const line of lines)assert.match(line,/^(?:0|-?[1-9][0-9]{0,9})$/,'noncanonical decimal');
+let cells=0,h=0n;const digests=[];
+for(const {value} of expectedCells()){
+ h=(h*1000003n+BigInt(value)+130n)%PRIME;
+ if(++cells%8192===0){digests.push(h.toString());h=0n;}
 }
-assert.ok(count===TOTAL&&digits===0&&!negative,'incomplete output');
-let pos=0;const receipt=verifyGraphCell(()=>BigInt(values[pos++]));
-assert.equal(pos,TOTAL);assert.deepEqual(receipt,{binaryInputs:65536,cells:2097152,rejected:16});
-console.log('LLVM_GRAPH_STREAM_PASS '+JSON.stringify(receipt));
+assert.equal(digests.length,BLOCKS);
+for(let i=0;i<BLOCKS;i++)assert.equal(lines[i],digests[i],`digest of masks ${i*256}..${i*256+255}`);
+for(let i=0;i<REJECTED;i++)assert.equal(lines[BLOCKS+i],'-129',`rejected input ${i}`);
+console.log('LLVM_GRAPH_STREAM_PASS '+JSON.stringify({binaryInputs:65536,cells,rejected:REJECTED}));
