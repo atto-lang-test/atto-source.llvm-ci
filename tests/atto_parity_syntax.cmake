@@ -278,10 +278,10 @@ reject_case(if_semicolon_requires_then
   "expected 'then'")
 reject_case(ifnot_reject_integer
   "fnc main(): int { ifnot 1 then return 1; else return 0; fi }\n"
-  "native if condition")
+  "logical '!' requires bool")
 reject_case(unless_reject_integer
   "fnc main(): int { unless 1 then return 1; else return 0; fi }\n"
-  "native if condition")
+  "logical '!' requires bool")
 
 # Canonical suffix-do statements must retain strict Boolean admission.
 reject_case(if_suffix_do_reject_integer
@@ -289,10 +289,10 @@ reject_case(if_suffix_do_reject_integer
   "native if condition")
 reject_case(ifnot_suffix_do_reject_integer
   "fnc main(): int { ifnot 1 do return 1; else return 0; fi }\n"
-  "native if condition")
+  "logical '!' requires bool")
 reject_case(unless_suffix_do_reject_integer
   "fnc main(): int { unless 1 do return 1; else return 0; fi }\n"
-  "native if condition")
+  "logical '!' requires bool")
 
 
 # Strict closed-world AOT regression lane. These are real oreslang-llvmc

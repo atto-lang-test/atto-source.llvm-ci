@@ -1,10 +1,10 @@
-define class Box as
+define class ValueCell as
   let int value = 40;
   read(): int { return self.value; }
   read(int extra): int { return self.value + extra; }
   pub answer(): int { return read(2); }
 end
 pub fnc main(): int {
-  let Box box = new Box();
+  let ValueCell box = new ValueCell();
   return box.answer();
 }

@@ -1,4 +1,4 @@
-define class Box as
+define class ValueCell as
   let int value = 40;
   bump(mut self)(int extra): void {
     self.value = self.value + extra;
@@ -10,6 +10,6 @@ define class Box as
   }
 end
 pub fnc main(): int {
-  let mut Box box = new Box();
+  let mut ValueCell box = new ValueCell();
   return box.answer();
 }

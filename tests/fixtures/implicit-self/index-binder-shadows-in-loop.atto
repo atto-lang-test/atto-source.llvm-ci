@@ -1,4 +1,4 @@
-define class Box as
+define class ValueCell as
   let int value = 40;
   read(): int { return self.value; }
   pub answer(): int {
@@ -9,6 +9,6 @@ define class Box as
   }
 end
 pub fnc main(): int {
-  let Box box = new Box();
+  let ValueCell box = new ValueCell();
   return box.answer();
 }
