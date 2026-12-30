@@ -118,12 +118,91 @@ static void reuse_slots(void) {
     oreslang_int_array_region_close(s);
     oreslang_int_array_region_close(d);
 }
+/* A typed aggregate record can own arrays nested inside an array element.
+ * The saved token IDs here stand for compiler-authenticated temporary loans;
+ * only the root owner place crosses the transfer/cleanup boundary.
+ */
+static void owned_tree(void) {
+    OresNativeIntArrayRegion* source = oreslang_int_array_region_open();
+    OresNativeIntArrayRegion* destination = oreslang_int_array_region_open();
+    uint64_t outer = oreslang_int_array_new(source);
+    uint64_t inner = oreslang_int_array_new(source);
+    uint64_t leaf = oreslang_int_array_new(source);
+    oreslang_int_array_add(source, leaf, 42);
+    const uint64_t outer_token = outer, inner_token = inner, leaf_token = leaf;
+    uint64_t* first[] = {&leaf}, *second[] = {&inner};
+    oreslang_int_array_test_fail_after(0);
+    CHECK(oreslang_int_array_try_add_owned(source, inner, 100, 1, first) ==
+          ORES_NATIVE_ARRAY_NO_MEMORY);
+    oreslang_int_array_test_fail_after(-1);
+    CHECK(leaf == leaf_token && oreslang_int_array_length(source, inner) == 0);
+    CHECK(oreslang_int_array_try_add_owned(source, inner, 100, 1, first) == ORES_NATIVE_ARRAY_OK);
+    CHECK(!leaf && oreslang_int_array_get(source, leaf_token, 0) == 42);
+    CHECK(oreslang_int_array_try_add_owned(source, outer, 200, 1, second) == ORES_NATIVE_ARRAY_OK);
+    CHECK(!inner && oreslang_int_array_get(source, inner_token, 0) == 100);
+
+    uint64_t occupied[62];
+    for (unsigned i = 0; i < 62; ++i) occupied[i] = oreslang_int_array_new(destination);
+    uint64_t moved = 0, *src[] = {&outer}, *dst[] = {&moved};
+    // One root with two descendants needs three destination owner slots.
+    CHECK(oreslang_int_array_try_transfer_many(source, destination, 1, dst, src) ==
+          ORES_NATIVE_ARRAY_LIMIT);
+    CHECK(outer == outer_token && !moved && oreslang_int_array_get(source, leaf_token, 0) == 42);
+    oreslang_int_array_drop(destination, occupied[61]);
+    oreslang_int_array_test_fail_after(0);
+    CHECK(oreslang_int_array_try_transfer_many(source, destination, 1, dst, src) ==
+          ORES_NATIVE_ARRAY_OK);
+    oreslang_int_array_test_fail_after(-1);
+    CHECK(!outer && moved == outer_token);
+    oreslang_int_array_region_close(source);
+    CHECK(oreslang_int_array_get(destination, moved, 0) == 200);
+    CHECK(oreslang_int_array_get(destination, inner_token, 0) == 100);
+    CHECK(oreslang_int_array_get(destination, leaf_token, 0) == 42);
+    oreslang_int_array_set(destination, leaf_token, 0, 43);
+    CHECK(oreslang_int_array_get(destination, leaf_token, 0) == 43);
+    // Recursive retirement drops all three backing buffers.
+    oreslang_int_array_drop(destination, moved);
+    for (unsigned i = 0; i < 61; ++i) oreslang_int_array_drop(destination, occupied[i]);
+    oreslang_int_array_region_close(destination);
+}
+
+static void invalid_tree(unsigned which) {
+    OresNativeIntArrayRegion* source = oreslang_int_array_region_open();
+    OresNativeIntArrayRegion* destination = oreslang_int_array_region_open();
+    uint64_t parent = oreslang_int_array_new(source);
+    uint64_t child = oreslang_int_array_new(source);
+    const uint64_t alias = child;
+    uint64_t* places[] = {&child, &child};
+    if (which == 0) {
+        (void)oreslang_int_array_try_add_owned(source, parent, 1, 2, places);
+        _Exit(0);
+    }
+    CHECK(oreslang_int_array_try_add_owned(source, parent, 1, 1, places) == ORES_NATIVE_ARRAY_OK);
+    uint64_t old = alias, moved = 0;
+    uint64_t* borrowed_slot[] = {&old};
+    uint64_t* root_slot[] = {&parent};
+    uint64_t* out[] = {&moved};
+    if (which == 1) oreslang_int_array_drop(source, alias); // adopted child
+    if (which == 2) (void)oreslang_int_array_try_add_owned(source, alias, 2, 1, root_slot); // cycle
+    if (which == 3) (void)oreslang_int_array_try_add_owned(source, parent, 2, 1, borrowed_slot);
+    if (which == 4) oreslang_int_array_set(source, parent, 0, 99); // no orphaned children
+    if (which == 5) (void)oreslang_int_array_try_transfer_many(source, destination, 1, out, borrowed_slot);
+    _Exit(0);
+}
+
 int main(void) {
     success(); quota(0); quota(1);
+    owned_tree();
     reuse_slots();
     for (unsigned i = 0; i != 8; ++i) {
         pid_t child = fork(); CHECK(child >= 0);
         if (!child) invalid(i);
+        int status = 0; CHECK(waitpid(child, &status, 0) == child);
+        CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+    }
+    for (unsigned i = 0; i != 6; ++i) {
+        pid_t child = fork(); CHECK(child >= 0);
+        if (!child) invalid_tree(i);
         int status = 0; CHECK(waitpid(child, &status, 0) == child);
         CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
     }
