@@ -1252,13 +1252,15 @@ public:
             std::optional<Parameter> loan;
             std::optional<Parameter> second;
             atto::direct_pair::Plan plan;
+            bool signed_result;
         };
         std::unordered_map<std::string,Signature> signatures;
         // Build layouts from earlier complete definitions only. Every leaf
-        // must be a u64, so flattening preserves offsets and alignment.
+        // is an aligned 64-bit integer, so flattening preserves offsets and alignment.
         // Count leaves before expansion to bound repeated nested fields.
+        struct Leaf { std::string path; bool is_signed; };
         struct Layout {
-            std::vector<std::string> paths;
+            std::vector<Leaf> paths;
             unsigned depth=0;
         };
         std::unordered_map<std::string,Layout> layouts;
@@ -1266,18 +1268,19 @@ public:
         do {
             require("define"); require("struct");
             type=name();
-            if (layouts.count(type) || layouts.size()>=16)
+            if (type=="i64" || layouts.count(type) || layouts.size()>=16)
                 fail("E_BYVAL_LAYOUT: duplicate or excess struct");
             require("as");
             Layout layout;
             std::unordered_set<std::string> fields;
             while (!accept("end")) {
-                const bool leaf=accept("u64");
+                const bool signed_leaf=accept("i64");
+                const bool leaf=signed_leaf || accept("u64");
                 const Layout* nested=nullptr;
                 if (!leaf) {
                     const auto found=layouts.find(std::string(token_.text));
                     if (found==layouts.end())
-                        fail("E_BYVAL_LAYOUT: expected u64 or earlier complete struct");
+                        fail("E_BYVAL_LAYOUT: expected u64, i64 or earlier complete struct");
                     nested=&found->second;
                     advance();
                 }
@@ -1286,20 +1289,20 @@ public:
                     fail("E_BYVAL_LAYOUT: duplicate field");
                 require(";");
                 if (layout.paths.size()+(nested ? nested->paths.size() : 1)>8)
-                    fail("E_BYVAL_LAYOUT: more than eight u64 leaves");
+                    fail("E_BYVAL_LAYOUT: more than eight 64-bit integer leaves");
                 if (nested) {
                     if (nested->depth>=4) fail("E_BYVAL_LAYOUT: nesting exceeds four levels");
                     layout.depth=std::max(layout.depth,nested->depth+1);
                     for (const auto& child:nested->paths)
-                        layout.paths.push_back(field+"."+child);
-                } else layout.paths.push_back(field);
+                        layout.paths.push_back({field+"."+child.path,child.is_signed});
+                } else layout.paths.push_back({field,signed_leaf});
             }
             if (layout.paths.empty()) fail("E_BYVAL_LAYOUT: empty aggregate");
             layouts.emplace(type,std::move(layout));
         } while (token_.text=="define");
         const auto& paths=layouts.at(type).paths;
-        if (paths.size()<2) fail("E_BYVAL_LAYOUT: root requires at least two u64 leaves");
-        bool checked_sum=false, checked_product=false;
+        if (paths.size()<2) fail("E_BYVAL_LAYOUT: root requires at least two 64-bit integer leaves");
+        std::unordered_set<std::string> checked_ops;
         std::unordered_map<std::string,std::unordered_set<std::string>> dependencies;
         std::string ir="target triple = \"x86_64-unknown-linux-gnu\"\n%Pair = type { i64";
         for (std::size_t i=1; i<paths.size(); ++i) ir+=", i64";
@@ -1323,7 +1326,7 @@ public:
                 require(",");
             }
             const auto count=static_cast<unsigned>(bindings.size());
-            // In this closed profile the declared aggregate has only u64 leaves,
+            // In this closed profile the declared aggregate has only 64-bit integer leaves,
             // no identity or drop glue, no escaping operations and only
             // synchronous reads. AUTO can therefore select the same direct
             // layout as required by byval. Never generalize by size alone.
@@ -1362,10 +1365,12 @@ public:
             }
             require(")");
             if (!accept(":")) require("->"); // canonical formatter output
-            require("u64"); require("{");
+            const bool signed_result=accept("i64");
+            if (!signed_result) require("u64");
+            require("{");
             if (collect) {
                 const auto plan=atto::direct_pair::Plan::classify(atto::direct_pair::Target::sysv64,count,static_cast<unsigned>(paths.size()));
-                signatures.emplace(symbol,Signature{count,first_formal,second_formal,plan});
+                signatures.emplace(symbol,Signature{count,first_formal,second_formal,plan,signed_result});
                 while (token_.kind!=Kind::End && token_.text!="}") {
                     if (token_.text=="{") fail("E_BYVAL_BODY: nested block");
                     advance();
@@ -1476,13 +1481,16 @@ public:
                 }
                 return to_stack ? "ptr byval(%Pair) align 8 "+addr : "i64 "+x+", i64 "+y;
             };
-            auto projection=[&](bool other,const std::string& suffix) -> std::string {
+            auto projection=[&](bool other,const std::string& suffix,bool expect_signed) -> std::string {
                 if (token_.text==";") fail("E_BYVAL_ESCAPE: expected field, cannot return incoming pair");
                 require(".");
                 auto field=name();
                 while (accept(".")) field+="."+name();
-                const auto member=std::find(paths.begin(),paths.end(),field);
+                const auto member=std::find_if(paths.begin(),paths.end(),
+                    [&](const Leaf& leaf){ return leaf.path==field; });
                 if (member==paths.end()) fail("E_BYVAL_FIELD: unknown member");
+                if (member->is_signed!=expect_signed)
+                    fail("E_BYVAL_TYPE: projection signedness mismatch");
                 if (stacked(other)) {
                     ir+=" %addr"+suffix+" = getelementptr %Pair, ptr "+pointer(other)+", i32 0, i32 ";
                     ir+=std::to_string(member-paths.begin());
@@ -1501,6 +1509,8 @@ public:
                         fail("E_BYVAL_CALLEE: expected unshadowed definition");
                     calls.insert(source);
                     const auto& contract=callee->second;
+                    if (contract.signed_result!=signed_result)
+                        fail("E_BYVAL_TYPE: call result signedness mismatch");
                     if (!contract.loan) {
                         std::string args;
                         for (unsigned i=0; i<contract.prefix; ++i) {
@@ -1508,7 +1518,7 @@ public:
                             if (live(token_.text) && peek_next().text==".") {
                                 const bool other=secondary(token_.text);
                                 advance();
-                                args+="i64 "+projection(other,suffix+".arg"+std::to_string(i));
+                                args+="i64 "+projection(other,suffix+".arg"+std::to_string(i),false);
                             } else args+="i64 "+scalar_operand();
                         }
                         require(")");
@@ -1546,11 +1556,12 @@ public:
                     ir+=" %result"+suffix+" = call i64 @atto_pair_"+source+"("+args+")\n";
                     return "%result"+suffix;
                 } else if (live(source)) {
-                    return projection(secondary(source),suffix);
+                    return projection(secondary(source),suffix,signed_result);
                 } else {
                     const auto scalar=scalars.find(source);
                     if (scalar==scalars.end() || (token_.text!=";" && token_.text!="+" && token_.text!="*"))
                         fail("E_BYVAL_ORIGIN: wrong root");
+                    if (signed_result) fail("E_BYVAL_TYPE: scalar prefix is unsigned");
                     return "%a"+std::to_string(scalar->second);
                 }
             };
@@ -1562,10 +1573,9 @@ public:
                 return operand(index==0 ? std::string{} : "."+std::to_string(index));
             };
             auto arithmetic=[&](bool multiply,const std::string& lhs,const std::string& rhs) {
-                if (multiply) checked_product=true;
-                else checked_sum=true;
                 const auto id=std::to_string(++operation);
-                const std::string op=multiply?"umul":"uadd";
+                const std::string op=signed_result ? (multiply?"smul":"sadd") : (multiply?"umul":"uadd");
+                checked_ops.insert(op);
                 ir+=" %arith"+id+" = call { i64, i1 } @llvm."+op+".with.overflow.i64(i64 "+lhs+", i64 "+rhs+")\n";
                 ir+=" %overflow"+id+" = extractvalue { i64, i1 } %arith"+id+", 1\n";
                 ir+=" br i1 %overflow"+id+", label %trap"+id+", label %ok"+id+"\n";
@@ -1609,11 +1619,10 @@ public:
                     resolved.insert(caller);
             if (resolved.size()==before) fail("E_BYVAL_CALLEE: recursive call cycle");
         }
-        if (checked_sum)
-            ir+="declare { i64, i1 } @llvm.uadd.with.overflow.i64(i64, i64)\n";
-        if (checked_product)
-            ir+="declare { i64, i1 } @llvm.umul.with.overflow.i64(i64, i64)\n";
-        if (checked_product || checked_sum) ir+="declare void @llvm.trap()\n";
+        for (const std::string op:{"uadd","umul","sadd","smul"})
+            if (checked_ops.count(op))
+                ir+="declare { i64, i1 } @llvm."+op+".with.overflow.i64(i64, i64)\n";
+        if (!checked_ops.empty()) ir+="declare void @llvm.trap()\n";
         return ir;
     }
 
