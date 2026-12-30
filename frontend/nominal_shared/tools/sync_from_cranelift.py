@@ -174,6 +174,8 @@ pub fn borrow_report_file(path: &Path, compiler_git_sha: &str, digest: impl Fn(&
         lib = lib.replace("ActorSignature, ActorStateField,", "ERROR_SCHEMA, ActorSignature, ActorStateField,")
     if "pub(crate) use cli::" in nominal:
         lib = lib.replace("ERROR_SCHEMA, ActorSignature,", "ERROR_SCHEMA, IO_ERROR_SCHEMA, DB_ERROR_SCHEMA, SELECT_RESULT_SCHEMA, CliOp, ActorSignature,")
+    if "pub(crate) enum SupervisorSelection" in nominal:
+        lib = lib.replace("CliOp,", "CliOp, SupervisorSelection,", 1)
     if "pub(crate) use nio::" in nominal:
         lib = lib.replace("HttpOp,", "HttpOp, BytesOp, NioOp, NIO_PAIR_SCHEMA,", 1)
     if "pub(crate) enum LoopScratch" in nominal:
