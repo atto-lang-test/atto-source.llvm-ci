@@ -50,6 +50,18 @@ OresNativeIntArrayStatus oreslang_int_array_try_new(
     OresNativeIntArrayRegion* region, OresNativeIntArrayHandle* out_handle);
 OresNativeIntArrayStatus oreslang_int_array_try_reserve(
     OresNativeIntArrayRegion* region, OresNativeIntArrayHandle handle, uint64_t capacity);
+/* Append a typed owning element and consume its nested array owner places.
+ * The compiler proves the element layout and supplies all direct owning
+ * array leaves. On success the parent element holds those unique tokens;
+ * dropping/transferring the parent also drops/transfers the descendants.
+ * On quota/allocation failure the parent and all source places are unchanged.
+ * This ABI does not mint a loan: source borrow/lifetime checking remains
+ * responsible for accesses to the adopted child tokens.
+ */
+OresNativeIntArrayStatus oreslang_int_array_try_add_owned(
+    OresNativeIntArrayRegion* region, OresNativeIntArrayHandle parent,
+    int64_t element, uint64_t child_count,
+    OresNativeIntArrayHandle* const child_places[]);
 OresNativeIntArrayStatus oreslang_int_array_try_add(
     OresNativeIntArrayRegion* region, OresNativeIntArrayHandle handle, int64_t value);
 
