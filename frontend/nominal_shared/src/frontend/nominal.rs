@@ -3307,6 +3307,7 @@ struct Checker<'a> {
     member_effects: Option<(bool, bool)>,
     member_suspends: Option<bool>,
     loop_depth: usize,
+    loan_control_depth: usize,
     temporary_loans: HashSet<usize>,
     temporary_field_loans: HashSet<(usize, usize)>,
     temporary_exclusive: HashSet<usize>,
@@ -3480,7 +3481,20 @@ impl Checker<'_> {
     // A lexical alias has no independent continuation lifetime proof. End
     // its loan at the park boundary. A later use fails, while a last use
     // before the boundary does not prevent subsequent owner operations.
-    fn expire_local_loans(&mut self, scope: &mut Scope) {
+    fn expire_local_loans(&mut self, scope: &mut Scope) -> Result<(), String> {
+        // The shallow statement joins distinguish terminating branches from
+        // fallthrough, but do not yet carry separate break, continue, return
+        // and exceptional edge states. Never expire a user loan within such
+        // a region: an exiting arm could otherwise silently revive it.
+        if self.loan_control_depth != 0
+            && scope
+                .iter()
+                .any(|(name, binding)| binding.loan_root.is_some() && !name.starts_with("$array"))
+        {
+            return Err(error(
+                "E_BORROW_ACROSS_SUSPENSION: local loan in repeating or exceptional control flow requires an explicit edge lifetime proof",
+            ));
+        }
         self.suspension_count += 1;
         for (name, binding) in scope {
             // The generated for-of cursor is an internal, pinned traversal
@@ -3490,6 +3504,7 @@ impl Checker<'_> {
                 binding.loan_root = None;
             }
         }
+        Ok(())
     }
     fn merge_loan_expiration(binding: &mut Binding, other: &Binding) {
         if other.loan_expired {
@@ -4629,7 +4644,7 @@ impl Checker<'_> {
         self.member_suspends = previous_suspend;
         self.actor_member_stack.pop();
         if member.suspends {
-            self.expire_local_loans(scope);
+            self.expire_local_loans(scope)?;
         }
         lowered
     }
@@ -5526,6 +5541,7 @@ impl Checker<'_> {
                     _ => return Err(error("set requires a mutable local or field place")),
                 },
                 Stmt::For(init, condition, step, body) => {
+                    self.loan_control_depth += 1;
                     let mut loop_scope = scope.clone();
                     let (init, _) =
                         self.statements(&mut loop_scope, std::slice::from_ref(init.as_ref()))?;
@@ -5568,6 +5584,7 @@ impl Checker<'_> {
                     }
                     let (step, _) =
                         self.statements(&mut loop_scope, std::slice::from_ref(step.as_ref()))?;
+                    self.loan_control_depth -= 1;
                     // The loop can repeat. No loop condition/body/step may
                     // consume an owner that survives from a previous iteration.
                     for (name, original) in before {
@@ -5591,6 +5608,7 @@ impl Checker<'_> {
                     ));
                 }
                 Stmt::ForEach(name, array, body) => {
+                    self.loan_control_depth += 1;
                     let array = self.expression(scope, array)?;
                     let Ty::Array(kind) = array.ty else {
                         return Err(error("for-of requires Array"));
@@ -5627,6 +5645,7 @@ impl Checker<'_> {
                         if element.owner() { Some(root) } else { None },
                     )?;
                     let (body, _) = self.statements(&mut loop_scope, body)?;
+                    self.loan_control_depth -= 1;
                     for (name, original) in scope.iter() {
                         Self::check_loop_loan(original, &loop_scope[name])?;
                         if original.ty.owner() && loop_scope[name].moved != original.moved {
@@ -5643,12 +5662,14 @@ impl Checker<'_> {
                     ));
                 }
                 Stmt::Loop(body) => {
+                    self.loan_control_depth += 1;
                     let mut inner = scope.clone();
                     let channel_reads_before = self.channel_reads;
                     let body_local_start = self.locals;
                     self.loop_depth += 1;
                     let (body, _) = self.statements(&mut inner, body)?;
                     self.loop_depth -= 1;
+                    self.loan_control_depth -= 1;
                     for (name, original) in scope.iter() {
                         Self::check_loop_loan(original, &inner[name])?;
                         if original.ty.owner()
@@ -5699,6 +5720,7 @@ impl Checker<'_> {
                     returned = true;
                 }
                 Stmt::Try(body, failure, catch) => {
+                    self.loan_control_depth += 1;
                     let mut normal = scope.clone();
                     let mut on_failure = scope.clone();
                     let (body, body_returns) = self.statements(&mut normal, body)?;
@@ -5716,6 +5738,7 @@ impl Checker<'_> {
                         None,
                     )?;
                     let (catch, catch_returns) = self.statements(&mut on_failure, catch)?;
+                    self.loan_control_depth -= 1;
                     for (name, binding) in scope.iter_mut() {
                         if !body_returns {
                             binding.moved |= normal[name].moved;
@@ -5736,7 +5759,7 @@ impl Checker<'_> {
                     {
                         return Err(error("rt cooperate requires a suspendable actor frame"));
                     }
-                    self.expire_local_loans(scope);
+                    self.expire_local_loans(scope)?;
                     self.uses_http = true;
                     result.push(Instruction::Eval(Value::Await(
                         Ty::Void,
@@ -6076,6 +6099,7 @@ fn checked(
             member_effects: None,
             member_suspends: None,
             loop_depth: 0,
+            loan_control_depth: 0,
             temporary_loans: HashSet::new(),
             temporary_field_loans: HashSet::new(),
             temporary_exclusive: HashSet::new(),
@@ -6267,6 +6291,46 @@ mod library_checks {
         ] {
             let src = main(body);
             assert!(parse(&src, &[]).is_ok(), "{:?}", parse(&src, &[]).err());
+        }
+    }
+
+    #[test]
+    fn suspension_cannot_revive_loans_on_loop_or_exception_edges() {
+        let decl = "define class Parcel as pub val int value; end";
+        let main = |body: &str| format!("{decl} pub susp fnc main(): int {{ {body} }}");
+        for body in [
+            "val p = new Parcel(21); const view = borrow! p; loop { if p.value eq 21 do await process.sleep_async(1); break; fi } return view.value + view.value;",
+            "val p = new Parcel(21); const view = borrow! p; loop { if p.value eq 21 do await process.sleep_async(1); continue; fi break; } return view.value + view.value;",
+            "val p = new Parcel(21); const view = borrow! p; try { if p.value eq 21 do await process.sleep_async(1); return 42; fi } catch (e) { return view.value + view.value; } return 42;",
+            "val p = new Parcel(21); const view = borrow! p; for (let i = 0; i < 1; set i <- i + 1) { await process.sleep_async(1); } return view.value + view.value;",
+            "val p = new Parcel(21); const view = borrow! p; val values = Array.of(21); for (const item of values) { await process.sleep_async(1); } return view.value + view.value;",
+        ] {
+            let src = main(body);
+            for failure in [
+                check(&src, &[]).unwrap_err(),
+                parse(&src, &[]).err().unwrap(),
+            ] {
+                assert!(
+                    failure.contains("E_BORROW_ACROSS_SUSPENSION")
+                        && failure.contains("control flow"),
+                    "{body}: {failure}"
+                );
+            }
+        }
+        // A synchronous loop/try with a lexical read loan and a genuine
+        // last use before a separate suspension still admit normally.
+        for body in [
+            "val p = new Parcel(21); const view = borrow! p; loop { val n = view.value; break; } return view.value + view.value;",
+            "val p = new Parcel(21); const view = borrow! p; try { val n = view.value; } catch (e) { return view.value; } return view.value + view.value;",
+            "val p = new Parcel(21); const view = borrow! p; val n = view.value; await process.sleep_async(1); loop { await process.sleep_async(1); break; } val owner = take! p; return owner.value + n;",
+            "val p = new Parcel(21); loop { await process.sleep_async(1); break; } return p.value + p.value;",
+        ] {
+            let src = main(body);
+            assert!(
+                parse(&src, &[]).is_ok(),
+                "{body}: {:?}",
+                parse(&src, &[]).err()
+            );
         }
     }
 

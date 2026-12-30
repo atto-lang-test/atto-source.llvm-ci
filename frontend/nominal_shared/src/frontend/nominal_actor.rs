@@ -670,6 +670,7 @@ impl Checker<'_> {
             member_effects: None,
             member_suspends: None,
             loop_depth: 0,
+            loan_control_depth: 0,
             temporary_loans: HashSet::new(),
             temporary_field_loans: HashSet::new(),
             temporary_exclusive: HashSet::new(),

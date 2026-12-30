@@ -310,7 +310,7 @@ impl Checker<'_> {
         let value = self
             .expression_expected(scope, value, Some(ty))?
             .expect(ty, ty.owner())?;
-        self.expire_local_loans(scope);
+        self.expire_local_loans(scope)?;
         let pending = self.cli_value(Ty::Void, CliOp::ChannelWrite, vec![channel.value, value]);
         Ok(TypedValue::plain(
             Ty::Void,
@@ -374,7 +374,7 @@ impl Checker<'_> {
             return Err(error("readch requires suspendable callable"));
         }
         let stream = self.expression(scope, stream)?;
-        self.expire_local_loans(scope);
+        self.expire_local_loans(scope)?;
         if let Ty::Channel(id) = stream.ty {
             self.channel_reads += 1;
             let ty = self.declarations.channel_types.borrow()[id];
@@ -408,7 +408,7 @@ impl Checker<'_> {
         let plan = self
             .expression(scope, plan)?
             .expect(Ty::SelectPlan, false)?;
-        self.expire_local_loans(scope);
+        self.expire_local_loans(scope)?;
         let (_, result, option) = self.cli_line_type();
         let pending = self.cli_value(Ty::SelectResult, CliOp::Select(result, option), vec![plan]);
         Ok(TypedValue::owned(
@@ -460,7 +460,7 @@ impl Checker<'_> {
             streams.push((kind, endpoint.value));
             payloads.push(payload);
         }
-        self.expire_local_loans(scope);
+        self.expire_local_loans(scope)?;
         let mut selected = Vec::new();
         let mut moved = scope.clone();
         self.temporary_loans.clear();

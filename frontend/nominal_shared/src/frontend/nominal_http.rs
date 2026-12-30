@@ -488,7 +488,7 @@ impl Checker<'_> {
         } else {
             self.expression_context(scope, expression, true)?
         };
-        self.expire_local_loans(scope);
+        self.expire_local_loans(scope)?;
         if matches!(value.ty, Ty::NioFuture(_)) {
             return self.nio_await(value);
         }
