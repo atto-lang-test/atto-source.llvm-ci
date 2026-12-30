@@ -12,7 +12,7 @@ emit() { "$compiler" --experimental-byval-ir-v1 "$cd_target" "$1"; }
 equivalent() {
     for mode in implicit explicit; do
         if [ "$mode" = implicit ]; then borrow=''; else borrow='borrow! '; fi
-        sed -E "s/byval (borrow! )?(Point|Pair) /${borrow}\2 /g" "$1" > "$tmp/auto.atto"
+        sed -E "s/byval (borrow! )?(Point|Pair|Sample) /${borrow}\2 /g" "$1" > "$tmp/auto.atto"
         if cmp -s "$1" "$tmp/auto.atto"; then exit 1; fi
         emit "$tmp/auto.atto" > "$tmp/auto.ll"
         cmp "$2" "$tmp/auto.ll"
@@ -625,3 +625,61 @@ for opt in 0 2; do
     "$tmp/routes"
 done
 echo 'PASS two-loan calls: 78 native checks, 10 rejects, 4 complete IR comparisons'
+
+# The physical word has the same width in both cases. Arithmetic does not.
+src="$tmp/mixed-sign.atto"
+cat > "$src" <<'ATTO'
+define struct Sample as
+    i64 delta;
+    u64 count;
+end
+
+fnc choose_delta(u64 flag, rebind byval Sample p, Sample q): i64 {
+    if flag eq 1 do set p <- q; fi
+    return read_delta(p);
+}
+
+fnc read_delta(byval Sample p): i64 { return p.delta; }
+fnc read_count(byval Sample p): u64 { return p.count; }
+fnc sum_delta(byval Sample p, Sample q): i64 { return p.delta + q.delta; }
+fnc product_delta(byval Sample p, Sample q): i64 { return p.delta * q.delta; }
+ATTO
+"$compiler" "$src" > "$tmp/sign.ll"
+equivalent "$src" "$tmp/sign.ll"
+grep -Fq 'call { i64, i1 } @llvm.sadd.with.overflow.i64' "$tmp/sign.ll"
+grep -Fq 'call { i64, i1 } @llvm.smul.with.overflow.i64' "$tmp/sign.ll"
+negative 's/return read_delta(p)/return read_count(p)/' E_BYVAL_TYPE
+negative 's/return read_delta(p)/return flag/' E_BYVAL_TYPE
+negative 's/return p.count/return p.delta/' E_BYVAL_TYPE
+negative 's/p.delta + q.delta/p.delta + q.count/' E_BYVAL_TYPE
+cat > "$tmp/sign.c" <<'C'
+#include <stdint.h>
+typedef struct { int64_t delta; uint64_t count; } Sample;
+extern int64_t atto_pair_choose_delta(uint64_t,Sample,Sample);
+extern uint64_t atto_pair_read_count(Sample);
+extern int64_t atto_pair_sum_delta(Sample,Sample);
+extern int64_t atto_pair_product_delta(Sample,Sample);
+int main(int argc, char **argv) {
+    Sample p={-7,UINT64_MAX}, q={3,0};
+    if (argc>1) {
+        if (*argv[1]=='a') atto_pair_sum_delta((Sample){INT64_MAX,0},q);
+        else atto_pair_product_delta((Sample){INT64_MIN,0},(Sample){-1,0});
+        return 0;
+    }
+    return atto_pair_choose_delta(1,p,q)!=3 ||
+           atto_pair_choose_delta(4294967297ULL,p,q)!=-7 ||
+           atto_pair_read_count(p)!=UINT64_MAX ||
+           atto_pair_sum_delta(p,q)!=-4 || atto_pair_product_delta(p,q)!=-21;
+}
+C
+for opt in 0 2; do
+    "$llc" -O"$opt" "$tmp/sign.ll" -filetype=obj -relocation-model=pic -o "$tmp/sign.o"
+    "${CC:-cc}" -O"$opt" -fno-lto "$tmp/sign.c" "$tmp/sign.o" -o "$tmp/sign"
+    "$tmp/sign"
+    for op in add multiply; do
+        status=0
+        "$tmp/sign" "$op" || status=$?
+        test "$status" = 132
+    done
+done
+echo 'PASS mixed i64 and u64: checked sum and product traps, conversions rejected'
