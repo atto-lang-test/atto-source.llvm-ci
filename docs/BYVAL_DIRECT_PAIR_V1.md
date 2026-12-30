@@ -1,6 +1,6 @@
 # Direct and automatic Pair arguments on SysV AMD64
 
-The experimental LLVM profile accepts a root struct with two through eight `u64` or `i64` leaves and read-only, synchronous functions. It targets
+The experimental LLVM profile accepts a root struct with up to eight `u32`, `i32`, `u64` or `i64` leaves and read-only, synchronous functions. It targets
 `x86_64-unknown-linux-gnu` only. The ordinary compiler recognizes a struct-led module with at least
 one explicit `byval` formal. On glibc Linux x86-64 use
 `oreslang-llvmc tests/direct_pair_conditional.atto`. Cross-compilation
@@ -82,7 +82,7 @@ In the [conditional example](../tests/direct_pair_conditional.atto),
 direct read loans. Define helper structs before use, with the root last.
 The profile accepts up to 16 distinct nonempty structs, four nesting
 edges and up to eight leaves per layout. Only the final root is a parameter type.
-Each leaf is an aligned 64-bit integer at a multiple of 8 bytes from the start. A projection must reach a
+Each leaf has its natural 4- or 8-byte alignment. The root must be 8-byte aligned and occupy at least 16 bytes. Interior padding and tail padding are rejected at every level. Placement uses the number of 8-byte slots. Two consecutive 32-bit fields can share a slot on little-endian x86-64. A projection must reach a
 leaf. Forward and recursive layout references are rejected.
 
 A return can add or multiply field projections, leading scalar inputs or calls
@@ -91,7 +91,7 @@ Multiplication binds more tightly than addition. The [distance example](../tests
 The result type selects signed or unsigned checked arithmetic. Overflow in either
 operation traps. Each field and helper result must match the declared result
 type exactly. Prefix parameters and scalar helper arguments remain `u64`.
-The compiler rejects implicit signedness conversions with `E_BYVAL_TYPE`. The native peer exercises
+The compiler rejects implicit width or signedness conversions with `E_BYVAL_TYPE`. The native peer exercises
 the exact maximum and an overflowing sum at O0 and O2.
 
 ## Comparing call costs
