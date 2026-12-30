@@ -10636,7 +10636,6 @@ private:
                     helper.result = std::move(value);
                     break;
                 }
-                local.name = "$atto_discard$" + std::to_string(helper.locals.size());
                 local.initializer = std::move(value);
                 local.inferred_scalar = true;
             }
@@ -10663,9 +10662,17 @@ private:
         };
         for (const auto& local : helper.locals) {
             capture(capture, *local.initializer, 1);
-            if (!bound.insert(local.name).second) fail("duplicate native value arm binding");
+            if (!local.name.empty() && !bound.insert(local.name).second) fail("duplicate native value arm binding");
         }
         capture(capture, *helper.result, 1);
+        // CFG places require identifiers. Allocate discard slots only after
+        // resolving all source names, so no guest reference can bind to one.
+        std::size_t serial = 0;
+        for (auto& local : helper.locals) {
+            if (!local.name.empty()) continue;
+            do { local.name = "atto_discard_" + std::to_string(serial++); }
+            while (!bound.insert(local.name).second);
+        }
         call->argument_names.resize(call->arguments.size());
         value_arm_helpers_.push_back(std::move(helper));
         return call;
