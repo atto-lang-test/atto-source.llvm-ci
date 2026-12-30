@@ -485,7 +485,10 @@ class Server {
     std::uint64_t request_timeout_ns = 15000000000ull;
     std::atomic<std::uint64_t> source_active_count{0}, source_accepted_count{0}, source_completed_count{0}, source_rejected_count{0}, source_peak_count{0};
     unsigned bound_port = 0;
-    [[maybe_unused]] std::size_t private_domains = 0, private_domain_limit = 0;
+    OresNativeActorScheduler* source_private_pool = nullptr;
+    OresNativeActorRef source_private_supervisor{};
+    BoundedMpscQueue<std::size_t, 2048> private_reclaim_queue;
+    std::atomic<bool> private_control_queued{false};
     std::array<OresNativeActorRef, watch_shard_count> watch_shards{};
     OresNativeWakeTicket listener_watch{}, retry_watch{};
     std::uint64_t retry_generation = 0;
@@ -532,7 +535,6 @@ class Server {
     std::uint64_t queue_ns = 0, actor_ns = 0, completion_ns = 0, exchange_ns = 0, errors = 0;
 public:
     Server(unsigned port, std::size_t count, std::size_t carriers) : actors(count) {
-        private_domain_limit = 128 - carriers;
         if (receive_mode < 0 || receive_mode > 1) throw std::invalid_argument("invalid HTTP receive mode");
         if (heap_slots < 0 || heap_slots > 64) throw std::invalid_argument("invalid compiled actor heap layout");
 #if !defined(ORES_NATIVE_HTTP_SOURCE_ROOT)
@@ -569,6 +571,18 @@ public:
         main.on_control = control;
         main.on_failure = panic;
         wake_config.domains[ORES_NATIVE_VM_MAIN] = wake;
+        if (source_root_mode) {
+            // Isolated actors share a separately governed, lazy VM carrier
+            // pool. Actor incarnation/heap identity remains lane-specific.
+            auto& private_domain = vm_config.domains[ORES_NATIVE_VM_TRUSTED_PRIVATE];
+            private_domain.actor_slots = count + 1;
+            private_domain.mailbox_capacity = 128;
+            private_domain.carrier_workers = carriers;
+            private_domain.on_message = deliver;
+            private_domain.on_control = source_private_control;
+            private_domain.on_failure = source_private_panic;
+            wake_config.domains[ORES_NATIVE_VM_TRUSTED_PRIVATE] = source_private_wake;
+        }
         vm = ores_native_vm_open_with_wakes(&vm_config, &wake_config);
         if (!vm) throw std::runtime_error("native VM allocation failed");
         scheduler = ores_native_vm_host_scheduler(vm, ORES_NATIVE_VM_MAIN);
@@ -587,6 +601,12 @@ public:
             require(source_root.scheduler_domain != 0);
             root_context.owner = this;
             root_context.actor = source_root;
+            source_private_pool = ores_native_vm_host_scheduler(vm, ORES_NATIVE_VM_TRUSTED_PRIVATE);
+            require(source_private_pool != nullptr);
+            require(ores_native_actor_scheduler_configure_retained_cleanup(source_private_pool, cancel_response));
+            require(ores_native_actor_scheduler_configure_timers(source_private_pool, max_connections + 1));
+            source_private_supervisor = ores_native_actor_scheduler_spawn(source_private_pool, count);
+            require(source_private_supervisor.scheduler_domain != 0);
         }
         for (std::size_t i = 0; i < count; ++i) {
             auto& a = actors[i];
@@ -827,7 +847,8 @@ public:
                 if (!ores_native_actor_scheduler_poll_done(worker_scheduler(a), a.ref)) continue;
                 if (a.private_scheduler) {
                     a.reclaim_pending = true;
-                    require(ores_native_actor_scheduler_publish_control(a.private_scheduler, a.private_supervisor, 0));
+                    require(private_reclaim_queue.try_push(a.index));
+                    notify_private_control();
                     continue;
                 }
                 reclaim_worker(a);
@@ -841,15 +862,8 @@ public:
         if (allocated_workers >= actors.size()) return false;
         auto& a = actors[allocated_workers];
         if (handler.descriptor->execution_domain == ORES_SOURCE_HTTP_ISOLATED) {
-            if (private_domains >= private_domain_limit) return false;
-            a.private_scheduler = ores_native_actor_scheduler_open_with_wakes(
-                2, 128, 1, private_deliver, private_control, private_panic, private_wake, &a);
-            if (!a.private_scheduler) return false;
-            require(ores_native_actor_scheduler_configure_retained_cleanup(a.private_scheduler, private_cancel));
-            require(ores_native_actor_scheduler_configure_timers(a.private_scheduler, ORES_NATIVE_WAKE_CREDITS_PER_ACTOR));
-            a.private_supervisor = ores_native_actor_scheduler_spawn(a.private_scheduler, 1);
-            require(a.private_supervisor.scheduler_domain);
-            ++private_domains;
+            a.private_scheduler = source_private_pool;
+            a.private_supervisor = source_private_supervisor;
         }
         a.descriptor = handler.descriptor;
         a.fresh = !handler.pool_size;
@@ -909,7 +923,7 @@ public:
     int source_listen(std::string_view host, std::int64_t port, std::int64_t backlog,
             std::int64_t body_limit, std::int64_t timeout, OresSourceHttpHandleV1* out) {
         if (!source_root_authorized() || !out || root_context.server_handle) return ORES_HTTP_DENIED;
-        if (host != "127.0.0.1" || port < 0 || port > 65535 || backlog <= 0 || backlog > static_cast<std::int64_t>(max_connections)
+        if (host != "127.0.0.1" || port < 0 || port > 65535 || backlog <= 0 || backlog > INT32_MAX
                 || body_limit <= 0 || body_limit > 1024 * 1024 || timeout <= 0 || timeout > INT64_MAX / 1000000) return ORES_HTTP_THROW;
         try { open_listener(static_cast<unsigned>(port), static_cast<std::size_t>(backlog)); }
         catch (const std::system_error&) { listener.close(); return ORES_HTTP_THROW; }
@@ -1047,7 +1061,7 @@ public:
     OresNativeWakeOutcome source_response_outcome() const { return root_response_outcome.load(std::memory_order_acquire); }
 #endif
     void open_listener(unsigned port, std::size_t capacity) {
-        require(listener.get() < 0 && capacity > 0 && capacity <= max_connections);
+        require(listener.get() < 0 && capacity > 0 && capacity <= static_cast<std::size_t>(INT32_MAX));
         listener_capacity = capacity;
         listener.set(::socket(AF_INET, SOCK_STREAM, 0));
         system_check(listener.get() >= 0, "socket"); nonblocking(listener.get());
@@ -1057,7 +1071,7 @@ public:
         address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         address.sin_port = htons(static_cast<std::uint16_t>(port));
         system_check(::bind(listener.get(), reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0, "bind");
-        system_check(::listen(listener.get(), static_cast<int>(capacity)) == 0, "listen");
+        system_check(::listen(listener.get(), static_cast<int>(std::min(capacity, max_connections))) == 0, "listen");
         socklen_t length = sizeof(address);
         system_check(::getsockname(listener.get(), reinterpret_cast<sockaddr*>(&address), &length) == 0, "getsockname");
         bound_port = ntohs(address.sin_port);
@@ -1069,7 +1083,7 @@ public:
             scheduler = nullptr;
         }
         for (auto& a : actors) {
-            if (a.private_scheduler) {
+            if (a.private_scheduler && !source_root_mode) {
                 ores_native_actor_scheduler_retire(a.private_scheduler);
                 require(ores_native_actor_scheduler_drain(a.private_scheduler));
                 require(ores_native_actor_scheduler_try_destroy(a.private_scheduler));
@@ -1089,7 +1103,7 @@ public:
         const std::size_t limit = a.fresh || a.descriptor->receive_mode == ORES_SOURCE_HTTP_SERIAL
             ? 1 : ORES_NATIVE_WAKE_CREDITS_PER_ACTOR - 1;
         a.ref = ores_native_actor_scheduler_spawn_with_receive_limit(
-            pool, a.private_scheduler ? 0 : a.index, limit);
+            pool, a.private_scheduler && !source_root_mode ? 0 : a.index, limit);
         require(a.ref.scheduler_domain != 0);
         if (source_root_mode || a.fresh || a.private_scheduler)
             require(ores_native_actor_scheduler_bind_supervisor(pool, worker_supervisor(a), a.ref));
@@ -1098,6 +1112,39 @@ public:
         retire_heap(a);
         require(ores_native_actor_scheduler_reclaim_stopped_leaf_v1(
             worker_scheduler(a), worker_supervisor(a), a.ref));
+    }
+    void notify_private_control() {
+        if (!private_control_queued.exchange(true, std::memory_order_acq_rel))
+            require(ores_native_actor_scheduler_publish_control(source_private_pool, source_private_supervisor, 0));
+    }
+    static void source_private_control(void* raw, std::size_t slot, std::uint64_t payload) {
+        auto& s = *static_cast<Server*>(raw);
+        require(slot == s.actors.size() && payload == 0);
+        require(ores_native_actor_scheduler_is_current_actor(s.source_private_pool, s.source_private_supervisor));
+        s.private_control_queued.store(false, std::memory_order_release);
+        std::size_t index;
+        for (std::size_t count = 0; count < 64 && s.private_reclaim_queue.try_pop(index); ++count) {
+            auto& a = s.actors.at(index);
+            require(a.private_scheduler == s.source_private_pool);
+            s.reclaim_worker(a);
+            s.private_control_turns.fetch_add(1, std::memory_order_relaxed);
+            a.reclaim_ready.store(true, std::memory_order_release);
+        }
+        if (s.private_reclaim_queue.has_ready()) s.notify_private_control();
+        s.notify_control();
+    }
+    static void source_private_panic(void* raw, std::size_t slot, OresNativeActorTerminalFailure failure) {
+        auto& s = *static_cast<Server*>(raw);
+        require(slot == s.actors.size() && failure.child.actor_slot < s.actors.size());
+        // Source startup and receive failures are contained by the exchange
+        // admission path. An unexpected scheduler-level failure is fatal so
+        // no stale actor capability can be recycled.
+        std::abort();
+    }
+    static void source_private_wake(void* raw, std::size_t slot, OresNativeWakeTicket ticket, OresNativeWakeOutcome outcome) {
+        auto& s = *static_cast<Server*>(raw);
+        require(slot < s.actors.size());
+        resume_response(raw, slot, ticket, outcome);
     }
     static void private_deliver(void* raw, std::size_t slot, std::uint64_t payload) {
         auto& a = *static_cast<Actor*>(raw);
@@ -2132,8 +2179,7 @@ public:
             done_condition.wait_for(lock, std::chrono::milliseconds(10));
         }
         require(ores_native_actor_scheduler_drain(scheduler));
-        for (auto& a : actors) if (a.private_scheduler)
-            require(ores_native_actor_scheduler_drain(a.private_scheduler));
+        require(ores_native_actor_scheduler_drain(source_private_pool));
         ores_native_vm_retire(vm);
         require(ores_native_actor_scheduler_drain(scheduler));
         require(fcntl(STDOUT_FILENO, F_SETFL, stdout_flags) == 0);
