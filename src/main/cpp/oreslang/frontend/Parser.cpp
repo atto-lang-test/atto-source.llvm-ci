@@ -2898,6 +2898,16 @@ public:
                 program.generators.push_back(std::move(generator));
                 continue;
             }
+            if (token_.kind == Kind::Identifier && accept("impl")) {
+                const auto owner = identifier();
+                require("as");
+                do {
+                    const bool visible = accept("pub");
+                    require("mtd");
+                    parse_owned_method(program, visible, owner, false);
+                } while (!accept("end"));
+                continue;
+            }
             // A receiver-first mtd is a declaration, not a standalone function.
             // Preserve the previous define mtd name on Alias form separately.
             if (token_.text == "mtd" ||
@@ -5063,6 +5073,11 @@ private:
             require("self");
         }
         require(")");
+        parse_owned_method(program, exported, owner, mutable_receiver);
+    }
+
+    void parse_owned_method(Program& program, bool exported, const std::string& owner,
+                            bool mutable_receiver) {
         auto found = std::find_if(program.classes.begin(), program.classes.end(),
             [&](const ClassDecl& cls) { return cls.name == owner; });
         if (found == program.classes.end()) {
@@ -6696,20 +6711,33 @@ private:
                 advance();
                 binding.name = identifier();
                 require("=");
-                binding.initializer = expression();
-                // Keep the owned split-literal path distinct from statically
-                // inferred scalar values; the checked type environment admits
-                // only supported scalar initializers on the latter path.
-                binding.owner_mutable = true;
-                if (binding.initializer &&
-                        binding.initializer->kind == Expression::Kind::ArrayCall &&
-                        binding.initializer->name == "split_literal" &&
-                        binding.initializer->left &&
-                        binding.initializer->arguments.size() == 1) {
-                    binding.int_array = true;
-                    binding.array_element_type = ScalarType::String;
+                // Preserve the nominal owner for a direct constructor. This
+                // uses the same class slot, validation and cleanup as val C x.
+                if (accept("new")) {
+                    binding.owner_mutable = true;
+                    binding.class_name = type_identifier();
+                    require("(");
+                    if (!accept(")")) {
+                        do binding.constructor_arguments.push_back(expression()); while (accept(","));
+                        require(")");
+                    }
+                    binding.new_class = true;
                 } else {
-                    binding.inferred_scalar = true;
+                    binding.initializer = expression();
+                    // Keep the owned split-literal path distinct from statically
+                    // inferred scalar values; the checked type environment admits
+                    // only supported scalar initializers on the latter path.
+                    binding.owner_mutable = true;
+                    if (binding.initializer &&
+                            binding.initializer->kind == Expression::Kind::ArrayCall &&
+                            binding.initializer->name == "split_literal" &&
+                            binding.initializer->left &&
+                            binding.initializer->arguments.size() == 1) {
+                        binding.int_array = true;
+                        binding.array_element_type = ScalarType::String;
+                    } else {
+                        binding.inferred_scalar = true;
+                    }
                 }
             } else if ((token_.text == "val" || token_.text == "const") &&
                     [&] { Lexer look = lexer_; const auto type = look.next();
