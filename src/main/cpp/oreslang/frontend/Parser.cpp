@@ -6356,14 +6356,29 @@ private:
         else fail("E_VERIFY_UNSUPPORTED: strict comparison required");
         auto r=verified_expression(0);l.unit.require_compatible(r.unit);
         auto yes=facts,no=facts;
-        std::string fact_name=l.expression->name;
-        for(const auto& [source,slot]:strict_slots_)if(slot==fact_name){fact_name=source;break;}
-        if(l.expression->kind==Expression::Kind::Variable && facts.count(fact_name) &&
-           r.range.minimum()==r.range.maximum()) {
-            auto name=fact_name;auto n=r.range.minimum();
-            yes.at(name).range=facts.at(name).range.restrict(op,n);
-            no.at(name).range=facts.at(name).range.restrict(inverse,n);
-        }
+        auto swap_op=[](std::string_view test)->std::string_view{
+            if(test=="<")return ">";
+            if(test=="<=")return ">=";
+            if(test==">")return "<";
+            if(test==">=")return "<=";
+            return test;
+        };
+        auto project=[&](const auto& operand,const auto& peer,std::string_view cmp,std::string_view neg){
+            if(operand.expression->kind!=Expression::Kind::Variable)return;
+            auto key=operand.expression->name;
+            for(const auto& [source,slot]:strict_slots_)if(slot==key){key=source;break;}
+            if(!facts.count(key))return;
+            const auto original=facts.at(key).range;
+            auto edge=[&](std::string_view test){
+                if(test=="==")return original.restrict(">=",peer.minimum()).restrict("<=",peer.maximum());
+                if(test=="!="&&peer.minimum()!=peer.maximum())return original;
+                return original.restrict(test,(test=="<"||test=="<=")?peer.maximum():peer.minimum());
+            };
+            yes.at(key).range=edge(cmp);
+            no.at(key).range=edge(neg);
+        };
+        project(l,r.range,op,inverse);
+        project(r,l.range,swap_op(op),swap_op(inverse));
         auto e=make_expression(kind,at);e->left=std::move(l.expression);e->right=std::move(r.expression);
         return {std::move(e),std::move(yes),std::move(no)};
     }
@@ -6399,7 +6414,7 @@ private:
                 guaranteed.require(value.type(),"E_REFINEMENT_POSTCONDITION","ensures of "+name);
                 for(auto index:signature.upper_parameters){
                     const auto& parameter=function.parameters[index].name;
-                    if(!value.upper_bounds.count(parameter)&&!value.range.at_most(signature.parameters[index].range))
+                    if(!value.upper_bounds.count(parameter)&&!value.range.at_most(verified_locals_.at(parameter).range))
                         fail("E_REFINEMENT_POSTCONDITION: cannot prove result <= "+parameter);
                 }
                 require(";");
