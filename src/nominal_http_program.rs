@@ -189,6 +189,9 @@ struct RootLower<'a, 'b, 'p> {
     pipe_stage: bool,
     task_result: Option<Value>,
     inline_returns: Vec<Block>,
+    scratch_loop_depth: usize,
+    channel_scratch_depth: usize,
+    inline_scratch_bases: Vec<usize>,
 }
 impl RootLower<'_, '_, '_> {
     fn return_status(&mut self, status: i64) {
@@ -474,6 +477,23 @@ impl RootLower<'_, '_, '_> {
             };
             let status = call(self.lower.builder, function, &values);
             self.await_stage(status, resume);
+            if let Some(probe) = self.lower.imports.channel_probe {
+                let error = self.lower.cli_stack(2);
+                if *op == CliOp::ChannelRead {
+                    let access = self.lower.value_access()?;
+                    let out = self.lower.cli_stack(1);
+                    let status = call(self.lower.builder, probe.read_result, &[access, out, error]);
+                    self.lower.http_status(status);
+                    return Ok(self
+                        .lower
+                        .builder
+                        .ins()
+                        .load(I64, MemFlagsData::new(), out, 0));
+                }
+                let status = call(self.lower.builder, probe.write_result, &[error]);
+                self.lower.http_status(status);
+                return Ok(constant(self.lower.builder, 0));
+            }
             if *op == CliOp::ChannelRead {
                 let access = self.lower.value_access()?;
                 let function = self.lower.imports.v2.as_ref().unwrap().channel_read_result;
@@ -846,6 +866,7 @@ impl RootLower<'_, '_, '_> {
         self.lower.builder.append_block_param(join, I64);
         self.inline_active.push(index);
         self.inline_returns.push(join);
+        self.inline_scratch_bases.push(self.channel_scratch_depth);
         for (i, value) in values.into_iter().enumerate() {
             self.lower.store_local(i, value)?;
         }
@@ -855,6 +876,7 @@ impl RootLower<'_, '_, '_> {
         }
         self.inline_active.pop();
         self.inline_returns.pop();
+        self.inline_scratch_bases.pop();
         self.lower.locals = caller;
         self.lower.exception = outer_exception;
         self.lower.builder.switch_to_block(join);
@@ -1077,6 +1099,16 @@ impl RootLower<'_, '_, '_> {
             let value = if expected == 1 {
                 self.mixed_line(status, payload, receipt, result_schema, option_schema)?
             } else {
+                if expected == 2 && self.lower.imports.channel_probe.is_some() {
+                    let closed = self.lower.builder.ins().icmp_imm_s(IntCC::Equal, status, 2);
+                    let open = self.lower.builder.create_block();
+                    self.lower
+                        .builder
+                        .ins()
+                        .brif(closed, self.lower.exception, &[], open, &[]);
+                    self.lower.builder.switch_to_block(open);
+                    self.lower.builder.seal_block(open);
+                }
                 let valid = self.lower.builder.ins().icmp_imm_s(IntCC::Equal, status, 1);
                 guard(self.lower.builder, valid, self.lower.fail);
                 payload
@@ -1399,6 +1431,11 @@ impl RootLower<'_, '_, '_> {
                 }
                 Instruction::Return(None) => {
                     if let Some(join) = self.inline_returns.last().copied() {
+                        if self.channel_scratch_depth
+                            > self.inline_scratch_bases.last().copied().unwrap_or(0)
+                        {
+                            self.end_scratch()?;
+                        }
                         let zero = constant(self.lower.builder, 0);
                         self.lower
                             .builder
@@ -1427,6 +1464,11 @@ impl RootLower<'_, '_, '_> {
                 Instruction::Return(Some(value)) => {
                     if let Some(join) = self.inline_returns.last().copied() {
                         let value = self.root_value(value)?;
+                        if self.channel_scratch_depth
+                            > self.inline_scratch_bases.last().copied().unwrap_or(0)
+                        {
+                            self.end_scratch()?;
+                        }
                         self.lower
                             .builder
                             .ins()
@@ -1462,22 +1504,46 @@ impl RootLower<'_, '_, '_> {
                     self.return_status(ROOT_COMPLETED);
                     return Ok(true);
                 }
-                Instruction::Loop(body) => {
+                Instruction::Loop(body, scoped) => {
+                    let scoped = *scoped && self.scratch_loop_depth == 0;
                     let header = self.lower.builder.create_block();
                     let exit = self.lower.builder.create_block();
+                    let next = if scoped {
+                        self.lower.builder.create_block()
+                    } else {
+                        header
+                    };
                     self.lower.builder.ins().jump(header, &[]);
                     self.lower.builder.switch_to_block(header);
+                    if scoped {
+                        self.begin_scratch()?;
+                        self.scratch_loop_depth += 1;
+                        self.channel_scratch_depth += 1;
+                    }
                     self.lower.breaks.push(exit);
-                    self.lower.continues.push(header);
+                    self.lower.continues.push(next);
                     let terminated = self.statements(body)?;
                     self.lower.breaks.pop();
                     self.lower.continues.pop();
+                    if scoped {
+                        self.scratch_loop_depth -= 1;
+                        self.channel_scratch_depth -= 1;
+                    }
                     if !terminated {
+                        self.lower.builder.ins().jump(next, &[]);
+                    }
+                    if scoped {
+                        self.lower.builder.switch_to_block(next);
+                        self.lower.builder.seal_block(next);
+                        self.end_scratch()?;
                         self.lower.builder.ins().jump(header, &[]);
                     }
                     self.lower.builder.seal_block(header);
                     self.lower.builder.switch_to_block(exit);
                     self.lower.builder.seal_block(exit);
+                    if scoped {
+                        self.end_scratch()?;
+                    }
                     if position + 1 == code.len() && !loop_can_exit(body) {
                         self.lower.builder.ins().jump(self.lower.fail, &[]);
                         return Ok(true);
@@ -1521,6 +1587,8 @@ impl RootLower<'_, '_, '_> {
                     self.lower.builder.seal_block(join);
                 }
                 Instruction::For(init, condition, step, body, scoped) => {
+                    let channel_scope = *scoped == LoopScratch::Channel;
+                    let scoped = *scoped != LoopScratch::None && self.scratch_loop_depth == 0;
                     self.statements(init)?;
                     let header = self.lower.builder.create_block();
                     let loop_body = self.lower.builder.create_block();
@@ -1535,8 +1603,10 @@ impl RootLower<'_, '_, '_> {
                         .brif(condition, loop_body, &[], exit, &[]);
                     self.lower.builder.switch_to_block(loop_body);
                     self.lower.builder.seal_block(loop_body);
-                    if *scoped {
+                    if scoped {
                         self.begin_scratch()?;
+                        self.scratch_loop_depth += 1;
+                        self.channel_scratch_depth += usize::from(channel_scope);
                     }
                     self.lower.breaks.push(exit);
                     self.lower.continues.push(step_block);
@@ -1549,14 +1619,16 @@ impl RootLower<'_, '_, '_> {
                     self.lower.builder.switch_to_block(step_block);
                     self.lower.builder.seal_block(step_block);
                     self.statements(step)?;
-                    if *scoped {
+                    if scoped {
+                        self.scratch_loop_depth -= 1;
+                        self.channel_scratch_depth -= usize::from(channel_scope);
                         self.end_scratch()?;
                     }
                     self.lower.builder.ins().jump(header, &[]);
                     self.lower.builder.seal_block(header);
                     self.lower.builder.switch_to_block(exit);
                     self.lower.builder.seal_block(exit);
-                    if *scoped {
+                    if scoped {
                         self.end_scratch()?;
                     }
                 }
@@ -1770,6 +1842,9 @@ fn emit_root(
         pipe_stage: false,
         task_result: None,
         inline_returns: vec![],
+        scratch_loop_depth: 0,
+        channel_scratch_depth: 0,
+        inline_scratch_bases: vec![],
     };
     if !root
         .statements(&function.body)
@@ -1963,6 +2038,9 @@ fn emit_serve_lane(
         pipe_stage: false,
         task_result: None,
         inline_returns: vec![],
+        scratch_loop_depth: 0,
+        channel_scratch_depth: 0,
+        inline_scratch_bases: vec![],
     };
     if !lane
         .statements(&function.body)
@@ -2114,7 +2192,7 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
         | Guest::ArrayGetCopy(_, lhs, rhs)
         | Guest::ProductIndex(_, _, lhs, rhs)
         | Guest::SumUnwrapOr(_, lhs, rhs)
-        | Guest::ArrayAdd(lhs, rhs)
+        | Guest::ArrayAdd(lhs, rhs, _)
         | Guest::FlatArrayAdd(_, lhs, rhs)
         | Guest::StartsWith(lhs, rhs) => {
             local_reads(lhs, reads);
@@ -2122,7 +2200,7 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
         }
         Guest::Choose(condition, yes, no)
         | Guest::Replace(condition, yes, no)
-        | Guest::ArraySet(condition, yes, no)
+        | Guest::ArraySet(condition, yes, no, _)
         | Guest::FlatArraySet(_, condition, yes, no) => {
             local_reads(condition, reads);
             local_reads(yes, reads);
@@ -2258,7 +2336,7 @@ fn live_before(
                 local_reads(condition, &mut joined);
                 live = joined;
             }
-            Instruction::Loop(body) => live = loop_live(body, &live),
+            Instruction::Loop(body, _) => live = loop_live(body, &live),
             Instruction::Break | Instruction::Continue => live = break_exit.clone(),
             // These general loop/catch forms are not yet suspendable actor
             // control regions. Keep their analysis conservative.
@@ -2877,7 +2955,7 @@ impl ActorLower<'_, '_, '_> {
                     self.lower.builder.switch_to_block(join);
                     self.lower.builder.seal_block(join);
                 }
-                Instruction::Loop(body) => {
+                Instruction::Loop(body, _) => {
                     let header = self.lower.builder.create_block();
                     let exit = self.lower.builder.create_block();
                     let before = self.initialized.clone();
@@ -3539,7 +3617,7 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
         | Guest::ArrayGetCopy(_, a, b)
         | Guest::ProductIndex(_, _, a, b)
         | Guest::SumUnwrapOr(_, a, b)
-        | Guest::ArrayAdd(a, b)
+        | Guest::ArrayAdd(a, b, _)
         | Guest::FlatArrayAdd(_, a, b)
         | Guest::StartsWith(a, b) => {
             http_expression_ops(a, ops);
@@ -3547,7 +3625,7 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
         }
         Guest::Choose(a, b, c)
         | Guest::Replace(a, b, c)
-        | Guest::ArraySet(a, b, c)
+        | Guest::ArraySet(a, b, c, _)
         | Guest::FlatArraySet(_, a, b, c) => {
             http_expression_ops(a, ops);
             http_expression_ops(b, ops);
@@ -3636,7 +3714,7 @@ fn http_statement_ops(code: &[Instruction], ops: &mut BTreeSet<HttpOp>) {
                 http_expression_ops(array, ops);
                 http_statement_ops(body, ops);
             }
-            Instruction::Loop(body) => http_statement_ops(body, ops),
+            Instruction::Loop(body, _) => http_statement_ops(body, ops),
             Instruction::Try(body, _, catch) => {
                 http_statement_ops(body, ops);
                 http_statement_ops(catch, ops);
@@ -3805,6 +3883,9 @@ fn emit_task(
         pipe_stage: false,
         task_result: Some(out),
         inline_returns: vec![],
+        scratch_loop_depth: 0,
+        channel_scratch_depth: 0,
+        inline_scratch_bases: vec![],
     };
     if !root.statements(&function.body)? {
         return Err("E_TASK_MISSING_TERMINATOR".into());
@@ -4041,6 +4122,9 @@ pub(super) fn emit_pipe_receive(
         pipe_stage: true,
         task_result: None,
         inline_returns: vec![],
+        scratch_loop_depth: 0,
+        channel_scratch_depth: 0,
+        inline_scratch_bases: vec![],
     };
     if !root.statements(&function.body)? {
         return Err("E_PIPE_RECEIVE_MISSING_RETURN".into());
