@@ -1579,6 +1579,7 @@ impl ModuleGraph {
             let mut parsed = Parser::new(&unit.source)?.unit(true, false)?;
             parsed.provider = match unit.exported_name.as_str() {
                 "fs" => Some(cli::Provider::Fs),
+                "http" => Some(cli::Provider::HttpClient),
                 "sqlite" => Some(cli::Provider::Sqlite),
                 "stream" => Some(cli::Provider::Stream),
                 "rx" => Some(cli::Provider::Rx),
@@ -1654,6 +1655,8 @@ pub enum Ty {
     HttpServer,
     HttpRequest,
     HttpResponse,
+    HttpClientResponse,
+    HttpClientBody,
     ActorMailString,
     ActorMailHttpRequest,
     Error,
@@ -1709,6 +1712,8 @@ impl Ty {
                 | Self::HttpHandler
                 | Self::HttpServer
                 | Self::HttpResponse
+                | Self::HttpClientResponse
+                | Self::HttpClientBody
                 | Self::Error
                 | Self::IoError
                 | Self::DbError
@@ -2328,6 +2333,8 @@ impl Declarations {
                         | Ty::HttpServer
                         | Ty::HttpRequest
                         | Ty::HttpResponse
+                        | Ty::HttpClientResponse
+                        | Ty::HttpClientBody
                         | Ty::ActorMailString
                         | Ty::ActorMailHttpRequest
                         | Ty::Error
@@ -3878,6 +3885,14 @@ impl Checker<'_> {
                 "stop!" => return self.generic_stop(scope, operand),
                 "trap!" => {
                     let value = self.expression(scope, operand)?;
+                    if let Value::Http(HttpOp::ClientTakeBody, args) = value.value {
+                        let ty = self.declarations.result_type(Ty::HttpClientBody, Ty::Error);
+                        return Ok(self.http_value(
+                            ty,
+                            HttpOp::ClientTakeBodyResult(Declarations::sum_schema(ty).unwrap()),
+                            args,
+                        ));
+                    }
                     if !matches!(value.value, Value::Await(..)) {
                         return Err(error("trap! requires awaited result"));
                     }
@@ -4287,7 +4302,9 @@ impl Checker<'_> {
         if let Some(value) = self.cli_global(scope, callee, args)? {
             return Ok(value);
         }
-        if matches!(callee, Expr::Name(name) if name == "tuple") {
+        if matches!(callee, Expr::Name(name) if name == "tuple")
+            || matches!(callee, Expr::Member(root,method) if matches!(root.as_ref(),Expr::Name(name) if name=="Tuple") && method=="of")
+        {
             if args.is_empty() || args.len() > MAX_FIELDS {
                 return Err(error("native Copy tuple arity"));
             }
@@ -4359,6 +4376,10 @@ impl Checker<'_> {
                     self.uses_process = true;
                     self.uses_text |= ty == Ty::Text;
                     return Ok(TypedValue::plain(ty, Value::Process(op)));
+                }
+                if matches!(receiver.as_ref(), Expr::Name(alias) if self.declarations.units[unit].imports.get(alias).is_some_and(|id|self.declarations.units[*id].provider == Some(cli::Provider::HttpClient)))
+                {
+                    return self.http_client_global(scope, name, args);
                 }
                 if matches!(receiver.as_ref(), Expr::Name(alias) if alias == "http") {
                     return self.http_global(scope, name, args);
