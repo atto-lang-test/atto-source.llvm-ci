@@ -68,6 +68,9 @@ pub enum CliOp {
     StreamRequest(i64),
     StreamNext(i64, i64),
     StreamClose,
+    PipeSpawn(usize, i64),
+    PipeAwaitDone(i64),
+    PipeEmit,
 }
 impl Ty {
     pub(super) fn cli_receiver(self) -> bool {

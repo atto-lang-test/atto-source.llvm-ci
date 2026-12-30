@@ -360,8 +360,10 @@ impl Checker<'_> {
         scope: &mut Scope,
         expression: &Expr,
     ) -> Result<TypedValue, String> {
-        if !self.can_suspend() {
-            return Err(error("await in nonsuspending callable"));
+        if !self.can_suspend() || self.state_guard.is_some() {
+            return Err(error(
+                "await requires suspendable callable outside a critical state loan",
+            ));
         }
         let value = if let Expr::Name(name) = expression {
             if let Ty::TaskFuture(payload) = Self::local(scope, name)?.ty {
@@ -389,6 +391,8 @@ impl Checker<'_> {
                 | Ty::StreamFuture(_)
                 | Ty::StreamCloseFuture
                 | Ty::StreamSinkFuture
+                | Ty::PipeDoneFuture(_)
+                | Ty::PipeEmitFuture
         ) {
             return self.generic_await(value);
         }

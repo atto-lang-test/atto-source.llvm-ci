@@ -5,6 +5,7 @@ use super::*;
 pub const MAIL_SCHEMA: i64 = (1 << 25) + 4;
 pub const REQUEST_ERROR_SCHEMA: i64 = (1 << 25) + 5;
 pub const REPLY_ERROR_SCHEMA: i64 = (1 << 25) + 6;
+pub const PIPE_ERROR_SCHEMA: i64 = (1 << 25) + 7;
 #[derive(Clone, Copy)]
 pub struct ActorValueShape {
     pub schema: i64,
@@ -42,6 +43,15 @@ pub struct GenericActorSignature {
     pub init_types: Vec<Ty>,
     pub init_layouts: Vec<ActorValueLayout>,
     pub v2: bool,
+}
+pub struct PipeActorSignature {
+    pub input: Ty,
+    pub output: Ty,
+    pub input_layout: ActorValueLayout,
+    pub output_layout: ActorValueLayout,
+    pub init_types: Vec<Ty>,
+    pub init_layouts: Vec<ActorValueLayout>,
+    pub init_actor_mask: u64,
 }
 impl Declarations {
     pub(super) fn union_members(&self, ty: Ty) -> Vec<Ty> {
@@ -213,6 +223,16 @@ impl Checker<'_> {
         if self.state_taken.contains(&index) {
             return Err(error("state read after take"));
         }
+        if self
+            .signature
+            .actor
+            .is_some_and(|actor| self.declarations.actors[actor].pipe.is_some())
+            && self.signature.name.starts_with("$actor_init_")
+        {
+            return Err(error(
+                "emitting actor init reads parameters before publishing state",
+            ));
+        }
         let schema = self.state_option_schema(ty)?;
         let root = MAX_LOCALS + index;
         let op = CliOp::ActorStateGet(index, schema, false);
@@ -255,6 +275,16 @@ impl Checker<'_> {
         value: Value,
     ) -> Result<TypedValue, String> {
         let schema = self.state_option_schema(ty)?;
+        if self
+            .signature
+            .actor
+            .is_some_and(|actor| self.declarations.actors[actor].pipe.is_some())
+            && !self.signature.name.starts_with("$actor_init_")
+        {
+            return Err(error(
+                "emitting actor persistent state mutation requires initialization in this profile",
+            ));
+        }
         self.state_taken.remove(&index);
         Ok(self.cli_value(Ty::Void, CliOp::ActorStateSet(index, schema), vec![value]))
     }
@@ -352,8 +382,36 @@ impl Checker<'_> {
         scope: &mut Scope,
         actor: &TypeSyntax,
         args: &[Expr],
+        capacity: Option<i64>,
     ) -> Result<TypedValue, String> {
         let id = self.declarations.actor_index(self.signature.unit, actor)?;
+        if let Some(pipe) = &self.declarations.actors[id].pipe {
+            let capacity = capacity.unwrap_or(1);
+            if args.len() != pipe.init_types.len() {
+                return Err(error("stage init arity"));
+            }
+            let mut values = vec![];
+            for (arg, ty) in args.iter().zip(&pipe.init_types) {
+                values.push(
+                    self.expression_expected(scope, arg, Some(*ty))?
+                        .expect(*ty, ty.owner())?,
+                );
+            }
+            let ordinal = self.declarations.actors[..id]
+                .iter()
+                .filter(|a| a.pipe.is_some())
+                .count();
+            return Ok(self.cli_value(
+                Ty::ActorRef(id),
+                CliOp::PipeSpawn(ordinal, capacity),
+                values,
+            ));
+        }
+        if capacity.is_some() {
+            return Err(error(
+                "mailbox resource policy not supported on request actor profile",
+            ));
+        }
         let contract = self.declarations.actors[id]
             .generic
             .as_ref()
@@ -371,7 +429,12 @@ impl Checker<'_> {
         Ok(self.cli_value(
             Ty::SpawnFuture(id),
             if contract.v2 {
-                CliOp::ActorSpawnV2(id)
+                CliOp::ActorSpawnV2(
+                    self.declarations.actors[..id]
+                        .iter()
+                        .filter(|a| a.generic.is_some())
+                        .count(),
+                )
             } else {
                 CliOp::ActorSpawn(id)
             },
@@ -425,6 +488,12 @@ impl Checker<'_> {
                 }
             }
             Ty::ActorRef(actor) => {
+                if self.declarations.actors[actor].pipe.is_some() {
+                    if name != "get_done" || !args.is_empty() {
+                        return Err(error("emitting actor only exposes DONE capability"));
+                    }
+                    return Ok(TypedValue::owned(Ty::DoneFuture, receiver.value));
+                }
                 let contract = self.declarations.actors[actor]
                     .generic
                     .as_ref()
@@ -571,6 +640,7 @@ impl Checker<'_> {
             tail_initial_reads: 0,
             tasks: Vec::new(),
             stream_plans: vec![],
+            pipe_plans: vec![],
             task_base: self.task_base + self.tasks.len(),
             capture_limit: Some(self.locals),
             external_reads: HashSet::new(),
@@ -733,6 +803,16 @@ impl Checker<'_> {
                 CliOp::ActorAwaitRequestV2(Declarations::sum_schema(Ty::Result(result)).unwrap()),
             ),
             Ty::DoneFuture => (Ty::Void, CliOp::ActorAwaitDone),
+            Ty::PipeDoneFuture(result) => (
+                Ty::Result(result),
+                CliOp::PipeAwaitDone(Declarations::sum_schema(Ty::Result(result)).unwrap()),
+            ),
+            Ty::PipeEmitFuture => {
+                return Ok(TypedValue::plain(
+                    Ty::Void,
+                    Value::Await(Ty::Void, Box::new(value.value)),
+                ));
+            }
             Ty::TaskFuture(payload) | Ty::TaskReady(payload) => (
                 self.declarations.future_types.borrow()[payload],
                 CliOp::TaskAwait,

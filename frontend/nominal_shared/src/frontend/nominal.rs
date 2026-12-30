@@ -17,7 +17,7 @@ mod generic_actor;
 mod stream;
 pub use generic_actor::{
     ActorProtocol, ActorValueLayout, ActorValueShape, GenericActorSignature, MAIL_SCHEMA,
-    REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA,
+    PIPE_ERROR_SCHEMA, PipeActorSignature, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA,
 };
 pub use stream::StreamStage;
 
@@ -182,6 +182,7 @@ struct RawActor {
     name: String,
     public: bool,
     contract: Option<(TypeSyntax, TypeSyntax)>,
+    pipe_contract: Option<(TypeSyntax, TypeSyntax)>,
     isolated: bool,
     serial: bool,
     unary: bool,
@@ -208,7 +209,8 @@ enum Expr {
     Choose(Box<Expr>, Box<Expr>, Box<Expr>),
     StateGuard(bool, String, Vec<Stmt>, Option<Box<Expr>>),
     Sleep(i64),
-    Spawn(TypeSyntax, Vec<Expr>),
+    Spawn(TypeSyntax, Vec<Expr>, Option<i64>),
+    PipeBuffer(TypeSyntax, Box<Expr>),
     Task(TypeSyntax, Vec<Stmt>),
     List(Vec<Expr>),
     Lambda(String, bool, Box<Expr>),
@@ -687,7 +689,44 @@ impl Parser {
             Expr::Prefix("try readch".into(), Box::new(self.expr(8, depth + 1)?))
         } else if self.eat("spawn") {
             let actor = self.ty(0)?;
-            Expr::Spawn(actor, self.arguments(depth + 1)?)
+            let args = self.arguments(depth + 1)?;
+            let mailbox_capacity = if self.eat("with") {
+                self.need("{")?;
+                self.need("resources")?;
+                self.need("{")?;
+                self.need("mailbox_capacity")?;
+                self.need("=")?;
+                let capacity = self.expr(0, depth + 1)?;
+                self.need(";")?;
+                self.need("}")?;
+                self.need("}")?;
+                let Expr::Int(capacity) = capacity else {
+                    return Err(error("mailbox capacity must be a positive static integer"));
+                };
+                if !(1..=1024).contains(&capacity) {
+                    return Err(error("mailbox capacity bound"));
+                }
+                Some(capacity)
+            } else {
+                None
+            };
+            Expr::Spawn(actor, args, mailbox_capacity)
+        } else if self.peek() == "Stream"
+            && self.tokens.get(self.at + 1).is_some_and(|v| v == ".")
+            && self
+                .tokens
+                .get(self.at + 2)
+                .is_some_and(|v| v == "buffered")
+        {
+            self.at += 3;
+            self.need("<")?;
+            let ty = self.ty(0)?;
+            self.need(">")?;
+            let mut args = self.arguments(depth + 1)?;
+            if args.len() != 1 {
+                return Err(error("Stream.buffered capacity arity"));
+            }
+            Expr::PipeBuffer(ty, Box::new(args.pop().unwrap()))
         } else if self.eat("new") {
             let ty = self.ty(0)?;
             Expr::New(ty, self.arguments(depth + 1)?)
@@ -766,7 +805,7 @@ impl Parser {
                 continue;
             }
             let level = match self.peek() {
-                "||" | "or" | "|>" => 1,
+                "||" | "or" | "|>" | "pipe" => 1,
                 "&&" | "and" => 2,
                 "==" | "!=" | "eq" | "neq" | "is" => 3,
                 "<" | "<=" | ">" | ">=" => 4,
@@ -1197,7 +1236,29 @@ impl Parser {
         } else {
             None
         };
-        let contract = if http_unary {
+        let emitted = if self.eat("emits") {
+            Some(self.ty(0)?)
+        } else {
+            None
+        };
+        let pipe_contract = if let Some(output) = emitted {
+            if !serial || unary || isolated || sent.is_some() {
+                return Err(error(
+                    "emitting stage requires serial receives/emits profile",
+                ));
+            }
+            Some((
+                received
+                    .clone()
+                    .ok_or_else(|| error("missing stage receive type"))?,
+                output,
+            ))
+        } else {
+            None
+        };
+        let contract = if pipe_contract.is_some() {
+            None
+        } else if http_unary {
             if received
                 .as_ref()
                 .is_none_or(|ty| ty.name.as_slice() != ["HttpRequest"] || !ty.args.is_empty())
@@ -1374,6 +1435,7 @@ impl Parser {
             name,
             public,
             contract,
+            pipe_contract,
             isolated,
             serial,
             unary,
@@ -1622,6 +1684,11 @@ pub enum Ty {
     StreamFuture(usize),
     StreamCloseFuture,
     StreamSinkFuture,
+    PipePlan(usize),
+    PipeGraph,
+    PipeDoneFuture(usize),
+    PipeEmitFuture,
+    PipeError,
     RequestError,
     ReplyError,
 }
@@ -1662,6 +1729,11 @@ impl Ty {
                 | Self::StreamFuture(_)
                 | Self::StreamCloseFuture
                 | Self::StreamSinkFuture
+                | Self::PipePlan(_)
+                | Self::PipeGraph
+                | Self::PipeDoneFuture(_)
+                | Self::PipeEmitFuture
+                | Self::PipeError
                 | Self::CallFuture(_)
                 | Self::RequestError
                 | Self::ReplyError
@@ -1757,6 +1829,7 @@ pub enum Value {
     SuspCall(usize, Vec<Value>),
     TrapAwait(i64, Box<Value>),
     StreamSink(Box<Value>, Vec<StreamStage>, usize, i64, bool, i64, i64),
+    PipeOpen(Box<Value>, Vec<Value>, Vec<i64>, i64),
     HttpServe(usize, Box<Value>, Box<Value>, Box<Value>),
     Await(Ty, Box<Value>),
     StateGuard(Vec<Instruction>, Box<Value>),
@@ -1934,6 +2007,7 @@ pub struct ActorStateField {
 pub struct ActorSignature {
     pub name: String,
     pub generic: Option<GenericActorSignature>,
+    pub pipe: Option<PipeActorSignature>,
     pub isolated: bool,
     pub serial: bool,
     pub unary: bool,
@@ -1945,6 +2019,11 @@ pub struct ActorSignature {
     receive_effects: (bool, bool),
     init_effects: (bool, bool),
     members: Vec<(RawFunction, (bool, bool))>,
+}
+impl ActorSignature {
+    fn owned_state(&self) -> bool {
+        self.pipe.is_some() || self.generic.as_ref().is_some_and(|g| g.v2)
+    }
 }
 struct Declarations {
     units: Vec<RawUnit>,
@@ -2274,6 +2353,11 @@ impl Declarations {
                         | Ty::StreamFuture(_)
                         | Ty::StreamCloseFuture
                         | Ty::StreamSinkFuture
+                        | Ty::PipePlan(_)
+                        | Ty::PipeGraph
+                        | Ty::PipeDoneFuture(_)
+                        | Ty::PipeEmitFuture
+                        | Ty::PipeError
                         | Ty::SpawnFuture(_)
                         | Ty::RequestFuture(_)
                         | Ty::RequestFutureV2(_)
@@ -2702,11 +2786,64 @@ impl Declarations {
                 } else {
                     None
                 };
+                let pipe = if let Some((input, output)) = actor.pipe_contract {
+                    let input = result.resolve_type(unit, &input)?;
+                    let output = result.resolve_type(unit, &output)?;
+                    if !matches!(input, Ty::Text | Ty::Class(_))
+                        || !actor.receive.suspends
+                        || actor.members.iter().any(|(m, _)| m.suspends)
+                    {
+                        return Err(error("unsupported emitting actor receive profile"));
+                    }
+                    let init_types = if let Some((init, _)) = &actor.init {
+                        init.params
+                            .iter()
+                            .map(|p| result.resolve_type(unit, &p.ty))
+                            .collect::<Result<Vec<_>, _>>()?
+                    } else {
+                        vec![]
+                    };
+                    let init_actor_mask =
+                        init_types.iter().enumerate().fold(0u64, |mask, (i, t)| {
+                            if matches!(t, Ty::ActorRef(_)) {
+                                mask | (1 << i)
+                            } else {
+                                mask
+                            }
+                        });
+                    let init_layouts = init_types
+                        .iter()
+                        .map(|t| {
+                            result.actor_value_layout(if matches!(t, Ty::ActorRef(_)) {
+                                Ty::Int
+                            } else {
+                                *t
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Some(PipeActorSignature {
+                        input,
+                        output,
+                        input_layout: result.actor_value_layout(input)?,
+                        output_layout: result.actor_value_layout(output)?,
+                        init_types,
+                        init_layouts,
+                        init_actor_mask,
+                    })
+                } else {
+                    None
+                };
                 let mut receive = actor.receive;
                 receive.name = format!("$actor_{id}");
                 result.register_function(unit, None, receive)?;
                 let signature = &mut result.functions[index];
-                let expected = if let Some(generic) = &generic {
+                let expected = if let Some(pipe) = &pipe {
+                    match pipe.input {
+                        Ty::Text => Ty::ActorMailString,
+                        Ty::Class(id) => Ty::GenericMail(id),
+                        _ => unreachable!(),
+                    }
+                } else if let Some(generic) = &generic {
                     match generic.message {
                         Ty::Class(class) => Ty::GenericMail(class),
                         Ty::Union(id) => Ty::UnionMail(id),
@@ -2735,6 +2872,13 @@ impl Declarations {
                 for field in actor.fields {
                     let ty = result.resolve_type(unit, &field.ty)?;
                     let has_initial = field.init.is_some();
+                    if pipe.is_some()
+                        && !matches!(ty, Ty::Text | Ty::Int | Ty::Bool | Ty::ActorRef(_))
+                    {
+                        return Err(error(
+                            "emitting actor state requires a persistent scalar or ActorRef slot",
+                        ));
+                    }
                     let initial = match (ty, field.init) {
                         (Ty::Int, Some(Expr::Int(value))) => Value::Int(value),
                         (Ty::Bool, Some(Expr::Bool(value))) => Value::Int(i64::from(value)),
@@ -2744,7 +2888,11 @@ impl Declarations {
                         {
                             Value::Int(0)
                         }
-                        (Ty::Class(_), None) if generic.as_ref().is_some_and(|g| g.v2) => {
+                        (Ty::Int | Ty::Bool | Ty::Text | Ty::ActorRef(_) | Ty::Class(_), None)
+                            if pipe.is_some()
+                                || (matches!(ty, Ty::Class(_))
+                                    && generic.as_ref().is_some_and(|g| g.v2)) =>
+                        {
                             Value::Int(0)
                         }
                         _ => return Err(error("unsupported actor state initial value")),
@@ -2757,13 +2905,51 @@ impl Declarations {
                         has_initial,
                     });
                 }
+                if pipe.is_some() {
+                    let mut initialized = fields
+                        .iter()
+                        .filter(|field| field.has_initial)
+                        .map(|field| field.name.clone())
+                        .collect::<HashSet<_>>();
+                    if let Some((init, _)) = &actor.init {
+                        // READY must not publish an uninitialized persistent slot.
+                        for stmt in &init.body {
+                            let Stmt::Eval(Expr::StateGuard(true, binding, body, None)) = stmt
+                            else {
+                                return Err(error(
+                                    "emitting actor init requires straight-line critical-write initialization",
+                                ));
+                            };
+                            for assignment in body {
+                                let Stmt::Set(Expr::Member(receiver, name), _) = assignment else {
+                                    return Err(error(
+                                        "emitting actor init requires direct guarded slot assignment",
+                                    ));
+                                };
+                                if !matches!(receiver.as_ref(),Expr::Name(slot) if slot==binding)
+                                    || !fields.iter().any(|field| field.name == *name)
+                                    || !initialized.insert(name.clone())
+                                {
+                                    return Err(error(
+                                        "duplicate or invalid emitting actor state initialization",
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    if initialized.len() != fields.len() {
+                        return Err(error(
+                            "emitting actor state is not initialized before READY",
+                        ));
+                    }
+                }
                 let (init, init_effects) = if let Some((mut function, effects)) = actor.init {
                     let index = result.functions.len();
                     function.name = format!("$actor_init_{id}");
                     result.register_function(unit, None, function)?;
                     let signature = &mut result.functions[index];
                     if signature.result != Ty::Void
-                        || (generic.is_none() && !signature.params.is_empty())
+                        || (generic.is_none() && pipe.is_none() && !signature.params.is_empty())
                     {
                         return Err(error("actor on_start must be void without parameters"));
                     }
@@ -2788,6 +2974,7 @@ impl Declarations {
                 result.actors.push(ActorSignature {
                     name: qualified,
                     generic,
+                    pipe,
                     isolated: actor.isolated,
                     serial: actor.serial,
                     unary: actor.unary,
@@ -2884,6 +3071,7 @@ struct Checker<'a> {
     tail_initial_reads: usize,
     tasks: Vec<TaskSignature>,
     stream_plans: Vec<Option<stream::StreamPlan>>,
+    pipe_plans: Vec<Option<stream::PipePlan>>,
     task_base: usize,
     capture_limit: Option<usize>,
     external_reads: HashSet<usize>,
@@ -3272,12 +3460,10 @@ impl Checker<'_> {
         body: &[Stmt],
         result: Option<&Expr>,
     ) -> Result<TypedValue, String> {
-        let generic = self.signature.actor.is_some_and(|actor| {
-            self.declarations.actors[actor]
-                .generic
-                .as_ref()
-                .is_some_and(|g| g.v2)
-        });
+        let generic = self
+            .signature
+            .actor
+            .is_some_and(|actor| self.declarations.actors[actor].owned_state());
         if self.state_guard.is_some()
             || scope.contains_key(name)
             || name == "self"
@@ -3319,8 +3505,10 @@ impl Checker<'_> {
             if !self.state_taken.is_empty() {
                 return Err(error("critical state take requires slot reinitialization"));
             }
-            if !matches!(output.ty, Ty::Void | Ty::Int | Ty::Bool | Ty::Text)
-                && (!generic || output.access != Access::Own)
+            if !matches!(
+                output.ty,
+                Ty::Void | Ty::Int | Ty::Bool | Ty::Text | Ty::ActorRef(_)
+            ) && (!generic || output.access != Access::Own)
             {
                 return Err(error("critical state arm cannot leak borrowed state"));
             }
@@ -3343,7 +3531,12 @@ impl Checker<'_> {
             Expr::Int(n) => TypedValue::plain(Ty::Int, Value::Int(*n)),
             Expr::Bool(n) => TypedValue::plain(Ty::Bool, Value::Int(i64::from(*n))),
             Expr::Text(s) => TypedValue::plain(Ty::Text, Value::Text(s.clone())),
-            Expr::Spawn(actor, args) => return self.generic_spawn(scope, actor, args),
+            Expr::Spawn(actor, args, capacity) => {
+                return self.generic_spawn(scope, actor, args, *capacity);
+            }
+            Expr::PipeBuffer(..) => {
+                return Err(error("buffer must be connected into a typed actor pipe"));
+            }
             Expr::Task(ty, body) => return self.generic_task(scope, ty, body),
             Expr::ChannelNew(ty, capacity) => return self.cli_channel_new(scope, ty, capacity),
             Expr::List(_) => return Err(error("contextual descriptor list required")),
@@ -3357,6 +3550,16 @@ impl Checker<'_> {
                     return Err(error("None requires contextual Option type"));
                 }
                 let local = Self::local(scope, name)?;
+                if self
+                    .signature
+                    .actor
+                    .is_some_and(|id| self.declarations.actors[id].pipe.is_some())
+                    && matches!(local.ty, Ty::GenericMail(_) | Ty::ActorMailString)
+                {
+                    return Err(error(
+                        "emitting ActorMail cannot be aliased or passed as a whole",
+                    ));
+                }
                 if !local.moved_fields.is_empty() {
                     return Err(error("partially moved record used as whole"));
                 }
@@ -3406,13 +3609,15 @@ impl Checker<'_> {
                     }
                     return Err(error("SelectResult.value requires explicit take! transfer"));
                 }
+                if let Some(value) = self.pipe_mail_member(scope, receiver, name, false)? {
+                    return Ok(value);
+                }
                 if let Some((index, ty, mutable)) = self.state_member(receiver, name)? {
-                    if self.signature.actor.is_some_and(|id| {
-                        self.declarations.actors[id]
-                            .generic
-                            .as_ref()
-                            .is_some_and(|g| g.v2)
-                    }) {
+                    if self
+                        .signature
+                        .actor
+                        .is_some_and(|id| self.declarations.actors[id].owned_state())
+                    {
                         return self.generic_state_read(index, ty, mutable);
                     }
                     if ty == Ty::Text {
@@ -3438,7 +3643,13 @@ impl Checker<'_> {
                     && !binding.moved_fields.is_empty()
                 {
                     let root = binding.loan_root.unwrap_or(binding.index);
-                    if self.temporary_exclusive.contains(&root) {
+                    if self.temporary_exclusive.contains(&root)
+                        || scope.values().any(|other| {
+                            other.loan_root == Some(root)
+                                && other.access == Access::Write
+                                && other.index != binding.index
+                        })
+                    {
                         return Err(error("read conflicts with exclusive object loan"));
                     }
                     self.temporary_loans.insert(root);
@@ -3680,6 +3891,12 @@ impl Checker<'_> {
                     ));
                 }
                 "take!" => {
+                    if let Expr::Member(receiver, name) = operand.as_ref()
+                        && let Some(value) = self.pipe_mail_member(scope, receiver, name, true)?
+                    {
+                        return Ok(value);
+                    }
+
                     if let Expr::Member(receiver, field) = operand.as_ref()
                         && let Some((index, ty, mutable)) = self.state_member(receiver, field)?
                     {
@@ -3822,6 +4039,9 @@ impl Checker<'_> {
                 _ => return Err(error("mutable loan or unsupported prefix")),
             },
             Expr::Binary(op, left, right) => {
+                if op == "pipe" {
+                    return self.actor_pipe_graph(scope, left, right);
+                }
                 if op == "|>" {
                     return self.stream_pipe(scope, left, right);
                 }
@@ -3967,10 +4187,7 @@ impl Checker<'_> {
         let result_ty = self
             .declarations
             .resolve_type(self.signature.unit, &member.result)?;
-        let generic = self.declarations.actors[actor]
-            .generic
-            .as_ref()
-            .is_some_and(|g| g.v2);
+        let generic = self.declarations.actors[actor].owned_state();
         if !generic && !matches!(result_ty, Ty::Void | Ty::Bool | Ty::Int | Ty::Text) {
             return Err(error(
                 "native actor member currently requires scalar result",
@@ -4052,6 +4269,9 @@ impl Checker<'_> {
         args: &[Expr],
     ) -> Result<TypedValue, String> {
         let unit = self.signature.unit;
+        if matches!(callee,Expr::Name(name) if name=="emit") {
+            return self.pipe_emit(scope, args);
+        }
         if let Some(value) = self.stream_global(scope, callee, args)? {
             return Ok(value);
         }
@@ -4307,7 +4527,7 @@ impl Checker<'_> {
                     }
                     if matches!(
                         receiver.ty,
-                        Ty::StreamPlan(_) | Ty::FlowSource | Ty::FlowSubscription
+                        Ty::StreamPlan(_) | Ty::FlowSource | Ty::FlowSubscription | Ty::PipeGraph
                     ) {
                         return self.stream_method(scope, receiver, name, args);
                     }
@@ -4649,6 +4869,11 @@ impl Checker<'_> {
                     if ty == Ty::Void {
                         return Err(error("void binding"));
                     }
+                    if matches!(ty, Ty::PipePlan(_) | Ty::PipeEmitFuture) {
+                        return Err(error(
+                            "incomplete pipe or deferred emit is outside the connected profile",
+                        ));
+                    }
                     let value = self.coerce(value, ty)?;
                     let (access, root) = if !ty.owner() {
                         (Access::Copy, None)
@@ -4691,12 +4916,11 @@ impl Checker<'_> {
                                     "state write requires an exclusive critical-write loan",
                                 ));
                             }
-                            if self.signature.actor.is_some_and(|id| {
-                                self.declarations.actors[id]
-                                    .generic
-                                    .as_ref()
-                                    .is_some_and(|g| g.v2)
-                            }) {
+                            if self
+                                .signature
+                                .actor
+                                .is_some_and(|id| self.declarations.actors[id].owned_state())
+                            {
                                 let rhs = self
                                     .expression_expected(scope, value, Some(ty))?
                                     .expect(ty, ty.owner())?;
@@ -5176,6 +5400,7 @@ fn checked(
             tail_initial_reads: 0,
             tasks: Vec::new(),
             stream_plans: vec![],
+            pipe_plans: vec![],
             task_base: tasks.len(),
             capture_limit: None,
             external_reads: HashSet::new(),
@@ -5267,10 +5492,7 @@ fn checked(
         .iter()
         .map(|ty| declarations.actor_value_layout(*ty))
         .collect::<Result<Vec<_>, _>>()?;
-    uses_arrays |= declarations
-        .actors
-        .iter()
-        .any(|actor| actor.generic.as_ref().is_some_and(|g| g.v2))
+    uses_arrays |= declarations.actors.iter().any(ActorSignature::owned_state)
         || tasks.iter().any(|task| task.layout.is_some())
         || !channels.is_empty();
     Ok(entry.map(|entry| Program {
@@ -5325,5 +5547,40 @@ mod library_checks {
         let module = "define pub module helper as pub fnc answer(): int { return 42; } end";
         assert!(check(module, &[]).is_ok());
         assert!(parse(module, &[]).is_err());
+    }
+    #[test]
+    fn emitting_actor_mail_is_affine_and_cannot_be_aliased() {
+        let source = |body: &str| {
+            format!(
+                r#"define class Row as pub val int n; end
+            define serial actor Stage receives Row emits Row as
+            susp receive(ActorMail<Row> mail):void {{ {body} }} end"#
+            )
+        };
+        assert!(check(&source("await emit(take! mail.value);"), &[]).is_ok());
+        for body in [
+            "val alias = mail; await emit(take! mail.value);",
+            "await emit(take! mail.value); await emit(take! mail.value);",
+            "val borrowed = mail.value; await emit(take! mail.value);",
+            "await emit(mail.value);",
+        ] {
+            assert!(check(&source(body), &[]).is_err(), "{body}");
+        }
+    }
+    #[test]
+    fn partial_move_does_not_bypass_persistent_projection_loan() {
+        let source = r#"define class Pair as
+          pub val mut Array<int> left;
+          pub val mut Array<int> right;
+        end
+        pub fnc main(): int {
+          val mut pair = new Pair(new Array<int>(), new Array<int>());
+          val left = take! pair.left;
+          val mut loan = borrow! mut pair.right;
+          return pair.right.size;
+        }"#;
+        let positive = source.replace("return pair.right.size;", "return loan.size;");
+        assert!(check(&positive, &[]).is_ok(), "{:?}", check(&positive, &[]));
+        assert!(check(source, &[]).is_err());
     }
 }

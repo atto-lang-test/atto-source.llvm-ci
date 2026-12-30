@@ -17,7 +17,189 @@ pub(super) struct StreamPlan {
     stages: Vec<StreamStage>,
     max_bytes: i64,
 }
+pub(super) struct PipePlan {
+    source: Value,
+    payload: Ty,
+    actors: Vec<Value>,
+    capacities: Vec<i64>,
+    explicit_buffer: bool,
+}
 impl Checker<'_> {
+    pub(super) fn pipe_mail_member(
+        &mut self,
+        scope: &mut Scope,
+        receiver: &Expr,
+        name: &str,
+        take: bool,
+    ) -> Result<Option<TypedValue>, String> {
+        let Some(actor) = self.signature.actor else {
+            return Ok(None);
+        };
+        let Some(pipe) = &self.declarations.actors[actor].pipe else {
+            return Ok(None);
+        };
+        let Expr::Name(local) = receiver else {
+            return Ok(None);
+        };
+        let Ok(binding) = Self::local(scope, local) else {
+            return Ok(None);
+        };
+        if binding.index != 0 || !matches!(binding.ty, Ty::GenericMail(_) | Ty::ActorMailString) {
+            return Ok(None);
+        };
+        if name != "value" || binding.moved_fields.contains(&1) {
+            return Err(error("invalid or moved emitting actor mail projection"));
+        }
+        let value = Value::Field(
+            (MAIL_SCHEMA - 1) as usize,
+            1,
+            Box::new(Value::Local(binding.index)),
+        );
+        if take {
+            if !pipe.input.owner()
+                || self.temporary_loans.contains(&binding.index)
+                || scope.values().any(|b| b.loan_root == Some(binding.index))
+            {
+                return Err(error("mail projection requires an unloaned owner"));
+            }
+            scope.get_mut(local).unwrap().moved_fields.insert(1);
+            return Ok(Some(TypedValue::owned(pipe.input, value)));
+        }
+        let mut value = TypedValue::borrowed(pipe.input, value);
+        if pipe.input.owner() {
+            value.root = Some(binding.index);
+            value.place = Some(binding.index);
+            self.temporary_loans.insert(binding.index);
+        }
+        Ok(Some(value))
+    }
+    pub(super) fn pipe_emit(
+        &mut self,
+        scope: &mut Scope,
+        args: &[Expr],
+    ) -> Result<TypedValue, String> {
+        let actor = self
+            .signature
+            .actor
+            .ok_or_else(|| error("emit requires emitting actor receive"))?;
+        let output = self.declarations.actors[actor]
+            .pipe
+            .as_ref()
+            .ok_or_else(|| error("emit requires declared emits contract"))?
+            .output;
+        if !self.can_suspend()
+            || self.state_guard.is_some()
+            || self.signature.name != format!("$actor_{actor}")
+        {
+            return Err(error(
+                "emit requires suspendable receive outside state guard",
+            ));
+        }
+        let [arg] = args else {
+            return Err(error("emit arity"));
+        };
+        let value = self
+            .expression_expected(scope, arg, Some(output))?
+            .expect(output, output.owner())?;
+        let mail = Value::Field((MAIL_SCHEMA - 1) as usize, 0, Box::new(Value::Local(0)));
+        Ok(self.cli_value(Ty::PipeEmitFuture, CliOp::PipeEmit, vec![mail, value]))
+    }
+    pub(super) fn actor_pipe_graph(
+        &mut self,
+        scope: &mut Scope,
+        left: &Expr,
+        right: &Expr,
+    ) -> Result<TypedValue, String> {
+        // The plan is compiler-only metadata for one connected expression.
+        // It cannot move through a local or defer effects from a partial graph.
+        if !matches!(left,Expr::Binary(op,..) if op=="pipe") && !matches!(left, Expr::Call(..)) {
+            return Err(error(
+                "actor pipe requires a connected cold source expression",
+            ));
+        }
+        let source = self.stream_owner(scope, left)?;
+        let mut plan = match source.ty {
+            Ty::StreamPlan(id) => {
+                let cold = self.stream_plans[id]
+                    .take()
+                    .ok_or_else(|| error("pipe source consumed"))?;
+                if cold.kind != StreamKind::Functional
+                    || cold.payload != Ty::Text
+                    || !cold.stages.is_empty()
+                {
+                    return Err(error("actor graph requires cold text source"));
+                }
+                PipePlan {
+                    source: source.value,
+                    payload: Ty::Text,
+                    actors: vec![],
+                    capacities: vec![1],
+                    explicit_buffer: false,
+                }
+            }
+            Ty::PipePlan(id) => self.pipe_plans[id]
+                .take()
+                .ok_or_else(|| error("pipe plan consumed"))?,
+            _ => return Err(error("invalid actor pipe source")),
+        };
+        if Self::stdout_endpoint(right) {
+            if plan.actors.is_empty() || plan.payload != Ty::Text || plan.explicit_buffer {
+                return Err(error(
+                    "pipe sink requires text stage and no trailing buffer",
+                ));
+            }
+            let result = self.declarations.result_type(Ty::PipeGraph, Ty::PipeError);
+            return Ok(TypedValue::owned(
+                result,
+                Value::PipeOpen(
+                    Box::new(plan.source),
+                    plan.actors,
+                    plan.capacities,
+                    Declarations::sum_schema(result).unwrap(),
+                ),
+            ));
+        }
+        if let Expr::PipeBuffer(ty, capacity) = right {
+            let ty = self.declarations.resolve_type(self.signature.unit, ty)?;
+            let Expr::Int(capacity) = capacity.as_ref() else {
+                return Err(error("bounded pipe capacity must be a static integer"));
+            };
+            if plan.explicit_buffer
+                || plan.actors.is_empty()
+                || ty != plan.payload
+                || !(1..=1024).contains(capacity)
+            {
+                return Err(error("invalid typed pipe buffer"));
+            }
+            *plan.capacities.last_mut().unwrap() = *capacity;
+            plan.explicit_buffer = true;
+        } else {
+            if !matches!(right, Expr::Name(_)) {
+                return Err(error(
+                    "pipe stage requires a checked actor reference binding",
+                ));
+            }
+            let actor = self.expression(scope, right)?;
+            let Ty::ActorRef(id) = actor.ty else {
+                return Err(error("pipe stage requires ActorRef"));
+            };
+            let stage = self.declarations.actors[id]
+                .pipe
+                .as_ref()
+                .ok_or_else(|| error("request actor cannot connect to emitting pipe"))?;
+            if stage.input != plan.payload || plan.actors.len() >= 32 {
+                return Err(error("actor pipe payload type or stage bound mismatch"));
+            }
+            plan.payload = stage.output;
+            plan.actors.push(actor.value);
+            plan.capacities.push(1);
+            plan.explicit_buffer = false;
+        }
+        let id = self.pipe_plans.len();
+        self.pipe_plans.push(Some(plan));
+        Ok(TypedValue::owned(Ty::PipePlan(id), Value::Int(0)))
+    }
+
     fn stream_new(&mut self, kind: StreamKind, source: Value, max_bytes: i64) -> TypedValue {
         let index = self.stream_plans.len();
         self.stream_plans.push(Some(StreamPlan {
@@ -280,6 +462,17 @@ impl Checker<'_> {
         args: &[Expr],
     ) -> Result<TypedValue, String> {
         match receiver.ty {
+            Ty::PipeGraph => {
+                if name != "get_done" || !args.is_empty() {
+                    return Err(error("pipe graph only exposes get_done"));
+                }
+                let graph = self.consume_stream_receiver(scope, receiver)?;
+                let Ty::Result(result) = self.declarations.result_type(Ty::Void, Ty::PipeError)
+                else {
+                    unreachable!()
+                };
+                Ok(TypedValue::owned(Ty::PipeDoneFuture(result), graph.value))
+            }
             Ty::StreamPlan(_) => {
                 let receiver = self.consume_stream_receiver(scope, receiver)?;
                 if name == "write_to" {
