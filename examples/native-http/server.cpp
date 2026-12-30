@@ -39,6 +39,7 @@
 #include <fcntl.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/random.h>
 
 #if !defined(ORES_NATIVE_HTTP_SOURCE_ROOT)
 extern "C" void oreslang_actor_HttpWorker_init(OresActorI64Heap*, uint64_t, uint64_t);
@@ -84,7 +85,7 @@ struct OresSourceHttpRootContextV1 {
     std::int64_t resume_pc = 0;
     OresSourceHttpHandleV1 server_handle = 0, exchange_handle = 0;
     std::size_t exchange_slot = 0;
-    bool exchange_moved = false, scratch = false, retiring = false;
+    bool exchange_moved = false, streaming = false, scratch = false, retiring = false;
     std::vector<SourceHttpHandler> handlers;
     OresSourceHttpHandleV1 response_future = 0;
     RootFuture future_kind = RootFuture::none;
@@ -135,11 +136,41 @@ std::string_view trim(std::string_view s) {
 constexpr std::size_t max_header_bytes = 8192;
 struct RequestFrame {
     std::size_t method_size = 0, target_end = 0, body_offset = 0, body_size = 0;
+    bool chunked = false;
 };
+bool valid_authority(std::string_view value) {
+    if (value.empty()) return false;
+    for (unsigned char byte : value) if (byte <= 32 || byte >= 127 || std::string_view(",%/@?#\\").find(byte) != std::string_view::npos) return false;
+    std::size_t port_start = std::string_view::npos;
+    if (value.front() == '[') {
+        const auto end = value.find(']');
+        if (end == std::string_view::npos) return false;
+        in6_addr address{};
+        const std::string host(value.substr(1, end - 1));
+        if (inet_pton(AF_INET6, host.c_str(), &address) != 1) return false;
+        if (end + 1 < value.size()) {
+            if (value[end + 1] != ':') return false;
+            port_start = end + 2;
+        }
+    } else {
+        const auto colon = value.find(':');
+        const auto name = value.substr(0, colon);
+        if (name.empty()) return false;
+        for (unsigned char byte : name)
+            if (!(byte >= 'a' && byte <= 'z') && !(byte >= 'A' && byte <= 'Z') && !(byte >= '0' && byte <= '9')
+                    && byte != '.' && byte != '-' && byte != '_') return false;
+        if (colon != std::string_view::npos) port_start = colon + 1;
+    }
+    if (port_start == std::string_view::npos) return true;
+    const auto port = value.substr(port_start);
+    unsigned number = 0;
+    const auto converted = std::from_chars(port.data(), port.data() + port.size(), number);
+    return !port.empty() && converted.ec == std::errc{} && converted.ptr == port.data() + port.size() && number <= 65535;
+}
 
 // Parse headers once, then gather exactly Content-Length bytes before
 // publishing the frame. Only one frame is in flight per connection.
-int parse_headers(std::string_view bytes, std::size_t end, RequestFrame& frame, bool& close, std::size_t body_limit) {
+int parse_headers(std::string_view bytes, std::size_t end, RequestFrame& frame, bool& close, std::size_t body_limit, bool source_mode) {
     auto line_end = bytes.find("\r\n");
     auto line = bytes.substr(0, line_end);
     auto space = line.find(' '), last = line.rfind(' ');
@@ -149,7 +180,7 @@ int parse_headers(std::string_view bytes, std::size_t end, RequestFrame& frame, 
             path.find(' ') != std::string_view::npos) return 400;
     for (unsigned char c : line) if (c < 32 || c > 126) return 400;
     for (unsigned char c : method) if (c < 'A' || c > 'Z') return 400;
-    bool host = false, content_length = false, connection = false;
+    bool host = false, content_length = false, connection = false, transfer_encoding = false;
     std::size_t body_size = 0;
     std::size_t at = line_end + 2, headers = 0;
     while (at < end) {
@@ -161,7 +192,7 @@ int parse_headers(std::string_view bytes, std::size_t end, RequestFrame& frame, 
         for (unsigned char c : key) if (std::string_view("!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyz").find(static_cast<char>(c)) == std::string_view::npos) return 400;
         auto value = trim(h.substr(colon + 1));
         for (unsigned char c : value) if ((c < 32 && c != '\t') || c == 127) return 400;
-        if (key == "host") { if (host || value.empty()) return 400; host = true; }
+        if (key == "host") { if (host || !valid_authority(value)) return 400; host = true; }
         if (key == "content-length") {
             if (content_length || value.empty()) return 400;
             content_length = true;
@@ -171,7 +202,11 @@ int parse_headers(std::string_view bytes, std::size_t end, RequestFrame& frame, 
             if (parsed.ec == std::errc::result_out_of_range ||
                     body_size > body_limit) return 413;
         }
-        if (key == "transfer-encoding" || key == "expect" || key == "upgrade") return 400;
+        if (key == "transfer-encoding") {
+            if (transfer_encoding || !source_mode || lower(std::string(value)) != "chunked") return 400;
+            transfer_encoding = true;
+        }
+        if (key == "expect" || key == "upgrade") return 400;
         if (key == "connection") {
             if (connection) return 400;
             connection = true;
@@ -181,18 +216,20 @@ int parse_headers(std::string_view bytes, std::size_t end, RequestFrame& frame, 
         }
         at = next + 2;
     }
-    if (!host) return 400;
-    frame = {space, last, end + 4, body_size};
+    if (!host || (transfer_encoding && content_length)) return 400;
+    frame = {space, last, end + 4, body_size, transfer_encoding};
     return 0;
 }
 struct Connection {
     Fd fd;
     std::uint32_t incarnation = 0;
     bool used = false, pending = false, busy = false, close = false;
-    bool admitted = false, root_reply = false, post_wire_pending = false, aborted = false;
+    bool admitted = false, root_reply = false, post_wire_pending = false, wire_final = true, aborted = false;
     OresNativeWakeTicket response_wake{}, io_watch{};
     std::uint32_t io_direction = 0;
-    std::string input, output;
+    std::string input, output, decoded_body;
+    std::size_t chunk_cursor = 0, chunk_remaining = 0, chunk_count = 0, trailer_bytes = 0, trailer_count = 0;
+    enum class ChunkPhase { size, bytes, trailers } chunk_phase = ChunkPhase::size;
     std::size_t sent = 0, actor = 0;
     RequestFrame request;
     int status = 200;
@@ -201,6 +238,68 @@ struct Connection {
     NativeHttpResponseHeaders response_headers;
     NativeHttpRequestMetadata metadata;
 };
+// 0: need more socket bytes, 1: complete decoded body, otherwise HTTP error.
+int decode_chunked(Connection& c, std::size_t limit) {
+    if (!c.chunk_cursor) c.chunk_cursor = c.request.body_offset;
+    constexpr std::size_t max_chunks = 4096;
+    while (true) {
+        const std::string_view input(c.input);
+        if (c.chunk_phase == Connection::ChunkPhase::bytes) {
+            const auto available = input.size() - c.chunk_cursor;
+            if (available < c.chunk_remaining + 2) return 0;
+            if (input.substr(c.chunk_cursor + c.chunk_remaining, 2) != "\r\n") return 400;
+            c.decoded_body.append(input.substr(c.chunk_cursor, c.chunk_remaining));
+            c.chunk_cursor += c.chunk_remaining + 2;
+            c.chunk_phase = Connection::ChunkPhase::size;
+            continue;
+        }
+        const auto end = input.find("\r\n", c.chunk_cursor);
+        const auto line_limit = c.chunk_phase == Connection::ChunkPhase::size ? 1024u : max_header_bytes;
+        if (end == std::string_view::npos) return input.size() - c.chunk_cursor > line_limit ? 400 : 0;
+        if (end - c.chunk_cursor > line_limit) return 400;
+        const auto line = input.substr(c.chunk_cursor, end - c.chunk_cursor);
+        c.chunk_cursor = end + 2;
+        if (c.chunk_phase == Connection::ChunkPhase::size) {
+            if (++c.chunk_count > max_chunks) return 413;
+            const auto extension = line.find(';');
+            const auto digits = line.substr(0, extension);
+            if (digits.empty()) return 400;
+            for (unsigned char byte : digits) if (std::string_view("0123456789ABCDEFabcdef").find(byte) == std::string_view::npos) return 400;
+            if (extension != std::string_view::npos)
+                for (unsigned char byte : line.substr(extension + 1)) if (byte < 32 || byte == 127) return 400;
+            std::size_t size = 0;
+            const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), size, 16);
+            if (parsed.ec == std::errc::result_out_of_range || size > limit - c.decoded_body.size()) return 413;
+            if (parsed.ec != std::errc{} || parsed.ptr != digits.data() + digits.size()) return 400;
+            c.chunk_remaining = size;
+            c.chunk_phase = size ? Connection::ChunkPhase::bytes : Connection::ChunkPhase::trailers;
+            continue;
+        }
+        c.trailer_bytes += line.size() + 2;
+        if (c.trailer_bytes > max_header_bytes || ++c.trailer_count > 65) return 400;
+        if (line.empty()) {
+            if (c.chunk_cursor != input.size()) return 400;
+            c.request.body_size = c.decoded_body.size();
+            c.input.resize(c.request.body_offset);
+            c.input += c.decoded_body;
+            c.decoded_body.clear();
+            return 1;
+        }
+        const auto colon = line.find(':');
+        if (!colon || colon == std::string_view::npos) return 400;
+        const auto key = lower(std::string(line.substr(0, colon)));
+        for (unsigned char byte : key) if (std::string_view("!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyz").find(byte) == std::string_view::npos) return 400;
+        if (key == "host" || key == "content-length" || key == "transfer-encoding") return 400;
+        for (unsigned char byte : line.substr(colon + 1)) if ((byte < 32 && byte != '\t') || byte == 127) return 400;
+    }
+}
+void reset_request(Connection& c) {
+    c.input.clear(); c.output.clear(); c.request = {};
+    c.response_headers.clear(); c.metadata = {}; c.decoded_body.clear();
+    c.chunk_cursor = c.chunk_remaining = c.chunk_count = c.trailer_bytes = c.trailer_count = 0;
+    c.chunk_phase = Connection::ChunkPhase::size;
+    c.sent = 0; c.first_byte = 0;
+}
 #if defined(ORES_NATIVE_HTTP_SOURCE_ROOT)
 int hex_digit(unsigned char c) {
     if (c >= '0' && c <= '9') return c - '0';
@@ -223,6 +322,29 @@ bool decode_component(std::string_view text, bool query, std::string& result) {
         result.push_back(c);
     }
     return ores_source_actor_string_valid_utf8(result.data(), result.size());
+}
+std::string request_uuid() {
+    static const auto seed = [] {
+        std::array<unsigned char, 8> bytes{};
+        require(getentropy(bytes.data(), bytes.size()) == 0);
+        return bytes;
+    }();
+    static std::atomic<std::uint64_t> sequence{1};
+    const auto id = sequence.fetch_add(1, std::memory_order_relaxed);
+    require(id && id < (std::uint64_t{1} << 62));
+    std::array<unsigned char, 16> bytes{};
+    std::copy(seed.begin(), seed.end(), bytes.begin());
+    for (std::size_t i = 0; i < 8; ++i) bytes[8 + i] = static_cast<unsigned char>(id >> (56 - i * 8));
+    bytes[6] = static_cast<unsigned char>((bytes[6] & 15) | 0x40);
+    bytes[8] = static_cast<unsigned char>((bytes[8] & 63) | 0x80);
+    constexpr char hex[] = "0123456789abcdef";
+    std::string text;
+    text.reserve(36);
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) text.push_back('-');
+        text.push_back(hex[bytes[i] >> 4]); text.push_back(hex[bytes[i] & 15]);
+    }
+    return text;
 }
 bool initialize_source_metadata(Connection& c) {
     auto& m = c.metadata;
@@ -267,11 +389,11 @@ bool initialize_source_metadata(Connection& c) {
         m.headers.emplace_back(lower(std::string(field.substr(0, colon))), std::string(trim(field.substr(colon + 1))));
         start = end + 2;
     }
-    m.request_id = std::to_string(c.incarnation) + "-" + std::to_string(c.parsed);
+    m.request_id = request_uuid();
     m.admitted_ns = now();
     m.accept_ready_ns = c.parsed;
     m.http_queued_ns = m.admitted_ns;
-    m.server_timing = "accept;dur=0";
+    m.measure_timing = true;
     return true;
 }
 #endif
@@ -306,11 +428,13 @@ std::vector<OresSourceHttpActorDescriptorV1> source_descriptors() {
 }
 #endif
 class Server;
+enum class ReceiveDeadline { none, unanswered, linger };
 struct PendingResponse {
     OresNativeWakeTicket wake{};
     OresNativeRetainedDataTicket retained{};
     std::uint64_t payload = 0;
     std::unique_ptr<NativeHttpSuspension> invocation;
+    ReceiveDeadline deadline = ReceiveDeadline::none;
 };
 struct Actor {
     Server* owner = nullptr;
@@ -326,7 +450,7 @@ struct Actor {
     OresNativeActorLogicalFramesV1* frames = nullptr;
     std::uint64_t requests = 0, data_turns = 0;
     bool reserved = false;
-    std::atomic<bool> wire_done{false};
+    std::atomic<bool> wire_done{false}, failed_init{false};
     std::array<PendingResponse, ORES_NATIVE_WAKE_CREDITS_PER_ACTOR> response_waits{};
     std::size_t peak_live_receives = 0;
     std::uint64_t responses_ready = 0, responses_failed = 0, timer_turns = 0, abandoned_receives = 0, cleanup_turns = 0, cancelled_wakes = 0;
@@ -354,9 +478,12 @@ class Server {
     [[maybe_unused]] int source_exit = 0;
     [[maybe_unused]] OresSourceHttpHandleV1 next_source_handle = 0;
     std::atomic<bool> listener_ready{false}, root_response_done{false};
+    std::atomic<OresNativeWakeOutcome> root_response_outcome{ORES_NATIVE_WAKE_READY};
     [[maybe_unused]] std::size_t allocated_workers = 0;
     std::size_t max_body = ORES_SOURCE_ACTOR_STRING_MAX_BYTES;
     std::size_t listener_capacity = max_connections;
+    std::uint64_t request_timeout_ns = 15000000000ull;
+    std::atomic<std::uint64_t> source_active_count{0}, source_accepted_count{0}, source_completed_count{0}, source_rejected_count{0}, source_peak_count{0};
     unsigned bound_port = 0;
     [[maybe_unused]] std::size_t private_domains = 0, private_domain_limit = 0;
     std::array<OresNativeActorRef, watch_shard_count> watch_shards{};
@@ -541,7 +668,7 @@ public:
             if (!ores_native_actor_scheduler_arm_wake_io(scheduler, ctx.park_ticket, STDOUT_FILENO, ORES_NATIVE_IO_WRITABLE))
                 publish_root_wait(ctx.staged, ORES_NATIVE_WAKE_FAILED);
         } else if (ctx.staged == RootAwait::response && root_response_done.load(std::memory_order_acquire)) {
-            publish_root_wait(ctx.staged, ORES_NATIVE_WAKE_READY);
+            publish_root_wait(ctx.staged, root_response_outcome.load(std::memory_order_acquire));
         }
     }
     void discard_root_exchange() {
@@ -549,6 +676,7 @@ public:
         if (!ctx.exchange_handle || ctx.exchange_moved) return;
         auto& c = connections[ctx.exchange_slot];
         c.close = true;
+        if (ctx.streaming) { abort_root(); return; }
         respond_root(500, "text/plain", "500\n");
     }
     void close_root_admission() {
@@ -623,7 +751,7 @@ public:
             }
             if (output_status != ORES_HTTP_AWAIT_READY) wake_outcome = ORES_NATIVE_WAKE_FAILED;
         }
-        if (resume && wake_outcome != ORES_NATIVE_WAKE_READY) {
+        if (resume && wake_outcome != ORES_NATIVE_WAKE_READY && ctx.resumed != RootAwait::response) {
             retire_root(external_stop.load(std::memory_order_acquire));
         } else {
             const auto status = resume ? oreslang_source_http_main_resume(&ctx, ctx.resume_pc)
@@ -635,7 +763,7 @@ public:
     }
     bool root_can_respond(OresSourceHttpHandleV1 exchange) const {
         return source_root_authorized() && exchange && exchange == root_context.exchange_handle
-            && !root_context.exchange_moved;
+            && !root_context.exchange_moved && !root_context.streaming;
     }
     bool root_server_matches(OresSourceHttpHandleV1 handle) const {
         return source_root_authorized() && handle && handle == root_context.server_handle;
@@ -653,6 +781,7 @@ public:
         const auto token = c.exchange.token();
         require(c.exchange.claim(token));
         c.root_reply = true;
+        c.wire_final = true;
         c.status = status;
         c.started = now();
         c.output = response(status, c.close, body, content_type, false, 0, c.response_headers,
@@ -666,12 +795,16 @@ public:
     }
     void abort_root() {
         auto& ctx = root_context;
-        require(root_can_respond(ctx.exchange_handle));
+        require(source_root_authorized() && ctx.exchange_handle && !ctx.exchange_moved);
         auto& c = connections[ctx.exchange_slot];
-        require(c.exchange.enqueue(source_root));
+        if (!ctx.streaming) {
+            require(c.exchange.enqueue(source_root));
+            require(c.exchange.claim(c.exchange.token()));
+        }
         const auto token = c.exchange.token();
-        require(c.exchange.claim(token));
         c.root_reply = true;
+        c.wire_final = true;
+        ctx.streaming = false;
         c.aborted = true;
         c.close = true;
         c.started = c.finished = now();
@@ -685,7 +818,8 @@ public:
     void source_reclaim_workers() {
         require(ores_native_actor_scheduler_is_current_actor(scheduler, source_root));
         for (auto& a : actors) {
-            if (!a.reserved || !a.fresh || !a.wire_done.load(std::memory_order_acquire)) continue;
+            if (!(a.fresh && a.reserved) && !a.failed_init.load(std::memory_order_acquire)) continue;
+            if (!a.wire_done.load(std::memory_order_acquire)) continue;
             if (a.reclaim_pending) {
                 if (!a.reclaim_ready.exchange(false, std::memory_order_acquire)) continue;
                 a.reclaim_pending = false;
@@ -700,6 +834,7 @@ public:
             }
             a.ref = {};
             a.reserved = false;
+            a.failed_init.store(false, std::memory_order_release);
         }
     }
     bool allocate_worker(SourceHttpHandler& handler, std::size_t& index) {
@@ -738,11 +873,12 @@ public:
             if (index == actors.size() && !allocate_worker(handler, index)) return ORES_HTTP_THROW;
         }
         auto& a = actors[index];
+        if (a.failed_init.load(std::memory_order_acquire)) return ORES_HTTP_THROW;
         bool created = !a.ref.scheduler_domain;
         if (created) spawn_worker(a);
         if (a.fresh) { a.reserved = true; a.wire_done.store(false, std::memory_order_release); }
         c.actor = index;
-        c.metadata.move_to_claim_ns = now() - c.metadata.admitted_ns;
+        c.metadata.admitted_ns = now();
         if (!c.exchange.enqueue(a.ref)) return ORES_HTTP_DENIED;
         const auto token = c.exchange.token();
         require(token.generation <= (UINT64_MAX >> 10));
@@ -774,10 +910,11 @@ public:
             std::int64_t body_limit, std::int64_t timeout, OresSourceHttpHandleV1* out) {
         if (!source_root_authorized() || !out || root_context.server_handle) return ORES_HTTP_DENIED;
         if (host != "127.0.0.1" || port < 0 || port > 65535 || backlog <= 0 || backlog > static_cast<std::int64_t>(max_connections)
-                || body_limit <= 0 || body_limit > 1024 * 1024 || timeout <= 0) return ORES_HTTP_THROW;
+                || body_limit <= 0 || body_limit > 1024 * 1024 || timeout <= 0 || timeout > INT64_MAX / 1000000) return ORES_HTTP_THROW;
         try { open_listener(static_cast<unsigned>(port), static_cast<std::size_t>(backlog)); }
         catch (const std::system_error&) { listener.close(); return ORES_HTTP_THROW; }
         max_body = static_cast<std::size_t>(body_limit);
+        request_timeout_ns = static_cast<std::uint64_t>(timeout) * 1000000;
         root_context.server_handle = new_handle();
         *out = root_context.server_handle;
         listener_ready.store(true, std::memory_order_release);
@@ -797,6 +934,7 @@ public:
         root_context.exchange_slot = static_cast<std::size_t>(slot);
         root_context.exchange_handle = new_handle();
         root_context.exchange_moved = false;
+        root_context.streaming = false;
         root_context.body_offset = 0;
         *out = root_context.exchange_handle;
         return ORES_HTTP_OK;
@@ -826,8 +964,44 @@ public:
     Connection* source_exchange(OresSourceHttpHandleV1 exchange, bool writable = false) {
         if (!source_root_authorized() || !exchange || exchange != root_context.exchange_handle
                 || root_context.exchange_moved) return nullptr;
-        if (writable && root_context.retiring) return nullptr;
+        if (writable && (root_context.retiring || root_context.streaming)) return nullptr;
         return &connections[root_context.exchange_slot];
+    }
+    int source_stream(OresSourceHttpHandleV1 handle, NativeHttpWireAction action, int status,
+            std::string_view type, std::string_view bytes, OresSourceHttpHandleV1* out) {
+        auto& ctx = root_context;
+        if (!source_root_authorized() || !out || ctx.retiring || !handle || handle != ctx.exchange_handle
+                || ctx.exchange_moved || ctx.response_future) return ORES_HTTP_DENIED;
+        const bool start = action == NativeHttpWireAction::stream_start;
+        if (start == ctx.streaming) return ORES_HTTP_DENIED;
+        auto& c = connections[ctx.exchange_slot];
+        if (start) {
+            require(c.exchange.enqueue(source_root));
+            require(c.exchange.claim(c.exchange.token()));
+            ctx.streaming = true;
+            c.root_reply = true;
+            c.status = status;
+            c.started = now();
+        }
+        const auto token = c.exchange.token();
+        const bool head = std::string_view(c.input).substr(0, c.request.method_size) == "HEAD";
+        c.sent = 0;
+        c.wire_final = action == NativeHttpWireAction::stream_finish;
+        if (start) c.output = chunked_response_headers(status, c.close, type, c.response_headers, head);
+        else if (c.wire_final) {
+            c.output = head ? std::string{} : "0\r\n\r\n";
+            ctx.exchange_moved = true;
+            ctx.streaming = false;
+            require(c.exchange.complete(token));
+        } else c.output = head ? std::string{} : chunk_frame(bytes);
+        c.finished = now();
+        ctx.response_future = new_handle();
+        ctx.future_kind = RootFuture::response;
+        *out = ctx.response_future;
+        root_response_done.store(false, std::memory_order_release);
+        require(completions.try_push((token.generation << 10) | ctx.exchange_slot));
+        notify_control();
+        return ORES_HTTP_OK;
     }
     int source_shutdown(OresSourceHttpHandleV1 server, std::int64_t timeout, std::int64_t pc) {
         if (!root_server_matches(server) || timeout < 0 || root_context.exchange_handle) return ORES_HTTP_AWAIT_DENIED;
@@ -862,10 +1036,15 @@ public:
         if (status == ORES_HTTP_AWAIT_PARKED && !stage_root_wait(RootAwait::output, pc)) return ORES_HTTP_AWAIT_DENIED;
         return status;
     }
-    bool source_active() const { return !stop_requested.load(std::memory_order_acquire); }
+    std::uint64_t source_active() const { return source_active_count.load(std::memory_order_acquire); }
+    std::uint64_t source_accepted() const { return source_accepted_count.load(std::memory_order_acquire); }
+    std::uint64_t source_completed() const { return source_completed_count.load(std::memory_order_acquire); }
+    std::uint64_t source_rejected() const { return source_rejected_count.load(std::memory_order_acquire); }
+    std::uint64_t source_peak_active() const { return source_peak_count.load(std::memory_order_acquire); }
     unsigned source_port() const { return bound_port; }
     bool source_shutdown_done() const { return transport_done.load(std::memory_order_acquire); }
     bool source_response_done() const { return root_response_done.load(std::memory_order_acquire); }
+    OresNativeWakeOutcome source_response_outcome() const { return root_response_outcome.load(std::memory_order_acquire); }
 #endif
     void open_listener(unsigned port, std::size_t capacity) {
         require(listener.get() < 0 && capacity > 0 && capacity <= max_connections);
@@ -974,7 +1153,16 @@ public:
                     && waiting.retained.slot_generation == ticket.slot_generation) {
                 ++a.abandoned_receives;
                 ++a.cleanup_turns;
-                if (waiting.invocation) {
+                if (waiting.deadline != ReceiveDeadline::none) {
+                    (void)ores_native_actor_scheduler_cancel_wake_timer(s.worker_scheduler(a), waiting.wake);
+                    auto& c = s.connections[waiting.payload & 1023u];
+                    c.close = true;
+                    if (waiting.deadline == ReceiveDeadline::linger) {
+                        require(s.post_response_completions.try_push(waiting.payload));
+                        s.notify_control();
+                    } else s.publish_guest_result(a, c, waiting.payload, false, false, {}, {}, 504);
+                    waiting.deadline = ReceiveDeadline::none;
+                } else if (waiting.invocation) {
                     (void)ores_native_actor_scheduler_cancel_wake_timer(
                         s.worker_scheduler(a), waiting.wake);
                     const auto payload = waiting.payload;
@@ -1010,6 +1198,10 @@ public:
             require(cancelled != a.response_waits.end());
             cancelled->wake = {};
             ++a.cancelled_wakes;
+            return;
+        }
+        if (waiting->deadline != ReceiveDeadline::none) {
+            s.finish_receive_deadline(a, *waiting, outcome);
             return;
         }
         if (waiting->invocation) {
@@ -1116,6 +1308,10 @@ public:
     void arm_receive_timer(Actor& a, PendingResponse& waiting) {
         require(waiting.invocation != nullptr);
         auto* pool = worker_scheduler(a);
+        if (waiting.invocation->cooperate) {
+            require(ores_native_actor_scheduler_publish_wake(pool, waiting.wake, ORES_NATIVE_WAKE_READY) == ORES_NATIVE_WAKE_PUBLISHED);
+            return;
+        }
         if (!ores_native_actor_scheduler_arm_wake_timer(
                 pool, waiting.wake, waiting.invocation->delay_ns)) {
             require(ores_native_actor_scheduler_publish_wake(pool, waiting.wake,
@@ -1132,14 +1328,14 @@ public:
     }
     void publish_guest_result(Actor& a, Connection& c, std::uint64_t payload,
                               bool responding, bool invalid_text,
-                              const NativeHttpTextResponse& reply, const NativeHttpResponseHeaders& headers) {
+                              const NativeHttpTextResponse& reply, const NativeHttpResponseHeaders& headers, int failure_status = 500) {
         const NativeHttpExchange::Token token{payload >> 10, a.ref};
         const std::string_view bytes(c.input);
         const auto method = bytes.substr(0, c.request.method_size);
-        c.status = responding ? reply.status : invalid_text ? 400 : 500;
+        c.status = responding ? reply.status : invalid_text ? 400 : failure_status;
         c.output = responding
-            ? response(c.status, c.close, reply.body, reply.content_type, true, a.index, headers, method == "HEAD")
-            : response(c.status, c.close, invalid_text ? "400\n" : "500\n");
+            ? response(c.status, c.close, reply.body, reply.content_type, !source_root_mode, a.index, headers, method == "HEAD")
+            : response(c.status, c.close, std::to_string(c.status) + "\n");
         c.finished = now();
         if (c.exchange.phase() == NativeHttpExchange::Phase::actor)
             require(c.exchange.complete(token));
@@ -1147,6 +1343,30 @@ public:
             require(!responding && c.exchange.reject_unclaimed(token));
         require(completions.try_push(payload));
         notify_control();
+    }
+    void arm_deadline(Actor& a, Connection& c, PendingResponse& waiting, ReceiveDeadline kind) {
+        auto* pool = worker_scheduler(a);
+        waiting.deadline = kind;
+        const auto elapsed = now() - c.parsed;
+        const auto remaining = elapsed < request_timeout_ns ? request_timeout_ns - elapsed : 1;
+        if (!ores_native_actor_scheduler_arm_wake_timer(pool, waiting.wake, remaining))
+            require(ores_native_actor_scheduler_publish_wake(pool, waiting.wake, ORES_NATIVE_WAKE_FAILED) == ORES_NATIVE_WAKE_PUBLISHED);
+    }
+    void finish_receive_deadline(Actor& a, PendingResponse& waiting, OresNativeWakeOutcome) {
+        const auto payload = waiting.payload;
+        auto& c = connections[payload & 1023u];
+        const auto kind = waiting.deadline;
+        require(c.busy && c.actor == a.index && c.exchange.token().generation == (payload >> 10));
+        require(ores_native_actor_scheduler_complete_retained_data(worker_scheduler(a), waiting.retained));
+        waiting = {};
+        require(ores_native_actor_scheduler_stop_sealed(worker_scheduler(a), a.ref));
+        if (kind == ReceiveDeadline::linger) {
+            require(c.post_wire_pending);
+            require(post_response_completions.try_push(payload));
+            notify_control();
+        } else {
+            publish_guest_result(a, c, payload, false, false, {}, {}, 504);
+        }
     }
     void finish_guest(Actor& a, Connection& c, std::size_t slot, std::uint64_t payload,
                       NativeHttpActorResult outcome, std::int64_t completion,
@@ -1158,9 +1378,39 @@ public:
         if (served) {
             require(completion == 0);
             ++a.requests;
-            require(reply.end_actor_after_response == (a.descriptor->terminal != 0));
+            require(source_root_mode || reply.end_actor_after_response == (a.descriptor->terminal != 0));
         }
         bool responding = false;
+        if (source_root_mode && served && a.fresh && !a.descriptor->unary && !reply.status && !reply.end_actor_after_response) {
+            if (waiting) {
+                OresNativeWakeTicket deadline_wake{};
+                if (reserve_receive_wake(a, c, slot, payload >> 10, deadline_wake)) {
+                    waiting->invocation.reset(); waiting->wake = deadline_wake;
+                    arm_deadline(a, c, *waiting, ReceiveDeadline::unanswered);
+                    return;
+                }
+            } else if (auto* pending = retain_wait(a, c, slot, payload >> 10)) {
+                arm_deadline(a, c, *pending, ReceiveDeadline::unanswered);
+                return;
+            }
+        }
+        if (served && reply.status && reply.action == NativeHttpWireAction::abort) {
+            if (waiting) {
+                waiting->invocation.reset();
+                require(ores_native_actor_scheduler_complete_retained_data(worker_scheduler(a), waiting->retained));
+                *waiting = {};
+            }
+            if (a.fresh || reply.end_actor_after_response)
+                require(ores_native_actor_scheduler_stop_sealed(worker_scheduler(a), a.ref));
+            c.aborted = true;
+            c.close = true;
+            c.output.clear();
+            c.finished = now();
+            require(c.exchange.complete({payload >> 10, a.ref}));
+            require(completions.try_push(payload));
+            notify_control();
+            return;
+        }
         if (served && reply.status) {
             if (waiting) {
                 OresNativeWakeTicket response_wake{};
@@ -1188,6 +1438,38 @@ public:
             require(ores_native_actor_scheduler_stop_sealed(worker_scheduler(a), a.ref));
         publish_guest_result(a, c, payload, responding, invalid_text, reply, headers);
     }
+    void publish_source_wire(Actor& a, Connection& c, std::uint64_t payload,
+            const NativeHttpTextResponse& reply, const NativeHttpResponseHeaders& headers) {
+        const NativeHttpExchange::Token token{payload >> 10, a.ref};
+        const auto method = std::string_view(c.input).substr(0, c.request.method_size);
+        c.sent = 0;
+        switch (reply.action) {
+        case NativeHttpWireAction::fixed:
+            c.status = reply.status;
+            c.output = response(c.status, c.close, reply.body, reply.content_type, false, 0, headers, method == "HEAD");
+            break;
+        case NativeHttpWireAction::stream_start:
+            c.status = reply.status;
+            c.output = chunked_response_headers(c.status, c.close, reply.content_type, headers, method == "HEAD");
+            break;
+        case NativeHttpWireAction::stream_chunk:
+            c.output = method == "HEAD" ? std::string{} : chunk_frame(reply.body);
+            break;
+        case NativeHttpWireAction::stream_finish:
+            c.output = method == "HEAD" ? std::string{} : "0\r\n\r\n";
+            break;
+        case NativeHttpWireAction::abort:
+            c.aborted = true;
+            c.close = true;
+            c.output.clear();
+            break;
+        }
+        c.finished = now();
+        if (c.wire_final) require(c.exchange.complete(token));
+        else require(c.exchange.phase() == NativeHttpExchange::Phase::actor);
+        require(completions.try_push(payload));
+        notify_control();
+    }
     bool suspend_source_response(Actor& a, Connection& c, std::size_t slot, std::uint64_t payload,
             const NativeHttpTextResponse& reply, const NativeHttpResponseHeaders& headers,
             std::unique_ptr<NativeHttpSuspension> invocation, PendingResponse* existing = nullptr) {
@@ -1203,7 +1485,8 @@ public:
         existing->invocation = std::move(invocation);
         c.response_wake = existing->wake;
         c.post_wire_pending = true;
-        publish_guest_result(a, c, payload, true, false, reply, headers);
+        c.wire_final = existing->invocation->wire_final;
+        publish_source_wire(a, c, payload, reply, headers);
         return true;
     }
     void resume_source_response(Actor& a, PendingResponse& waiting, OresNativeWakeTicket ticket,
@@ -1223,7 +1506,10 @@ public:
                 waiting.invocation, headers, &completion, &reply);
             ores_actor_i64_heap_leave(a.heap, turn);
         }
-        if (result == NativeHttpActorResult::suspended) {
+        if (result == NativeHttpActorResult::response_suspended) {
+            if (suspend_source_response(a, c, slot, payload, reply, headers, std::move(waiting.invocation), &waiting)) return;
+            result = NativeHttpActorResult::rejected;
+        } else if (result == NativeHttpActorResult::suspended) {
             OresNativeWakeTicket next{};
             if (reserve_receive_wake(a, c, slot, payload >> 10, next)) {
                 waiting.wake = next;
@@ -1231,7 +1517,23 @@ public:
                 return;
             }
         }
-        const bool served = result == NativeHttpActorResult::completed && completion == 0 && !reply.status;
+        const bool aborted = result == NativeHttpActorResult::completed && reply.action == NativeHttpWireAction::abort;
+        const bool served = result == NativeHttpActorResult::completed && completion == 0 && (!reply.status || aborted);
+        if (source_root_mode && served && a.fresh && !a.descriptor->unary && !reply.end_actor_after_response && c.wire_final && !aborted) {
+            OresNativeWakeTicket deadline_wake{};
+            if (reserve_receive_wake(a, c, slot, payload >> 10, deadline_wake)) {
+                waiting.invocation.reset(); waiting.wake = deadline_wake;
+                arm_deadline(a, c, waiting, ReceiveDeadline::linger);
+                return;
+            }
+        }
+        if (!c.wire_final) {
+            // Returning or panicking before stream.finish retires the writer.
+            // The transport may close a partial stream, never append a second HTTP response.
+            c.close = true;
+            c.wire_final = true;
+            require(c.exchange.complete({payload >> 10, a.ref}));
+        }
         waiting.invocation.reset();
         if (served) {
             require(ores_native_actor_scheduler_complete_retained_data(worker_scheduler(a), waiting.retained));
@@ -1310,8 +1612,17 @@ public:
             auto turn = ores_actor_i64_heap_enter(a.heap, heap_owner, a.ref.generation);
             if (source_root_mode) require(ores_string_region_begin(0) == 0);
             a.descriptor->init(a.heap, turn.domain, turn.epoch);
-            if (source_root_mode) require(ores_string_region_end() == 0);
+            const bool initialized = !source_root_mode || ores_string_region_end() == 0;
             ores_actor_i64_heap_leave(a.heap, turn);
+            if (!initialized) {
+                // The compiler's void startup callback faults its authenticated
+                // invocation region on an uncaught source panic. Contain it in
+                // this exact incarnation; no DATA callback receives the exchange.
+                a.failed_init.store(true, std::memory_order_release);
+                require(ores_native_actor_scheduler_stop_sealed(s.worker_scheduler(a), a.ref));
+                s.publish_guest_result(a, c, payload, false, false, {}, {});
+                return;
+            }
         }
         auto turn = ores_actor_i64_heap_enter(a.heap, heap_owner, a.ref.generation);
         std::int64_t completion = -1;
@@ -1362,6 +1673,26 @@ public:
         if (!head && !no_content) output += body;
         return output;
     }
+    static std::string chunked_response_headers(int status, bool close, std::string_view type,
+            const NativeHttpResponseHeaders& headers, bool head) {
+        std::string output = "HTTP/1.1 " + std::to_string(status) + " Response\r\n";
+        if (!head) output += "Transfer-Encoding: chunked\r\n";
+        output += std::string("Connection: ") + (close ? "close" : "keep-alive") + "\r\n";
+        output += "Content-Type: "; output += type; output += "\r\n";
+        for (const auto& [name, value] : headers)
+            if (name != "content-type") output += name + ": " + value + "\r\n";
+        output += "\r\n";
+        return output;
+    }
+    static std::string chunk_frame(std::string_view bytes) {
+        if (bytes.empty()) return {};
+        char size[2 * sizeof(std::size_t)];
+        const auto result = std::to_chars(size, size + sizeof size, bytes.size(), 16);
+        require(result.ec == std::errc{});
+        std::string output(size, result.ptr);
+        output += "\r\n"; output += bytes; output += "\r\n";
+        return output;
+    }
     OresNativeWakeTicket arm_io(OresNativeActorRef producer, std::uint64_t slot,
             std::uint64_t generation, int fd, std::uint32_t direction, bool timed) {
         OresNativeWakeTicket ticket{};
@@ -1369,7 +1700,7 @@ public:
                 slot, generation, 1, generation, &ticket));
         require(ores_native_actor_scheduler_transfer_wake(scheduler, ticket));
         const bool armed = timed
-            ? ores_native_actor_scheduler_arm_wake_io_timeout(scheduler, ticket, fd, direction, 15000000000ull)
+            ? ores_native_actor_scheduler_arm_wake_io_timeout(scheduler, ticket, fd, direction, request_timeout_ns)
             : ores_native_actor_scheduler_arm_wake_io(scheduler, ticket, fd, direction);
         if (!armed) {
             require(ores_native_actor_scheduler_abort_transferred_wake(scheduler, ticket));
@@ -1406,11 +1737,11 @@ public:
     void release(std::size_t i) {
         auto& c = connections[i]; require(!c.busy);
         cancel_io(c.io_watch); c.io_direction = 0;
-        if (c.post_wire_pending) c.close = true;
+        if (c.post_wire_pending || (c.root_reply && !c.wire_final)) c.close = true;
         finish_response(c, ORES_NATIVE_WAKE_FAILED);
-        if (c.post_wire_pending) return;
+        if (c.post_wire_pending || (c.root_reply && !c.wire_final)) return;
         clear_pending_dispatch(c);
-        c.fd.close(); c.input.clear(); c.output.clear(); c.request = {}; c.response_headers.clear(); c.metadata = {}; c.used = false;
+        c.fd.close(); reset_request(c); c.used = false;
         --live;
     }
     void clear_pending_dispatch(Connection& c) {
@@ -1430,17 +1761,28 @@ public:
                 == ORES_NATIVE_WAKE_PUBLISHED);
             return;
         }
-        c.admitted = false;
-        --in_flight;
 #if defined(ORES_NATIVE_HTTP_SOURCE_ROOT)
-        if (c.root_reply) {
-            c.root_reply = false;
+        if (c.root_reply && !c.wire_final) {
+            c.busy = true;
+            root_response_outcome.store(outcome, std::memory_order_release);
             root_response_done.store(true, std::memory_order_release);
             publish_root_wait(RootAwait::response, outcome);
             return;
         }
 #endif
-        if (actors[c.actor].fresh) actors[c.actor].wire_done = true;
+        c.admitted = false;
+        --in_flight;
+        if (source_root_mode) source_active_count.fetch_sub(1, std::memory_order_release);
+#if defined(ORES_NATIVE_HTTP_SOURCE_ROOT)
+        if (c.root_reply) {
+            c.root_reply = false;
+            root_response_outcome.store(outcome, std::memory_order_release);
+            root_response_done.store(true, std::memory_order_release);
+            publish_root_wait(RootAwait::response, outcome);
+            return;
+        }
+#endif
+        if (actors[c.actor].fresh || actors[c.actor].failed_init.load(std::memory_order_acquire)) actors[c.actor].wire_done = true;
         if (c.response_wake.slot_generation) {
             const auto published = ores_native_actor_scheduler_publish_wake(
                 worker_scheduler(actors[c.actor]), c.response_wake, outcome);
@@ -1462,7 +1804,7 @@ public:
             int one = 1;
             system_check(::setsockopt(client.get(), IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0, "TCP_NODELAY");
             auto it = std::find_if(connections.begin(), connections.end(), [](const auto& c) { return !c.used && c.incarnation != UINT32_MAX; });
-            if (it == connections.end() || live == listener_capacity) { ++errors; continue; }
+            if (it == connections.end() || (!source_root_mode && live == listener_capacity)) { ++errors; continue; }
             auto i = static_cast<std::size_t>(it - connections.begin());
             // dup is unnecessary: transfer ownership explicitly, not via a syscall.
             // Fd has no copy; release only for this accept->reactor ownership move.
@@ -1544,18 +1886,21 @@ public:
                 if (c.input.size() > max_header_bytes) reject_request(i, 400);
                 return;
             }
-            const int rejection = end + 4 > max_header_bytes ? 400 : parse_headers(c.input, end, c.request, c.close, max_body);
+            const int rejection = end + 4 > max_header_bytes ? 400 : parse_headers(c.input, end, c.request, c.close, max_body, source_root_mode);
             if (rejection) {
                 reject_request(i, rejection);
                 return;
             }
         }
         if (c.request.body_size > max_body) { reject_request(i, 413); return; }
-        const auto expected = c.request.body_offset + c.request.body_size;
-        if (c.input.size() < expected) return;
-        if (c.input.size() > expected) {
-            reject_request(i, 400);
-            return;
+        if (c.request.chunked) {
+            const auto decoded = decode_chunked(c, max_body);
+            if (!decoded) return;
+            if (decoded != 1) { reject_request(i, decoded); return; }
+        } else {
+            const auto expected = c.request.body_offset + c.request.body_size;
+            if (c.input.size() < expected) return;
+            if (c.input.size() > expected) { reject_request(i, 400); return; }
         }
         c.parsed = now();
 #if defined(ORES_NATIVE_HTTP_SOURCE_ROOT)
@@ -1566,10 +1911,20 @@ public:
         {
             std::lock_guard<std::mutex> lock(root_admission_mutex);
             if (root_admission_closed) { release(i); return; }
+            if (in_flight >= listener_capacity) {
+                source_rejected_count.fetch_add(1, std::memory_order_release);
+                c.close = true; c.status = 503;
+                c.output = response(503, true, "503\n");
+                interest(i, false, true);
+                return;
+            }
             c.busy = true;
             c.admitted = true;
             ++in_flight;
             ++accepted;
+            source_accepted_count.fetch_add(1, std::memory_order_release);
+            const auto active = source_active_count.fetch_add(1, std::memory_order_release) + 1;
+            source_peak_count.store(std::max(source_peak_count.load(std::memory_order_relaxed), active), std::memory_order_release);
             require(root_accept_queue.try_push(i));
         }
         publish_root_wait(RootAwait::accept, ORES_NATIVE_WAKE_READY);
@@ -1590,11 +1945,23 @@ public:
         std::uint64_t payload;
         for (std::size_t count = 0; count < 64 && completions.try_pop(payload); ++count) {
             auto i = payload & 1023u; auto& c = connections[i];
-            require(c.busy && c.exchange.reclaim({payload >> 10, c.root_reply ? source_root : actors[c.actor].ref}));
-            queue_ns += c.started - c.parsed; actor_ns += c.finished - c.started;
-            completion_ns += now() - c.finished;
+            require(c.busy);
+            if ((c.post_wire_pending || c.root_reply) && !c.wire_final) {
+                require(c.exchange.phase() == NativeHttpExchange::Phase::actor && c.exchange.token().generation == (payload >> 10));
+            } else {
+                require(c.exchange.reclaim({payload >> 10, c.root_reply ? source_root : actors[c.actor].ref}));
+                queue_ns += c.started - c.parsed; actor_ns += c.finished - c.started;
+                completion_ns += now() - c.finished;
+            }
             c.busy = false; c.progress = now();
             if (c.aborted) { c.aborted = false; release(i); }
+            else if (c.output.empty() && (c.post_wire_pending || c.root_reply)) {
+                finish_response(c, ORES_NATIVE_WAKE_READY);
+                if (!c.busy) {
+                    if (c.close || closing) release(i);
+                    else { reset_request(c); interest(i, true, false); }
+                }
+            }
             else write_ready(i);
         }
     }
@@ -1613,11 +1980,14 @@ public:
         }
         c.sent += static_cast<std::size_t>(n); c.progress = now();
         if (c.sent != c.output.size()) { interest(i, false, true); return; }
-        if (c.admitted) { ++completed; exchange_ns += now() - c.first_byte; }
+        if (c.admitted && (!(c.post_wire_pending || c.root_reply) || c.wire_final)) {
+            ++completed; exchange_ns += now() - c.first_byte;
+            if (source_root_mode) source_completed_count.fetch_add(1, std::memory_order_release);
+        }
         finish_response(c, ORES_NATIVE_WAKE_READY);
-        if (c.post_wire_pending) return;
+        if (c.post_wire_pending || (c.root_reply && !c.wire_final)) return;
         if (c.close || closing) { release(i); return; }
-        c.input.clear(); c.output.clear(); c.request = {}; c.response_headers.clear(); c.metadata = {}; c.sent = 0; c.first_byte = 0;
+        reset_request(c);
         interest(i, true, false);
     }
     void complete_post_response_ready() {
@@ -1627,14 +1997,18 @@ public:
             auto& c = connections[i];
             require(c.used && c.busy && c.post_wire_pending && c.admitted && !c.response_wake.slot_generation
                 && c.exchange.token().generation == (payload >> 10));
+            if (c.exchange.phase() == NativeHttpExchange::Phase::completed)
+                require(c.exchange.reclaim({payload >> 10, actors[c.actor].ref}));
+            else require(c.exchange.phase() == NativeHttpExchange::Phase::reactor);
             c.post_wire_pending = false;
+            c.wire_final = true;
             c.busy = false;
             c.admitted = false;
             --in_flight;
+            if (source_root_mode) source_active_count.fetch_sub(1, std::memory_order_release);
             if (actors[c.actor].fresh) actors[c.actor].wire_done.store(true, std::memory_order_release);
             if (c.close || closing) { release(i); continue; }
-            c.input.clear(); c.output.clear(); c.request = {}; c.response_headers.clear(); c.metadata = {};
-            c.sent = 0; c.first_byte = 0;
+            reset_request(c);
             interest(i, true, false);
         }
     }
@@ -1929,6 +2303,22 @@ extern "C" int32_t ores_source_http_server_active(OresSourceHttpHandleV1 handle,
     auto* server = root_server();
     return server && server->root_server_matches(handle) ? root_put_int(server->source_active(), out) : ORES_HTTP_DENIED;
 }
+extern "C" int32_t ores_source_http_server_accepted(OresSourceHttpHandleV1 handle, int64_t* out) {
+    auto* server = root_server();
+    return server && server->root_server_matches(handle) ? root_put_int(server->source_accepted(), out) : ORES_HTTP_DENIED;
+}
+extern "C" int32_t ores_source_http_server_completed(OresSourceHttpHandleV1 handle, int64_t* out) {
+    auto* server = root_server();
+    return server && server->root_server_matches(handle) ? root_put_int(server->source_completed(), out) : ORES_HTTP_DENIED;
+}
+extern "C" int32_t ores_source_http_server_rejected(OresSourceHttpHandleV1 handle, int64_t* out) {
+    auto* server = root_server();
+    return server && server->root_server_matches(handle) ? root_put_int(server->source_rejected(), out) : ORES_HTTP_DENIED;
+}
+extern "C" int32_t ores_source_http_server_peak_active(OresSourceHttpHandleV1 handle, int64_t* out) {
+    auto* server = root_server();
+    return server && server->root_server_matches(handle) ? root_put_int(server->source_peak_active(), out) : ORES_HTTP_DENIED;
+}
 extern "C" int32_t ores_source_http_server_accept(OresSourceHttpHandleV1 handle, int64_t pc) {
     auto* server = root_server();
     return server ? server->source_accept(handle, pc) : ORES_HTTP_AWAIT_DENIED;
@@ -2108,7 +2498,8 @@ extern "C" int32_t ores_source_http_root_future_await(OresSourceHttpHandleV1 fut
 extern "C" int32_t ores_source_http_root_future_take_void(OresSourceHttpHandleV1 future) {
     auto* server = root_server();
     if (!server || !future || current_source_root->response_future != future || current_source_root->future_kind != RootFuture::response || !server->source_response_done()) return ORES_HTTP_DENIED;
-    current_source_root->response_future = 0; current_source_root->future_kind = RootFuture::none; current_source_root->future_bytes.clear(); return ORES_HTTP_OK;
+    current_source_root->response_future = 0; current_source_root->future_kind = RootFuture::none; current_source_root->future_bytes.clear();
+    return server->source_response_outcome() == ORES_NATIVE_WAKE_READY ? ORES_HTTP_OK : ORES_HTTP_THROW;
 }
 extern "C" int32_t ores_source_http_root_future_discard(OresSourceHttpHandleV1 future) {
     if (!root_server() || !future || current_source_root->response_future != future) return ORES_HTTP_DENIED;
@@ -2116,7 +2507,7 @@ extern "C" int32_t ores_source_http_root_future_discard(OresSourceHttpHandleV1 f
 }
 extern "C" int32_t ores_source_http_root_exchange_abort(OresSourceHttpHandleV1 handle) {
     auto* server = root_server();
-    if (!server || !server->root_can_respond(handle)) return ORES_HTTP_DENIED;
+    if (!server || !root_exchange(handle)) return ORES_HTTP_DENIED;
     server->abort_root(); return ORES_HTTP_OK;
 }
 extern "C" int32_t ores_source_http_root_exchange_body_text(OresSourceHttpHandleV1 handle, OresSourceHttpHandleV1* out) {
@@ -2131,7 +2522,7 @@ extern "C" int32_t ores_source_http_root_exchange_body_text(OresSourceHttpHandle
     *out = current_source_root->response_future; return ORES_HTTP_OK;
 }
 extern "C" int32_t ores_source_http_root_exchange_read_chunk(OresSourceHttpHandleV1 handle, int64_t limit, OresSourceHttpHandleV1* out) {
-    auto* server = root_server(); auto* c = root_exchange(handle, true);
+    auto* server = root_server(); auto* c = root_exchange(handle);
     if (!server || !c || !out || current_source_root->response_future || limit <= 0) return ORES_HTTP_DENIED;
     auto body = std::string_view(c->input).substr(c->request.body_offset + current_source_root->body_offset,
         std::min(c->request.body_size - current_source_root->body_offset, static_cast<std::size_t>(limit)));
@@ -2157,17 +2548,30 @@ extern "C" int32_t ores_source_http_root_future_take_bytes(OresSourceHttpHandleV
     if (length) std::memcpy(destination, current_source_root->future_bytes.data(), length);
     *out = length; return ores_source_http_root_future_discard(future);
 }
-extern "C" int32_t ores_source_http_root_exchange_start(OresSourceHttpHandleV1 handle, int64_t, OresSourceStringHandleV1, OresSourceHttpHandleV1*) {
-    return root_exchange(handle, true) ? ORES_HTTP_THROW : ORES_HTTP_DENIED;
+extern "C" int32_t ores_source_http_root_exchange_start(OresSourceHttpHandleV1 handle, int64_t status,
+        OresSourceStringHandleV1 content_type, OresSourceHttpHandleV1* out) {
+    auto* server = root_server(); std::string_view type;
+    if (!server || !root_text(content_type, type)) return ORES_HTTP_DENIED;
+    if (status < 200 || status > 599 || status == 204 || status == 205 || status == 304
+            || type.empty() || !root_valid_header("content-type", type)) return ORES_HTTP_THROW;
+    return server->source_stream(handle, NativeHttpWireAction::stream_start, static_cast<int>(status), type, {}, out);
 }
-extern "C" int32_t ores_source_http_root_exchange_write_bytes(OresSourceHttpHandleV1 handle, const uint8_t*, uint64_t, OresSourceHttpHandleV1*) {
-    return root_exchange(handle, true) ? ORES_HTTP_THROW : ORES_HTTP_DENIED;
+extern "C" int32_t ores_source_http_root_exchange_write_bytes(OresSourceHttpHandleV1 handle, const uint8_t* bytes, uint64_t size, OresSourceHttpHandleV1* out) {
+    auto* server = root_server();
+    if (!server || (!bytes && size)) return ORES_HTTP_DENIED;
+    if (size > 1024 * 1024) return ORES_HTTP_THROW;
+    return server->source_stream(handle, NativeHttpWireAction::stream_chunk, 0, {},
+        std::string_view(bytes ? reinterpret_cast<const char*>(bytes) : "", static_cast<std::size_t>(size)), out);
 }
-extern "C" int32_t ores_source_http_root_exchange_write_text(OresSourceHttpHandleV1 handle, OresSourceStringHandleV1, OresSourceHttpHandleV1*) {
-    return root_exchange(handle, true) ? ORES_HTTP_THROW : ORES_HTTP_DENIED;
+extern "C" int32_t ores_source_http_root_exchange_write_text(OresSourceHttpHandleV1 handle, OresSourceStringHandleV1 value, OresSourceHttpHandleV1* out) {
+    auto* server = root_server(); std::string_view text;
+    if (!server || !root_text(value, text)) return ORES_HTTP_DENIED;
+    if (text.size() > 1024 * 1024) return ORES_HTTP_THROW;
+    return server->source_stream(handle, NativeHttpWireAction::stream_chunk, 0, {}, text, out);
 }
-extern "C" int32_t ores_source_http_root_exchange_finish(OresSourceHttpHandleV1 handle, OresSourceHttpHandleV1*) {
-    return root_exchange(handle, true) ? ORES_HTTP_THROW : ORES_HTTP_DENIED;
+extern "C" int32_t ores_source_http_root_exchange_finish(OresSourceHttpHandleV1 handle, OresSourceHttpHandleV1* out) {
+    auto* server = root_server();
+    return server ? server->source_stream(handle, NativeHttpWireAction::stream_finish, 0, {}, {}, out) : ORES_HTTP_DENIED;
 }
 extern "C" int32_t ores_source_http_root_println(OresSourceStringHandleV1 value, int64_t pc) {
     auto* server = root_server(); std::string_view text;

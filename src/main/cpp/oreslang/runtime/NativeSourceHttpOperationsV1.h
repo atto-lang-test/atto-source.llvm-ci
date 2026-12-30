@@ -48,6 +48,10 @@ int32_t ores_source_http_listen(OresSourceStringHandleV1 host, int64_t port,
     OresSourceHttpHandleV1* server_out);
 int32_t ores_source_http_server_port(OresSourceHttpHandleV1 server, int64_t* value_out);
 int32_t ores_source_http_server_active(OresSourceHttpHandleV1 server, int64_t* value_out);
+int32_t ores_source_http_server_accepted(OresSourceHttpHandleV1 server, int64_t* value_out);
+int32_t ores_source_http_server_completed(OresSourceHttpHandleV1 server, int64_t* value_out);
+int32_t ores_source_http_server_rejected(OresSourceHttpHandleV1 server, int64_t* value_out);
+int32_t ores_source_http_server_peak_active(OresSourceHttpHandleV1 server, int64_t* value_out);
 int32_t ores_source_http_server_accept(OresSourceHttpHandleV1 server, int64_t resume_pc);
 int32_t ores_source_http_accept_result(OresSourceHttpHandleV1 server,
     OresSourceHttpHandleV1* exchange_out);

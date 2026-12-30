@@ -6,11 +6,15 @@
 #include "oreslang/runtime/NativeSourceHttpOperationsV1.h"
 #include <array>
 #include <charconv>
+#include <cstring>
+#include <chrono>
+#include <cstdio>
 #include <new>
 #include <type_traits>
 
 using oreslang::runtime::NativeHttpExchange;
 using oreslang::runtime::NativeHttpResponseHeaders;
+using oreslang::runtime::NativeHttpWireAction;
 
 namespace {
 struct HttpActorTurn {
@@ -29,7 +33,7 @@ struct HttpActorTurn {
     bool unary = false;
     oreslang::runtime::NativeHttpTextResponse response{};
     bool can_suspend = false, resuming = false;
-    bool awaiting_response = false;
+    bool awaiting_response = false, cooperate = false;
     oreslang::runtime::NativeHttpSourceCapabilities source{};
     std::int64_t unary_response_handle = 0;
     oreslang::runtime::NativeHttpTextResponse unary_response{};
@@ -115,6 +119,9 @@ static oreslang::runtime::NativeHttpActorResult finish_active(
                 suspended->unary = active.unary;
                 suspended->source = active.source;
                 suspended->awaiting_response = active.awaiting_response;
+                suspended->cooperate = active.cooperate;
+                suspended->wire_final = !active.awaiting_response || response->action == NativeHttpWireAction::fixed
+                    || response->action == NativeHttpWireAction::stream_finish || response->action == NativeHttpWireAction::abort;
                 suspended->locals = active.locals;
                 suspended->initialized = active.initialized;
                 suspended->delay_ns = active.delay_ns;
@@ -128,7 +135,7 @@ static oreslang::runtime::NativeHttpActorResult finish_active(
     if (owns_region && ores_string_region_end()) invoked = false;
     if (active.invalid_body_text) return NativeHttpActorResult::invalid_body_text;
     if (!invoked || !active.claimed || active.resume_pc || (active.unary && !active.response.status)
-            || active.source.future)
+            || active.source.future || (active.source.streaming && !active.source.response_published && !active.response.status))
         return NativeHttpActorResult::rejected;
     if (!active.source.response_published) headers = std::move(active.headers);
     if (response) *response = std::move(active.response);
@@ -229,7 +236,11 @@ oreslang::runtime::NativeHttpActorResult oreslang::runtime::resume_native_http_a
     active.body_consumed = pending->body_consumed;
     active.unary = pending->unary;
     active.source = pending->source;
-    if (pending->awaiting_response) active.source.response_published = true;
+    if (pending->awaiting_response) {
+        active.source.future_wire_ready = true;
+        if (pending->wire_final) active.source.response_published = true;
+        else active.source.streaming = true;
+    }
     active.headers = std::move(pending->headers);
     active.header_bytes = pending->header_bytes;
     active.locals = pending->locals;
@@ -252,6 +263,18 @@ static int claim_request(HttpActorTurn* turn, std::int64_t* method,
     if (!method_handle || !target_handle || !turn->exchange.claim(turn->token))
         return 0;
     turn->claimed = true;
+    if (auto* metadata = turn->request.metadata; metadata && metadata->measure_timing) {
+        const auto claimed = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+        metadata->move_to_claim_ns = claimed - metadata->admitted_ns;
+        const auto startup = static_cast<double>(claimed - metadata->accept_ready_ns) / 1000000.0;
+        const auto transfer = static_cast<double>(metadata->move_to_claim_ns) / 1000000.0;
+        char timing[128];
+        const auto count = std::snprintf(timing, sizeof timing, "actor-startup;dur=%.4f, move-to-claim;dur=%.4f", startup, transfer);
+        if (count < 0 || static_cast<std::size_t>(count) >= sizeof timing) return 0;
+        try { metadata->server_timing.assign(timing, static_cast<std::size_t>(count)); }
+        catch (const std::bad_alloc&) { return 0; }
+    }
     *method = method_handle;
     *target = target_handle;
     return 1;
@@ -345,7 +368,7 @@ static int stage_response(HttpActorTurn* turn, std::int64_t status,
     std::size_t body_size = 0;
     if (!ores_string_region_view(content_type, &type_data, &type_size) ||
             !ores_string_region_view(body, &body_data, &body_size) ||
-            !type_size || type_size > 4096 || body_size > ORES_SOURCE_ACTOR_STRING_MAX_BYTES)
+            !type_size || type_size > 4096 || body_size > (turn->request.metadata ? 1024u * 1024 : ORES_SOURCE_ACTOR_STRING_MAX_BYTES))
         return 0;
     const std::string_view type(type_data, type_size);
     if (!valid_header_value(type)) return 0;
@@ -406,6 +429,15 @@ extern "C" int oreslang_source_actor_frame_http_suspend_timer(
     return 1;
 }
 
+extern "C" int oreslang_source_actor_frame_http_suspend_cooperate(std::int64_t resume_pc) noexcept {
+    auto* turn = authenticated_turn();
+    if (!turn || !turn->can_suspend || !turn->claimed || turn->response.status || turn->source.response_published
+            || turn->resume_pc || resume_pc <= 0 || resume_pc > INT32_MAX) return 0;
+    turn->cooperate = true;
+    turn->resume_pc = resume_pc;
+    return 1;
+}
+
 // High-level source HTTP ABI. Every handle belongs to one authenticated
 // receive invocation; generation tokens never alias a later invocation.
 namespace {
@@ -430,7 +462,7 @@ HttpActorTurn* owned_exchange(std::int64_t exchange) noexcept {
 
 bool exchange_writable(const HttpActorTurn& turn) noexcept {
     return !turn.unary && !turn.response.status && !turn.source.response_published
-        && !turn.resume_pc;
+        && !turn.source.streaming && !turn.resume_pc;
 }
 
 HttpActorTurn* owned_future(std::int64_t future) noexcept {
@@ -442,6 +474,8 @@ void clear_future(HttpActorTurn& turn) noexcept {
     turn.source.future = turn.source.future_string = 0;
     turn.source.future_kind = NativeHttpFutureKind::none;
     turn.source.future_awaited = false;
+    turn.source.future_wire_ready = false;
+    turn.source.chunk_start = turn.source.chunk_size = 0;
 }
 
 int publish_string(std::string_view value, std::int64_t* out) noexcept {
@@ -679,11 +713,11 @@ extern "C" int32_t ores_source_http_actor_impl_future_await(int64_t future, int6
     auto* turn = owned_future(future);
     if (!turn || turn->source.future_awaited || resume_pc <= 0 || resume_pc > INT32_MAX
             || turn->resume_pc) return ORES_HTTP_AWAIT_DENIED;
-    if (turn->source.future_kind == NativeHttpFutureKind::body_text) {
+    if (turn->source.future_kind == NativeHttpFutureKind::body_text || turn->source.future_kind == NativeHttpFutureKind::body_bytes) {
         turn->source.future_awaited = true;
         return ORES_HTTP_AWAIT_READY;
     }
-    if (turn->source.future_kind != NativeHttpFutureKind::response || !turn->can_suspend
+    if ((turn->source.future_kind != NativeHttpFutureKind::response && turn->source.future_kind != NativeHttpFutureKind::stream) || !turn->can_suspend
             || !turn->response.status) return ORES_HTTP_AWAIT_DENIED;
     turn->source.future_awaited = true;
     turn->awaiting_response = true;
@@ -702,8 +736,8 @@ extern "C" int32_t ores_source_http_actor_impl_future_take_string(int64_t future
 
 extern "C" int32_t ores_source_http_actor_impl_future_take_void(int64_t future) {
     auto* turn = owned_future(future);
-    if (!turn || !turn->source.future_awaited || !turn->source.response_published
-            || turn->source.future_kind != NativeHttpFutureKind::response) return ORES_HTTP_DENIED;
+    if (!turn || !turn->source.future_awaited || !turn->source.future_wire_ready
+            || (turn->source.future_kind != NativeHttpFutureKind::response && turn->source.future_kind != NativeHttpFutureKind::stream)) return ORES_HTTP_DENIED;
     clear_future(*turn);
     return ORES_HTTP_OK;
 }
@@ -711,11 +745,109 @@ extern "C" int32_t ores_source_http_actor_impl_future_take_void(int64_t future) 
 extern "C" int32_t ores_source_http_actor_impl_future_discard(int64_t future) {
     auto* turn = owned_future(future);
     if (!turn || turn->source.future_awaited) return ORES_HTTP_DENIED;
+    if (turn->source.future_kind == NativeHttpFutureKind::stream) return ORES_HTTP_DENIED;
     if (turn->source.future_kind == NativeHttpFutureKind::response) {
         // Response authority has already been consumed; the transport output
         // remains staged, but no retained completion is registered.
         if (!turn->response.status) return ORES_HTTP_DENIED;
     }
+    clear_future(*turn);
+    return ORES_HTTP_OK;
+}
+
+namespace {
+bool stream_writable(const HttpActorTurn& turn) noexcept {
+    return !turn.unary && turn.source.streaming && !turn.source.response_published
+        && !turn.response.status && !turn.source.future && !turn.resume_pc;
+}
+int stage_stream(HttpActorTurn& turn, NativeHttpWireAction action, std::string_view data,
+                 std::int64_t* out) {
+    if (!out) return ORES_HTTP_DENIED;
+    const auto token = new_actor_capability();
+    if (!token) return ORES_HTTP_DENIED;
+    try {
+        turn.response.status = 200; // Presence of an outbound wire segment.
+        turn.response.action = action;
+        turn.response.body = data;
+        turn.source.future_kind = NativeHttpFutureKind::stream;
+        *out = turn.source.future = token;
+        return ORES_HTTP_OK;
+    } catch (const std::bad_alloc&) {
+        turn.response = {};
+        return ORES_HTTP_THROW;
+    }
+}
+}
+extern "C" int32_t ores_source_http_actor_impl_exchange_start(int64_t exchange, int64_t status,
+        int64_t content_type, int64_t* out) {
+    auto* turn = owned_exchange(exchange);
+    std::string_view type;
+    if (!turn || !out || !exchange_writable(*turn) || turn->source.future
+            || !string_view_of(content_type, type)) return ORES_HTTP_DENIED;
+    if (status < 200 || status > 599 || status == 204 || status == 205 || status == 304
+            || type.empty() || type.size() > 4096 || !valid_header_value(type)) return ORES_HTTP_THROW;
+    const auto token = new_actor_capability();
+    if (!token) return ORES_HTTP_DENIED;
+    try {
+        turn->response = {static_cast<int>(status), std::string(type), {}, false, NativeHttpWireAction::stream_start};
+        turn->source.future_kind = NativeHttpFutureKind::stream;
+        *out = turn->source.future = token;
+        return ORES_HTTP_OK;
+    } catch (const std::bad_alloc&) { return ORES_HTTP_THROW; }
+}
+extern "C" int32_t ores_source_http_actor_impl_exchange_read_chunk(int64_t exchange, int64_t limit, int64_t* out) {
+    auto* turn = owned_exchange(exchange);
+    if (!turn || !out || turn->body_consumed || turn->source.future || turn->source.response_published) return ORES_HTTP_DENIED;
+    if (limit <= 0 || limit > 1024 * 1024) return ORES_HTTP_THROW;
+    const auto token = new_actor_capability();
+    if (!token) return ORES_HTTP_DENIED;
+    turn->source.chunk_start = turn->source.body_cursor;
+    turn->source.chunk_size = std::min(turn->request.body.size() - turn->source.body_cursor, static_cast<std::size_t>(limit));
+    turn->source.body_cursor += turn->source.chunk_size;
+    turn->source.future_kind = NativeHttpFutureKind::body_bytes;
+    *out = turn->source.future = token;
+    return ORES_HTTP_OK;
+}
+extern "C" int32_t ores_source_http_actor_impl_exchange_write_bytes(int64_t exchange, const uint8_t* data, uint64_t size, int64_t* out) {
+    auto* turn = owned_exchange(exchange);
+    if (!turn || !out || !stream_writable(*turn) || (!data && size)) return ORES_HTTP_DENIED;
+    if (size > 1024 * 1024) return ORES_HTTP_THROW;
+    return stage_stream(*turn, NativeHttpWireAction::stream_chunk,
+        std::string_view(data ? reinterpret_cast<const char*>(data) : "", static_cast<std::size_t>(size)), out);
+}
+extern "C" int32_t ores_source_http_actor_impl_exchange_write_text(int64_t exchange, int64_t value, int64_t* out) {
+    auto* turn = owned_exchange(exchange);
+    std::string_view text;
+    if (!turn || !stream_writable(*turn) || !string_view_of(value, text)) return ORES_HTTP_DENIED;
+    if (text.size() > 1024 * 1024) return ORES_HTTP_THROW;
+    return stage_stream(*turn, NativeHttpWireAction::stream_chunk, text, out);
+}
+extern "C" int32_t ores_source_http_actor_impl_exchange_finish(int64_t exchange, int64_t* out) {
+    auto* turn = owned_exchange(exchange);
+    if (!turn || !stream_writable(*turn)) return ORES_HTTP_DENIED;
+    return stage_stream(*turn, NativeHttpWireAction::stream_finish, {}, out);
+}
+extern "C" int32_t ores_source_http_actor_impl_exchange_abort(int64_t exchange) {
+    auto* turn = owned_exchange(exchange);
+    if (!turn || turn->unary || turn->source.response_published || turn->response.status || turn->source.future) return ORES_HTTP_DENIED;
+    turn->response.status = 500;
+    turn->response.action = NativeHttpWireAction::abort;
+    return ORES_HTTP_OK;
+}
+extern "C" int32_t ores_source_http_actor_impl_future_byte_count(int64_t future, uint64_t* out) {
+    auto* turn = owned_future(future);
+    if (!turn || !out || !turn->source.future_awaited || turn->source.future_kind != NativeHttpFutureKind::body_bytes) return ORES_HTTP_DENIED;
+    *out = turn->source.chunk_size;
+    return ORES_HTTP_OK;
+}
+extern "C" int32_t ores_source_http_actor_impl_future_take_bytes(int64_t future, uint8_t* destination,
+        uint64_t capacity, uint64_t* out) {
+    auto* turn = owned_future(future);
+    if (!turn || !out || !turn->source.future_awaited || turn->source.future_kind != NativeHttpFutureKind::body_bytes
+            || capacity < turn->source.chunk_size || (!destination && turn->source.chunk_size)) return ORES_HTTP_DENIED;
+    const auto count = turn->source.chunk_size;
+    if (count) std::memcpy(destination, turn->request.body.data() + turn->source.chunk_start, count);
+    *out = count;
     clear_future(*turn);
     return ORES_HTTP_OK;
 }

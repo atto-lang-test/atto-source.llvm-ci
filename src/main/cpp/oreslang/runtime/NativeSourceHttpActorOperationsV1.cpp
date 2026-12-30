@@ -79,6 +79,14 @@ extern "C" int32_t ores_source_http_actor_impl_unary_response(int64_t status, in
 extern "C" int32_t ores_source_http_actor_impl_unary_return(int64_t response);
 extern "C" int32_t ores_source_http_actor_impl_end(void);
 
+extern "C" int32_t ores_source_http_actor_impl_exchange_start(int64_t exchange, int64_t status, int64_t content_type, int64_t* out);
+extern "C" int32_t ores_source_http_actor_impl_exchange_read_chunk(int64_t exchange, int64_t max_bytes, int64_t* out);
+extern "C" int32_t ores_source_http_actor_impl_exchange_write_bytes(int64_t exchange, const uint8_t* bytes, uint64_t length, int64_t* out);
+extern "C" int32_t ores_source_http_actor_impl_exchange_write_text(int64_t exchange, int64_t text, int64_t* out);
+extern "C" int32_t ores_source_http_actor_impl_exchange_finish(int64_t exchange, int64_t* out);
+extern "C" int32_t ores_source_http_actor_impl_exchange_abort(int64_t exchange);
+extern "C" int32_t ores_source_http_actor_impl_future_byte_count(int64_t future, uint64_t* out);
+extern "C" int32_t ores_source_http_actor_impl_future_take_bytes(int64_t future, uint8_t* destination, uint64_t capacity, uint64_t* out);
 #undef ORES_HTTP_OPTIONAL
 
 extern "C" int32_t ores_source_http_actor_claim(int64_t ticket, int64_t* exchange_out) {
@@ -313,8 +321,7 @@ extern "C" int32_t ores_source_http_exchange_start(OresSourceHttpHandleV1 exchan
         if (!ores_source_http_root_exchange_start) return ORES_HTTP_DENIED;
         return ores_source_http_root_exchange_start(exchange, status, content_type, future_out);
     }
-    // This capability has no actor provider in the current native adapter.
-    return ORES_HTTP_DENIED;
+    return ores_source_http_actor_impl_exchange_start(exchange, status, content_type, future_out);
 }
 
 extern "C" int32_t ores_source_http_exchange_read_chunk(OresSourceHttpHandleV1 exchange, int64_t max_bytes, OresSourceHttpHandleV1* future_out) {
@@ -322,8 +329,7 @@ extern "C" int32_t ores_source_http_exchange_read_chunk(OresSourceHttpHandleV1 e
         if (!ores_source_http_root_exchange_read_chunk) return ORES_HTTP_DENIED;
         return ores_source_http_root_exchange_read_chunk(exchange, max_bytes, future_out);
     }
-    // This capability has no actor provider in the current native adapter.
-    return ORES_HTTP_DENIED;
+    return ores_source_http_actor_impl_exchange_read_chunk(exchange, max_bytes, future_out);
 }
 
 extern "C" int32_t ores_source_http_exchange_write_bytes(OresSourceHttpHandleV1 exchange, const uint8_t* bytes, uint64_t length, OresSourceHttpHandleV1* future_out) {
@@ -331,8 +337,7 @@ extern "C" int32_t ores_source_http_exchange_write_bytes(OresSourceHttpHandleV1 
         if (!ores_source_http_root_exchange_write_bytes) return ORES_HTTP_DENIED;
         return ores_source_http_root_exchange_write_bytes(exchange, bytes, length, future_out);
     }
-    // This capability has no actor provider in the current native adapter.
-    return ORES_HTTP_DENIED;
+    return ores_source_http_actor_impl_exchange_write_bytes(exchange, bytes, length, future_out);
 }
 
 extern "C" int32_t ores_source_http_exchange_write_text(OresSourceHttpHandleV1 exchange, OresSourceStringHandleV1 text, OresSourceHttpHandleV1* future_out) {
@@ -340,8 +345,7 @@ extern "C" int32_t ores_source_http_exchange_write_text(OresSourceHttpHandleV1 e
         if (!ores_source_http_root_exchange_write_text) return ORES_HTTP_DENIED;
         return ores_source_http_root_exchange_write_text(exchange, text, future_out);
     }
-    // This capability has no actor provider in the current native adapter.
-    return ORES_HTTP_DENIED;
+    return ores_source_http_actor_impl_exchange_write_text(exchange, text, future_out);
 }
 
 extern "C" int32_t ores_source_http_exchange_finish(OresSourceHttpHandleV1 exchange, OresSourceHttpHandleV1* future_out) {
@@ -349,8 +353,7 @@ extern "C" int32_t ores_source_http_exchange_finish(OresSourceHttpHandleV1 excha
         if (!ores_source_http_root_exchange_finish) return ORES_HTTP_DENIED;
         return ores_source_http_root_exchange_finish(exchange, future_out);
     }
-    // This capability has no actor provider in the current native adapter.
-    return ORES_HTTP_DENIED;
+    return ores_source_http_actor_impl_exchange_finish(exchange, future_out);
 }
 
 extern "C" int32_t ores_source_http_exchange_abort(OresSourceHttpHandleV1 exchange) {
@@ -358,8 +361,7 @@ extern "C" int32_t ores_source_http_exchange_abort(OresSourceHttpHandleV1 exchan
         if (!ores_source_http_root_exchange_abort) return ORES_HTTP_DENIED;
         return ores_source_http_root_exchange_abort(exchange);
     }
-    // This capability has no actor provider in the current native adapter.
-    return ORES_HTTP_DENIED;
+    return ores_source_http_actor_impl_exchange_abort(exchange);
 }
 
 extern "C" int32_t ores_source_http_future_await(OresSourceHttpHandleV1 future, int64_t resume_pc) {
@@ -391,8 +393,7 @@ extern "C" int32_t ores_source_http_future_byte_count(OresSourceHttpHandleV1 fut
         if (!ores_source_http_root_future_byte_count) return ORES_HTTP_DENIED;
         return ores_source_http_root_future_byte_count(future, count_out);
     }
-    // This capability has no actor provider in the current native adapter.
-    return ORES_HTTP_DENIED;
+    return ores_source_http_actor_impl_future_byte_count(future, count_out);
 }
 
 extern "C" int32_t ores_source_http_future_take_bytes(OresSourceHttpHandleV1 future, uint8_t* destination, uint64_t capacity, uint64_t* count_out) {
@@ -400,8 +401,7 @@ extern "C" int32_t ores_source_http_future_take_bytes(OresSourceHttpHandleV1 fut
         if (!ores_source_http_root_future_take_bytes) return ORES_HTTP_DENIED;
         return ores_source_http_root_future_take_bytes(future, destination, capacity, count_out);
     }
-    // This capability has no actor provider in the current native adapter.
-    return ORES_HTTP_DENIED;
+    return ores_source_http_actor_impl_future_take_bytes(future, destination, capacity, count_out);
 }
 
 extern "C" int32_t ores_source_http_future_discard(OresSourceHttpHandleV1 future) {
