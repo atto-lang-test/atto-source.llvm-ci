@@ -4995,6 +4995,34 @@ if(BUILD_TESTING)
         native-option-spoof-class-reject.ores
         --diagnostic "native builtin Result/Option names cannot be redefined as classes"
         --parser-diagnostic)
+    # AttoLang critical/suspends and Copy-ownership parity programs.
+    oreslang_contract_test(atto_parity_critical_only_unlowered
+        atto-critical-only-unlowered.atto --diagnostic "E_CRITICAL_UNLOWERED")
+    oreslang_contract_test(atto_parity_critical_read_unlowered
+        atto-critical-read-unlowered.atto --diagnostic "native reader/writer critical declaration requires")
+    oreslang_contract_test(atto_parity_critical_suspends_fnc
+        atto-critical-suspends-fnc.atto --diagnostic "E_CRITICAL_SUSPENDS_DECL")
+    oreslang_contract_test(atto_parity_critical_suspends_trivia
+        atto-critical-suspends-trivia.atto --diagnostic "E_CRITICAL_SUSPENDS_DECL")
+    oreslang_contract_test(atto_parity_suspends_critical_routine
+        atto-suspends-critical-routine.atto --diagnostic "E_CRITICAL_SUSPENDS_DECL")
+    oreslang_contract_test(atto_parity_suspends_critical_trivia
+        atto-suspends-critical-trivia.atto --diagnostic "E_CRITICAL_SUSPENDS_DECL")
+    oreslang_contract_test(atto_parity_protected_state_unlowered
+        atto-protected-state-unlowered.atto --diagnostic "STATE_CONTAINER_BACKEND_UNSUPPORTED")
+    oreslang_contract_test(atto_parity_share_move_only_array
+        atto-share-move-only-array.atto --diagnostic "is non-Copy and cannot escape")
+    oreslang_contract_test(atto_parity_share_move_only_class
+        atto-share-move-only-class.atto --diagnostic "class is non-Copy")
+    if(ORE_CLANG)
+        oreslang_contract_test(atto_parity_copyable_copy
+            atto-copyable-copy.atto --run 42 --clang "${ORE_CLANG}")
+        oreslang_contract_test(atto_parity_copyable_share
+            atto-copyable-share.atto --run 42 --clang "${ORE_CLANG}")
+        oreslang_contract_test(atto_parity_copyable_take
+            atto-copyable-take.atto --run 42 --clang "${ORE_CLANG}")
+    endif()
+
     oreslang_contract_test(native_critical_actor_state_not_lowered critical-handle-state-using.ores --diagnostic "native actor state { ... } requires sealed handle_state lowering")
     oreslang_contract_test(native_requires_rejects_unverified_wcet requires-unverified.ores --diagnostic "native requires clause awaits verified")
     oreslang_contract_test(native_actor_state_sealed_until_lowering state-sealed-unsupported.ores --diagnostic "native actor state")
