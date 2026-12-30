@@ -233,6 +233,7 @@ struct OresNativeActorScheduler {
     pthread_t* threads;
     CarrierSlot* carrier_slots;
     size_t actor_count, per_actor_capacity, worker_count, started_workers;
+    size_t wake_credits_per_actor;
     CarrierDriverState caller_state; /* protected by the scheduler lock */
     uint64_t caller_identity;      /* nonrecycling thread-lifetime identity */
     size_t outstanding, runnable_lanes;
@@ -749,7 +750,7 @@ static void drop_lane_waits_locked(OresNativeActorScheduler* s, size_t i) {
     if (lane->critical_slot1) cancel_critical_locked(s, i);
     if (!lane->wakes || !lane->wake_live) return;
     if (!s->timer_wheel && !s->io_enabled && !s->channels && !s->scalar_join.waiter) return;
-    for (size_t k = 0; k < ORES_NATIVE_WAKE_CREDITS_PER_ACTOR; ++k) {
+    for (size_t k = 0; k < s->wake_credits_per_actor; ++k) {
         WakeCredit* w = &lane->wakes[k];
         if (!w->timer && !w->io_watch && !w->channel_queue && w != s->scalar_join.waiter) continue;
         if (w->state != WAKE_TRANSFERRED || !s->reserved_wakes) abort();
@@ -994,13 +995,13 @@ static void run_carrier(CarrierSlot* slot,
             --s->reserved_cleanup_acceptances;
             ++s->accepted;
         } else if (kind == TURN_WAKE) {
-            for (size_t offset = 0; offset < ORES_NATIVE_WAKE_CREDITS_PER_ACTOR; ++offset) {
+            for (size_t offset = 0; offset < s->wake_credits_per_actor; ++offset) {
                 size_t w = (lane->wake_cursor + offset)
-                    % ORES_NATIVE_WAKE_CREDITS_PER_ACTOR;
+                    % s->wake_credits_per_actor;
                 if (lane->wakes[w].state == WAKE_READY) {
                     active_wake = &lane->wakes[w];
                     lane->wake_cursor = (w + 1)
-                        % ORES_NATIVE_WAKE_CREDITS_PER_ACTOR;
+                        % s->wake_credits_per_actor;
                     break;
                 }
             }
@@ -1330,6 +1331,7 @@ OresNativeActorScheduler* ores_native_actor_scheduler_open_with_options(
     s->domain = allocate_scheduler_domain();
     if (!s->domain) goto allocation_failed;
     s->actor_count = actors;
+    s->wake_credits_per_actor = ORES_NATIVE_WAKE_CREDITS_PER_ACTOR;
     s->next_execution = 1;
     s->per_actor_capacity = capacity;
     s->worker_count = workers;
@@ -1351,7 +1353,7 @@ OresNativeActorScheduler* ores_native_actor_scheduler_open_with_options(
         s->actors[i].tasks = task_callback
             ? s->task_slots + i * ORES_NATIVE_TASK_SLOTS_PER_ACTOR : NULL;
         s->actors[i].wakes = wake_callback
-            ? s->wake_slots + i * ORES_NATIVE_WAKE_CREDITS_PER_ACTOR : NULL;
+            ? s->wake_slots + i * s->wake_credits_per_actor : NULL;
         if (!ores_execution_init(&s->actors[i].authority)) goto allocation_failed;
         ++initialized;
     }
@@ -1919,7 +1921,7 @@ static WakeCredit* matching_wake_locked(
      * Such schedulers deliberately have no wake table; fail closed instead of
      * dereferencing a NULL per-lane wake pointer. */
     if (!s->wake_callback || !matching(s, t.producer)
-            || t.slot >= ORES_NATIVE_WAKE_CREDITS_PER_ACTOR)
+            || t.slot >= s->wake_credits_per_actor)
         return NULL;
     ActorLane* lane = &s->actors[t.producer.actor_slot];
     if (!lane->wakes) return NULL;
@@ -1956,7 +1958,7 @@ static WakeCredit* reserve_wake_locked(
     ActorLane* lane = NULL;
     if (ok) {
         lane = &s->actors[producer.actor_slot];
-        for (size_t i = 0; i < ORES_NATIVE_WAKE_CREDITS_PER_ACTOR; ++i) {
+        for (size_t i = 0; i < s->wake_credits_per_actor; ++i) {
             if (lane->wakes[i].state == WAKE_EMPTY
                     && lane->wakes[i].generation != UINT64_MAX) {
                 w = &lane->wakes[i];
@@ -2031,6 +2033,29 @@ int ores_native_actor_scheduler_reserve_wake(
     if (wake) *out = wake->ticket;
     unlock(s);
     return wake != NULL;
+}
+/* Trusted bootstrap may install extra bounded continuation credits before
+ * any actor incarnation exists. Existing schedulers retain their default. */
+int ores_native_actor_scheduler_configure_wake_credits(OresNativeActorScheduler* s, size_t credits) {
+    if (!s || credits < ORES_NATIVE_WAKE_CREDITS_PER_ACTOR || credits > 64) return 0;
+    lock(s);
+    int ok = s->wake_callback && !s->retired && !s->started_workers
+        && s->actor_count <= SIZE_MAX / credits;
+    for (size_t i = 0; ok && i < s->actor_count; ++i)
+        if (s->actors[i].generation || s->actors[i].spawned || s->actors[i].wake_live) ok = 0;
+    if (ok && credits != s->wake_credits_per_actor) {
+        WakeCredit* slots = calloc(s->actor_count * credits, sizeof(WakeCredit));
+        if (!slots) ok = 0;
+        else {
+            free(s->wake_slots);
+            s->wake_slots = slots;
+            s->wake_credits_per_actor = credits;
+            for (size_t i = 0; i < s->actor_count; ++i)
+                s->actors[i].wakes = slots + i * credits;
+        }
+    }
+    unlock(s);
+    return ok;
 }
 /* Verify a WAKE ticket was genuinely RESERVED during THIS authenticated
  * originating DATA-mail turn, not constructed from matching actor IDs or a
@@ -2226,7 +2251,7 @@ OresNativeJoinArmResult ores_native_actor_scheduler_arm_scalar_join_checked(Ores
     if (wake && wake->state == WAKE_RESERVED && owns_scalar_join_locked(s)) {
         const ActorLane* child = &s->actors[join->child.actor_slot];
         if (join->closed_channel1 && matching(s, join->child)) {
-            for (size_t i = 0; i < ORES_NATIVE_WAKE_CREDITS_PER_ACTOR; ++i) {
+            for (size_t i = 0; i < s->wake_credits_per_actor; ++i) {
                 const WakeCredit* dependency = &child->wakes[i];
                 if (dependency->state == WAKE_TRANSFERRED && dependency->channel_queue
                         && dependency->closed_join_dependency) {
@@ -2695,8 +2720,8 @@ static size_t poll_timers_locked(OresNativeActorScheduler* s) {
     size_t published = 0, n, rounds = 0;
     while (rounds++ < 8 && (n = ores_timer_wheel_poll(s->timer_wheel, now, due, 32)) > 0) {
         for (size_t k = 0; k < n; ++k) {
-            const uint64_t slot = due[k].payload / ORES_NATIVE_WAKE_CREDITS_PER_ACTOR;
-            const uint64_t credit = due[k].payload % ORES_NATIVE_WAKE_CREDITS_PER_ACTOR;
+            const uint64_t slot = due[k].payload / s->wake_credits_per_actor;
+            const uint64_t credit = due[k].payload % s->wake_credits_per_actor;
             if (slot >= s->actor_count || !s->actors[slot].wakes) abort();
             WakeCredit* w = &s->actors[slot].wakes[credit];
             if (w->timer != due[k].handle || w->state != WAKE_TRANSFERRED) abort();
@@ -2784,7 +2809,7 @@ int ores_native_actor_scheduler_configure_timers_with_storage(
  * for relative and phase-locked timers. */
 static int arm_timer_at_locked(OresNativeActorScheduler* s,
         OresNativeWakeTicket ticket, WakeCredit* w, uint64_t deadline) {
-    const uint64_t payload = ticket.producer.actor_slot * ORES_NATIVE_WAKE_CREDITS_PER_ACTOR
+    const uint64_t payload = ticket.producer.actor_slot * s->wake_credits_per_actor
         + ticket.slot;
     w->timer = ores_timer_wheel_arm(s->timer_wheel, deadline, payload);
     if (!w->timer) return 0;
@@ -3856,7 +3881,7 @@ int ores_native_actor_scheduler_reclaim_stopped_leaf_v1(
         }
         for (int k = 0; k < TURN_CLASSES; ++k)
             if (a->rq_in[k] || a->rq_next[k] != RQ_NIL || a->rq_prev[k] != RQ_NIL) ok = 0;
-        for (size_t k = 0; k < ORES_NATIVE_WAKE_CREDITS_PER_ACTOR; ++k) {
+        for (size_t k = 0; k < s->wake_credits_per_actor; ++k) {
             const WakeCredit* w = &a->wakes[k];
             if (w->state != WAKE_EMPTY || w->timer || w->io_watch || w->channel_queue ||
                     w->critical_slot1 || s->scalar_join.waiter == w) ok = 0;

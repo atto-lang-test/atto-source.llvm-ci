@@ -2363,6 +2363,10 @@ int run(OresSourceRootContextV1 &context) {
     context.scheduler = ores_native_vm_host_scheduler(context.vm, ORES_NATIVE_VM_MAIN);
     require(context.scheduler &&
             ores_native_actor_scheduler_configure_retained_cleanup(context.scheduler, retained_cleanup));
+    // The root and seven children may all be suspended. The claimed WAKE
+    // retains its credit until callback retirement, so a running continuation
+    // needs one extra reservation to park again without exhausting the pool.
+    require(ores_native_actor_scheduler_configure_wake_credits(context.scheduler, max_local_tasks + 2));
     require(ores_native_actor_scheduler_configure_timers(context.scheduler, 8));
     require(ores_native_actor_scheduler_configure_io(context.scheduler, 8));
     context.root = ores_native_actor_scheduler_spawn(context.scheduler, 0);

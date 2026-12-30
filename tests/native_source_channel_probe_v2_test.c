@@ -1,11 +1,14 @@
 #include "oreslang/runtime/NativeRecordRegion.h"
 #include "oreslang/runtime/NativeSourceMixedSelectV2.h"
+#include <stdio.h>
 #include <stdlib.h>
 
 #define require(condition)                                                                                             \
     do {                                                                                                               \
-        if (!(condition))                                                                                              \
+        if (!(condition)) {                                                                                            \
+            fprintf(stderr, "probe assertion line %d: %s\n", __LINE__, #condition);                                    \
             abort();                                                                                                   \
+        }                                                                                                              \
     } while (0)
 static const OresSourceValueNodeV2 integer_nodes[] = {{ORES_SOURCE_VALUE_INT, 0, 0, 0, 0, 0}};
 static const OresSourceValueLayoutV2 integer_layout = {integer_nodes, 1, NULL, 0, 0};
@@ -94,9 +97,27 @@ static int64_t child_resume(OresSourceTaskContextV1 *task, int64_t pc, int64_t *
     *out = 1;
     return ORES_SOURCE_ROOT_COMPLETED;
 }
+static int64_t gate_init(OresSourceTaskContextV1 *task, int64_t *out) {
+    (void)out;
+    int64_t gate = 0, ready = 0;
+    require(ores_source_cli_task_capture(task, 0, &gate) == ORES_SOURCE_OP_OK);
+    require(ores_source_cli_task_capture(task, 1, &ready) == ORES_SOURCE_OP_OK);
+    require(ores_source_cli_channel_write_v2(ready, 1, NULL, 1) == ORES_SOURCE_AWAIT_READY);
+    require(ores_source_cli_channel_write_result_v2() == ORES_SOURCE_OP_OK);
+    require(ores_source_cli_channel_read_v2(gate, 2) == ORES_SOURCE_AWAIT_PARKED);
+    return ORES_SOURCE_ROOT_SUSPENDED;
+}
+static int64_t gate_resume(OresSourceTaskContextV1 *task, int64_t pc, int64_t *out) {
+    require(task && pc == 2 && out);
+    int64_t value = 0;
+    require(ores_source_cli_channel_read_result_v2(NULL, &value) == ORES_SOURCE_OP_OK && value == 42);
+    *out = value;
+    return ORES_SOURCE_ROOT_COMPLETED;
+}
 static void child_retire(OresSourceTaskContextV1 *task) { require(task); }
 struct RootState {
     int64_t full, empty, ready, writer, reader;
+    int64_t gate, gate_tasks[7], ready_count, join_index;
 };
 static struct RootState *state(OresSourceRootContextV1 *root) {
     struct RootState *s = NULL;
@@ -108,6 +129,35 @@ static int64_t resume(OresSourceRootContextV1 *root, int64_t pc) {
     int64_t value = 0;
     OresSourceErrorV1 error = {0};
     int status;
+    if (pc == 7) {
+        require(ores_source_cli_channel_read_result_v2(NULL, &value) == ORES_SOURCE_OP_OK && value == 1);
+        if (++s->ready_count < 7) {
+            status = ores_source_cli_channel_read_v2(s->ready, 7);
+            if (status == ORES_SOURCE_AWAIT_PARKED)
+                return ORES_SOURCE_ROOT_SUSPENDED;
+            require(status == ORES_SOURCE_AWAIT_READY);
+            return resume(root, 7);
+        }
+        for (int i = 0; i < 7; ++i) {
+            require(ores_source_cli_channel_try_write_v2(s->gate, 42, NULL, &value) == ORES_SOURCE_OP_OK &&
+                    value == ORES_SOURCE_TRY_WRITE_ACCEPTED);
+        }
+        status = ores_source_cli_task_await(s->gate_tasks[0], 8);
+        if (status == ORES_SOURCE_AWAIT_PARKED)
+            return ORES_SOURCE_ROOT_SUSPENDED;
+        require(status == ORES_SOURCE_AWAIT_READY);
+        return resume(root, 8);
+    }
+    if (pc == 8) {
+        require(ores_source_cli_task_result_v2(NULL, &value, &error) == ORES_SOURCE_OP_OK && value == 42);
+        if (++s->join_index == 7)
+            return ORES_SOURCE_ROOT_COMPLETED;
+        status = ores_source_cli_task_await(s->gate_tasks[s->join_index], 8);
+        if (status == ORES_SOURCE_AWAIT_PARKED)
+            return ORES_SOURCE_ROOT_SUSPENDED;
+        require(status == ORES_SOURCE_AWAIT_READY);
+        return resume(root, 8);
+    }
     if (pc == 1 || pc == 2) {
         require(ores_source_cli_channel_read_result_v2(NULL, &value) == ORES_SOURCE_OP_OK);
         require(value == 0 || value == 1);
@@ -140,7 +190,18 @@ static int64_t resume(OresSourceRootContextV1 *root, int64_t pc) {
     require(ores_source_cli_channel_read_v2(s->full, 6) == ORES_SOURCE_AWAIT_READY);
     require(ores_source_cli_channel_read_checked_result_v2(NULL, &value, &error) == ORES_SOURCE_OP_ERROR &&
             error.message);
-    return ORES_SOURCE_ROOT_COMPLETED;
+    require(ores_source_cli_channel_new_v2(7, &integer_layout, &s->gate) == ORES_SOURCE_OP_OK);
+    require(ores_source_cli_channel_new_v2(7, &integer_layout, &s->ready) == ORES_SOURCE_OP_OK);
+    const int64_t gate_captures[] = {s->gate, s->ready};
+    for (int i = 0; i < 7; ++i) {
+        require(ores_source_cli_task_spawn_v2(prepare_task, gate_init, gate_resume, child_retire, gate_captures, 2, 0,
+                                              0, 3, &integer_layout, &s->gate_tasks[i]) == ORES_SOURCE_OP_OK);
+    }
+    status = ores_source_cli_channel_read_v2(s->ready, 7);
+    if (status == ORES_SOURCE_AWAIT_PARKED)
+        return ORES_SOURCE_ROOT_SUSPENDED;
+    require(status == ORES_SOURCE_AWAIT_READY);
+    return resume(root, 7);
 }
 int64_t oreslang_source_main_init(OresSourceRootContextV1 *root) {
     check_probe();

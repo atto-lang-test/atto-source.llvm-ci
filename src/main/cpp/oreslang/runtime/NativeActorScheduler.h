@@ -379,6 +379,12 @@ int ores_native_actor_scheduler_bind_supervisor(
  * closed. Wake mutation APIs fail closed for schedulers without wake support.
  * No guest/user callback runs in these functions.
  */
+/* Trusted metadata-only bootstrap, before any actor incarnation exists.
+ * Retain the default eight credits unless a bounded source host requests
+ * extra continuation slots (8..64). No guest authority to change the quota. */
+int ores_native_actor_scheduler_configure_wake_credits(
+    OresNativeActorScheduler* scheduler, size_t credits);
+
 int ores_native_actor_scheduler_reserve_wake(
     OresNativeActorScheduler* scheduler, OresNativeActorRef producer,
     OresNativeActorRef target, uint64_t continuation_slot,
