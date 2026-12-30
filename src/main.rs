@@ -1687,7 +1687,87 @@ mod incoming_scalar_ssa_tests {
 #[cfg(test)]
 mod native_readonly_tests {
     use super::*;
+    const INIT: &str = "// atto-ownership: borrow-default-v1
+define class Parcel as
+    pub let int value = 0;
+    pub constructor(int x, int y) { self.value=x*10+y; }
+end
+define class Stamp as pub let int code = 1; end
+fnc get(Parcel p): int { return p.value; }
+pub fnc main(): int {
+    let p=Parcel::new(4,1);
+    let s=Stamp::new();
+    return get(p)+s.code;
+}";
+
+    #[test]
+    fn native_parameterized_construction_keeps_factory_identity() {
+        let ir = compile_ir(INIT).unwrap();
+        assert_eq!(ir, compile_ir(&INIT.replace("Parcel::new", "new Parcel")).unwrap());
+        assert!(ir.contains("root_objects=2 root_payload_bytes=16"));
+        assert!(ir.contains("call i64 @atto_ro_mul(i64 4, i64 10)"));
+        for args in ["()", "(4)", "(true,1)", "(4,1,0)"] {
+            assert!(compile_ir(&INIT.replace("(4,1)", args)).is_err());
+        }
+    }
+
+    #[test]
+    fn native_checked_field_defaults_precede_constructor_writes() {
+        let source = INIT.replace("value = 0", "value = 98 + 1")
+            .replace("code = 1", "code = 3 * 2 - 5");
+        let ir = compile_ir(&source).unwrap();
+        assert_eq!(ir, compile_ir(&source.replace("Parcel::new", "new Parcel")
+            .replace("Stamp::new", "new Stamp")).unwrap());
+        let first = ir.find("call i64 @atto_ro_add(i64 98, i64 1)").unwrap();
+        assert!(first < ir.find("call i64 @atto_ro_mul(i64 4, i64 10)").unwrap());
+        assert!(ir.contains("call i64 @atto_ro_mul(i64 3, i64 2)"));
+        for invalid in ["x", "self.value", "get(self)", "true", "3 / 2"] {
+            assert!(compile_ir(&source.replace("98 + 1", invalid)).is_err(), "{invalid}");
+        }
+        assert!(compile_ir(&source.replace("let int value", "val int value")).is_err());
+    }
+
+    #[test]
+    fn native_factory_rechecks_source_permissions_and_arity() {
+        use atto_compiler::{ast::FieldMode, lexer, parser::Parser};
+        let mut source = Parser::new(lexer::lex(INIT).unwrap()).parse_program().unwrap();
+        let candidate = check::check_native_readonly_candidate(&source).unwrap();
+        assert!(native_readonly::emit(&source, &candidate).is_ok());
+        source.classes[0].fields[0].mode = FieldMode::Final;
+        assert!(native_readonly::emit(&source, &candidate).unwrap_err().contains("field assignment"));
+        source.classes[0].fields[0].mode = FieldMode::Constructor;
+        source.classes[0].ctor.as_mut().unwrap().params.pop();
+        assert!(native_readonly::emit(&source, &candidate).unwrap_err().contains("source constructor arity"));
+    }
+
+    #[test]
+    fn native_constructor_cannot_escape_or_repeat_writes() {
+        for body in [
+            "self.value=x; self.value=y;",
+            "self.value=get(self);",
+            "self.value=self.value+x;",
+            "stdio.println(y); self.value=x;",
+            "self.value=x/y;",
+        ] {
+            assert!(compile_ir(&INIT.replace("self.value=x*10+y;", body)).is_err(), "{body}");
+        }
+    }
     const SOURCE: &str = "// atto-ownership: borrow-default-v1\ndefine class Parcel as pub let int padding = 99; pub let int value = 21; end\nfnc get(Parcel p): int { return p.value; }\nfnc forward(Parcel p): int { return get(p); }\npub fnc main(): int { let p = new Parcel(); return forward(p) + get(p); }";
+
+    #[test]
+    fn native_virtual_new_preserves_allocation_count_and_admission() {
+        let qualified = SOURCE.replace("new Parcel()", "Parcel::new()");
+        let ir = compile_ir(&qualified).unwrap();
+        assert_eq!(ir, compile_ir(SOURCE).unwrap());
+        let two = qualified.replace("return forward(p) + get(p);",
+            "let q = Parcel::new(); return forward(p) + get(q);");
+        let pair = compile_ir(&two).unwrap();
+        assert_eq!(pair.matches("alloca ").count(), 2);
+        assert!(pair.contains("root_objects=2 root_payload_bytes=32"));
+        for invalid in ["Parcel::make()", "Parcel::new(1)", "Missing::new()"] {
+            assert!(compile_ir(&qualified.replace("Parcel::new()", invalid)).is_err());
+        }
+    }
 
     #[test]
     fn native_readonly_pointer_is_incoming_ssa_and_root_object_is_allocated_once() {
@@ -1723,7 +1803,7 @@ mod native_readonly_tests {
             SOURCE.replace("return get(p);", "return get(new Parcel());"),
             SOURCE.replace("return p.value;", "p.value = 42; return p.value;"),
             SOURCE.replace("return forward(p) + get(p);", "return forward(new Parcel());"),
-            SOURCE.replace("int padding = 99", "int padding = 98 + 1"),
+            SOURCE.replace("int padding = 99", "int padding = 198 / 2"),
         ] {
             assert!(compile_ir(&s).is_err(), "{s}");
         }

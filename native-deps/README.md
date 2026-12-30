@@ -1,11 +1,11 @@
-# Native scalar AOT preview for Linux
+# Native AOT preview for Linux
 
 The C++ compiler has an opt-in Linux entry point. Run
 `oreslang-llvmc --native-dep-v1 regular PACKAGE SYMBOL SHA256 FILE.atto`
 to emit LLVM IR. This closed profile accepts ASCII source up to 256 KiB
 and rejects extra arguments, symlinks and tenant builds. The JS reference
 accepts UTF-8, so the differential corpus uses their common ASCII subset.
-The frontend resolves one native import, two i64 literals and a single
+The frontend resolves one native import, two i64 literals or a Bytes parameter, and a single
 return call. The emitter embeds the approved package, export, image digest
 and checked operands in LLVM IR. The linked launcher rechecks the host's
 grant and replaces itself with the package manager. That manager revalidates
@@ -51,5 +51,24 @@ its workDir setting. No file path or connection handle comes from guest code.
 On Linux x86-64 set ATTO_FORGE_DRIVER to the absolute path of the Forge
 native driver to assemble and run a third independent guest. Forge reads
 the first two rows, writes a third, and both LLVM and Node verify its bytes.
-The compiler profiles accept a single scalar call per program. Durable data
+The compiler profiles accept a single scalar or byte call per program. Durable data
 survives helper exit. Connection handles do not.
+
+### Binary input on Linux
+
+```atto
+import store from "native:archive_store";
+pub fnc main(Bytes payload): int { return store.append_bytes_blocking(payload); }
+```
+
+Compile with the matching export and link against the updated launch.c.
+From a trusted private working directory run the following command.
+
+```sh
+./guest regular archive_store append_bytes_blocking "$hash" "$manager" "$manifest" "$helper" "$store" 3 < three-bytes.bin
+```
+
+The final argument is the canonical decimal byte count (0 through 16777216).
+The helper checks for exact input and EOF. The archive accepts up to 1 MiB.
+The LLVM repository's native-deps/check-persistent.sh exercises fresh readers
+and writers, including Forge when ATTO_FORGE_DRIVER is set.

@@ -98,14 +98,28 @@ public:
         const auto alias = name();
         take("from");
         take("\"native:" + std::string(pkg) + "\"");
-        for (auto word : {";","pub","fnc","main","(",")",":","int","{","return"}) take(word);
+        for (auto word : {";","pub","fnc","main","("}) take(word);
+        skip();
+        const bool bytes = rest.substr(0,1) != ")";
+        std::string parameter;
+        if (bytes) {
+            take("Bytes");
+            parameter = name();
+            if (parameter == alias) reject();
+        }
+        for (auto word : {")",":","int","{","return"}) take(word);
         if (name() != alias) reject();
         take(".");
         if (name() != symbol || symbol == "try_publish") reject();
         take("(");
-        const auto a = scalar();
-        take(",");
-        const auto b = scalar();
+        std::int64_t a = 0, b = 0;
+        if (bytes) {
+            if (name() != parameter) reject();
+        } else {
+            a = scalar();
+            take(",");
+            b = scalar();
+        }
         for (auto word : {")",";","}"}) take(word);
         skip();
         if (!rest.empty()) reject();
@@ -118,6 +132,13 @@ public:
         constant("pkg",pkg);
         constant("symbol",symbol);
         constant("digest",digest);
+        if (bytes) {
+            ir << "declare i32 @atto_native_launch_bytes(i32, ptr, ptr, ptr, ptr)\n"
+                  "define i32 @main(i32 %argc, ptr %argv) {\n"
+                  "  %status = call i32 @atto_native_launch_bytes(i32 %argc, ptr %argv, ptr @pkg, ptr @symbol, ptr @digest)\n"
+                  "  ret i32 %status\n}\n";
+            return ir.str();
+        }
         ir << "declare i32 @atto_native_launch(i32, ptr, ptr, ptr, ptr, i64, i64)\n"
               "define i32 @main(i32 %argc, ptr %argv) {\n"
               "  %status = call i32 @atto_native_launch(i32 %argc, ptr %argv, ptr @pkg, ptr @symbol, ptr @digest, i64 "

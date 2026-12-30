@@ -80,9 +80,11 @@ static int64_t panic_receiver(OresActorI64Heap* heap, uint64_t domain,
 
 static void check_early_panic(void) {
     OresSourceActorId child = oreslang_source_actor_spawn_id(initialize, panic_receiver, 1);
-    CHECK(child && oreslang_source_actor_try_send_id(child, 17));
+    CHECK(oreslang_source_actor_send_status_id(0, 17) == ORES_NATIVE_SEND_INVALID_REF);
+    CHECK(child && oreslang_source_actor_send_status_id(child, 17) == ORES_NATIVE_SEND_ACCEPTED);
     wait_bool(&panic_reported);
     /* The failing handler has not returned and STOP has not run. */
+    CHECK(oreslang_source_actor_send_status_id(child, 18) == ORES_NATIVE_SEND_UNHEALTHY);
     CHECK(!oreslang_source_actor_try_send_id(child, 18));
     CHECK(!oreslang_source_actor_test_terminal_notices());
     atomic_store(&allow_return, 1);
@@ -95,13 +97,102 @@ static void check_early_panic(void) {
     }
     CHECK(receipt.stop_requested && receipt.failed_messages == 1);
     CHECK(receipt.processed_callbacks == 1 && receipt.failure_code == ORES_SOURCE_ACTOR_FAILURE_PANIC);
+    CHECK(oreslang_source_actor_send_status_id(child, 19) == ORES_NATIVE_SEND_TERMINATED);
     oreslang_source_actor_join_done_id(child);
+    CHECK(oreslang_source_actor_send_status_id(child, 20) == ORES_NATIVE_SEND_INVALID_REF);
+    CHECK(oreslang_source_actor_test_terminal_notices() == 1);
+    CHECK(oreslang_source_actor_test_panic_notices() == 1);
+    CHECK(oreslang_source_actor_test_last_panic_code() == ORES_SOURCE_ACTOR_FAILURE_PANIC);
+}
+
+static atomic_int entered, proceed, reported, release_hook;
+static int stage;
+
+static void panic_here(void) {
+    atomic_store(&entered, 1);
+    wait_bool(&proceed);
+    oreslang_source_actor_panic();
+    oreslang_source_actor_panic(); /* repeated reports cannot double settle */
+    atomic_store(&reported, 1);
+    wait_bool(&release_hook);
+}
+
+static void bad_init(OresActorI64Heap* h, uint64_t d, uint64_t e) {
+    initialize(h, d, e);
+    panic_here();
+}
+
+static int task_body(int64_t* value) {
+    if (stage == 1 || stage == 3) panic_here();
+    *value = 97;
+    return 1; /* panic must override even a nominally successful return */
+}
+
+static int64_t task_resume(int64_t value) {
+    CHECK(stage == 2 && value == 97);
+    panic_here();
+    return 98;
+}
+
+static void check_callback_panic(int where, int stop_first) {
+    stage = where;
+    atomic_store(&entered, 0);
+    atomic_store(&proceed, 0);
+    atomic_store(&reported, 0);
+    atomic_store(&release_hook, 0);
+    static const OresSourceActorTaskStep step = {ORES_SOURCE_ACTOR_TASK_COOPERATE, 0};
+    OresSourceActorId id = where == 3
+        ? oreslang_source_actor_spawn_planned_task_id(initialize, task_body, task_resume, 1, &step, 1)
+        : where == 0
+        ? oreslang_source_actor_spawn_id(bad_init, panic_receiver, 1)
+        : oreslang_source_actor_spawn_task_id(initialize, task_body, task_resume, 1);
+    CHECK(id);
+    if (where) CHECK(oreslang_source_actor_try_send_id(id, 11));
+    wait_bool(&entered);
+    CHECK(oreslang_source_actor_try_send_id(id, 12));
+    /* Handler is parked at a test barrier. Fill DATA, then ensure a panic
+     * takes precedence over capacity and CONTROL still reaches the root. */
+    if (where == 1 && !stop_first) {
+        unsigned queued = 0;
+        OresNativeSendStatus status;
+        while ((status = oreslang_source_actor_send_status_id(id, 12)) == ORES_NATIVE_SEND_ACCEPTED)
+            CHECK(++queued < 1024);
+        CHECK(queued && status == ORES_NATIVE_SEND_MAILBOX_FULL);
+    }
+    if (stop_first) CHECK(oreslang_source_actor_try_request_stop_id(id));
+    atomic_store(&proceed, 1);
+    wait_bool(&reported);
+    CHECK(oreslang_source_actor_send_status_id(id, 13) ==
+          (stop_first || !where ? ORES_NATIVE_SEND_TERMINATED : ORES_NATIVE_SEND_UNHEALTHY));
+    CHECK(!oreslang_source_actor_try_send_id(id, 13));
+    CHECK(!oreslang_source_actor_test_terminal_notices());
+    atomic_store(&release_hook, 1);
+    if (!where) CHECK(oreslang_source_actor_wait_ready_blocking_id(id)
+                      == ORES_SOURCE_ACTOR_STARTUP_TERMINATED_BEFORE_READY);
+    OresSourceActorMessageReceipt receipt = {0};
+    for (int i = 0; i < 4000; ++i) {
+        CHECK(oreslang_source_actor_message_receipt_id(id, &receipt));
+        if (receipt.stop_requested && receipt.processed_callbacks == (uint64_t)(where != 0)) break;
+        struct timespec pause = {0, 1000000};
+        nanosleep(&pause, NULL);
+    }
+    CHECK(receipt.stop_requested && receipt.successful_messages == 0);
+    CHECK(receipt.processed_callbacks == (uint64_t)(where != 0));
+    CHECK(receipt.failed_messages == receipt.processed_callbacks);
+    CHECK(receipt.failure_code == ORES_SOURCE_ACTOR_FAILURE_PANIC);
+    CHECK(!oreslang_source_actor_try_request_stop_id(id));
+    if (stop_first) oreslang_source_actor_join_done_id(id);
+    else oreslang_source_actor_stop_id(id);
+    CHECK(!oreslang_source_actor_try_request_stop_id(id));
     CHECK(oreslang_source_actor_test_terminal_notices() == 1);
     CHECK(oreslang_source_actor_test_panic_notices() == 1);
     CHECK(oreslang_source_actor_test_last_panic_code() == ORES_SOURCE_ACTOR_FAILURE_PANIC);
 }
 
 int main(void) {
+    for (int where = 0; where < 4; ++where)
+        for (int stop_first = 0; stop_first <= 1; ++stop_first)
+            check_callback_panic(where, stop_first);
     check_early_panic();
     atomic_init(&a_first, 0);
     atomic_init(&a_failed, 0);

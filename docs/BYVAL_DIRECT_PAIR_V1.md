@@ -1,9 +1,17 @@
 # Direct and automatic Pair arguments on SysV AMD64
 
-The experimental LLVM profile accepts a single declared struct with two
-`u64` fields and read-only, synchronous functions. It targets
-`x86_64-unknown-linux-gnu` only. Ordinary compilation is unchanged by this
-optimization.
+The experimental LLVM profile accepts a root struct with two `u64` leaves and read-only, synchronous functions. It targets
+`x86_64-unknown-linux-gnu` only. The ordinary compiler recognizes a struct-led module with at least
+one explicit `byval` formal. On glibc Linux x86-64 use
+`oreslang-llvmc tests/direct_pair_conditional.atto`. Cross-compilation
+requires `--target=x86_64-unknown-linux-gnu`. Use `--check` alone for
+source validation without output. These functions retain the
+`atto_pair_` export prefix. Additional compiler profiles are rejected.
+
+The original experimental entry point remains available for comparisons
+and modules containing only automatic read loans. Other ordinary modules
+retain their existing compilation path. Mutable loans, private mutation,
+and arbitrary mixed modules are outside this closed v1 profile.
 
 Within this profile, `Point p` and `borrow! Point p` request read loans.
 The compiler can carry both field values directly because the complete
@@ -54,9 +62,23 @@ In the [conditional example](../tests/direct_pair_conditional.atto),
   final pair. A two-pair entry point may be called by the C peer.
   The profile excludes general expressions, field mutation, ownership
   transfer, escaping references, methods and separate Atto modules.
-- The native test compares complete IR across 26 generated or checked-in
+- The native test compares complete IR across 27 generated or checked-in
   modules with two alternative loan spellings each. It validates ABI
   behavior across register and stack forwarding against an independent C caller at O0 and O2. Identical IR
   establishes equivalence within this profile. Two more comparisons
   cover a struct named `rebind`. For this type, `rebind p` declares a
   fixed binding and `rebind rebind p` permits local reassignment.
+
+## Nested pairs and sums
+
+[The sum example](../tests/direct_pair_sum.atto) combines ordinary and
+direct read loans. Define helper structs before use, with the root last.
+The profile accepts up to 16 distinct nonempty structs, four nesting
+edges and two leaves per layout. Only the final root is a parameter type.
+Each leaf is an aligned u64 at offset 0 or 8. A projection must reach a
+leaf. Forward and recursive layout references are rejected.
+
+A return can add two field projections, leading scalar inputs or calls
+to earlier read functions. Each operand runs once in source order.
+An unsigned overflow traps in this profile. The native peer exercises
+the exact maximum and an overflowing sum at O0 and O2.

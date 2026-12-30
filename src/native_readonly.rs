@@ -1,9 +1,10 @@
 //! Closed native readonly object profile. The candidate frontend is not
 //! sufficient authority: every typed function and initializer is checked
 //! below before any artifact is returned. No heap, raw-pointer syntax, FFI,
-//! actors, constructor effects, escaping objects, or recursive calls.
+//! actors, escaping objects, or recursive calls. Constructors can only write
+//! their own integer fields from integer parameters and checked arithmetic.
 use std::fmt::Write;
-use atto_compiler::ast::{Program, Type, BinOp};
+use atto_compiler::ast::{Program, Type, BinOp, FieldMode};
 use atto_compiler::check::{TProgram, TFunc, TExpr, TStmt, TE};
 
 fn deny(why: &str) -> String { format!("E_NATIVE_READONLY: {why}") }
@@ -13,7 +14,9 @@ pub fn admit_source(p: &Program) -> Result<(), String> {
         || !p.actors.is_empty() || p.actor_interface.is_some() || !p.enums.is_empty()
         || p.funcs.iter().any(|f| f.is_generator || f.ret != Type::Int
             || f.params.iter().any(|a| a.mutable || a.omittable))
-        || p.classes.iter().any(|c| c.ctor.is_some() || !c.methods.is_empty()
+        || p.classes.iter().any(|c| c.ctor.as_ref().is_some_and(|k| k.params.len() > 8
+            || k.params.iter().any(|p| p.ty != Type::Int || p.mutable || p.exclusive || p.omittable))
+            || !c.methods.is_empty()
             || c.fields.is_empty() || c.fields.len() > 32
             || c.fields.iter().any(|f| f.ty != Type::Int)) {
         return Err(deny("only closed integer-field classes and synchronous int functions"));
@@ -101,45 +104,133 @@ impl Emit<'_> {
     }
 }
 
-// Verify compiler-generated constructor shape and read its checked literal
+// Verify compiler-generated constructor shape and read its checked integer
 // initialization values. Never execute the Wasm bump-heap factory as a
 // native pointer producer.
-fn factory(f: &TFunc, class: usize, width: usize) -> Result<Vec<i64>, String> {
+fn factory(f: &TFunc, class: usize, width: usize, ctor: Option<(usize, &TFunc)>) -> Result<Vec<Init>, String> {
     let ty = Type::Class(class as u32);
-    if !f.params.is_empty() || f.ret != ty || f.locals != [ty]
-        || f.body.len() != width+2 { return Err(deny("factory signature")); }
-    if !matches!(&f.body[0], TStmt::Set(0, TE { e: TExpr::Alloc(n), ty: t })
-        if *t == ty && *n as usize == width*8) { return Err(deny("factory allocation")); }
+    let receiver = f.params.len() as u32;
+    if (ctor.is_none() && receiver != 0) || f.params.iter().any(|t| *t != Type::Int) || f.ret != ty || f.locals != [ty]
+        || f.body.len() != width+2+usize::from(ctor.is_some()) { return Err(deny("factory signature")); }
+    if !matches!(&f.body[0], TStmt::Set(slot, TE { e: TExpr::Alloc(n), ty: t })
+        if *slot == receiver && *t == ty && *n as usize == width*8) { return Err(deny("factory allocation")); }
     let mut values = Vec::new();
     for (index, stmt) in f.body[1..=width].iter().enumerate() {
         let TStmt::FieldSet { obj, offset, ty: field_ty, value } = stmt else {
             return Err(deny("factory initialization"));
         };
-        if obj.ty != ty || !matches!(&obj.e, TExpr::Local(0))
+        if obj.ty != ty || !matches!(&obj.e, TExpr::Local(slot) if *slot == receiver)
             || *offset as usize != index*8 || *field_ty != Type::Int || value.ty != Type::Int {
             return Err(deny("factory layout"));
         }
-        let TExpr::I64(n) = &value.e else { return Err(deny("literal integer initialization required")); };
-        values.push(*n);
+        // Declaration initializers have no access to constructor parameters or self.
+        values.push(Init::check(value, 0, 0)?);
     }
-    if !matches!(f.body.last(), Some(TStmt::Return(Some(TE { e: TExpr::Local(0), ty: t }))) if *t == ty) {
+    if !matches!(f.body.last(), Some(TStmt::Return(Some(TE { e: TExpr::Local(slot), ty: t }))) if *slot == receiver && *t == ty) {
         return Err(deny("factory result"));
     }
+    if let Some((index, body)) = ctor {
+        let TStmt::Expr(TE { e: TExpr::Call(target, args), ty: Type::Void }) = &f.body[width+1]
+            else { return Err(deny("missing constructor call")); };
+        if *target as usize != index || body.ret != Type::Void || !body.locals.is_empty()
+            || body.params.first() != Some(&ty) || body.params[1..] != f.params
+            || args.len() != body.params.len() {
+            return Err(deny("constructor ABI"));
+        }
+        for (i, arg) in args.iter().enumerate() {
+            let expected = if i == 0 { receiver } else { (i-1) as u32 };
+            if arg.ty != body.params[i] || !matches!(arg.e, TExpr::Local(slot) if slot == expected) {
+                return Err(deny("constructor argument provenance"));
+            }
+        }
+    }
     Ok(values)
+}
+
+
+// Validate all constructor bodies, including unreachable ones. The plan holds
+// no receiver reference and cannot publish self or call another function.
+enum Init {
+    Literal(i64),
+    Argument(usize),
+    Checked(&'static str, Box<Init>, Box<Init>),
+}
+
+impl Init {
+    fn check(value: &TE, arity: usize, depth: usize) -> Result<Self, String> {
+        if depth > 32 || value.ty != Type::Int { return Err(deny("constructor expression")); }
+        match &value.e {
+            TExpr::I64(n) => Ok(Self::Literal(*n)),
+            TExpr::Local(i) if *i > 0 && (*i as usize) <= arity => Ok(Self::Argument(*i as usize - 1)),
+            TExpr::Bin(op, a, b) => {
+                let helper = match op {
+                    BinOp::Add => "add", BinOp::Sub => "sub", BinOp::Mul => "mul",
+                    _ => return Err(deny("unsupported constructor arithmetic")),
+                };
+                Ok(Self::Checked(helper, Box::new(Self::check(a, arity, depth+1)?),
+                    Box::new(Self::check(b, arity, depth+1)?)))
+            }
+            _ => Err(deny("constructor requires integer literals or parameters")),
+        }
+    }
+
+    fn emit(&self, e: &mut Emit<'_>, args: &[String]) -> String {
+        match self {
+            Self::Literal(n) => n.to_string(),
+            Self::Argument(i) => args[*i].clone(),
+            Self::Checked(helper, a, b) => {
+                let left = a.emit(e, args);
+                let right = b.emit(e, args);
+                e.temp(format!("call i64 @atto_ro_{helper}(i64 {left}, i64 {right})"))
+            }
+        }
+    }
+}
+
+struct Plan {
+    factory: usize,
+    arity: usize,
+    initial: Vec<Init>,
+    writes: Vec<(u32, Init)>,
 }
 
 pub fn emit(source: &Program, p: &TProgram) -> Result<String, String> {
     admit_source(source)?;
     if !p.actors.is_empty() || !p.globals.is_empty() || !p.generators.is_empty()
         || !p.imports.is_empty() || p.strings || p.guest_eh || !p.data.is_empty()
-        || !p.heap || p.funcs.len() != source.funcs.len()+source.classes.len() {
+        || !p.heap || p.funcs.len() != source.funcs.len()+source.classes.len()
+            + source.classes.iter().filter(|c| c.ctor.is_some()).count() {
         return Err(deny("unexpected runtime capability"));
     }
     let count = source.funcs.len();
     let widths: Vec<_> = source.classes.iter().map(|c| c.fields.len()).collect();
     let mut initializers = Vec::new();
-    for (class, width) in widths.iter().enumerate() {
-        initializers.push(factory(&p.funcs[count+class], class, *width)?);
+    let mut cursor = count;
+    for (class, &width) in widths.iter().enumerate() {
+        let decl = &source.classes[class];
+        let f = &p.funcs[cursor];
+        let ctor = decl.ctor.as_ref().map(|_| (cursor+1, &p.funcs[cursor+1]));
+        if f.params.len() != decl.ctor.as_ref().map_or(0, |k| k.params.len()) {
+            return Err(deny("source constructor arity"));
+        }
+        let initial = factory(f, class, width, ctor)?;
+        let mut writes = Vec::new();
+        if let Some((_, body)) = ctor {
+            if body.body.len() > width { return Err(deny("constructor write budget")); }
+            for stmt in &body.body {
+                let TStmt::FieldSet { obj, offset, ty: Type::Int, value } = stmt
+                    else { return Err(deny("constructor requires straight-line field assignments")); };
+                if obj.ty != Type::Class(class as u32) || !matches!(obj.e, TExpr::Local(0))
+                    || offset % 8 != 0 || *offset as usize >= width * 8
+                    || decl.fields[*offset as usize / 8].mode != FieldMode::Constructor
+                    || writes.iter().any(|(prior, _)| prior == offset) {
+                    return Err(deny("invalid or repeated constructor field assignment"));
+                }
+                writes.push((*offset, Init::check(value, f.params.len(), 0)?));
+            }
+        }
+        initializers.push(Plan { factory: cursor, arity: f.params.len(), initial, writes });
+        cursor += 1 + usize::from(ctor.is_some());
     }
     let main = p.main as usize;
     if main >= count { return Err(deny("main index")); }
@@ -192,18 +283,31 @@ pub fn emit(source: &Program, p: &TProgram) -> Result<String, String> {
             let class = *class as usize;
             if f.locals.get(slot) != Some(&Type::Class(class as u32))
                 || e.values.get(slot).and_then(|v| v.as_ref()).is_some()
-                || *target as usize != count+class || !args.is_empty() {
+            {
                 return Err(deny("root binding provenance"));
             }
-            let values = initializers.get(class).ok_or_else(|| deny("class layout"))?;
+            let plan = initializers.get(class).ok_or_else(|| deny("class layout"))?;
+            if *target as usize != plan.factory || args.len() != plan.arity {
+                return Err(deny("constructor identity"));
+            }
+            // Evaluate every input once in source order, even unused arguments.
+            let inputs = args.iter().map(|arg| e.expr(arg, 0)).collect::<Result<Vec<_>, _>>()?;
+            let values = &plan.initial;
             root_objects = root_objects.checked_add(1).ok_or_else(|| deny("object count overflow"))?;
             let payload = values.len().checked_mul(8).ok_or_else(|| deny("object payload overflow"))?;
             root_payload_bytes = root_payload_bytes.checked_add(payload).ok_or_else(|| deny("root payload overflow"))?;
             let ptr = e.temp(format!("alloca [{} x i64], align 8", values.len()));
-            for (offset, value) in values.iter().enumerate() {
+            for (offset, expr) in values.iter().enumerate() {
+                let value = expr.emit(&mut e, &[]);
                 let field = e.temp(format!("getelementptr i8, ptr {ptr}, i64 {}", offset*8));
                 writeln!(e.out, "  store i64 {value}, ptr {field}, align 8").unwrap();
             }
+            for (offset, expr) in &plan.writes {
+                let value = expr.emit(&mut e, &inputs);
+                let field = e.temp(format!("getelementptr i8, ptr {ptr}, i64 {offset}"));
+                writeln!(e.out, "  store i64 {value}, ptr {field}, align 8").unwrap();
+            }
+            // No caller can name the root until all checked writes succeed.
             e.values[slot] = Some(ptr);
         }
         let TStmt::Return(Some(value)) = last else { return Err(deny("scalar return required")); };

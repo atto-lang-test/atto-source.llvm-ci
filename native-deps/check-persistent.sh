@@ -45,21 +45,22 @@ compile_guest() {
 }
 guest() (
     cd "$tmp/db"
-    exec "$tmp/main" "$1" archive_store "$2" "$3" "$manager" "$manifest" "$helper" "$tmp/store"
+    exec "$tmp/main" "$1" archive_store "$2" "$3" "$manager" "$manifest" "$helper" "$tmp/store" ${4+"$4"}
 )
 node_guest() (
     cd "$tmp/db"
-    exec node --input-type=module - "$here/read-source.mjs" "$frontend" "$manager" "$helper" "$tmp/store" "$manifest" "$hash" "$1" <<'JS'
+    exec node --input-type=module - "$here/read-source.mjs" "$frontend" "$manager" "$helper" "$tmp/store" "$manifest" "$hash" "$1" "${2:-}" <<'JS'
 import {dirname,join} from 'node:path';
 import {pathToFileURL} from 'node:url';
-const [reader,frontend,manager,helper,store,manifest,digest,symbol] = process.argv.slice(2);
+import {readFileSync} from 'node:fs';
+const [reader,frontend,manager,helper,store,manifest,digest,symbol,input] = process.argv.slice(2);
 const {compileNativeNodeMain} = await import(new URL('./native-host.node.mjs',pathToFileURL(frontend)));
 const {readSource} = await import(pathToFileURL(reader));
 const guest = compileNativeNodeMain(readSource(join(dirname(manifest),'main.atto')),{
-  mode:'project',profile:'regular',package:'archive_store',symbol,signature:'i64,i64->i64',
+  mode:'project',profile:'regular',package:'archive_store',symbol,signature:input?'bytes->i64':'i64,i64->i64',
   manager,helper,store,manifest,digest,workDir:process.cwd()
 });
-console.log(String(await guest.main()));
+console.log(String(await (input ? guest.main(readFileSync(input)) : guest.main())));
 JS
 )
 reject() {
@@ -128,3 +129,51 @@ if test -n "${ATTO_FORGE_DRIVER:-}"; then
     test "$(node_guest verify_blocking)" = 16385
     echo 'Forge verified LLVM and Node rows. LLVM and Node verified the Forge row.'
 fi
+
+# Independent random bytes, including NUL and invalid UTF-8. Reopen for each read.
+bytes_source() {
+    printf 'import store from "native:archive_store";\npub fnc main(Bytes payload): int { return store.%s(payload); }\n' "$1" > "$source"
+}
+llvm_bytes() {
+    "$driver" --native-dep-v1 regular archive_store "$1" "$hash" "$source" > "$tmp/main.ll"
+    "${LLC:-llc}" -filetype=obj -relocation-model=pic -o "$tmp/main.o" "$tmp/main.ll"
+    "${CC:-cc}" -std=c17 -Wall -Wextra -Werror "$here/launch.c" "$tmp/main.o" -o "$tmp/main"
+}
+append=append_bytes_blocking
+verify=verify_bytes_blocking
+for writer in llvm node forge; do
+    if test "$writer" = forge && test -z "${ATTO_FORGE_DRIVER:-}"; then continue; fi
+    bytes_source "$append"
+    { printf '\000\377\200'; head -c 131072 /dev/urandom; } > "$tmp/data"
+    case "$writer" in
+        llvm)
+            llvm_bytes "$append"
+            reject 1 guest tenant "$append" "$hash" 131075 < "$tmp/data"
+            reject 64 guest regular "$append" "$hash" 131076 < "$tmp/data"
+            reject 64 guest regular "$append" "$hash" 131074 < "$tmp/data"
+            row=$(guest regular "$append" "$hash" 131075 < "$tmp/data") ;;
+        node) row=$(node_guest "$append" "$tmp/data") ;;
+        forge)
+            forge_build "$append"
+            row=$(guest regular "$append" "$hash" 131075 < "$tmp/data") ;;
+    esac
+    python3 - "$row" "$tmp" <<'PY'
+from pathlib import Path
+import sys
+root = Path(sys.argv[2])
+frame = bytearray(int(sys.argv[1]).to_bytes(8, 'little') + (root/'data').read_bytes())
+(root/'good').write_bytes(frame)
+frame[-1] ^= 1
+(root/'bad').write_bytes(frame)
+PY
+    bytes_source "$verify"
+    llvm_bytes "$verify"
+    test "$(guest regular "$verify" "$hash" 131083 < "$tmp/good")" = 131075
+    reject 6 guest regular "$verify" "$hash" 131083 < "$tmp/bad"
+    test "$(node_guest "$verify" "$tmp/good")" = 131075
+    if test -n "${ATTO_FORGE_DRIVER:-}"; then
+        forge_build "$verify"
+        test "$(guest regular "$verify" "$hash" 131083 < "$tmp/good")" = 131075
+    fi
+    echo "Verified all 131075 bytes from $writer after reopen. Rejected one flipped bit."
+done
