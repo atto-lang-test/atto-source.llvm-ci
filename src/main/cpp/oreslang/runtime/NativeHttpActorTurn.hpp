@@ -20,10 +20,19 @@ struct NativeHttpTextResponse {
     bool end_actor_after_response = false;
 };
 
+struct NativeHttpRequestMetadata {
+    std::vector<std::string> path;
+    NativeHttpResponseHeaders headers, params, query;
+    std::string operation_id, request_id, server_timing;
+    std::int64_t pipeline_id = 0, contract_id = 0;
+    std::uint64_t admitted_ns = 0, accept_ready_ns = 0, http_queued_ns = 0, move_to_claim_ns = 0;
+};
+
 struct NativeHttpRequestView {
     std::string_view method;
     std::string_view target;
     std::string_view body;
+    const NativeHttpRequestMetadata* metadata = nullptr;
 };
 
 enum class NativeHttpActorResult { rejected, invalid_body_text, completed, suspended };

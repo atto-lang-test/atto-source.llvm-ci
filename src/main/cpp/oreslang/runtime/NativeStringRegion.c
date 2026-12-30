@@ -233,6 +233,13 @@ int32_t ores_string_region_is_healthy(void) {
     return region.active && !atomic_load(&region.failed);
 }
 
+int64_t ores_string_region_copy(const char* data, size_t size) {
+    if ((!data && size) || size > BYTE_LIMIT) { atomic_store(&region.failed, 1); return 0; }
+    char* copy = malloc(size ? size : 1);
+    if (!copy) { atomic_store(&region.failed, 1); return 0; }
+    if (size) memcpy(copy, data, size);
+    return publish((String){copy, size, copy});
+}
 int64_t ores_string_literal(const char *data, int64_t size) {
     if (size < 0 || (size && !data)) { atomic_store(&region.failed, 1); return 0; }
     return publish((String){data, (size_t)size, NULL});
