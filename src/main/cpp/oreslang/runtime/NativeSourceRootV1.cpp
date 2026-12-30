@@ -1884,6 +1884,10 @@ void task_finish(OresSourceTaskContextV1 &task, bool success, int64_t result) {
         task.retire(&task);
     {
         std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+        // The pending graph receipt owns a waiter into this graph table.
+        // Revoke it before retiring the graph, including STOP/SIGTERM races
+        // where all stages finish before the cancelled task gets its turn.
+        abandon_task_pending_locked(context, task);
         require(pipe_children_done(context, task.id));
         for (auto graph = context.pipe_graphs.begin(); graph != context.pipe_graphs.end();) {
             if (graph->second.owner_task == task.id) {
@@ -1972,6 +1976,7 @@ void task_finish(OresSourceTaskContextV1 &task, bool success, int64_t result) {
     }
     publish_waiter(context, task.waiter);
     notify_local_waits(context);
+    context.finished.notify_all();
 }
 void task_turn(OresSourceTaskContextV1 &task, bool resume, bool cancelled) {
     require(!active && !active_actor && !active_task);
@@ -2366,6 +2371,36 @@ int run(OresSourceRootContextV1 &context) {
         }
     }
     lock.unlock();
+    // A root guest can retire before cancelled descendants finish their
+    // physical cleanup. Scheduler drain only covers runnable work, not
+    // transferred wake/timer credits. Keep the VM alive through every
+    // authenticated child terminal receipt, including a parked scope join.
+    for (;;) {
+        bool settled = true;
+        {
+            std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+            for (const auto &[id, task] : context.tasks) {
+                (void)id;
+                if (!task->completed) {
+                    settled = false;
+                    break;
+                }
+            }
+            if (settled) {
+                for (const auto &[id, actor] : context.actors) {
+                    (void)id;
+                    if (!ores_native_actor_scheduler_poll_done(context.scheduler, actor.ref)) {
+                        settled = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (settled)
+            break;
+        std::unique_lock<std::mutex> retirement_lock(context.finish_mutex);
+        context.finished.wait_for(retirement_lock, std::chrono::milliseconds(10));
+    }
     require(ores_native_actor_scheduler_drain(context.scheduler));
     require(ores_native_actor_scheduler_pending_io_watches(context.scheduler) == 0);
     require(ores_native_actor_scheduler_pending_timers(context.scheduler) == 0);
