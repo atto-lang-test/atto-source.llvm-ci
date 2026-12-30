@@ -62,6 +62,24 @@ OresNativeIntArrayStatus oreslang_int_array_try_add_owned(
     OresNativeIntArrayRegion* region, OresNativeIntArrayHandle parent,
     int64_t element, uint64_t child_count,
     OresNativeIntArrayHandle* const child_places[]);
+/* Variant used when a method builds an element's children in its local
+ * region and appends into a borrowed caller-owned array. Failed append
+ * restores the complete source ownership forest before returning status.
+ */
+OresNativeIntArrayStatus oreslang_int_array_try_add_owned_from_region(
+    OresNativeIntArrayRegion* source_region,
+    OresNativeIntArrayRegion* destination_region,
+    OresNativeIntArrayHandle parent, int64_t element,
+    uint64_t child_count, OresNativeIntArrayHandle* const child_places[]);
+/* Move the last typed element out of its owner. On Some (1), all its
+ * direct array children become independent owners, published in original
+ * constructor-leaf order into initially zero child slots. Empty (0) leaves
+ * every output unchanged. Exact child count and unique output places must
+ * be proven by the compiler; mismatches are fatal, not absence.
+ */
+int oreslang_int_array_try_pop_owned(OresNativeIntArrayRegion* region,
+    OresNativeIntArrayHandle parent, uint64_t expected_children,
+    int64_t* element_out, OresNativeIntArrayHandle children_out[]);
 OresNativeIntArrayStatus oreslang_int_array_try_add(
     OresNativeIntArrayRegion* region, OresNativeIntArrayHandle handle, int64_t value);
 
