@@ -673,6 +673,7 @@ impl Checker<'_> {
             temporary_loans: HashSet::new(),
             temporary_field_loans: HashSet::new(),
             temporary_exclusive: HashSet::new(),
+            suspension_count: 0,
         };
         let (mut instructions, returned) = inner.statements(&mut task_scope, body)?;
         if !returned {

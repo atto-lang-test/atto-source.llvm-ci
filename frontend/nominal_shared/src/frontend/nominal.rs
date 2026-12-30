@@ -3271,6 +3271,7 @@ struct Binding {
     task_result_consumed: bool,
     flavor: BindingFlavor,
     loan_root: Option<usize>,
+    loan_expired: bool,
 }
 type Scope = HashMap<String, Binding>;
 struct Checker<'a> {
@@ -3309,6 +3310,7 @@ struct Checker<'a> {
     temporary_loans: HashSet<usize>,
     temporary_field_loans: HashSet<(usize, usize)>,
     temporary_exclusive: HashSet<usize>,
+    suspension_count: usize,
 }
 impl Checker<'_> {
     fn can_suspend(&self) -> bool {
@@ -3394,6 +3396,28 @@ impl Checker<'_> {
         }
         self.expect_value(value, formal.ty, formal.loan == Loan::Take)
     }
+    fn call_arguments(
+        &mut self,
+        scope: &mut Scope,
+        args: &[Expr],
+        formals: &[Formal],
+        mut prior_loan: bool,
+    ) -> Result<Vec<Value>, String> {
+        let mut values = Vec::with_capacity(args.len());
+        for (arg, formal) in args.iter().zip(formals) {
+            let before = self.suspension_count;
+            let value = self.call_argument(scope, arg, formal)?;
+            if prior_loan && before != self.suspension_count {
+                return Err(error(
+                    "E_BORROW_ACROSS_SUSPENSION: earlier call argument loan crosses a later argument suspension",
+                ));
+            }
+            prior_loan |=
+                formal.ty.owner() && matches!(formal.loan, Loan::Borrow | Loan::BorrowMut);
+            values.push(value);
+        }
+        Ok(values)
+    }
     fn bind(
         &mut self,
         scope: &mut Scope,
@@ -3434,6 +3458,7 @@ impl Checker<'_> {
                 task_result_consumed: false,
                 flavor,
                 loan_root,
+                loan_expired: false,
             },
         );
         Ok(index)
@@ -3442,10 +3467,43 @@ impl Checker<'_> {
         let binding = scope
             .get(name)
             .ok_or_else(|| error(format!("unbound name {name}")))?;
+        if binding.loan_expired {
+            return Err(error(format!(
+                "E_BORROW_ACROSS_SUSPENSION: local loan {name} is used after a potential suspension"
+            )));
+        }
         if binding.moved {
             return Err(error(format!("use after move: {name}")));
         }
         Ok(binding)
+    }
+    // A lexical alias has no independent continuation lifetime proof. End
+    // its loan at the park boundary. A later use fails, while a last use
+    // before the boundary does not prevent subsequent owner operations.
+    fn expire_local_loans(&mut self, scope: &mut Scope) {
+        self.suspension_count += 1;
+        for (name, binding) in scope {
+            // The generated for-of cursor is an internal, pinned traversal
+            // of its owner. Its loan still prevents mutation or transfer.
+            if binding.loan_root.is_some() && !name.starts_with("$array") {
+                binding.loan_expired = true;
+                binding.loan_root = None;
+            }
+        }
+    }
+    fn merge_loan_expiration(binding: &mut Binding, other: &Binding) {
+        if other.loan_expired {
+            binding.loan_expired = true;
+            binding.loan_root = None;
+        }
+    }
+    fn check_loop_loan(original: &Binding, after: &Binding) -> Result<(), String> {
+        if !original.loan_expired && after.loan_expired {
+            return Err(error(
+                "E_BORROW_ACROSS_SUSPENSION: loop-carried local loan requires a fresh loan each iteration",
+            ));
+        }
+        Ok(())
     }
     fn consume(&mut self, scope: &mut Scope, name: &str) -> Result<TypedValue, String> {
         let binding = Self::local(scope, name)?.clone();
@@ -3808,6 +3866,18 @@ impl Checker<'_> {
     }
 
     fn expression(&mut self, scope: &mut Scope, expr: &Expr) -> Result<TypedValue, String> {
+        self.expression_context(scope, expr, false)
+    }
+
+    // Only the syntactically direct operand of await may retain a shared
+    // loan during a suspending helper call. Recursive expression evaluation
+    // deliberately does not inherit this permission.
+    fn expression_context(
+        &mut self,
+        scope: &mut Scope,
+        expr: &Expr,
+        immediately_awaited: bool,
+    ) -> Result<TypedValue, String> {
         let result = match expr {
             Expr::Int(n) => TypedValue::plain(Ty::Int, Value::Int(*n)),
             Expr::Bool(n) => TypedValue::plain(Ty::Bool, Value::Int(i64::from(*n))),
@@ -4086,10 +4156,7 @@ impl Checker<'_> {
                     if arguments.len() != signature.params.len() {
                         return Err(error("explicit constructor arity"));
                     }
-                    let mut values = Vec::new();
-                    for (arg, formal) in arguments.iter().zip(&signature.params) {
-                        values.push(self.call_argument(scope, arg, formal)?);
-                    }
+                    let values = self.call_arguments(scope, arguments, &signature.params, false)?;
                     return Ok(TypedValue::owned(ty, Value::Call(constructor, values)));
                 }
                 let fields = self.declarations.classes[class].fields.clone();
@@ -4415,7 +4482,7 @@ impl Checker<'_> {
                 {
                     return self.expression_expected(scope, expr, None);
                 }
-                self.call(scope, callee, args)?
+                self.call(scope, callee, args, immediately_awaited)?
             }
         };
         if result.ty == Ty::Text {
@@ -4561,6 +4628,9 @@ impl Checker<'_> {
         self.member_effects = previous_effects;
         self.member_suspends = previous_suspend;
         self.actor_member_stack.pop();
+        if member.suspends {
+            self.expire_local_loans(scope);
+        }
         lowered
     }
 
@@ -4569,6 +4639,7 @@ impl Checker<'_> {
         scope: &mut Scope,
         callee: &Expr,
         args: &[Expr],
+        immediately_awaited: bool,
     ) -> Result<TypedValue, String> {
         let unit = self.signature.unit;
         if matches!(callee,Expr::Name(name) if name=="emit") {
@@ -4797,10 +4868,7 @@ impl Checker<'_> {
                         if contract.receiver_mut {
                             receiver = self.acquire_write(scope, receiver, &previous_reads)?;
                         }
-                        let mut arguments = Vec::new();
-                        for (arg, formal) in args.iter().zip(&contract.params) {
-                            arguments.push(self.call_argument(scope, arg, formal)?);
-                        }
+                        let arguments = self.call_arguments(scope, args, &contract.params, true)?;
                         let mut targets = self
                             .declarations
                             .implements
@@ -5109,15 +5177,30 @@ impl Checker<'_> {
                 ));
             }
         }
+        if signature.suspends
+            && !immediately_awaited
+            && signature
+                .params
+                .iter()
+                .any(|formal| formal.loan == Loan::Borrow && formal.ty.owner())
+        {
+            return Err(error(
+                "E_BORROW_SUSP_CALL_REQUIRES_IMMEDIATE_AWAIT: suspending call with borrowed arguments must be directly awaited",
+            ));
+        }
         if signature.routine && !self.signature.routine {
             return Err(error("fnc cannot call blocking routine"));
         }
         if actuals.len() + args.len() != signature.params.len() {
             return Err(error("call arity mismatch"));
         }
-        for (arg, formal) in args.iter().zip(&signature.params[actuals.len()..]) {
-            actuals.push(self.call_argument(scope, arg, formal)?);
-        }
+        let prior_loan = !actuals.is_empty();
+        actuals.extend(self.call_arguments(
+            scope,
+            args,
+            &signature.params[actuals.len()..],
+            prior_loan,
+        )?);
         let ty = signature.result;
         if signature.suspends {
             if !self.can_suspend() {
@@ -5147,6 +5230,7 @@ impl Checker<'_> {
                     .moved_fields
                     .extend(other.moved_fields.iter().copied());
                 binding.task_result_consumed |= other.task_result_consumed;
+                Self::merge_loan_expiration(binding, other);
             }
         }
     }
@@ -5487,6 +5571,8 @@ impl Checker<'_> {
                     // The loop can repeat. No loop condition/body/step may
                     // consume an owner that survives from a previous iteration.
                     for (name, original) in before {
+                        Self::check_loop_loan(&original, &loop_scope[&name])?;
+                        Self::check_loop_loan(&original, &body_scope[&name])?;
                         if original.ty.owner()
                             && (loop_scope[&name].moved != original.moved
                                 || body_scope[&name].moved != original.moved
@@ -5542,6 +5628,7 @@ impl Checker<'_> {
                     )?;
                     let (body, _) = self.statements(&mut loop_scope, body)?;
                     for (name, original) in scope.iter() {
+                        Self::check_loop_loan(original, &loop_scope[name])?;
                         if original.ty.owner() && loop_scope[name].moved != original.moved {
                             return Err(error("for-of consumes a loop-carried owner"));
                         }
@@ -5563,6 +5650,7 @@ impl Checker<'_> {
                     let (body, _) = self.statements(&mut inner, body)?;
                     self.loop_depth -= 1;
                     for (name, original) in scope.iter() {
+                        Self::check_loop_loan(original, &inner[name])?;
                         if original.ty.owner()
                             && (inner[name].moved != original.moved
                                 || inner[name].moved_fields != original.moved_fields)
@@ -5614,6 +5702,11 @@ impl Checker<'_> {
                     let mut normal = scope.clone();
                     let mut on_failure = scope.clone();
                     let (body, body_returns) = self.statements(&mut normal, body)?;
+                    // A caught error can arise after a suspension in the try
+                    // body. Its expired aliases cannot revive in the catch.
+                    for (name, binding) in &mut on_failure {
+                        Self::merge_loan_expiration(binding, &normal[name]);
+                    }
                     let failure_slot = self.bind(
                         &mut on_failure,
                         failure.clone(),
@@ -5626,9 +5719,11 @@ impl Checker<'_> {
                     for (name, binding) in scope.iter_mut() {
                         if !body_returns {
                             binding.moved |= normal[name].moved;
+                            Self::merge_loan_expiration(binding, &normal[name]);
                         }
                         if !catch_returns {
                             binding.moved |= on_failure[name].moved;
+                            Self::merge_loan_expiration(binding, &on_failure[name]);
                         }
                     }
                     returned = body_returns && catch_returns;
@@ -5641,6 +5736,7 @@ impl Checker<'_> {
                     {
                         return Err(error("rt cooperate requires a suspendable actor frame"));
                     }
+                    self.expire_local_loans(scope);
                     self.uses_http = true;
                     result.push(Instruction::Eval(Value::Await(
                         Ty::Void,
@@ -5711,6 +5807,7 @@ impl Checker<'_> {
                                 .moved_fields
                                 .extend(yes_scope[name].moved_fields.iter().copied());
                             binding.task_result_consumed |= yes_scope[name].task_result_consumed;
+                            Self::merge_loan_expiration(binding, &yes_scope[name]);
                         }
                         if !no_returns {
                             binding.moved |= no_scope[name].moved;
@@ -5718,6 +5815,7 @@ impl Checker<'_> {
                                 .moved_fields
                                 .extend(no_scope[name].moved_fields.iter().copied());
                             binding.task_result_consumed |= no_scope[name].task_result_consumed;
+                            Self::merge_loan_expiration(binding, &no_scope[name]);
                         }
                     }
                     returned = yes_returns && no_returns;
@@ -5981,6 +6079,7 @@ fn checked(
             temporary_loans: HashSet::new(),
             temporary_field_loans: HashSet::new(),
             temporary_exclusive: HashSet::new(),
+            suspension_count: 0,
         };
         let mut scope = Scope::new();
         for param in &signature.params {
@@ -6097,6 +6196,79 @@ mod library_checks {
         return;
       }
     end"#;
+
+    #[test]
+    fn suspending_calls_cannot_defer_shared_loans() {
+        let decl = r#"
+          define class Parcel as pub val int value; end
+          susp fnc read_later(Parcel p): int {
+            await process.sleep_async(10);
+            return p.value;
+          }
+          susp fnc take_later(take! Parcel p): int {
+            await process.sleep_async(10);
+            return p.value;
+          }
+          fnc combine(borrow! Parcel p, int n): int { return p.value + n; }
+        "#;
+        let main = |body: &str| format!("{decl} pub susp fnc main(): int {{ {body} }}");
+        for body in [
+            "val p = new Parcel(21); val pending = read_later(p); val moved = take! p; return await pending;",
+            "val p = new Parcel(21); read_later(borrow! p); return 42;",
+        ] {
+            let src = main(body);
+            for failure in [
+                check(&src, &[]).unwrap_err(),
+                parse(&src, &[]).err().unwrap(),
+            ] {
+                assert!(
+                    failure.contains("E_BORROW_SUSP_CALL_REQUIRES_IMMEDIATE_AWAIT"),
+                    "{failure}"
+                );
+            }
+        }
+        for body in [
+            "val p = new Parcel(21); val n = await read_later(p); return n + p.value;",
+            "val p = new Parcel(21); val n = await read_later(borrow! p); return n + p.value;",
+            "val p = new Parcel(21); val n = await take_later(take! p); return n + n;",
+        ] {
+            let src = main(body);
+            assert!(parse(&src, &[]).is_ok(), "{:?}", parse(&src, &[]).err());
+        }
+        let src = main("val p = new Parcel(21); return combine(p, await read_later(p));");
+        let failure = check(&src, &[]).unwrap_err();
+        assert!(failure.contains("earlier call argument loan"), "{failure}");
+    }
+
+    #[test]
+    fn lexical_alias_expires_at_suspension_and_control_flow_joins() {
+        let decl = "define class Parcel as pub val int value; end";
+        let main = |body: &str| format!("{decl} pub susp fnc main(): int {{ {body} }}");
+        for body in [
+            "val p = new Parcel(21); const view = borrow! p; await process.sleep_async(1); return view.value;",
+            "val p = new Parcel(21); const view = borrow! p; if (p.value == 21) { await process.sleep_async(1); } return view.value;",
+            "val p = new Parcel(21); const view = borrow! p; loop { val n = view.value; await process.sleep_async(1); }",
+            "val p = new Parcel(21); const view = borrow! p; val ch = Channel<int>.bounded(1); writech ch, 21; return view.value;",
+        ] {
+            let src = main(body);
+            for failure in [
+                check(&src, &[]).unwrap_err(),
+                parse(&src, &[]).err().unwrap(),
+            ] {
+                assert!(
+                    failure.contains("E_BORROW_ACROSS_SUSPENSION"),
+                    "{body}: {failure}"
+                );
+            }
+        }
+        for body in [
+            "val p = new Parcel(21); const view = borrow! p; val n = view.value; await process.sleep_async(1); return n+n;",
+            "val p = new Parcel(21); const view = borrow! p; val n = view.value; await process.sleep_async(1); val moved = take! p; return moved.value+n;",
+        ] {
+            let src = main(body);
+            assert!(parse(&src, &[]).is_ok(), "{:?}", parse(&src, &[]).err());
+        }
+    }
 
     #[test]
     fn mutable_formals_resolve_borrow_operator_without_forging_authority() {
