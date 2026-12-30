@@ -277,7 +277,7 @@ struct OresNativeActorScheduler {
     uint64_t reserved_wakes; /* future accepted/execution credits */
     uint64_t reserved_cleanup_acceptances; /* STOP cleanup acceptance slots */
     uint64_t resource_loans; /* external resources across all actor lanes */
-    uint64_t accepted, rejected, completed, control_completed, wakes_completed;
+    uint64_t accepted, rejected, completed, abandoned_data, control_completed, wakes_completed;
     int retired;
     int priority_inheritance_enabled;
     int explicit_carrier_policy;
@@ -3551,7 +3551,8 @@ static void abandon_queued_data_locked(
         const size_t abandoned = lane->queued;
         if (s->reserved_executions < abandoned || s->outstanding < abandoned)
             abort();
-        if (lane->abandoned_user_messages > UINT64_MAX - abandoned)
+        if (lane->abandoned_user_messages > UINT64_MAX - abandoned
+                || s->abandoned_data > UINT64_MAX - abandoned)
             abort();
 
         /*
@@ -3569,6 +3570,7 @@ static void abandon_queued_data_locked(
         lane->head = lane->tail;
         lane->queued = 0;
         lane->abandoned_user_messages += (uint64_t)abandoned;
+        s->abandoned_data += (uint64_t)abandoned;
         s->reserved_executions -= abandoned;
         s->outstanding -= abandoned;
         rq_sync_locked(s, (size_t)actor.actor_slot); /* leaves the DATA queue */
@@ -4166,7 +4168,11 @@ static int settle_retained_data(
         }
         --lane->retained_live;
         --s->outstanding;
-        if (abandoned) ++lane->abandoned_user_messages;
+        if (abandoned) {
+            if (s->abandoned_data == UINT64_MAX) abort();
+            ++lane->abandoned_user_messages;
+            ++s->abandoned_data;
+        }
         else {
             ++lane->processed_user_messages;
             ++s->completed;
@@ -4351,6 +4357,13 @@ uint64_t ores_native_actor_scheduler_rejected(OresNativeActorScheduler* s) {
 }
 uint64_t ores_native_actor_scheduler_completed(OresNativeActorScheduler* s) {
     return counter(s, 2);
+}
+uint64_t ores_native_actor_scheduler_abandoned_data(OresNativeActorScheduler* s) {
+    if (!s) abort();
+    lock(s);
+    const uint64_t n = s->abandoned_data;
+    unlock(s);
+    return n;
 }
 
 int ores_native_actor_scheduler_set_affinity_window(

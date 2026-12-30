@@ -2598,11 +2598,13 @@ public:
             }
             const auto admissions = ores_native_actor_scheduler_accepted(pool.scheduler);
             const auto completions_count = ores_native_actor_scheduler_completed(pool.scheduler);
+            const auto abandoned = ores_native_actor_scheduler_abandoned_data(pool.scheduler);
             const auto pending_io = ores_native_actor_scheduler_pending_io_watches(pool.scheduler);
             const auto pending_timers = ores_native_actor_scheduler_pending_timers(pool.scheduler);
             const auto reclaims = i == 1 ? source_shared.reclaim_turns.load(std::memory_order_relaxed)
                 : i == 2 ? source_private.reclaim_turns.load(std::memory_order_relaxed) : 0;
-            drained = drained && admissions == completions_count && !pending_io && !pending_timers;
+            drained = drained && completions_count <= admissions
+                && abandoned == admissions - completions_count && !pending_io && !pending_timers;
             out << (i ? "," : "") << '"' << pool.name << "\":{\"domain\":" << pool.domain
                 << ",\"configured\":" << pool.configured << ",\"started\":" << started_count
                 << ",\"turns\":" << turns << ",\"data_turns\":" << data_turns
@@ -2611,6 +2613,7 @@ public:
                 << ",\"io_polls\":" << io_polls << ",\"io_parks\":" << io_parks
                 << ",\"timer_polls\":" << timer_polls << ",\"peak_running\":" << peak_running
                 << ",\"accepted\":" << admissions << ",\"completed\":" << completions_count
+                << ",\"abandoned\":" << abandoned
                 << ",\"rejected\":" << ores_native_actor_scheduler_rejected(pool.scheduler)
                 << ",\"pending_io\":" << pending_io << ",\"pending_timers\":" << pending_timers
                 << ",\"carrier_ids\":[";

@@ -842,6 +842,9 @@ int ores_native_actor_scheduler_observe_carriers(OresNativeActorScheduler* sched
 uint64_t ores_native_actor_scheduler_accepted(OresNativeActorScheduler* scheduler);
 uint64_t ores_native_actor_scheduler_rejected(OresNativeActorScheduler* scheduler);
 uint64_t ores_native_actor_scheduler_completed(OresNativeActorScheduler* scheduler);
+/* Accepted DATA settled by abandonment rather than processing. Includes
+ * fenced queued mail and abandoned retained invocations across generations. */
+uint64_t ores_native_actor_scheduler_abandoned_data(OresNativeActorScheduler* scheduler);
 #ifdef ORESLANG_NATIVE_TEST_PTHREAD_CREATE_FAILURE
 /* Test-only deterministic worker-create failure; no production symbol. */
 void ores_native_actor_scheduler_test_fail_next_create(void);
