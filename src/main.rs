@@ -17,8 +17,10 @@ mod native_readonly;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod incremental_objects;
 mod sequence_index_guest;
+mod bounded_fp64;
 mod regex_guest;
 mod reactive_int;
+mod supervised_actor;
 use atto_compiler::reactive_plan;
 // Explicit host-side experimental API; no default CLI activation.
 pub mod incremental_core;
@@ -997,6 +999,9 @@ fn compile_ir_impl_export(
     // freestanding/partition gates. Other source retains the normal path.
     if profile == LibraryProfile::Hosted && effect_profile.is_none() && partitions.is_none()
         && source.lines().next() != Some("// atto-ownership: borrow-default-v1") {
+        if let Some(ir) = bounded_fp64::try_lower(&toks)? {
+            return Ok(ir);
+        }
         if let Some(ir) = sequence_index_guest::try_lower(&toks).map_err(|e| e.to_string())? {
             return Ok(ir);
         }
@@ -1384,12 +1389,14 @@ fn cli() -> Result<(), String> {
             "usage: atto-llvm input.atto -o output [--emit-llvm] [--freestanding-core] [--effect-check=pure|deterministic|no-alloc]".into()
         ),
     };
+    let mut supervised = false;
     let mut emit_only = false;
     let mut profile = LibraryProfile::Hosted;
     let mut effect_profile = None;
     for option in options {
         match option.as_str() {
             "--emit-llvm" if !emit_only => emit_only = true,
+            "--supervised-actor-v1" if !supervised => supervised = true,
             "--freestanding-core" if profile == LibraryProfile::Hosted =>
                 profile = LibraryProfile::FreestandingCore,
             x if x.starts_with("--effect-check=") && effect_profile.is_none() => {
@@ -1406,8 +1413,18 @@ fn cli() -> Result<(), String> {
     if !src.ends_with(".atto") {
         return Err("E_SOURCE: input must have the .atto extension".into());
     }
-    let content = std::fs::read_to_string(src).map_err(|e|format!("E_INPUT: {e}"))?;
-    let ir = compile_hosted_ir(&content, profile, effect_profile, !emit_only)?;
+    let ir = if supervised {
+        if profile != LibraryProfile::Hosted || effect_profile.is_some() {
+            return Err("E_ARGS: supervised actors require the hosted profile without effect flags".into());
+        }
+        let mut content = String::new();
+        std::fs::File::open(src).map_err(|e| format!("E_INPUT: {e}"))?
+            .take(65537).read_to_string(&mut content).map_err(|e| format!("E_INPUT: {e}"))?;
+        supervised_actor::compile(&content)?
+    } else {
+        let content = std::fs::read_to_string(src).map_err(|e|format!("E_INPUT: {e}"))?;
+        compile_hosted_ir(&content, profile, effect_profile, !emit_only)?
+    };
     let (staged, mut stage_file) = OutputStage::create(
         std::path::Path::new(src), std::path::Path::new(out)
     )?;
@@ -1433,9 +1450,10 @@ fn cli() -> Result<(), String> {
             .arg(root.join("src/main/cpp"))
             .arg(root.join("runtime/reactive_guest.cpp"));
     }
-    if native_actor_mode {
+    if supervised { compiler.arg("-Wno-override-module"); }
+    if native_actor_mode || supervised {
         let runtime = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("runtime/actor_runtime.c");
+            .join(if supervised { "runtime/supervised_actor_v1.c" } else { "runtime/actor_runtime.c" });
         if !runtime.is_file() {
             return Err("E_NATIVE_ACTOR_RUNTIME: native C actor runtime missing".into());
         }
