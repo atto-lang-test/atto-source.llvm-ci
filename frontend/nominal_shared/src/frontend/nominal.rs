@@ -5894,6 +5894,10 @@ impl Checker<'_> {
                 Stmt::Let(name, annotation, expression, flavor) => {
                     let projected = matches!(expression, Expr::Member(..) | Expr::Index(..))
                         || matches!(expression, Expr::Call(callee, _) if matches!(callee.as_ref(), Expr::Member(_, method) if method == "get" || method == "unwrap"));
+                    // An explicit shared borrow fixes the permission of a val even
+                    // when its binding flavor would otherwise permit mutation.
+                    let explicit_shared_loan = *flavor == BindingFlavor::MutableValue
+                        && matches!(expression, Expr::Prefix(op, _) if op == "borrow!");
                     let annotation = annotation
                         .as_ref()
                         .map(|ty| self.declarations.resolve_type(self.signature.unit, ty))
@@ -5925,7 +5929,7 @@ impl Checker<'_> {
                     {
                         (Access::Write, value.root)
                     } else if value.access == Access::Read
-                        && (*flavor == BindingFlavor::Read || projected)
+                        && (*flavor == BindingFlavor::Read || projected || explicit_shared_loan)
                         && value.root.is_some()
                     {
                         (Access::Read, value.root)
@@ -7452,6 +7456,55 @@ mod library_checks {
             .is_err()
         );
     }
+    #[test]
+    fn explicit_shared_val_loans_keep_rooted_read_only_permission() {
+        let declarations = "define class Meter as pub let int reading = 21; end";
+        let program = |body: &str| format!("{declarations} pub fnc main(): int {{ {body} }}");
+        let shared_loans = "val m = new Meter(); val Meter a = borrow! m; val b = borrow! a;";
+        let positive = program(&format!("{shared_loans} return a.reading + b.reading;"));
+        assert!(check(&positive, &[]).is_ok(), "{:?}", check(&positive, &[]));
+        for tail in [
+            "set a.reading <- 42; return b.reading;",
+            "set m.reading <- 42; return b.reading;",
+            "val moved = take! a; return moved.reading;",
+            "val moved = take! m; return b.reading;",
+            "val exclusive = borrow! mut a; return exclusive.reading;",
+            "val exclusive = borrow! mut m; return exclusive.reading;",
+        ] {
+            let source = program(&format!("{shared_loans} {tail}"));
+            assert!(check(&source, &[]).is_err(), "{tail}");
+        }
+        let implicit_alias = program("val m = new Meter(); val alias = m; return alias.reading;");
+        assert!(check(&implicit_alias, &[]).is_err());
+
+        let suspended = |tail: &str, before: &str| {
+            format!(
+                "{declarations} pub susp fnc main(): int {{ {shared_loans} {before} await process.sleep_async(1); {tail} }}"
+            )
+        };
+        let last_use = suspended("return n;", "val n = a.reading + b.reading;");
+        assert!(check(&last_use, &[]).is_ok(), "{:?}", check(&last_use, &[]));
+        let live = suspended("return b.reading;", "");
+        assert!(
+            check(&live, &[])
+                .unwrap_err()
+                .contains("E_BORROW_ACROSS_SUSPENSION")
+        );
+
+        let report = borrow_report(
+            &positive,
+            "source.atto",
+            &"a".repeat(64),
+            &"b".repeat(40),
+            "cranelift",
+        )
+        .unwrap();
+        assert!(report.contains(r#""verdict":"accept""#));
+        assert_eq!(report.matches(r#""op":"Borrow""#).count(), 2);
+        assert!(report.matches(r#""op":"ReadThrough""#).count() >= 2);
+        assert_eq!(report.matches(r#""op":"EndBorrow""#).count(), 2);
+    }
+
     #[test]
     fn partial_move_does_not_bypass_persistent_projection_loan() {
         let source = r#"define class Pair as
