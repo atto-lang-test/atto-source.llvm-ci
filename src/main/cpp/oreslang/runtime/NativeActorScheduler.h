@@ -473,7 +473,9 @@ size_t ores_native_actor_scheduler_pending_timers(OresNativeActorScheduler* sche
  * thread, no allocation after configure, never guest code on this path.
  * cancel_wake_io: returns 1 only if it beat readiness, then publishes the
  * wake CANCELLED. STOP/retire deregister and release I/O-owned wake loans.
- * The caller keeps ownership of fd and must not close it while armed. */
+ * The caller owns fd and must keep it open and O_NONBLOCK through the
+ * last retry (including via aliases). Both arm functions reject blocking
+ * descriptors without modifying flags or consuming the transferred ticket. */
 enum {
     ORES_NATIVE_IO_READABLE = 1u, ORES_NATIVE_IO_WRITABLE = 2u,
     ORES_NATIVE_IO_ERROR = 4u, ORES_NATIVE_IO_HANGUP = 8u

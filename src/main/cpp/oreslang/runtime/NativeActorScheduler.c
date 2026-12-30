@@ -3145,6 +3145,10 @@ static int arm_io_request(OresNativeActorScheduler* s, OresNativeWakeTicket tick
     if (!s || fd < 0 || !(events & (ORES_NATIVE_IO_READABLE | ORES_NATIVE_IO_WRITABLE))
             || (events & ~(uint32_t)(ORES_NATIVE_IO_READABLE | ORES_NATIVE_IO_WRITABLE)))
         return 0;
+    /* Readiness may be stale by dispatch time. Never arm a descriptor
+     * whose retry can park the actor, or change flags shared with its owner. */
+    const int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || !(flags & O_NONBLOCK)) return 0;
     lock(s);
     WakeCredit* w = s->io_enabled ? matching_wake_locked(s, ticket) : NULL;
     int ok = w && w->state == WAKE_TRANSFERRED && !w->io_watch && !w->channel_queue

@@ -208,6 +208,32 @@ static void close_fixture(Fixture* f) {
     free(f);
 }
 
+static void test_blocking_fd_does_not_consume_wake(void) {
+    Fixture* f = open_fixture(1, 1);
+    int sv[2]; pair(sv);
+    const int flags = fcntl(sv[0], F_GETFL);
+    CHECK(flags >= 0 && (flags & O_NONBLOCK));
+    CHECK(fcntl(sv[0], F_SETFL, flags & ~O_NONBLOCK) == 0);
+    OresNativeWakeTicket t = ticket(f, 0, 0);
+    CHECK(!ores_native_actor_scheduler_arm_wake_io(f->s, t, sv[0], ORES_NATIVE_IO_READABLE));
+    CHECK(!ores_native_actor_scheduler_arm_wake_io_timeout(
+        f->s, t, sv[0], ORES_NATIVE_IO_READABLE, 2000 * MS));
+    CHECK(!ores_native_actor_scheduler_pending_io_watches(f->s));
+    CHECK(!ores_native_actor_scheduler_pending_timers(f->s));
+    CHECK(fcntl(sv[0], F_GETFL) == (flags & ~O_NONBLOCK));
+    CHECK(fcntl(sv[0], F_SETFL, flags) == 0);
+    CHECK(ores_native_actor_scheduler_arm_wake_io_timeout(
+        f->s, t, sv[0], ORES_NATIVE_IO_READABLE, 2000 * MS));
+    CHECK(write(sv[1], "x", 1) == 1);
+    await_wake(f, 0, 2000);
+    CHECK(atomic_load(&f->outcome[0]) == ORES_NATIVE_WAKE_READY);
+    CHECK(atomic_load(&f->io_events[0]) & ORES_NATIVE_IO_READABLE);
+    CHECK(!ores_native_actor_scheduler_pending_io_watches(f->s));
+    CHECK(!ores_native_actor_scheduler_pending_timers(f->s));
+    close_fixture(f);
+    close(sv[0]); close(sv[1]);
+}
+
 static void test_readiness_wakes_parked_keeper(void) {
     Fixture* f = open_fixture(2, 0);
     int sv[2]; pair(sv);
@@ -665,6 +691,7 @@ static void test_atomic_io_admission(void) {
 }
 
 int main(void) {
+    test_blocking_fd_does_not_consume_wake();
     test_integrated_caller_loop();
     test_atomic_io_admission();
     test_data_release_publication_order();
