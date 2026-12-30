@@ -3777,7 +3777,7 @@ if(BUILD_TESTING)
                     --clang "${ORE_CLANG}"
                     --fixture "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/native-rt-scalar-step-positive.ores"
                     --harness "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_rt_scalar_step_harness.c")
-            set_tests_properties(native_rt_scalar_frame_aot_two_tasks PROPERTIES TIMEOUT 180)
+            set_tests_properties(native_rt_scalar_frame_aot_two_tasks PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
             # Separate real linked guest sanitizer execution: flags are passed
             # to the Rust driver, which instruments both guest IR and C oracle.
             # Never count ordinary CMake/compiler sanitizer flags as evidence.
@@ -3788,7 +3788,7 @@ if(BUILD_TESTING)
                     --clang "${ORE_CLANG}"
                     --fixture "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/native-rt-scalar-step-positive.ores"
                     --harness "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_rt_scalar_step_harness.c")
-            set_tests_properties(native_rt_scalar_frame_aot_sanitizers PROPERTIES TIMEOUT 300)
+            set_tests_properties(native_rt_scalar_frame_aot_sanitizers PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
         else()
             # This is a required security regression gate. A missing Rust
             # toolchain must not silently remove the LLVM frame tests from
@@ -3815,7 +3815,7 @@ if(BUILD_TESTING)
                 "-DHARNESS=${CMAKE_CURRENT_SOURCE_DIR}/tests/native_rt_scalar_step_harness.c"
                 "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/native-rt-scalar-frame-integrity"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_rt_scalar_frame_integrity_aot.cmake")
-        set_tests_properties(native_rt_scalar_frame_integrity_aot PROPERTIES TIMEOUT 600)
+        set_tests_properties(native_rt_scalar_frame_integrity_aot PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE)
     endif()
     find_program(ORE_NODE NAMES node nodejs)
     if(ORE_NODE)
@@ -5663,7 +5663,7 @@ if(BUILD_TESTING)
                 --compiler "$<TARGET_FILE:oreslang-llvmc>"
                 --clang "${ORE_CLANG}"
                 --root "${CMAKE_CURRENT_SOURCE_DIR}" --sanitize)
-        set_tests_properties(source_actor_compiled_native_asan_ubsan PROPERTIES TIMEOUT 420)
+        set_tests_properties(source_actor_compiled_native_asan_ubsan PROPERTIES TIMEOUT 420 RUN_SERIAL TRUE)
 
         # Intermediate genuine guest execution bridge: compile .atto scalar
         # segments to LLVM IR, link the real native retained DATA/WAKE
@@ -7633,7 +7633,9 @@ if(BUILD_TESTING)
         else()
             add_test(NAME native_class_string_parity_${mode} COMMAND "${CMAKE_COMMAND}" -E false)
         endif()
-        set_tests_properties(native_class_string_parity_${mode} PROPERTIES TIMEOUT 180)
+        # Each suite independently builds and executes hundreds of native guest runs.
+        # Protect its existing deadline from concurrent compiler/sanitizer work.
+        set_tests_properties(native_class_string_parity_${mode} PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
     endforeach()
     # Unary + now lowers as an int-only identity under the existing typed
     # scalar checker. Verify guest compilation, real AOT execution, and
