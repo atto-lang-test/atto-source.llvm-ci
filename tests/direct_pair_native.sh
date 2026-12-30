@@ -408,7 +408,7 @@ sed 's/): u64/) -> u64/g' "$src" > "$tmp/arrow.atto"
 cmp "$tmp/sum.ll" "$tmp/arrow.ll"
 negative 's/u64 n;/Pointer<u64> n;/' 'native Pointer<T> full-AOT lowering unsupported'
 negative 's/u64 n;/Cell n;/' E_BYVAL_LAYOUT
-negative 's/Cell y;/Cell y; u64 z;/' E_BYVAL_LAYOUT
+negative 's/Cell y;/Cell y; u64 a; u64 b; u64 c; u64 d; u64 e; u64 f; u64 g;/' E_BYVAL_LAYOUT
 negative 's/Cell y;/Cell x;/' E_BYVAL_LAYOUT
 negative 's/Cell y;//' E_BYVAL_LAYOUT
 negative 's/p.x.n/p.x/' E_BYVAL_FIELD
@@ -449,3 +449,90 @@ for opt in 0 2; do
     "$tmp/sum"
 done
 echo 'PASS nested Pair: 12 native results, 2 checked overflow traps, 10 rejects'
+
+# Exercise standalone declarations, with no earlier marker to steer dispatch.
+for formal in 'byval mut Point p' 'byval take! Point p' 'byval rebind Point p' 'byref Point p'; do
+    echo "define struct Point as u64 x; u64 y; end fnc bad($formal): u64 { return p.x; }" > "$tmp/single.atto"
+    ordinary_reject "$tmp/single.atto"
+    ordinary_reject --check "$tmp/single.atto"
+done
+src=$(dirname "$0")/direct_pair_distance.atto
+"$compiler" "$src" > "$tmp/distance.ll"
+equivalent "$src" "$tmp/distance.ll"
+cat > "$tmp/distance.c" <<'C'
+#include <stdint.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <signal.h>
+typedef uint64_t U;
+typedef struct { U x,y; } Point;
+extern U atto_pair_calculate(Point);
+extern U atto_pair_weighted(U,Point);
+static int overflow(Point p) {
+    pid_t child=fork();
+    if (child<0) return 1;
+    if (!child) { (void)atto_pair_calculate(p); _exit(0); }
+    int status;
+    return waitpid(child,&status,0)!=child || !WIFSIGNALED(status) || WTERMSIG(status)!=SIGILL;
+}
+int main(void) {
+    Point p={3,4};
+    return atto_pair_calculate(p)!=25 || atto_pair_weighted(5,p)!=26 ||
+        atto_pair_calculate((Point){UINT32_MAX,0})!=UINT64_C(18446744065119617025) ||
+        overflow((Point){UINT64_C(1)<<32,0}) ||
+        overflow((Point){UINT32_MAX,UINT32_MAX});
+}
+C
+for opt in 0 2; do
+    "$llc" -O"$opt" "$tmp/distance.ll" -filetype=obj -relocation-model=pic -o "$tmp/distance.o"
+    "${CC:-cc}" -O"$opt" -fno-lto "$tmp/distance.c" "$tmp/distance.o" -o "$tmp/distance"
+    "$tmp/distance"
+done
+echo 'PASS distance: checked unsigned products, precedence, overflow and standalone negatives'
+
+# Three or more INTEGER eightbytes are passed entirely on the stack.
+fields='u64 f1; u64 f2;'
+members='f1,f2'
+for width in 3 4 5 6 7 8; do
+    fields="$fields u64 f$width;"
+    members="$members,f$width"
+    src="$tmp/wide.atto"
+    cat > "$src" <<ATTO
+define struct Point as $fields end
+fnc last(byval Point p): u64 { return p.f$width; }
+fnc combine(Point p): u64 { return p.f1 + last(p) * p.f2; }
+fnc choose(u64 flag, rebind byval Point p, byval Point next): u64 {
+    if flag eq 1 do set p <- next; fi
+    return combine(p);
+}
+fnc deep(u64 a,u64 b,u64 c,u64 d,u64 e,u64 f,u64 g,u64 h,u64 i,byval Point p): u64 {
+    return last(p) + i;
+}
+ATTO
+    "$compiler" "$src" > "$tmp/wide.ll"
+    equivalent "$src" "$tmp/wide.ll"
+    grep -Fq 'define i64 @atto_pair_last(ptr byval(%Pair) align 8 %p)' "$tmp/wide.ll"
+    cat > "$tmp/wide.c" <<C
+#include <stdint.h>
+typedef uint64_t U;
+typedef struct { U $members; } Point;
+extern U atto_pair_last(Point);
+extern U atto_pair_combine(Point);
+extern U atto_pair_choose(U,Point,Point);
+extern U atto_pair_deep(U,U,U,U,U,U,U,U,U,Point);
+int main(void) {
+    Point p={.f1=3,.f2=4,.f$width=5}, q={.f1=7,.f2=2,.f$width=13};
+    if (atto_pair_combine(p)!=23 || atto_pair_choose(1,p,q)!=33 ||
+        atto_pair_choose(4294967297ULL,p,q)!=23 ||
+        atto_pair_deep(1,2,3,4,5,6,7,8,9,q)!=22) return 1;
+    p.f$width=UINT64_MAX;
+    return atto_pair_last(p)!=UINT64_MAX;
+}
+C
+    for opt in 0 2; do
+        "$llc" -O"$opt" "$tmp/wide.ll" -filetype=obj -relocation-model=pic -o "$tmp/wide.o"
+        "${CC:-cc}" -O"$opt" -fno-lto "$tmp/wide.c" "$tmp/wide.o" -o "$tmp/wide"
+        "$tmp/wide"
+    done
+done
+echo 'PASS 3-8 word aggregates: 60 native results at O0/O2'
