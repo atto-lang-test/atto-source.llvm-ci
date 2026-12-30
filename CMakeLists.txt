@@ -6978,6 +6978,13 @@ if(BUILD_TESTING)
     target_include_directories(oreslang-http-response-guard-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
     target_compile_options(oreslang-http-response-guard-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     add_test(NAME native_http_response_supervisor_guard COMMAND oreslang-http-response-guard-test)
+    # Force the producer/direct-accept/waiter interleaving without wall-clock delays.
+    add_executable(oreslang-http-accept-inbox-test tests/native_http_accept_inbox_test.cpp)
+    target_include_directories(oreslang-http-accept-inbox-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(oreslang-http-accept-inbox-test PRIVATE -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+    target_link_libraries(oreslang-http-accept-inbox-test PRIVATE Threads::Threads)
+    add_test(NAME native_http_accept_publication_interleaving COMMAND oreslang-http-accept-inbox-test)
+    set_tests_properties(native_http_accept_publication_interleaving PROPERTIES TIMEOUT 30)
     # Typed host-runtime bridge; native guest actor compiler lowering is still gated.
     add_executable(oreslang-effect-supervision-bridge-test tests/effect_supervision_bridge_test.cpp)
     target_include_directories(oreslang-effect-supervision-bridge-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
