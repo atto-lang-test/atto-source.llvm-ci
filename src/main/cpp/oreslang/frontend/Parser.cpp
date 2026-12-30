@@ -2477,6 +2477,90 @@ public:
             fail("E_PROTOCOL_STATE: unreachable state or no path to terminal");
         if (has_header && (sends != graph_sends || receives != graph_receives))
             fail("E_PROTOCOL_HEADER_MISMATCH: inventory disagrees with client graph");
+        // Read client transitions only in the ordinary compiler. Graph export
+        // remains declaration-scoped. No successful path authorizes emission.
+        if (!unary_rows && is_word("define") && peek_next().text == "actor") {
+            auto unsupported = [&]() {
+                fail("E_PROTOCOL_CFG_UNSUPPORTED: expected a straight-line unary session");
+            };
+            auto word = [&](std::string_view w) { if (!take_word(w)) unsupported(); };
+            auto sym = [&](std::string_view w) { if (!take_symbol(w)) unsupported(); };
+            word("define"); word("actor");
+            const auto actor = name();
+            word("implements"); word(protocol); word("as"); word("end");
+            word("pub"); word("fnc"); word("main"); sym("("); sym(")");
+            if (!take_symbol(":")) sym("->");
+            word("int"); sym("{");
+
+            std::unordered_map<std::string, std::string> handles;
+            std::unordered_map<std::string, const Edge*> pending;
+            std::unordered_set<std::string> used;
+            auto affine = [&]() { fail("E_PROTOCOL_AFFINE_HANDLE: duplicate or consumed binding"); };
+            auto fresh = [&](const std::string& id) {
+                if (id == "_" || !used.insert(id).second) affine();
+                if (used.size() > 4096) fail("E_PROTOCOL_BUDGET: client binding limit");
+            };
+            auto incomplete = [&]() { fail("E_PROTOCOL_TERMINAL_INCOMPLETE: expected terminal completion"); };
+            while (!take_word("return")) {
+                if (!take_word("val")) {
+                    if (is_word("spawn") || is_word("await")) unsupported();
+                    const auto owner = name();
+                    if (!used.count(owner)) unsupported();
+                    sym("."); word("complete_protocol"); sym("("); sym(")"); sym(";");
+                    const auto h = handles.find(owner);
+                    if (h == handles.end()) affine();
+                    if (!terminals.count(h->second)) incomplete();
+                    handles.erase(h);
+                    continue;
+                }
+                if (take_symbol("(")) {
+                    if (!take_word("_")) fresh(name());
+                    const auto annotation = take_symbol(":") ? name() : std::string{};
+                    sym(",");
+                    const auto next = name();
+                    fresh(next);
+                    sym(")"); sym("="); word("await");
+                    const auto ticket = name();
+                    const auto p = pending.find(ticket);
+                    if (p == pending.end() || !take_symbol("?"))
+                        fail("E_PROTOCOL_REPLY_REQUIRED: expected checked pending reply");
+                    sym(";");
+                    if (!annotation.empty() && annotation != p->second->response)
+                        fail("E_PROTOCOL_REPLY_MISMATCH: wrong nominal reply");
+                    handles.emplace(next, p->second->to);
+                    pending.erase(p);
+                    continue;
+                }
+                const auto binding = name();
+                fresh(binding);
+                sym("=");
+                if (take_word("await")) {
+                    word("spawn"); word(actor); sym("("); sym(")"); sym(";");
+                    handles.emplace(binding, *initial);
+                    continue;
+                }
+                if (is_word("spawn") || token_.kind != Kind::Identifier) unsupported();
+                const auto owner = name();
+                sym("."); word("call"); sym("(");
+                const auto request = name();
+                sym("("); sym(")"); sym(")"); sym(";");
+                const auto h = handles.find(owner);
+                if (h == handles.end()) affine();
+                const auto edge = std::find_if(edges.begin(), edges.end(), [&](const Edge& e) {
+                    return e.from == h->second && e.request == request;
+                });
+                if (edge == edges.end())
+                    fail("E_PROTOCOL_ILLEGAL_MESSAGE_STATE: message unavailable in current state");
+                if (!edge->unary || !edge->payload.empty()) unsupported();
+                pending.emplace(binding, &*edge);
+                handles.erase(h);
+            }
+            if (!pending.empty()) fail("E_PROTOCOL_REPLY_REQUIRED: outstanding reply");
+            if (!handles.empty()) incomplete();
+            if (token_.kind != Kind::Integer) unsupported();
+            advance(); sym(";"); sym("}");
+            if (token_.kind != Kind::End) unsupported();
+        }
         if (!unary_rows) return {};
         std::unordered_map<std::string, std::pair<std::string, std::string>> signatures;
         std::vector<std::string> rows;
@@ -2517,7 +2601,7 @@ public:
             const auto kind = lookahead.next();
             if (kind.kind == Kind::Identifier && kind.text == "protocol") {
                 (void)par_protocol_declaration_preflight();
-                fail("E_PROTOCOL_RUNTIME_UNSUPPORTED: declaration checked; payload, role, affine CFG and reply runtime not lowered");
+                fail("E_PROTOCOL_RUNTIME_UNSUPPORTED: protocol runtime lowering unavailable");
             }
         }
         if (experimental_pointer_int_aot_) {
