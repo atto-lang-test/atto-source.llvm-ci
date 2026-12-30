@@ -3777,7 +3777,7 @@ if(BUILD_TESTING)
                     --clang "${ORE_CLANG}"
                     --fixture "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/native-rt-scalar-step-positive.ores"
                     --harness "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_rt_scalar_step_harness.c")
-            set_tests_properties(native_rt_scalar_frame_aot_two_tasks PROPERTIES TIMEOUT 180)
+            set_tests_properties(native_rt_scalar_frame_aot_two_tasks PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
             # Separate real linked guest sanitizer execution: flags are passed
             # to the Rust driver, which instruments both guest IR and C oracle.
             # Never count ordinary CMake/compiler sanitizer flags as evidence.
@@ -3788,7 +3788,7 @@ if(BUILD_TESTING)
                     --clang "${ORE_CLANG}"
                     --fixture "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/native-rt-scalar-step-positive.ores"
                     --harness "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_rt_scalar_step_harness.c")
-            set_tests_properties(native_rt_scalar_frame_aot_sanitizers PROPERTIES TIMEOUT 300)
+            set_tests_properties(native_rt_scalar_frame_aot_sanitizers PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
         else()
             # This is a required security regression gate. A missing Rust
             # toolchain must not silently remove the LLVM frame tests from
@@ -3815,7 +3815,7 @@ if(BUILD_TESTING)
                 "-DHARNESS=${CMAKE_CURRENT_SOURCE_DIR}/tests/native_rt_scalar_step_harness.c"
                 "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/native-rt-scalar-frame-integrity"
                 -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_rt_scalar_frame_integrity_aot.cmake")
-        set_tests_properties(native_rt_scalar_frame_integrity_aot PROPERTIES TIMEOUT 600)
+        set_tests_properties(native_rt_scalar_frame_integrity_aot PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE)
     endif()
     find_program(ORE_NODE NAMES node nodejs)
     if(ORE_NODE)
@@ -4956,15 +4956,20 @@ if(BUILD_TESTING)
         native-option-spoof-class-reject.ores
         --diagnostic "native builtin Result/Option names cannot be redefined as classes"
         --parser-diagnostic)
-    oreslang_contract_test(native_critical_actor_state_not_lowered critical-handle-state-using.ores --diagnostic "native actor state { ... } requires sealed handle_state lowering")
+    # The bounded native hosted HTTP profile now lowers sealed scalar guards.
+    # A general DATA receive with guarded state still needs a separate ABI.
+    oreslang_contract_test(native_critical_actor_state_not_lowered critical-handle-state-using.ores
+        --diagnostic "native sealed state profile requires a suspending hosted String HTTP receive")
+    oreslang_contract_test(native_critical_actor_state_hosted_scalar_guard critical-handle-state-hosted.ores
+        --ir "call i32 @ores_actor_i64_heap_field_try_write" --verify-object --clang "${ORE_CLANG}")
     oreslang_contract_test(native_requires_rejects_unverified_wcet requires-unverified.ores --diagnostic "native requires clause awaits verified")
-    oreslang_contract_test(native_actor_state_sealed_until_lowering state-sealed-unsupported.ores --diagnostic "native actor state")
-    # #309: a reference-backed List[int] actor map must never bypass the
-    # current fail-closed sealed-state frontend. The old #309 diagnostic
-    # expected fixed-int parser admission which main no longer implements.
+    oreslang_contract_test(native_actor_state_sealed_until_lowering state-sealed-unsupported.ores
+        --diagnostic "E_STATE_ACCESS: sealed actor state requires a scoped handle_state guard")
+    # #309: a reference-backed List<int> requires a checked owning storage
+    # profile before a scoped snapshot may be lowered.
     oreslang_contract_test(native_actor_list_snapshot_still_unlowered
         actor-state-list-int-current-main-reject.ores
-        --diagnostic "native actor state { ... } requires sealed handle_state lowering")
+        --diagnostic "native actor state with non-scalar fields requires sealed handle_state lowering with checked owning storage")
     # #297/#333: provisional raw i64 try_add status is NOT a public typed
     # Result<void,ArrayError>. Both consumed and discarded forms fail closed.
     oreslang_contract_test(native_array_try_add_scalar_status_unavailable
@@ -5658,7 +5663,7 @@ if(BUILD_TESTING)
                 --compiler "$<TARGET_FILE:oreslang-llvmc>"
                 --clang "${ORE_CLANG}"
                 --root "${CMAKE_CURRENT_SOURCE_DIR}" --sanitize)
-        set_tests_properties(source_actor_compiled_native_asan_ubsan PROPERTIES TIMEOUT 420)
+        set_tests_properties(source_actor_compiled_native_asan_ubsan PROPERTIES TIMEOUT 420 RUN_SERIAL TRUE)
 
         # Intermediate genuine guest execution bridge: compile .atto scalar
         # segments to LLVM IR, link the real native retained DATA/WAKE
@@ -7628,7 +7633,9 @@ if(BUILD_TESTING)
         else()
             add_test(NAME native_class_string_parity_${mode} COMMAND "${CMAKE_COMMAND}" -E false)
         endif()
-        set_tests_properties(native_class_string_parity_${mode} PROPERTIES TIMEOUT 180)
+        # Each suite independently builds and executes hundreds of native guest runs.
+        # Protect its existing deadline from concurrent compiler/sanitizer work.
+        set_tests_properties(native_class_string_parity_${mode} PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
     endforeach()
     # Unary + now lowers as an int-only identity under the existing typed
     # scalar checker. Verify guest compilation, real AOT execution, and

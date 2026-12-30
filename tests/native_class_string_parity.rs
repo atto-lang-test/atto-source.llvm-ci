@@ -788,6 +788,41 @@ fn main() {
           fnc fresh():Value{val Value owner=new Value(42);return owner;}
           pub fnc main():int{val Value owner=true?fresh():new Value(99);return owner.code==42?0:1;}"#, ""),
     ];
+    // Each independently compiled guest links the same runtime source
+    // snapshot and sanitizer mode. Compile those immutable C inputs once per
+    // suite, rather than recompiling all five translation units for every
+    // guest. The scratch directory is private to this invocation, including
+    // concurrent release/sanitizer runs; no persistent cache is trusted.
+    let runtime_path = Path::new(&runtime);
+    let runtime_root = runtime_path.parent().expect("runtime source directory");
+    let runtime_include = runtime_root.parent().unwrap().parent().unwrap();
+    let runtime_sources = [
+        runtime_path.to_path_buf(),
+        runtime_root.join("NativeIntArrayRegion.c"),
+        runtime_root.join("NativeStringSplit.c"),
+        runtime_root.join("NativeRecordRegion.c"),
+        runtime_root.join("NativeOwnedNominalSum.c"),
+    ];
+    let mut runtime_objects = Vec::with_capacity(runtime_sources.len());
+    for (index, source) in runtime_sources.iter().enumerate() {
+        let object = scratch.0.join(format!("runtime-{index}.o"));
+        let mut compile = Command::new(&clang);
+        compile.args(["-O1", "-g"]);
+        if sanitize {
+            compile.args([
+                "-fsanitize=address,undefined",
+                "-fno-sanitize-recover=all",
+                "-fno-omit-frame-pointer",
+            ]);
+        }
+        let compiled = run(compile.args(["-x", "c", "-std=c11", "-I"])
+            .arg(runtime_include).arg(source).args(["-pthread", "-c", "-o"])
+            .arg(&object));
+        assert!(compiled.status.success() && fs::metadata(&object).is_ok_and(|file| file.len() > 0),
+            "runtime object {}: {}", source.display(), String::from_utf8_lossy(&compiled.stderr));
+        runtime_objects.push(object);
+    }
+    println!("PASS prepared {} mode-specific native runtime objects", runtime_objects.len());
     let mut comparisons = 0;
     let mut strict_comparisons = 0;
     let mut case_evidence = Vec::<String>::new();
@@ -867,17 +902,10 @@ fn main() {
             ]);
         }
         let linked = run(link
-            .arg("-x")
-            .arg("ir")
+            .args(["-x", "ir"])
             .arg(&ir)
-            .args(["-x", "c", "-std=c11"])
-            .arg("-I")
-            .arg(PathBuf::from(&runtime).parent().unwrap().parent().unwrap().parent().unwrap())
-            .arg(&runtime)
-            .arg(PathBuf::from(&runtime).parent().unwrap().join("NativeIntArrayRegion.c"))
-            .arg(PathBuf::from(&runtime).parent().unwrap().join("NativeStringSplit.c"))
-            .arg(PathBuf::from(&runtime).parent().unwrap().join("NativeRecordRegion.c"))
-            .arg(PathBuf::from(&runtime).parent().unwrap().join("NativeOwnedNominalSum.c"))
+            .args(["-x", "none"])
+            .args(&runtime_objects)
             .arg("-pthread")
             .arg("-o")
             .arg(&binary));
