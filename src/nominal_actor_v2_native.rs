@@ -2,8 +2,8 @@
 //! compiler-owned; the scheduler copies and materializes domain-owned data.
 use super::*;
 use crate::nominal_frontend::{
-    ActorValueLayout, CliOp, MAIL_SCHEMA, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA,
-    SupervisorSelection,
+    ActorValueLayout, CliOp, SupervisorSelection, MAIL_SCHEMA, REPLY_ERROR_SCHEMA,
+    REQUEST_ERROR_SCHEMA,
 };
 use cranelift_module::DataId;
 

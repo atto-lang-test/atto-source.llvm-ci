@@ -2345,6 +2345,7 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
         | Guest::TaskSpawn(_, _, _, _, args)
         | Guest::Cli(_, args)
         | Guest::Call(_, args)
+        | Guest::CallOrdered(_, args, _)
         | Guest::New(_, _, args)
         | Guest::ArrayNew(args)
         | Guest::Product(_, args)
@@ -3768,6 +3769,7 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
         | Guest::TaskSpawn(_, _, _, _, args)
         | Guest::Cli(_, args)
         | Guest::Call(_, args)
+        | Guest::CallOrdered(_, args, _)
         | Guest::New(_, _, args)
         | Guest::ArrayNew(args)
         | Guest::Product(_, args) => {

@@ -2,8 +2,8 @@
 //! scheduler owns admission, DATA turns, correlated staging and retirement.
 use super::*;
 use crate::nominal_frontend::{
-    ActorValueShape, CliOp, MAIL_SCHEMA, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA,
-    SupervisorSelection,
+    ActorValueShape, CliOp, SupervisorSelection, MAIL_SCHEMA, REPLY_ERROR_SCHEMA,
+    REQUEST_ERROR_SCHEMA,
 };
 
 pub(super) struct GenericActorImports<T> {

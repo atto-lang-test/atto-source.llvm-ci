@@ -49,7 +49,7 @@ pub(super) struct Audit {
     aliases: HashMap<usize, (u32, u32)>,
     task_results: HashMap<usize, u32>,
     pending_moves: Vec<(usize, u32)>,
-    call_loans: Vec<(u32, u32)>,
+    call_loans: Vec<(u32, u32, bool)>,
     pub(super) next_bind_from: Option<usize>,
     loops: Vec<LoopEdge>,
     handlers: Vec<Handler>,
@@ -183,7 +183,16 @@ impl Audit {
             .get(&root)
             .map_or(Self::owner(root), |alias| alias.0);
         let loan = self.borrow(owner, mutable);
-        self.call_loans.push((owner, loan));
+        self.call_loans.push((owner, loan, false));
+    }
+    pub(super) fn call_temporary_borrow(&mut self, mutable: bool) {
+        // The source checker has proved a fresh owned nominal temporary
+        // with storage in the current region. Its call-local logical
+        // owner is distinct from any caller binding.
+        let owner = self.fresh_owner();
+        self.push(Op::Init(owner));
+        let loan = self.borrow(owner, mutable);
+        self.call_loans.push((owner, loan, true));
     }
     pub(super) fn call_end(&mut self, mark: usize, projection: Option<&[bool]>) {
         let loans = self.call_loans.split_off(mark);
@@ -191,15 +200,18 @@ impl Audit {
             if projected.len() != loans.len() {
                 self.unsupported("named result loan inventory does not match typed input origins");
             } else {
-                for (&(owner, loan), &possible_origin) in loans.iter().zip(projected) {
+                for (&(owner, loan, _), &possible_origin) in loans.iter().zip(projected) {
                     if possible_origin {
                         self.push(Op::ReadThrough(owner, loan));
                     }
                 }
             }
         }
-        for (_, loan) in loans.into_iter().rev() {
+        for (owner, loan, temporary) in loans.into_iter().rev() {
             self.push(Op::EndBorrow(loan));
+            if temporary {
+                self.push(Op::Drop(owner));
+            }
         }
     }
     pub(super) fn statement_end(&mut self) {

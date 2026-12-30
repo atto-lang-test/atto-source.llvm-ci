@@ -189,6 +189,7 @@ struct RawConstructor {
 #[derive(Clone)]
 struct RawFunction {
     name: String,
+    type_parameter: Option<String>,
     lifetimes: Vec<String>,
     public: bool,
     receiver_mut: bool,
@@ -567,10 +568,12 @@ impl Parser {
                 if self
                     .tokens
                     .get(self.at + 1)
-                    .is_some_and(|token| token == ":")
+                    .is_some_and(|token| token == ":" || token == "=")
                 {
                     let name = self.name()?;
-                    self.need(":")?;
+                    if !self.eat(":") {
+                        self.need("=")?;
+                    }
                     args.push(Expr::NamedArg(name, Box::new(self.expr(0, depth + 1)?)));
                 } else {
                     args.push(self.expr(0, depth + 1)?);
@@ -1281,7 +1284,20 @@ impl Parser {
         routine: bool,
     ) -> Result<RawFunction, String> {
         let mut lifetimes = Vec::new();
+        let mut type_parameter = None;
         if self.eat("<") {
+            if !matches!(self.peek(), "lt!" | "lifetime!") {
+                let parameter = self
+                    .name()
+                    .map_err(|_| error("E_LIFETIME: invalid type parameter"))?;
+                if matches!(parameter.as_str(), "lt" | "lifetime" | "static" | "Borrow") {
+                    return Err(error("E_LIFETIME: reserved generic type parameter"));
+                }
+                self.need(",").map_err(|_| {
+                    error("E_LIFETIME: generic borrow signature requires named lifetime binders")
+                })?;
+                type_parameter = Some(parameter);
+            }
             loop {
                 if !self.eat("lt!") && !self.eat("lifetime!") {
                     return Err(error(
@@ -1291,6 +1307,7 @@ impl Parser {
                 let lifetime = self.name()?;
                 if matches!(lifetime.as_str(), "static" | "lt" | "lifetime")
                     || lifetimes.contains(&lifetime)
+                    || type_parameter.as_ref() == Some(&lifetime)
                     || lifetimes.len() == 2
                 {
                     return Err(error(
@@ -1325,6 +1342,7 @@ impl Parser {
         };
         Ok(RawFunction {
             name,
+            type_parameter,
             lifetimes,
             public,
             receiver_mut,
@@ -1571,6 +1589,7 @@ impl Parser {
             Some((
                 RawFunction {
                     name: "$on_start".into(),
+                    type_parameter: None,
                     lifetimes: Vec::new(),
                     public: false,
                     receiver_mut: false,
@@ -1612,6 +1631,7 @@ impl Parser {
             members.push((
                 RawFunction {
                     name,
+                    type_parameter: None,
                     lifetimes: Vec::new(),
                     public: false,
                     receiver_mut: false,
@@ -1645,6 +1665,7 @@ impl Parser {
             Some((
                 RawFunction {
                     name: "$tear_down".into(),
+                    type_parameter: None,
                     lifetimes: Vec::new(),
                     public: false,
                     receiver_mut: false,
@@ -1663,6 +1684,7 @@ impl Parser {
         self.need("end")?;
         let receive = RawFunction {
             name: "$receive".into(),
+            type_parameter: None,
             lifetimes: Vec::new(),
             public: false,
             receiver_mut: false,
@@ -2070,6 +2092,7 @@ pub enum Value {
     Field(usize, usize, Box<Value>),
     TextField(usize, usize, Box<Value>),
     Call(usize, Vec<Value>),
+    CallOrdered(usize, Vec<Value>, Vec<usize>),
     Replace(Box<Value>, Box<Value>, Box<Value>),
     TextLength(Box<Value>),
     TextCodepoints(Box<Value>),
@@ -2329,6 +2352,10 @@ impl ActorSignature {
         self.pipe.is_some() || self.generic.as_ref().is_some_and(|g| g.v2)
     }
 }
+struct GenericBorrowDispatch {
+    first_type_argument: usize,
+    instances: HashMap<usize, usize>,
+}
 struct Declarations {
     units: Vec<RawUnit>,
     classes: Vec<Class>,
@@ -2338,6 +2365,7 @@ struct Declarations {
     implements: HashSet<(usize, usize)>,
     functions: Vec<Signature>,
     function_names: HashMap<(usize, String, usize), usize>,
+    generic_borrows: HashMap<(usize, String, usize), GenericBorrowDispatch>,
     method_names: HashMap<(usize, String, usize), usize>,
     static_names: HashMap<(usize, String, usize), usize>,
     constructors: HashMap<usize, usize>,
@@ -2767,10 +2795,10 @@ impl Declarations {
         if self.classes[class]
             .fields
             .iter()
-            .any(|field| field.mutable || !matches!(field.ty, Ty::Int | Ty::Bool | Ty::Text))
+            .any(|field| !matches!(field.ty, Ty::Int | Ty::Bool | Ty::Text))
         {
             return Err(error(
-                "E_LIFETIME: named lifetime profile requires fixed scalar class fields",
+                "E_LIFETIME: named lifetime profile requires scalar class fields",
             ));
         }
         Ok(NamedBorrow { ty, lifetime })
@@ -2781,8 +2809,26 @@ impl Declarations {
         owner: Option<usize>,
         function: &RawFunction,
     ) -> Result<Option<NamedLifetimeContract>, String> {
-        if function.lifetimes.is_empty() && function.result.name.as_slice() != ["Borrow"] {
-            return Ok(None);
+        if function.lifetimes.is_empty() {
+            if function.result.name.as_slice() != ["Borrow"] {
+                return Ok(None);
+            }
+            if function.routine
+                || function.suspends
+                || function.static_method
+                || function.name == "main"
+                || self.units.len() != 1
+                || self.units[unit].module.is_some()
+                || function.name.starts_with('$')
+                || (owner.is_none() && function.public)
+            {
+                return Err(error(
+                    "E_LIFETIME: elided field result requires a synchronous single-file checked callable",
+                ));
+            }
+            return self
+                .inferred_field_contract(unit, owner, function)
+                .map(Some);
         }
         if owner.is_some()
             || function.public
@@ -2797,9 +2843,6 @@ impl Declarations {
             return Err(error(
                 "E_LIFETIME: only a private synchronous single-file top-level function is admitted",
             ));
-        }
-        if function.lifetimes.is_empty() {
-            return self.inferred_field_contract(unit, function).map(Some);
         }
         let result = self.named_borrow(unit, &function.result, &function.lifetimes)?;
         let mut parameters = Vec::with_capacity(function.params.len());
@@ -2858,12 +2901,28 @@ impl Declarations {
     fn inferred_field_contract(
         &self,
         unit: usize,
+        owner: Option<usize>,
         function: &RawFunction,
     ) -> Result<NamedLifetimeContract, String> {
-        let [formal] = function.params.as_slice() else {
-            return Err(error(
-                "E_LIFETIME: elided field result requires exactly one input formal",
-            ));
+        let (parent, origin) = if let Some(class) = owner {
+            if function.receiver_mut || !function.params.is_empty() {
+                return Err(error(
+                    "E_LIFETIME: elided method result requires self as sole read origin",
+                ));
+            }
+            (Ty::Class(class), "self")
+        } else {
+            let [formal] = function.params.as_slice() else {
+                return Err(error(
+                    "E_LIFETIME: elided field result requires exactly one input formal",
+                ));
+            };
+            if !matches!(formal.loan, Loan::Default | Loan::Borrow) {
+                return Err(error(
+                    "E_LIFETIME: elided result requires one ordinary nominal read loan",
+                ));
+            }
+            (self.resolve_type(unit, &formal.ty)?, formal.name.as_str())
         };
         let [target] = function.result.args.as_slice() else {
             return Err(error("E_LIFETIME: expected Borrow<PlainClass>"));
@@ -2872,13 +2931,11 @@ impl Declarations {
             || target.name.len() != 1
             || !target.args.is_empty()
             || target.lifetime.is_some()
-            || !matches!(formal.loan, Loan::Default | Loan::Borrow)
         {
             return Err(error(
                 "E_LIFETIME: elided result requires one ordinary nominal read loan",
             ));
         }
-        let parent = self.resolve_type(unit, &formal.ty)?;
         let result = self.resolve_type(unit, target)?;
         let (Ty::Class(parent_class), Ty::Class(_)) = (parent, result) else {
             return Err(error(
@@ -2890,9 +2947,11 @@ impl Declarations {
                 "E_LIFETIME: returned view requires a direct input field projection",
             ));
         };
-        if !matches!(receiver.as_ref(), Expr::Name(name) if *name == formal.name)
+        if !matches!(receiver.as_ref(), Expr::Name(name) if name == origin)
             || !self.classes[parent_class].fields.iter().any(|candidate| {
-                candidate.name == *field && candidate.public && candidate.ty == result
+                candidate.name == *field
+                    && (candidate.public || owner == Some(parent_class))
+                    && candidate.ty == result
             })
         {
             return Err(error("E_LIFETIME: result field has no exact input origin"));
@@ -2915,8 +2974,20 @@ impl Declarations {
         owner: Option<usize>,
         function: RawFunction,
     ) -> Result<(), String> {
+        if let Some(parameter) = function.type_parameter.clone() {
+            return self.register_generic_borrow(unit, owner, function, &parameter);
+        }
         if self.functions.len() == MAX_FUNCTIONS {
             return Err(error("function graph limit"));
+        }
+        if owner.is_none()
+            && self.generic_borrows.contains_key(&(
+                unit,
+                function.name.clone(),
+                function.params.len(),
+            ))
+        {
+            return Err(error("duplicate callable"));
         }
         let named_lifetime = self.named_lifetime_contract(unit, owner, &function)?;
         let mut params = Vec::new();
@@ -3020,6 +3091,167 @@ impl Declarations {
         });
         Ok(())
     }
+    fn substitute_borrow_type(syntax: &mut TypeSyntax, parameter: &str, actual: &str) -> bool {
+        if syntax.name.as_slice() != ["Borrow"] || syntax.lifetime.is_none() {
+            return false;
+        }
+        let [target] = syntax.args.as_mut_slice() else {
+            return false;
+        };
+        if target.name.as_slice() != [parameter]
+            || !target.args.is_empty()
+            || target.lifetime.is_some()
+        {
+            return false;
+        }
+        target.name = vec![actual.to_owned()];
+        true
+    }
+
+    fn register_generic_borrow(
+        &mut self,
+        unit: usize,
+        owner: Option<usize>,
+        function: RawFunction,
+        parameter: &str,
+    ) -> Result<(), String> {
+        // This closed-world profile monomorphizes one nominal type binder
+        // together with its explicit lifetime signature, not erased handles.
+        // Arbitrary generic members, owned generic returns and generic
+        // module exports still require their own effect/type contracts.
+        if owner.is_some()
+            || function.public
+            || function.routine
+            || function.suspends
+            || function.static_method
+            || self.units.len() != 1
+            || self.units[unit].module.is_some()
+        {
+            return Err(error(
+                "E_LIFETIME: generic borrow requires a private synchronous single-file callable",
+            ));
+        }
+        if self.class_names.contains_key(&(unit, parameter.to_owned()))
+            || self
+                .interface_names
+                .contains_key(&(unit, parameter.to_owned()))
+        {
+            return Err(error(
+                "E_LIFETIME: generic type parameter conflicts with a nominal declaration",
+            ));
+        }
+        let key = (unit, function.name.clone(), function.params.len());
+        if self.function_names.contains_key(&key) || self.generic_borrows.contains_key(&key) {
+            return Err(error("duplicate callable"));
+        }
+        let mut sample = function.clone();
+        if !Self::substitute_borrow_type(&mut sample.result, parameter, parameter) {
+            return Err(error(
+                "E_LIFETIME: generic result must Borrow the declared type parameter",
+            ));
+        }
+        let mut first_type_argument = None;
+        for (index, formal) in sample.params.iter_mut().enumerate() {
+            if Self::substitute_borrow_type(&mut formal.ty, parameter, parameter) {
+                if first_type_argument.is_none() {
+                    first_type_argument = Some(index);
+                }
+            } else if self.resolve_type(unit, &formal.ty)? != Ty::Bool {
+                return Err(error(
+                    "E_LIFETIME: generic arguments must Borrow the bound type or be bool selectors",
+                ));
+            }
+        }
+        let first_type_argument = first_type_argument
+            .ok_or_else(|| error("E_LIFETIME: generic result requires an input owner"))?;
+        let cases: Vec<_> = self.units[unit]
+            .classes
+            .iter()
+            .filter_map(|raw| {
+                let id = self.class_names[&(unit, raw.name.clone())];
+                self.classes[id]
+                    .fields
+                    .iter()
+                    .all(|field| matches!(field.ty, Ty::Int | Ty::Bool | Ty::Text))
+                    .then(|| (id, raw.name.clone()))
+            })
+            .collect();
+        if cases.is_empty() {
+            return Err(error(
+                "E_LIFETIME: no closed-world nominal borrow specialization is supported",
+            ));
+        }
+        let mut instances = HashMap::new();
+        for (class, actual) in cases {
+            let mut specialized = function.clone();
+            specialized.type_parameter = None;
+            specialized.name = format!("{}<{}>", function.name, actual);
+            if !Self::substitute_borrow_type(&mut specialized.result, parameter, &actual) {
+                return Err(error("E_LIFETIME: invalid generic result substitution"));
+            }
+            for formal in &mut specialized.params {
+                Self::substitute_borrow_type(&mut formal.ty, parameter, &actual);
+            }
+            let specialized_key = (unit, specialized.name.clone(), specialized.params.len());
+            let index = self.functions.len();
+            // Every specialization is checked by the existing typed named
+            // lifetime signature and body checker before guest publication.
+            self.register_function(unit, None, specialized)?;
+            self.function_names.remove(&specialized_key);
+            instances.insert(class, index);
+        }
+        self.generic_borrows.insert(
+            key,
+            GenericBorrowDispatch {
+                first_type_argument,
+                instances,
+            },
+        );
+        Ok(())
+    }
+
+    // A default nominal initializer must construct a fresh owner each
+    // time. The bounded single-file profile admits only a zero-argument
+    // implicit constructor and a finite acyclic default-initializer graph.
+    fn validate_default_nominal(
+        &self,
+        class_id: usize,
+        visiting: &mut HashSet<usize>,
+        verified: &mut HashSet<usize>,
+    ) -> Result<(), String> {
+        if verified.contains(&class_id) {
+            return Ok(());
+        }
+        if self.units.len() != 1 || visiting.len() >= MAX_DEPTH || !visiting.insert(class_id) {
+            return Err(error(
+                "E_DEFAULT_INITIALIZER: nominal default requires a finite single-file construction graph",
+            ));
+        }
+        let class = &self.classes[class_id];
+        let raw = self.units[class.unit]
+            .classes
+            .iter()
+            .find(|candidate| {
+                self.class_names.get(&(class.unit, candidate.name.clone())) == Some(&class_id)
+            })
+            .ok_or_else(|| error("E_DEFAULT_INITIALIZER: missing nominal declaration"))?;
+        if raw.constructor.is_some() || class.fields.iter().any(|field| field.init.is_none()) {
+            return Err(error(
+                "E_DEFAULT_INITIALIZER: nested default needs a zero-argument implicit constructor",
+            ));
+        }
+        for field in &class.fields {
+            if let Some(Expr::New(target, _)) = &field.init
+                && let Ty::Class(child) = self.resolve_type(class.unit, target)?
+            {
+                self.validate_default_nominal(child, visiting, verified)?;
+            }
+        }
+        visiting.remove(&class_id);
+        verified.insert(class_id);
+        Ok(())
+    }
+
     fn build(units: Vec<RawUnit>) -> Result<Self, String> {
         let mut result = Self {
             units,
@@ -3030,6 +3262,7 @@ impl Declarations {
             implements: HashSet::new(),
             functions: Vec::new(),
             function_names: HashMap::new(),
+            generic_borrows: HashMap::new(),
             method_names: HashMap::new(),
             static_names: HashMap::new(),
             constructors: HashMap::new(),
@@ -3161,6 +3394,7 @@ impl Declarations {
                 result.classes[id].fields = fields;
             }
         }
+        let mut verified_defaults = HashSet::new();
         for class in &result.classes {
             for field in &class.fields {
                 result.validate_frozen_type(field.ty)?;
@@ -3179,8 +3413,14 @@ impl Declarations {
                         }
                         Expr::New(ty, args) if args.is_empty() => {
                             let ty = result.resolve_type(class.unit, ty)?;
-                            if !matches!(ty, Ty::Array(_)) {
-                                return Err(error("unsupported default owner initializer"));
+                            match ty {
+                                Ty::Array(_) => {}
+                                Ty::Class(id) => result.validate_default_nominal(
+                                    id,
+                                    &mut HashSet::new(),
+                                    &mut verified_defaults,
+                                )?,
+                                _ => return Err(error("unsupported default owner initializer")),
                             }
                             ty
                         }
@@ -3221,6 +3461,7 @@ impl Declarations {
                         Some(id),
                         RawFunction {
                             name: "$constructor".into(),
+                            type_parameter: None,
                             lifetimes: Vec::new(),
                             public: constructor.public,
                             receiver_mut: false,
@@ -3626,7 +3867,7 @@ struct Binding {
     flavor: BindingFlavor,
     loan_root: Option<usize>,
     loan_expired: bool,
-    inferred_field_loan: bool,
+    returned_read_loan: bool,
 }
 type Scope = HashMap<String, Binding>;
 
@@ -3734,9 +3975,26 @@ impl Checker<'_> {
         scope: &mut Scope,
         arg: &Expr,
         formal: &Formal,
+        synchronous: bool,
     ) -> Result<Value, String> {
         let previous_reads = self.temporary_loans.clone();
         let exclusive = formal.loan == Loan::BorrowMut;
+        let mut supplied = arg;
+        while let Expr::Prefix(op, inner) = supplied {
+            if matches!(op.as_str(), "borrow!" | "borrow! mut" | "mut") {
+                supplied = inner;
+            } else {
+                break;
+            }
+        }
+        if formal.ty.owner()
+            && matches!(formal.loan, Loan::Borrow | Loan::BorrowMut)
+            && matches!(supplied, Expr::Prefix(op, _) if op == "take!")
+        {
+            return Err(error(
+                "E_BORROW: take! requires a consuming formal, not a read or write loan",
+            ));
+        }
         let mut value = self.argument_value(scope, arg, formal.ty, exclusive)?;
         if exclusive && value.access != Access::Write {
             // An incoming writable loan may be forwarded without inventing
@@ -3766,12 +4024,33 @@ impl Checker<'_> {
         {
             audit.unsupported("fresh transferred call operand outside observed local-move profile");
         }
+        // A checked nominal owned construction or ordinary owned-return
+        // callable allocates in the active record region, rather than the
+        // callee's stack. A synchronous nonescaping loan of that fresh
+        // temporary has an independent logical origin even without a
+        // named caller binding.
+        let fresh_temporary = synchronous
+            && value.root.is_none()
+            && matches!(value.ty, Ty::Class(_))
+            && match &value.value {
+                Value::New(..) => true,
+                Value::Call(index, _) | Value::CallOrdered(index, _, _) => {
+                    let called = &self.declarations.functions[*index];
+                    called.result == value.ty
+                        && called.named_lifetime.is_none()
+                        && !called.suspends
+                        && !called.routine
+                }
+                _ => false,
+            };
         if let Some(audit) = &mut self.audit
             && matches!(formal.loan, Loan::Borrow | Loan::BorrowMut)
             && formal.ty.owner()
         {
             if let Some(root) = value.root {
                 audit.call_borrow(root, exclusive);
+            } else if fresh_temporary {
+                audit.call_temporary_borrow(exclusive);
             } else {
                 audit.unsupported("unrooted borrowed call operand");
             }
@@ -3783,14 +4062,66 @@ impl Checker<'_> {
         scope: &mut Scope,
         args: &[Expr],
         formals: &[Formal],
+        prior_loan: bool,
+        projection: Option<&[bool]>,
+        synchronous: bool,
+    ) -> Result<Vec<Value>, String> {
+        if args.iter().any(|arg| matches!(arg, Expr::NamedArg(..))) {
+            return Err(error(
+                "named arguments require a resolved ordinary synchronous call",
+            ));
+        }
+        if args.len() != formals.len() {
+            return Err(error("call arity mismatch"));
+        }
+        let plan = args.iter().enumerate().collect::<Vec<_>>();
+        self.call_argument_plan(scope, &plan, formals, prior_loan, projection, synchronous)
+    }
+    fn named_argument_plan<'b>(
+        args: &'b [Expr],
+        formals: &[Formal],
+    ) -> Result<Vec<(usize, &'b Expr)>, String> {
+        let mut named = false;
+        let mut seen = HashSet::new();
+        let mut plan = Vec::with_capacity(args.len());
+        for (position, arg) in args.iter().enumerate() {
+            let (slot, value) = match arg {
+                Expr::NamedArg(label, value) => {
+                    named = true;
+                    let slot = formals
+                        .iter()
+                        .position(|formal| formal.name == *label)
+                        .ok_or_else(|| error(format!("unknown named argument {label}")))?;
+                    (slot, value.as_ref())
+                }
+                _ if named => return Err(error("positional argument follows named argument")),
+                _ => (position, arg),
+            };
+            if slot >= formals.len() || !seen.insert(slot) {
+                return Err(error("duplicate or excessive call argument"));
+            }
+            plan.push((slot, value));
+        }
+        if seen.len() != formals.len() {
+            return Err(error("missing call argument"));
+        }
+        Ok(plan)
+    }
+    fn call_argument_plan(
+        &mut self,
+        scope: &mut Scope,
+        plan: &[(usize, &Expr)],
+        formals: &[Formal],
         mut prior_loan: bool,
         projection: Option<&[bool]>,
+        synchronous: bool,
     ) -> Result<Vec<Value>, String> {
         let mark = self.audit.as_ref().map(Audit::call_begin);
-        let mut values = Vec::with_capacity(args.len());
-        for (arg, formal) in args.iter().zip(formals) {
+        let mut values = Vec::with_capacity(plan.len());
+        for &(slot, arg) in plan {
+            let formal = &formals[slot];
             let before = self.suspension_count;
-            let value = self.call_argument(scope, arg, formal)?;
+            let value = self.call_argument(scope, arg, formal, synchronous)?;
             if prior_loan && before != self.suspension_count {
                 return Err(error(
                     "E_BORROW_ACROSS_SUSPENSION: earlier call argument loan crosses a later argument suspension",
@@ -3846,7 +4177,7 @@ impl Checker<'_> {
                 flavor,
                 loan_root,
                 loan_expired: false,
-                inferred_field_loan: false,
+                returned_read_loan: false,
             },
         );
         if let Some(audit) = &mut self.audit {
@@ -4327,6 +4658,42 @@ impl Checker<'_> {
         }
         value.expect(contract.result.ty, false)
     }
+    fn resolve_source_callable(
+        &mut self,
+        scope: &Scope,
+        unit: usize,
+        name: &str,
+        args: &[Expr],
+    ) -> Result<Option<usize>, String> {
+        let key = (unit, name.to_owned(), args.len());
+        if let Some(index) = self.declarations.function_names.get(&key) {
+            return Ok(Some(*index));
+        }
+        let Some(dispatch) = self.declarations.generic_borrows.get(&key) else {
+            return Ok(None);
+        };
+        let Some(Expr::Name(local)) = args.get(dispatch.first_type_argument) else {
+            return Err(error(
+                "E_LIFETIME: generic borrow specialization requires a stable nominal input",
+            ));
+        };
+        if let (Some(audit), Some(binding)) = (&mut self.audit, scope.get(local))
+            && (binding.moved || binding.loan_expired)
+        {
+            audit.read(binding);
+        }
+        let binding = Self::local(scope, local)?;
+        let Ty::Class(class) = binding.ty else {
+            return Err(error(
+                "E_LIFETIME: generic borrow specialization requires a nominal class",
+            ));
+        };
+        let index = dispatch.instances.get(&class).copied().ok_or_else(|| {
+            error("E_LIFETIME: no checked generic borrow specialization for the input type")
+        })?;
+        Ok(Some(index))
+    }
+
     fn named_lifetime_projection(
         &mut self,
         scope: &mut Scope,
@@ -4339,10 +4706,7 @@ impl Checker<'_> {
         let Expr::Name(name) = callee.as_ref() else {
             return Ok(None);
         };
-        let Some(&index) =
-            self.declarations
-                .function_names
-                .get(&(self.signature.unit, name.clone(), args.len()))
+        let Some(index) = self.resolve_source_callable(scope, self.signature.unit, name, args)?
         else {
             return Ok(None);
         };
@@ -4402,9 +4766,9 @@ impl Checker<'_> {
             .enumerate()
             .find(|(_, candidate)| candidate.name == field)
             .ok_or_else(|| error("E_LIFETIME: unknown immediate result field"))?;
-        if !selected.public || selected.mutable || selected.ty != Ty::Int {
+        if !selected.public || selected.ty != Ty::Int {
             return Err(error(
-                "E_LIFETIME: result permits only an immediate public immutable int field read",
+                "E_LIFETIME: result permits only an immediate public int field read",
             ));
         }
         // Every borrowed argument is checked, including all possible origins
@@ -4427,6 +4791,7 @@ impl Checker<'_> {
                     })
                     .collect::<Vec<_>>(),
             ),
+            true,
         )?;
         Ok(Some(TypedValue::plain(
             Ty::Int,
@@ -4695,7 +5060,9 @@ impl Checker<'_> {
                     return Err(error("private field"));
                 }
                 if receiver.access == Access::Own && field.ty.owner() {
-                    return Err(error("loan from temporary record"));
+                    return Err(error(
+                        "E_BORROW_AMBIGUOUS: loan from temporary record projection",
+                    ));
                 }
                 let mut value = TypedValue::borrowed(
                     field.ty,
@@ -4762,8 +5129,14 @@ impl Checker<'_> {
                     if arguments.len() != signature.params.len() {
                         return Err(error("explicit constructor arity"));
                     }
-                    let values =
-                        self.call_arguments(scope, arguments, &signature.params, false, None)?;
+                    let values = self.call_arguments(
+                        scope,
+                        arguments,
+                        &signature.params,
+                        false,
+                        None,
+                        true,
+                    )?;
                     return Ok(TypedValue::owned(ty, Value::Call(constructor, values)));
                 }
                 let fields = self.declarations.classes[class].fields.clone();
@@ -4786,9 +5159,8 @@ impl Checker<'_> {
                 for field in fields {
                     let value = if let Some(initial) = field.init {
                         match initial {
-                            Expr::New(_, _) if matches!(field.ty, Ty::Array(_)) => {
-                                self.uses_arrays = true;
-                                TypedValue::owned(field.ty, Value::ArrayNew(Vec::new()))
+                            Expr::New(..) if matches!(field.ty, Ty::Array(_) | Ty::Class(_)) => {
+                                self.expression(scope, &initial)?
                             }
                             Expr::Int(_) | Expr::Bool(_) | Expr::Text(_) | Expr::ChannelNew(..) => {
                                 self.expression(scope, &initial)?
@@ -5265,6 +5637,12 @@ impl Checker<'_> {
         immediately_awaited: bool,
     ) -> Result<TypedValue, String> {
         let unit = self.signature.unit;
+        // A completed ordinary call cannot retain a caller-side argument loan.
+        // Preserve any earlier enclosing-expression loans and only release
+        // the new receiver/argument loans after a non-borrowed result.
+        let enclosing_reads = self.temporary_loans.clone();
+        let enclosing_fields = self.temporary_field_loans.clone();
+        let enclosing_writes = self.temporary_exclusive.clone();
         if matches!(callee,Expr::Name(name) if name=="emit") {
             return self.pipe_emit(scope, args);
         }
@@ -5336,10 +5714,8 @@ impl Checker<'_> {
         }
         let mut actuals = Vec::new();
         let index = match callee {
-            Expr::Name(name) => *self
-                .declarations
-                .function_names
-                .get(&(unit, name.clone(), args.len()))
+            Expr::Name(name) => self
+                .resolve_source_callable(scope, unit, name, args)?
                 .ok_or_else(|| error(format!("unknown function or arity {name}")))?,
             Expr::Member(receiver, name) => {
                 if matches!(receiver.as_ref(), Expr::Name(module) if module == "process")
@@ -5492,7 +5868,7 @@ impl Checker<'_> {
                             receiver = self.acquire_write(scope, receiver, &previous_reads)?;
                         }
                         let arguments =
-                            self.call_arguments(scope, args, &contract.params, true, None)?;
+                            self.call_arguments(scope, args, &contract.params, true, None, true)?;
                         let mut targets = self
                             .declarations
                             .implements
@@ -5771,7 +6147,38 @@ impl Checker<'_> {
                     {
                         return Err(error("private method"));
                     }
-                    if self.declarations.functions[index].params[0].loan == Loan::BorrowMut {
+                    let signature = &self.declarations.functions[index];
+                    if signature
+                        .named_lifetime
+                        .as_ref()
+                        .is_some_and(|contract| contract.inferred_field.is_some())
+                    {
+                        let Expr::Member(source_receiver, _) = callee else {
+                            unreachable!()
+                        };
+                        self.check_returned_loan_caller()?;
+                        let root = self.stable_returned_loan_owner(
+                            scope,
+                            source_receiver,
+                            signature.params[0].ty,
+                        )?;
+                        if !args.is_empty()
+                            || receiver.root != Some(root)
+                            || receiver.place != Some(root)
+                            || receiver.access != Access::Read
+                        {
+                            return Err(error(
+                                "E_LIFETIME: method result requires the exact checked self owner",
+                            ));
+                        }
+                        return Ok(Self::borrowed_call_result(
+                            signature,
+                            index,
+                            vec![receiver.value],
+                            root,
+                        ));
+                    }
+                    if signature.params[0].loan == Loan::BorrowMut {
                         receiver = self.acquire_write(scope, receiver, &previous_reads)?;
                     }
                     actuals.push(receiver.value);
@@ -5782,12 +6189,7 @@ impl Checker<'_> {
         };
         let signature = &self.declarations.functions[index];
         if let Some(contract) = &signature.named_lifetime {
-            if contract.inferred_field.is_some() {
-                return self.inferred_field_call(scope, index, args, signature);
-            }
-            return Err(error(
-                "E_LIFETIME: borrowed result must be used by an immediate immutable int field projection",
-            ));
+            return self.returned_loan_call(scope, index, args, signature, contract);
         }
         if signature.suspends && self.state_guard.is_some() {
             return Err(error("suspending helper in state guard"));
@@ -5830,12 +6232,37 @@ impl Checker<'_> {
             return Err(error("call arity mismatch"));
         }
         let prior_loan = !actuals.is_empty();
+        if args.iter().any(|arg| matches!(arg, Expr::NamedArg(..))) {
+            if signature.suspends || signature.routine {
+                return Err(error(
+                    "named arguments require an ordinary synchronous call",
+                ));
+            }
+            let offset = actuals.len();
+            let formals = &signature.params[offset..];
+            let plan = Self::named_argument_plan(args, formals)?;
+            let slots = (0..offset)
+                .chain(plan.iter().map(|(slot, _)| slot + offset))
+                .collect::<Vec<_>>();
+            actuals.extend(self.call_argument_plan(scope, &plan, formals, prior_loan, None, true)?);
+            self.temporary_loans = enclosing_reads;
+            self.temporary_field_loans = enclosing_fields;
+            self.temporary_exclusive = enclosing_writes;
+            let ty = signature.result;
+            let value = Value::CallOrdered(index, actuals, slots);
+            return Ok(if ty.owner() {
+                TypedValue::owned(ty, value)
+            } else {
+                TypedValue::plain(ty, value)
+            });
+        }
         actuals.extend(self.call_arguments(
             scope,
             args,
             &signature.params[actuals.len()..],
             prior_loan,
             None,
+            !signature.suspends && !signature.routine,
         )?);
         let ty = signature.result;
         if signature.suspends {
@@ -5850,6 +6277,11 @@ impl Checker<'_> {
                 Ty::CallFuture(id),
                 Value::SuspCall(index, actuals),
             ));
+        }
+        if !signature.routine {
+            self.temporary_loans = enclosing_reads;
+            self.temporary_field_loans = enclosing_fields;
+            self.temporary_exclusive = enclosing_writes;
         }
         let value = Value::Call(index, actuals);
         Ok(if ty.owner() {
@@ -6014,15 +6446,10 @@ impl Checker<'_> {
             Box::new(Value::Local(rhs)),
         ))
     }
-    fn inferred_field_call(
-        &mut self,
-        scope: &mut Scope,
-        index: usize,
-        args: &[Expr],
-        signature: &Signature,
-    ) -> Result<TypedValue, String> {
-        // This first elision profile admits straight-line synchronous callers.
-        // Do not erase a returned region at a control-flow merge or park.
+    fn check_returned_loan_caller(&self) -> Result<(), String> {
+        // Until the checker can carry returned roots across arbitrary CFG
+        // joins and parks, stored aliases are bounded to a straight-line
+        // synchronous top-level caller.
         if self.signature.owner.is_some()
             || self.signature.actor.is_some()
             || self.signature.routine
@@ -6036,30 +6463,92 @@ impl Checker<'_> {
             })
         {
             return Err(error(
-                "E_LIFETIME: inferred field loan requires a synchronous straight-line caller",
+                "E_LIFETIME: stored returned loan requires a synchronous straight-line caller",
             ));
         }
-        let [Expr::Name(local)] = args else {
+        Ok(())
+    }
+    fn stable_returned_loan_owner(
+        &mut self,
+        scope: &Scope,
+        expression: &Expr,
+        expected: Ty,
+    ) -> Result<usize, String> {
+        let Expr::Name(local) = expression else {
             return Err(error(
-                "E_LIFETIME: inferred field loan requires a bare stable owner",
+                "E_LIFETIME: returned loan requires a bare stable owner",
             ));
         };
+        if let (Some(audit), Some(binding)) = (&mut self.audit, scope.get(local))
+            && (binding.moved || binding.loan_expired)
+        {
+            audit.read(binding);
+        }
         let binding = Self::local(scope, local)?;
-        if binding.ty != signature.params[0].ty
+        if binding.ty != expected
             || binding.access != Access::Own
             || binding.loan_root.is_some()
             || !binding.moved_fields.is_empty()
         {
             return Err(error(
-                "E_LIFETIME: inferred field loan requires the exact live input owner",
+                "E_LIFETIME: returned loan requires the exact live input owner",
             ));
         }
-        let root = binding.index;
-        let actuals = self.call_arguments(scope, args, &signature.params, false, None)?;
+        Ok(binding.index)
+    }
+    fn borrowed_call_result(
+        signature: &Signature,
+        index: usize,
+        actuals: Vec<Value>,
+        root: usize,
+    ) -> TypedValue {
         let mut value = TypedValue::borrowed(signature.result, Value::Call(index, actuals));
         value.root = Some(root);
         value.place = Some(root);
-        Ok(value)
+        value
+    }
+    fn returned_loan_call(
+        &mut self,
+        scope: &mut Scope,
+        index: usize,
+        args: &[Expr],
+        signature: &Signature,
+        contract: &NamedLifetimeContract,
+    ) -> Result<TypedValue, String> {
+        self.check_returned_loan_caller()?;
+        let mut result_root = None;
+        let mut projection = Vec::new();
+        for (arg, formal) in args.iter().zip(&contract.parameters) {
+            if let Some(borrow) = formal {
+                let root = self.stable_returned_loan_owner(scope, arg, borrow.ty)?;
+                let selected = contract.inferred_field.is_some()
+                    || (borrow.lifetime == contract.result.lifetime
+                        && borrow.ty == contract.result.ty);
+                projection.push(selected);
+                if selected {
+                    if result_root.is_some_and(|previous| previous != root) {
+                        return Err(error(
+                            "E_LIFETIME: stored returned loan requires one exact owner root",
+                        ));
+                    }
+                    result_root = Some(root);
+                }
+            } else if !matches!(arg, Expr::Name(_) | Expr::Bool(_)) {
+                return Err(error(
+                    "E_LIFETIME: bool selectors must be literals or locals",
+                ));
+            }
+        }
+        let root = result_root.ok_or_else(|| error("E_LIFETIME: missing returned loan owner"))?;
+        let actuals = self.call_arguments(
+            scope,
+            args,
+            &signature.params,
+            false,
+            Some(&projection),
+            true,
+        )?;
+        Ok(Self::borrowed_call_result(signature, index, actuals, root))
     }
 
     // Exact name use for the bounded straight-line callee profile. Any
@@ -6068,7 +6557,7 @@ impl Checker<'_> {
         match expression {
             Expr::Name(local) => local == name,
             Expr::Int(_) | Expr::Bool(_) | Expr::Text(_) => false,
-            Expr::Member(receiver, _) | Expr::Prefix(_, receiver) => {
+            Expr::Member(receiver, _) | Expr::Prefix(_, receiver) | Expr::NamedArg(_, receiver) => {
                 Self::expression_may_use(receiver, name)
             }
             Expr::Index(left, right) | Expr::Binary(_, left, right) => {
@@ -6101,9 +6590,9 @@ impl Checker<'_> {
             _ => true,
         }
     }
-    fn end_unused_inferred_field_loans(scope: &mut Scope, remaining: &[Stmt]) {
+    fn end_unused_returned_read_loans(scope: &mut Scope, remaining: &[Stmt]) {
         for (name, binding) in scope.iter_mut() {
-            if binding.inferred_field_loan
+            if binding.returned_read_loan
                 && binding.loan_root.is_some()
                 && !remaining
                     .iter()
@@ -6126,7 +6615,7 @@ impl Checker<'_> {
         let mut returned = false;
         let statement_count = body.len();
         for (statement_index, statement) in body.iter().enumerate() {
-            Self::end_unused_inferred_field_loans(scope, &body[statement_index..]);
+            Self::end_unused_returned_read_loans(scope, &body[statement_index..]);
             self.temporary_loans.clear();
             self.temporary_field_loans.clear();
             self.temporary_exclusive.clear();
@@ -6179,10 +6668,9 @@ impl Checker<'_> {
                         ));
                     }
                     let value = self.coerce(value, ty)?;
-                    let inferred_field_loan = matches!(&value.value, Value::Call(index, _)
-                        if self.declarations.functions[*index].named_lifetime.as_ref()
-                            .is_some_and(|contract| contract.inferred_field.is_some()));
-                    if inferred_field_loan && flavor.rebinds() {
+                    let returned_read_loan = matches!(&value.value, Value::Call(index, _)
+                        if self.declarations.functions[*index].named_lifetime.is_some());
+                    if returned_read_loan && flavor.rebinds() {
                         return Err(error(
                             "E_LIFETIME: returned field loan requires a fixed local binding",
                         ));
@@ -6203,7 +6691,7 @@ impl Checker<'_> {
                         && (*flavor == BindingFlavor::Read
                             || projected
                             || explicit_shared_loan
-                            || inferred_field_loan)
+                            || returned_read_loan)
                         && value.root.is_some()
                     {
                         (Access::Read, value.root)
@@ -6229,11 +6717,11 @@ impl Checker<'_> {
                         expression = Value::Cli(CliOp::ByteOptionNew(schema), vec![expression]);
                     }
                     let index = self.bind(scope, name.clone(), ty, access, *flavor, root)?;
-                    if inferred_field_loan {
+                    if returned_read_loan {
                         scope
                             .get_mut(name)
                             .expect("checked binding")
-                            .inferred_field_loan = true;
+                            .returned_read_loan = true;
                     }
                     result.push(Instruction::Let(index, expression));
                 }
@@ -7016,6 +7504,7 @@ fn checked(
         };
         if let Some(audit) = &mut checker.audit
             && (signature.routine
+                || signature.name.contains('<')
                 || signature.result.owner() && signature.named_lifetime.is_none()
                 || declarations
                     .classes
@@ -7300,6 +7789,180 @@ mod library_checks {
                 < rejected.find(r#""op":"ReadThrough""#).unwrap()
         );
         assert!(!rejected.contains(r#""op":"EndBorrow""#));
+    }
+
+    #[test]
+    fn generic_borrow_specializations_instantiate_type_and_lifetime_origins() {
+        let classes = r#"
+          define class Left as pub let int value = 20; end
+          define class Right as pub let int value = 22; end
+        "#;
+        let identity = "fnc identity<T, lifetime! a>(Borrow<T, lt=a> value): Borrow<T, lt=a> { return value; }";
+        let valid = format!(
+            "{classes}{identity} pub fnc main(): int {{ val x = new Left(); val y = new Right(); val a = identity(x); val b = identity(y); return a.value + b.value; }}"
+        );
+        assert!(parse(&valid, &[]).is_ok(), "{:?}", parse(&valid, &[]).err());
+        let selector = "fnc choose<T, lt! a>(bool first, Borrow<T, lt=a> x, Borrow<T, lt=a> y): Borrow<T, lt=a> { if first do return x; fi return y; }";
+        let valid = format!(
+            "{classes}{selector} pub fnc main(): int {{ val x = new Left(); val y = new Left(); set y.value <- 22; return choose(true,x,y).value + choose(false,x,y).value; }}"
+        );
+        assert!(parse(&valid, &[]).is_ok(), "{:?}", parse(&valid, &[]).err());
+        for body in [
+            "val x = new Left(); val y = new Right(); return choose(true,x,y).value;",
+            "val x = new Left(); val y = new Left(); val alias = choose(true,x,y); return alias.value;",
+            "val x = new Left(); val alias = identity(x); set x.value <- 42; return alias.value;",
+        ] {
+            let source = format!("{classes}{identity}{selector} pub fnc main(): int {{ {body} }}");
+            assert!(check(&source, &[]).is_err(), "{body}");
+        }
+        let invalid = format!(
+            "{classes} fnc bad<T, lt! a, lt! b>(Borrow<T, lt=a> x, Borrow<T, lt=b> y): Borrow<T, lt=a> {{ return y; }} pub fnc main(): int {{ return 0; }}"
+        );
+        assert!(check(&invalid, &[]).unwrap_err().contains("E_LIFETIME"));
+    }
+
+    #[test]
+    fn method_self_and_unique_named_results_bind_the_original_read_owner() {
+        let declarations = r#"
+          define class Child as pub let int value = 21; end
+          define class Parent as
+            pub val mut Child child = new Child();
+            pub get_child(): Borrow<Child> { return self.child; }
+          end
+          fnc left<lt! a, lt! b>(Borrow<Child, lt=a> x, Borrow<Child, lt=b> y): Borrow<Child, lt=a> { return x; }
+        "#;
+        let source = |body: &str| format!("{declarations} pub fnc main(): int {{ {body} }}");
+        for body in [
+            "val p = new Parent(); val v = p.get_child(); return v.value + v.value;",
+            "val x = new Child(); val y = new Child(); val v = left(x,y); set y.value <- 22; return v.value + y.value - 1;",
+            "val p = new Parent(); val v = p.get_child(); val old = v.value; set p.child.value <- 22; return old + p.child.value - 1;",
+        ] {
+            assert!(
+                parse(&source(body), &[]).is_ok(),
+                "{body}: {:?}",
+                parse(&source(body), &[]).err()
+            );
+        }
+        for body in [
+            "val p = new Parent(); val v = p.get_child(); set p.child.value <- 22; return v.value;",
+            "val x = new Child(); val y = new Child(); val v = left(x,y); set x.value <- 42; return v.value;",
+        ] {
+            let failure = check(&source(body), &[]).unwrap_err();
+            assert!(failure.contains("E_BORROW"), "{failure}");
+        }
+    }
+
+    #[test]
+    fn nominal_default_initializers_construct_fresh_acyclic_owners() {
+        let positive = r#"
+          define class Child as pub let int value = 21; end
+          define class Parent as pub val mut Child child = new Child(); end
+          define class Grandparent as pub val mut Parent parent = new Parent(); end
+          pub fnc main(): int {
+            val first = new Grandparent();
+            val second = new Grandparent();
+            set first.parent.child.value <- 22;
+            return first.parent.child.value + second.parent.child.value - 1;
+          }
+        "#;
+        assert!(
+            parse(positive, &[]).is_ok(),
+            "{:?}",
+            parse(positive, &[]).err()
+        );
+        for negative in [
+            "define class A as pub val A other = new A(); end",
+            "define class A as pub val B other = new B(); end define class B as pub val A other = new A(); end",
+            "define class A as pub val int required; end define class B as pub val A a = new A(); end",
+        ] {
+            let source = format!("{negative} pub fnc main(): int {{ return 0; }}");
+            let failure = check(&source, &[]).unwrap_err();
+            assert!(failure.contains("E_DEFAULT_INITIALIZER"), "{failure}");
+        }
+    }
+
+    #[test]
+    fn fresh_temporary_call_loan_does_not_implicitly_consume_or_project_an_owner() {
+        let declarations = r#"
+          define class Item as pub let int value = 42; end
+          define class Holder as pub val Item item; end
+          fnc make(): Item { return new Item(); }
+          fnc make_holder(): Holder { return new Holder(new Item()); }
+          fnc read(Item item): int { return item.value; }
+        "#;
+        let source = |body: &str| format!("{declarations} pub fnc main(): int {{ {body} }}");
+        for body in [
+            "return read(make());",
+            "return read(borrow! make());",
+            "return read(new Item());",
+        ] {
+            assert!(parse(&source(body), &[]).is_ok(), "{body}");
+        }
+        let projected = check(&source("return read(make_holder().item);"), &[]).unwrap_err();
+        assert!(projected.contains("E_BORROW_AMBIGUOUS"), "{projected}");
+        for body in [
+            "val owner = make(); return read(take! owner);",
+            "val owner = make(); return read(borrow! take! owner);",
+        ] {
+            assert!(
+                check(&source(body), &[]).unwrap_err().contains("E_BORROW"),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn named_arguments_bind_resolved_formals_in_source_order() {
+        let declarations = r#"
+            define class Item as pub val int value; end
+            fnc combine(int first, int second): int { return first*10+second; }
+            fnc read(Item first, Item second): int { return first.value+second.value; }
+            fnc consume(take! Item first, Item second): int { return first.value+second.value; }
+        "#;
+        let source = |body: &str| format!("{declarations} pub fnc main(): int {{ {body} }}");
+        for body in [
+            "return combine(second:2,first:4);",
+            "return combine(4,second=2);",
+            "val a=new Item(20); val b=new Item(22); return consume(second:b,first:take! a);",
+        ] {
+            assert!(parse(&source(body), &[]).is_ok(), "{body}");
+        }
+        let ordered_effects = r#"
+            define class Counter as pub let int value=0; end
+            fnc step(mut Counter c, int digit): int {
+                set c.value <- c.value*10+digit;
+                return c.value;
+            }
+            fnc combine(int first,int second):int { return first*2+second; }
+            pub fnc main():int {
+                val c=new Counter();
+                return combine(second:step(borrow! c,2),first=step(borrow! c,0));
+            }
+        "#;
+        assert!(parse(ordered_effects, &[]).is_ok());
+        for (body, diagnostic) in [
+            (
+                "val a=new Item(21); return read(second:take! a,first:a);",
+                "E_BORROW",
+            ),
+            (
+                "val a=new Item(21); return consume(second:a,first:take! a);",
+                "take requires an owner",
+            ),
+            (
+                "val a=new Item(21); return consume(first:take! a,second:a);",
+                "use after move",
+            ),
+            ("return combine(first:4,first:2);", "duplicate"),
+            ("return combine(second:2,4);", "positional argument"),
+            (
+                "return combine(unknown:4,second:2);",
+                "unknown named argument",
+            ),
+        ] {
+            let failure = check(&source(body), &[]).unwrap_err();
+            assert!(failure.contains(diagnostic), "{body}: {failure}");
+        }
     }
 
     #[test]

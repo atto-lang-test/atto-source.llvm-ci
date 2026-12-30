@@ -1,4 +1,4 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift 9fbe66b6a15f.
+//! Nominal graph SSA planning pinned from atto-source.cranelift db28ba7849e8.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
@@ -888,13 +888,38 @@ impl Lower<'_, '_> {
         Ok(constant(self.builder, 0))
     }
     fn call_guest(&mut self, function: usize, arguments: &[Guest]) -> Result<Value, String> {
+        self.call_guest_ordered(function, arguments, None)
+    }
+    fn call_guest_ordered(
+        &mut self,
+        function: usize,
+        arguments: &[Guest],
+        slots: Option<&[usize]>,
+    ) -> Result<Value, String> {
         let next_depth = self.builder.ins().iadd_imm_s(self.depth, 1);
         let mut args = vec![next_depth];
         if let Some(context) = self.array_context {
             args.push(context);
         }
-        for argument in arguments {
-            args.push(self.expression(argument)?);
+        if let Some(slots) = slots {
+            if slots.len() != arguments.len() {
+                return Err("E_NOMINAL_ARGUMENT_ORDER".into());
+            }
+            let mut ordered = vec![None; arguments.len()];
+            for (argument, slot) in arguments.iter().zip(slots) {
+                let value = self.expression(argument)?;
+                let target = ordered.get_mut(*slot).ok_or("E_NOMINAL_ARGUMENT_ORDER")?;
+                if target.replace(value).is_some() {
+                    return Err("E_NOMINAL_ARGUMENT_ORDER".into());
+                }
+            }
+            for value in ordered {
+                args.push(value.ok_or("E_NOMINAL_ARGUMENT_ORDER")?);
+            }
+        } else {
+            for argument in arguments {
+                args.push(self.expression(argument)?);
+            }
         }
         let function =
             self.functions[function].ok_or_else(|| format!("E_NOMINAL_CALL_TARGET {function}"))?;
@@ -1147,6 +1172,12 @@ impl Lower<'_, '_> {
                     return Err("E_HTTP_STDIO_CALL_REQUIRES_CONTINUATION".into());
                 }
                 self.call_guest(*function, arguments)?
+            }
+            Guest::CallOrdered(function, arguments, slots) => {
+                if self.prepared_outputs[*function].is_some() {
+                    return Err("E_HTTP_STDIO_CALL_REQUIRES_CONTINUATION".into());
+                }
+                self.call_guest_ordered(*function, arguments, Some(slots))?
             }
             Guest::Product(schema, elements) => {
                 let values = elements
@@ -1879,7 +1910,7 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
                 collect_expr(arg, texts, calls);
             }
         }
-        Guest::Call(function, args) => {
+        Guest::Call(function, args) | Guest::CallOrdered(function, args, _) => {
             calls.push(*function);
             for arg in args {
                 collect_expr(arg, texts, calls);
