@@ -2325,6 +2325,11 @@ if(BUILD_TESTING)
                 "CXX=${ATTO_SOURCE_CLI_CLANGXX}" "PYTHON=${Python3_EXECUTABLE}"
                 bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test-native-source-actor-reply.sh")
         set_tests_properties(native_source_actor_reply_abi PROPERTIES TIMEOUT 60)
+        add_test(NAME native_source_recursive_transfer_abi
+            COMMAND ${CMAKE_COMMAND} -E env "CLANG=${ATTO_SOURCE_CLI_CLANG}"
+                "CXX=${ATTO_SOURCE_CLI_CLANGXX}"
+                bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test-native-source-transfer-v2.sh")
+        set_tests_properties(native_source_recursive_transfer_abi PROPERTIES TIMEOUT 60)
     endif()
     find_program(ORES_CARGO_EXECUTABLE NAMES cargo REQUIRED)
     set(ORES_RUST_TEST_HARNESS_MANIFEST
