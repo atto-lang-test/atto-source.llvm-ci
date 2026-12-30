@@ -18,7 +18,7 @@ async def response(reader):
     body = await asyncio.wait_for(reader.readexactly(int(headers['content-length'])), 10)
     return status, headers, body
 
-async def exercise(port):
+async def exercise(port, expected_actors=128):
     identities = set()
     async def client():
         reader, writer = await asyncio.open_connection('127.0.0.1', port)
@@ -35,7 +35,7 @@ async def exercise(port):
         finally:
             writer.close(); await writer.wait_closed()
     await asyncio.gather(*(client() for _ in range(100)))
-    if len(identities) != 128:
+    if len(identities) != expected_actors:
         raise AssertionError(('actors did not all receive requests', len(identities)))
     valid = [
         (b'GET /missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n', 404),
@@ -170,18 +170,21 @@ def main():
     parser.add_argument('--carriers', type=int, choices=range(1, 65), default=4)
     parser.add_argument('--terminal', action='store_true', help='verify compiled terminal worker on repeatedly retired one-slot actor')
     parser.add_argument('--unary', action='store_true', help='verify typed unary responses from a reused incarnation')
+    parser.add_argument('--receive-mode', choices=('serial', 'reentrant'), help='exercise one actor incarnation')
     parser.add_argument('--isolated', action='store_true', help='verify two isolated terminal workers on distinct private carriers')
     args = parser.parse_args()
     if args.isolated and not args.terminal:
         parser.error('--isolated requires --terminal')
     if args.unary and args.terminal:
         parser.error('--unary and --terminal are separate receive modes')
-    actor_count = 2 if args.isolated else 1 if args.terminal or args.unary else 128
+    if args.receive_mode and (args.terminal or args.unary):
+        parser.error('--receive-mode requires an ordinary reusable actor')
+    actor_count = 2 if args.isolated else 1 if args.terminal or args.unary or args.receive_mode else 128
     with tempfile.TemporaryFile(mode='w+') as log:
         process = subprocess.Popen([str(args.server.resolve()), '0', str(actor_count), str(args.carriers)], stdout=subprocess.PIPE, stderr=log, text=True)
         try:
             port = wait_for_listener(process)
-            workload = exercise_unary if args.unary else exercise_terminal if args.terminal else exercise
+            workload = exercise_unary if args.unary else exercise_terminal if args.terminal else lambda port: exercise(port, actor_count)
             accepted, malformed = asyncio.run(workload(port))
             process.send_signal(signal.SIGTERM)
             out, _ = process.communicate(timeout=20)
@@ -204,6 +207,12 @@ def main():
                     or metrics['scheduler_completed'] != metrics['guest_scheduler_completed']
                         + metrics['transport_io_turns'] + metrics['transport_control_turns'] + metrics['transport_timer_turns'] + metrics['isolated_control_turns']):
                 raise AssertionError(metrics)
+            if args.receive_mode == 'serial':
+                if metrics['receive_limit'] != 1 or metrics['peak_live_receives'] != 1:
+                    raise AssertionError(metrics)
+            elif args.receive_mode == 'reentrant':
+                if not 1 < metrics['peak_live_receives'] <= metrics['receive_limit']:
+                    raise AssertionError(metrics)
             if metrics['fresh_restarts'] != (accepted - actor_count if args.terminal else 0):
                 raise AssertionError(metrics)
             if args.isolated:

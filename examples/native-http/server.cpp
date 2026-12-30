@@ -38,8 +38,10 @@ extern "C" int64_t oreslang_actor_HttpWorker_http_heap_slots();
 // ingress. Only the additive authenticated metadata enables a typed turn.
 #if defined(__APPLE__)
 extern "C" int32_t oreslang_actor_HttpWorker_http_unary() __attribute__((weak_import));
+extern "C" int32_t oreslang_actor_HttpWorker_http_receive_mode() __attribute__((weak_import));
 #else
 extern "C" int32_t oreslang_actor_HttpWorker_http_unary() __attribute__((weak));
+extern "C" int32_t oreslang_actor_HttpWorker_http_receive_mode() __attribute__((weak));
 #endif
 using namespace oreslang::runtime;
 namespace {
@@ -145,6 +147,10 @@ struct Connection {
     NativeHttpExchange exchange;
 };
 class Server;
+struct PendingResponse {
+    OresNativeWakeTicket wake{};
+    OresNativeRetainedDataTicket retained{};
+};
 struct Actor {
     Server* owner = nullptr;
     std::size_t index = 0;
@@ -157,7 +163,8 @@ struct Actor {
     OresNativeActorLogicalFramesV1* frames = nullptr;
     std::uint64_t requests = 0, data_turns = 0;
     bool reserved = false, wire_done = false;
-    OresNativeRetainedDataTicket response_wait{};
+    std::array<PendingResponse, ORES_NATIVE_WAKE_CREDITS_PER_ACTOR> response_waits{};
+    std::size_t peak_live_receives = 0;
     std::uint64_t responses_ready = 0, responses_failed = 0;
     std::uint64_t invalid_body_text = 0;
 };
@@ -180,6 +187,12 @@ class Server {
     const bool unary_actor = oreslang_actor_HttpWorker_http_unary &&
         oreslang_actor_HttpWorker_http_unary() == 1;
     const bool isolated_actor = oreslang_actor_HttpWorker_http_execution_domain() == 1;
+    const int receive_mode = oreslang_actor_HttpWorker_http_receive_mode
+        ? oreslang_actor_HttpWorker_http_receive_mode() : 1;
+    // Keep one WAKE credit available for a resumed invocation to stage
+    // its next suspension. Fresh one-shot actors never admit another DATA.
+    const std::size_t receive_limit = terminal_actor || receive_mode == 1
+        ? 1 : ORES_NATIVE_WAKE_CREDITS_PER_ACTOR - 1;
     const std::int64_t heap_slots = oreslang_actor_HttpWorker_http_heap_slots();
     std::atomic<std::uint64_t> private_control_turns{0};
     BoundedMpscQueue<IoCompletion, 2048> io_completions;
@@ -201,6 +214,7 @@ class Server {
     std::uint64_t queue_ns = 0, actor_ns = 0, completion_ns = 0, exchange_ns = 0, errors = 0;
 public:
     Server(unsigned port, std::size_t count, std::size_t carriers) : actors(count) {
+        if (receive_mode < 0 || receive_mode > 1) throw std::invalid_argument("invalid HTTP receive mode");
         if (heap_slots < 0 || heap_slots > 64) throw std::invalid_argument("invalid compiled actor heap layout");
         // The hosted isolation profile reserves one lazy carrier per private
         // actor slot. Bound total possible carriers, including shared transport.
@@ -272,7 +286,8 @@ public:
     }
     void spawn_worker(Actor& a) {
         auto* pool = worker_scheduler(a);
-        a.ref = ores_native_actor_scheduler_spawn(pool, a.private_scheduler ? 0 : a.index);
+        a.ref = ores_native_actor_scheduler_spawn_with_receive_limit(
+            pool, a.private_scheduler ? 0 : a.index, receive_limit);
         require(a.ref.scheduler_domain != 0);
         if (terminal_actor || isolated_actor)
             require(ores_native_actor_scheduler_bind_supervisor(pool, worker_supervisor(a), a.ref));
@@ -313,6 +328,7 @@ public:
         return cancel_response(a.owner, a.index, ticket);
     }
     static void retire_heap(Actor& actor) {
+        for (const auto& waiting : actor.response_waits) require(!waiting.retained.execution_id);
         if (!actor.heap) return;
         require(ores_logical_frames_v1_close(actor.frames));
         ores_actor_i64_heap_retire(actor.heap);
@@ -322,17 +338,30 @@ public:
     }
     static int cancel_response(void* raw, std::size_t index, OresNativeRetainedDataTicket ticket) {
         auto& a = static_cast<Server*>(raw)->actors.at(index);
-        if (ticket.execution_id != a.response_wait.execution_id) return 0;
-        a.response_wait = {};
-        return 1; // Terminal await keeps no guest frame or borrow alive.
+        for (auto& waiting : a.response_waits) {
+            if (waiting.retained.execution_id == ticket.execution_id
+                    && waiting.retained.slot == ticket.slot
+                    && waiting.retained.slot_generation == ticket.slot_generation) {
+                waiting = {};
+                return 1; // Terminal await keeps no guest frame or borrow alive.
+            }
+        }
+        return 0;
     }
     static void resume_response(void* raw, std::size_t index, OresNativeWakeTicket ticket,
                                 OresNativeWakeOutcome outcome) {
         auto& s = *static_cast<Server*>(raw);
         auto& a = s.actors.at(index);
         require(ores_native_actor_scheduler_is_current_wake(s.worker_scheduler(a), ticket));
-        require(ores_native_actor_scheduler_complete_retained_data(s.worker_scheduler(a), a.response_wait));
-        a.response_wait = {};
+        auto waiting = std::find_if(a.response_waits.begin(), a.response_waits.end(),
+            [&](const auto& item) {
+                return item.retained.execution_id && same_io(item.wake, ticket)
+                    && item.wake.code_generation == ticket.code_generation;
+            });
+        require(waiting != a.response_waits.end());
+        require(ores_native_actor_scheduler_complete_retained_data(
+            s.worker_scheduler(a), waiting->retained));
+        *waiting = {};
         if (outcome == ORES_NATIVE_WAKE_READY) ++a.responses_ready;
         else ++a.responses_failed;
         if (s.terminal_actor) require(ores_native_actor_scheduler_stop_sealed(s.worker_scheduler(a), a.ref));
@@ -378,10 +407,16 @@ public:
             require(ores_native_actor_scheduler_cancel_wake(pool, wake));
             return false;
         }
-        if (!ores_native_actor_scheduler_retain_current_data(pool, &a.response_wait)) {
+        auto waiting = std::find_if(a.response_waits.begin(), a.response_waits.end(),
+            [](const auto& item) { return !item.retained.execution_id; });
+        if (waiting == a.response_waits.end()
+                || !ores_native_actor_scheduler_retain_current_data(pool, &waiting->retained)) {
             require(ores_native_actor_scheduler_abort_transferred_wake(pool, wake));
             return false;
         }
+        waiting->wake = wake;
+        a.peak_live_receives = std::max(a.peak_live_receives,
+            ores_native_actor_scheduler_retained_data_count(pool, a.ref));
         c.response_wake = wake;
         return true;
     }
@@ -793,10 +828,11 @@ public:
         }
         ores_native_actor_scheduler_retire(scheduler);
         require(ores_native_actor_scheduler_drain(scheduler));
-        std::size_t used = 0;
+        std::size_t used = 0, peak_live_receives = 0;
         std::uint64_t responses_ready = 0, responses_failed = 0, invalid_body_text = 0, guest_data_turns = 0;
         for (const auto& a : actors) {
             if (a.requests) ++used;
+            peak_live_receives = std::max(peak_live_receives, a.peak_live_receives);
             guest_data_turns += a.data_turns;
             responses_ready += a.responses_ready;
             responses_failed += a.responses_failed;
@@ -822,6 +858,8 @@ public:
             << ",\"response_await_failed\":" << responses_failed
             << ",\"invalid_body_text\":" << invalid_body_text
             << ",\"actors_used\":" << used << ",\"peak_connections\":" << peak
+            << ",\"receive_limit\":" << receive_limit
+            << ",\"peak_live_receives\":" << peak_live_receives
             << ",\"mailbox_retries\":" << mailbox_retries << ",\"bad_frames\":" << bad_frames
             << ",\"transport_errors\":" << errors << ",\"queue_mean_ms\":" << queue_ns / denominator
             << ",\"actor_mean_ms\":" << actor_ns / denominator << ",\"completion_mean_ms\":" << completion_ns / denominator
