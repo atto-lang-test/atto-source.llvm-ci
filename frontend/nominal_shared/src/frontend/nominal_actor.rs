@@ -614,6 +614,7 @@ impl Checker<'_> {
             actor: None,
             params: vec![],
             result,
+            named_lifetime: None,
             body: vec![],
         };
         let mut task_scope = scope

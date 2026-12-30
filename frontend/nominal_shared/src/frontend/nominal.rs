@@ -79,7 +79,15 @@ fn lex(source: &str) -> Result<Vec<String>, String> {
             }
             if matches!(
                 &source[begin..at],
-                "borrow" | "share" | "take" | "copy" | "stop" | "throw" | "trap"
+                "borrow"
+                    | "share"
+                    | "take"
+                    | "copy"
+                    | "stop"
+                    | "throw"
+                    | "trap"
+                    | "lt"
+                    | "lifetime"
             ) && bytes.get(at) == Some(&b'!')
                 && bytes.get(at + 1) != Some(&b'=')
             {
@@ -115,6 +123,7 @@ fn lex(source: &str) -> Result<Vec<String>, String> {
 struct TypeSyntax {
     name: Vec<String>,
     args: Vec<TypeSyntax>,
+    lifetime: Option<String>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Loan {
@@ -170,6 +179,7 @@ struct RawConstructor {
 #[derive(Clone)]
 struct RawFunction {
     name: String,
+    lifetimes: Vec<String>,
     public: bool,
     receiver_mut: bool,
     routine: bool,
@@ -283,12 +293,14 @@ struct RawUnit {
 struct Parser {
     tokens: Vec<String>,
     at: usize,
+    named_signature: bool,
 }
 impl Parser {
     fn new(source: &str) -> Result<Self, String> {
         Ok(Self {
             tokens: lex(source)?,
             at: 0,
+            named_signature: false,
         })
     }
     fn peek(&self) -> &str {
@@ -390,6 +402,7 @@ impl Parser {
         Ok(TypeSyntax {
             name: vec!["$union".into()],
             args: members,
+            lifetime: None,
         })
     }
     fn single_ty(&mut self, depth: usize) -> Result<TypeSyntax, String> {
@@ -413,9 +426,35 @@ impl Parser {
             return Ok(TypeSyntax {
                 name: vec!["$product".into()],
                 args: elements,
+                lifetime: None,
             });
         }
         let name = self.path()?;
+        if name.as_slice() == ["Borrow"] {
+            if !self.named_signature {
+                return Err(error(
+                    "E_LIFETIME: Borrow requires a checked named lifetime signature",
+                ));
+            }
+            self.need("<")
+                .map_err(|_| error("E_LIFETIME: Borrow requires a named lifetime"))?;
+            let target = self.ty(depth + 1)?;
+            self.need(",")
+                .map_err(|_| error("E_LIFETIME: Borrow requires lt=name"))?;
+            self.need("lt")
+                .map_err(|_| error("E_LIFETIME: lifetime arguments must be named lt=name"))?;
+            self.need("=")
+                .map_err(|_| error("E_LIFETIME: expected lt=name"))?;
+            let lifetime = self.name()?;
+            self.need(">").map_err(|_| {
+                error("E_LIFETIME: Borrow requires one target and one named lifetime")
+            })?;
+            return Ok(TypeSyntax {
+                name,
+                args: vec![target],
+                lifetime: Some(lifetime),
+            });
+        }
         let mut args = Vec::new();
         if self.eat("<") {
             loop {
@@ -429,7 +468,11 @@ impl Parser {
             }
             self.need(">")?;
         }
-        Ok(TypeSyntax { name, args })
+        Ok(TypeSyntax {
+            name,
+            args,
+            lifetime: None,
+        })
     }
     fn parameters(&mut self, method: bool) -> Result<(Vec<Parameter>, bool), String> {
         self.need("(")?;
@@ -1158,11 +1201,37 @@ impl Parser {
         method: bool,
         routine: bool,
     ) -> Result<RawFunction, String> {
+        let mut lifetimes = Vec::new();
+        if self.eat("<") {
+            loop {
+                if !self.eat("lt!") && !self.eat("lifetime!") {
+                    return Err(error(
+                        "E_LIFETIME: expected contiguous lt! or lifetime! declaration",
+                    ));
+                }
+                let lifetime = self.name()?;
+                if matches!(lifetime.as_str(), "static" | "lt" | "lifetime")
+                    || lifetimes.contains(&lifetime)
+                    || lifetimes.len() == 2
+                {
+                    return Err(error(
+                        "E_LIFETIME: reserved, duplicate or excessive lifetime declaration",
+                    ));
+                }
+                lifetimes.push(lifetime);
+                if !self.eat(",") {
+                    break;
+                }
+            }
+            self.need(">")?;
+        }
+        self.named_signature = !lifetimes.is_empty();
         let (params, receiver_mut) = self.parameters(method)?;
         if !self.eat(":") {
             self.need("->")?;
         }
         let result = self.ty(0)?;
+        self.named_signature = false;
         let body = if self.eat("{") {
             let body = self.statements(&["}"], 0)?;
             self.need("}")?;
@@ -1175,6 +1244,7 @@ impl Parser {
         };
         Ok(RawFunction {
             name,
+            lifetimes,
             public,
             receiver_mut,
             routine,
@@ -1414,6 +1484,7 @@ impl Parser {
                 TypeSyntax {
                     name: vec!["void".into()],
                     args: vec![],
+                    lifetime: None,
                 }
             };
             let effects = self.actor_effects()?;
@@ -1423,6 +1494,7 @@ impl Parser {
             Some((
                 RawFunction {
                     name: "$on_start".into(),
+                    lifetimes: Vec::new(),
                     public: false,
                     receiver_mut: false,
                     routine: false,
@@ -1463,6 +1535,7 @@ impl Parser {
             members.push((
                 RawFunction {
                     name,
+                    lifetimes: Vec::new(),
                     public: false,
                     receiver_mut: false,
                     routine: false,
@@ -1495,6 +1568,7 @@ impl Parser {
             Some((
                 RawFunction {
                     name: "$tear_down".into(),
+                    lifetimes: Vec::new(),
                     public: false,
                     receiver_mut: false,
                     routine: false,
@@ -1512,6 +1586,7 @@ impl Parser {
         self.need("end")?;
         let receive = RawFunction {
             name: "$receive".into(),
+            lifetimes: Vec::new(),
             public: false,
             receiver_mut: false,
             routine: false,
@@ -2123,6 +2198,15 @@ struct Formal {
     ty: Ty,
     loan: Loan,
 }
+#[derive(Clone, Copy)]
+struct NamedBorrow {
+    ty: Ty,
+    lifetime: usize,
+}
+struct NamedLifetimeContract {
+    parameters: Vec<Option<NamedBorrow>>,
+    result: NamedBorrow,
+}
 struct Signature {
     name: String,
     unit: usize,
@@ -2134,6 +2218,7 @@ struct Signature {
     actor: Option<usize>,
     params: Vec<Formal>,
     result: Ty,
+    named_lifetime: Option<NamedLifetimeContract>,
     body: Vec<Stmt>,
 }
 pub struct ActorStateField {
@@ -2298,6 +2383,11 @@ impl Declarations {
         Ty::Future(index)
     }
     fn resolve_type(&self, unit: usize, ty: &TypeSyntax) -> Result<Ty, String> {
+        if ty.lifetime.is_some() || ty.name.as_slice() == ["Borrow"] {
+            return Err(error(
+                "E_LIFETIME: Borrow is only admitted in a checked named lifetime signature",
+            ));
+        }
         if let [name] = ty.name.as_slice() {
             if name == "$product" {
                 let elements = ty
@@ -2570,6 +2660,114 @@ impl Declarations {
         }
         Ok(())
     }
+    fn named_borrow(
+        &self,
+        unit: usize,
+        syntax: &TypeSyntax,
+        lifetimes: &[String],
+    ) -> Result<NamedBorrow, String> {
+        let (Some(name), [target]) = (syntax.lifetime.as_ref(), syntax.args.as_slice()) else {
+            return Err(error("E_LIFETIME: expected Borrow<PlainClass, lt=name>"));
+        };
+        if syntax.name.as_slice() != ["Borrow"]
+            || target.name.len() != 1
+            || !target.args.is_empty()
+            || target.lifetime.is_some()
+        {
+            return Err(error("E_LIFETIME: Borrow requires a plain nominal class"));
+        }
+        let lifetime = lifetimes
+            .iter()
+            .position(|declared| declared == name)
+            .ok_or_else(|| error(format!("E_LIFETIME: unbound lifetime {name}")))?;
+        let ty = self.resolve_type(unit, target)?;
+        let Ty::Class(class) = ty else {
+            return Err(error("E_LIFETIME: Borrow requires a plain nominal class"));
+        };
+        if self.classes[class]
+            .fields
+            .iter()
+            .any(|field| field.mutable || !matches!(field.ty, Ty::Int | Ty::Bool | Ty::Text))
+        {
+            return Err(error(
+                "E_LIFETIME: named lifetime profile requires fixed scalar class fields",
+            ));
+        }
+        Ok(NamedBorrow { ty, lifetime })
+    }
+    fn named_lifetime_contract(
+        &self,
+        unit: usize,
+        owner: Option<usize>,
+        function: &RawFunction,
+    ) -> Result<Option<NamedLifetimeContract>, String> {
+        if function.lifetimes.is_empty() {
+            return Ok(None);
+        }
+        if owner.is_some()
+            || function.public
+            || function.routine
+            || function.suspends
+            || function.static_method
+            || function.name == "main"
+            || self.units.len() != 1
+            || self.units[unit].module.is_some()
+            || function.name.starts_with('$')
+        {
+            return Err(error(
+                "E_LIFETIME: only a private synchronous single-file top-level function is admitted",
+            ));
+        }
+        let result = self.named_borrow(unit, &function.result, &function.lifetimes)?;
+        let mut parameters = Vec::with_capacity(function.params.len());
+        for formal in &function.params {
+            if formal.loan != Loan::Default {
+                return Err(error(
+                    "E_LIFETIME: Borrow signature has implicit immutable access",
+                ));
+            }
+            if formal.ty.name.as_slice() == ["Borrow"] {
+                parameters.push(Some(self.named_borrow(
+                    unit,
+                    &formal.ty,
+                    &function.lifetimes,
+                )?));
+            } else {
+                if self.resolve_type(unit, &formal.ty)? != Ty::Bool {
+                    return Err(error("E_LIFETIME: other formals must be bool selectors"));
+                }
+                parameters.push(None);
+            }
+        }
+        if !(0..function.lifetimes.len()).all(|lifetime| {
+            parameters
+                .iter()
+                .flatten()
+                .any(|formal| formal.lifetime == lifetime)
+        }) {
+            return Err(error(
+                "E_LIFETIME: lifetime declaration has no input origin",
+            ));
+        }
+        let selector = |expr: &Expr| {
+            matches!(expr, Expr::Name(name)
+            if function.params.iter().enumerate().any(|(index, formal)|
+                formal.name == *name && parameters[index].is_none()))
+        };
+        let direct_return = |body: &[Stmt]| matches!(body, [Stmt::Return(Some(Expr::Name(_)))]);
+        let proven_shape = direct_return(&function.body)
+            || matches!(function.body.as_slice(),
+                [Stmt::If(condition, yes, no), Stmt::Return(Some(Expr::Name(_)))]
+                if selector(condition) && direct_return(yes) && no.is_empty())
+            || matches!(function.body.as_slice(), [Stmt::If(condition, yes, no)]
+                if selector(condition) && direct_return(yes) && direct_return(no));
+        if !proven_shape {
+            return Err(error(
+                "E_LIFETIME: returns must be direct named input loans, optionally selected by a bool formal",
+            ));
+        }
+        Ok(Some(NamedLifetimeContract { parameters, result }))
+    }
     fn register_function(
         &mut self,
         unit: usize,
@@ -2579,6 +2777,7 @@ impl Declarations {
         if self.functions.len() == MAX_FUNCTIONS {
             return Err(error("function graph limit"));
         }
+        let named_lifetime = self.named_lifetime_contract(unit, owner, &function)?;
         let mut params = Vec::new();
         if let Some(class) = owner
             && !function.static_method
@@ -2597,8 +2796,15 @@ impl Declarations {
             .iter()
             .map(|p| p.name.clone())
             .collect::<HashSet<_>>();
-        for param in function.params {
-            let ty = self.resolve_type(unit, &param.ty)?;
+        for (index, param) in function.params.into_iter().enumerate() {
+            let ty = if let Some(borrow) = named_lifetime
+                .as_ref()
+                .and_then(|contract| contract.parameters[index])
+            {
+                borrow.ty
+            } else {
+                self.resolve_type(unit, &param.ty)?
+            };
             if ty == Ty::Void
                 || (ty.nio_capability() && param.loan != Loan::Take)
                 || (param.loan == Loan::BorrowMut
@@ -2634,7 +2840,11 @@ impl Declarations {
                 loan,
             });
         }
-        let result = self.resolve_type(unit, &function.result)?;
+        let result = if let Some(contract) = &named_lifetime {
+            contract.result.ty
+        } else {
+            self.resolve_type(unit, &function.result)?
+        };
         self.validate_frozen_type(result)?;
         let index = self.functions.len();
         let callable_name = function.name.clone();
@@ -2664,6 +2874,7 @@ impl Declarations {
             actor: None,
             params,
             result,
+            named_lifetime,
             body: function.body,
         });
         Ok(())
@@ -2869,6 +3080,7 @@ impl Declarations {
                         Some(id),
                         RawFunction {
                             name: "$constructor".into(),
+                            lifetimes: Vec::new(),
                             public: constructor.public,
                             receiver_mut: false,
                             routine: false,
@@ -2878,6 +3090,7 @@ impl Declarations {
                             result: TypeSyntax {
                                 name: vec![class.name.clone()],
                                 args: Vec::new(),
+                                lifetime: None,
                             },
                             body: constructor.body,
                         },
@@ -3889,6 +4102,117 @@ impl Checker<'_> {
         lowered
     }
 
+    fn named_lifetime_return(
+        &mut self,
+        scope: &mut Scope,
+        expression: &Expr,
+        contract: &NamedLifetimeContract,
+    ) -> Result<Value, String> {
+        let Expr::Name(name) = expression else {
+            return Err(error("E_LIFETIME: returned loan must name an input formal"));
+        };
+        let index = self
+            .signature
+            .params
+            .iter()
+            .position(|formal| formal.name == *name)
+            .ok_or_else(|| error("E_LIFETIME: returned loan has no input origin"))?;
+        let Some(origin) = contract.parameters[index] else {
+            return Err(error("E_LIFETIME: returned value is not an input loan"));
+        };
+        if origin.lifetime != contract.result.lifetime || origin.ty != contract.result.ty {
+            return Err(error(
+                "E_LIFETIME: returned input does not match the declared result lifetime and type",
+            ));
+        }
+        let value = self.expression(scope, expression)?;
+        if value.access != Access::Read || value.root != Some(index) || value.place != Some(index) {
+            return Err(error(
+                "E_LIFETIME: returned loan is missing its exact formal provenance",
+            ));
+        }
+        value.expect(contract.result.ty, false)
+    }
+    fn named_lifetime_projection(
+        &mut self,
+        scope: &mut Scope,
+        receiver: &Expr,
+        field: &str,
+    ) -> Result<Option<TypedValue>, String> {
+        let Expr::Call(callee, args) = receiver else {
+            return Ok(None);
+        };
+        let Expr::Name(name) = callee.as_ref() else {
+            return Ok(None);
+        };
+        let Some(&index) =
+            self.declarations
+                .function_names
+                .get(&(self.signature.unit, name.clone(), args.len()))
+        else {
+            return Ok(None);
+        };
+        let signature = &self.declarations.functions[index];
+        let Some(contract) = &signature.named_lifetime else {
+            return Ok(None);
+        };
+        if self.signature.owner.is_some()
+            || self.signature.actor.is_some()
+            || self.signature.routine
+            || self.can_suspend()
+            || self.signature.named_lifetime.is_some()
+        {
+            return Err(error(
+                "E_LIFETIME: named lifetime invocation requires a synchronous top-level caller",
+            ));
+        }
+        for (arg, formal) in args.iter().zip(&contract.parameters) {
+            if let Some(borrow) = formal {
+                let Expr::Name(local) = arg else {
+                    return Err(error(
+                        "E_LIFETIME: borrowed argument requires a bare stable owner local",
+                    ));
+                };
+                let binding = Self::local(scope, local)?;
+                if binding.access != Access::Own
+                    || binding.ty != borrow.ty
+                    || !binding.moved_fields.is_empty()
+                    || binding.loan_root.is_some()
+                {
+                    return Err(error(
+                        "E_LIFETIME: borrowed argument requires a live stable owner of the exact nominal type",
+                    ));
+                }
+            } else if !matches!(arg, Expr::Bool(_) | Expr::Name(_)) {
+                return Err(error(
+                    "E_LIFETIME: bool selectors must be literals or locals",
+                ));
+            }
+        }
+        let Ty::Class(class) = contract.result.ty else {
+            unreachable!()
+        };
+        let (field_index, selected) = self.declarations.classes[class]
+            .fields
+            .iter()
+            .enumerate()
+            .find(|(_, candidate)| candidate.name == field)
+            .ok_or_else(|| error("E_LIFETIME: unknown immediate result field"))?;
+        if !selected.public || selected.mutable || selected.ty != Ty::Int {
+            return Err(error(
+                "E_LIFETIME: result permits only an immediate public immutable int field read",
+            ));
+        }
+        // Every borrowed argument is checked, including all possible origins
+        // of the result lifetime. Its ordinary read loan remains active until
+        // the statement boundary. The return is a real record handle used only
+        // by this checked scalar projection; no owning value is available.
+        let actuals = self.call_arguments(scope, args, &signature.params, false)?;
+        Ok(Some(TypedValue::plain(
+            Ty::Int,
+            Value::Field(class, field_index, Box::new(Value::Call(index, actuals))),
+        )))
+    }
     fn expression(&mut self, scope: &mut Scope, expr: &Expr) -> Result<TypedValue, String> {
         self.expression_context(scope, expr, false)
     }
@@ -3966,6 +4290,9 @@ impl Checker<'_> {
                 value
             }
             Expr::Member(receiver, name) => {
+                if let Some(value) = self.named_lifetime_projection(scope, receiver, name)? {
+                    return Ok(value);
+                }
                 if matches!(receiver.as_ref(), Expr::Name(alias) if alias == "stdio")
                     && name == "in"
                 {
@@ -5182,6 +5509,11 @@ impl Checker<'_> {
             _ => return Err(error("unsupported callable expression")),
         };
         let signature = &self.declarations.functions[index];
+        if signature.named_lifetime.is_some() {
+            return Err(error(
+                "E_LIFETIME: borrowed result must be used by an immediate immutable int field projection",
+            ));
+        }
         if signature.suspends && self.state_guard.is_some() {
             return Err(error("suspending helper in state guard"));
         }
@@ -5834,6 +6166,10 @@ impl Checker<'_> {
                 }
                 Stmt::Return(value) => {
                     let expression = match value {
+                        Some(value) if self.signature.named_lifetime.is_some() => {
+                            let contract = self.signature.named_lifetime.as_ref().unwrap();
+                            Some(self.named_lifetime_return(scope, value, contract)?)
+                        }
                         Some(value) => Some(
                             self.expression_expected(scope, value, Some(self.signature.result))?
                                 .expect(self.signature.result, true)?,
@@ -6339,6 +6675,70 @@ mod library_checks {
             let src = main(body);
             assert!(parse(&src, &[]).is_ok(), "{:?}", parse(&src, &[]).err());
         }
+    }
+
+    #[test]
+    fn named_lifetime_returns_are_checked_input_loans_and_immediate_scalar_reads() {
+        let item = "define class Item as pub val int value; end ";
+        let same = "fnc pick<lt! a>(bool first, Borrow<Item, lt=a> left, Borrow<Item, lt=a> right): Borrow<Item, lt=a> { if first do return left; fi return right; }";
+        let distinct = "fnc pick<lt! a, lifetime! b>(bool first, Borrow<Item, lt=a> left, Borrow<Item, lt=b> right): Borrow<Item, lt=a> { return left; }";
+        let caller = |body: &str| {
+            format!("pub fnc main(): int {{ val x = new Item(17); val y = new Item(25); {body} }}")
+        };
+        let valid = caller("return pick(true, x, y).value + pick(false, y, x).value;");
+        for function in [same, distinct] {
+            let source = format!("{item}{function}{valid}");
+            assert!(check(&source, &[]).is_ok(), "{:?}", check(&source, &[]));
+            assert!(
+                parse(&source, &[]).is_ok(),
+                "{:?}",
+                parse(&source, &[]).err()
+            );
+        }
+
+        let failures = [
+            distinct.replace("return left;", "return right;"),
+            distinct.replace("return left;", "return new Item(7);"),
+            distinct.replace("lifetime! b", "lifetime ! b"),
+            distinct.replace("lifetime! b", "lt! a"),
+            distinct.replace("lt=b", "lt=c"),
+            distinct.replace("lt=b", "b"),
+            distinct
+                .replace("lt! a", "lt! static")
+                .replace("lt=a", "lt=static"),
+            distinct.replace("fnc pick", "pub fnc pick"),
+            distinct.replace("fnc pick", "susp fnc pick"),
+        ];
+        for function in failures {
+            let source = format!("{item}{function}{valid}");
+            for failure in [
+                check(&source, &[]).unwrap_err(),
+                parse(&source, &[]).err().unwrap(),
+            ] {
+                assert!(failure.contains("E_LIFETIME"), "{function}: {failure}");
+            }
+        }
+        for body in [
+            "val view = pick(true, x, y); return view.value;",
+            "return pick(true, new Item(17), y).value;",
+            "const view = borrow! x; return pick(true, view, y).value;",
+            "set pick(true, x, y).value <- 42; return 0;",
+        ] {
+            let source = format!("{item}{same}{}", caller(body));
+            let failure = check(&source, &[]).unwrap_err();
+            assert!(failure.contains("E_LIFETIME"), "{body}: {failure}");
+        }
+        let source = format!(
+            "{item}{same}{}",
+            caller("val q = take! x; return pick(true, x, y).value;")
+        );
+        let failure = check(&source, &[]).unwrap_err();
+        assert!(failure.contains("use after move: x"), "{failure}");
+        let unsupported_storage = format!(
+            "{item} define class Holder as pub val Borrow<Item, lt=a> item; end pub fnc main(): int {{ return 42; }}"
+        );
+        let failure = check(&unsupported_storage, &[]).unwrap_err();
+        assert!(failure.contains("E_LIFETIME"), "{failure}");
     }
 
     #[test]
