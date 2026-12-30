@@ -42,6 +42,10 @@ int32_t ores_source_http_root_parent_storage(OresSourceHttpRootContextV1* contex
     uint64_t bytes, uint64_t alignment, void** storage_out);
 int32_t ores_source_http_root_storage(OresSourceHttpRootContextV1* context,
     uint64_t bytes, uint64_t alignment, void** storage_out);
+/* A typed scalar main return is staged once by the authenticated root.
+ * Successful completion publishes its low eight bits as a POSIX exit status.
+ * A failing or cancelled root follows the runtime failure policy. */
+int32_t ores_source_http_root_set_exit_code(int64_t code);
 int32_t ores_source_http_root_request_begin(OresSourceHttpRootContextV1* context);
 int32_t ores_source_http_root_request_end(OresSourceHttpRootContextV1* context);
 
