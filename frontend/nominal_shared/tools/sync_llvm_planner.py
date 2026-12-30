@@ -70,7 +70,11 @@ def main():
     if commit not in source_witness:
         raise SystemExit("sync the matching source-only frontend before refreshing the planner")
     blobs = {}
-    for name in FILES:
+    files = list(FILES)
+    cli_probe = subprocess.run(["git", "-C", str(args.checkout), "cat-file", "-e", f"{commit}:src/nominal_cli_native.rs"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if cli_probe.returncode == 0:
+        files.append("nominal_cli_native.rs")
+    for name in files:
         upstream = subprocess.check_output(["git", "-C", str(args.checkout), "show", f"{commit}:src/{name}"], text=True)
         blobs[name] = git("rev-parse", f"{commit}:src/{name}")
         text = upstream.replace("ObjectModule", "IrModule")
@@ -91,7 +95,12 @@ def main():
     doc = doc_path.read_text()
     doc = re.sub(r"`[0-9a-f]{40}` \(tree\n`[0-9a-f]{40}`\)", f"`{commit}` (tree\n`{git('rev-parse', commit + '^{tree}')}`)", doc, count=1)
     for name, blob in blobs.items():
-        doc = re.sub(rf"(`src/{re.escape(name)}` \| `)[0-9a-f]{{40}}(`)", rf"\g<1>{blob}\2", doc, count=1)
+        pattern = rf"(`src/{re.escape(name)}` \| `)[0-9a-f]{{40}}(`)"
+        if re.search(pattern, doc):
+            doc = re.sub(pattern, rf"\g<1>{blob}\2", doc, count=1)
+        else:
+            table = "| `src/http_actor_native.rs` (descriptor subsection)"
+            doc = doc.replace(table, f"| `src/{name}` | `{blob}` |\n" + table)
     expected_descriptor = re.search(r"`src/http_actor_native.rs` \(descriptor subsection\) \| `([0-9a-f]{40})`", doc)
     if not expected_descriptor or expected_descriptor.group(1) != descriptor:
         raise SystemExit("HTTP descriptor upstream changed: review and update the local descriptor subsection")
