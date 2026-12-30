@@ -5,7 +5,7 @@ mod functional_pipelines;
 mod module_link;
 
 pub use frontend::nominal::{
-    ERROR_SCHEMA, IO_ERROR_SCHEMA, DB_ERROR_SCHEMA, SELECT_RESULT_SCHEMA, CliOp, ActorValueShape, GenericActorSignature, MAIL_SCHEMA, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA, ActorSignature, ActorStateField, Binary, Function, FlatShape, HttpOp, Instruction, ProcessOp,
+    ERROR_SCHEMA, IO_ERROR_SCHEMA, DB_ERROR_SCHEMA, SELECT_RESULT_SCHEMA, CliOp, ActorProtocol, ActorValueLayout, ActorValueShape, GenericActorSignature, MAIL_SCHEMA, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA, ActorSignature, ActorStateField, Binary, Function, FlatShape, HttpOp, Instruction, ProcessOp,
     Program, TaskSignature, Ty, Unary, Value, check, parse,
 };
 pub use functional_pipelines::{LinkedImportKind, LinkedUnit};

@@ -1,4 +1,4 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift c034a9f21dd3.
+//! Nominal graph SSA planning pinned from atto-source.cranelift f498c7e15d90.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
@@ -23,6 +23,10 @@ use cli::CliImports;
 #[path = "nominal_actor_native.rs"]
 mod generic_actor;
 use generic_actor::{GenericActorImports, TaskImports};
+#[path = "nominal_actor_v2_native.rs"]
+mod actor_v2;
+use crate::nominal_frontend::ActorValueLayout;
+use actor_v2::{AccessIds, LayoutData, V2Imports};
 
 const I64: cranelift_codegen::ir::Type = types::I64;
 const I32: cranelift_codegen::ir::Type = types::I32;
@@ -43,7 +47,8 @@ const ARRAY_TOKENS: i32 = ARRAY_REGIONS + ROOT_REGION_LIMIT as i32 * 8;
 const ARRAY_GENERATIONS: i32 = ARRAY_TOKENS + ROOT_ARRAY_LIMIT as i32 * 8;
 const ARRAY_CLI_ROOT: i32 = ARRAY_GENERATIONS + ROOT_ARRAY_LIMIT as i32 * 8;
 const ARRAY_CLI_SCRATCH: i32 = ARRAY_CLI_ROOT + 8;
-const ARRAY_CONTEXT_BYTES: i32 = ARRAY_CLI_SCRATCH + 8;
+const ARRAY_ACTOR_STATE: i32 = ARRAY_CLI_SCRATCH + 8;
+const ARRAY_CONTEXT_BYTES: i32 = ARRAY_ACTOR_STATE + 8;
 fn declare(
     module: &mut IrModule,
     name: &str,
@@ -153,6 +158,7 @@ struct Imports<T> {
     cli: Option<CliImports<T>>,
     generic_actor: Option<GenericActorImports<T>>,
     task: Option<TaskImports<T>>,
+    v2: Option<V2Imports<T>>,
 }
 impl Imports<FuncId> {
     fn declare(
@@ -220,6 +226,14 @@ impl Imports<FuncId> {
             .any(|actor| actor.generic.is_some())
             .then(|| GenericActorImports::declare(module))
             .transpose()?;
+        let v2 = (program
+            .actors
+            .iter()
+            .any(|a| a.generic.as_ref().is_some_and(|g| g.v2))
+            || program.tasks.iter().any(|t| t.layout.is_some())
+            || !program.channels.is_empty())
+        .then(|| V2Imports::declare(module))
+        .transpose()?;
         let task = (!program.tasks.is_empty())
             .then(|| TaskImports::declare(module))
             .transpose()?;
@@ -314,6 +328,7 @@ impl Imports<FuncId> {
             cli,
             generic_actor,
             task,
+            v2,
         })
     }
     fn references(
@@ -328,12 +343,14 @@ impl Imports<FuncId> {
             .as_ref()
             .map(|actor| actor.references(module, ctx));
         let task = self.task.as_ref().map(|task| task.references(module, ctx));
+        let v2 = self.v2.as_ref().map(|v2| v2.references(module, ctx));
         let mut reference = |id| module.declare_func_in_func(id, &mut ctx.func);
         Imports {
             http,
             cli,
             generic_actor,
             task,
+            v2,
             begin: reference(self.begin),
             end: reference(self.end),
             new: reference(self.new),
@@ -417,6 +434,9 @@ struct FunctionGraph<'a> {
     serve: &'a BTreeMap<usize, (FuncId, FuncId)>,
     inline: &'a BTreeSet<usize>,
     tasks: &'a BTreeMap<usize, (FuncId, FuncId, FuncId)>,
+    task_v2_prepare: &'a BTreeMap<usize, FuncId>,
+    layouts: &'a BTreeMap<ActorValueLayout, LayoutData>,
+    array_access: Option<AccessIds<FuncId>>,
 }
 fn serve_refs(
     module: &mut IrModule,
@@ -458,6 +478,34 @@ fn task_refs(
         })
         .collect()
 }
+type V2References = (
+    BTreeMap<usize, FuncRef>,
+    BTreeMap<ActorValueLayout, cranelift_codegen::ir::GlobalValue>,
+    Option<AccessIds<FuncRef>>,
+);
+fn v2_refs(
+    module: &mut IrModule,
+    ctx: &mut cranelift_codegen::Context,
+    graph: &FunctionGraph<'_>,
+) -> V2References {
+    let prepare = graph
+        .task_v2_prepare
+        .iter()
+        .map(|(id, f)| (*id, module.declare_func_in_func(*f, &mut ctx.func)))
+        .collect();
+    let layouts = graph
+        .layouts
+        .iter()
+        .map(|(layout, data)| {
+            (
+                layout.clone(),
+                module.declare_data_in_func(data.layout, &mut ctx.func),
+            )
+        })
+        .collect();
+    let access = graph.array_access.map(|ids| ids.references(module, ctx));
+    (prepare, layouts, access)
+}
 struct Lower<'a, 'b> {
     builder: &'a mut FunctionBuilder<'b>,
     imports: Imports<FuncRef>,
@@ -465,12 +513,16 @@ struct Lower<'a, 'b> {
     prepared_outputs: Vec<Option<PreparedOutput>>,
     serve_callbacks: BTreeMap<usize, (FuncRef, FuncRef)>,
     task_callbacks: BTreeMap<usize, (FuncRef, FuncRef, FuncRef)>,
+    task_v2_prepare: BTreeMap<usize, FuncRef>,
+    value_layouts: BTreeMap<ActorValueLayout, cranelift_codegen::ir::GlobalValue>,
+    array_access: Option<AccessIds<FuncRef>>,
     texts: BTreeMap<String, cranelift_codegen::ir::GlobalValue>,
     locals: LocalStorage,
     array_context: Option<Value>,
     actor_heap: Option<[Value; 3]>,
     depth: Value,
     breaks: Vec<Block>,
+    continues: Vec<Block>,
     fail: Block,
     exception: Block,
 }
@@ -1189,6 +1241,13 @@ impl Lower<'_, '_> {
             }
             Guest::Http(op, args) => self.http_operation(*op, args)?,
             Guest::Cli(op, args) => self.cli_operation(*op, args)?,
+            Guest::TaskSpawnV2(index, layout, actor, text, channel, captures) => {
+                self.task_spawn_v2(*index, layout, *actor, *text, *channel, captures)?
+            }
+            Guest::ChannelNew(layout, capacity) => self.channel_new(layout, capacity)?,
+            Guest::CliMixedSelect(..) | Guest::SuspCall(..) | Guest::TrapAwait(..) => {
+                return Err("E_CLI_V2_EXPRESSION_REQUIRES_CONTINUATION".into());
+            }
             Guest::TaskSpawn(index, shape, actor_mask, text_mask, captures) => {
                 self.task_spawn(*index, *shape, *actor_mask, *text_mask, captures)?
             }
@@ -1208,11 +1267,16 @@ impl Lower<'_, '_> {
                 let serve = self.imports.http.as_ref().ok_or("E_HTTP_RUNTIME")?.serve;
                 self.http_out(serve, vec![server, receiver, lanes, step, retire])
             }
-            Guest::ActorInline(_, _) => {
-                return Err("E_HTTP_ACTOR_INLINE_REQUIRES_CONTINUATION".into());
+            Guest::ActorInline(body, result) => {
+                if self.imports.v2.is_none() || self.statements(body)? {
+                    return Err("E_HTTP_ACTOR_INLINE_REQUIRES_CONTINUATION".into());
+                }
+                self.expression(result)?
             }
             Guest::StateGuard(body, result) => {
-                if self.actor_heap.is_none() || self.statements(body)? {
+                if (self.actor_heap.is_none() && self.imports.v2.is_none())
+                    || self.statements(body)?
+                {
                     return Err("E_HTTP_ACTOR_STATE_GUARD".into());
                 }
                 self.expression(result)?
@@ -1407,16 +1471,22 @@ impl Lower<'_, '_> {
                         None
                     };
                     let cleanup = scoped.map(|_| self.builder.create_block());
+                    let step_block = self.builder.create_block();
                     self.breaks.push(cleanup.unwrap_or(exit));
+                    self.continues.push(step_block);
                     let terminated = self.statements(body)?;
                     self.breaks.pop();
+                    self.continues.pop();
                     if !terminated {
-                        self.statements(step)?;
-                        if let Some(owned) = scoped {
-                            self.end_cli_iteration(owned)?;
-                        }
-                        self.builder.ins().jump(header, &[]);
+                        self.builder.ins().jump(step_block, &[]);
                     }
+                    self.builder.switch_to_block(step_block);
+                    self.builder.seal_block(step_block);
+                    self.statements(step)?;
+                    if let Some(owned) = scoped {
+                        self.end_cli_iteration(owned)?;
+                    }
+                    self.builder.ins().jump(header, &[]);
                     if let Some(cleanup) = cleanup {
                         self.builder.switch_to_block(cleanup);
                         self.builder.seal_block(cleanup);
@@ -1450,14 +1520,20 @@ impl Lower<'_, '_> {
                     self.builder.seal_block(loop_body);
                     let value = self.array_read(token, counter)?;
                     self.store_local(*element_index, value)?;
+                    let step = self.builder.create_block();
                     self.breaks.push(exit);
+                    self.continues.push(step);
                     let terminated = self.statements(body)?;
                     self.breaks.pop();
+                    self.continues.pop();
                     if !terminated {
-                        let next = self.builder.ins().iadd_imm_s(counter, 1);
-                        self.store_local(*counter_index, next)?;
-                        self.builder.ins().jump(header, &[]);
+                        self.builder.ins().jump(step, &[]);
                     }
+                    self.builder.switch_to_block(step);
+                    self.builder.seal_block(step);
+                    let next = self.builder.ins().iadd_imm_s(counter, 1);
+                    self.store_local(*counter_index, next)?;
+                    self.builder.ins().jump(header, &[]);
                     self.builder.seal_block(header);
                     self.builder.switch_to_block(exit);
                     self.builder.seal_block(exit);
@@ -1468,8 +1544,10 @@ impl Lower<'_, '_> {
                     self.builder.ins().jump(header, &[]);
                     self.builder.switch_to_block(header);
                     self.breaks.push(exit);
+                    self.continues.push(header);
                     let terminated = self.statements(body)?;
                     self.breaks.pop();
+                    self.continues.pop();
                     if !terminated {
                         self.builder.ins().jump(header, &[]);
                     }
@@ -1560,6 +1638,16 @@ impl Lower<'_, '_> {
                 }
                 Instruction::Eval(expr) => {
                     self.expression(expr)?;
+                }
+                Instruction::Throw(message) => {
+                    self.expression(message)?;
+                    self.builder.ins().jump(self.exception, &[]);
+                    return Ok(true);
+                }
+                Instruction::Continue => {
+                    let header = *self.continues.last().ok_or("E_NOMINAL_CONTINUE_TARGET")?;
+                    self.builder.ins().jump(header, &[]);
+                    return Ok(true);
                 }
                 Instruction::Panic(message) => {
                     self.expression(message)?;
@@ -1666,7 +1754,27 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
                 collect_expr(arm, texts, calls);
             }
         }
-        Guest::TaskSpawn(_, _, _, _, args) | Guest::Cli(_, args) | Guest::Http(_, args) => {
+        Guest::ChannelNew(_, value) | Guest::TrapAwait(_, value) => {
+            collect_expr(value, texts, calls)
+        }
+        Guest::CliMixedSelect(streams, arms, _, _) => {
+            for (_, stream) in streams {
+                collect_expr(stream, texts, calls);
+            }
+            for (_, arm) in arms {
+                collect_expr(arm, texts, calls);
+            }
+        }
+        Guest::SuspCall(function, args) => {
+            calls.push(*function);
+            for value in args {
+                collect_expr(value, texts, calls);
+            }
+        }
+        Guest::TaskSpawnV2(_, _, _, _, _, args)
+        | Guest::TaskSpawn(_, _, _, _, args)
+        | Guest::Cli(_, args)
+        | Guest::Http(_, args) => {
             for arg in args {
                 collect_expr(arg, texts, calls);
             }
@@ -1704,14 +1812,15 @@ fn collect_code(code: &[Instruction], texts: &mut BTreeMap<String, ()>, calls: &
             | Instruction::Set(_, expr)
             | Instruction::Eval(expr)
             | Instruction::Return(Some(expr))
-            | Instruction::Panic(expr) => collect_expr(expr, texts, calls),
+            | Instruction::Panic(expr)
+            | Instruction::Throw(expr) => collect_expr(expr, texts, calls),
             Instruction::If(condition, yes, no) => {
                 collect_expr(condition, texts, calls);
                 collect_code(yes, texts, calls);
                 collect_code(no, texts, calls);
             }
             Instruction::Loop(body) => collect_code(body, texts, calls),
-            Instruction::Break => {}
+            Instruction::Break | Instruction::Continue => {}
             Instruction::Try(body, _failure_slot, catch) => {
                 collect_code(body, texts, calls);
                 collect_code(catch, texts, calls);
@@ -1787,6 +1896,7 @@ fn emit_function(
         .collect();
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
     let task_callbacks = task_refs(module, &mut ctx, graph);
+    let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
     let mut fbctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
     let entry = builder.create_block();
@@ -1821,12 +1931,16 @@ fn emit_function(
         prepared_outputs: graph.prepared.to_vec(),
         serve_callbacks,
         task_callbacks,
+        task_v2_prepare,
+        value_layouts,
+        array_access,
         texts,
         locals: LocalStorage::Ssa(locals),
         array_context,
         actor_heap: None,
         depth,
         breaks: Vec::new(),
+        continues: Vec::new(),
         fail,
         exception,
     };
@@ -1942,6 +2056,7 @@ fn init_array_context(builder: &mut FunctionBuilder<'_>, context: Value) {
         ARRAY_SCRATCH_ACTIVE,
         ARRAY_CLI_ROOT,
         ARRAY_CLI_SCRATCH,
+        ARRAY_ACTOR_STATE,
     ] {
         builder
             .ins()
@@ -2103,6 +2218,7 @@ pub(crate) fn emit_with_address_sanitizer(
         for actor in &program.actors {
             pending.push(actor.function);
             pending.extend(actor.init);
+            pending.extend(actor.retire);
         }
         while let Some(index) = pending.pop() {
             if !reachable[index] {
@@ -2191,6 +2307,7 @@ pub(crate) fn emit_with_address_sanitizer(
     for (index, function) in program.functions.iter().enumerate() {
         if !reachable[index]
             || inline_outputs.contains(&index)
+            || (program.uses_cli && function.suspends)
             || (hosted
                 && (index == program.entry
                     || function
@@ -2255,12 +2372,38 @@ pub(crate) fn emit_with_address_sanitizer(
         )?;
         task_ids.insert(index, (init, resume, retire));
     }
+    let mut task_v2_prepare = BTreeMap::new();
+    for (index, task) in program.tasks.iter().enumerate() {
+        if task.layout.is_some() {
+            task_v2_prepare.insert(
+                index,
+                declare(
+                    &mut module,
+                    &format!("atto_task_prepare_{index}"),
+                    Linkage::Local,
+                    2,
+                    &[I32],
+                )?,
+            );
+        }
+    }
+    let layouts = actor_v2::declare_layouts(&mut module, program)?;
+    let array_access = if imports.v2.is_some() {
+        let access = AccessIds::declare(&mut module)?;
+        access.emit(&mut module, &imports)?;
+        Some(access)
+    } else {
+        None
+    };
     let graph = FunctionGraph {
         ids: &ids,
         prepared: &prepared_outputs,
         serve: &serve_callbacks,
         inline: &inline_outputs,
         tasks: &task_ids,
+        task_v2_prepare: &task_v2_prepare,
+        layouts: &layouts,
+        array_access,
     };
     for (index, function) in program.functions.iter().enumerate() {
         if ids[index].is_some() {

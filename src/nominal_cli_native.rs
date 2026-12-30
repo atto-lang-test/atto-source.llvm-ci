@@ -381,6 +381,17 @@ impl Lower<'_, '_> {
         ) {
             return self.generic_actor_operation(op, args);
         }
+        if matches!(
+            op,
+            CliOp::ActorSpawnV2(_)
+                | CliOp::ActorRequestV2(_)
+                | CliOp::ActorStageReplyV2(_)
+                | CliOp::ActorStateGet(..)
+                | CliOp::ActorStateSet(..)
+                | CliOp::TaskCancel
+        ) {
+            return self.actor_v2_operation(op, args);
+        }
         let runtime = self.imports.cli.as_ref().ok_or("E_CLI_RUNTIME")?;
         let (function, schema, error_schema, has_out) = match op {
             CliOp::TailOpen(s) => (runtime.tail_open, s, IO_ERROR_SCHEMA, true),
@@ -418,7 +429,17 @@ impl Lower<'_, '_> {
             | CliOp::Write(..)
             | CliOp::ActorAwaitRequest(_)
             | CliOp::ActorAwaitDone
-            | CliOp::TaskAwait => {
+            | CliOp::TaskAwait
+            | CliOp::ActorSpawnV2(_)
+            | CliOp::ActorAwaitSpawn
+            | CliOp::ActorRequestV2(_)
+            | CliOp::ActorAwaitRequestV2(_)
+            | CliOp::ActorStageReplyV2(_)
+            | CliOp::TaskCancel
+            | CliOp::ActorStateGet(..)
+            | CliOp::ActorStateSet(..)
+            | CliOp::ChannelRead
+            | CliOp::ChannelWrite => {
                 return Err("E_CLI_OPERATION_REQUIRES_CONTINUATION".into());
             }
             CliOp::ActorSpawn(_)

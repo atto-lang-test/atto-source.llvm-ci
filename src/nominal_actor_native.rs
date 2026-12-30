@@ -361,8 +361,18 @@ pub(super) fn emit_descriptors(
             b.ins().store(MemFlagsData::new(), value, args[2], off);
         }
         let shape = actor.generic.as_ref().unwrap();
-        store_shape(&mut b, args[2], 24, shape.payload_shape);
-        store_shape(&mut b, args[2], 64, shape.reply_shape);
+        store_shape(
+            &mut b,
+            args[2],
+            24,
+            shape.payload_shape.ok_or("E_GENERIC_ACTOR_V2_REQUIRED")?,
+        );
+        store_shape(
+            &mut b,
+            args[2],
+            64,
+            shape.reply_shape.ok_or("E_GENERIC_ACTOR_V2_REQUIRED")?,
+        );
         let success = b.ins().iconst(I32, 1);
         b.ins().return_(&[success]);
         b.switch_to_block(next);

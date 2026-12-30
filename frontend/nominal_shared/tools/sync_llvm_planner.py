@@ -50,6 +50,10 @@ def adapt_program(text):
         }"""
     if old in text:
         text = replace_once(text, old, new)
+    text = text.replace("if self.task_result.is_some()\n            && let Some(v2) = &self.lower.imports.v2",
+                        "if let (true, Some(v2)) = (self.task_result.is_some(), &self.lower.imports.v2)")
+    text = text.replace("if let Some(arrays) = array_context\n        && task.layout.is_none()",
+                        "if let (Some(arrays), true) = (array_context, task.layout.is_none())")
     text = text.replace("checked_state_loan_and_timer_emit_real_native_object", "checked_state_loan_and_timer_emit_llvm_ir")
     return text.replace('let object = super::super::emit(&program).expect("native actor object");\n        assert!(object.len() > 1000);', '''let llvm = super::super::emit(&program).expect("native actor LLVM IR");
         assert!(llvm.contains("define i64 @oreslang_source_http_main_init"));
@@ -87,6 +91,9 @@ def main():
             text = adapt_native(text, commit)
         elif name == "nominal_http_program.rs":
             text = adapt_program(text)
+        elif name == "nominal_actor_v2_native.rs":
+            text = text.replace("if let Some(generic) = &actor.generic\n            && generic.v2", 
+                                "if let Some(generic) = actor.generic.as_ref().filter(|generic| generic.v2)")
         if "cranelift_object" in text or "cranelift_native" in text or "module.finish().emit()" in text:
             raise SystemExit("unexpected target code generation in planner")
         destination = ROOT / "src" / name
