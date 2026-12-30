@@ -1867,7 +1867,7 @@ bool root_text(OresSourceStringHandleV1 handle, std::string_view& value) {
 }
 int32_t root_put_text(std::string_view text, OresSourceStringHandleV1* out) {
     if (!out) return ORES_HTTP_DENIED;
-    const auto handle = ores_string_region_copy(text.data(), text.size());
+    const auto handle = ores_string_region_owned_copy(text.data(), text.size());
     if (!handle) return ORES_HTTP_DENIED;
     *out = handle;
     return ORES_HTTP_OK;
