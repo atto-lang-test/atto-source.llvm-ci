@@ -537,12 +537,28 @@ impl Emitter<'_> {
                         "bor" => "or",
                         "bxor" => "xor",
                         "sdiv" => "sdiv",
+                        "urem" => "urem",
                         "ushr" => "lshr",
                         "ishl" => "shl",
                         "sshr" => "ashr",
                         _ => return Err(format!("unsupported LLVM graph binary opcode: {opcode}")),
                     };
                     let mut rhs = self.name(args[1]);
+                    if llvm == "urem" {
+                        // CLIF traps on unsigned remainder with a zero divisor.
+                        // LLVM's urem has poison semantics, so guard explicitly
+                        // even when the source planner emits a constant count.
+                        let nonzero = self.condition(args[1])?;
+                        let guard_id = self.temp;
+                        let ready = format!("urem_ready_{guard_id}");
+                        let trap = format!("urem_trap_{guard_id}");
+                        self.intrinsics.insert("declare void @llvm.trap()".into());
+                        self.line(format!("br i1 {nonzero}, label %{ready}, label %{trap}"));
+                        writeln!(self.out, "{trap}:").unwrap();
+                        self.line("call void @llvm.trap()");
+                        self.line("unreachable");
+                        writeln!(self.out, "{ready}:").unwrap();
+                    }
                     if matches!(llvm, "lshr" | "shl" | "ashr") {
                         let mask = self.function.dfg.value_type(args[0]).bits() - 1;
                         rhs = self.fresh();
