@@ -31,34 +31,60 @@ void resolve_native_methods(Program& program) {
         binding.inferred_scalar = false;
         binding.record_view = true;
     };
+    // Validate the bidirectional method-declaration/function-body link before
+    // giving any lowered Function compiler-owned receiver authority. Matching
+    // a class name and a parameter literally named 'self' is insufficient:
+    // malformed or linked IR must not impersonate an undeclared private method.
+    std::unordered_set<std::string> backed_method_slots;
     for (auto& fn : program.functions) {
         if (fn.static_member && fn.method_owner.empty())
             throw std::runtime_error("static member has no nominal owner");
         if (!fn.method_owner.empty()) {
-            if (!classes.count(fn.method_owner) || (!fn.static_member && (fn.parameters.empty()
-                    || fn.parameters.front().name != "self"
-                    || fn.parameters.front().class_name != fn.method_owner)))
+            const auto owner = classes.find(fn.method_owner);
+            if (owner == classes.end()) throw std::runtime_error("invalid compiler-owned method owner");
+            const auto& cls = *owner->second;
+            if (!fn.static_member && (fn.parameters.empty() || fn.parameters.front().name != "self" ||
+                    (fn.parameters.front().mode != Parameter::Mode::Borrow &&
+                     fn.parameters.front().mode != Parameter::Mode::BorrowMut) ||
+                    fn.parameters.front().class_name != fn.method_owner))
                 throw std::runtime_error("invalid compiler-owned method receiver");
-            if (fn.static_member) {
-                const auto& cls = *classes.at(fn.method_owner);
-                const ClassMethod* signature = nullptr;
-                for (const auto& member : cls.methods) {
-                    if (!member.static_member || fn.name != native_static_member_name(cls.name, member.name) ||
-                            fn.parameters.size() != member.arity) continue;
-                    if (signature) throw std::runtime_error("ambiguous compiler-owned static member");
-                    signature = &member;
-                }
-                if (!signature || signature->public_member != fn.exported)
-                    throw std::runtime_error("invalid compiler-owned static member signature");
+            const auto source_arity = fn.parameters.size() - (fn.static_member ? 0 : 1);
+            const ClassMethod* declared = nullptr;
+            for (const auto& candidate : cls.methods) {
+                const auto symbol = candidate.static_member ? native_static_member_name(cls.name, candidate.name)
+                    : cls.name + "." + candidate.name;
+                if (candidate.static_member != fn.static_member || symbol != fn.name || candidate.arity != source_arity)
+                    continue;
+                if (declared) throw std::runtime_error("duplicate compiler-owned native method slot");
+                declared = &candidate;
             }
-            fn.native_internal = true; // source visibility is not a raw FFI export
+            if (!declared || declared->public_member != fn.exported ||
+                    (!fn.static_member && declared->mutable_receiver != (fn.parameters.front().mode == Parameter::Mode::BorrowMut)))
+                throw std::runtime_error("compiler-owned native method signature/visibility mismatch");
+            if (!backed_method_slots.insert(native_function_slot(fn.name, source_arity)).second)
+                throw std::runtime_error("duplicate compiler-owned native method body");
+            fn.native_internal = true;
         }
-        std::unordered_set<std::string> lexical_names;
-        for (const auto& param : fn.parameters) lexical_names.insert(param.name);
+    }
+    for (const auto& cls : program.classes)
+        for (const auto& declared : cls.methods) {
+            const auto symbol = declared.static_member ? native_static_member_name(cls.name, declared.name)
+                : cls.name + "." + declared.name;
+            if (!backed_method_slots.count(native_function_slot(symbol, declared.arity)))
+                throw std::runtime_error("declared compiler-owned native method has no body");
+        }
+    for (auto& fn : program.functions) {
         std::unordered_map<std::string, std::string> owners;
         std::unordered_map<std::string, const LocalBinding*> arrays;
         for (const auto& parameter : fn.parameters)
             if (!parameter.class_name.empty()) owners.emplace(parameter.name, parameter.class_name);
+        // A binding becomes visible after its initializer and constructor arguments.
+        // Structured branch locals are added when their declaration is visited
+        // and revoked at the lexical scope boundary, never precollected from
+        // sibling or future branches. Native local callable values remain
+        // unsupported: a shadowed method name fails closed.
+        std::unordered_set<std::string> shadowed;
+        for (const auto& parameter : fn.parameters) shadowed.insert(parameter.name);
         std::function<std::string(const Expression&)> nominal = [&](const Expression& expr) -> std::string {
             if (expr.kind == Expression::Kind::Variable) return owners.count(expr.name) ? owners.at(expr.name) : std::string{};
             if (expr.kind != Expression::Kind::Field || !expr.left) return {};
@@ -73,10 +99,71 @@ void resolve_native_methods(Program& program) {
             expression(expr->condition.get()); expression(expr->condition_lhs.get()); expression(expr->condition_rhs.get());
             expression(expr->when_true.get()); expression(expr->when_false.get());
             for (auto& arg : expr->arguments) expression(arg.get());
+            // Recheck prequalified calls in linked IR, including a second
+            // resolver pass on previously lowered methods.
+            if (expr->kind == Expression::Kind::Call) {
+                const auto dot = expr->name.rfind('.');
+                if (dot != std::string::npos && classes.count(expr->name.substr(0, dot))) {
+                    const auto& owner = *classes.at(expr->name.substr(0, dot));
+                    const auto member = expr->name.substr(dot + 1);
+                    for (const auto& slot : owner.methods) {
+                        if (slot.static_member) {
+                            if (expr->name != native_static_member_name(owner.name, slot.name) || slot.arity != expr->arguments.size()) continue;
+                            if (!slot.public_member && fn.method_owner != owner.name)
+                                throw std::runtime_error("private static member is not accessible");
+                            return;
+                        }
+                        if (slot.name != member || expr->arguments.empty() ||
+                                slot.arity != expr->arguments.size() - 1) continue;
+                        if (!slot.public_member && fn.method_owner != owner.name)
+                            throw std::runtime_error("private instance method is not accessible");
+                        const auto& loan = expr->arguments.front();
+                        if (!loan || !loan->left || nominal(*loan->left) != owner.name ||
+                                loan->kind != (slot.mutable_receiver ? Expression::Kind::BorrowMut : Expression::Kind::Borrow))
+                            throw std::runtime_error("invalid prequalified method receiver");
+                        return;
+                    }
+                    throw std::runtime_error("invalid prequalified method slot");
+                }
+            }
+            if (expr->kind == Expression::Kind::Call && !fn.method_owner.empty()) {
+                const auto cls = classes.find(fn.method_owner);
+                if (cls == classes.end())
+                    throw std::runtime_error("unknown lexical self class");
+                bool has_method_family = false;
+                const ClassMethod* implicit = nullptr;
+                for (const auto& candidate : cls->second->methods) {
+                    if (candidate.static_member || candidate.name != expr->name) continue;
+                    has_method_family = true;
+                    if (candidate.arity != expr->arguments.size()) continue;
+                    if (implicit)
+                        throw std::runtime_error("ambiguous compiler-owned native implicit method slot");
+                    implicit = &candidate;
+                }
+                if (has_method_family) {
+                    if (shadowed.count(expr->name))
+                        throw std::runtime_error("unqualified method call is shadowed by a lexical name; use self." + expr->name);
+                    if (!implicit)
+                        throw std::runtime_error("unknown method or wrong implicit call arity '" + expr->name + "'");
+                    // A lexical method family wins over same-named free functions,
+                    // even when their arity matches. This must not fall through
+                    // after a wrong-arity self call. Select before virtual dispatch.
+                    // Reuse the explicit receiver resolver and its checked
+                    // Borrow/BorrowMut insertion. Nothing reaches codegen via
+                    // a dynamic string lookup or a forged receiver capability.
+                    if (fn.static_member) throw std::runtime_error("implicit instance method requires a receiver");
+                    auto self_ref = std::make_unique<Expression>();
+                    self_ref->kind = Expression::Kind::Variable;
+                    self_ref->name = "self";
+                    self_ref->offset = expr->offset;
+                    expr->left = std::move(self_ref);
+                    expr->kind = Expression::Kind::ArrayCall;
+                }
+            }
             if (expr->kind != Expression::Kind::ArrayCall || !expr->left) return;
             const auto owner = nominal(*expr->left);
             if (owner.empty() && expr->left->kind == Expression::Kind::Variable &&
-                    !lexical_names.count(expr->left->name)) {
+                    !shadowed.count(expr->left->name)) {
                 const auto type = classes.find(expr->left->name);
                 if (type != classes.end()) {
                     const ClassMethod* method = nullptr;
@@ -118,8 +205,24 @@ void resolve_native_methods(Program& program) {
             if (!expr->argument_names.empty()) expr->argument_names.insert(expr->argument_names.begin(), "");
             expr->arguments.insert(expr->arguments.begin(), std::move(loan));
         };
-        std::function<void(Statement&)> statement = [&](Statement& stmt) {
+        // Structured arms carry their own lexical environments. A ScopedLocal
+        // declaration remains active for subsequent statements in *that* arm;
+        // it must not leak to the sibling arm or to its parent continuation.
+        // Snapshot before visiting the arm, not after inserting its locals.
+        std::function<void(Statement&)> statement;
+        std::function<void(std::vector<Statement>&)> scoped_statements;
+        scoped_statements = [&](std::vector<Statement>& body) {
+            const auto outer_owners = owners;
+            const auto outer_shadowed = shadowed;
+            const auto outer_arrays = arrays;
+            for (auto& child : body) statement(child);
+            owners = outer_owners;
+            shadowed = outer_shadowed;
+            arrays = outer_arrays;
+        };
+        statement = [&](Statement& stmt) {
             if (stmt.kind == Statement::Kind::ForEach) {
+                if (!stmt.branch_local || !stmt.expression) throw std::runtime_error("native foreach missing compiler-owned iterator");
                 auto& iterator = *stmt.branch_local;
                 const auto& source = *stmt.expression;
                 if (source.kind == Expression::Kind::Variable && arrays.count(source.name)) {
@@ -137,47 +240,73 @@ void resolve_native_methods(Program& program) {
                 } else throw std::runtime_error("native for-of requires a named lexical array or class array field");
                 iterator.record_view = !iterator.class_name.empty();
                 expression(stmt.expression.get());
-                const auto saved = owners;
-                const auto saved_arrays = arrays;
-                const auto saved_names = lexical_names;
-                lexical_names.insert(iterator.name);
-                if (!iterator.class_name.empty()) owners.emplace(iterator.name, iterator.class_name);
-                for (auto& child : stmt.then_statements) statement(child);
-                owners = saved;
-                arrays = saved_arrays;
-                lexical_names = saved_names;
+                const auto outer_owners = owners;
+                const auto outer_shadowed = shadowed;
+                const auto outer_arrays = arrays;
+                shadowed.insert(iterator.name);
+                if (!iterator.class_name.empty()) owners.insert_or_assign(iterator.name, iterator.class_name);
+                else owners.erase(iterator.name);
+                arrays.erase(iterator.name);
+                scoped_statements(stmt.then_statements);
+                owners = outer_owners;
+                shadowed = outer_shadowed;
+                arrays = outer_arrays;
+                return;
+            }
+            if (stmt.kind == Statement::Kind::ForIndex) {
+                if (!stmt.branch_local) throw std::runtime_error("native index loop missing compiler-owned binder");
+                // Its initializer runs in the outer scope; condition, step
+                // and body see the binder, but following statements do not.
+                expression(stmt.branch_local->initializer.get());
+                const auto outer_owners = owners;
+                const auto outer_shadowed = shadowed;
+                const auto outer_arrays = arrays;
+                shadowed.insert(stmt.branch_local->name);
+                owners.erase(stmt.branch_local->name);
+                arrays.erase(stmt.branch_local->name);
+                expression(stmt.condition.get());
+                expression(stmt.loop_step.get());
+                scoped_statements(stmt.then_statements);
+                owners = outer_owners;
+                shadowed = outer_shadowed;
+                arrays = outer_arrays;
                 return;
             }
             expression(stmt.expression.get()); expression(stmt.condition.get()); expression(stmt.condition_lhs.get()); expression(stmt.condition_rhs.get());
             expression(stmt.loop_step.get());
             expression(stmt.array_commit_length.get());
             for (auto& item : stmt.array_commit_values) expression(item.get());
-            if (stmt.branch_local) {
-                expression(stmt.branch_local->initializer.get());
-                infer_class_result(*stmt.branch_local);
-                lexical_names.insert(stmt.branch_local->name);
-                if (!stmt.branch_local->class_name.empty()) owners.emplace(stmt.branch_local->name, stmt.branch_local->class_name);
-                if (stmt.branch_local->int_array) arrays.emplace(stmt.branch_local->name, stmt.branch_local.get());
+            if (stmt.kind == Statement::Kind::ScopedLocal) {
+                if (!stmt.branch_local)
+                    throw std::runtime_error("native scoped local missing compiler-owned binding");
+                auto& local = *stmt.branch_local;
+                // Its initializer executes before the new name is in scope.
+                expression(local.initializer.get());
+                infer_class_result(local);
+                for (auto& arg : local.constructor_arguments) expression(arg.get());
+                shadowed.insert(local.name);
+                if (local.class_name.empty()) owners.erase(local.name);
+                else owners.insert_or_assign(local.name, local.class_name);
+                if (local.int_array) arrays.insert_or_assign(local.name, &local);
+                else arrays.erase(local.name);
+                return;
             }
-            const auto saved = owners;
-            const auto saved_arrays = arrays;
-            const auto saved_names = lexical_names;
-            for (auto& arm : stmt.then_statements) statement(arm);
-            owners = saved;
-            arrays = saved_arrays;
-            lexical_names = saved_names;
-            for (auto& arm : stmt.else_statements) statement(arm);
-            owners = saved;
-            arrays = saved_arrays;
-            lexical_names = saved_names;
+            if (stmt.branch_local)
+                throw std::runtime_error("unsupported native statement with compiler-owned branch binding");
+            // Both arms start from the same outer state. Any nested local in
+            // the first arm is revoked before checking the second arm.
+            scoped_statements(stmt.then_statements);
+            scoped_statements(stmt.else_statements);
         };
         for (auto& local : fn.locals) {
             expression(local.initializer.get());
             for (auto& arg : local.constructor_arguments) expression(arg.get());
             infer_class_result(local);
-            lexical_names.insert(local.name);
-            if (!local.class_name.empty()) owners.emplace(local.name, local.class_name);
-            if (local.int_array) arrays.emplace(local.name, &local);
+            shadowed.insert(local.name);
+            if (!local.class_name.empty()) owners.insert_or_assign(local.name, local.class_name);
+            else owners.erase(local.name);
+            if (local.int_array) arrays.insert_or_assign(local.name, &local);
+            else arrays.erase(local.name);
         }
         for (auto& item : fn.statements) statement(item);
         for (auto& item : fn.caught_throw_defers) statement(item);

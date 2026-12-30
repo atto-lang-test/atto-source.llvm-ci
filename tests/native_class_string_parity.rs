@@ -1249,6 +1249,11 @@ fn main() {
             foo.to_owned(),
         ),
         (
+            "variadic-console-type-mismatch",
+            r#"pub fnc main():int{val int n=2;stdio.println("a", n);return 0;}"#.to_owned(),
+            foo.to_owned(),
+        ),
+        (
             "variadic-console-tagged-operand",
             r#"pub routine main():int{val Option<int> item=Some(42);stdio.println("a", item);return 0;}"#.to_owned(),
             foo.to_owned(),

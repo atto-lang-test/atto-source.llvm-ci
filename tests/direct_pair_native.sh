@@ -12,7 +12,7 @@ emit() { "$compiler" --experimental-byval-ir-v1 "$cd_target" "$1"; }
 equivalent() {
     for mode in implicit explicit; do
         if [ "$mode" = implicit ]; then borrow=''; else borrow='borrow! '; fi
-        sed -E "s/byval (borrow! )?(Point|Pair) /${borrow}\2 /g" "$1" > "$tmp/auto.atto"
+        sed -E "s/byval (borrow! )?(Point|Pair|Sample) /${borrow}\2 /g" "$1" > "$tmp/auto.atto"
         if cmp -s "$1" "$tmp/auto.atto"; then exit 1; fi
         emit "$tmp/auto.atto" > "$tmp/auto.ll"
         cmp "$2" "$tmp/auto.ll"
@@ -186,7 +186,7 @@ negative 's/set p <- next/set p.x <- next/' E_BYVAL_ACCESS
 negative 's/byval Point next/byval Point p/' E_BYVAL_NAME
 negative 's/byval Point next/byval Other next/' E_BYVAL_LAYOUT
 negative 's/set p <- next/set p <- next; set p <- next/' E_BYVAL_ACCESS
-negative 's/return read_x(p)/return read_x(next)/' E_BYVAL_ORIGIN
+negative 's/return read_x(p)/return read_x(absent)/' E_BYVAL_ORIGIN
 cp "$src" "$tmp/rebind.atto"
 cat > "$tmp/rebind.c" <<'C'
 #include <stdint.h>
@@ -408,7 +408,7 @@ sed 's/): u64/) -> u64/g' "$src" > "$tmp/arrow.atto"
 cmp "$tmp/sum.ll" "$tmp/arrow.ll"
 negative 's/u64 n;/Pointer<u64> n;/' 'native Pointer<T> full-AOT lowering unsupported'
 negative 's/u64 n;/Cell n;/' E_BYVAL_LAYOUT
-negative 's/Cell y;/Cell y; u64 z;/' E_BYVAL_LAYOUT
+negative 's/Cell y;/Cell y; u64 a; u64 b; u64 c; u64 d; u64 e; u64 f; u64 g;/' E_BYVAL_LAYOUT
 negative 's/Cell y;/Cell x;/' E_BYVAL_LAYOUT
 negative 's/Cell y;//' E_BYVAL_LAYOUT
 negative 's/p.x.n/p.x/' E_BYVAL_FIELD
@@ -449,3 +449,315 @@ for opt in 0 2; do
     "$tmp/sum"
 done
 echo 'PASS nested Pair: 12 native results, 2 checked overflow traps, 10 rejects'
+
+# Exercise standalone declarations, with no earlier marker to steer dispatch.
+for formal in 'byval mut Point p' 'byval take! Point p' 'byval rebind Point p' 'byref Point p'; do
+    echo "define struct Point as u64 x; u64 y; end fnc bad($formal): u64 { return p.x; }" > "$tmp/single.atto"
+    ordinary_reject "$tmp/single.atto"
+    ordinary_reject --check "$tmp/single.atto"
+done
+src=$(dirname "$0")/direct_pair_distance.atto
+"$compiler" "$src" > "$tmp/distance.ll"
+equivalent "$src" "$tmp/distance.ll"
+cat > "$tmp/distance.c" <<'C'
+#include <stdint.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <signal.h>
+typedef uint64_t U;
+typedef struct { U x,y; } Point;
+extern U atto_pair_calculate(Point);
+extern U atto_pair_weighted(U,Point);
+static int overflow(Point p) {
+    pid_t child=fork();
+    if (child<0) return 1;
+    if (!child) { (void)atto_pair_calculate(p); _exit(0); }
+    int status;
+    return waitpid(child,&status,0)!=child || !WIFSIGNALED(status) || WTERMSIG(status)!=SIGILL;
+}
+int main(void) {
+    Point p={3,4};
+    return atto_pair_calculate(p)!=25 || atto_pair_weighted(5,p)!=26 ||
+        atto_pair_calculate((Point){UINT32_MAX,0})!=UINT64_C(18446744065119617025) ||
+        overflow((Point){UINT64_C(1)<<32,0}) ||
+        overflow((Point){UINT32_MAX,UINT32_MAX});
+}
+C
+for opt in 0 2; do
+    "$llc" -O"$opt" "$tmp/distance.ll" -filetype=obj -relocation-model=pic -o "$tmp/distance.o"
+    "${CC:-cc}" -O"$opt" -fno-lto "$tmp/distance.c" "$tmp/distance.o" -o "$tmp/distance"
+    "$tmp/distance"
+done
+echo 'PASS distance: checked unsigned products, precedence, overflow and standalone negatives'
+
+# Three or more INTEGER eightbytes are passed entirely on the stack.
+fields='u64 f1; u64 f2;'
+members='f1,f2'
+for width in 3 4 5 6 7 8; do
+    fields="$fields u64 f$width;"
+    members="$members,f$width"
+    src="$tmp/wide.atto"
+    cat > "$src" <<ATTO
+define struct Point as $fields end
+fnc last(byval Point p): u64 { return p.f$width; }
+fnc combine(Point p): u64 { return p.f1 + last(p) * p.f2; }
+fnc choose(u64 flag, rebind byval Point p, byval Point next): u64 {
+    if flag eq 1 do set p <- next; fi
+    return combine(p);
+}
+fnc deep(u64 a,u64 b,u64 c,u64 d,u64 e,u64 f,u64 g,u64 h,u64 i,byval Point p): u64 {
+    return last(p) + i;
+}
+ATTO
+    "$compiler" "$src" > "$tmp/wide.ll"
+    equivalent "$src" "$tmp/wide.ll"
+    grep -Fq 'define i64 @atto_pair_last(ptr byval(%Pair) align 8 %p)' "$tmp/wide.ll"
+    cat > "$tmp/wide.c" <<C
+#include <stdint.h>
+typedef uint64_t U;
+typedef struct { U $members; } Point;
+extern U atto_pair_last(Point);
+extern U atto_pair_combine(Point);
+extern U atto_pair_choose(U,Point,Point);
+extern U atto_pair_deep(U,U,U,U,U,U,U,U,U,Point);
+int main(void) {
+    Point p={.f1=3,.f2=4,.f$width=5}, q={.f1=7,.f2=2,.f$width=13};
+    if (atto_pair_combine(p)!=23 || atto_pair_choose(1,p,q)!=33 ||
+        atto_pair_choose(4294967297ULL,p,q)!=23 ||
+        atto_pair_deep(1,2,3,4,5,6,7,8,9,q)!=22) return 1;
+    p.f$width=UINT64_MAX;
+    return atto_pair_last(p)!=UINT64_MAX;
+}
+C
+    for opt in 0 2; do
+        "$llc" -O"$opt" "$tmp/wide.ll" -filetype=obj -relocation-model=pic -o "$tmp/wide.o"
+        "${CC:-cc}" -O"$opt" -fno-lto "$tmp/wide.c" "$tmp/wide.o" -o "$tmp/wide"
+        "$tmp/wide"
+    done
+done
+echo 'PASS 3-8 word aggregates: 60 native results at O0/O2'
+
+# Mixed scalar helpers, two live read loans and post-call reuse.
+src=$(dirname "$0")/direct_pair_loans.atto
+"$compiler" "$src" > "$tmp/loans.ll"
+equivalent "$src" "$tmp/loans.ll"
+negative 's/pick(1, p, p)/pick(1, p, mut p)/' E_BYVAL_ORIGIN
+negative 's/pick(1, p, p)/pick(1, p, take! p)/' E_BYVAL_ORIGIN
+negative 's/pick(1, p, p)/pick(1, p, share! p)/' E_BYVAL_ORIGIN
+negative 's/pick(1, p, p)/pick(1, p, ghost)/' E_BYVAL_ORIGIN
+negative 's/return add(p.x, p.y)/return relay(flag, p, q)/' E_BYVAL_CALLEE
+negative 's/return n \* n/return square(n)/' E_BYVAL_CALLEE
+negative 's/Point p, byval Point q/Point p, byval Point pick/;s/borrow! q/borrow! pick/' E_BYVAL_CALLEE
+negative 's/square(p.x)/square(p)/' E_BYVAL_SCALAR
+negative 's/add(p.x, p.y)/add(p.x, p.z)/' E_BYVAL_FIELD
+echo 'fnc bad(byval int n): int { return n; }' > "$tmp/no-layout.atto"
+ordinary_reject --check "$tmp/no-layout.atto"
+grep -q E_BYVAL_LAYOUT "$tmp/rejected.err" || { cat "$tmp/rejected.err" >&2; exit 1; }
+cat > "$tmp/loans.c" <<'C'
+#include <stdint.h>
+typedef uint64_t U;
+typedef struct { U x,y; } Point;
+extern U atto_pair_relay(U,Point,Point);
+extern U atto_pair_alias_read(Point);
+int main(void) {
+    Point p={3,4}, q={17,23};
+    return atto_pair_relay(1,p,q)!=49 || atto_pair_relay(0,p,q)!=16 ||
+           atto_pair_alias_read(p)!=11;
+}
+C
+for opt in 0 2; do
+    "$llc" -O"$opt" "$tmp/loans.ll" -filetype=obj -relocation-model=pic -o "$tmp/loans.o"
+    "${CC:-cc}" -O"$opt" -fno-lto "$tmp/loans.c" "$tmp/loans.o" -o "$tmp/loans"
+    "$tmp/loans"
+done
+
+# Each caller placement (registers, split across arguments, stack) forwards
+# to each callee placement. Both operands must survive independent conversion.
+cat > "$tmp/routes.atto" <<'ATTO'
+define struct Point as u64 x; u64 y; end
+ATTO
+cat > "$tmp/routes.c" <<'C'
+#include <stdint.h>
+typedef uint64_t U;
+typedef struct { U x,y; } Point;
+int main(void) {
+    Point p={3,0x8000000000000011ULL}, q={4,0x7000000000000022ULL};
+C
+for n in 1 3 5; do
+    prefix=''
+    if [ "$n" -ge 3 ]; then prefix='u64 a, u64 b, '; fi
+    if [ "$n" -eq 5 ]; then prefix="${prefix}u64 c, u64 d, "; fi
+    echo "fnc choose$n(${prefix}u64 flag, rebind byval Point p, Point q): u64 {
+        if flag eq 1 do set p <- q; fi
+        return p.y;
+    }" >> "$tmp/routes.atto"
+done
+for n in 1 3 5; do
+    prefix='' types='' values=''
+    if [ "$n" -ge 3 ]; then prefix='u64 a, u64 b, '; types='U,U,'; values='2,3,'; fi
+    if [ "$n" -eq 5 ]; then prefix="${prefix}u64 c, u64 d, "; types='U,U,U,U,'; values='2,3,4,5,'; fi
+    for dest in 1 3 5; do
+        args=''
+        if [ "$dest" = 3 ]; then args='8,9,'; fi
+        if [ "$dest" = 5 ]; then args='6,7,8,9,'; fi
+        fn=route_${n}_$dest
+        echo "fnc $fn(${prefix}u64 flag, byval Point p, Point q): u64 {
+            return choose$dest(${args}flag,p,q);
+        }" >> "$tmp/routes.atto"
+        echo "extern U atto_pair_$fn(${types}U,Point,Point);
+          if (atto_pair_$fn(${values}1,p,q)!=q.y ||
+              atto_pair_$fn(${values}4294967297ULL,p,q)!=p.y) return $n;" >> "$tmp/routes.c"
+        echo "fnc reverse_$fn(${prefix}u64 flag, rebind byval Point p, Point q): u64 {
+            if flag eq 1 do set p <- q; fi
+            return choose$dest(${args}flag,borrow! q,p) + q.x + p.x;
+        }" >> "$tmp/routes.atto"
+        echo "extern U atto_pair_reverse_$fn(${types}U,Point,Point);
+          if (atto_pair_reverse_$fn(${values}1,p,q)!=q.y+q.x+q.x ||
+              atto_pair_reverse_$fn(${values}4294967297ULL,p,q)!=q.y+q.x+p.x) return $dest;" >> "$tmp/routes.c"
+    done
+done
+echo 'return 0; }' >> "$tmp/routes.c"
+"$compiler" "$tmp/routes.atto" > "$tmp/routes.ll"
+equivalent "$tmp/routes.atto" "$tmp/routes.ll"
+for opt in 0 2; do
+    "$llc" -O"$opt" "$tmp/routes.ll" -filetype=obj -relocation-model=pic -o "$tmp/routes.o"
+    "${CC:-cc}" -O"$opt" -fno-lto "$tmp/routes.c" "$tmp/routes.o" -o "$tmp/routes"
+    "$tmp/routes"
+done
+echo 'PASS two-loan calls: 78 native checks, 10 rejects, 4 complete IR comparisons'
+
+# The physical word has the same width in both cases. Arithmetic does not.
+src="$tmp/mixed-sign.atto"
+cat > "$src" <<'ATTO'
+define struct Sample as
+    i64 delta;
+    u64 count;
+end
+
+fnc choose_delta(u64 flag, rebind byval Sample p, Sample q): i64 {
+    if flag eq 1 do set p <- q; fi
+    return read_delta(p);
+}
+
+fnc read_delta(byval Sample p): i64 { return p.delta; }
+fnc read_count(byval Sample p): u64 { return p.count; }
+fnc sum_delta(byval Sample p, Sample q): i64 { return p.delta + q.delta; }
+fnc product_delta(byval Sample p, Sample q): i64 { return p.delta * q.delta; }
+ATTO
+"$compiler" "$src" > "$tmp/sign.ll"
+equivalent "$src" "$tmp/sign.ll"
+grep -Fq 'call { i64, i1 } @llvm.sadd.with.overflow.i64' "$tmp/sign.ll"
+grep -Fq 'call { i64, i1 } @llvm.smul.with.overflow.i64' "$tmp/sign.ll"
+negative 's/return read_delta(p)/return read_count(p)/' E_BYVAL_TYPE
+negative 's/return read_delta(p)/return flag/' E_BYVAL_TYPE
+negative 's/return p.count/return p.delta/' E_BYVAL_TYPE
+negative 's/p.delta + q.delta/p.delta + q.count/' E_BYVAL_TYPE
+cat > "$tmp/sign.c" <<'C'
+#include <stdint.h>
+typedef struct { int64_t delta; uint64_t count; } Sample;
+extern int64_t atto_pair_choose_delta(uint64_t,Sample,Sample);
+extern uint64_t atto_pair_read_count(Sample);
+extern int64_t atto_pair_sum_delta(Sample,Sample);
+extern int64_t atto_pair_product_delta(Sample,Sample);
+int main(int argc, char **argv) {
+    Sample p={-7,UINT64_MAX}, q={3,0};
+    if (argc>1) {
+        if (*argv[1]=='a') atto_pair_sum_delta((Sample){INT64_MAX,0},q);
+        else atto_pair_product_delta((Sample){INT64_MIN,0},(Sample){-1,0});
+        return 0;
+    }
+    return atto_pair_choose_delta(1,p,q)!=3 ||
+           atto_pair_choose_delta(4294967297ULL,p,q)!=-7 ||
+           atto_pair_read_count(p)!=UINT64_MAX ||
+           atto_pair_sum_delta(p,q)!=-4 || atto_pair_product_delta(p,q)!=-21;
+}
+C
+for opt in 0 2; do
+    "$llc" -O"$opt" "$tmp/sign.ll" -filetype=obj -relocation-model=pic -o "$tmp/sign.o"
+    "${CC:-cc}" -O"$opt" -fno-lto "$tmp/sign.c" "$tmp/sign.o" -o "$tmp/sign"
+    "$tmp/sign"
+    for op in add multiply; do
+        status=0
+        "$tmp/sign" "$op" || status=$?
+        test "$status" = 132
+    done
+done
+echo 'PASS mixed i64 and u64: checked sum and product traps, conversions rejected'
+
+src="$tmp/width.atto"
+cat > "$src" <<'ATTO'
+define struct Reading as
+    i32 delta;
+    u32 count;
+end
+
+define struct Sample as
+    Reading reading;
+    u64 stamp;
+end
+
+fnc choose_count(u64 flag, rebind byval Sample p, Sample q): u32 {
+    if flag eq 1 do set p <- q; fi
+    return read_count(p);
+}
+
+fnc read_count(byval Sample p): u32 { return p.reading.count; }
+fnc read_delta(byval Sample p): i32 { return p.reading.delta; }
+fnc read_stamp(byval Sample p): u64 { return p.stamp; }
+fnc add_delta(byval Sample p, Sample q): i32 { return p.reading.delta + q.reading.delta; }
+fnc mul_delta(byval Sample p, Sample q): i32 { return p.reading.delta * q.reading.delta; }
+fnc add_count(byval Sample p, Sample q): u32 { return p.reading.count + q.reading.count; }
+fnc mul_count(byval Sample p, Sample q): u32 { return p.reading.count * q.reading.count; }
+fnc stacked(u64 a, u64 b, u64 c, u64 d, u64 e, byval Sample p): u32 {
+    return read_count(p);
+}
+ATTO
+"$compiler" "$src" > "$tmp/width.ll"
+equivalent "$src" "$tmp/width.ll"
+grep -Fq 'define i32 @atto_pair_read_count(i64 %x, i64 %y)' "$tmp/width.ll"
+grep -Fq 'define i64 @atto_pair_read_stamp(i64 %x, i64 %y)' "$tmp/width.ll"
+negative 's/u32 count;/u64 count;/' E_BYVAL_LAYOUT
+negative 's/u64 stamp;/u64 stamp; u32 tail;/' E_BYVAL_LAYOUT
+negative 's/return p.stamp/return p.reading.count/' E_BYVAL_TYPE
+negative 's/return read_count(p)/return read_stamp(p)/' E_BYVAL_TYPE
+cat > "$tmp/width.c" <<'C'
+#include <stdint.h>
+#include <stddef.h>
+typedef struct { int32_t delta; uint32_t count; } Reading;
+typedef struct { Reading reading; uint64_t stamp; } Sample;
+_Static_assert(sizeof(Sample)==16 && offsetof(Sample,stamp)==8,"layout");
+extern uint32_t atto_pair_choose_count(uint64_t,Sample,Sample);
+extern uint32_t atto_pair_stacked(uint64_t,uint64_t,uint64_t,uint64_t,uint64_t,Sample);
+extern int32_t atto_pair_read_delta(Sample);
+extern uint64_t atto_pair_read_stamp(Sample);
+extern int32_t atto_pair_add_delta(Sample,Sample), atto_pair_mul_delta(Sample,Sample);
+extern uint32_t atto_pair_add_count(Sample,Sample), atto_pair_mul_count(Sample,Sample);
+int main(int argc, char **argv) {
+    Sample p={{INT32_MAX,UINT32_MAX},UINT64_MAX}, q={{1,1},17};
+    if (argc>1) {
+        switch (*argv[1]) {
+            case 'a': atto_pair_add_delta(p,q); break;
+            case 'b': p.reading.delta=INT32_MIN; q.reading.delta=-1; atto_pair_mul_delta(p,q); break;
+            case 'c': atto_pair_add_count(p,q); break;
+            case 'd': atto_pair_mul_count(p,p); break;
+        }
+        return 0;
+    }
+    p.reading.delta=INT32_MIN;
+    return atto_pair_choose_count(1,p,q)!=1 ||
+           atto_pair_choose_count(4294967297ULL,p,q)!=UINT32_MAX ||
+           atto_pair_stacked(1,2,3,4,5,p)!=UINT32_MAX ||
+           atto_pair_read_delta(p)!=INT32_MIN || atto_pair_read_stamp(p)!=UINT64_MAX;
+}
+C
+for opt in 0 2; do
+    "$llc" -O"$opt" "$tmp/width.ll" -filetype=obj -relocation-model=pic -o "$tmp/width.o"
+    "${CC:-cc}" -O"$opt" -fno-lto "$tmp/width.c" "$tmp/width.o" -o "$tmp/width"
+    "$tmp/width"
+    for op in a b c d; do
+        status=0
+        "$tmp/width" "$op" || status=$?
+        test "$status" = 132
+    done
+done
+echo 'PASS mixed 32/64-bit fields, register and stack calls, eight overflow traps'

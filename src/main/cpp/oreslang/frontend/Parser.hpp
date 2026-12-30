@@ -49,12 +49,12 @@ struct Expression {
     enum class Kind {
         Integer, Boolean, String, Console, Variable,
         Negate, Abs, LogicalNot,
-        Add, Subtract, Multiply, Remainder, Modulo, BitAnd, BitXor,
+        Add, Subtract, Multiply, Remainder, Modulo, BitAnd, BitXor, BitOr,
         Equal, NotEqual, Less, LessEqual, Greater, GreaterEqual,
         LogicalAnd, LogicalOr, LogicalXor,
         Conditional, Cast, ClosedRecur,
         Call, ArrayCall, RecordConstruct, SumConstruct, SumAccess, Copy, DeepCopy, Take, Share, Borrow, BorrowMut, Field,
-        ShiftLeft, ShiftRight, ShiftUnsignedRight, Divide
+        ShiftLeft, ShiftRight, ShiftUnsignedRight, Divide, DivideQuantity, CheckedI32, CheckRefinement
     };
     Kind kind;
     std::size_t offset = 0;
@@ -633,6 +633,10 @@ struct ActorDecl {
     Function on_message; // one native scalar handler, with an internal i64 ABI
     std::size_t offset = 0;
     MaxActorThreads max_actor_threads = MaxActorThreads::LOW;
+    // Native synchronous logical receiver frames. Lifetime 0 means uncapped.
+    std::uint32_t frame_budget = 16;
+    std::uint32_t lifetime_frame_budget = 0;
+    bool explicit_frame_budget = false;
 };
 
 // Compiler-only structural contract evidence for the native i64 subset.
@@ -821,6 +825,9 @@ struct NativeContinuationProgram {
     Activation root;
     Activation child;
 };
+struct VerifiedProtocol;
+struct VerifiedProtocolActor;
+struct VerifiedProtocolGuest;
 
 struct Program {
     std::optional<NativeContinuationProgram> native_continuation;
@@ -842,6 +849,9 @@ struct Program {
     std::vector<ClassDecl> classes;
     std::vector<ActorDecl> actors;
     std::vector<HttpResponseForwarder> http_response_forwarders;
+    std::vector<std::shared_ptr<const VerifiedProtocol>> protocols;
+    std::vector<std::shared_ptr<const VerifiedProtocolActor>> protocol_actors;
+    std::shared_ptr<const VerifiedProtocolGuest> protocol_guest;
     std::vector<Function> functions;
     std::vector<ModuleContract> contracts;
     std::vector<TypeOnlyDecl> type_only_declarations;
@@ -893,6 +903,12 @@ Program parse_program(std::string_view source, bool experimental_owned_int = fal
                       bool experimental_pointer_int_aot = false,
                       int language_version = 0);
 
+// Standalone opt-in strict signed-i64 verified source; never ordinary fallback.
+Program parse_verified_strict_i64(std::string_view source, int language_version = 0);
+
+// Standalone host protocol artifact admission. Scalar main is optional.
+Program parse_verified_protocol_actor_library(std::string_view source, int language_version = 0);
+
 // Internal module-linking stages: syntax trees are NOT admitted for codegen.
 // resolve_and_validate_program must run after all module names are resolved.
 Program parse_unresolved_program(std::string_view source, bool experimental_owned_int = false,
@@ -900,7 +916,7 @@ Program parse_unresolved_program(std::string_view source, bool experimental_owne
                                  bool experimental_pointer_int_aot = false,
                                  int language_version = 0,
                                  bool relative_import_unit = false,
-                                 bool package_export_unit = false);
+                                 bool legacy_source = false, bool package_export_unit = false);
 // HOST-ONLY preparatory AST: caller must supply already authenticated frozen
 // source bytes, and only the verified package graph may consume the result.
 // Unlike parse_program(), this must never authorize IR or guest execution.

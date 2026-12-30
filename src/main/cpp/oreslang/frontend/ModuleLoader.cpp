@@ -136,6 +136,8 @@ public:
             // The current linker transports ordinary scalar/class/actor
             // declarations only. An inverted owner must never disappear
             // while imported source units are combined.
+            if (unit.program.protocol_guest)
+                fail(unit, "E_PROTOCOL_GUEST: a protocol guest main requires standalone source");
             if (!unit.program.inverted_structs.empty() || unit.program.inverted_main)
                 fail(unit, "DOP_INVERTED_CROSS_UNIT_UNSUPPORTED: linked inverted owner needs checked schema/owner identity");
             // A file-scoped `use namespace foo;` header is source metadata,
@@ -254,7 +256,9 @@ private:
         try { unit->program = parse_unresolved_program(
             text, owned, scalar_loop, false,
             unit->compiler_owned_library ? 0 : language_version,
-            /*relative_import_unit=*/index != 0, unit->package_namespace.has_value()); }
+            /*relative_import_unit=*/index != 0,
+            /*legacy_source=*/unit->path.extension() == ".ores",
+            /*package_export_unit=*/unit->package_namespace.has_value()); }
         catch (const std::exception& error) {
             // Preserve historical diagnostics for a standalone entry unit.
             if (!index) throw;
@@ -574,6 +578,9 @@ private:
         if (unit.dependencies.count(name) || unit.class_imports.count(name) || unit.function_imports.count(name))
             fail(unit, "native module import binding cannot be shadowed: '" + name + "'");
     }
+    // Set only during qualification of a method body. Preserve lexical
+    // families until the receiver resolver checks scope, arity and loans.
+    std::unordered_set<std::string> lexical_methods;
     void resolve_http_response_forwarder(const Unit& unit, ActorHttpResponse& response) {
         if (response.forwarder.empty()) return;
         const auto dot = response.forwarder.find('.');
@@ -613,7 +620,7 @@ private:
                     expr->left->name = class_type(unit, receiver);
             }
         }
-        if (expr->kind != Expression::Kind::Call) return;
+        if (expr->kind != Expression::Kind::Call || lexical_methods.count(expr->name)) return;
         const auto dot = expr->name.find('.');
         const Unit* target = &unit;
         std::string member = expr->name;
@@ -690,7 +697,12 @@ private:
         std::unordered_set<std::string> lexical_names;
         for (const auto& parameter : fn.parameters) lexical_names.insert(parameter.name);
         if (!fn.return_class.empty()) fn.return_class = class_type(unit, fn.return_class);
-        if (!fn.method_owner.empty()) fn.method_owner = class_type(unit, fn.method_owner);
+        if (!fn.method_owner.empty()) {
+            for (const auto& cls : unit.program.classes)
+                if (cls.name == fn.method_owner)
+                    for (const auto& method : cls.methods) if (!method.static_member) lexical_methods.insert(method.name);
+            fn.method_owner = class_type(unit, fn.method_owner);
+        }
         for (auto& parameter : fn.parameters) {
             binding_name(unit, parameter.name);
             if (!parameter.class_name.empty()) parameter.class_name = class_type(unit, parameter.class_name);
@@ -711,6 +723,7 @@ private:
         for (const auto& spawn : fn.actor_spawns) binding_name(unit, spawn.name);
         if (!fn.catch_binding.empty()) binding_name(unit, fn.catch_binding);
         expression(unit, fn.caught_throw_value.get(), lexical_names); expression(unit, fn.result.get(), lexical_names);
+        lexical_methods.clear();
     }
 };
 } // namespace

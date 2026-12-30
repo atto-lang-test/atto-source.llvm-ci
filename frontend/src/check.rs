@@ -190,6 +190,8 @@ pub struct TE {
 #[derive(Clone, Debug)]
 pub enum TStmt {
     Set(u32, TE),
+    /// Checked scalar initializer, separate from scratch zeroing and reassignment.
+    InitializeField(u32, TE, u32),
     /// store `value` into the field at `offset` of `obj`
     FieldSet {
         obj: TE,
@@ -1298,8 +1300,29 @@ fn check_impl(p: &Program, native_readonly_candidate: bool) -> R<TProgram> {
     for (ci, c) in p.classes.iter().enumerate() {
         let info = &g.classes[ci];
         let me = Type::Class(ci as u32);
+        // The browser factory may omit default stores only after proving every path.
+        // Native candidates receive a separate typed proof in the closed emitter.
+        if !native_readonly_candidate && c.fields.iter().any(|f| f.mode == FieldMode::DeferredFinal) {
+            let ctor = c.ctor.as_ref().ok_or_else(|| Diagnostic::new(c.pos, "E_FIELD_INIT",
+                "deferred final fields require a constructor"))?;
+            if c.fields.len() > 32 || !c.methods.is_empty() || ctor.params.len() > 8
+                || c.fields.iter().any(|f| f.mode != FieldMode::DeferredFinal || f.ty != Type::Int)
+                || ctor.params.iter().any(|p| p.ty != Type::Int || p.mutable || p.omittable || p.exclusive) {
+                return Err(Diagnostic::new(c.pos, "E_FIELD_INIT",
+                    "deferred browser construction requires only final integer fields and integer parameters"));
+            }
+            let fields = c.fields.iter().map(|f| (f.name.clone(), f.ty)).collect::<Vec<_>>();
+            crate::parser::Parser::prove_struct_constructor(&fields, &ctor.params, &ctor.body, ctor.pos)
+                .map_err(|e| Diagnostic::new(e.pos, "E_FIELD_INIT", e.message.replace("struct field", "class field")))?;
+        }
         let mut field_inits = Vec::new();
         for (f, fi) in c.fields.iter().zip(&info.fields) {
+            if f.mode == FieldMode::DeferredFinal {
+                if fi.ty != Type::Int || c.ctor.is_none() {
+                    return Err(Diagnostic::new(f.pos, "E_FIELD_INIT", "final field requires a checked constructor"));
+                }
+                continue; // Deferred fields have no default store.
+            }
             let v = field_init(&g, f, fi.ty, &c.name, false, &mut imports, &mut data)?;
             field_inits.push((fi.slot, fi.ty, v));
         }
@@ -1718,7 +1741,7 @@ fn returns(body: &[TStmt]) -> bool {
 /// Whether any expression node in `body` satisfies `f`.
 fn any_in_stmts(body: &[TStmt], f: &dyn Fn(&TE) -> bool) -> bool {
     body.iter().any(|s| match s {
-        TStmt::Set(_, e) | TStmt::GlobalSet(_, e) | TStmt::Expr(e) | TStmt::Throw(e) | TStmt::Return(Some(e)) => any_in(e, f),
+        TStmt::InitializeField(_, e, _) | TStmt::Set(_, e) | TStmt::GlobalSet(_, e) | TStmt::Expr(e) | TStmt::Throw(e) | TStmt::Return(Some(e)) => any_in(e, f),
         TStmt::FieldSet { obj, value, .. } => any_in(obj, f) || any_in(value, f),
         TStmt::If(arms, other) => {
             arms.iter().any(|(c, b)| any_in(c, f) || any_in_stmts(b, f)) || other.as_ref().is_some_and(|b| any_in_stmts(b, f))
@@ -1911,7 +1934,7 @@ impl<'a> FnCx<'a> {
 
     fn pure_inline_scalar_body(body: &[TStmt]) -> bool {
         body.iter().all(|s| match s {
-            TStmt::Set(_, value) | TStmt::Expr(value) =>
+            TStmt::InitializeField(_, value, _) | TStmt::Set(_, value) | TStmt::Expr(value) =>
                 Self::pure_inline_scalar_value(value),
             TStmt::Block(nested) => Self::pure_inline_scalar_body(nested),
             TStmt::If(arms, otherwise) => arms.iter().all(|(cond, branch)|
@@ -2055,7 +2078,12 @@ impl<'a> FnCx<'a> {
                         }
                     }
                 }
-                TStmt::Set(slot, v)
+                // Dollar-prefixed internal identifiers cannot be spelled by guest code.
+                if name.starts_with("$struct_field_") || name.starts_with("$struct_copy_") || name.starts_with("$struct_shape_") {
+                    let field = name.rsplit_once('_').and_then(|(_, n)| n.parse().ok())
+                        .ok_or_else(|| Diagnostic::new(*pos, "E_STRUCT_SLOT", "invalid internal field slot"))?;
+                    TStmt::InitializeField(slot, v, field)
+                } else { TStmt::Set(slot, v) }
             }
             Stmt::Assign { name, value, pos } => {
                 let (slot, ty, mutable, mail) = match self.lookup(name) {
@@ -2083,7 +2111,12 @@ impl<'a> FnCx<'a> {
                 self.fresh_copy_roots.remove(&slot);
                 // a reassigned object binding owns a value again
                 self.moved.remove(&slot);
-                TStmt::Set(slot, v)
+                // Dollar-prefixed internal identifiers cannot be spelled by guest code.
+                if name.starts_with("$struct_scratch_") {
+                    let field = name.rsplit_once('_').and_then(|(_, n)| n.parse().ok())
+                        .ok_or_else(|| Diagnostic::new(*pos, "E_STRUCT_SLOT", "invalid internal field slot"))?;
+                    TStmt::InitializeField(slot, v, field)
+                } else { TStmt::Set(slot, v) }
             }
             Stmt::FieldAssign { target, field, value, pos } => self.field_assign(target, field, value, *pos)?,
             Stmt::Expr(e) => {
@@ -2141,7 +2174,7 @@ impl<'a> FnCx<'a> {
                         return Err(type_err(
                             e.pos,
                             format!("return value has type {} but expected {}", self.tn(v.ty), self.tn(t)),
-                        ));
+                        ).type_mismatch(self.tn(t), self.tn(v.ty)));
                     }
                     TStmt::Return(Some(v))
                 }
@@ -2869,7 +2902,7 @@ impl<'a> FnCx<'a> {
                 if matches!(fty, Type::Class(_)) {
                     return Err(Diagnostic::new(pos, "E_COPY_UNPROVEN", "nested reference constructor reassignment is not admitted"));
                 }
-                if mode == FieldMode::Final {
+                if mode == FieldMode::Final || (mode == FieldMode::DeferredFinal && !ctor) {
                     return Err(Diagnostic::new(
                         pos,
                         "E_IMMUTABLE",
@@ -3420,7 +3453,7 @@ impl<'a> FnCx<'a> {
                 }
                 Some(l) => {
                     if self.moved.contains(&l.slot) {
-                        return Err(Diagnostic::new(pos, "E_MOVED", format!("use of moved value '{name}'")));
+                        return Err(Diagnostic::new(pos, "E_MOVED", format!("use of moved value '{name}'")).moved_value_access());
                     }
                     TE {
                         e: TExpr::Local(l.slot),
