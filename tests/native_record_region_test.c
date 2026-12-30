@@ -118,6 +118,110 @@ static void root_holder_profile(void) {
     require(ores_record_region_root_drop(holder) == 1);
 }
 
+typedef struct {
+    int id;
+    int* order;
+    size_t* count;
+} ResourceProbe;
+
+static void record_resource_drop(void* context) {
+    ResourceProbe* probe = context;
+    probe->order[(*probe->count)++] = probe->id;
+}
+
+static void wrong_resource_drop(void* context) {
+    (void)context;
+    abort();
+}
+
+typedef struct {
+    OresRecordRegionRootHolder* holder;
+    int64_t token;
+    ResourceProbe* probe;
+} ResourceMigration;
+
+static void* migrate_resource(void* context) {
+    ResourceMigration* migration = context;
+    require(ores_record_region_root_attach(migration->holder) == 1);
+    require(ores_record_resource_borrow(migration->token, 12, record_resource_drop) == migration->probe);
+    require(ores_record_region_root_detach(migration->holder) == 1);
+    return NULL;
+}
+
+static void record_resource_profile(void) {
+    const int64_t data = 42;
+    int order[16] = {0};
+    size_t count = 0;
+    ResourceProbe first = {1, order, &count};
+    ResourceProbe second = {2, order, &count};
+    ResourceProbe third = {3, order, &count};
+
+    require(ores_record_region_begin() == 0);
+    int64_t explicit = ores_record_new(12, 1, &data);
+    int64_t deferred = ores_record_new(12, 1, &data);
+    require(ores_record_resource_attach(explicit, 12, &first, record_resource_drop) == 1);
+    require(ores_record_resource_attach(deferred, 12, &second, record_resource_drop) == 1);
+    for (int i = 0; i < 4096; ++i) require(ores_record_new(5, 1, &data));
+    require(ores_record_resource_borrow(explicit, 12, record_resource_drop) == &first);
+    require(ores_record_resource_drop(explicit, 12, record_resource_drop) == 1);
+    require(count == 1 && order[0] == 1);
+    require(ores_record_resource_attach(explicit, 12, &third, record_resource_drop) == 0);
+    require(ores_record_region_end() == 1);
+    require(count == 2 && order[1] == 2);
+
+    // A retired resource cannot be borrowed or dropped twice. Failed
+    // attachment allocation preserves caller ownership.
+    require(ores_record_region_begin() == 0);
+    int64_t token = ores_record_new(12, 1, &data);
+    require(ores_record_resource_attach(token, 12, &third, record_resource_drop) == 1);
+    require(ores_record_resource_drop(token, 12, record_resource_drop) == 1);
+    require(ores_record_resource_drop(token, 12, record_resource_drop) == 0);
+    require(ores_record_region_end() == 1 && count == 3);
+    require(ores_record_region_begin() == 0);
+    token = ores_record_new(12, 1, &data);
+    require(ores_record_resource_borrow(deferred, 12, record_resource_drop) == NULL);
+    require(ores_record_region_end() == 1 && count == 3);
+    require(ores_record_region_begin() == 0);
+    token = ores_record_new(12, 1, &data);
+    require(ores_record_resource_attach(token, 12, &first, record_resource_drop) == 1);
+    require(ores_record_resource_borrow(token, 12, wrong_resource_drop) == NULL);
+    require(ores_record_region_end() == 1 && count == 4);
+    require(ores_record_region_begin() == 0);
+    token = ores_record_new(12, 1, &data);
+    ores_record_test_fail_after(0);
+    require(ores_record_resource_attach(token, 12, &second, record_resource_drop) == 0);
+    ores_record_test_fail_after(-1);
+    require(ores_record_region_end() == 1 && count == 4);
+
+    OresRecordRegionRootHolder* holder = NULL;
+    require(ores_record_region_root_create(&holder) == 1);
+    require(ores_record_region_root_attach(holder) == 1);
+    const int64_t persistent = ores_record_new(12, 1, &data);
+    require(ores_record_resource_attach(persistent, 12, &first, record_resource_drop) == 1);
+    require(ores_record_region_root_detach(holder) == 1);
+    ResourceMigration migration = {holder, persistent, &first};
+    pthread_t carrier;
+    require(pthread_create(&carrier, NULL, migrate_resource, &migration) == 0);
+    require(pthread_join(carrier, NULL) == 0);
+
+    require(ores_record_region_root_attach(holder) == 1);
+    require(ores_record_region_scratch_begin() == 1);
+    int64_t scratch = ores_record_new(12, 1, &data);
+    require(ores_record_resource_attach(scratch, 12, &second, record_resource_drop) == 1);
+    require(ores_record_resource_borrow(persistent, 12, record_resource_drop) == NULL);
+    require(ores_record_region_scratch_end() == 0 && count == 5 && order[4] == 2);
+    require(ores_record_resource_borrow(persistent, 12, record_resource_drop) == &first);
+    require(ores_record_region_scratch_begin() == 1);
+    int64_t replacement = ores_record_new(12, 1, &data);
+    require(replacement != scratch);
+    require(ores_record_resource_attach(replacement, 12, &third, record_resource_drop) == 1);
+    require(ores_record_resource_borrow(scratch, 12, record_resource_drop) == NULL);
+    // Cancellation retires the poisoned live scratch before persistent root.
+    require(ores_record_region_root_detach(holder) == 1);
+    require(ores_record_region_root_drop(holder) == 1);
+    require(count == 7 && order[5] == 3 && order[6] == 1);
+}
+
 int main(void) {
     const int64_t values[] = {13, 29};
     require(ores_record_region_begin() == 0);
@@ -237,11 +341,12 @@ int main(void) {
     require(ores_record_new(1, 2, values) == 0);
     require(ores_record_region_end() == 1);
     root_holder_profile();
+    record_resource_profile();
     ores_record_test_exhaust_generation();
     OresRecordRegionRootHolder* exhausted = NULL;
     require(ores_record_region_root_create(&exhausted) == 0 && !exhausted);
     require(ores_record_region_begin() == 1);
     require(ores_record_region_begin() == 1);
-    puts("PASS record generation, writable masks, stable mutation, schema, quota, thread confinement, detachable root/scratch and failure cleanup");
+    puts("PASS record generation, writable masks, stable mutation, schema, quota, thread confinement, detachable root/scratch, affine resource retirement and failure cleanup");
     return 0;
 }
