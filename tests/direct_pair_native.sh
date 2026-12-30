@@ -116,7 +116,13 @@ negative 's/return read_x(borrow! q)/return stacked(1,2,3,4,5,q)/' E_BYVAL_CALLE
 negative 's/borrow! q/borrow ! q/' E_BYVAL_BORROW
 negative 's/borrow! q/mut q/' E_BYVAL_ORIGIN
 negative 's/borrow! q/take! q/' E_BYVAL_ORIGIN
-negative 's/borrow! q/copy! q/' E_BYVAL_ORIGIN
+sed 's/borrow! q/copy! q/;s/5, p/5, copy! p/' "$src" > "$tmp/copied.atto"
+emit "$tmp/copied.atto" > "$tmp/copied.ll"
+cmp "$tmp/forward.ll" "$tmp/copied.ll"
+negative 's/borrow! q/copy! unknown/' E_BYVAL_ORIGIN
+negative 's/borrow! q/copy ! q/' E_BYVAL_COPY
+negative 's/borrow! q/copy!q/' E_BYVAL_COPY
+negative 's/borrow! q/copy!! q/' E_BYVAL_COPY
 negative 's/borrow! q/share! q/' E_BYVAL_ORIGIN
 negative 's/borrow! q/a/' E_BYVAL_ORIGIN
 negative 's/1, 2, 3, 4, 5, p/1, 2, 3, 4, p/' E_BYVAL_SCALAR
@@ -175,7 +181,7 @@ ATTO
     values="${values}$i, "
     types="${types}U, "
 done
-echo 'PASS Atto forwarding: 12 additional rejects, 400 cross-signature checks, 4 chain/order checks'
+echo 'PASS Atto forwarding: 15 additional rejects, 400 cross-signature checks, 4 chain/order checks'
 # Rebinding must switch the selected SSA inputs without storing through either loan.
 src=$(dirname "$0")/direct_pair_rebind.atto
 negative 's/rebind byval/byval/' E_BYVAL_FIXED

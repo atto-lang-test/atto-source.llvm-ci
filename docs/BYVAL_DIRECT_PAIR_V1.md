@@ -67,6 +67,11 @@ In the [conditional example](../tests/direct_pair_conditional.atto),
   ordinary scalar helpers with one to nine u64 inputs. Their arguments
   may be u64 inputs, decimal literals or projections of either live loan.
   Helpers use the same export prefix and checked arithmetic.
+  At a read argument, `copy! p` lends a temporary through the call. The
+  integer-only layout, absence of drop work and no-escape restrictions
+  make that copy unobservable. It requires no guest heap, allocator provider
+  or hosted service. `copy!!` remains outside the profile. Neither spelling
+  is a formal modifier.
   The profile excludes general expressions, field mutation, ownership
   transfer, escaping references, methods and separate Atto modules.
 - The native test compares complete IR across 36 generated or checked-in

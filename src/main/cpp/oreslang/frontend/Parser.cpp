@@ -1248,6 +1248,21 @@ public:
                     fail("E_BYVAL_BORROW: expected attached borrow! and whitespace");
                 advance();
         };
+        // In this profile a shallow temporary contains only checked integer
+        // leaves. Its identity cannot escape or be observed, and it has no
+        // drop work. Forwarding the immutable SSA value elides the copy.
+        // Never apply this rule to formals, rebinding or unverified layouts.
+        auto argument_marker = [&]() {
+            if (peek_next().text!="!") return;
+            if (token_.text=="borrow") { read_marker(); return; }
+            if (token_.text!="copy") return;
+            const auto bang=token_.offset+4;
+            advance();
+            if (token_.offset!=bang || bang+1>=source_.size() ||
+                !std::isspace(static_cast<unsigned char>(source_[bang+1])))
+                fail("E_BYVAL_COPY: expected attached copy! and whitespace");
+            advance();
+        };
         struct Signature {
             unsigned prefix;
             std::optional<Parameter> loan;
@@ -1558,7 +1573,7 @@ public:
                         args+="i64 "+scalar_operand()+", ";
                         require(",");
                     }
-                    if (token_.text=="borrow" && peek_next().text=="!") read_marker();
+                    argument_marker();
                     if (!live(token_.text) || token_.kind!=Kind::Identifier)
                         fail("E_BYVAL_ORIGIN: expected incoming read loan");
                     const bool first_other=secondary(token_.text);
@@ -1569,7 +1584,7 @@ public:
                         if (contract.second->mode!=Parameter::Mode::Borrow ||
                             contract.second->class_name!=first_formal->class_name)
                             fail("E_BYVAL_ORIGIN: incompatible second read loan");
-                        if (token_.text=="borrow" && peek_next().text=="!") read_marker();
+                        argument_marker();
                         const bool other=secondary(token_.text);
                         if (token_.kind!=Kind::Identifier || !live(token_.text))
                             fail("E_BYVAL_ORIGIN: expected live read loan for second argument");
