@@ -10,6 +10,7 @@
 #define _DARWIN_C_SOURCE
 #endif
 #include "oreslang/runtime/NativeActorScheduler.h"
+#include "oreslang/runtime/NativeCallerIdentity.h"
 #include "oreslang/runtime/NativePeriodicRelease.h"
 #include "oreslang/runtime/NativeExecutionAuthority.h"
 #include "oreslang/runtime/NativeExecutionContext.h"
@@ -91,6 +92,7 @@ typedef struct {
     OresNativeActorRef parent, child;
     WakeCredit* waiter;
     int64_t value;
+    uint32_t closed_channel1;
     unsigned returned, observed, delivered;
 } SchedulerScalarJoin;
 struct WakeCredit {
@@ -114,6 +116,7 @@ struct WakeCredit {
     ChannelWaitQueue* channel_queue;
     WakeCredit* channel_prev;
     WakeCredit* channel_next;
+    unsigned closed_join_dependency;
     int64_t channel_value;
     OresNativeChannelWakeResult channel_result;
     OresNativeSuspensionReason reason;
@@ -166,7 +169,7 @@ typedef struct {
     uint64_t control_payload;
     OresNativeActorTerminalFailure failure;
     unsigned control_is_failure;
-    unsigned spawned, retired;
+    unsigned spawned, retired, panic_fenced;
     uint64_t generation;
     uint64_t resource_loans; /* exact-incarnation external physical resources */
     size_t done_waiters; /* observers pinned across cond_wait */
@@ -188,6 +191,12 @@ typedef struct {
      * soft placement hint only: it never grants the carrier any authority. */
     uint32_t last_carrier1;
 } ActorLane;
+
+/* Only after validating the ref under the scheduler lock. Cleanup and
+ * release operations intentionally remain available after a panic. */
+static int lane_accepts_work(const ActorLane* lane) {
+    return !lane->retired && !lane->panic_fenced;
+}
 #define RQ_NIL UINT32_MAX
 enum { MAX_CARRIERS = 128, MAX_IDLE_SPIN_NS = 1000000 };
 typedef enum {
@@ -221,7 +230,7 @@ struct OresNativeActorScheduler {
     CarrierSlot* carrier_slots;
     size_t actor_count, per_actor_capacity, worker_count, started_workers;
     CarrierDriverState caller_state; /* protected by the scheduler lock */
-    pthread_t caller_thread;        /* fixed at caller-driven open */
+    uint64_t caller_identity;      /* nonrecycling thread-lifetime identity */
     size_t outstanding, runnable_lanes;
     ReadyQueue queues[TURN_CLASSES];
     size_t ready_counts[TURN_CLASSES];
@@ -324,6 +333,7 @@ static _Thread_local int running_caller_driver;
 static _Thread_local int executing_retained_valid;
 static _Thread_local OresNativeRetainedDataTicket executing_retained_ticket;
 static _Thread_local int executing_kind = -1;
+static _Thread_local int executing_guest_task;
 static _Thread_local OresNativeActorRef executing_actor;
 static _Thread_local OresExecutionClaim executing_claim;
 static _Thread_local uint64_t executing_data_mail_sequence;
@@ -934,11 +944,15 @@ static void run_carrier(CarrierSlot* slot,
         OresNativeActorTerminalFailure failure = {0};
         OresNativeWakeTicket wake_ticket = {0};
         OresNativeWakeOutcome wake_outcome = ORES_NATIVE_WAKE_FAILED;
+        /* Claim, not callback entry, serializes with panic under s->lock.
+         * A suppressed READY turn still retires its physical credit below. */
+        const int suppress_wake = kind == TURN_WAKE && lane->panic_fenced;
         WakeCredit* active_wake = NULL;
         OresNativeRetainedDataTicket cleanup_ticket = {0};
         int typed_failure = 0;
         size_t failure_child = SIZE_MAX;
-        const int task_cancelled = (kind == TURN_TASK || kind == TURN_COOPERATE) && lane->retired;
+        const int task_cancelled = (kind == TURN_TASK || kind == TURN_COOPERATE)
+                && (lane->retired || lane->panic_fenced);
         if (kind == TURN_CONTROL) {
             /* Terminal failure receipts preempt generic CONTROL and USER. */
             if (lane->failure_head != RQ_NIL) {
@@ -1049,14 +1063,18 @@ static void run_carrier(CarrierSlot* slot,
         } else if (typed_failure) s->panic_callback(s->context, i, failure);
         else if (kind == TURN_CONTROL)
             s->control_callback(s->context, i, payload);
-        else if (kind == TURN_WAKE)
-            s->wake_callback(s->context, i, wake_ticket, wake_outcome);
-        else if (kind == TURN_TASK || kind == TURN_COOPERATE) {
+        else if (kind == TURN_WAKE) {
+            if (!suppress_wake) s->wake_callback(s->context, i, wake_ticket, wake_outcome);
+        } else if (kind == TURN_TASK || kind == TURN_COOPERATE) {
             /* Already admitted tasks must receive cleanup, not guest code,
-             * when STOP won before their physical turn. */
+             * when STOP or PANIC won before their physical turn. */
             if (task_cancelled)
                 s->task_cancel_callback(s->context, i, payload);
-            else s->task_callback(s->context, i, payload);
+            else {
+                executing_guest_task = 1;
+                s->task_callback(s->context, i, payload);
+                executing_guest_task = 0;
+            }
         } else s->callback(s->context, i, payload);
         const OresNativeWakeTicket suspend_ticket = executing_suspend_ticket;
         const int suspend_valid = executing_suspend_valid;
@@ -1198,10 +1216,12 @@ OresNativeActorScheduler* ores_native_actor_scheduler_open_on_caller(
         const OresNativeActorSchedulerOptions* options) {
     if (!options || options->workers != 1 || executing || running_caller_driver)
         return NULL;
+    const uint64_t identity = ores_native_caller_identity_bind();
+    if (!identity) return NULL;
     OresNativeActorScheduler* s = ores_native_actor_scheduler_open_with_options(options);
     if (s) {
         s->caller_state = CARRIER_CALLER_READY;
-        s->caller_thread = pthread_self();
+        s->caller_identity = identity;
     }
     return s;
 }
@@ -1211,7 +1231,7 @@ int ores_native_actor_scheduler_run_on_caller(
     if (!s || executing || running_caller_driver) return 0;
     lock(s);
     const int owns = s->caller_state == CARRIER_CALLER_READY
-        && pthread_equal(s->caller_thread, pthread_self());
+        && ores_native_caller_identity_matches(s->caller_identity);
     if (owns) s->caller_state = CARRIER_CALLER_RUNNING;
     unlock(s);
     if (!owns) return 0;
@@ -1601,6 +1621,7 @@ int ores_native_actor_scheduler_priority_inheritance_enabled(
 static int enqueue_locked(OresNativeActorScheduler* s, size_t i, uint64_t payload) {
     if (s->retired || i >= s->actor_count
         || !s->actors[i].spawned || s->actors[i].retired
+        || s->actors[i].panic_fenced
         || s->actors[i].accepted_user_messages == UINT64_MAX
         || actor_data_occupancy(&s->actors[i]) >= s->per_actor_capacity
         || !accepted_capacity_available(s)
@@ -1737,6 +1758,8 @@ static OresNativeSendStatus try_send_impl(
         ActorLane* lane = &s->actors[actor.actor_slot];
         if (s->retired || lane->retired) {
             status = ORES_NATIVE_SEND_TERMINATED;
+        } else if (lane->panic_fenced) {
+            status = ORES_NATIVE_SEND_UNHEALTHY;
         } else if (lane->accepted_user_messages == UINT64_MAX
                 || actor_data_occupancy(lane) >= s->per_actor_capacity) {
             status = ORES_NATIVE_SEND_MAILBOX_FULL;
@@ -1790,7 +1813,7 @@ static OresNativeTaskAdmissionStatus schedule_actor_task(
         status = ORES_NATIVE_TASK_INVALID_ACTOR;
     } else {
         ActorLane* lane = &s->actors[actor.actor_slot];
-        if (s->retired || lane->retired) {
+        if (s->retired || lane->retired || lane->panic_fenced) {
             status = ORES_NATIVE_TASK_STOPPED;
         } else if (cooperation ? lane->cooperate_handle != 0
                               : lane->task_queued >= ORES_NATIVE_TASK_SLOTS_PER_ACTOR) {
@@ -1896,8 +1919,8 @@ static WakeCredit* reserve_wake_locked(
         return NULL;
     int ok = !s->retired && s->wake_callback && matching(s, producer)
         && target.scheduler_domain == s->domain
-        && matching(s, target) && !s->actors[target.actor_slot].retired
-        && !s->actors[producer.actor_slot].retired
+        && matching(s, target) && lane_accepts_work(&s->actors[target.actor_slot])
+        && lane_accepts_work(&s->actors[producer.actor_slot])
         && s->reserved_wakes < UINT64_MAX
         && accepted_capacity_available(s)
         && execution_slot_available_locked(s);
@@ -1920,6 +1943,7 @@ static WakeCredit* reserve_wake_locked(
     }
     if (ok) {
         ++w->generation;
+        w->closed_join_dependency = 0;
         /* Scheduler->authority lock order. A producer thread, CONTROL or
          * WAKE callback cannot forge the original DATA-mail provenance. */
         w->originating_data_mail =
@@ -2008,14 +2032,14 @@ int ores_native_actor_scheduler_transfer_wake(
     lock(s);
     WakeCredit* w = matching_wake_locked(s, ticket);
     int ok = w && w->state == WAKE_RESERVED && !s->retired
-        && !s->actors[ticket.producer.actor_slot].retired;
+        && lane_accepts_work(&s->actors[ticket.producer.actor_slot]);
     /* For a same-scheduler target, transfer is the irreversible mailbox-credit
      * handoff boundary. Revalidate the target incarnation here so a STOP that
      * won after reservation cannot be converted into a fabricated admission.
      * Cross-scheduler targets are denied until a separate bridge owns admission. */
     if (ok)
         ok = ticket.target.scheduler_domain == s->domain && matching(s, ticket.target)
-            && !s->actors[ticket.target.actor_slot].retired;
+            && lane_accepts_work(&s->actors[ticket.target.actor_slot]);
     if (ok) w->state = WAKE_TRANSFERRED;
     unlock(s);
     return ok;
@@ -2058,8 +2082,8 @@ static OresNativeWakePublishStatus publish_wake_locked(
     }
     detach_channel_wait_locked(w);
     ActorLane* lane = &s->actors[ticket.producer.actor_slot];
-    if (s->retired || lane->retired) {
-        /* STOP wins: consume the physical wake loan without executing guest
+    if (s->retired || lane->retired || lane->panic_fenced) {
+        /* STOP or PANIC wins: consume the physical wake loan without executing guest
          * code. Callers must settle the owning send descriptor as failed. */
         release_wake_locked(s, (size_t)ticket.producer.actor_slot, w);
         return ORES_NATIVE_WAKE_PRODUCER_RETIRED;
@@ -2070,7 +2094,8 @@ static OresNativeWakePublishStatus publish_wake_locked(
     const int new_lane = !lane->active && !lane_has_work(lane);
     --s->reserved_wakes;
     const int target_retired = !matching(s, ticket.target)
-        || s->actors[ticket.target.actor_slot].retired;
+        || s->actors[ticket.target.actor_slot].retired
+        || s->actors[ticket.target.actor_slot].panic_fenced;
     w->outcome = target_retired ? ORES_NATIVE_WAKE_CANCELLED : outcome;
     w->published_clock_valid = observe_wake_clock(&w->published_ns);
     w->state = WAKE_READY;
@@ -2108,24 +2133,36 @@ static void publish_scalar_join_locked(OresNativeActorScheduler* s, const ActorL
         join->returned ? ORES_NATIVE_WAKE_READY : ORES_NATIVE_WAKE_FAILED);
 }
 
-int ores_native_actor_scheduler_bind_scalar_join(OresNativeActorScheduler* s,
-        OresNativeActorRef parent, OresNativeActorRef child) {
+static int bind_scalar_join(OresNativeActorScheduler* s,
+        OresNativeActorRef parent, OresNativeActorRef child, uint32_t closed_channel1) {
     if (!s) return 0;
     lock(s);
     const int ok = s->wake_callback && !s->retired && !s->accepted
         && !s->scalar_join.child.scheduler_domain && parent.actor_slot != child.actor_slot
         && matching(s, parent) && matching(s, child)
-        && !s->actors[parent.actor_slot].retired && !s->actors[child.actor_slot].retired;
-    if (ok) s->scalar_join = (SchedulerScalarJoin){.parent = parent, .child = child};
+        && !s->actors[parent.actor_slot].retired && !s->actors[child.actor_slot].retired
+        && (!closed_channel1 || (s->actor_count == 2 && closed_channel1 <= s->channel_count));
+    if (ok) s->scalar_join = (SchedulerScalarJoin){
+        .parent = parent, .child = child, .closed_channel1 = closed_channel1};
     unlock(s);
     return ok;
+}
+
+int ores_native_actor_scheduler_bind_scalar_join(OresNativeActorScheduler* s,
+        OresNativeActorRef parent, OresNativeActorRef child) {
+    return bind_scalar_join(s, parent, child, 0);
+}
+
+int ores_native_actor_scheduler_bind_closed_scalar_join(OresNativeActorScheduler* s,
+        OresNativeActorRef parent, OresNativeActorRef child, uint32_t channel) {
+    return channel != UINT32_MAX && bind_scalar_join(s, parent, child, channel + 1);
 }
 
 static int owns_scalar_join_locked(OresNativeActorScheduler* s) {
     const SchedulerScalarJoin* join = &s->scalar_join;
     return !s->retired && !join->observed && matching(s, join->parent)
         && join->parent.actor_slot == executing_actor.actor_slot
-        && !s->actors[executing_actor.actor_slot].retired;
+        && lane_accepts_work(&s->actors[executing_actor.actor_slot]);
 }
 
 OresNativeScalarJoinEntry ores_native_actor_scheduler_try_scalar_join(
@@ -2148,25 +2185,42 @@ OresNativeScalarJoinEntry ores_native_actor_scheduler_try_scalar_join(
     return result;
 }
 
-int ores_native_actor_scheduler_arm_scalar_join(OresNativeActorScheduler* s,
+OresNativeJoinArmResult ores_native_actor_scheduler_arm_scalar_join_checked(OresNativeActorScheduler* s,
         OresNativeWakeTicket ticket) {
     if (!ores_native_actor_scheduler_is_current_actor(s, ticket.producer)
         || ticket.producer.scheduler_domain != ticket.target.scheduler_domain
         || ticket.producer.actor_slot != ticket.target.actor_slot
-        || ticket.producer.generation != ticket.target.generation) return 0;
+        || ticket.producer.generation != ticket.target.generation) return ORES_NATIVE_JOIN_ARM_DENIED;
     lock(s);
     SchedulerScalarJoin* join = &s->scalar_join;
     WakeCredit* wake = matching_wake_locked(s, ticket);
-    const int ok = wake && wake->state == WAKE_RESERVED && owns_scalar_join_locked(s);
-    if (ok) {
+    OresNativeJoinArmResult result = ORES_NATIVE_JOIN_ARM_DENIED;
+    if (wake && wake->state == WAKE_RESERVED && owns_scalar_join_locked(s)) {
+        const ActorLane* child = &s->actors[join->child.actor_slot];
+        if (join->closed_channel1 && matching(s, join->child)) {
+            for (size_t i = 0; i < ORES_NATIVE_WAKE_CREDITS_PER_ACTOR; ++i) {
+                const WakeCredit* dependency = &child->wakes[i];
+                if (dependency->state == WAKE_TRANSFERRED && dependency->channel_queue
+                        && dependency->closed_join_dependency) {
+                    unlock(s);
+                    return ORES_NATIVE_JOIN_ARM_DEADLOCK;
+                }
+            }
+        }
         join->observed = 1;
         join->waiter = wake;
         wake->state = WAKE_TRANSFERRED;
         wake->reason = ORES_NATIVE_REASON_TASK_JOIN;
-        publish_scalar_join_locked(s, &s->actors[join->child.actor_slot]);
+        publish_scalar_join_locked(s, child);
+        result = ORES_NATIVE_JOIN_ARMED;
     }
     unlock(s);
-    return ok;
+    return result;
+}
+
+int ores_native_actor_scheduler_arm_scalar_join(OresNativeActorScheduler* s,
+        OresNativeWakeTicket ticket) {
+    return ores_native_actor_scheduler_arm_scalar_join_checked(s, ticket) == ORES_NATIVE_JOIN_ARMED;
 }
 
 int ores_native_actor_scheduler_current_scalar_join(OresNativeActorScheduler* s,
@@ -2176,7 +2230,7 @@ int ores_native_actor_scheduler_current_scalar_join(OresNativeActorScheduler* s,
     SchedulerScalarJoin* join = &s->scalar_join;
     WakeCredit* wake = matching_wake_locked(s, ticket);
     const int ok = wake && wake->reason == ORES_NATIVE_REASON_TASK_JOIN
-        && !s->retired && !s->actors[ticket.producer.actor_slot].retired
+        && !s->retired && lane_accepts_work(&s->actors[ticket.producer.actor_slot])
         && join->returned && !join->delivered;
     if (ok) {
         join->delivered = 1;
@@ -2264,7 +2318,7 @@ static CriticalAdmission* request_critical_locked(
     SchedulerCritical* gate = s->critical;
     const size_t actor = (size_t)executing_actor.actor_slot;
     ActorLane* lane = &s->actors[actor];
-    if (!gate || s->retired || lane->retired || lane->critical_slot1) return NULL;
+    if (!gate || s->retired || lane->retired || lane->panic_fenced || lane->critical_slot1) return NULL;
     CriticalAdmission* a = find_critical_locked(gate, 0);
     if (!a) return NULL;
     ores_std_sync_result request = ores_std_request(&gate->gate, ORES_STD_WRITE);
@@ -2281,7 +2335,7 @@ OresNativeCriticalEntry ores_native_actor_scheduler_try_enter_critical(OresNativ
     lock(s);
     OresNativeCriticalEntry result = ORES_NATIVE_CRITICAL_DENIED;
     ActorLane* lane = &s->actors[executing_actor.actor_slot];
-    if (s->critical && !s->retired && !lane->retired && !lane->critical_slot1) {
+    if (s->critical && !s->retired && !lane->retired && !lane->panic_fenced && !lane->critical_slot1) {
         ores_std_sync_gate* gate = &s->critical->gate;
         if (ores_std_has_any_active(gate) || ores_std_first_waiter(gate)) {
             result = ORES_NATIVE_CRITICAL_PENDING;
@@ -2467,7 +2521,7 @@ static int arm_channel(OresNativeActorScheduler* s, uint32_t id,
     lock(s);
     WakeCredit* w = id < s->channel_count ? matching_wake_locked(s, ticket) : NULL;
     int ok = w && w->state == WAKE_RESERVED && !s->retired
-        && !s->actors[ticket.producer.actor_slot].retired;
+        && lane_accepts_work(&s->actors[ticket.producer.actor_slot]);
     if (ok) {
         w->state = WAKE_TRANSFERRED;
         w->reason = ORES_NATIVE_REASON_CHANNEL_WAIT;
@@ -2499,11 +2553,19 @@ OresNativeChannelWakeResult ores_native_actor_scheduler_channel_transfer_i64(
         return ORES_NATIVE_CHANNEL_NONE;
     lock(s);
     OresNativeChannelWakeResult result = ORES_NATIVE_CHANNEL_NONE;
-    if (id < s->channel_count && !s->retired && !s->actors[actor.actor_slot].retired) {
+    if (id < s->channel_count && !s->retired && lane_accepts_work(&s->actors[actor.actor_slot])) {
         SchedulerChannel* channel = &s->channels[id];
         result = write ? channel_write_locked(s, channel, NULL, input)
                        : channel_read_locked(s, channel, NULL, output);
         if (result == ORES_NATIVE_CHANNEL_NONE) {
+            const SchedulerScalarJoin* join = &s->scalar_join;
+            const int child_depends_on_parent = join->closed_channel1 == id + 1
+                && join->child.actor_slot == actor.actor_slot
+                && join->child.generation == actor.generation;
+            if (child_depends_on_parent && join->waiter) {
+                unlock(s);
+                return ORES_NATIVE_CHANNEL_DEADLOCK;
+            }
             /* No counterpart can race between this miss and registration. */
             WakeCredit* wake = reserve_wake_locked(s, actor, actor, continuation.slot,
                 continuation.generation, continuation.code_generation, continuation.descriptor_generation);
@@ -2512,6 +2574,7 @@ OresNativeChannelWakeResult ores_native_actor_scheduler_channel_transfer_i64(
                     wake->state = WAKE_TRANSFERRED;
                     wake->reason = ORES_NATIVE_REASON_CHANNEL_WAIT;
                     wake->channel_value = input;
+                    wake->closed_join_dependency = child_depends_on_parent;
                     result = ORES_NATIVE_CHANNEL_PARKED;
                 } else {
                     release_wake_locked(s, (size_t)actor.actor_slot, wake);
@@ -2713,7 +2776,7 @@ static WakeCredit* armable_timer_locked(OresNativeActorScheduler* s,
     WakeCredit* w = s->timer_wheel ? matching_wake_locked(s, ticket) : NULL;
     return w && w->state == WAKE_TRANSFERRED && !w->timer && !w->critical_slot1 && !s->retired
         && w != s->scalar_join.waiter
-        && !s->actors[ticket.producer.actor_slot].retired ? w : NULL;
+        && lane_accepts_work(&s->actors[ticket.producer.actor_slot]) ? w : NULL;
 }
 int ores_native_actor_scheduler_arm_wake_timer(
         OresNativeActorScheduler* s, OresNativeWakeTicket ticket, uint64_t delay_ns) {
@@ -2865,10 +2928,14 @@ static int io_register(OresNativeActorScheduler* s, int fd, uint32_t events, uin
 #elif defined(ORES_SCHED_IO_KQUEUE)
     struct kevent ev[2];
     int n = 0;
-    if (events & ORES_NATIVE_IO_READABLE)
-        EV_SET(&ev[n++], (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, (void*)(uintptr_t)token);
-    if (events & ORES_NATIVE_IO_WRITABLE)
-        EV_SET(&ev[n++], (uintptr_t)fd, EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0, (void*)(uintptr_t)token);
+    if (events & ORES_NATIVE_IO_READABLE) {
+        EV_SET(&ev[n], (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ONESHOT, 0, 0, (void*)(uintptr_t)token);
+        ++n;
+    }
+    if (events & ORES_NATIVE_IO_WRITABLE) {
+        EV_SET(&ev[n], (uintptr_t)fd, EVFILT_WRITE, EV_ADD | EV_ONESHOT, 0, 0, (void*)(uintptr_t)token);
+        ++n;
+    }
     return kevent(s->io_poll_fd, ev, n, NULL, 0, NULL) == 0;
 #else
     (void)s; (void)fd; (void)events; (void)token;
@@ -3073,8 +3140,8 @@ int ores_native_actor_scheduler_configure_io(
 #endif
 }
 
-int ores_native_actor_scheduler_arm_wake_io(
-        OresNativeActorScheduler* s, OresNativeWakeTicket ticket, int fd, uint32_t events) {
+static int arm_io_request(OresNativeActorScheduler* s, OresNativeWakeTicket ticket,
+        int fd, uint32_t events, int timed, uint64_t delay_ns) {
     if (!s || fd < 0 || !(events & (ORES_NATIVE_IO_READABLE | ORES_NATIVE_IO_WRITABLE))
             || (events & ~(uint32_t)(ORES_NATIVE_IO_READABLE | ORES_NATIVE_IO_WRITABLE)))
         return 0;
@@ -3082,7 +3149,13 @@ int ores_native_actor_scheduler_arm_wake_io(
     WakeCredit* w = s->io_enabled ? matching_wake_locked(s, ticket) : NULL;
     int ok = w && w->state == WAKE_TRANSFERRED && !w->io_watch && !w->channel_queue
         && !w->critical_slot1 && w != s->scalar_join.waiter && !s->retired
-        && !s->actors[ticket.producer.actor_slot].retired && s->io_free >= 0;
+        && lane_accepts_work(&s->actors[ticket.producer.actor_slot]) && s->io_free >= 0;
+    uint64_t deadline = 0;
+    if (ok && timed) {
+        const uint64_t now = timer_now_locked(s);
+        ok = armable_timer_locked(s, ticket) == w && delay_ns < UINT64_MAX - now;
+        if (ok) deadline = now + delay_ns;
+    }
     /* One watch per descriptor: kqueue would silently merge a second filter
      * registration, so reject duplicates on every platform. */
     for (uint32_t i = 0; ok && i < s->io_capacity; ++i)
@@ -3096,6 +3169,13 @@ int ores_native_actor_scheduler_arm_wake_io(
             s->io_owner_slot[i] = (uint32_t)ticket.producer.actor_slot;
             s->io_owner_credit[i] = (uint32_t)ticket.slot;
             ++s->io_armed;
+            /* A keeper may already have dequeued readiness. Roll back
+             * through normal release to invalidate its generation token. */
+            if (timed && !arm_timer_at_locked(s, ticket, w, deadline)) {
+                io_release_watch_locked(s, i + 1);
+                unlock(s);
+                return 0;
+            }
             w->io_watch = i + 1;
             w->io_revents = 0;
             w->reason = ORES_NATIVE_REASON_IO_WAIT;
@@ -3106,11 +3186,27 @@ int ores_native_actor_scheduler_arm_wake_io(
             if (!s->timer_keeper_waiting && s->spinners == 0 && s->idle_waiters > 0
                     && pthread_cond_signal(&s->ready) != 0) abort();
         } else {
+#if defined(ORES_SCHED_IO_KQUEUE)
+            /* A failed changelist can still have installed one filter. */
+            io_deregister(s, fd, events);
+            if (++s->io_generation[i] == 0) s->io_generation[i] = 1;
+#endif
             ok = 0;
         }
     }
     unlock(s);
     return ok;
+}
+
+int ores_native_actor_scheduler_arm_wake_io(
+        OresNativeActorScheduler* s, OresNativeWakeTicket ticket, int fd, uint32_t events) {
+    return arm_io_request(s, ticket, fd, events, 0, 0);
+}
+
+int ores_native_actor_scheduler_arm_wake_io_timeout(
+        OresNativeActorScheduler* s, OresNativeWakeTicket ticket, int fd, uint32_t events,
+        uint64_t delay_ns) {
+    return arm_io_request(s, ticket, fd, events, 1, delay_ns);
 }
 
 int ores_native_actor_scheduler_cancel_wake_io(
@@ -3171,7 +3267,7 @@ int ores_native_actor_scheduler_observe_turn_suspend(
         && w->release_source == source
         && (source != ORES_NATIVE_RELEASE_SOURCE_DATA
             || (executing_data_mail_sequence && w->originating_data_mail == executing_data_mail_sequence))
-        && !s->retired && !s->actors[ticket.producer.actor_slot].retired
+        && !s->retired && lane_accepts_work(&s->actors[ticket.producer.actor_slot])
         && ores_execution_owns_running(&s->actors[ticket.producer.actor_slot].authority, executing_claim);
     if (ok) {
         executing_suspend_ticket = ticket;
@@ -3338,6 +3434,70 @@ int ores_native_actor_scheduler_bind_supervisor(
     unlock(s);
     return ok;
 }
+/* Called under the same lock as admission and dispatch. The active
+ * turn has already left the ring and owns its own settlement. */
+static void abandon_queued_data_locked(
+        OresNativeActorScheduler* s, OresNativeActorRef actor) {
+    ActorLane* lane = &s->actors[actor.actor_slot];
+    if (lane->queued) {
+        const size_t abandoned = lane->queued;
+        if (s->reserved_executions < abandoned || s->outstanding < abandoned)
+            abort();
+        if (lane->abandoned_user_messages > UINT64_MAX - abandoned)
+            abort();
+
+        /*
+         * A lane remains counted as runnable while an active turn or CONTROL
+         * envelope exists. Only an idle DATA-only lane disappears from the
+         * runnable-lane set when its queued user mail is sealed away.
+         */
+        if (!lane->active && !lane->has_control && !lane->wake_ready
+                && !lane->task_queued && !lane->cooperate_handle
+                && !lane->cleanup_ready && lane->failure_head == RQ_NIL) {
+            if (!s->runnable_lanes) abort();
+            --s->runnable_lanes;
+        }
+
+        lane->head = lane->tail;
+        lane->queued = 0;
+        lane->abandoned_user_messages += (uint64_t)abandoned;
+        s->reserved_executions -= abandoned;
+        s->outstanding -= abandoned;
+        rq_sync_locked(s, (size_t)actor.actor_slot); /* leaves the DATA queue */
+        RQ_VALIDATE(s);
+    }
+}
+
+static void activate_retained_cleanup_locked(OresNativeActorScheduler*, size_t);
+static void fence_panic_locked(OresNativeActorScheduler* s, OresNativeActorRef actor) {
+    if (s->actors[actor.actor_slot].panic_fenced) return;
+    s->actors[actor.actor_slot].panic_fenced = 1;
+    abandon_queued_data_locked(s, actor);
+    const size_t i = (size_t)actor.actor_slot;
+    drop_lane_waits_locked(s, i);
+    activate_retained_cleanup_locked(s, i);
+    /* An orphaned frame cannot be certified as unwound. Report
+     * quarantine instead of blocking drain on a suppressed wake. */
+    if (s->actors[i].retained_live && !s->cleanup_callback) {
+        s->actors[i].cleanup_failed = 1;
+        pthread_cond_broadcast(&s->drained);
+    }
+    if (!s->outstanding) pthread_cond_broadcast(&s->drained);
+}
+
+/* Only a physical source turn can close itself here. STOP may already
+ * own retirement, but the active claim still pins this incarnation. */
+int ores_native_actor_scheduler_fence_current_panic(
+        OresNativeActorScheduler* s, OresNativeActorRef actor) {
+    if ((executing_kind != TURN_DATA && executing_kind != TURN_WAKE && !executing_guest_task)
+            || !ores_native_actor_scheduler_is_current_actor(s, actor)) return 0;
+    lock(s);
+    const int ok = matching(s, actor) && s->actors[actor.actor_slot].active;
+    if (ok) fence_panic_locked(s, actor);
+    unlock(s);
+    return ok;
+}
+
 int ores_native_actor_scheduler_publish_failure(
     OresNativeActorScheduler* s, OresNativeActorRef parent,
     OresNativeActorTerminalFailure failure) {
@@ -3348,12 +3508,17 @@ int ores_native_actor_scheduler_publish_failure(
         && parent.actor_slot != failure.child.actor_slot
         && failure.kind >= ORES_NATIVE_CONTROL_PANIC
         && failure.kind <= ORES_NATIVE_CONTROL_STOPPED
-        && !s->actors[parent.actor_slot].retired
         && s->actors[failure.child.actor_slot].supervisor_bound
         && s->actors[failure.child.actor_slot].supervisor.scheduler_domain == parent.scheduler_domain
         && s->actors[failure.child.actor_slot].supervisor.actor_slot == parent.actor_slot
         && s->actors[failure.child.actor_slot].supervisor.generation == parent.generation
-        && s->actors[failure.child.actor_slot].failure_state == 0
+        && s->actors[failure.child.actor_slot].failure_state == 0;
+    /* An authenticated panic closes DATA before attempting CONTROL. A
+     * retired supervisor or resource denial cannot reopen the child. */
+    if (ok && failure.kind == ORES_NATIVE_CONTROL_PANIC) {
+        fence_panic_locked(s, failure.child);
+    }
+    ok = ok && !s->actors[parent.actor_slot].retired
         && accepted_capacity_available(s)
         && execution_slot_available_locked(s);
     if (ok) {
@@ -3418,33 +3583,7 @@ static int stop_locked(
     lane->requested_terminal_kind = ORES_NATIVE_TERMINATION_STOPPED;
     lane->retired = 1;
 
-    if (abandon_queued_data && lane->queued) {
-        const size_t abandoned = lane->queued;
-        if (s->reserved_executions < abandoned || s->outstanding < abandoned)
-            abort();
-        if (lane->abandoned_user_messages > UINT64_MAX - abandoned)
-            abort();
-
-        /*
-         * A lane remains counted as runnable while an active turn or CONTROL
-         * envelope exists. Only an idle DATA-only lane disappears from the
-         * runnable-lane set when its queued user mail is sealed away.
-         */
-        if (!lane->active && !lane->has_control && !lane->wake_ready
-                && !lane->task_queued && !lane->cooperate_handle
-                && !lane->cleanup_ready && lane->failure_head == RQ_NIL) {
-            if (!s->runnable_lanes) abort();
-            --s->runnable_lanes;
-        }
-
-        lane->head = lane->tail;
-        lane->queued = 0;
-        lane->abandoned_user_messages += (uint64_t)abandoned;
-        s->reserved_executions -= abandoned;
-        s->outstanding -= abandoned;
-        rq_sync_locked(s, (size_t)actor.actor_slot); /* leaves the DATA queue */
-        RQ_VALIDATE(s);
-    }
+    if (abandon_queued_data) abandon_queued_data_locked(s, actor);
 
     if (!ores_execution_stop(&lane->authority, lane->generation)) abort();
     activate_retained_cleanup_locked(s, (size_t)actor.actor_slot);
@@ -3484,7 +3623,7 @@ int ores_native_actor_scheduler_complete_scalar_child(OresNativeActorScheduler* 
     SchedulerScalarJoin* join = &s->scalar_join;
     const int ok = !s->retired && !join->returned && matching(s, join->child)
         && join->child.actor_slot == executing_actor.actor_slot
-        && !s->actors[executing_actor.actor_slot].retired;
+        && lane_accepts_work(&s->actors[executing_actor.actor_slot]);
     if (ok) {
         join->returned = 1;
         join->value = value;
@@ -3499,7 +3638,7 @@ int ores_native_actor_scheduler_retain_resource(
     if (!s) return 0;
     lock(s);
     int ok = matching(s, actor) && !s->retired
-        && !s->actors[actor.actor_slot].retired
+        && lane_accepts_work(&s->actors[actor.actor_slot])
         && s->actors[actor.actor_slot].resource_loans != UINT64_MAX
         && s->resource_loans != UINT64_MAX;
     if (ok) {
@@ -3529,7 +3668,7 @@ int ores_native_actor_scheduler_poll_ready(OresNativeActorScheduler* s,
                                            OresNativeActorRef actor) {
     if (!s) return 0;
     lock(s);
-    int ready = matching(s, actor) && !s->retired && !s->actors[actor.actor_slot].retired;
+    int ready = matching(s, actor) && !s->retired && lane_accepts_work(&s->actors[actor.actor_slot]);
     unlock(s);
     return ready;
 }
@@ -3554,7 +3693,7 @@ int ores_native_actor_scheduler_terminal_state(
     return available;
 }
 static int is_caller_driver_locked(const OresNativeActorScheduler* s) {
-    return s->caller_state != CARRIER_THREADS && pthread_equal(s->caller_thread, pthread_self());
+    return s->caller_state != CARRIER_THREADS && ores_native_caller_identity_matches(s->caller_identity);
 }
 
 int ores_native_actor_scheduler_wait_done(OresNativeActorScheduler* s,
@@ -3623,7 +3762,7 @@ int ores_native_actor_scheduler_reclaim_supervised_leaf_v1(
         a->has_control = a->control_is_failure = 0;
         a->control_payload = 0;
         a->supervisor = (OresNativeActorRef){0};
-        a->supervisor_bound = a->failure_state = 0;
+        a->supervisor_bound = a->failure_state = a->panic_fenced = 0;
         a->failure = (OresNativeActorTerminalFailure){0};
         a->accepted_user_messages = a->processed_user_messages = a->abandoned_user_messages = 0;
         a->requested_terminal_kind = 0;
@@ -3678,7 +3817,7 @@ int ores_native_actor_scheduler_commit_if_both_live_v1(
     if (live) {
         ActorLane* from = &s->actors[sender.actor_slot];
         ActorLane* to = &s->actors[recipient.actor_slot];
-        live = !from->retired && !to->retired;
+        live = !from->retired && !to->retired && !from->panic_fenced && !to->panic_fenced;
         if (live) {
             const OresExecutionPhase from_phase =
                 ores_execution_phase(&from->authority);
@@ -3764,7 +3903,7 @@ int ores_native_actor_scheduler_retain_current_data(
     ActorLane* lane = &s->actors[actor.actor_slot];
     int ok = lane->active && lane->carrier_owner_valid
         && pthread_equal(lane->carrier_owner, pthread_self())
-        && matching(s, actor) && !s->retired && !lane->retired
+        && matching(s, actor) && !s->retired && !lane->retired && !lane->panic_fenced
         && lane->retained_live == 0
         && (!s->cleanup_callback
             || (execution_slot_available_locked(s)

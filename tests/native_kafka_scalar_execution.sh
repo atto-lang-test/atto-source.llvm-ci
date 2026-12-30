@@ -42,7 +42,7 @@ for opt in O0 O2; do
     "$native/NativeOresVM.c" "$native/NativeActorFuture.c" \
     "$native/SourceActorBootstrap.c" "$native/NativeExecutionContextStore.c" \
     "$native/NativeContinuationStore.c" "$native/NativeAwaitTraceBridge.c" \
-    "$native/NativeLogicalTrace.c" \
+    "$native/NativeLogicalTrace.c" "$native/NativeActorLogicalFramesV1.c" \
     -std=c11 -pthread -I "$root/src/main/cpp" \
     -DORESLANG_SOURCE_ACTOR_TESTING -o "$tmp/kafka-actor-$opt"
   set +e
