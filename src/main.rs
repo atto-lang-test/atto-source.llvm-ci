@@ -5,6 +5,11 @@ use std::io::{Read as IoRead, Write as IoWrite};
 use std::process::{Command, Stdio};
 
 mod target_native;
+mod nominal_llvm_ir;
+use atto_nominal_source as nominal_frontend;
+mod nominal_native;
+#[path = "nominal_http_descriptor.rs"]
+mod http_actor_native;
 mod portable_diagnostics_v1;
 mod launcher_check;
 mod closed_module;
@@ -1364,6 +1369,27 @@ fn cli() -> Result<(), String> {
             return stage.publish();
         }
         return Err("E_QUALIFIED_PROVIDER: expected package version namespace symbol source.atto -o output.ll".into());
+    }
+
+    // Native nominal source graph, with explicit independently lowered LLVM IR.
+    // The trusted runtime links this IR as an ordinary AOT object.
+    if args.first().is_some_and(|a| a == "--emit-nominal-llvm-v1" || a == "--check-nominal-source-v1") {
+        match args.as_slice() {
+            [mode, src] if mode == "--check-nominal-source-v1" => {
+                nominal_frontend::parse_file(std::path::Path::new(src))?;
+                return Ok(());
+            }
+            [mode, src, flag, out] if mode == "--emit-nominal-llvm-v1" && flag == "-o" => {
+                let program = nominal_frontend::parse_file(std::path::Path::new(src))?;
+                let ir = nominal_native::emit(&program)?;
+                let (stage, mut file) = OutputStage::create(std::path::Path::new(src), std::path::Path::new(out))?;
+                file.write_all(ir.as_bytes()).map_err(|e| format!("E_OUTPUT: {e}"))?;
+                file.flush().map_err(|e| format!("E_OUTPUT: {e}"))?;
+                drop(file);
+                return stage.publish();
+            }
+            _ => return Err("E_ARGS: --emit-nominal-llvm-v1 source.atto -o output.ll or --check-nominal-source-v1 source.atto".into()),
+        }
     }
 
     // Isolated library ABI: explicit IR only, never an executable main.

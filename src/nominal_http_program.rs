@@ -1,0 +1,1974 @@
+//! Native source-supervisor and stateless HTTP continuation entries. The
+//! shared transport runtime alone owns socket readiness and wake admission.
+//! Root and actor continuation PCs represent compiled guest control flow.
+use super::*;
+use crate::nominal_frontend::{ActorSignature, HttpOp};
+
+const ROOT_FAILED: i64 = 0;
+const ROOT_SUSPENDED: i64 = 1;
+const ROOT_COMPLETED: i64 = 2;
+const AWAIT_READY: i64 = 1;
+const AWAIT_PARKED: i64 = 2;
+const AWAIT_THROW: i64 = 3;
+const LOCAL_ALIGNMENT: i64 = 8;
+const MAX_RESUME_POINTS: usize = 256;
+
+struct ResumeTable {
+    blocks: Vec<(i64, Block)>,
+}
+impl ResumeTable {
+    fn new() -> Self {
+        Self { blocks: Vec::new() }
+    }
+    fn add(&mut self, builder: &mut FunctionBuilder<'_>) -> Result<(i64, Block), String> {
+        if self.blocks.len() == MAX_RESUME_POINTS {
+            return Err("E_HTTP_RESUME_POINT_LIMIT".into());
+        }
+        let pc = self.blocks.len() as i64 + 1;
+        let block = builder.create_block();
+        self.blocks.push((pc, block));
+        Ok((pc, block))
+    }
+    fn dispatch(
+        self,
+        builder: &mut FunctionBuilder<'_>,
+        dispatch: Block,
+        initial: Block,
+        pc: Value,
+        fail: Block,
+    ) {
+        builder.switch_to_block(dispatch);
+        builder.seal_block(dispatch);
+        let mut options = Vec::with_capacity(self.blocks.len() + 1);
+        options.push((0, initial));
+        options.extend(self.blocks);
+        for (value, block) in options {
+            let next = builder.create_block();
+            let selected = builder.ins().icmp_imm_s(IntCC::Equal, pc, value);
+            builder.ins().brif(selected, block, &[], next, &[]);
+            builder.seal_block(block);
+            builder.switch_to_block(next);
+            builder.seal_block(next);
+        }
+        builder.ins().jump(fail, &[]);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RootLayout {
+    bytes: i64,
+    wait: i32,
+    scratch: i32,
+    initialized: i32,
+    array_offset: Option<i32>,
+}
+impl RootLayout {
+    fn for_function(function: &Function, arrays: bool) -> Result<Self, String> {
+        let locals = i32::try_from(function.locals * 8).map_err(|e| e.to_string())?;
+        let array_offset = locals + 24;
+        Ok(Self {
+            bytes: i64::from(array_offset + if arrays { ARRAY_CONTEXT_BYTES } else { 0 }),
+            wait: locals,
+            scratch: locals + 8,
+            initialized: locals + 16,
+            array_offset: arrays.then_some(array_offset),
+        })
+    }
+}
+
+struct RootLower<'a, 'b> {
+    lower: Lower<'a, 'b>,
+    context: Value,
+    storage: Value,
+    layout: RootLayout,
+    resumes: ResumeTable,
+}
+impl RootLower<'_, '_> {
+    fn return_status(&mut self, status: i64) {
+        let status = constant(self.lower.builder, status);
+        self.lower.builder.ins().return_(&[status]);
+    }
+    fn put_wait(&mut self, value: Value) {
+        self.lower
+            .builder
+            .ins()
+            .store(MemFlagsData::new(), value, self.storage, self.layout.wait);
+    }
+    fn get_wait(&mut self) -> Value {
+        self.lower
+            .builder
+            .ins()
+            .load(I64, MemFlagsData::new(), self.storage, self.layout.wait)
+    }
+    fn begin_scratch(&mut self) -> Result<(), String> {
+        let scratch = self.lower.builder.ins().load(
+            I64,
+            MemFlagsData::new(),
+            self.storage,
+            self.layout.scratch,
+        );
+        zero_guard(self.lower.builder, scratch, self.lower.fail);
+        let runtime = self
+            .lower
+            .imports
+            .http
+            .as_ref()
+            .ok_or("E_HTTP_ROOT_RUNTIME")?;
+        let status = call(self.lower.builder, runtime.request_begin, &[self.context]);
+        self.lower.http_status(status);
+        let active = constant(self.lower.builder, 1);
+        self.lower.builder.ins().store(
+            MemFlagsData::new(),
+            active,
+            self.storage,
+            self.layout.scratch,
+        );
+        if let Some(context) = self.lower.array_context {
+            let count =
+                self.lower
+                    .builder
+                    .ins()
+                    .load(I64, MemFlagsData::new(), context, ARRAY_COUNT);
+            let opened =
+                self.lower
+                    .builder
+                    .ins()
+                    .load(I64, MemFlagsData::new(), context, REGION_COUNT);
+            self.lower
+                .builder
+                .ins()
+                .store(MemFlagsData::new(), count, context, ARRAY_MARK_COUNT);
+            self.lower.builder.ins().store(
+                MemFlagsData::new(),
+                opened,
+                context,
+                ARRAY_MARK_REGIONS,
+            );
+            let previous =
+                self.lower
+                    .builder
+                    .ins()
+                    .load(I64, MemFlagsData::new(), context, ARRAY_GENERATION);
+            let admitted = self.lower.builder.ins().icmp_imm_s(
+                IntCC::UnsignedLessThan,
+                previous,
+                i64::from(i32::MAX),
+            );
+            guard(self.lower.builder, admitted, self.lower.fail);
+            let generation = self.lower.builder.ins().iadd_imm_s(previous, 1);
+            self.lower.builder.ins().store(
+                MemFlagsData::new(),
+                generation,
+                context,
+                ARRAY_GENERATION,
+            );
+            self.lower.builder.ins().store(
+                MemFlagsData::new(),
+                active,
+                context,
+                ARRAY_SCRATCH_ACTIVE,
+            );
+        }
+        Ok(())
+    }
+    fn end_scratch(&mut self) -> Result<(), String> {
+        let active = self.lower.builder.ins().load(
+            I64,
+            MemFlagsData::new(),
+            self.storage,
+            self.layout.scratch,
+        );
+        let retire = self.lower.builder.create_block();
+        let done = self.lower.builder.create_block();
+        self.lower
+            .builder
+            .ins()
+            .brif(active, retire, &[], done, &[]);
+        self.lower.builder.switch_to_block(retire);
+        self.lower.builder.seal_block(retire);
+        if let (Some(context), Some(arrays)) =
+            (self.lower.array_context, &self.lower.imports.arrays)
+        {
+            let count =
+                self.lower
+                    .builder
+                    .ins()
+                    .load(I64, MemFlagsData::new(), context, ARRAY_MARK_COUNT);
+            let opened = self.lower.builder.ins().load(
+                I64,
+                MemFlagsData::new(),
+                context,
+                ARRAY_MARK_REGIONS,
+            );
+            retire_arrays_to(self.lower.builder, arrays, context, count, opened);
+            let zero = constant(self.lower.builder, 0);
+            self.lower.builder.ins().store(
+                MemFlagsData::new(),
+                zero,
+                context,
+                ARRAY_SCRATCH_ACTIVE,
+            );
+        }
+        let runtime = self
+            .lower
+            .imports
+            .http
+            .as_ref()
+            .ok_or("E_HTTP_ROOT_RUNTIME")?;
+        let status = call(self.lower.builder, runtime.request_end, &[self.context]);
+        self.lower.http_status(status);
+        let zero = constant(self.lower.builder, 0);
+        self.lower.builder.ins().store(
+            MemFlagsData::new(),
+            zero,
+            self.storage,
+            self.layout.scratch,
+        );
+        self.lower.builder.ins().jump(done, &[]);
+        self.lower.builder.switch_to_block(done);
+        self.lower.builder.seal_block(done);
+        Ok(())
+    }
+    fn await_stage(&mut self, status: Value, resume: Block) {
+        let ready = self
+            .lower
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, status, AWAIT_READY);
+        let not_ready = self.lower.builder.create_block();
+        self.lower
+            .builder
+            .ins()
+            .brif(ready, resume, &[], not_ready, &[]);
+        self.lower.builder.switch_to_block(not_ready);
+        self.lower.builder.seal_block(not_ready);
+        let parked = self
+            .lower
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, status, AWAIT_PARKED);
+        let park = self.lower.builder.create_block();
+        let rejected = self.lower.builder.create_block();
+        self.lower
+            .builder
+            .ins()
+            .brif(parked, park, &[], rejected, &[]);
+        self.lower.builder.switch_to_block(park);
+        self.lower.builder.seal_block(park);
+        self.return_status(ROOT_SUSPENDED);
+        self.lower.builder.switch_to_block(rejected);
+        self.lower.builder.seal_block(rejected);
+        let thrown = self
+            .lower
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, status, AWAIT_THROW);
+        self.lower
+            .builder
+            .ins()
+            .brif(thrown, self.lower.exception, &[], self.lower.fail, &[]);
+        // This block also has a direct runtime-dispatch predecessor. It is
+        // sealed only when the complete PC table has been emitted.
+        self.lower.builder.switch_to_block(resume);
+    }
+    fn await_value(&mut self, ty: Ty, expression: &Guest) -> Result<Value, String> {
+        let (pc, resume) = self.resumes.add(self.lower.builder)?;
+        if let Guest::Http(HttpOp::Accept, args) = expression {
+            let [server] = args.as_slice() else {
+                return Err("E_HTTP_ACCEPT_ARITY".into());
+            };
+            self.end_scratch()?;
+            let server = self.lower.expression(server)?;
+            self.put_wait(server);
+            let pc = constant(self.lower.builder, pc);
+            let function = self
+                .lower
+                .imports
+                .http
+                .as_ref()
+                .ok_or("E_HTTP_ROOT_RUNTIME")?
+                .accept;
+            let status = call(self.lower.builder, function, &[server, pc]);
+            self.await_stage(status, resume);
+            self.begin_scratch()?;
+            let server = self.get_wait();
+            let function = self
+                .lower
+                .imports
+                .http
+                .as_ref()
+                .ok_or("E_HTTP_ROOT_RUNTIME")?
+                .accept_result;
+            return Ok(self.lower.http_out(function, vec![server]));
+        }
+        if let Guest::Http(HttpOp::Shutdown, args) = expression {
+            let [server, timeout] = args.as_slice() else {
+                return Err("E_HTTP_SHUTDOWN_ARITY".into());
+            };
+            self.end_scratch()?;
+            let server = self.lower.expression(server)?;
+            let timeout = self.lower.expression(timeout)?;
+            self.put_wait(server);
+            let pc = constant(self.lower.builder, pc);
+            let function = self
+                .lower
+                .imports
+                .http
+                .as_ref()
+                .ok_or("E_HTTP_ROOT_RUNTIME")?
+                .shutdown;
+            let status = call(self.lower.builder, function, &[server, timeout, pc]);
+            self.await_stage(status, resume);
+            let server = self.get_wait();
+            let function = self
+                .lower
+                .imports
+                .http
+                .as_ref()
+                .ok_or("E_HTTP_ROOT_RUNTIME")?
+                .shutdown_result;
+            let status = call(self.lower.builder, function, &[server]);
+            self.lower.http_status(status);
+            return Ok(constant(self.lower.builder, 0));
+        }
+        let future = self.lower.expression(expression)?;
+        self.put_wait(future);
+        let pc = constant(self.lower.builder, pc);
+        let function = self
+            .lower
+            .imports
+            .http
+            .as_ref()
+            .ok_or("E_HTTP_ROOT_RUNTIME")?
+            .await_future;
+        let status = call(self.lower.builder, function, &[future, pc]);
+        self.await_stage(status, resume);
+        let future = self.get_wait();
+        let runtime = self
+            .lower
+            .imports
+            .http
+            .as_ref()
+            .ok_or("E_HTTP_ROOT_RUNTIME")?;
+        match ty {
+            Ty::Void => {
+                let status = call(self.lower.builder, runtime.take_void, &[future]);
+                self.lower.http_status(status);
+                Ok(constant(self.lower.builder, 0))
+            }
+            Ty::Text => {
+                let function = runtime.take_string;
+                Ok(self.lower.http_out(function, vec![future]))
+            }
+            _ => Err(format!("E_HTTP_ROOT_AWAIT_TYPE {ty:?}")),
+        }
+    }
+    fn println_value(&mut self, ty: Ty, stderr: bool, value: Value) -> Result<(), String> {
+        let stdout = self
+            .lower
+            .imports
+            .stdout
+            .as_ref()
+            .ok_or("E_HTTP_ROOT_STDOUT")?;
+        let text = match ty {
+            Ty::Text => value,
+            Ty::Int => call(self.lower.builder, stdout.from_int, &[value]),
+            Ty::Bool => call(self.lower.builder, stdout.from_bool, &[value]),
+            _ => return Err("E_HTTP_ROOT_STDOUT_TYPE".into()),
+        };
+        one_guard(self.lower.builder, text, self.lower.fail);
+        let (pc, resume) = self.resumes.add(self.lower.builder)?;
+        let pc = constant(self.lower.builder, pc);
+        let runtime = self
+            .lower
+            .imports
+            .http
+            .as_ref()
+            .ok_or("E_HTTP_ROOT_RUNTIME")?;
+        let function = if stderr { runtime.log } else { runtime.println };
+        let status = call(self.lower.builder, function, &[text, pc]);
+        self.await_stage(status, resume);
+        let function = self
+            .lower
+            .imports
+            .http
+            .as_ref()
+            .ok_or("E_HTTP_ROOT_RUNTIME")?
+            .println_result;
+        let status = call(self.lower.builder, function, &[]);
+        self.lower.http_status(status);
+        Ok(())
+    }
+    fn statements(&mut self, code: &[Instruction]) -> Result<bool, String> {
+        for instruction in code {
+            match instruction {
+                Instruction::Let(index, Guest::Await(ty, future))
+                | Instruction::Set(index, Guest::Await(ty, future)) => {
+                    let result = self.await_value(*ty, future)?;
+                    self.lower.store_local(*index, result)?;
+                }
+                Instruction::Eval(Guest::Await(ty, future)) => {
+                    self.await_value(*ty, future)?;
+                }
+                Instruction::Eval(Guest::Print(ty, stderr, expression)) => {
+                    let value = self.lower.expression(expression)?;
+                    self.println_value(*ty, *stderr, value)?;
+                }
+                Instruction::Eval(Guest::Call(function, args))
+                    if self.lower.prepared_outputs[*function].is_some() =>
+                {
+                    let output = self.lower.prepared_outputs[*function].unwrap();
+                    let value = self.lower.call_guest(*function, args)?;
+                    self.println_value(output.ty, output.stderr, value)?;
+                }
+                Instruction::Return(None) => {
+                    self.end_scratch()?;
+                    self.return_status(ROOT_COMPLETED);
+                    return Ok(true);
+                }
+                Instruction::Return(Some(_)) => return Err("E_HTTP_ROOT_NONVOID_RETURN".into()),
+                Instruction::Loop(body) => {
+                    let header = self.lower.builder.create_block();
+                    let exit = self.lower.builder.create_block();
+                    self.lower.builder.ins().jump(header, &[]);
+                    self.lower.builder.switch_to_block(header);
+                    self.lower.breaks.push(exit);
+                    let terminated = self.statements(body)?;
+                    self.lower.breaks.pop();
+                    if !terminated {
+                        self.lower.builder.ins().jump(header, &[]);
+                    }
+                    self.lower.builder.seal_block(header);
+                    self.lower.builder.switch_to_block(exit);
+                    self.lower.builder.seal_block(exit);
+                }
+                Instruction::Break => {
+                    let exit = *self.lower.breaks.last().ok_or("E_HTTP_ROOT_BREAK_TARGET")?;
+                    self.lower.builder.ins().jump(exit, &[]);
+                    return Ok(true);
+                }
+                Instruction::If(condition, yes, no) => {
+                    let condition = self.lower.expression(condition)?;
+                    let yes_block = self.lower.builder.create_block();
+                    let no_block = self.lower.builder.create_block();
+                    let join = self.lower.builder.create_block();
+                    self.lower
+                        .builder
+                        .ins()
+                        .brif(condition, yes_block, &[], no_block, &[]);
+                    self.lower.builder.switch_to_block(yes_block);
+                    self.lower.builder.seal_block(yes_block);
+                    let yes_returns = self.statements(yes)?;
+                    if !yes_returns {
+                        self.lower.builder.ins().jump(join, &[]);
+                    }
+                    self.lower.builder.switch_to_block(no_block);
+                    self.lower.builder.seal_block(no_block);
+                    let no_returns = self.statements(no)?;
+                    if !no_returns {
+                        self.lower.builder.ins().jump(join, &[]);
+                    }
+                    if yes_returns && no_returns {
+                        return Ok(true);
+                    }
+                    self.lower.builder.switch_to_block(join);
+                    self.lower.builder.seal_block(join);
+                }
+                Instruction::Try(..) | Instruction::For(..) | Instruction::ForEach(..) => {
+                    return Err("E_HTTP_ROOT_CONTINUATION_CONTROL_PROFILE".into());
+                }
+                _ => {
+                    if self.lower.statements(std::slice::from_ref(instruction))? {
+                        return Err("E_HTTP_ROOT_UNEXPECTED_TERMINATOR".into());
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn refs_for_helpers(
+    module: &mut IrModule,
+    ctx: &mut cranelift_codegen::Context,
+    ids: &[Option<FuncId>],
+) -> Vec<Option<FuncRef>> {
+    ids.iter()
+        .map(|id| id.map(|id| module.declare_func_in_func(id, &mut ctx.func)))
+        .collect()
+}
+fn refs_for_text(
+    module: &mut IrModule,
+    ctx: &mut cranelift_codegen::Context,
+    texts: &BTreeMap<String, cranelift_module::DataId>,
+) -> BTreeMap<String, cranelift_codegen::ir::GlobalValue> {
+    texts
+        .iter()
+        .map(|(text, data)| {
+            (
+                text.clone(),
+                module.declare_data_in_func(*data, &mut ctx.func),
+            )
+        })
+        .collect()
+}
+fn root_storage(
+    builder: &mut FunctionBuilder<'_>,
+    runtime: FuncRef,
+    context: Value,
+    layout: RootLayout,
+    fail: Block,
+) -> Value {
+    let slot =
+        builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+    let out = builder.ins().stack_addr(I64, slot, 0);
+    let size = constant(builder, layout.bytes);
+    let alignment = constant(builder, LOCAL_ALIGNMENT);
+    let status = call(builder, runtime, &[context, size, alignment, out]);
+    let success = builder.ins().icmp_imm_s(IntCC::Equal, status, 1);
+    guard(builder, success, fail);
+    builder.ins().load(I64, MemFlagsData::new(), out, 0)
+}
+fn emit_root(
+    module: &mut IrModule,
+    imports: &Imports<FuncId>,
+    ids: &[Option<FuncId>],
+    prepared_outputs: &[Option<PreparedOutput>],
+    function: &Function,
+    texts: &BTreeMap<String, cranelift_module::DataId>,
+) -> Result<(), String> {
+    if function.parameters != 0 || function.result != Ty::Void || !function.suspends {
+        return Err("E_HTTP_ROOT_SIGNATURE".into());
+    }
+    let layout = RootLayout::for_function(function, imports.arrays.is_some())?;
+    let step = declare(module, "atto_http_root_step_v1", Linkage::Local, 2, &[I64])?;
+    let mut ctx = module.make_context();
+    ctx.func.signature = module
+        .declarations()
+        .get_function_decl(step)
+        .signature
+        .clone();
+    let refs = imports.references(module, &mut ctx);
+    let functions = refs_for_helpers(module, &mut ctx, ids);
+    let text = refs_for_text(module, &mut ctx, texts);
+    let mut fbctx = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+    let entry = builder.create_block();
+    let dispatch = builder.create_block();
+    let start = builder.create_block();
+    let fail = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    builder.seal_block(entry);
+    let context = builder.block_params(entry)[0];
+    let pc = builder.block_params(entry)[1];
+    let storage = root_storage(
+        &mut builder,
+        refs.http
+            .as_ref()
+            .ok_or("E_HTTP_ROOT_RUNTIME")?
+            .root_storage,
+        context,
+        layout,
+        fail,
+    );
+    let array_context = layout
+        .array_offset
+        .map(|offset| builder.ins().iadd_imm_s(storage, i64::from(offset)));
+    let depth = constant(&mut builder, 0);
+    builder.ins().jump(dispatch, &[]);
+    builder.switch_to_block(start);
+    let initialized = builder
+        .ins()
+        .load(I64, MemFlagsData::new(), storage, layout.initialized);
+    zero_guard(&mut builder, initialized, fail);
+    let one = constant(&mut builder, 1);
+    builder
+        .ins()
+        .store(MemFlagsData::new(), one, storage, layout.initialized);
+    if let Some(arrays) = array_context {
+        init_array_context(&mut builder, arrays);
+    }
+    let lower = Lower {
+        builder: &mut builder,
+        imports: refs,
+        functions,
+        prepared_outputs: prepared_outputs.to_vec(),
+        texts: text,
+        locals: LocalStorage::Root(storage),
+        array_context,
+        actor_heap: None,
+        depth,
+        breaks: Vec::new(),
+        fail,
+        exception: fail,
+    };
+    let mut root = RootLower {
+        lower,
+        context,
+        storage,
+        layout,
+        resumes: ResumeTable::new(),
+    };
+    if !root.statements(&function.body)? {
+        return Err("E_HTTP_ROOT_MISSING_TERMINATOR".into());
+    }
+    let resumes = root.resumes;
+    resumes.dispatch(&mut builder, dispatch, start, pc, fail);
+    builder.switch_to_block(fail);
+    builder.seal_block(fail);
+    let failed = constant(&mut builder, ROOT_FAILED);
+    builder.ins().return_(&[failed]);
+    builder.finalize(module.target_config());
+    module
+        .define_function(step, &mut ctx)
+        .map_err(|e| e.to_string())?;
+    for (name, parameters) in [
+        ("oreslang_source_http_main_init", 1),
+        ("oreslang_source_http_main_resume", 2),
+    ] {
+        let id = declare(module, name, Linkage::Export, parameters, &[I64])?;
+        let mut ctx = module.make_context();
+        ctx.func.signature = module
+            .declarations()
+            .get_function_decl(id)
+            .signature
+            .clone();
+        let step = module.declare_func_in_func(step, &mut ctx.func);
+        let mut fbctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+        let entry = builder.create_block();
+        let fail = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+        let context = builder.block_params(entry)[0];
+        let pc = if parameters == 1 {
+            constant(&mut builder, 0)
+        } else {
+            let pc = builder.block_params(entry)[1];
+            let positive = builder.ins().icmp_imm_s(IntCC::SignedGreaterThan, pc, 0);
+            guard(&mut builder, positive, fail);
+            pc
+        };
+        let result = call(&mut builder, step, &[context, pc]);
+        builder.ins().return_(&[result]);
+        builder.switch_to_block(fail);
+        builder.seal_block(fail);
+        let result = constant(&mut builder, ROOT_FAILED);
+        builder.ins().return_(&[result]);
+        builder.finalize(module.target_config());
+        module
+            .define_function(id, &mut ctx)
+            .map_err(|e| e.to_string())?;
+    }
+    emit_root_retire(module, imports, layout)
+}
+fn emit_root_retire(
+    module: &mut IrModule,
+    imports: &Imports<FuncId>,
+    layout: RootLayout,
+) -> Result<(), String> {
+    let id = declare(
+        module,
+        "oreslang_source_http_main_retire",
+        Linkage::Export,
+        1,
+        &[],
+    )?;
+    let mut ctx = module.make_context();
+    ctx.func.signature = module
+        .declarations()
+        .get_function_decl(id)
+        .signature
+        .clone();
+    let refs = imports.references(module, &mut ctx);
+    let mut fbctx = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+    let entry = builder.create_block();
+    let done = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    builder.seal_block(entry);
+    let context = builder.block_params(entry)[0];
+    let storage = root_storage(
+        &mut builder,
+        refs.http
+            .as_ref()
+            .ok_or("E_HTTP_ROOT_RUNTIME")?
+            .root_storage,
+        context,
+        layout,
+        done,
+    );
+    if let (Some(offset), Some(arrays)) = (layout.array_offset, &refs.arrays) {
+        let array_context = builder.ins().iadd_imm_s(storage, i64::from(offset));
+        close_arrays(&mut builder, arrays, array_context);
+    }
+    builder.ins().jump(done, &[]);
+    builder.switch_to_block(done);
+    builder.seal_block(done);
+    builder.ins().return_(&[]);
+    builder.finalize(module.target_config());
+    module
+        .define_function(id, &mut ctx)
+        .map_err(|e| e.to_string())
+}
+
+fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
+    match expression {
+        Guest::StateGuard(body, value) | Guest::ActorInline(body, value) => {
+            local_reads(value, reads);
+            statement_reads(body, reads);
+        }
+        Guest::Local(index) => {
+            reads.insert(*index);
+        }
+        Guest::Unary(_, value)
+        | Guest::Field(_, _, value)
+        | Guest::ArraySize(value)
+        | Guest::TextLength(value)
+        | Guest::SumTest(_, _, value)
+        | Guest::SumUnwrap(_, _, value)
+        | Guest::Print(_, _, value)
+        | Guest::ToText(_, value)
+        | Guest::InterfaceCast(_, _, value)
+        | Guest::Await(_, value)
+        | Guest::ArrayPop(_, value) => local_reads(value, reads),
+        Guest::Binary(_, lhs, rhs)
+        | Guest::ArrayGet(lhs, rhs)
+        | Guest::ArrayGetCopy(_, lhs, rhs)
+        | Guest::SumUnwrapOr(_, lhs, rhs)
+        | Guest::ArrayAdd(lhs, rhs)
+        | Guest::StartsWith(lhs, rhs) => {
+            local_reads(lhs, reads);
+            local_reads(rhs, reads);
+        }
+        Guest::Choose(condition, yes, no) | Guest::Replace(condition, yes, no) => {
+            local_reads(condition, reads);
+            local_reads(yes, reads);
+            local_reads(no, reads);
+        }
+        Guest::InterfaceCall(_, _, receiver, args) => {
+            local_reads(receiver, reads);
+            for arg in args {
+                local_reads(arg, reads);
+            }
+        }
+        Guest::Call(_, args)
+        | Guest::New(_, _, args)
+        | Guest::ArrayNew(args)
+        | Guest::Http(_, args) => {
+            for arg in args {
+                local_reads(arg, reads);
+            }
+        }
+        Guest::Sum(_, _, payload) => {
+            if let Some(value) = payload {
+                local_reads(value, reads);
+            }
+        }
+        Guest::Int(_) | Guest::Text(_) | Guest::Process(_) => {}
+    }
+}
+fn statement_reads(code: &[Instruction], reads: &mut BTreeSet<usize>) {
+    // Guard bodies are synchronous and do not bind locals.
+    let next = live_before(code, reads, reads);
+    *reads = next;
+}
+
+fn loop_live(body: &[Instruction], after: &BTreeSet<usize>) -> BTreeSet<usize> {
+    let mut live = after.clone();
+    loop {
+        let mut next = live_before(body, &live, after);
+        next.extend(after);
+        if next == live {
+            return next;
+        }
+        live = next;
+    }
+}
+
+fn for_live(
+    condition: &Guest,
+    step: &[Instruction],
+    body: &[Instruction],
+    after: &BTreeSet<usize>,
+) -> BTreeSet<usize> {
+    let mut live = after.clone();
+    local_reads(condition, &mut live);
+    loop {
+        let step_live = live_before(step, &live, after);
+        let mut next = live_before(body, &step_live, after);
+        next.extend(after);
+        local_reads(condition, &mut next);
+        if next == live {
+            return next;
+        }
+        live = next;
+    }
+}
+
+fn live_before(
+    code: &[Instruction],
+    after: &BTreeSet<usize>,
+    break_exit: &BTreeSet<usize>,
+) -> BTreeSet<usize> {
+    let mut live = after.clone();
+    for statement in code.iter().rev() {
+        match statement {
+            Instruction::Let(index, value) | Instruction::Set(index, value) => {
+                live.remove(index);
+                local_reads(value, &mut live);
+            }
+            Instruction::Eval(value) => local_reads(value, &mut live),
+            Instruction::Return(value) => {
+                live.clear();
+                if let Some(value) = value {
+                    local_reads(value, &mut live);
+                }
+            }
+            Instruction::Panic(value) => {
+                live.clear();
+                local_reads(value, &mut live);
+            }
+            Instruction::SetField(_, _, _, receiver, value) => {
+                local_reads(receiver, &mut live);
+                local_reads(value, &mut live);
+            }
+            Instruction::If(condition, yes, no) => {
+                let mut joined = live_before(yes, &live, break_exit);
+                joined.extend(live_before(no, &live, break_exit));
+                local_reads(condition, &mut joined);
+                live = joined;
+            }
+            Instruction::Loop(body) => live = loop_live(body, &live),
+            Instruction::Break => live = break_exit.clone(),
+            // These general loop/catch forms are not yet suspendable actor
+            // control regions. Keep their analysis conservative.
+            Instruction::For(init, condition, step, body) => {
+                let header = for_live(condition, step, body, &live);
+                live = live_before(init, &header, break_exit);
+            }
+            Instruction::ForEach(_, _, _, array, body) => {
+                live.extend(live_before(body, &live, break_exit));
+                local_reads(array, &mut live);
+            }
+            Instruction::Try(body, failure, catch) => {
+                let mut on_failure = live_before(catch, &live, break_exit);
+                on_failure.remove(failure);
+                live.extend(on_failure);
+                live = live_before(body, &live, break_exit);
+            }
+        }
+    }
+    live
+}
+
+struct ActorLower<'a, 'b, 'p> {
+    lower: Lower<'a, 'b>,
+    actor: &'p ActorSignature,
+    function: &'p Function,
+    resumes: ResumeTable,
+    initialized: BTreeSet<usize>,
+    wait: Variable,
+    record_open: Value,
+    break_reads: Vec<BTreeSet<usize>>,
+}
+impl ActorLower<'_, '_, '_> {
+    fn saved_local(&mut self, index: usize, value: Value) -> Result<(), String> {
+        let runtime = self
+            .lower
+            .imports
+            .http
+            .as_ref()
+            .ok_or("E_HTTP_ACTOR_RUNTIME")?;
+        let index = constant(self.lower.builder, index as i64);
+        let status = call(self.lower.builder, runtime.actor_store, &[index, value]);
+        self.lower.http_status(status);
+        Ok(())
+    }
+    fn restore_local(&mut self, index: usize) -> Result<Value, String> {
+        let function = self
+            .lower
+            .imports
+            .http
+            .as_ref()
+            .ok_or("E_HTTP_ACTOR_RUNTIME")?
+            .actor_load;
+        let index = constant(self.lower.builder, index as i64);
+        Ok(self.lower.http_out(function, vec![index]))
+    }
+    fn resume_safe(&self, index: usize) -> bool {
+        matches!(
+            self.function.local_types[index],
+            Ty::Int
+                | Ty::Bool
+                | Ty::Text
+                | Ty::HttpExchange
+                | Ty::HttpRequest
+                | Ty::ActorMailString
+                | Ty::ActorMailHttpRequest
+                | Ty::Future(_)
+        )
+    }
+    fn cleanup(&mut self) -> Result<(), String> {
+        if let (Some(arrays), Some(context)) =
+            (&self.lower.imports.arrays, self.lower.array_context)
+        {
+            close_arrays(self.lower.builder, arrays, context);
+        }
+        let status = call(self.lower.builder, self.lower.imports.end, &[]);
+        let zero = constant(self.lower.builder, 0);
+        self.lower
+            .builder
+            .ins()
+            .store(MemFlagsData::new(), zero, self.record_open, 0);
+        zero_guard(self.lower.builder, status, self.lower.fail);
+        let pop = self
+            .lower
+            .imports
+            .http
+            .as_ref()
+            .ok_or("E_HTTP_ACTOR_RUNTIME")?
+            .frame_pop;
+        let status = call(self.lower.builder, pop, &[]);
+        self.lower.http_status(status);
+        let done = constant(self.lower.builder, 0);
+        self.lower.builder.ins().return_(&[done]);
+        Ok(())
+    }
+    fn await_value(
+        &mut self,
+        ty: Ty,
+        expression: &Guest,
+        live_after: &BTreeSet<usize>,
+    ) -> Result<Value, String> {
+        if let Guest::Http(op @ (HttpOp::Sleep | HttpOp::Cooperate), args) = expression {
+            let cooperative = *op == HttpOp::Cooperate;
+            if ty != Ty::Void || args.len() != usize::from(!cooperative) {
+                return Err("E_HTTP_TIMER_TYPE".into());
+            }
+            let delay = if cooperative {
+                None
+            } else {
+                Some(self.lower.expression(&args[0])?)
+            };
+            let mut live = Vec::new();
+            for index in live_after {
+                if !self.initialized.contains(index) {
+                    continue;
+                }
+                if !self.resume_safe(*index) {
+                    return Err(format!("E_HTTP_ACTOR_SUSPENDED_OWNER local {index}"));
+                }
+                let value = self.lower.load_local(*index)?;
+                self.saved_local(*index, value)?;
+                live.push(*index);
+            }
+            let (pc, resume) = self.resumes.add(self.lower.builder)?;
+            let pc = constant(self.lower.builder, pc);
+            let runtime = self
+                .lower
+                .imports
+                .http
+                .as_ref()
+                .ok_or("E_HTTP_ACTOR_RUNTIME")?;
+            let status = if let Some(delay) = delay {
+                call(self.lower.builder, runtime.timer_suspend, &[delay, pc])
+            } else {
+                call(self.lower.builder, runtime.cooperate_suspend, &[pc])
+            };
+            self.lower.http_status(status);
+            self.cleanup()?;
+            self.lower.builder.switch_to_block(resume);
+            for index in live {
+                let value = self.restore_local(index)?;
+                self.lower.store_local(index, value)?;
+            }
+            return Ok(constant(self.lower.builder, 0));
+        }
+        let future = self.lower.expression(expression)?;
+        self.lower.builder.def_var(self.wait, future);
+        let mut live = Vec::new();
+        for index in live_after {
+            if !self.initialized.contains(index) {
+                continue;
+            }
+            if !self.resume_safe(*index) {
+                return Err(format!(
+                    "E_HTTP_ACTOR_SUSPENDED_OWNER local {} {:?}",
+                    index, self.function.local_types[*index]
+                ));
+            }
+            let value = self.lower.load_local(*index)?;
+            self.saved_local(*index, value)?;
+            live.push(*index);
+        }
+        let wait_slot = self.function.locals;
+        self.saved_local(wait_slot, future)?;
+        let (pc, resume) = self.resumes.add(self.lower.builder)?;
+        let pc = constant(self.lower.builder, pc);
+        let function = self
+            .lower
+            .imports
+            .http
+            .as_ref()
+            .ok_or("E_HTTP_ACTOR_RUNTIME")?
+            .await_future;
+        let status = call(self.lower.builder, function, &[future, pc]);
+        let join = self.lower.builder.create_block();
+        let not_ready = self.lower.builder.create_block();
+        let ready = self
+            .lower
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, status, AWAIT_READY);
+        self.lower
+            .builder
+            .ins()
+            .brif(ready, join, &[], not_ready, &[]);
+        self.lower.builder.switch_to_block(not_ready);
+        self.lower.builder.seal_block(not_ready);
+        let parked = self
+            .lower
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, status, AWAIT_PARKED);
+        let park = self.lower.builder.create_block();
+        let rejected = self.lower.builder.create_block();
+        self.lower
+            .builder
+            .ins()
+            .brif(parked, park, &[], rejected, &[]);
+        self.lower.builder.switch_to_block(park);
+        self.lower.builder.seal_block(park);
+        self.cleanup()?;
+        self.lower.builder.switch_to_block(rejected);
+        self.lower.builder.seal_block(rejected);
+        let thrown = self
+            .lower
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, status, AWAIT_THROW);
+        self.lower
+            .builder
+            .ins()
+            .brif(thrown, self.lower.exception, &[], self.lower.fail, &[]);
+        // Only the scheduler-dispatched resume block loads persisted slots.
+        // A ready future continues with the original SSA values.
+        self.lower.builder.switch_to_block(resume);
+        for index in live {
+            let value = self.restore_local(index)?;
+            self.lower.store_local(index, value)?;
+        }
+        let future = self.restore_local(wait_slot)?;
+        self.lower.builder.def_var(self.wait, future);
+        self.lower.builder.ins().jump(join, &[]);
+        self.lower.builder.switch_to_block(join);
+        self.lower.builder.seal_block(join);
+        let future = self.lower.builder.use_var(self.wait);
+        let runtime = self
+            .lower
+            .imports
+            .http
+            .as_ref()
+            .ok_or("E_HTTP_ACTOR_RUNTIME")?;
+        match ty {
+            Ty::Void => {
+                let status = call(self.lower.builder, runtime.take_void, &[future]);
+                self.lower.http_status(status);
+                Ok(constant(self.lower.builder, 0))
+            }
+            Ty::Text => {
+                let function = runtime.take_string;
+                Ok(self.lower.http_out(function, vec![future]))
+            }
+            Ty::Array(_) => self.lower.http_take_bytes(future),
+            _ => Err(format!("E_HTTP_ACTOR_AWAIT_TYPE {ty:?}")),
+        }
+    }
+    fn println_value(
+        &mut self,
+        ty: Ty,
+        stderr: bool,
+        value: Value,
+        live_after: &BTreeSet<usize>,
+    ) -> Result<(), String> {
+        let output = self
+            .lower
+            .imports
+            .stdout
+            .as_ref()
+            .ok_or("E_HTTP_ACTOR_STDOUT")?;
+        let text = match ty {
+            Ty::Text => value,
+            Ty::Int => call(self.lower.builder, output.from_int, &[value]),
+            Ty::Bool => call(self.lower.builder, output.from_bool, &[value]),
+            _ => return Err("E_HTTP_ACTOR_STDOUT_TYPE".into()),
+        };
+        one_guard(self.lower.builder, text, self.lower.fail);
+        let mut live = Vec::new();
+        for index in live_after {
+            if !self.initialized.contains(index) {
+                continue;
+            }
+            if !self.resume_safe(*index) {
+                return Err(format!("E_HTTP_ACTOR_SUSPENDED_OWNER local {index}"));
+            }
+            let value = self.lower.load_local(*index)?;
+            self.saved_local(*index, value)?;
+            live.push(*index);
+        }
+        let (pc, resume) = self.resumes.add(self.lower.builder)?;
+        let pc = constant(self.lower.builder, pc);
+        let runtime = self
+            .lower
+            .imports
+            .http
+            .as_ref()
+            .ok_or("E_HTTP_ACTOR_RUNTIME")?;
+        let function = if stderr {
+            runtime.actor_log
+        } else {
+            runtime.actor_println
+        };
+        let status = call(self.lower.builder, function, &[text, pc]);
+        let ready = self
+            .lower
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, status, AWAIT_READY);
+        let join = self.lower.builder.create_block();
+        let pending = self.lower.builder.create_block();
+        self.lower
+            .builder
+            .ins()
+            .brif(ready, join, &[], pending, &[]);
+        self.lower.builder.switch_to_block(pending);
+        self.lower.builder.seal_block(pending);
+        let parked = self
+            .lower
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, status, AWAIT_PARKED);
+        guard(self.lower.builder, parked, self.lower.fail);
+        self.cleanup()?;
+        self.lower.builder.switch_to_block(resume);
+        for index in live {
+            let value = self.restore_local(index)?;
+            self.lower.store_local(index, value)?;
+        }
+        self.lower.builder.ins().jump(join, &[]);
+        self.lower.builder.switch_to_block(join);
+        self.lower.builder.seal_block(join);
+        let result = self
+            .lower
+            .imports
+            .http
+            .as_ref()
+            .ok_or("E_HTTP_ACTOR_RUNTIME")?
+            .actor_println_result;
+        let status = call(self.lower.builder, result, &[]);
+        self.lower.http_status(status);
+        Ok(())
+    }
+    fn inline_actor_member(
+        &mut self,
+        body: &[Instruction],
+        value: &Guest,
+        after: &BTreeSet<usize>,
+    ) -> Result<Value, String> {
+        let mut live = after.clone();
+        local_reads(value, &mut live);
+        if self.statements(body, &live)? {
+            return Err("E_HTTP_ACTOR_INLINE_TERMINATOR".into());
+        }
+        match value {
+            Guest::ActorInline(body, value) => self.inline_actor_member(body, value, after),
+            Guest::Await(ty, value) => self.await_value(*ty, value, after),
+            _ => self.lower.expression(value),
+        }
+    }
+    fn statements(
+        &mut self,
+        code: &[Instruction],
+        outer_live: &BTreeSet<usize>,
+    ) -> Result<bool, String> {
+        for (position, statement) in code.iter().enumerate() {
+            let mut live = live_before(
+                &code[position + 1..],
+                outer_live,
+                self.break_reads.last().unwrap_or(outer_live),
+            );
+            match statement {
+                Instruction::Let(index, Guest::Await(ty, future))
+                | Instruction::Set(index, Guest::Await(ty, future)) => {
+                    live.remove(index);
+                    let result = self.await_value(*ty, future, &live)?;
+                    self.lower.store_local(*index, result)?;
+                    self.initialized.insert(*index);
+                }
+                Instruction::Eval(Guest::Await(ty, future)) => {
+                    self.await_value(*ty, future, &live)?;
+                }
+                Instruction::Let(index, Guest::ActorInline(body, value))
+                | Instruction::Set(index, Guest::ActorInline(body, value)) => {
+                    live.remove(index);
+                    let result = self.inline_actor_member(body, value, &live)?;
+                    self.lower.store_local(*index, result)?;
+                    self.initialized.insert(*index);
+                }
+                Instruction::Eval(Guest::ActorInline(body, value)) => {
+                    self.inline_actor_member(body, value, &live)?;
+                }
+                Instruction::Eval(Guest::Print(ty, stderr, expression)) => {
+                    let value = self.lower.expression(expression)?;
+                    self.println_value(*ty, *stderr, value, &live)?;
+                }
+                Instruction::Eval(Guest::Call(function, args))
+                    if self.lower.prepared_outputs[*function].is_some() =>
+                {
+                    let output = self.lower.prepared_outputs[*function].unwrap();
+                    let value = self.lower.call_guest(*function, args)?;
+                    self.println_value(output.ty, output.stderr, value, &live)?;
+                }
+                Instruction::Let(index, value) | Instruction::Set(index, value) => {
+                    let value = self.lower.expression(value)?;
+                    self.lower.store_local(*index, value)?;
+                    self.initialized.insert(*index);
+                }
+                Instruction::Panic(message) => {
+                    self.lower.expression(message)?;
+                    self.lower.builder.ins().jump(self.lower.fail, &[]);
+                    return Ok(true);
+                }
+                Instruction::Return(value) => {
+                    if self.actor.unary {
+                        let value = value.as_ref().ok_or("E_HTTP_UNARY_RETURN_MISSING")?;
+                        let value = self.lower.expression(value)?;
+                        let runtime = self
+                            .lower
+                            .imports
+                            .http
+                            .as_ref()
+                            .ok_or("E_HTTP_ACTOR_RUNTIME")?;
+                        let status = call(self.lower.builder, runtime.unary_return, &[value]);
+                        self.lower.http_status(status);
+                    } else if value.is_some() {
+                        return Err("E_HTTP_ORDINARY_RETURN".into());
+                    }
+                    self.cleanup()?;
+                    return Ok(true);
+                }
+                Instruction::If(condition, yes, no) => {
+                    let condition = self.lower.expression(condition)?;
+                    let yes_block = self.lower.builder.create_block();
+                    let no_block = self.lower.builder.create_block();
+                    let join = self.lower.builder.create_block();
+                    self.lower
+                        .builder
+                        .ins()
+                        .brif(condition, yes_block, &[], no_block, &[]);
+                    let before = self.initialized.clone();
+                    self.lower.builder.switch_to_block(yes_block);
+                    self.lower.builder.seal_block(yes_block);
+                    let yes_returns = self.statements(yes, &live)?;
+                    let yes_definitions = self.initialized.clone();
+                    if !yes_returns {
+                        self.lower.builder.ins().jump(join, &[]);
+                    }
+                    self.initialized = before;
+                    self.lower.builder.switch_to_block(no_block);
+                    self.lower.builder.seal_block(no_block);
+                    let no_returns = self.statements(no, &live)?;
+                    if !no_returns {
+                        self.lower.builder.ins().jump(join, &[]);
+                    }
+                    if yes_returns && no_returns {
+                        return Ok(true);
+                    }
+                    if no_returns {
+                        self.initialized = yes_definitions;
+                    } else if !yes_returns {
+                        self.initialized = self
+                            .initialized
+                            .intersection(&yes_definitions)
+                            .copied()
+                            .collect();
+                    }
+                    self.lower.builder.switch_to_block(join);
+                    self.lower.builder.seal_block(join);
+                }
+                Instruction::Loop(body) => {
+                    let header = self.lower.builder.create_block();
+                    let exit = self.lower.builder.create_block();
+                    let before = self.initialized.clone();
+                    self.lower.builder.ins().jump(header, &[]);
+                    self.lower.builder.switch_to_block(header);
+                    let header_live = loop_live(body, &live);
+                    self.lower.breaks.push(exit);
+                    self.break_reads.push(live);
+                    let done = self.statements(body, &header_live)?;
+                    self.break_reads.pop();
+                    self.lower.breaks.pop();
+                    if !done {
+                        self.lower.builder.ins().jump(header, &[]);
+                    }
+                    self.lower.builder.seal_block(header);
+                    self.lower.builder.switch_to_block(exit);
+                    self.lower.builder.seal_block(exit);
+                    self.initialized = before;
+                }
+                Instruction::Break => {
+                    let exit = *self.lower.breaks.last().ok_or("E_HTTP_ACTOR_BREAK")?;
+                    self.lower.builder.ins().jump(exit, &[]);
+                    return Ok(true);
+                }
+                Instruction::For(init, condition, step, body) => {
+                    let header_live = for_live(condition, step, body, &live);
+                    if self.statements(init, &header_live)? {
+                        return Ok(true);
+                    }
+                    let before = self.initialized.clone();
+                    let header = self.lower.builder.create_block();
+                    let iteration = self.lower.builder.create_block();
+                    let advance = self.lower.builder.create_block();
+                    let exit = self.lower.builder.create_block();
+                    self.lower.builder.ins().jump(header, &[]);
+                    self.lower.builder.switch_to_block(header);
+                    let condition = self.lower.expression(condition)?;
+                    self.lower
+                        .builder
+                        .ins()
+                        .brif(condition, iteration, &[], exit, &[]);
+                    self.lower.builder.switch_to_block(iteration);
+                    self.lower.builder.seal_block(iteration);
+                    self.lower.breaks.push(exit);
+                    self.break_reads.push(live.clone());
+                    let step_live = live_before(step, &header_live, &live);
+                    let terminated = self.statements(body, &step_live)?;
+                    if !terminated {
+                        self.lower.builder.ins().jump(advance, &[]);
+                    }
+                    self.lower.builder.switch_to_block(advance);
+                    self.lower.builder.seal_block(advance);
+                    if !terminated && !self.statements(step, &header_live)? {
+                        self.lower.builder.ins().jump(header, &[]);
+                    } else if terminated {
+                        // The block has no predecessors when all iteration
+                        // paths terminate or break before reaching the step.
+                        self.lower.builder.ins().jump(exit, &[]);
+                    }
+                    self.break_reads.pop();
+                    self.lower.breaks.pop();
+                    self.lower.builder.seal_block(header);
+                    self.lower.builder.switch_to_block(exit);
+                    self.lower.builder.seal_block(exit);
+                    self.initialized = before;
+                }
+                Instruction::ForEach(..) | Instruction::Try(..) => {
+                    return Err("E_HTTP_ACTOR_CONTINUATION_CONTROL_PROFILE".into());
+                }
+                _ => {
+                    if self.lower.statements(std::slice::from_ref(statement))? {
+                        return Err("E_HTTP_ACTOR_UNEXPECTED_TERMINATOR".into());
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn actor_symbol(name: &str, index: usize) -> String {
+    if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        format!("oreslang_actor_{name}_")
+    } else {
+        format!("oreslang_actor_qualified_{index}_")
+    }
+}
+fn emit_actor<'a>(
+    module: &mut IrModule,
+    imports: &Imports<FuncId>,
+    ids: &[Option<FuncId>],
+    prepared_outputs: &[Option<PreparedOutput>],
+    actor: &'a ActorSignature,
+    program: &Program,
+    texts: &BTreeMap<String, cranelift_module::DataId>,
+) -> Result<crate::http_actor_native::Descriptor<'a>, String> {
+    let function = &program.functions[actor.function];
+    let init_function = actor.init.map(|index| &program.functions[index]);
+    if function.parameters != 1 || function.locals >= 32 {
+        return Err("E_HTTP_ACTOR_LOCAL_SLOT_LIMIT".into());
+    }
+    let step = declare(
+        module,
+        &format!("atto_http_actor_step_{}", actor.function),
+        Linkage::Local,
+        5,
+        &[I64],
+    )?;
+    let mut ctx = module.make_context();
+    ctx.func.signature = module
+        .declarations()
+        .get_function_decl(step)
+        .signature
+        .clone();
+    let refs = imports.references(module, &mut ctx);
+    let failure_arrays = refs.arrays;
+    let failure_record_end = refs.end;
+    let functions = refs_for_helpers(module, &mut ctx, ids);
+    let actor_text_refs = refs_for_text(module, &mut ctx, texts);
+    let mut fbctx = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+    let entry = builder.create_block();
+    let dispatch = builder.create_block();
+    let start = builder.create_block();
+    let fail = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    builder.seal_block(entry);
+    let heap = builder.block_params(entry)[0];
+    let domain = builder.block_params(entry)[1];
+    let epoch = builder.block_params(entry)[2];
+    let mail = builder.block_params(entry)[3];
+    let pc = builder.block_params(entry)[4];
+    let locals = (0..function.locals)
+        .map(|_| builder.declare_var(I64))
+        .collect::<Vec<_>>();
+    let wait = builder.declare_var(I64);
+    let mut array_context = None;
+    if refs.arrays.is_some() {
+        let slot = builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            ARRAY_CONTEXT_BYTES as u32,
+            3,
+        ));
+        let context = builder.ins().stack_addr(I64, slot, 0);
+        init_array_context(&mut builder, context);
+        array_context = Some(context);
+    }
+    let flag_slot =
+        builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+    let record_open = builder.ins().stack_addr(I64, flag_slot, 0);
+    let zero = constant(&mut builder, 0);
+    builder
+        .ins()
+        .store(MemFlagsData::new(), zero, record_open, 0);
+    let status = call(&mut builder, refs.begin, &[]);
+    zero_guard(&mut builder, status, fail);
+    let one = constant(&mut builder, 1);
+    builder
+        .ins()
+        .store(MemFlagsData::new(), one, record_open, 0);
+    let runtime = refs.http.as_ref().ok_or("E_HTTP_ACTOR_RUNTIME")?;
+    let status = call(&mut builder, runtime.frame_push, &[]);
+    one_guard(&mut builder, status, fail);
+    let depth = constant(&mut builder, 0);
+    builder.ins().jump(dispatch, &[]);
+    builder.switch_to_block(start);
+    let lower = Lower {
+        builder: &mut builder,
+        imports: refs,
+        functions,
+        prepared_outputs: prepared_outputs.to_vec(),
+        texts: actor_text_refs,
+        locals: LocalStorage::Ssa(locals),
+        array_context,
+        actor_heap: Some([heap, domain, epoch]),
+        depth,
+        breaks: Vec::new(),
+        fail,
+        exception: fail,
+    };
+    let mut emitter = ActorLower {
+        lower,
+        actor,
+        function,
+        resumes: ResumeTable::new(),
+        initialized: BTreeSet::from([0]),
+        wait,
+        record_open,
+        break_reads: Vec::new(),
+    };
+    // The native actor ingress authenticates the exact mailbox String through
+    // its invocation-owned logical frame. Unary receive also consumes that
+    // hidden transport envelope before constructing its typed request.
+    let frame_store = emitter
+        .lower
+        .imports
+        .http
+        .as_ref()
+        .ok_or("E_HTTP_ACTOR_RUNTIME")?
+        .frame_store_string;
+    let frame_load = emitter
+        .lower
+        .imports
+        .http
+        .as_ref()
+        .ok_or("E_HTTP_ACTOR_RUNTIME")?
+        .frame_load_string;
+    let status = call(emitter.lower.builder, frame_store, &[mail]);
+    emitter.lower.http_status(status);
+    let loaded_mail = emitter.lower.http_out(frame_load, Vec::new());
+    let incoming = if actor.unary {
+        let function = emitter
+            .lower
+            .imports
+            .http
+            .as_ref()
+            .ok_or("E_HTTP_ACTOR_RUNTIME")?
+            .actor_request;
+        emitter.lower.http_out(function, Vec::new())
+    } else {
+        loaded_mail
+    };
+    emitter.lower.store_local(0, incoming)?;
+    if !emitter.statements(&function.body, &BTreeSet::new())? {
+        return Err("E_HTTP_ACTOR_MISSING_TERMINATOR".into());
+    }
+    let resumes = emitter.resumes;
+    resumes.dispatch(&mut builder, dispatch, start, pc, fail);
+    builder.switch_to_block(fail);
+    builder.seal_block(fail);
+    // The same segment's compiler-owned arrays and record region retire on
+    // failure. The runtime sees the incomplete authenticated actor frame.
+    if let (Some(arrays), Some(context)) = (&failure_arrays, array_context) {
+        close_arrays(&mut builder, arrays, context);
+    }
+    let open = builder.ins().load(I64, MemFlagsData::new(), record_open, 0);
+    let retire = builder.create_block();
+    let done = builder.create_block();
+    builder.ins().brif(open, retire, &[], done, &[]);
+    builder.switch_to_block(retire);
+    builder.seal_block(retire);
+    call(&mut builder, failure_record_end, &[]);
+    builder.ins().jump(done, &[]);
+    builder.switch_to_block(done);
+    builder.seal_block(done);
+    let failed = constant(&mut builder, 0);
+    builder.ins().return_(&[failed]);
+    builder.finalize(module.target_config());
+    module
+        .define_function(step, &mut ctx)
+        .map_err(|e| e.to_string())?;
+    let prefix = actor_symbol(&actor.name, actor.function);
+    let init_step = if actor.fields.is_empty() && init_function.is_none() {
+        None
+    } else {
+        let id = declare(
+            module,
+            &format!("atto_http_actor_init_{}", actor.function),
+            Linkage::Local,
+            3,
+            &[I64, I32],
+        )?;
+        let mut ctx = module.make_context();
+        ctx.func.signature = module
+            .declarations()
+            .get_function_decl(id)
+            .signature
+            .clone();
+        let refs = imports.references(module, &mut ctx);
+        let functions = refs_for_helpers(module, &mut ctx, ids);
+        let text = refs_for_text(module, &mut ctx, texts);
+        let mut fbctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+        let entry = builder.create_block();
+        let fail = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+        let heap = [
+            builder.block_params(entry)[0],
+            builder.block_params(entry)[1],
+            builder.block_params(entry)[2],
+        ];
+        let locals = (0..init_function.map_or(0, |function| function.locals))
+            .map(|_| builder.declare_var(I64))
+            .collect();
+        let depth = constant(&mut builder, 0);
+        let mut lower = Lower {
+            builder: &mut builder,
+            imports: refs,
+            functions,
+            prepared_outputs: prepared_outputs.to_vec(),
+            texts: text,
+            locals: LocalStorage::Ssa(locals),
+            array_context: None,
+            actor_heap: Some(heap),
+            depth,
+            breaks: Vec::new(),
+            fail,
+            exception: fail,
+        };
+        for (index, field) in actor.fields.iter().enumerate() {
+            let value = lower.expression(&field.initial)?;
+            let http = lower.imports.http.as_ref().ok_or("E_HTTP_ACTOR_RUNTIME")?;
+            let initialize = if field.ty == Ty::Text {
+                http.state_init_text
+            } else {
+                http.state_init_scalar
+            };
+            let index = constant(lower.builder, index as i64);
+            let writable = lower.builder.ins().iconst(I32, i64::from(field.mutable));
+            let status = call(
+                lower.builder,
+                initialize,
+                &[heap[0], heap[1], heap[2], index, value, writable],
+            );
+            lower.http_status(status);
+        }
+        if let Some(function) = init_function {
+            if !lower.statements(&function.body)? {
+                return Err("E_HTTP_ACTOR_INIT_TERMINATOR".into());
+            }
+        } else {
+            let zero = constant(lower.builder, 0);
+            let status = lower.builder.ins().iconst(I32, 0);
+            lower.builder.ins().return_(&[zero, status]);
+        }
+        builder.switch_to_block(fail);
+        builder.seal_block(fail);
+        let zero = constant(&mut builder, 0);
+        let status = builder.ins().iconst(I32, 1);
+        builder.ins().return_(&[zero, status]);
+        builder.finalize(module.target_config());
+        module
+            .define_function(id, &mut ctx)
+            .map_err(|e| e.to_string())?;
+        Some(id)
+    };
+    let init = declare(module, &format!("{prefix}init"), Linkage::Export, 3, &[])?;
+    let mut ctx = module.make_context();
+    ctx.func.signature = module
+        .declarations()
+        .get_function_decl(init)
+        .signature
+        .clone();
+    let step_ref = init_step.map(|id| module.declare_func_in_func(id, &mut ctx.func));
+    let failure_string = if init_step.is_some() {
+        Some(
+            module.declare_func_in_func(
+                imports
+                    .text
+                    .as_ref()
+                    .ok_or("E_HTTP_ACTOR_INIT_STRING_REGION")?
+                    .literal,
+                &mut ctx.func,
+            ),
+        )
+    } else {
+        None
+    };
+    let mut fbctx = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+    let start = builder.create_block();
+    builder.append_block_params_for_function_params(start);
+    builder.switch_to_block(start);
+    builder.seal_block(start);
+    if let (Some(step), Some(failure_string)) = (step_ref, failure_string) {
+        let args = builder.block_params(start).to_vec();
+        let invocation = builder.ins().call(step, &args);
+        let status = builder.inst_results(invocation)[1];
+        let fail = builder.create_block();
+        let done = builder.create_block();
+        let ok = builder.ins().icmp_imm_s(IntCC::Equal, status, 0);
+        builder.ins().brif(ok, done, &[], fail, &[]);
+        builder.switch_to_block(fail);
+        builder.seal_block(fail);
+        // Actor initialization has a void ABI; mark the authenticated
+        // no-output region failed so the supervisor cannot publish it.
+        let null = constant(&mut builder, 0);
+        let one = constant(&mut builder, 1);
+        call(&mut builder, failure_string, &[null, one]);
+        builder.ins().jump(done, &[]);
+        builder.switch_to_block(done);
+        builder.seal_block(done);
+    }
+    builder.ins().return_(&[]);
+    builder.finalize(module.target_config());
+    module
+        .define_function(init, &mut ctx)
+        .map_err(|e| e.to_string())?;
+    let mut callbacks = Vec::new();
+    for (suffix, resume) in [("receive_string", false), ("http_resume_string", true)] {
+        let id = declare(
+            module,
+            &format!("{prefix}{suffix}"),
+            Linkage::Export,
+            4,
+            &[I64],
+        )?;
+        let mut ctx = module.make_context();
+        ctx.func.signature = module
+            .declarations()
+            .get_function_decl(id)
+            .signature
+            .clone();
+        let step = module.declare_func_in_func(step, &mut ctx.func);
+        let mut fbctx = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let incoming = b.block_params(entry)[3];
+        let zero = constant(&mut b, 0);
+        let heap = b.block_params(entry)[0];
+        let domain = b.block_params(entry)[1];
+        let epoch = b.block_params(entry)[2];
+        let args = if resume {
+            [heap, domain, epoch, zero, incoming]
+        } else {
+            [heap, domain, epoch, incoming, zero]
+        };
+        let result = call(&mut b, step, &args);
+        b.ins().return_(&[result]);
+        b.finalize(module.target_config());
+        module
+            .define_function(id, &mut ctx)
+            .map_err(|e| e.to_string())?;
+        callbacks.push(id);
+    }
+    Ok(crate::http_actor_native::Descriptor {
+        name: &actor.name,
+        heap_slots: actor.fields.len() as u64,
+        isolated: actor.isolated,
+        unary: actor.unary,
+        serial: actor.serial,
+        terminal: false,
+        init,
+        receive: callbacks[0],
+        resume: Some(callbacks[1]),
+    })
+}
+
+fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
+    match value {
+        Guest::StateGuard(body, value) | Guest::ActorInline(body, value) => {
+            http_statement_ops(body, ops);
+            http_expression_ops(value, ops);
+        }
+        Guest::Http(op, args) => {
+            ops.insert(*op);
+            for arg in args {
+                http_expression_ops(arg, ops);
+            }
+        }
+        Guest::Unary(_, value)
+        | Guest::Field(_, _, value)
+        | Guest::ArraySize(value)
+        | Guest::TextLength(value)
+        | Guest::SumTest(_, _, value)
+        | Guest::SumUnwrap(_, _, value)
+        | Guest::Print(_, _, value)
+        | Guest::ToText(_, value)
+        | Guest::InterfaceCast(_, _, value)
+        | Guest::Await(_, value)
+        | Guest::ArrayPop(_, value) => http_expression_ops(value, ops),
+        Guest::Binary(_, a, b)
+        | Guest::ArrayGet(a, b)
+        | Guest::ArrayGetCopy(_, a, b)
+        | Guest::SumUnwrapOr(_, a, b)
+        | Guest::ArrayAdd(a, b)
+        | Guest::StartsWith(a, b) => {
+            http_expression_ops(a, ops);
+            http_expression_ops(b, ops);
+        }
+        Guest::Choose(a, b, c) | Guest::Replace(a, b, c) => {
+            http_expression_ops(a, ops);
+            http_expression_ops(b, ops);
+            http_expression_ops(c, ops);
+        }
+        Guest::InterfaceCall(_, _, receiver, args) => {
+            http_expression_ops(receiver, ops);
+            for arg in args {
+                http_expression_ops(arg, ops);
+            }
+        }
+        Guest::Call(_, args) | Guest::New(_, _, args) | Guest::ArrayNew(args) => {
+            for arg in args {
+                http_expression_ops(arg, ops);
+            }
+        }
+        Guest::Sum(_, _, payload) => {
+            if let Some(value) = payload {
+                http_expression_ops(value, ops);
+            }
+        }
+        Guest::Int(_) | Guest::Text(_) | Guest::Local(_) | Guest::Process(_) => {}
+    }
+}
+fn http_statement_ops(code: &[Instruction], ops: &mut BTreeSet<HttpOp>) {
+    for instruction in code {
+        match instruction {
+            Instruction::Let(_, value)
+            | Instruction::Set(_, value)
+            | Instruction::Eval(value)
+            | Instruction::Return(Some(value))
+            | Instruction::Panic(value) => http_expression_ops(value, ops),
+            Instruction::SetField(_, _, _, receiver, value) => {
+                http_expression_ops(receiver, ops);
+                http_expression_ops(value, ops);
+            }
+            Instruction::If(condition, yes, no) => {
+                http_expression_ops(condition, ops);
+                http_statement_ops(yes, ops);
+                http_statement_ops(no, ops);
+            }
+            Instruction::For(init, condition, step, body) => {
+                http_statement_ops(init, ops);
+                http_expression_ops(condition, ops);
+                http_statement_ops(step, ops);
+                http_statement_ops(body, ops);
+            }
+            Instruction::ForEach(_, _, _, array, body) => {
+                http_expression_ops(array, ops);
+                http_statement_ops(body, ops);
+            }
+            Instruction::Loop(body) => http_statement_ops(body, ops),
+            Instruction::Try(body, _, catch) => {
+                http_statement_ops(body, ops);
+                http_statement_ops(catch, ops);
+            }
+            Instruction::Return(None) | Instruction::Break => {}
+        }
+    }
+}
+pub(super) fn operations(program: &Program) -> BTreeSet<HttpOp> {
+    let mut ops = BTreeSet::new();
+    for function in &program.functions {
+        http_statement_ops(&function.body, &mut ops);
+    }
+    ops
+}
+pub(super) fn emit_entries(
+    module: &mut IrModule,
+    imports: &Imports<FuncId>,
+    ids: &[Option<FuncId>],
+    prepared_outputs: &[Option<PreparedOutput>],
+    program: &Program,
+    texts: &BTreeMap<String, cranelift_module::DataId>,
+) -> Result<(), String> {
+    emit_root(
+        module,
+        imports,
+        ids,
+        prepared_outputs,
+        &program.functions[program.entry],
+        texts,
+    )?;
+    let mut descriptors = Vec::new();
+    for actor in &program.actors {
+        descriptors.push(emit_actor(
+            module,
+            imports,
+            ids,
+            prepared_outputs,
+            actor,
+            program,
+            texts,
+        )?);
+    }
+    crate::http_actor_native::emit_descriptor_table(module, &descriptors)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::nominal_frontend;
+
+    fn actor_source(effects: &str, state: &str, receive: &str) -> String {
+        format!(
+            "define actor Probe as
+             state {{ {state} }}
+             susp receive(ActorMail<String> mail): void {effects} {{
+               {receive}
+             }}
+             end
+             pub susp fnc main(): void {{ return; }}"
+        )
+    }
+
+    #[test]
+    fn checked_state_loan_and_timer_emit_llvm_ir() {
+        let source = actor_source(
+            "using state.read, state.write",
+            "let int count = 0; let String identity = \"worker\";",
+            "val request = http.claim(mail.value);
+             val count = self.handle_state(critical-write |s| -> {
+                 set s.count <- s.count + 1; return s.count;
+             });
+             val name = self.handle_state(critical-read |s| -> copy!! s.identity);
+             await sleep(1ms);
+             request.set_header(\"X-Worker\", name);
+             await request.respond(200, \"text/plain\", to_string(count));
+             return;",
+        );
+        let program = nominal_frontend::parse(&source, &[]).expect("typed actor source");
+        let llvm = super::super::emit(&program).expect("native actor LLVM IR");
+        assert!(llvm.contains("define i64 @oreslang_source_http_main_init"));
+        assert!(llvm.contains("@oreslang_source_actor_frame_http_suspend_timer"));
+    }
+
+    #[test]
+    fn critical_loan_rejects_undeclared_mutation_suspension_and_uncopied_string() {
+        for (effects, fields, body) in [
+            (
+                "using state.read",
+                "let int count = 0;",
+                "self.handle_state(critical-write |s| -> { set s.count <- 1; });",
+            ),
+            (
+                "using state.read",
+                "let int count = 0;",
+                "val x = self.handle_state(critical-read |s| -> { set s.count <- 1; return s.count; });",
+            ),
+            (
+                "using state.write",
+                "val int count = 0;",
+                "self.handle_state(critical-write |s| -> { set s.count <- 1; });",
+            ),
+            (
+                "using state.write",
+                "let int count = 0;",
+                "self.handle_state(critical-write |s| -> { await sleep(1ms); });",
+            ),
+            (
+                "using state.read",
+                "let String identity = \"worker\";",
+                "val x = self.handle_state(critical-read |s| -> s.identity);",
+            ),
+        ] {
+            let source = actor_source(effects, fields, body);
+            assert!(nominal_frontend::parse(&source, &[]).is_err(), "{source}");
+        }
+    }
+    #[test]
+    fn suspension_capable_actor_member_uses_current_receive_continuation() {
+        let valid = r#"
+            define actor Probe as
+              suspends checkpoint(int value): int {
+                rt cooperate;
+                return value + 1;
+              }
+              suspends receive(ActorMail<String> mail): void {
+                val request = http.claim(mail.value);
+                val result = self.checkpoint(41);
+                await request.respond(200, "text/plain", to_string(result));
+                return;
+              }
+            end
+            pub susp fnc main(): void { return; }"#;
+        let program = nominal_frontend::parse(valid, &[]).expect("suspends actor member");
+        assert!(
+            super::super::emit(&program)
+                .expect("compiled member continuation")
+                .len()
+                > 1000
+        );
+        let invalid = valid.replace("suspends checkpoint", "checkpoint");
+        assert!(nominal_frontend::parse(&invalid, &[]).is_err());
+    }
+}
