@@ -84,6 +84,25 @@ function(atto_add_coverage_host_v1_tests)
     add_test(NAME coverage_${name}_v1_host_only COMMAND ${target})
     set_tests_properties(coverage_${name}_v1_host_only PROPERTIES TIMEOUT 20)
   endforeach()
+  if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
+    add_executable(atto_coverage_lifecycle_v1_host_test tests/coverage_lifecycle_v1_test.c)
+    target_include_directories(atto_coverage_lifecycle_v1_host_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/oreslang/runtime")
+    set_target_properties(atto_coverage_lifecycle_v1_host_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+    target_compile_options(atto_coverage_lifecycle_v1_host_test PRIVATE -Wall -Wextra -Wconversion -Wpedantic -Werror)
+    add_test(NAME coverage_lifecycle_v1_host_only COMMAND atto_coverage_lifecycle_v1_host_test)
+    set_tests_properties(coverage_lifecycle_v1_host_only PROPERTIES TIMEOUT 20)
+  endif()
+  if(UNIX)
+    find_package(Threads REQUIRED)
+    add_executable(atto_coverage_scheduler_lifecycle_v1_host_test tests/coverage_native_scheduler_lifecycle_v1_test.c
+        src/main/cpp/oreslang/runtime/NativeActorScheduler.c)
+    target_include_directories(atto_coverage_scheduler_lifecycle_v1_host_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_definitions(atto_coverage_scheduler_lifecycle_v1_host_test PRIVATE ORES_NATIVE_COVERAGE_LIFECYCLE_V1)
+    set_target_properties(atto_coverage_scheduler_lifecycle_v1_host_test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+    target_link_libraries(atto_coverage_scheduler_lifecycle_v1_host_test PRIVATE Threads::Threads)
+    add_test(NAME coverage_native_scheduler_lifecycle_v1_host_only COMMAND atto_coverage_scheduler_lifecycle_v1_host_test)
+    set_tests_properties(coverage_native_scheduler_lifecycle_v1_host_only PROPERTIES TIMEOUT 30)
+  endif()
 endfunction()
 
 # Source identity cold-path admission can be tested without an LLVM SDK.
@@ -815,6 +834,14 @@ if(BUILD_TESTING)
             COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_closed_typed_callable.sh"
                 "$<TARGET_FILE:oreslang-llvmc>" "${ATTO_CLOSED_NULLARY_CLANG}")
         set_tests_properties(native_closed_typed_callable_guest PROPERTIES TIMEOUT 120)
+        add_test(NAME native_immutable_scalar_capture_guest
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_immutable_scalar_capture.sh"
+                "$<TARGET_FILE:oreslang-llvmc>" "${ATTO_CLOSED_NULLARY_CLANG}")
+        set_tests_properties(native_immutable_scalar_capture_guest PROPERTIES TIMEOUT 120)
+        add_test(NAME native_stored_immutable_callable_guest
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_stored_immutable_callable.sh"
+                "$<TARGET_FILE:oreslang-llvmc>" "${ATTO_CLOSED_NULLARY_CLANG}")
+        set_tests_properties(native_stored_immutable_callable_guest PROPERTIES TIMEOUT 120)
     else()
         message(STATUS "native_closed_nullary_callable_guest NOT_EXECUTED: clang unavailable")
     endif()
@@ -4746,6 +4773,36 @@ if(BUILD_TESTING)
         oreslang_contract_test(native_dispatch_result_leading_angle_inferred_runtime
             dispatch-result-leading-angle-inferred-run.ores --run 42 --clang "${ORE_CLANG}")
     endif()
+    oreslang_contract_test(native_dispatch_result_mixed_match_ir
+        dispatch-result-mixed-match-run.ores --ir "ternary.merge")
+    if(ORE_CLANG)
+        oreslang_contract_test(native_dispatch_result_mixed_match_runtime
+            dispatch-result-mixed-match-run.ores --run 42 --clang "${ORE_CLANG}")
+    endif()
+    oreslang_contract_test(native_dispatch_result_mixed_switch_ir
+        dispatch-result-mixed-switch-run.ores --ir "ternary.merge")
+    if(ORE_CLANG)
+        oreslang_contract_test(native_dispatch_result_mixed_switch_runtime
+            dispatch-result-mixed-switch-run.ores --run 42 --clang "${ORE_CLANG}")
+    endif()
+    oreslang_contract_test(native_dispatch_result_postfix_block_ir
+        dispatch-result-postfix-block-run.ores --ir "ternary.merge")
+    if(ORE_CLANG)
+        oreslang_contract_test(native_dispatch_result_postfix_block_runtime
+            dispatch-result-postfix-block-run.ores --run 42 --clang "${ORE_CLANG}")
+    endif()
+    oreslang_contract_test(native_dispatch_result_duplicate_annotation
+        dispatch-result-duplicate-annotation.ores --diagnostic "duplicate native dispatch result annotation")
+    oreslang_contract_test(native_dispatch_result_duplicate_leading
+        dispatch-result-duplicate-leading.ores --diagnostic "duplicate native dispatch result annotation")
+    oreslang_contract_test(native_dispatch_result_duplicate_postfix
+        dispatch-result-duplicate-postfix.ores --diagnostic "duplicate native dispatch result annotation")
+    oreslang_contract_test(native_dispatch_result_switch_mismatch
+        dispatch-result-switch-mismatch.ores --diagnostic "impossible native cast")
+    oreslang_contract_test(native_dispatch_result_split_fat_arrow
+        dispatch-result-split-fat-arrow.ores --diagnostic "native dispatch result clause requires contiguous fat arrow")
+    oreslang_contract_test(native_dispatch_result_missing_angle
+        dispatch-result-missing-angle.ores --diagnostic ">")
     oreslang_contract_test(native_dispatch_replay_unsafe_subject_rejected
         dispatch-replay-unsafe-subject.ores
         --diagnostic "native value switch subject must be a replay-safe scalar expression")
@@ -6762,6 +6819,11 @@ if(BUILD_TESTING)
     target_include_directories(oreslang-effect-unwind-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
     target_compile_options(oreslang-effect-unwind-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     add_test(NAME native_typed_exception_unwind COMMAND oreslang-effect-unwind-test)
+    add_executable(atto-effect-unwind-guest-profile-test tests/effect_unwind_guest_profile_test.cpp)
+    target_include_directories(atto-effect-unwind-guest-profile-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_features(atto-effect-unwind-guest-profile-test PRIVATE cxx_std_17)
+    target_compile_options(atto-effect-unwind-guest-profile-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+    add_test(NAME native_guest_exception_cleanup_profile COMMAND atto-effect-unwind-guest-profile-test)
     # Primitive-only native Assert ABI substrate; imported source execution
     # and compiler-emitted trap remain separately gated.
     add_executable(oreslang-native-assert-scalar-abi-test
@@ -8042,6 +8104,9 @@ if(BUILD_TESTING)
         oreslang_contract_test(attoxp_scalar_guest_reset0 ../../contracts/attoxp-scalar-v1/reset-zero.atto --run 0 --clang "${ORE_CLANG}")
         oreslang_contract_test(attoxp_scalar_guest_multiply42 ../../contracts/attoxp-scalar-v1/multiply-42.atto --run 42 --clang "${ORE_CLANG}")
 
+        add_test(NAME attoxp_counter_negative_capture_budget
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_attoxp_counter_llvm_negative.py")
+        set_tests_properties(attoxp_counter_negative_capture_budget PROPERTIES TIMEOUT 15)
         oreslang_contract_test(native_exec_forward_call forward-call-main.ores --run 42 --clang "${ORE_CLANG}")
         oreslang_contract_test(native_exec_arithmetic return-arithmetic.ores --run 28 --clang "${ORE_CLANG}")
         oreslang_contract_test(native_exec_owned_stack_class owned-stack-class.ores --run 13 --clang "${ORE_CLANG}")
@@ -9607,6 +9672,34 @@ if(BUILD_TESTING)
   set_tests_properties(value_boundary_admission PROPERTIES TIMEOUT 60)
 endif()
 
+if(BUILD_TESTING)
+    # Host-only persistent immutable actor map + non-capturing reducer proof.
+    # This does NOT enable source-language PersistentMap or claim native HAMT parity.
+    add_executable(oreslang-native-persistent-actor-map-test
+        tests/native_persistent_actor_map_test.cpp)
+    target_include_directories(oreslang-native-persistent-actor-map-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(oreslang-native-persistent-actor-map-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror -UNDEBUG>)
+    add_test(NAME native_persistent_actor_map_host_prototype
+        COMMAND oreslang-native-persistent-actor-map-test)
+    set_tests_properties(native_persistent_actor_map_host_prototype
+        PROPERTIES TIMEOUT 20)
+endif()
+
+if(BUILD_TESTING)
+    # Host-only ownership/type boundary: Sendable DATA != wire Serializable != CONTROL.
+    add_executable(oreslang-native-actor-message-boundary-test
+        tests/native_actor_message_boundary_test.cpp)
+    target_include_directories(oreslang-native-actor-message-boundary-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(oreslang-native-actor-message-boundary-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror -UNDEBUG>)
+    add_test(NAME native_actor_data_control_boundary_host_prototype
+        COMMAND oreslang-native-actor-message-boundary-test)
+    set_tests_properties(native_actor_data_control_boundary_host_prototype
+        PROPERTIES TIMEOUT 20)
+endif()
 # Cross-family composition is not source-supported on native LLVM yet.
 # Keep unsupported syntax fail-closed until each case has real guest execution.
 if(BUILD_TESTING)
