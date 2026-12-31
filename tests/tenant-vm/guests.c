@@ -223,7 +223,7 @@ static int64_t concurrent(const OresVmHostApi* h, void* inst, uint8_t* cage, uin
     switch (READ_I64(cage, in)) {
         case CONC_MEET: /* ends only once `a` turns have arrived. Then replies with b, read late */
             __atomic_add_fetch(arrived, 1, __ATOMIC_SEQ_CST);
-            while (__atomic_load_n(arrived, __ATOMIC_SEQ_CST) < a) {}
+            while (__atomic_load_n(arrived, __ATOMIC_SEQ_CST) < a) (void)h->free(0, 1, 1);
             WRITE_I64(cage, out, READ_I64(cage, in + 16));
             return 8;
         case CONC_ADD:
@@ -243,9 +243,9 @@ static int64_t concurrent(const OresVmHostApi* h, void* inst, uint8_t* cage, uin
             return 8;
         }
         case CONC_SPIN: __atomic_add_fetch(arrived, 1, __ATOMIC_SEQ_CST); for (;;) {}
-        case CONC_SPIN_IN_HOST_CALLS: __atomic_add_fetch(arrived, 1, __ATOMIC_SEQ_CST); for (;;) (void)h->alloc(1, 1);
+        case CONC_SPIN_IN_HOST_CALLS: __atomic_add_fetch(arrived, 1, __ATOMIC_SEQ_CST); for (;;) (void)h->free(0, 1, 1); /* always refused, so it takes nothing from its siblings */
         case CONC_TRAP_AFTER:
-            while (__atomic_load_n(arrived, __ATOMIC_SEQ_CST) < a) {}
+            while (__atomic_load_n(arrived, __ATOMIC_SEQ_CST) < a) (void)h->free(0, 1, 1);
             h->trap();
             return -7;
         default: return -3;
