@@ -112,30 +112,41 @@ impl Parser {
     pub(super) fn outside_method(&mut self, public: bool) -> Result<OutsideMethod, String> {
         self.need("(")?;
         let receiver_mut = self.eat("mut");
-        let owner = if self.eat("self") {
+        let (owner, named) = if self.eat("self") {
             self.need(":")?;
-            self.name()?
+            ((self.name()?, self.type_parameters()?), true)
         } else {
-            let owner = self.name()?;
-            if !self.eat("self") && receiver_mut {
+            let owner = (self.name()?, self.type_parameters()?);
+            (owner, self.eat("self"))
+        };
+        let mode = match (receiver_mut, named) {
+            (true, true) => ReceiverMode::Write,
+            (true, false) => {
                 return Err(error("a mutable receiver is written `mut self: Owner`"));
             }
-            owner
+            (false, true) => ReceiverMode::Read,
+            // `(Owner)` says nothing about the receiver, so the body decides.
+            (false, false) => ReceiverMode::Implicit,
         };
         self.need(")")?;
         let name = self.name()?;
         let (params, _) = self.parameters(false)?;
-        self.method_tail(owner, public, receiver_mut, name, params)
+        let receiver = Receiver {
+            mode,
+            ..Receiver::implicit()
+        };
+        self.method_tail(owner, public, receiver, name, params)
     }
     /// The result type, effects and body of a method declared outside its owner.
     pub(super) fn method_tail(
         &mut self,
-        owner: String,
+        (owner, type_parameters): (String, Vec<String>),
         public: bool,
-        receiver_mut: bool,
+        receiver: Receiver,
         name: String,
         params: Vec<Parameter>,
     ) -> Result<OutsideMethod, String> {
+        let targets = self.targets.len();
         if !self.eat(":") {
             self.need("->")?;
         }
@@ -146,18 +157,24 @@ impl Parser {
         } else {
             None
         };
-        if effects.is_some_and(|(_, write)| write) && !receiver_mut {
+        if effects.is_some_and(|(_, write)| write) && receiver.mode != ReceiverMode::Write {
             return Err(error("E_STATE: `using state.write` requires `mut self`"));
         }
         self.need("{")?;
         let body = self.statements(&["}"], 0)?;
         self.need("}")?;
+        if !type_parameters.is_empty() {
+            self.no_targets_since(targets)?;
+        }
         Ok(OutsideMethod {
             owner,
+            type_parameters,
             public,
-            receiver_mut,
             effects,
-            function: actor_function(name, false, params, result, body),
+            function: RawFunction {
+                receiver,
+                ..actor_function(name, false, params, result, body)
+            },
         })
     }
     pub(super) fn actor_field(&mut self, attached: bool) -> Result<RawField, String> {
@@ -196,9 +213,11 @@ pub(super) fn actor_function(
     RawFunction {
         name,
         type_parameter: None,
+        type_parameters: Vec::new(),
+        copy: false,
         lifetimes: Vec::new(),
         public: false,
-        receiver_mut: false,
+        receiver: Receiver::implicit(),
         routine: false,
         suspends,
         static_method: false,
@@ -225,19 +244,30 @@ pub(super) fn add_actor_field(fields: &mut Vec<RawField>, field: RawField) -> Re
 /// `using state...` clause, which only an actor can have.
 pub(super) struct OutsideMethod {
     pub(super) owner: String,
+    type_parameters: Vec<String>,
     public: bool,
-    receiver_mut: bool,
     effects: Option<(bool, bool)>,
     function: RawFunction,
 }
 impl OutsideMethod {
     pub(super) fn add_to_actor(self, actor: &mut RawActor) -> Result<(), String> {
-        let effects = self.effects.unwrap_or((true, self.receiver_mut));
+        if !self.type_parameters.is_empty() {
+            return Err(error("E_GENERIC: actors have no type parameters"));
+        }
+        let effects = self
+            .effects
+            .unwrap_or((true, self.function.receiver.mode == ReceiverMode::Write));
         add_actor_member(&mut actor.members, self.function, effects)
     }
     pub(super) fn add_to_class(self, class: &mut RawClass) -> Result<(), String> {
         if self.effects.is_some() {
             return Err(error("E_STATE: a class method has no `using state` clause"));
+        }
+        if self.type_parameters != class.type_parameters {
+            return Err(error(format!(
+                "E_GENERIC: the receiver must repeat the type parameters of class {}",
+                class.name
+            )));
         }
         let mut method = self.function;
         if class
@@ -251,7 +281,6 @@ impl OutsideMethod {
             )));
         }
         method.public = self.public;
-        method.receiver_mut = self.receiver_mut;
         class.methods.push(method);
         Ok(())
     }
@@ -734,7 +763,7 @@ impl Checker<'_> {
                 body.as_slice(),
             ));
         }
-        self.exclusive_arms(scope, vec![], lowered)
+        self.exclusive_arms(scope, vec![], lowered, None)
     }
     /// `do match result over on Ok(v) -> {...} on Err(e) -> {...} end`.
     pub(super) fn result_match(
@@ -745,9 +774,9 @@ impl Checker<'_> {
     ) -> Result<(Vec<Instruction>, bool), String> {
         let receipt = match target {
             Expr::Name(name)
-                if !scope
-                    .get(name)
-                    .is_some_and(|binding| self.declarations.copy_sum(binding.ty)) =>
+                if !scope.get(name).is_some_and(|binding| {
+                    binding.access == Access::Read || self.declarations.copy_sum(binding.ty)
+                }) =>
             {
                 self.consume(scope, name)?
             }
@@ -760,7 +789,10 @@ impl Checker<'_> {
         let [(first, _, _), (second, _, _)] = arms else {
             return Err(error("result match requires one Ok arm and one Err arm"));
         };
-        if !matches!(receipt.ty, Ty::Result(_)) || receipt.access != Access::Own || first == second
+        let lender = self.match_lender(&receipt);
+        if !matches!(receipt.ty, Ty::Result(_))
+            || (receipt.access != Access::Own && lender.is_none())
+            || first == second
         {
             return Err(error("result match requires an owned Result"));
         }
@@ -769,9 +801,9 @@ impl Checker<'_> {
             &mut scope.clone(),
             format!("$result{}", self.locals),
             receipt.ty,
-            Access::Own,
+            receipt.access,
             BindingFlavor::Read,
-            None,
+            lender,
         )?;
         let mut lowered = Vec::new();
         for (tag, name, body) in arms {
@@ -786,7 +818,12 @@ impl Checker<'_> {
                 body.as_slice(),
             ));
         }
-        self.exclusive_arms(scope, vec![Instruction::Let(local, receipt.value)], lowered)
+        self.exclusive_arms(
+            scope,
+            vec![Instruction::Let(local, receipt.value)],
+            lowered,
+            lender,
+        )
     }
     /// Lowers arms of which exactly one runs, joining ownership after them.
     #[allow(clippy::type_complexity)]
@@ -795,6 +832,7 @@ impl Checker<'_> {
         scope: &mut Scope,
         mut code: Vec<Instruction>,
         arms: Vec<(Value, Vec<(Ty, &str, Value)>, &[Stmt])>,
+        lender: Option<usize>,
     ) -> Result<(Vec<Instruction>, bool), String> {
         self.uses_text = true;
         let mut chain = vec![Instruction::Panic(Value::Text("invalid match tag".into()))];
@@ -818,7 +856,7 @@ impl Checker<'_> {
                         Access::Copy
                     },
                     BindingFlavor::Read,
-                    None,
+                    lender.filter(|_| ty.owner()),
                 )?;
                 selected.push(Instruction::Let(index, value));
             }
@@ -1236,4 +1274,35 @@ pub(super) fn contains_return(body: &[Stmt]) -> bool {
         Stmt::EnumMatch(_, arms) => arms.iter().any(|(_, body)| contains_return(body)),
         _ => false,
     })
+}
+#[cfg(test)]
+mod tests {
+    use super::super::parse;
+
+    // A changed column must change the text: it is all that keeps an upgrade
+    // from reading the arrays of the old code as something else.
+    #[test]
+    fn the_contract_names_every_state_array() {
+        let source = "define enum Colour { Red, Blue }
+             define inverted class Item as
+               pub let int n; pub let Colour colour;
+               pub constructor(int n) { self.n = n; self.colour = Colour.Red; }
+             end
+             define actor Shelf as
+               state {
+                 let Array<bool> flags = new Array<bool>();
+                 let InvertedArray<Item> items = new InvertedArray<Item>();
+               }
+               receive(ActorMail<int> mail): void using state.write {
+                 self.handle_state(critical-write |s| -> { s.items.push(new Item(mail.value)); });
+               }
+             end
+             pub fnc main(): int { val s = spawn Shelf(); s.send(1); return 0; }";
+        let program = parse(source, &[]).unwrap();
+        assert_eq!(
+            program.mail_actors[0].contract.state,
+            "let flags:[bool];let items:class $InvertedArray.Item{val $n:[int];\
+             val $colour:[enum Colour{Red{},Blue{}}];};"
+        );
+    }
 }

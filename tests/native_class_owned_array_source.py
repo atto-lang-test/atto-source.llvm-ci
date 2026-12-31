@@ -396,7 +396,7 @@ pub fnc main(): int {
     "nested-actor-send-colliding-local": ("""define class ValueCell as
   pub let int items = 0;
 end
-define actor Worker as {
+define serial actor Worker as {
   let total: int = 0;
   pub on_message(int n): int { return total + n; }
 }
@@ -445,11 +445,12 @@ pub fnc main(): int {
   return 42;
 }
 """, "Array<int> cannot be accessed through a borrowed class"),
-    "forbid-owning-parameter": (CLASS + """fnc change(Shelf shelf): int {
+    "forbid-plain-parameter-mutation": (CLASS + """fnc change(Shelf shelf): int {
+  shelf.first.add(1);
   return shelf.number;
 }
 pub fnc main(): int { return 42; }
-""", "by-value class parameter"),
+""", "Array<int> cannot be accessed through a borrowed class"),
     "forbid-field-value-escape": (CLASS + """pub fnc main(): int {
   let mut Shelf shelf = new Shelf();
   const leaked: int = shelf.first;
@@ -582,7 +583,7 @@ def check(compiler, clang, source_root, sanitizers):
         # ActorRef.send(...) call. This is a compiler/IR control: the isolated
         # test runner does not link the actor scheduler runtime.
         actor_source = work / "direct-actor-send.ores"
-        actor_source.write_text("""define actor Worker as {
+        actor_source.write_text("""define serial actor Worker as {
   let total: int = 0;
   pub on_message(int n): int { return total + n; }
 }

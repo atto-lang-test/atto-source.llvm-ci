@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[3]
 CRATE = ROOT / "frontend/nominal_shared"
 DELTA = CRATE / "upstream-delta"
 FRONTEND = ("nominal", "nominal_http", "nominal_nio", "nominal_cli",
-            "nominal_actor", "nominal_enum", "nominal_mail", "nominal_stream", "nominal_targets", "nominal_purity",
+            "nominal_actor", "nominal_generics", "nominal_enum", "nominal_mail", "nominal_stream", "nominal_targets", "nominal_purity",
             "nominal_inverted", "nominal_columns")
 PLANNER = ("nominal_native", "nominal_http_native", "nominal_http_program",
            "nominal_cli_native", "nominal_actor_native",
@@ -35,6 +35,7 @@ COPIES |= {f"src/{n}.rs": f"src/{n}.rs" for n in PLANNER}
 COPIES |= {
     "frontend/nominal_shared/src/frontend/quoted_source.rs": "src/quoted_source.rs",
     "frontend/nominal_shared/src/module_link.rs": "src/module_link.rs",
+    "frontend/nominal_shared/src/module_names.rs": "src/module_names.rs",
 }
 
 

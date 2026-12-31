@@ -12,29 +12,29 @@
 +pub use cli::{CliOp, DB_ERROR_SCHEMA, IO_ERROR_SCHEMA, SELECT_RESULT_SCHEMA};
 +pub use nio::{BytesOp, NIO_PAIR_SCHEMA, NioOp};
  #[path = "nominal_columns.rs"]
-@@ -35,3 +35,3 @@
+@@ -37,3 +37,3 @@
  mod targets;
 -pub(crate) use generic_actor::{
 +pub use generic_actor::{
      ActorProtocol, ActorValueLayout, ActorValueShape, GenericActorSignature, MAIL_SCHEMA,
-@@ -39,4 +39,4 @@
+@@ -41,4 +41,4 @@
  };
 -pub(crate) use mail::{MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA};
 -pub(crate) use stream::StreamStage;
 +pub use mail::{MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA};
 +pub use stream::StreamStage;
  
-@@ -281,3 +281,3 @@
+@@ -345,3 +345,3 @@
  #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 -pub(crate) enum SupervisorSelection {
 +pub enum SupervisorSelection {
      InheritedLegacy,
-@@ -2220,3 +2220,3 @@
+@@ -2413,3 +2413,3 @@
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 -pub(crate) enum Ty {
 +pub enum Ty {
      Int,
-@@ -2301,6 +2301,6 @@
+@@ -2521,6 +2521,6 @@
  }
 -pub(crate) const ERROR_SCHEMA: i64 = 1 << 25;
 +pub const ERROR_SCHEMA: i64 = 1 << 25;
@@ -43,22 +43,22 @@
 -    pub(crate) fn persistent_array_element(self) -> bool {
 +    pub fn persistent_array_element(self) -> bool {
          matches!(
-@@ -2376,3 +2376,3 @@
+@@ -2596,3 +2596,3 @@
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 -pub(crate) enum Unary {
 +pub enum Unary {
      Not,
-@@ -2381,3 +2381,3 @@
+@@ -2601,3 +2601,3 @@
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 -pub(crate) enum Binary {
 +pub enum Binary {
      Add,
-@@ -2408,3 +2408,3 @@
+@@ -2628,3 +2628,3 @@
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 -pub(crate) enum ProcessOp {
 +pub enum ProcessOp {
      UniqueId,
-@@ -2414,9 +2414,9 @@
+@@ -2634,9 +2634,9 @@
  #[derive(Clone, Copy)]
 -pub(crate) struct FlatShape {
 -    pub(crate) schema: i64,
@@ -73,22 +73,22 @@
 -pub(crate) enum Value {
 +pub enum Value {
      Int(i64),
-@@ -2479,3 +2479,3 @@
+@@ -2703,3 +2703,3 @@
  #[derive(Clone, Copy, PartialEq, Eq)]
 -pub(crate) enum LoopScratch {
 +pub enum LoopScratch {
      None,
-@@ -2485,3 +2485,3 @@
+@@ -2709,3 +2709,3 @@
  #[derive(Clone)]
 -pub(crate) enum Instruction {
 +pub enum Instruction {
      Let(usize, Value),
-@@ -2507,3 +2507,3 @@
+@@ -2733,3 +2733,3 @@
  }
 -pub(crate) fn loop_can_exit(body: &[Instruction]) -> bool {
 +pub fn loop_can_exit(body: &[Instruction]) -> bool {
      body.iter().any(|instruction| match instruction {
-@@ -2516,38 +2516,38 @@
+@@ -2742,39 +2742,39 @@
  }
 -pub(crate) struct Function {
 -    pub(crate) routine: bool,
@@ -134,6 +134,7 @@
 -    pub(crate) uses_nio: bool,
 -    pub(crate) uses_pop: bool,
 -    pub(crate) uses_codepoints: bool,
+-    pub(crate) uses_split: bool,
 -    pub(crate) uses_array_set: bool,
 -    pub(crate) actors: Vec<ActorSignature>,
 -    pub(crate) tasks: Vec<TaskSignature>,
@@ -154,6 +155,7 @@
 +    pub uses_nio: bool,
 +    pub uses_pop: bool,
 +    pub uses_codepoints: bool,
++    pub uses_split: bool,
 +    pub uses_array_set: bool,
 +    pub actors: Vec<ActorSignature>,
 +    pub tasks: Vec<TaskSignature>,
@@ -161,7 +163,7 @@
 +    pub serve_callbacks: Vec<usize>,
 +    pub mail_actors: Vec<MailActorProgram>,
  }
-@@ -2684,21 +2684,21 @@
+@@ -2918,21 +2918,21 @@
  }
 -pub(crate) struct ActorStateField {
 -    pub(crate) name: String,
@@ -201,17 +203,17 @@
 +    pub init: Option<usize>,
 +    pub retire: Option<usize>,
      retire_effects: (bool, bool),
-@@ -8289,3 +8289,3 @@
+@@ -8930,3 +8930,3 @@
  
 -pub(crate) fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
 +pub fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
      checked(source, imports, true, None)?.ok_or_else(|| error("main is missing"))
-@@ -8296,3 +8296,3 @@
+@@ -8937,3 +8937,3 @@
  /// an actual declared entry, nor silently accept an invalid main.
 -pub(crate) fn check(source: &str, imports: &[LinkedUnit]) -> Result<(), String> {
 +pub fn check(source: &str, imports: &[LinkedUnit]) -> Result<(), String> {
      checked(source, imports, false, None).map(|_| ())
-@@ -8311,3 +8311,3 @@
+@@ -8952,3 +8952,3 @@
  /// publishes guest code. Pre-ownership failures do not invent an MIR.
 -pub(crate) fn borrow_report(
 +pub fn borrow_report(

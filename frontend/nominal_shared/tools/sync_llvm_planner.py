@@ -28,10 +28,10 @@ def adapt_native(text, commit):
 }
 
 pub(crate) fn emit_with_address_sanitizer(program: &Program, sanitize_address: bool) -> Result<String, String> {""")
-    # The target setup is its own function; LLVM IR needs none of it.
-    setup_start = text.index("fn object_module() -> Result<IrModule, String> {")
-    setup_end = text.index("pub(crate) fn emit(", setup_start)
-    text = text[:setup_start] + text[setup_end:]
+    # The host ISA and object writer belong to Cranelift alone.
+    native_start = text.index("fn object_module() -> Result<IrModule, String> {")
+    native_end = text.index("\n}\n\n", native_start) + 3
+    text = text[:native_start] + text[native_end:]
     text = replace_once(text, "let mut module = object_module()?;", "let mut module = IrModule::new();")
     return replace_once(text, "module.finish().emit().map_err(|e| e.to_string())", "module.finish_llvm(sanitize_address)")
 

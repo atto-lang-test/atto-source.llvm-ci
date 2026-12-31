@@ -34,59 +34,63 @@
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          ctx: &mut cranelift_codegen::Context,
-@@ -127,3 +127,3 @@
- pub(super) fn data(
+@@ -126,7 +126,3 @@
+ }
+-pub(super) fn data(
 -    module: &mut ObjectModule,
-+    module: &mut IrModule,
-     name: &str,
-@@ -152,3 +152,3 @@
+-    name: &str,
+-    bytes: Vec<u8>,
+-) -> Result<DataId, String> {
++pub(super) fn data(module: &mut IrModule, name: &str, bytes: Vec<u8>) -> Result<DataId, String> {
+     let id = module
+@@ -152,3 +148,3 @@
  pub(super) fn reloc_layout(
 -    module: &ObjectModule,
 +    module: &IrModule,
      desc: &mut DataDescription,
-@@ -163,3 +163,3 @@
+@@ -163,3 +159,3 @@
  pub(super) fn declare_layouts(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      program: &Program,
-@@ -173,5 +173,3 @@
+@@ -173,5 +169,3 @@
          }
 -        if let Some(generic) = &actor.generic
 -            && generic.v2
 -        {
 +        if let Some(generic) = actor.generic.as_ref().filter(|generic| generic.v2) {
              for protocol in &generic.protocols {
-@@ -240,3 +238,3 @@
+@@ -240,3 +234,3 @@
  impl AccessIds<FuncId> {
 -    pub(super) fn declare(module: &mut ObjectModule) -> Result<Self, String> {
 +    pub(super) fn declare(module: &mut IrModule) -> Result<Self, String> {
          Ok(Self {
-@@ -250,3 +248,3 @@
+@@ -250,3 +244,3 @@
          self,
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          ctx: &mut cranelift_codegen::Context,
-@@ -263,3 +261,3 @@
+@@ -263,3 +257,3 @@
          self,
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          imports: &Imports<FuncId>,
-@@ -807,3 +805,3 @@
+@@ -807,3 +801,3 @@
  fn callback(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -1048,3 +1046,3 @@
+@@ -1048,3 +1042,3 @@
  fn layout_table(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      graph: &FunctionGraph<'_>,
-@@ -1075,3 +1073,3 @@
+@@ -1075,3 +1069,3 @@
  pub(super) fn emit_descriptors(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -1263,3 +1261,3 @@
+@@ -1263,3 +1257,3 @@
  pub(super) fn emit_pipe_descriptors(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,

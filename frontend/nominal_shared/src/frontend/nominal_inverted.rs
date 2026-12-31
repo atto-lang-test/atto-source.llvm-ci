@@ -93,6 +93,11 @@ impl Parser {
     /// `define struct Name as fields end`. Methods come from `mtd` and `impl`.
     pub(super) fn structure(&mut self, public: bool) -> Result<RawClass, String> {
         let name = self.name()?;
+        if self.peek() == "<" {
+            return Err(error(
+                "E_GENERIC: a struct has no type parameters yet; use a class",
+            ));
+        }
         let mut implements = Vec::new();
         if self.eat("implements") {
             loop {
@@ -138,6 +143,8 @@ impl Parser {
         }
         Ok(RawClass {
             name,
+            type_parameters: Vec::new(),
+            copy: false,
             public,
             value_type: true,
             inverted: false,
@@ -147,10 +154,10 @@ impl Parser {
             implements,
         })
     }
-    /// `impl Owner as { [pub] mtd name(...) ... } end`
+    /// `impl Owner as [pub] mtd name(...): T { ... } ... end`
     /// (atto-spec grouped-impl-receivers-v1).
     pub(super) fn grouped_methods(&mut self) -> Result<Vec<mail::OutsideMethod>, String> {
-        let owner = self.name()?;
+        let owner = (self.name()?, self.type_parameters()?);
         if matches!(self.peek(), "for" | "implements") {
             return Err(error(
                 "E_IMPL: conformance is written `implements` on the owner, not on its impl block",
@@ -168,8 +175,8 @@ impl Parser {
                 ));
             }
             let name = self.name()?;
-            let (params, receiver_mut) = self.parameters(true)?;
-            methods.push(self.method_tail(owner.clone(), public, receiver_mut, name, params)?);
+            let (params, receiver) = self.parameters(true)?;
+            methods.push(self.method_tail(owner.clone(), public, receiver, name, params)?);
         }
         if methods.is_empty() {
             return Err(error("E_IMPL: an impl block needs at least one method"));
@@ -239,9 +246,14 @@ fn store_class(class: &RawClass) -> RawClass {
     let method = |name: &str, params: Vec<(TypeSyntax, String)>, body| RawFunction {
         name: name.into(),
         type_parameter: None,
+        type_parameters: Vec::new(),
+        copy: false,
         lifetimes: Vec::new(),
         public: true,
-        receiver_mut: true,
+        receiver: Receiver {
+            mode: ReceiverMode::Write,
+            ..Receiver::implicit()
+        },
         routine: false,
         suspends: false,
         static_method: false,
@@ -301,6 +313,8 @@ fn store_class(class: &RawClass) -> RawClass {
     row_values.extend(values.iter().cloned());
     RawClass {
         name: format!("{STORE_PREFIX}{}", class.name),
+        type_parameters: Vec::new(),
+        copy: false,
         public: class.public,
         value_type: false,
         inverted: false,
@@ -493,6 +507,9 @@ impl Declarations {
             base,
             mask,
             signature: Rc::new(Signature {
+                copy: signature.copy,
+                checked_on_call: false,
+                implicit_receiver: false,
                 name: format!("{} on stored rows", signature.name),
                 unit: signature.unit,
                 owner: signature.owner,
@@ -515,6 +532,7 @@ impl Declarations {
         for (index, signature) in self.functions.iter().enumerate() {
             if let Some(class) = signature.owner
                 && self.classes[class].inverted
+                && !signature.checked_on_call
                 && signature.constructor.is_none()
                 && !signature.suspends
                 && !signature.routine

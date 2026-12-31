@@ -33,7 +33,7 @@ impl<'a> Effects<'a> {
                     self.mark("local assignment");
                     self.value(value);
                 }
-                Instruction::SetField(_, _, _, receiver, value) => {
+                Instruction::SetField(_, _, _, receiver, value, _) => {
                     self.mark("field mutation");
                     self.value(receiver);
                     self.value(value);
@@ -87,6 +87,8 @@ impl<'a> Effects<'a> {
             | Value::ToText(_, operand) => self.value(operand),
             Value::Binary(_, left, right)
             | Value::StartsWith(left, right)
+            | Value::TextContains(left, right)
+            | Value::TextSplit(left, right)
             | Value::ProductIndex(_, _, left, right)
             | Value::ArrayGet(left, right)
             | Value::Row(left, right)
@@ -145,7 +147,7 @@ impl<'a> Effects<'a> {
                     self.value(payload);
                 }
             }
-            Value::Print(_, _, operand) => {
+            Value::Print(_, _, _, operand) => {
                 self.mark("stdio output");
                 self.value(operand);
             }

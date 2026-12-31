@@ -17,6 +17,15 @@ pub(super) struct RawEnum {
     public: bool,
     variants: Vec<(String, Vec<(Option<String>, TypeSyntax)>)>,
 }
+impl RawEnum {
+    pub(super) fn export(&self) -> (&str, bool) {
+        (&self.name, self.public)
+    }
+    pub(super) fn types_mut(&mut self) -> impl Iterator<Item = &mut TypeSyntax> {
+        let fields = self.variants.iter_mut().flat_map(|(_, fields)| fields);
+        fields.map(|(_, ty)| ty)
+    }
+}
 struct Variant {
     name: String,
     /// Field name (none for `Count: int`), its type and its cells.
@@ -75,6 +84,9 @@ enum PatternPayload {
 type Arm<T> = (Pattern, T);
 
 impl Pattern {
+    pub(super) fn guard_mut(&mut self) -> Option<&mut Expr> {
+        self.guard.as_mut()
+    }
     /// The arms `Ok(v)` and `Full(v)` are also read for built-in outcomes.
     pub(super) fn single(name: &str, binding: Option<String>) -> Self {
         Self {
@@ -694,9 +706,10 @@ impl Checker<'_> {
         ty: Ty,
         subject: usize,
         arms: &'p [Arm<T>],
+        lender: Option<usize>,
     ) -> Result<Vec<Lowered<'p, T>>, String> {
         if matches!(ty, Ty::Option(_) | Ty::Result(_)) {
-            return self.sum_patterns(ty, subject, arms);
+            return self.sum_patterns(ty, subject, arms, lender);
         }
         let (Ty::Enum(id) | Ty::Data(id)) = ty else {
             return Self::literal_patterns(ty, subject, arms);
@@ -791,10 +804,11 @@ impl Checker<'_> {
         ty: Ty,
         subject: usize,
         arms: &'p [Arm<T>],
+        lender: Option<usize>,
     ) -> Result<Vec<Lowered<'p, T>>, String> {
-        if !self.declarations.copy_sum(ty) {
+        if lender.is_none() && !self.declarations.copy_sum(ty) {
             return Err(error(
-                "E_TYPE: this match requires int, bool, String or enum payloads",
+                "E_TYPE: this match requires int, bool, String, enum, or nested Option and Result payloads",
             ));
         }
         let schema = Declarations::sum_schema(ty).expect("sum schema");
@@ -862,6 +876,15 @@ impl Checker<'_> {
         }
         Ok(subject)
     }
+    /// The owner that a match reads an `Option` or `Result` of owned payloads
+    /// from. The arms may read the payload while that owner stays lent.
+    pub(super) fn match_lender(&self, subject: &TypedValue) -> Option<usize> {
+        (matches!(subject.ty, Ty::Option(_) | Ty::Result(_))
+            && subject.access == Access::Read
+            && !self.declarations.copy_sum(subject.ty))
+        .then_some(subject.root)
+        .flatten()
+    }
     /// Lets a borrowed `Option` or `Result` of plain values be returned.
     pub(super) fn share_copy_sum(&self, value: TypedValue) -> TypedValue {
         if value.access == Access::Read && self.declarations.copy_sum(value.ty) {
@@ -922,6 +945,7 @@ impl Checker<'_> {
         test: Value,
         bindings: &[(Ty, &str, Value)],
         guard: Option<&Expr>,
+        lender: Option<usize>,
     ) -> Result<Value, String> {
         let Some(guard) = guard else {
             return Ok(test);
@@ -930,7 +954,7 @@ impl Checker<'_> {
             return Err(error("a match guard compares values without calls"));
         }
         let mut arm = scope.clone();
-        let code = self.bind_pattern(&mut arm, bindings)?;
+        let code = self.bind_pattern(&mut arm, bindings, lender)?;
         let guard = self.expression(&mut arm, guard)?.expect(Ty::Bool, false)?;
         Ok(Value::Choose(
             Box::new(test),
@@ -942,6 +966,7 @@ impl Checker<'_> {
         &mut self,
         arm: &mut Scope,
         bindings: &[(Ty, &str, Value)],
+        lender: Option<usize>,
     ) -> Result<Vec<Instruction>, String> {
         let mut code = Vec::new();
         for (ty, name, value) in bindings {
@@ -950,9 +975,14 @@ impl Checker<'_> {
                     arm,
                     (*name).to_owned(),
                     *ty,
-                    Access::Copy,
+                    // A nested Option or Result is read through the value matched.
+                    if ty.owner() {
+                        Access::Read
+                    } else {
+                        Access::Copy
+                    },
                     BindingFlavor::Read,
-                    None,
+                    lender.filter(|_| ty.owner()),
                 )?;
                 code.push(Instruction::Let(index, value.clone()));
             }
@@ -975,13 +1005,19 @@ impl Checker<'_> {
         arms: &[Arm<Vec<Stmt>>],
     ) -> Result<(Vec<Instruction>, bool), String> {
         let ty = subject.ty;
+        let lender = self.match_lender(&subject);
         let local = self.hidden_local(ty)?;
         let mut lowered = Vec::new();
-        for (test, bindings, guard, body) in self.enum_patterns(ty, local, arms)? {
-            let condition = self.guarded(scope, test, &bindings, guard)?;
+        for (test, bindings, guard, body) in self.enum_patterns(ty, local, arms, lender)? {
+            let condition = self.guarded(scope, test, &bindings, guard, lender)?;
             lowered.push((condition, bindings, body.as_slice()));
         }
-        self.exclusive_arms(scope, vec![Instruction::Let(local, subject.value)], lowered)
+        self.exclusive_arms(
+            scope,
+            vec![Instruction::Let(local, subject.value)],
+            lowered,
+            lender,
+        )
     }
     pub(super) fn enum_value_match(
         &mut self,
@@ -991,15 +1027,16 @@ impl Checker<'_> {
         expected: Option<Ty>,
     ) -> Result<TypedValue, String> {
         let subject = self.match_subject(scope, target)?;
+        let lender = self.match_lender(&subject);
         let local = self.hidden_local(subject.ty)?;
         let mut result = expected;
         let mut lowered = Vec::new();
         let mut moved = scope.clone();
         let taken = self.state_taken.clone();
-        for (test, bindings, guard, body) in self.enum_patterns(subject.ty, local, arms)? {
-            let condition = self.guarded(scope, test, &bindings, guard)?;
+        for (test, bindings, guard, body) in self.enum_patterns(subject.ty, local, arms, lender)? {
+            let condition = self.guarded(scope, test, &bindings, guard, lender)?;
             let mut arm = scope.clone();
-            let code = self.bind_pattern(&mut arm, &bindings)?;
+            let code = self.bind_pattern(&mut arm, &bindings, lender)?;
             let value = self.expression_expected(&mut arm, body, result)?;
             if self.state_taken != taken {
                 return Err(error("critical state take inside a match expression"));

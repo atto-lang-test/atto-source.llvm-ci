@@ -5,34 +5,32 @@
 -use crate::functional_pipelines::{Fn as ScalarFn, LinkedImportKind, LinkedUnit};
 +use crate::functional_pipelines::{LinkedImportKind, LinkedUnit};
  use crate::open_source_file;
-@@ -38,9 +38,7 @@
-     match selector {
--        "core/budget_growth_v2" | "alloc/budget_growth_v2" => {
+@@ -39,8 +39,8 @@
+         "core/budget_growth_v2" | "alloc/budget_growth_v2" => {
 -            Some(include_str!("../stdlib/core/budget_growth_v2.atto"))
--        }
--        "core/html_text_width_v1" | "std/html_text_width_v1" => {
++            Some(include_str!("../../../stdlib/core/budget_growth_v2.atto"))
+         }
+         "core/html_text_width_v1" | "std/html_text_width_v1" => {
 -            Some(include_str!("../stdlib/core/html_text_width_v1.atto"))
 -        }
 -        "core/utf8_width_v1" => Some(include_str!("../stdlib/core/utf8_width_v1.atto")),
-+        "core/budget_growth_v2" | "alloc/budget_growth_v2" =>
-+            Some(include_str!("../../../stdlib/core/budget_growth_v2.atto")),
-+        "core/html_text_width_v1" | "std/html_text_width_v1" =>
-+            Some(include_str!("../../../stdlib/core/html_text_width_v1.atto")),
++            Some(include_str!("../../../stdlib/core/html_text_width_v1.atto"))
++        }
 +        "core/utf8_width_v1" => Some(include_str!("../../../stdlib/core/utf8_width_v1.atto")),
          // These compiler-owned namespace interfaces carry only a trusted
-@@ -53,4 +51,4 @@
+@@ -53,4 +53,4 @@
          "std/db/sqlite" => Some("define pub module sqlite as end"),
 -        "std/json_text_object" => Some(include_str!("../stdlib/std/json_text_object.atto")),
 -        "alloc/string" => Some(include_str!("../stdlib/alloc/string.atto")),
 +        "std/json_text_object" => Some(include_str!("../../../stdlib/std/json_text_object.atto")),
 +        "alloc/string" => Some(include_str!("../../../stdlib/alloc/string.atto")),
          _ => None,
-@@ -116,3 +114,3 @@
+@@ -126,3 +126,3 @@
      {
 -        return Err("E_PIPE_TAGGED_SUM_UNSUPPORTED: typed Option/Result/trap is unsupported by the Cranelift scalar backend".into());
 +        return Err("E_PIPE_TAGGED_SUM_UNSUPPORTED: typed sum constructors are reserved import identifiers".into());
      }
-@@ -838,19 +836,3 @@
+@@ -848,19 +848,3 @@
  
 -/// Link explicitly named public scalar helpers and modules in a manifest-backed
 -/// single-package source graph. The resulting validated graph is lowered
@@ -53,7 +51,7 @@
 -
 +/// Resolve the named nominal source graph.
  pub(crate) fn load_nominal_linked_units(
-@@ -978,2 +960,3 @@
+@@ -988,2 +972,3 @@
              let source = load_bounded(&path, self.module_bytes)?;
 +            crate::frontend::reject_source_unicode_controls(&source)?;
              let (source, imports) = match source_with_import_header(&source)? {
