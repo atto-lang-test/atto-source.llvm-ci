@@ -174,6 +174,7 @@ run_case(do_ifnot_loop_break "${fixtures}/do_ifnot_loop_break.atto" 3)
 run_case(do_unless_loop_break "${fixtures}/do_unless_loop_break.atto" 4)
 run_case(do_ifnot_nested_loops "${fixtures}/do_ifnot_nested_loops.atto" 2)
 run_case(loop_bodies "${fixtures}/loop_bodies.atto" 42)
+run_case(inline_modules "${fixtures}/inline_modules.atto" 42)
 # Real compiler + LLVM IR + clang + process exit status, not parser-only fixtures.
 run_case(comma_body_fnc_routine "${fixtures}/comma_body_fncs.atto" 42)
 run_case(comma_body_mtd "${fixtures}/comma_body_methods.atto" 42)
@@ -251,17 +252,38 @@ reject_case(scalar_loop_rejects_owned_resources
 reject_case(scalar_loop_rejects_early_return
   "pub fnc main(): int { loop { do ifnot false then return 4; fi } return 0; }\n"
   "native scalar loop requires pure scalar writes and structured loop control")
+# A module that shares its file keeps its members private and its name unique.
+reject_case(inline_module_private_member
+  "define module A as\n  fnc secret(): int { return 1; }\nend\nfnc main(): int { return A.secret(); }\n"
+  "imported function is private: 'A.secret'")
+reject_case(inline_module_unqualified_member
+  "define module A as\n  pub fnc one(): int { return 1; }\nend\nfnc main(): int { return one(); }\n"
+  "unknown function")
+reject_case(inline_module_cannot_see_file_functions
+  "define module A as\n  pub fnc one(): int { return helper(); }\nend\nfnc helper(): int { return 1; }\nfnc main(): int { return A.one(); }\n"
+  "unknown function")
+reject_case(inline_module_duplicate
+  "define module A as\n  pub fnc one(): int { return 1; }\nend\ndefine module A as\n  pub fnc two(): int { return 2; }\nend\nfnc main(): int { return A.one(); }\n"
+  "duplicate module 'A'")
+reject_case(inline_module_name_shadowed
+  "define module A as\n  pub fnc one(): int { return 1; }\nend\nfnc main(): int { val int A = 2; return A; }\n"
+  "cannot be shadowed: 'A'")
+# The error is on the last line; its byte offset must count the module's text.
+reject_case(inline_module_error_offset
+  "define module A as\n  pub fnc one(): int { return 1; }\nend\nfnc main(): int { return ]; }\n"
+  "at byte 83")
+
 # Loop bodies (atto-spec 27): one closing word, no empty condition, no post-test
 # suffix read as a second loop, and the same purity rule for every spelling.
 reject_case(loop_body_missing_close
   "pub fnc main(): int { let int i = 0; while i < 3 do i = i + 1; return i; }\n"
-  "native statement follows terminal return")
+  "expected 'end'")
 reject_case(loop_body_two_closes
   "pub fnc main(): int { loop do { break; } end return 0; }\n"
   "expected")
 reject_case(while_empty_condition
   "pub fnc main(): int { while () { } return 0; }\n"
-  "expected")
+  "while requires a condition")
 reject_case(while_integer_condition
   "pub fnc main(): int { let int i = 0; while 1 do i = i + 1; done return i; }\n"
   "native if condition")
