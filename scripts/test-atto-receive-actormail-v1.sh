@@ -146,22 +146,37 @@ done
 no E_SEALED "$P $S { self.total = 7; } $R { return; }"
 no "must be the last action" "$P $R { self.send(1); self.total = 2; return; }"
 no "may only use handle_state" "$P $R { set x <- 1; return; }"
-# the older on_message handler has no handle_state, so using a field needs serial
-M='pub fnc on_message(int n): int'
-for how in total self.total; do
-  KIND='serial actor'
-  ok "$P $M { $how = $how + n; return $how; }"
-  KIND=actor
-  no E_SEALED "$P $M { $how = n; return n; }"
-  no E_SEALED "$P $M { return $how; }"
-  no E_SEALED "$P $M { return n + ($how * 2); }"
+# the older on_message handler takes the same guards, and serial changes nothing
+M='pub fnc on_message(int n): int' GET='self.handle_state(critical-read |s| -> s.total)'
+for KIND in actor 'serial actor'; do
+  ok "$P $M { $G s.total = s.total + n; }); return $GET; }"
+  cp "$work/out" "$work/on_message.${KIND%% *}"
+  same "$P $M { $G s.total = s.total + 1; }); return n; }" "$P $M { $G set s.total++; }); return n; }" "$P $M { $G set s.total <- s.total + 1; }); return n; }"
+  ok "$P let int seen = 0; $M { $G s.seen = s.seen + 1; s.total = n; }); return self.handle_state(critical-read |r| -> r.total * 10 + r.seen); }"
+  ok "$P $M { return $GET + n; }"
+  ok "$P $M { return n + 1; }"
+  for how in total self.total; do
+    no E_SEALED "$P $M { $how = n; return n; }"
+    no E_SEALED "$P $M { set $how <- n; return n; }"
+    no E_SEALED "$P $M { return $how; }"
+    no E_SEALED "$P $M { return n + ($how * 2); }"
+    no E_SEALED "$P $M { $G s.total = total + n; }); return n; }"
+  done
+  no "may not use self" "$P $M { $G s.total = $GET; }); return n; }"
+  no "shadows" "$P $M { return self.handle_state(critical-read |n| -> n.total); }"
+  no "expected critical-write" "$P $M { self.handle_state(critical-read |s| -> { s.total = 1; }); return n; }"
+  no "expected critical-read" "$P $M { return self.handle_state(critical-write |s| -> s.total); }"
+  no "immutable or unknown actor field" "$P val int step = 2; $M { $G s.step = n; }); return n; }"
+  no "unknown actor field" "$P $M { $G s.nope = n; }); return n; }"
+  no "only assign state fields" "$P $M { $G n = 1; }); return n; }"
+  no "" "$P $M { $GET; return n; }"
+  no "shadows field" "$P pub fnc on_message(int total): int { return total; }"
 done
-ok "$P $M { return n + 1; }"
-no "shadows field" "$P pub fnc on_message(int total): int { return total; }"
-# and serial may follow the attributes an actor can carry
+cmp "$work/on_message.actor" "$work/on_message.serial" || { echo 'FAIL serial changed the code'; exit 1; }
+# attributes an actor can carry do not lift the rule
 for how in '@ActorFrameBudget(2)' '@ActorMaxThreads(MaxActorThreads.LOW)'; do
   n=$((n + 1))
-  printf '%s define serial actor Counter as\n%s\nend\n' "$how" "$P $M { total = total + n; return total; }" >"$work/a.atto"
+  printf '%s define serial actor Counter as\n%s\nend\n' "$how" "$P $M { $G s.total = s.total + n; }); return $GET; }" >"$work/a.atto"
   "$llvmc" --target=host "$work/a.atto" >"$work/out" 2>"$work/err" || { echo "FAIL refused: $how"; cat "$work/err"; exit 1; }
 done
 # a receive that answers HTTP requests follows the same rule, serial or not

@@ -5067,11 +5067,8 @@ private:
 
     /** `name` was written in a handler body, bare or after `self .`. */
     void require_sealed_handler_field(const std::string& name) const {
-        if (!sealed_handler_fields_ || !sealed_handler_fields_->count(name)) return;
-        if (handler_has_guards_)
+        if (sealed_handler_fields_ && sealed_handler_fields_->count(name))
             fail("E_SEALED: actor field '" + name + "' is reachable only through self.handle_state");
-        fail("E_SEALED: on_message reads and writes actor field '" + name +
-                 "' directly, so the actor must be declared 'define serial actor'");
     }
 
     /** `++` or `--`, written without a space; null when neither is next. */
@@ -6099,14 +6096,12 @@ private:
     ActorDecl parse_actor_handler_body(ActorDecl actor, Function method,
                                       std::unordered_set<std::string>& names,
                                       bool suspends_actor, bool suspends_receive, bool braced) {
-        // A receive reaches its fields through handle_state, in every actor.
-        // on_message has no handle_state yet, so there a serial actor may still
-        // name them. A parameter that shadows a field gets its own error later.
+        // Every handler reaches its fields through handle_state, in every actor.
+        // A parameter that shadows a field gets its own error later.
         std::unordered_set<std::string> handler_fields; // not names: that has locals too
         for (const auto& field : actor.fields) handler_fields.insert(field.name);
         if (!method.parameters.empty()) handler_fields.erase(method.parameters.front().name);
-        if (!actor.serial || actor.canonical_receive()) sealed_handler_fields_ = &handler_fields;
-        handler_has_guards_ = actor.canonical_receive();
+        sealed_handler_fields_ = &handler_fields;
         struct SealedFieldsScope {
             const std::unordered_set<std::string>*& fields;
             ~SealedFieldsScope() { fields = nullptr; }
@@ -6174,6 +6169,19 @@ private:
             else require("end");
             return actor;
         }
+        // on_message takes the guards receive takes. Its message is a plain int,
+        // so the parameter and the owned temporaries are names a guard may not hide.
+        struct GuardScope {
+            Parser& p;
+            ~GuardScope() {
+                p.receive_fields_ = nullptr; p.receive_guard_.clear(); p.hook_locals_.clear();
+            }
+        } guard_scope{*this};
+        const bool guarded_message = !actor.canonical_receive();
+        if (guarded_message) {
+            receive_fields_ = &handler_fields;
+            hook_locals_.insert(method.parameters.front().name);
+        }
         // The first compiler-lowered per-message owned value slice is
         // deliberately synchronous and immutable. Handler temporaries are
         // allocated in the existing actor heap and dropped before returning;
@@ -6233,13 +6241,23 @@ private:
                 if (!names.insert(local.name).second)
                     fail("duplicate actor temporary owner");
                 local.heap_owned = true;
+                hook_locals_.insert(local.name);
                 method.locals.push_back(std::move(local));
+                continue;
+            }
+            if (guarded_message && token_.text == "self") {
+                advance();
+                require(".");
+                require_handle_state();
+                critical_write(method);
+                require(";");
                 continue;
             }
             ActorFieldWrite write;
             write.offset = token_.offset;
             const bool explicit_update = accept("set");
             if (explicit_update) {
+                if (token_.text != "self") require_sealed_handler_field(std::string(token_.text));
                 require("self"); require(".");
             } else if (accept("self")) require(".");
             require_sealed_handler_field(std::string(token_.text));
@@ -18877,7 +18895,6 @@ private:
     bool actor_handler_active_ = false;
     // Fields such a body may not name directly.
     const std::unordered_set<std::string>* sealed_handler_fields_ = nullptr;
-    bool handler_has_guards_ = false; // it is a receive, so handle_state exists
     bool actor_unary_http_active_ = false;
     bool actor_sealed_state_active_ = false;
     std::string actor_state_guard_binding_;
