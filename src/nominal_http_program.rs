@@ -3927,6 +3927,10 @@ fn emit_task(
         let offset = layout.array_offset.ok_or("E_TASK_V2_ARRAY_OWNER")?;
         let array = b.ins().iadd_imm_s(storage, i64::from(offset));
         init_array_context(&mut b, array);
+        let arrays = mail::state_arrays(program, index);
+        if arrays != 0 {
+            mail::attach_state_arrays(&mut b, &runtime, array, arrays, fail)?;
+        }
         access.store(&mut b, array, args[1]);
         let success = b.ins().iconst(I32, 1);
         b.ins().return_(&[success]);
@@ -4108,7 +4112,11 @@ fn emit_task(
     );
     if let (Some(offset), Some(arrays)) = (layout.array_offset, &refs.arrays) {
         let context = b.ins().iadd_imm_s(storage, i64::from(offset));
-        close_arrays(&mut b, arrays, context);
+        // The actor's own arrays outlive the hook.
+        let (array_mark, region_mark) = mail::array_marks(program, index);
+        let array_mark = constant(&mut b, array_mark);
+        let region_mark = constant(&mut b, region_mark);
+        retire_arrays_to(&mut b, arrays, context, array_mark, region_mark);
     }
     b.ins().jump(done, &[]);
     b.switch_to_block(done);

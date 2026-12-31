@@ -137,6 +137,19 @@ OresNativeIntArrayStatus oreslang_int_array_try_transfer_many(
     OresNativeIntArrayHandle* const destinations[],
     OresNativeIntArrayHandle* const sources[]);
 
+/* Trades the elements of two unowned scalar arrays in different regions. Both
+ * handles stay valid and neither array may hold or be a child. LIMIT leaves
+ * both unchanged. Nothing is allocated or copied. */
+OresNativeIntArrayStatus oreslang_int_array_try_exchange(
+    OresNativeIntArrayRegion* first_region, OresNativeIntArrayHandle first,
+    OresNativeIntArrayRegion* second_region, OresNativeIntArrayHandle second);
+/* Replaces the elements of an unowned scalar array with those of another one
+ * in a different region, reusing its storage when that is large enough. On
+ * failure the destination is unchanged. */
+OresNativeIntArrayStatus oreslang_int_array_try_copy_from(
+    OresNativeIntArrayRegion* source_region, OresNativeIntArrayHandle source,
+    OresNativeIntArrayRegion* destination_region, OresNativeIntArrayHandle destination);
+
 OresNativeIntArrayRegion* oreslang_int_array_region_open(void);
 OresNativeIntArrayHandle oreslang_int_array_new(OresNativeIntArrayRegion* region);
 void oreslang_int_array_reserve(OresNativeIntArrayRegion* region, OresNativeIntArrayHandle handle, uint64_t capacity);

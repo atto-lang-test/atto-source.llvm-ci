@@ -1,4 +1,4 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift ba2b7934bbe4.
+//! Nominal graph SSA planning pinned from atto-source.cranelift a1162c529b01.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
@@ -272,7 +272,7 @@ impl Imports<FuncId> {
             .then(|| NioImports::declare(module))
             .transpose()?;
         let mail = (!program.mail_actors.is_empty())
-            .then(|| MailImports::declare(module))
+            .then(|| MailImports::declare(module, program))
             .transpose()?;
         let task = (!program.tasks.is_empty())
             .then(|| TaskImports::declare(module))
@@ -660,7 +660,9 @@ impl Lower<'_, '_> {
     /// Removes the last element: whether there was one, and its bits.
     fn pop_element(&mut self, array: &Guest) -> Result<[Value; 2], String> {
         let array = self.expression(array)?;
-        let (region, token) = self.writable_array(array)?;
+        // Removing an element stores no reference, so a loop's scratch memory
+        // cannot leak into an older array.
+        let (region, token) = self.writable_array_typed(array, true)?;
         let pop = self
             .imports
             .arrays

@@ -1,4 +1,5 @@
 #include "NativeSourceRootV1.h"
+#include "NativeIntArrayRegion.h"
 #include "NativeOresVM.h"
 #include "NativeRecordRegion.h"
 #include "NativeSourceActorReplyV1.h"
@@ -5095,6 +5096,13 @@ static int32_t mail_reserve(OresSourceRootContextV1 &context, int64_t caller, ui
     entry.mail->name.assign(descriptor.name_utf8, descriptor.name_bytes);
     entry.mail->live.resize(descriptor.state_count);
     entry.mail->committed.resize(descriptor.state_count);
+    const auto arrays = std::count(descriptor.state_kinds, descriptor.state_kinds + descriptor.state_count,
+                                   uint64_t{ORES_SOURCE_MAIL_STATE_ARRAY});
+    if (arrays && !(entry.mail->arrays = MailArrays::open(static_cast<size_t>(arrays)))) {
+        (caller ? active_task->operation_failure : context.terminal_failure) =
+            io_failure(ENOMEM, "E_SPAWN_QUOTA: no memory for the arrays of an actor");
+        return ORES_SOURCE_OP_DENIED;
+    }
     // An actor's own spawn inherits the supervisor that authorized the actor.
     const bool under_workers = workers || (active_task && active_task->home && active_task->home->under_workers);
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
@@ -5335,14 +5343,18 @@ extern "C" int32_t ores_source_mail_restarted(uint64_t keep_writes, int64_t *out
     auto *mail = current_mail();
     if (!mail || !out || mail->started)
         return ORES_SOURCE_OP_DENIED;
-    if (keep_writes)
+    if (keep_writes) {
         mail->stored.reset();
+        if (mail->arrays)
+            mail->arrays->keep_writes();
+    }
     *out = mail->restarted;
     return ORES_SOURCE_OP_OK;
 }
 extern "C" int32_t ores_source_mail_state_get(uint64_t field, int64_t *out) {
     auto *mail = current_mail();
-    if (!mail || !out || field >= mail->live.size())
+    if (!mail || !out || field >= mail->live.size() ||
+        mail->descriptor->state_kinds[field] == ORES_SOURCE_MAIL_STATE_ARRAY)
         return ORES_SOURCE_OP_DENIED;
     const auto &slot = mail->live[field];
     if (mail->descriptor->state_kinds[field] != ORES_SOURCE_MAIL_STATE_TEXT) {
@@ -5352,12 +5364,37 @@ extern "C" int32_t ores_source_mail_state_get(uint64_t field, int64_t *out) {
     *out = publish_string({slot.text ? slot.text : "", slot.bytes});
     return *out ? ORES_SOURCE_OP_OK : ORES_SOURCE_OP_DENIED;
 }
+extern "C" int32_t ores_source_mail_state_arrays(uint64_t count, int64_t *out_region, int64_t *out_tokens) {
+    const auto *mail = current_mail();
+    if (!mail || !mail->arrays || mail->arrays->size() != count || !out_region || !out_tokens)
+        return ORES_SOURCE_OP_DENIED;
+    mail->arrays->attach(out_region, out_tokens);
+    return ORES_SOURCE_OP_OK;
+}
+extern "C" int32_t ores_source_mail_state_touch(uint64_t first, uint64_t count) {
+    auto *mail = current_mail();
+    if (!mail || !mail->arrays || first > mail->arrays->size() || count > mail->arrays->size() - first)
+        return ORES_SOURCE_OP_DENIED;
+    for (uint64_t i = first; i < first + count; ++i)
+        if (!mail->arrays->touch(i))
+            return ORES_SOURCE_OP_DENIED;
+    return ORES_SOURCE_OP_OK;
+}
+extern "C" int32_t ores_source_mail_state_assign(uint64_t array, int64_t region, int64_t token) {
+    auto *mail = current_mail();
+    if (!mail || !mail->arrays || array >= mail->arrays->size() || !region || !token)
+        return ORES_SOURCE_OP_DENIED;
+    auto *source = reinterpret_cast<OresNativeIntArrayRegion *>(static_cast<uintptr_t>(region));
+    return mail->arrays->assign(array, source, static_cast<uint64_t>(token)) ? ORES_SOURCE_OP_OK : ORES_SOURCE_OP_DENIED;
+}
 extern "C" int32_t ores_source_mail_state_set(uint64_t field, int64_t value) {
     auto *mail = current_mail();
     if (!mail || field >= mail->live.size())
         return ORES_SOURCE_OP_DENIED;
     auto &slot = mail->live[field];
     const auto kind = mail->descriptor->state_kinds[field];
+    if (kind == ORES_SOURCE_MAIL_STATE_ARRAY)
+        return ORES_SOURCE_OP_DENIED;
     if (kind != ORES_SOURCE_MAIL_STATE_TEXT) {
         if (kind == ORES_SOURCE_MAIL_STATE_BOOL && value != 0 && value != 1)
             return ORES_SOURCE_OP_DENIED;

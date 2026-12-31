@@ -52,6 +52,115 @@ class MailHeap {
         std::free(data);
     }
 };
+// Arrays of one incarnation. `live` is what the source reads and writes.
+// `saved` holds the committed elements of the arrays that this turn changed.
+class MailArrays {
+    class Copy {
+        OresNativeIntArrayRegion *region_ = nullptr;
+        std::vector<OresNativeIntArrayHandle> tokens_;
+
+      public:
+        Copy() = default;
+        Copy(const Copy &) = delete;
+        Copy &operator=(const Copy &) = delete;
+        ~Copy() {
+            for (const auto token : tokens_)
+                oreslang_int_array_drop(region_, token);
+            if (region_)
+                oreslang_int_array_region_close(region_);
+        }
+        bool open(size_t count) {
+            if (oreslang_int_array_try_region_open_cli(&region_) != ORES_NATIVE_ARRAY_OK)
+                return false;
+            tokens_.reserve(count);
+            for (size_t i = 0; i < count; ++i)
+                if (!add())
+                    return false;
+            return true;
+        }
+        bool add() {
+            OresNativeIntArrayHandle token = 0;
+            if (oreslang_int_array_try_new(region_, &token) != ORES_NATIVE_ARRAY_OK)
+                return false;
+            tokens_.push_back(token);
+            return true;
+        }
+        OresNativeIntArrayRegion *region() const { return region_; }
+        const std::vector<OresNativeIntArrayHandle> &tokens() const { return tokens_; }
+        // Releases the storage of one array. Its free slot serves the new one.
+        void clear(size_t at) {
+            oreslang_int_array_drop(region_, tokens_[at]);
+            require(oreslang_int_array_try_new(region_, &tokens_[at]) == ORES_NATIVE_ARRAY_OK);
+        }
+        bool exchange(size_t at, OresNativeIntArrayRegion *region, OresNativeIntArrayHandle token) {
+            return oreslang_int_array_try_exchange(region_, tokens_[at], region, token) == ORES_NATIVE_ARRAY_OK;
+        }
+        bool copy(size_t at, const Copy &from) {
+            return oreslang_int_array_try_copy_from(from.region_, from.tokens_[at], region_, tokens_[at]) ==
+                   ORES_NATIVE_ARRAY_OK;
+        }
+    };
+    Copy live_, saved_;
+    std::unique_ptr<Copy> stored_; // replaces what a restarted initializer writes
+    std::vector<bool> changed_;
+
+    // Runs `keep`, and once more without the storage of earlier turns.
+    template <typename Keep> bool save(size_t at, Keep keep) {
+        if (changed_[at])
+            return true;
+        if (!keep()) {
+            for (size_t i = 0; i < size(); ++i)
+                if (!changed_[i])
+                    saved_.clear(i);
+            if (!keep())
+                return false;
+        }
+        changed_[at] = true;
+        return true;
+    }
+
+  public:
+    static std::unique_ptr<MailArrays> open(size_t count) {
+        auto arrays = std::make_unique<MailArrays>();
+        arrays->changed_.assign(count, false);
+        return arrays->live_.open(count) && arrays->saved_.open(count) ? std::move(arrays) : nullptr;
+    }
+    size_t size() const { return changed_.size(); }
+    void attach(int64_t *region, int64_t *tokens) const {
+        *region = static_cast<int64_t>(reinterpret_cast<uintptr_t>(live_.region()));
+        for (size_t i = 0; i < size(); ++i)
+            tokens[i] = static_cast<int64_t>(live_.tokens()[i]);
+    }
+    bool touch(size_t at) {
+        return save(at, [&] { return saved_.copy(at, live_); });
+    }
+    // The old elements move to `saved`, or back to the hook that ends soon.
+    bool assign(size_t at, OresNativeIntArrayRegion *region, OresNativeIntArrayHandle token) {
+        return region != live_.region() &&
+               save(at, [&] { return saved_.exchange(at, live_.region(), live_.tokens()[at]); }) &&
+               live_.exchange(at, region, token);
+    }
+    void commit() { changed_.assign(size(), false); }
+    void rollback() {
+        for (size_t i = 0; i < size(); ++i)
+            if (changed_[i])
+                require(live_.exchange(i, saved_.region(), saved_.tokens()[i]));
+        commit();
+    }
+    void store() {
+        stored_ = std::make_unique<Copy>();
+        require(stored_->open(size()));
+        for (size_t i = 0; i < size(); ++i)
+            require(stored_->copy(i, live_));
+    }
+    void keep_writes() { stored_.reset(); }
+    void restore() {
+        if (stored_)
+            for (size_t i = 0; i < size(); ++i)
+                require(live_.exchange(i, stored_->region(), stored_->tokens()[i]));
+        stored_.reset();
+    }
+};
 struct MailSlot {
     int64_t value = 0;
     char *text = nullptr;
@@ -78,6 +187,7 @@ struct MailActor {
     // Lane state.
     std::unique_ptr<MailHeap> heap = std::make_unique<MailHeap>();
     std::vector<MailSlot> live, committed;
+    std::unique_ptr<MailArrays> arrays; // none without an array in state
     std::optional<std::vector<MailSlot>> stored; // replaces what a restarted initializer writes
     std::map<int64_t, MailFrame> frames;
     std::deque<std::pair<int64_t, OresNativeWakeOutcome>> held;
@@ -201,6 +311,8 @@ void mail_commit(OresSourceRootContextV1 &context, LocalActor &actor) {
             mail.heap->release(mail.committed[i].text);
         mail.committed[i] = mail.live[i];
     }
+    if (mail.arrays)
+        mail.arrays->commit();
 }
 void mail_rollback(MailActor &mail) {
     for (size_t i = 0; i < mail.live.size(); ++i) {
@@ -208,6 +320,8 @@ void mail_rollback(MailActor &mail) {
             mail.heap->release(mail.live[i].text);
         mail.live[i] = mail.committed[i];
     }
+    if (mail.arrays)
+        mail.arrays->rollback();
 }
 bool mail_captures(MailActor &mail, OresSourceTaskContextV1 &task, MailRole role, MailMessage &message,
                    const std::vector<ores::source_transfer::FrozenValue> &init) {
@@ -304,6 +418,7 @@ void mail_end(OresSourceRootContextV1 &context, LocalActor &actor, bool failed) 
     mail.live.clear();
     mail.committed.clear();
     mail.stored.reset();
+    mail.arrays.reset();
     mail.heap.reset();
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
     mail.ended = mail.stopping = true;
@@ -336,6 +451,8 @@ void mail_started(OresSourceRootContextV1 &context, LocalActor &actor) {
             mail.live[i] = (*mail.stored)[i];
         }
         mail.stored.reset();
+        if (mail.arrays)
+            mail.arrays->restore();
     }
     mail_commit(context, actor);
     mail.started = true;
@@ -379,6 +496,8 @@ void mail_failed(OresSourceRootContextV1 &context, LocalActor &actor) {
     mail.live = copy(mail.committed);
     mail.committed = mail.live;
     mail.heap = std::move(heap);
+    if (mail.arrays)
+        mail.arrays->store();
     mail.started = false;
     mail.restarted = true;
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
@@ -611,7 +730,7 @@ bool load_mail_descriptors(OresSourceRootContextV1 &context) {
             if (!ores::source_transfer::valid_layout(descriptor.init_shapes[j]))
                 return false;
         for (uint64_t j = 0; j < descriptor.state_count; ++j)
-            if (descriptor.state_kinds[j] < ORES_SOURCE_MAIL_STATE_INT || descriptor.state_kinds[j] > ORES_SOURCE_MAIL_STATE_TEXT)
+            if (descriptor.state_kinds[j] < ORES_SOURCE_MAIL_STATE_INT || descriptor.state_kinds[j] > ORES_SOURCE_MAIL_STATE_ARRAY)
                 return false;
         context.mail_descriptors.push_back(&descriptor);
     }

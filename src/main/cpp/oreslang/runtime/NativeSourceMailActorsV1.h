@@ -11,7 +11,8 @@ extern "C" {
  * Captures: a receive gets payload, sequence, message ordinal; a start hook
  * gets its init arguments; tear_down gets none. */
 enum { ORES_SOURCE_MAIL_ACTOR_ABI_V1 = 1 };
-enum { ORES_SOURCE_MAIL_STATE_INT = 1, ORES_SOURCE_MAIL_STATE_BOOL = 2, ORES_SOURCE_MAIL_STATE_TEXT = 3 };
+enum { ORES_SOURCE_MAIL_STATE_INT = 1, ORES_SOURCE_MAIL_STATE_BOOL = 2, ORES_SOURCE_MAIL_STATE_TEXT = 3,
+       ORES_SOURCE_MAIL_STATE_ARRAY = 4 };
 enum { ORES_SOURCE_SEND_FULL = 1, ORES_SOURCE_SEND_CLOSED = 2, ORES_SOURCE_SEND_TERMINATED = 3 };
 typedef struct {
     OresSourceTaskPrepareV2 prepare;
@@ -60,6 +61,15 @@ int32_t ores_source_mail_broadcast(int64_t entries, int64_t payload, const OresS
 int32_t ores_source_mail_report(int64_t report, uint64_t what, int64_t index, int64_t *out);
 int32_t ores_source_mail_state_get(uint64_t field, int64_t *out);
 int32_t ores_source_mail_state_set(uint64_t field, int64_t value);
+/* Arrays in state, counted in state_kinds order. An actor owns one region with
+ * one array for each. Their tokens last as long as the incarnation, so every
+ * hook works on them in place.
+ * state_arrays names the region and its tokens for a new hook. state_touch
+ * announces writes: the first in a turn keeps the committed elements for a
+ * rollback. state_assign takes the elements of an array of the hook. */
+int32_t ores_source_mail_state_arrays(uint64_t count, int64_t *out_region, int64_t *out_tokens);
+int32_t ores_source_mail_state_touch(uint64_t first, uint64_t count);
+int32_t ores_source_mail_state_assign(uint64_t array, int64_t region, int64_t token);
 /* actor_await_spawn_v2, actor_spawn_result_v2, actor_stop, actor_await_done
  * and actor_done_result also accept a general actor. */
 #ifdef __cplusplus

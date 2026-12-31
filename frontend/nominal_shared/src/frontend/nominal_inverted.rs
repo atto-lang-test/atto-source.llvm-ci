@@ -953,7 +953,7 @@ impl Checker<'_> {
             Value::Block(code, Box::new(Value::New(class, mask, values))),
         )))
     }
-    fn mutable_mask(&self, class: usize) -> u64 {
+    pub(super) fn mutable_mask(&self, class: usize) -> u64 {
         self.declarations.classes[class]
             .fields
             .iter()

@@ -11,7 +11,7 @@
 -pub(crate) use nio::{BytesOp, NIO_PAIR_SCHEMA, NioOp};
 +pub use cli::{CliOp, DB_ERROR_SCHEMA, IO_ERROR_SCHEMA, SELECT_RESULT_SCHEMA};
 +pub use nio::{BytesOp, NIO_PAIR_SCHEMA, NioOp};
- #[path = "nominal_enum.rs"]
+ #[path = "nominal_columns.rs"]
 @@ -35,3 +35,3 @@
  mod targets;
 -pub(crate) use generic_actor::{
@@ -201,17 +201,17 @@
 +    pub init: Option<usize>,
 +    pub retire: Option<usize>,
      retire_effects: (bool, bool),
-@@ -8278,3 +8278,3 @@
+@@ -8289,3 +8289,3 @@
  
 -pub(crate) fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
 +pub fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
      checked(source, imports, true, None)?.ok_or_else(|| error("main is missing"))
-@@ -8285,3 +8285,3 @@
+@@ -8296,3 +8296,3 @@
  /// an actual declared entry, nor silently accept an invalid main.
 -pub(crate) fn check(source: &str, imports: &[LinkedUnit]) -> Result<(), String> {
 +pub fn check(source: &str, imports: &[LinkedUnit]) -> Result<(), String> {
      checked(source, imports, false, None).map(|_| ())
-@@ -8300,3 +8300,3 @@
+@@ -8311,3 +8311,3 @@
  /// publishes guest code. Pre-ownership failures do not invent an MIR.
 -pub(crate) fn borrow_report(
 +pub fn borrow_report(

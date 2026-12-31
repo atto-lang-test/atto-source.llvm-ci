@@ -1,6 +1,9 @@
 --- a/frontend/nominal_shared/src/frontend/nominal_mail.rs
 +++ b/frontend/nominal_shared/src/frontend/nominal_mail.rs
-@@ -6,6 +6,6 @@
+@@ -7,8 +7,8 @@
+ /// Runtime kind of an array in actor state (NativeSourceMailActorsV1.h).
+-pub(crate) const STATE_ARRAY: u64 = 4;
++pub const STATE_ARRAY: u64 = 4;
  
 -pub(crate) struct MailActorSignature {
 -    pub(crate) messages: Vec<Ty>,
@@ -10,8 +13,8 @@
 +    pub messages: Vec<Ty>,
 +    pub init_types: Vec<Ty>,
 +    pub state_kinds: Vec<u64>,
-     /// First runtime cell of each state field; an enum takes several.
-@@ -25,11 +25,11 @@
+     /// First runtime cell of each state field; an enum takes several, and an
+@@ -29,11 +29,11 @@
  /// One descriptor of the compiled general actor table. Hooks index `tasks`.
 -pub(crate) struct MailActorProgram {
 -    pub(crate) name: String,
@@ -32,7 +35,12 @@
 +    pub receive: usize,
 +    pub tear_down: Option<usize>,
  }
-@@ -1005,3 +1005,3 @@
+@@ -48,3 +48,3 @@
+ impl MailActorProgram {
+-    pub(crate) fn state_arrays(&self) -> usize {
++    pub fn state_arrays(&self) -> usize {
+         let kinds = self.state_kinds.iter();
+@@ -1126,3 +1126,3 @@
  }
 -pub(crate) const SEND_ERROR_SCHEMA: i64 = (1 << 25) + 9;
 +pub const SEND_ERROR_SCHEMA: i64 = (1 << 25) + 9;

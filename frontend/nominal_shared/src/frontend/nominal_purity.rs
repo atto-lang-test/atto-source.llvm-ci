@@ -279,6 +279,8 @@ fn actor_cli(op: CliOp) -> bool {
                 | CliOp::MailReport
                 | CliOp::MailStateGet(_)
                 | CliOp::MailStateSet(_)
+                | CliOp::MailStateArray(..)
+                | CliOp::MailStateAssign(_)
         )
 }
 fn pure_cli(op: CliOp) -> bool {

@@ -4,11 +4,15 @@
 //! memory. State is reached only through critical loans.
 use super::*;
 
+/// Runtime kind of an array in actor state (NativeSourceMailActorsV1.h).
+pub const STATE_ARRAY: u64 = 4;
+
 pub struct MailActorSignature {
     pub messages: Vec<Ty>,
     pub init_types: Vec<Ty>,
     pub state_kinds: Vec<u64>,
-    /// First runtime cell of each state field; an enum takes several.
+    /// First runtime cell of each state field; an enum takes several, and an
+    /// `InvertedArray` takes one per column.
     state_cells: Vec<usize>,
     pub(super) message_layouts: Vec<ActorValueLayout>,
     pub(super) init_layouts: Vec<ActorValueLayout>,
@@ -32,6 +36,20 @@ pub struct MailActorProgram {
     pub start: usize,
     pub receive: usize,
     pub tear_down: Option<usize>,
+}
+
+impl MailActorSignature {
+    /// Position of a state array among all arrays of the actor.
+    fn state_array(&self, field: usize) -> usize {
+        let before = &self.state_kinds[..self.state_cells[field]];
+        before.iter().filter(|kind| **kind == STATE_ARRAY).count()
+    }
+}
+impl MailActorProgram {
+    pub fn state_arrays(&self) -> usize {
+        let kinds = self.state_kinds.iter();
+        kinds.filter(|kind| **kind == STATE_ARRAY).count()
+    }
 }
 
 impl RawActor {
@@ -267,6 +285,31 @@ impl Declarations {
     pub(super) fn is_mail_actor(&self, actor: usize) -> bool {
         self.mail_actors.contains(&actor)
     }
+    /// The arrays a state field of type `ty` owns: one, or one per column.
+    /// The actor keeps them apart from the memory of its messages, so an
+    /// element cannot refer to anything.
+    fn state_arrays(&self, ty: Ty) -> Result<usize, String> {
+        let elements: Vec<Ty> = match ty {
+            Ty::Array(element) => vec![self.array_element(element)],
+            Ty::Class(store) => match self.classes[store].rows {
+                Some(class) => {
+                    let fields = self.classes[class].fields.iter();
+                    fields.map(|field| field.ty).collect()
+                }
+                None => return Ok(0),
+            },
+            _ => return Ok(0),
+        };
+        if elements
+            .iter()
+            .any(|ty| !matches!(ty, Ty::Int | Ty::Bool | Ty::Enum(_)))
+        {
+            return Err(error(
+                "E_STATE: an array in actor state holds int, bool or plain enum values",
+            ));
+        }
+        Ok(elements.len())
+    }
     fn mail(&self, actor: usize) -> Option<&MailActorSignature> {
         self.actors.get(actor)?.mail.as_ref()
     }
@@ -342,6 +385,8 @@ impl Declarations {
                         .iter()
                         .map(|kind| if *kind == Ty::Text { 3 } else { 1 }),
                 );
+            } else if let arrays @ 1.. = self.state_arrays(ty)? {
+                state_kinds.extend(std::iter::repeat_n(STATE_ARRAY, arrays));
             } else {
                 state_kinds.push(match ty {
                     Ty::Int => 1,
@@ -350,7 +395,7 @@ impl Declarations {
                     Ty::Text => 3,
                     _ => {
                         return Err(error(
-                            "E_STATE: actor state fields are int, bool, String, enum or ActorRef",
+                            "E_STATE: actor state fields are int, bool, String, enum, ActorRef, Array or InvertedArray",
                         ));
                     }
                 });
@@ -522,7 +567,7 @@ impl Checker<'_> {
                 if let Some(initial) = initial {
                     let value = self
                         .expression_expected(&mut Scope::new(), initial, Some(field.ty))?
-                        .expect(field.ty, false)?;
+                        .expect(field.ty, field.ty.owner())?;
                     let write = self.mail_state_write(actor, index, field.ty, value)?;
                     code.push(Instruction::Eval(write));
                 }
@@ -817,6 +862,61 @@ impl Checker<'_> {
         }
         self.cli_value(ty, CliOp::MailStateGet(first), vec![])
     }
+    /// An array field inside a loan. Every read in the loan names one local,
+    /// which the loan binds first (`bind_state_arrays`).
+    pub(super) fn mail_state_array(
+        &mut self,
+        index: usize,
+        ty: Ty,
+        mutable: bool,
+    ) -> Result<TypedValue, String> {
+        let write = self.state_guard.as_ref().is_some_and(|(_, write)| *write);
+        let local = match self.state_arrays.get(&index) {
+            Some((local, _)) => *local,
+            None => {
+                let local = self.hidden_local(ty)?;
+                self.state_arrays.insert(index, (local, mutable && write));
+                local
+            }
+        };
+        let root = MAX_LOCALS + index;
+        self.temporary_loans.insert(root);
+        Ok(TypedValue {
+            ty,
+            access: Access::Read,
+            value: Value::Local(local),
+            root: Some(root),
+            place: Some(root),
+            writable: mutable && write,
+        })
+    }
+    /// Names the actor's own arrays. A loan that may write also makes the
+    /// runtime keep what a failed turn returns to.
+    pub(super) fn bind_state_arrays(&mut self) -> Vec<Instruction> {
+        let Some(actor) = self.signature.actor else {
+            return Vec::new();
+        };
+        std::mem::take(&mut self.state_arrays)
+            .into_iter()
+            .map(|(index, (local, write))| {
+                let mail = self.declarations.mail(actor).expect("mail actor");
+                let first = mail.state_array(index);
+                let ty = self.declarations.actors[actor].fields[index].ty;
+                let count = self.declarations.state_arrays(ty).expect("state array");
+                let mut arrays = (0..count).map(|at| {
+                    let touch = if write && at == 0 { count } else { 0 };
+                    Value::Cli(CliOp::MailStateArray(first + at, touch), vec![])
+                });
+                let value = match ty {
+                    Ty::Class(store) => {
+                        Value::New(store, self.mutable_mask(store), arrays.collect())
+                    }
+                    _ => arrays.next().expect("one array"),
+                };
+                Instruction::Let(local, value)
+            })
+            .collect()
+    }
     /// A start hook assigns a `val` field without an initial value once.
     pub(super) fn initializes_state(&mut self, index: usize) -> Result<bool, String> {
         let Some(actor) = self.signature.actor.filter(|_| self.mail_actor().is_some()) else {
@@ -849,6 +949,27 @@ impl Checker<'_> {
             .expect("mail actor")
             .state_cells[index];
         let set = |at: usize, value| Value::Cli(CliOp::MailStateSet(first + at), vec![value]);
+        let arrays = self.declarations.state_arrays(ty)?;
+        if arrays != 0 {
+            let mail = self.declarations.mail(actor).expect("mail actor");
+            let first = mail.state_array(index);
+            let assign = |at, array| {
+                Instruction::Eval(Value::Cli(CliOp::MailStateAssign(first + at), vec![array]))
+            };
+            let local = self.hidden_local(ty)?;
+            let mut code = vec![Instruction::Let(local, value)];
+            code.extend((0..arrays).map(|at| {
+                let whole = Value::Local(local);
+                assign(
+                    at,
+                    match ty {
+                        Ty::Class(store) => Value::Field(store, at, Box::new(whole)),
+                        _ => whole,
+                    },
+                )
+            }));
+            return Ok(Value::Block(code, Box::new(Value::Int(0))));
+        }
         if !matches!(ty, Ty::Data(_)) {
             return Ok(set(0, value));
         }
