@@ -35,6 +35,10 @@ typedef struct {
     Output output[OUTPUT_SLOTS];
     _Atomic size_t head, tail;
     _Atomic int failed, done;
+    /* Backpressure: the producer waits here while its queue is full. */
+    _Atomic int producer_waiting;
+    pthread_mutex_t space_lock;
+    pthread_cond_t space;
 } OutputLane;
 typedef struct {
     String *strings;
@@ -80,11 +84,34 @@ static int write_ready(OutputLane *r, const char *data, size_t size) {
     }
     return 1;
 }
-static void *output_reactor(void *argument) {
-    OutputLane *r = argument;
+/* The producer publishes producer_waiting before it rechecks tail and failed;
+ * the writer publishes tail or failed before it reads producer_waiting. All
+ * four are sequentially consistent, so one side always sees the other. */
+static void wake_producer(OutputLane *r) {
+    if (!atomic_load(&r->producer_waiting)) return;
+    if (pthread_mutex_lock(&r->space_lock) || pthread_cond_signal(&r->space) ||
+            pthread_mutex_unlock(&r->space_lock)) abort();
+}
+static size_t queued(OutputLane *r) {
+    return atomic_load_explicit(&r->head, memory_order_relaxed) - atomic_load(&r->tail);
+}
+/* Park the synchronous host main until its queue is half empty, or the writer
+ * gives up. The writer owns the time limit: every record it cannot write fails
+ * the lane after the stall limit, which ends this wait. Actors and tasks never
+ * get here, because detachable regions have no output lanes. */
+static int wait_for_space(OutputLane *r) {
+    if (pthread_mutex_lock(&r->space_lock)) abort();
+    atomic_store(&r->producer_waiting, 1);
+    while (queued(r) > OUTPUT_SLOTS / 2 && !atomic_load(&r->failed))
+        if (pthread_cond_wait(&r->space, &r->space_lock)) abort();
+    atomic_store(&r->producer_waiting, 0);
+    if (pthread_mutex_unlock(&r->space_lock)) abort();
+    return !atomic_load(&r->failed);
+}
+static void write_queued(OutputLane *r) {
     sigset_t blocked;
     sigemptyset(&blocked); sigaddset(&blocked, SIGPIPE);
-    if (pthread_sigmask(SIG_BLOCK, &blocked, NULL)) { atomic_store(&r->failed, 1); return NULL; }
+    if (pthread_sigmask(SIG_BLOCK, &blocked, NULL)) { atomic_store(&r->failed, 1); return; }
     for (;;) {
         size_t tail = atomic_load_explicit(&r->tail, memory_order_relaxed);
         size_t head = atomic_load_explicit(&r->head, memory_order_acquire);
@@ -92,24 +119,31 @@ static void *output_reactor(void *argument) {
             Output item = r->output[tail % OUTPUT_SLOTS];
             if (!write_ready(r, item.value.data, item.value.size) ||
                     (item.newline && !write_ready(r, "\n", 1))) {
-                atomic_store(&r->failed, 1); return NULL;
+                atomic_store(&r->failed, 1); return;
             }
-            atomic_store_explicit(&r->tail, tail + 1, memory_order_release);
+            atomic_store(&r->tail, tail + 1);
+            if (queued(r) <= OUTPUT_SLOTS / 2) wake_producer(r);
         } else {
             if (atomic_load_explicit(&r->done, memory_order_acquire)) {
                 /* Acquire done before the final head read: an earlier empty
                  * snapshot must not discard the producer's final record. */
-                if (tail == atomic_load_explicit(&r->head, memory_order_acquire)) return NULL;
+                if (tail == atomic_load_explicit(&r->head, memory_order_acquire)) return;
                 continue;
             }
             struct pollfd descriptor = {r->wake[0], POLLIN, 0};
             if (poll(&descriptor, 1, 100) < 0 && errno != EINTR) {
-                atomic_store(&r->failed, 1); return NULL;
+                atomic_store(&r->failed, 1); return;
             }
             char bytes[64];
             while (read(r->wake[0], bytes, sizeof bytes) > 0) {}
         }
     }
+}
+static void *output_reactor(void *argument) {
+    OutputLane *r = argument;
+    write_queued(r);
+    wake_producer(r); /* a failed writer must not leave the producer parked */
+    return NULL;
 }
 static void wake_writer(OutputLane *r) {
     /* Full wake pipe already represents readiness; the queue is authoritative. */
@@ -131,6 +165,7 @@ static int descriptor_supported(int fd, struct stat *status) {
 static void init_lane(OutputLane *lane) {
     atomic_init(&lane->head, 0); atomic_init(&lane->tail, 0);
     atomic_init(&lane->failed, 0); atomic_init(&lane->done, 0);
+    atomic_init(&lane->producer_waiting, 0);
     lane->fd = lane->wake[0] = lane->wake[1] = -1;
 }
 static int start_lane(OutputLane *r, int fd) {
@@ -152,7 +187,11 @@ static int start_lane(OutputLane *r, int fd) {
 #ifdef F_SETNOSIGPIPE
     if (fcntl(r->wake[1], F_SETNOSIGPIPE, 1)) goto fail;
 #endif
-    if (pthread_create(&r->writer, NULL, output_reactor, r)) goto fail;
+    if (pthread_mutex_init(&r->space_lock, NULL)) goto fail;
+    if (pthread_cond_init(&r->space, NULL)) { pthread_mutex_destroy(&r->space_lock); goto fail; }
+    if (pthread_create(&r->writer, NULL, output_reactor, r)) {
+        pthread_cond_destroy(&r->space); pthread_mutex_destroy(&r->space_lock); goto fail;
+    }
     r->active = 1;
     return 1;
 fail:
@@ -170,6 +209,7 @@ static void finish_lanes(Region *r) {
     for (int i = 0; i != 2; ++i) if (r->lanes[i].active) {
         OutputLane *lane = &r->lanes[i];
         if (pthread_join(lane->writer, NULL)) abort();
+        pthread_cond_destroy(&lane->space); pthread_mutex_destroy(&lane->space_lock);
         if (fcntl(lane->fd, F_SETFL, lane->original_flags)) atomic_store(&lane->failed, 1);
         close(lane->fd); close(lane->wake[0]); close(lane->wake[1]); lane->active = 0;
     }
@@ -482,9 +522,8 @@ static int64_t print_to(int64_t handle, int64_t newline, int diagnostic) {
         atomic_store(&r->failed, 1); return 1;
     }
     size_t head = atomic_load_explicit(&lane->head, memory_order_relaxed);
-    if (head - atomic_load_explicit(&lane->tail, memory_order_acquire) == OUTPUT_SLOTS) {
-        atomic_store(&lane->failed, 1); return 1;
-    }
+    if (head - atomic_load_explicit(&lane->tail, memory_order_acquire) == OUTPUT_SLOTS &&
+            !wait_for_space(lane)) return 1;
     lane->output[head % OUTPUT_SLOTS] = (Output){value, newline != 0};
     atomic_store_explicit(&lane->head, head + 1, memory_order_release);
     wake_writer(lane);

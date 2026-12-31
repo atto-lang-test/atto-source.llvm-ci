@@ -86,12 +86,40 @@ fn main() {
         }
     }
     if !print_body.contains("head - atomic_load_explicit(&lane->tail")
-            || !print_body.contains("== OUTPUT_SLOTS")
+            || !print_body.contains("== OUTPUT_SLOTS &&")
+            || print_body.matches("wait_for_space(").count() != 1
+            || print_body.contains("pthread_")
             || !print_body.contains("wake_writer(lane)") {
-        fail("guest stdout publish must use bounded queue and nonblocking wake");
+        fail("guest stdout publish must use bounded queue, wait only when it is full and wake without blocking");
     }
 
-    let reactor_start = string_text.find("static void *output_reactor(")
+    // Policy: a full queue parks the synchronous host main. The wait must end
+    // when the writer fails, and must not touch the descriptor itself.
+    let body = |signature: &str| -> &str {
+        string_text.find(signature)
+            .and_then(|start| string_text[start..].find("\n}\n").map(|end| &string_text[start..start + end]))
+            .unwrap_or_else(|| fail(&format!("native stdout function missing: {signature}")))
+    };
+    let wait_body = body("static int wait_for_space(");
+    if !wait_body.contains("&& !atomic_load(&r->failed)") || !wait_body.contains("pthread_cond_wait(") {
+        fail("a full stdout queue must stop waiting when the writer fails");
+    }
+    for forbidden in ["write(", "poll(", "sleep(", "pthread_join("] {
+        if wait_body.contains(forbidden) {
+            fail(&format!("full stdout queue wait must not use: {forbidden}"));
+        }
+    }
+    if !body("static void *output_reactor(").contains("write_queued(r);\n    wake_producer(r);") {
+        fail("a retiring stdout writer must wake a waiting producer");
+    }
+    // Scheduler carriers must never wait there. They run attached regions,
+    // which have no output lanes, and a region with lanes cannot be detached.
+    if !body("int ores_string_region_attach(").contains("ores_string_region_begin(0)")
+            || !body("OresDetachedStringRegion* ores_string_region_detach(").contains("|| r->mask ||") {
+        fail("a region that moves between carriers must not have output lanes");
+    }
+
+    let reactor_start = string_text.find("static void write_queued(")
         .unwrap_or_else(|| fail("native stdout reactor missing"));
     let reactor_end = string_text[reactor_start..].find("\n}\nstatic void wake_writer")
         .unwrap_or_else(|| fail("cannot delimit native stdout reactor"));
