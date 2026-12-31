@@ -125,6 +125,11 @@ static void* load(void* unused) {
     }
 }
 
+static int right_sign(OresSourceActorId actor, const OresSourceActorMessageReceipt* last, void* unused) {
+    (void)actor; (void)unused;
+    return last->last_success_result >= 0;
+}
+
 static int serve(const char* socket_path, const char* store, const char* base, int crash) {
     pthread_t thread;
     CHECK(atto_deploy_control_open_v1(socket_path, &control) == ATTO_DEPLOY_OK);
@@ -135,6 +140,7 @@ static int serve(const char* socket_path, const char* store, const char* base, i
     }
     open_cohort();
     CHECK(atto_deploy_control_add_cohort_v1(control, "counter", "Counter", cohort) == ATTO_DEPLOY_OK);
+    CHECK(atto_deploy_control_set_health_v1(control, "counter", right_sign, NULL) == ATTO_DEPLOY_OK);
     if (crash) _exit(9);
     if (store) CHECK(atto_deploy_control_started_v1(control) == ATTO_DEPLOY_OK);
     CHECK(pthread_create(&thread, NULL, load, NULL) == 0);
@@ -245,7 +251,9 @@ static void malformed(void) {
         "", "nope", "inspect\t", "inspect\tcounter", "issue", "issue\tother", "receipt\tcounter\t1", "receipt\tcounter\t1\t0",
         "traffic\tcounter\t1\t1\t1\t10001", "traffic\tcounter\t1\t1\t1\t-1", "traffic\tcounter\t1\t1\t1", "promote\tcounter\t1\t1",
         "promote\tcounter\t1\t1\t1\t1", "promote\tcounter\t1\t18446744073709551616\t1", "promote\tcounter\t+1\t1\t1",
-        "stage\tcounter\t1\t1\t1\tabc\t/x", "a\tb\tc\td\te\tf\tg\th\ti\tj",
+        "stage\tcounter\t1\t1\t1\tabc\t/x", "canary-cancel\tcounter\t1\t1\t1", "canary-start\tcounter\t1\t1\t1\t10000",
+        "canary-start\tcounter\t1\t1\t1\t10000\t1,1", "canary-start\tcounter\t1\t1\t1\t10000\t1,1,0,0", "canary-start\tcounter\t1\t1\t1\t1,,10000\t1,1,0",
+        "canary-start\tcounter\t1\t1\t1\t10001\t1,1,0", "canary-start\tcounter\t1\t1\t1\t1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,10000\t1,1,0", "a\tb\tc\td\te\tf\tg\th\ti\tj",
     };
     const unsigned long long before = epoch();
     for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i) CHECK(ask(bad[i]) == ATTO_DEPLOY_INVALID_ARGUMENT);
