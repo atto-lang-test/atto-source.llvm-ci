@@ -2094,7 +2094,8 @@ int main(int argc, char** argv) {
         require_valid_source_utf8(text);
         // A closed direct-ABI module has no imports, top-level execution,
         // effects, main, or hidden parameters. Do not bypass other modes:
-        // admit only the ordinary source, --check and one target selector.
+        // permit the already admitted hosted std default to be explicit.
+        // An allocator provider or freestanding ABI cannot enter this path.
         if (oreslang::has_direct_pair_formal(text)) {
             bool supported_host=false;
 #if defined(__linux__) && defined(__x86_64__) && defined(__LP64__) && defined(__GLIBC__)
@@ -2102,7 +2103,8 @@ int main(int argc, char** argv) {
 #endif
             for (int i=1; i<argc; ++i) {
                 const std::string_view option(argv[i]);
-                if (argv[i]!=path && option!="--check" && option!="--target=host" &&
+                if (argv[i]!=path && option!="--check" && option!="--library-profile=std" &&
+                    option!="--target=host" &&
                     option!="--target=x86_64-unknown-linux-gnu")
                     throw std::runtime_error("E_BYVAL_PROFILE: incompatible compiler option");
             }
