@@ -2657,7 +2657,14 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
     llvm::FunctionCallee fieldInit, fieldRead, fieldWrite;
     // All compiler-generated source actor references are non-address
     // 64-bit incarnation IDs, including root CONTROL await callbacks.
-    llvm::FunctionCallee sourceSpawn, sourceSpawnTask, sourceSpawnPlannedTask, sourceSend, sourceStop, sourceRequestStop,
+    const bool source_graceful_stop = std::any_of(source.functions.begin(), source.functions.end(), [](const Function& fn) {
+        return std::any_of(fn.actor_actions.begin(), fn.actor_actions.end(), [](const ActorAction& action) {
+            return action.kind == ActorAction::Kind::GracefulStop;
+        });
+    });
+    if (source_graceful_stop && (wasm32_target || cortex_m_target || tenant_vm_guest))
+        throw std::runtime_error("native graceful_stop requires hosted native root join");
+    llvm::FunctionCallee sourceSpawn, sourceSpawnTask, sourceSpawnPlannedTask, sourceSend, sourceStop, sourceGracefulStop, sourceRequestStop,
         sourceAwaitReady, sourceAwaitDone, sourceWaitReadyBlocking;
     llvm::FunctionCallee actorScopedNew, actorScopedDrop;
     llvm::FunctionCallee actorFramePush, actorFrameStore, actorFrameLoad, actorFramePop;
@@ -2714,6 +2721,10 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             llvm::FunctionType::get(voidTy, {i64, i64}, false));
         sourceStop = module.getOrInsertFunction("oreslang_source_actor_stop_id",
             llvm::FunctionType::get(voidTy, {i64}, false));
+        if (source_graceful_stop) {
+            sourceGracefulStop = module.getOrInsertFunction("oreslang_source_actor_graceful_stop_id",
+                llvm::FunctionType::get(voidTy, {i64}, false));
+        }
         if (std::any_of(source.functions.begin(), source.functions.end(),
                 [](const Function& f) { return bool(f.bounded_actor_churn); }))
             sourceWaitReadyBlocking = module.getOrInsertFunction(
@@ -4905,9 +4916,9 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 "future.await.result");
 
             for (const auto& action : fn.actor_actions) {
-                if (action.kind == ActorAction::Kind::Stop)
+                if (action.kind == ActorAction::Kind::Stop || action.kind == ActorAction::Kind::GracefulStop)
                     builder.CreateCall(
-                        sourceStop,
+                        action.kind == ActorAction::Kind::GracefulStop ? sourceGracefulStop : sourceStop,
                         {actorRefs.at(fn.actor_stops.at(action.index))});
             }
         } else if (!fn.done_await_actor.empty()) {
@@ -4932,6 +4943,8 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                         sourceSend,
                         {actorRefs.at(send.reference), payload});
                 } else {
+                    if (action.kind == ActorAction::Kind::GracefulStop)
+                        throw std::runtime_error("native graceful_stop with get_done requires verified continuation lowering");
                     const auto& stopped = fn.actor_stops.at(action.index);
                     if (stopped != fn.done_await_actor)
                         throw std::runtime_error(
@@ -4999,6 +5012,8 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                         sourceSend,
                         {actorRefs.at(send.reference), payload});
                 } else {
+                    if (action.kind == ActorAction::Kind::GracefulStop)
+                        throw std::runtime_error("native graceful_stop requires verified READY source path");
                     builder.CreateCall(
                         sourceStop,
                         {actorRefs.at(fn.actor_stops.at(action.index))});

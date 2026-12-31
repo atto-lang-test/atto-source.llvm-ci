@@ -271,6 +271,21 @@ public:
         if (at_ == source_.size()) return {Kind::End, {}, at_};
         const std::size_t start = at_;
         const char ch = source_[at_];
+        if (ch == '@') {
+            const auto decorator = source_.substr(at_ + 1);
+            if (decorator.substr(0, 15) == "ActorMiddleware" &&
+                    !identifier_part_at(decorator, 15)) {
+                throw std::runtime_error(
+                    "native @ActorMiddleware requires typed actor-turn middleware "
+                    "continuation and trusted proof lowering; not implemented");
+            }
+            if (decorator.substr(0, 20) == "SupervisorMiddleware" &&
+                    !identifier_part_at(decorator, 20)) {
+                throw std::runtime_error(
+                    "native @SupervisorMiddleware requires trusted supervisor "
+                    "policy binding; not allowed on an actor");
+            }
+        }
         if (channel_lexing_ == ChannelLexing::ClosedTask &&
                 (ch == '"' || ch == '\'' || static_cast<unsigned char>(ch) == 0x60))
             throw std::runtime_error("native scalar continuation forbids quoted or template tokens");
@@ -674,18 +689,34 @@ bool nonthrowing_protected_read(const Expression& expr) {
            expr.left->kind == Expression::Kind::Variable;
 }
 
-// Arithmetic over checked scalar reads is nonthrowing. Never admit
-// general calls, array mutations, ownership transfers, or suspension.
-bool native_pure_scalar_tree(const Expression& expr, std::size_t depth = 1) {
+// A scalar read through an owner: a field, an array element, or a resolved
+// instance method. The ordinary type and loan checks validate its operands.
+bool scalar_owner_read(const Expression& expr) {
+    if (expr.kind == Expression::Kind::Field) return !expr.native_box_read;
+    if (expr.kind == Expression::Kind::ArrayCall) return true;
+    return expr.kind == Expression::Kind::Call && expr.name.find('.') != std::string::npos
+        && !expr.arguments.empty() && expr.arguments.front()
+        && (expr.arguments.front()->kind == Expression::Kind::Borrow
+            || expr.arguments.front()->kind == Expression::Kind::BorrowMut);
+}
+
+// Restrict arithmetic to checked scalar reads. General calls, array
+// mutations, ownership transfers and suspension are excluded. Explicit
+// updates may also use checked division outside the narrow loop island.
+bool native_pure_scalar_tree(const Expression& expr, std::size_t depth = 1,
+                             bool allow_checked_division = false,
+                             bool allow_owner_reads = false) {
     require_expression_depth(depth, expr);
+    if (allow_owner_reads && scalar_owner_read(expr)) return true;
     if (nonthrowing_protected_read(expr)) return true;
     if (expr.kind == Expression::Kind::Negate ||
             expr.kind == Expression::Kind::Abs ||
             expr.kind == Expression::Kind::LogicalNot)
-        return expr.left && native_pure_scalar_tree(*expr.left, depth + 1);
+        return expr.left && native_pure_scalar_tree(*expr.left, depth + 1, allow_checked_division, allow_owner_reads);
     if (expr.kind == Expression::Kind::Add ||
             expr.kind == Expression::Kind::Subtract ||
             expr.kind == Expression::Kind::Multiply ||
+            (allow_checked_division && expr.kind == Expression::Kind::Divide) ||
             expr.kind == Expression::Kind::Remainder ||
             expr.kind == Expression::Kind::ShiftLeft ||
             expr.kind == Expression::Kind::ShiftRight ||
@@ -704,17 +735,17 @@ bool native_pure_scalar_tree(const Expression& expr, std::size_t depth = 1) {
             expr.kind == Expression::Kind::LogicalOr ||
             expr.kind == Expression::Kind::LogicalXor)
         return expr.left && expr.right &&
-            native_pure_scalar_tree(*expr.left, depth + 1) &&
-            native_pure_scalar_tree(*expr.right, depth + 1);
+            native_pure_scalar_tree(*expr.left, depth + 1, allow_checked_division, allow_owner_reads) &&
+            native_pure_scalar_tree(*expr.right, depth + 1, allow_checked_division, allow_owner_reads);
     if (expr.kind == Expression::Kind::Conditional)
         return (expr.condition ||
                 (expr.condition_lhs && expr.condition_rhs)) &&
             expr.when_true && expr.when_false &&
-            (!expr.condition || native_pure_scalar_tree(*expr.condition, depth + 1)) &&
-            (!expr.condition_lhs || native_pure_scalar_tree(*expr.condition_lhs, depth + 1)) &&
-            (!expr.condition_rhs || native_pure_scalar_tree(*expr.condition_rhs, depth + 1)) &&
-            native_pure_scalar_tree(*expr.when_true, depth + 1) &&
-            native_pure_scalar_tree(*expr.when_false, depth + 1);
+            (!expr.condition || native_pure_scalar_tree(*expr.condition, depth + 1, allow_checked_division, allow_owner_reads)) &&
+            (!expr.condition_lhs || native_pure_scalar_tree(*expr.condition_lhs, depth + 1, allow_checked_division, allow_owner_reads)) &&
+            (!expr.condition_rhs || native_pure_scalar_tree(*expr.condition_rhs, depth + 1, allow_checked_division, allow_owner_reads)) &&
+            native_pure_scalar_tree(*expr.when_true, depth + 1, allow_checked_division, allow_owner_reads) &&
+            native_pure_scalar_tree(*expr.when_false, depth + 1, allow_checked_division, allow_owner_reads);
     return false;
 }
 
@@ -2638,6 +2669,26 @@ public:
         return program;
     }
 
+    /** Native scalar on_message(int) is not the new unary/stream protocol.
+     * Reject these forms explicitly rather than silently compiling a
+     * declaration as an ordinary fixed-int actor or losing its transport. */
+    void reject_unsupported_actor_family_prefix() {
+        std::string role;
+        std::string transport;
+        if (accept("unary")) role = "unary";
+        else if (accept("stream")) role = "stream";
+        if (accept("http")) transport = "http";
+        else if (accept("tcp")) transport = "tcp";
+        else if (accept("websocket")) transport = "websocket";
+        if (role.empty() && transport.empty()) return;
+        if (!accept("actor")) {
+            fail("native actor role/transport must immediately precede actor");
+        }
+        fail("native " + role + (role.empty() || transport.empty() ? "" : " ")
+                + transport + " actor requires typed unary/stream source dispatch, "
+                "response ownership and transport adapter lowering; unsupported in native scalar frontend");
+    }
+
     Program parse(bool protocol_actor_library = false) {
         Program program;
         if (token_.kind == Kind::Identifier && token_.text == "define") {
@@ -3109,6 +3160,7 @@ public:
                 program.classes.push_back(std::move(cls));
                 break;
             }
+            reject_unsupported_actor_family_prefix();
             // define [pub] fnc/routine is not a module wrapper.
             if (token_.text == "fnc" || token_.text == "routine") {
                 program.functions.push_back(function({}, exported));
@@ -3369,6 +3421,7 @@ public:
                     program.classes.push_back(std::move(cls));
                     continue;
                 }
+                reject_unsupported_actor_family_prefix();
                 if (token_.text == "fnc" || token_.text == "routine" || scalar_return_prefix_ahead()) {
                     program.functions.push_back(function({}, public_class));
                     continue;
@@ -7378,6 +7431,75 @@ private:
                 token_.text == "string" || token_.text == "String" ||
                 token_.text == "@" || token_.text == "mut" || token_.text == "stdio" ||
                 (token_.text == "process" && peek_next().text == ".") || array_effect_ahead()) {
+            if (stored_scalar_ahead()) {
+                // This deliberately consumes the entire remaining function.
+                // No post-definition statements, shadowing, suspension,
+                // mutation or escape can enter this first stored profile.
+                if (!owner.empty() || value.name != "main" ||
+                    value.returns_void || value.return_type != ScalarType::I64 ||
+                    !value.parameters.empty() || !value.generic_parameters.empty() ||
+                    value.async_source_i64 || value.foreign_import || value.has_declared_effects ||
+                    !value.pending_return_type_alias.empty() || !value.return_class.empty() ||
+                    !value.return_sum.empty() || value.locals.size() > 8 ||
+                    !value.statements.empty() || !value.early_returns.empty() ||
+                    !value.actor_spawns.empty() || !value.actor_actions.empty() ||
+                    !value.actor_sends.empty() || !value.actor_stops.empty() ||
+                    !value.actor_field_writes.empty() || !value.source_tasks.empty() ||
+                    !value.future_pipelines.empty() || !value.ready_await_actor.empty() ||
+                    !value.done_await_actor.empty() || !value.ready_future_name.empty() ||
+                    !value.actor_task_await_name.empty() || value.scalar_while ||
+                    value.caught_throw_value || !value.caught_throw_defers.empty())
+                    fail("NATIVE_STORED_LAMBDA_PROFILE: straight-line scalar main required");
+                std::unordered_set<std::string> captures;
+                std::size_t initializer_budget = 256;
+                for (const auto& local : value.locals) {
+                    if (local.assignable || local.owner_mutable || local.field_mutable ||
+                        local.heap_owned || local.native_box_i64 || local.int_array ||
+                        !local.class_name.empty() || local.record_view || local.new_class ||
+                        local.move_class || local.explicit_factory_take ||
+                        !local.pending_type_alias.empty() || !local.sum_type.empty() ||
+                        !local.task_await_name.empty() || !local.future_await_name.empty() ||
+                        local.scalar_type != ScalarType::I64 || !local.initializer ||
+                        !capture_scalar_initializer(*local.initializer, captures, initializer_budget) ||
+                        !captures.insert(local.name).second)
+                        fail("NATIVE_STORED_LAMBDA_PROFILE: initialized immutable scalar locals required");
+                }
+                StoredScalarCallable stored;
+                advance(); // authenticated val or const token
+                stored.source = identifier();
+                if (captures.count(stored.source) || stored.source == "_" ||
+                    stored.source == "self" || stored.source == "arguments")
+                    fail("NATIVE_STORED_LAMBDA_PROFILE: duplicate or reserved callable binding");
+                require("=");
+                const auto definition_offset = token_.offset;
+                // Leading-result const closures use the same verified immutable
+                // scalar snapshot path as val. stored_scalar_ahead still rejects
+                // a bare unannotated const callable; no new escape/effect lane.
+                closed_typed_scalar_call(&captures, &stored);
+                require(";");
+                // Freeze each actual free scalar at definition, into a private
+                // non-address-escaping local. Do not re-read source bindings
+                // when the callable is subsequently invoked.
+                for (std::size_t i = 0; i < stored.captures.size(); ++i) {
+                    LocalBinding snapshot;
+                    snapshot.offset = definition_offset;
+                    // CFG private roots allow one leading $, followed by a portable identifier.
+                    snapshot.name = "$atto_snapshot_" + std::to_string(i);
+                    snapshot.scalar_type = ScalarType::I64;
+                    snapshot.initializer = make_expression(Expression::Kind::Variable, definition_offset);
+                    snapshot.initializer->name = stored.captures[i];
+                    stored.captures[i] = snapshot.name;
+                    value.locals.push_back(std::move(snapshot));
+                }
+                require_return_marker();
+                const std::unordered_set<std::string> no_bindings;
+                std::size_t budget = 128;
+                value.result = closed_typed_scalar_body(no_bindings, budget, 0, 0, &stored);
+                if (stored.calls == 0)
+                    fail("NATIVE_STORED_LAMBDA_PROFILE: unused callable");
+                require(";"); require("}");
+                return value;
+            }
             if (at_literal_transfer_binding()) {
                 value.locals.push_back(literal_transfer_binding());
                 continue;
@@ -8166,8 +8288,10 @@ private:
                     loop.loop_step->right = make_expression(Expression::Kind::Integer, loop.offset);
                     loop.loop_step->right->integer = 1;
                 } else {
-                    if (explicit_update && binding_arrow_pair(token_, peek_next())) require_binding_arrow();
-                    else require("=");
+                    if (explicit_update && binding_arrow_pair(token_, peek_next())) {
+                        require_binding_arrow();
+                        loop.scalar_update_arrow = true;
+                    } else require("=");
                     loop.loop_step = expression();
                 }
                 require(")"); require("{");
@@ -8357,13 +8481,16 @@ private:
             *tail = branch_arm(false, true);
         };
 
+        // Braced statements have no closing fi. Nest else edges to
+        // preserve lazy evaluation of subsequent elif predicates.
         auto braced_tail = [&](Statement& root) {
             auto* tail = &root.else_statements;
-            for (std::size_t count = 0; accept("elif"); ++count) {
+            for (std::size_t count = 0; token_.text == "elif"; ++count) {
                 if (count == 16) fail("native elif chain exceeds 16 arms");
                 Statement next;
                 next.kind = Statement::Kind::Conditional;
                 next.offset = token_.offset;
+                require("elif");
                 next.condition = expression();
                 require("{");
                 next.then_statements = branch_arm(false, false);
@@ -9223,17 +9350,16 @@ private:
                 }
                 continue;
             }
-            // Instance void methods may have empty bodies or fall through,
-            // just as in the Java reference frontend. The native entrypoint
-            // also retains its existing implicit-success fallthrough. Non-void
-            // functions continue to require an explicit final return.
-            if (token_.text == "}" && value.returns_void &&
-                    ((!owner.empty()) || (value.name == "main" && value.parameters.empty()))) {
+            // All void functions and methods may fall through; this is
+            // independent of export status, function name, and arity.
+            // A non-void return obligation is never discharged by a local,
+            // expression or nested lambda. Keep source and lowerer aligned.
+            if (token_.text == "}" && value.returns_void) {
                 require("}");
                 return value;
             }
             if (token_.kind == Kind::End || token_.text == "}") {
-                if (return_guards_started) fail("expected 'return'");
+                if (return_guards_started) fail("RETURN_EXPLICIT_REQUIRED: expected 'return'");
                 // Definite return as in the Java reference: a final
                 // `if c then return a; else S...; return b; fi`. The then-arm always
                 // returns, so this is exactly `if c then return a; fi S...; return b;`:
@@ -9265,7 +9391,7 @@ private:
                         return value;
                     }
                 }
-                fail("missing final return");
+                fail("RETURN_EXPLICIT_REQUIRED: missing final return");
             }
             // The initial native finally slice admits only guarded returns
             // and a terminal return in the protected region. No potentially
@@ -9658,24 +9784,27 @@ private:
             }
             Statement statement;
             statement.offset = token_.offset;
-            // Java/canonical spelling `worker.stop();` is the same request as
-            // the native `stop worker;` statement on a direct ActorRef. `stop` is
-            // a keyword, so recognise it by lookahead before expression parsing.
+            // Direct ActorRef graceful_stop drains admitted synchronous DATA
+            // after READY. The existing sealed stop retains cancellation semantics.
             if (token_.kind == Kind::Identifier && !reserved(token_.text) && [&] {
                     Lexer look = lexer_;
-                    return look.next().text == "." && look.next().text == "stop"
+                    if (look.next().text != ".") return false;
+                    const auto operation = look.next().text;
+                    return (operation == "stop" || operation == "graceful_stop")
                         && look.next().text == "(";
                 }()) {
                 const std::string reference = identifier();
                 require(".");
-                require("stop");
+                const bool graceful = accept("graceful_stop");
+                if (!graceful) require("stop");
                 require("(");
                 require(")");
                 require(";");
                 if (!value.done_await_actor.empty())
                     fail("actor effects after await get_done are unsupported");
                 value.actor_stops.push_back(reference);
-                value.actor_actions.push_back({ActorAction::Kind::Stop,
+                value.actor_actions.push_back({graceful ? ActorAction::Kind::GracefulStop
+                                                          : ActorAction::Kind::Stop,
                                                value.actor_stops.size() - 1});
                 continue;
             }
@@ -9760,19 +9889,65 @@ private:
             require(";");
             value.statements.push_back(std::move(statement));
         }
-        require_return_marker();
-        if (!value.returns_void) {
-            value.result = return_expression();
-            if (value.scalar_while &&
-                    (value.result->kind != Expression::Kind::Variable ||
-                     value.result->name != value.scalar_while->counter))
-                fail("experimental scalar loop must return the counter");
-            if (value.bounded_actor_churn && !valid_bounded_actor_churn(value))
-                fail("bounded actor churn requires the exact scoped actor and final counter");
-            if (terminal_try_finally && !nonthrowing_protected_read(*value.result))
-                fail("native protected try return requires nonthrowing scalar/field read");
+        // An ordinary non-void function/method must explicitly return a
+        // value. Only a void body may fall through to its closing brace.
+        // Braceless expression lambdas have a different AST/result contract;
+        // this statement-bodied function parser must never infer a value.
+        const bool terminal_return = accept_return_marker();
+        if (!terminal_return && !value.returns_void)
+            fail("RETURN_EXPLICIT_REQUIRED: non-void function requires explicit return");
+        if (terminal_return) {
+            if (!value.returns_void) {
+                if (token_.text == ";" || token_.text == "}")
+                    fail("RETURN_VALUE_REQUIRED: non-void return requires a value");
+                // Capture authority is local to this terminal immediate call.
+                std::unordered_set<std::string> captures;
+                if (owner.empty() && value.name == "main" &&
+                    value.parameters.empty() && value.generic_parameters.empty() &&
+                    !value.async_source_i64 && !value.foreign_import &&
+                    !value.has_declared_effects && value.return_type == ScalarType::I64 &&
+                    value.pending_return_type_alias.empty() && value.return_class.empty() &&
+                    value.return_sum.empty() && !value.locals.empty() && value.locals.size() <= 8 &&
+                    value.statements.empty() && value.early_returns.empty() &&
+                    value.actor_spawns.empty() && value.actor_actions.empty() &&
+                    value.actor_sends.empty() && value.actor_stops.empty() &&
+                    value.actor_field_writes.empty() && value.source_tasks.empty() &&
+                    value.future_pipelines.empty() && value.ready_await_actor.empty() &&
+                    value.done_await_actor.empty() && value.ready_future_name.empty() &&
+                    value.actor_task_await_name.empty() && !value.scalar_while &&
+                    !value.caught_throw_value && value.caught_throw_defers.empty() &&
+                    !terminal_try_finally && closed_typed_terminal_ahead()) {
+                    std::size_t capture_initializer_budget = 256;
+                    for (const auto& local : value.locals) {
+                        if (local.assignable || local.owner_mutable || local.field_mutable || local.heap_owned ||
+                            local.native_box_i64 || local.int_array || !local.class_name.empty() ||
+                            local.record_view || local.new_class || local.move_class ||
+                            local.explicit_factory_take || !local.pending_type_alias.empty() ||
+                            !local.sum_type.empty() || !local.task_await_name.empty() ||
+                            !local.future_await_name.empty() ||
+                            local.scalar_type != ScalarType::I64 || !local.initializer ||
+                            !capture_scalar_initializer(*local.initializer, captures, capture_initializer_budget) ||
+                            !captures.insert(local.name).second) {
+                            captures.clear(); break;
+                        }
+                    }
+                }
+                if (captures.empty()) value.result = return_expression();
+                else value.result = closed_typed_scalar_call(&captures);
+                if (value.scalar_while &&
+                        (value.result->kind != Expression::Kind::Variable ||
+                         value.result->name != value.scalar_while->counter))
+                    fail("experimental scalar loop must return the counter");
+                if (value.bounded_actor_churn && !valid_bounded_actor_churn(value))
+                    fail("bounded actor churn requires the exact scoped actor and final counter");
+                if (terminal_try_finally && !nonthrowing_protected_read(*value.result))
+                    fail("native protected try return requires nonthrowing scalar/field read");
+            } else if (token_.text != ";" && token_.text != "}") {
+                fail("RETURN_VOID_VALUE: void function cannot return a value");
+            }
+            if (!accept(";") && token_.text != "}")
+                fail("expected ';' or closing return brace");
         }
-        if (!accept(";") && token_.text != "}") fail("expected ';' or closing return brace");
         if (terminal_try_finally) {
             require("}");
             // Java/Graal syntax requires catch. This native subset has no
@@ -11722,6 +11897,10 @@ private:
         while (true) {
             // Match Java comparison precedence. A checked scalar identity cast
             // is a proof, never a numeric/string conversion or a bitcast.
+            // Angle result ascriptions belong to the complete dispatch arm,
+            // not the comparison-level ordinary cast. Unsupported uses
+            // outside that context remain unconsumed and fail closed.
+            if (starts_dispatch_postfix_result()) break;
             if (token_.text == "as") {
                 const auto offset = token_.offset;
                 advance();
@@ -12182,10 +12361,58 @@ private:
         return proof;
     }
 
+    bool starts_dispatch_postfix_result() const {
+        if (token_.kind != Kind::Identifier || token_.text != "as") return false;
+        const auto next = peek_next();
+        return next.kind == Kind::Symbol && next.text == "<";
+    }
+
+    std::optional<ScalarType> parse_dispatch_grouped_result() {
+        if (token_.kind != Kind::Symbol || token_.text != "(") return std::nullopt;
+        const auto next = peek_next();
+        if (next.kind != Kind::Symbol || (next.text != ":" && next.text != "="))
+            return std::nullopt;
+        require("(");
+        if (!accept(":")) {
+            const auto equal = token_.offset;
+            require("=");
+            if (token_.offset != equal + 1)
+                fail("native dispatch result clause requires contiguous fat arrow");
+            require(">");
+        }
+        const auto type = parse_dispatch_scalar_result_type();
+        require(")");
+        return type;
+    }
+
+    std::unique_ptr<Expression> checked_dispatch_arm(
+            std::string_view construct, std::optional<ScalarType> outer) {
+        auto type = parse_dispatch_grouped_result();
+        require("->");
+        const auto leading = consume_optional_value_match_result_type();
+        if (type && leading) fail("duplicate native dispatch result annotation");
+        if (leading) type = leading;
+        auto result = token_.kind == Kind::Symbol && token_.text == "{"
+            ? dispatch_value_arm(construct) : expression();
+        if (starts_dispatch_postfix_result()) {
+            if (type) fail("duplicate native dispatch result annotation");
+            require("as");
+            type = consume_optional_value_match_result_type();
+            if (starts_dispatch_postfix_result())
+                fail("duplicate native dispatch result annotation");
+        }
+        if (type && outer && *type != *outer)
+            fail("native value match arm result annotation conflicts with declared match result");
+        if (!accept(",")) accept(";");
+        return constrain_dispatch_result(std::move(result), type ? type : outer);
+    }
+
     std::unique_ptr<Expression> value_switch_expression() {
         const auto offset = token_.offset;
         require("switch");
+        const auto declared_result = consume_optional_value_match_result_type();
         auto subject = expression();
+        accept("over");
         if (!native_pure_scalar_tree(*subject))
             fail("native value switch subject must be a replay-safe scalar expression");
 
@@ -12216,18 +12443,16 @@ private:
                         native_dispatch_equal(*subject, *constant),
                         constant->offset);
                 } while (accept(","));
-                require("->");
                 arms.push_back({
                     std::move(condition),
-                    dispatch_value_arm("native value switch")
+                    checked_dispatch_arm("native value switch", declared_result)
                 });
                 continue;
             }
             if (accept("default")) {
                 if (fallback)
                     fail("native value switch can contain only one default arm");
-                require("->");
-                fallback = dispatch_value_arm("native value switch");
+                fallback = checked_dispatch_arm("native value switch", declared_result);
                 continue;
             }
             fail("expected 'case', 'default', or 'end' in native value switch");
@@ -12317,14 +12542,7 @@ private:
         const bool braced = accept("{");
         const std::string_view close = braced ? "}" : "end";
         auto arm_value = [&]() {
-            const auto leading = consume_optional_value_match_result_type();
-            if (leading && declared_result && *leading != *declared_result)
-                fail("native value match arm result annotation conflicts with declared match result");
-            auto result = token_.text == "{"
-                ? dispatch_value_arm("native value match") : expression();
-            if (!accept(",")) accept(";");
-            return constrain_dispatch_result(std::move(result),
-                leading ? leading : declared_result);
+            return checked_dispatch_arm("native value match", declared_result);
         };
 
         struct Arm {
@@ -12357,7 +12575,6 @@ private:
                     fail("native value match can contain only one default arm");
                 if (token_.text == "when" || token_.text == "as")
                     fail("native value match default arm cannot have a guard or binding");
-                require("->");
                 wildcard_fallback = wildcard;
                 fallback = arm_value();
                 continue;
@@ -12374,7 +12591,6 @@ private:
                     fail("native type match requires a statically proven int or bool literal subject");
                 if (token_.text == "as" || token_.text == "when")
                     fail("native scalar type match binding/guard requires dedicated pattern lowering");
-                require("->");
                 // The statically proven type exhausts all remaining values.
                 // Prior literal tests retain source priority.
                 wildcard_fallback = true;
@@ -12394,7 +12610,6 @@ private:
                 if (!seen.insert("field:" + field_test.field + ":" + field_test.key).second) {
                     fail("duplicate native structural field match pattern");
                 }
-                require("->");
                 arms.push_back({
                     std::move(field_test.condition),
                     arm_value(),
@@ -12416,7 +12631,6 @@ private:
                 fail("duplicate native value match pattern");
             if (token_.text == "as" || token_.text == "when")
                 fail("native scalar value match binding/guard patterns require dedicated pattern lowering");
-            require("->");
             arms.push_back({
                 native_dispatch_equal(*subject, *constant),
                 arm_value(),
@@ -12847,9 +13061,35 @@ private:
     // surrounding aggregate folding, local bindings, or method receivers.
     // The normal typed Function/Call and checked arithmetic backend remain
     // authoritative. This is an immediate positional call, not a closure.
+    struct StoredScalarCallable {
+        std::string source;
+        std::string helper;
+        std::vector<std::string> captures;
+        std::size_t arity = 0;
+        std::size_t calls = 0;
+    };
+
+    bool stored_scalar_ahead() {
+        if (token_.kind != Kind::Identifier ||
+            (token_.text != "val" && token_.text != "const")) return false;
+        const bool is_const = token_.text == "const";
+        Lexer look = lexer_;
+        const auto name = look.next(), equals = look.next(), head = look.next();
+        if (name.kind != Kind::Identifier || equals.kind != Kind::Symbol || equals.text != "=")
+            return false;
+        if (!is_const && head.kind == Kind::Symbol && head.text == "|") return true;
+        if (head.kind == Kind::Symbol && head.text == "<") return true;
+        if (head.kind == Kind::Identifier) {
+            const auto bullet = look.next();
+            return bullet.kind == Kind::Symbol && bullet.text == "•";
+        }
+        return false;
+    }
+
     std::unique_ptr<Expression> closed_typed_scalar_body(
             const std::unordered_set<std::string>& bindings,
-            std::size_t& budget, unsigned depth = 0, unsigned precedence = 0) {
+            std::size_t& budget, unsigned depth = 0, unsigned precedence = 0,
+            StoredScalarCallable* stored = nullptr) {
         using K = Expression::Kind;
         if (depth > 32 || budget == 0)
             fail("NATIVE_TYPED_LAMBDA_PROFILE: body limit");
@@ -12861,16 +13101,56 @@ private:
         std::unique_ptr<Expression> left;
         if (sym("-")) {
             advance();
-            left = make_expression(K::Negate, offset);
-            left->left = closed_typed_scalar_body(bindings, budget, depth + 1, 3);
+            // The signed minimum is an atomic literal: its positive
+            // magnitude is not a valid signed i64 operand.
+            if (token_.kind == Kind::Integer) {
+                std::string digits(token_.text);
+                if (!digits.empty() && digits.front() != '_' &&
+                    digits.back() != '_' && digits.find("__") == std::string::npos) {
+                    digits.erase(std::remove(digits.begin(), digits.end(), '_'), digits.end());
+                    digits.erase(0, digits.find_first_not_of('0'));
+                    if (digits == "9223372036854775808") {
+                        left = make_expression(K::Integer, offset);
+                        left->integer = std::numeric_limits<std::int64_t>::min();
+                        advance();
+                    }
+                }
+            }
+            if (!left) {
+                left = make_expression(K::Negate, offset);
+                left->left = closed_typed_scalar_body(bindings, budget, depth + 1, 3, stored);
+            }
         } else if (sym("(")) {
             advance();
-            left = closed_typed_scalar_body(bindings, budget, depth + 1);
+            left = closed_typed_scalar_body(bindings, budget, depth + 1, 0, stored);
             if (!sym(")")) fail("NATIVE_TYPED_LAMBDA_PROFILE: expected grouped operand close");
             advance();
         } else if (token_.kind == Kind::Integer) {
             left = make_expression(K::Integer, offset);
             left->integer = integer_literal();
+        } else if (stored && token_.kind == Kind::Identifier && token_.text == stored->source) {
+            advance();
+            if (!sym("(") || ++stored->calls > 16)
+                fail("NATIVE_STORED_LAMBDA_PROFILE: direct call required; maximum 16 calls");
+            advance();
+            left = make_expression(K::Call, offset);
+            left->name = stored->helper;
+            for (const auto& name : stored->captures) {
+                auto read = make_expression(K::Variable, offset);
+                read->name = name;
+                left->arguments.push_back(std::move(read));
+            }
+            for (std::size_t i = 0; i < stored->arity; ++i) {
+                if (i) {
+                    if (!sym(",")) fail("NATIVE_STORED_LAMBDA_PROFILE: expected argument separator");
+                    advance();
+                }
+                // No recursive or nested callable invocation in arguments.
+                left->arguments.push_back(closed_typed_scalar_body(bindings, budget, depth + 1));
+            }
+            if (!sym(")")) fail("NATIVE_STORED_LAMBDA_PROFILE: exact argument arity required");
+            advance();
+            left->argument_names.resize(left->arguments.size());
         } else if (token_.kind == Kind::Identifier &&
                    bindings.count(std::string(token_.text))) {
             left = make_expression(K::Variable, offset);
@@ -12889,12 +13169,67 @@ private:
             advance();
             auto op = make_expression(kind, op_offset);
             op->left = std::move(left);
-            op->right = closed_typed_scalar_body(bindings, budget, depth + 1, binding + 1);
+            op->right = closed_typed_scalar_body(bindings, budget, depth + 1, binding + 1, stored);
             left = std::move(op);
         }
     }
 
-    std::unique_ptr<Expression> closed_typed_scalar_call() {
+    bool closed_typed_terminal_ahead() {
+        if (token_.kind != Kind::Symbol || token_.text != "(") return false;
+        Lexer look = lexer_;
+        Token t = look.next();
+        // The return-prefix forms are also terminal direct-call candidates.
+        // Preserve the same bounded full-call probe for all admitted heads.
+        if (t.kind == Kind::Identifier) {
+            const auto separator = look.next();
+            if (separator.kind != Kind::Symbol || separator.text != "•") return false;
+        } else if (t.kind != Kind::Symbol || (t.text != "|" && t.text != "<")) {
+            return false;
+        }
+        unsigned depth = 1;
+        bool argument_list = false;
+        for (unsigned count = 0; count < 512; ++count) {
+            if (t.kind == Kind::End) return false;
+            if (t.kind == Kind::Symbol && t.text == "(") ++depth;
+            if (t.kind == Kind::Symbol && t.text == ")") {
+                if (--depth == 0) {
+                    t = look.next();
+                    if (argument_list)
+                        return t.kind == Kind::Symbol && (t.text == ";" || t.text == "}");
+                    if (t.kind != Kind::Symbol || t.text != "(") return false;
+                    argument_list = true;
+                    depth = 1;
+                }
+            }
+            if (depth > 32) return false;
+            t = look.next();
+        }
+        return false;
+    }
+
+    bool capture_scalar_initializer(const Expression& e,
+            const std::unordered_set<std::string>& initialized,
+            std::size_t& budget, unsigned depth = 0) const {
+        if (depth > 32 || budget == 0) return false;
+        --budget;
+        using K = Expression::Kind;
+        switch (e.kind) {
+            case K::Integer: return true;
+            case K::Variable:
+                return !e.native_box_read && initialized.count(e.name) != 0;
+            case K::Negate:
+                return e.left && capture_scalar_initializer(*e.left, initialized, budget, depth + 1);
+            case K::Add: case K::Subtract: case K::Multiply:
+                return e.left && e.right &&
+                    capture_scalar_initializer(*e.left, initialized, budget, depth + 1) &&
+                    capture_scalar_initializer(*e.right, initialized, budget, depth + 1);
+            default: return false;
+        }
+    }
+
+    std::unique_ptr<Expression> closed_typed_scalar_call(
+            const std::unordered_set<std::string>* lexical_captures = nullptr,
+            StoredScalarCallable* stored = nullptr) {
         const auto offset = token_.offset;
         const auto sym = [&](std::string_view spelling) {
             if (token_.kind != Kind::Symbol || token_.text != spelling) return false;
@@ -12909,7 +13244,7 @@ private:
                 fail("NATIVE_TYPED_LAMBDA_PROFILE: expected " + std::string(spelling));
             advance();
         };
-        req("(");
+        if (!stored) req("(");
         // Leading result annotations are explicit signature syntax, not
         // conversions. This immediate-call profile admits only i64.
         bool leading_result = false;
@@ -12954,27 +13289,76 @@ private:
         req("->");
         const bool block = sym("{");
         if (block) word("return");
+        const auto explicit_bindings = bindings;
+        const auto explicit_arity = helper.parameters.size();
+        if (lexical_captures)
+            bindings.insert(lexical_captures->begin(), lexical_captures->end());
         std::size_t budget = 64;
         helper.result = closed_typed_scalar_body(bindings, budget);
+        std::vector<std::string> captures;
+        std::unordered_set<std::string> seen;
+        std::function<void(const Expression&)> collect = [&](const Expression& e) {
+            if (e.kind == Expression::Kind::Variable &&
+                !explicit_bindings.count(e.name) && seen.insert(e.name).second)
+                captures.push_back(e.name);
+            if (e.left) collect(*e.left);
+            if (e.right) collect(*e.right);
+        };
+        collect(*helper.result);
+        if (captures.size() + explicit_arity > 8)
+            fail("NATIVE_TYPED_LAMBDA_PROFILE: maximum 8 total scalar slots");
         if (block) { req(";"); req("}"); }
+        if (stored) {
+            if (closed_nullary_helpers_.size() >= 128)
+                fail("NATIVE_STORED_LAMBDA_PROFILE: maximum 128 helpers");
+            stored->arity = explicit_arity;
+            stored->captures = captures;
+            std::vector<Parameter> lifted;
+            for (const auto& name : captures) {
+                Parameter param;
+                param.name = name;
+                param.scalar_type = ScalarType::I64;
+                lifted.push_back(std::move(param));
+            }
+            for (auto& param : helper.parameters) lifted.push_back(std::move(param));
+            helper.parameters = std::move(lifted);
+            helper.name = "$atto_stored_scalar$" + std::to_string(closed_nullary_helpers_.size());
+            stored->helper = helper.name;
+            closed_nullary_helpers_.push_back(std::move(helper));
+            return nullptr;
+        }
         req(")"); req("(");
         auto call = make_expression(Expression::Kind::Call, offset);
-        // Narrow first slice: literal positional arguments only. This avoids
-        // introducing capture or argument side effects under the new syntax.
+        // Lift immutable copies before explicit arguments, in first-use order.
+        std::vector<Parameter> captured_parameters;
+        for (const auto& name : captures) {
+            Parameter param;
+            param.name = name;
+            param.scalar_type = ScalarType::I64;
+            captured_parameters.push_back(std::move(param));
+            auto read = make_expression(Expression::Kind::Variable, offset);
+            read->name = name;
+            call->arguments.push_back(std::move(read));
+        }
+        // Admit only closed scalar arithmetic in computed positional
+        // arguments. A separate shared budget bounds the entire argument
+        // list; no ambient name, callable or ownership effect is admitted.
+        const std::unordered_set<std::string> no_bindings;
+        std::size_t argument_budget = 128;
         for (std::size_t i = 0; i < helper.parameters.size(); ++i) {
             if (i) req(",");
-            const auto arg_offset = token_.offset;
-            if (token_.kind != Kind::Integer &&
-                !(token_.kind == Kind::Symbol && token_.text == "-"))
-                fail("NATIVE_TYPED_LAMBDA_PROFILE: signed integer literal argument required");
-            auto value = make_expression(Expression::Kind::Integer, arg_offset);
-            value->integer = signed_integer_literal();
-            call->arguments.push_back(std::move(value));
+            call->arguments.push_back(
+                closed_typed_scalar_body(no_bindings, argument_budget));
         }
         req(")");
+        if (!captures.empty()) {
+            for (auto& param : helper.parameters)
+                captured_parameters.push_back(std::move(param));
+            helper.parameters = std::move(captured_parameters);
+        }
         if (closed_nullary_helpers_.size() >= 128)
             fail("NATIVE_TYPED_LAMBDA_PROFILE: maximum 128 helpers");
-        helper.name = "$atto_closed_typed$" + std::to_string(closed_nullary_helpers_.size());
+        helper.name = (captures.empty() ? "$atto_closed_typed$" : "$atto_scalar_capture$") + std::to_string(closed_nullary_helpers_.size());
         call->name = helper.name;
         call->argument_names.resize(call->arguments.size());
         closed_nullary_helpers_.push_back(std::move(helper));
@@ -13909,6 +14293,8 @@ private:
             statement.field = target->name;
         } else fail("native set-arrow requires a checked scalar slot or direct field");
         require_binding_arrow();
+        // Field writes keep their own ownership checks.
+        statement.scalar_update_arrow = statement.kind == Statement::Kind::ScalarWrite;
         statement.expression = expression();
         require(";");
         return statement;
@@ -14538,9 +14924,6 @@ private:
         using Kind = Expression::Kind;
         std::vector<const Expression*> pending{&root};
         std::unordered_set<const Function*> seen;
-        // Effect proof of writes to newly allocated, function-local arrays.
-        // No caller-owned receiver or direct arm-side mutation is admitted.
-        std::unordered_set<const Expression*> local_array_operations;
         while (!pending.empty()) {
             const Expression& e = *pending.back();
             pending.pop_back();
@@ -14551,7 +14934,15 @@ private:
             scalar_children(e, [&](const Expression& child) { pending.push_back(&child); });
             switch (e.kind) {
                 case Kind::Integer: case Kind::Boolean: case Kind::String: case Kind::Variable:
+                // Explicit local reads and checked loans do not mutate the
+                // referent. The ordinary ownership pass validates every loan.
                 case Kind::Field: case Kind::Borrow: case Kind::BorrowMut:
+                case Kind::Copy: case Kind::DeepCopy:
+                case Kind::SumConstruct: case Kind::SumAccess:
+                // Native constructors admit only initialized fields and
+                // restricted pure initialization. Their explicit operands are
+                // visited above; ownership admission checks each transfer.
+                case Kind::RecordConstruct: case Kind::ArrayConstruct:
                 case Kind::Negate: case Kind::Abs: case Kind::LogicalNot: case Kind::Add:
                 case Kind::Subtract: case Kind::Multiply: case Kind::Remainder: case Kind::Modulo:
                 case Kind::BitAnd: case Kind::BitXor: case Kind::BitOr: case Kind::Equal:
@@ -14560,30 +14951,19 @@ private:
                 case Kind::Conditional: case Kind::Cast: case Kind::ShiftLeft: case Kind::ShiftRight:
                 case Kind::ShiftUnsignedRight: case Kind::Divide: case Kind::DivideQuantity:
                 case Kind::CheckedI32: case Kind::CheckRefinement:
-                case Kind::SumConstruct: case Kind::SumAccess:
                     continue;
                 case Kind::Take:
-                    // A scalar field transfer is a checked ownership action;
-                    // defer it to the predecessor join instead of masking a
-                    // divergent move diagnostic with the effect screen.
-                    if (e.left && e.left->kind == Kind::Field && e.left->resolved_class.empty() &&
-                            e.left->resolved_type != ScalarType::String) continue;
-                    reject();
-                    break;
-                case Kind::Copy:
-                    // A checked scalar copy from a live read borrow has no
-                    // observable effect and does not transfer its owner.
-                    if (e.resolved_class.empty() && e.resolved_type != ScalarType::String) continue;
+                    // A checked place transfer does not mutate its value.
+                    // The ordinary ownership join enforces consistent moves.
+                    if (e.left && (e.left->kind == Kind::Variable ||
+                                   e.left->kind == Kind::Field)) continue;
                     reject();
                     break;
                 case Kind::ArrayCall:
-                    // Native checked collection reads and immutable string
-                    // queries are observable only through their returned
-                    // value (or their existing bounds/type failure).
-                    if (local_array_operations.count(&e) || e.name == "to_string" ||
-                            e.name == "get" || e.name == "get_copy" ||
-                            e.name == "contains_literal" || e.name == "starts_with" ||
-                            e.name == "replace_literal")
+                    if (e.name == "get" || e.name == "get_copy" ||
+                        e.name == "size" || e.name == "contains_literal" ||
+                        e.name == "to_string" || e.name == "starts_with" ||
+                        e.name == "replace_literal")
                         continue;
                     reject();
                     break;
@@ -14597,104 +14977,69 @@ private:
             const auto& fn = *slot->second.target;
             if (!seen.insert(&fn).second) continue;
             if (fn.returns_void)
-                throw std::runtime_error("void call cannot be used as an int expression at byte " + std::to_string(e.offset));
-            if (!fn.result || fn.foreign_import || fn.async_source_i64 || fn.scalar_while ||
+                throw std::runtime_error("void call cannot be used as an int expression at byte "
+                    + std::to_string(e.offset));
+            if ((!fn.result && fn.statements.empty() && fn.early_returns.empty()) ||
+                fn.foreign_import || fn.async_source_i64 || fn.scalar_while ||
                 fn.bounded_actor_churn ||
                 !fn.actor_spawns.empty() || !fn.source_tasks.empty() || !fn.future_pipelines.empty() ||
                 !fn.actor_task_await_name.empty() || !fn.ready_await_actor.empty() ||
                 !fn.done_await_actor.empty() || !fn.ready_future_name.empty() ||
                 !fn.actor_sends.empty() || !fn.actor_stops.empty() || !fn.actor_actions.empty() ||
-                !fn.actor_field_writes.empty() || fn.caught_throw_value || !fn.caught_throw_defers.empty() ||
-                !fn.return_class.empty()) reject();
-            std::unordered_set<std::string> scalar_locals, array_locals, class_locals;
-            // A mutable loan explicitly granted by a checked call may write
-            // its scalar referent. The branch emitter evaluates only the
-            // selected call and the ordinary ownership checker proves the
-            // call-scoped loan's exclusivity and retirement.
-            for (const auto& parameter : fn.parameters) {
-                if (parameter.mode != Parameter::Mode::BorrowMut || parameter.int_array || parameter.takes_owner || !parameter.shared_class.empty()) continue;
-                if (!parameter.class_name.empty()) class_locals.insert(parameter.name);
-                else if (parameter.scalar_type == ScalarType::I64 || parameter.scalar_type == ScalarType::Bool) scalar_locals.insert(parameter.name);
-            }
-            auto admit_local_array_write = [&](const Expression& call) {
-                if (call.kind != Kind::ArrayCall ||
-                        (call.name != "add" && call.name != "set") || !call.left) reject();
-                const auto place = native_place(*call.left);
-                if (!(place.second.empty() ? array_locals.count(place.first) :
-                      class_locals.count(place.first))) reject();
-                local_array_operations.insert(&call);
-            };
-            auto inspect_local = [&](const LocalBinding& local) {
-                if (local.heap_owned || local.native_box_i64 ||
-                    (!local.class_name.empty() && !local.record_view && !local.new_class) ||
-                    !local.task_await_name.empty() || !local.future_await_name.empty()) reject();
-                if (local.new_class) {
-                    class_locals.insert(local.name);
-                    for (const auto& argument : local.constructor_arguments)
-                        pending.push_back(argument.get());
-                    return;
-                }
-                if (local.int_array) {
-                    array_locals.insert(local.name);
-                    if (local.initializer) {
-                        if (local.initializer->kind != Kind::ArrayCall ||
-                                local.initializer->name != "split_literal") reject();
-                        local_array_operations.insert(local.initializer.get());
-                        pending.push_back(local.initializer.get());
-                    }
-                    return;
-                }
-                if (!local.initializer) reject();
-                if (local.name.rfind("$effect", 0) == 0)
-                    admit_local_array_write(*local.initializer);
-                if (local.class_name.empty()) scalar_locals.insert(local.name);
-                pending.push_back(local.initializer.get());
-            };
-            for (const auto& local : fn.locals) inspect_local(local);
-            auto push = [&](const std::unique_ptr<Expression>& expression) {
+                !fn.actor_field_writes.empty() || fn.caught_throw_value ||
+                !fn.caught_throw_defers.empty()) reject();
+            auto add = [&](const std::unique_ptr<Expression>& expression) {
                 if (expression) pending.push_back(expression.get());
             };
+            // Immutable owner initialization and transfer are allowed; the
+            // initializer and each constructor argument must pass this same
+            // proof. No subsequent field, array or local write is admitted.
+            auto immutable_local = [&](const LocalBinding& local) {
+                if (local.heap_owned || local.native_box_i64 || local.assignable ||
+                    !local.task_await_name.empty() || !local.future_await_name.empty()) reject();
+                if (local.new_class) {
+                    for (const auto& argument : local.constructor_arguments) add(argument);
+                    return;
+                }
+                if (local.move_class) return;
+                if (!local.initializer && !local.int_array) reject();
+                add(local.initializer);
+            };
+            for (const auto& local : fn.locals) immutable_local(local);
             for (const auto& guard : fn.early_returns) {
-                push(guard.condition); push(guard.lhs); push(guard.rhs); push(guard.result);
+                add(guard.condition);
+                add(guard.lhs);
+                add(guard.rhs);
+                add(guard.result);
             }
-            std::vector<const Statement*> actions;
-            for (auto statement = fn.statements.rbegin(); statement != fn.statements.rend(); ++statement)
-                actions.push_back(&*statement);
-            while (!actions.empty()) {
-                const auto& statement = *actions.back();
-                actions.pop_back();
-                if (statement.kind == Statement::Kind::ScopedLocal)
-                    inspect_local(*statement.branch_local);
-                else if (statement.kind == Statement::Kind::Return)
-                    push(statement.expression);
-                else if (statement.kind == Statement::Kind::ScalarWrite) {
-                    if (!scalar_locals.count(statement.receiver)) reject();
-                    push(statement.expression); // purely local scalar update
-                } else if (statement.kind == Statement::Kind::FieldWrite) {
-                    if (!class_locals.count(statement.receiver)) reject();
-                    push(statement.expression);
-                } else if (statement.kind == Statement::Kind::Call) {
-                    admit_local_array_write(*statement.expression);
-                    push(statement.expression);
-                } else if (statement.kind == Statement::Kind::Conditional ||
-                        statement.kind == Statement::Kind::ForIndex ||
-                        statement.kind == Statement::Kind::ForEach ||
-                        statement.kind == Statement::Kind::Loop) {
-                    if (statement.kind == Statement::Kind::ForIndex)
-                        inspect_local(*statement.branch_local);
-                    if (statement.kind == Statement::Kind::ForEach)
-                        push(statement.expression); // checked synchronous read iteration
-                    push(statement.condition); push(statement.condition_lhs); push(statement.condition_rhs);
-                    push(statement.loop_step);
-                    for (auto arm = statement.then_statements.rbegin(); arm != statement.then_statements.rend(); ++arm)
-                        actions.push_back(&*arm);
-                    for (auto arm = statement.else_statements.rbegin(); arm != statement.else_statements.rend(); ++arm)
-                        actions.push_back(&*arm);
-                } else if (statement.kind != Statement::Kind::Break &&
-                           statement.kind != Statement::Kind::Continue)
-                    reject(); // no externally observable writes, IO, or suspension
+            // Pure helper functions may contain ordinary control flow.
+            // Inspect both arms without granting write/defer/loop effects.
+            std::vector<const Statement*> statements;
+            for (const auto& statement : fn.statements) statements.push_back(&statement);
+            while (!statements.empty()) {
+                const auto& statement = *statements.back();
+                statements.pop_back();
+                switch (statement.kind) {
+                    case Statement::Kind::Conditional:
+                        add(statement.condition);
+                        add(statement.condition_lhs);
+                        add(statement.condition_rhs);
+                        for (const auto& child : statement.then_statements) statements.push_back(&child);
+                        for (const auto& child : statement.else_statements) statements.push_back(&child);
+                        break;
+                    case Statement::Kind::Return:
+                    case Statement::Kind::Call:
+                        add(statement.expression);
+                        break;
+                    case Statement::Kind::ScopedLocal:
+                        if (!statement.branch_local) reject();
+                        immutable_local(*statement.branch_local);
+                        break;
+                    default:
+                        reject();
+                }
             }
-            pending.push_back(fn.result.get());
+            add(fn.result);
         }
     }
 
@@ -15076,28 +15421,7 @@ private:
                 if (when_true != when_false)
                     throw std::runtime_error("ternary arms require a common scalar type at byte " +
                         std::to_string(expr.offset));
-                // Owning class branches have a separate destination-passing
-                // ABI and affine join proof. Their allocation and move
-                // operations are not scalar value-arm effects.
-                const auto nominal_arm = [&](auto&& self, const Expression& arm) -> bool {
-                    if (arm.kind == Expression::Kind::RecordConstruct) return true;
-                    if (arm.kind == Expression::Kind::Conditional)
-                        return self(self, *arm.when_true) && self(self, *arm.when_false);
-                    if (arm.kind != Expression::Kind::Call) return false;
-                    const auto family = functions.find(arm.name);
-                    if (family == functions.end()) return false;
-                    const auto slot = family->second.find(arm.arguments.size());
-                    return slot != family->second.end() && slot->second.target &&
-                           !slot->second.target->return_class.empty();
-                };
-                if (nominal_arm(nominal_arm, *expr.when_true) &&
-                        nominal_arm(nominal_arm, *expr.when_false)) {
-                    if (expr.condition) check_conditional_effects(*expr.condition, functions);
-                    else {
-                        check_conditional_effects(*expr.condition_lhs, functions);
-                        check_conditional_effects(*expr.condition_rhs, functions);
-                    }
-                } else check_conditional_effects(expr, functions);
+                check_conditional_effects(expr, functions);
                 return when_true;
             }
         }
@@ -16111,6 +16435,12 @@ private:
                     const auto& stop = fn.actor_stops.at(action.index);
                     if (!live_actors.erase(stop))
                         throw std::runtime_error("invalid or repeated actor stop '" + stop + "'");
+                    if (action.kind == ActorAction::Kind::GracefulStop) {
+                        const auto* actor = references.at(stop);
+                        if (fn.ready_await_actor != stop || !fn.done_await_actor.empty() ||
+                                !actor->on_message.actor_task_await_name.empty())
+                            throw std::runtime_error("native graceful_stop requires READY synchronous actor and trusted root join");
+                    }
                 }
             }
             if (!not_yet_spawned.empty())
@@ -16323,12 +16653,49 @@ private:
             }
 
             using ScopedNominals = std::unordered_set<std::string>;
+            ScopedNominals nonintrinsic_bindings;
+            for (const auto& local : fn.locals) {
+                if (local.heap_owned || local.native_box_i64 || local.int_array ||
+                        local.record_view || !local.class_name.empty() || !local.sum_type.empty())
+                    nonintrinsic_bindings.insert(local.name);
+            }
+            for (const auto& parameter : fn.parameters) {
+                if (!parameter.class_name.empty() || !parameter.sum_type.empty() ||
+                        !parameter.generic_type.empty() || !parameter.structural_contract.empty())
+                    nonintrinsic_bindings.insert(parameter.name);
+            }
+            for (const auto& actor : fn.actor_spawns)
+                nonintrinsic_bindings.insert(actor.name);
+            auto require_intrinsic_binding = [&](const std::string& name, const TypeMap& env,
+                                                  const ScopedNominals& nominals) {
+                const auto found = env.find(name);
+                if (found == env.end() || found->second == ScalarType::String ||
+                        nonintrinsic_bindings.count(name) || nominals.count(name))
+                    throw std::runtime_error("E_OWNERSHIP: native update arrow requires intrinsic int/bool binding '" + name + "'");
+            };
+            auto check_update_rhs = [&](const Expression& rhs, const TypeMap& env,
+                                        const ScopedNominals& nominals) {
+                if (!native_pure_scalar_tree(rhs, 1, true, true))
+                    throw std::runtime_error("E_OWNERSHIP: native update arrow requires a pure scalar expression");
+                std::vector<const Expression*> pending{&rhs};
+                while (!pending.empty()) {
+                    const Expression& expression = *pending.back();
+                    pending.pop_back();
+                    if (scalar_owner_read(expression)) continue;
+                    if (expression.kind == Expression::Kind::Field || expression.native_box_read)
+                        throw std::runtime_error("E_OWNERSHIP: native update arrow requires direct intrinsic scalar reads");
+                    if (expression.kind == Expression::Kind::Variable)
+                        require_intrinsic_binding(expression.name, env, nominals);
+                    scalar_children(expression, [&](const Expression& child) { pending.push_back(&child); });
+                }
+            };
             std::function<void(const Statement&, TypeMap&, AssignableMap&, ScopedNominals&)> check_statement_types;
             check_statement_types = [&](const Statement& stmt, TypeMap& env, AssignableMap& assignable,
                                         ScopedNominals& nominals) {
                 auto scoped_type = [&](const LocalBinding& local, TypeMap& scope,
                                        AssignableMap& permissions, ScopedNominals& scoped_nominals) {
-                    if (local.int_array || local.heap_owned || !local.class_name.empty() || !local.sum_type.empty())
+                    if (local.int_array || local.heap_owned || local.native_box_i64 ||
+                            local.record_view || !local.class_name.empty() || !local.sum_type.empty())
                         scoped_nominals.insert(local.name);
                     scope.emplace(local.name, local.scalar_type);
                     permissions.emplace(local.name, local.assignable);
@@ -16351,6 +16718,8 @@ private:
                     ScopedNominals body_nominals = nominals;
                     scoped_type(*stmt.branch_local, body, body_assignable, body_nominals);
                     require_scalar(*stmt.condition, ScalarType::Bool, "index condition", body);
+                    if (stmt.scalar_update_arrow)
+                        check_update_rhs(*stmt.loop_step, body, body_nominals);
                     require_scalar(*stmt.loop_step, ScalarType::I64, "index update", body);
                     for (const auto& action : stmt.then_statements)
                         check_statement_types(action, body, body_assignable, body_nominals);
@@ -16447,6 +16816,10 @@ private:
                     if (permission == assignable.end() || !permission->second)
                         throw std::runtime_error(
                             "E_IMMUTABLE_REBIND: cannot reassign immutable scalar local '" + stmt.receiver + "'");
+                    if (stmt.scalar_update_arrow) {
+                        require_intrinsic_binding(stmt.receiver, env, nominals);
+                        check_update_rhs(*stmt.expression, env, nominals);
+                    }
                     require_scalar(*stmt.expression, env.at(stmt.receiver),
                         "native scalar assignment", env);
                     return;

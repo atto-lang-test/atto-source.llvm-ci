@@ -13,8 +13,9 @@ Changes from the pinned sources are limited to public visibility for the typed
 frontend interface, extraction of the required lexer/source graph definitions,
 removal of scalar backend-only linkage entry points, and provision of
 `parse_file(&Path)` using the original bounded/no-follow reader and full
-source Unicode control admission. Compiler-owned library sources are copied
-byte-for-byte at the pinned revision.
+source Unicode control admission. Compiler-owned library source bytes are
+verified against the pinned frontend and embedded from the canonical root
+standard library tracked in `vendor/atto-stdlib/lock.json`.
 
 | Upstream path | Git blob |
 | --- | --- |
@@ -38,9 +39,11 @@ byte-for-byte at the pinned revision.
 
 The allocation String source matches atto-common-source `5848329e3954efc2d05f255d48926325b22fe1a2`, SHA-256 `d195cf2965d8170206b0aa400a6a50fbc53d1dd9e4da16c8739f432aab9dae47`.
 
-The JSON text object source matches atto-common-source `fe680e4707acaea61ef9e2a6c487c55782dda3b1`, SHA-256 `15dc738ffc789b0884ff8d4895e542d6f6e299125f8096ae48d188a38f4ab8f2`.
+The JSON text object source matches atto-common-source `ded0f1559747f270e3360617d417d40b7798b499`, SHA-256 `9af2e99122c6957aa5b183d54df68c852b1c01e55ad1437043219e2480d2e780`.
+It is newer than the copy at the pinned frontend commit, whose blob is listed above.
+The refresh command below therefore needs a frontend commit that carries the same source.
 
-Reproducible refresh using an authorized local source checkout:
+After synchronizing the root shared-library lock, reproducibly refresh using an authorized local source checkout:
 
     python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift e6773ec6411f07d2b59b90caad99bdeb625e4933 . --alloc-string-source 5848329e3954efc2d05f255d48926325b22fe1a2 --json-text-source fe680e4707acaea61ef9e2a6c487c55782dda3b1
 

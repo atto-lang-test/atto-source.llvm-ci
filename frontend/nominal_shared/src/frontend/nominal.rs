@@ -10,6 +10,8 @@ mod borrow_audit;
 use borrow_audit::Audit;
 #[path = "nominal_http.rs"]
 mod http;
+#[path = "nominal_purity.rs"]
+mod purity;
 pub use http::HttpOp;
 #[path = "nominal_cli.rs"]
 mod cli;
@@ -7727,6 +7729,7 @@ fn checked(
         uses_array_set |= checker.uses_array_set;
         serve_callbacks.extend(checker.serve_callbacks);
     }
+    purity::check(&declarations, &functions, &tasks)?;
     let channels = declarations
         .channel_types
         .borrow()

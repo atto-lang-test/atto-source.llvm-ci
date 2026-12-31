@@ -1,0 +1,148 @@
+--- a/src/nominal_native.rs
++++ b/src/nominal_native.rs
+@@ -1,2 +1,2 @@
+-//! Independent native code generation for the synchronous nominal graph.
++//! Nominal graph SSA planning pinned from atto-source.cranelift 9fbe66b6a15f.
+ //! Checked record/String ABI operations are shared with native runtimes; the
+@@ -4,14 +4,16 @@
+ use crate::nominal_frontend::{
+-    Binary, FlatShape, Function, HttpOp, Instruction, LoopScratch, ProcessOp, Program, Ty, Unary,
+-    Value as Guest, loop_can_exit,
++    loop_can_exit, Binary, FlatShape, Function, HttpOp, Instruction, LoopScratch, ProcessOp,
++    Program, Ty, Unary, Value as Guest,
+ };
++use crate::nominal_llvm_ir::IrModule;
+ use cranelift_codegen::ir::{
+-    AbiParam, Block, BlockArg, FuncRef, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind,
+-    Value, condcodes::IntCC, types,
++    condcodes::IntCC, types, AbiParam, Block, BlockArg, FuncRef, InstBuilder, MemFlagsData,
++    StackSlotData, StackSlotKind, Value,
+ };
+-use cranelift_codegen::settings::{self, Configurable};
+ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+-use cranelift_module::{DataDescription, FuncId, Linkage, Module, default_libcall_names};
+-use cranelift_object::{ObjectBuilder, ObjectModule};
++use cranelift_module::{DataDescription, FuncId, Linkage};
+ use std::collections::{BTreeMap, BTreeSet};
++#[cfg(test)]
++#[path = "nominal_array_generation_test.rs"]
++mod array_generation_test;
+ #[path = "nominal_http_native.rs"]
+@@ -43,2 +45,10 @@
+ const ROOT_ARRAY_LIMIT: i64 = ARRAYS_PER_REGION * ROOT_REGION_LIMIT;
++// A private array handle is (generation << ARRAY_SLOT_BITS) | (slot + 1). A
++// generation is never reused, so a stale handle never names a later array. Each
++// request takes a new generation: the 46-bit range lasts over two years at one
++// million requests per second. NativeRegionHandle.h uses the same layout.
++const ARRAY_SLOT_BITS: i64 = 17;
++const ARRAY_SLOT_MASK: i64 = (1 << ARRAY_SLOT_BITS) - 1;
++const ARRAY_GENERATION_LIMIT: i64 = (1 << (63 - ARRAY_SLOT_BITS)) - 1;
++const _: () = assert!(ROOT_ARRAY_LIMIT <= ARRAY_SLOT_MASK);
+ const ARRAY_COUNT: i32 = 0;
+@@ -57,3 +67,3 @@
+ fn declare(
+-    module: &mut ObjectModule,
++    module: &mut IrModule,
+     name: &str,
+@@ -172,3 +182,3 @@
+     fn declare(
+-        module: &mut ObjectModule,
++        module: &mut IrModule,
+         program: &Program,
+@@ -360,3 +370,3 @@
+         &self,
+-        module: &mut ObjectModule,
++        module: &mut IrModule,
+         ctx: &mut cranelift_codegen::Context,
+@@ -453,9 +463,8 @@
+     match &function.body[function.body.len() - 2..] {
+-        [
+-            Instruction::Eval(Guest::Print(ty, stderr, _)),
+-            Instruction::Return(None),
+-        ] => Some(PreparedOutput {
+-            ty: *ty,
+-            stderr: *stderr,
+-        }),
++        [Instruction::Eval(Guest::Print(ty, stderr, _)), Instruction::Return(None)] => {
++            Some(PreparedOutput {
++                ty: *ty,
++                stderr: *stderr,
++            })
++        }
+         _ => None,
+@@ -475,3 +484,3 @@
+ fn serve_refs(
+-    module: &mut ObjectModule,
++    module: &mut IrModule,
+     ctx: &mut cranelift_codegen::Context,
+@@ -495,3 +504,3 @@
+ fn task_refs(
+-    module: &mut ObjectModule,
++    module: &mut IrModule,
+     ctx: &mut cranelift_codegen::Context,
+@@ -520,3 +529,3 @@
+ fn v2_refs(
+-    module: &mut ObjectModule,
++    module: &mut IrModule,
+     ctx: &mut cranelift_codegen::Context,
+@@ -606,4 +615,4 @@
+         let context = self.array_context.ok_or("E_NOMINAL_ARRAY_CONTEXT")?;
+-        let generation = self.builder.ins().ushr_imm_s(array, 32);
+-        let slot_one = self.builder.ins().band_imm_s(array, 0xffff_ffff);
++        let generation = self.builder.ins().ushr_imm_s(array, ARRAY_SLOT_BITS);
++        let slot_one = self.builder.ins().band_imm_s(array, ARRAY_SLOT_MASK);
+         one_guard(self.builder, slot_one, self.fail);
+@@ -660,3 +669,3 @@
+         let no_scratch = self.builder.ins().icmp_imm_s(IntCC::Equal, scratch, 0);
+-        let generation = self.builder.ins().ushr_imm_s(array, 32);
++        let generation = self.builder.ins().ushr_imm_s(array, ARRAY_SLOT_BITS);
+         let current = self
+@@ -732,3 +741,3 @@
+         // without reviving any prior request's logical handle.
+-        let generation = self.builder.ins().ishl_imm_s(generation, 32);
++        let generation = self.builder.ins().ishl_imm_s(generation, ARRAY_SLOT_BITS);
+         Ok(self.builder.ins().bor(generation, next))
+@@ -1709,3 +1718,3 @@
+                         let context = self.array_context.ok_or("E_NOMINAL_ARRAY_CONTEXT")?;
+-                        let slot = self.builder.ins().band_imm_s(old, 0xffff_ffff);
++                        let slot = self.builder.ins().band_imm_s(old, ARRAY_SLOT_MASK);
+                         let slot = self.builder.ins().iadd_imm_s(slot, -1);
+@@ -1962,3 +1971,3 @@
+ fn emit_function(
+-    module: &mut ObjectModule,
++    module: &mut IrModule,
+     imports: &Imports<FuncId>,
+@@ -2165,3 +2174,3 @@
+ fn emit_wrapper(
+-    module: &mut ObjectModule,
++    module: &mut IrModule,
+     imports: &Imports<FuncId>,
+@@ -2262,13 +2271,11 @@
+ 
+-pub(crate) fn emit(program: &Program) -> Result<Vec<u8>, String> {
+-    let mut flags = settings::builder();
+-    flags.set("is_pic", "true").map_err(|e| e.to_string())?;
+-    let isa = cranelift_native::builder()
+-        .map_err(|e| e.to_string())?
+-        .finish(settings::Flags::new(flags))
+-        .map_err(|e| e.to_string())?;
+-    let mut module = ObjectModule::new(
+-        ObjectBuilder::new(isa, "atto_nominal_v1", default_libcall_names())
+-            .map_err(|e| e.to_string())?,
+-    );
++pub(crate) fn emit(program: &Program) -> Result<String, String> {
++    emit_with_address_sanitizer(program, false)
++}
++
++pub(crate) fn emit_with_address_sanitizer(
++    program: &Program,
++    sanitize_address: bool,
++) -> Result<String, String> {
++    let mut module = IrModule::new();
+     if module.target_config().pointer_type() != I64 {
+@@ -2519,3 +2526,3 @@
+     }
+-    module.finish().emit().map_err(|e| e.to_string())
+-}
++    module.finish_llvm(sanitize_address)
++}

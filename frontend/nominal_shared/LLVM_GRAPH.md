@@ -50,6 +50,12 @@ source revision as the typed frontend, atto-source.cranelift
 | `src/nominal_nio_native.rs` | `915087fb2596b67d329404a7e28b51bee652b756` |
 | `src/http_actor_native.rs` (descriptor subsection) | `d9ae06153bf6fb571ce034d94647bfabbbbc2c76` |
 
+`upstream-delta/` records every local difference in the copied files, and
+`tools/check_upstream_delta.py` (CTest `native_nominal_upstream_delta`) fails
+on any other difference. `frontend/mod.rs`, `functional_pipelines.rs`, `lib.rs`
+and `src/nominal_http_descriptor.rs` are assembled from excerpts and are not
+covered by that check.
+
 The LLVM collector replaces the object module, uses the graph library's own
 verification, and publishes text IR through the normal compiler output staging.
 Unsupported graph instructions or data relocations fail closed. A future
