@@ -9,12 +9,16 @@
 // Passing an array is then an ordinary class loan, and returning one is an
 // ordinary owned class result, with the same ownership checks and cleanup.
 //
+// An array literal `[a, b]` is a call of a generated function that makes the
+// array: `$array_of_2(int, int): Array<int>`.
+//
 // The parser gives such parameters and results that class name. This pass adds
 // the class, stores each local array that is passed to a call or returned in
 // it, and turns `xs.add(v)` into `xs.items.add(v)` for those names. A program
 // without Array<int> in a signature is left as it was.
 #include <algorithm>
 #include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -26,12 +30,16 @@ namespace oreslang::array_signatures {
 
 inline constexpr const char* kClass = "Array<int>";
 inline constexpr const char* kItems = "items";
+inline constexpr const char* kLiteral = "$array_of_";
 
 class Lowering {
 public:
     explicit Lowering(Program& program) : program_(program) {}
 
     void run() {
+        for (auto& fn : program_.functions)
+            everything(fn, [](LocalBinding&) {}, [&](std::unique_ptr<Expression>& expr) { literals(*expr); });
+        for (const auto size : literals_) program_.functions.push_back(maker(size));
         const bool used = std::any_of(program_.functions.begin(), program_.functions.end(), [](const Function& fn) {
             return fn.return_class == kClass || std::any_of(fn.parameters.begin(), fn.parameters.end(),
                 [](const Parameter& parameter) { return parameter.class_name == kClass; });
@@ -57,6 +65,7 @@ public:
 private:
     using K = Expression::Kind;
     Program& program_;
+    std::set<std::size_t> literals_; // lengths of the array literals in use
     std::unordered_set<std::string> makers_; // functions that return Array<int>
     std::unordered_map<std::string, std::unordered_set<std::size_t>> takers_; // name/arity -> Array<int> slots
     std::unordered_set<std::string> candidates_; // local arrays of this function
@@ -97,6 +106,44 @@ private:
             for (auto* child : {&guard.condition, &guard.lhs, &guard.rhs, &guard.result}) if (*child) visit(*child);
         if (fn.caught_throw_value) visit(fn.caught_throw_value);
         if (fn.result) visit(fn.result);
+    }
+
+    void literals(Expression& expr) {
+        if (expr.kind == K::Call && expr.name.rfind(kLiteral, 0) == 0) literals_.insert(expr.arguments.size());
+        children(expr, [&](std::unique_ptr<Expression>& child) { literals(*child); });
+    }
+    static std::unique_ptr<Expression> name(const std::string& text) {
+        auto out = std::make_unique<Expression>();
+        out->kind = K::Variable;
+        out->name = text;
+        return out;
+    }
+    // fnc $array_of_2(int $value0, int $value1): Array<int> {
+    //   let mut Array<int> $made = new Array<int>(); $made.add($value0); $made.add($value1); return $made; }
+    static Function maker(std::size_t size) {
+        Function fn;
+        fn.name = kLiteral + std::to_string(size);
+        fn.return_class = kClass;
+        LocalBinding made;
+        made.name = "$made";
+        made.int_array = made.owner_mutable = true;
+        fn.locals.push_back(std::move(made));
+        for (std::size_t i = 0; i < size; ++i) {
+            Parameter value;
+            value.name = "$value" + std::to_string(i);
+            LocalBinding add;
+            add.name = "$effect" + std::to_string(i);
+            add.initializer = std::make_unique<Expression>();
+            add.initializer->kind = K::ArrayCall;
+            add.initializer->name = "add";
+            add.initializer->left = name("$made");
+            add.initializer->arguments.push_back(name(value.name));
+            add.initializer->argument_names.emplace_back();
+            fn.locals.push_back(std::move(add));
+            fn.parameters.push_back(std::move(value));
+        }
+        fn.result = name("$made");
+        return fn;
     }
 
     static const std::string* loaned_name(const Expression& expr) {

@@ -14089,6 +14089,22 @@ private:
             require(")");
             return call;
         }
+        if (token_.text == "[") {
+            // `[a, b]` is a call that makes an Array<int>; see ArraySignatures.hpp.
+            advance();
+            auto made = make_expression(Expression::Kind::Call, offset);
+            if (!accept("]")) {
+                do {
+                    if (made->arguments.size() == 64)
+                        fail("native array literal supports at most 64 elements");
+                    made->arguments.push_back(expression());
+                    made->argument_names.emplace_back();
+                } while (accept(",") && token_.text != "]");
+                require("]");
+            }
+            made->name = array_signatures::kLiteral + std::to_string(made->arguments.size());
+            return made;
+        }
         const bool extension_self = extension_header_active_ && token_.text == "self";
         if (token_.kind != Kind::Identifier || (reserved(token_.text) && token_.text != "pattern" &&
                 !sum_variant(token_.text) && !callable_word_ahead() &&
@@ -14354,7 +14370,11 @@ private:
         if (token_.text != "set") return false;
         Lexer probe = lexer_;
         if (probe.next().kind != Kind::Identifier) return false;
-        const auto first = probe.next();
+        auto first = probe.next();
+        if (first.text == ".") {
+            if (probe.next().kind != Kind::Identifier) return false;
+            first = probe.next();
+        }
         const auto second = probe.next();
         return binding_arrow_pair(first, second);
     }
@@ -14399,6 +14419,17 @@ private:
         statement.offset = token_.offset;
         statement.kind = Statement::Kind::ScalarWrite;
         require("set");
+        if (peek_next().text == ".") {
+            // `set object.field <- value;` is `object.field = value;`.
+            statement.kind = Statement::Kind::FieldWrite;
+            statement.receiver = accept("self") ? "self" : identifier();
+            require(".");
+            statement.field = identifier();
+            require_binding_arrow();
+            statement.expression = expression();
+            require(";");
+            return statement;
+        }
         statement.receiver = identifier();
         require_binding_arrow();
         statement.scalar_update_arrow = true;
