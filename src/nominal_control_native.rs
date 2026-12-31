@@ -5,6 +5,7 @@
 //! suspended frame and a running one follow the same edges.
 
 use super::*;
+use crate::nominal_frontend::TrapLayers;
 
 /// Set in the call depth of code that runs for an actor. A panic there skips
 /// cleanup, because the actor's whole heap is reclaimed with it.
@@ -34,6 +35,17 @@ pub(super) fn error_texts(texts: &mut BTreeMap<String, ()>) {
     for (_, message) in FAULTS {
         texts.insert(message.into(), ());
     }
+}
+
+/// The upper half of an error's code word names its nominal type. Zero is
+/// plain Error.
+const IDENTITY_SHIFT: i64 = 32;
+/// The error `trap!` makes of a None. It has a type of its own, no number
+/// that a program could mistake for a registered code.
+const ABSENT: i64 = 1 << 30;
+const ABSENT_MESSAGE: &str = "value is None";
+pub(super) fn absence_text(texts: &mut BTreeMap<String, ()>) {
+    texts.insert(ABSENT_MESSAGE.into(), ());
 }
 
 // How control left the protected statements.
@@ -146,7 +158,7 @@ impl<'b> Lower<'_, 'b> {
             self.builder.ins().brif(this, yes, &[], no, &[]);
             self.builder.switch_to_block(yes);
             self.builder.seal_block(yes);
-            let record = self.error_record(message)?;
+            let record = self.error_record(1, message)?;
             self.builder.ins().jump(join, &[BlockArg::Value(record)]);
             self.builder.switch_to_block(no);
             self.builder.seal_block(no);
@@ -154,15 +166,92 @@ impl<'b> Lower<'_, 'b> {
         let record = if self.imports.cli.is_some() {
             self.cli_trapped_error()?
         } else {
-            self.error_record(HOST_MESSAGE)?
+            self.error_record(1, HOST_MESSAGE)?
         };
         self.builder.ins().jump(join, &[BlockArg::Value(record)]);
         self.builder.switch_to_block(join);
         self.builder.seal_block(join);
         Ok(self.builder.block_params(join)[0])
     }
-    fn error_record(&mut self, message: &str) -> Result<Value, String> {
-        let code = constant(self.builder, 1);
+    /// Joins the layers of a trapped Option or Result.
+    pub(super) fn trap_flat(&mut self, layers: TrapLayers, value: Value) -> Result<Value, String> {
+        let join = self.error_block();
+        let failed = self.error_block();
+        let trapped = self.sum_tag(layers.wrapped, value);
+        let inner = self.sum_payload(layers.wrapped, value);
+        let given = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(trapped, given, &[], failed, &[BlockArg::Value(inner)]);
+        self.builder.switch_to_block(given);
+        self.builder.seal_block(given);
+        if !layers.option && layers.inner == layers.target {
+            self.builder.ins().jump(join, &[BlockArg::Value(inner)]);
+        } else {
+            let tag = self.sum_tag(layers.inner, inner);
+            let payload = self.sum_payload(layers.inner, inner);
+            let present = self.builder.create_block();
+            let absent = self.builder.create_block();
+            self.builder.ins().brif(tag, present, &[], absent, &[]);
+            self.builder.switch_to_block(present);
+            self.builder.seal_block(present);
+            let ok = constant(self.builder, 1);
+            let result = self.allocate_record(layers.target, 0, &[ok, payload])?;
+            self.builder.ins().jump(join, &[BlockArg::Value(result)]);
+            self.builder.switch_to_block(absent);
+            self.builder.seal_block(absent);
+            let error = if layers.option {
+                self.error_record(ABSENT << IDENTITY_SHIFT, ABSENT_MESSAGE)?
+            } else {
+                payload
+            };
+            self.builder.ins().jump(failed, &[BlockArg::Value(error)]);
+        }
+        self.builder.switch_to_block(failed);
+        self.builder.seal_block(failed);
+        let error = self.builder.block_params(failed)[0];
+        let err = constant(self.builder, 0);
+        let result = self.allocate_record(layers.target, 0, &[err, error])?;
+        self.builder.ins().jump(join, &[BlockArg::Value(result)]);
+        self.builder.switch_to_block(join);
+        self.builder.seal_block(join);
+        Ok(self.builder.block_params(join)[0])
+    }
+    fn sum_payload(&mut self, schema: i64, sum: Value) -> Value {
+        let schema = constant(self.builder, schema);
+        let field = constant(self.builder, 1);
+        call(self.builder, self.imports.get, &[sum, schema, field])
+    }
+    /// The error to report for an uncaught one. An error class has no message
+    /// yet, so the report says its name.
+    pub(super) fn named_error(&mut self, names: &[String], error: Value) -> Result<Value, String> {
+        if names.is_empty() {
+            return Ok(error);
+        }
+        let join = self.error_block();
+        let schema = constant(self.builder, crate::nominal_frontend::ERROR_SCHEMA);
+        let field = constant(self.builder, 0);
+        let code = call(self.builder, self.imports.get, &[error, schema, field]);
+        for (class, name) in names.iter().enumerate() {
+            let code_word = (class as i64 + 1) << IDENTITY_SHIFT;
+            let yes = self.builder.create_block();
+            let no = self.builder.create_block();
+            let this = self.builder.ins().icmp_imm_s(IntCC::Equal, code, code_word);
+            self.builder.ins().brif(this, yes, &[], no, &[]);
+            self.builder.switch_to_block(yes);
+            self.builder.seal_block(yes);
+            let named = self.error_record(code_word, name)?;
+            self.builder.ins().jump(join, &[BlockArg::Value(named)]);
+            self.builder.switch_to_block(no);
+            self.builder.seal_block(no);
+        }
+        self.builder.ins().jump(join, &[BlockArg::Value(error)]);
+        self.builder.switch_to_block(join);
+        self.builder.seal_block(join);
+        Ok(self.builder.block_params(join)[0])
+    }
+    fn error_record(&mut self, code: i64, message: &str) -> Result<Value, String> {
+        let code = constant(self.builder, code);
         let message = self.expression(&Guest::Text(message.into()))?;
         self.allocate_record(crate::nominal_frontend::ERROR_SCHEMA, 0, &[code, message])
     }

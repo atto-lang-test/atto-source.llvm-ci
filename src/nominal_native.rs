@@ -1,4 +1,4 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift 3949b3c6244a.
+//! Nominal graph SSA planning pinned from atto-source.cranelift 4ad123b53597.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
@@ -959,6 +959,10 @@ impl Lower<'_, '_> {
             Guest::TrapCall(schema, is_result, operand) => {
                 self.trap(*schema, *is_result, operand)?
             }
+            Guest::TrapFlat(layers, value) => {
+                let value = self.expression(value)?;
+                self.trap_flat(*layers, value)?
+            }
             Guest::Int(value) => constant(self.builder, *value),
             Guest::Text(text) => {
                 let data = self
@@ -1897,6 +1901,10 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
             }
         }
         Guest::ChannelNew(_, value) => collect_expr(value, texts, calls),
+        Guest::TrapFlat(_, value) => {
+            control::absence_text(texts);
+            collect_expr(value, texts, calls);
+        }
         Guest::TrapAwait(_, value) | Guest::TrapCall(_, _, value) => {
             control::error_texts(texts);
             collect_expr(value, texts, calls);
@@ -2403,6 +2411,7 @@ pub(crate) fn emit_with_address_sanitizer(
     let mut pending = vec![program.entry];
     if !program.tasks.is_empty() || program.uses_cli {
         control::error_texts(&mut literals);
+        literals.extend(program.errors.iter().map(|name| (name.clone(), ())));
     }
     for task in &program.tasks {
         let mut called = Vec::new();

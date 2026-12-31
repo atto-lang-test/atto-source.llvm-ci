@@ -2,7 +2,9 @@
 //! shared transport runtime alone owns socket readiness and wake admission.
 //! Root and actor continuation PCs represent compiled guest control flow.
 use super::*;
-use crate::nominal_frontend::{ActorSignature, CliOp, HttpOp, NioOp, SELECT_RESULT_SCHEMA};
+use crate::nominal_frontend::{
+    ActorSignature, CliOp, HttpOp, NioOp, TrapLayers, SELECT_RESULT_SCHEMA,
+};
 
 const ROOT_FAILED: i64 = 0;
 const ROOT_SUSPENDED: i64 = 1;
@@ -928,6 +930,10 @@ impl RootLower<'_, '_, '_> {
                 self.cli_mixed_select(streams, arms, *result, *option)
             }
             Guest::TrapAwait(schema, awaited) => self.trap_task(*schema, awaited),
+            Guest::TrapFlat(layers, value) => {
+                let value = self.value(value)?;
+                self.lower.trap_flat(*layers, value)
+            }
             Guest::TrapCall(schema, is_result, operand) => self.trap(*schema, *is_result, operand),
             Guest::Call(function, args) if self.suspends(value) => {
                 self.inline_suspend(*function, args)
@@ -1789,7 +1795,7 @@ impl RootLower<'_, '_, '_> {
             Guest::Call(function, _) | Guest::CallOrdered(function, _, _) => {
                 self.inline_offsets.contains_key(function)
             }
-            Guest::TrapCall(_, _, value) => self.suspends(value),
+            Guest::TrapCall(_, _, value) | Guest::TrapFlat(_, value) => self.suspends(value),
             _ => false,
         }
     }
@@ -2295,6 +2301,7 @@ fn emit_root(
         lower.raised = None;
         let error = lower.builder.block_params(uncaught)[0];
         let error = lower.caught_error(error)?;
+        let error = lower.named_error(&program.errors, error)?;
         let report = lower
             .imports
             .cli
@@ -2691,9 +2698,10 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
                 reads.remove(local);
             }
         }
-        Guest::ChannelNew(_, value) | Guest::TrapCall(_, _, value) | Guest::TrapAwait(_, value) => {
-            local_reads(value, reads)
-        }
+        Guest::ChannelNew(_, value)
+        | Guest::TrapCall(_, _, value)
+        | Guest::TrapFlat(_, value)
+        | Guest::TrapAwait(_, value) => local_reads(value, reads),
         Guest::CliMixedSelect(streams, arms, _, _) => {
             for (_, stream) in streams {
                 local_reads(stream, reads);
@@ -2908,12 +2916,8 @@ impl ActorLower<'_, '_, '_> {
         }
         Ok(())
     }
-    fn trap_await(
-        &mut self,
-        schema: i64,
-        awaited: &Guest,
-        live: &BTreeSet<usize>,
-    ) -> Result<Value, String> {
+    fn trap_await(&mut self, trap: &Guest, live: &BTreeSet<usize>) -> Result<Value, String> {
+        let (schema, awaited, layers) = awaited_trap(trap).ok_or("E_HTTP_ACTOR_TRAP_AWAIT")?;
         if self.invocation.is_none() {
             return Err("E_HTTP_ACTOR_TRAP_REQUIRES_TYPED_INVOCATION".into());
         }
@@ -2945,7 +2949,11 @@ impl ActorLower<'_, '_, '_> {
             .jump(join, &[BlockArg::Value(result)]);
         self.lower.builder.switch_to_block(join);
         self.lower.builder.seal_block(join);
-        Ok(self.lower.builder.block_params(join)[0])
+        let result = self.lower.builder.block_params(join)[0];
+        match layers {
+            Some(layers) => self.lower.trap_flat(layers, result),
+            None => Ok(result),
+        }
     }
     fn saved_local(&mut self, index: usize, value: Value) -> Result<(), String> {
         if let Some(storage) = self.invocation {
@@ -3359,15 +3367,16 @@ impl ActorLower<'_, '_, '_> {
                 Instruction::Eval(Guest::Await(ty, future)) => {
                     self.await_value(*ty, future, &live)?;
                 }
-                Instruction::Let(index, Guest::TrapAwait(schema, awaited))
-                | Instruction::Set(index, Guest::TrapAwait(schema, awaited)) => {
+                Instruction::Let(index, trap) | Instruction::Set(index, trap)
+                    if awaited_trap(trap).is_some() =>
+                {
                     live.remove(index);
-                    let value = self.trap_await(*schema, awaited, &live)?;
+                    let value = self.trap_await(trap, &live)?;
                     self.lower.store_local(*index, value)?;
                     self.initialized.insert(*index);
                 }
-                Instruction::Eval(Guest::TrapAwait(schema, awaited)) => {
-                    self.trap_await(*schema, awaited, &live)?;
+                Instruction::Eval(trap) if awaited_trap(trap).is_some() => {
+                    self.trap_await(trap, &live)?;
                 }
                 Instruction::Let(index, Guest::ActorInline(body, value))
                 | Instruction::Set(index, Guest::ActorInline(body, value)) => {
@@ -4191,9 +4200,10 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
                 http_expression_ops(arm, ops);
             }
         }
-        Guest::ChannelNew(_, value) | Guest::TrapCall(_, _, value) | Guest::TrapAwait(_, value) => {
-            http_expression_ops(value, ops)
-        }
+        Guest::ChannelNew(_, value)
+        | Guest::TrapCall(_, _, value)
+        | Guest::TrapFlat(_, value)
+        | Guest::TrapAwait(_, value) => http_expression_ops(value, ops),
         Guest::CliMixedSelect(streams, arms, _, _) => {
             for (_, stream) in streams {
                 http_expression_ops(stream, ops);
@@ -4266,6 +4276,17 @@ fn http_statement_ops(code: &[Instruction], ops: &mut BTreeSet<HttpOp>) {
         }
     }
 }
+/// A `trap!` over an await: its schema, the await and the layers to join.
+fn awaited_trap(guest: &Guest) -> Option<(i64, &Guest, Option<TrapLayers>)> {
+    match guest {
+        Guest::TrapAwait(schema, awaited) => Some((*schema, awaited, None)),
+        Guest::TrapFlat(layers, value) => match value.as_ref() {
+            Guest::TrapAwait(schema, awaited) => Some((*schema, awaited, Some(*layers))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
 /// Whether an HTTP actor catches failures or has cleanup. Its receive then
 /// keeps every local in invocation storage, so a handler or a cleanup finds
 /// them wherever the receive was suspended.
@@ -4273,8 +4294,7 @@ pub(super) fn handles_failures(program: &Program) -> bool {
     fn value(guest: &Guest) -> bool {
         match guest {
             Guest::ActorInline(body, result) => code(body) || value(result),
-            Guest::TrapAwait(..) => true,
-            _ => false,
+            _ => awaited_trap(guest).is_some(),
         }
     }
     fn code(body: &[Instruction]) -> bool {

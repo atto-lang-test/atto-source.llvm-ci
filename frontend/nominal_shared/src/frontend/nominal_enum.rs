@@ -291,6 +291,7 @@ impl Declarations {
                 if self.class_names.contains_key(&key)
                     || self.interface_names.contains_key(&key)
                     || self.actor_names.contains_key(&key)
+                    || self.error_names.contains_key(&key)
                     || self.enum_names.insert(key, self.enums.len()).is_some()
                 {
                     return Err(error("E_DUPLICATE: duplicate enum name"));
@@ -877,7 +878,12 @@ impl Checker<'_> {
             let condition = self.guarded(scope, test, &bindings, guard)?;
             lowered.push((condition, bindings, body.as_slice()));
         }
-        self.exclusive_arms(scope, vec![Instruction::Let(local, subject.value)], lowered)
+        self.exclusive_arms(
+            scope,
+            vec![Instruction::Let(local, subject.value)],
+            lowered,
+            false,
+        )
     }
     pub(super) fn enum_value_match(
         &mut self,

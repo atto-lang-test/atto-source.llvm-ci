@@ -79,6 +79,9 @@ def main():
     if "mod enums;" in nominal:
         enums = read("src/frontend/nominal_enum.rs")
         write("src/frontend/nominal_enum.rs", enums.replace("pub(crate)", "pub"))
+    if "mod errors;" in nominal:
+        errors = read("src/frontend/nominal_error.rs")
+        write("src/frontend/nominal_error.rs", errors.replace("pub(crate)", "pub"))
     if "mod targets;" in nominal:
         targets = read("src/frontend/nominal_targets.rs")
         write("src/frontend/nominal_targets.rs", targets.replace("pub(crate)", "pub"))

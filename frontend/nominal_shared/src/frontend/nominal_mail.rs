@@ -629,7 +629,7 @@ impl Checker<'_> {
                 body.as_slice(),
             ));
         }
-        self.exclusive_arms(scope, vec![], lowered)
+        self.exclusive_arms(scope, vec![], lowered, false)
     }
     /// `do match result over on Ok(v) -> {...} on Err(e) -> {...} end`.
     pub(super) fn result_match(
@@ -675,15 +675,23 @@ impl Checker<'_> {
                 body.as_slice(),
             ));
         }
-        self.exclusive_arms(scope, vec![Instruction::Let(local, receipt.value)], lowered)
+        self.exclusive_arms(
+            scope,
+            vec![Instruction::Let(local, receipt.value)],
+            lowered,
+            true,
+        )
     }
     /// Lowers arms of which exactly one runs, joining ownership after them.
+    /// `owned` says that nothing else can reach the matched value, so an arm
+    /// may throw or return an error it binds.
     #[allow(clippy::type_complexity)]
     pub(super) fn exclusive_arms(
         &mut self,
         scope: &mut Scope,
         mut code: Vec<Instruction>,
         arms: Vec<(Value, Vec<(Ty, &str, Value)>, &[Stmt])>,
+        owned: bool,
     ) -> Result<(Vec<Instruction>, bool), String> {
         self.uses_text = true;
         let mut chain = vec![Instruction::Panic(Value::Text("invalid match tag".into()))];
@@ -701,7 +709,9 @@ impl Checker<'_> {
                     &mut arm_scope,
                     name.to_owned(),
                     ty,
-                    if ty.owner() {
+                    if owned && matches!(ty, Ty::Error | Ty::ErrorClass(_)) {
+                        Access::Own
+                    } else if ty.owner() {
                         Access::Read
                     } else {
                         Access::Copy

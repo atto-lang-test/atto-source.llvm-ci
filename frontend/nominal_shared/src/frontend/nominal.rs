@@ -21,6 +21,8 @@ pub use cli::{CliOp, DB_ERROR_SCHEMA, IO_ERROR_SCHEMA, SELECT_RESULT_SCHEMA};
 pub use nio::{BytesOp, NIO_PAIR_SCHEMA, NioOp};
 #[path = "nominal_enum.rs"]
 mod enums;
+#[path = "nominal_error.rs"]
+mod errors;
 #[path = "nominal_actor.rs"]
 mod generic_actor;
 #[path = "nominal_mail.rs"]
@@ -110,10 +112,15 @@ fn lex(source: &str) -> Result<Vec<String>, String> {
                 if &source[begin..at] == "copy!" && bytes.get(at) == Some(&b'!') {
                     at += 1;
                 }
-                if matches!(&source[begin..at], "throw!" | "raise!" | "panic!" | "trap!")
-                    && !bytes
-                        .get(at)
-                        .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == 0x0b)
+                if &source[begin..at] == "trap!" && bytes.get(at) == Some(&b'?') {
+                    at += 1;
+                }
+                if matches!(
+                    &source[begin..at],
+                    "throw!" | "raise!" | "panic!" | "trap!" | "trap!?"
+                ) && !bytes
+                    .get(at)
+                    .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == 0x0b)
                 {
                     return Err(error(format!(
                         "E_BANG_KEYWORD_WHITESPACE: `{}` requires whitespace before its operand",
@@ -275,6 +282,9 @@ enum Expr {
     /// Postfix `?`.
     Early(Box<Expr>),
     Match(Option<TypeSyntax>, Box<Expr>, Vec<(enums::Pattern, Expr)>),
+    /// Whether a caught error is of a class, and that error as the class.
+    IsError(String, TypeSyntax),
+    Caught(String, Option<TypeSyntax>),
 }
 /// Hosted migration profile: selection is resolved authority, not a value
 /// that the guest can fabricate or send through a DATA channel.
@@ -354,6 +364,7 @@ struct RawUnit {
     actors: Vec<RawActor>,
     functions: Vec<RawFunction>,
     enums: Vec<enums::RawEnum>,
+    errors: Vec<errors::RawError>,
     /// `T` of every written `ActorTargets<T>`.
     targets: Vec<TypeSyntax>,
     imports: HashMap<String, usize>,
@@ -971,6 +982,7 @@ impl Parser {
                 | "readch"
                 | "stop!"
                 | "trap!"
+                | "trap!?"
                 | "trap"
         ) {
             let mut op = self.peek().to_owned();
@@ -1325,17 +1337,7 @@ impl Parser {
                 self.need("}")?;
                 let mut protected = None;
                 if self.peek() != "finally" {
-                    self.need("catch")?;
-                    self.need("(")?;
-                    if self.peek() == "Error" {
-                        self.at += 1;
-                    }
-                    let failure = self.name()?;
-                    self.need(")")?;
-                    self.need("{")?;
-                    let catch = self.statements(&["}"], depth + 1)?;
-                    self.need("}")?;
-                    protected = Some(Stmt::Try(guarded.clone(), failure, catch));
+                    protected = Some(self.catches(guarded.clone(), depth)?);
                 }
                 if self.eat("finally") {
                     self.need("{")?;
@@ -1629,10 +1631,17 @@ impl Parser {
     }
     fn class(&mut self, public: bool) -> Result<RawClass, String> {
         let name = self.name()?;
+        errors::reserved(&name)?;
         let mut implements = Vec::new();
         if self.eat("implements") {
             loop {
-                implements.push(self.ty(0)?);
+                let interface = self.ty(0)?;
+                if matches!(interface.name.as_slice(), [name] if errors::capability(name)) {
+                    return Err(error(
+                        "E_FAILURE_TRAIT: only Error and the classes that extend it can be thrown, raised or panicked",
+                    ));
+                }
+                implements.push(interface);
                 if !self.eat(",") {
                     break;
                 }
@@ -1717,6 +1726,7 @@ impl Parser {
     }
     fn interface(&mut self, public: bool) -> Result<RawInterface, String> {
         let name = self.name()?;
+        errors::reserved(&name)?;
         self.need("as")?;
         let mut methods = Vec::new();
         while !self.eat("end") {
@@ -1987,6 +1997,7 @@ impl Parser {
         let mut classes = Vec::new();
         let mut interfaces = Vec::new();
         let mut enums = Vec::new();
+        let mut errors = Vec::new();
         let mut actors: Vec<RawActor> = Vec::new();
         let mut functions = Vec::new();
         // Out-of-line actor parts bind to their actor once the unit is read.
@@ -2027,10 +2038,18 @@ impl Parser {
                     actors.push(self.actor(public)?);
                 } else {
                     self.need("class")?;
-                    classes.push(self.class(public)?);
+                    if self.declares_error() {
+                        errors.push(self.error_class(public)?);
+                    } else {
+                        classes.push(self.class(public)?);
+                    }
                 }
             } else if self.eat("class") {
-                classes.push(self.class(public)?);
+                if self.declares_error() {
+                    errors.push(self.error_class(public)?);
+                } else {
+                    classes.push(self.class(public)?);
+                }
             } else {
                 let suspends = self.eat("susp");
                 let routine = !self.eat("fnc");
@@ -2049,6 +2068,7 @@ impl Parser {
                 + classes.len()
                 + interfaces.len()
                 + enums.len()
+                + errors.len()
                 + actors.len()
                 + declared.len()
                 + attached.len()
@@ -2097,6 +2117,7 @@ impl Parser {
             actors,
             functions,
             enums,
+            errors,
             targets: self.targets,
             imports: HashMap::new(),
             provider: None,
@@ -2210,6 +2231,8 @@ pub enum Ty {
     ActorMailString,
     ActorMailHttpRequest,
     Error,
+    /// A class that extends Error. Its value is the error record.
+    ErrorClass(usize),
     IoError,
     DbError,
     TextTail,
@@ -2293,6 +2316,7 @@ impl Ty {
                 | Self::HttpClientResponse
                 | Self::HttpClientBody
                 | Self::Error
+                | Self::ErrorClass(_)
                 | Self::IoError
                 | Self::DbError
                 | Self::TextTail
@@ -2419,6 +2443,9 @@ pub enum Value {
     /// `trap!` over an expression that cannot suspend. The flag marks an
     /// operand that already is a Result and keeps its single layer.
     TrapCall(i64, bool, Box<Value>),
+    /// Joins the two layers of a trapped Option or Result into the Result
+    /// that `trap!` yields.
+    TrapFlat(TrapLayers, Box<Value>),
     StreamSink(Box<Value>, Vec<StreamStage>, usize, i64, bool, i64, i64),
     PipeOpen(Box<Value>, Vec<Value>, Vec<i64>, i64),
     HttpServe(usize, Box<Value>, Box<Value>, Box<Value>),
@@ -2428,6 +2455,15 @@ pub enum Value {
     /// Straight-line bindings, then a value. Never suspends.
     Block(Vec<Instruction>, Box<Value>),
     ArrayPop(i64, Box<Value>),
+}
+/// The record schemas around a trapped value: the Result to build, the
+/// Result that holds the operand's value, and the operand's own sum type.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct TrapLayers {
+    pub target: i64,
+    pub wrapped: i64,
+    pub inner: i64,
+    pub option: bool,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LoopScratch {
@@ -2510,6 +2546,8 @@ pub struct Program {
     pub channels: Vec<ActorValueLayout>,
     pub serve_callbacks: Vec<usize>,
     pub mail_actors: Vec<MailActorProgram>,
+    /// Names of the error classes, for the report of an uncaught one.
+    pub errors: Vec<String>,
 }
 struct TypedValue {
     ty: Ty,
@@ -2691,6 +2729,8 @@ struct Declarations {
     unary_requests: HashMap<usize, Ty>,
     enums: Vec<enums::Enum>,
     enum_names: HashMap<(usize, String), usize>,
+    errors: Vec<errors::ErrorClass>,
+    error_names: HashMap<(usize, String), usize>,
     targets: targets::TargetTypes,
 }
 impl Declarations {
@@ -2996,6 +3036,9 @@ impl Declarations {
             }
             return Ok(Ty::Interface(interface));
         }
+        if let Some(ty) = self.named_error(owner, name, unit)? {
+            return Ok(ty);
+        }
         if let Some(ty) = self.named_enum(owner, name, unit)? {
             return Ok(ty);
         }
@@ -3050,6 +3093,7 @@ impl Declarations {
                         | Ty::ActorMailString
                         | Ty::ActorMailHttpRequest
                         | Ty::Error
+                        | Ty::ErrorClass(_)
                         | Ty::IoError
                         | Ty::DbError
                         | Ty::TextTail
@@ -3618,6 +3662,8 @@ impl Declarations {
             unary_requests: HashMap::new(),
             enums: Vec::new(),
             enum_names: HashMap::new(),
+            errors: Vec::new(),
+            error_names: HashMap::new(),
             targets: targets::TargetTypes::default(),
         };
         for (unit, module) in result.units.iter().enumerate() {
@@ -3668,6 +3714,7 @@ impl Declarations {
                 });
             }
         }
+        result.register_errors()?;
         result.register_enums()?;
         result.register_targets()?;
         for unit in 0..result.units.len() {
@@ -4309,6 +4356,12 @@ impl Checker<'_> {
         {
             return Ok(TypedValue::owned(expected, value.value));
         }
+        if self.declarations.error_widens(value.ty, expected) {
+            return Ok(TypedValue {
+                ty: expected,
+                ..value
+            });
+        }
         if let (Ty::Class(class), Ty::Interface(interface)) = (value.ty, expected) {
             if !self.declarations.implements.contains(&(class, interface))
                 || value.access != Access::Own
@@ -4635,42 +4688,70 @@ impl Checker<'_> {
             "E_DEFER_SUSPENDS: a braced defer cannot suspend; write susp defer",
         ))
     }
-    fn trap_call(&mut self, value: TypedValue) -> Result<TypedValue, String> {
+    fn trap_call(&mut self, value: TypedValue, preserve: bool) -> Result<TypedValue, String> {
         if value.ty.owner() && value.access != Access::Own {
             return Err(error("trap! requires an owned or Copy result"));
         }
-        if matches!(value.ty, Ty::Option(_)) {
-            // The contract turns None into Err(NoneError), which this
-            // profile cannot represent yet.
-            return Err(error("E_TRAP_OPTION: trap! over an Option is unsupported"));
-        }
-        if let Ty::Result(_) = value.ty {
-            if self.declarations.sum_payload(value.ty, false)? != Ty::Error {
-                return Err(error(
-                    "E_TRAP_ERROR: trap! cannot widen this Result error type",
-                ));
-            }
+        if matches!(value.ty, Ty::Result(_))
+            && self.declarations.sum_payload(value.ty, false)? == Ty::Error
+        {
             let schema = Declarations::sum_schema(value.ty).expect("Result schema");
             return Ok(TypedValue::owned(
                 value.ty,
                 Value::TrapCall(schema, true, Box::new(value.value)),
             ));
         }
-        let ty = self.declarations.result_type(value.ty, Ty::Error);
+        let wrapped = self.trapped_schema(value.ty);
+        self.trapped(
+            value.ty,
+            Value::TrapCall(wrapped, false, Box::new(value.value)),
+            preserve,
+        )
+    }
+    /// The schema of `Result<ty, Error>`.
+    fn trapped_schema(&self, ty: Ty) -> i64 {
+        let ty = self.declarations.result_type(ty, Ty::Error);
+        Declarations::sum_schema(ty).expect("Result schema")
+    }
+    /// What `trap!` yields for `value`, a `Result<operand, Error>`. An outer
+    /// Option gives its payload or an absence error, and an outer Result
+    /// keeps its single layer. `trap!?` keeps the Option.
+    fn trapped(&self, operand: Ty, value: Value, preserve: bool) -> Result<TypedValue, String> {
+        let option = matches!(operand, Ty::Option(_));
+        if (option && preserve) || !matches!(operand, Ty::Option(_) | Ty::Result(_)) {
+            let ty = self.declarations.result_type(operand, Ty::Error);
+            return Ok(TypedValue::owned(ty, value));
+        }
+        if !option
+            && !matches!(
+                self.declarations.sum_payload(operand, false)?,
+                Ty::Error | Ty::ErrorClass(_)
+            )
+        {
+            return Err(error(
+                "E_TRAP_ERROR: trap! cannot widen this Result error type",
+            ));
+        }
+        let payload = self.declarations.sum_payload(operand, true)?;
+        let ty = self.declarations.result_type(payload, Ty::Error);
+        let layers = TrapLayers {
+            target: self.trapped_schema(payload),
+            wrapped: self.trapped_schema(operand),
+            inner: Declarations::sum_schema(operand).expect("sum schema"),
+            option,
+        };
         Ok(TypedValue::owned(
             ty,
-            Value::TrapCall(
-                Declarations::sum_schema(ty).expect("Result schema"),
-                false,
-                Box::new(value.value),
-            ),
+            Value::TrapFlat(layers, Box::new(value)),
         ))
     }
-    /// The operand of `throw!`, `raise!` or `panic!`. Built-in Error is the
-    /// only type here that implements Throwable, Raisable and Panicable.
+    /// The operand of `throw!`, `raise!` or `panic!`. Error implements
+    /// Throwable, Raisable and Panicable, and its subclasses inherit them.
     fn failure_value(&mut self, scope: &mut Scope, expression: &Expr) -> Result<Value, String> {
         let value = match expression {
-            Expr::Name(name) if Self::local(scope, name)?.ty == Ty::Error => {
+            Expr::Name(name)
+                if matches!(Self::local(scope, name)?.ty, Ty::Error | Ty::ErrorClass(_)) =>
+            {
                 self.consume(scope, name)?
             }
             // `Error("...")` and `new Error("...")` are the same value.
@@ -4683,14 +4764,24 @@ impl Checker<'_> {
                 let message = self.expression(scope, message)?.expect(Ty::Text, false)?;
                 return Ok(Value::Product(ERROR_SCHEMA, vec![Value::Int(0), message]));
             }
-            _ => self.expression_expected(scope, expression, Some(Ty::Error))?,
+            Expr::Call(callee, args)
+                if matches!(callee.as_ref(), Expr::Name(name)
+                    if self.declarations.named_error(self.signature.unit, name, self.signature.unit)?.is_some()) =>
+            {
+                let Expr::Name(name) = callee.as_ref() else {
+                    unreachable!("checked callee")
+                };
+                let class = self.declarations.error_names[&(self.signature.unit, name.clone())];
+                self.new_error(class, args)?
+            }
+            _ => self.expression(scope, expression)?,
         };
-        if value.ty != Ty::Error {
+        if !matches!(value.ty, Ty::Error | Ty::ErrorClass(_)) {
             return Err(error(
-                "E_THROWABLE: throw!, raise! and panic! require an Error value",
+                "E_FAILURE_TRAIT: throw!, raise! and panic! require an Error or a class that extends it",
             ));
         }
-        value.expect(Ty::Error, true)
+        self.expect_value(value, Ty::Error, true)
     }
     /// Checks a cleanup in the scope it was registered in. Everything the
     /// protected statements may have moved is gone by the time it runs.
@@ -5636,25 +5727,27 @@ impl Checker<'_> {
                 }
                 if matches!(
                     receiver.ty,
-                    Ty::Error | Ty::IoError | Ty::DbError | Ty::SendError
+                    Ty::Error | Ty::ErrorClass(_) | Ty::IoError | Ty::DbError | Ty::SendError
                 ) {
                     let (field, ty) = match name.as_str() {
                         "code" => (0, Ty::Int),
                         "message" => (1, Ty::Text),
                         _ => return Err(error("unknown Error field")),
                     };
+                    let schema = match receiver.ty {
+                        Ty::IoError => IO_ERROR_SCHEMA,
+                        Ty::DbError => DB_ERROR_SCHEMA,
+                        Ty::SendError => SEND_ERROR_SCHEMA,
+                        _ => ERROR_SCHEMA,
+                    };
+                    let read = Value::Field((schema - 1) as usize, field, Box::new(receiver.value));
                     return Ok(TypedValue::plain(
                         ty,
-                        Value::Field(
-                            (match receiver.ty {
-                                Ty::IoError => IO_ERROR_SCHEMA,
-                                Ty::DbError => DB_ERROR_SCHEMA,
-                                Ty::SendError => SEND_ERROR_SCHEMA,
-                                _ => ERROR_SCHEMA,
-                            } - 1) as usize,
-                            field,
-                            Box::new(receiver.value),
-                        ),
+                        if schema == ERROR_SCHEMA && field == 0 {
+                            Self::error_code(read)
+                        } else {
+                            read
+                        },
                     ));
                 }
                 let class = match receiver.ty {
@@ -5716,6 +5809,8 @@ impl Checker<'_> {
                     self.array_get(scope, array, index, true)?
                 }
             }
+            Expr::IsError(name, ty) => self.is_error(scope, name, ty)?,
+            Expr::Caught(name, ty) => self.caught(scope, name, ty.as_ref())?,
             Expr::New(ty, arguments) => {
                 let ty = self.declarations.resolve_type(self.signature.unit, ty)?;
                 if matches!(ty, Ty::Array(_)) {
@@ -5734,6 +5829,9 @@ impl Checker<'_> {
                         ty,
                         Value::Product(ERROR_SCHEMA, vec![Value::Int(0), message]),
                     ));
+                }
+                if let Ty::ErrorClass(class) = ty {
+                    return self.new_error(class, arguments);
                 }
                 let Ty::Class(class) = ty else {
                     return Err(error("new requires nominal class"));
@@ -5829,18 +5927,18 @@ impl Checker<'_> {
                 "readch" => return self.cli_read(scope, operand),
                 "try readch" => return self.cli_try_read(scope, operand),
                 "stop!" => return self.generic_stop(scope, operand),
-                "trap!" | "trap" => {
+                "trap!" | "trap" | "trap!?" => {
+                    let preserve = op == "trap!?";
                     let value = self.expression(scope, operand)?;
                     if let Value::Cli(CliOp::ChannelTryRead(option), args) = value.value {
+                        self.uses_text = true;
                         let ty = self.declarations.result_type(value.ty, Ty::Error);
-                        return Ok(self.cli_value(
+                        let read = self.cli_value(
                             ty,
-                            CliOp::ChannelTryReadResult(
-                                option,
-                                Declarations::sum_schema(ty).unwrap(),
-                            ),
+                            CliOp::ChannelTryReadResult(option, self.trapped_schema(value.ty)),
                             args,
-                        ));
+                        );
+                        return self.trapped(value.ty, read.value, preserve);
                     }
                     if let Value::Http(HttpOp::ClientTakeBody, args) = value.value {
                         let ty = self.declarations.result_type(Ty::HttpClientBody, Ty::Error);
@@ -5856,16 +5954,14 @@ impl Checker<'_> {
                     }
                     self.uses_text = true;
                     if !matches!(value.value, Value::Await(..)) {
-                        return self.trap_call(value);
+                        return self.trap_call(value, preserve);
                     }
-                    let ty = self.declarations.result_type(value.ty, Ty::Error);
-                    return Ok(TypedValue::owned(
-                        ty,
-                        Value::TrapAwait(
-                            Declarations::sum_schema(ty).unwrap(),
-                            Box::new(value.value),
-                        ),
-                    ));
+                    let wrapped = self.trapped_schema(value.ty);
+                    return self.trapped(
+                        value.ty,
+                        Value::TrapAwait(wrapped, Box::new(value.value)),
+                        preserve,
+                    );
                 }
                 "take!" => {
                     if let Expr::Member(receiver, name) = operand.as_ref()
@@ -8418,6 +8514,7 @@ fn checked(
     let mail_actors = declarations.mail_programs(&mail_tasks);
     Ok(entry.map(|entry| Program {
         mail_actors,
+        errors: declarations.error_class_names(),
         functions,
         entry,
         uses_text,

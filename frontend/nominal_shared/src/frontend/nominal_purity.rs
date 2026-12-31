@@ -200,7 +200,7 @@ impl<'a> Effects<'a> {
                 self.calls.insert(*function);
                 self.values(args);
             }
-            Value::TrapCall(_, _, value) => self.value(value),
+            Value::TrapCall(_, _, value) | Value::TrapFlat(_, value) => self.value(value),
             Value::Await(_, future) | Value::TrapAwait(_, future) => {
                 self.mark("await");
                 self.value(future);

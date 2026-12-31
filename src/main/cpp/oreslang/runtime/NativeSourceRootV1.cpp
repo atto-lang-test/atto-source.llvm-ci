@@ -81,7 +81,8 @@ uint64_t now_ns() {
     return uint64_t(value.tv_sec) * 1000000000ull + uint64_t(value.tv_nsec);
 }
 struct Failure {
-    int code = 0;
+    // The upper half names the class of a guest Error. Zero is plain Error.
+    int64_t code = 0;
     std::string message;
 };
 Failure io_failure(int code, std::string_view operation) {
@@ -220,7 +221,7 @@ std::optional<Failure> guest_failure(int64_t error) {
     auto message = string_value(ores_record_get(error, error_schema, 1));
     if (!message)
         return std::nullopt;
-    return Failure{static_cast<int>(ores_record_get(error, error_schema, 0)), std::move(*message)};
+    return Failure{ores_record_get(error, error_schema, 0), std::move(*message)};
 }
 // Cancellation resumes a frame with cleanup once, at the point where it is
 // suspended, and the guest takes that point's failure edge. Its cleanup then
