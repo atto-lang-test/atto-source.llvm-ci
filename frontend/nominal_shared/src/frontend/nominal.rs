@@ -3880,6 +3880,11 @@ type Scope = HashMap<String, Binding>;
 
 #[derive(Default)]
 struct LoopOwnershipEdges {
+    // Critical-state slots already taken on entry. Every edge out of the
+    // body must restore exactly this set.
+    state_taken: HashSet<usize>,
+    // First local bound inside the loop; those owners end on every edge.
+    local_start: usize,
     breaks: Option<Scope>,
     continues: Option<Scope>,
 }
@@ -4477,14 +4482,19 @@ impl Checker<'_> {
     ) -> Result<TypedValue, String> {
         let condition = self.expression(scope, condition)?.expect(Ty::Bool, false)?;
         let mut alternate = scope.clone();
+        let taken = self.state_taken.clone();
         let yes = self.expression_expected(scope, yes, expected)?;
+        let yes_taken = std::mem::replace(&mut self.state_taken, taken);
         let no = self.expression_expected(&mut alternate, no, expected.or(Some(yes.ty)))?;
+        let no_taken = std::mem::take(&mut self.state_taken);
+        self.join_state_taken(yes_taken, false, no_taken, false)?;
         if yes.ty != no.ty
             || yes.access != no.access
             || (yes.ty.owner() && yes.access != Access::Own && yes.root != no.root)
         {
             return Err(error("conditional expression type/ownership mismatch"));
         }
+        Self::check_request_join(scope, scope, &alternate)?;
         Self::merge_moves(scope, &alternate);
         Ok(TypedValue {
             ty: yes.ty,
@@ -5444,7 +5454,13 @@ impl Checker<'_> {
                 } else {
                     None
                 };
+                let taken = self.state_taken.clone();
                 let rhs = self.expression(scope, right)?;
+                if short_circuit && self.state_taken != taken {
+                    return Err(error(
+                        "critical state take must agree on every continuing branch",
+                    ));
+                }
                 if let (Some(audit), Some(skip)) = (&mut self.audit, audit_paths) {
                     let right = audit.leave_branch(scope, &before_right);
                     audit.enter(skip);
@@ -6341,11 +6357,52 @@ impl Checker<'_> {
             Self::merge_moves(handler, scope);
         }
     }
+    fn enter_loop_edges(&mut self) {
+        self.loop_edges.push(LoopOwnershipEdges {
+            state_taken: self.state_taken.clone(),
+            local_start: self.locals,
+            ..LoopOwnershipEdges::default()
+        });
+    }
+    fn leave_loop_edges(&mut self, body_terminates: bool) -> Result<LoopOwnershipEdges, String> {
+        let edges = self.loop_edges.pop().expect("checked loop");
+        if !body_terminates && self.state_taken != edges.state_taken {
+            return Err(error(
+                "critical state take must be reinitialized in its loop",
+            ));
+        }
+        self.state_taken.clone_from(&edges.state_taken);
+        Ok(edges)
+    }
+    // Join critical-state slots across two alternatives. A slot must be empty
+    // on every continuing path or on none; otherwise a later set could write
+    // an occupied slot, or a later read could find an empty one.
+    fn join_state_taken(
+        &mut self,
+        left: HashSet<usize>,
+        left_terminates: bool,
+        right: HashSet<usize>,
+        right_terminates: bool,
+    ) -> Result<(), String> {
+        if !left_terminates && !right_terminates && left != right {
+            return Err(error(
+                "critical state take must agree on every continuing branch",
+            ));
+        }
+        self.state_taken = if left_terminates { right } else { left };
+        Ok(())
+    }
     fn record_loop_edge(&mut self, scope: &Scope, continuing: bool) -> Result<(), String> {
         let loop_edges = self
             .loop_edges
             .last_mut()
             .ok_or_else(|| error("loop control outside loop"))?;
+        if self.state_taken != loop_edges.state_taken {
+            return Err(error(
+                "critical state take must be reinitialized in its loop",
+            ));
+        }
+        Self::require_consumed_try_writes(scope, loop_edges.local_start)?;
         let edge = if continuing {
             &mut loop_edges.continues
         } else {
@@ -6403,7 +6460,31 @@ impl Checker<'_> {
                     || (binding.access == Access::Own && binding.flavor.writable()))
         }) && !cli::rebinds_outer_text(body, start, types)
     }
+    // A request awaited on only one of two continuing paths would be marked
+    // consumed while the other path abandons it.
+    fn check_request_join(before: &Scope, left: &Scope, right: &Scope) -> Result<(), String> {
+        if before.iter().any(|(name, binding)| {
+            matches!(binding.ty, Ty::RequestFuture(_) | Ty::RequestFutureV2(_))
+                && left[name].moved != right[name].moved
+        }) {
+            return Err(error(
+                "unawaited actor request must be awaited on every continuing branch",
+            ));
+        }
+        Ok(())
+    }
     fn require_consumed_try_writes(scope: &Scope, minimum: usize) -> Result<(), String> {
+        if scope.values().any(|binding| {
+            binding.index >= minimum
+                && matches!(binding.ty, Ty::RequestFuture(_) | Ty::RequestFutureV2(_))
+                && binding.access == Access::Own
+                && !binding.moved
+        }) {
+            // The runtime keeps an admitted request until its result is taken.
+            return Err(error(
+                "unawaited actor request must be awaited or transferred",
+            ));
+        }
         if scope.values().any(|binding| {
             binding.index >= minimum
                 && matches!(binding.ty, Ty::TryWrite(_))
@@ -6886,9 +6967,9 @@ impl Checker<'_> {
                     let reads_before = self.tail_initial_reads;
                     let channel_reads_before = self.channel_reads;
                     let body_local_start = self.locals;
-                    self.loop_edges.push(LoopOwnershipEdges::default());
+                    self.enter_loop_edges();
                     let (body, body_terminates) = self.statements(&mut body_scope, body)?;
-                    let edges = self.loop_edges.pop().expect("checked loop");
+                    let edges = self.leave_loop_edges(body_terminates)?;
                     if !body_terminates {
                         Self::check_loop_backedge(&before, &body_scope)?;
                     }
@@ -6971,9 +7052,9 @@ impl Checker<'_> {
                         BindingFlavor::Read,
                         if element.owner() { Some(root) } else { None },
                     )?;
-                    self.loop_edges.push(LoopOwnershipEdges::default());
+                    self.enter_loop_edges();
                     let (body, body_terminates) = self.statements(&mut loop_scope, body)?;
-                    let edges = self.loop_edges.pop().expect("checked loop");
+                    let edges = self.leave_loop_edges(body_terminates)?;
                     self.loan_control_depth -= 1;
                     if !body_terminates {
                         Self::check_loop_backedge(scope, &loop_scope)?;
@@ -7001,12 +7082,12 @@ impl Checker<'_> {
                     let mut inner = scope.clone();
                     let channel_reads_before = self.channel_reads;
                     let body_local_start = self.locals;
-                    self.loop_edges.push(LoopOwnershipEdges::default());
+                    self.enter_loop_edges();
                     let (body, body_terminates) = self.statements(&mut inner, body)?;
                     if let Some(audit) = &mut self.audit {
                         audit.loop_exit(&inner);
                     }
-                    let edges = self.loop_edges.pop().expect("checked loop");
+                    let edges = self.leave_loop_edges(body_terminates)?;
                     self.loan_control_depth -= 1;
                     if !body_terminates {
                         Self::check_loop_backedge(scope, &inner)?;
@@ -7136,6 +7217,9 @@ impl Checker<'_> {
                     return Err(error("direct field initialization is constructor-only"));
                 }
                 Stmt::Return(value) => {
+                    if !self.state_taken.is_empty() {
+                        return Err(error("critical state take requires slot reinitialization"));
+                    }
                     let expression = match value {
                         Some(value) if self.signature.named_lifetime.is_some() => {
                             let contract = self.signature.named_lifetime.as_ref().unwrap();
@@ -7169,7 +7253,9 @@ impl Checker<'_> {
                         audit.enter(yes);
                         no
                     });
+                    let taken = self.state_taken.clone();
                     let (yes, yes_returns) = self.statements(&mut yes_scope, yes)?;
+                    let yes_taken = std::mem::replace(&mut self.state_taken, taken);
                     let yes_claimed = self.claimed_http;
                     self.claimed_http = reply_before;
                     let yes_end = if let (Some(audit), Some(no)) = (&mut self.audit, audit_no) {
@@ -7180,12 +7266,17 @@ impl Checker<'_> {
                         None
                     };
                     let (no, no_returns) = self.statements(&mut no_scope, no)?;
+                    let no_taken = std::mem::take(&mut self.state_taken);
+                    self.join_state_taken(yes_taken, yes_returns, no_taken, no_returns)?;
                     if let Some(audit) = &mut self.audit {
                         let no_end = audit.leave_branch(&no_scope, scope);
                         audit.join(yes_end, no_end);
                     }
                     self.claimed_http =
                         (!yes_returns && yes_claimed) || (!no_returns && self.claimed_http);
+                    if !yes_returns && !no_returns {
+                        Self::check_request_join(scope, &yes_scope, &no_scope)?;
+                    }
                     for (name, binding) in scope.iter_mut() {
                         if matches!(binding.ty, Ty::TryWrite(_))
                             && !yes_returns
@@ -7230,6 +7321,11 @@ impl Checker<'_> {
                     }
                     if matches!(value.ty, Ty::NioFuture(_)) {
                         return Err(error("unawaited TCP operation"));
+                    }
+                    if matches!(value.ty, Ty::RequestFuture(_) | Ty::RequestFutureV2(_)) {
+                        return Err(error(
+                            "unawaited actor request must be awaited or transferred",
+                        ));
                     }
                     if matches!(value.ty, Ty::TaskFuture(_)) {
                         self.uses_nio = true;
@@ -7713,6 +7809,91 @@ mod library_checks {
         );
         let failure = check(&helper, &[]).unwrap_err();
         assert!(failure.contains("E_SUPERVISOR_SELECTION"), "{failure}");
+    }
+
+    #[test]
+    fn critical_state_take_joins_every_control_edge() {
+        let source = |body: &str| {
+            format!(
+                r#"
+                define class Ask implements UnaryRequest<Rep> as pub val int n; end
+                define class Rep as pub val int n; end
+                define serial actor A receives Ask sends Rep as
+                  state {{ let Array<int> x; }}
+                  init(): void using state.read, state.write {{
+                    self.handle_state(critical-write |s| -> {{ set s.x <- Array.of(1); }});
+                    return;
+                  }}
+                  receive(ActorMail<Ask> mail): void using state.read, state.write {{
+                    self.handle_state(critical-write |s| -> {{ {body} }});
+                    return;
+                  }}
+                end
+                pub fnc main(): int {{ return 0; }}
+                "#
+            )
+        };
+        for body in [
+            "val y = take! s.x; set s.x <- Array.of(2);",
+            "if mail.value.n > 0 do val y = take! s.x; set s.x <- Array.of(2); fi",
+            "val y = take! s.x; if mail.value.n > 0 do set s.x <- Array.of(2); else set s.x <- Array.of(3); fi",
+            "val y = take! s.x; if mail.value.n > 0 do throw! new Error(\"x\"); fi set s.x <- Array.of(2);",
+            "for (let int i = 0; i < 3; set i <- i + 1) { val y = take! s.x; set s.x <- Array.of(i); }",
+        ] {
+            assert_eq!(check(&source(body), &[]), Ok(()), "{body}");
+        }
+        for body in [
+            "val y = take! s.x;",
+            "if mail.value.n > 0 do val y = take! s.x; else set s.x <- Array.of(2); fi",
+            "if mail.value.n > 0 do val y = take! s.x; fi set s.x <- Array.of(2);",
+            "val y = take! s.x; if mail.value.n > 0 do set s.x <- Array.of(2); fi",
+            "for (let int i = 0; i < 3; set i <- i + 1) { val y = take! s.x; if i > 1 do break; fi set s.x <- Array.of(2); }",
+            "for (let int i = 0; i < 3; set i <- i + 1) { val y = take! s.x; if i > 1 do continue; fi set s.x <- Array.of(2); }",
+            "val y = take! s.x; for (let int i = 0; i < 1; set i <- i + 1) { set s.x <- Array.of(i); }",
+        ] {
+            let failure = check(&source(body), &[]).unwrap_err();
+            assert!(failure.contains("critical state take"), "{body}: {failure}");
+        }
+    }
+
+    #[test]
+    fn actor_requests_cannot_be_abandoned() {
+        let source = |body: &str| {
+            format!(
+                r#"
+                define class Ask implements UnaryRequest<int> as pub val int value; end
+                define unary actor Echo receives Ask sends int as
+                  receive(ActorMail<Ask> mail): int {{ return mail.value.value; }}
+                end
+                pub susp fnc main(): int {{
+                  val child = await spawn Echo() under workers;
+                  {body}
+                  stop! child;
+                  await child.get_done();
+                  return 0;
+                }}
+                "#
+            )
+        };
+        for body in [
+            "val reply = await child.request(new Ask(1));",
+            "val pending = child.request(new Ask(1)); val reply = await pending;",
+        ] {
+            assert_eq!(check(&source(body), &[]), Ok(()), "{body}");
+        }
+        for body in [
+            "child.request(new Ask(1));",
+            "val pending = child.request(new Ask(1));",
+            "val pending = child.request(new Ask(1)); if process.unix_ms() > 0 do val reply = await pending; fi",
+            "for (let int i = 0; i < 300; set i <- i + 1) { child.request(new Ask(i)); }",
+            "for (let int i = 0; i < 300; set i <- i + 1) { val pending = child.request(new Ask(i)); if i > 1 do break; fi val reply = await pending; }",
+        ] {
+            let failure = check(&source(body), &[]).unwrap_err();
+            assert!(
+                failure.contains("unawaited actor request"),
+                "{body}: {failure}"
+            );
+        }
     }
 
     #[test]
