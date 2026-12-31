@@ -23,17 +23,17 @@
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      graph: &FunctionGraph<'_>,
-@@ -173,3 +173,3 @@
- }
--fn export(module: &mut ObjectModule, name: &str, desc: &mut DataDescription) -> Result<(), String> {
-+fn export(module: &mut IrModule, name: &str, desc: &mut DataDescription) -> Result<(), String> {
-     desc.set_align(8);
-@@ -183,3 +183,3 @@
+@@ -174,3 +174,3 @@
+ pub(super) fn export(
+-    module: &mut ObjectModule,
++    module: &mut IrModule,
+     name: &str,
+@@ -187,3 +187,3 @@
  /// accepts new actor code while it runs reads this table.
 -fn emit_contracts(module: &mut ObjectModule, program: &Program) -> Result<(), String> {
 +fn emit_contracts(module: &mut IrModule, program: &Program) -> Result<(), String> {
      let actors = &program.mail_actors;
-@@ -216,3 +216,3 @@
+@@ -220,3 +220,3 @@
  pub(super) fn emit_descriptors(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,

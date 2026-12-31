@@ -18,6 +18,6 @@ pub fnc main(): int {
   checker.send(0);
   checker.send(9);
   checker.send(1);
-  stop checker;
+  stop! checker;
   return 43;
 }

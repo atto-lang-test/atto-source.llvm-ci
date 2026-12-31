@@ -13,6 +13,6 @@ pub fnc main(): int {
   await ready;
   worker.send(1);
   worker.send(2);
-  stop worker;
+  stop! worker;
   return 43;
 }

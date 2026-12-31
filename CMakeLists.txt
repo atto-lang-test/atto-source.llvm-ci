@@ -3904,6 +3904,21 @@ if(BUILD_TESTING)
         set_tests_properties(native_ownership_bang_aliases_parser_and_checker
             PROPERTIES TIMEOUT 30)
 
+        add_executable(oreslang-stop-is-an-ordinary-name-test
+            tests/stop_is_an_ordinary_name_test.cpp
+            src/main/cpp/oreslang/frontend/Parser.cpp
+            src/main/cpp/oreslang/frontend/MethodResolver.cpp
+            src/main/cpp/oreslang/types/NativeScalarTypes.cpp
+            src/main/cpp/oreslang/types/OwnershipChecker.cpp)
+        target_include_directories(oreslang-stop-is-an-ordinary-name-test PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp"
+            "${LLVM_INCLUDE_DIRS}")
+        target_link_libraries(oreslang-stop-is-an-ordinary-name-test PRIVATE
+            OpenSSL::Crypto ${ORE_LLVM_LIBS})
+        add_test(NAME stop_is_an_ordinary_name
+            COMMAND oreslang-stop-is-an-ordinary-name-test)
+        set_tests_properties(stop_is_an_ordinary_name PROPERTIES TIMEOUT 30)
+
         add_executable(oreslang-native-suspension-effect-aliases-test
             tests/native_suspension_effect_aliases_test.cpp
             src/main/cpp/oreslang/frontend/Parser.cpp
@@ -12927,6 +12942,12 @@ if(BUILD_TESTING)
   target_compile_options(oreslang-actor-slab-heap-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME native_actor_slab_heap_contract COMMAND oreslang-actor-slab-heap-test)
   set_tests_properties(native_actor_slab_heap_contract PROPERTIES TIMEOUT 120)
+  add_executable(atto-actor-memory-v1-test tests/atto_actor_memory_v1_test.cpp)
+  target_include_directories(atto-actor-memory-v1-test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+  target_compile_options(atto-actor-memory-v1-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME atto_actor_memory_v1 COMMAND atto-actor-memory-v1-test)
+  set_tests_properties(atto_actor_memory_v1 PROPERTIES TIMEOUT 120)
   add_executable(oreslang-actor-slab-heap-bench tests/actor_slab_heap_bench.cpp)
   target_include_directories(oreslang-actor-slab-heap-bench PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")

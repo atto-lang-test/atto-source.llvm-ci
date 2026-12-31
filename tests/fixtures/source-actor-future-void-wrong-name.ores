@@ -12,6 +12,6 @@ pub fnc main(): int {
   await not_ready;
   worker.send(1);
   worker.send(2);
-  stop worker;
+  stop! worker;
   return 43;
 }

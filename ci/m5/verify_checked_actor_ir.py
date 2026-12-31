@@ -61,6 +61,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="m5-canonical-") as work:
         directory = Path(work)
         probes = [
+            ("stop_without_bang", "stop! first;", "stop first;"),
             ("use_after_stop", "stop! first;", "stop! first;\n  first.send(2);"),
             ("direct_actor_state", "first.send(7);", "first.total = 7;"),
             ("unguarded_actor_state", "self.handle_state(critical-read |s| -> s.total)", "total"),

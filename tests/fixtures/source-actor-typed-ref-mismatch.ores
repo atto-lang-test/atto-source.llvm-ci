@@ -8,6 +8,6 @@ define serial actor Other as {
 }
 pub fnc main(): int {
   const worker: ActorRef<Other> = spawn Worker();
-  stop worker;
+  stop! worker;
   return 42;
 }

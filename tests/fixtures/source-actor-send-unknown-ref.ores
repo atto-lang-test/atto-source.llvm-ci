@@ -8,6 +8,6 @@ define serial actor Worker as {
 pub fnc main(): int {
   const worker = spawn Worker();
   other.send(7);
-  stop worker;
+  stop! worker;
   return 43;
 }

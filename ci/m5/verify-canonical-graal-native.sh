@@ -16,7 +16,7 @@ if [[ "$(git hash-object "$source")" != "78b820bd20f43b91404b94541383c59ecb9ea7f
 fi
 # The code generator itself was copied byte-for-byte from the selected
 # atto-source.java M5 PR head; never substitute a carrier-local mocked backend.
-if [[ "$(git hash-object ci/m5/atto_static_actor_aot.py)" != "77b2bd237552addb3f0eb471609a5519fba32527" ]]; then
+if [[ "$(git hash-object ci/m5/atto_static_actor_aot.py)" != "b117c95437a6aba997367a1842349fcbf2c5e557" ]]; then
   echo 'M5_CANONICAL_GRAAL_NOT_EXECUTED: source codegen Git blob mismatch' >&2; exit 2
 fi
 compiler="$repo/build/atto-tenant-full-source/compiler/atto-checked-actor-ir"
