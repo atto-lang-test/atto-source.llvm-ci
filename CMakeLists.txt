@@ -13546,3 +13546,70 @@ if(BUILD_TESTING)
     endif()
 endif()
 endif()
+
+if(BUILD_TESTING AND TARGET oreslang-llvmc)
+    # M0 native LLVM source-call stack hardening: conservative graph check,
+    # NOT guest-executed actor recovery or physical native stack isolation.
+    add_executable(oreslang-native-guest-call-graph-test
+        tests/native_guest_call_graph_gate_test.cpp)
+    target_include_directories(oreslang-native-guest-call-graph-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(oreslang-native-guest-call-graph-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror -UNDEBUG>)
+    add_test(NAME native_guest_call_graph_gate_host_only
+        COMMAND oreslang-native-guest-call-graph-test)
+    set_tests_properties(native_guest_call_graph_gate_host_only PROPERTIES TIMEOUT 15)
+
+    # Native actor host-model A fails on an early typed stack budget and
+    # B succeeds later on the same carrier. NOT compiled .atto guest proof.
+    add_executable(oreslang-native-actor-stack-budget-model-test
+        tests/native_multi_actor_stack_budget_failure_test.cpp
+        src/main/cpp/oreslang/runtime/MultiActorCarrier.cpp)
+    target_include_directories(oreslang-native-actor-stack-budget-model-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(oreslang-native-actor-stack-budget-model-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror -UNDEBUG>)
+    target_link_libraries(oreslang-native-actor-stack-budget-model-test PRIVATE Threads::Threads)
+    add_test(NAME native_actor_stack_budget_failure_host_only
+        COMMAND oreslang-native-actor-stack-budget-model-test)
+    set_tests_properties(native_actor_stack_budget_failure_host_only PROPERTIES TIMEOUT 15)
+
+    # Actual .atto -> LLVM IR -> Clang native stack-budget execution:
+    # pure scalar recursive frames return status 75 (no host stack fault).
+    # Host-only actor recovery is a separate CTest and not guest parity.
+    # Fail if the required compiler/Clang toolchain is unavailable.
+    add_test(NAME native_atto_stack_admission_and_shallow_process
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_guest_call_stack_admission.py"
+            --compiler "$<TARGET_FILE:oreslang-llvmc>"
+            --clang "${ORE_SOURCE_I64_CLANG}")
+    set_tests_properties(native_atto_stack_admission_and_shallow_process
+        PROPERTIES TIMEOUT 240)
+    # Linux: build a real .atto recursive scalar guest as a native shared
+    # image, invoke its generated entry from one MultiActorCarrier callback,
+    # and verify A's typed terminal cleanup before B uses the same 1MiB worker.
+    # This is compiler-backed fnc guest + HOST actor adapter, not AttoLang
+    # source actor declaration lowering or supervisor restart evidence.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_test(NAME native_atto_compiled_guest_on_shared_carrier
+            COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_guest_actor_carrier_compiled.py"
+                --compiler "$<TARGET_FILE:oreslang-llvmc>"
+                --clang "${ORE_SOURCE_I64_CLANG}"
+                --cxx "${CMAKE_CXX_COMPILER}")
+        set_tests_properties(native_atto_compiled_guest_on_shared_carrier
+            PROPERTIES TIMEOUT 180)
+    endif()
+    if(ORE_NODE AND ORE_CLANG)
+        # M2: compile canonical .atto actor into a real private Wasm linear
+        # frame, then execute guest code under both O0 and Oz. A passing
+        # host-only model or static IR scan is NOT a substitute for this test.
+        add_test(NAME wasm32_atto_actor_owned_scalar_frame_guest
+            COMMAND "${ORE_NODE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm32_actor_guest_frames.mjs"
+                --compiler "$<TARGET_FILE:oreslang-llvmc>"
+                --clang "${ORE_CLANG}"
+                --fixture "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/wasm32-actor-owned-scalar-frame.atto")
+        set_tests_properties(wasm32_atto_actor_owned_scalar_frame_guest PROPERTIES TIMEOUT 240)
+    endif()
+endif()
