@@ -100,6 +100,9 @@ impl IrModule {
             tls: decl.tls,
         })
     }
+    pub(crate) fn declare_func_in_data(&self, id: FuncId, data: &mut DataDescription) -> FuncRef {
+        data.import_function(ModuleRelocTarget::user(0, id.as_u32()))
+    }
     pub(crate) fn declare_data_in_data(
         &self,
         id: DataId,

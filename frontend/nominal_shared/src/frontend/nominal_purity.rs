@@ -6,12 +6,18 @@ use std::collections::BTreeSet;
 #[derive(Default)]
 struct Effects<'a> {
     effect: Option<&'static str>,
+    /// First operation that only the program root or its tasks may run.
+    rooted: Option<&'static str>,
     calls: BTreeSet<usize>,
     conditionals: Vec<&'a Value>,
 }
 impl<'a> Effects<'a> {
     fn mark(&mut self, operation: &'static str) {
         self.effect.get_or_insert(operation);
+    }
+    fn root_only(&mut self, operation: &'static str) {
+        self.rooted.get_or_insert(operation);
+        self.mark(operation);
     }
     fn values(&mut self, values: &'a [Value]) {
         for value in values {
@@ -148,20 +154,24 @@ impl<'a> Effects<'a> {
                 self.values(args);
             }
             Value::Cli(op, args) => {
+                if !actor_cli(*op) {
+                    self.rooted
+                        .get_or_insert("a file, database, channel, network or request operation");
+                }
                 if !pure_cli(*op) {
                     self.mark("hosted capability effect");
                 }
                 self.values(args);
             }
             Value::CliStaticSelect(_, _, args, arms) => {
-                self.mark("channel selection");
+                self.root_only("channel selection");
                 self.values(args);
                 for (_, arm) in arms {
                     self.value(arm);
                 }
             }
             Value::CliMixedSelect(args, arms, _, _) => {
-                self.mark("mixed selection");
+                self.root_only("mixed selection");
                 for (_, arg) in args {
                     self.value(arg);
                 }
@@ -172,11 +182,11 @@ impl<'a> Effects<'a> {
             Value::TaskSpawn(_, _, _, _, args)
             | Value::TaskSpawnV2(_, _, _, _, _, args)
             | Value::TaskSpawnV3(_, _, _, _, _, _, args) => {
-                self.mark("task creation");
+                self.root_only("task creation");
                 self.values(args);
             }
             Value::ChannelNew(_, capacity) => {
-                self.mark("channel creation");
+                self.root_only("channel creation");
                 self.value(capacity);
             }
             Value::SuspCall(function, args) => {
@@ -189,19 +199,19 @@ impl<'a> Effects<'a> {
                 self.value(future);
             }
             Value::StreamSink(source, stages, _, _, _, _, _) => {
-                self.mark("stream subscription and output");
+                self.root_only("stream subscription and output");
                 self.value(source);
                 for stage in stages {
                     self.value(&stage.expression);
                 }
             }
             Value::PipeOpen(source, actors, _, _) => {
-                self.mark("actor pipe creation");
+                self.root_only("actor pipe creation");
                 self.value(source);
                 self.values(actors);
             }
             Value::HttpServe(_, server, receiver, lanes) => {
-                self.mark("HTTP serving");
+                self.root_only("HTTP serving");
                 self.value(server);
                 self.value(receiver);
                 self.value(lanes);
@@ -242,6 +252,24 @@ fn pure_http(op: HttpOp) -> bool {
             | HttpOp::ClientHeaderValues
             | HttpOp::ClientHeaderValueAt
     )
+}
+/// Operations the runtime admits on a general actor's own lane.
+fn actor_cli(op: CliOp) -> bool {
+    pure_cli(op) && !matches!(op, CliOp::ArgsCount | CliOp::Arg)
+        || matches!(
+            op,
+            CliOp::Bytes(..)
+                | CliOp::ByteOptionSet(_)
+                | CliOp::Nio(NioOp::Sleep)
+                | CliOp::Write(..)
+                | CliOp::ActorAwaitSpawn
+                | CliOp::ActorAwaitDone
+                | CliOp::ActorStop
+                | CliOp::MailSpawn(..)
+                | CliOp::MailSend(..)
+                | CliOp::MailStateGet(_)
+                | CliOp::MailStateSet(_)
+        )
 }
 fn pure_cli(op: CliOp) -> bool {
     matches!(
@@ -353,6 +381,23 @@ pub(super) fn check(
     for task in tasks {
         let mut summary = Effects::default();
         summary.statements(&task.function.body);
+        if let Some(actor) = task.function.actor {
+            let mut visited = BTreeSet::new();
+            let mut pending = summary.calls.clone();
+            let mut rooted = summary.rooted;
+            while let Some(index) = pending.pop_first() {
+                if visited.insert(index) {
+                    rooted = rooted.or(summaries[index].rooted);
+                    pending.extend(&summaries[index].calls);
+                }
+            }
+            if let Some(operation) = rooted {
+                return Err(error(format!(
+                    "E_ACTOR: actor {} uses {operation}, which general actors do not support yet",
+                    declarations.actors[actor].name
+                )));
+            }
+        }
         for choice in summary.conditionals {
             verify_choice(choice, "task", &summaries, declarations)?;
         }

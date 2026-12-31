@@ -491,7 +491,17 @@ impl Checker<'_> {
                 self.consume(scope, name)?
             }
         } else {
-            self.expression_context(scope, expression, true)?
+            let value = self.expression_context(scope, expression, true)?;
+            match value.ty {
+                // `await spawn X()` waits until the actor is ready.
+                Ty::ActorRef(id)
+                    if self.declarations.is_mail_actor(id)
+                        && matches!(expression, Expr::Spawn(..)) =>
+                {
+                    TypedValue::owned(Ty::SpawnFuture(id), value.value)
+                }
+                _ => value,
+            }
         };
         self.expire_local_loans(scope)?;
         if matches!(value.ty, Ty::NioFuture(_)) {

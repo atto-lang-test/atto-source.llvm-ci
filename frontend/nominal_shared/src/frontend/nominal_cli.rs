@@ -86,6 +86,10 @@ pub enum CliOp {
     PipeSpawn(usize, i64, SupervisorSelection),
     PipeAwaitDone(i64),
     PipeEmit,
+    MailSpawn(usize, SupervisorSelection),
+    MailSend(usize, i64),
+    MailStateGet(usize),
+    MailStateSet(usize),
 }
 impl Ty {
     pub(super) fn cli_receiver(self) -> bool {
@@ -102,6 +106,9 @@ impl Checker<'_> {
         target: &Expr,
         arms: &[(i64, Option<String>, Vec<Stmt>)],
     ) -> Result<(Vec<Instruction>, bool), String> {
+        if arms.iter().any(|(tag, _, _)| *tag >= mail::RESULT_OK) {
+            return self.result_match(scope, target, arms);
+        }
         let receipt = if let Expr::Name(name) = target {
             self.consume(scope, name)?
         } else {

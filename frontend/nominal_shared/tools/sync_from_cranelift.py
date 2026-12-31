@@ -73,6 +73,9 @@ def main():
     if "mod generic_actor;" in nominal:
         actor = read("src/frontend/nominal_actor.rs")
         write("src/frontend/nominal_actor.rs", actor.replace("pub(crate)", "pub"))
+    if "mod mail;" in nominal:
+        mail = read("src/frontend/nominal_mail.rs")
+        write("src/frontend/nominal_mail.rs", mail.replace("pub(crate)", "pub"))
     if "mod stream;" in nominal:
         stream = read("src/frontend/nominal_stream.rs")
         write("src/frontend/nominal_stream.rs", stream.replace("pub(crate)", "pub"))

@@ -83,6 +83,8 @@ impl Declarations {
             stack.push(ty);
             let (kind, schema, children, writable_fields) = match ty {
                 Ty::Int => (1, 0, vec![], 0),
+                // A general actor reference is an unforgeable address.
+                Ty::ActorRef(actor) if d.is_mail_actor(actor) => (1, 0, vec![], 0),
                 Ty::Bool => (2, 0, vec![], 0),
                 Ty::Text => (3, 0, vec![], 0),
                 Ty::Bytes => (9, 0, vec![], 0),
@@ -222,6 +224,9 @@ impl Checker<'_> {
         ty: Ty,
         mutable: bool,
     ) -> Result<TypedValue, String> {
+        if self.mail_actor().is_some() {
+            return Ok(self.mail_state_read(index, ty));
+        }
         if self.state_taken.contains(&index) {
             return Err(error("state read after take"));
         }
@@ -281,6 +286,9 @@ impl Checker<'_> {
         ty: Ty,
         value: Value,
     ) -> Result<TypedValue, String> {
+        if self.mail_actor().is_some() {
+            return Ok(self.cli_value(Ty::Void, CliOp::MailStateSet(index), vec![value]));
+        }
         let schema = self.state_option_schema(ty)?;
         if self
             .signature
@@ -304,6 +312,9 @@ impl Checker<'_> {
         target: &Expr,
         arms: &[(TypeSyntax, String, Vec<Stmt>)],
     ) -> Result<(Vec<Instruction>, bool), String> {
+        if self.mail_actor().is_some() {
+            return self.mail_match(scope, target, arms);
+        }
         let actor = self
             .signature
             .actor
@@ -441,6 +452,9 @@ impl Checker<'_> {
             }
         }
         let id = self.declarations.actor_index(self.signature.unit, actor)?;
+        if self.declarations.is_mail_actor(id) {
+            return self.mail_spawn(scope, id, args, capacity, selection);
+        }
         if let Some(pipe) = &self.declarations.actors[id].pipe {
             let capacity = capacity.unwrap_or(1);
             if capacity != 1 {
@@ -524,8 +538,11 @@ impl Checker<'_> {
         actor: &Expr,
     ) -> Result<TypedValue, String> {
         let actor = self.expression(scope, actor)?;
-        if !matches!(actor.ty, Ty::ActorRef(_)) {
+        let Ty::ActorRef(id) = actor.ty else {
             return Err(error("stop! requires ActorRef"));
+        };
+        if self.declarations.is_mail_actor(id) && self.state_guard.is_some() {
+            return Err(error("E_STATE: stop! inside a critical state loan"));
         }
         Ok(self.cli_value(Ty::Void, CliOp::ActorStop, vec![actor.value]))
     }
@@ -564,6 +581,9 @@ impl Checker<'_> {
                     }
                     _ => Err(error("unknown task control method")),
                 }
+            }
+            Ty::ActorRef(actor) if self.declarations.is_mail_actor(actor) => {
+                self.mail_method(scope, actor, receiver.value, name, args)
             }
             Ty::ActorRef(actor) => {
                 if self.declarations.actors[actor].pipe.is_some() {
@@ -913,10 +933,11 @@ impl Checker<'_> {
         }
         let (ty, op) = match value.ty {
             Ty::SpawnFuture(actor) => {
-                if self.declarations.actors[actor]
-                    .generic
-                    .as_ref()
-                    .is_some_and(|g| g.v2)
+                if self.declarations.is_mail_actor(actor)
+                    || self.declarations.actors[actor]
+                        .generic
+                        .as_ref()
+                        .is_some_and(|g| g.v2)
                 {
                     (Ty::ActorRef(actor), CliOp::ActorAwaitSpawn)
                 } else {

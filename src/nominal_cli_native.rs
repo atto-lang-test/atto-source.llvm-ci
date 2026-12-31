@@ -511,6 +511,15 @@ impl Lower<'_, '_> {
         ) {
             return self.actor_v2_operation(op, args);
         }
+        if matches!(
+            op,
+            CliOp::MailSpawn(..)
+                | CliOp::MailSend(..)
+                | CliOp::MailStateGet(_)
+                | CliOp::MailStateSet(_)
+        ) {
+            return self.mail_operation(op, args);
+        }
         match op {
             CliOp::StreamSubscribe => {
                 let function = self
@@ -615,7 +624,11 @@ impl Lower<'_, '_> {
             | CliOp::ChannelTryReadResult(..)
             | CliOp::ChannelDepth
             | CliOp::ChannelClose
-            | CliOp::PipeSpawn(..) => unreachable!(),
+            | CliOp::PipeSpawn(..)
+            | CliOp::MailSpawn(..)
+            | CliOp::MailSend(..)
+            | CliOp::MailStateGet(_)
+            | CliOp::MailStateSet(_) => unreachable!(),
             CliOp::StreamNext(..) => return Err("E_STREAM_NEXT_REQUIRES_CONTINUATION".into()),
         };
         self.cli_checked(function, args, schema, error_schema, has_out)

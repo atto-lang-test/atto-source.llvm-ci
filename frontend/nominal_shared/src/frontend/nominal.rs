@@ -21,12 +21,15 @@ pub use cli::{CliOp, DB_ERROR_SCHEMA, IO_ERROR_SCHEMA, SELECT_RESULT_SCHEMA};
 pub use nio::{BytesOp, NIO_PAIR_SCHEMA, NioOp};
 #[path = "nominal_actor.rs"]
 mod generic_actor;
+#[path = "nominal_mail.rs"]
+mod mail;
 #[path = "nominal_stream.rs"]
 mod stream;
 pub use generic_actor::{
     ActorProtocol, ActorValueLayout, ActorValueShape, GenericActorSignature, MAIL_SCHEMA,
     PIPE_ERROR_SCHEMA, PipeActorSignature, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA,
 };
+pub use mail::{MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA};
 pub use stream::StreamStage;
 
 const MAX_SOURCE: usize = 64 * 1024;
@@ -91,6 +94,7 @@ fn lex(source: &str) -> Result<Vec<String>, String> {
                     | "copy"
                     | "stop"
                     | "throw"
+                    | "panic"
                     | "trap"
                     | "lt"
                     | "lifetime"
@@ -217,6 +221,8 @@ struct RawActor {
     fields: Vec<RawField>,
     receive_effects: (bool, bool),
     init: Option<(RawFunction, (bool, bool))>,
+    // Present only beside init(...); a lone on_start is `init`.
+    on_start: Option<(RawFunction, (bool, bool))>,
     retire: Option<(RawFunction, (bool, bool))>,
     members: Vec<(RawFunction, (bool, bool))>,
 }
@@ -311,10 +317,12 @@ struct RawUnit {
     functions: Vec<RawFunction>,
     imports: HashMap<String, usize>,
     provider: Option<cli::Provider>,
+    uses_http: bool,
 }
 struct Parser {
     tokens: Vec<String>,
     at: usize,
+    guard_binding: Option<String>,
     named_signature: bool,
     elided_borrow_result: bool,
 }
@@ -323,6 +331,7 @@ impl Parser {
         Ok(Self {
             tokens: lex(source)?,
             at: 0,
+            guard_binding: None,
             named_signature: false,
             elided_borrow_result: false,
         })
@@ -631,7 +640,9 @@ impl Parser {
             self.need("|")?;
             self.need("->")?;
             let (body, result) = if self.eat("{") {
+                let enclosing = self.guard_binding.replace(binding.clone());
                 let mut body = self.statements(&["}"], depth + 1)?;
+                self.guard_binding = enclosing;
                 self.need("}")?;
                 let result = match body.last() {
                     Some(Stmt::Return(_)) => match body.pop().unwrap() {
@@ -1117,6 +1128,8 @@ impl Parser {
                 let stmt = self.binding_decl()?;
                 self.need(";")?;
                 stmt
+            } else if let Some(assignment) = self.guard_assignment()? {
+                assignment
             } else if self.peek() == "self"
                 && self
                     .tokens
@@ -1190,6 +1203,10 @@ impl Parser {
                 // Channel receipts and typed mail both have an `on` introducer.
                 // Only the type pattern narrows a borrowed message payload.
                 if self.peek() == "on" && !self.tokens.get(self.at + 1).is_some_and(|v| v == "is") {
+                    let result_arms = self
+                        .tokens
+                        .get(self.at + 1)
+                        .is_some_and(|v| v == "Ok" || v == "Err");
                     let mut arms = Vec::new();
                     while !self.eat("end") {
                         self.need("on")?;
@@ -1197,6 +1214,8 @@ impl Parser {
                             "Accepted" => 1,
                             "Full" => 2,
                             "Closed" => 3,
+                            "Ok" if result_arms => mail::RESULT_OK,
+                            "Err" if result_arms => mail::RESULT_ERR,
                             _ => return Err(error("unknown immediate write outcome arm")),
                         };
                         self.at += 1;
@@ -1257,7 +1276,7 @@ impl Parser {
                 self.need("cooperate")?;
                 self.need(";")?;
                 Stmt::Cooperate
-            } else if self.eat("panic") {
+            } else if self.eat("panic") || self.eat("panic!") {
                 let failure = self.expr(0, 0)?;
                 self.need(";")?;
                 Stmt::Panic(failure)
@@ -1543,162 +1562,74 @@ impl Parser {
         };
         self.need("as")?;
         let mut fields = Vec::new();
-        if self.eat("state") {
-            self.need("{")?;
-            while !self.eat("}") {
-                let mutable = if self.eat("let") {
-                    true
-                } else {
-                    self.need("val")?;
-                    false
-                };
-                let ty = self.ty(0)?;
-                let name = self.name()?;
-                let init = if self.eat("=") {
-                    Some(self.expr(0, 0)?)
-                } else {
-                    None
-                };
-                self.need(";")?;
-                if fields.len() == MAX_FIELDS
-                    || fields.iter().any(|field: &RawField| field.name == name)
-                {
-                    return Err(error("duplicate or excessive actor state field"));
+        let mut members = Vec::new();
+        let (mut init, mut on_start, mut receive, mut retire) = (None, None, None, None);
+        while !self.eat("end") {
+            if self.peek() == "state" && self.tokens.get(self.at + 1).is_some_and(|t| t == "{") {
+                self.at += 2;
+                while !self.eat("}") {
+                    let field = self.actor_field()?;
+                    mail::add_actor_field(&mut fields, field)?;
                 }
-                fields.push(RawField {
-                    name,
-                    ty,
-                    public: false,
-                    mutable,
-                    writable_ref: false,
-                    init,
-                });
+                continue;
             }
-        }
-        let init = if self.eat("on_start") || self.eat("init") {
+            if matches!(self.peek(), "let" | "val") {
+                let field = self.actor_field()?;
+                mail::add_actor_field(&mut fields, field)?;
+                continue;
+            }
+            let private = self.eat("private");
+            let suspends = self.eat("susp") || self.eat("suspends");
+            let hook = match self.peek() {
+                hook @ ("receive" | "init" | "on_start" | "tear_down") => hook.to_owned(),
+                _ => String::new(),
+            };
+            let name = if hook.is_empty() {
+                if !private {
+                    self.eat("private");
+                }
+                self.eat("fnc");
+                self.name()?
+            } else if private {
+                return Err(error("actor hooks cannot be private"));
+            } else {
+                self.at += 1;
+                format!("${hook}")
+            };
             let (params, _) = self.parameters(false)?;
+            let start = matches!(hook.as_str(), "init" | "on_start");
             let result = if self.eat(":") {
                 self.ty(0)?
+            } else if start {
+                mail::void_type()
             } else {
-                TypeSyntax {
-                    name: vec!["void".into()],
-                    args: vec![],
-                    lifetime: None,
-                }
+                self.need("->")?;
+                self.ty(0)?
             };
             let effects = self.actor_effects()?;
             self.need("{")?;
             let body = self.statements(&["}"], 0)?;
             self.need("}")?;
-            Some((
-                RawFunction {
-                    name: "$on_start".into(),
-                    type_parameter: None,
-                    lifetimes: Vec::new(),
-                    public: false,
-                    receiver_mut: false,
-                    routine: false,
-                    suspends: false,
-                    static_method: false,
-                    params,
-                    result,
-                    body,
-                },
-                effects,
-            ))
-        } else {
-            None
-        };
-        let mut members = Vec::new();
-        let suspends = loop {
-            let suspends = self.eat("susp") || self.eat("suspends");
-            if self.eat("receive") {
-                break suspends;
+            let function = mail::actor_function(name, suspends, params, result, body);
+            let slot = match hook.as_str() {
+                "receive" => &mut receive,
+                "init" => &mut init,
+                "on_start" => &mut on_start,
+                "tear_down" => &mut retire,
+                _ => {
+                    mail::add_actor_member(&mut members, function, effects)?;
+                    continue;
+                }
+            };
+            if slot.replace((function, effects)).is_some() {
+                return Err(error(format!("E_DUPLICATE: duplicate actor {hook}")));
             }
-            self.eat("private");
-            self.eat("fnc");
-            let name = self.name()?;
-            let (params, _) = self.parameters(false)?;
-            if !self.eat(":") {
-                self.need("->")?;
-            }
-            let result = self.ty(0)?;
-            let effects = self.actor_effects()?;
-            self.need("{")?;
-            let body = self.statements(&["}"], 0)?;
-            self.need("}")?;
-            if members.iter().any(|(member, _): &(RawFunction, _)| {
-                member.name == name && member.params.len() == params.len()
-            }) {
-                return Err(error("duplicate actor member"));
-            }
-            members.push((
-                RawFunction {
-                    name,
-                    type_parameter: None,
-                    lifetimes: Vec::new(),
-                    public: false,
-                    receiver_mut: false,
-                    routine: false,
-                    suspends,
-                    static_method: false,
-                    params,
-                    result,
-                    body,
-                },
-                effects,
-            ));
-        };
-        let (params, _) = self.parameters(false)?;
-        if !self.eat(":") {
-            self.need("->")?;
         }
-        let result = self.ty(0)?;
-        let receive_effects = self.actor_effects()?;
-        self.need("{")?;
-        let body = self.statements(&["}"], 0)?;
-        self.need("}")?;
-        let retire = if self.eat("tear_down") {
-            let (params, _) = self.parameters(false)?;
-            self.need(":")?;
-            let result = self.ty(0)?;
-            let effects = self.actor_effects()?;
-            self.need("{")?;
-            let body = self.statements(&["}"], 0)?;
-            self.need("}")?;
-            Some((
-                RawFunction {
-                    name: "$tear_down".into(),
-                    type_parameter: None,
-                    lifetimes: Vec::new(),
-                    public: false,
-                    receiver_mut: false,
-                    routine: false,
-                    suspends: false,
-                    static_method: false,
-                    params,
-                    result,
-                    body,
-                },
-                effects,
-            ))
-        } else {
-            None
-        };
-        self.need("end")?;
-        let receive = RawFunction {
-            name: "$receive".into(),
-            type_parameter: None,
-            lifetimes: Vec::new(),
-            public: false,
-            receiver_mut: false,
-            routine: false,
-            suspends,
-            static_method: false,
-            params,
-            result,
-            body,
-        };
+        let (receive, receive_effects) =
+            receive.ok_or_else(|| error("actor requires a receive handler"))?;
+        if init.is_none() {
+            init = on_start.take();
+        }
         Ok(RawActor {
             name,
             public,
@@ -1711,6 +1642,7 @@ impl Parser {
             fields,
             receive_effects,
             init,
+            on_start,
             retire,
             members,
         })
@@ -1780,14 +1712,36 @@ impl Parser {
         };
         let mut classes = Vec::new();
         let mut interfaces = Vec::new();
-        let mut actors = Vec::new();
+        let mut actors: Vec<RawActor> = Vec::new();
         let mut functions = Vec::new();
+        // Out-of-line actor parts bind to their actor once the unit is read.
+        let mut declared = Vec::new();
+        let mut attached = Vec::new();
+        let mut methods = Vec::new();
         let terminator = if module.is_some() { "end" } else { "<eof>" };
         while self.peek() != terminator {
             let mut public = self.eat("pub");
-            if self.eat("define") {
+            if self.eat("declare") {
+                self.need("actor")?;
+                declared.push(self.name()?);
+                self.need(";")?;
+            } else if self.eat("mtd") {
+                methods.push(self.actor_method()?);
+            } else if self.eat("define") {
                 public |= self.eat("pub");
-                if self.eat("interface") {
+                if self.eat("state") {
+                    self.need("on")?;
+                    self.need("actor")?;
+                    let actor = self.name()?;
+                    self.need("as")?;
+                    self.need("{")?;
+                    let mut fields = Vec::new();
+                    while !self.eat("}") {
+                        let field = self.actor_field()?;
+                        mail::add_actor_field(&mut fields, field)?;
+                    }
+                    attached.push((actor, fields));
+                } else if self.eat("interface") {
                     interfaces.push(self.interface(public)?);
                 } else if matches!(
                     self.peek(),
@@ -1814,7 +1768,15 @@ impl Parser {
                 function.suspends = suspends;
                 functions.push(function);
             }
-            if functions.len() + classes.len() + interfaces.len() + actors.len() > MAX_FUNCTIONS {
+            if functions.len()
+                + classes.len()
+                + interfaces.len()
+                + actors.len()
+                + declared.len()
+                + attached.len()
+                + methods.len()
+                > MAX_FUNCTIONS
+            {
                 return Err(error("declaration limit"));
             }
         }
@@ -1822,7 +1784,34 @@ impl Parser {
             self.need("end")?;
         }
         self.need("<eof>")?;
+        for name in declared {
+            if !actors.iter().any(|actor| actor.name == name) {
+                return Err(error(format!("E_UNLINKED: actor {name} is never defined")));
+            }
+        }
+        let unknown = |name: &str| error(format!("E_UNLINKED: unknown actor {name}"));
+        for (name, fields) in attached {
+            let actor = actors
+                .iter_mut()
+                .find(|actor| actor.name == name)
+                .ok_or_else(|| unknown(&name))?;
+            for field in fields {
+                mail::add_actor_field(&mut actor.fields, field)?;
+            }
+        }
+        for (name, method, effects) in methods {
+            let actor = actors
+                .iter_mut()
+                .find(|actor| actor.name == name)
+                .ok_or_else(|| unknown(&name))?;
+            mail::add_actor_member(&mut actor.members, method, effects)?;
+        }
+        let uses_http = self
+            .tokens
+            .iter()
+            .any(|token| matches!(token.as_str(), "http" | "HttpHandler" | "HttpRequest"));
         Ok(RawUnit {
+            uses_http,
             namespace,
             module,
             classes,
@@ -1976,6 +1965,11 @@ pub enum Ty {
     PipeError,
     RequestError,
     ReplyError,
+    /// The mail of a general actor; only its members are values.
+    MailToken,
+    /// The accepted sequence of a send.
+    SendAck,
+    SendError,
 }
 pub const ERROR_SCHEMA: i64 = 1 << 25;
 
@@ -2038,6 +2032,7 @@ impl Ty {
                 | Self::TryWrite(_)
                 | Self::RequestError
                 | Self::ReplyError
+                | Self::SendError
         )
     }
 }
@@ -2211,6 +2206,7 @@ pub struct Program {
     pub tasks: Vec<TaskSignature>,
     pub channels: Vec<ActorValueLayout>,
     pub serve_callbacks: Vec<usize>,
+    pub mail_actors: Vec<MailActorProgram>,
 }
 struct TypedValue {
     ty: Ty,
@@ -2344,6 +2340,7 @@ pub struct ActorSignature {
     pub name: String,
     pub generic: Option<GenericActorSignature>,
     pub pipe: Option<PipeActorSignature>,
+    pub mail: Option<MailActorSignature>,
     pub isolated: bool,
     pub serial: bool,
     pub unary: bool,
@@ -2358,7 +2355,7 @@ pub struct ActorSignature {
 }
 impl ActorSignature {
     fn owned_state(&self) -> bool {
-        self.pipe.is_some() || self.generic.as_ref().is_some_and(|g| g.v2)
+        self.pipe.is_some() || self.mail.is_some() || self.generic.as_ref().is_some_and(|g| g.v2)
     }
 }
 struct GenericBorrowDispatch {
@@ -2387,6 +2384,7 @@ struct Declarations {
     channel_types: RefCell<Vec<Ty>>,
     actors: Vec<ActorSignature>,
     actor_names: HashMap<(usize, String), usize>,
+    mail_actors: HashSet<usize>,
     unary_requests: HashMap<usize, Ty>,
 }
 impl Declarations {
@@ -2639,6 +2637,15 @@ impl Declarations {
                     "IoError" => Some(Ty::IoError),
                     "RequestError" => Some(Ty::RequestError),
                     "ReplyError" => Some(Ty::ReplyError),
+                    "Ack" | "SendError"
+                        if !self.class_names.contains_key(&(unit, name.clone())) =>
+                    {
+                        Some(if name == "Ack" {
+                            Ty::SendAck
+                        } else {
+                            Ty::SendError
+                        })
+                    }
                     "SelectCase" => Some(Ty::SelectCase),
                     "SelectPlan" => Some(Ty::SelectPlan),
                     "SelectResult" => Some(Ty::SelectResult),
@@ -2760,7 +2767,10 @@ impl Declarations {
                         | Ty::DoneFuture
                         | Ty::TaskFuture(_)
                         | Ty::RequestError
-                        | Ty::ReplyError => false,
+                        | Ty::ReplyError
+                        | Ty::MailToken
+                        | Ty::SendAck
+                        | Ty::SendError => false,
                     }
             });
             visiting.remove(&index);
@@ -3284,6 +3294,7 @@ impl Declarations {
             channel_types: RefCell::new(Vec::new()),
             actors: Vec::new(),
             actor_names: HashMap::new(),
+            mail_actors: HashSet::new(),
             unary_requests: HashMap::new(),
         };
         for (unit, module) in result.units.iter().enumerate() {
@@ -3494,6 +3505,15 @@ impl Declarations {
                 }
             }
         }
+        // References may name later actors, so classify every actor first.
+        let http_graph = result.units.iter().any(|unit| unit.uses_http);
+        for (unit, raw) in result.units.iter().enumerate() {
+            for actor in raw.actors.iter().filter(|actor| actor.is_mail(http_graph)) {
+                result
+                    .mail_actors
+                    .insert(result.actor_names[&(unit, actor.name.clone())]);
+            }
+        }
         let mut actor_names = HashSet::new();
         for unit in 0..result.units.len() {
             for actor in result.units[unit].actors.clone() {
@@ -3503,6 +3523,13 @@ impl Declarations {
                 );
                 if !actor_names.insert(qualified.clone()) {
                     return Err(error("duplicate qualified actor declaration"));
+                }
+                if result.is_mail_actor(result.actors.len()) {
+                    result.register_mail_actor(unit, qualified, actor)?;
+                    continue;
+                }
+                if actor.on_start.is_some() {
+                    return Err(error("actor declares both init and on_start"));
                 }
                 let id = result.actors.len();
                 let index = result.functions.len();
@@ -3781,6 +3808,7 @@ impl Declarations {
                     name: qualified,
                     generic,
                     pipe,
+                    mail: None,
                     isolated: actor.isolated,
                     serial: actor.serial,
                     unary: actor.unary,
@@ -4911,6 +4939,9 @@ impl Checker<'_> {
                     audit.read(binding);
                 }
                 let local = Self::local(scope, name)?;
+                if local.ty == Ty::MailToken {
+                    return Err(error("ActorMail cannot be aliased or passed as a whole"));
+                }
                 if self
                     .signature
                     .actor
@@ -4974,6 +5005,9 @@ impl Checker<'_> {
                     return Err(error("SelectResult.value requires explicit take! transfer"));
                 }
                 if let Some(value) = self.pipe_mail_member(scope, receiver, name, false)? {
+                    return Ok(value);
+                }
+                if let Some(value) = self.mail_member(scope, receiver, name)? {
                     return Ok(value);
                 }
                 if let Some((index, ty, mutable)) = self.state_member(receiver, name)? {
@@ -5060,7 +5094,13 @@ impl Checker<'_> {
                         Value::ArraySize(Box::new(receiver.value)),
                     ));
                 }
-                if matches!(receiver.ty, Ty::Error | Ty::IoError | Ty::DbError) {
+                if receiver.ty == Ty::SendAck && name == "sequence" {
+                    return Ok(TypedValue::plain(Ty::Int, receiver.value));
+                }
+                if matches!(
+                    receiver.ty,
+                    Ty::Error | Ty::IoError | Ty::DbError | Ty::SendError
+                ) {
                     let (field, ty) = match name.as_str() {
                         "code" => (0, Ty::Int),
                         "message" => (1, Ty::Text),
@@ -5072,6 +5112,7 @@ impl Checker<'_> {
                             (match receiver.ty {
                                 Ty::IoError => IO_ERROR_SCHEMA,
                                 Ty::DbError => DB_ERROR_SCHEMA,
+                                Ty::SendError => SEND_ERROR_SCHEMA,
                                 _ => ERROR_SCHEMA,
                             } - 1) as usize,
                             field,
@@ -5522,8 +5563,12 @@ impl Checker<'_> {
                         "sleep requires a suspendable actor segment outside critical state",
                     ));
                 }
-                let future = self.declarations.future_type(Ty::Void);
-                self.http_value(future, HttpOp::Sleep, vec![Value::Int(*duration)])
+                if self.mail_actor().is_some() {
+                    self.mail_sleep(*duration)
+                } else {
+                    let future = self.declarations.future_type(Ty::Void);
+                    self.http_value(future, HttpOp::Sleep, vec![Value::Int(*duration)])
+                }
             }
             Expr::Call(callee, args) => {
                 if matches!(callee.as_ref(), Expr::Name(name) if matches!(name.as_str(), "Some" | "Ok" | "Err"))
@@ -5701,6 +5746,9 @@ impl Checker<'_> {
         }
         if let Some(value) = self.stream_global(scope, callee, args)? {
             return Ok(value);
+        }
+        if let Some(method) = self.mail_method_callee(callee, args.len())? {
+            return self.call(scope, &method, args, immediately_awaited);
         }
         if let Expr::Name(name) = callee
             && let Some(actor) = self.signature.actor
@@ -7579,6 +7627,7 @@ fn checked(
         false
     };
     let mut functions = Vec::new();
+    let mut mail_tasks = HashMap::new();
     let mut uses_text = declarations
         .actors
         .iter()
@@ -7657,6 +7706,9 @@ fn checked(
             audit.unsupported("callable ownership outside bounded source observation; pinned formal suspend proof unavailable");
         }
         let mut scope = Scope::new();
+        let mut mail_task = None;
+        let method_effects = declarations.mail_method_effects(function_index);
+        checker.member_effects = method_effects;
         let checked_body = (|| -> Result<Vec<Instruction>, String> {
             for param in &signature.params {
                 checker.bind(
@@ -7681,6 +7733,10 @@ fn checked(
                     },
                     None,
                 )?;
+            }
+            if checker.mail_actor().is_some() && method_effects.is_none() {
+                mail_task = Some(checker.mail_callback(&mut scope)?);
+                return Ok(vec![Instruction::Return(None)]);
             }
             let (mut body, returned) = if let Some(class) = signature.constructor {
                 (
@@ -7716,7 +7772,7 @@ fn checked(
             routine: signature.routine,
             suspends: signature.suspends,
             spawns_tasks: !checker.tasks.is_empty(),
-            actor: signature.actor,
+            actor: signature.actor.filter(|_| method_effects.is_none()),
             result: signature.result,
             parameters: signature.params.len(),
             locals: checker.locals,
@@ -7732,6 +7788,10 @@ fn checked(
         uses_channel_probe |= checker.uses_channel_probe;
         uses_nio |= checker.uses_nio;
         tasks.extend(checker.tasks);
+        if let Some(task) = mail_task {
+            mail_tasks.insert(function_index, tasks.len());
+            tasks.push(task);
+        }
         uses_pop |= checker.uses_pop;
         uses_codepoints |= checker.uses_codepoints;
         uses_array_set |= checker.uses_array_set;
@@ -7747,7 +7807,14 @@ fn checked(
     uses_arrays |= declarations.actors.iter().any(ActorSignature::owned_state)
         || tasks.iter().any(|task| task.layout.is_some())
         || !channels.is_empty();
+    if uses_http && !mail_tasks.is_empty() {
+        return Err(error(
+            "general actors are not available in an HTTP server program yet",
+        ));
+    }
+    let mail_actors = declarations.mail_programs(&mail_tasks);
     Ok(entry.map(|entry| Program {
+        mail_actors,
         functions,
         entry,
         uses_text,

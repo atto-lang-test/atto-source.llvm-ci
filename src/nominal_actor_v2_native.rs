@@ -124,7 +124,11 @@ pub(super) struct LayoutData {
     pub(super) edges: DataId,
     pub(super) layout: DataId,
 }
-fn data(module: &mut IrModule, name: &str, bytes: Vec<u8>) -> Result<DataId, String> {
+pub(super) fn data(
+    module: &mut IrModule,
+    name: &str,
+    bytes: Vec<u8>,
+) -> Result<DataId, String> {
     let id = module
         .declare_data(name, Linkage::Local, false, false)
         .map_err(|e| e.to_string())?;
@@ -134,18 +138,23 @@ fn data(module: &mut IrModule, name: &str, bytes: Vec<u8>) -> Result<DataId, Str
     module.define_data(id, &desc).map_err(|e| e.to_string())?;
     Ok(id)
 }
-fn put64(bytes: &mut [u8], offset: usize, value: u64) {
+pub(super) fn put64(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_ne_bytes());
 }
-fn put32(bytes: &mut [u8], offset: usize, value: u32) {
+pub(super) fn put32(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
 }
-fn fill_layout(bytes: &mut [u8], offset: usize, layout: &ActorValueLayout) {
+pub(super) fn fill_layout(bytes: &mut [u8], offset: usize, layout: &ActorValueLayout) {
     put64(bytes, offset + 8, layout.nodes.len() as u64);
     put64(bytes, offset + 24, layout.edges.len() as u64);
     put64(bytes, offset + 32, layout.root);
 }
-fn reloc_layout(module: &IrModule, desc: &mut DataDescription, offset: u32, data: LayoutData) {
+pub(super) fn reloc_layout(
+    module: &IrModule,
+    desc: &mut DataDescription,
+    offset: u32,
+    data: LayoutData,
+) {
     let nodes = module.declare_data_in_data(data.nodes, desc);
     let edges = module.declare_data_in_data(data.edges, desc);
     desc.write_data_addr(offset, nodes, 0);
@@ -174,6 +183,9 @@ pub(super) fn declare_layouts(
         shapes.extend(task.layout.iter().cloned());
     }
     shapes.extend(program.channels.iter().cloned());
+    for actor in &program.mail_actors {
+        shapes.extend(actor.messages.iter().chain(&actor.init).cloned());
+    }
     let mut layouts = BTreeMap::new();
     for (index, layout) in shapes.into_iter().enumerate() {
         let mut nodes = vec![0; layout.nodes.len() * 40];
