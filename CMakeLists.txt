@@ -5167,6 +5167,15 @@ if(BUILD_TESTING)
         native-assert-unlinked-nested-import-reject.ores
         --diagnostic "native contract imports require a validated cross-unit linker"
         --parser-diagnostic)
+    # Scalar std/assert cases shared with the other compilers; no guest runs here.
+    execute_process(COMMAND "${Python3_EXECUTABLE}" -c "import jsonschema"
+        RESULT_VARIABLE ORE_JSONSCHEMA_MISSING OUTPUT_QUIET ERROR_QUIET)
+    if(NOT ORE_JSONSCHEMA_MISSING)
+        add_test(NAME assert_scalar_contract_v1
+            COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/contracts/assert/v1/verify.py")
+        set_tests_properties(assert_scalar_contract_v1 PROPERTIES TIMEOUT 30)
+    endif()
     # #355 recovery: the host-only closed Result<void,ArrayError> contract
     # is NOT a source-level generic Result/Ok/Err implementation. Fail
     # before any IR. Existing Result<int,Error> and pure-trap gates remain.
