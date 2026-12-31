@@ -2923,6 +2923,15 @@ if(BUILD_TESTING)
             --compiler "$<TARGET_FILE:oreslang-llvmc>")
     set_tests_properties(native_value_pipe_tuple_v1_unsupported_admission
         PROPERTIES TIMEOUT 180 LABELS "compiler;tuple;unsupported")
+
+    # Native compiler admission only. Does not certify a critical mutex,
+    # suspended continuation or five-backend guest runtime parity.
+    add_test(NAME native_critical_suspends_modifier_admission
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_critical_suspends_modifiers.py"
+            --compiler "$<TARGET_FILE:oreslang-llvmc>")
+    set_tests_properties(native_critical_suspends_modifier_admission PROPERTIES TIMEOUT 120)
+
     add_test(NAME native_realtime_profile_cli
         COMMAND "${ORES_RUST_TEST_HARNESS_BIN}"
             realtime-profile "$<TARGET_FILE:oreslang-llvmc>")
@@ -3119,7 +3128,7 @@ if(BUILD_TESTING)
             "$<TARGET_FILE:oreslang-llvmc>" "${ORE_SOURCE_I64_CLANG}")
     set_tests_properties(native_contextual_keyword_identifiers PROPERTIES TIMEOUT 120)
     # Compiler-backed .atto -> LLVM IR -> Clang -> native guest at O0/O2.
-    # Boolean punctuation contract: &&, ||, ^^ and compile-negative cases.
+    # Boolean punctuation contract: &&, ||, ^^, and/or/xor and compile-negative cases.
     add_test(NAME native_logical_punctuation_operators
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_logical_punctuation_operators.sh"
             "$<TARGET_FILE:oreslang-llvmc>" "${ORE_SOURCE_I64_CLANG}")
@@ -5202,6 +5211,12 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm32_target_ir_test.py"
             "$<TARGET_FILE:oreslang-llvmc>"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/constant-main.ores")
+    add_test(NAME native_explicit_android_aarch64_target_ir
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/android_aarch64_target_ir_test.py"
+            "$<TARGET_FILE:oreslang-llvmc>"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/android-aarch64-scalar.ores")
+    set_tests_properties(native_explicit_android_aarch64_target_ir PROPERTIES TIMEOUT 30)
     oreslang_contract_test(module_main module-main.ores --ir "demo.main")
     # Compile-time i64 contract subset: actually type-check a module before
     # emitting verified IR, then link/run a native main. Cross-unit imports and
@@ -7198,6 +7213,18 @@ if(BUILD_TESTING)
     set_tests_properties(native_immutable_snapshot_critical_publication_host_only
         PROPERTIES TIMEOUT 45)
 
+
+    # Native host substrate test: immediate try-critical never queues or
+    # bypasses a FIFO waiter. Not source-level Oreslang guest execution.
+    add_executable(oreslang-critical-try-admission-test tests/critical_try_admission_test.cpp)
+    target_include_directories(oreslang-critical-try-admission-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_link_libraries(oreslang-critical-try-admission-test PRIVATE Threads::Threads)
+    target_compile_options(oreslang-critical-try-admission-test PRIVATE
+        -Wall -Wextra -Wpedantic -Werror)
+    add_test(NAME native_logical_try_critical_fifo
+        COMMAND oreslang-critical-try-admission-test)
+    set_tests_properties(native_logical_try_critical_fifo PROPERTIES TIMEOUT 30)
     add_executable(oreslang-function-effects-test tests/function_effects_test.cpp)
     target_include_directories(oreslang-function-effects-test PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
@@ -7538,12 +7565,12 @@ if(BUILD_TESTING)
     # existing compiler-owned contract harness / exact-tree CI configuration.
     oreslang_contract_test(native_ownership_bang_copy_compact_guest
         ownership-bang-v1/copy-compact-native.atto
-        --run 42 --clang "${ORE_CLANG}")
+        --diagnostic "E_BANG_KEYWORD_WHITESPACE")
     oreslang_contract_test(native_ownership_bang_copy_spaced_guest
         ownership-bang-v1/copy-spaced-native.atto
         --run 42 --clang "${ORE_CLANG}")
     oreslang_contract_test(native_ownership_bang_copy_deep_scalars_guest
-        ownership-bang-v1/copy-deep-scalars-native.atto
+        ownership-bang-v1/copy-deep-scalars-native-separated.atto
         --run 42 --clang "${ORE_CLANG}")
     oreslang_contract_test(native_ownership_bang_take_guest
         ownership-bang-v1/take-native.atto
@@ -7574,7 +7601,7 @@ if(BUILD_TESTING)
     foreach(mode IN ITEMS 0 2)
         oreslang_contract_test(native_ownership_bang_copy_compact_O${mode}
             ownership-bang-v1/copy-compact-native.atto
-            --run 42 --clang "${ORE_CLANG}" --opt-level "${mode}")
+            --diagnostic "E_BANG_KEYWORD_WHITESPACE")
         oreslang_contract_test(native_ownership_bang_copy_spaced_O${mode}
             ownership-bang-v1/copy-spaced-native.atto
             --run 42 --clang "${ORE_CLANG}" --opt-level "${mode}")
@@ -7612,10 +7639,10 @@ if(BUILD_TESTING)
         ownership-bang-v1/take-after-use-spaced-reject.atto
         --diagnostic "E_MOVED: use of explicitly moved int")
     oreslang_contract_test(native_ownership_bang_escaping_borrow_reject
-        ownership-bang-v1/borrow-escape-reject.atto
+        ownership-bang-v1/borrow-escape-reject-separated.atto
         --diagnostic "borrowed reference may only be passed")
     oreslang_contract_test(native_ownership_bang_share_class_reject
-        ownership-bang-v1/share-class-reject.atto
+        ownership-bang-v1/share-class-reject-separated.atto
         --diagnostic "class is non-Copy")
     oreslang_contract_test(native_ownership_bang_copy_deep_graph_reject
         ownership-bang-v1/copy-deep-string-reject.atto
