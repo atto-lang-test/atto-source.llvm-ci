@@ -329,7 +329,6 @@ fn take_stealing_report(report: &mut String, limit: usize) -> (usize, u64) {
 fn socket_wait(guest: &Path, modes: &[&str], iterator: bool) {
     let caller = modes.contains(&"--single-threaded");
     let (mut peer, inherited) = UnixStream::pair().unwrap();
-    inherited.set_nonblocking(true).unwrap();
     let (diagnostics, report) = UnixStream::pair().unwrap();
     diagnostics
         .set_read_timeout(Some(Duration::from_secs(8)))
@@ -404,7 +403,6 @@ fn socket_wait(guest: &Path, modes: &[&str], iterator: bool) {
 
 fn critical_socket_wait(guest: &Path, scalar_child: bool, modes: &[&str]) {
     let (mut peer, inherited) = UnixStream::pair().unwrap();
-    inherited.set_nonblocking(true).unwrap();
     let (diagnostics, report) = UnixStream::pair().unwrap();
     diagnostics
         .set_read_timeout(Some(Duration::from_secs(8)))
