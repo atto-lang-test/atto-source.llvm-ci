@@ -749,6 +749,10 @@ struct ActorDecl {
     // source binding is consumed only by this terminal socket read.
     std::optional<std::uint64_t> hosted_socket_deadline_ns;
     bool canonical_receive() const { return sealed_receive || ingress != ActorIngress::LegacyI64; }
+    // `define serial actor`. Every native handler already runs to completion
+    // before the next message and the mailbox is the only way in, so this
+    // changes only what the source may write: direct `self.f`.
+    bool serial = false;
     std::vector<LocalBinding> fields; // bounded, actor-confined integer slots
     Function on_message; // exactly one synchronous pub on_message(int): int
     // Written as receive(ActorMail<int>): void. on_message then holds its
