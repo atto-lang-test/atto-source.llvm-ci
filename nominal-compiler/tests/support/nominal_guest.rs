@@ -120,7 +120,7 @@ pub fn compile(source: &str) -> Result<PathBuf, String> {
 /// not a checked failure and panics here.
 pub fn run(source: &str) -> Option<i64> {
     let ir = compile(source).unwrap_or_else(|error| panic!("{source}\n{error}"));
-    let [plain, optimized] = ["-O0", "-O2"].map(|level| {
+    let at = |level: &str| {
         let program = ir.with_extension(&level[1..]);
         let mut arguments = vec![level, "-pthread", "-Wno-override-module", text(&ir)];
         arguments.extend(runtime().iter().map(|object| text(object)));
@@ -138,6 +138,10 @@ pub fn run(source: &str) -> Option<i64> {
             Some(FAILED) => None,
             _ => panic!("{level} {}\n{source}", ran.status),
         }
+    };
+    let (optimized, plain) = std::thread::scope(|threads| {
+        let plain = threads.spawn(|| at("-O0"));
+        (at("-O2"), plain.join().unwrap())
     });
     assert_eq!(plain, optimized, "-O0 and -O2 differ\n{source}");
     plain
