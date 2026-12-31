@@ -1,26 +1,26 @@
 --- a/src/nominal_mail_native.rs
 +++ b/src/nominal_mail_native.rs
-@@ -24,3 +24,3 @@
+@@ -25,3 +25,3 @@
  impl MailImports<FuncId> {
 -    pub(super) fn declare(module: &mut ObjectModule) -> Result<Self, String> {
 +    pub(super) fn declare(module: &mut IrModule) -> Result<Self, String> {
          let mut import = |name, count| declare(module, name, Linkage::Import, count, &[I32]);
-@@ -42,3 +42,3 @@
+@@ -44,3 +44,3 @@
          self,
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          ctx: &mut cranelift_codegen::Context,
-@@ -146,3 +146,3 @@
+@@ -165,3 +165,3 @@
  fn layout_array(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      graph: &FunctionGraph<'_>,
-@@ -168,3 +168,3 @@
+@@ -187,3 +187,3 @@
  }
 -fn export(module: &mut ObjectModule, name: &str, desc: &mut DataDescription) -> Result<(), String> {
 +fn export(module: &mut IrModule, name: &str, desc: &mut DataDescription) -> Result<(), String> {
      desc.set_align(8);
-@@ -177,3 +177,3 @@
+@@ -196,3 +196,3 @@
  pub(super) fn emit_descriptors(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,

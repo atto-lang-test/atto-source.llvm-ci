@@ -5338,6 +5338,12 @@ extern "C" int32_t ores_source_mail_restarted(int64_t *out) {
     *out = mail->restarted;
     return ORES_SOURCE_OP_OK;
 }
+extern "C" int32_t ores_source_mail_commit(int64_t status) {
+    // A parked wait commits as it parks, and a denied one ends the receive.
+    if (status != ORES_SOURCE_AWAIT_PARKED && status != ORES_SOURCE_AWAIT_DENIED && current_mail())
+        mail_commit(*active_task->owner, *active_task->home);
+    return static_cast<int32_t>(status);
+}
 extern "C" int32_t ores_source_mail_state_get(uint64_t field, int64_t *out) {
     auto *mail = current_mail();
     if (!mail || !out || field >= mail->live.size())
@@ -5355,10 +5361,15 @@ extern "C" int32_t ores_source_mail_state_set(uint64_t field, int64_t value) {
     if (!mail || field >= mail->live.size())
         return ORES_SOURCE_OP_DENIED;
     auto &slot = mail->live[field];
+    const auto changed = [&] {
+        if (std::find(mail->changed.begin(), mail->changed.end(), field) == mail->changed.end())
+            mail->changed.push_back(field);
+    };
     const auto kind = mail->descriptor->state_kinds[field];
     if (kind != ORES_SOURCE_MAIL_STATE_TEXT) {
         if (kind == ORES_SOURCE_MAIL_STATE_BOOL && value != 0 && value != 1)
             return ORES_SOURCE_OP_DENIED;
+        changed();
         slot.value = value;
         return ORES_SOURCE_OP_OK;
     }
@@ -5376,6 +5387,7 @@ extern "C" int32_t ores_source_mail_state_set(uint64_t field, int64_t value) {
     }
     if (slot.text && slot.text != mail->committed[field].text)
         mail->heap->release(slot.text);
+    changed();
     slot = next;
     return ORES_SOURCE_OP_OK;
 }

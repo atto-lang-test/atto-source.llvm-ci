@@ -44,6 +44,9 @@ int32_t ores_source_mail_send(int64_t actor, uint64_t message, int64_t payload, 
 /* 1 while a start hook runs for an incarnation after the first, which sees
  * the stored state. The hook then writes no field its first value. */
 int32_t ores_source_mail_restarted(int64_t *out);
+/* Ends the running receive's step at an await that did not park, and returns
+ * the await status it was given. Outside a general actor it does nothing. */
+int32_t ores_source_mail_commit(int64_t status);
 /* ActorSlot: reserve opens the mailbox, start runs the actor once, and drop
  * ends a slot that was never started. */
 int32_t ores_source_mail_reserve(uint64_t descriptor, int64_t *out_actor);

@@ -13,6 +13,7 @@ pub(super) struct MailImports<T> {
     send: T,
     reserve: T,
     restarted: T,
+    commit: T,
     start: T,
     slot_drop: T,
     targets: T,
@@ -28,6 +29,7 @@ impl MailImports<FuncId> {
             spawn: import("ores_source_mail_spawn", 6)?,
             send: import("ores_source_mail_send", 6)?,
             restarted: import("ores_source_mail_restarted", 1)?,
+            commit: import("ores_source_mail_commit", 1)?,
             reserve: import("ores_source_mail_reserve", 2)?,
             start: import("ores_source_mail_start", 4)?,
             slot_drop: import("ores_source_mail_slot_drop", 1)?,
@@ -48,6 +50,7 @@ impl MailImports<FuncId> {
             spawn: r(self.spawn),
             send: r(self.send),
             restarted: r(self.restarted),
+            commit: r(self.commit),
             reserve: r(self.reserve),
             start: r(self.start),
             slot_drop: r(self.slot_drop),
@@ -61,6 +64,22 @@ impl MailImports<FuncId> {
 }
 
 impl Lower<'_, '_> {
+    /// Ends the current step of a receive at an `await`. A parked wait commits
+    /// as it parks; one whose work is already done commits here. Returns the
+    /// status it was given.
+    pub(super) fn await_commit(&mut self, status: Value) -> Value {
+        match self.imports.mail {
+            Some(runtime) => {
+                let wide = if self.builder.func.dfg.value_type(status) == I32 {
+                    self.builder.ins().uextend(I64, status)
+                } else {
+                    status
+                };
+                call(self.builder, runtime.commit, &[wide])
+            }
+            None => status,
+        }
+    }
     pub(super) fn mail_operation(&mut self, op: CliOp, args: Vec<Value>) -> Result<Value, String> {
         let runtime = self.imports.mail.ok_or("E_MAIL_ACTOR_RUNTIME")?;
         match op {
