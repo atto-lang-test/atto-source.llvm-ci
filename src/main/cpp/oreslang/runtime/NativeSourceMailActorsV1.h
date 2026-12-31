@@ -41,6 +41,23 @@ int32_t ores_source_mail_spawn(uint64_t descriptor, const int64_t *args, uint64_
  * nothing was admitted. */
 int32_t ores_source_mail_send(int64_t actor, uint64_t message, int64_t payload, const OresSourceValueAccessV2 *access,
                               int64_t *out_sequence, OresSourceErrorV1 *error);
+/* 1 while a start hook runs for an incarnation after the first, which sees
+ * the stored state. What the hook writes then is kept only if it says so;
+ * otherwise the hook is the actor's initializer and the stored state wins. */
+int32_t ores_source_mail_restarted(uint64_t keep_writes, int64_t *out);
+/* ActorSlot: reserve opens the mailbox, start runs the actor once, and drop
+ * ends a slot that was never started. */
+int32_t ores_source_mail_reserve(uint64_t descriptor, int64_t *out_actor);
+int32_t ores_source_mail_start(int64_t actor, const int64_t *args, uint64_t count, const OresSourceValueAccessV2 *access);
+int32_t ores_source_mail_slot_drop(int64_t actor);
+/* A target list is the text "actor:message,actor:message,". targets writes 0
+ * for a valid list, else 1 duplicate, 2 invalid or 3 over the limit.
+ * broadcast sends one payload to every target in order and writes a text of
+ * one digit each: 0 admitted, 1 full, 2 closed, 3 terminated. report reads
+ * it: 0 the status at index, 1 the count, 2 the admitted count. */
+int32_t ores_source_mail_targets(int64_t entries, int64_t limit, int64_t *out);
+int32_t ores_source_mail_broadcast(int64_t entries, int64_t payload, const OresSourceValueAccessV2 *access, int64_t *out);
+int32_t ores_source_mail_report(int64_t report, uint64_t what, int64_t index, int64_t *out);
 int32_t ores_source_mail_state_get(uint64_t field, int64_t *out);
 int32_t ores_source_mail_state_set(uint64_t field, int64_t value);
 /* actor_await_spawn_v2, actor_spawn_result_v2, actor_stop, actor_await_done

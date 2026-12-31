@@ -19,12 +19,16 @@ mod cli;
 mod nio;
 pub use cli::{CliOp, DB_ERROR_SCHEMA, IO_ERROR_SCHEMA, SELECT_RESULT_SCHEMA};
 pub use nio::{BytesOp, NIO_PAIR_SCHEMA, NioOp};
+#[path = "nominal_enum.rs"]
+mod enums;
 #[path = "nominal_actor.rs"]
 mod generic_actor;
 #[path = "nominal_mail.rs"]
 mod mail;
 #[path = "nominal_stream.rs"]
 mod stream;
+#[path = "nominal_targets.rs"]
+mod targets;
 pub use generic_actor::{
     ActorProtocol, ActorValueLayout, ActorValueShape, GenericActorSignature, MAIL_SCHEMA,
     PIPE_ERROR_SCHEMA, PipeActorSignature, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA,
@@ -223,6 +227,7 @@ struct RawActor {
     init: Option<(RawFunction, (bool, bool))>,
     // Present only beside init(...); a lone on_start is `init`.
     on_start: Option<(RawFunction, (bool, bool))>,
+    init_written: bool,
     retire: Option<(RawFunction, (bool, bool))>,
     members: Vec<(RawFunction, (bool, bool))>,
 }
@@ -253,6 +258,12 @@ enum Expr {
     SelectStatic(TypeSyntax, Vec<SelectArmSyntax>),
     ChannelNew(TypeSyntax, Box<Expr>),
     TryChannelWrite(Box<Expr>, Box<Expr>),
+    Variant(Box<Expr>, Vec<(String, Expr)>),
+    /// `ActorTargets<T>` or `ActorSlot<A>` before `.`.
+    Type(TypeSyntax),
+    /// Postfix `?`.
+    Early(Box<Expr>),
+    Match(Option<TypeSyntax>, Box<Expr>, Vec<(enums::Pattern, Expr)>),
 }
 /// Hosted migration profile: selection is resolved authority, not a value
 /// that the guest can fabricate or send through a DATA channel.
@@ -300,6 +311,7 @@ enum Stmt {
     Throw(Expr),
     ActorMatch(Expr, Vec<(TypeSyntax, String, Vec<Stmt>)>),
     TryWriteMatch(Expr, Vec<(i64, Option<String>, Vec<Stmt>)>),
+    EnumMatch(Expr, Vec<(enums::Pattern, Vec<Stmt>)>),
     WriteChannel(Expr, Expr),
     Cooperate,
     Try(Vec<Stmt>, String, Vec<Stmt>),
@@ -315,6 +327,9 @@ struct RawUnit {
     interfaces: Vec<RawInterface>,
     actors: Vec<RawActor>,
     functions: Vec<RawFunction>,
+    enums: Vec<enums::RawEnum>,
+    /// `T` of every written `ActorTargets<T>`.
+    targets: Vec<TypeSyntax>,
     imports: HashMap<String, usize>,
     provider: Option<cli::Provider>,
     uses_http: bool,
@@ -323,6 +338,7 @@ struct Parser {
     tokens: Vec<String>,
     at: usize,
     guard_binding: Option<String>,
+    targets: Vec<TypeSyntax>,
     named_signature: bool,
     elided_borrow_result: bool,
 }
@@ -332,6 +348,7 @@ impl Parser {
             tokens: lex(source)?,
             at: 0,
             guard_binding: None,
+            targets: Vec::new(),
             named_signature: false,
             elided_borrow_result: false,
         })
@@ -419,6 +436,11 @@ impl Parser {
     }
     fn ty(&mut self, depth: usize) -> Result<TypeSyntax, String> {
         let first = self.single_ty(depth)?;
+        if let ([name], [message]) = (first.name.as_slice(), first.args.as_slice())
+            && matches!(name.as_str(), "ActorTargets" | "ActorTargetsBuilder")
+        {
+            self.targets.push(message.clone());
+        }
         if !self.eat("|") {
             return Ok(first);
         }
@@ -800,6 +822,8 @@ impl Parser {
                 return Err(error("Channel.bounded arity"));
             }
             Expr::ChannelNew(channel, Box::new(args.pop().unwrap()))
+        } else if self.target_type_name() {
+            Expr::Type(self.ty(0)?)
         } else if self.eat("task") {
             self.need("<")?;
             let result = self.ty(0)?;
@@ -902,6 +926,8 @@ impl Parser {
                 return Err(error("Stream.buffered capacity arity"));
             }
             Expr::PipeBuffer(ty, Box::new(args.pop().unwrap()))
+        } else if self.peek() == "match" {
+            self.value_match(depth)?
         } else if self.eat("new") {
             let ty = self.ty(0)?;
             Expr::New(ty, self.arguments(depth + 1)?)
@@ -970,6 +996,49 @@ impl Parser {
             }
             if self.peek() == "(" {
                 value = Expr::Call(Box::new(value), self.arguments(depth + 1)?);
+                continue;
+            }
+            value = match self.variant_fields(value, depth)? {
+                Ok(variant) => {
+                    value = variant;
+                    continue;
+                }
+                Err(value) => value,
+            };
+            // `value?` ends an operand; `test ? a : b` goes on with one.
+            if self.peek() == "?"
+                && self.tokens.get(self.at + 1).is_some_and(|next| {
+                    matches!(
+                        next.as_str(),
+                        ";" | ","
+                            | ")"
+                            | "]"
+                            | "}"
+                            | "."
+                            | "?"
+                            | "over"
+                            | "end"
+                            | "do"
+                            | "+"
+                            | "*"
+                            | "/"
+                            | "=="
+                            | "!="
+                            | "<"
+                            | ">"
+                            | "<="
+                            | ">="
+                            | "&&"
+                            | "||"
+                            | "and"
+                            | "or"
+                            | "eq"
+                            | "neq"
+                    )
+                })
+            {
+                self.at += 1;
+                value = Expr::Early(Box::new(value));
                 continue;
             }
             if precedence == 0 && self.eat("?") {
@@ -1076,12 +1145,13 @@ impl Parser {
         Ok(Stmt::Let(name, ty, value, flavor))
     }
     fn set_statement(&mut self) -> Result<Stmt, String> {
-        self.need("set")?;
+        // `x = e` and `x++` mean `set x <- e` and `set x++`.
+        let arrow = self.eat("set");
         let target = self.expr(8, 0)?;
         let value = if self.eat("++") {
             Expr::Binary("+".into(), Box::new(target.clone()), Box::new(Expr::Int(1)))
         } else {
-            self.need("<-")?;
+            self.need(if arrow { "<-" } else { "=" })?;
             self.expr(0, 0)?
         };
         Ok(Stmt::Set(target, value))
@@ -1147,7 +1217,15 @@ impl Parser {
                 let value = self.expr(0, 0)?;
                 self.need(";")?;
                 Stmt::InitField(field, value)
-            } else if self.peek() == "set" {
+            } else if self.peek() == "set"
+                || (self
+                    .tokens
+                    .get(self.at + 1)
+                    .is_some_and(|token| token == "=" || token == "++")
+                    && !self
+                        .peek()
+                        .starts_with(|c: char| !c.is_alphabetic() && c != '_'))
+            {
                 let stmt = self.set_statement()?;
                 self.need(";")?;
                 stmt
@@ -1194,72 +1272,10 @@ impl Parser {
                     continue;
                 }
                 self.need("match")?;
-                if self.eat("<") {
-                    self.need("void")?;
-                    self.need(">")?;
-                }
-                let target = self.expr(0, 0)?;
-                self.need("over")?;
-                // Channel receipts and typed mail both have an `on` introducer.
-                // Only the type pattern narrows a borrowed message payload.
-                if self.peek() == "on" && !self.tokens.get(self.at + 1).is_some_and(|v| v == "is") {
-                    let result_arms = self
-                        .tokens
-                        .get(self.at + 1)
-                        .is_some_and(|v| v == "Ok" || v == "Err");
-                    let mut arms = Vec::new();
-                    while !self.eat("end") {
-                        self.need("on")?;
-                        let tag = match self.peek() {
-                            "Accepted" => 1,
-                            "Full" => 2,
-                            "Closed" => 3,
-                            "Ok" if result_arms => mail::RESULT_OK,
-                            "Err" if result_arms => mail::RESULT_ERR,
-                            _ => return Err(error("unknown immediate write outcome arm")),
-                        };
-                        self.at += 1;
-                        let binding = if tag != 1 {
-                            self.need("(")?;
-                            let name = self.name()?;
-                            self.need(")")?;
-                            Some(name)
-                        } else {
-                            None
-                        };
-                        self.need("->")?;
-                        self.need("{")?;
-                        let body = self.statements(&["}"], depth + 1)?;
-                        self.need("}")?;
-                        self.eat(",");
-                        arms.push((tag, binding, body));
-                        if arms.len() > 3 {
-                            return Err(error("immediate write match arm count"));
-                        }
-                    }
-                    self.eat(";");
-                    body.push(Stmt::TryWriteMatch(target, arms));
-                    continue;
-                }
-                let mut arms = Vec::new();
-                while !self.eat("end") {
-                    let explicit = self.eat("on");
-                    self.need("is")?;
-                    let ty = self.ty(0)?;
-                    self.need("as")?;
-                    if explicit {
-                        self.need("val")?;
-                    }
-                    let name = self.name()?;
-                    self.need("->")?;
-                    self.need("{")?;
-                    let body = self.statements(&["}"], depth + 1)?;
-                    self.need("}")?;
-                    self.eat(",");
-                    arms.push((ty, name, body));
-                }
-                self.eat(";");
-                Stmt::ActorMatch(target, arms)
+                self.match_statement(depth)?
+            } else if self.peek() == "match" {
+                self.at += 1;
+                self.match_statement(depth)?
             } else if self.eat("try") {
                 self.need("{")?;
                 let body = self.statements(&["}"], depth + 1)?;
@@ -1286,7 +1302,10 @@ impl Parser {
                 } else {
                     Some(self.expr(0, 0)?)
                 };
-                self.need(";")?;
+                // `return match ... end` is closed by its own `end`.
+                if !matches!(value, Some(Expr::Match(..))) || self.peek() == ";" {
+                    self.need(";")?;
+                }
                 Stmt::Return(value)
             } else if self.eat("if") {
                 self.branch(depth)?
@@ -1298,6 +1317,97 @@ impl Parser {
             body.push(statement);
         }
         Ok(body)
+    }
+    /// The arms of a channel write outcome or a `Result`.
+    fn outcome_arms(
+        &mut self,
+        depth: usize,
+    ) -> Result<Vec<(i64, Option<String>, Vec<Stmt>)>, String> {
+        let result_arms = self
+            .tokens
+            .get(self.at + 1)
+            .is_some_and(|v| v == "Ok" || v == "Err");
+        let mut arms = Vec::new();
+        while !self.eat("end") {
+            self.need("on")?;
+            let tag = match self.peek() {
+                "Accepted" => 1,
+                "Full" => 2,
+                "Closed" => 3,
+                "Ok" if result_arms => mail::RESULT_OK,
+                "Err" if result_arms => mail::RESULT_ERR,
+                _ => return Err(error("unknown immediate write outcome arm")),
+            };
+            self.at += 1;
+            let binding = if tag != 1 {
+                self.need("(")?;
+                let name = self.name()?;
+                self.need(")")?;
+                Some(name)
+            } else {
+                None
+            };
+            self.need("->")?;
+            self.need("{")?;
+            let body = self.statements(&["}"], depth + 1)?;
+            self.need("}")?;
+            self.eat(",");
+            arms.push((tag, binding, body));
+            if arms.len() > 3 {
+                return Err(error("immediate write match arm count"));
+            }
+        }
+        self.eat(";");
+        Ok(arms)
+    }
+    /// A statement match, after the word `match`.
+    fn match_statement(&mut self, depth: usize) -> Result<Stmt, String> {
+        if self.eat("<") {
+            self.need("void")?;
+            self.need(">")?;
+        }
+        let target = self.expr(0, 0)?;
+        self.need("over")?;
+        // Channel receipts and typed mail both have an `on` introducer.
+        // Only the type pattern narrows a borrowed message payload.
+        if self.peek() == "on" && !self.tokens.get(self.at + 1).is_some_and(|v| v == "is") {
+            let start = self.at;
+            return match self.outcome_arms(depth) {
+                Ok(arms) => Ok(Stmt::TryWriteMatch(target, arms)),
+                // An enum may reuse an outcome name for one of its variants.
+                Err(failure) => {
+                    let outcome = matches!(
+                        self.tokens.get(start + 1).map(String::as_str),
+                        Some("Accepted" | "Full" | "Closed" | "Ok" | "Err")
+                    );
+                    self.at = start;
+                    match self.enum_arms(depth) {
+                        Ok(arms) => Ok(Stmt::EnumMatch(target, arms)),
+                        Err(_) if outcome => Err(failure),
+                        Err(other) => Err(other),
+                    }
+                }
+            };
+        }
+        let mut arms = Vec::new();
+        while !self.eat("end") {
+            let explicit = self.eat("on");
+            self.need("is")?;
+            let ty = self.ty(0)?;
+            self.need("as")?;
+            if explicit {
+                self.need("val")?;
+            }
+            let name = self.name()?;
+            self.need("->")?;
+            self.need("{")?;
+            let body = self.statements(&["}"], depth + 1)?;
+            self.need("}")?;
+            self.eat(",");
+            arms.push((ty, name, body));
+        }
+        self.eat(";");
+        Ok(Stmt::ActorMatch(target, arms))
     }
     fn function(
         &mut self,
@@ -1504,16 +1614,27 @@ impl Parser {
         }
         self.need("actor")?;
         let name = self.name()?;
-        let received = if self.eat("receives") {
+        let mut one_way = None;
+        let mut received = if self.eat("receives") {
             Some(self.ty(0)?)
         } else {
             None
         };
-        let sent = if self.eat("sends") {
+        let sent = if self.eat("sends") && !self.eat("never") {
             Some(self.ty(0)?)
         } else {
             None
         };
+        // `receives T` without a reply names the mail of a general actor.
+        if sent.is_none()
+            && !unary
+            && self.peek() == "as"
+            && received
+                .as_ref()
+                .is_some_and(|ty| ty.name.as_slice() != ["String"])
+        {
+            one_way = received.take();
+        }
         let emitted = if self.eat("emits") {
             Some(self.ty(0)?)
         } else {
@@ -1627,6 +1748,18 @@ impl Parser {
         }
         let (receive, receive_effects) =
             receive.ok_or_else(|| error("actor requires a receive handler"))?;
+        if let Some(declared) = one_way {
+            let mail = receive.params.first().map(|param| &param.ty);
+            if !mail.is_some_and(|ty| {
+                ty.name.as_slice() == ["ActorMail"]
+                    && format!("{:?}", ty.args) == format!("{:?}", [&declared])
+            }) {
+                return Err(error(
+                    "E_TYPE: receive must take ActorMail of the declared type",
+                ));
+            }
+        }
+        let init_written = init.is_some();
         if init.is_none() {
             init = on_start.take();
         }
@@ -1643,6 +1776,7 @@ impl Parser {
             receive_effects,
             init,
             on_start,
+            init_written,
             retire,
             members,
         })
@@ -1712,6 +1846,7 @@ impl Parser {
         };
         let mut classes = Vec::new();
         let mut interfaces = Vec::new();
+        let mut enums = Vec::new();
         let mut actors: Vec<RawActor> = Vec::new();
         let mut functions = Vec::new();
         // Out-of-line actor parts bind to their actor once the unit is read.
@@ -1741,6 +1876,8 @@ impl Parser {
                         mail::add_actor_field(&mut fields, field)?;
                     }
                     attached.push((actor, fields));
+                } else if self.eat("enum") {
+                    enums.push(self.enumeration(public)?);
                 } else if self.eat("interface") {
                     interfaces.push(self.interface(public)?);
                 } else if matches!(
@@ -1771,6 +1908,7 @@ impl Parser {
             if functions.len()
                 + classes.len()
                 + interfaces.len()
+                + enums.len()
                 + actors.len()
                 + declared.len()
                 + attached.len()
@@ -1818,6 +1956,8 @@ impl Parser {
             interfaces,
             actors,
             functions,
+            enums,
+            targets: self.targets,
             imports: HashMap::new(),
             provider: None,
         })
@@ -1970,6 +2110,14 @@ pub enum Ty {
     /// The accepted sequence of a send.
     SendAck,
     SendError,
+    /// An enum without fields: its ordinal.
+    Enum(usize),
+    /// An enum with fields: an immutable record.
+    Data(usize),
+    /// The `as r` view of one matched variant.
+    EnumCase(usize, usize),
+    /// A reserved actor that has not been spawned.
+    Slot(usize),
 }
 pub const ERROR_SCHEMA: i64 = 1 << 25;
 
@@ -1996,6 +2144,7 @@ impl Ty {
                 | Self::Array(_)
                 | Self::Option(_)
                 | Self::Result(_)
+                | Self::Slot(_)
                 | Self::Future(_)
                 | Self::HttpExchange
                 | Self::HttpHandler
@@ -2080,6 +2229,7 @@ pub struct FlatShape {
     pub fields: u64,
     pub text_mask: u64,
 }
+#[derive(Clone)]
 pub enum Value {
     Int(i64),
     Text(String),
@@ -2132,6 +2282,8 @@ pub enum Value {
     Await(Ty, Box<Value>),
     StateGuard(Vec<Instruction>, Box<Value>),
     ActorInline(Vec<Instruction>, Box<Value>),
+    /// Straight-line bindings, then a value. Never suspends.
+    Block(Vec<Instruction>, Box<Value>),
     ArrayPop(i64, Box<Value>),
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2140,6 +2292,7 @@ pub enum LoopScratch {
     Tail,
     Channel,
 }
+#[derive(Clone)]
 pub enum Instruction {
     Let(usize, Value),
     Set(usize, Value),
@@ -2386,6 +2539,9 @@ struct Declarations {
     actor_names: HashMap<(usize, String), usize>,
     mail_actors: HashSet<usize>,
     unary_requests: HashMap<usize, Ty>,
+    enums: Vec<enums::Enum>,
+    enum_names: HashMap<(usize, String), usize>,
+    targets: targets::TargetTypes,
 }
 impl Declarations {
     fn array_type(&self, element: Ty) -> Ty {
@@ -2577,6 +2733,9 @@ impl Declarations {
                     _ => Err(error("unsupported ActorMail payload")),
                 };
             }
+            if let Some(ty) = self.target_type(unit, ty)? {
+                return Ok(ty);
+            }
             if name == "Option" {
                 let [element] = ty.args.as_slice() else {
                     return Err(error("Option requires one payload type"));
@@ -2687,6 +2846,9 @@ impl Declarations {
             }
             return Ok(Ty::Interface(interface));
         }
+        if let Some(ty) = self.named_enum(owner, name, unit)? {
+            return Ok(ty);
+        }
         Err(error(format!("unknown class or interface {name}")))
     }
 
@@ -2709,7 +2871,12 @@ impl Declarations {
                         Ty::Class(child) | Ty::Shared(child) => {
                             visit(declarations, child, visiting, known)
                         }
-                        Ty::Int | Ty::Bool | Ty::Text | Ty::Product(_) => true,
+                        Ty::Int
+                        | Ty::Bool
+                        | Ty::Text
+                        | Ty::Product(_)
+                        | Ty::Enum(_)
+                        | Ty::Data(_) => true,
                         Ty::Void
                         | Ty::Bytes
                         | Ty::NioListener
@@ -2770,7 +2937,9 @@ impl Declarations {
                         | Ty::ReplyError
                         | Ty::MailToken
                         | Ty::SendAck
-                        | Ty::SendError => false,
+                        | Ty::SendError
+                        | Ty::EnumCase(..)
+                        | Ty::Slot(_) => false,
                     }
             });
             visiting.remove(&index);
@@ -3271,7 +3440,8 @@ impl Declarations {
         Ok(())
     }
 
-    fn build(units: Vec<RawUnit>) -> Result<Self, String> {
+    fn build(mut units: Vec<RawUnit>) -> Result<Self, String> {
+        targets::add_builder_classes(&mut units);
         let mut result = Self {
             units,
             classes: Vec::new(),
@@ -3296,6 +3466,9 @@ impl Declarations {
             actor_names: HashMap::new(),
             mail_actors: HashSet::new(),
             unary_requests: HashMap::new(),
+            enums: Vec::new(),
+            enum_names: HashMap::new(),
+            targets: targets::TargetTypes::default(),
         };
         for (unit, module) in result.units.iter().enumerate() {
             for class in &module.classes {
@@ -3345,6 +3518,8 @@ impl Declarations {
                 });
             }
         }
+        result.register_enums()?;
+        result.register_targets()?;
         for unit in 0..result.units.len() {
             for interface in result.units[unit].interfaces.clone() {
                 let index = result.interface_names[&(unit, interface.name)];
@@ -3428,6 +3603,7 @@ impl Declarations {
                         }
                         Expr::Bool(_) => Ty::Bool,
                         Expr::Text(_) => Ty::Text,
+                        Expr::Member(..) if matches!(field.ty, Ty::Enum(_)) => field.ty,
                         Expr::ChannelNew(ty, capacity) if matches!(capacity.as_ref(), Expr::Int(value) if *value > 0) => {
                             result.resolve_type(class.unit, ty)?
                         }
@@ -3947,6 +4123,10 @@ struct Checker<'a> {
     claimed_http: bool,
     reply_protocol: Option<usize>,
     state_taken: HashSet<usize>,
+    /// Immutable actor state the start hook has assigned.
+    state_initialized: HashSet<usize>,
+    /// Inside the `init` of a general actor.
+    in_init: bool,
     state_guard: Option<(String, bool)>,
     actor_member_stack: Vec<String>,
     member_effects: Option<(bool, bool)>,
@@ -4496,6 +4676,17 @@ impl Checker<'_> {
                 ),
             ));
         }
+        if let Expr::Match(result, subject, arms) = expr {
+            let result = match result {
+                Some(ty) => Some(self.declarations.resolve_type(self.signature.unit, ty)?),
+                None => expected,
+            };
+            let value = self.enum_value_match(scope, subject, arms, result)?;
+            return match expected {
+                Some(expected) => self.coerce(value, expected),
+                None => Ok(value),
+            };
+        }
         if let Expr::Choose(condition, yes, no) = expr
             && expected.is_some()
         {
@@ -4603,6 +4794,21 @@ impl Checker<'_> {
         })
     }
 
+    /// Declared (read, write) state effects of the callable being checked.
+    fn state_effects(&self) -> (bool, bool) {
+        let actor = self.signature.actor.expect("actor callable");
+        let declared = &self.declarations.actors[actor];
+        self.member_effects.unwrap_or_else(|| {
+            if self.signature.name.starts_with("$actor_init_") {
+                declared.init_effects
+            } else if self.signature.name.starts_with("$actor_retire_") {
+                declared.retire_effects
+            } else {
+                declared.receive_effects
+            }
+        })
+    }
+
     fn lower_state_guard(
         &mut self,
         scope: &mut Scope,
@@ -4624,20 +4830,10 @@ impl Checker<'_> {
         {
             return Err(error("critical state loans cannot nest, escape or suspend"));
         }
-        let actor = self
-            .signature
-            .actor
-            .ok_or_else(|| error("state guard outside actor"))?;
-        let declared = &self.declarations.actors[actor];
-        let effects = self.member_effects.unwrap_or_else(|| {
-            if self.signature.name.starts_with("$actor_init_") {
-                declared.init_effects
-            } else if self.signature.name.starts_with("$actor_retire_") {
-                declared.retire_effects
-            } else {
-                declared.receive_effects
-            }
-        });
+        if self.signature.actor.is_none() {
+            return Err(error("state guard outside actor"));
+        }
+        let effects = self.state_effects();
         if (write && !effects.1) || (!write && !effects.0) {
             return Err(error("critical state loan lacks the declared effect"));
         }
@@ -4658,7 +4854,13 @@ impl Checker<'_> {
             }
             if !matches!(
                 output.ty,
-                Ty::Void | Ty::Int | Ty::Bool | Ty::Text | Ty::ActorRef(_)
+                Ty::Void
+                    | Ty::Int
+                    | Ty::Bool
+                    | Ty::Text
+                    | Ty::ActorRef(_)
+                    | Ty::Enum(_)
+                    | Ty::Data(_)
             ) && (!generic || output.access != Access::Own)
             {
                 return Err(error("critical state arm cannot leak borrowed state"));
@@ -4910,7 +5112,23 @@ impl Checker<'_> {
                 audit.unsupported("call outside bounded ownership observation");
             }
         }
+        if let Some(value) = self.enum_literal(scope, expr)? {
+            return Ok(value);
+        }
         let result = match expr {
+            Expr::Match(..) => return self.expression_expected(scope, expr, None),
+            Expr::Type(_) => return Err(error("a generic type is not a value")),
+            Expr::Early(operand) => {
+                if self.can_suspend() {
+                    return Err(error("bind the result of this postfix ? to a local first"));
+                }
+                let (code, value) = self.early_return(scope, operand)?;
+                return Ok(TypedValue {
+                    value: Value::Block(code, Box::new(value.value)),
+                    ..value
+                });
+            }
+            Expr::Variant(..) => unreachable!("resolved enum literal"),
             Expr::Int(n) => TypedValue::plain(Ty::Int, Value::Int(*n)),
             Expr::Bool(n) => TypedValue::plain(Ty::Bool, Value::Int(i64::from(*n))),
             Expr::Text(s) => TypedValue::plain(Ty::Text, Value::Text(s.clone())),
@@ -5004,6 +5222,12 @@ impl Checker<'_> {
                     }
                     return Err(error("SelectResult.value requires explicit take! transfer"));
                 }
+                if let Expr::Name(local) = receiver.as_ref()
+                    && let Ok(binding) = Self::local(scope, local)
+                    && let Ty::EnumCase(id, ordinal) = binding.ty
+                {
+                    return self.enum_case_member(id, ordinal, binding.index, name);
+                }
                 if let Some(value) = self.pipe_mail_member(scope, receiver, name, false)? {
                     return Ok(value);
                 }
@@ -5093,6 +5317,14 @@ impl Checker<'_> {
                         Ty::Int,
                         Value::ArraySize(Box::new(receiver.value)),
                     ));
+                }
+                if self.declarations.is_report(receiver.ty) {
+                    let what = match name.as_str() {
+                        "count" => 1,
+                        "admitted_count" => 2,
+                        _ => return Err(error("unknown DeliveryReport member")),
+                    };
+                    return self.report_read(Ty::Int, receiver.value, what, Value::Int(0));
                 }
                 if receiver.ty == Ty::SendAck && name == "sequence" {
                     return Ok(TypedValue::plain(Ty::Int, receiver.value));
@@ -5519,10 +5751,14 @@ impl Checker<'_> {
                 if lhs.ty != rhs.ty {
                     return Err(error("binary operand type mismatch"));
                 }
+                if let ("==" | "eq" | "!=" | "neq", Ty::Data(id)) = (op.as_str(), lhs.ty) {
+                    let equal = matches!(op.as_str(), "==" | "eq");
+                    return self.enum_equality(id, equal, lhs.value, rhs.value);
+                }
                 let (operation, ty) = match (op.as_str(), lhs.ty) {
                     ("is", Ty::Shared(_)) => (Binary::Eq, Ty::Bool),
-                    ("==" | "eq", Ty::Int | Ty::Bool) => (Binary::Eq, Ty::Bool),
-                    ("!=" | "neq", Ty::Int | Ty::Bool) => (Binary::Ne, Ty::Bool),
+                    ("==" | "eq", Ty::Int | Ty::Bool | Ty::Enum(_)) => (Binary::Eq, Ty::Bool),
+                    ("!=" | "neq", Ty::Int | Ty::Bool | Ty::Enum(_)) => (Binary::Ne, Ty::Bool),
                     ("==" | "eq", Ty::Text) => (Binary::TextEq, Ty::Bool),
                     ("!=" | "neq", Ty::Text) => (Binary::TextNe, Ty::Bool),
                     ("+", Ty::Text) => (Binary::Concat, Ty::Text),
@@ -5743,6 +5979,9 @@ impl Checker<'_> {
         let enclosing_writes = self.temporary_exclusive.clone();
         if matches!(callee,Expr::Name(name) if name=="emit") {
             return self.pipe_emit(scope, args);
+        }
+        if let Some(value) = self.target_call(scope, callee, args)? {
+            return Ok(value);
         }
         if let Some(value) = self.stream_global(scope, callee, args)? {
             return Ok(value);
@@ -6501,7 +6740,7 @@ impl Checker<'_> {
             match ty {
             Ty::Array(id) => self.declarations.array_element(id).persistent_array_element(),
             Ty::Class(id) => self.declarations.classes[id].fields.iter().all(|field| {
-                matches!(field.ty, Ty::Int | Ty::Bool)
+                matches!(field.ty, Ty::Int | Ty::Bool | Ty::Enum(_))
                     || (!field.mutable && (matches!(field.ty, Ty::Channel(_)) || matches!(field.ty, Ty::Array(array) if self.declarations.array_element(array).persistent_array_element())))
             }),
             Ty::Option(_) => self.declarations.byte_option_schema(ty).is_some(),
@@ -6805,6 +7044,8 @@ impl Checker<'_> {
                     audit.unsupported("statement outside bounded ownership observation");
                 }
             }
+            let early = self.early_statement(scope, statement, &mut result)?;
+            let statement = early.as_ref().unwrap_or(statement);
             match statement {
                 Stmt::TupleLet(names, value, flavor) => {
                     result.extend(self.nio_destructure(scope, names, value, *flavor)?)
@@ -6960,7 +7201,7 @@ impl Checker<'_> {
                     }
                     Expr::Member(receiver, name) => {
                         if let Some((index, ty, mutable)) = self.state_member(receiver, name)? {
-                            if !mutable
+                            if !(mutable || self.initializes_state(index)?)
                                 || !self.state_guard.as_ref().is_some_and(|(_, write)| *write)
                             {
                                 return Err(error(
@@ -7183,6 +7424,11 @@ impl Checker<'_> {
                     result.extend(code);
                     returned = terminates;
                 }
+                Stmt::EnumMatch(target, arms) => {
+                    let (code, terminates) = self.enum_match(scope, target, arms)?;
+                    result.extend(code);
+                    returned = terminates;
+                }
                 Stmt::WriteChannel(channel, value) => {
                     result.push(Instruction::Eval(
                         self.cli_write_channel(scope, channel, value)?.value,
@@ -7248,12 +7494,19 @@ impl Checker<'_> {
                     )));
                 }
                 Stmt::Panic(expression) | Stmt::Throw(expression) => {
-                    let Expr::New(ty, args) = expression else {
-                        return Err(error("panic requires an Error"));
+                    // `Error("...")` and `new Error("...")` are the same value.
+                    let (is_error, args) = match expression {
+                        Expr::New(ty, args) => (
+                            self.declarations.resolve_type(self.signature.unit, ty)? == Ty::Error,
+                            args,
+                        ),
+                        Expr::Call(callee, args) => (
+                            matches!(callee.as_ref(), Expr::Name(name) if name == "Error"),
+                            args,
+                        ),
+                        _ => return Err(error("panic requires an Error")),
                     };
-                    if self.declarations.resolve_type(self.signature.unit, ty)? != Ty::Error
-                        || args.len() != 1
-                    {
+                    if !is_error || args.len() != 1 {
                         return Err(error("panic requires Error(String)"));
                     }
                     let message = self.expression(scope, &args[0])?.expect(Ty::Text, false)?;
@@ -7291,6 +7544,28 @@ impl Checker<'_> {
                     let expression = expression
                         .map(|value| self.hoist_numeric_continuations(value, &mut result))
                         .transpose()?;
+                    let mut leave = Vec::new();
+                    self.drop_slots(scope, 0, &mut leave);
+                    let expression = match expression {
+                        Some(value) if !leave.is_empty() => {
+                            let local = self.bind(
+                                &mut Scope::new(),
+                                format!("$leave{}", self.locals),
+                                self.signature.result,
+                                if self.signature.result.owner() {
+                                    Access::Own
+                                } else {
+                                    Access::Copy
+                                },
+                                BindingFlavor::Read,
+                                None,
+                            )?;
+                            result.push(Instruction::Let(local, value));
+                            Some(Value::Local(local))
+                        }
+                        value => value,
+                    };
+                    result.extend(leave);
                     result.push(Instruction::Return(expression));
                     if let Some(audit) = &mut self.audit {
                         audit.return_scope(scope);
@@ -7377,6 +7652,9 @@ impl Checker<'_> {
                     if matches!(value.ty, Ty::TryWrite(_)) {
                         return Err(error("discarded immediate write outcome"));
                     }
+                    if self.declarations.is_report(value.ty) {
+                        return Err(error("E_UNUSED: a DeliveryReport must be used"));
+                    }
                     if matches!(value.ty, Ty::NioFuture(_)) {
                         return Err(error("unawaited TCP operation"));
                     }
@@ -7419,6 +7697,9 @@ impl Checker<'_> {
             }
         }
         Self::require_consumed_try_writes(scope, block_local_start)?;
+        if !returned {
+            self.drop_slots(scope, block_local_start, &mut result);
+        }
         Ok((result, returned))
     }
     fn constructor_body(
@@ -7593,6 +7874,7 @@ fn checked(
     {
         return Err(error("source library has no declarations"));
     }
+    targets::wrap_result_main(&mut root);
     root.imports = graph.imports(imports)?;
     let root_id = graph.units.len();
     graph.units.push(root);
@@ -7673,6 +7955,8 @@ fn checked(
             claimed_http: false,
             reply_protocol: None,
             state_taken: HashSet::new(),
+            state_initialized: HashSet::new(),
+            in_init: false,
             state_guard: None,
             actor_member_stack: Vec::new(),
             member_effects: None,

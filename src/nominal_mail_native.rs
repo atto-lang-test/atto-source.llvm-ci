@@ -11,6 +11,13 @@ const DESCRIPTOR: usize = 176;
 pub(super) struct MailImports<T> {
     spawn: T,
     send: T,
+    reserve: T,
+    restarted: T,
+    start: T,
+    slot_drop: T,
+    targets: T,
+    broadcast: T,
+    report: T,
     state_get: T,
     state_set: T,
 }
@@ -20,6 +27,13 @@ impl MailImports<FuncId> {
         Ok(Self {
             spawn: import("ores_source_mail_spawn", 6)?,
             send: import("ores_source_mail_send", 6)?,
+            restarted: import("ores_source_mail_restarted", 2)?,
+            reserve: import("ores_source_mail_reserve", 2)?,
+            start: import("ores_source_mail_start", 4)?,
+            slot_drop: import("ores_source_mail_slot_drop", 1)?,
+            targets: import("ores_source_mail_targets", 3)?,
+            broadcast: import("ores_source_mail_broadcast", 4)?,
+            report: import("ores_source_mail_report", 4)?,
             state_get: import("ores_source_mail_state_get", 2)?,
             state_set: import("ores_source_mail_state_set", 2)?,
         })
@@ -33,6 +47,13 @@ impl MailImports<FuncId> {
         MailImports {
             spawn: r(self.spawn),
             send: r(self.send),
+            restarted: r(self.restarted),
+            reserve: r(self.reserve),
+            start: r(self.start),
+            slot_drop: r(self.slot_drop),
+            targets: r(self.targets),
+            broadcast: r(self.broadcast),
+            report: r(self.report),
             state_get: r(self.state_get),
             state_set: r(self.state_set),
         }
@@ -72,6 +93,41 @@ impl Lower<'_, '_> {
                     true,
                 )
             }
+            CliOp::MailRestarted(keep) => {
+                let keep = constant(self.builder, i64::from(keep));
+                Ok(self.http_out(runtime.restarted, vec![keep]))
+            }
+            CliOp::MailReserve(ordinal) => {
+                let ordinal = constant(self.builder, ordinal as i64);
+                Ok(self.http_out(runtime.reserve, vec![ordinal]))
+            }
+            CliOp::MailStart => {
+                let (slot, init) = args.split_first().ok_or("E_MAIL_START_ARITY")?;
+                let access = self.value_access()?;
+                let ptr = if init.is_empty() {
+                    constant(self.builder, 0)
+                } else {
+                    self.cli_stack_values(init)
+                };
+                let count = constant(self.builder, init.len() as i64);
+                let status = call(self.builder, runtime.start, &[*slot, ptr, count, access]);
+                self.cli_success(status);
+                Ok(constant(self.builder, 0))
+            }
+            CliOp::MailSlotDrop => {
+                let status = call(self.builder, runtime.slot_drop, &args);
+                self.cli_success(status);
+                Ok(constant(self.builder, 0))
+            }
+            CliOp::MailTargets => Ok(self.http_out(runtime.targets, args)),
+            CliOp::MailBroadcast => {
+                let [entries, payload] = args.as_slice() else {
+                    return Err("E_MAIL_BROADCAST_ARITY".into());
+                };
+                let access = self.value_access()?;
+                Ok(self.http_out(runtime.broadcast, vec![*entries, *payload, access]))
+            }
+            CliOp::MailReport => Ok(self.http_out(runtime.report, args)),
             CliOp::MailStateGet(index) => {
                 let index = constant(self.builder, index as i64);
                 Ok(self.http_out(runtime.state_get, vec![index]))

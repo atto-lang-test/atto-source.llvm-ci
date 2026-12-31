@@ -1394,6 +1394,12 @@ impl Lower<'_, '_> {
                 let serve = self.imports.http.as_ref().ok_or("E_HTTP_RUNTIME")?.serve;
                 self.http_out(serve, vec![server, receiver, lanes, step, retire])
             }
+            Guest::Block(body, result) => {
+                if self.statements(body)? {
+                    return Err("E_NOMINAL_BLOCK".into());
+                }
+                self.expression(result)?
+            }
             Guest::ActorInline(body, result) => {
                 if self.imports.v2.is_none() || self.statements(body)? {
                     return Err("E_HTTP_ACTOR_INLINE_REQUIRES_CONTINUATION".into());
@@ -1739,7 +1745,7 @@ impl Lower<'_, '_> {
                     } else {
                         None
                     };
-                    let setter = if matches!(ty, Ty::Int | Ty::Bool) {
+                    let setter = if matches!(ty, Ty::Int | Ty::Bool | Ty::Enum(_)) {
                         self.imports
                             .cli
                             .as_ref()
@@ -1786,6 +1792,9 @@ impl Lower<'_, '_> {
                     return Ok(true);
                 }
                 Instruction::Return(value) => {
+                    if matches!(self.locals, LocalStorage::Root(..)) {
+                        return Err("E_NOMINAL_NESTED_RETURN".into());
+                    }
                     let value = match value {
                         Some(value) => self.expression(value)?,
                         None => constant(self.builder, 0),
@@ -1873,7 +1882,9 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
                 collect_expr(value, texts, calls);
             }
         }
-        Guest::StateGuard(body, value) | Guest::ActorInline(body, value) => {
+        Guest::StateGuard(body, value)
+        | Guest::ActorInline(body, value)
+        | Guest::Block(body, value) => {
             collect_code(body, texts, calls);
             collect_expr(value, texts, calls);
         }

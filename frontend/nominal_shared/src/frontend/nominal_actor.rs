@@ -90,6 +90,13 @@ impl Declarations {
                 Ty::Bytes => (9, 0, vec![], 0),
                 Ty::Channel(id) => (10, 0, vec![d.channel_types.borrow()[id]], 0),
                 Ty::Void => (5, 0, vec![], 0),
+                Ty::Enum(_) => (1, 0, vec![], 0),
+                Ty::Data(id) => (
+                    4,
+                    Declarations::enum_schema(id),
+                    d.enum_cells(ty).unwrap_or_default().to_vec(),
+                    0,
+                ),
                 Ty::Class(id) => {
                     let fields = &d.classes[id].fields;
                     let writable = fields.iter().enumerate().fold(0u64, |mask, (i, f)| {
@@ -225,6 +232,11 @@ impl Checker<'_> {
         mutable: bool,
     ) -> Result<TypedValue, String> {
         if self.mail_actor().is_some() {
+            if self.declarations.target_message(ty).is_some() {
+                return Err(error(
+                    "E_SEALED: an ActorTargets field is only broadcast to",
+                ));
+            }
             return Ok(self.mail_state_read(index, ty));
         }
         if self.state_taken.contains(&index) {
@@ -287,7 +299,9 @@ impl Checker<'_> {
         value: Value,
     ) -> Result<TypedValue, String> {
         if self.mail_actor().is_some() {
-            return Ok(self.cli_value(Ty::Void, CliOp::MailStateSet(index), vec![value]));
+            let actor = self.signature.actor.expect("mail actor state");
+            let write = self.mail_state_write(actor, index, ty, value)?;
+            return Ok(TypedValue::plain(Ty::Void, write));
         }
         let schema = self.state_option_schema(ty)?;
         if self
@@ -762,6 +776,8 @@ impl Checker<'_> {
             claimed_http: false,
             reply_protocol: None,
             state_taken: HashSet::new(),
+            state_initialized: HashSet::new(),
+            in_init: false,
             state_guard: None,
             actor_member_stack: vec![],
             member_effects: None,

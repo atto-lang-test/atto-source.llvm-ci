@@ -70,17 +70,17 @@
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -2015,3 +2013,3 @@
+@@ -2026,3 +2024,3 @@
  fn emit_function(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2231,3 +2229,3 @@
+@@ -2242,3 +2240,3 @@
  fn emit_wrapper(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2328,17 +2326,11 @@
+@@ -2339,17 +2337,11 @@
  
 -fn object_module() -> Result<ObjectModule, String> {
 -    let mut flags = settings::builder();
@@ -105,7 +105,7 @@
 +) -> Result<String, String> {
 +    let mut module = IrModule::new();
      if module.target_config().pointer_type() != I64 {
-@@ -2592,3 +2584,3 @@
+@@ -2603,3 +2595,3 @@
      }
 -    module.finish().emit().map_err(|e| e.to_string())
 -}
