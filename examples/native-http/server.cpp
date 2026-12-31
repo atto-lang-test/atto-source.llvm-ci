@@ -43,6 +43,7 @@
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/random.h>
+#include <sys/stat.h>
 
 #if !defined(ORES_NATIVE_HTTP_SOURCE_ROOT)
 extern "C" void oreslang_actor_HttpWorker_init(OresActorI64Heap*, uint64_t, uint64_t);
@@ -131,6 +132,46 @@ public:
     void set(int fd) { close(); fd_ = fd; }
     void close() { if (fd_ >= 0) { ::close(fd_); fd_ = -1; } }
 private: int fd_;
+};
+// A receipt path is claimed exclusively before source admission. Unless the
+// complete receipt is published, the claim is withdrawn, so a run which failed
+// to start can be retried with the same path. Only the file created here is
+// ever removed: an existing file, or one which replaced it, is left alone.
+class ReceiptFile {
+public:
+    ReceiptFile() = default;
+    ~ReceiptFile() {
+        struct stat found{};
+        if (claimed_ && ::lstat(path_.c_str(), &found) == 0
+                && found.st_dev == identity_.st_dev && found.st_ino == identity_.st_ino)
+            (void)::unlink(path_.c_str());
+    }
+    ReceiptFile(const ReceiptFile&) = delete;
+    ReceiptFile& operator=(const ReceiptFile&) = delete;
+    void claim(const std::string& path) {
+        require(!claimed_ && fd_.get() < 0);
+        path_ = path;
+        fd_.set(::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600));
+        system_check(fd_.get() >= 0, "open carrier topology receipt");
+        system_check(::fstat(fd_.get(), &identity_) == 0, "inspect carrier topology receipt");
+        claimed_ = true;
+    }
+    void publish(std::string_view bytes) {
+        require(claimed_);
+        while (!bytes.empty()) {
+            const auto written = ::write(fd_.get(), bytes.data(), bytes.size());
+            if (written < 0 && errno == EINTR) continue;
+            system_check(written > 0, "write carrier topology receipt");
+            bytes.remove_prefix(static_cast<std::size_t>(written));
+        }
+        system_check(::close(fd_.release()) == 0, "close carrier topology receipt");
+        claimed_ = false;
+    }
+private:
+    std::string path_;
+    Fd fd_;
+    struct stat identity_{};
+    bool claimed_ = false;
 };
 void nonblocking(int fd) {
     system_check(::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL) | O_NONBLOCK) >= 0, "O_NONBLOCK");
@@ -535,7 +576,7 @@ class Server {
     std::atomic<std::uint64_t> source_active_count{0}, source_accepted_count{0}, source_completed_count{0}, source_rejected_count{0}, source_peak_count{0};
     unsigned bound_port = 0;
     CarrierProfile carrier_profile;
-    Fd receipt_fd;
+    ReceiptFile receipt_file;
     SourceWorkerDomain source_shared, source_private;
     std::array<OresNativeActorRef, watch_shard_count> watch_shards{};
     http_client::Pool client_pool;
@@ -592,10 +633,7 @@ public:
         const auto carriers = carrier_profile.control;
         if (!source_root_mode && carrier_profile.split())
             throw std::invalid_argument("split carrier profile requires a compiled source root");
-        if (!carrier_profile.receipt.empty()) {
-            receipt_fd.set(::open(carrier_profile.receipt.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600));
-            system_check(receipt_fd.get() >= 0, "open carrier topology receipt");
-        }
+        if (!carrier_profile.receipt.empty()) receipt_file.claim(carrier_profile.receipt);
         for (const auto& endpoint : connect_grants) (void)client_pool.grant(endpoint);
         if (receive_mode < 0 || receive_mode > 1) throw std::invalid_argument("invalid HTTP receive mode");
         if (heap_slots < 0 || heap_slots > 64) throw std::invalid_argument("invalid compiled actor heap layout");
@@ -2641,15 +2679,7 @@ public:
             out << "]}";
         }
         out << "},\"drained\":" << (drained ? "true" : "false") << "}\n";
-        const auto json = out.str();
-        std::size_t offset = 0;
-        while (offset != json.size()) {
-            const auto written = ::write(receipt_fd.get(), json.data() + offset, json.size() - offset);
-            if (written < 0 && errno == EINTR) continue;
-            system_check(written > 0, "write carrier topology receipt");
-            offset += static_cast<std::size_t>(written);
-        }
-        system_check(::close(receipt_fd.release()) == 0, "close carrier topology receipt");
+        receipt_file.publish(out.str());
         if (!drained) throw std::runtime_error("carrier topology retirement failed");
     }
     int run(const sigset_t& shutdown_signals) {
