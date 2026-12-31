@@ -40,6 +40,12 @@ AttoDeployStatusV1 atto_deploy_control_open_v1(const char* socket_path, AttoDepl
 AttoDeployStatusV1 atto_deploy_control_add_cohort_v1(
     AttoDeployControlV1* control, const char* name, const char* actor_type, AttoActorCohortV1* cohort);
 
+/* What "healthy" means for this cohort during an automatic canary, beyond
+ * messages that fail: see AttoCanaryPolicyV1.healthy. It must be quick and must
+ * not call the cohort. BUSY while a canary runs. */
+AttoDeployStatusV1 atto_deploy_control_set_health_v1(
+    AttoDeployControlV1* control, const char* name, AttoDeployHealthV1 healthy, void* context);
+
 /* --- surviving a restart (optional) ---------------------------------------
  *
  * With a store, each promoted image is copied into `directory` and recorded
@@ -77,7 +83,8 @@ AttoDeployStatusV1 atto_deploy_control_restore_v1(
 AttoDeployStatusV1 atto_deploy_control_started_v1(AttoDeployControlV1* control);
 
 /* Wait up to timeout_ms for one connection and answer its one request, then
- * unload images that nothing uses any more. 1: a connection was handled.
+ * unload images that nothing uses any more. Automatic canaries started through
+ * the socket advance only during this call, so keep calling it. 1: a connection was handled.
  * 0: none came. -1: the socket failed. */
 int atto_deploy_control_poll_v1(AttoDeployControlV1* control, int timeout_ms);
 
