@@ -3578,7 +3578,6 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             &array_field_keys, array_failure, array_failure_status, &owned_failure_handles,
             &record_classes, &record_schemas, record_new, record_get, record_check,
             &class_array_regions, &class_array_parameters, &owning_results};
-        region_moves.ordered_owner_status = ordered_owner_status;
         region_moves.array_clear = arrayClear;
         region_moves.array_reserve = arrayReserve;
         region_moves.status_results = &status_results;
