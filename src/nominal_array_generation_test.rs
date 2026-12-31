@@ -35,7 +35,7 @@ int main(void) {
 /// Builds arrays, replaces an array field, and reads through every handle.
 const GUEST: &str = "define class Pair as
   pub let Array<int> left;
-  pub val Array<int> right;
+  pub val mut Array<int> right;
 end
 pub fnc main(): int {
   val pair = new Pair(new Array<int>(), new Array<int>());
