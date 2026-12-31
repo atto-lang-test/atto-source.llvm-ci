@@ -13450,3 +13450,18 @@ if(BUILD_TESTING AND TARGET oreslang-llvmc)
             --clang "${ORE_CLANG}")
     set_tests_properties(native_orc_jit_compiled_source PROPERTIES TIMEOUT 120)
 endif()
+
+# Import path rules shared with the Java project resolver. Host-only: the native
+# module loader still accepts only ./ and ../ paths.
+if(BUILD_TESTING)
+    foreach(kind manifest-resolver import-path-policy)
+        string(REPLACE "-" "_" test_name "${kind}")
+        add_executable(oreslang-native-${kind}-test tests/native_${test_name}_test.cpp)
+        target_include_directories(oreslang-native-${kind}-test PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+        target_compile_options(oreslang-native-${kind}-test PRIVATE
+            $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+        add_test(NAME native_${test_name}_host_only COMMAND oreslang-native-${kind}-test)
+        set_tests_properties(native_${test_name}_host_only PROPERTIES TIMEOUT 20)
+    endforeach()
+endif()
