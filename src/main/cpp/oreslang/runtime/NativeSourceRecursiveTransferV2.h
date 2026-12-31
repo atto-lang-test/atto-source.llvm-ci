@@ -103,6 +103,9 @@ int32_t ores_source_cli_task_discard_result(int64_t future);
 int32_t ores_source_cli_task_scope_begin(int64_t* scope);
 int32_t ores_source_cli_task_scope_finish(int64_t scope, int64_t pc);
 int32_t ores_source_cli_task_scope_result(void);
+/* Heap frames of recursive suspending functions in the running root or task. */
+int32_t ores_source_cli_frame_push(int64_t bytes, int64_t *out);
+int32_t ores_source_cli_frame_pop(int64_t bytes, int64_t *out);
 /* 1 when the running task belongs to an actor, whose panics skip cleanup. */
 int32_t ores_source_cli_task_in_actor(OresSourceTaskContextV1 *task);
 int32_t ores_source_cli_task_result_v2(const OresSourceValueAccessV2* access, int64_t* out, OresSourceErrorV1* error);

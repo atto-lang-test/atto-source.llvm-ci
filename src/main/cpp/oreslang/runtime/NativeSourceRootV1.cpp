@@ -219,6 +219,13 @@ std::optional<Failure> guest_failure(int64_t error) {
         return std::nullopt;
     return Failure{static_cast<int>(ores_record_get(error, error_schema, 0)), std::move(*message)};
 }
+// Saved frames of recursive suspending functions. The buffer belongs to one
+// root or task and comes from its actor's heap when it has one.
+struct FrameStack {
+    char *data = nullptr;
+    size_t capacity = 0, used = 0;
+};
+constexpr size_t max_frame_stack = 64 * 1024 * 1024;
 struct LineResult {
     int kind = ORES_SOURCE_LINE_VALUE;
     size_t ordinal = 0;
@@ -513,6 +520,7 @@ struct OresSourceTaskContextV1 {
     OresDetachedStringRegion *strings = nullptr;
     OresRecordRegionRootHolder *records = nullptr;
     void *storage = nullptr;
+    FrameStack frames;
     uint64_t storage_size = 0, storage_alignment = 0, generation = 0;
     Pending pending;
     bool started = false, completed = false, scratch = false, cancelled = false, guest_prepared = false;
@@ -575,6 +583,7 @@ struct OresSourceRootContextV1 {
     bool retiring = false, exit_set = false, scratch = false;
     int exit_code = 0;
     std::optional<Failure> terminal_failure;
+    FrameStack frames;
     std::atomic<int> cancellation{0};
     std::mutex wake_mutex, finish_mutex;
     std::condition_variable finished;
@@ -2447,6 +2456,8 @@ void task_finish(OresSourceTaskContextV1 &task, bool success, int64_t result) {
     context.network.retire_owner(task.id);
     std::free(task.storage);
     task.storage = nullptr;
+    std::free(task.frames.data);
+    task.frames = {};
     task.captures.clear();
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
     if (recursive && healthy)
@@ -2758,6 +2769,8 @@ void retire(OresSourceRootContextV1 &context, bool success) {
     require(ores_record_region_root_drop(context.records));
     context.records = nullptr;
     const bool healthy = ores_string_region_end() == 0;
+    std::free(context.frames.data);
+    context.frames = {};
     std::free(context.storage);
     context.storage = nullptr;
     if (context.retained.execution_id)
@@ -3347,6 +3360,50 @@ extern "C" int32_t ores_source_cli_take_operation_failure(OresSourceErrorV1 *out
         return -1;
     failure.reset();
     return 1;
+}
+namespace {
+FrameStack *active_frames(MailActor **mail) {
+    if (active_task) {
+        *mail = active_task->home ? active_task->home->mail.get() : nullptr;
+        return &active_task->frames;
+    }
+    auto *root = current();
+    return root ? &root->frames : nullptr;
+}
+} // namespace
+extern "C" int32_t ores_source_cli_frame_push(int64_t bytes, int64_t *out) {
+    MailActor *mail = nullptr;
+    auto *frames = active_frames(&mail);
+    if (!frames || !out || bytes <= 0 || static_cast<size_t>(bytes) > max_frame_stack - frames->used)
+        return ORES_SOURCE_OP_DENIED;
+    const auto needed = frames->used + static_cast<size_t>(bytes);
+    if (needed > frames->capacity) {
+        const auto capacity = std::max<size_t>(needed, std::max<size_t>(frames->capacity * 2, 1024));
+        auto *data = static_cast<char *>(mail ? mail->heap->allocate(capacity) : std::malloc(capacity));
+        if (!data)
+            return ORES_SOURCE_OP_DENIED;
+        if (frames->used)
+            std::memcpy(data, frames->data, frames->used);
+        if (frames->data && mail)
+            mail->heap->release(frames->data);
+        else
+            std::free(frames->data);
+        frames->data = data;
+        frames->capacity = capacity;
+    }
+    *out = reinterpret_cast<int64_t>(frames->data + frames->used);
+    frames->used = needed;
+    return ORES_SOURCE_OP_OK;
+}
+// The popped bytes stay readable until the next push.
+extern "C" int32_t ores_source_cli_frame_pop(int64_t bytes, int64_t *out) {
+    MailActor *mail = nullptr;
+    auto *frames = active_frames(&mail);
+    if (!frames || !out || bytes <= 0 || static_cast<size_t>(bytes) > frames->used)
+        return ORES_SOURCE_OP_DENIED;
+    frames->used -= static_cast<size_t>(bytes);
+    *out = reinterpret_cast<int64_t>(frames->data + frames->used);
+    return ORES_SOURCE_OP_OK;
 }
 extern "C" int32_t ores_source_cli_args_count(int64_t *out) {
     const auto caller = io_caller();

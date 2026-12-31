@@ -241,6 +241,9 @@ void mail_drop_frame(OresSourceRootContextV1 &context, OresSourceTaskContextV1 &
     if (task.storage)
         task.home->mail->heap->release(task.storage);
     task.storage = nullptr;
+    if (task.frames.data)
+        task.home->mail->heap->release(task.frames.data);
+    task.frames = {};
 }
 void mail_forget_frame(MailActor &mail, int64_t id) {
     const auto found = mail.frames.find(id);
