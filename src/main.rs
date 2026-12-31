@@ -291,10 +291,11 @@ impl<'a> FunctionEmitter<'a> {
                     // with unordered not-equal matching the existing Wasm scalar semantics.
                     let operation = match op {
                         BinOp::Add => "fadd", BinOp::Sub => "fsub", BinOp::Mul => "fmul",
+                        BinOp::Div => "fdiv",
                         BinOp::Eq => "fcmp oeq", BinOp::Ne => "fcmp une",
                         BinOp::Lt => "fcmp olt", BinOp::Le => "fcmp ole",
                         BinOp::Gt => "fcmp ogt", BinOp::Ge => "fcmp oge",
-                        _ => return Err("E_UNSUPPORTED_NATIVE_FLOAT_OP: only add/sub/mul and comparisons".into()),
+                        _ => return Err("E_UNSUPPORTED_NATIVE_FLOAT_OP: only add/sub/mul/div and comparisons".into()),
                     };
                     let tmp = self.id("v");
                     self.instr(format!("%{tmp} = {operation} double {a}, {b}"));
@@ -312,7 +313,8 @@ impl<'a> FunctionEmitter<'a> {
                         };
                         Ok(self.checked_math(op_name, &a, &b))
                     }
-                    BinOp::Div => {
+                    BinOp::Div => Err("E_UNSUPPORTED_NATIVE_DIV: '/' is a float operation".into()),
+                    BinOp::DivTrunc => {
                         if ty != "i64" {
                             return Err("E_UNSUPPORTED_NATIVE_DIV: expected int".into());
                         }
@@ -2098,7 +2100,7 @@ pub fnc main(): int {
         let first = ir.find("call i64 @atto_ro_add(i64 98, i64 1)").unwrap();
         assert!(first < ir.find("call i64 @atto_ro_mul(i64 4, i64 10)").unwrap());
         assert!(ir.contains("call i64 @atto_ro_mul(i64 3, i64 2)"));
-        for invalid in ["x", "self.value", "get(self)", "true", "3 / 2"] {
+        for invalid in ["x", "self.value", "get(self)", "true", "3 / 2", "Integer.div_trunc(3, 2)"] {
             assert!(compile_ir(&source.replace("98 + 1", invalid)).is_err(), "{invalid}");
         }
         assert!(compile_ir(&source.replace("let int value", "val int value")).is_err());
@@ -2298,6 +2300,7 @@ pub fnc main(): int { let r=Rectangle::new(6,7); return r.area; }";
             SOURCE.replace("return p.value;", "p.value = 42; return p.value;"),
             SOURCE.replace("return forward(p) + get(p);", "return forward(new Parcel());"),
             SOURCE.replace("int padding = 99", "int padding = 198 / 2"),
+            SOURCE.replace("int padding = 99", "int padding = Integer.div_trunc(198, 2)"),
         ] {
             assert!(compile_ir(&s).is_err(), "{s}");
         }
@@ -2347,8 +2350,21 @@ mod hosted_fp64_tests {
         assert!(compile_ir_with_profile(source, LibraryProfile::FreestandingCore).is_err());
     }
     #[test]
-    fn unsupported_float_division_and_immutable_write_remain_rejected() {
-        assert!(compile_ir("pub fnc main(): int { val float a = 1.0 / 2.0; return 42; }").is_err());
+    fn slash_is_ieee_division_and_never_an_int() {
+        let ir = compile_ir("fnc q(int a, int b): float { return a / b; } pub fnc main(): int { if q(1, 0) > 1.0 then return 42; fi return 1; }")
+            .expect("int / int is a float");
+        assert_eq!(ir.matches("sitofp i64").count(), 2, "{ir}");
+        assert!(ir.contains("fdiv double"), "{ir}");
+        assert!(!ir.contains("sdiv"), "{ir}");
+        assert!(compile_ir("pub fnc main(): int { val int n = 4 / 2; return n; }").is_err());
+        // Two ints reach a float without any float in the source.
+        assert!(compile_ir_with_profile("pub fnc main(): int { if 1 / 2 < 1 / 1 then return 42; fi return 1; }",
+            LibraryProfile::FreestandingCore).is_err());
+        let ir = compile_ir("pub fnc main(): int { return Integer.div_trunc(85, 2); }").expect("whole-number division");
+        assert!(ir.contains("sdiv i64 85, 2") && !ir.contains("fdiv"), "{ir}");
+    }
+    #[test]
+    fn immutable_float_write_remains_rejected() {
         assert!(compile_ir("pub fnc main(): int { val float a = 1.0; set a <- 2.0; return 42; }").is_err());
     }
 }
