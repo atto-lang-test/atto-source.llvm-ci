@@ -93,22 +93,30 @@ Outside the profile, and so not exported:
 
 ## Evidence (2026-12-31)
 
-The corpus was the `.atto` files in this repository plus the
-`atto-platform-conformance` borrow fixtures, 1303 files. The master checker was
-atto-borrow-checker.rs d7520e1, using the hybrid engine.
+Master checker: atto-borrow-checker.rs d7520e1, hybrid engine.
 
-| Result | Before loops and scopes | Now |
+**Ownership fixtures** (`tests/fixtures/borrow-report-l3`): 15 programs, 7
+accepted and 8 rejected. They cover moves, shared and exclusive loans, loops and
+branches. The LLVM checker and the master agree on all 15 verdicts and on the
+error family.
+
+**Whole corpus**: the `.atto` files in this repository plus the
+`atto-platform-conformance` borrow fixtures.
+
+| Result | #2674 on this main | Now |
 | --- | --- | --- |
-| AGREE | 1177 | 1396 |
-| ADAPTER_DEFECT | 0 | 0 |
-| BACKEND_PERMISSIVE | 0 | 0 |
-| CODE_MISMATCH | 0 | 0 |
+| AGREE | 1177 | 1416 |
+| ADAPTER_DEFECT, BACKEND_PERMISSIVE, CODE_MISMATCH | 0 | 0 |
 | BACKEND_STRICTER | 1 | 2 |
 | OUT_OF_SCOPE | 0 | 1 |
-| NOT_EXPORTED | 344 | 123 |
-| NON_OWNERSHIP_REJECT | 869 | 869 |
+| NOT_EXPORTED | 344 | 128 |
 
-All 1396 memory plans are `STATIC`.
+**Do not read the AGREE count as ownership coverage.** Of 1419 exported
+functions, 1290 only use scalars. 126 have a loan, 32 have a class owner, none
+has a move, and only 2 of the agreements are rejections. 152 of the 166
+conformance borrow fixtures are refused by this frontend before ownership
+analysis. The whole corpus shows that the exporter lowers real code without
+defects. The ownership fixtures are what test the rules.
 
 - **BACKEND_STRICTER:** `tests/fixtures/audit-immutable-owner.atto` and
   `tests/mtd-receiver-v1/negative-immutable-owner-call.atto`. Both take a
@@ -116,9 +124,8 @@ All 1396 memory plans are `STATIC`.
   bit, so the master cannot see this rule.
 - **OUT_OF_SCOPE:** `philox_word_at` has more locals than the master's owner
   budget.
-- **NON_OWNERSHIP_REJECT:** mostly parse and type rejects of sources written for
-  other backends.
 
-The first version of this exporter did not read the operand of a stdio write.
-A use after move inside a write was therefore invisible to the master checker.
+The first version of this exporter (#2674) did not read the operand of a stdio
+write, so a use after move inside a write was invisible to the master checker.
 Thirteen exported functions gained the missing reads, and all still agree.
+`reject-write-after-move.atto` pins the fix.

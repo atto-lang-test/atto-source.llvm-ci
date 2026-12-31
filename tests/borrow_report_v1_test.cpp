@@ -5,6 +5,8 @@
 #include "oreslang/types/BorrowReportV1.hpp"
 
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -162,6 +164,25 @@ int main() {
     expect(!has(result, "\"function\":\"make\"") ||
                (has(unexported, "\"mirUnavailable\":") && !has(unexported, "\"mir\":{")),
            "class results fail closed", result);
+
+    // Ownership corpus: ok-* must be accepted and reject-* rejected with an
+    // ownership code, and every main must carry MIR for the master checker.
+    std::size_t accepted = 0, refused = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(ATTO_BORROW_REPORT_FIXTURES)) {
+        if (entry.path().extension() != ".atto") continue;
+        std::ifstream in(entry.path(), std::ios::binary);
+        std::ostringstream text;
+        text << in.rdbuf();
+        const std::string name = entry.path().filename().string();
+        const std::string r = record(report(text.str(), name, kSha), "main");
+        const bool reject = name.rfind("reject-", 0) == 0;
+        ++(reject ? refused : accepted);
+        expect(has(r, "\"mir\":{") &&
+                   (reject ? has(r, "\"code\":\"E_MOVED\"") || has(r, "\"code\":\"E_BORROW\"")
+                           : has(r, "\"verdict\":\"accept\"")),
+               "ownership fixture " + name, r);
+    }
+    expect(accepted >= 7 && refused >= 8, "ownership fixtures are present", "");
 
     expect(code_of("E_IMMUTABLE_REBIND: cannot reassign") == "E_IMMUTABLE_REBIND", "explicit code prefix", "");
     expect(code_of("ownership violation: use-after-move class field") == "E_MOVED", "move family", "");
