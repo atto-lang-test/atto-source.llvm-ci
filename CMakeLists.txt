@@ -7641,7 +7641,8 @@ if(BUILD_TESTING)
         else()
             add_test(NAME native_class_string_parity_${mode} COMMAND "${CMAKE_COMMAND}" -E false)
         endif()
-        set_tests_properties(native_class_string_parity_${mode} PROPERTIES TIMEOUT 180)
+        # Each suite independently compiles and executes hundreds of native guests.
+        set_tests_properties(native_class_string_parity_${mode} PROPERTIES TIMEOUT 180 RUN_SERIAL TRUE)
     endforeach()
     # Unary + now lowers as an int-only identity under the existing typed
     # scalar checker. Verify guest compilation, real AOT execution, and
