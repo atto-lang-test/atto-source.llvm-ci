@@ -4700,7 +4700,9 @@ private:
             advance();
             require(".");
             const std::string mode = identifier();
-            const unsigned effect = mode == "read" ? kStateRead : mode == "write" ? kStateWrite : 0;
+            unsigned effect = 0;
+            if (mode == "read") effect = kStateRead;
+            else if (mode == "write") effect = kStateWrite;
             if (!effect) fail("unknown function effect 'state." + mode + "'");
             if (declared & effect) fail("duplicate function effect 'state." + mode + "'");
             declared |= effect;
