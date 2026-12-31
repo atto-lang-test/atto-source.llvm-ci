@@ -13233,3 +13233,34 @@ if(BUILD_TESTING)
         experimental_ebpf_elf_parser_mutation
         experimental_ebpf_xdp_source_object PROPERTIES TIMEOUT 90)
 endif()
+
+if(BUILD_TESTING AND TARGET oreslang-llvmc)
+    # Canonical callback source parity fixture. Until native async/Future
+    # lowering exists, require one precise fail-closed diagnostic plus a
+    # successful scalar compiler control. Rejection is not PASS parity.
+    add_test(NAME native_execution_context_callback_source_expected_reject
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_execution_context_callback_source_gate.py"
+            --compiler "$<TARGET_FILE:oreslang-llvmc>"
+            --fixture "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/execution-context-callbacks/v1/callback_sync_resolve.ores")
+    set_tests_properties(native_execution_context_callback_source_expected_reject
+        PROPERTIES TIMEOUT 45)
+    # Host callback provenance pins logical ancestry across foreign completion
+    # carriers without creating a guest execution/allocation capability.
+    add_executable(oreslang-native-callback-context-test
+        tests/native_callback_context_test.c
+        src/main/cpp/oreslang/runtime/NativeExecutionContextStore.c
+        src/main/cpp/oreslang/runtime/NativeContinuationStore.c
+        src/main/cpp/oreslang/runtime/NativeCallbackContext.c
+        src/main/cpp/oreslang/runtime/NativeLogicalTrace.c)
+    target_include_directories(oreslang-native-callback-context-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_link_libraries(oreslang-native-callback-context-test PRIVATE
+        Threads::Threads)
+    target_compile_options(oreslang-native-callback-context-test PRIVATE
+        -Wall -Wextra -Wpedantic -Werror)
+    add_test(NAME native_callback_context_provenance
+        COMMAND oreslang-native-callback-context-test)
+    set_tests_properties(native_callback_context_provenance
+        PROPERTIES TIMEOUT 30)
+endif()
