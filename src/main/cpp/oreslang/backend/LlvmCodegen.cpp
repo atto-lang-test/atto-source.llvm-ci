@@ -4795,7 +4795,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                     break;
                 }
                 cover(action.coverage_site);
-                if (action.kind == Statement::Kind::ForEach || action.kind == Statement::Kind::ForIndex || action.kind == Statement::Kind::Conditional || action.kind == Statement::Kind::Return || action.kind == Statement::Kind::UsingTelemetrySpan || action.kind == Statement::Kind::Loop || action.kind == Statement::Kind::Break || action.kind == Statement::Kind::Continue) {
+                if (action.kind == Statement::Kind::ForEach || action.kind == Statement::Kind::ForIndex || action.kind == Statement::Kind::Conditional || action.kind == Statement::Kind::Return || action.kind == Statement::Kind::UsingTelemetrySpan || action.kind == Statement::Kind::Loop || action.kind == Statement::Kind::Break || action.kind == Statement::Kind::Continue || action.kind == Statement::Kind::Throw) {
                     lower_control(action); continue;
                 }
                 if (action.kind != Statement::Kind::ScopedLocal) {
@@ -4815,6 +4815,10 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             }
         };
         lower_control = [&](const Statement& stmt) {
+            if (stmt.kind == Statement::Kind::Throw) {
+                pending_cleanup_v1::fail_throw(builder, stmt.throw_message);
+                return;
+            }
             if (stmt.kind == Statement::Kind::Break ||
                     stmt.kind == Statement::Kind::Continue) {
                 if (loop_targets.empty())
@@ -4999,11 +5003,14 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             }
             if (stmt.kind == Statement::Kind::ForEach || stmt.kind == Statement::Kind::ForIndex ||
                     stmt.kind == Statement::Kind::Conditional || stmt.kind == Statement::Kind::UsingTelemetrySpan ||
-                    stmt.kind == Statement::Kind::Loop) {
+                    stmt.kind == Statement::Kind::Loop || stmt.kind == Statement::Kind::Throw) {
                 lower_control(stmt); continue;
             }
             lower_effect(stmt);
         }
+        // Every path threw. The exit code below still needs a block to go in.
+        if (!structured_returns && native_block_has_terminator(builder.GetInsertBlock()))
+            builder.SetInsertPoint(llvm::BasicBlock::Create(context, "after.throw", function));
 
         if (fn.bounded_actor_churn) {
             // First dynamic actor-CFG slice. Scope the opaque actor ref to
@@ -5359,7 +5366,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 ? awaited_result
                 : (fn.result
                     ? lower_return(*fn.result)
-                    : nullptr);
+                    : (fn.returns_void ? nullptr : llvm::ConstantInt::get(i64, 0))); // unreachable: every path threw
             emit_lexical_cleanup();
             // A synchronous same-signature forwarding call can reuse the incoming
             // borrow argument register. Do not mark a call that can touch a new
@@ -5463,7 +5470,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                     ? awaited_result
                     : (fn.result
                         ? lower_return(*fn.result)
-                        : nullptr);
+                        : (fn.returns_void ? nullptr : llvm::ConstantInt::get(i64, 0))); // unreachable: every path threw
                 branch_to_cleanup(result);
             } else {
                 for (const auto& guard : fn.early_returns)
@@ -6909,6 +6916,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             pending_cleanup_v1::isolate_turn(*handler);
         }
     }
+    pending_cleanup_v1::report(module, !wasm32_target && !cortex_m_target);
     // A zero mask starts no writer, so such programs gain no runtime import.
     if (native_main && console_mask) drain_console_before_traps(module);
     std::string diagnostics;
