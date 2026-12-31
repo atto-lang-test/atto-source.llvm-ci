@@ -784,6 +784,28 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+    # Trusted owner-lane policy retention, not compiled guest middleware.
+    add_executable(oreslang-native-supervisor-policy-slot-test
+        tests/native_supervisor_policy_slot_test.cpp)
+    target_include_directories(oreslang-native-supervisor-policy-slot-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/oreslang/runtime")
+    target_compile_options(oreslang-native-supervisor-policy-slot-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+    add_test(NAME native_supervisor_policy_slot_host_only
+        COMMAND oreslang-native-supervisor-policy-slot-test)
+    set_tests_properties(native_supervisor_policy_slot_host_only PROPERTIES TIMEOUT 60)
+
+    # CPU-only MoE planning parity proof. NOT an Oreslang guest or GPU kernel.
+    add_executable(oreslang-native-neural-moe-plan-test
+        tests/neural_moe_routing_plan_test.cpp)
+    target_include_directories(oreslang-native-neural-moe-plan-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(oreslang-native-neural-moe-plan-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror>)
+    add_test(NAME native_neural_moe_host_plan_parity
+        COMMAND oreslang-native-neural-moe-plan-test)
+    set_tests_properties(native_neural_moe_host_plan_parity PROPERTIES TIMEOUT 20)
+
     # This checks a real source parser/typed nullary-enum lowering contract.
     # It is host-only: generated LLVM IR/native guest tests are separate.
     add_executable(oreslang-native-nominal-enum-v1-source-test
@@ -5345,6 +5367,26 @@ if(BUILD_TESTING)
     oreslang_contract_test(native_owned_local_shared_borrow owned-local-shared-borrow.ores --ir "llvm.lifetime.end")
     oreslang_contract_test(native_owned_local_mutable_borrow owned-local-mutable-borrow.ores --ir "llvm.lifetime.end")
     oreslang_contract_test(reject_actor unsupported-actor.ores --diagnostic "actor requires at least one scalar field")
+    # New unary/stream/network actor declarations may not be silently lowered
+    # to the old fixed-int on_message native actor subset.
+    oreslang_contract_test(native_actor_middleware_next_val_fails_closed source-actor-middleware-next-val-unsupported.ores
+        --diagnostic "native @ActorMiddleware requires typed actor-turn middleware")
+    oreslang_contract_test(native_actor_middleware_fails_closed source-actor-middleware-unsupported.ores
+        --diagnostic "native @ActorMiddleware requires typed actor-turn middleware")
+    oreslang_contract_test(native_supervisor_middleware_fails_closed source-supervisor-middleware-unsupported.ores
+        --diagnostic "native @SupervisorMiddleware requires trusted supervisor")
+    oreslang_contract_test(native_unary_role_fails_closed source-unary-role-unsupported.ores
+        --diagnostic "requires typed unary/stream source dispatch")
+    oreslang_contract_test(native_stream_role_fails_closed source-stream-role-unsupported.ores
+        --diagnostic "requires typed unary/stream source dispatch")
+    oreslang_contract_test(native_http_actor_fails_closed source-http-actor-unsupported.ores
+        --diagnostic "HTTP_ACTOR_BACKEND_UNSUPPORTED")
+    oreslang_contract_test(native_tcp_actor_fails_closed source-tcp-actor-unsupported.ores
+        --diagnostic "requires typed unary/stream source dispatch")
+    oreslang_contract_test(native_websocket_actor_fails_closed source-websocket-actor-unsupported.ores
+        --diagnostic "requires typed unary/stream source dispatch")
+    oreslang_contract_test(native_unary_http_actor_fails_closed source-unary-http-actor-unsupported.ores
+        --diagnostic "requires typed unary/stream source dispatch")
     # Hierarchy and protocol contracts are Java-only at present; the native
     # scalar actor subset must reject before emitting IR or a guest artifact.
     foreach(hierarchy_case IN ITEMS inheritance interface trait)
