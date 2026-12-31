@@ -783,6 +783,11 @@ int ores_native_actor_scheduler_signal_control(OresNativeActorScheduler* schedul
  * Returns 0 when not ready; after success the pointer is invalid.
  */
 int ores_native_actor_scheduler_try_destroy(OresNativeActorScheduler* scheduler);
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
+/* Every later turn of this scheduler is chosen by AttoScheduleControlV1. It
+ * must have one carrier. */
+void ores_native_actor_scheduler_control_schedule(OresNativeActorScheduler* scheduler);
+#endif
 /* Actor-ready selection, distinct from POSIX carrier scheduling. AUTO uses
  * bounded locality and ROUND_ROBIN takes the oldest ready lane per class.
  * WORK_STEALING gives a lane a stable home within this scheduler and lets

@@ -16,6 +16,10 @@
 #include "oreslang/runtime/NativeExecutionContext.h"
 #include "oreslang/runtime/NativePhysicalTurnGate.h"
 #include "oreslang/runtime/OresStdSyncAdmission.h"
+#include "oreslang/runtime/AttoScheduleControlV1.h"
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
+#include <stdio.h>
+#endif
 /* Private static copy of the timer wheel: no extra translation unit. */
 #define ORES_TW_NO_PROTOTYPES
 #define ORES_TW_API static inline
@@ -282,6 +286,9 @@ struct OresNativeActorScheduler {
     uint64_t resource_loans; /* external resources across all actor lanes */
     uint64_t accepted, rejected, completed, abandoned_data, control_completed, wakes_completed;
     int retired;
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
+    int schedule_controlled;
+#endif
     int priority_inheritance_enabled;
 #ifdef ORES_NATIVE_COVERAGE_LIFECYCLE_V1
     OresCoverageLifecycleV1 coverage;
@@ -715,6 +722,106 @@ static int find_ready(OresNativeActorScheduler* s, size_t* actor, int* kind,
     }
     return 0;
 }
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
+/* The highest class in which this lane has work, in the order of find_ready. */
+static int controlled_class(const OresNativeActorScheduler* s, size_t i) {
+    const unsigned char* ready = s->actors[i].rq_in;
+    if (ready[TURN_WAKE]) return TURN_WAKE;
+    if (ready[TURN_TASK]) return TURN_TASK;
+    if (ready[TURN_COOPERATE] && (s->prefer_cooperate || !ready[TURN_DATA])) return TURN_COOPERATE;
+    return ready[TURN_DATA] ? TURN_DATA : TURN_CLASSES;
+}
+/* Lets time pass until at least one timer is due and has published its wake. */
+static void controlled_time_locked(OresNativeActorScheduler* s) {
+    size_t published = 0;
+    while (!published && s->timer_wheel->size) {
+        const uint64_t now = timer_now_locked(s);
+        const uint64_t next = ores_timer_wheel_next_deadline_ns(s->timer_wheel);
+        /* A bucket boundary can come before the deadline it stands for. */
+        atto_schedule_clock_advance(next > now ? next - now : 1000000);
+        s->timer_next = 0;
+        published = poll_timers_locked(s);
+    }
+}
+/* One carrier runs everything, so any lane with work could be the next one to
+ * reach a carrier in a real run, and a timer could fire before any of them.
+ * CONTROL and CLEANUP turns run no guest code and keep their priority. */
+static int controlled_ready_locked(OresNativeActorScheduler* s, size_t* actor, int* kind,
+        size_t recent_actor, unsigned consecutive, CarrierSlot* slot) {
+    static const char names[TURN_CLASSES] = { 'm', 't', 'w', 'c', 'x', 'y' };
+    enum { MAX_LANES = 1024 };
+    int64_t lanes[MAX_LANES + 2];
+    for (;;) {
+        const int found = find_ready(s, actor, kind, recent_actor, consecutive, slot);
+        if (found && (*kind == TURN_CONTROL || *kind == TURN_CLEANUP)) return 1;
+        size_t count = 0, preferred = 0;
+        for (size_t i = 0; i < s->actor_count; ++i) {
+            if (controlled_class(s, i) == TURN_CLASSES) continue;
+            if (count == MAX_LANES) abort();
+            if (found && i == *actor) preferred = count;
+            lanes[count++] = (int64_t)i;
+        }
+        /* The tasks of main share its lane. One that has not started yet can go
+         * before one that is ready to continue. */
+        if (s->actors[0].rq_in[TURN_WAKE] && s->actors[0].rq_in[TURN_TASK]) lanes[count++] = ATTO_SCHEDULE_TASK;
+        const int timers = s->timer_wheel && s->timer_wheel->size;
+        if (!count && (!timers || s->io_armed)) return 0;
+        if (timers) lanes[count++] = ATTO_SCHEDULE_TIME;
+        const size_t chosen = atto_schedule_pick(lanes, count, preferred);
+        char text[64 + (MAX_LANES + 2) * 8];
+        int used = 0;
+        for (size_t i = 0; i < count; ++i)
+            used += snprintf(text + used, sizeof text - (size_t)used, " %lld", (long long)lanes[i]);
+        const int time = lanes[chosen] == ATTO_SCHEDULE_TIME;
+        if (lanes[chosen] == ATTO_SCHEDULE_TASK) {
+            *actor = 0;
+            *kind = TURN_TASK;
+        } else if (!time) {
+            *actor = (size_t)lanes[chosen];
+            *kind = controlled_class(s, *actor);
+        }
+        atto_schedule_record("D %lld %c%s", (long long)lanes[chosen], time ? 'T' : names[*kind], text);
+        if (!time) return 1;
+        controlled_time_locked(s);
+    }
+}
+/* Nothing can run. Other threads may still hand over work, and a descriptor
+ * may become ready; otherwise only a deadlock is left. */
+static void controlled_wait_locked(OresNativeActorScheduler* s) {
+    if (s->io_armed) {
+        const int timers = s->timer_wheel && s->timer_wheel->size;
+        s->timer_keeper_waiting = 1;
+        io_keeper_park_locked(s, timers ? 20000000 : UINT64_MAX);
+        s->timer_keeper_waiting = 0;
+        if (timers && !s->runnable_lanes) {
+            const int64_t time = ATTO_SCHEDULE_TIME;
+            (void)atto_schedule_pick(&time, 1, 0);
+            atto_schedule_record("D -1 T -1");
+            controlled_time_locked(s);
+        }
+        return;
+    }
+    const uint64_t epoch = atomic_load_explicit(&s->work_epoch, memory_order_relaxed);
+    struct timespec until;
+    if (clock_gettime(CLOCK_REALTIME, &until) != 0) abort();
+    until.tv_sec += 1;
+    ++s->idle_waiters;
+    const int rc = pthread_cond_timedwait(&s->ready, &s->lock, &until);
+    --s->idle_waiters;
+    if (rc != 0 && rc != ETIMEDOUT) abort();
+    if (rc == ETIMEDOUT && !s->retired
+            && epoch == atomic_load_explicit(&s->work_epoch, memory_order_relaxed)) {
+        unlock(s);
+        atto_schedule_idle();
+        lock(s);
+    }
+}
+void ores_native_actor_scheduler_control_schedule(OresNativeActorScheduler* s) {
+    lock(s);
+    s->schedule_controlled = 1;
+    unlock(s);
+}
+#endif
 static inline void cpu_relax(void) {
 #if defined(__x86_64__) || defined(__i386__)
     __builtin_ia32_pause();
@@ -725,6 +832,9 @@ static inline void cpu_relax(void) {
 #endif
 }
 static uint64_t monotonic_ns(void) {
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
+    if (atto_schedule_active()) return atto_schedule_clock_ns();
+#endif
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) abort();
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
@@ -886,6 +996,17 @@ static void run_carrier(CarrierSlot* slot,
                 (void)poll_io_nonblocking_locked(s,
                     s->observe_carriers ? &slot->observation.io_polls : NULL);
             }
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
+            if (s->schedule_controlled) {
+                if (controlled_ready_locked(s, &i, &kind, recent_actor, consecutive, slot)) break;
+                if (s->retired && !s->outstanding) {
+                    unlock(s);
+                    return;
+                }
+                controlled_wait_locked(s);
+                continue;
+            }
+#endif
             int found = find_ready(s, &i, &kind, recent_actor, consecutive, slot);
             if (found && (!s->physical_turn_gate
                     || ores_native_turn_gate_try_acquire(s->physical_turn_gate))) {
@@ -3192,6 +3313,10 @@ static size_t io_deliver_locked(OresNativeActorScheduler* s, const IoEvent* ev, 
 
 static size_t poll_io_nonblocking_locked(OresNativeActorScheduler* s, uint64_t* polls) {
     const uint64_t now = timer_now_locked(s);
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
+    /* Virtual time stands still inside a turn. */
+    if (!s->schedule_controlled)
+#endif
     if (now - s->io_last_poll < IO_POLL_INTERVAL_NS) return 0;
     s->io_last_poll = now;
     if (polls) ++*polls;

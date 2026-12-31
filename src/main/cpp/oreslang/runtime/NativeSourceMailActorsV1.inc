@@ -107,6 +107,14 @@ struct MailSlot {
     char *text = nullptr;
     size_t bytes = 0;
 };
+// Text state appears in a schedule trace as a digest.
+inline int64_t mail_digest(const MailSlot &slot) {
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
+    if (slot.text)
+        return static_cast<int64_t>(atto_schedule_digest(slot.text, slot.bytes));
+#endif
+    return slot.value;
+}
 enum class MailRole { start, receive, tear_down };
 struct MailFrame {
     MailLease image; // first, so that it is released last
@@ -226,6 +234,7 @@ void mail_publish(OresSourceRootContextV1 &context, LocalActor &sender) {
             continue;
         }
         --target->mail->reserved;
+        ATTO_SCHEDULE_RECORD("P %lld %llu", (long long)target->id, (unsigned long long)message.sequence);
         target->mail->inbox.push_back(std::move(message));
         mail_kick_locked(context, *target);
     }
@@ -235,6 +244,7 @@ void mail_discard(OresSourceRootContextV1 &context, LocalActor &sender) {
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
     for (auto &[target, message] : sender.outbox) {
         wipe(message.payload);
+        ATTO_SCHEDULE_RECORD("X %lld %llu", (long long)target->id, (unsigned long long)message.sequence);
         if (target->mail->ended)
             continue;
         --target->mail->reserved;
@@ -356,6 +366,9 @@ void mail_end(OresSourceRootContextV1 &context, LocalActor &actor, bool failed) 
     auto &mail = *actor.mail;
     (void)mail_abandon_all(context, mail);
     mail_discard(context, actor);
+    for (size_t i = 0; i < mail.committed.size(); ++i)
+        ATTO_SCHEDULE_RECORD("Z %lld %zu %lld", (long long)actor.id, i, (long long)mail_digest(mail.committed[i]));
+    ATTO_SCHEDULE_RECORD("L 1 %lld", (long long)actor.id);
     mail.live.clear();
     mail.committed.clear();
     mail.stored.reset();
@@ -397,6 +410,7 @@ void mail_started(OresSourceRootContextV1 &context, LocalActor &actor) {
     mail.started = true;
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
     actor.init_completed = actor.initialized = true;
+    ATTO_SCHEDULE_RECORD("L 0 %lld", (long long)actor.id);
     mail_notify_locked(context, mail);
     mail.start_counted = false;
     mail_settle_locked(context, 1);
@@ -481,11 +495,14 @@ void mail_run(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, b
             status = ORES_SOURCE_ROOT_FAILED;
         }
         parked = status == ORES_SOURCE_ROOT_SUSPENDED && task.pending.kind != PendingKind::none && !task.pending.completed;
-        if (parked)
+        if (parked) {
+            ATTO_SCHEDULE_RECORD("K %lld %d %lld", (long long)id, static_cast<int>(task.pending.kind),
+                                 (long long)task.pending.future);
             task_detach(task);
-        else {
+        } else {
             if (task.pending.kind != PendingKind::none)
                 status = ORES_SOURCE_ROOT_FAILED;
+            ATTO_SCHEDULE_RECORD("E %lld %d", (long long)id, status == ORES_SOURCE_ROOT_COMPLETED);
             mail_drop_frame(context, task);
         }
     }
@@ -542,6 +559,8 @@ void mail_begin(OresSourceRootContextV1 &context, LocalActor &actor, MailRole ro
         ++mail.receives;
     else
         mail.exclusive = id;
+    ATTO_SCHEDULE_RECORD("B %lld %lld %d %llu %llu", (long long)id, (long long)actor.id, static_cast<int>(role),
+                         (unsigned long long)message.sequence, (unsigned long long)message.ordinal);
     mail_run(context, actor, id, false, &message);
     wipe(message.payload);
 }
@@ -706,6 +725,16 @@ bool load_mail_descriptors(OresSourceRootContextV1 &context) {
 #endif
     if (!mail_admit_table(context, *program, oreslang_source_mail_actor_table_v1, oreslang_source_mail_actor_count_v1))
         return false;
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
+    for (size_t i = 0; atto_schedule_active() && i < program->types.size(); ++i) {
+        const auto &descriptor = *program->descriptors[i];
+        const auto &contract = atto_source_mail_contract_table_v1[i];
+        const auto text = [](const char *data, uint64_t bytes) { return std::string(data, bytes); };
+        atto_schedule_record("N %zu %s", program->types[i], text(descriptor.name_utf8, descriptor.name_bytes).c_str());
+        atto_schedule_record("n %zu state %s", program->types[i], text(contract.state, contract.state_bytes).c_str());
+        atto_schedule_record("n %zu messages %s", program->types[i], text(contract.messages, contract.message_bytes).c_str());
+    }
+#endif
     context.mail_program = program.get();
     context.mail_images.push_back(std::move(program));
     context.mail_slots.assign(max_actor_slots + 1, nullptr);
