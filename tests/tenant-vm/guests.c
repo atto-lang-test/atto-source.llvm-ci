@@ -252,6 +252,14 @@ static int64_t concurrent(const OresVmHostApi* h, void* inst, uint8_t* cage, uin
     }
 }
 
+/* Where the host API lives. Compiled modules keep this address, so it must outlive every host. */
+static int64_t host_table(const OresVmHostApi* h, void* inst, uint8_t* cage, uint64_t self, uint32_t state,
+                          uint32_t in, uint32_t in_len, uint32_t out, uint32_t cap) {
+    (void)inst; (void)self; (void)state; (void)in; (void)in_len; (void)cap;
+    WRITE_I64(cage, out, (int64_t)(uintptr_t)h);
+    return 8;
+}
+
 static const OresVmGuestKind kinds[] = {
     [KIND_COUNTER] = {counter, 16, 0, 64, 0, 0, 0},
     [KIND_MEMORY] = {memory, 64, 4096, 256, 0, 0, 0},
@@ -268,5 +276,6 @@ static const OresVmGuestKind kinds[] = {
     [KIND_RESTARTABLE] = {restartable, 16, 8192, 64, 16, 8, ORES_VM_KIND_RESTARTABLE},
     [KIND_RESTART_UNFLAGGED] = {restartable, 16, 8192, 64, 16, 8, 0},
     [KIND_CONCURRENT] = {concurrent, 16, 8192, 72, 0, 0, ORES_VM_KIND_RESTARTABLE | ORES_VM_KIND_CONCURRENT},
+    [KIND_HOST_TABLE] = {host_table, 16, 0, 64, 0, 0, 0},
 };
 const OresVmGuestModule ores_vm_test_module = {ORES_VM_GUEST_ABI_VERSION, sizeof kinds / sizeof kinds[0], kinds};
