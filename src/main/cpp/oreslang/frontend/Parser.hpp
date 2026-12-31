@@ -23,6 +23,9 @@ std::string emit_direct_pair_module(std::string_view source);
 // both into i64 slots/results; bool values are always normalized to 0 or 1.
 enum class ScalarType { I64, Bool, String };
 
+// No coverage counter: the value of every site field outside a coverage build.
+inline constexpr std::uint32_t kNoCoverageSite = UINT32_MAX;
+
 // Sum payloads are values, never untyped integer handles or class pointers.
 struct NativeSumType {
     enum class Kind { Option, Result };
@@ -322,6 +325,7 @@ struct LocalBinding {
     bool assignable = false; // mutable lexical slot, distinct from referent capability
     bool explicit_factory_take = false; // direct owned class result, not a place move or record view loan
     std::string shared_class;
+    std::uint32_t coverage_site = kNoCoverageSite;
 };
 
 struct ClassField {
@@ -532,6 +536,12 @@ struct Statement {
     // The explicit update arrow currently supports proven intrinsic scalar
     // bindings only. The scalar and ownership passes still check each store.
     bool scalar_update_arrow = false;
+    // Counters set by CoveragePlanV1.hpp: this statement, its true arm, and its
+    // false path (an else arm or a missing else). A for loop keeps the update
+    // clause in coverage_else; its initializer is branch_local.
+    std::uint32_t coverage_site = kNoCoverageSite;
+    std::uint32_t coverage_then = kNoCoverageSite;
+    std::uint32_t coverage_else = kNoCoverageSite;
 };
 
 // Side-effect-free equality guard with return-only taken branch.
@@ -547,6 +557,11 @@ struct GuardedReturn {
     std::unique_ptr<Expression> rhs;
     std::unique_ptr<Expression> result;
     std::size_t offset = 0;
+    std::size_t return_offset = 0; // the return marker; offset is the `if`
+    std::uint32_t coverage_site = kNoCoverageSite;
+    std::uint32_t coverage_then = kNoCoverageSite;
+    std::uint32_t coverage_else = kNoCoverageSite;
+    std::uint32_t coverage_return = kNoCoverageSite;
 };
 
 // Experimental LLVM AOT-only, single-owner scalar loop frame. The grammar
@@ -626,6 +641,10 @@ struct Function {
     FunctionEffects declared_effects{};
     bool has_declared_effects = false;
     std::string return_sum;
+    bool has_terminal_return = false;
+    std::size_t return_offset = 0; // the final return marker, if there is one
+    std::uint32_t coverage_entry = kNoCoverageSite;
+    std::uint32_t coverage_return = kNoCoverageSite;
 };
 
 // Rechecked by both parser admission and LLVM codegen, including forged ASTs.

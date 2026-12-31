@@ -9,6 +9,7 @@
 #include "oreslang/backend/NativeFlatClasses.hpp"
 #include "oreslang/types/NativeSumTypes.hpp"
 #include "oreslang/frontend/CallableSelector.hpp"
+#include "oreslang/frontend/CoveragePlanV1.hpp"
 #include "oreslang/frontend/NativeScalarSpecialization.hpp"
 #include "oreslang/runtime/TargetAbi.hpp"
 #include "oreslang/runtime/SourceContinuation.h"
@@ -38,6 +39,7 @@
 #include "oreslang/backend/AttoActorCodeImageV1.hpp"
 #include "oreslang/backend/NativeActorPanicContainmentV1.hpp"
 #include "oreslang/backend/NativePendingCleanupV1.hpp"
+#include "oreslang/backend/CoverageProbesV1.hpp"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
@@ -1843,7 +1845,8 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                                   bool tenant_vm_guest,
                                   const std::unordered_set<std::string>& interface_declarations,
                                   const char* hosted_linux_triple = nullptr, std::string* cfg_functions = nullptr,
-                                  bool atto_scalar_actor_abi = false, bool print_strict_i64 = false) {
+                                  bool atto_scalar_actor_abi = false, bool print_strict_i64 = false,
+                                  CoverageLowering* coverage = nullptr) {
     if (atto_scalar_actor_abi && (!wasm32_target || tenant_vm_guest || source.actors.size() != 1 ||
             cortex_m_target || bounded_allocator_provider || !isolate_entry.empty() || actor_region_v1 ||
             hosted_linux_triple || cfg_functions || !checked_routines.empty() || !checked_sites.empty() ||
@@ -2465,6 +2468,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             throw std::runtime_error("reserved native entrypoint symbol collision");
     }
     llvm::Module module("oreslang-source", context);
+    coverage_v1::Probes probes(module, coverage ? coverage->counters : 0);
     // The wasm32 environment is an explicit code-generation target. This
     // emits verified, target-marked IR; object/linking remains in oreslang-wasm.
     // Never infer browser capabilities from the target triple alone.
@@ -3118,6 +3122,9 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 storage.emplace(param.name, &arg);
             }
         }
+
+        const auto cover = [&](std::uint32_t site) { probes.count(builder, site); };
+        cover(fn.coverage_entry);
 
         for (const auto& parameter : fn.parameters) if (!parameter.sum_type.empty()) {
             auto* handle = builder.CreateLoad(i64, storage.at(parameter.name));
@@ -3810,6 +3817,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         }
 
         for (const auto& binding : fn.locals) {
+            cover(binding.coverage_site);
             if (binding.int_array) {
                 llvm::Value* split_source = nullptr;
                 llvm::Value* split_delimiter = nullptr;
@@ -4684,7 +4692,11 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         lower_arm = [&](const std::vector<Statement>& arm) {
             const auto scope_start = active_scopes.size();
             for (const auto& action : arm) {
-                if (native_block_has_terminator(builder.GetInsertBlock())) break;
+                if (native_block_has_terminator(builder.GetInsertBlock())) {
+                    probes.unreached(arm, action);
+                    break;
+                }
+                cover(action.coverage_site);
                 if (action.kind == Statement::Kind::ForEach || action.kind == Statement::Kind::ForIndex || action.kind == Statement::Kind::Conditional || action.kind == Statement::Kind::Return || action.kind == Statement::Kind::UsingTelemetrySpan || action.kind == Statement::Kind::Loop || action.kind == Statement::Kind::Break || action.kind == Statement::Kind::Continue) {
                     lower_control(action); continue;
                 }
@@ -4761,6 +4773,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 builder.CreateBr(structured_cleanup); return;
             }
             if (stmt.kind == Statement::Kind::ForIndex) {
+                cover(stmt.branch_local->coverage_site);
                 auto* initial = lower(*stmt.branch_local->initializer, builder, i64, storage, field_storage, declarations, &region_moves);
                 const auto counter = scoped_value(*stmt.branch_local, initial); active_scopes.push_back(counter);
                 auto* header = llvm::BasicBlock::Create(context, "for.index.header", function);
@@ -4773,9 +4786,12 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 builder.SetInsertPoint(body);
                 lower_loop_body(stmt.then_statements, step, exit, active_scopes.size());
                 if (!native_block_has_terminator(builder.GetInsertBlock())) builder.CreateBr(step);
-                if (llvm::pred_empty(step)) step->eraseFromParent();
-                else {
+                if (llvm::pred_empty(step)) {
+                    step->eraseFromParent();
+                    probes.unreached(stmt.coverage_else);
+                } else {
                     builder.SetInsertPoint(step);
+                    cover(stmt.coverage_else);
                     auto* next = lower(*stmt.loop_step, builder, i64, storage, field_storage, declarations, &region_moves);
                     builder.CreateStore(next, counter.address); builder.CreateBr(header);
                 }
@@ -4822,8 +4838,8 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             auto* no = llvm::BasicBlock::Create(context, "if.else", function);
             auto* join = llvm::BasicBlock::Create(context, "if.merge", function);
             builder.CreateCondBr(builder.CreateICmpNE(condition, llvm::ConstantInt::get(i64, 0)), yes, no);
-            builder.SetInsertPoint(yes); lower_arm(stmt.then_statements); const bool yes_live = !native_block_has_terminator(builder.GetInsertBlock()); if (yes_live) builder.CreateBr(join);
-            builder.SetInsertPoint(no); lower_arm(stmt.else_statements); const bool no_live = !native_block_has_terminator(builder.GetInsertBlock()); if (no_live) builder.CreateBr(join);
+            builder.SetInsertPoint(yes); cover(stmt.coverage_then); lower_arm(stmt.then_statements); const bool yes_live = !native_block_has_terminator(builder.GetInsertBlock()); if (yes_live) builder.CreateBr(join);
+            builder.SetInsertPoint(no); cover(stmt.coverage_else); lower_arm(stmt.else_statements); const bool no_live = !native_block_has_terminator(builder.GetInsertBlock()); if (no_live) builder.CreateBr(join);
             builder.SetInsertPoint(join); if (!yes_live && !no_live) builder.CreateUnreachable();
         };
         if (fn.caught_throw_value) {
@@ -4870,7 +4886,11 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                     }));
                 continue;
             }
-            if (native_block_has_terminator(builder.GetInsertBlock())) break;
+            if (native_block_has_terminator(builder.GetInsertBlock())) {
+                probes.unreached(fn.statements, stmt);
+                break;
+            }
+            cover(stmt.coverage_site);
             if (stmt.kind == Statement::Kind::ScopedLocal) {
                 const auto& local = *stmt.branch_local;
                 auto* value = (local.initializer && !local.int_array && !local.explicit_factory_take && !local.projected_array_loan && !class_owns_result(local.class_name))
@@ -5236,6 +5256,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         if (fn.early_returns.empty() && deferred_effects.empty() && !structured_returns) {
             // Maintain stable native IR (ret i64 42, for example) for
             // functions without a multi-exit cleanup obligation.
+            cover(fn.coverage_return);
             llvm::Value* result = awaited_result
                 ? awaited_result
                 : (fn.result
@@ -5280,6 +5301,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                             // No loads, stores, allocation, calls, checks or cleanup
                             // may precede the forwarding call in this initial slice.
                             if (&instruction != call &&
+                                !probes.owns(instruction) &&
                                 !(llvm::isa<llvm::GetElementPtrInst>(instruction) &&
                                   instruction.use_empty())) {
                                 frame_free = false;
@@ -5303,6 +5325,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             };
             if (!native_block_has_terminator(builder.GetInsertBlock())) {
                 for (const auto& guard : fn.early_returns) {
+                    cover(guard.coverage_site);
                     llvm::Value* conditionValue = nullptr;
                     if (guard.condition) {
                         conditionValue = lower(*guard.condition, builder, i64, storage, field_storage,
@@ -5330,16 +5353,26 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                     llvm::BasicBlock* next = llvm::BasicBlock::Create(context, "guard.next", function);
                     builder.CreateCondBr(takenCondition, taken, next);
                     builder.SetInsertPoint(taken);
+                    cover(guard.coverage_then);
+                    cover(guard.coverage_return);
                     llvm::Value* selected = lower_return(*guard.result);
                     branch_to_cleanup(selected);
                     builder.SetInsertPoint(next);
+                    cover(guard.coverage_else);
                 }
+                cover(fn.coverage_return);
                 llvm::Value* result = awaited_result
                     ? awaited_result
                     : (fn.result
                         ? lower_return(*fn.result)
                         : nullptr);
                 branch_to_cleanup(result);
+            } else {
+                for (const auto& guard : fn.early_returns)
+                    for (const auto site : {guard.coverage_site, guard.coverage_then,
+                                            guard.coverage_return, guard.coverage_else})
+                        probes.unreached(site);
+                probes.unreached(fn.coverage_return);
             }
             builder.SetInsertPoint(cleanup);
             // Capture the return before deferred calls can mutate class fields.
@@ -6616,7 +6649,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             builder.SetInsertPoint(failed);
             builder.CreateRet(llvm::ConstantInt::get(i32, 1));
             builder.SetInsertPoint(publish);
-            auto* fmt = builder.CreateGlobalString("%lld\n", "strict.i64.format");
+            auto* fmt = native_global_string_ptr(builder, "%lld\n", "strict.i64.format");
             auto print = module.getOrInsertFunction("printf",
                 llvm::FunctionType::get(i32, {fmt->getType()}, true));
             auto* written = builder.CreateCall(print, {fmt, result});
@@ -6789,7 +6822,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
     // Ordinary modules, foreign ABI, task and ownership profiles are unchanged.
     if (!wasm32_target && !cortex_m_target && !tenant_vm_guest &&
         isolate_entry.empty() && !actor_region_v1 && !bounded_allocator_provider &&
-        !cfg_functions && source.functions.size()==2 &&
+        !coverage && !cfg_functions && source.functions.size()==2 &&
         source.classes.empty() && source.actors.empty() &&
         verified_scalar_promotion_v1::promote(module)) {
         std::string post_diagnostics;
@@ -6802,6 +6835,13 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
     llvm::raw_string_ostream output(result);
     module.print(output, nullptr);
     output.flush();
+    if (coverage) {
+        probes.require_all();
+        probes.remove();
+        llvm::raw_string_ostream plain(coverage->plain);
+        module.print(plain, nullptr);
+        plain.flush();
+    }
     return result;
 }
 
@@ -6834,6 +6874,41 @@ std::string emit_verified_scalar_cfg_v1(const Program& source, std::string_view 
     if (!index_cfg_receipt_budget_v1::body_fits(receipt.size()))
         throw std::runtime_error("CFG receipt byte budget");
     return receipt;
+}
+
+CoverageIr emit_coverage_ir_v1(std::string_view source, std::string_view unit,
+                               std::string_view compiler_sha256) {
+    if (!index_facts_v1::logical_unit(unit))
+        throw std::runtime_error("invalid logical unit");
+    auto program = parse_program(source);
+    const auto ordinary = emit_verified_llvm_ir(program);
+    const auto sites = coverage_v1::Planner(program, source).plan();
+    CoverageLowering lowering{static_cast<std::uint32_t>(sites.size()), {}};
+    CoverageIr out;
+    out.ir = emit_verified_llvm_ir_impl(program, false, false, false, {}, false, {}, {}, false, {},
+                                        nullptr, nullptr, false, false, &lowering);
+    if (lowering.plain != ordinary)
+        throw std::runtime_error("E_COVERAGE_INVENTORY: counters changed the program (compiler bug)");
+    const auto digest = [](std::string_view text) {
+        return package_interface::sha256(std::vector<std::uint8_t>(text.begin(), text.end()));
+    };
+    out.map = "{\"version\":1,\"build\":{\"source_tree\":\"sha256:" + digest(source) +
+        "\",\"artifact_sha256\":\"" + digest(out.ir) + "\",\"compiler_sha256\":\"" +
+        std::string(compiler_sha256) + "\",\"config_sha256\":\"" +
+        digest("atto-coverage-config-v1;mode=full;backend=atto-source.llvm;target=native-llvm-ir;"
+               "site-keys=checked-ordinal-v1;counter-abi=atto_cov_counters_v1") +
+        "\",\"backend\":\"atto-source.llvm\",\"target\":\"native-llvm-ir\"},\"sites\":[";
+    const auto file = index_facts_v1::json_unit(unit);
+    bool first = true;
+    for (const auto& site : sites) {
+        if (!first) out.map += ',';
+        first = false;
+        out.map += "{\"semantic_id\":" + file.substr(0, file.size() - 1) + "::" + site.key +
+            "\",\"kind\":\"" + site.kind + "\",\"symbol\":\"" + site.symbol + "\",\"file\":" + file +
+            ",\"line\":" + std::to_string(site.line) + ",\"column\":" + std::to_string(site.column) + "}";
+    }
+    out.map += "]}\n";
+    return out;
 }
 
 std::string emit_verified_scalar_namespace_consumer(

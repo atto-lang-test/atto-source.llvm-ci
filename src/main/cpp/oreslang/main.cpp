@@ -2,6 +2,7 @@
 #include "oreslang/frontend/ClosedMetadataScalarV1.hpp"
 #include "oreslang/backend/LlvmCodegen.hpp"
 #include "oreslang/backend/CheckedI32Source.hpp"
+#include "oreslang/frontend/CoveragePlanV1.hpp"
 #include "oreslang/backend/TypedOverflowRecoveryV1.hpp"
 #include "oreslang/frontend/AttoIndexDeclarationsV1.hpp"
 #include "oreslang/frontend/AttoToolHooksCapabilitiesV1.hpp"
@@ -36,6 +37,7 @@
 #include "oreslang/types/RealtimeAnalysis.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <new>
@@ -56,6 +58,7 @@
 #include <string>
 #include <array>
 #include <string_view>
+#include "llvm/Support/FileSystem.h"
 
 
 // Compiler failures can include guest-controlled tokens and filenames.
@@ -999,6 +1002,43 @@ int main(int argc, char** argv) {
             return 0;
         } catch (const std::exception&) {
             std::cerr << "LLVM index pilot: source rejected or unsupported profile\n";
+            return 1;
+        }
+    }
+    // Ordinary host IR with coverage counters, plus the map that names them.
+    if (argc > 1 && std::string_view(argv[1]) == "--coverage-ir-v1") {
+        if (argc != 5 || argv[2][0] == '-' || argv[4][0] == '-' ||
+                !oreslang::index_facts_v1::logical_unit(argv[3])) {
+            std::cerr << "usage: oreslang-llvmc --coverage-ir-v1 SOURCE LOGICAL.atto MAP.json\n";
+            return 2;
+        }
+        try {
+            constexpr std::size_t limit = 8u * 1024u * 1024u;
+            const auto expected = capture_source_identity(argv[2], limit, "coverage source too large");
+            const auto source = read_regular_source(argv[2], limit, "coverage source too large",
+                                                    nullptr, &expected);
+            require_valid_source_utf8(source);
+            if (source.find("// ores:") != std::string::npos)
+                oreslang::coverage_v1::unsupported("target capability directives");
+            std::ifstream self(llvm::sys::fs::getMainExecutable(
+                argv[0], reinterpret_cast<void*>(&print_safe_diagnostic)), std::ios::binary);
+            const std::vector<std::uint8_t> compiler{std::istreambuf_iterator<char>(self), {}};
+            if (compiler.empty())
+                throw std::runtime_error("cannot bind coverage to the compiler executable");
+            const auto out = oreslang::emit_coverage_ir_v1(
+                source, argv[3], oreslang::package_interface::sha256(compiler));
+            // Never overwrite a map: runs already recorded may name it.
+            std::unique_ptr<std::FILE, int (*)(std::FILE*)> map(std::fopen(argv[4], "wx"), std::fclose);
+            if (!map || std::fwrite(out.map.data(), 1, out.map.size(), map.get()) != out.map.size() ||
+                    std::fflush(map.get()) != 0)
+                throw std::runtime_error("cannot create the coverage map (it must not exist)");
+            std::cout << out.ir;
+            std::cout.flush();
+            return std::cout ? 0 : 1;
+        } catch (const std::exception& error) {
+            std::cerr << "oreslang-llvmc: ";
+            print_safe_diagnostic(std::cerr, error.what(), 512);
+            std::cerr << '\n';
             return 1;
         }
     }

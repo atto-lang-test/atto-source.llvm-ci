@@ -9075,13 +9075,26 @@ private:
         guard_failure_exits = [&](const std::vector<Statement>& body) -> bool {
             if (body.empty()) return false;
             const Statement& last = body.back();
-            if (last.kind == Statement::Kind::Return) return true;
+            // A jump that is last here acts on a loop around the guard: an inner loop
+            // keeps its own jumps in its body, and one outside any loop fails to parse.
+            if (last.kind == Statement::Kind::Return || last.kind == Statement::Kind::Break ||
+                    last.kind == Statement::Kind::Continue) return true;
             if (last.kind == Statement::Kind::Conditional) {
                 return !last.then_statements.empty() && !last.else_statements.empty()
                     && guard_failure_exits(last.then_statements)
                     && guard_failure_exits(last.else_statements);
             }
             return false;
+        };
+        // atto-spec 29 spells the failure block `{ ... }` or `else ... end`.
+        auto guard_failure_block = [&]() -> std::vector<Statement> {
+            const bool keyword_form = accept("else");
+            if (!keyword_form) require("{");
+            auto failure = keyword_form ? block_arm(false, false, true) : branch_arm(false, false);
+            require(keyword_form ? "end" : "}");
+            if (!guard_failure_exits(failure))
+                fail("AttoLang guard failure block must terminate on every path");
+            return failure;
         };
         // First native guest log slice: the message must be a source literal,
         // not an expression whose to_string could park or run arbitrary code.
@@ -9225,7 +9238,7 @@ private:
                         std::string previous(token_.text);
                         for (std::size_t budget = 0; budget < 256; ++budget) {
                             const Token candidate = probe.next();
-                            if (candidate.kind == Kind::End || candidate.text == "{") break;
+                            if (candidate.kind == Kind::End || candidate.text == "{" || candidate.text == "else") break;
                             if (previous == "is" && candidate.text == "Some")
                                 fail("native guard is Some requires ownership-aware Option narrowing");
                             previous = std::string(candidate.text);
@@ -9238,11 +9251,7 @@ private:
                         combined->right = expression();
                         predicate = std::move(combined);
                     }
-                    require("{");
-                    auto failure = branch_arm(false, false);
-                    require("}");
-                    if (!guard_failure_exits(failure))
-                        fail("AttoLang guard failure block must terminate on every path");
+                    auto failure = guard_failure_block();
                     if (!then_scope && (token_.text == "else" || token_.text == "fi"))
                         fail("AttoLang guard has no else or fi");
                     Statement inverted;
@@ -9838,7 +9847,7 @@ private:
                 conditional.condition = std::move(g.condition);
                 Statement terminal;
                 terminal.kind = Statement::Kind::Return;
-                terminal.offset = g.offset;
+                terminal.offset = g.return_offset;
                 terminal.expression = std::move(g.result);
                 conditional.then_statements.push_back(std::move(terminal));
                 value.statements.push_back(std::move(conditional));
@@ -10197,7 +10206,7 @@ private:
                     std::string previous(token_.text);
                     for (std::size_t budget = 0; budget < 256; ++budget) {
                         const Token candidate = probe.next();
-                        if (candidate.kind == Kind::End || candidate.text == "{") break;
+                        if (candidate.kind == Kind::End || candidate.text == "{" || candidate.text == "else") break;
                         if (previous == "is" && candidate.text == "Some")
                             fail("native guard is Some requires ownership-aware Option narrowing");
                         previous = std::string(candidate.text);
@@ -10210,12 +10219,8 @@ private:
                     combined->right = expression();
                     predicate = std::move(combined);
                 }
-                require("{");
                 if (++branch_count > 128) fail("native structured guard limit exceeded (128)");
-                auto failure = branch_arm(false, false);
-                require("}");
-                if (!guard_failure_exits(failure))
-                    fail("AttoLang guard failure block must terminate on every path");
+                auto failure = guard_failure_block();
                 if (token_.text == "else" || token_.text == "fi")
                     fail("AttoLang guard has no else or fi");
                 Statement inverted;
@@ -10253,11 +10258,13 @@ private:
                 // functions use the scalar guarded-return lowering.
                 if (value.returns_void && (token_.text == "return" || token_.text == "^") && peek_next().text != ";")
                     fail("RETURN_VOID_VALUE: void function cannot return a value");
+                const auto return_offset = token_.offset;
                 if (!value.returns_void && accept_return_marker()) {
                     if (value.early_returns.size() == 8)
                         fail("native guarded return limit exceeded (8)");
                     GuardedReturn guard;
                     guard.offset = offset;
+                    guard.return_offset = return_offset;
                     guard.condition = std::move(condition);
                     guard.result = expression();
                     if (terminal_try_finally && !nonthrowing_protected_read(*guard.result))
@@ -10276,7 +10283,7 @@ private:
                         if (++branch_count > 128) fail("native structured return branch limit exceeded (128)");
                         Statement conditional; conditional.kind = Statement::Kind::Conditional; conditional.offset = offset;
                         conditional.condition = std::move(guard.condition);
-                        Statement terminal; terminal.kind = Statement::Kind::Return; terminal.offset = offset;
+                        Statement terminal; terminal.kind = Statement::Kind::Return; terminal.offset = guard.return_offset;
                         terminal.expression = std::move(guard.result); conditional.then_statements.push_back(std::move(terminal));
                         if (then_form) keyword_tail(conditional, do_header);
                         else braced_tail(conditional);
@@ -10667,7 +10674,10 @@ private:
         // value. Only a void body may fall through to its closing brace.
         // Braceless expression lambdas have a different AST/result contract;
         // this statement-bodied function parser must never infer a value.
+        const auto terminal_offset = token_.offset;
         const bool terminal_return = accept_return_marker();
+        value.has_terminal_return = terminal_return;
+        value.return_offset = terminal_offset;
         if (!terminal_return && !value.returns_void)
             fail("RETURN_EXPLICIT_REQUIRED: non-void function requires explicit return");
         if (terminal_return) {
