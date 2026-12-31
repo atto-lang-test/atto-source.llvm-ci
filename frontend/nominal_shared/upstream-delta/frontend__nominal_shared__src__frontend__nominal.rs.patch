@@ -12,27 +12,29 @@
 +pub use cli::{CliOp, DB_ERROR_SCHEMA, IO_ERROR_SCHEMA, SELECT_RESULT_SCHEMA};
 +pub use nio::{BytesOp, NIO_PAIR_SCHEMA, NioOp};
  #[path = "nominal_actor.rs"]
-@@ -25,3 +25,3 @@
+@@ -27,3 +27,3 @@
  mod stream;
 -pub(crate) use generic_actor::{
 +pub use generic_actor::{
      ActorProtocol, ActorValueLayout, ActorValueShape, GenericActorSignature, MAIL_SCHEMA,
-@@ -29,3 +29,3 @@
+@@ -31,4 +31,4 @@
  };
+-pub(crate) use mail::{MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA};
 -pub(crate) use stream::StreamStage;
++pub use mail::{MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA};
 +pub use stream::StreamStage;
  
-@@ -253,3 +253,3 @@
+@@ -259,3 +259,3 @@
  #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 -pub(crate) enum SupervisorSelection {
 +pub enum SupervisorSelection {
      InheritedLegacy,
-@@ -1913,3 +1913,3 @@
+@@ -1902,3 +1902,3 @@
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 -pub(crate) enum Ty {
 +pub enum Ty {
      Int,
-@@ -1979,6 +1979,6 @@
+@@ -1973,6 +1973,6 @@
  }
 -pub(crate) const ERROR_SCHEMA: i64 = 1 << 25;
 +pub const ERROR_SCHEMA: i64 = 1 << 25;
@@ -41,22 +43,22 @@
 -    pub(crate) fn persistent_array_element(self) -> bool {
 +    pub fn persistent_array_element(self) -> bool {
          matches!(
-@@ -2051,3 +2051,3 @@
+@@ -2046,3 +2046,3 @@
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 -pub(crate) enum Unary {
 +pub enum Unary {
      Not,
-@@ -2056,3 +2056,3 @@
+@@ -2051,3 +2051,3 @@
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 -pub(crate) enum Binary {
 +pub enum Binary {
      Add,
-@@ -2076,3 +2076,3 @@
+@@ -2071,3 +2071,3 @@
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 -pub(crate) enum ProcessOp {
 +pub enum ProcessOp {
      UniqueId,
-@@ -2082,8 +2082,8 @@
+@@ -2077,8 +2077,8 @@
  #[derive(Clone, Copy)]
 -pub(crate) struct FlatShape {
 -    pub(crate) schema: i64,
@@ -70,22 +72,22 @@
 -pub(crate) enum Value {
 +pub enum Value {
      Int(i64),
-@@ -2142,3 +2142,3 @@
+@@ -2137,3 +2137,3 @@
  #[derive(Clone, Copy, PartialEq, Eq)]
 -pub(crate) enum LoopScratch {
 +pub enum LoopScratch {
      None,
-@@ -2147,3 +2147,3 @@
+@@ -2142,3 +2142,3 @@
  }
 -pub(crate) enum Instruction {
 +pub enum Instruction {
      Let(usize, Value),
-@@ -2169,3 +2169,3 @@
+@@ -2164,3 +2164,3 @@
  }
 -pub(crate) fn loop_can_exit(body: &[Instruction]) -> bool {
 +pub fn loop_can_exit(body: &[Instruction]) -> bool {
      body.iter().any(|instruction| match instruction {
-@@ -2178,37 +2178,37 @@
+@@ -2173,38 +2173,38 @@
  }
 -pub(crate) struct Function {
 -    pub(crate) routine: bool,
@@ -136,6 +138,7 @@
 -    pub(crate) tasks: Vec<TaskSignature>,
 -    pub(crate) channels: Vec<ActorValueLayout>,
 -    pub(crate) serve_callbacks: Vec<usize>,
+-    pub(crate) mail_actors: Vec<MailActorProgram>,
 +pub struct Program {
 +    pub functions: Vec<Function>,
 +    pub entry: usize,
@@ -155,8 +158,9 @@
 +    pub tasks: Vec<TaskSignature>,
 +    pub channels: Vec<ActorValueLayout>,
 +    pub serve_callbacks: Vec<usize>,
++    pub mail_actors: Vec<MailActorProgram>,
  }
-@@ -2335,20 +2335,20 @@
+@@ -2331,21 +2331,21 @@
  }
 -pub(crate) struct ActorStateField {
 -    pub(crate) name: String,
@@ -175,6 +179,7 @@
 -    pub(crate) name: String,
 -    pub(crate) generic: Option<GenericActorSignature>,
 -    pub(crate) pipe: Option<PipeActorSignature>,
+-    pub(crate) mail: Option<MailActorSignature>,
 -    pub(crate) isolated: bool,
 -    pub(crate) serial: bool,
 -    pub(crate) unary: bool,
@@ -186,6 +191,7 @@
 +    pub name: String,
 +    pub generic: Option<GenericActorSignature>,
 +    pub pipe: Option<PipeActorSignature>,
++    pub mail: Option<MailActorSignature>,
 +    pub isolated: bool,
 +    pub serial: bool,
 +    pub unary: bool,
@@ -194,17 +200,17 @@
 +    pub init: Option<usize>,
 +    pub retire: Option<usize>,
      retire_effects: (bool, bool),
-@@ -7477,3 +7477,3 @@
+@@ -7525,3 +7525,3 @@
  
 -pub(crate) fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
 +pub fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
      checked(source, imports, true, None)?.ok_or_else(|| error("main is missing"))
-@@ -7484,3 +7484,3 @@
+@@ -7532,3 +7532,3 @@
  /// an actual declared entry, nor silently accept an invalid main.
 -pub(crate) fn check(source: &str, imports: &[LinkedUnit]) -> Result<(), String> {
 +pub fn check(source: &str, imports: &[LinkedUnit]) -> Result<(), String> {
      checked(source, imports, false, None).map(|_| ())
-@@ -7499,3 +7499,3 @@
+@@ -7547,3 +7547,3 @@
  /// publishes guest code. Pre-ownership failures do not invent an MIR.
 -pub(crate) fn borrow_report(
 +pub fn borrow_report(

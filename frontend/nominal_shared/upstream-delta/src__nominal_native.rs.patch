@@ -24,22 +24,22 @@
 -use cranelift_object::{ObjectBuilder, ObjectModule};
 +use cranelift_module::{DataDescription, FuncId, Linkage};
  use std::collections::{BTreeMap, BTreeSet};
-@@ -68,3 +67,3 @@
+@@ -71,3 +70,3 @@
  fn declare(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      name: &str,
-@@ -183,3 +182,3 @@
+@@ -187,3 +186,3 @@
      fn declare(
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          program: &Program,
-@@ -371,3 +370,3 @@
+@@ -380,3 +379,3 @@
          &self,
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          ctx: &mut cranelift_codegen::Context,
-@@ -464,9 +463,8 @@
+@@ -475,9 +474,8 @@
      match &function.body[function.body.len() - 2..] {
 -        [
 -            Instruction::Eval(Guest::Print(ty, stderr, _)),
@@ -55,32 +55,32 @@
 +            })
 +        }
          _ => None,
-@@ -486,3 +484,3 @@
+@@ -497,3 +495,3 @@
  fn serve_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -506,3 +504,3 @@
+@@ -517,3 +515,3 @@
  fn task_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -531,3 +529,3 @@
+@@ -542,3 +540,3 @@
  fn v2_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -2004,3 +2002,3 @@
+@@ -2015,3 +2013,3 @@
  fn emit_function(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2220,3 +2218,3 @@
+@@ -2231,3 +2229,3 @@
  fn emit_wrapper(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2317,17 +2315,11 @@
+@@ -2328,17 +2326,11 @@
  
 -fn object_module() -> Result<ObjectModule, String> {
 -    let mut flags = settings::builder();
@@ -105,7 +105,7 @@
 +) -> Result<String, String> {
 +    let mut module = IrModule::new();
      if module.target_config().pointer_type() != I64 {
-@@ -2578,3 +2570,3 @@
+@@ -2592,3 +2584,3 @@
      }
 -    module.finish().emit().map_err(|e| e.to_string())
 -}
