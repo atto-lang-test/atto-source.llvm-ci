@@ -14,6 +14,7 @@
 #include "oreslang/runtime/NativeHttpExchange.hpp"
 #include "oreslang/runtime/BoundedMpscQueue.hpp"
 #include "oreslang/runtime/NativeHttpAcceptInbox.hpp"
+#include "oreslang/runtime/NativeHttpControlDoorbell.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -569,6 +570,7 @@ class Server {
     std::atomic<std::uint64_t> private_control_turns{0};
     BoundedMpscQueue<IoCompletion, 2048> io_completions;
     std::atomic<bool> control_queued{false}, stop_requested{false}, transport_done{false};
+    oreslang::runtime::NativeHttpControlDoorbell root_control;
     std::mutex done_mutex;
     std::condition_variable done_condition;
     bool started = false, closing = false;
@@ -1587,6 +1589,16 @@ public:
                 require(transport_done.load(std::memory_order_acquire));
         }
     }
+    void notify_source_root() {
+        if (!source_root_mode || root_done.load(std::memory_order_acquire)) return;
+        if (root_control.try_queue()) {
+            // The scheduler still authenticates and charges every actual
+            // CONTROL admission. A real denial is a failure unless the
+            // source root has concurrently completed shutdown.
+            if (!ores_native_actor_scheduler_publish_control(scheduler, source_root, 0))
+                require(root_done.load(std::memory_order_acquire));
+        }
+    }
     static void wake(void* raw, std::size_t index, OresNativeWakeTicket ticket,
                         OresNativeWakeOutcome outcome) {
         auto& s = *static_cast<Server*>(raw);
@@ -1625,6 +1637,9 @@ public:
 #if defined(ORES_NATIVE_HTTP_SOURCE_ROOT)
         if (index == s.source_root.actor_slot) {
             require(payload == 0);
+            // The scheduler has claimed the pending slot. A notification
+            // racing this turn after the clear must queue a successor.
+            require(s.root_control.begin_turn());
             s.source_reclaim_workers();
             s.pump_serve();
             return;
@@ -2482,7 +2497,7 @@ public:
         if (transport_done.load(std::memory_order_acquire)) {
             if (source_root_mode) {
                 process_io(); flush_outputs(); if (io_completions.has_ready()) notify_control();
-                (void)ores_native_actor_scheduler_publish_control(scheduler, source_root, 0);
+                notify_source_root();
             }
             return;
         }
@@ -2545,14 +2560,14 @@ public:
 #if defined(ORES_NATIVE_HTTP_SOURCE_ROOT)
             publish_root_wait(root_context, RootAwait::shutdown, ORES_NATIVE_WAKE_READY);
             for (auto& lane : serve_lanes) publish_root_wait(lane, RootAwait::shutdown, ORES_NATIVE_WAKE_READY);
-            if (!root_done.load(std::memory_order_acquire)) (void)ores_native_actor_scheduler_publish_control(scheduler, source_root, 0);
+            if (!root_done.load(std::memory_order_acquire)) notify_source_root();
 #endif
             return;
         }
 #if defined(ORES_NATIVE_HTTP_SOURCE_ROOT)
         if (!root_done.load(std::memory_order_acquire)) {
             // Source root owns supervision/reclamation of shared worker slots.
-            (void)ores_native_actor_scheduler_publish_control(scheduler, source_root, 0);
+            notify_source_root();
         }
 #endif
         if (io_completions.has_ready() || completions.has_ready() || post_response_completions.has_ready()) notify_control();
@@ -2640,7 +2655,8 @@ public:
             }
             out << "]}";
         }
-        out << "},\"drained\":" << (drained ? "true" : "false") << "}\n";
+        out << "},\"root_control_coalesced\":" << root_control.coalesced()
+            << ",\"drained\":" << (drained ? "true" : "false") << "}\n";
         const auto json = out.str();
         std::size_t offset = 0;
         while (offset != json.size()) {
