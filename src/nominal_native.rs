@@ -1,4 +1,4 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift 6c165e8b3505.
+//! Nominal graph SSA planning pinned from atto-source.cranelift d8c5d85e4cda.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
@@ -35,6 +35,8 @@ mod actor_v2;
 use crate::nominal_frontend::ActorValueLayout;
 #[path = "nominal_mail_native.rs"]
 mod mail;
+#[path = "nominal_mail_schema_native.rs"]
+mod mail_schema;
 use actor_v2::{AccessIds, ChannelProbeImports, LayoutData, PipeImports, V2Imports};
 use mail::MailImports;
 

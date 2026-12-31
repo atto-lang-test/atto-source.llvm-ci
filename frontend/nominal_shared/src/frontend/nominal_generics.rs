@@ -96,13 +96,18 @@ impl Parser {
 
 /// A type or call reached by `walk`. The outermost type is given; an expression
 /// is given before its parts.
-enum Node<'a> {
+pub(super) enum Node<'a> {
     Type(&'a mut TypeSyntax),
     Expr(&'a mut Expr),
+    /// The target of an assignment, before its parts.
+    Place(&'a mut Expr),
 }
-type Visit<'a> = dyn FnMut(Node<'_>) -> Result<(), String> + 'a;
+pub(super) type Visit<'a> = dyn FnMut(Node<'_>) -> Result<(), String> + 'a;
 
-fn walk_parameters(parameters: &mut [Parameter], visit: &mut Visit<'_>) -> Result<(), String> {
+pub(super) fn walk_parameters(
+    parameters: &mut [Parameter],
+    visit: &mut Visit<'_>,
+) -> Result<(), String> {
     parameters
         .iter_mut()
         .try_for_each(|parameter| visit(Node::Type(&mut parameter.ty)))
@@ -161,6 +166,9 @@ fn walk_actor(actor: &mut RawActor, visit: &mut Visit<'_>) -> Result<(), String>
     for (hook, _) in hooks {
         walk_function(hook, visit)?;
     }
+    for block in &mut actor.migrations {
+        block.walk(visit)?;
+    }
     Ok(())
 }
 fn walk_unit(unit: &mut RawUnit, visit: &mut Visit<'_>) -> Result<(), String> {
@@ -183,7 +191,7 @@ fn walk_unit(unit: &mut RawUnit, visit: &mut Visit<'_>) -> Result<(), String> {
         .iter_mut()
         .try_for_each(|ty| visit(Node::Type(ty)))
 }
-fn walk_body(body: &mut [Stmt], visit: &mut Visit<'_>) -> Result<(), String> {
+pub(super) fn walk_body(body: &mut [Stmt], visit: &mut Visit<'_>) -> Result<(), String> {
     body.iter_mut()
         .try_for_each(|statement| walk_statement(statement, visit))
 }
@@ -200,7 +208,12 @@ fn walk_statement(statement: &mut Stmt, visit: &mut Visit<'_>) -> Result<(), Str
         | Stmt::Panic(value)
         | Stmt::Throw(value)
         | Stmt::Eval(value) => walk_expr(value, visit),
-        Stmt::Set(place, value) | Stmt::WriteChannel(place, value) => {
+        Stmt::Set(place, value) => {
+            visit(Node::Place(place))?;
+            walk_expr(place, visit)?;
+            walk_expr(value, visit)
+        }
+        Stmt::WriteChannel(place, value) => {
             walk_expr(place, visit)?;
             walk_expr(value, visit)
         }
@@ -253,7 +266,7 @@ fn walk_statement(statement: &mut Stmt, visit: &mut Visit<'_>) -> Result<(), Str
         }
     }
 }
-fn walk_expr(expr: &mut Expr, visit: &mut Visit<'_>) -> Result<(), String> {
+pub(super) fn walk_expr(expr: &mut Expr, visit: &mut Visit<'_>) -> Result<(), String> {
     visit(Node::Expr(expr))?;
     match expr {
         Expr::Int(_)
@@ -490,7 +503,7 @@ impl Expander {
         match node {
             Node::Type(ty) => self.ty(unit, ty),
             Node::Expr(Expr::Call(callee, arguments)) => self.callee(unit, callee, arguments.len()),
-            Node::Expr(_) => Ok(()),
+            Node::Expr(_) | Node::Place(_) => Ok(()),
         }
     }
     /// The unit and name of `name` or `import.name`, as written in `unit`.

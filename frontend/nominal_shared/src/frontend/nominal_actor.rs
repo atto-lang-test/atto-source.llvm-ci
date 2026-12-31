@@ -784,6 +784,7 @@ impl Checker<'_> {
             state_initialized: HashSet::new(),
             in_init: false,
             state_guard: None,
+            migration_source: None,
             actor_member_stack: vec![],
             member_effects: None,
             member_suspends: None,
