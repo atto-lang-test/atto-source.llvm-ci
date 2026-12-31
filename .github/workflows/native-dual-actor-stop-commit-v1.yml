@@ -47,8 +47,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
-          test "$(git hash-object src/main/cpp/oreslang/runtime/NativeActorScheduler.c)" = "185f9aeec559ae712a8c1a1c8d8f97894e5dceac"
-          test "$(git hash-object src/main/cpp/oreslang/runtime/NativeActorScheduler.h)" = "311c9f767eb5aaf79e73153185a9449a94956366"
+          test "$(git hash-object src/main/cpp/oreslang/runtime/NativeActorScheduler.c)" = "bb40d55164e8b96ea6a500faeafc3793b0cdabe2"
+          test "$(git hash-object src/main/cpp/oreslang/runtime/NativeActorScheduler.h)" = "b4f9aa10f87a7b05491edd294e93dec10b24346b"
           test "$(git hash-object tests/native_dual_actor_handoff_commit_v1_test.c)" = "5af3174f3df18a36ed827f697aae22c86a8b41a8"
           flags=(-O2 -UNDEBUG)
           if [[ "$MODE" == asan-ubsan ]]; then
