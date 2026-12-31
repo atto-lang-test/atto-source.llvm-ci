@@ -79,6 +79,10 @@ def main():
     if "mod mail;" in nominal:
         mail = read("src/frontend/nominal_mail.rs")
         write("src/frontend/nominal_mail.rs", mail.replace("pub(crate)", "pub"))
+    if "mod migration;" in nominal:
+        migration = read("src/frontend/nominal_migration.rs")
+        write("src/frontend/nominal_migration.rs", migration.replace("pub(crate)", "pub"))
+        write("src/frontend/nominal_migration_test.rs", read("src/frontend/nominal_migration_test.rs"))
     if "mod enums;" in nominal:
         enums = read("src/frontend/nominal_enum.rs")
         write("src/frontend/nominal_enum.rs", enums.replace("pub(crate)", "pub"))
@@ -231,6 +235,8 @@ pub fn borrow_report_file(path: &Path, compiler_git_sha: &str, digest: impl Fn(&
             lib = lib.replace("MAIL_SCHEMA,", "MAIL_SCHEMA, PIPE_ERROR_SCHEMA, PipeActorSignature,", 1)
     if "pub(crate) use mail::{MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA}" in nominal:
         lib = lib.replace("Function,", "Function, MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA,", 1)
+    if "pub(crate) use migration::{MailDefault, MailField}" in nominal:
+        lib = lib.replace("Function,", "Function, MailDefault, MailField,", 1)
     if "pub(crate) fn loop_can_exit" in nominal:
         lib = lib.replace("Unary, Value,", "Unary, Value, loop_can_exit,", 1)
     if "pub(crate) use stream::StreamStage" in nominal:

@@ -87,6 +87,18 @@ impl Pattern {
     pub(super) fn guard_mut(&mut self) -> Option<&mut Expr> {
         self.guard.as_mut()
     }
+    pub(super) fn guard(&self) -> Option<&Expr> {
+        self.guard.as_ref()
+    }
+    /// Every name this pattern binds.
+    pub(super) fn names(&self) -> impl Iterator<Item = &String> {
+        let payload = match &self.payload {
+            PatternPayload::None => &[],
+            PatternPayload::Named(names) => names.as_slice(),
+            PatternPayload::Single(name) => std::slice::from_ref(name),
+        };
+        payload.iter().chain(&self.alias)
+    }
     /// The arms `Ok(v)` and `Full(v)` are also read for built-in outcomes.
     pub(super) fn single(name: &str, binding: Option<String>) -> Self {
         Self {
@@ -472,7 +484,7 @@ impl Checker<'_> {
             None,
         )
     }
-    fn enum_of(&self, scope: &Scope, expr: &Expr) -> Result<Option<usize>, String> {
+    pub(super) fn enum_of(&self, scope: &Scope, expr: &Expr) -> Result<Option<usize>, String> {
         let unit = self.signature.unit;
         let ty = match expr {
             Expr::Name(name) if !scope.contains_key(name) => {
