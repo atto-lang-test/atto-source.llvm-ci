@@ -11682,6 +11682,40 @@ private:
         return left;
     }
 
+    // Truncating int division, shared by `/` and Integer.div_trunc. Literal
+    // faults are compile errors; dynamic division keeps a checked fault edge.
+    std::unique_ptr<Expression> integer_division(std::unique_ptr<Expression> left,
+            std::unique_ptr<Expression> right, std::size_t offset) {
+        const auto signed_literal = [](const Expression& value)
+                -> std::optional<std::int64_t> {
+            using K = Expression::Kind;
+            if (value.kind == K::Integer) return value.integer;
+            if (value.kind == K::Negate && value.left &&
+                    value.left->kind == K::Integer &&
+                    value.left->integer != std::numeric_limits<std::int64_t>::min())
+                return -value.left->integer;
+            return std::nullopt;
+        };
+        const auto a = signed_literal(*left);
+        const auto b = signed_literal(*right);
+        if (a && b) {
+            if (*b == 0)
+                fail("E_DIVISION_BY_ZERO: signed integer divisor is zero");
+            if (*a == std::numeric_limits<std::int64_t>::min() && *b == -1)
+                fail("E_DIVISION_OVERFLOW: signed integer quotient exceeds i64");
+            auto quotient = make_expression(Expression::Kind::Integer, offset);
+            quotient->integer = *a / *b;
+            return quotient;
+        }
+        if (left->kind == Expression::Kind::Boolean || right->kind == Expression::Kind::Boolean ||
+            left->kind == Expression::Kind::String || right->kind == Expression::Kind::String)
+            fail("E_DIVISION_PROFILE_UNSUPPORTED: signed division requires integer operands");
+        auto expr = make_expression(Expression::Kind::Divide, offset);
+        expr->left = std::move(left);
+        expr->right = std::move(right);
+        return expr;
+    }
+
     std::unique_ptr<Expression> product() {
         auto left = unary();
         while (token_.text == "*" || token_.text == "/" || token_.text == "%") {
@@ -11695,33 +11729,10 @@ private:
             advance();
             auto right = unary();
             if (division) {
-                const auto signed_literal = [](const Expression& value)
-                        -> std::optional<std::int64_t> {
-                    using K = Expression::Kind;
-                    if (value.kind == K::Integer) return value.integer;
-                    if (value.kind == K::Negate && value.left &&
-                            value.left->kind == K::Integer &&
-                            value.left->integer != std::numeric_limits<std::int64_t>::min())
-                        return -value.left->integer;
-                    return std::nullopt;
-                };
-                const auto a = signed_literal(*left);
-                const auto b = signed_literal(*right);
-                if (a && b) {
-                    if (*b == 0)
-                        fail("E_DIVISION_BY_ZERO: signed integer divisor is zero");
-                    if (*a == std::numeric_limits<std::int64_t>::min() && *b == -1)
-                        fail("E_DIVISION_OVERFLOW: signed integer quotient exceeds i64");
-                    auto quotient = make_expression(Expression::Kind::Integer, offset);
-                    quotient->integer = *a / *b;
-                    left = std::move(quotient);
-                    continue;
-                }
-                if (left->kind == Expression::Kind::Boolean || right->kind == Expression::Kind::Boolean ||
-                    left->kind == Expression::Kind::String || right->kind == Expression::Kind::String)
-                    fail("E_DIVISION_PROFILE_UNSUPPORTED: signed division requires integer operands");
+                left = integer_division(std::move(left), std::move(right), offset);
+                continue;
             }
-            auto expr = make_expression(division ? Expression::Kind::Divide : Expression::Kind::Multiply, offset);
+            auto expr = make_expression(Expression::Kind::Multiply, offset);
             expr->left = std::move(left);
             expr->right = std::move(right);
             left = std::move(expr);
@@ -13553,11 +13564,19 @@ private:
             advance();
             require(".");
             const std::string operation = identifier();
+            if (operation == "div_trunc") {
+                require("(");
+                auto left = expression();
+                require(",");
+                auto right = expression();
+                require(")");
+                return integer_division(std::move(left), std::move(right), offset);
+            }
             Expression::Kind kind;
             if (operation == "rem") kind = Expression::Kind::Remainder;
             else if (operation == "mod") kind = Expression::Kind::Modulo;
             else if (operation == "bitXor") kind = Expression::Kind::BitXor;
-            else fail("native Integer." + operation + " is unsupported; use Integer.rem, Integer.mod or Integer.bitXor");
+            else fail("native Integer." + operation + " is unsupported; use Integer.div_trunc, Integer.rem, Integer.mod or Integer.bitXor");
             require("(");
             auto call = make_expression(kind, offset);
             call->left = expression();
