@@ -62,7 +62,7 @@ ACTOR_SURFACE = """define serial actor Worker as {
 pub fnc main(): int {
   const worker = spawn Worker();
   worker.send(1);
-  stop worker;
+  stop! worker;
   return 42;
 }
 """

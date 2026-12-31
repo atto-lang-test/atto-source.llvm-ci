@@ -5,7 +5,7 @@ define serial actor Worker as {
 pub fnc main(): int {
   const worker = spawn Worker();
   await worker.get_ready();
-  stop worker;
+  stop! worker;
   await worker.get_done();
   return 43;
 }
