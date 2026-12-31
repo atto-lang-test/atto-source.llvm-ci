@@ -5337,6 +5337,10 @@ if(BUILD_TESTING)
             COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native-defer-pipeline-trace.sh"
                 "$<TARGET_FILE:oreslang-llvmc>" "${ORE_CLANG}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/native-defer-pipeline-capture.atto")
+        add_test(NAME native_defer_uncaught_failure
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native-defer-uncaught-failure.sh"
+                "$<TARGET_FILE:oreslang-llvmc>" "${ORE_CLANG}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/native-defer-uncaught-failure.atto")
     endif()
     oreslang_contract_test(reject_native_defer_pipeline_outer_capture
         native-defer-pipeline-outer-capture-reject.atto

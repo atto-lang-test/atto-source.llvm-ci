@@ -36,6 +36,7 @@
 #include "oreslang/backend/LlvmCompat.hpp"
 #include "oreslang/backend/AttoActorCodeImageV1.hpp"
 #include "oreslang/backend/NativeActorPanicContainmentV1.hpp"
+#include "oreslang/backend/NativePendingCleanupV1.hpp"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
@@ -213,8 +214,7 @@ llvm::Value* checked_signed_arithmetic(llvm::IRBuilder<>& builder,
     builder.CreateCondBr(overflow, failed, proceed);
     if (!failure) {
         builder.SetInsertPoint(failed);
-        builder.CreateCall(native_trap(*module));
-        builder.CreateUnreachable();
+        pending_cleanup_v1::fail_operation(builder);
     }
     builder.SetInsertPoint(proceed);
     return value;
@@ -711,8 +711,7 @@ llvm::Value* lower(const Expression& expr,
             auto* valid = llvm::BasicBlock::Create(builder.getContext(), "i32.range.valid", parent);
             builder.CreateCondBr(builder.CreateICmpEQ(value, extended), valid, invalid);
             builder.SetInsertPoint(invalid);
-            builder.CreateCall(native_trap(*module));
-            builder.CreateUnreachable();
+            pending_cleanup_v1::fail_operation(builder);
             builder.SetInsertPoint(valid);
             return extended;
         }
@@ -727,8 +726,7 @@ llvm::Value* lower(const Expression& expr,
             auto* valid = llvm::BasicBlock::Create(builder.getContext(), "refinement.bounds.valid", parent);
             builder.CreateCondBr(builder.CreateOr(below, above), invalid, valid);
             builder.SetInsertPoint(invalid);
-            builder.CreateCall(native_trap(*parent->getParent()));
-            builder.CreateUnreachable();
+            pending_cleanup_v1::fail_operation(builder);
             builder.SetInsertPoint(valid);
             return value;
         }
@@ -825,16 +823,14 @@ llvm::Value* lower(const Expression& expr,
             auto* valid = llvm::BasicBlock::Create(builder.getContext(), "quantity.div.valid", parent);
             builder.CreateCondBr(builder.CreateICmpEQ(right, llvm::ConstantInt::get(i64, 0)), zero, range);
             builder.SetInsertPoint(zero);
-            builder.CreateCall(native_trap(*module));
-            builder.CreateUnreachable();
+            pending_cleanup_v1::fail_operation(builder);
             builder.SetInsertPoint(range);
             auto* minimum = llvm::ConstantInt::get(i64, UINT64_C(1) << 63);
             auto* minus_one = llvm::ConstantInt::getSigned(i64, -1);
             auto* outside = builder.CreateAnd(builder.CreateICmpEQ(left, minimum), builder.CreateICmpEQ(right, minus_one));
             builder.CreateCondBr(outside, overflow, valid);
             builder.SetInsertPoint(overflow);
-            builder.CreateCall(native_trap(*module));
-            builder.CreateUnreachable();
+            pending_cleanup_v1::fail_operation(builder);
             builder.SetInsertPoint(valid);
             return builder.CreateSDiv(left, right, "quantity.div");
         }
@@ -862,8 +858,7 @@ llvm::Value* lower(const Expression& expr,
                 distance, llvm::ConstantInt::get(i64, 64)), valid, invalid);
             if (!failure) {
                 builder.SetInsertPoint(invalid);
-                builder.CreateCall(native_trap(*module));
-                builder.CreateUnreachable();
+                pending_cleanup_v1::fail_operation(builder);
             }
             builder.SetInsertPoint(valid);
             if (expr.kind == Expression::Kind::ShiftLeft)
@@ -891,8 +886,7 @@ llvm::Value* lower(const Expression& expr,
             auto* fault = builder.CreateOr(zero, overflow, "div.fault");
             builder.CreateCondBr(fault, failed, proceed);
             builder.SetInsertPoint(failed);
-            builder.CreateCall(native_trap(*parent->getParent()));
-            builder.CreateUnreachable();
+            pending_cleanup_v1::fail_operation(builder);
             builder.SetInsertPoint(proceed);
             // Defined even in a constant-folded unreachable success block.
             auto* safe = builder.CreateSelect(fault, llvm::ConstantInt::get(i64, 1), rhs);
@@ -913,8 +907,7 @@ llvm::Value* lower(const Expression& expr,
             builder.CreateCondBr(builder.CreateICmpEQ(right, llvm::ConstantInt::get(i64, 0), "rem.zero"),
                 failed, proceed);
             builder.SetInsertPoint(failed);
-            builder.CreateCall(native_trap(*module));
-            builder.CreateUnreachable();
+            pending_cleanup_v1::fail_operation(builder);
             builder.SetInsertPoint(proceed);
             // Any value modulo -1 is 0, including INT64_MIN, but LLVM srem INT64_MIN, -1
             // is poison. srem by 1 is also 0, so divide by 1 in that case instead.
@@ -3273,6 +3266,14 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             lexical_slots.push_back({binding.name, slot, binding.heap_owned, 8});
         }
         std::vector<const Statement*> deferred_effects;
+        std::vector<pending_cleanup_v1::Node> pending_cleanups;
+        const auto lower_deferred = [&](const Statement& effect, llvm::IRBuilder<>& at,
+                                        const RegionMoveLowering& moves) {
+            auto* value = lower(*effect.expression, at, i64, storage, field_storage,
+                declarations, &moves);
+            if (!effect.receiver.empty())
+                at.CreateStore(value, field_storage.at(field_key(effect.receiver, effect.field)));
+        };
         auto lower_effect = [&](const Statement& effect) {
             if (effect.kind == Statement::Kind::ScalarWrite) {
                 auto* value = lower(*effect.expression, builder, i64, storage, field_storage, declarations, &region_moves);
@@ -3791,6 +3792,20 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         for (const auto& stmt : fn.statements) {
             if (stmt.kind == Statement::Kind::Defer) {
                 deferred_effects.push_back(&stmt);
+                pending_cleanups.push_back(pending_cleanup_v1::link(builder,
+                    !wasm32_target && !cortex_m_target,
+                    [&](llvm::IRBuilder<>& at, llvm::Function& body) {
+                        // Resource failure inside the cleanup is terminal: the
+                        // frame's own status exit is not reachable from here.
+                        auto* denied = llvm::BasicBlock::Create(context, "cleanup.failed", &body);
+                        auto moves = region_moves;
+                        if (moves.resource_failure) moves.resource_failure = denied;
+                        if (moves.checked_failure) moves.checked_failure = denied;
+                        lower_deferred(stmt, at, moves);
+                        if (denied->use_empty()) { denied->eraseFromParent(); return; }
+                        llvm::IRBuilder<> failed(denied);
+                        pending_cleanup_v1::fail_operation(failed);
+                    }));
                 continue;
             }
             if (native_block_has_terminator(builder.GetInsertBlock())) break;
@@ -4216,6 +4231,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             if (array_region != nullptr) builder.CreateCall(arrayClose, {array_region});
             if (region != nullptr) builder.CreateCall(regionClose, {region});
         };
+        llvm::BasicBlock* ordinary_exit = nullptr;  // set only with pending cleanups
         if (fn.early_returns.empty() && deferred_effects.empty() && !structured_returns) {
             // Maintain stable native IR (ret i64 42, for example) for
             // functions without a multi-exit cleanup obligation.
@@ -4326,21 +4342,14 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             }
             builder.SetInsertPoint(cleanup);
             // Capture the return before deferred calls can mutate class fields.
-            for (auto it = deferred_effects.rbegin(); it != deferred_effects.rend(); ++it) {
-                const Statement& effect = **it;
-                if (effect.receiver.empty()) {
-                    lower(*effect.expression, builder, i64, storage, field_storage,
-                        declarations, &region_moves);
-                } else {
-                    llvm::Value* updated = lower(*effect.expression, builder, i64,
-                        storage, field_storage, declarations, &region_moves);
-                    builder.CreateStore(updated, field_storage.at(
-                        field_key(effect.receiver, effect.field)));
-                }
+            for (std::size_t k = deferred_effects.size(); k != 0; --k) {
+                pending_cleanup_v1::unlink(builder, pending_cleanups.at(k - 1));
+                lower_deferred(*deferred_effects[k - 1], builder, region_moves);
             }
             emit_lexical_cleanup();
             if (fn.returns_void) builder.CreateRetVoid();
             else builder.CreateRet(builder.CreateLoad(i64, return_snapshot, "return.snapshot"));
+            if (!pending_cleanups.empty()) ordinary_exit = builder.GetInsertBlock();
         }
         if (array_failure) {
             builder.SetInsertPoint(array_failure);
@@ -4415,6 +4424,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             builder.CreateCall(arrayAbort, {});
             builder.CreateUnreachable();
         }
+        if (ordinary_exit) pending_cleanup_v1::restore_on_other_returns(*function, ordinary_exit);
     }
 
 
@@ -5348,6 +5358,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         b.SetInsertPoint(bad_arithmetic);
         b.CreateRet(llvm::ConstantInt::get(i32, ORES_GUEST_OVERFLOW));
     }
+    pending_cleanup_v1::finish(module);
     // Every function body exists now, so handlers can be bound to contained
     // copies of the functions they call.
     if (!actorPanicSites.empty()) {
@@ -5362,6 +5373,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 b.CreateCall(actorScopedDrop,
                     {handler->getArg(0), handler->getArg(1), handler->getArg(2), token});
             });
+            pending_cleanup_v1::isolate_turn(*handler);
         }
     }
     // A zero mask starts no writer, so such programs gain no runtime import.
