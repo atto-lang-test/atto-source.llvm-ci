@@ -300,6 +300,20 @@ fn require_all(program: &Program, sites: &[CoverSite]) -> Result<(), String> {
         None => Ok(()),
     }
 }
+/// The function-entry site of each function. Bodies that the compiler made
+/// itself have none.
+pub fn entry_sites(program: &Program, sites: &[CoverSite]) -> Vec<Option<usize>> {
+    let entry = |instruction: &Instruction| match instruction {
+        Instruction::Cover(site) if sites[*site as usize].kind == "function" => {
+            Some(*site as usize)
+        }
+        _ => None,
+    };
+    let functions = program.functions.iter();
+    functions
+        .map(|function| function.body.iter().find_map(entry))
+        .collect()
+}
 fn mark(code: &[Instruction], placed: &mut [bool]) {
     for instruction in code {
         match instruction {

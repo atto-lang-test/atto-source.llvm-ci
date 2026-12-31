@@ -5,3 +5,7 @@
 -use crate::nominal_frontend::{ERROR_HAS_FIELDS, TrapLayers};
 +use crate::nominal_frontend::{TrapLayers, ERROR_HAS_FIELDS};
  
+@@ -535,3 +535,2 @@
+         let success = self.builder.ins().iconst(I32, 0);
+-        self.counters.call(self.builder, CallEvent::Normal);
+         self.builder.ins().return_(&[value, success]);

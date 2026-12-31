@@ -36,6 +36,9 @@ def refuse_coverage(text):
     text = cut(text, "    let counters = match counters {", "    let mut fbctx")
     text = replace_once(text, "        actor_heap: None,\n        counters,\n", "        actor_heap: None,\n")
     text = replace_once(text, "                counters,\n            )", "            )")
+    text = cut(text, "    // A call past the depth limit never enters", "    guard(&mut builder, bounded, refused);")
+    text = replace_once(text, "guard(&mut builder, bounded, refused);", "guard(&mut builder, bounded, fail);")
+    text = cut(text, "    if refused != fail {", "    let zero = constant(&mut builder, 0);")
     text = cut(text, "    emit_with(program, |_| Ok(Counters::Refused))", "    let mut module = object_module()?;")
     return cut(text, "    let counters = counters(&mut module)?;", "    if hosted && !program.uses_cli")
 
@@ -117,6 +120,7 @@ def main():
         text = text.replace("Module, default_libcall_names", "").replace("Linkage, };", "Linkage};")
         text = text.replace("use cranelift_object::{ObjectBuilder, IrModule};", "use crate::nominal_llvm_ir::IrModule;")
         text = re.sub(r"\n *counters: Counters::Refused,", "", text)
+        text = re.sub(r"\n *(self\.)?counters\.call\([^;]*;", "", text)
         if name == "nominal_native.rs":
             text = adapt_native(text, commit)
         elif name == "nominal_http_program.rs":

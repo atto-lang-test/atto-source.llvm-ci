@@ -17,7 +17,7 @@ pub use http::HttpOp;
 mod cli;
 #[path = "nominal_coverage.rs"]
 mod coverage;
-pub use coverage::parse_covered;
+pub use coverage::{CoverSite, entry_sites, parse_covered};
 #[path = "nominal_nio.rs"]
 mod nio;
 pub use cli::{CliOp, DB_ERROR_SCHEMA, IO_ERROR_SCHEMA, SELECT_RESULT_SCHEMA};
@@ -774,11 +774,6 @@ impl Parser {
                 let rebind =
                     self.peek() == "rebind" && !matches!(token(self, 2), Some("," | ")") | None);
                 self.at += usize::from(rebind);
-                if rebind && matches!(self.peek(), "borrow!" | "take!" | "share!" | "copy!") {
-                    return Err(error(
-                        "E_SIGNATURE: ownership operators belong to call sites; a parameter is marked `mut` or `rebind`",
-                    ));
-                }
                 let loan = if self.eat("borrow!") {
                     if self.eat("mut") {
                         Loan::BorrowMut
