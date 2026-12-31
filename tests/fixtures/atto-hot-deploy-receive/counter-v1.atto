@@ -1,0 +1,10 @@
+// Hot deploy fixture, canonical receive form: the stable image, plain fields.
+define actor Counter as
+  let int total = 0;
+
+  receive(ActorMail<int> mail): void {
+    self.total = self.total + mail.value;
+    self.send(self.total);
+    return;
+  }
+end

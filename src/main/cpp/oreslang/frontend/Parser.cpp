@@ -4558,6 +4558,213 @@ private:
         return result;
     }
 
+    // Spelling no source identifier can have, so a bare `mail` never resolves.
+    static constexpr const char* kActorMailValue = "mail.value";
+
+    [[noreturn]] void receive_unsupported(const std::string& detail) const {
+        fail("NATIVE_ACTOR_INGRESS_UNSUPPORTED: native actor receive/private abstract slots unsupported: " + detail);
+    }
+
+    /** `state { let int count: 0 ... }`: literal int fields, reachable only
+     * through self.handle_state guards. */
+    void sealed_actor_state(ActorDecl& actor, std::unordered_set<std::string>& names) {
+        const char* unsupported =
+            "native actor state { ... } requires sealed handle_state lowering; legacy scalar actor fields are not this contract";
+        require("state");
+        if (!accept("{")) fail(unsupported);
+        while (!accept("}")) {
+            if ((token_.text != "let" && token_.text != "val") || peek_next().text != "int") fail(unsupported);
+            if (actor.fields.size() == 16) fail("native actor field limit exceeded (16)");
+            LocalBinding field;
+            field.offset = token_.offset;
+            field.field_mutable = token_.text == "let";
+            advance();
+            require("int");
+            field.name = identifier();
+            if (!names.insert(field.name).second) fail("duplicate actor field '" + field.name + "'");
+            if (!accept(":") && !accept("=")) fail(unsupported);
+            const bool negative = accept("-");
+            if (token_.kind != Kind::Integer) fail("native actor state field requires an int literal");
+            field.initializer = expression();
+            if (field.initializer->kind != Expression::Kind::Integer)
+                fail("native actor state field requires an int literal");
+            if (negative) {
+                auto value = make_expression(Expression::Kind::Negate, field.offset);
+                value->left = std::move(field.initializer);
+                field.initializer = std::move(value);
+            }
+            accept(";");
+            actor.fields.push_back(std::move(field));
+        }
+        if (actor.fields.empty() || token_.text != "receive") fail(unsupported);
+    }
+
+    /** `|s| ->` after a guard kind; returns with the guard name in scope. */
+    void open_state_guard() {
+        require("|");
+        receive_guard_ = identifier();
+        if (receive_guard_ == receive_mail_ || receive_fields_->count(receive_guard_))
+            fail("actor state guard name shadows a field or the message");
+        require("|");
+        require("->");
+    }
+
+    /** `handle_state(critical-<kind>`, with `self .` already consumed. */
+    void open_handle_state(const char* kind) {
+        require("handle_state");
+        require("(");
+        require("critical");
+        require("-");
+        if (token_.text != kind)
+            fail(std::string("actor state guard: expected critical-") + kind + " here");
+        advance();
+    }
+
+    void receive_field_write(Function& method) {
+        ActorFieldWrite write;
+        write.offset = token_.offset;
+        write.field = identifier();
+        if (!receive_fields_->count(write.field)) fail("unknown actor field '" + write.field + "'");
+        require("=");
+        write.expression = expression();
+        method.actor_field_writes.push_back(std::move(write));
+    }
+
+    /** The canonical handler, for one int per message:
+     *    receive(ActorMail<int> mail): void {
+     *      self.f = <expr>;                                     // plain fields
+     *      self.handle_state(critical-write |s| -> { s.f = <expr>; }); // state
+     *      self.send(<expr>);                                   // optional, last
+     *      return;
+     *    }
+     *  or `-> void :: ... end`. Anything else is refused by name. */
+    void canonical_receive(ActorDecl& actor, const std::unordered_set<std::string>& names, bool sealed) {
+        Function method;
+        method.offset = token_.offset;
+        method.exported = true;
+        method.name = "on_message";
+        require("receive");
+        require("(");
+        if (token_.text != "ActorMail") receive_unsupported("receive takes exactly one ActorMail<int>");
+        advance();
+        require("<");
+        if (token_.text != "int") receive_unsupported("the native mailbox carries only ActorMail<int>");
+        advance();
+        require(">");
+        const std::string mail = identifier();
+        if (names.count(mail)) fail("actor message shadows field '" + mail + "'");
+        if (token_.text != ")") receive_unsupported("receive takes exactly one ActorMail<int>");
+        require(")");
+        require_return_type_separator();
+        require("void");
+        const bool block = accept("::");
+        if (!block) require("{");
+        const char* close = block ? "end" : "}";
+        auto end_statement = [&] { if (block) accept(";"); else require(";"); };
+
+        struct Scope { Parser& p; ~Scope() {
+            p.receive_fields_ = nullptr; p.receive_mail_.clear(); p.receive_guard_.clear(); p.receive_sealed_ = false;
+        } } scope{*this};
+        receive_fields_ = &names;
+        receive_mail_ = mail;
+        receive_sealed_ = sealed;
+        Parameter value;
+        value.name = kActorMailValue;
+        method.parameters.push_back(std::move(value));
+
+        while (token_.text != close && token_.text != "return") {
+            if (token_.text != "self")
+                receive_unsupported("a receive body may only update fields, use handle_state and send one reply");
+            require("self");
+            require(".");
+            if (token_.text == "send" && peek_next().text == "(") {
+                require("send");
+                require("(");
+                method.result = expression();
+                require(")");
+                end_statement();
+                // Later effects would run before the reply is recorded.
+                if (token_.text != close && token_.text != "return")
+                    receive_unsupported("self.send must be the last action of receive");
+                break;
+            }
+            if (sealed) {
+                if (token_.text != "handle_state")
+                    fail("E_SEALED: sealed actor state is reachable only through self.handle_state");
+                open_handle_state("write");
+                open_state_guard();
+                require("{");
+                do {
+                    if (token_.text != receive_guard_) receive_unsupported("a critical-write guard may only assign state fields");
+                    require(receive_guard_.c_str());
+                    require(".");
+                    receive_field_write(method);
+                    if (token_.text != "}") require(";");
+                } while (token_.text != "}");
+                require("}");
+                receive_guard_.clear();
+                require(")");
+                end_statement();
+                continue;
+            }
+            if (peek_next().text != "=")
+                receive_unsupported("a receive body may only update fields and send one reply");
+            receive_field_write(method);
+            end_statement();
+        }
+        if (accept("return")) end_statement();
+        require(close);
+        if (!method.result) method.result = make_expression(Expression::Kind::Integer, method.offset);
+        actor.canonical_receive = true;
+        actor.on_message = std::move(method);
+    }
+
+    /** Names inside receive: `mail.value`, `self.f`, or `s.f` in a guard.
+     *  Returns null when the token is none of these. */
+    std::unique_ptr<Expression> receive_operand() {
+        const auto offset = token_.offset;
+        auto variable = [&](std::string name) {
+            auto e = make_expression(Expression::Kind::Variable, offset);
+            e->name = std::move(name);
+            return e;
+        };
+        auto field = [&] {
+            const std::string name = identifier();
+            if (!receive_fields_->count(name)) fail("unknown actor field '" + name + "'");
+            return variable(name);
+        };
+        if (token_.text == receive_mail_) {
+            advance();
+            if (token_.text != "." || peek_next().text != "value")
+                fail("E_ACTOR_MAIL_VALUE: use " + receive_mail_ + ".value; a message is never unwrapped silently");
+            require(".");
+            require("value");
+            return variable(kActorMailValue);
+        }
+        if (!receive_guard_.empty() && token_.text == receive_guard_) {
+            advance();
+            require(".");
+            return field();
+        }
+        if (token_.text == "self") {
+            if (!receive_guard_.empty()) fail("actor state guard may not use self");
+            advance();
+            require(".");
+            if (!receive_sealed_) return field();
+            if (token_.text != "handle_state")
+                fail("E_SEALED: sealed actor state is reachable only through self.handle_state");
+            open_handle_state("read");
+            open_state_guard();
+            auto result = expression();
+            receive_guard_.clear();
+            require(")");
+            return result;
+        }
+        if (receive_fields_->count(std::string(token_.text)) && peek_next().text != "(")
+            fail("actor field '" + std::string(token_.text) + "' must be written as a member of self or its state guard");
+        return nullptr;
+    }
+
     ActorDecl actor_declaration() {
         ActorDecl actor;
         actor.offset = token_.offset;
@@ -4600,10 +4807,13 @@ private:
         if (token_.text == "receive" || explicit_receive()) {
             fail("native actor receive/private abstract slots unsupported: ActorMail<T>, explicit/implicit Self receiver, originating-slot authority and trusted mailbox virtual dispatch lowering required; no IR may be emitted; native ActorMail<T> receive and actor outputs require typed message and mailbox lowering; unsupported");
         }
-        if (token_.text == "state") {
-            fail("native actor state { ... } requires sealed handle_state lowering; legacy scalar actor fields are not this contract");
-        }
         std::unordered_set<std::string> names;
+        if (token_.text == "state") {
+            sealed_actor_state(actor, names);
+            canonical_receive(actor, names, true);
+            require(braced ? "}" : "end");
+            return actor;
+        }
         while (token_.text == "let" || token_.text == "const" || token_.text == "val") {
             if (actor.fields.size() == 16) fail("native actor field limit exceeded (16)");
             LocalBinding field;
@@ -4625,6 +4835,11 @@ private:
         }
         if (token_.text == "final") {
             fail("native final actor fields require typed field initialization and ownership lowering");
+        }
+        if (token_.text == "receive" && !actor.fields.empty()) {
+            canonical_receive(actor, names, false);
+            require(braced ? "}" : "end");
+            return actor;
         }
         // Canonical receive / private abstract hooks are trusted runtime ingress,
         // never legacy on_message(int). Reject both Self spellings before
@@ -12724,6 +12939,8 @@ private:
 
     std::unique_ptr<Expression> primary_operand() {
         const auto offset = token_.offset;
+        if (receive_fields_ && token_.kind == Kind::Identifier)
+            if (auto operand = receive_operand()) return operand;
         if (token_.kind == Kind::Symbol && token_.text == "(") {
             const auto next = peek_next();
             if (next.kind == Kind::Symbol && (next.text == "->" || next.text == "||"))
@@ -16369,6 +16586,11 @@ private:
     bool external_class_receiver_mutable_ = false;
     // Inside a native actor on_message body: `self.field` names the actor field.
     bool actor_handler_active_ = false;
+    // Inside canonical receive(ActorMail<int> mail): the names it may use.
+    const std::unordered_set<std::string>* receive_fields_ = nullptr;
+    std::string receive_mail_;
+    std::string receive_guard_;
+    bool receive_sealed_ = false;
     bool native_iterator_projection_ = false;
     bool continuation_join_required_ = false;
     bool continuation_join_seen_ = false;

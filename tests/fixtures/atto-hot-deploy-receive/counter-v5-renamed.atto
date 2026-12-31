@@ -1,0 +1,10 @@
+// `total` renamed to `sum`: never inferred, so staging must refuse it.
+define actor Counter as
+  let int sum = 0;
+
+  receive(ActorMail<int> mail): void {
+    self.sum = self.sum + mail.value;
+    self.send(self.sum);
+    return;
+  }
+end

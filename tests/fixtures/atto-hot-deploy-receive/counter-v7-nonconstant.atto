@@ -1,0 +1,12 @@
+// New field whose initializer is not a compile-time constant: refused.
+define actor Counter as
+  let int total = 0;
+  let int seen = 1 + 1;
+
+  receive(ActorMail<int> mail): void {
+    self.total = self.total + mail.value;
+    self.seen = self.seen + 1;
+    self.send(self.total);
+    return;
+  }
+end
