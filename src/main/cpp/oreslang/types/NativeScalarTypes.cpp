@@ -444,11 +444,14 @@ void validate_native_scalar_types(const Program& program) {
             else compare(*guard.lhs, *guard.rhs, locals);
             require(expression(*guard.result, locals), result, guard.offset, "guarded return type");
         }
+        for (const auto& write : fn.actor_field_writes) {
+            require(expression(*write.expression, locals), scalar(false), write.offset,
+                    write.binds_local ? "actor local requires int" : "actor field requires int");
+            if (write.binds_local) locals.emplace(write.field, scalar(false));
+        }
         if (fn.result) require(expression(*fn.result, locals), result, fn.offset, "return type");
         for (const auto& send : fn.actor_sends)
             require(expression(*send.payload, locals), scalar(false), send.offset, "actor message requires int");
-        for (const auto& write : fn.actor_field_writes)
-            require(expression(*write.expression, locals), scalar(false), write.offset, "actor field requires int");
     };
     for (const auto& fn : program.functions) {
         if (fn.name == "main" && (fn.return_type != ScalarType::I64 || !fn.return_class.empty() || !fn.return_sum.empty())) fail(fn.offset, "OS entrypoint requires int or void");
@@ -460,6 +463,7 @@ void validate_native_scalar_types(const Program& program) {
             require(expression(*field.initializer, fields), scalar(false), field.offset, "actor initializer requires int");
             fields.emplace(field.name, scalar(false));
         }
+        if (actor.on_start) function(*actor.on_start, fields);
         function(actor.on_message, std::move(fields));
     }
 }
