@@ -29,6 +29,8 @@ jobs:
           rustup toolchain install 1.85.1 --profile minimal
           node --version
           cargo +1.85.1 test --locked --manifest-path frontend/Cargo.toml --lib contextual_specialization::tests
+          # guest_capture_native_clang runs the built attoc binary.
+          cargo +1.85.1 build --locked --manifest-path frontend/Cargo.toml --bin attoc
           cargo +1.85.1 test --locked --manifest-path frontend/Cargo.toml --lib contextual_specialization::tests::guest_capture -- --ignored
       - name: Entire bundled frontend library
         run: cargo +1.85.1 test --locked --manifest-path frontend/Cargo.toml --lib
