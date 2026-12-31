@@ -13177,3 +13177,25 @@ if(BUILD_TESTING AND TARGET oreslang-llvmc)
   add_test(NAME native_ownership_affine_join_complete COMMAND oreslang-native-ownership-join-test)
   set_tests_properties(native_ownership_affine_join_complete PROPERTIES TIMEOUT 30)
 endif()
+
+if(BUILD_TESTING AND TARGET oreslang-llvmc)
+    # Effect IR is deliberately a header-only, bounded AST admission pass.
+    # Exercise its fixtures and fail-closed negative cases independently of
+    # executing guest code or granting a realtime target certificate.
+    add_executable(oreslang-native-scalar-effect-ir-test
+        tests/native_scalar_effect_ir_test.cpp)
+    target_include_directories(oreslang-native-scalar-effect-ir-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(oreslang-native-scalar-effect-ir-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic -Werror -UNDEBUG>)
+    add_test(NAME native_scalar_effect_ir_v1_admission
+        COMMAND oreslang-native-scalar-effect-ir-test)
+    set_tests_properties(native_scalar_effect_ir_v1_admission PROPERTIES TIMEOUT 20)
+
+    add_test(NAME native_scalar_effect_ir_source_compiler_v1
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_scalar_effect_ir_cli.py"
+            --compiler "$<TARGET_FILE:oreslang-llvmc>")
+    set_tests_properties(native_scalar_effect_ir_source_compiler_v1
+        PROPERTIES TIMEOUT 45)
+endif()

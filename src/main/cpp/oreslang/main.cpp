@@ -32,6 +32,7 @@
 #include "oreslang/frontend/CoreLibrarySources.hpp"
 #include "oreslang/runtime/TargetAbi.hpp"
 #include "oreslang/runtime/DeploymentProfile.hpp"
+#include "oreslang/types/ScalarEffectIr.hpp"
 #include "oreslang/runtime/CoreLog.hpp"
 #include "oreslang/types/RealtimeAnalysis.hpp"
 
@@ -1439,6 +1440,7 @@ int main(int argc, char** argv) {
     bool bounded_allocator_provider = false;
     bool rt_check_only = false;
     bool analyze_only = false;
+    bool emit_scalar_effect_ir = false;
     bool frontend_check_only = false;
     bool emit_protocol_actors = false;
     bool gpu_g1_kernel_ir = false;
@@ -1568,6 +1570,9 @@ int main(int argc, char** argv) {
         } else if (arg == "--analyze") {
             if (analyze_only) { std::cerr << "duplicate analyze option\n"; return 2; }
             analyze_only = true;
+        } else if (arg == "--emit-scalar-effect-ir") {
+            if (emit_scalar_effect_ir) { std::cerr << "duplicate effect-IR option\n"; return 2; }
+            emit_scalar_effect_ir = true;
         } else if (arg == "--emit-protocol-actors") {
             if (emit_protocol_actors) { std::cerr << "duplicate protocol artifact option\n"; return 2; }
             emit_protocol_actors = true;
@@ -1973,6 +1978,15 @@ int main(int argc, char** argv) {
                 oreslang::frontend::CoreProviderRequirement::Allocator)
             : 0u;
 
+    if (emit_scalar_effect_ir &&
+            (analyze_only || frontend_check_only || constraint_descriptors_only ||
+             tree_shake || !tree_shake_roots.empty() || experimental_owned_int ||
+             experimental_rt_scalar_loop || native_hard_rt_profile || rt_check_only ||
+             rt_entry_seen || rt_report_seen || target_seen || isolate_entry_seen ||
+             source_log_manifest_seen || allocator_provider_seen)) {
+        std::cerr << "scalar effect-IR export requires default host target and no other profile\n";
+        return 2;
+    }
     if (analyze_only &&
             (constraint_descriptors_only || rt_check_only || rt_entry_seen ||
              rt_report_seen || native_hard_rt_profile || experimental_owned_int ||
@@ -2033,7 +2047,7 @@ int main(int argc, char** argv) {
     if (admittedLevel != oreslang::CoreLog::Level::Off)
         coreLog.reset(new (std::nothrow) oreslang::CoreLog(admittedLevel));
     if (path == nullptr) {
-        std::cerr << "usage: oreslang-llvmc [--guest-abi=tenant-vm|atto-wasm-actor-v1] [--experimental-pointer-int-aot] [--experimental-nominal-enum-v1] [--experimental-static-ffi-i64-aot] [--ffi-grant=atto.math.i64.v1] [--release|--strict-aot|--hard-rt] [--freestanding] [--deployment-profile=ebpf-xdp|ebpf-tc|carrier-linux|fpga-hls|asic-rtl (not yet certified)] [--allocator-provider=bounded-arena] [--library-profile=core|std] [--constraint-descriptors] [--aot-profile=sealed-scalar-v1|sealed-class-fields-v1|actor-region-v1] [--tree-shake] [--tree-shake-root=name ...] [--profile=native-hard-rt] [--check|--analyze] [--rt-check] [--rt-entry=name/arity] [--rt-report=path] [--target=host|wasm32|wasm32-unknown-unknown|thumbv7m-none-eabi|x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|i686-unknown-linux-gnu|armv7-unknown-linux-gnueabihf] [--experimental-owned-int] [--experimental-rt-scalar-loop] [--isolate-entry=name --tenant-execution=trusted|untrusted] [--core-log-level=off|error|warn|info|debug|trace] [--no-core-log] <source.atto|source.ores>\n"
+        std::cerr << "usage: oreslang-llvmc [--emit-scalar-effect-ir] [--guest-abi=tenant-vm|atto-wasm-actor-v1] [--experimental-pointer-int-aot] [--experimental-nominal-enum-v1] [--experimental-static-ffi-i64-aot] [--ffi-grant=atto.math.i64.v1] [--release|--strict-aot|--hard-rt] [--freestanding] [--deployment-profile=ebpf-xdp|ebpf-tc|carrier-linux|fpga-hls|asic-rtl (not yet certified)] [--allocator-provider=bounded-arena] [--library-profile=core|std] [--constraint-descriptors] [--aot-profile=sealed-scalar-v1|sealed-class-fields-v1|actor-region-v1] [--tree-shake] [--tree-shake-root=name ...] [--profile=native-hard-rt] [--check|--analyze] [--rt-check] [--rt-entry=name/arity] [--rt-report=path] [--target=host|wasm32|wasm32-unknown-unknown|thumbv7m-none-eabi|x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|i686-unknown-linux-gnu|armv7-unknown-linux-gnueabihf] [--experimental-owned-int] [--experimental-rt-scalar-loop] [--isolate-entry=name --tenant-execution=trusted|untrusted] [--core-log-level=off|error|warn|info|debug|trace] [--no-core-log] <source.atto|source.ores>\n"
                   << "Supported: int functions/parameters, return arithmetic, and same-module calls.\n";
         return 2;
     }
@@ -2371,6 +2385,15 @@ int main(int argc, char** argv) {
             // This is after the real parser, linker and type/ownership gates.
             // Never emit IR or execute guest code in the analysis path.
             return print_native_analysis_v0(ast);
+        }
+
+        if (emit_scalar_effect_ir) {
+            // Validate the same AST with the ordinary backend before exposing
+            // the conservative scalar effect model.
+            (void)oreslang::emit_verified_llvm_ir(ast, false, false);
+            std::cout << oreslang::emit_native_scalar_effect_ir_v1(ast);
+            std::cout.flush();
+            return 0;
         }
 
         if (constraint_descriptors_only) {
