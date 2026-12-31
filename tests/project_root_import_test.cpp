@@ -302,8 +302,11 @@ note = "good"
         write_text(dir/".ores.pkg.toml", "schema_version = \"1\"\n");
         write_text(dir/"main.atto", "");
         write_text(dir/"lib.ores", "");
-        if (resolve(dir/"main.atto", "+/lib") != fs::canonical(dir/"lib.ores"))
-            throw std::runtime_error("missing canonical .atto must allow explicit migration fallback");
+        must_fail("canonical extensionless import cannot downgrade", "cannot resolve native project-root import",
+                  [&] { (void)resolve(dir/"main.atto", "+/lib"); });
+        write_text(dir/"main.ores", "");
+        if (resolve(dir/"main.ores", "+/lib") != fs::canonical(dir/"lib.ores"))
+            throw std::runtime_error("legacy .ores importer must retain its migration fallback");
         must_fail("explicit missing .atto cannot downgrade", "cannot resolve native project-root import",
                   [&] { (void)resolve(dir/"main.atto", "+/lib.atto"); });
     }

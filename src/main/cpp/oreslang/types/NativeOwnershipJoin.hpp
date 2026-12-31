@@ -21,6 +21,7 @@ struct LocalOwnership {
     bool heap_owned = false; // Experimental region slots cannot transfer ownership yet.
     bool native_box_i64 = false; // non-Copy Box<int> with compiler-validated .get
     bool int_array = false; // Non-copy lexical array; no borrows or escapes.
+    bool nominal_sum_owner = false; // affine success-payload resource, even when absent
     bool record_view = false; // readonly materialized value, not an incoming loan
     bool mutable_owner = false; // lexical let mut or exclusive borrowed parameter
     bool assignable = false; // lexical slot replacement, not referent mutation
@@ -31,6 +32,7 @@ struct LocalOwnership {
     std::unordered_map<std::string, std::size_t> direct_shared_loans;
     std::unordered_set<std::string> direct_exclusive_loans;
     std::string class_name;
+    std::string element_loan_root; // lexical array projection freezes this owner
     std::unordered_set<std::string> mutable_paths;
     std::unordered_map<std::string, std::string> subobjects;
     std::unordered_set<std::string> class_fields;
@@ -56,6 +58,7 @@ inline bool same_affine_state(const Locals& left, const Locals& right) {
             a.heap_owned != b.heap_owned ||
             a.native_box_i64 != b.native_box_i64 ||
             a.int_array != b.int_array ||
+            a.nominal_sum_owner != b.nominal_sum_owner ||
             a.record_view != b.record_view ||
             a.mutable_owner != b.mutable_owner ||
             a.assignable != b.assignable ||
@@ -64,6 +67,7 @@ inline bool same_affine_state(const Locals& left, const Locals& right) {
             a.direct_shared_loans != b.direct_shared_loans ||
             a.direct_exclusive_loans != b.direct_exclusive_loans ||
             a.class_name != b.class_name ||
+            a.element_loan_root != b.element_loan_root ||
             a.mutable_paths != b.mutable_paths ||
             a.subobjects != b.subobjects ||
             a.class_fields != b.class_fields ||

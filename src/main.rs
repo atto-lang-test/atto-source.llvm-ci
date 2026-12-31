@@ -5,6 +5,15 @@ use std::io::{Read as IoRead, Write as IoWrite};
 use std::process::{Command, Stdio};
 
 mod target_native;
+#[cfg(atto_nominal_graph)]
+mod nominal_llvm_ir;
+#[cfg(atto_nominal_graph)]
+use atto_nominal_source as nominal_frontend;
+#[cfg(atto_nominal_graph)]
+mod nominal_native;
+#[cfg(atto_nominal_graph)]
+#[path = "nominal_http_descriptor.rs"]
+mod http_actor_native;
 mod portable_diagnostics_v1;
 mod launcher_check;
 mod closed_module;
@@ -1570,6 +1579,55 @@ fn cli() -> Result<(), String> {
         return Err("E_QUALIFIED_PROVIDER: expected package version namespace symbol source.atto -o output.ll".into());
     }
 
+    #[cfg(atto_nominal_graph)]
+    if args.first().is_some_and(|mode| mode == "--emit-borrow-report") {
+        if let [_, source, out_flag, output, sha_flag, commit] = args.as_slice() {
+            if out_flag == "--out" && sha_flag == "--compiler-git-sha" {
+                let report = nominal_frontend::borrow_report_file(
+                    std::path::Path::new(source), commit, sha256::hex_digest)?;
+                std::fs::File::create_new(output)
+                    .and_then(|mut file| file.write_all(report.as_bytes()))
+                    .map_err(|error| error.to_string())?;
+                return Ok(());
+            }
+        }
+        return Err("--emit-borrow-report SOURCE.atto --out REPORT --compiler-git-sha SHA".into());
+    }
+
+    // Native nominal source graph, with explicit independently lowered LLVM IR.
+    // The trusted runtime links this IR as an ordinary AOT object.
+    #[cfg(atto_nominal_graph)]
+    if args.first().is_some_and(|a| a == "--emit-nominal-llvm-v1" || a == "--check-nominal-source-v1") {
+        match args.as_slice() {
+            [mode, src] if mode == "--check-nominal-source-v1" => {
+                nominal_frontend::check_file(std::path::Path::new(src))?;
+                return Ok(());
+            }
+            [mode, src, flag, out, options @ ..] if mode == "--emit-nominal-llvm-v1" && flag == "-o" => {
+                let sanitize_address = match options {
+                    [] => false,
+                    [option] if option == "--sanitize-address" => true,
+                    _ => return Err("E_ARGS: unknown nominal LLVM emission option".into()),
+                };
+                let program = nominal_frontend::parse_file(std::path::Path::new(src))?;
+                let ir = if sanitize_address {
+                    nominal_native::emit_with_address_sanitizer(&program, true)?
+                } else { nominal_native::emit(&program)? };
+                let (stage, mut file) = OutputStage::create(std::path::Path::new(src), std::path::Path::new(out))?;
+                file.write_all(ir.as_bytes()).map_err(|e| format!("E_OUTPUT: {e}"))?;
+                file.flush().map_err(|e| format!("E_OUTPUT: {e}"))?;
+                drop(file);
+                return stage.publish();
+            }
+            _ => return Err("E_ARGS: --emit-nominal-llvm-v1 source.atto -o output.ll [--sanitize-address] or --check-nominal-source-v1 source.atto".into()),
+        }
+    }
+
+    #[cfg(not(atto_nominal_graph))]
+    if args.first().is_some_and(|a| a == "--emit-nominal-llvm-v1" || a == "--check-nominal-source-v1") {
+        return Err("E_NOMINAL_BUILD: build atto-llvm using nominal-compiler/Cargo.toml to enable native nominal source graphs".into());
+    }
+
     // Isolated library ABI: explicit IR only, never an executable main.
     if let [src, flag, out, mode] = args.as_slice() {
         if flag == "-o" && (mode == "--owned-unwind-v1" || mode == "--growing-array-host-backed-v1") {
@@ -1660,14 +1718,14 @@ fn cli() -> Result<(), String> {
         .arg(&staged.temp)
         .arg("-");
     if reactive {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let root = std::path::Path::new(option_env!("ATTO_LLVM_REPO_ROOT").unwrap_or(env!("CARGO_MANIFEST_DIR")));
         compiler.args(["-x", "c++", "-std=c++17", "-I"])
             .arg(root.join("src/main/cpp"))
             .arg(root.join("runtime/reactive_guest.cpp"));
     }
     if supervised { compiler.arg("-Wno-override-module"); }
     if native_actor_mode || supervised {
-        let runtime = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        let runtime = std::path::Path::new(option_env!("ATTO_LLVM_REPO_ROOT").unwrap_or(env!("CARGO_MANIFEST_DIR")))
             .join(if supervised { "runtime/supervised_actor_v1.c" } else { "runtime/actor_runtime.c" });
         if !runtime.is_file() {
             return Err("E_NATIVE_ACTOR_RUNTIME: native C actor runtime missing".into());
