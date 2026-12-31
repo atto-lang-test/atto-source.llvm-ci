@@ -16596,7 +16596,8 @@ private:
     bool do_starts_suspension() const {
         const auto next = peek_next().text;
         return next == "select" || next == "nb-select" || next == "nb" ||
-            next == "readch" || next == "writech" || next == "await" || next == "async";
+            next == "readch" || next == "writech" || next == "await" || next == "async" ||
+            next == "task";
     }
 
     [[noreturn]] void fail(const std::string& reason) const {
