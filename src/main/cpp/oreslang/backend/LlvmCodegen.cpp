@@ -117,6 +117,7 @@ struct RegionMoveLowering {
     const std::unordered_set<std::string>* native_box_names = nullptr;
     bool hosted_trap_arithmetic = false;
     llvm::BasicBlock* checked_failure = nullptr;
+    bool checked_division = false; // checked_failure also takes a failed division
     const std::unordered_map<std::string, llvm::Value*>* iterator_item_tags = nullptr;
     bool ordered_owner_status = false;
     std::function<llvm::Value*(const Expression&, llvm::Value*, llvm::Value*)> add_owned_element;
@@ -1032,12 +1033,14 @@ llvm::Value* lower(const Expression& expr,
                 throw std::runtime_error("native integer division requires two operands");
             // Keep recoverable and resumable failure semantics out of this
             // terminal-only slice rather than accidentally bypassing cleanup.
-            if (moves && moves->checked_failure)
+            const bool recover = moves && moves->checked_failure && moves->checked_division;
+            if (moves && moves->checked_failure && !recover)
                 throw std::runtime_error("E_DIVISION_PROFILE_UNSUPPORTED: dynamic division in checked continuation");
             auto* lhs = lower(*expr.left, builder, i64, storage, field_storage, functions, moves);
             auto* rhs = lower(*expr.right, builder, i64, storage, field_storage, functions, moves);
             auto* parent = builder.GetInsertBlock()->getParent();
-            auto* failed = llvm::BasicBlock::Create(builder.getContext(), "div.trap", parent);
+            auto* failed = recover ? moves->checked_failure
+                : llvm::BasicBlock::Create(builder.getContext(), "div.trap", parent);
             auto* proceed = llvm::BasicBlock::Create(builder.getContext(), "div.ok", parent);
             auto* zero = builder.CreateICmpEQ(rhs, llvm::ConstantInt::get(i64, 0));
             auto* overflow = builder.CreateAnd(
@@ -1045,8 +1048,10 @@ llvm::Value* lower(const Expression& expr,
                 builder.CreateICmpEQ(rhs, llvm::ConstantInt::getSigned(i64, -1)));
             auto* fault = builder.CreateOr(zero, overflow, "div.fault");
             builder.CreateCondBr(fault, failed, proceed);
-            builder.SetInsertPoint(failed);
-            pending_cleanup_v1::fail_operation(builder);
+            if (!recover) {
+                builder.SetInsertPoint(failed);
+                pending_cleanup_v1::fail_operation(builder);
+            }
             builder.SetInsertPoint(proceed);
             // Defined even in a constant-folded unreachable success block.
             auto* safe = builder.CreateSelect(fault, llvm::ConstantInt::get(i64, 1), rhs);
@@ -1062,12 +1067,16 @@ llvm::Value* lower(const Expression& expr,
             // A zero divisor traps, like checked overflow.
             auto* module = builder.GetInsertBlock()->getModule();
             auto* parent = builder.GetInsertBlock()->getParent();
-            auto* failed = llvm::BasicBlock::Create(builder.getContext(), "rem.zero.trap", parent);
+            const bool recover = moves && moves->checked_failure && moves->checked_division;
+            auto* failed = recover ? moves->checked_failure
+                : llvm::BasicBlock::Create(builder.getContext(), "rem.zero.trap", parent);
             auto* proceed = llvm::BasicBlock::Create(builder.getContext(), "rem.ok", parent);
             builder.CreateCondBr(builder.CreateICmpEQ(right, llvm::ConstantInt::get(i64, 0), "rem.zero"),
                 failed, proceed);
-            builder.SetInsertPoint(failed);
-            pending_cleanup_v1::fail_operation(builder);
+            if (!recover) {
+                builder.SetInsertPoint(failed);
+                pending_cleanup_v1::fail_operation(builder);
+            }
             builder.SetInsertPoint(proceed);
             // Any value modulo -1 is 0, including INT64_MIN, but LLVM srem INT64_MIN, -1
             // is poison. srem by 1 is also 0, so divide by 1 in that case instead.
@@ -1834,6 +1843,85 @@ std::string emit_native_continuation(const NativeContinuationProgram& task) {
 }
 
 } // namespace
+
+/** `atto_actor_<Type>_migrations_v1` and one pure function per block, matching
+ *  AttoActorMigrationV1 in runtime/AttoActorDeployV1.h. A function returns 1
+ *  when checked arithmetic fails, and the runtime then keeps the old state. */
+static void emit_actor_migrations(llvm::Module& module, const ActorDecl& actor) {
+    if (actor.migrations.empty()) return;
+    namespace img = atto::actor_image_v1;
+    auto& context = module.getContext();
+    auto* i64 = llvm::Type::getInt64Ty(context);
+    auto* i32 = llvm::Type::getInt32Ty(context);
+    auto* ptr = llvm::PointerType::getUnqual(context);
+    const std::unordered_map<std::string, llvm::Value*> no_fields;
+    const std::unordered_map<std::string, llvm::Function*> no_functions;
+    auto* entry_type = llvm::StructType::get(context, {i64, i64, ptr, ptr});
+    std::vector<llvm::Constant*> entries;
+    std::vector<std::string> own;
+    for (const auto& field : actor.fields) own.push_back(field.name);
+
+    for (std::size_t n = 0; n < actor.migrations.size(); ++n) {
+        const auto& block = actor.migrations[n];
+        const std::string symbol = "atto_actor_" + actor.name + "_migrate_" + std::to_string(n);
+        const auto& source = block.reverse ? own : block.header;
+        const auto& target = block.reverse ? block.header : own;
+        auto* run = llvm::Function::Create(llvm::FunctionType::get(i32, {ptr, ptr, i64, ptr, i64}, false),
+            llvm::Function::InternalLinkage, symbol, module);
+        run->addFnAttr(llvm::Attribute::NoUnwind);
+        llvm::IRBuilder<> b(llvm::BasicBlock::Create(context, "entry", run));
+        auto* failed = llvm::BasicBlock::Create(context, "failed", run);
+        auto* shaped = llvm::BasicBlock::Create(context, "shaped", run);
+        b.CreateCondBr(b.CreateAnd(b.CreateICmpEQ(run->getArg(2), b.getInt64(source.size())),
+                                   b.CreateICmpEQ(run->getArg(4), b.getInt64(target.size()))), shaped, failed);
+        b.SetInsertPoint(failed);
+        b.CreateRet(b.getInt32(1));
+        b.SetInsertPoint(shaped);
+        std::unordered_map<std::string, llvm::Value*> slots;
+        for (std::size_t i = 0; i < source.size(); ++i)
+            slots.emplace(source[i], b.CreateConstInBoundsGEP1_64(i64, run->getArg(1), i, source[i] + ".old"));
+        RegionMoveLowering checked;
+        checked.checked_failure = failed;
+        checked.checked_division = true;
+        std::unordered_map<std::string, llvm::Value*> built;
+        for (const auto& write : block.writes)
+            built.emplace(write.field, lower(*write.expression, b, i64, slots, no_fields, no_functions, &checked));
+        for (std::size_t i = 0; i < target.size(); ++i) {
+            llvm::Value* value = nullptr;
+            std::int64_t literal = 0;
+            if (const auto it = built.find(target[i]); it != built.end()) value = it->second;
+            else if (const auto old = slots.find(target[i]);
+                     old != slots.end() && !block.dropped.count(target[i])) value = b.CreateLoad(i64, old->second);
+            else if (!block.reverse && img::upgrade_initializer(actor, actor.fields[i], literal))
+                value = llvm::ConstantInt::getSigned(i64, literal);
+            else throw std::runtime_error("invalid actor migration lowering");
+            b.CreateStore(value, b.CreateConstInBoundsGEP1_64(i64, run->getArg(3), i, target[i] + ".new"));
+        }
+        b.CreateRet(b.getInt32(0));
+
+        std::vector<llvm::Constant*> words;
+        for (const auto& name : block.header) {
+            words.push_back(llvm::ConstantInt::get(i64, img::fnv1a64(name)));
+            words.push_back(llvm::ConstantInt::get(i64, img::type_tag(ScalarType::I64)));
+        }
+        auto* header_type = llvm::ArrayType::get(i64, words.size());
+        auto* header = new llvm::GlobalVariable(module, header_type, true, llvm::GlobalValue::InternalLinkage,
+            llvm::ConstantArray::get(header_type, words), symbol + ".header");
+        header->setAlignment(llvm::Align(8));
+        entries.push_back(llvm::ConstantStruct::get(entry_type, {
+            llvm::ConstantInt::get(i64, block.reverse ? 1 : 0),
+            llvm::ConstantInt::get(i64, block.header.size()), header, run}));
+    }
+    auto* list_type = llvm::ArrayType::get(entry_type, entries.size());
+    auto* list = new llvm::GlobalVariable(module, list_type, true, llvm::GlobalValue::InternalLinkage,
+        llvm::ConstantArray::get(list_type, entries), "atto_actor_" + actor.name + "_migrate.entries");
+    list->setAlignment(llvm::Align(8));
+    auto* table_type = llvm::StructType::get(context, {i64, llvm::PointerType::getUnqual(context)});
+    auto* table = new llvm::GlobalVariable(module, table_type, true, llvm::GlobalValue::ExternalLinkage,
+        llvm::ConstantStruct::get(table_type, {llvm::ConstantInt::get(i64, entries.size()), list}),
+        "atto_actor_" + actor.name + "_migrations_v1");
+    table->setAlignment(llvm::Align(8));
+}
 
 static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32_target,
                                   bool cortex_m_target,
@@ -4697,7 +4785,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                     break;
                 }
                 cover(action.coverage_site);
-                if (action.kind == Statement::Kind::ForEach || action.kind == Statement::Kind::ForIndex || action.kind == Statement::Kind::Conditional || action.kind == Statement::Kind::Return || action.kind == Statement::Kind::UsingTelemetrySpan || action.kind == Statement::Kind::Loop || action.kind == Statement::Kind::Break || action.kind == Statement::Kind::Continue) {
+                if (action.kind == Statement::Kind::ForEach || action.kind == Statement::Kind::ForIndex || action.kind == Statement::Kind::Conditional || action.kind == Statement::Kind::Return || action.kind == Statement::Kind::UsingTelemetrySpan || action.kind == Statement::Kind::Loop || action.kind == Statement::Kind::Break || action.kind == Statement::Kind::Continue || action.kind == Statement::Kind::Throw) {
                     lower_control(action); continue;
                 }
                 if (action.kind != Statement::Kind::ScopedLocal) {
@@ -4717,6 +4805,10 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             }
         };
         lower_control = [&](const Statement& stmt) {
+            if (stmt.kind == Statement::Kind::Throw) {
+                pending_cleanup_v1::fail_throw(builder, stmt.throw_message);
+                return;
+            }
             if (stmt.kind == Statement::Kind::Break ||
                     stmt.kind == Statement::Kind::Continue) {
                 if (loop_targets.empty())
@@ -4901,11 +4993,14 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             }
             if (stmt.kind == Statement::Kind::ForEach || stmt.kind == Statement::Kind::ForIndex ||
                     stmt.kind == Statement::Kind::Conditional || stmt.kind == Statement::Kind::UsingTelemetrySpan ||
-                    stmt.kind == Statement::Kind::Loop) {
+                    stmt.kind == Statement::Kind::Loop || stmt.kind == Statement::Kind::Throw) {
                 lower_control(stmt); continue;
             }
             lower_effect(stmt);
         }
+        // Every path threw. The exit code below still needs a block to go in.
+        if (!structured_returns && native_block_has_terminator(builder.GetInsertBlock()))
+            builder.SetInsertPoint(llvm::BasicBlock::Create(context, "after.throw", function));
 
         if (fn.bounded_actor_churn) {
             // First dynamic actor-CFG slice. Scope the opaque actor ref to
@@ -5261,7 +5356,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 ? awaited_result
                 : (fn.result
                     ? lower_return(*fn.result)
-                    : nullptr);
+                    : (fn.returns_void ? nullptr : llvm::ConstantInt::get(i64, 0))); // unreachable: every path threw
             emit_lexical_cleanup();
             // A synchronous same-signature forwarding call can reuse the incoming
             // borrow argument register. Do not mark a call that can touch a new
@@ -5365,7 +5460,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                     ? awaited_result
                     : (fn.result
                         ? lower_return(*fn.result)
-                        : nullptr);
+                        : (fn.returns_void ? nullptr : llvm::ConstantInt::get(i64, 0))); // unreachable: every path threw
                 branch_to_cleanup(result);
             } else {
                 for (const auto& guard : fn.early_returns)
@@ -5810,6 +5905,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 llvm::GlobalValue::ExternalLinkage, llvm::ConstantArray::get(table_type, table_init),
                 "atto_actor_" + actor.name + "_fields_v1");
             fields_table->setAlignment(llvm::Align(8));
+            emit_actor_migrations(module, actor);
         }
         auto* ctor = actorInits.at(actor.name);
         llvm::BasicBlock* initial = llvm::BasicBlock::Create(context, "entry", ctor);
@@ -6810,6 +6906,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             pending_cleanup_v1::isolate_turn(*handler);
         }
     }
+    pending_cleanup_v1::report(module, !wasm32_target && !cortex_m_target);
     // A zero mask starts no writer, so such programs gain no runtime import.
     if (native_main && console_mask) drain_console_before_traps(module);
     std::string diagnostics;

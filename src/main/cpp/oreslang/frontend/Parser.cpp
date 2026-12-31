@@ -23,6 +23,7 @@
 #include "oreslang/frontend/GpuKernelSourceLink.hpp"
 #include "oreslang/frontend/GpuKernelBodyHir.hpp"
 #include "oreslang/frontend/GpuKernelOpenClSource.hpp"
+#include "oreslang/frontend/ConstructorBodies.hpp"
 #include "oreslang/frontend/MethodResolver.hpp"
 #include "oreslang/types/NativeScalarTypes.hpp"
 #include "oreslang/types/InvertedProductionSourceMir.hpp"
@@ -5303,7 +5304,154 @@ private:
         actor.on_message = std::move(method);
     }
 
-    /** `on_start` and `receive`, each at most once, in either order. */
+    /** `upgrade from (...)` or `downgrade to (...)`; see ActorMigration. */
+    bool at_actor_migration() const {
+        return (token_.text == "upgrade" && peek_next().text == "from") ||
+               (token_.text == "downgrade" && peek_next().text == "to");
+    }
+
+    /** Only arithmetic over the fields being read. No call can be checked for
+     * effects here, so none is allowed. */
+    void require_pure_migration(const Expression* e, const ActorMigration& block,
+                                std::unordered_set<std::string>& read) const {
+        using K = Expression::Kind;
+        if (!e) return;
+        switch (e->kind) {
+            case K::Variable:
+                if (block.dropped.count(e->name))
+                    fail("E_UPGRADE_STATE_DUPLICATED: field '" + e->name + "' is read after drop!");
+                read.insert(e->name);
+                break;
+            case K::Integer: case K::Boolean: case K::Negate: case K::Abs: case K::LogicalNot:
+            case K::Add: case K::Subtract: case K::Multiply: case K::Divide: case K::Remainder: case K::Modulo:
+            case K::BitAnd: case K::BitXor: case K::BitOr:
+            case K::ShiftLeft: case K::ShiftRight: case K::ShiftUnsignedRight:
+            case K::Equal: case K::NotEqual: case K::Less: case K::LessEqual: case K::Greater: case K::GreaterEqual:
+            case K::LogicalAnd: case K::LogicalOr: case K::LogicalXor: case K::Conditional:
+                break;
+            default:
+                fail("E_UPGRADE_MIGRATE_IMPURE: a migration block may only use constants, arithmetic and the fields it is given, not calls or the new state");
+        }
+        for (const auto* part : {e->left.get(), e->right.get(), e->condition.get(), e->condition_lhs.get(),
+                                 e->condition_rhs.get(), e->when_true.get(), e->when_false.get()})
+            require_pure_migration(part, block, read);
+    }
+
+    void actor_migration(ActorDecl& actor, const ActorState& state) {
+        ActorMigration block;
+        block.offset = token_.offset;
+        block.reverse = token_.text == "downgrade";
+        advance();
+        advance();
+        const std::string title = block.reverse ? "downgrade to" : "upgrade from";
+        std::unordered_set<std::string> header;
+        require("(");
+        do {
+            if (token_.text != "int") fail(title + ": native actor fields are int-only; write 'int name'");
+            advance();
+            block.header.push_back(identifier());
+            if (!header.insert(block.header.back()).second)
+                fail(title + ": duplicate field '" + block.header.back() + "'");
+        } while (accept(","));
+        require(")");
+        if (header == state.names)
+            fail(title + ": these are the actor's own fields, so there is nothing to migrate");
+        for (const auto& other : actor.migrations)
+            if (other.reverse == block.reverse && header == std::unordered_set<std::string>(
+                    other.header.begin(), other.header.end()))
+                fail(title + ": two blocks name the same fields");
+        // Read one schema, build the other.
+        const auto& source = block.reverse ? state.names : header;
+        const auto& target = block.reverse ? header : state.names;
+
+        struct Scope { Parser& p; ~Scope() { p.receive_fields_ = nullptr; p.receive_guard_.clear(); } } scope{*this};
+        receive_fields_ = &source;
+        require("as");
+        require("|");
+        const std::string from = identifier();
+        require(",");
+        const std::string to = identifier();
+        require("|");
+        if (from == to || source.count(from) || source.count(to) || target.count(from) || target.count(to))
+            fail(title + ": the two binders need names of their own");
+        receive_guard_ = from;
+        require("->");
+        require("{");
+        std::unordered_set<std::string> written, read;
+        while (token_.text != "}") {
+            if (token_.text == "drop") {
+                advance();
+                require("!");
+                if (token_.text != from) fail(title + ": drop! takes a field of '" + from + "'");
+                advance();
+                require(".");
+                const std::string name = identifier();
+                if (!source.count(name)) fail("unknown actor field '" + name + "'");
+                if (!block.dropped.insert(name).second) fail("field '" + name + "' is dropped twice");
+            } else if (token_.text == to) {
+                ActorFieldWrite write;
+                write.offset = token_.offset;
+                advance();
+                require(".");
+                write.field = identifier();
+                if (!target.count(write.field)) fail("unknown actor field '" + write.field + "'");
+                if (!written.insert(write.field).second)
+                    fail("E_UPGRADE_STATE_DUPLICATED: field '" + write.field + "' is assigned twice");
+                require("=");
+                write.expression = expression();
+                require_pure_migration(write.expression.get(), block, read);
+                block.writes.push_back(std::move(write));
+            } else {
+                fail("E_UPGRADE_MIGRATE_IMPURE: a migration block may only assign fields of '" + to +
+                     "' and drop! fields of '" + from + "'");
+            }
+            require(";");
+        }
+        require("}");
+        // Nothing disappears unless the source says so.
+        const auto disposed = [&](const std::string& name) {
+            if (!read.count(name) && !block.dropped.count(name) && (written.count(name) || !target.count(name)))
+                fail("E_UPGRADE_FIELD_UNDISPOSED: " + title + ": field '" + name +
+                     "' is neither read nor carried; use it or write 'drop! " + from + "." + name + ";'");
+        };
+        if (block.reverse) for (const auto& field : actor.fields) disposed(field.name);
+        else for (const auto& name : block.header) disposed(name);
+        actor.migrations.push_back(std::move(block));
+    }
+
+    /** Every field a block builds is assigned, carried, or has a literal that
+     * on_start does not replace. Checked last, because on_start may follow. */
+    void require_migration_sources(const ActorDecl& actor, const ActorState& state) const {
+        for (const auto& block : actor.migrations) {
+            const auto written = [&](const std::string& name) {
+                for (const auto& write : block.writes) if (write.field == name) return true;
+                return false;
+            };
+            const auto unsourced = [&](const std::string& name) {
+                fail(std::string("E_UPGRADE_FIELD_UNSOURCED: ") + (block.reverse ? "downgrade to" : "upgrade from") +
+                     ": field '" + name + "' is neither assigned nor carried");
+            };
+            if (block.reverse) {
+                for (const auto& name : block.header)
+                    if (!written(name) && (!state.names.count(name) || block.dropped.count(name))) unsourced(name);
+                continue;
+            }
+            const std::unordered_set<std::string> header(block.header.begin(), block.header.end());
+            for (const auto& field : actor.fields) {
+                if (written(field.name) || (header.count(field.name) && !block.dropped.count(field.name))) continue;
+                const auto* literal = field.initializer.get();
+                if (literal && literal->kind == Expression::Kind::Negate) literal = literal->left.get();
+                bool starts = literal && literal->kind == Expression::Kind::Integer && !state.unassigned.count(field.name);
+                if (actor.on_start)
+                    for (const auto& step : actor.on_start->actor_field_writes)
+                        if (!step.binds_local && step.field == field.name) starts = false;
+                if (!starts) unsourced(field.name);
+            }
+        }
+    }
+
+    /** `on_start` and `receive`, each at most once, and any migration blocks,
+     *  in any order. */
     void canonical_hooks(ActorDecl& actor, ActorState state, bool sealed = true) {
         actor.fields = std::move(state.fields);
         serial_receive_ = actor.serial;
@@ -5311,8 +5459,10 @@ private:
         while (true) {
             if (token_.text == "on_start") actor_on_start(actor, state);
             else if (token_.text == "receive") canonical_receive(actor, state.names);
+            else if (at_actor_migration()) actor_migration(actor, state);
             else break;
         }
+        require_migration_sources(actor, state);
         if (!actor.sealed_receive) receive_unsupported("an actor needs one receive(ActorMail<int>) handler");
         if (!actor.on_start && !state.unassigned.empty())
             fail("E_STATE_UNINITIALIZED: field '" + first_unassigned(actor, state.unassigned) +
@@ -5448,7 +5598,7 @@ private:
         auto explicit_receive = [&]() {
             return token_.text == "mtd" && peek_next().text == "receive";
         };
-        if (token_.text == "receive" || token_.text == "on_start") {
+        if (token_.text == "receive" || token_.text == "on_start" || at_actor_migration()) {
             if (auto state = find_attached_state(actor.name)) {
                 attached_actors_.insert(actor.name);
                 canonical_hooks(actor, std::move(*state));
@@ -5511,7 +5661,7 @@ private:
             fail("native final actor fields require typed field initialization and ownership lowering");
         }
         if ((token_.text == "receive" && !unary_http && !string_receive_ahead()) ||
-                (token_.text == "on_start" && !actor.fields.empty())) {
+                ((token_.text == "on_start" || at_actor_migration()) && !actor.fields.empty())) {
             ActorState state;
             state.fields = std::move(actor.fields);
             state.names = std::move(names);
@@ -6245,6 +6395,10 @@ private:
                 methods_.push_back(std::move(method));
                 continue;
             }
+            if (token_.text == "constructor" && constructor_statements_ahead()) {
+                constructor_statements(result, publicly_visible);
+                continue;
+            }
             if (token_.text == "constructor" || token_.text == "initialize") {
                 const bool typed_initialize = token_.text == "initialize";
                 advance();
@@ -6550,9 +6704,6 @@ private:
             if (!field.sum_type.empty() && result.explicit_constructor) fail("native sum field constructor requires checked nominal parameters");
             if (!field.class_name.empty() && result.explicit_constructor)
                 fail("native nested owned class constructor requires checked parameter ownership");
-            if (field.int_array && result.explicit_constructor &&
-                    !checked_fresh_arrays.count(field.name))
-                fail("native owned Array<int> constructor requires checked failure cleanup");
             if (!field.initializer_expression) continue;
             const bool literal_sum = !field.sum_type.empty() && field.initializer_expression->kind == Expression::Kind::SumConstruct &&
                 std::all_of(field.initializer_expression->arguments.begin(), field.initializer_expression->arguments.end(), [](const auto& arg) {
@@ -7507,6 +7658,123 @@ private:
         }
     }
 
+    // A constructor body that branches, loops or throws. Simpler bodies keep
+    // the initializer-only path and its diagnostics.
+    bool constructor_statements_ahead() const {
+        Lexer look = lexer_;
+        Token next = look.next();
+        while (next.kind != Kind::End && next.text != "{") next = look.next();
+        std::size_t depth = 1;
+        while (next.kind != Kind::End && depth) {
+            next = look.next();
+            if (next.kind == Kind::String) continue;
+            if (next.text == "{") ++depth;
+            else if (next.text == "}") --depth;
+            else if (next.text == "if" || next.text == "ifnot" || next.text == "unless" ||
+                    next.text == "for" || next.text == "while" || next.text == "loop" ||
+                    next.text == "throw") return true;
+        }
+        return false;
+    }
+
+    static bool reads_name(const Expression* expr, const std::string& name) {
+        if (!expr) return false;
+        if (expr->name == name) return true;
+        for (const auto* child : {expr->left.get(), expr->right.get(), expr->condition.get(),
+                expr->condition_lhs.get(), expr->condition_rhs.get(), expr->when_true.get(), expr->when_false.get()})
+            if (reads_name(child, name)) return true;
+        for (const auto* group : {&expr->arguments, &expr->recur_initializers, &expr->recur_predicates,
+                &expr->recur_results, &expr->recur_updates})
+            for (const auto& item : *group) if (reads_name(item.get(), name)) return true;
+        return false;
+    }
+
+    static void return_zero(std::vector<Statement>& body) {
+        for (auto& item : body) {
+            if (item.kind == Statement::Kind::Return && !item.expression)
+                item.expression = make_expression(Expression::Kind::Integer, item.offset);
+            return_zero(item.then_statements);
+            return_zero(item.else_statements);
+        }
+    }
+
+    // Split the body as ConstructorBodies.hpp describes.
+    void constructor_statements(ClassDecl& cls, bool visible) {
+        if (cls.explicit_constructor)
+            fail("native class may declare only one scalar constructor/initialize");
+        cls.explicit_constructor = true;
+        cls.constructor_exported = visible;
+        constructing_ = true;
+        Function body = function(cls.name, visible);
+        if (!body.locals.empty())
+            fail("E_CONSTRUCTOR_LOCAL: a local at the start of a constructor body is not lowered yet");
+        if (!body.early_returns.empty())
+            fail("E_CONSTRUCTOR_RETURN: a leading conditional return in a constructor is not lowered yet");
+        for (std::size_t i = 1; i < body.parameters.size(); ++i) {
+            const auto& parameter = body.parameters[i];
+            if (parameter.scalar_type != ScalarType::I64 || !parameter.class_name.empty() ||
+                    !parameter.sum_type.empty() || !parameter.pending_type_alias.empty() ||
+                    parameter.mode != Parameter::Mode::Value)
+                fail("native constructor with a statement body supports int parameters");
+            cls.constructor_parameters.push_back(parameter.name);
+            cls.constructor_parameter_types.push_back(ScalarType::I64);
+        }
+        const auto zero = [&] { return make_expression(Expression::Kind::Integer, body.offset); };
+        auto next = body.statements.begin();
+        const auto end = body.statements.end();
+        Function check;
+        for (; next != end && next->kind == Statement::Kind::Conditional && next->condition &&
+                next->else_statements.empty() && next->then_statements.size() == 1 &&
+                next->then_statements.front().kind == Statement::Kind::Throw &&
+                !reads_name(next->condition.get(), "self"); ++next)
+            check.statements.push_back(std::move(*next));
+        if (!check.statements.empty()) {
+            check.name = "$check_" + cls.name;
+            check.offset = body.offset;
+            for (std::size_t i = 1; i < body.parameters.size(); ++i) {
+                Parameter copy;
+                copy.name = body.parameters[i].name;
+                check.parameters.push_back(std::move(copy));
+            }
+            check.result = zero();
+            cls.constructor_check = check.name;
+            methods_.push_back(std::move(check));
+        }
+        for (; next != end && next->kind == Statement::Kind::FieldWrite && next->receiver == "self"; ++next) {
+            const auto field = std::find_if(cls.fields.begin(), cls.fields.end(),
+                [&](const ClassField& item) { return item.name == next->field; });
+            if (field == cls.fields.end() || field->int_array || !field->class_name.empty() ||
+                    !field->sum_type.empty() || field->scalar_type != ScalarType::I64 ||
+                    !next->expression || reads_name(next->expression.get(), "self") ||
+                    !native_constructor_scalar_tree(*next->expression)) break;
+            const bool blank = field->constructor_argument && !field->initializer_expression;
+            const bool literal_default = !field->constructor_argument && !field->final_field &&
+                field->initializer_expression &&
+                field->initializer_expression->kind == Expression::Kind::Integer;
+            if (!blank && !literal_default) break;
+            field->initializer_expression = std::move(next->expression);
+            field->constructor_argument = false;
+        }
+        for (const auto& field : cls.fields)
+            if (field.constructor_argument)
+                fail("E_CONSTRUCTOR_FIELD_INIT: field '" + field.name +
+                    "' needs a value before the constructor's other statements");
+        if (next == end) return;
+        body.statements.erase(body.statements.begin(), next);
+        return_zero(body.statements);
+        body.name = cls.name + ".$fill";
+        body.returns_void = false;
+        body.result = zero();
+        ClassMethod signature;
+        signature.name = "$fill";
+        signature.arity = native_source_value_arity(body.parameters.size(), true);
+        signature.public_member = true;
+        signature.mutable_receiver = true;
+        cls.methods.push_back(std::move(signature));
+        cls.constructor_fill = true;
+        methods_.push_back(std::move(body));
+    }
+
     Function function(std::string owner = {}, bool visible = false, bool static_member = false) {
         struct Restore { std::string& target; std::string prior; ~Restore() { target = std::move(prior); } } restore{method_scope_, method_scope_};
         method_scope_ = static_member ? std::string{} : owner;
@@ -7526,6 +7794,7 @@ private:
         class_literal_locals_.clear();
         Function value;
         bool prefix_result = false;
+        bool constructing_body = false;
         value.method_owner = owner;
         value.static_member = static_member;
         const bool alias_extension = extension_header_active_;
@@ -7663,14 +7932,22 @@ private:
             fail("native reader/writer critical declaration requires compiler-checked RW gate and scheduler-owned logical permits");
         }
         prefix_result = scalar_return_prefix_ahead();
+        const bool constructing = constructing_;
+        constructing_ = false;
         if (prefix_result) {
             if (source_async || value.foreign_import)
                 fail("native async/foreign return prefix requires separate ABI qualification");
             consume_scalar_return_prefix(value);
         }
-        const auto member_name = callable_identifier();
-        value.name = owner.empty() ? member_name : static_member
-            ? native_static_member_name(owner, member_name) : owner + "." + member_name;
+        if (constructing) {
+            require("constructor");
+            value.name = owner + ".$init";
+            constructing_body = true;
+        } else {
+            const auto member_name = callable_identifier();
+            value.name = owner.empty() ? member_name : static_member
+                ? native_static_member_name(owner, member_name) : owner + "." + member_name;
+        }
         if (types::protected_core_identity(value.name))
             fail("E_PRELUDE_SPOOF: callable cannot replace compiler-owned core identity");
         if (native_reserved_io_callable_name(value.name))
@@ -7726,7 +8003,7 @@ private:
         if (!owner.empty() && !static_member) {
             Parameter receiver;
             receiver.name = "self"; receiver.class_name = owner;
-            receiver.mode = external_class_receiver_mutable_
+            receiver.mode = external_class_receiver_mutable_ || constructing_body
                 ? Parameter::Mode::BorrowMut : Parameter::Mode::Borrow;
             if (external_class_receiver_active_ &&
                     (token_.text == "self" ||
@@ -7884,6 +8161,7 @@ private:
         reject_unlowered_result_type();
         for (const auto& parameter : value.parameters)
             if (!parameter.class_name.empty()) class_receivers_.insert(parameter.name);
+        if (constructing_body) value.returns_void = prefix_result = true;
         const bool arrow_return_type = !prefix_result && !accept(":");
         if (prefix_result && (token_.text == ":" || token_.text == "->"))
             fail("E_RETURN_ANNOTATION: native duplicate callable return annotation");
@@ -9331,6 +9609,42 @@ private:
             }
             return false;
         };
+        // True when no path reaches the end of the block. Unlike a guard's
+        // failure block, which must return, throwing counts here (spec 29).
+        std::function<bool(const std::vector<Statement>&)> never_falls_through;
+        never_falls_through = [&](const std::vector<Statement>& body) -> bool {
+            if (body.empty()) return false;
+            const Statement& last = body.back();
+            return last.kind == Statement::Kind::Return || last.kind == Statement::Kind::Throw ||
+                (last.kind == Statement::Kind::Conditional &&
+                    never_falls_through(last.then_statements) &&
+                    never_falls_through(last.else_statements));
+        };
+        bool terminal_try_finally = false;
+        // throw! new Error("literal"). No handler can catch it here: general
+        // catch is rejected, and trap takes no call. So it always ends the
+        // program (spec 07), after the pending defers have run.
+        const auto throw_statement = [&]() -> Statement {
+            Lexer look = lexer_;
+            Token next = look.next();
+            if (next.text == "!") next = look.next();
+            const Token type = look.next(), open = look.next(), message = look.next(), close = look.next();
+            if (next.text != "new" || type.text != "Error" || open.text != "(" ||
+                    message.kind != Kind::String || close.text != ")")
+                fail("native throw requires new Error with a literal message");
+            if (terminal_try_finally || value.async_source_i64)
+                fail("native throw cannot leave a try or async body");
+            Statement thrown;
+            thrown.kind = Statement::Kind::Throw;
+            thrown.offset = token_.offset;
+            advance();
+            accept("!");
+            require("new"); require("Error"); require("(");
+            thrown.throw_message = string_literal(token_.text);
+            advance();
+            require(")"); require(";");
+            return thrown;
+        };
         // atto-spec 29 spells the failure block `{ ... }` or `else ... end`.
         auto guard_failure_block = [&]() -> std::vector<Statement> {
             const bool keyword_form = accept("else");
@@ -9555,6 +9869,11 @@ private:
                     fail("return/break/continue cannot escape finally; finally is cleanup-only");
                 if (finally_scope && (token_.text == "defer" || token_.text == "try"))
                     fail("native finally nested defer/try requires scoped cleanup lowering");
+                if (token_.text == "throw" && !finally_scope) {
+                    actions.push_back(throw_statement());
+                    if (!at_close()) fail("native statement follows terminal throw");
+                    continue;
+                }
                 if (accept_return_marker()) {
                     statement.kind = Statement::Kind::Return;
                     if (!value.returns_void) statement.expression = return_expression();
@@ -10047,7 +10366,6 @@ private:
         };
 
         bool return_guards_started = false;
-        bool terminal_try_finally = false;
         std::size_t branch_count = 0;
         // Legacy guards are emitted after the statement list. When the next
         // conditional needs structured CFG, move the preceding guards into
@@ -10394,13 +10712,17 @@ private:
                 // hoist the else arm and use its return as the function result.
                 if (!value.returns_void && !value.statements.empty() && !terminal_try_finally) {
                     Statement& last = value.statements.back();
+                    if (last.kind == Statement::Kind::Throw) {
+                        require("}");
+                        return value;
+                    }
                     // The existing structured-return emitter joins real return
                     // edges through a cleanup snapshot. Preserve nested terminal
                     // conditionals rather than hoisting an arm across its scope.
                     if (last.kind == Statement::Kind::Conditional &&
                             value.return_class.empty() &&
                             (value.return_type == ScalarType::I64 || value.return_type == ScalarType::Bool) &&
-                            guard_failure_exits(value.statements)) {
+                            never_falls_through(value.statements)) {
                         require("}");
                         return value;
                     }
@@ -10437,6 +10759,11 @@ private:
                     value.statements.push_back(dispatch_statement());
                     continue;
                 }
+            }
+            if (token_.text == "throw") {
+                value.statements.push_back(throw_statement());
+                if (token_.text != "}") fail("native statement follows terminal throw");
+                continue;
             }
             if (token_.text == "guard") {
                 if (terminal_try_finally)
@@ -17037,6 +17364,15 @@ private:
                 visible.erase(parameter);
                 validate_steps(*actor.on_start, visible);
             }
+            // A migration block computes ints from the ints of the other schema.
+            for (const auto& block : actor.migrations) {
+                std::unordered_map<std::string, ScalarType> source;
+                if (block.reverse) for (const auto& field : actor.fields) source.emplace(field.name, ScalarType::I64);
+                else for (const auto& name : block.header) source.emplace(name, ScalarType::I64);
+                for (const auto& write : block.writes)
+                    if (validate_scalar_expression(*write.expression, source, functions) != ScalarType::I64)
+                        throw std::runtime_error("migration of actor field '" + write.field + "' needs an int");
+            }
             if (actor.http_response) {
                 if (!actor.http_response->content_type)
                     throw std::runtime_error("native HTTP response helper was not resolved by the module linker");
@@ -17460,7 +17796,8 @@ private:
                     return;
                 }
                 if (stmt.kind == Statement::Kind::Break ||
-                        stmt.kind == Statement::Kind::Continue) return;
+                        stmt.kind == Statement::Kind::Continue ||
+                        stmt.kind == Statement::Kind::Throw) return;
                 if (stmt.kind == Statement::Kind::Return) {
                     if (stmt.expression) validate_expression(*stmt.expression, names, functions);
                     return;
@@ -18488,6 +18825,7 @@ private:
     std::size_t macro_expansions_ = 0;
     std::unordered_set<std::string> function_import_names_;
     std::string method_scope_;
+    bool constructing_ = false; // the next function() call reads a constructor
     std::unordered_set<std::string> class_receivers_;
     std::unordered_set<std::string> box_receivers_;
     std::unordered_map<std::string, std::string> class_literal_locals_;
@@ -18988,6 +19326,7 @@ void resolve_and_validate_program(Program& program) {
         if (!http_actor_names.insert(actor.qualified_http_name).second)
             throw std::runtime_error("duplicate source-qualified HTTP actor name '" + actor.qualified_http_name + "'");
     }
+    constructor_bodies::lower(program);
     resolve_native_methods(program);
     resolve_native_sums(program);
     resolve_native_methods(program);

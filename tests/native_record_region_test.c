@@ -312,6 +312,7 @@ static void wide_generation_profile(void) {
     require(ores_record_region_retain_flat(record, 1, 2, 0, NULL, &new_retained) == 1);
     require((old_retained & 0x1ffff) == (new_retained & 0x1ffff) && old_retained != new_retained);
     require(ores_record_check(new_retained, 1) == 0);
+    require(ores_record_schema(new_retained) == 1);
     require(ores_record_check(old_retained, 1) == 1);
     require(ores_record_region_scratch_end() == 0);
     require(ores_record_region_root_detach(holder) == 1);
@@ -432,6 +433,23 @@ int main(void) {
     require(ores_record_region_begin() == 0);
     require(ores_record_check_shape(first, 1, 2) == 1);
     require(ores_record_region_end() == 1);
+
+    /* Reading a schema leaves the region usable; a bad handle does not. */
+    require(ores_record_region_begin() == 0);
+    first = ores_record_new(1, 2, values);
+    const int64_t other_class = ores_record_new(7, 0, NULL);
+    require(ores_record_schema(first) == 1 && ores_record_schema(other_class) == 7);
+    require(ores_record_schema(first) == 1 && ores_record_check(first, 1) == 0);
+    require(ores_record_region_end() == 0);
+    require(ores_record_region_begin() == 0);
+    require(ores_record_schema(first) == 0);
+    require(ores_record_region_end() == 1);
+    const int64_t bad_handles[] = {0, -1, INT64_MAX};
+    for (int i = 0; i < 3; ++i) {
+        require(ores_record_region_begin() == 0);
+        require(ores_record_schema(bad_handles[i]) == 0);
+        require(ores_record_region_end() == 1);
+    }
 
     ores_record_test_fail_after(1);
     require(ores_record_region_begin() == 0);
