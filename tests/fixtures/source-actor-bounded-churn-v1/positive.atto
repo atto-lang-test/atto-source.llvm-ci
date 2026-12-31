@@ -1,7 +1,7 @@
 // Native LLVM v1: each dynamic ActorRef lives for exactly one loop iteration.
 // stop joins physical VM shutdown before the next actor can be spawned.
 // This deliberately does not use await/send or leak actor refs across turns.
-define actor Worker as {
+define serial actor Worker as {
   const base: int = 40;
   pub fnc on_message(int n): int { return base + n; }
 }

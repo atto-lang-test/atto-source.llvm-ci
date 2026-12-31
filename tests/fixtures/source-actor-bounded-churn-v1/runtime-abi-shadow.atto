@@ -1,5 +1,5 @@
 // A guest may not impersonate the trusted constructor READY barrier.
-define actor Worker as {
+define serial actor Worker as {
   const base: int = 40;
   pub fnc on_message(int n): int { return base + n; }
 }

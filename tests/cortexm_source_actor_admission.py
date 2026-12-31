@@ -22,7 +22,7 @@ def main():
     a=p.parse_args()
     with tempfile.TemporaryDirectory(prefix="ores-cortexm-actors-") as d:
         source=pathlib.Path(d)/"actors.ores"
-        actor=lambda name: (f"define actor {name} as {{\n"
+        actor=lambda name: (f"define serial actor {name} as {{\n"
           "let total: int = 0;\n"
           "pub fnc on_message(int n): int { total = total + n; return total; }\n"
           "}\n")

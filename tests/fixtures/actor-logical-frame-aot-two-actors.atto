@@ -2,7 +2,7 @@
 // separately preallocated logical-frame stores. A's payload is 1; B's is 42.
 // The existing stop policy may abandon queued messages; the source AOT gate
 // checks each processed prefix rather than inventing mailbox delivery.
-define actor Worker as {
+define serial actor Worker as {
   let total: int = 0;
   pub fnc on_message(int n): int {
     total = total + n;

@@ -1,6 +1,6 @@
 fnc observe(int x): int { return x; }
 
-define actor Worker as {
+define serial actor Worker as {
   let total: int = 0;
   pub fnc on_message(int n): int {
     total = total + n;

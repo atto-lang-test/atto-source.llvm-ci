@@ -648,26 +648,43 @@ impl Emitter<'_> {
                         "bxor" => "xor",
                         "sdiv" => "sdiv",
                         "urem" => "urem",
+                        "srem" => "srem",
                         "ushr" => "lshr",
                         "ishl" => "shl",
                         "sshr" => "ashr",
                         _ => return Err(format!("unsupported LLVM graph binary opcode: {opcode}")),
                     };
                     let mut rhs = self.name(args[1]);
-                    if llvm == "urem" {
-                        // CLIF traps on unsigned remainder with a zero divisor.
-                        // LLVM's urem has poison semantics, so guard explicitly
-                        // even when the source planner emits a constant count.
+                    if matches!(llvm, "urem" | "srem") {
+                        // CLIF traps on a remainder with a zero divisor. In LLVM
+                        // that is undefined behavior, so guard explicitly even
+                        // when the source planner has already checked.
                         let nonzero = self.condition(args[1])?;
                         let guard_id = self.temp;
-                        let ready = format!("urem_ready_{guard_id}");
-                        let trap = format!("urem_trap_{guard_id}");
+                        let ready = format!("{llvm}_ready_{guard_id}");
+                        let trap = format!("{llvm}_trap_{guard_id}");
                         self.intrinsics.insert("declare void @llvm.trap()".into());
                         self.line(format!("br i1 {nonzero}, label %{ready}, label %{trap}"));
                         writeln!(self.out, "{trap}:").unwrap();
                         self.line("call void @llvm.trap()");
                         self.line("unreachable");
                         writeln!(self.out, "{ready}:").unwrap();
+                    }
+                    if llvm == "srem" {
+                        // MIN srem -1 is 0 in CLIF and undefined in LLVM. Every
+                        // value srem 1 is 0 too, so divide by 1 instead.
+                        let negative_one = self.fresh();
+                        let divisor = self.fresh();
+                        let ty = self.vtype(args[1])?;
+                        self.line(format!(
+                            "{negative_one} = icmp eq {}, -1",
+                            self.typed(args[1])?
+                        ));
+                        self.line(format!(
+                            "{divisor} = select i1 {negative_one}, {ty} 1, {}",
+                            self.typed(args[1])?
+                        ));
+                        rhs = divisor;
                     }
                     if matches!(llvm, "lshr" | "shl" | "ashr") {
                         let mask = self.function.dfg.value_type(args[0]).bits() - 1;
@@ -697,6 +714,17 @@ impl Emitter<'_> {
                     output(self)?,
                     self.typed(arg)?,
                     self.vtype(result()?)?
+                ));
+            }
+            InstructionData::Unary { arg, .. } if opcode == "iabs" => {
+                // As in CLIF, the absolute value of MIN wraps to MIN.
+                let ty = self.vtype(arg)?;
+                self.intrinsics
+                    .insert(format!("declare {ty} @llvm.abs.{ty}({ty}, i1)"));
+                self.line(format!(
+                    "{} = call {ty} @llvm.abs.{ty}({}, i1 false)",
+                    output(self)?,
+                    self.typed(arg)?
                 ));
             }
             InstructionData::Ternary { args, .. } if opcode == "select" => {
@@ -859,10 +887,19 @@ mod tests {
             .contains("sanitize_address"));
         assert!(llvm.contains("llvm.sadd.with.overflow.i64"));
         assert!(llvm.contains("phi i64"));
-        let output =
-            std::env::temp_dir().join(format!("atto-llvm-graph-test-{}", std::process::id()));
+        assert_eq!(run(&llvm, "-O2"), Some(42));
+    }
+
+    /// The exit code of the program, or None when a signal ended it.
+    fn run(llvm: &str, optimize: &str) -> Option<i32> {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let output = std::env::temp_dir().join(format!(
+            "atto-llvm-graph-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
         let mut clang = Command::new("clang")
-            .args(["-Wno-override-module", "-O2", "-x", "ir", "-", "-o"])
+            .args(["-Wno-override-module", optimize, "-x", "ir", "-", "-o"])
             .arg(&output)
             .stdin(Stdio::piped())
             .spawn()
@@ -876,6 +913,61 @@ mod tests {
         assert!(clang.wait().unwrap().success());
         let status = Command::new(&output).status().unwrap();
         std::fs::remove_file(output).unwrap();
-        assert_eq!(status.code(), Some(42));
+        status.code()
+    }
+
+    /// Exits with 42 when `left srem right` and `iabs(left)` are as expected.
+    fn remainder_program(left: i64, right: i64, rest: i64, size: i64) -> String {
+        let mut module = IrModule::new();
+        let mut signature = module.make_signature();
+        signature.returns.push(AbiParam::new(types::I32));
+        let main = module
+            .declare_function("main", Linkage::Export, &signature)
+            .unwrap();
+        let mut context = module.make_context();
+        context.func.signature = signature;
+        let mut fbc = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut context.func, &mut fbc);
+        let entry = b.create_block();
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let left = b.ins().iconst(types::I64, left);
+        let right = b.ins().iconst(types::I64, right);
+        let actual_rest = b.ins().srem(left, right);
+        let actual_size = b.ins().iabs(left);
+        let rest_ok = b.ins().icmp_imm_s(IntCC::Equal, actual_rest, rest);
+        let size_ok = b.ins().icmp_imm_s(IntCC::Equal, actual_size, size);
+        let both = b.ins().band(rest_ok, size_ok);
+        let good = b.ins().iconst(types::I32, 42);
+        let bad = b.ins().iconst(types::I32, 7);
+        let code = b.ins().select(both, good, bad);
+        b.ins().return_(&[code]);
+        b.finalize(module.target_config());
+        module.define_function(main, &mut context).unwrap();
+        module.finish_llvm(false).unwrap()
+    }
+
+    #[test]
+    fn signed_remainder_and_absolute_value_keep_clif_semantics() {
+        for (left, right, rest, size) in [
+            (7, 3, 1, 7),
+            (-7, 3, -1, 7),
+            (7, -3, 1, 7),
+            (i64::MIN, -1, 0, i64::MIN),
+            (i64::MIN, i64::MIN, 0, i64::MIN),
+        ] {
+            let llvm = remainder_program(left, right, rest, size);
+            for optimize in ["-O0", "-O2"] {
+                assert_eq!(
+                    run(&llvm, optimize),
+                    Some(42),
+                    "{left} srem {right} {optimize}"
+                );
+            }
+        }
+        let zero = remainder_program(1, 0, 0, 1);
+        for optimize in ["-O0", "-O2"] {
+            assert_eq!(run(&zero, optimize), None, "zero divisor {optimize}");
+        }
     }
 }

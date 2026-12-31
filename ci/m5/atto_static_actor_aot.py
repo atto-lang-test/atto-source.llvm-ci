@@ -104,6 +104,11 @@ class Parser:
 
     def actor(self):
         self.take("define")
+        # The handler names its field directly, which only an actor that handles
+        # one message at a time may do.
+        if self.peek() == "actor":
+            raise CompileError("E_SEALED: this actor uses its field directly and must be a 'define serial actor'")
+        self.take("serial")
         self.take("actor")
         name = self.identifier()
         self.take("as")

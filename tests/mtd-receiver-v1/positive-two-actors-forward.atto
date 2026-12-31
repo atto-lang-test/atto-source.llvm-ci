@@ -2,7 +2,7 @@
 declare actor Foo1;
 declare actor Foo2;
 
-define actor Foo1 as {
+define serial actor Foo1 as {
   let total: int = 0;
   pub on_message(int n): int {
     total = total + n;
@@ -10,7 +10,7 @@ define actor Foo1 as {
   }
 }
 
-define actor Foo2 as {
+define serial actor Foo2 as {
   let doubled: int = 0;
   pub on_message(int n): int {
     doubled = doubled + n + n;

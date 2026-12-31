@@ -61,6 +61,7 @@ const char* statement_kind_name(Statement::Kind kind) {
         case Statement::Kind::Break: return "break";
         case Statement::Kind::Continue: return "continue";
         case Statement::Kind::Return: return "return";
+        case Statement::Kind::Throw: return "throw";
         case Statement::Kind::UsingTelemetrySpan: return "using-span";
         case Statement::Kind::TelemetryLogInfo: return "log-info";
     }

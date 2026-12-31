@@ -11,12 +11,12 @@ test -x "${JAVA_HOME:-}/bin/native-image" && test -x "$JAVA_HOME/bin/javac" || {
   echo 'M5_CANONICAL_GRAAL_NOT_EXECUTED: actual GraalVM Native Image unavailable' >&2; exit 2
 }
 source="fixtures/m4/shared_actor_counter_v2.atto"
-if [[ "$(git hash-object "$source")" != "7addfc669960039b93d1516490bdfe5c2658552a" ]]; then
+if [[ "$(git hash-object "$source")" != "3606636154f054faaece0d4c82373faa972686f9" ]]; then
   echo 'M5_CANONICAL_GRAAL_NOT_EXECUTED: source fixture Git blob mismatch' >&2; exit 2
 fi
 # The code generator itself was copied byte-for-byte from the selected
 # atto-source.java M5 PR head; never substitute a carrier-local mocked backend.
-if [[ "$(git hash-object ci/m5/atto_static_actor_aot.py)" != "a72d35bff09baa091f14fd8fab595e674aedb6d9" ]]; then
+if [[ "$(git hash-object ci/m5/atto_static_actor_aot.py)" != "b117c95437a6aba997367a1842349fcbf2c5e557" ]]; then
   echo 'M5_CANONICAL_GRAAL_NOT_EXECUTED: source codegen Git blob mismatch' >&2; exit 2
 fi
 compiler="$repo/build/atto-tenant-full-source/compiler/atto-checked-actor-ir"

@@ -38,7 +38,7 @@ fn field(receipt: &str, name: &str) -> i64 {
     token.parse().unwrap_or_else(|_| panic!("invalid {name} in {receipt}"))
 }
 fn verify_guest_source(source: &str) {
-    assert!(source.contains("define actor NativeScalarRedis as {"));
+    assert!(source.contains("define serial actor NativeScalarRedis as {"));
     assert!(source.contains("let stored: int = 0;"));
     assert!(source.contains("let present: int = 0;"));
     assert!(source.contains("pub fnc on_message(int command): int"));

@@ -52,7 +52,7 @@ pub fnc main(): int {
 }
 """
 
-ACTOR_SURFACE = """define actor Worker as {
+ACTOR_SURFACE = """define serial actor Worker as {
   let total: int = 0;
   pub fnc on_message(int n): int {
     total = total + n;
