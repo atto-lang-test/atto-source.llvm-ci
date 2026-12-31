@@ -106,11 +106,16 @@ impl Walker {
         Ok(())
     }
 
+    // An unreachable arm here is a safety rule that never runs.
+    #[deny(unreachable_patterns)]
     fn statements(&mut self, statements: &[TStmt], depth: usize) -> Result<(), String> {
         self.tick(depth)?;
         for statement in statements {
             self.tick(depth)?;
             match statement {
+                // InitializeField writes a compiler-made local slot, which guest
+                // code cannot name, so its only effects are those of the value.
+                // Writes through an object are FieldSet and still fail closed.
                 TStmt::InitializeField(_, value, _) | TStmt::Set(_, value) | TStmt::Expr(value) => self.expr(value, depth + 1)?,
                 TStmt::Return(Some(value)) => self.expr(value, depth + 1)?,
                 TStmt::Return(None) | TStmt::Break | TStmt::Continue |
@@ -122,10 +127,6 @@ impl Walker {
                 TStmt::GlobalSet(_, value) => {
                     self.effects.insert("state.write");
                     self.expr(value, depth + 1)?;
-                }
-                TStmt::InitializeField(_, value, _) => {
-                    self.expr(value, depth + 1)?;
-                    return Err("E_EFFECT_UNKNOWN: field initialization provenance unverified".into());
                 }
                 TStmt::FieldSet { obj, value, .. } => {
                     // Proven-local/escaped field provenance is not in this
@@ -495,6 +496,28 @@ mod tests {
         assert!(infer(&p).unwrap()[0].effects.contains("alloc"));
         assert!(admit(&p, Profile::NoAlloc).unwrap_err().contains("E_HARD_RT_ALLOCATION"));
         assert!(admit(&p, Profile::Pure).is_ok()); // private allocation is compatible with purity
+    }
+
+    #[test]
+    fn local_field_initialization_has_exactly_the_effects_of_its_value() {
+        let initialize = |value| program(vec![vec![
+            TStmt::InitializeField(0, value, 0),
+            TStmt::Return(Some(e(TExpr::I64(42)))),
+        ]]);
+        let plain = initialize(e(TExpr::I64(1)));
+        for mode in [Profile::Pure, Profile::Deterministic, Profile::NoAlloc] {
+            assert!(admit(&plain, mode).is_ok());
+        }
+        let allocating = initialize(e(TExpr::Alloc(8)));
+        assert!(admit(&allocating, Profile::NoAlloc).unwrap_err().contains("E_HARD_RT_ALLOCATION"));
+        let reading = initialize(e(TExpr::GlobalGet(0)));
+        assert!(admit(&reading, Profile::Pure).unwrap_err().contains("E_PURITY_EFFECT"));
+        let unknown = initialize(e(TExpr::Call(99, vec![])));
+        assert!(admit(&unknown, Profile::Pure).unwrap_err().contains("E_EFFECT_UNKNOWN"));
+        let field = program(vec![vec![TStmt::FieldSet {
+            obj: e(TExpr::I64(0)), offset: 0, ty: Type::Int, value: e(TExpr::I64(1)),
+        }]]);
+        assert!(admit(&field, Profile::Pure).unwrap_err().contains("field write provenance"));
     }
 
     #[test]
