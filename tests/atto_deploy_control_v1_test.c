@@ -2,10 +2,12 @@
  * Control endpoint v1 with compiled .atto actors.
  *   test self <dir> <v2 image> <v2 sha256> <v3 image> <v3 sha256>
  *       raw requests, hostile ones included, against an endpoint in this process
- *   test serve <socket>
+ *   test serve <socket> [<store> <base build> [crash]]
  *       a live process for the atto-deploy CLI: 48 actors under constant load.
  *       stdin: "probe" reports what the actors' code did in one full round,
  *       "drop N" loses the next N mutation replies, "quit" checks and exits.
+ *       With a store it starts from the recorded image; exit 10 + status if that
+ *       fails, and "crash" makes it exit 9 before it reports a good start.
  */
 #include "oreslang/runtime/AttoDeployControlV1.h"
 
@@ -31,7 +33,7 @@ extern const uint64_t atto_actor_Counter_fields_v1[];
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "ATTO_CONTROL_FAIL line %d: %s\n", __LINE__, #x); abort(); } } while (0)
 #define N 48
 
-static AttoActorImageV1* v1;
+static AttoActorImageV1 *v1, *image;   /* built in, and what the actors start from */
 static AttoActorCohortV1* cohort;
 static OresSourceActorId ids[N];
 static AttoDeployControlV1* control;
@@ -40,9 +42,11 @@ static atomic_int finished;
 static void open_cohort(void) {
     CHECK(atto_actor_image_static_v1("Counter", &atto_actor_Counter_abi_v1, atto_actor_Counter_fields_v1,
         oreslang_actor_Counter_init, oreslang_actor_Counter_on_message, &v1) == ATTO_DEPLOY_OK);
-    CHECK(atto_actor_cohort_open_v1(v1, UINT64_C(0xA770), N, &cohort) == ATTO_DEPLOY_OK);
+    if (!image) image = v1;
+    CHECK(atto_actor_cohort_open_v1(image, UINT64_C(0xA770), N, &cohort) == ATTO_DEPLOY_OK);
     for (int i = 0; i < N; ++i) {
-        ids[i] = oreslang_source_actor_spawn_id(oreslang_actor_Counter_init, oreslang_actor_Counter_on_message, 1);
+        ids[i] = oreslang_source_actor_spawn_id(atto_actor_image_init_v1(image), atto_actor_image_handler_v1(image),
+            atto_actor_image_abi_v1(image)->field_count);
         CHECK(oreslang_source_actor_wait_ready_blocking_id(ids[i]) == ORES_SOURCE_ACTOR_STARTUP_READY);
         CHECK(atto_actor_cohort_add_v1(cohort, ids[i], (uint64_t)i) == ATTO_DEPLOY_OK);
     }
@@ -63,9 +67,10 @@ static OresSourceActorMessageReceipt state(int i) {
 }
 
 /* Sends 1 to every actor in turn. v1 adds it once, v2 twice, and v3 adds it
- * once but answers with the wrong sign. */
+ * once but answers with the wrong sign. v4 adds it once and answers
+ * total * 1000 + the number of messages it has seen itself. */
 static void* load(void* unused) {
-    static int64_t total[N];
+    static int64_t total[N], seen[N];
     uint64_t rounds = 0;
     char line[64];
     size_t used = 0;
@@ -80,7 +85,12 @@ static void* load(void* unused) {
             CHECK(after.processed_callbacks == before.processed_callbacks + 1);   /* nothing lost or repeated */
             CHECK(after.failed_messages == 0);
             const int bad = after.last_success_result < 0;
-            const int64_t now = bad ? -after.last_success_result : after.last_success_result;
+            int64_t now = bad ? -after.last_success_result : after.last_success_result;
+            if (now > total[i] + 2) {
+                now -= ++seen[i];
+                CHECK(now % 1000 == 0);
+                now /= 1000;
+            }
             const int64_t step = now - total[i];
             CHECK(step == 1 || step == 2);                                      /* state survived the switch */
             total[i] = now;
@@ -115,11 +125,24 @@ static void* load(void* unused) {
     }
 }
 
-static int serve(const char* socket_path) {
+static int right_sign(OresSourceActorId actor, const OresSourceActorMessageReceipt* last, void* unused) {
+    (void)actor; (void)unused;
+    return last->last_success_result >= 0;
+}
+
+static int serve(const char* socket_path, const char* store, const char* base, int crash) {
     pthread_t thread;
-    open_cohort();
     CHECK(atto_deploy_control_open_v1(socket_path, &control) == ATTO_DEPLOY_OK);
+    if (store) {
+        AttoDeployStatusV1 st = atto_deploy_control_use_store_v1(control, store, base);
+        if (st == ATTO_DEPLOY_OK) st = atto_deploy_control_restore_v1(control, "counter", "Counter", &image);
+        if (st != ATTO_DEPLOY_OK) { CHECK(!image); atto_deploy_control_close_v1(control); return 10 + (int)st; }
+    }
+    open_cohort();
     CHECK(atto_deploy_control_add_cohort_v1(control, "counter", "Counter", cohort) == ATTO_DEPLOY_OK);
+    CHECK(atto_deploy_control_set_health_v1(control, "counter", right_sign, NULL) == ATTO_DEPLOY_OK);
+    if (crash) _exit(9);
+    if (store) CHECK(atto_deploy_control_started_v1(control) == ATTO_DEPLOY_OK);
     CHECK(pthread_create(&thread, NULL, load, NULL) == 0);
     printf("ready\tpid=%ld\n", (long)getpid());
     fflush(stdout);
@@ -228,7 +251,9 @@ static void malformed(void) {
         "", "nope", "inspect\t", "inspect\tcounter", "issue", "issue\tother", "receipt\tcounter\t1", "receipt\tcounter\t1\t0",
         "traffic\tcounter\t1\t1\t1\t10001", "traffic\tcounter\t1\t1\t1\t-1", "traffic\tcounter\t1\t1\t1", "promote\tcounter\t1\t1",
         "promote\tcounter\t1\t1\t1\t1", "promote\tcounter\t1\t18446744073709551616\t1", "promote\tcounter\t+1\t1\t1",
-        "stage\tcounter\t1\t1\t1\tabc\t/x", "a\tb\tc\td\te\tf\tg\th\ti\tj",
+        "stage\tcounter\t1\t1\t1\tabc\t/x", "canary-cancel\tcounter\t1\t1\t1", "canary-start\tcounter\t1\t1\t1\t10000",
+        "canary-start\tcounter\t1\t1\t1\t10000\t1,1", "canary-start\tcounter\t1\t1\t1\t10000\t1,1,0,0", "canary-start\tcounter\t1\t1\t1\t1,,10000\t1,1,0",
+        "canary-start\tcounter\t1\t1\t1\t10001\t1,1,0", "canary-start\tcounter\t1\t1\t1\t1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,10000\t1,1,0", "a\tb\tc\td\te\tf\tg\th\ti\tj",
     };
     const unsigned long long before = epoch();
     for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i) CHECK(ask(bad[i]) == ATTO_DEPLOY_INVALID_ARGUMENT);
@@ -309,7 +334,8 @@ static void lifecycle(const char* v2, const char* v2_sha, const char* v3, const 
 }
 
 int main(int argc, char** argv) {
-    if (argc == 3 && strcmp(argv[1], "serve") == 0) return serve(argv[2]);
+    if (argc >= 3 && strcmp(argv[1], "serve") == 0)
+        return serve(argv[2], argc > 4 ? argv[3] : NULL, argc > 4 ? argv[4] : NULL, argc > 5);
     CHECK(argc == 7 && strcmp(argv[1], "self") == 0);
     pthread_t thread;
     socket_rules(argv[2]);
