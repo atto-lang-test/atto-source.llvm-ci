@@ -94,7 +94,7 @@ impl Parser {
         };
         self.need(")")?;
         let name = self.name()?;
-        let (params, _) = self.parameters(false)?;
+        let (mut params, _) = self.parameters(false)?;
         if !self.eat(":") {
             self.need("->")?;
         }
@@ -109,8 +109,10 @@ impl Parser {
             return Err(error("E_STATE: `using state.write` requires `mut self`"));
         }
         self.need("{")?;
+        self.kept.clear();
         let body = self.statements(&["}"], 0)?;
         self.need("}")?;
+        self.settle(&mut params);
         Ok((
             actor,
             actor_function(name, false, params, result, body),

@@ -177,6 +177,12 @@ struct Parameter {
     name: String,
     ty: TypeSyntax,
     loan: Loan,
+    /// Marked `rebind`: a scalar may be assigned with `set`.
+    rebind: bool,
+    /// Marked `mut` or `rebind`, so a caller may write `take!`.
+    takes: bool,
+    /// The body returns or takes it, so the call has to transfer it.
+    keeps: bool,
 }
 
 #[derive(Clone)]
@@ -376,6 +382,8 @@ struct RawUnit {
 struct Parser {
     tokens: Vec<String>,
     at: usize,
+    /// Names that the bodies parsed so far return or take.
+    kept: Vec<String>,
     guard_binding: Option<String>,
     targets: Vec<TypeSyntax>,
     named_signature: bool,
@@ -386,6 +394,7 @@ impl Parser {
         Ok(Self {
             tokens: lex(source)?,
             at: 0,
+            kept: Vec::new(),
             guard_binding: None,
             targets: Vec::new(),
             named_signature: false,
@@ -604,6 +613,21 @@ impl Parser {
         let mut params = Vec::new();
         if self.peek() != ")" {
             loop {
+                // `rebind` stays usable as a name: `(rebind T x)` against `(T rebind)`.
+                let rebind = self.peek() == "rebind"
+                    && self
+                        .tokens
+                        .get(self.at + 2)
+                        .is_some_and(|token| !matches!(token.as_str(), "," | ")"));
+                if rebind {
+                    self.at += 1;
+                    if matches!(self.peek(), "borrow!" | "take!" | "share!" | "copy!") {
+                        return Err(error(
+                            "E_SIGNATURE: ownership operators belong to call sites; a parameter is marked `mut` or `rebind`",
+                        ));
+                    }
+                }
+                let marked = rebind || self.peek() == "mut";
                 let loan = if self.eat("borrow!") {
                     if self.eat("mut") {
                         Loan::BorrowMut
@@ -622,7 +646,14 @@ impl Parser {
                     return Err(error("post-type mut requires explicit owned formal"));
                 }
                 let name = self.name()?;
-                params.push(Parameter { name, ty, loan });
+                params.push(Parameter {
+                    name,
+                    ty,
+                    loan,
+                    rebind,
+                    takes: marked,
+                    keeps: false,
+                });
                 if params.len() > MAX_FIELDS {
                     return Err(error("parameter limit"));
                 }
@@ -633,6 +664,30 @@ impl Parser {
         }
         self.need(")")?;
         Ok((params, receiver_mut))
+    }
+    /// After a body: which marked parameters does it return or take? A move
+    /// that this misses leaves a loan, and the checker rejects the body.
+    fn settle(&mut self, params: &mut [Parameter]) {
+        for param in params {
+            param.keeps = param.takes && self.kept.contains(&param.name);
+        }
+        self.kept.clear();
+    }
+    /// The names that `return value` moves; see `Checker::returned`.
+    fn note_returned(&mut self, value: &Expr) {
+        match value {
+            Expr::Name(name) => self.kept.push(name.clone()),
+            Expr::Call(callee, args) if matches!(callee.as_ref(), Expr::Name(name) if matches!(name.as_str(), "Some" | "Ok" | "Err")) =>
+            {
+                args.iter().for_each(|arg| self.note_returned(arg));
+            }
+            Expr::Choose(_, yes, no) => {
+                self.note_returned(yes);
+                self.note_returned(no);
+            }
+            Expr::Match(_, _, arms) => arms.iter().for_each(|(_, arm)| self.note_returned(arm)),
+            _ => {}
+        }
     }
     fn arguments(&mut self, depth: usize) -> Result<Vec<Expr>, String> {
         self.need("(")?;
@@ -992,7 +1047,13 @@ impl Parser {
             if op == "borrow!" && self.eat("mut") {
                 op = "borrow! mut".into();
             }
-            Expr::Prefix(op, Box::new(self.expr(8, depth + 1)?))
+            let operand = self.expr(8, depth + 1)?;
+            if op == "take!"
+                && let Expr::Name(name) = &operand
+            {
+                self.kept.push(name.clone());
+            }
+            Expr::Prefix(op, Box::new(operand))
         } else if self.eat("true") {
             Expr::Bool(true)
         } else if self.eat("false") {
@@ -1374,6 +1435,9 @@ impl Parser {
                 if !matches!(value, Some(Expr::Match(..))) || self.peek() == ";" {
                     self.need(";")?;
                 }
+                if let Some(value) = &value {
+                    self.note_returned(value);
+                }
                 Stmt::Return(value)
             } else if self.eat("if") {
                 self.branch(depth)?
@@ -1599,7 +1663,8 @@ impl Parser {
             self.need(">")?;
         }
         self.named_signature = !lifetimes.is_empty();
-        let (params, receiver_mut) = self.parameters(method)?;
+        let (mut params, receiver_mut) = self.parameters(method)?;
+        self.kept.clear();
         if !self.eat(":") {
             self.need("->")?;
         }
@@ -1615,8 +1680,10 @@ impl Parser {
             self.need("->")?;
             let value = self.expr(0, 0)?;
             self.need(";")?;
+            self.note_returned(&value);
             vec![Stmt::Return(Some(value))]
         };
+        self.settle(&mut params);
         Ok(RawFunction {
             name,
             type_parameter,
@@ -1689,10 +1756,12 @@ impl Parser {
                         "multiple explicit constructors require overload lowering",
                     ));
                 }
-                let (params, _) = self.parameters(false)?;
+                let (mut params, _) = self.parameters(false)?;
+                self.kept.clear();
                 self.need("{")?;
                 let body = self.statements(&["}"], 0)?;
                 self.need("}")?;
+                self.settle(&mut params);
                 constructor = Some(RawConstructor {
                     public: member_public,
                     params,
@@ -1869,7 +1938,7 @@ impl Parser {
                 self.at += 1;
                 format!("${hook}")
             };
-            let (params, _) = self.parameters(false)?;
+            let (mut params, _) = self.parameters(false)?;
             let start = matches!(hook.as_str(), "init" | "on_start");
             let result = if self.eat(":") {
                 self.ty(0)?
@@ -1881,8 +1950,10 @@ impl Parser {
             };
             let effects = self.actor_effects()?;
             self.need("{")?;
+            self.kept.clear();
             let body = self.statements(&["}"], 0)?;
             self.need("}")?;
+            self.settle(&mut params);
             let function = mail::actor_function(name, suspends, params, result, body);
             let slot = match hook.as_str() {
                 "receive" => &mut receive,
@@ -2632,11 +2703,61 @@ struct Class {
     public: bool,
     fields: Vec<Field>,
 }
+impl Parameter {
+    /// How a parameter of this type is passed and bound. `mut` and `rebind`
+    /// receive ownership if the body keeps the value and hold a loan
+    /// otherwise. `rebind` also receives it where a loan is not possible.
+    fn mode(&self, ty: Ty, suspends: bool) -> (Loan, BindingFlavor) {
+        let writable = matches!(self.loan, Loan::BorrowMut | Loan::Take);
+        if !ty.owner() {
+            let flavor = match (self.rebind, writable) {
+                (true, _) => BindingFlavor::Rebind,
+                (false, true) => BindingFlavor::MutableValue,
+                (false, false) => BindingFlavor::Read,
+            };
+            return (self.loan, flavor);
+        }
+        let lendable = !suspends
+            && matches!(
+                ty,
+                Ty::Class(_) | Ty::Array(_) | Ty::Interface(_) | Ty::Shared(_)
+            );
+        let loan = if self.takes && self.keeps || self.rebind && !lendable {
+            Loan::Take
+        } else if self.loan == Loan::Default {
+            Loan::Borrow
+        } else {
+            self.loan
+        };
+        let flavor = if writable {
+            BindingFlavor::MutableValue
+        } else {
+            BindingFlavor::Read
+        };
+        (loan, flavor)
+    }
+}
 #[derive(Clone)]
 struct Formal {
     name: String,
     ty: Ty,
     loan: Loan,
+    /// The caller may write `take!`, also where the body needs only a loan.
+    takes: bool,
+    flavor: BindingFlavor,
+}
+impl Formal {
+    /// An implementation accepts every call that its interface accepts.
+    fn implements(&self, declared: &Self) -> bool {
+        self.ty == declared.ty
+            && (self.loan == declared.loan || declared.loan == Loan::Take && self.takes)
+    }
+    fn needs_transfer(&self) -> String {
+        error(format!(
+            "E_OWNERSHIP: parameter {} keeps its value, so the call must give it up with take!",
+            self.name
+        ))
+    }
 }
 #[derive(Clone, Copy)]
 struct NamedBorrow {
@@ -3223,7 +3344,7 @@ impl Declarations {
         let result = self.named_borrow(unit, &function.result, &function.lifetimes)?;
         let mut parameters = Vec::with_capacity(function.params.len());
         for formal in &function.params {
-            if formal.loan != Loan::Default {
+            if formal.loan != Loan::Default || formal.takes {
                 return Err(error(
                     "E_LIFETIME: Borrow signature has implicit immutable access",
                 ));
@@ -3293,7 +3414,7 @@ impl Declarations {
                     "E_LIFETIME: elided field result requires exactly one input formal",
                 ));
             };
-            if !matches!(formal.loan, Loan::Default | Loan::Borrow) {
+            if formal.takes || !matches!(formal.loan, Loan::Default | Loan::Borrow) {
                 return Err(error(
                     "E_LIFETIME: elided result requires one ordinary nominal read loan",
                 ));
@@ -3378,6 +3499,12 @@ impl Declarations {
                 } else {
                     Loan::Borrow
                 },
+                takes: false,
+                flavor: if function.receiver_mut {
+                    BindingFlavor::MutableValue
+                } else {
+                    BindingFlavor::Read
+                },
             });
         }
         let mut names = params
@@ -3393,9 +3520,10 @@ impl Declarations {
             } else {
                 self.resolve_type(unit, &param.ty)?
             };
+            let (loan, flavor) = param.mode(ty, function.suspends || function.routine);
             if ty == Ty::Void
-                || (ty.nio_capability() && param.loan != Loan::Take)
-                || (param.loan == Loan::BorrowMut
+                || (ty.nio_capability() && loan != Loan::Take)
+                || (loan == Loan::BorrowMut
                     && !matches!(
                         ty,
                         Ty::Class(_)
@@ -3409,7 +3537,7 @@ impl Declarations {
                             | Ty::SqliteStatement
                             | Ty::SelectPlan
                     ))
-                || (!ty.owner() && param.loan != Loan::Default)
+                || (!ty.owner() && loan != Loan::Default)
             {
                 return Err(error("unsupported parameter ownership"));
             }
@@ -3417,15 +3545,12 @@ impl Declarations {
             if !names.insert(param.name.clone()) {
                 return Err(error("duplicate parameter"));
             }
-            let loan = if ty.owner() && param.loan == Loan::Default {
-                Loan::Borrow
-            } else {
-                param.loan
-            };
             params.push(Formal {
                 name: param.name,
                 ty,
                 loan,
+                takes: param.takes && ty.owner(),
+                flavor,
             });
         }
         let result = if let Some(contract) = &named_lifetime {
@@ -3723,11 +3848,9 @@ impl Declarations {
                             return Err(error("invalid interface parameter"));
                         }
                         result.validate_frozen_type(ty)?;
-                        let loan = if ty.owner() && parameter.loan == Loan::Default {
-                            Loan::Borrow
-                        } else {
-                            parameter.loan
-                        };
+                        // Without a body nothing shows whether `rebind` keeps
+                        // the value, so only a transfer is accepted.
+                        let (loan, flavor) = parameter.mode(ty, true);
                         if !ty.owner() && loan != Loan::Default
                             || (ty.nio_capability() && loan != Loan::Take)
                             || (loan == Loan::BorrowMut && matches!(ty, Ty::Shared(_)))
@@ -3738,6 +3861,8 @@ impl Declarations {
                             name: parameter.name,
                             ty,
                             loan,
+                            takes: parameter.takes && ty.owner(),
+                            flavor,
                         });
                     }
                     let return_type = result.resolve_type(unit, &method.result)?;
@@ -4234,11 +4359,10 @@ impl Declarations {
                             || implementation.params.first().map(|param| param.loan)
                                 != Some(receiver)
                             || implementation.result != contract.result
-                            || implementation.params[1..].iter().zip(&contract.params).any(
-                                |(actual, expected)| {
-                                    actual.ty != expected.ty || actual.loan != expected.loan
-                                },
-                            )
+                            || implementation.params[1..]
+                                .iter()
+                                .zip(&contract.params)
+                                .any(|(actual, expected)| !actual.implements(expected))
                         {
                             return Err(error(format!(
                                 "interface implementation signature mismatch {name}"
@@ -4413,9 +4537,28 @@ impl Checker<'_> {
             && matches!(formal.loan, Loan::Borrow | Loan::BorrowMut)
             && matches!(supplied, Expr::Prefix(op, _) if op == "take!")
         {
-            return Err(error(
-                "E_BORROW: take! requires a consuming formal, not a read or write loan",
-            ));
+            if !formal.takes || !matches!(arg, Expr::Prefix(op, _) if op == "take!") {
+                return Err(error(
+                    "E_BORROW: take! requires a consuming formal, not a read or write loan",
+                ));
+            }
+            if !synchronous {
+                return Err(error(format!(
+                    "E_BORROW_ACROSS_SUSPENSION: take! of an argument that parameter {} only borrows",
+                    formal.name
+                )));
+            }
+            // The callee needs only a loan. The caller still gives it up.
+            let value = self.expression_expected(scope, arg, Some(formal.ty))?;
+            let value = if exclusive {
+                self.acquire_write(scope, value, &previous_reads)?
+            } else {
+                value
+            };
+            if let Some(audit) = &mut self.audit {
+                audit.unsupported("transferred operand of a borrowing parameter");
+            }
+            return self.expect_value(value, formal.ty, false);
         }
         let mut value = self.argument_value(scope, arg, formal.ty, exclusive)?;
         if exclusive && value.access != Access::Write {
@@ -4433,10 +4576,10 @@ impl Checker<'_> {
         }
         if formal.loan == Loan::Take {
             if value.access == Access::Write {
-                return Err(error("cannot consume an exclusive loan"));
+                return Err(formal.needs_transfer());
             }
             if value.access == Access::Read {
-                return Err(error("cannot consume a borrowed value"));
+                return Err(formal.needs_transfer());
             }
         }
         if let Some(audit) = &mut self.audit
@@ -8482,11 +8625,7 @@ fn checked(
                     } else {
                         Access::Copy
                     },
-                    if param.loan == Loan::BorrowMut || param.loan == Loan::Take {
-                        BindingFlavor::MutableValue
-                    } else {
-                        BindingFlavor::Read
-                    },
+                    param.flavor,
                     None,
                 )?;
             }
