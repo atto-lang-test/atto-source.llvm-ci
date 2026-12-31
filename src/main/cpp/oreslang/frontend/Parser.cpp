@@ -5062,28 +5062,16 @@ private:
         if (token_.text == "on_start" || token_.text == "receive")
             fail("E_ACTOR_HOOK_CALL: only the runtime calls " + std::string(token_.text));
         if (peek_next().text == "(") receive_unsupported("a receive body may only use handle_state and send one reply");
-        if (direct_state_) fail("unknown actor field '" + std::string(token_.text) + "'");
-        fail(std::string("E_SEALED: actor state is reachable only through self.handle_state") + direct_state_hint());
-    }
-
-    /** Direct `self.f` belongs to a serial actor's plain fields. */
-    const char* direct_state_hint() const {
-        return serial_receive_ ? "; a 'state { ... }' field is sealed in a serial actor too"
-                               : ", or directly in a 'define serial actor'";
+        fail("E_SEALED: actor state is reachable only through self.handle_state");
     }
 
     /** `name` was written in a handler body, bare or after `self .`. */
-    void require_serial_handler_field(const std::string& name) const {
+    void require_sealed_handler_field(const std::string& name) const {
         if (!sealed_handler_fields_ || !sealed_handler_fields_->count(name)) return;
         if (handler_has_guards_)
-            fail("E_SEALED: actor field '" + name +
-                 "' is reachable only through self.handle_state, or directly in a 'define serial actor'");
+            fail("E_SEALED: actor field '" + name + "' is reachable only through self.handle_state");
         fail("E_SEALED: on_message reads and writes actor field '" + name +
                  "' directly, so the actor must be declared 'define serial actor'");
-    }
-
-    bool at_direct_field() const {
-        return direct_state_ && receive_fields_->count(std::string(token_.text)) && peek_next().text != "(";
     }
 
     /** `++` or `--`, written without a space; null when neither is next. */
@@ -5097,16 +5085,15 @@ private:
         return kind;
     }
 
-    /** One field update. `owner` is the guard name, or self in a serial actor:
+    /** One field update inside a critical-write guard named s:
      *    set s.f <- <expr>    set s.f += <expr>    set s.f++    set ++s.f
      *    s.f = <expr>         s.f += <expr>        (also -= and *=) */
-    void state_field_update(Function& method, const std::string& owner) {
+    void state_field_update(Function& method) {
         const bool explicit_update = accept("set");
         const auto step = explicit_update ? step_operator() : std::nullopt;
-        if (token_.text != owner) receive_unsupported("a critical-write guard may only assign state fields");
-        require(owner.c_str());
+        if (token_.text != receive_guard_) receive_unsupported("a critical-write guard may only assign state fields");
+        advance();
         require(".");
-        if (owner == "self" && !at_direct_field()) require_handle_state();
         receive_field_write(method, explicit_update, step);
     }
 
@@ -5165,7 +5152,7 @@ private:
         open_state_guard();
         require("{");
         do {
-            state_field_update(method, receive_guard_);
+            state_field_update(method);
             if (token_.text != "}") require(";");
         } while (token_.text != "}");
         require("}");
@@ -5191,7 +5178,6 @@ private:
 
     /** The statements of receive or on_start, up to and including the close:
      *    self.handle_state(critical-write |s| -> { set s.f <- <expr>; });
-     *    set self.f <- <expr>;          // plain field of a serial actor
      *    val x = <expr>;
      *    self.send(<expr>);             // receive only: optional, last
      *    return;                        // optional
@@ -5218,10 +5204,11 @@ private:
             }
             if (token_.text == "stdio")
                 receive_unsupported("printing from an actor needs a non-blocking output queue");
-            if (token_.text == "set") {
-                state_field_update(method, "self");
-                end_statement();
-                continue;
+            if (token_.text == "set") { // `set self.f <- ...` names the state directly
+                advance();
+                step_operator();
+                if (token_.text == "self")
+                    fail("E_SEALED: actor state is reachable only through self.handle_state");
             }
             if (token_.text != "self")
                 receive_unsupported("a receive body may only use handle_state and send one reply");
@@ -5238,11 +5225,6 @@ private:
                 if (token_.text != close && token_.text != "return")
                     receive_unsupported("self.send must be the last action of receive");
                 break;
-            }
-            if (at_direct_field()) {
-                receive_field_write(method);
-                end_statement();
-                continue;
             }
             require_handle_state();
             critical_write(method);
@@ -5283,8 +5265,8 @@ private:
     /** The canonical handler, for one int per message:
      *    receive(ActorMail<int> mail): void using state.write { ... }
      *  Fields are sealed however they are declared (atto-spec decision
-     *  2026-12-22), except the plain fields of a serial actor. The effects clause may be omitted, as in chapter 5; one
-     *  that is written must cover the guards used. */
+     *  2026-12-22), in a serial actor too. The effects clause may be omitted, as
+     *  in chapter 5; one that is written must cover the guards used. */
     void canonical_receive(ActorDecl& actor, const std::unordered_set<std::string>& names) {
         if (actor.sealed_receive) fail("duplicate actor hook 'receive'");
         Function method;
@@ -5464,10 +5446,8 @@ private:
 
     /** `on_start` and `receive`, each at most once, and any migration blocks,
      *  in any order. */
-    void canonical_hooks(ActorDecl& actor, ActorState state, bool sealed = true) {
+    void canonical_hooks(ActorDecl& actor, ActorState state) {
         actor.fields = std::move(state.fields);
-        serial_receive_ = actor.serial;
-        direct_state_ = actor.serial && !sealed;
         while (true) {
             if (token_.text == "on_start") actor_on_start(actor, state);
             else if (token_.text == "receive") canonical_receive(actor, state.names);
@@ -5513,7 +5493,6 @@ private:
             if (!receive_guard_.empty()) fail("actor state guard may not use self");
             advance();
             require(".");
-            if (at_direct_field()) return field();
             require_handle_state();
             open_handle_state("read");
             open_state_guard();
@@ -5523,7 +5502,7 @@ private:
             return result;
         }
         if (receive_fields_->count(std::string(token_.text)) && peek_next().text != "(")
-            fail("E_SEALED: actor field '" + std::string(token_.text) + "' is reachable only through self.handle_state" + direct_state_hint());
+            fail("E_SEALED: actor field '" + std::string(token_.text) + "' is reachable only through self.handle_state");
         return nullptr;
     }
 
@@ -5677,7 +5656,7 @@ private:
             ActorState state;
             state.fields = std::move(actor.fields);
             state.names = std::move(names);
-            canonical_hooks(actor, std::move(state), false);
+            canonical_hooks(actor, std::move(state));
             require(braced ? "}" : "end");
             return actor;
         }
@@ -6120,13 +6099,13 @@ private:
     ActorDecl parse_actor_handler_body(ActorDecl actor, Function method,
                                       std::unordered_set<std::string>& names,
                                       bool suspends_actor, bool suspends_receive, bool braced) {
-        // Only an actor that handles one message at a time may name its fields
-        // directly. Any other needs a state block and handle_state, which
-        // on_message does not have. A parameter that shadows a field gets its own error later.
+        // A receive reaches its fields through handle_state, in every actor.
+        // on_message has no handle_state yet, so there a serial actor may still
+        // name them. A parameter that shadows a field gets its own error later.
         std::unordered_set<std::string> handler_fields; // not names: that has locals too
         for (const auto& field : actor.fields) handler_fields.insert(field.name);
         if (!method.parameters.empty()) handler_fields.erase(method.parameters.front().name);
-        if (!actor.serial) sealed_handler_fields_ = &handler_fields;
+        if (!actor.serial || actor.canonical_receive()) sealed_handler_fields_ = &handler_fields;
         handler_has_guards_ = actor.canonical_receive();
         struct SealedFieldsScope {
             const std::unordered_set<std::string>*& fields;
@@ -6263,7 +6242,7 @@ private:
             if (explicit_update) {
                 require("self"); require(".");
             } else if (accept("self")) require(".");
-            require_serial_handler_field(std::string(token_.text));
+            require_sealed_handler_field(std::string(token_.text));
             write.field = identifier();
             if (explicit_update) require_binding_arrow();
             else require("=");
@@ -15307,13 +15286,13 @@ private:
         if (actor_handler_active_ && token_.text == "self") {
             advance();
             require(".");
-            require_serial_handler_field(std::string(token_.text));
+            require_sealed_handler_field(std::string(token_.text));
             auto field = make_expression(Expression::Kind::Variable, offset);
             field->name = identifier();
             return field;
         }
         if (actor_handler_active_ && token_.kind == Kind::Identifier && peek_next().text != "(")
-            require_serial_handler_field(std::string(token_.text));
+            require_sealed_handler_field(std::string(token_.text));
         // Restricted native core gates. Until resolved intrinsic shadowing is
         // implemented these spellings are reserved, not arbitrary user calls.
         if (token_.kind == Kind::Identifier &&
@@ -18896,7 +18875,7 @@ private:
     bool external_class_receiver_mutable_ = false;
     // Inside a native actor on_message body: `self.field` names the actor field.
     bool actor_handler_active_ = false;
-    // Fields such a body may not name, because its actor is not serial.
+    // Fields such a body may not name directly.
     const std::unordered_set<std::string>* sealed_handler_fields_ = nullptr;
     bool handler_has_guards_ = false; // it is a receive, so handle_state exists
     bool actor_unary_http_active_ = false;
@@ -18911,8 +18890,6 @@ private:
     std::unordered_set<std::string> hook_locals_;
     std::unordered_set<std::string> unassigned_state_; // while parsing on_start
     unsigned used_state_effects_ = 0;
-    bool serial_receive_ = false; // the hooks being parsed belong to a serial actor
-    bool direct_state_ = false;   // and its fields may be named directly
     std::unordered_map<std::string, ActorState> attached_states_; // waiting for their actor
     std::unordered_set<std::string> attached_owners_; // every owner named so far
     std::unordered_set<std::string> attached_actors_; // actors that took attached state
