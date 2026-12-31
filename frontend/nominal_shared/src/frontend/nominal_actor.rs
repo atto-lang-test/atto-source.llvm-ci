@@ -776,7 +776,6 @@ impl Checker<'_> {
             claimed_http: false,
             reply_protocol: None,
             state_taken: HashSet::new(),
-            state_initialized: HashSet::new(),
             in_init: false,
             state_guard: None,
             actor_member_stack: vec![],

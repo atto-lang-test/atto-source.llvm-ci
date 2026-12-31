@@ -275,7 +275,7 @@ fn actor_cli(op: CliOp) -> bool {
                 | CliOp::MailSpawn(..)
                 | CliOp::MailSend(..)
                 | CliOp::MailReserve(_)
-                | CliOp::MailRestarted(_)
+                | CliOp::MailRestarted
                 | CliOp::MailStart
                 | CliOp::MailSlotDrop
                 | CliOp::MailTargets

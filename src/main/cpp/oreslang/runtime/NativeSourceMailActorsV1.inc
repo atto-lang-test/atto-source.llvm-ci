@@ -78,7 +78,7 @@ struct MailActor {
     // Lane state.
     std::unique_ptr<MailHeap> heap = std::make_unique<MailHeap>();
     std::vector<MailSlot> live, committed;
-    std::optional<std::vector<MailSlot>> stored; // replaces what a restarted initializer writes
+    std::vector<size_t> changed; // fields this step wrote
     std::map<int64_t, MailFrame> frames;
     std::deque<std::pair<int64_t, OresNativeWakeOutcome>> held;
     std::deque<uint64_t> failures;
@@ -195,19 +195,22 @@ void mail_discard(OresSourceRootContextV1 &context, LocalActor &sender) {
 // restores the last committed values and its messages are never delivered.
 void mail_commit(OresSourceRootContextV1 &context, LocalActor &actor) {
     auto &mail = *actor.mail;
-    mail_publish(context, actor);
-    for (size_t i = 0; i < mail.live.size(); ++i) {
+    if (!actor.outbox.empty())
+        mail_publish(context, actor);
+    for (const auto i : mail.changed) {
         if (mail.committed[i].text && mail.committed[i].text != mail.live[i].text)
             mail.heap->release(mail.committed[i].text);
         mail.committed[i] = mail.live[i];
     }
+    mail.changed.clear();
 }
 void mail_rollback(MailActor &mail) {
-    for (size_t i = 0; i < mail.live.size(); ++i) {
+    for (const auto i : mail.changed) {
         if (mail.live[i].text && mail.live[i].text != mail.committed[i].text)
             mail.heap->release(mail.live[i].text);
         mail.live[i] = mail.committed[i];
     }
+    mail.changed.clear();
 }
 bool mail_captures(MailActor &mail, OresSourceTaskContextV1 &task, MailRole role, MailMessage &message,
                    const std::vector<ores::source_transfer::FrozenValue> &init) {
@@ -306,7 +309,7 @@ void mail_end(OresSourceRootContextV1 &context, LocalActor &actor, bool failed) 
     mail_discard(context, actor);
     mail.live.clear();
     mail.committed.clear();
-    mail.stored.reset();
+    mail.changed.clear();
     mail.heap.reset();
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
     mail.ended = mail.stopping = true;
@@ -332,14 +335,6 @@ void mail_end(OresSourceRootContextV1 &context, LocalActor &actor, bool failed) 
 }
 void mail_started(OresSourceRootContextV1 &context, LocalActor &actor) {
     auto &mail = *actor.mail;
-    if (mail.stored) {
-        for (size_t i = 0; i < mail.live.size(); ++i) {
-            if (mail.live[i].text && mail.live[i].text != mail.committed[i].text)
-                mail.heap->release(mail.live[i].text);
-            mail.live[i] = (*mail.stored)[i];
-        }
-        mail.stored.reset();
-    }
     mail_commit(context, actor);
     mail.started = true;
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
@@ -378,7 +373,6 @@ void mail_failed(OresSourceRootContextV1 &context, LocalActor &actor) {
         }
         return slots;
     };
-    mail.stored = copy(mail.committed);
     mail.live = copy(mail.committed);
     mail.committed = mail.live;
     mail.heap = std::move(heap);

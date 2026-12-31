@@ -391,6 +391,11 @@ impl RootLower<'_, '_, '_> {
         Ok(())
     }
     fn await_stage(&mut self, status: Value, resume: Block) {
+        let status = self.lower.await_commit(status);
+        self.output_stage(status, resume);
+    }
+    /// Waiting for output is not an `await`: it never ends a receive's step.
+    fn output_stage(&mut self, status: Value, resume: Block) {
         let ready = self
             .lower
             .builder
@@ -444,7 +449,7 @@ impl RootLower<'_, '_, '_> {
     }
     fn await_value(&mut self, ty: Ty, expression: &Guest) -> Result<Value, String> {
         if let Guest::SuspCall(function, args) = expression {
-            return self.inline_suspend(*function, args);
+            return self.await_helper(*function, args);
         }
         if let Guest::StreamSink(source, stages, lease, max_bytes, newline, result, option) =
             expression
@@ -1036,6 +1041,39 @@ impl RootLower<'_, '_, '_> {
                 position += 8;
             }
         }
+    }
+    /// The helper's last step ends when it returns, throws or raises.
+    fn await_helper(&mut self, index: usize, args: &[Guest]) -> Result<Value, String> {
+        if self.lower.imports.mail.is_none() {
+            return self.inline_suspend(index, args);
+        }
+        let thrown = self.lower.error_block();
+        let raised = self.lower.error_block();
+        let outer_exception = self.lower.exception.replace(thrown);
+        let outer_raised = self.lower.raised.replace(raised);
+        let value = self.inline_suspend(index, args)?;
+        self.lower.exception = outer_exception;
+        self.lower.raised = outer_raised;
+        let ready = constant(self.lower.builder, AWAIT_READY);
+        self.lower.await_commit(ready);
+        let done = self.lower.builder.create_block();
+        self.lower.builder.append_block_param(done, I64);
+        self.lower
+            .builder
+            .ins()
+            .jump(done, &[BlockArg::Value(value)]);
+        for (left, outer) in [(thrown, outer_exception), (raised, outer_raised)] {
+            self.lower.builder.switch_to_block(left);
+            self.lower.builder.seal_block(left);
+            let error = self.lower.builder.block_params(left)[0];
+            let failed = constant(self.lower.builder, AWAIT_THROW);
+            self.lower.await_commit(failed);
+            let (target, args) = self.lower.edge(outer, error);
+            self.lower.builder.ins().jump(target, &args);
+        }
+        self.lower.builder.switch_to_block(done);
+        self.lower.builder.seal_block(done);
+        Ok(self.lower.builder.block_params(done)[0])
     }
     fn inline_suspend(&mut self, index: usize, args: &[Guest]) -> Result<Value, String> {
         let function = &self.program.functions[index];
@@ -1732,7 +1770,7 @@ impl RootLower<'_, '_, '_> {
             .ok_or("E_CLI_RUNTIME")?
             .write;
         let status = call(self.lower.builder, function, &[channel, value, newline, pc]);
-        self.await_stage(status, resume);
+        self.output_stage(status, resume);
         let function = self
             .lower
             .imports
@@ -1772,7 +1810,7 @@ impl RootLower<'_, '_, '_> {
             .ok_or("E_HTTP_ROOT_RUNTIME")?;
         let function = if stderr { runtime.log } else { runtime.println };
         let status = call(self.lower.builder, function, &[text, pc]);
-        self.await_stage(status, resume);
+        self.output_stage(status, resume);
         let function = self
             .lower
             .imports
