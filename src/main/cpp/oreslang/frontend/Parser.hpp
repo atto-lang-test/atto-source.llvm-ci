@@ -648,6 +648,10 @@ enum class MaxActorThreads : std::uint8_t { LOW = 1, MEDIUM = 2, HIGH = 3 };
 
 struct ActorDecl {
     std::string name;
+    // `define serial actor`. Every native handler already runs to completion
+    // before the next message and the mailbox is the only way in, so this
+    // changes only what the source may write: direct `self.f`.
+    bool serial = false;
     // Contract metadata: native scalar actor transport is always int-only.
     // Explicit 'sends' remains rejected until transitive effects exist.
     bool declared_receives_i64 = false;
