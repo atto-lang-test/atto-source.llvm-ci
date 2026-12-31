@@ -99,6 +99,7 @@ typedef struct {
     atomic_uint_fast64_t adopted_failed;
     /* Heap status of the last failed migrating adoption (0 = none). */
     atomic_int route_failure;
+    int failure_settled;             /* group.mutex: the publisher knows the old schema is live */
     /* Old-heap field values around the last migrating adoption (evidence for
      * atto-cbc21 HU07/HU14): `before` is what the migrator was given,
      * `after` is re-read from the old heap after a refusal. Owned here,
@@ -1377,6 +1378,7 @@ static void adopt_pending_code(SourceActor* instance) {
         if (!instance->task_body) instance->on_message = handler;
         instance->code_lease = lease;
         publish_adopted(instance, generation);
+        atomic_store_explicit(&instance->route_failure, 0, memory_order_release);
         group_unlock();
         if (previous) previous->release(previous);
         return;
@@ -1418,6 +1420,7 @@ static void adopt_pending_code(SourceActor* instance) {
         /* Old heap and old route stay live and admissible. A route published
          * after this one assumed the migrated layout, so it is dropped too. */
         atomic_store_explicit(&instance->route_failure, status, memory_order_release);
+        instance->failure_settled = 0;
         superseded = instance->pending_lease;
         instance->pending_on_message = NULL;
         instance->pending_lease = NULL;
@@ -1908,6 +1911,23 @@ OresSourceActorId atto_source_actor_spawn_leased_v1(OresSourceActorInit construc
     return identity;
 }
 
+/* The latest published migration failed, so the actor runs what it ran before. */
+static int failed_migration_locked(SourceActor* actor) {
+    return atomic_load_explicit(&actor->route_failure, memory_order_acquire) != 0
+        && !actor->pending_on_message
+        && atomic_load_explicit(&actor->adopted_generation, memory_order_acquire)
+            != actor->published_generation;
+}
+
+int atto_source_actor_settle_failed_migration_v1(OresSourceActorId identity) {
+    group_lock();
+    SourceActor* actor = lookup_actor_id_locked(identity);
+    const int failed = actor && failed_migration_locked(actor);
+    if (failed) actor->failure_settled = 1;
+    group_unlock();
+    return failed;
+}
+
 /* Shared publication. `slots` is the layout the route RUNS on: for a
  * code-only route it must equal the latest published layout; for a
  * migrating route `old_slots` must equal it and `slots` becomes the new one. */
@@ -1935,6 +1955,8 @@ static int publish_route(
         /* Never drop an unadopted schema migration: later routes were
          * validated against its layout. Retry after the actor's next turn. */
         status = ATTO_ACTOR_CODE_MIGRATION_PENDING;
+    } else if (failed_migration_locked(actor) && !actor->failure_settled) {
+        status = ATTO_ACTOR_CODE_MIGRATION_FAILED;
     } else if (old_slots != actor->published_slots ||
         (lease && (lease == actor->code_lease || lease == actor->pending_lease))) {
         /* Each admitted route owns a distinct one-shot lease. Reusing the
@@ -1959,6 +1981,7 @@ static int publish_route(
         actor->pending_old_fields = old_fields;
         actor->published_slots = slots;
         actor->published_generation = next;
+        actor->failure_settled = 0;
         atomic_store_explicit(&actor->route_pending, 1, memory_order_release);
         *out_generation = next;
     }

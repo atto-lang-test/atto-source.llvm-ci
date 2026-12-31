@@ -169,6 +169,7 @@ struct AttoActorImageV1 {
     atomic_uint_fast64_t cohort_refs;
     /* Compiler field table (count word + 5 words per field) or NULL. */
     uint64_t* fields;
+    const AttoActorMigrationsV1* migrations; /* written blocks, in the image itself, or NULL */
     /* Derived migration INTO this image, fixed at staging: for each of its
      * fields the source field index (or -1) and the constant initializer.
      * Owned by the image, so it outlives every pending route leasing it. */
@@ -179,21 +180,40 @@ struct AttoActorImageV1 {
     unsigned char* plan_mutable;
 };
 
+/* A written block applied to one route. `in` and `out` map its header order to
+ * the field order of the image whose schema the header names. */
+typedef struct {
+    AttoActorStateMigrateV1 run;      /* NULL: no written block */
+    AttoActorImageV1* code;           /* leased until `run` has returned */
+    uint64_t in_count, out_count;
+    uint16_t in[ATTO_ACTOR_MIGRATION_FIELDS_MAX], out[ATTO_ACTOR_MIGRATION_FIELDS_MAX];
+    unsigned char mutable_fields[ATTO_ACTOR_MIGRATION_FIELDS_MAX];
+} WrittenMigration;
+
 typedef struct {
     AttoActorCodeLeaseV1 base;        /* must stay first */
     AttoActorImageV1* image;
+    WrittenMigration written;         /* the route's own copy, so nothing outlives it */
 } ImageLease;
 
 static atomic_uint_fast64_t last_image_id = 0;
 
+/* The block's code may be in the image the actor is leaving, and that image can
+ * lose its last lease before the actor adopts the new one. */
+static void written_code_release(WrittenMigration* w) {
+    if (w->code) atomic_fetch_sub_explicit(&w->code->leases, 1, memory_order_acq_rel);
+    w->code = NULL;
+}
+
 static void image_lease_release(AttoActorCodeLeaseV1* raw) {
     ImageLease* lease = (ImageLease*)raw;
+    written_code_release(&lease->written);
     atomic_fetch_sub_explicit(&lease->image->leases, 1, memory_order_acq_rel);
     free(lease);
 }
 
 static ImageLease* image_lease_new(AttoActorImageV1* image) {
-    ImageLease* lease = (ImageLease*)malloc(sizeof *lease);
+    ImageLease* lease = (ImageLease*)calloc(1, sizeof *lease);
     if (!lease) return NULL;
     lease->base.release = image_lease_release;
     lease->image = image;
@@ -237,6 +257,25 @@ static int copy_fields(AttoActorImageV1* image, const uint64_t* table) {
     return 1;
 }
 
+/* The table stays in the image; only its shape is checked here. */
+static int use_migrations(AttoActorImageV1* image, const AttoActorMigrationsV1* m) {
+    if (!m) return 1;
+    if (!image->fields || m->count == 0 || m->count > 64
+        || image->fields[0] > ATTO_ACTOR_MIGRATION_FIELDS_MAX) return 0;
+    for (uint64_t i = 0; i < m->count; ++i) {
+        const AttoActorMigrationV1* e = &m->entries[i];
+        if (e->reverse > 1 || !e->run || !e->fields || e->field_count == 0
+            || e->field_count > ATTO_ACTOR_MIGRATION_FIELDS_MAX) return 0;
+        for (uint64_t f = 0; f < e->field_count; ++f) {
+            if (e->fields[2 * f + 1] > 2) return 0;
+            for (uint64_t g = 0; g < f; ++g)
+                if (e->fields[2 * g] == e->fields[2 * f]) return 0;
+        }
+    }
+    image->migrations = m;
+    return 1;
+}
+
 static void image_free(AttoActorImageV1* image) {
     free(image->fields);
     free(image->plan_src);
@@ -273,6 +312,14 @@ AttoDeployStatusV1 atto_actor_image_static_v1(
     return ATTO_DEPLOY_OK;
 }
 
+AttoDeployStatusV1 atto_actor_image_static_migrations_v1(
+        AttoActorImageV1* image, const AttoActorMigrationsV1* migrations) {
+    if (!image || !migrations || image->dl || image->migrations
+        || atomic_load_explicit(&image->cohort_refs, memory_order_acquire))
+        return ATTO_DEPLOY_INVALID_ARGUMENT;
+    return use_migrations(image, migrations) ? ATTO_DEPLOY_OK : ATTO_DEPLOY_INVALID_ARTIFACT;
+}
+
 static AttoDeployStatusV1 image_load(
         const char* path, const uint8_t* expected, const char* actor_type, AttoActorImageV1** out) {
     if (!out || !path || !type_name_ok(actor_type)) return ATTO_DEPLOY_INVALID_ARGUMENT;
@@ -296,6 +343,8 @@ static AttoDeployStatusV1 image_load(
     void* handler = dlsym(dl, name);
     snprintf(name, sizeof name, "atto_actor_%s_fields_v1", actor_type);
     const uint64_t* fields_table = (const uint64_t*)dlsym(dl, name);
+    snprintf(name, sizeof name, "atto_actor_%s_migrations_v1", actor_type);
+    const AttoActorMigrationsV1* migrations = (const AttoActorMigrationsV1*)dlsym(dl, name);
     if (!abi_well_formed(abi) || !init || !handler) { dlclose(dl); return ATTO_DEPLOY_INVALID_ARTIFACT; }
     AttoActorImageV1* image = image_new();
     if (!image) { dlclose(dl); return ATTO_DEPLOY_RESOURCE_LIMIT; }
@@ -305,7 +354,11 @@ static AttoDeployStatusV1 image_load(
     memcpy(&image->init, &init, sizeof init);
     memcpy(&image->on_message, &handler, sizeof handler);
     memcpy(image->sha256, digest, 32);
-    if (!copy_fields(image, fields_table)) { image_free(image); dlclose(dl); return ATTO_DEPLOY_INVALID_ARTIFACT; }
+    if (!copy_fields(image, fields_table) || !use_migrations(image, migrations)) {
+        image_free(image);
+        dlclose(dl);
+        return ATTO_DEPLOY_INVALID_ARTIFACT;
+    }
     *out = image;
     return ATTO_DEPLOY_OK;
 }
@@ -362,6 +415,7 @@ typedef struct {
     uint64_t seen_failed;
     int fault_counted;
     int only_reassigned;   /* this incarnation was dead when routed: it never got the image */
+    uint64_t before_schema; /* schema it keeps if its latest migration fails */
 } Member;
 
 struct AttoActorCohortV1 {
@@ -372,6 +426,7 @@ struct AttoActorCohortV1 {
     uint64_t epoch;
     uint32_t candidate_bps;
     int candidate_migrates;           /* staged candidate changes the state schema */
+    int candidate_returns;            /* ... and a written block leads back to stable */
     uint64_t migration_budget;        /* per-actor staged-byte reservation, UINT64_MAX = none */
     struct {
         AttoCanaryPhaseV1 phase;
@@ -501,6 +556,60 @@ static int code_only(const AttoActorImageV1* a, const AttoActorImageV1* b) {
         && a->abi.state_schema_id == b->abi.state_schema_id;
 }
 
+/* Header names exactly the fields of `image`? Then at[h] is the field index of
+ * header entry h. */
+static int header_matches(const AttoActorMigrationV1* e, const AttoActorImageV1* image, uint16_t* at) {
+    if (!image->fields || image->fields[0] != e->field_count) return 0;
+    for (uint64_t h = 0; h < e->field_count; ++h) {
+        uint64_t i = 0;
+        for (; i < e->field_count; ++i) {
+            const uint64_t* f = image->fields + 1 + i * FIELD_WORDS;
+            if (f[0] == e->fields[2 * h] && f[1] == e->fields[2 * h + 1]) break;
+        }
+        if (i == e->field_count) return 0;
+        at[h] = (uint16_t)i;          /* header names are distinct, so this is a bijection */
+    }
+    return 1;
+}
+
+/* The block that leads from `from` to `to`: `upgrade from` in the target, or
+ * else `downgrade to` in the source. A written block wins over the derived
+ * rules. Takes no lease; route_member does. */
+static int find_written(AttoActorImageV1* from, AttoActorImageV1* to, WrittenMigration* out) {
+    for (int reverse = 0; reverse < 2; ++reverse) {
+        AttoActorImageV1* owner = reverse ? from : to;
+        AttoActorImageV1* named = reverse ? to : from;
+        const AttoActorMigrationsV1* m = owner->migrations;
+        for (uint64_t i = 0; m && i < m->count; ++i) {
+            const AttoActorMigrationV1* e = &m->entries[i];
+            WrittenMigration w = {.run = e->run, .code = owner};
+            if (e->reverse != (uint64_t)reverse || !header_matches(e, named, reverse ? w.out : w.in)) continue;
+            uint16_t* own = reverse ? w.in : w.out;
+            for (uint16_t f = 0; f < owner->fields[0]; ++f) own[f] = f;
+            w.in_count = from->fields[0];
+            w.out_count = to->fields[0];
+            for (uint64_t f = 0; f < w.out_count; ++f)
+                w.mutable_fields[f] = (unsigned char)(to->fields + 1 + f * FIELD_WORDS)[2];
+            *out = w;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* AttoActorStateMigrateV1 over the route's own copy of a written block. */
+static int written_migrate(void* context, const int64_t* old_fields, uint64_t old_count,
+                           int64_t* new_fields, uint64_t new_count) {
+    WrittenMigration* w = (WrittenMigration*)context;
+    if (!w || !w->run || old_count != w->in_count || new_count != w->out_count) return 1;
+    int64_t in[ATTO_ACTOR_MIGRATION_FIELDS_MAX] = {0}, out[ATTO_ACTOR_MIGRATION_FIELDS_MAX] = {0};
+    for (uint64_t i = 0; i < old_count; ++i) in[i] = old_fields[w->in[i]];
+    const int failed = w->run(NULL, in, old_count, out, new_count);
+    for (uint64_t i = 0; !failed && i < new_count; ++i) new_fields[w->out[i]] = out[i];
+    written_code_release(w);
+    return failed;
+}
+
 /* Derive the migration from `from` into `to` (atto-spec #662 s3, #684):
  * carry fields with the same name id and type; a new field takes its
  * compile-time constant initializer; a field of `from` missing in `to`
@@ -564,13 +673,19 @@ static int derived_migrate(void* context, const int64_t* old_fields, uint64_t ol
 
 static AttoDeployStatusV1 stage_locked(AttoActorCohortV1* c, AttoActorImageV1* candidate) {
     AttoDeployStatusV1 st = ATTO_DEPLOY_OK;
-    int migrates = 0;
+    int migrates = 0, returns = 0;
     if (c->candidate) st = ATTO_DEPLOY_BUSY;
     else if (candidate == c->stable || !seam_compatible(c->stable, candidate)) st = ATTO_DEPLOY_INCOMPATIBLE;
-    else if (!code_only(c->stable, candidate)) { st = derive_plan(c->stable, candidate); migrates = 1; }
+    else if (!code_only(c->stable, candidate)) {
+        WrittenMigration written;
+        if (!find_written(c->stable, candidate, &written)) st = derive_plan(c->stable, candidate);
+        migrates = 1;
+        returns = find_written(candidate, c->stable, &written);
+    }
     if (st == ATTO_DEPLOY_OK) {
         c->candidate = candidate;
         c->candidate_migrates = migrates;
+        c->candidate_returns = returns;
         memset(&c->canary, 0, sizeof c->canary);   /* new candidate, no fence or history */
         image_ref(candidate);
     }
@@ -589,24 +704,38 @@ static AttoDeployStatusV1 publish_status(int rc) {
     switch (rc) {
         case ATTO_ACTOR_CODE_OK: return ATTO_DEPLOY_OK;
         case ATTO_ACTOR_CODE_SHAPE_MISMATCH: return ATTO_DEPLOY_INCOMPATIBLE;
-        case ATTO_ACTOR_CODE_MIGRATION_PENDING: return ATTO_DEPLOY_BUSY;
+        case ATTO_ACTOR_CODE_MIGRATION_PENDING:
+        case ATTO_ACTOR_CODE_MIGRATION_FAILED: return ATTO_DEPLOY_BUSY; /* failed just now: retry */
         default: return ATTO_DEPLOY_BAD_MEMBER;
     }
 }
 
 /* Publish `image` to member m. Caller holds the cohort mutex. `from` is the
  * image the member's latest published route runs (its heap layout). */
-static AttoDeployStatusV1 route_member(Member* m, const AttoActorImageV1* from,
+static AttoDeployStatusV1 route_member(Member* m, AttoActorImageV1* from,
                                        AttoActorImageV1* image, int to_candidate, int migrate,
                                        uint64_t budget) {
+    AttoActorCodeEvidenceV1 e;
+    if (atto_source_actor_code_evidence_v1(m->actor, &e) && e.route_failure && e.adopted != m->generation) {
+        /* Its last migration failed, so it still runs what it ran before. It
+         * can only return there, and there is nothing to migrate back. */
+        if (image->abi.state_schema_id != m->before_schema) return ATTO_DEPLOY_INCOMPATIBLE;
+        (void)atto_source_actor_settle_failed_migration_v1(m->actor);
+        migrate = 0;
+    }
     ImageLease* lease = image_lease_new(image);
     if (!lease) return ATTO_DEPLOY_RESOURCE_LIMIT;
+    WrittenMigration* const written = &lease->written;
+    if (migrate && find_written(from, image, written))
+        atomic_fetch_add_explicit(&written->code->leases, 1, memory_order_acq_rel);
     uint64_t next = 0;
     const int rc = migrate
         ? atto_source_actor_publish_migration_budgeted_v1(
               m->actor, image->on_message, from->abi.slot_capacity, from->abi.field_count,
-              image->abi.slot_capacity, image->abi.field_count, image->plan_mutable,
-              derived_migrate, image, budget,
+              image->abi.slot_capacity, image->abi.field_count,
+              written->run ? written->mutable_fields : image->plan_mutable,
+              written->run ? written_migrate : derived_migrate,
+              written->run ? (void*)written : (void*)image, budget,
               &lease->base, m->generation, &next)
         : atto_source_actor_publish_code_v1(
               m->actor, image->on_message, image->abi.slot_capacity, &lease->base,
@@ -624,6 +753,7 @@ static AttoDeployStatusV1 route_member(Member* m, const AttoActorImageV1* from,
         return ATTO_DEPLOY_OK;
     }
     if (rc != ATTO_ACTOR_CODE_OK) return publish_status(rc);
+    if (migrate) m->before_schema = from->abi.state_schema_id;
     reset_evidence(m);
     m->only_reassigned = 0;
     m->generation = next;
@@ -639,9 +769,9 @@ static AttoDeployStatusV1 set_traffic_locked(
     if (expected_epoch != c->epoch) st = ATTO_DEPLOY_STALE_EPOCH;
     else if (bps && !c->candidate) st = ATTO_DEPLOY_NO_CANDIDATE;
     else if (c->epoch == UINT64_MAX) st = ATTO_DEPLOY_RESOURCE_LIMIT;
-    else if (c->candidate_migrates
+    else if (c->candidate_migrates && !c->candidate_returns
              && ((bps != 0 && bps != ATTO_DEPLOY_BPS_TOTAL) || c->candidate_bps > bps))
-        /* No reverse migrator: no partial canary, and a migrated member can
+        /* No `downgrade to`: no partial canary, and a migrated member can
          * never be routed back to the old schema (#662 s5). */
         st = ATTO_DEPLOY_ROLLBACK_UNAVAILABLE;
     size_t i = 0;
@@ -649,15 +779,15 @@ static AttoDeployStatusV1 set_traffic_locked(
         Member* m = &c->members[i];
         const int want = m->bucket < bps;
         if (want == m->on_candidate) continue;
-        const int migrate = want && c->candidate_migrates;
-        st = route_member(m, want ? c->stable : c->candidate,
-                          want ? c->candidate : c->stable, want, migrate, c->migration_budget);
+        st = route_member(m, want ? c->stable : c->candidate, want ? c->candidate : c->stable,
+                          want, c->candidate_migrates, c->migration_budget);
         if (st == ATTO_DEPLOY_OK) { ++applied; if (want) ++to_cand; else ++to_stable; }
     }
     if (st != ATTO_DEPLOY_OK && applied && !c->candidate_migrates && bps > c->candidate_bps) {
         /* A failed INCREASE is undone. A failed decrease is not: members
          * already back on stable stay there and the caller retries.
-         * A migrating rollout cannot be reverted; the receipt reports it. */
+         * A migrating rollout is not undone here: its members migrate on their
+         * next turn. The receipt reports it, and set_traffic can be retried. */
         for (size_t j = 0; j < i; ++j) {
             Member* m = &c->members[j];
             const int had = m->bucket < c->candidate_bps;
@@ -701,7 +831,7 @@ static AttoDeployStatusV1 promote_locked(AttoActorCohortV1* c, uint64_t expected
         c->stable = c->candidate;           /* keeps the candidate's cohort ref */
         c->candidate = NULL;
         c->candidate_bps = 0;
-        c->candidate_migrates = 0;
+        c->candidate_migrates = c->candidate_returns = 0;
         for (size_t i = 0; i < c->size; ++i) c->members[i].on_candidate = 0;
         c->epoch++;
     }
@@ -723,7 +853,7 @@ static AttoDeployStatusV1 abort_locked(AttoActorCohortV1* c, uint64_t expected, 
     if (expected != c->epoch) st = ATTO_DEPLOY_STALE_EPOCH;
     else if (!c->candidate) st = ATTO_DEPLOY_NO_CANDIDATE;
     else if (c->candidate_bps != 0) st = ATTO_DEPLOY_BUSY;
-    if (st == ATTO_DEPLOY_OK) { image_unref(c->candidate); c->candidate = NULL; c->candidate_migrates = 0; c->epoch++; }
+    if (st == ATTO_DEPLOY_OK) { image_unref(c->candidate); c->candidate = NULL; c->candidate_migrates = c->candidate_returns = 0; c->epoch++; }
     if (out_epoch) *out_epoch = c->epoch;
     return st;
 }
@@ -919,7 +1049,7 @@ AttoDeployStatusV1 atto_actor_cohort_canary_start_v1(
 
 static AttoDeployStatusV1 canary_roll_back(AttoActorCohortV1* c) {
     c->canary.fenced = 1;                    /* before any routing change */
-    if (c->candidate_migrates) {
+    if (c->candidate_migrates && !c->candidate_returns) {
         c->canary.phase = ATTO_CANARY_HALTED;
         return ATTO_DEPLOY_ROLLBACK_UNAVAILABLE;
     }
