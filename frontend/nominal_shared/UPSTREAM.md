@@ -1,8 +1,8 @@
 # Source frontend provenance
 
 Source repository: `atto-lang/atto-source.cranelift` (authorized local Git checkout).
-Pinned source commit: `8582f3ac8c9c11f56676c84b2b422b1f0b8b1439`.
-Pinned source tree: `2e87b3762369423ae1748e4a77634e6c8f85d0d3`.
+Pinned source commit: `53901e2fdf24723a4b69c7c7f7e332488383333e`.
+Pinned source tree: `ef9ea224af6e141260962828b2869cfe9cbfebaa`.
 
 This source-only crate carries the checked nominal AST, type and ownership graph,
 HTTP capability declarations, and validated source package graph resolver.
@@ -47,6 +47,6 @@ The refresh command below therefore needs a frontend commit that carries the sam
 
 After synchronizing the root shared-library lock, reproducibly refresh using an authorized local source checkout:
 
-    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift 8582f3ac8c9c11f56676c84b2b422b1f0b8b1439 . --alloc-string-source 5848329e3954efc2d05f255d48926325b22fe1a2 --json-text-source fe680e4707acaea61ef9e2a6c487c55782dda3b1
+    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift 53901e2fdf24723a4b69c7c7f7e332488383333e . --alloc-string-source 5848329e3954efc2d05f255d48926325b22fe1a2 --json-text-source fe680e4707acaea61ef9e2a6c487c55782dda3b1
 
 Use the standalone Cargo manifest for graph and linker tests. This check does not assert that a backend emitted or executed native code.

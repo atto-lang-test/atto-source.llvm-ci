@@ -4456,14 +4456,24 @@ mod tests {
                 "let int count = 0;",
                 "self.handle_state(critical-write |s| -> { await sleep(1ms); });",
             ),
-            (
-                "using state.read",
-                "let String identity = \"worker\";",
-                "val x = self.handle_state(critical-read |s| -> s.identity);",
-            ),
         ] {
             let source = actor_source(effects, fields, body);
             assert!(nominal_frontend::parse(&source, &[]).is_err(), "{source}");
+        }
+        // Without HTTP use this is a general actor, whose reads copy. An HTTP
+        // actor must still spell the copy out.
+        for (read, accepted) in [("copy!! s.identity", true), ("s.identity", false)] {
+            let source = actor_source(
+                "using state.read",
+                "let String identity = \"worker\";",
+                &format!(
+                    "val request = http.claim(mail.value);
+                     val x = self.handle_state(critical-read |s| -> {read});
+                     await request.respond(200, \"text/plain\", x);"
+                ),
+            );
+            let outcome = nominal_frontend::parse(&source, &[]);
+            assert_eq!(outcome.is_ok(), accepted, "{source}: {:?}", outcome.err());
         }
     }
     #[test]
