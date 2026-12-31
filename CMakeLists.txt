@@ -7819,6 +7819,35 @@ if(BUILD_TESTING)
             COMMAND "${CMAKE_COMMAND}" -E false)
     endif()
     set_tests_properties(native_structural_shape_failclosed PROPERTIES TIMEOUT 180)
+    if(ORE_STRUCTURAL_RUSTC)
+        add_custom_command(
+            OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/atto-native-interface-member-namespace"
+            COMMAND "${ORE_STRUCTURAL_RUSTC}" --edition=2021 -D warnings
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_interface_member_namespace.rs"
+                -o "${CMAKE_CURRENT_BINARY_DIR}/atto-native-interface-member-namespace"
+            DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_interface_member_namespace.rs"
+            VERBATIM)
+        add_custom_target(atto-native-interface-member-namespace-build ALL
+            DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/atto-native-interface-member-namespace")
+        add_test(NAME native_interface_member_namespace
+            COMMAND "${CMAKE_CURRENT_BINARY_DIR}/atto-native-interface-member-namespace"
+                "$<TARGET_FILE:oreslang-llvmc>")
+        set_tests_properties(native_interface_member_namespace PROPERTIES TIMEOUT 60)
+    endif()
+    add_executable(oreslang-structural-formal-resolution-test
+        tests/structural_formal_resolution.cpp)
+    target_include_directories(oreslang-structural-formal-resolution-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(oreslang-structural-formal-resolution-test PRIVATE -UNDEBUG)
+    add_test(NAME structural_formal_resolution
+        COMMAND oreslang-structural-formal-resolution-test)
+    set_tests_properties(structural_formal_resolution PROPERTIES TIMEOUT 20)
+    if(ORE_NODE)
+        add_test(NAME structural_projection_member_model
+            COMMAND "${ORE_NODE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/structural_projection_member_model.mjs")
+        set_tests_properties(structural_projection_member_model PROPERTIES TIMEOUT 30)
+    endif()
     if(ORE_STRUCTURAL_RUSTC AND ORE_CLANG)
         add_custom_command(
             OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/atto-native-typed-collection-admission"
