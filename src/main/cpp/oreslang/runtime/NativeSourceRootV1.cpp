@@ -211,6 +211,14 @@ bool publish_failure(const Failure &failure, OresSourceErrorV1 &out) {
     out = {failure.code, message};
     return true;
 }
+// The code and message of a guest Error, read while its region is attached.
+constexpr int64_t error_schema = 1 << 25;
+std::optional<Failure> guest_failure(int64_t error) {
+    auto message = string_value(ores_record_get(error, error_schema, 1));
+    if (!message)
+        return std::nullopt;
+    return Failure{static_cast<int>(ores_record_get(error, error_schema, 0)), std::move(*message)};
+}
 struct LineResult {
     int kind = ORES_SOURCE_LINE_VALUE;
     size_t ordinal = 0;
@@ -497,6 +505,9 @@ struct OresSourceTaskContextV1 {
     std::optional<TransferValue> result;
     std::optional<Failure> error;
     std::optional<Failure> operation_failure;
+    // What the guest threw or raised, kept until its descendants are gone.
+    std::optional<Failure> guest_error;
+    bool raised = false, panicked = false, stopped = false;
     bool deferred_completion = false, deferred_success = false;
     int64_t deferred_value = 0;
     OresDetachedStringRegion *strings = nullptr;
@@ -2442,10 +2453,14 @@ void task_finish(OresSourceTaskContextV1 &task, bool success, int64_t result) {
         task.result_v2 = std::move(recursive);
     else if (snapshot_value && healthy)
         task.result = std::move(snapshot_value);
-    else if (task.operation_failure && !task.cancelled)
-        task.error = std::move(task.operation_failure);
-    else
+    else if (task.guest_error && !task.cancelled && !task.stopped)
+        task.error = std::move(task.guest_error);
+    else {
         task.error = io_failure(ECANCELED, "task failed or cancelled");
+        task.raised = false;
+        task.panicked = !task.cancelled && !task.stopped;
+    }
+    task.guest_error.reset();
     task.operation_failure.reset();
     task.completed = true;
     abandon_task_pending_locked(context, task);
@@ -2478,6 +2493,13 @@ void task_finish(OresSourceTaskContextV1 &task, bool success, int64_t result) {
     notify_local_waits(context);
     context.finished.notify_all();
 }
+// How a join ends for a task without a result. A thrown error goes to the
+// awaiter, a raised one to the parent task, and a panic fails the parent.
+int32_t failed_task_status(const OresSourceTaskContextV1 &task, OresSourceErrorV1 &error) {
+    if (task.panicked || !task.error || !publish_failure(*task.error, error))
+        return ORES_SOURCE_OP_DENIED;
+    return task.raised ? ORES_SOURCE_OP_RAISED : ORES_SOURCE_OP_ERROR;
+}
 void erase_retired_task_locked(OresSourceRootContextV1 &context,
                                std::map<int64_t, std::unique_ptr<OresSourceTaskContextV1>>::iterator found) {
     const auto &task = *found->second;
@@ -2500,6 +2522,7 @@ void task_turn(OresSourceTaskContextV1 &task, bool resume, bool cancelled) {
     int64_t status = ORES_SOURCE_ROOT_FAILED, value = 0;
     const bool stopping = cancelled || task.cancelled || context.retiring
         || context.cancellation.load(std::memory_order_acquire);
+    task.stopped |= stopping;
     if (task.deferred_completion) {
         // The source callback already finished. The detached task region
         // still owns its result; never resume its guest frame a second time.
@@ -2518,6 +2541,11 @@ void task_turn(OresSourceTaskContextV1 &task, bool resume, bool cancelled) {
                 status = resume ? task.resume(&task, task.pending.pc, &value) : task.init(&task, &value);
         } catch (const std::exception &) {
             status = ORES_SOURCE_ROOT_FAILED;
+        }
+        if ((status == ORES_SOURCE_ROOT_THROWN || status == ORES_SOURCE_ROOT_RAISED) &&
+            task.pending.kind == PendingKind::none) {
+            task.guest_error = guest_failure(value);
+            task.raised = status == ORES_SOURCE_ROOT_RAISED;
         }
     }
     if (status == ORES_SOURCE_ROOT_SUSPENDED && task.pending.kind != PendingKind::none &&
@@ -4092,10 +4120,8 @@ extern "C" int32_t ores_source_cli_task_result(int64_t *out, OresSourceErrorV1 *
     if (task.result) {
         if (!materialize(*task.result, *out))
             return ORES_SOURCE_OP_DENIED;
-    } else if (task.error && publish_failure(*task.error, *error))
-        status = ORES_SOURCE_OP_ERROR;
-    else
-        return ORES_SOURCE_OP_DENIED;
+    } else
+        status = failed_task_status(task, *error);
     erase_retired_task_locked(*context, found);
     *pending = {};
     return status;
@@ -4434,10 +4460,8 @@ extern "C" int32_t ores_source_cli_task_result_v2(const OresSourceValueAccessV2 
         // in the same source graph, just as mixed selection already can.
         if (!materialize(*task.result, *out))
             return ORES_SOURCE_OP_DENIED;
-    } else if (task.error && publish_failure(*task.error, *error))
-        status = ORES_SOURCE_OP_ERROR;
-    else
-        return ORES_SOURCE_OP_DENIED;
+    } else
+        status = failed_task_status(task, *error);
     erase_retired_task_locked(*context, found);
     *pending = {};
     return status;
@@ -4735,9 +4759,13 @@ extern "C" int32_t ores_source_cli_select_mixed_result_v2(const OresSourceValueA
             if (!materialize(*task.result, receipt.value))
                 return ORES_SOURCE_OP_DENIED;
         } else {
-            receipt.status = ORES_SOURCE_SELECT_ERROR;
-            if (!task.error || !publish_failure(*task.error, receipt.error))
-                return ORES_SOURCE_OP_DENIED;
+            const auto status = failed_task_status(task, receipt.error);
+            if (status == ORES_SOURCE_OP_DENIED) {
+                erase_retired_task_locked(context, found);
+                pending = {};
+                return status;
+            }
+            receipt.status = status == ORES_SOURCE_OP_RAISED ? ORES_SOURCE_SELECT_RAISED : ORES_SOURCE_SELECT_ERROR;
         }
         erase_retired_task_locked(context, found);
     }
@@ -4825,19 +4853,28 @@ extern "C" int32_t ores_source_cli_task_scope_result(void) {
     const auto found = context->scopes.find(pending->future);
     if (found == context->scopes.end() || found->second.owner_task != caller_id || !scope_finished(*context, found->second))
         return ORES_SOURCE_OP_DENIED;
-    bool healthy = true;
+    int32_t status = ORES_SOURCE_OP_OK;
     for (const auto id : found->second.children) {
         const auto child = context->tasks.find(id);
         if (child == context->tasks.end())
             continue; // Its affine result was already consumed by this scope.
-        if (child->second->error && !child->second->cancelled)
-            healthy = false;
+        auto &task = *child->second;
+        if (task.panicked)
+            status = ORES_SOURCE_OP_DENIED;
+        else if (task.error && !task.cancelled && status == ORES_SOURCE_OP_OK) {
+            // The first failed child describes the failure of the scope.
+            status = task.raised ? ORES_SOURCE_OP_RAISED : ORES_SOURCE_OP_ERROR;
+            (caller_id ? active_task->operation_failure : context->terminal_failure) = std::move(task.error);
+        }
         context->tasks.erase(child);
     }
     context->scopes.erase(found);
     stack.pop_back();
     *pending = {};
-    return healthy ? ORES_SOURCE_OP_OK : ORES_SOURCE_OP_ERROR;
+    return status;
+}
+extern "C" int32_t ores_source_cli_task_in_actor(OresSourceTaskContextV1 *task) {
+    return task && task == active_task && task->home ? 1 : 0;
 }
 extern "C" int32_t ores_source_cli_stream_subscribe(int64_t stream, int64_t max_bytes, int64_t *out) {
     const auto caller = io_caller();
