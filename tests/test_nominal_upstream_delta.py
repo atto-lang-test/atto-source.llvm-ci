@@ -3,6 +3,7 @@
 import contextlib
 import importlib.util
 import io
+import json
 from pathlib import Path
 import shutil
 import tempfile
@@ -57,7 +58,8 @@ class UpstreamDelta(unittest.TestCase):
         self.assertIn("src/nominal_native.rs", errors)
 
     def test_documents_must_name_the_pinned_commit(self):
-        self.edit("frontend/nominal_shared/LLVM_GRAPH.md", "`992a96ea", "`9fbe66b6")
+        manifest = json.loads((self.root / "frontend/nominal_shared/upstream-delta/manifest.json").read_text())
+        self.edit("frontend/nominal_shared/LLVM_GRAPH.md", manifest["commit"], "0" * 40)
         code, errors = run(self.root)
         self.assertEqual(code, 1)
         self.assertIn("LLVM_GRAPH.md", errors)

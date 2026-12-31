@@ -4146,7 +4146,9 @@ impl Checker<'_> {
             values.push(value);
         }
         if let (Some(audit), Some(mark)) = (&mut self.audit, mark) {
-            audit.call_end(mark, projection);
+            audit.call_end(mark, projection, synchronous);
+            // The call itself runs after its operands are transferred.
+            audit.may_throw(scope);
         }
         Ok(values)
     }
@@ -4234,13 +4236,17 @@ impl Checker<'_> {
             ));
         }
         self.suspension_count += 1;
-        for (name, binding) in scope {
+        for (name, binding) in scope.iter_mut() {
             // The generated for-of cursor is an internal, pinned traversal
             // of its owner. Its loan still prevents mutation or transfer.
             if binding.loan_root.is_some() && !name.starts_with("$array") {
                 binding.loan_expired = true;
                 binding.loan_root = None;
             }
+        }
+        // The awaited operation reports its failure when it resumes.
+        if let Some(audit) = &mut self.audit {
+            audit.may_throw(scope);
         }
         Ok(())
     }
@@ -7251,6 +7257,8 @@ impl Checker<'_> {
                     let mut no_scope = scope.clone();
                     let reply_before = self.claimed_http;
                     let audit_no = self.audit.as_mut().map(|audit| {
+                        // A move in the condition happens on both arms.
+                        audit.statement_end();
                         let (yes, no) = audit.split();
                         audit.enter(yes);
                         no
@@ -8004,6 +8012,130 @@ mod library_checks {
         assert!(!rejected.contains(r#""op":"EndBorrow""#));
     }
 
+    /// Every path of a graph, as the operations it performs in order.
+    fn borrow_report_paths(report: &str, function: &str) -> Vec<String> {
+        let row = report
+            .lines()
+            .find(|row| row.contains(&format!(r#""function":"{function}""#)))
+            .expect("function report");
+        assert!(!row.contains("mirUnavailable"), "{row}");
+        let mut blocks = HashMap::new();
+        for block in row.split(r#"{"id":"#).skip(1) {
+            let (id, rest) = block.split_once(',').unwrap();
+            let (ops, successors) = rest.split_once(r#"],"successors":["#).unwrap();
+            let ops = ops
+                .split(r#""op":{"op":""#)
+                .skip(1)
+                .map(|op| op.split('}').next().unwrap().replace('"', ""))
+                .collect::<Vec<_>>()
+                .join(";");
+            let successors = successors
+                .split(']')
+                .next()
+                .unwrap()
+                .split(',')
+                .filter_map(|id| id.trim().parse::<usize>().ok())
+                .collect::<Vec<_>>();
+            blocks.insert(id.parse::<usize>().unwrap(), (ops, successors));
+        }
+        let mut paths = Vec::new();
+        let mut stack = vec![(0, String::new())];
+        while let Some((id, mut path)) = stack.pop() {
+            let (ops, successors) = &blocks[&id];
+            path.push_str(ops);
+            path.push(';');
+            if successors.is_empty() {
+                paths.push(path);
+            } else {
+                stack.extend(successors.iter().map(|next| (*next, path.clone())));
+            }
+        }
+        paths
+    }
+
+    #[test]
+    fn borrow_report_keeps_implicit_exception_edges_next_to_an_explicit_throw() {
+        let report = |body: &str| {
+            borrow_report(
+                &format!(
+                    "define class Parcel as pub val int value; end fnc eat(take! Parcel p): int {{ return p.value; }} fnc risky(): int {{ throw! new Error(\"x\"); }} pub susp fnc main(): int {{ {body} }}"
+                ),
+                "source.atto",
+                &"a".repeat(64),
+                &"b".repeat(40),
+                "cranelift",
+            )
+            .unwrap()
+        };
+        // Reaching the handler after the move needs the edge of a throwing
+        // call or await. The explicit throw comes before the move.
+        for operation in ["val r = risky();", "await process.sleep_async(1);"] {
+            let rejected = report(&format!(
+                "val p = new Parcel(21); try {{ if p.value eq 1 do throw! new Error(\"first\"); fi val n = eat(take! p); {operation} }} catch (e) {{ return p.value; }} return 0;"
+            ));
+            assert!(rejected.contains("E_MOVED"), "{rejected}");
+            assert!(
+                borrow_report_paths(&rejected, "main")
+                    .iter()
+                    .any(|path| path
+                        .split_once("Move,from:1,")
+                        .is_some_and(|(_, after)| after.contains("Read,owner:1"))),
+                "{operation}: {rejected}"
+            );
+        }
+        // A handler that never touches the moved owner stays acceptable.
+        let accepted = report(
+            "val p = new Parcel(21); try { val n = eat(take! p); val r = risky(); return n + r; } catch (e) { return 7; }",
+        );
+        assert!(accepted.contains(r#""function":"main""#));
+        assert!(borrow_report_paths(&accepted, "main").len() >= 3);
+    }
+
+    #[test]
+    fn borrow_report_drops_condition_moves_on_both_arms() {
+        let report = borrow_report(
+            "define class Parcel as pub val int value; end fnc eat(take! Parcel p): bool { return p.value eq 21; } pub fnc main(): int { val p = new Parcel(21); if eat(take! p) do return 42; fi return 0; }",
+            "source.atto",
+            &"a".repeat(64),
+            &"b".repeat(40),
+            "cranelift",
+        )
+        .unwrap();
+        let paths = borrow_report_paths(&report, "main");
+        assert_eq!(paths.len(), 2, "{report}");
+        for path in &paths {
+            let into = path
+                .split_once("Move,from:1,into:")
+                .and_then(|(_, rest)| rest.split(';').next())
+                .expect("condition move");
+            assert!(
+                path.contains(&format!("DropIfOwned,owner:{into};")),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn borrow_report_refuses_to_hide_a_loan_held_by_a_suspended_callee() {
+        let report = borrow_report(
+            "define class Parcel as pub val int value; end susp fnc later(Parcel p): int { await process.sleep_async(1); return p.value; } pub susp fnc main(): int { val p = new Parcel(21); val n = await later(p); return n; }",
+            "source.atto",
+            &"a".repeat(64),
+            &"b".repeat(40),
+            "cranelift",
+        )
+        .unwrap();
+        let main = report
+            .lines()
+            .find(|row| row.contains(r#""function":"main""#))
+            .unwrap();
+        assert!(main.contains(r#""verdict":"accept""#), "{main}");
+        assert!(
+            main.contains("loan retained by a suspending callee"),
+            "{main}"
+        );
+    }
+
     #[test]
     fn generic_borrow_specializations_instantiate_type_and_lifetime_origins() {
         let classes = r#"
@@ -8700,7 +8832,7 @@ pub susp fnc main() -> int {
             ),
         ] {
             let invalid = source.replacen(old, new, 1);
-            let failure = check(&invalid, &[]).err().expect("invalid actor match");
+            let failure = check(&invalid, &[]).expect_err("invalid actor match");
             assert!(failure.contains(diagnostic), "{invalid}: {failure}");
         }
     }

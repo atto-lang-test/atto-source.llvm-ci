@@ -101,7 +101,7 @@ impl<'a> Effects<'a> {
             Value::New(_, _, fields) | Value::ArrayNew(fields) | Value::Product(_, fields) => {
                 self.values(fields);
             }
-            Value::Call(function, args) => {
+            Value::Call(function, args) | Value::CallOrdered(function, args, _) => {
                 self.calls.insert(*function);
                 self.values(args);
             }
