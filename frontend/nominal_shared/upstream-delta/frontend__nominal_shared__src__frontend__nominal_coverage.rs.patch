@@ -1,0 +1,22 @@
+--- a/frontend/nominal_shared/src/frontend/nominal_coverage.rs
++++ b/frontend/nominal_shared/src/frontend/nominal_coverage.rs
+@@ -10,8 +10,8 @@
+ 
+-pub(crate) struct CoverSite {
+-    pub(crate) kind: &'static str,
+-    pub(crate) function: String,
+-    pub(crate) key: String,
+-    pub(crate) line: usize,
+-    pub(crate) column: usize,
++pub struct CoverSite {
++    pub kind: &'static str,
++    pub function: String,
++    pub key: String,
++    pub line: usize,
++    pub column: usize,
+ }
+@@ -257,3 +257,3 @@
+ /// The same program as `parse`, with an `Instruction::Cover` at every site.
+-pub(crate) fn parse_covered(source: &str) -> Result<(Program, Vec<CoverSite>), String> {
++pub fn parse_covered(source: &str) -> Result<(Program, Vec<CoverSite>), String> {
+     let (tokens, starts) = lex_at(source)?;

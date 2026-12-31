@@ -90,6 +90,18 @@ impl Pattern {
     pub(super) fn guard_mut(&mut self) -> Option<&mut Expr> {
         self.guard.as_mut()
     }
+    pub(super) fn guard(&self) -> Option<&Expr> {
+        self.guard.as_ref()
+    }
+    /// Every name this pattern binds.
+    pub(super) fn names(&self) -> impl Iterator<Item = &String> {
+        let payload = match &self.payload {
+            PatternPayload::None => &[],
+            PatternPayload::Named(names) => names.as_slice(),
+            PatternPayload::Single(name) => std::slice::from_ref(name),
+        };
+        payload.iter().chain(&self.alias)
+    }
     /// The arms `Ok(v)` and `Full(v)` are also read for built-in outcomes.
     pub(super) fn single(name: &str, binding: Option<String>) -> Self {
         Self {
@@ -258,11 +270,13 @@ impl Parser {
             None
         };
         let subject = self.expr(0, depth + 1)?;
+        self.cover_value_match();
         self.need("over")?;
         let mut arms = Vec::new();
         while !self.eat("end") {
+            let at = self.at;
             let pattern = self.pattern()?;
-            let value = self.expr(0, depth + 1)?;
+            let value = self.cover_value(at, |parser| parser.expr(0, depth + 1))?;
             self.eat(",");
             arms.push((pattern, value));
             if arms.len() > MAX_FIELDS {
@@ -476,7 +490,7 @@ impl Checker<'_> {
             None,
         )
     }
-    fn enum_of(&self, scope: &Scope, expr: &Expr) -> Result<Option<usize>, String> {
+    pub(super) fn enum_of(&self, scope: &Scope, expr: &Expr) -> Result<Option<usize>, String> {
         let unit = self.signature.unit;
         let ty = match expr {
             Expr::Name(name) if !scope.contains_key(name) => {
@@ -1036,7 +1050,13 @@ impl Checker<'_> {
         for (test, bindings, guard, body) in self.enum_patterns(subject.ty, local, arms, lender)? {
             let condition = self.guarded(scope, test, &bindings, guard, lender)?;
             let mut arm = scope.clone();
-            let code = self.bind_pattern(&mut arm, &bindings, lender)?;
+            let mut code = self.bind_pattern(&mut arm, &bindings, lender)?;
+            let body = if let Expr::Cover(site, body) = body {
+                code.insert(0, Instruction::Cover(*site));
+                body.as_ref()
+            } else {
+                body
+            };
             let value = self.expression_expected(&mut arm, body, result)?;
             if self.state_taken != taken {
                 return Err(error("critical state take inside a match expression"));

@@ -783,6 +783,7 @@ impl Checker<'_> {
             state_taken: HashSet::new(),
             in_init: false,
             state_guard: None,
+            migration_source: None,
             actor_member_stack: vec![],
             member_effects: None,
             member_suspends: None,
@@ -798,6 +799,7 @@ impl Checker<'_> {
             suspension_count: 0,
             audit: None,
             receiver_effects: None,
+            owned_parameters: HashSet::new(),
         };
         let (mut instructions, returned) = inner.statements(&mut task_scope, body)?;
         if !returned {

@@ -2856,6 +2856,7 @@ fn live_before(
                 live = joined;
             }
             Instruction::Loop(body, _) => live = loop_live(body, &live),
+            Instruction::Cover(_) => {}
             Instruction::Break | Instruction::Continue => live = break_exit.clone(),
             // These general loop/catch forms are not yet suspendable actor
             // control regions. Keep their analysis conservative.
@@ -4328,7 +4329,10 @@ fn http_statement_ops(code: &[Instruction], ops: &mut BTreeSet<HttpOp>) {
                 http_statement_ops(body, ops);
                 http_statement_ops(catch, ops);
             }
-            Instruction::Return(None) | Instruction::Break | Instruction::Continue => {}
+            Instruction::Return(None)
+            | Instruction::Break
+            | Instruction::Continue
+            | Instruction::Cover(_) => {}
         }
     }
 }

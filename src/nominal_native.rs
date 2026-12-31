@@ -1,4 +1,4 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift 01c30777e277.
+//! Nominal graph SSA planning pinned from atto-source.cranelift 3a44cf02a2ee.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
@@ -38,6 +38,8 @@ mod control;
 use control::Control;
 #[path = "nominal_mail_native.rs"]
 mod mail;
+#[path = "nominal_mail_schema_native.rs"]
+mod mail_schema;
 use actor_v2::{AccessIds, ChannelProbeImports, LayoutData, PipeImports, V2Imports};
 use mail::MailImports;
 
@@ -1662,6 +1664,7 @@ impl Lower<'_, '_> {
     fn statements(&mut self, code: &[Instruction]) -> Result<bool, String> {
         for (position, instr) in code.iter().enumerate() {
             match instr {
+                Instruction::Cover(_) => return Err("E_COVERAGE_UNSUPPORTED".into()),
                 Instruction::Let(index, expr) | Instruction::Set(index, expr) => {
                     let value = self.expression(expr)?;
                     self.store_local(*index, value)?;
@@ -2047,7 +2050,7 @@ fn collect_code(code: &[Instruction], texts: &mut BTreeMap<String, ()>, calls: &
                 collect_code(no, texts, calls);
             }
             Instruction::Loop(body, _) => collect_code(body, texts, calls),
-            Instruction::Break | Instruction::Continue => {}
+            Instruction::Break | Instruction::Continue | Instruction::Cover(_) => {}
             Instruction::Protect(body, _, _, cleanup) => {
                 collect_code(body, texts, calls);
                 collect_code(cleanup, texts, calls);

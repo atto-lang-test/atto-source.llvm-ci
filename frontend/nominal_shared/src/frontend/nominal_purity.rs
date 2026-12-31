@@ -48,7 +48,7 @@ impl<'a> Effects<'a> {
                     self.statements(body);
                 }
                 Instruction::Loop(body, _) => self.statements(body),
-                Instruction::Break | Instruction::Continue => {}
+                Instruction::Break | Instruction::Continue | Instruction::Cover(_) => {}
                 Instruction::Panic(value)
                 | Instruction::Throw(value)
                 | Instruction::Raise(value) => {

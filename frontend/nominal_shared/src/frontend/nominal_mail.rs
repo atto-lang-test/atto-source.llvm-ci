@@ -2,14 +2,18 @@
 //! start hook and tear_down hook is compiled as a resumable task that the
 //! runtime runs on the owning actor's lane, with its frame in that actor's
 //! memory. State is reached only through critical loans.
+use super::migration::{MailField, MailMigration, Migration, StateSlot};
 use super::*;
 
 pub struct MailActorSignature {
     pub messages: Vec<Ty>,
     pub init_types: Vec<Ty>,
     pub state_kinds: Vec<u64>,
-    /// First runtime cell of each state field; an enum takes several.
-    state_cells: Vec<usize>,
+    /// Each state field and its first runtime cell; an enum takes several.
+    pub(super) slots: Vec<StateSlot>,
+    /// What an upgrade can start each field from.
+    pub(super) literals: Vec<Option<MailDefault>>,
+    pub(super) migrations: Vec<Migration>,
     pub(super) message_layouts: Vec<ActorValueLayout>,
     pub(super) init_layouts: Vec<ActorValueLayout>,
     mail_name: String,
@@ -41,6 +45,9 @@ pub struct MailActorProgram {
     pub start: usize,
     pub receive: usize,
     pub tear_down: Option<usize>,
+    /// State fields and migration blocks, for a version compiled separately.
+    pub fields: Vec<MailField>,
+    pub migrations: Vec<MailMigration>,
 }
 
 impl RawActor {
@@ -112,7 +119,7 @@ impl Parser {
         };
         self.need(")")?;
         let name = self.name()?;
-        let (mut params, _) = self.parameters(false)?;
+        let (params, _) = self.parameters(false)?;
         if !self.eat(":") {
             self.need("->")?;
         }
@@ -127,10 +134,8 @@ impl Parser {
             return Err(error("E_STATE: `using state.write` requires `mut self`"));
         }
         self.need("{")?;
-        self.kept.clear();
         let body = self.statements(&["}"], 0)?;
         self.need("}")?;
-        self.settle(&mut params);
         if !type_parameters.is_empty() {
             self.no_targets_since(targets)?;
         }
@@ -402,8 +407,26 @@ impl Declarations {
     pub(super) fn is_mail_actor(&self, actor: usize) -> bool {
         self.mail_actors.contains(&actor)
     }
-    fn mail(&self, actor: usize) -> Option<&MailActorSignature> {
+    pub(super) fn mail(&self, actor: usize) -> Option<&MailActorSignature> {
         self.actors.get(actor)?.mail.as_ref()
+    }
+    /// Runtime kind of every cell of a state field.
+    pub(super) fn state_kinds(&self, ty: Ty) -> Result<Vec<u64>, String> {
+        if let Some(cells) = self.enum_cells(ty) {
+            let kind = |cell: &Ty| if *cell == Ty::Text { 3 } else { 1 };
+            return Ok(cells.iter().map(kind).collect());
+        }
+        Ok(vec![match ty {
+            Ty::Int => 1,
+            Ty::ActorRef(target) if self.is_mail_actor(target) => 1,
+            Ty::Bool => 2,
+            Ty::Text => 3,
+            _ => {
+                return Err(error(
+                    "E_STATE: actor state fields are int, bool, String, enum or ActorRef",
+                ));
+            }
+        }])
     }
     pub(super) fn register_mail_actor(
         &mut self,
@@ -480,30 +503,25 @@ impl Declarations {
             let started = FirstValues::hook(&open, &mut second.body)?;
             assigned.all.extend(started.all);
         }
+        let hooks: Vec<_> = std::iter::once(&first.0)
+            .chain(on_start.as_ref().map(|(hook, _)| hook))
+            .collect();
+        let replaced = migration::start_may_assign(&hooks, &actor.members);
         let (mut fields, mut defaults) = (vec![], vec![]);
-        let (mut state_kinds, mut state_cells) = (vec![], vec![]);
+        let (mut state_kinds, mut slots, mut literals) = (vec![], vec![], vec![]);
         for field in actor.fields {
             let ty = self.resolve_type(unit, &field.ty)?;
-            state_cells.push(state_kinds.len());
-            if let Some(cells) = self.enum_cells(ty) {
-                state_kinds.extend(
-                    cells
-                        .iter()
-                        .map(|kind| if *kind == Ty::Text { 3 } else { 1 }),
-                );
-            } else {
-                state_kinds.push(match ty {
-                    Ty::Int => 1,
-                    Ty::ActorRef(target) if self.is_mail_actor(target) => 1,
-                    Ty::Bool => 2,
-                    Ty::Text => 3,
-                    _ => {
-                        return Err(error(
-                            "E_STATE: actor state fields are int, bool, String, enum or ActorRef",
-                        ));
-                    }
-                });
-            }
+            slots.push(StateSlot {
+                name: field.name.clone(),
+                ty,
+                cell: state_kinds.len(),
+            });
+            state_kinds.extend(self.state_kinds(ty)?);
+            let kept = field
+                .init
+                .as_ref()
+                .filter(|_| !replaced.contains(&field.name));
+            literals.push(kept.and_then(migration::literal));
             if self.target_message(ty).is_some() && (field.mutable || field.init.is_some()) {
                 return Err(error(
                     "E_STATE: an ActorTargets field is `val` and set by init",
@@ -559,6 +577,7 @@ impl Declarations {
             self.functions[index].actor = Some(id);
             methods.insert(index, *effects);
         }
+        let migrations = self.register_migrations(unit, id, &slots, actor.migrations)?;
         self.actors.push(ActorSignature {
             name,
             generic: None,
@@ -567,7 +586,9 @@ impl Declarations {
                 messages,
                 init_types,
                 state_kinds,
-                state_cells,
+                slots,
+                literals,
+                migrations,
                 message_layouts,
                 init_layouts,
                 mail_name: message.name,
@@ -642,6 +663,9 @@ impl Checker<'_> {
         let declared = &self.declarations.actors[actor];
         let mail = declared.mail.as_ref().expect("mail actor hook");
         let start = self.signature.name.starts_with("$actor_init_");
+        if let Some(body) = self.migration_body()? {
+            return self.mail_task(actor, vec![], body);
+        }
         let mut captures = Vec::new();
         let mut code = Vec::new();
         let once = start && mail.init_once;
@@ -724,6 +748,14 @@ impl Checker<'_> {
         if !returned {
             code.push(Instruction::Return(None));
         }
+        self.mail_task(actor, captures, code)
+    }
+    fn mail_task(
+        &self,
+        actor: usize,
+        captures: Vec<(usize, Ty)>,
+        body: Vec<Instruction>,
+    ) -> Result<TaskSignature, String> {
         Ok(TaskSignature {
             function: Function {
                 routine: false,
@@ -734,7 +766,7 @@ impl Checker<'_> {
                 parameters: 0,
                 locals: self.locals,
                 local_types: self.local_types.clone(),
-                body: code,
+                body,
             },
             captures,
             layout: Some(self.declarations.actor_value_layout(Ty::Void)?),
@@ -960,11 +992,10 @@ impl Checker<'_> {
     }
     pub(super) fn mail_state_read(&mut self, index: usize, ty: Ty) -> TypedValue {
         let actor = self.signature.actor.expect("mail actor state");
-        let first = self
-            .declarations
-            .mail(actor)
-            .expect("mail actor")
-            .state_cells[index];
+        let first = self.declarations.mail(actor).expect("mail actor").slots[index].cell;
+        self.read_cells(first, ty)
+    }
+    pub(super) fn read_cells(&mut self, first: usize, ty: Ty) -> TypedValue {
         if let Ty::Data(id) = ty {
             self.uses_cli = true;
             let count = self.declarations.enum_cells(ty).map_or(0, <[Ty]>::len);
@@ -999,12 +1030,16 @@ impl Checker<'_> {
         ty: Ty,
         value: Value,
     ) -> Result<Value, String> {
+        let first = self.declarations.mail(actor).expect("mail actor").slots[index].cell;
+        self.write_cells(first, ty, value)
+    }
+    pub(super) fn write_cells(
+        &mut self,
+        first: usize,
+        ty: Ty,
+        value: Value,
+    ) -> Result<Value, String> {
         self.uses_cli = true;
-        let first = self
-            .declarations
-            .mail(actor)
-            .expect("mail actor")
-            .state_cells[index];
         let set = |at: usize, value| Value::Cli(CliOp::MailStateSet(first + at), vec![value]);
         if !matches!(ty, Ty::Data(_)) {
             return Ok(set(0, value));
@@ -1244,6 +1279,13 @@ impl Declarations {
                     start: tasks[&actor.init.expect("start hook")],
                     receive: tasks[&actor.function],
                     tear_down: actor.retire.map(|hook| tasks[&hook]),
+                    fields: mail
+                        .slots
+                        .iter()
+                        .zip(&mail.literals)
+                        .map(|(slot, literal)| self.mail_field(slot, literal.clone()))
+                        .collect(),
+                    migrations: self.mail_migrations(&mail.migrations, tasks),
                 })
             })
             .collect()
