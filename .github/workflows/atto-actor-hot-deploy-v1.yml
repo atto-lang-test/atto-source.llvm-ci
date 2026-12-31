@@ -17,6 +17,7 @@ on:
       - 'tests/atto_stdlib_deploy_route_guest.c'
       - 'tests/fixtures/atto-hot-deploy/**'
       - 'tests/fixtures/atto-hot-deploy-receive/**'
+      - 'tests/fixtures/atto-hot-deploy-on-start/**'
       - 'scripts/test-atto-receive-actormail-v1.sh'
       - 'scripts/test-atto-actor-upgrade-check-v1.sh'
       - 'tests/atto_actor_state_manifest_v1_test.cpp'

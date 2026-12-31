@@ -197,6 +197,7 @@ public:
                     expression(unit, field.initializer.get());
                 }
                 qualify_function(unit, actor.on_message);
+                if (actor.on_start) qualify_function(unit, *actor.on_start);
                 linked.actors.push_back(std::move(actor));
             }
         }

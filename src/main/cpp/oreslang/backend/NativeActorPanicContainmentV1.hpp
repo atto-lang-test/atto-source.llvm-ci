@@ -325,8 +325,10 @@ void HandlerSites::finish(
         for (auto owned = site.live.rbegin(); owned != site.live.rend(); ++owned)
             drop(builder, *owned);
         builder.CreateCall(panic);
-        builder.CreateRet(llvm::Constant::getNullValue(
-            failed->getParent()->getReturnType()));
+        if (auto* result = failed->getParent()->getReturnType(); result->isVoidTy())
+            builder.CreateRetVoid();
+        else
+            builder.CreateRet(llvm::Constant::getNullValue(result));
     }
     sites_.clear();
     seen_.clear();

@@ -2050,6 +2050,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
     for (const auto& actor : source.actors) {
         for (const auto& field : actor.fields) scan_string(field.initializer.get());
         scan_function(actor.on_message);
+        if (actor.on_start) scan_function(*actor.on_start);
     }
     if (string_runtime || record_runtime || owning_result_runtime || iteration_runtime) {
         if (!native_main || !source.actors.empty() || std::any_of(source.functions.begin(), source.functions.end(),
@@ -4745,7 +4746,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
 
     // Native source actors execute only on OresVM scheduler turns. The
     // portable guest below uses an independent, no-import single-actor ABI.
-    std::vector<std::pair<const ActorDecl*, actor_panic_v1::HandlerSites>> actorPanicSites;
+    std::vector<std::pair<llvm::Function*, actor_panic_v1::HandlerSites>> actorPanicSites;
     if (!wasm32_target) for (const auto& actor : source.actors) {
         // Code-image descriptor v1: lets a trusted hot-deploy loader check
         // that an independently compiled image targets the same actor-owned
@@ -4792,13 +4793,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         llvm::Value* epoch = &*a++;
         const std::unordered_map<std::string, llvm::Value*> noStorage;
         const std::unordered_map<std::string, llvm::Function*> noFunctions;
-        for (std::size_t i=0; i<actor.fields.size(); ++i) {
-            const auto& field=actor.fields[i];
-            llvm::Value* initialValue = lower(*field.initializer, init, i64,
-                noStorage, noStorage, noFunctions);
-            auto* admitted = init.CreateCall(fieldInit,
-                {heap, domain, epoch, llvm::ConstantInt::get(i64, i), initialValue,
-                 llvm::ConstantInt::get(i32, field.field_mutable ? 1 : 0)});
+        const auto admit_init = [&](llvm::Value* admitted) {
             auto* denied = llvm::BasicBlock::Create(context, "init.denied", ctor);
             auto* ok = llvm::BasicBlock::Create(context, "init.ok", ctor);
             init.CreateCondBr(init.CreateICmpNE(admitted, llvm::ConstantInt::get(i32, 0)),
@@ -4808,6 +4803,46 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false)));
             init.CreateRetVoid();
             init.SetInsertPoint(ok);
+        };
+        std::vector<llvm::Value*> initialValues;
+        for (std::size_t i=0; i<actor.fields.size(); ++i) {
+            const auto& field=actor.fields[i];
+            llvm::Value* initialValue = lower(*field.initializer, init, i64,
+                noStorage, noStorage, noFunctions);
+            initialValues.push_back(initialValue);
+            admit_init(init.CreateCall(fieldInit,
+                {heap, domain, epoch, llvm::ConstantInt::get(i64, i), initialValue,
+                 llvm::ConstantInt::get(i32, field.field_mutable ? 1 : 0)}));
+        }
+        // on_start runs inside the constructor turn, so the runtime already
+        // holds every message until it returns, and a panic in it fails the
+        // activation instead of publishing a half-started actor.
+        if (actor.on_start) {
+            std::unordered_map<std::string, llvm::Value*> slots, no_fields;
+            for (std::size_t i = 0; i < actor.fields.size(); ++i) {
+                auto* slot = init.CreateAlloca(i64, nullptr, actor.fields[i].name + ".slot");
+                init.CreateStore(initialValues[i], slot);
+                slots.emplace(actor.fields[i].name, slot);
+            }
+            for (const auto& step : actor.on_start->actor_field_writes) {
+                auto* value = lower(*step.expression, init, i64, slots, no_fields, declarations);
+                if (step.binds_local) {
+                    auto* slot = init.CreateAlloca(i64, nullptr, step.field + ".slot");
+                    init.CreateStore(value, slot);
+                    slots.emplace(step.field, slot);
+                    continue;
+                }
+                const auto field = std::find_if(actor.fields.begin(), actor.fields.end(),
+                    [&](const LocalBinding& f) { return f.name == step.field; });
+                if (field == actor.fields.end() || !field->field_mutable)
+                    throw std::runtime_error("invalid actor on_start field write lowering");
+                admit_init(init.CreateCall(fieldWrite, {heap, domain, epoch,
+                    llvm::ConstantInt::get(i64, std::distance(actor.fields.begin(), field)), value}));
+                init.CreateStore(value, slots.at(step.field));
+            }
+            actor_panic_v1::HandlerSites sites;
+            sites.note(*ctor, {});
+            actorPanicSites.emplace_back(ctor, std::move(sites));
         }
         init.CreateRetVoid();
 
@@ -4907,6 +4942,15 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             actor_owned_tokens.push_back(token);
         }
         for (const auto& write : actor.on_message.actor_field_writes) {
+            if (write.binds_local) {
+                auto* bound = lower(*write.expression, builder, i64, values, emptyFields, declarations);
+                panic_sites.note(*handler, actor_owned_tokens);
+                auto* slot = builder.CreateAlloca(i64, nullptr, write.field + ".slot");
+                builder.CreateStore(bound, slot);
+                if (!values.emplace(write.field, slot).second)
+                    throw std::runtime_error("invalid actor local lowering");
+                continue;
+            }
             auto field = std::find_if(actor.fields.begin(), actor.fields.end(),
                 [&](const LocalBinding& f) { return f.name == write.field; });
             if (field == actor.fields.end() || !field->field_mutable)
@@ -4921,7 +4965,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         llvm::Value* result = lower(*actor.on_message.result, builder, i64, values,
             emptyFields, declarations);
         panic_sites.note(*handler, actor_owned_tokens);
-        actorPanicSites.emplace_back(&actor, std::move(panic_sites));
+        actorPanicSites.emplace_back(handler, std::move(panic_sites));
         // The native actor scheduler admits no next message until the current
         // synchronous handler has dropped all temporary owners in LIFO order.
         for (auto it = actor_owned_tokens.rbegin();
@@ -5363,13 +5407,13 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
     // copies of the functions they call.
     if (!actorPanicSites.empty()) {
         std::vector<llvm::Function*> handlers;
-        for (const auto& site : actorPanicSites) handlers.push_back(actorHandlers.at(site.first->name));
+        for (const auto& site : actorPanicSites) handlers.push_back(site.first);
         const auto contained = actor_panic_v1::contain_callees(module, handlers);
         auto panic = module.getOrInsertFunction("oreslang_source_actor_panic",
             llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false));
-        for (auto& [actor, sites] : actorPanicSites) {
-            auto* handler = actorHandlers.at(actor->name);
-            sites.finish(contained, panic, [&, handler](llvm::IRBuilder<>& b, llvm::Value* token) {
+        for (auto& entry : actorPanicSites) {
+            auto* handler = entry.first; // or a constructor: same first three arguments
+            entry.second.finish(contained, panic, [&, handler](llvm::IRBuilder<>& b, llvm::Value* token) {
                 b.CreateCall(actorScopedDrop,
                     {handler->getArg(0), handler->getArg(1), handler->getArg(2), token});
             });
