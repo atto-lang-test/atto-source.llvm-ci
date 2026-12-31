@@ -798,6 +798,8 @@ struct ActorDecl {
     // lowering: `mail.value` is the parameter and the self.send value (0 if
     // none) is the turn result the runtime records.
     bool sealed_receive = false;
+    // The source has a self.send. Without one the turn result is a filler 0.
+    bool replies = false;
     // `on_start(): void`, or null. Its steps run once per incarnation, after
     // the field initializers and before the first message. A hot upgrade keeps
     // the incarnation, so it never runs this again.
