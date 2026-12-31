@@ -135,6 +135,8 @@ impl Walker {
                     self.expr(value, depth + 1)?;
                     return Err("E_EFFECT_UNKNOWN: field write provenance unverified".into());
                 }
+                TStmt::InitializeField(..) => return Err(
+                    "E_EFFECT_UNKNOWN: field initialization provenance unverified".into()),
                 TStmt::If(arms, otherwise) => {
                     for (cond, body) in arms {
                         self.expr(cond, depth + 1)?;
@@ -259,6 +261,15 @@ mod tests {
             data: vec![], heap: false, globals: vec![],
             actors: vec![], strings: false, guest_eh: false
         }
+    }
+
+    #[test]
+    fn field_initialization_remains_outside_verified_effect_profile() {
+        let p = program(vec![vec![TStmt::InitializeField(0, e(TExpr::I64(42)), 0)]]);
+        assert_eq!(
+            infer(&p).unwrap_err(),
+            "E_EFFECT_UNKNOWN: field initialization provenance unverified"
+        );
     }
 
     // A test-only rank adapter over the actual infer() output. No change to

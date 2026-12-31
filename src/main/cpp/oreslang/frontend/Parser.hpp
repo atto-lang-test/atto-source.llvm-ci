@@ -473,6 +473,9 @@ struct Statement {
     // Only statically lowered factory callbacks carry this marker.
     // Ordinary delayed direct calls retain their legacy contract.
     bool static_defer_factory = false;
+    // The explicit update arrow currently supports proven intrinsic scalar
+    // bindings only. The scalar and ownership passes still check each store.
+    bool scalar_update_arrow = false;
 };
 
 // Side-effect-free equality guard with return-only taken branch.

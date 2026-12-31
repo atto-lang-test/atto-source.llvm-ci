@@ -536,6 +536,46 @@ static void width_preflight() {
     REQUIRE(heap.stats().live_objects == before.live_objects);
 }
 
+template<class Heap>
+static void mixed_release_authority() {
+    for (std::size_t size : {16u, 40u, 2048u, 3000u, 8192u}) {
+        for (std::uint32_t capacity : {1u, 2u, 4u}) {
+            Heap heap(config(1 << 20, 1 << 20, capacity, 2));
+            REQUIRE(heap.ok());
+            REQUIRE(heap.ownership_metadata_bytes() > 0);
+            auto handle = heap.allocate_handle(size, 8);
+            REQUIRE(handle);
+            auto raw = heap.resolve_handle(handle.value);
+            REQUIRE(raw);
+            auto view = heap.resolve(raw.value, 1);
+            REQUIRE(view);
+            *static_cast<unsigned char*>(view.value) = 42;
+            const auto before = heap.stats();
+            REQUIRE(heap.free(raw.value) == SlabStatus::InvalidRef);
+            REQUIRE(heap.stats().live_objects == before.live_objects);
+            REQUIRE(heap.stats().live_pages == before.live_pages);
+            REQUIRE(heap.stats().committed_bytes == before.committed_bytes);
+            REQUIRE(heap.resolve_handle(handle.value));
+            auto after = heap.resolve(raw.value, 1);
+            REQUIRE(after && *static_cast<unsigned char*>(after.value) == 42);
+            auto ordinary = heap.allocate(size, 8);
+            REQUIRE(ordinary && ordinary.value.storage() != raw.value.storage());
+            REQUIRE(heap.free(ordinary.value) == SlabStatus::Ok);
+            REQUIRE(heap.free_handle(handle.value) == SlabStatus::Ok);
+            REQUIRE(heap.resolve_handle(handle.value).status == SlabStatus::StaleHandle);
+            auto replacement = heap.allocate(size, 8);
+            REQUIRE(replacement);
+            REQUIRE(heap.free_handle(handle.value) == SlabStatus::StaleHandle);
+            auto fresh = heap.resolve(replacement.value, 1);
+            REQUIRE(fresh && *static_cast<unsigned char*>(fresh.value) == 0);
+            REQUIRE(heap.free(replacement.value) == SlabStatus::Ok);
+            REQUIRE(heap.stats().live_objects == 0);
+        }
+    }
+    Heap raw_only(config(1 << 20, 1 << 20));
+    REQUIRE(raw_only.ok() && raw_only.ownership_metadata_bytes() == 0);
+}
+
 // Identical bounded history inventory to Java #2763 and Rust #1090.
 static void actual_handle_history_refinement() {
     using H = ActorSlabHeap::Handle32;
@@ -626,6 +666,9 @@ static void actual_handle_history_refinement() {
 }
 
 int main() {
+    mixed_release_authority<ActorSlabHeap>();
+    mixed_release_authority<oreslang::runtime::BasicActorSlabHeap<2048>>();
+    mixed_release_authority<oreslang::runtime::ActorSlabHeapSmall>();
     actual_handle_history_refinement();
     width_preflight();
     basic_and_classes();
