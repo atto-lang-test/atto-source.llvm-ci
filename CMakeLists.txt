@@ -3904,6 +3904,21 @@ if(BUILD_TESTING)
         set_tests_properties(native_ownership_bang_aliases_parser_and_checker
             PROPERTIES TIMEOUT 30)
 
+        add_executable(oreslang-stop-is-an-ordinary-name-test
+            tests/stop_is_an_ordinary_name_test.cpp
+            src/main/cpp/oreslang/frontend/Parser.cpp
+            src/main/cpp/oreslang/frontend/MethodResolver.cpp
+            src/main/cpp/oreslang/types/NativeScalarTypes.cpp
+            src/main/cpp/oreslang/types/OwnershipChecker.cpp)
+        target_include_directories(oreslang-stop-is-an-ordinary-name-test PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp"
+            "${LLVM_INCLUDE_DIRS}")
+        target_link_libraries(oreslang-stop-is-an-ordinary-name-test PRIVATE
+            OpenSSL::Crypto ${ORE_LLVM_LIBS})
+        add_test(NAME stop_is_an_ordinary_name
+            COMMAND oreslang-stop-is-an-ordinary-name-test)
+        set_tests_properties(stop_is_an_ordinary_name PROPERTIES TIMEOUT 30)
+
         add_executable(oreslang-native-suspension-effect-aliases-test
             tests/native_suspension_effect_aliases_test.cpp
             src/main/cpp/oreslang/frontend/Parser.cpp

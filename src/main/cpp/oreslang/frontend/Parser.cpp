@@ -206,7 +206,7 @@ bool reserved(std::string_view name) {
         "import", "export", "from", "as", "extends", "implements", "try", "catch",
         "throw", "raise", "panic", "recover", "unsafe",
         "finally", "end", "fi", "if", "ifnot", "unless", "guard", "do", "else", "then", "new",
-        "spawn", "stop", "done", "await", "rt", "async", "suspends", "generator",
+        "spawn", "done", "await", "rt", "async", "suspends", "generator",
         "nlex", "trap", "actor", "isoactor", "def", "fnc", "routine",
         "while", "for", "of", "loop", "block", "break", "continue", "yield",
         "super", "elseif", "elif", "switch", "match", "matches", "is",
@@ -2986,7 +2986,7 @@ public:
                 "routine", "rpipe", "rt", "scheduler", "select", "self",
                 "sends", "serial", "service", "set", "share", "shared",
                 "shared_bytes", "singleton", "sleep", "span", "spawn", "state",
-                "static", "std", "stdio", "stop", "string", "struct",
+                "static", "std", "stdio", "string", "struct",
                 "structural", "supervisor", "suspend", "suspends", "switch", "take",
                 "task", "tcp", "telemetry", "then", "thread", "throw",
                 "throws", "trait", "transform", "trap", "true", "try",
@@ -10679,7 +10679,7 @@ private:
                 // Terminal stop is the only admitted actor effect in this v1
                 // block; it waits for the actual actor VM and heap to retire.
                 // Send/await/throw/return/escape cannot be silently lowered.
-                require("stop");
+                take_stop_operator();
                 if (identifier() != loop->worker.name)
                     fail("bounded actor churn must stop its exact scoped actor");
                 require(";");
@@ -11162,18 +11162,10 @@ private:
                 value.statements.push_back(std::move(deferred));
                 continue;
             }
-            // stop! is a contiguous contextual alias of graceful stop,
-            // not a force-stop, cancellation or a new actor capability.
-            // Preserve exactly the existing ActorAction::Kind::Stop lowering.
-            if (token_.text == "stop") {
-                const std::size_t stop_offset = token_.offset;
-                advance();
-                if (token_.text == "!" && token_.offset == stop_offset + 4) {
-                    advance();
-                    if (token_.offset == stop_offset + 5 &&
-                            (token_.kind == Kind::Identifier || token_.text == "!"))
-                        fail("stop! requires an operand boundary; stop!name and stop!! are invalid");
-                }
+            // stop! is a graceful stop, not a force-stop, a cancellation or a
+            // new actor capability.
+            if (stop_operation_starts()) {
+                take_stop_operator();
                 if (!value.done_await_actor.empty())
                     fail("actor effects after await get_done are unsupported");
                 value.actor_stops.push_back(identifier());
@@ -11214,9 +11206,13 @@ private:
             }
             Statement statement;
             statement.offset = token_.offset;
-            // Direct ActorRef graceful_stop drains admitted synchronous DATA
-            // after READY. The existing sealed stop retains cancellation semantics.
-            if (token_.kind == Kind::Identifier && !reserved(token_.text) && [&] {
+            // Java/canonical spelling `worker.stop();` is the same request as
+            // the native `stop! worker;` statement on a direct ActorRef: it
+            // cancels waiting DATA. graceful_stop drains admitted synchronous
+            // DATA after READY. A class may have its own method with either
+            // name; that is an ordinary call.
+            if (token_.kind == Kind::Identifier && !reserved(token_.text) &&
+                    !names_ordinary_value(value, token_.text) && [&] {
                     Lexer look = lexer_;
                     if (look.next().text != ".") return false;
                     const auto operation = look.next().text;
@@ -16076,6 +16072,40 @@ private:
         std::string result(token_.text);
         advance();
         return result;
+    }
+
+    // Only `stop!` is reserved (atto-spec #1223); `stop` is an ordinary name.
+    // Two adjacent names followed by `;` mean nothing else, so the old
+    // spelling gets a precise error.
+    bool stop_operation_starts() const {
+        if (token_.kind != Kind::Identifier || token_.text != "stop") return false;
+        Lexer look = lexer_;
+        const Token next = look.next();
+        if (next.text == "!" && next.offset == token_.offset + 4) return true;
+        if (next.kind == Kind::Identifier && !reserved(next.text) && look.next().text == ";")
+            fail("E_STOP_REQUIRES_BANG: write 'stop! " + std::string(next.text) +
+                 ";' to stop an actor; 'stop' is an ordinary name");
+        return false;
+    }
+
+    void take_stop_operator() {
+        const std::size_t start = token_.offset;
+        require("stop");
+        if (token_.text != "!" || token_.offset != start + 4)
+            fail("E_STOP_REQUIRES_BANG: write 'stop!' to stop an actor; 'stop' is an ordinary name");
+        advance();
+    }
+
+    // Spawned actors are not locals; a class value is.
+    static bool names_ordinary_value(const Function& function, std::string_view name) {
+        return std::any_of(function.locals.begin(), function.locals.end(),
+                   [&](const LocalBinding& local) {
+                       return local.name == name;
+                   }) ||
+               std::any_of(function.parameters.begin(), function.parameters.end(),
+                   [&](const Parameter& parameter) {
+                       return parameter.name == name && !parameter.class_name.empty();
+                   });
     }
 
     std::string identifier() {
