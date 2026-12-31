@@ -915,6 +915,8 @@ if(BUILD_TESTING)
     target_link_libraries(atto-llvm-borrow-report-v1-test PRIVATE ${ORE_LLVM_LIBS})
     target_compile_options(atto-llvm-borrow-report-v1-test PRIVATE
         $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror>)
+    target_compile_definitions(atto-llvm-borrow-report-v1-test PRIVATE
+        ATTO_BORROW_REPORT_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/borrow-report-l3")
     add_test(NAME borrow_report_v1_host_only COMMAND atto-llvm-borrow-report-v1-test)
     set_tests_properties(borrow_report_v1_host_only PROPERTIES TIMEOUT 60)
 
