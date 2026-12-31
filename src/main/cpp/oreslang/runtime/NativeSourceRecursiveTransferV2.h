@@ -103,6 +103,8 @@ int32_t ores_source_cli_task_discard_result(int64_t future);
 int32_t ores_source_cli_task_scope_begin(int64_t* scope);
 int32_t ores_source_cli_task_scope_finish(int64_t scope, int64_t pc);
 int32_t ores_source_cli_task_scope_result(void);
+/* Names the error that nothing in main handled, for the failure report. */
+int32_t ores_source_root_uncaught_error(int64_t error);
 /* Heap frames of recursive suspending functions in the running root or task. */
 int32_t ores_source_cli_frame_push(int64_t bytes, int64_t *out);
 int32_t ores_source_cli_frame_pop(int64_t bytes, int64_t *out);

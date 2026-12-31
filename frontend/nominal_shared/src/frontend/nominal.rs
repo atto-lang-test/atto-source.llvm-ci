@@ -94,6 +94,7 @@ fn lex(source: &str) -> Result<Vec<String>, String> {
                     | "copy"
                     | "stop"
                     | "throw"
+                    | "raise"
                     | "panic"
                     | "trap"
                     | "lt"
@@ -104,6 +105,16 @@ fn lex(source: &str) -> Result<Vec<String>, String> {
                 at += 1;
                 if &source[begin..at] == "copy!" && bytes.get(at) == Some(&b'!') {
                     at += 1;
+                }
+                if matches!(&source[begin..at], "throw!" | "raise!" | "panic!" | "trap!")
+                    && !bytes
+                        .get(at)
+                        .is_some_and(|byte| byte.is_ascii_whitespace() || *byte == 0x0b)
+                {
+                    return Err(error(format!(
+                        "E_BANG_KEYWORD_WHITESPACE: `{}` requires whitespace before its operand",
+                        &source[begin..at]
+                    )));
                 }
                 if matches!(&source[begin..at], "lt!" | "lifetime!")
                     && !bytes.get(at).is_some_and(u8::is_ascii_whitespace)
@@ -298,6 +309,9 @@ enum Stmt {
     Continue,
     Panic(Expr),
     Throw(Expr),
+    Raise(Expr),
+    /// The rest of a block after `defer`, or a `try` with a `finally`.
+    Protect(Vec<Stmt>, Cleanup),
     ActorMatch(Expr, Vec<(TypeSyntax, String, Vec<Stmt>)>),
     TryWriteMatch(Expr, Vec<(i64, Option<String>, Vec<Stmt>)>),
     WriteChannel(Expr, Expr),
@@ -306,6 +320,18 @@ enum Stmt {
     Return(Option<Expr>),
     If(Expr, Vec<Stmt>, Vec<Stmt>),
     Eval(Expr),
+}
+
+/// Code that runs once on every exit from its protected statements.
+#[derive(Clone, Debug)]
+struct Cleanup {
+    /// Factory arguments, evaluated once at registration and visible only
+    /// in the cleanup.
+    captures: Vec<(String, TypeSyntax, Expr)>,
+    body: Vec<Stmt>,
+    /// A braced `defer` may not suspend. `susp defer`, a delayed statement
+    /// with its own `await`, and `finally` may.
+    suspends: bool,
 }
 
 struct RawUnit {
@@ -919,6 +945,7 @@ impl Parser {
                 | "readch"
                 | "stop!"
                 | "trap!"
+                | "trap"
         ) {
             let mut op = self.peek().to_owned();
             self.at += 1;
@@ -1176,10 +1203,26 @@ impl Parser {
             } else if self.eat("continue") {
                 self.need(";")?;
                 Stmt::Continue
-            } else if self.eat("throw!") {
+            } else if self.eat("throw!") || self.eat("throw") {
                 let value = self.expr(0, 0)?;
                 self.need(";")?;
                 Stmt::Throw(value)
+            } else if self.eat("raise!") || self.eat("raise") {
+                let value = self.expr(0, 0)?;
+                self.need(";")?;
+                Stmt::Raise(value)
+            } else if self.peek() == "defer"
+                || (self.peek() == "susp"
+                    && self.tokens.get(self.at + 1).is_some_and(|v| v == "defer"))
+            {
+                let suspends = self.eat("susp");
+                self.need("defer")?;
+                let cleanup = self.deferred(suspends, depth)?;
+                // The cleanup covers everything after its registration, so a
+                // later `defer` nests inside and runs first.
+                let rest = self.statements(terminators, depth + 1)?;
+                body.push(Stmt::Protect(rest, cleanup));
+                break;
             } else if self.eat("writech") {
                 let channel = self.expr(0, 0)?;
                 self.need(",")?;
@@ -1262,16 +1305,37 @@ impl Parser {
                 Stmt::ActorMatch(target, arms)
             } else if self.eat("try") {
                 self.need("{")?;
-                let body = self.statements(&["}"], depth + 1)?;
+                let guarded = self.statements(&["}"], depth + 1)?;
                 self.need("}")?;
-                self.need("catch")?;
-                self.need("(")?;
-                let failure = self.name()?;
-                self.need(")")?;
-                self.need("{")?;
-                let catch = self.statements(&["}"], depth + 1)?;
-                self.need("}")?;
-                Stmt::Try(body, failure, catch)
+                let mut protected = None;
+                if self.peek() != "finally" {
+                    self.need("catch")?;
+                    self.need("(")?;
+                    if self.peek() == "Error" {
+                        self.at += 1;
+                    }
+                    let failure = self.name()?;
+                    self.need(")")?;
+                    self.need("{")?;
+                    let catch = self.statements(&["}"], depth + 1)?;
+                    self.need("}")?;
+                    protected = Some(Stmt::Try(guarded.clone(), failure, catch));
+                }
+                if self.eat("finally") {
+                    self.need("{")?;
+                    let body = self.statements(&["}"], depth + 1)?;
+                    self.need("}")?;
+                    Stmt::Protect(
+                        protected.map_or(guarded, |statement| vec![statement]),
+                        Cleanup {
+                            captures: Vec::new(),
+                            body,
+                            suspends: true,
+                        },
+                    )
+                } else {
+                    protected.expect("a try without finally has a catch")
+                }
             } else if self.eat("rt") {
                 self.need("cooperate")?;
                 self.need(";")?;
@@ -1298,6 +1362,82 @@ impl Parser {
             body.push(statement);
         }
         Ok(body)
+    }
+    /// `defer statement;`, `defer { .. };`, `defer || -> { .. };` and the
+    /// capturing `defer (|int x| -> || -> { .. })(value);`.
+    fn deferred(&mut self, suspends: bool, depth: usize) -> Result<Cleanup, String> {
+        let mut captures = Vec::new();
+        let factory = self.peek() == "(" && self.tokens.get(self.at + 1).is_some_and(|v| v == "|");
+        if factory {
+            self.need("(")?;
+            self.need("|")?;
+            while !self.eat("|") {
+                if !captures.is_empty() {
+                    self.need(",")?;
+                }
+                let ty = self.ty(0)?;
+                captures.push((self.name()?, ty));
+            }
+            self.need("->")?;
+        }
+        let lambda = if self.eat("||") {
+            true
+        } else if self.peek() == "_" && self.tokens.get(self.at + 1).is_some_and(|v| v == "->") {
+            self.at += 1;
+            true
+        } else {
+            false
+        };
+        if lambda {
+            self.need("->")?;
+        } else if factory {
+            return Err(error(
+                "a defer factory returns a cleanup without parameters",
+            ));
+        }
+        if !lambda && self.peek() != "{" {
+            // One delayed statement. An `await` it writes itself is explicit.
+            let start = self.at;
+            let mut end = start;
+            while !matches!(self.tokens[end].as_str(), ";" | "<eof>") {
+                end += 1;
+            }
+            let suspends = suspends || self.tokens[start..end].iter().any(|v| v == "await");
+            let mut body = Vec::new();
+            let expression = self.peek() != "set";
+            body.push(if expression {
+                Stmt::Eval(self.expr(0, 0)?)
+            } else {
+                self.set_statement()?
+            });
+            self.need(";")?;
+            return Ok(Cleanup {
+                captures: Vec::new(),
+                body,
+                suspends,
+            });
+        }
+        self.need("{")?;
+        let body = self.statements(&["}"], depth + 1)?;
+        self.need("}")?;
+        let mut arguments = Vec::new();
+        if factory {
+            self.need(")")?;
+            arguments = self.arguments(depth + 1)?;
+            if arguments.len() != captures.len() {
+                return Err(error("defer factory argument count"));
+            }
+        }
+        self.need(";")?;
+        Ok(Cleanup {
+            captures: captures
+                .into_iter()
+                .zip(arguments)
+                .map(|((name, ty), value)| (name, ty, value))
+                .collect(),
+            body,
+            suspends,
+        })
     }
     fn function(
         &mut self,
@@ -2126,6 +2266,9 @@ pub enum Value {
     CliMixedSelect(Vec<(i64, Value)>, Vec<(usize, Value)>, i64, i64),
     SuspCall(usize, Vec<Value>),
     TrapAwait(i64, Box<Value>),
+    /// `trap!` over an expression that cannot suspend. The flag marks an
+    /// operand that already is a Result and keeps its single layer.
+    TrapCall(i64, bool, Box<Value>),
     StreamSink(Box<Value>, Vec<StreamStage>, usize, i64, bool, i64, i64),
     PipeOpen(Box<Value>, Vec<Value>, Vec<i64>, i64),
     HttpServe(usize, Box<Value>, Box<Value>, Box<Value>),
@@ -2155,9 +2298,14 @@ pub enum Instruction {
     Loop(Vec<Instruction>, bool),
     Break,
     Continue,
+    /// The operand of the last two is an owned Error record.
     Panic(Value),
     Throw(Value),
+    Raise(Value),
     Try(Vec<Instruction>, usize, Vec<Instruction>),
+    /// Statements, then the locals that keep the pending exit and its value
+    /// while the cleanup runs, then the cleanup.
+    Protect(Vec<Instruction>, usize, usize, Vec<Instruction>),
     Return(Option<Value>),
     If(Value, Vec<Instruction>, Vec<Instruction>),
     Eval(Value),
@@ -2168,6 +2316,7 @@ pub fn loop_can_exit(body: &[Instruction]) -> bool {
         Instruction::If(_, yes, no) | Instruction::Try(yes, _, no) => {
             loop_can_exit(yes) || loop_can_exit(no)
         }
+        Instruction::Protect(body, _, _, _) => loop_can_exit(body),
         _ => false,
     })
 }
@@ -2199,6 +2348,7 @@ pub struct Program {
     pub uses_cli: bool,
     pub uses_channel_probe: bool,
     pub uses_nio: bool,
+    pub uses_cleanup: bool,
     pub uses_pop: bool,
     pub uses_codepoints: bool,
     pub uses_array_set: bool,
@@ -3953,6 +4103,9 @@ struct Checker<'a> {
     member_suspends: Option<bool>,
     loop_edges: Vec<LoopOwnershipEdges>,
     exceptional_ownership: Vec<Scope>,
+    /// False inside a cleanup that must finish without suspending.
+    cleanup_suspends: bool,
+    uses_cleanup: bool,
     loan_control_depth: usize,
     temporary_loans: HashSet<usize>,
     temporary_field_loans: HashSet<(usize, usize)>,
@@ -4291,6 +4444,144 @@ impl Checker<'_> {
             ));
         }
         Ok(())
+    }
+    fn require_suspendable_cleanup(&self) -> Result<(), String> {
+        if self.cleanup_suspends {
+            return Ok(());
+        }
+        Err(error(
+            "E_DEFER_SUSPENDS: a braced defer cannot suspend; write susp defer",
+        ))
+    }
+    fn trap_call(&mut self, value: TypedValue) -> Result<TypedValue, String> {
+        if value.ty.owner() && value.access != Access::Own {
+            return Err(error("trap! requires an owned or Copy result"));
+        }
+        if matches!(value.ty, Ty::Option(_)) {
+            // The contract turns None into Err(NoneError), which this
+            // profile cannot represent yet.
+            return Err(error("E_TRAP_OPTION: trap! over an Option is unsupported"));
+        }
+        if let Ty::Result(_) = value.ty {
+            if self.declarations.sum_payload(value.ty, false)? != Ty::Error {
+                return Err(error(
+                    "E_TRAP_ERROR: trap! cannot widen this Result error type",
+                ));
+            }
+            let schema = Declarations::sum_schema(value.ty).expect("Result schema");
+            return Ok(TypedValue::owned(
+                value.ty,
+                Value::TrapCall(schema, true, Box::new(value.value)),
+            ));
+        }
+        let ty = self.declarations.result_type(value.ty, Ty::Error);
+        Ok(TypedValue::owned(
+            ty,
+            Value::TrapCall(
+                Declarations::sum_schema(ty).expect("Result schema"),
+                false,
+                Box::new(value.value),
+            ),
+        ))
+    }
+    /// The operand of `throw!`, `raise!` or `panic!`. Built-in Error is the
+    /// only type here that implements Throwable, Raisable and Panicable.
+    fn failure_value(&mut self, scope: &mut Scope, expression: &Expr) -> Result<Value, String> {
+        let value = match expression {
+            Expr::Name(name) if Self::local(scope, name)?.ty == Ty::Error => {
+                self.consume(scope, name)?
+            }
+            _ => self.expression_expected(scope, expression, Some(Ty::Error))?,
+        };
+        if value.ty != Ty::Error {
+            return Err(error(
+                "E_THROWABLE: throw!, raise! and panic! require an Error value",
+            ));
+        }
+        value.expect(Ty::Error, true)
+    }
+    /// Checks a cleanup in the scope it was registered in. Everything the
+    /// protected statements may have moved is gone by the time it runs.
+    fn protect(
+        &mut self,
+        scope: &mut Scope,
+        body: &[Stmt],
+        cleanup: &Cleanup,
+        result: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        if mail::contains_return(&cleanup.body) {
+            return Err(error("E_CLEANUP_CONTROL: a cleanup cannot return"));
+        }
+        let mut captured = Vec::new();
+        for (name, ty, value) in &cleanup.captures {
+            let ty = self.declarations.resolve_type(self.signature.unit, ty)?;
+            if ty.owner() {
+                return Err(error("defer factory captures Copy values only"));
+            }
+            let value = self
+                .expression_expected(scope, value, Some(ty))?
+                .expect(ty, false)?;
+            let mut inner = scope.clone();
+            inner.remove(name);
+            let index = self.bind(
+                &mut inner,
+                name.clone(),
+                ty,
+                Access::Copy,
+                BindingFlavor::Read,
+                None,
+            )?;
+            captured.push((name.clone(), inner[name].clone()));
+            result.push(Instruction::Let(index, value));
+        }
+        let mut pending = [0; 2];
+        for slot in &mut pending {
+            let name = format!("$pending{}", self.locals);
+            let mut inner = scope.clone();
+            *slot = self.bind(
+                &mut inner,
+                name,
+                Ty::Int,
+                Access::Copy,
+                BindingFlavor::Rebind,
+                None,
+            )?;
+        }
+        self.loan_control_depth += 1;
+        let mut normal = scope.clone();
+        self.exceptional_ownership.push(scope.clone());
+        let (body, body_returns) = self.statements(&mut normal, body)?;
+        let mut on_exit = self.exceptional_ownership.pop().expect("checked cleanup");
+        Self::merge_moves(&mut on_exit, &normal);
+        on_exit.extend(captured);
+        let loops = std::mem::take(&mut self.loop_edges);
+        let suspends = self.cleanup_suspends;
+        self.cleanup_suspends = suspends && cleanup.suspends;
+        let before = on_exit.clone();
+        let (cleanup, cleanup_ends) = self.statements(&mut on_exit, &cleanup.body)?;
+        self.cleanup_suspends = suspends;
+        self.loop_edges = loops;
+        // A loop edge inside the body passes the cleanup before it arrives.
+        if let Some(edges) = self.loop_edges.last_mut() {
+            for edge in [&mut edges.breaks, &mut edges.continues]
+                .into_iter()
+                .flatten()
+            {
+                for (name, binding) in edge.iter_mut() {
+                    let gone = |scope: &Scope| scope.get(name).is_some_and(|b| b.moved);
+                    binding.moved |= gone(&on_exit) && !gone(&before);
+                }
+            }
+        }
+        self.uses_cleanup = true;
+        self.loan_control_depth -= 1;
+        if !body_returns {
+            Self::merge_moves(scope, &normal);
+        }
+        Self::merge_moves(scope, &on_exit);
+        self.record_exceptional_ownership(scope);
+        result.push(Instruction::Protect(body, pending[0], pending[1], cleanup));
+        Ok(body_returns || cleanup_ends)
     }
     fn consume(&mut self, scope: &mut Scope, name: &str) -> Result<TypedValue, String> {
         if let (Some(audit), Some(binding)) = (&mut self.audit, scope.get(name)) {
@@ -5285,11 +5576,14 @@ impl Checker<'_> {
                         vec![Value::Int(index as i64)],
                     )
                 }
-                "await" => return self.await_value(scope, operand),
+                "await" => {
+                    self.require_suspendable_cleanup()?;
+                    return self.await_value(scope, operand);
+                }
                 "readch" => return self.cli_read(scope, operand),
                 "try readch" => return self.cli_try_read(scope, operand),
                 "stop!" => return self.generic_stop(scope, operand),
-                "trap!" => {
+                "trap!" | "trap" => {
                     let value = self.expression(scope, operand)?;
                     if let Value::Cli(CliOp::ChannelTryRead(option), args) = value.value {
                         let ty = self.declarations.result_type(value.ty, Ty::Error);
@@ -5314,8 +5608,9 @@ impl Checker<'_> {
                     {
                         self.uses_channel_probe = true;
                     }
+                    self.uses_text = true;
                     if !matches!(value.value, Value::Await(..)) {
-                        return Err(error("trap! requires awaited result"));
+                        return self.trap_call(value);
                     }
                     let ty = self.declarations.result_type(value.ty, Ty::Error);
                     return Ok(TypedValue::owned(
@@ -7197,6 +7492,7 @@ impl Checker<'_> {
                     returned = true;
                 }
                 Stmt::Try(body, failure, catch) => {
+                    self.uses_text = true;
                     self.loan_control_depth += 1;
                     let mut normal = scope.clone();
                     self.exceptional_ownership.push(scope.clone());
@@ -7233,7 +7529,11 @@ impl Checker<'_> {
                     returned = body_returns && catch_returns;
                     result.push(Instruction::Try(body, failure_slot, catch));
                 }
+                Stmt::Protect(body, cleanup) => {
+                    returned = self.protect(scope, body, cleanup, &mut result)?;
+                }
                 Stmt::Cooperate => {
+                    self.require_suspendable_cleanup()?;
                     if self.signature.actor.is_none()
                         || !self.can_suspend()
                         || self.state_guard.is_some()
@@ -7247,25 +7547,17 @@ impl Checker<'_> {
                         Box::new(Value::Http(HttpOp::Cooperate, Vec::new())),
                     )));
                 }
-                Stmt::Panic(expression) | Stmt::Throw(expression) => {
-                    let Expr::New(ty, args) = expression else {
-                        return Err(error("panic requires an Error"));
-                    };
-                    if self.declarations.resolve_type(self.signature.unit, ty)? != Ty::Error
-                        || args.len() != 1
-                    {
-                        return Err(error("panic requires Error(String)"));
-                    }
-                    let message = self.expression(scope, &args[0])?.expect(Ty::Text, false)?;
+                Stmt::Panic(expression) | Stmt::Throw(expression) | Stmt::Raise(expression) => {
+                    let failure = self.failure_value(scope, expression)?;
                     if matches!(statement, Stmt::Throw(_))
                         && let Some(audit) = &mut self.audit
                     {
                         audit.throw_edge(scope);
                     }
-                    result.push(if matches!(statement, Stmt::Throw(_)) {
-                        Instruction::Throw(message)
-                    } else {
-                        Instruction::Panic(message)
+                    result.push(match statement {
+                        Stmt::Throw(_) => Instruction::Throw(failure),
+                        Stmt::Raise(_) => Instruction::Raise(failure),
+                        _ => Instruction::Panic(failure),
                     });
                     returned = true;
                 }
@@ -7639,6 +7931,7 @@ fn checked(
     let mut uses_cli = false;
     let mut uses_channel_probe = false;
     let mut uses_nio = false;
+    let mut uses_cleanup = false;
     let mut tasks = Vec::new();
     let mut uses_pop = false;
     let mut uses_codepoints = false;
@@ -7679,6 +7972,8 @@ fn checked(
             member_suspends: None,
             loop_edges: Vec::new(),
             exceptional_ownership: Vec::new(),
+            cleanup_suspends: true,
+            uses_cleanup: false,
             loan_control_depth: 0,
             temporary_loans: HashSet::new(),
             temporary_field_loans: HashSet::new(),
@@ -7787,6 +8082,7 @@ fn checked(
         uses_cli |= checker.uses_cli;
         uses_channel_probe |= checker.uses_channel_probe;
         uses_nio |= checker.uses_nio;
+        uses_cleanup |= checker.uses_cleanup;
         tasks.extend(checker.tasks);
         if let Some(task) = mail_task {
             mail_tasks.insert(function_index, tasks.len());
@@ -7798,6 +8094,12 @@ fn checked(
         serve_callbacks.extend(checker.serve_callbacks);
     }
     purity::check(&declarations, &functions, &tasks)?;
+    // A suspending main without HTTP is a CLI root even if nothing in it
+    // names a CLI operation.
+    if root_suspends && !uses_http {
+        uses_cli = true;
+        uses_text = true;
+    }
     let channels = declarations
         .channel_types
         .borrow()
@@ -7826,6 +8128,7 @@ fn checked(
         uses_cli,
         uses_channel_probe,
         uses_nio,
+        uses_cleanup,
         uses_pop,
         uses_codepoints,
         uses_array_set,

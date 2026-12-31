@@ -21,6 +21,8 @@ cli_imports! {
     set_exit_code: "ores_source_root_set_exit_code", 1;
     scratch_begin: "ores_source_root_scratch_begin", 1;
     scratch_end: "ores_source_root_scratch_end", 1;
+    frame_push: "ores_source_cli_frame_push", 2;
+    frame_pop: "ores_source_cli_frame_pop", 2;
     args_count: "ores_source_cli_args_count", 1;
     arg: "ores_source_cli_arg", 2;
     stdin: "ores_source_cli_stdin", 1;
@@ -261,7 +263,12 @@ impl Lower<'_, '_> {
         }
         ptr
     }
-    fn cli_error(&mut self, schema: i64, error: Value, offset: i32) -> Result<Value, String> {
+    pub(super) fn cli_error(
+        &mut self,
+        schema: i64,
+        error: Value,
+        offset: i32,
+    ) -> Result<Value, String> {
         let code = self
             .builder
             .ins()
@@ -343,8 +350,29 @@ impl Lower<'_, '_> {
         self.builder.ins().jump(join, &[BlockArg::Value(result)]);
         self.builder.switch_to_block(failure);
         self.builder.seal_block(failure);
-        let admitted = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 2);
-        guard(self.builder, admitted, self.fail);
+        // `trap!` observes a thrown error only. A raised one keeps going.
+        if error_schema == crate::nominal_frontend::ERROR_SCHEMA {
+            let caught = self.builder.create_block();
+            let other = self.builder.create_block();
+            let admitted = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 2);
+            self.builder.ins().brif(admitted, caught, &[], other, &[]);
+            self.builder.switch_to_block(other);
+            self.builder.seal_block(other);
+            let raised = self.builder.create_block();
+            let is_raised = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 3);
+            self.builder
+                .ins()
+                .brif(is_raised, raised, &[], self.fail, &[]);
+            self.builder.switch_to_block(raised);
+            self.builder.seal_block(raised);
+            let payload = self.cli_error(error_schema, error, 0)?;
+            self.raise(payload);
+            self.builder.switch_to_block(caught);
+            self.builder.seal_block(caught);
+        } else {
+            let admitted = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 2);
+            guard(self.builder, admitted, self.fail);
+        }
         let payload = self.cli_error(error_schema, error, 0)?;
         let tag = constant(self.builder, 0);
         let result = self.allocate_record(schema, 0, &[tag, payload])?;

@@ -1,8 +1,8 @@
 //! General actor calls and the exported descriptor table read by the runtime
 //! (NativeSourceMailActorsV1.h).
-use super::actor_v2::{LayoutData, data, fill_layout, put32, put64, reloc_layout};
+use super::actor_v2::{data, fill_layout, put32, put64, reloc_layout, LayoutData};
 use super::*;
-use crate::nominal_frontend::{CliOp, SEND_ERROR_SCHEMA, SupervisorSelection};
+use crate::nominal_frontend::{CliOp, SupervisorSelection, SEND_ERROR_SCHEMA};
 use cranelift_module::DataId;
 
 const DESCRIPTOR: usize = 176;

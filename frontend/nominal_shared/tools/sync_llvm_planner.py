@@ -28,9 +28,9 @@ def adapt_native(text, commit):
 }
 
 pub(crate) fn emit_with_address_sanitizer(program: &Program, sanitize_address: bool) -> Result<String, String> {""")
-    native_start = text.index("    let mut flags = settings::builder();")
-    native_end = text.index("    if module.target_config()", native_start)
-    text = text[:native_start] + "    let mut module = IrModule::new();\n" + text[native_end:]
+    start = text.index("fn object_module() ")
+    text = text[:start] + text[text.index("pub(crate) fn emit(program", start):]
+    text = replace_once(text, "object_module()?", "IrModule::new()")
     return replace_once(text, "module.finish().emit().map_err(|e| e.to_string())", "module.finish_llvm(sanitize_address)")
 
 
@@ -82,7 +82,7 @@ def main():
         raise SystemExit("sync the matching source-only frontend before refreshing the planner")
     blobs = {}
     files = list(FILES)
-    for candidate in ("nominal_cli_native.rs", "nominal_actor_native.rs", "nominal_actor_v2_native.rs", "nominal_mail_native.rs", "nominal_task_native.rs", "nominal_nio_native.rs"):
+    for candidate in ("nominal_cli_native.rs", "nominal_actor_native.rs", "nominal_actor_v2_native.rs", "nominal_control_native.rs", "nominal_mail_native.rs", "nominal_task_native.rs", "nominal_nio_native.rs"):
         probe = subprocess.run(["git", "-C", str(args.checkout), "cat-file", "-e", f"{commit}:src/{candidate}"],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if probe.returncode == 0:

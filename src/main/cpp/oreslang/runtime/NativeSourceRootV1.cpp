@@ -3371,6 +3371,14 @@ FrameStack *active_frames(MailActor **mail) {
     return root ? &root->frames : nullptr;
 }
 } // namespace
+extern "C" int32_t ores_source_root_uncaught_error(int64_t error) {
+    auto *root = current();
+    auto failure = root ? guest_failure(error) : std::nullopt;
+    if (!failure)
+        return ORES_SOURCE_OP_DENIED;
+    root->terminal_failure = std::move(failure);
+    return ORES_SOURCE_OP_OK;
+}
 extern "C" int32_t ores_source_cli_frame_push(int64_t bytes, int64_t *out) {
     MailActor *mail = nullptr;
     auto *frames = active_frames(&mail);

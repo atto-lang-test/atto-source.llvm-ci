@@ -49,9 +49,15 @@ impl<'a> Effects<'a> {
                 }
                 Instruction::Loop(body, _) => self.statements(body),
                 Instruction::Break | Instruction::Continue => {}
-                Instruction::Panic(value) | Instruction::Throw(value) => {
+                Instruction::Panic(value)
+                | Instruction::Throw(value)
+                | Instruction::Raise(value) => {
                     self.mark("explicit failure");
                     self.value(value);
+                }
+                Instruction::Protect(body, _, _, cleanup) => {
+                    self.statements(body);
+                    self.statements(cleanup);
                 }
                 Instruction::Try(body, _, catch) => {
                     self.statements(body);
@@ -194,6 +200,7 @@ impl<'a> Effects<'a> {
                 self.calls.insert(*function);
                 self.values(args);
             }
+            Value::TrapCall(_, _, value) => self.value(value),
             Value::Await(_, future) | Value::TrapAwait(_, future) => {
                 self.mark("await");
                 self.value(future);
