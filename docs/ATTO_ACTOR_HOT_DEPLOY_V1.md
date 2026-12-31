@@ -52,8 +52,8 @@ capacity. When a staged candidate's state schema differs, the deploy layer
 derives a migration (atto-spec #662 §3, #684): fields with the same name and
 type are carried, and newly added fields take their compile-time constant
 initializer. A removed or renamed field (renames are never inferred), a
-retyped field, or a new field without a constant initializer needs an
-explicit migrator and is refused at staging (`ATTO_DEPLOY_INCOMPATIBLE`).
+retyped field, or a new field without a constant initializer needs a migration
+block (below); without one it is refused at staging (`ATTO_DEPLOY_INCOMPATIBLE`).
 
 On adoption the actor's own lane runs `atto_actor_heap_migrate_v1` (llvm
 #2146): a fresh heap with the same incarnation, then a pure bounded transform,
@@ -62,10 +62,51 @@ migration fails, the old heap and route stay live and the member reports
 unhealthy (`atto_source_actor_route_failure_v1`). No publication may supersede
 an unadopted migration (`ATTO_ACTOR_CODE_MIGRATION_PENDING`).
 
-There is no reverse migrator in v1, so a migrating candidate is promote-all or
-abort-before-routing. A partial canary, or moving migrated members back,
-returns `ATTO_DEPLOY_ROLLBACK_UNAVAILABLE` (9) (#662 §5). The old heap is not
+Without a `downgrade to` block in the candidate, a migrating candidate is
+promote-all or abort-before-routing. A partial canary, or moving migrated
+members back, returns `ATTO_DEPLOY_ROLLBACK_UNAVAILABLE` (9) (#662 §5). The old heap is not
 retained across a canary.
+
+### Migration blocks (prototype)
+
+> The syntax is the proposal in atto-lang/atto-spec#1219. It is not accepted
+> yet and may change.
+
+```atto
+upgrade from (int total, int count, int scratch) as |old, s| -> {
+  s.sum = old.total;
+  s.average = if old.count eq 0 then 0 else Integer.div_trunc(old.total, old.count) fi;
+  drop! old.scratch;
+}
+downgrade to (int total, int count, int scratch) as |cur, s| -> {
+  s.total = cur.sum;
+  s.scratch = 0;
+  drop! cur.average;
+}
+```
+
+- The header lists every field of the other version, in any order. A block
+  applies only if the names and types match exactly. An actor may have several
+  `upgrade from` blocks, so it can skip versions.
+- A field with the same name on both sides is carried unless it is assigned.
+  Any other new field needs a value (`E_UPGRADE_FIELD_UNSOURCED`), and any
+  other old field must be read or dropped with `drop!`
+  (`E_UPGRADE_FIELD_UNDISPOSED`).
+- A block may use constants, arithmetic and conditionals over the old fields.
+  Calls, `self`, output and reads of the new state are refused.
+- If its arithmetic fails (overflow, division by zero), the actor keeps its old
+  state and code. It then accepts only code for that old schema.
+- A written block wins over the derived rules. The target's `upgrade from` is
+  tried first, then the source's `downgrade to`.
+- With a `downgrade to` for the stable version, a candidate may take part of the
+  traffic, be routed back, and be rolled back by the canary controller. Writes
+  made on the new version are converted, not lost. Whatever the block drops is
+  gone.
+- `on_start` still does not run on an upgrade, but a block may assign the field
+  it would have set.
+- The image that holds a block stays loaded until every actor has run it.
+
+Gate: `scripts/test-atto-actor-migration-v1.sh`.
 
 ## Actor source forms
 
@@ -109,8 +150,8 @@ the field initializers and before the first message. Consequences for deploys:
 - If `on_start` panics, the incarnation never becomes ready, no message runs,
   and the root supervisor gets the panic. Other actors keep running.
 - A field that is new in the candidate and assigned by its `on_start` has no
-  value an upgraded incarnation could take, even when it also declares one. The
-  candidate is refused (`ATTO_DEPLOY_INCOMPATIBLE`, "computed" in the
+  value an upgraded incarnation could take, even when it also declares one. Unless
+  an `upgrade from` block assigns it, the candidate is refused (`ATTO_DEPLOY_INCOMPATIBLE`, "computed" in the
   compile-time check).
 
 `on_start` must declare the guards it uses (`using state.read, state.write`).
@@ -170,8 +211,8 @@ rules in atto-common-source `stdlib/core/canary_control.atto`.
   of 0, the first bad member fences the whole candidate before the next tick.
   Direct sends to an actor ID bypass this check, and messages already queued
   are not recalled.
-- A schema-changing candidate goes straight to 100% and is promoted only after
-  every actor has migrated. If it fails it is fenced and HALTED, because it
+- A schema-changing candidate without a `downgrade to` block goes straight to
+  100% and is promoted only after every actor has migrated. If it fails it is fenced and HALTED, because it
   cannot roll back; an operator decides.
 - Not covered: latency or backlog signals, controller state that survives a
   process restart, and coordination across processes.
@@ -196,7 +237,7 @@ manifest, and names the field:
 
 | Diagnostic | Cause |
 | --- | --- |
-| `E_UPGRADE_MIGRATE_MISSING` | field removed, renamed or retyped |
+| `E_UPGRADE_MIGRATE_MISSING` | field removed, renamed or retyped, and no `upgrade from` block names exactly the previous fields |
 | `E_UPGRADE_FIELD_UNSOURCED` | new field without a literal initializer |
 | `E_UPGRADE_SEAM_INCOMPATIBLE` | message protocol, supervisor contract or receiver profile changed |
 | `E_UPGRADE_ACTOR_REMOVED` | actor missing from the new version |

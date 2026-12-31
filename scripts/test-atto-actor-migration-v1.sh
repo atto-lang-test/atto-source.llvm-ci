@@ -32,15 +32,16 @@ for source in "$fx"/refused/*.atto; do
   grep -Fq "$want" "$work/err" || { cat "$work/err" >&2; fail "$source: expected '$want'"; }
   refused=$((refused + 1))
 done
-test "$refused" -ge 16
+test "$refused" -ge 17
 echo "ATTO_MIGRATION_REFUSED_PASS files=$refused"
 
 versions=(v1 v2 v3-one-way v4-may-fail v5-on-start)
+"$llvmc" --target=host "$fx/counter-serial-v2.atto" >"$work/serial-v2.ll"
 for v in "${versions[@]}"; do
   "$llvmc" --target=host "--actor-state-manifest=$work/$v.manifest" "$fx/counter-$v.atto" >"$work/$v.ll"
 done
 check() { "$llvmc" --target=host "--upgrade-from=$work/$1.manifest" "$fx/counter-$2.atto" 2>"$work/err"; }
-for pair in "v1 v2" "v1 v3-one-way" "v1 v4-may-fail" "v1 v5-on-start" "v2 v5-on-start"; do
+for pair in "v1 v2" "v1 v3-one-way" "v1 v4-may-fail" "v1 v5-on-start" "v2 v5-on-start" "v1 serial-v2"; do
   read -r from to <<<"$pair"
   check "$from" "$to" | cmp - "$work/$to.ll" || fail "$from -> $to should be accepted"
 done
@@ -50,7 +51,7 @@ for pair in "v2 v3-one-way" "v3-one-way v2" "v5-on-start v2" "v2 v1"; do
   test ! -s "$work/out.ll" || fail "$from -> $to wrote IR"
   grep -q E_UPGRADE_MIGRATE_MISSING "$work/err" || { cat "$work/err" >&2; fail "$from -> $to: wrong diagnostic"; }
 done
-echo "ATTO_MIGRATION_CHECK_PASS hu=HU02,HU03 accepted=5 refused=4"
+echo "ATTO_MIGRATION_CHECK_PASS hu=HU02,HU03 accepted=6 refused=4"
 
 san=(-g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined)
 units=()
@@ -75,5 +76,5 @@ pids=()
 levels="${ATTO_GATE_OPTS:-0 2}"
 for o in $levels; do run_level "$o" & pids+=("$!"); done
 for pid in "${pids[@]}"; do wait "$pid" || fail "a runtime level failed"; done
-for o in $levels; do sed "s/^/O$o /" "$work/out-O$o"; done
+for o in $levels; do grep -a "^ATTO_" "$work/out-O$o" | sed "s/^/O$o /"; done
 echo ATTO_ACTOR_MIGRATION_GATE_V1_PASS
