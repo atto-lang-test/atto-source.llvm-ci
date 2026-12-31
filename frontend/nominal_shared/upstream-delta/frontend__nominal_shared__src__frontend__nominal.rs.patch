@@ -24,17 +24,17 @@
 +pub use mail::{MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA};
 +pub use stream::StreamStage;
  
-@@ -337,3 +337,3 @@
+@@ -341,3 +341,3 @@
  #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 -pub(crate) enum SupervisorSelection {
 +pub enum SupervisorSelection {
      InheritedLegacy,
-@@ -2362,3 +2362,3 @@
+@@ -2381,3 +2381,3 @@
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 -pub(crate) enum Ty {
 +pub enum Ty {
      Int,
-@@ -2468,6 +2468,6 @@
+@@ -2487,6 +2487,6 @@
  }
 -pub(crate) const ERROR_SCHEMA: i64 = 1 << 25;
 +pub const ERROR_SCHEMA: i64 = 1 << 25;
@@ -43,22 +43,22 @@
 -    pub(crate) fn persistent_array_element(self) -> bool {
 +    pub fn persistent_array_element(self) -> bool {
          matches!(
-@@ -2542,3 +2542,3 @@
+@@ -2561,3 +2561,3 @@
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 -pub(crate) enum Unary {
 +pub enum Unary {
      Not,
-@@ -2547,3 +2547,3 @@
+@@ -2566,3 +2566,3 @@
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 -pub(crate) enum Binary {
 +pub enum Binary {
      Add,
-@@ -2574,3 +2574,3 @@
+@@ -2593,3 +2593,3 @@
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 -pub(crate) enum ProcessOp {
 +pub enum ProcessOp {
      UniqueId,
-@@ -2580,9 +2580,9 @@
+@@ -2599,9 +2599,9 @@
  #[derive(Clone, Copy)]
 -pub(crate) struct FlatShape {
 -    pub(crate) schema: i64,
@@ -73,22 +73,22 @@
 -pub(crate) enum Value {
 +pub enum Value {
      Int(i64),
-@@ -2647,3 +2647,3 @@
+@@ -2667,3 +2667,3 @@
  #[derive(Clone, Copy, PartialEq, Eq)]
 -pub(crate) enum LoopScratch {
 +pub enum LoopScratch {
      None,
-@@ -2653,3 +2653,3 @@
+@@ -2673,3 +2673,3 @@
  #[derive(Clone)]
 -pub(crate) enum Instruction {
 +pub enum Instruction {
      Let(usize, Value),
-@@ -2677,3 +2677,3 @@
+@@ -2697,3 +2697,3 @@
  }
 -pub(crate) fn loop_can_exit(body: &[Instruction]) -> bool {
 +pub fn loop_can_exit(body: &[Instruction]) -> bool {
      body.iter().any(|instruction| match instruction {
-@@ -2686,39 +2686,39 @@
+@@ -2706,41 +2706,41 @@
  }
 -pub(crate) struct Function {
 -    pub(crate) routine: bool,
@@ -135,12 +135,6 @@
 -    pub(crate) uses_pop: bool,
 -    pub(crate) uses_codepoints: bool,
 -    pub(crate) uses_split: bool,
--    pub(crate) uses_array_set: bool,
--    pub(crate) actors: Vec<ActorSignature>,
--    pub(crate) tasks: Vec<TaskSignature>,
--    pub(crate) channels: Vec<ActorValueLayout>,
--    pub(crate) serve_callbacks: Vec<usize>,
--    pub(crate) mail_actors: Vec<MailActorProgram>,
 +pub struct Program {
 +    pub functions: Vec<Function>,
 +    pub entry: usize,
@@ -156,6 +150,15 @@
 +    pub uses_pop: bool,
 +    pub uses_codepoints: bool,
 +    pub uses_split: bool,
+     /// An interface call has to choose between implementations.
+-    pub(crate) uses_dispatch: bool,
+-    pub(crate) uses_array_set: bool,
+-    pub(crate) actors: Vec<ActorSignature>,
+-    pub(crate) tasks: Vec<TaskSignature>,
+-    pub(crate) channels: Vec<ActorValueLayout>,
+-    pub(crate) serve_callbacks: Vec<usize>,
+-    pub(crate) mail_actors: Vec<MailActorProgram>,
++    pub uses_dispatch: bool,
 +    pub uses_array_set: bool,
 +    pub actors: Vec<ActorSignature>,
 +    pub tasks: Vec<TaskSignature>,
@@ -163,7 +166,7 @@
 +    pub serve_callbacks: Vec<usize>,
 +    pub mail_actors: Vec<MailActorProgram>,
  }
-@@ -2852,21 +2852,21 @@
+@@ -2888,21 +2888,21 @@
  }
 -pub(crate) struct ActorStateField {
 -    pub(crate) name: String,
@@ -203,17 +206,17 @@
 +    pub init: Option<usize>,
 +    pub retire: Option<usize>,
      retire_effects: (bool, bool),
-@@ -8708,3 +8708,3 @@
+@@ -8822,3 +8822,3 @@
  
 -pub(crate) fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
 +pub fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
      checked(source, imports, true, None)?.ok_or_else(|| error("main is missing"))
-@@ -8715,3 +8715,3 @@
+@@ -8829,3 +8829,3 @@
  /// an actual declared entry, nor silently accept an invalid main.
 -pub(crate) fn check(source: &str, imports: &[LinkedUnit]) -> Result<(), String> {
 +pub fn check(source: &str, imports: &[LinkedUnit]) -> Result<(), String> {
      checked(source, imports, false, None).map(|_| ())
-@@ -8730,3 +8730,3 @@
+@@ -8844,3 +8844,3 @@
  /// publishes guest code. Pre-ownership failures do not invent an MIR.
 -pub(crate) fn borrow_report(
 +pub fn borrow_report(
