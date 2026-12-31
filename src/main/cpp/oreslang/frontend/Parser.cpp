@@ -770,20 +770,24 @@ bool nonthrowing_protected_read(const Expression& expr) {
 }
 
 // Restrict arithmetic to checked scalar reads. General calls, array
-// mutations, ownership transfers and suspension are excluded. Explicit
-// updates may also use checked division outside the narrow loop island.
+// mutations, ownership transfers and suspension are excluded. The source of
+// an explicit update (`set x <- ...`) may also divide, call and read fields:
+// it is evaluated once, and the type and ownership passes check each operand.
 bool native_pure_scalar_tree(const Expression& expr, std::size_t depth = 1,
-                             bool allow_checked_division = false) {
+                             bool explicit_update = false) {
     require_expression_depth(depth, expr);
     if (nonthrowing_protected_read(expr)) return true;
+    if (explicit_update && (expr.kind == Expression::Kind::Call ||
+                            expr.kind == Expression::Kind::ArrayCall ||
+                            expr.kind == Expression::Kind::Field)) return true;
     if (expr.kind == Expression::Kind::Negate ||
             expr.kind == Expression::Kind::Abs ||
             expr.kind == Expression::Kind::LogicalNot)
-        return expr.left && native_pure_scalar_tree(*expr.left, depth + 1, allow_checked_division);
+        return expr.left && native_pure_scalar_tree(*expr.left, depth + 1, explicit_update);
     if (expr.kind == Expression::Kind::Add ||
             expr.kind == Expression::Kind::Subtract ||
             expr.kind == Expression::Kind::Multiply ||
-            (allow_checked_division && expr.kind == Expression::Kind::Divide) ||
+            (explicit_update && expr.kind == Expression::Kind::Divide) ||
             expr.kind == Expression::Kind::Remainder ||
             expr.kind == Expression::Kind::ShiftLeft ||
             expr.kind == Expression::Kind::ShiftRight ||
@@ -802,57 +806,18 @@ bool native_pure_scalar_tree(const Expression& expr, std::size_t depth = 1,
             expr.kind == Expression::Kind::LogicalOr ||
             expr.kind == Expression::Kind::LogicalXor)
         return expr.left && expr.right &&
-            native_pure_scalar_tree(*expr.left, depth + 1, allow_checked_division) &&
-            native_pure_scalar_tree(*expr.right, depth + 1, allow_checked_division);
+            native_pure_scalar_tree(*expr.left, depth + 1, explicit_update) &&
+            native_pure_scalar_tree(*expr.right, depth + 1, explicit_update);
     if (expr.kind == Expression::Kind::Conditional)
         return (expr.condition ||
                 (expr.condition_lhs && expr.condition_rhs)) &&
             expr.when_true && expr.when_false &&
-            (!expr.condition || native_pure_scalar_tree(*expr.condition, depth + 1, allow_checked_division)) &&
-            (!expr.condition_lhs || native_pure_scalar_tree(*expr.condition_lhs, depth + 1, allow_checked_division)) &&
-            (!expr.condition_rhs || native_pure_scalar_tree(*expr.condition_rhs, depth + 1, allow_checked_division)) &&
-            native_pure_scalar_tree(*expr.when_true, depth + 1, allow_checked_division) &&
-            native_pure_scalar_tree(*expr.when_false, depth + 1, allow_checked_division);
+            (!expr.condition || native_pure_scalar_tree(*expr.condition, depth + 1, explicit_update)) &&
+            (!expr.condition_lhs || native_pure_scalar_tree(*expr.condition_lhs, depth + 1, explicit_update)) &&
+            (!expr.condition_rhs || native_pure_scalar_tree(*expr.condition_rhs, depth + 1, explicit_update)) &&
+            native_pure_scalar_tree(*expr.when_true, depth + 1, explicit_update) &&
+            native_pure_scalar_tree(*expr.when_false, depth + 1, explicit_update);
     return false;
-}
-
-// First native loop-continuation island: the loop owns no new lexical
-// resources or actor effects, and every backedge sees the same stack slots.
-// No calls, class/array ownership, defer, throw, suspension, or scoped locals
-// can enter this CFG until path-sensitive drop/borrow proofs are available.
-bool native_scalar_loop_body(const std::vector<Statement>& body,
-                             std::size_t depth = 1) {
-    if (depth > 16 || body.empty() || body.size() > 16) return false;
-    for (const auto& stmt : body) {
-        switch (stmt.kind) {
-            case Statement::Kind::Break:
-            case Statement::Kind::Continue:
-                break;
-            case Statement::Kind::ScalarWrite:
-                if (stmt.receiver.empty() || !stmt.expression ||
-                        !native_pure_scalar_tree(*stmt.expression))
-                    return false;
-                break;
-            case Statement::Kind::Conditional:
-                if (!stmt.condition ||
-                        !native_pure_scalar_tree(*stmt.condition))
-                    return false;
-                if (!stmt.then_statements.empty() &&
-                        !native_scalar_loop_body(stmt.then_statements, depth + 1))
-                    return false;
-                if (!stmt.else_statements.empty() &&
-                        !native_scalar_loop_body(stmt.else_statements, depth + 1))
-                    return false;
-                break;
-            case Statement::Kind::Loop:
-                if (!native_scalar_loop_body(stmt.then_statements, depth + 1))
-                    return false;
-                break;
-            default:
-                return false;
-        }
-    }
-    return true;
 }
 
 // Conservative first native const-evaluator admission: only literal and
@@ -1312,10 +1277,19 @@ void reject_ambiguous_module_paths(Lexer look, const ModulePaths& paths,
 }
 
 // Null when the file has no dotted module name, which keeps its tokens exact.
-std::shared_ptr<const ModulePaths> dotted_module_paths(std::string_view source, Lexer look) {
-    if (source.find("module") == std::string_view::npos) return nullptr;
+// `bound` names the modules that the loader already took out of this file.
+std::shared_ptr<const ModulePaths> dotted_module_paths(std::string_view source, Lexer look,
+                                                       const std::vector<std::string>& bound) {
+    if (bound.empty() && source.find("module") == std::string_view::npos) return nullptr;
     auto paths = std::make_shared<ModulePaths>();
     std::set<std::string, std::less<>> modules; // one-component module bindings
+    for (const auto& name : bound) {
+        const auto dot = name.find('.');
+        if (dot == std::string::npos) { modules.insert(name); continue; }
+        paths->declared.insert(name);
+        paths->bound.insert(name);
+        paths->roots.insert(name.substr(0, dot));
+    }
     Lexer joined = look;
     try {
         Token before{Kind::End, {}, 0}, token = look.next();
@@ -1371,7 +1345,8 @@ public:
                     std::size_t unsafe_base_offset = 0,
                     bool experimental_pointer_int_aot = false, int language_version = 0,
                     bool relative_import_unit = false, bool native_continuation = false,
-                    bool legacy_source = false)
+                    bool legacy_source = false,
+                    const std::vector<std::string>& bound_modules = {})
         : source_(source),
           lexer_(source, unsafe_base_offset, experimental_pointer_int_aot,
                  native_continuation ? ChannelLexing::ClosedTask : ChannelLexing::Reject),
@@ -1385,9 +1360,16 @@ public:
           legacy_source_(legacy_source) {
         if (language_version_ < 0 || language_version_ > 2)
             throw std::runtime_error("E_LANGUAGE_VERSION: expected 1 or 2");
-        lexer_.use_module_paths(dotted_module_paths(source_, lexer_));
+        lexer_.use_module_paths(dotted_module_paths(source_, lexer_, bound_modules));
         token_ = lexer_.next();
         if (!experimental_pointer_int_aot_) reject_unlowered_with_update();
+    }
+
+    void admit_inline_modules(InlineModules* modules) {
+        inline_modules_ = modules;
+        if (!modules) return;
+        modules->leading.reset();
+        module_names_.insert(modules->bound.begin(), modules->bound.end());
     }
 
     // Shared by the ordinary callable parser and the closed aggregate
@@ -3147,7 +3129,8 @@ public:
             fail("NAMESPACE_HEADER_ORDER: namespace header must precede imports and declarations");
         }
         bool wrapped_module = false;
-        std::string_view module_end = "end"; // "}" for `define module M { ... }`
+        std::string_view module_closer = "end"; // "}" for `define module M { ... }`
+        std::optional<std::size_t> leading_module;
         if (token_.text == "import")
             fail("native contract imports require a validated cross-unit linker");
         // An external mtd receive/init is an actor runtime-only entrypoint,
@@ -3200,6 +3183,7 @@ public:
                      "sealed state and mailbox lowering require a verified "
                      "same-manifest namespace source set");
             }
+            const auto declaration_offset = token_.offset;
             bool exported = accept("pub");
             require("define");
             if (token_.text == "sealed" || token_.text == "final")
@@ -3289,26 +3273,30 @@ public:
                 continue;
             }
             if (exported && token_.text != "class") fail("native public module wrapper is not supported in the i64 subset");
-            if (accept("serial")) {
-                require("actor");
-                fail("native serial actor requires shared HTTP/message lane lowering");
-            }
             if (accept("module")) {
                 if (!local_class_kinds.empty())
                     fail("NATIVE_KIND_SCOPE_UNSUPPORTED: custom declaration descriptors do not enter modules");
                 if (!defined_type_aliases_.empty() || !forwards_.empty())
                     fail("native module wrapper cannot import file-root forward aliases");
+                if (program.functions.empty() && methods_.empty() && program.contracts.empty() &&
+                        program.exports.empty() && program.type_only_declarations.empty() &&
+                        program.inverted_structs.empty())
+                    leading_module = declaration_offset;
                 program.module = identifier();
                 if (accept("conforms")) {
                     do program.conforms.push_back(identifier()); while (accept(","));
                 }
-                if (accept("{")) module_end = "}";
+                if (accept("{")) module_closer = "}";
                 else accept("as");
                 wrapped_module = true;
             } else {
                 if (at_attached_state()) attached_state(program);
                 else if (accept("class")) { auto cls = class_declaration(); cls.exported = exported; remember_class_scalar_fields(cls); program.classes.push_back(std::move(cls)); }
                 else if (accept("actor")) program.actors.push_back(actor_declaration());
+                else if (accept("serial")) {
+                    require("actor");
+                    program.actors.push_back(actor_declaration(true));
+                }
                 else if (accept_transform_pipe_modifier()) {
                     require("actor");
                     fail("native transform-pipe actor requires typed pipeline role and transport lowering");
@@ -3317,7 +3305,7 @@ public:
             break;
         }
         while (token_.kind != Kind::End
-                && !(wrapped_module && token_.text == module_end)) {
+                && !(wrapped_module && token_.text == module_closer)) {
             if (token_.text == "export") {
                 // File-level export metadata must not be minted inside a
                 // module wrapper and treated as a root symbol capability.
@@ -3560,9 +3548,9 @@ public:
                 if (public_class && token_.text != "class") fail("native pub define currently supports only class declarations");
                 if (accept("serial")) {
                     require("actor");
-                    fail("native serial actor requires shared HTTP/message lane lowering");
+                    program.actors.push_back(actor_declaration(true));
                 }
-                if (accept("enum")) {
+                else if (accept("enum")) {
                     if (token_.text != "MaxActorThreads")
                         fail("native user-defined tagged enum requires ADT layout and constructor lowering; expected 'MaxActorThreads'");
                     built_in_actor_threads_enum();
@@ -3623,7 +3611,14 @@ public:
             for (auto& helper : closed_nullary_helpers_)
                 program.functions.push_back(std::move(helper));
         }
-        if (wrapped_module) require(module_end);
+        if (wrapped_module) {
+            const auto module_end = token_.offset + token_.text.size();
+            require(module_closer);
+            if (inline_modules_ && leading_module && token_.kind != Kind::End) {
+                inline_modules_->leading = InlineModules::Range{*leading_module, module_end};
+                while (token_.kind != Kind::End) advance();
+            }
+        }
         validate_actor_forwards(program);
         if (token_.kind != Kind::End) fail("unexpected trailing source");
         resolve_scalar_generator_delegation(program);
@@ -4908,7 +4903,18 @@ private:
         if (token_.text == "on_start" || token_.text == "receive")
             fail("E_ACTOR_HOOK_CALL: only the runtime calls " + std::string(token_.text));
         if (peek_next().text == "(") receive_unsupported("a receive body may only use handle_state and send one reply");
-        fail("E_SEALED: actor state is reachable only through self.handle_state");
+        if (direct_state_) fail("unknown actor field '" + std::string(token_.text) + "'");
+        fail(std::string("E_SEALED: actor state is reachable only through self.handle_state") + direct_state_hint());
+    }
+
+    /** Direct `self.f` belongs to a serial actor's plain fields. */
+    const char* direct_state_hint() const {
+        return serial_receive_ ? "; a 'state { ... }' field is sealed in a serial actor too"
+                               : ", or directly in a 'define serial actor'";
+    }
+
+    bool at_direct_field() const {
+        return direct_state_ && receive_fields_->count(std::string(token_.text)) && peek_next().text != "(";
     }
 
     /** `f = <expr>` or `f += <expr>` (also -= and *=), after `s .`. */
@@ -4979,6 +4985,7 @@ private:
 
     /** The statements of receive or on_start, up to and including the close:
      *    self.handle_state(critical-write |s| -> { s.f = <expr>; });
+     *    self.f = <expr>;               // plain field of a serial actor
      *    val x = <expr>;
      *    self.send(<expr>);             // receive only: optional, last
      *    return;                        // optional
@@ -5021,6 +5028,11 @@ private:
                     receive_unsupported("self.send must be the last action of receive");
                 break;
             }
+            if (at_direct_field()) {
+                receive_field_write(method);
+                end_statement();
+                continue;
+            }
             require_handle_state();
             critical_write(method);
             end_statement();
@@ -5060,7 +5072,7 @@ private:
     /** The canonical handler, for one int per message:
      *    receive(ActorMail<int> mail): void using state.write { ... }
      *  Fields are sealed however they are declared (atto-spec decision
-     *  2026-12-22). The effects clause may be omitted, as in chapter 5; one
+     *  2026-12-22), except the plain fields of a serial actor. The effects clause may be omitted, as in chapter 5; one
      *  that is written must cover the guards used. */
     void canonical_receive(ActorDecl& actor, const std::unordered_set<std::string>& names) {
         if (actor.canonical_receive) fail("duplicate actor hook 'receive'");
@@ -5094,8 +5106,10 @@ private:
     }
 
     /** `on_start` and `receive`, each at most once, in either order. */
-    void canonical_hooks(ActorDecl& actor, ActorState state) {
+    void canonical_hooks(ActorDecl& actor, ActorState state, bool sealed = true) {
         actor.fields = std::move(state.fields);
+        serial_receive_ = actor.serial;
+        direct_state_ = actor.serial && !sealed;
         while (true) {
             if (token_.text == "on_start") actor_on_start(actor, state);
             else if (token_.text == "receive") canonical_receive(actor, state.names);
@@ -5139,6 +5153,7 @@ private:
             if (!receive_guard_.empty()) fail("actor state guard may not use self");
             advance();
             require(".");
+            if (at_direct_field()) return field();
             require_handle_state();
             open_handle_state("read");
             open_state_guard();
@@ -5148,12 +5163,13 @@ private:
             return result;
         }
         if (receive_fields_->count(std::string(token_.text)) && peek_next().text != "(")
-            fail("E_SEALED: actor field '" + std::string(token_.text) + "' is reachable only through self.handle_state");
+            fail("E_SEALED: actor field '" + std::string(token_.text) + "' is reachable only through self.handle_state" + direct_state_hint());
         return nullptr;
     }
 
-    ActorDecl actor_declaration() {
+    ActorDecl actor_declaration(bool serial = false) {
         ActorDecl actor;
+        actor.serial = serial;
         actor.offset = token_.offset;
         actor.name = nominal_declaration_name();
         if (callable_nominal_name(actor.name))
@@ -5237,7 +5253,7 @@ private:
             ActorState state;
             state.fields = std::move(actor.fields);
             state.names = std::move(names);
-            canonical_hooks(actor, std::move(state));
+            canonical_hooks(actor, std::move(state), false);
             require(braced ? "}" : "end");
             return actor;
         }
@@ -8222,13 +8238,22 @@ private:
         // They may change owned scalar state only when both predecessors
         // agree at the join; checked below by the ownership verifier.
         std::function<std::vector<Statement>(bool, bool)> branch_arm;
+        std::function<std::vector<Statement>(bool, bool, bool)> block_arm;
         std::function<Statement()> dispatch_statement;
+        std::function<void(std::vector<Statement>&, bool)> sum_match;
         std::function<Statement()> using_telemetry_span;
         std::function<Statement()> telemetry_log_info;
         std::unordered_set<std::string> active_trace_aliases;
         std::function<Statement()> foreach_statement;
         std::function<Statement()> scalar_loop_statement;
-        std::size_t scalar_loop_depth = 0;
+        std::function<std::vector<Statement>()> loop_body;
+        // Lexical loops (loop, while, for) around the statement being parsed.
+        std::size_t loop_depth = 0;
+        struct LoopDepth {
+            std::size_t& depth;
+            explicit LoopDepth(std::size_t& enclosing) : depth(++enclosing) {}
+            ~LoopDepth() { --depth; }
+        };
         auto scoped_local = [&](bool ordered_root) {
             Statement statement; statement.kind = Statement::Kind::ScopedLocal;
             statement.offset = token_.offset;
@@ -8351,8 +8376,9 @@ private:
                 if (identifier() != loop.branch_local->name) fail("native index loop must update its own counter");
                 if (loop.scalar_update_arrow) require_binding_arrow();
                 else require("=");
-                loop.loop_step = expression(); require(")"); require("{");
-                loop.then_statements = branch_arm(false, false); require("}"); return loop;
+                loop.loop_step = expression(); require(")");
+                const LoopDepth inside(loop_depth);
+                loop.then_statements = loop_body(); return loop;
             }
             if (open.text != "(" || (mode.text != "const" && mode.text != "val") ||
                     name.kind != Kind::Identifier || of.text != "of")
@@ -8365,51 +8391,61 @@ private:
             loop.branch_local = std::make_unique<LocalBinding>();
             loop.branch_local->offset = token_.offset;
             loop.branch_local->name = identifier();
-            require("of"); loop.expression = expression(); require(")"); require("{");
+            require("of"); loop.expression = expression(); require(")");
             const auto receivers = class_receivers_;
             class_receivers_.insert(loop.branch_local->name);
-            loop.then_statements = branch_arm(false, false);
+            const LoopDepth inside(loop_depth);
+            loop.then_statements = loop_body();
             class_receivers_ = receivers;
-            require("}"); return loop;
+            return loop;
+        };
+        // atto-spec 27: `{ ... }`, `do { ... }`, or `do ... done` / `do ... end`.
+        loop_body = [&]() -> std::vector<Statement> {
+            if (accept("do") && token_.text != "{") {
+                auto body = block_arm(false, false, true);
+                if (!accept("done")) require("end");
+                return body;
+            }
+            require("{");
+            auto body = branch_arm(false, false);
+            require("}");
+            return body;
         };
         scalar_loop_statement = [&]() -> Statement {
             Statement stmt;
             stmt.kind = Statement::Kind::Loop;
             stmt.offset = token_.offset;
-            // Only the braced scalar island is admitted; `loop do ... done` and
-            // other loop forms keep main's fail-closed continuation diagnostic.
-            if (peek_next().text != "{")
-                fail("native realtime source loop requires verified LLVM continuation lowering");
-            require("loop"); require("{");
-            if (++scalar_loop_depth > 16)
-                fail("native scalar loop nesting exceeds 16");
-            struct LoopDepth {
-                std::size_t& depth;
-                ~LoopDepth() { --depth; }
-            } scoped_depth{scalar_loop_depth};
-            stmt.then_statements = branch_arm(false, false);
-            require("}");
-            if (!native_scalar_loop_body(stmt.then_statements))
-                fail("native scalar loop requires pure scalar writes and structured loop control; owner, call, suspension and cleanup are unsupported");
-            const auto check_scalar_writes = [&](const auto& self,
-                    const std::vector<Statement>& body) -> void {
-                for (const auto& item : body) {
-                    if (item.kind == Statement::Kind::ScalarWrite) {
-                        const auto local = std::find_if(value.locals.begin(), value.locals.end(),
-                            [&](const LocalBinding& binding) { return binding.name == item.receiver; });
-                        if (local == value.locals.end() || !local->owner_mutable ||
-                                local->heap_owned || local->int_array ||
-                                !local->class_name.empty() ||
-                                local->scalar_type != ScalarType::I64)
-                            fail("native scalar loop writes require a mutable lexical int, not an owner or parameter");
-                    }
-                    if (!item.then_statements.empty())
-                        self(self, item.then_statements);
-                    if (!item.else_statements.empty())
-                        self(self, item.else_statements);
-                }
-            };
-            check_scalar_writes(check_scalar_writes, stmt.then_statements);
+            const bool pretest = accept("while");
+            std::unique_ptr<Expression> condition;
+            if (pretest) {
+                if (token_.text == "(" && peek_next().text == ")")
+                    fail("while requires a condition");
+                condition = expression();
+                if (token_.text == ";" && (peek_next().text == "do" || peek_next().text == "{")) advance();
+            }
+            else require("loop");
+            const LoopDepth inside(loop_depth);
+            if (loop_depth > 16) fail("native scalar loop nesting exceeds 16");
+            stmt.then_statements = loop_body();
+            if (pretest) {
+                // `while c body` is `loop { if c { body } else { break; } }`: the
+                // condition runs before every iteration, including after `continue`.
+                Statement test;
+                test.kind = Statement::Kind::Conditional;
+                test.offset = stmt.offset;
+                test.condition = std::move(condition);
+                test.then_statements = std::move(stmt.then_statements);
+                Statement leave;
+                leave.kind = Statement::Kind::Break;
+                leave.offset = stmt.offset;
+                test.else_statements.push_back(std::move(leave));
+                stmt.then_statements.clear();
+                stmt.then_statements.push_back(std::move(test));
+            } else if (!accept(";") && token_.text == "while") {
+                // The spec reads this `while` as the loop's post-test suffix, so it
+                // must not be taken for a separate statement.
+                fail("native post-test loop is unsupported; write ';' after the loop to start a separate while");
+            }
             return stmt;
         };
         // Only a syntactically proven terminal failure path may be emitted as a
@@ -8477,6 +8513,9 @@ private:
         };
 
         branch_arm = [&](bool finally_scope, bool then_scope) {
+            return block_arm(finally_scope, then_scope, false);
+        };
+        block_arm = [&](bool finally_scope, bool then_scope, bool do_scope) {
             if (++statement_depth > 16) fail("native structured statement depth exceeds 16");
             struct Depth { std::size_t& n; ~Depth() { --n; } } depth{statement_depth};
             struct KeywordIfScope {
@@ -8487,8 +8526,13 @@ private:
             } keyword_if{active_keyword_if, then_scope};
             struct Receivers { std::unordered_set<std::string>& target; std::unordered_set<std::string> saved;
                 ~Receivers() { target = std::move(saved); } } receivers{class_receivers_, class_receivers_};
+            const auto at_close = [&]() {
+                return token_.text == "}"
+                    || (then_scope && (token_.text == "fi" || token_.text == "else" || token_.text == "elif"))
+                    || (do_scope && (token_.text == "done" || token_.text == "end"));
+            };
             std::vector<Statement> actions;
-            while (token_.text != "}" && !(legacy_source_ && token_.text == "fi") && (!then_scope || (token_.text != "fi" && token_.text != "else" && token_.text != "elif"))) {
+            while (!at_close() && !(legacy_source_ && token_.text == "fi")) {
                 if (token_.kind == Kind::End || actions.size() == 16)
                     fail("native conditional arm limit exceeded (16)");
                 if (token_.text == "using" && peek_next().kind == Kind::Identifier && !finally_scope) {
@@ -8500,7 +8544,7 @@ private:
                 if (token_.text == "for" && !finally_scope) {
                     actions.push_back(foreach_statement()); continue;
                 }
-                if (token_.text == "loop" && !finally_scope) {
+                if ((token_.text == "loop" || token_.text == "while") && !finally_scope) {
                     actions.push_back(scalar_loop_statement());
                     continue;
                 }
@@ -8592,8 +8636,13 @@ private:
                     close_conditional(then_form, active_keyword_if);
                     actions.push_back(std::move(statement)); continue;
                 }
+                if (const bool returning = token_.text == "return"; !finally_scope && sum_match_ahead(returning)) {
+                    sum_match(actions, returning);
+                    if (returning && !at_close()) fail("native statement follows terminal return");
+                    continue;
+                }
                 if ((token_.text == "break" || token_.text == "continue") &&
-                        scalar_loop_depth > 0 && !finally_scope) {
+                        loop_depth > 0 && !finally_scope) {
                     statement.kind = token_.text == "break"
                         ? Statement::Kind::Break : Statement::Kind::Continue;
                     advance(); require(";");
@@ -8601,7 +8650,7 @@ private:
                     continue;
                 }
                 if ((token_.text == "break" || token_.text == "continue") && !finally_scope)
-                    fail("native break/continue in conditional arms requires verified loop continuation lowering");
+                    fail("break/continue requires an enclosing loop");
                 if (finally_scope && ((token_.text == "return" || token_.text == "^") ||
                         token_.text == "break" || token_.text == "continue"))
                     fail("return/break/continue cannot escape finally; finally is cleanup-only");
@@ -8611,11 +8660,10 @@ private:
                     if (!value.return_class.empty()) fail("structured class return requires ownership-aware exit lowering");
                     statement.kind = Statement::Kind::Return;
                     if (!value.returns_void) statement.expression = return_expression();
-                    if (!accept(";") && token_.text != "}"
-                            && (!then_scope || (token_.text != "fi" && token_.text != "else" && token_.text != "elif")))
+                    if (!accept(";") && !at_close())
                         fail("native return requires ';' or a closing block delimiter");
                     actions.push_back(std::move(statement));
-                    if (token_.text != "}" && (!then_scope || (token_.text != "fi" && token_.text != "else" && token_.text != "elif")))
+                    if (!at_close())
                         fail("native statement follows terminal return");
                     continue;
                 }
@@ -8684,6 +8732,111 @@ private:
                 actions.push_back(std::move(statement));
             }
             return actions;
+        };
+        // `match s over on Some(v) -> ... on None -> ... end` is a tag test whose
+        // arms read the payload they just proved present. After `return`, every
+        // arm is an expression and becomes a return statement.
+        sum_match = [&](std::vector<Statement>& out, bool returning) {
+            const auto offset = token_.offset;
+            if (returning) {
+                require("return");
+                if (value.returns_void) fail("RETURN_VOID_VALUE: void function cannot return a value");
+                if (!value.return_class.empty())
+                    fail("structured class return requires ownership-aware exit lowering");
+            }
+            require("match");
+            auto subject = expression();
+            require("over");
+            const auto inferred_local = [&](std::string name, std::unique_ptr<Expression> initializer) {
+                Statement local;
+                local.kind = Statement::Kind::ScopedLocal;
+                local.offset = offset;
+                local.branch_local = std::make_unique<LocalBinding>();
+                local.branch_local->name = std::move(name);
+                local.branch_local->offset = offset;
+                local.branch_local->inferred_match = true;
+                local.branch_local->initializer = std::move(initializer);
+                return local;
+            };
+            const auto read_subject = [&](const char* member) {
+                auto read = make_expression(Expression::Kind::ArrayCall, offset);
+                read->member_offset = offset;
+                read->name = member;
+                read->left = make_expression(Expression::Kind::Variable, offset);
+                read->left->name = subject->name;
+                return read;
+            };
+            if (subject->kind != Expression::Kind::Variable) {
+                // Evaluate the subject once. No source name can contain '$'.
+                const auto name = "$match_" + std::to_string(offset);
+                out.push_back(inferred_local(name, std::move(subject)));
+                subject = make_expression(Expression::Kind::Variable, offset);
+                subject->name = name;
+            }
+            struct Arm { bool seen = false; std::vector<Statement> body; };
+            Arm value_arm, other_arm, rest_arm;
+            std::optional<bool> option;
+            const auto arm_body = [&]() -> std::vector<Statement> {
+                if (token_.text == "when" || token_.text == "as" || token_.text == ":")
+                    fail("native Option/Result match guards, aliases and typed arms are unsupported");
+                require("->");
+                std::vector<Statement> body;
+                if (returning) {
+                    Statement leave;
+                    leave.kind = Statement::Kind::Return;
+                    leave.offset = token_.offset;
+                    leave.expression = expression();
+                    body.push_back(std::move(leave));
+                    accept(",");
+                } else if (accept("{")) {
+                    body = branch_arm(false, false);
+                    require("}");
+                } else {
+                    body = block_arm(false, false, true);
+                    require("end");
+                }
+                return body;
+            };
+            while (token_.text != "end") {
+                require("on");
+                if (rest_arm.seen) fail("native Option/Result match wildcard arm must be last");
+                if (accept("_")) {
+                    rest_arm = {true, arm_body()};
+                    continue;
+                }
+                const std::string variant(token_.text);
+                if (!sum_variant(variant))
+                    fail("native Option/Result match arm must be Some, None, Ok, Err or '_'");
+                advance();
+                const bool of_option = variant == "Some" || variant == "None";
+                if (option && *option != of_option)
+                    fail("native match cannot mix Option and Result patterns");
+                option = of_option;
+                const bool has_value = variant == "Some" || variant == "Ok";
+                auto& arm = has_value ? value_arm : other_arm;
+                if (arm.seen) fail("duplicate native match pattern '" + variant + "'");
+                std::string payload;
+                if (variant != "None") {
+                    require("(");
+                    if (token_.text != ")" && !accept("_")) payload = identifier();
+                    require(")");
+                }
+                arm = {true, arm_body()};
+                if (!payload.empty())
+                    arm.body.insert(arm.body.begin(), inferred_local(
+                        payload, read_subject(has_value ? "$value" : "$error")));
+            }
+            require("end");
+            accept(";");
+            if (!option || ((!value_arm.seen || !other_arm.seen) && !rest_arm.seen))
+                fail("native Option/Result match must cover both variants or end with 'on _'");
+            Statement test;
+            test.kind = Statement::Kind::Conditional;
+            test.offset = offset;
+            test.condition = read_subject(*option ? "is_some" : "is_ok");
+            test.then_statements = std::move((value_arm.seen ? value_arm : rest_arm).body);
+            test.else_statements = std::move((other_arm.seen ? other_arm : rest_arm).body);
+            out.push_back(std::move(test));
         };
         dispatch_statement = [&]() {
             const auto offset = token_.offset;
@@ -9050,7 +9203,16 @@ private:
             value.early_returns.clear();
             return_guards_started = false;
         };
-        while ((token_.text != "return" && token_.text != "^")) {
+        while ((token_.text != "return" && token_.text != "^") || sum_match_ahead(token_.text == "return")) {
+            if (const bool returning = token_.text == "return"; sum_match_ahead(returning)) {
+                if (terminal_try_finally)
+                    fail("native terminal try supports only return guards and final return");
+                promote_scalar_return_guards();
+                if (++branch_count > 128) fail("native conditional CFG limit exceeded (128)");
+                sum_match(value.statements, returning);
+                if (returning && token_.text != "}") fail("native statement follows terminal return");
+                continue;
+            }
             if (token_.text == "do") {
                 Lexer next = lexer_;
                 const auto first = next.next().text;
@@ -9292,14 +9454,11 @@ private:
                     fail("native for-of cannot enter protected/return-guard scope");
                 value.statements.push_back(foreach_statement()); continue;
             }
-            if (token_.text == "loop") {
+            if (token_.text == "loop" || token_.text == "while") {
                 if (terminal_try_finally || return_guards_started)
                     fail("native scalar loops cannot enter protected or return-guard scope");
                 value.statements.push_back(scalar_loop_statement());
                 continue;
-            }
-            if (token_.text == "while" || token_.text == "for") {
-                fail("native realtime source loop requires verified LLVM continuation lowering");
             }
             if (token_.text == "try") {
                 if (terminal_try_finally || return_guards_started)
@@ -9342,7 +9501,7 @@ private:
                     // conditionals rather than hoisting an arm across its scope.
                     if (last.kind == Statement::Kind::Conditional &&
                             value.return_class.empty() &&
-                            value.return_type == ScalarType::I64 &&
+                            (value.return_type == ScalarType::I64 || value.return_type == ScalarType::Bool) &&
                             guard_failure_exits(value.statements)) {
                         require("}");
                         return value;
@@ -15514,6 +15673,7 @@ private:
             }
             std::function<bool(const Statement&)> ordered_frame = [&](const Statement& s) {
                 return s.kind == Statement::Kind::ScopedLocal || s.kind == Statement::Kind::ScalarWrite ||
+                    s.kind == Statement::Kind::Loop ||
                     std::any_of(s.then_statements.begin(), s.then_statements.end(), ordered_frame) ||
                     std::any_of(s.else_statements.begin(), s.else_statements.end(), ordered_frame);
             };
@@ -16361,15 +16521,19 @@ private:
             auto check_update_rhs = [&](const Expression& rhs, const TypeMap& env,
                                         const ScopedNominals& nominals) {
                 if (!native_pure_scalar_tree(rhs, 1, true))
-                    throw std::runtime_error("E_OWNERSHIP: native update arrow requires a pure scalar expression");
+                    throw std::runtime_error("E_OWNERSHIP: native update arrow requires a scalar expression");
                 std::vector<const Expression*> pending{&rhs};
                 while (!pending.empty()) {
                     const Expression& expression = *pending.back();
                     pending.pop_back();
-                    if (expression.kind == Expression::Kind::Field || expression.native_box_read)
+                    if (expression.native_box_read)
                         throw std::runtime_error("E_OWNERSHIP: native update arrow requires direct intrinsic scalar reads");
                     if (expression.kind == Expression::Kind::Variable)
                         require_intrinsic_binding(expression.name, env, nominals);
+                    // Receivers and arguments follow their own signatures.
+                    if (expression.kind == Expression::Kind::Call ||
+                            expression.kind == Expression::Kind::ArrayCall ||
+                            expression.kind == Expression::Kind::Field) continue;
                     scalar_children(expression, [&](const Expression& child) { pending.push_back(&child); });
                 }
             };
@@ -16947,6 +17111,31 @@ private:
             fail("native rt fail requires verified exceptional unwind and cleanup lowering");
         }
     }
+    // `match <subject> over on Some|None|Ok|Err`, optionally after `return`.
+    bool sum_match_ahead(bool after_return) const {
+        Lexer probe = lexer_;
+        if ((after_return ? probe.next().text : token_.text) != "match") return false;
+        std::size_t depth = 0;
+        for (std::size_t budget = 0; budget < 256; ++budget) {
+            const Token next = probe.next();
+            if (next.kind == Kind::End || next.text == ";" || next.text == "{" || next.text == "}")
+                return false;
+            if (next.text == "(") ++depth;
+            else if (next.text == ")" && depth) --depth;
+            else if (next.text == "over" && !depth)
+                return probe.next().text == "on" && sum_variant(probe.next().text);
+        }
+        return false;
+    }
+
+    // `do` also opens loop and if bodies; only these forms can suspend.
+    bool do_starts_suspension() const {
+        const auto next = peek_next().text;
+        return next == "select" || next == "nb-select" || next == "nb" ||
+            next == "readch" || next == "writech" || next == "await" || next == "async" ||
+            next == "task";
+    }
+
     [[noreturn]] void fail(const std::string& reason) const {
         if (token_.text == "gpu" || token_.text == "cpu" || token_.text == "quantum") {
             const char* domain = token_.text == "cpu"
@@ -16980,7 +17169,7 @@ private:
         if (token_.text == "select" || token_.text == "nb-select" ||
             token_.text == "readch" || token_.text == "writech" ||
             token_.text == "nb" ||
-            token_.text == "do" || token_.text == "await" ||
+            (token_.text == "do" && do_starts_suspension()) || token_.text == "await" ||
             token_.text == "yield" || token_.text == "cooperate") {
             throw std::runtime_error(
                 "native async/channel/select boundary unsupported: "
@@ -17010,6 +17199,7 @@ private:
     std::size_t unsafe_base_offset_ = 0;
     std::size_t last_token_end_ = 0;
     std::unordered_set<std::string> module_names_;
+    InlineModules* inline_modules_ = nullptr;
     std::unordered_map<std::string, MacroKind> macros_;
     std::size_t macro_expansions_ = 0;
     std::unordered_set<std::string> function_import_names_;
@@ -17062,6 +17252,8 @@ private:
     std::unordered_set<std::string> hook_locals_;
     std::unordered_set<std::string> unassigned_state_; // while parsing on_start
     unsigned used_state_effects_ = 0;
+    bool serial_receive_ = false; // the hooks being parsed belong to a serial actor
+    bool direct_state_ = false;   // and its fields may be named directly
     std::unordered_map<std::string, ActorState> attached_states_; // waiting for their actor
     std::unordered_set<std::string> attached_owners_; // every owner named so far
     std::unordered_set<std::string> attached_actors_; // actors that took attached state
@@ -17387,7 +17579,7 @@ Program parse_verified_namespace_source_unresolved(
 Program parse_unresolved_program(std::string_view source, bool experimental_owned_int,
                       bool experimental_rt_scalar_loop, bool experimental_pointer_int_aot,
                       int language_version, bool relative_import_unit,
-                      bool legacy_source) {
+                      bool legacy_source, InlineModules* inline_modules) {
     if (!relative_import_unit && !experimental_pointer_int_aot &&
             !experimental_owned_int && !experimental_rt_scalar_loop &&
             native_continuation_ahead(source)) {
@@ -17399,10 +17591,13 @@ Program parse_unresolved_program(std::string_view source, bool experimental_owne
         reject_unlowered_mutex_constructor(source, experimental_pointer_int_aot);
         reject_unlowered_ensemble_publication(source, experimental_pointer_int_aot);
     }
-    Program program = Parser(source, experimental_owned_int,
-                             experimental_rt_scalar_loop, false, 0,
-                             experimental_pointer_int_aot, language_version,
-                             relative_import_unit, false, legacy_source).parse();
+    Parser parser(source, experimental_owned_int,
+                  experimental_rt_scalar_loop, false, 0,
+                  experimental_pointer_int_aot, language_version,
+                  relative_import_unit, false, legacy_source,
+                  inline_modules ? inline_modules->bound : std::vector<std::string>{});
+    parser.admit_inline_modules(inline_modules);
+    Program program = parser.parse();
     if (experimental_rt_scalar_loop &&
             (program.functions.size() != 1 || !program.functions.front().scalar_while ||
              !program.classes.empty() || !program.actors.empty() ||
