@@ -4,9 +4,11 @@ define actor Counter as
   let int seen = 1 + 1;
 
   receive(ActorMail<int> mail): void {
-    self.total = self.total + mail.value;
-    self.seen = self.seen + 1;
-    self.send(self.total);
+    self.handle_state(critical-write |s| -> {
+      s.total = s.total + mail.value;
+      s.seen = s.seen + 1;
+    });
+    self.send(self.handle_state(critical-read |s| -> s.total));
     return;
   }
 end

@@ -4620,6 +4620,13 @@ private:
         advance();
     }
 
+    /** After `self .`: the only member other than send is handle_state. */
+    void require_handle_state() {
+        if (token_.text == "handle_state") return;
+        if (peek_next().text == "(") receive_unsupported("a receive body may only use handle_state and send one reply");
+        fail("E_SEALED: actor state is reachable only through self.handle_state");
+    }
+
     void receive_field_write(Function& method) {
         ActorFieldWrite write;
         write.offset = token_.offset;
@@ -4632,13 +4639,13 @@ private:
 
     /** The canonical handler, for one int per message:
      *    receive(ActorMail<int> mail): void {
-     *      self.f = <expr>;                                     // plain fields
-     *      self.handle_state(critical-write |s| -> { s.f = <expr>; }); // state
+     *      self.handle_state(critical-write |s| -> { s.f = <expr>; });
      *      self.send(<expr>);                                   // optional, last
      *      return;
      *    }
-     *  or `-> void :: ... end`. Anything else is refused by name. */
-    void canonical_receive(ActorDecl& actor, const std::unordered_set<std::string>& names, bool sealed) {
+     *  or `-> void :: ... end`. Fields are sealed however they are declared
+     *  (atto-spec decision 2026-12-22). Anything else is refused by name. */
+    void canonical_receive(ActorDecl& actor, const std::unordered_set<std::string>& names) {
         Function method;
         method.offset = token_.offset;
         method.exported = true;
@@ -4663,18 +4670,17 @@ private:
         auto end_statement = [&] { if (block) accept(";"); else require(";"); };
 
         struct Scope { Parser& p; ~Scope() {
-            p.receive_fields_ = nullptr; p.receive_mail_.clear(); p.receive_guard_.clear(); p.receive_sealed_ = false;
+            p.receive_fields_ = nullptr; p.receive_mail_.clear(); p.receive_guard_.clear();
         } } scope{*this};
         receive_fields_ = &names;
         receive_mail_ = mail;
-        receive_sealed_ = sealed;
         Parameter value;
         value.name = kActorMailValue;
         method.parameters.push_back(std::move(value));
 
         while (token_.text != close && token_.text != "return") {
             if (token_.text != "self")
-                receive_unsupported("a receive body may only update fields, use handle_state and send one reply");
+                receive_unsupported("a receive body may only use handle_state and send one reply");
             require("self");
             require(".");
             if (token_.text == "send" && peek_next().text == "(") {
@@ -4688,28 +4694,20 @@ private:
                     receive_unsupported("self.send must be the last action of receive");
                 break;
             }
-            if (sealed) {
-                if (token_.text != "handle_state")
-                    fail("E_SEALED: sealed actor state is reachable only through self.handle_state");
-                open_handle_state("write");
-                open_state_guard();
-                require("{");
-                do {
-                    if (token_.text != receive_guard_) receive_unsupported("a critical-write guard may only assign state fields");
-                    require(receive_guard_.c_str());
-                    require(".");
-                    receive_field_write(method);
-                    if (token_.text != "}") require(";");
-                } while (token_.text != "}");
-                require("}");
-                receive_guard_.clear();
-                require(")");
-                end_statement();
-                continue;
-            }
-            if (peek_next().text != "=")
-                receive_unsupported("a receive body may only update fields and send one reply");
-            receive_field_write(method);
+            require_handle_state();
+            open_handle_state("write");
+            open_state_guard();
+            require("{");
+            do {
+                if (token_.text != receive_guard_) receive_unsupported("a critical-write guard may only assign state fields");
+                require(receive_guard_.c_str());
+                require(".");
+                receive_field_write(method);
+                if (token_.text != "}") require(";");
+            } while (token_.text != "}");
+            require("}");
+            receive_guard_.clear();
+            require(")");
             end_statement();
         }
         if (accept("return")) end_statement();
@@ -4750,9 +4748,7 @@ private:
             if (!receive_guard_.empty()) fail("actor state guard may not use self");
             advance();
             require(".");
-            if (!receive_sealed_) return field();
-            if (token_.text != "handle_state")
-                fail("E_SEALED: sealed actor state is reachable only through self.handle_state");
+            require_handle_state();
             open_handle_state("read");
             open_state_guard();
             auto result = expression();
@@ -4761,7 +4757,7 @@ private:
             return result;
         }
         if (receive_fields_->count(std::string(token_.text)) && peek_next().text != "(")
-            fail("actor field '" + std::string(token_.text) + "' must be written as a member of self or its state guard");
+            fail("E_SEALED: actor field '" + std::string(token_.text) + "' is reachable only through self.handle_state");
         return nullptr;
     }
 
@@ -4810,7 +4806,7 @@ private:
         std::unordered_set<std::string> names;
         if (token_.text == "state") {
             sealed_actor_state(actor, names);
-            canonical_receive(actor, names, true);
+            canonical_receive(actor, names);
             require(braced ? "}" : "end");
             return actor;
         }
@@ -4837,7 +4833,7 @@ private:
             fail("native final actor fields require typed field initialization and ownership lowering");
         }
         if (token_.text == "receive" && !actor.fields.empty()) {
-            canonical_receive(actor, names, false);
+            canonical_receive(actor, names);
             require(braced ? "}" : "end");
             return actor;
         }
@@ -16590,7 +16586,6 @@ private:
     const std::unordered_set<std::string>* receive_fields_ = nullptr;
     std::string receive_mail_;
     std::string receive_guard_;
-    bool receive_sealed_ = false;
     bool native_iterator_projection_ = false;
     bool continuation_join_required_ = false;
     bool continuation_join_seen_ = false;

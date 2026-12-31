@@ -1,4 +1,4 @@
-// Counts double. Same state schema as v1, now behind sealed state.
+// Counts double. Same state schema as v1, declared in a state block.
 define actor Counter as
   state {
     let int total: 0
