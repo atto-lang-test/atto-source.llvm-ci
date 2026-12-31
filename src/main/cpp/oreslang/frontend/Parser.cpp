@@ -15093,7 +15093,7 @@ private:
                 // referent. The ordinary ownership pass validates every loan.
                 case Kind::Field: case Kind::Borrow: case Kind::BorrowMut:
                 case Kind::Copy: case Kind::DeepCopy:
-                case Kind::SumConstruct: case Kind::SumAccess:
+                case Kind::SumConstruct:
                 // Native constructors admit only initialized fields and
                 // restricted pure initialization. Their explicit operands are
                 // visited above; ownership admission checks each transfer.
@@ -15128,6 +15128,7 @@ private:
                     if (e.name == "is_ok" || e.name == "is_err" || e.name == "is_some" ||
                         e.name == "is_none" || e.name == "unwrap_or") continue;
                     reject();
+                    break;
                 case Kind::Call: break;
                 default: reject();
             }
