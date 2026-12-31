@@ -28,6 +28,7 @@
 #include "oreslang/types/InvertedProductionSourceMir.hpp"
 #include "oreslang/types/NativeSumTypes.hpp"
 
+#include <array>
 #include <algorithm>
 #include <charconv>
 #include <limits>
@@ -340,13 +341,24 @@ public:
             // Transfer aliases require the same complete-bang ASCII separator
             // as the Rust frontend. Comparisons and bare identifiers are inert.
             const bool effect_bang = first == "throw" || first == "raise" || first == "panic";
-            if ((effect_bang || first == "take" || first == "move" || first == "mut") &&
+            // Keep this list in step with frontend/src/lexer.rs.
+            static constexpr std::array<std::string_view, 21> operation_bangs{
+                "trap", "copy", "take", "move", "borrow", "share", "mut", "pin", "drop",
+                "pipe", "rpipe", "stop", "expand", "checkpoint", "fork", "migrate",
+                "hibernate", "restore", "suspend", "resume", "terminate"};
+            const bool operation_bang =
+                std::find(operation_bangs.begin(), operation_bangs.end(), first) != operation_bangs.end();
+            if ((effect_bang || operation_bang) &&
                     at_ < source_.size() && source_[at_] == '!' &&
                     source_.substr(at_, 2) != "!=" &&
                     !(source_.substr(at_, 3) == "!eq" &&
                       (at_ + 3 == source_.size() || !identifier_part_at(source_, at_ + 3)))) {
-                const auto after = at_ + 1;
-                if (after == source_.size() ||
+                // copy!! and trap!? are complete two-character suffixes.
+                const bool wide = at_ + 1 < source_.size() &&
+                    ((first == "copy" && source_[at_ + 1] == '!') ||
+                     (first == "trap" && source_[at_ + 1] == '?'));
+                const auto after = at_ + (wide ? 2 : 1);
+                if (after >= source_.size() ||
                         std::string_view(" \t\r\n\v\f").find(source_[after]) == std::string_view::npos)
                     throw LexicalDiagnostic("E_BANG_KEYWORD_WHITESPACE", start, after,
                         effect_bang ? "whitespace required after bang keyword" :
