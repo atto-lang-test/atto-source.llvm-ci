@@ -655,7 +655,16 @@ void check_caught_throw_scalar_read(const Expression& expr, Locals& locals,
 
 } // namespace
 
+namespace {
+thread_local OwnershipCheckOrder* check_order_observer = nullptr;
+} // namespace
+
+void set_ownership_check_order_observer(OwnershipCheckOrder* observer) {
+    check_order_observer = observer;
+}
+
 void validate_i64_ownership(Program& program) {
+    if (check_order_observer) *check_order_observer = OwnershipCheckOrder{true, false, {}};
     if (program.pointer_int_plan) {
         // Pointer<int> cannot be smuggled through an i64 scalar, class or
         // actor plan: only a dedicated nominal pointer HIR is admitted.
@@ -769,6 +778,7 @@ void validate_i64_ownership(Program& program) {
     }
 
     for (const auto& function : program.functions) {
+        if (check_order_observer) check_order_observer->functions.push_back(function.name);
         Locals locals;
         for (const auto& param : function.parameters) {
             if (!param.class_name.empty()) {
@@ -1672,6 +1682,7 @@ void validate_i64_ownership(Program& program) {
         ownership::verify(cfg);
 
     }
+    if (check_order_observer) check_order_observer->functions_done = true;
 
     // Publication is compilation-unit atomic. First validate every ownership
     // admission without mutating any pipeline authority. Only after all chains
