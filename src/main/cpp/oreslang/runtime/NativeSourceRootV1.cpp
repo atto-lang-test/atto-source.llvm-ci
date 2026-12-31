@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 #include <sys/socket.h>
 #endif
+#include "AttoActorMemoryV1.hpp"
 #include "AttoSourceActorUpgradeV1.h"
 #include "NativeOresVM.h"
 #include "NativeRecordRegion.h"
@@ -521,6 +522,7 @@ struct OresSourceTaskContextV1 {
     OresRecordRegionRootHolder *records = nullptr;
     void *storage = nullptr;
     uint64_t storage_size = 0, storage_alignment = 0, generation = 0;
+    uint32_t storage_block = 0; // where an actor's frame is in its own heap
     Pending pending;
     bool started = false, completed = false, scratch = false, cancelled = false, guest_prepared = false;
     bool result_discarded = false;
@@ -4071,12 +4073,13 @@ extern "C" int32_t ores_source_cli_task_storage(OresSourceTaskContextV1 *task, u
         return ORES_SOURCE_OP_DENIED;
     if (!task->storage) {
         if (task->home)
-            task->storage = mail_storage(*task->home, bytes, alignment);
+            task->storage = mail_storage(*task->home, bytes, alignment, task->storage_block);
         else if (posix_memalign(&task->storage, alignment, bytes))
             return ORES_SOURCE_OP_DENIED;
+        else
+            std::memset(task->storage, 0, bytes);
         if (!task->storage)
             return ORES_SOURCE_OP_DENIED;
-        std::memset(task->storage, 0, bytes);
         task->storage_size = bytes;
         task->storage_alignment = alignment;
     }
@@ -5132,8 +5135,6 @@ static int32_t mail_reserve(OresSourceRootContextV1 &context, int64_t caller, ui
     entry.mail->route = {MailLease(image), &descriptor};
     entry.mail->code = entry.mail->route;
     entry.mail->name.assign(descriptor.name_utf8, descriptor.name_bytes);
-    entry.mail->live.resize(descriptor.state_count);
-    entry.mail->committed.resize(descriptor.state_count);
     // An actor's own spawn inherits the supervisor that authorized the actor.
     const bool under_workers = workers || (active_task && active_task->home && active_task->home->under_workers);
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
@@ -5144,6 +5145,12 @@ static int32_t mail_reserve(OresSourceRootContextV1 &context, int64_t caller, ui
     if (context.next_actor_slot > max_actor_slots) {
         (caller ? active_task->operation_failure : context.terminal_failure) =
             io_failure(EAGAIN, "E_SPAWN_QUOTA: native actor limit");
+        return ORES_SOURCE_OP_DENIED;
+    }
+    entry.mail->memory = atto::runtime::ActorMemory::create(descriptor.state_count);
+    if (!entry.mail->memory) {
+        (caller ? active_task->operation_failure : context.terminal_failure) =
+            io_failure(ENOMEM, "E_SPAWN_QUOTA: no memory for another actor heap");
         return ORES_SOURCE_OP_DENIED;
     }
     entry.id = context.new_handle();
@@ -5382,48 +5389,35 @@ extern "C" int32_t ores_source_mail_restarted(uint64_t keep_writes, int64_t *out
     if (!mail || !out || mail->started)
         return ORES_SOURCE_OP_DENIED;
     if (keep_writes)
-        mail->stored.reset();
+        mail->memory->drop_stored(mail_is_text(*mail));
     *out = mail->restarted;
     return ORES_SOURCE_OP_OK;
 }
 extern "C" int32_t ores_source_mail_state_get(uint64_t field, int64_t *out) {
     auto *mail = current_mail();
-    if (!mail || !out || field >= mail->live.size())
+    if (!mail || !out || field >= mail->memory->fields())
         return ORES_SOURCE_OP_DENIED;
-    const auto &slot = mail->live[field];
     if (mail->code.descriptor->state_kinds[field] != ORES_SOURCE_MAIL_STATE_TEXT) {
-        *out = slot.value;
+        *out = mail->memory->number(field);
         return ORES_SOURCE_OP_OK;
     }
-    *out = publish_string({slot.text ? slot.text : "", slot.bytes});
+    *out = publish_string(mail->memory->text(field));
     return *out ? ORES_SOURCE_OP_OK : ORES_SOURCE_OP_DENIED;
 }
 extern "C" int32_t ores_source_mail_state_set(uint64_t field, int64_t value) {
     auto *mail = current_mail();
-    if (!mail || field >= mail->live.size())
+    if (!mail || field >= mail->memory->fields())
         return ORES_SOURCE_OP_DENIED;
-    auto &slot = mail->live[field];
     const auto kind = mail->code.descriptor->state_kinds[field];
     if (kind != ORES_SOURCE_MAIL_STATE_TEXT) {
         if (kind == ORES_SOURCE_MAIL_STATE_BOOL && value != 0 && value != 1)
             return ORES_SOURCE_OP_DENIED;
-        slot.value = value;
+        mail->memory->set_number(field, value);
         return ORES_SOURCE_OP_OK;
     }
     const char *data = nullptr;
     size_t bytes = 0;
     if (!ores_string_region_view(value, &data, &bytes))
         return ORES_SOURCE_OP_DENIED;
-    MailSlot next;
-    if (bytes) {
-        next.text = static_cast<char *>(mail->heap->allocate(bytes));
-        if (!next.text)
-            return ORES_SOURCE_OP_DENIED;
-        std::memcpy(next.text, data, bytes);
-        next.bytes = bytes;
-    }
-    if (slot.text && slot.text != mail->committed[field].text)
-        mail->heap->release(slot.text);
-    slot = next;
-    return ORES_SOURCE_OP_OK;
+    return mail->memory->set_text(field, {data, bytes}) ? ORES_SOURCE_OP_OK : ORES_SOURCE_OP_DENIED;
 }

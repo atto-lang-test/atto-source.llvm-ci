@@ -12923,6 +12923,12 @@ if(BUILD_TESTING)
   target_compile_options(oreslang-actor-slab-heap-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME native_actor_slab_heap_contract COMMAND oreslang-actor-slab-heap-test)
   set_tests_properties(native_actor_slab_heap_contract PROPERTIES TIMEOUT 120)
+  add_executable(atto-actor-memory-v1-test tests/atto_actor_memory_v1_test.cpp)
+  target_include_directories(atto-actor-memory-v1-test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+  target_compile_options(atto-actor-memory-v1-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME atto_actor_memory_v1 COMMAND atto-actor-memory-v1-test)
+  set_tests_properties(atto_actor_memory_v1 PROPERTIES TIMEOUT 120)
   add_executable(oreslang-actor-slab-heap-bench tests/actor_slab_heap_bench.cpp)
   target_include_directories(oreslang-actor-slab-heap-bench PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
