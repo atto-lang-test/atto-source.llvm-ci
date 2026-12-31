@@ -336,7 +336,7 @@ pub fnc main(): int {
   } fi
   return 42;
 }
-""", "requires straight-line ownership CFG"),
+""", "conditional CFG predecessor ownership mismatch"),
     "reject-array-field-transfer-in-defer": (CLASS + """pub fnc main(): int {
   let mut Shelf shelf = new Shelf();
   let mut Array<int> staged = new Array<int>();

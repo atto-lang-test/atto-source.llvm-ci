@@ -24,6 +24,7 @@
 #include "oreslang/frontend/GpuKernelBodyHir.hpp"
 #include "oreslang/frontend/GpuKernelOpenClSource.hpp"
 #include "oreslang/frontend/ArraySignatures.hpp"
+#include "oreslang/frontend/InferredOwners.hpp"
 #include "oreslang/frontend/ConstructorBodies.hpp"
 #include "oreslang/frontend/MethodResolver.hpp"
 #include "oreslang/types/NativeScalarTypes.hpp"
@@ -722,6 +723,7 @@ bool native_pure_scalar_tree(const Expression& expr, std::size_t depth = 1,
     if (nonthrowing_protected_read(expr)) return true;
     if (explicit_update && (expr.kind == Expression::Kind::Call ||
                             expr.kind == Expression::Kind::ArrayCall ||
+                            expr.kind == Expression::Kind::SumAccess ||
                             expr.kind == Expression::Kind::Field)) return true;
     if (expr.kind == Expression::Kind::Negate ||
             expr.kind == Expression::Kind::Abs ||
@@ -7954,7 +7956,8 @@ private:
                     // `let name = expr` / `let name: T = expr` is a mutable scalar
                     // binding (Java accepts inferred let); the scalar path below
                     // infers it from the initializer. Typed forms stay here.
-                    ![&] { Lexer look = lexer_; const auto name = look.next();
+                    ![&] { Lexer look = lexer_; auto name = look.next();
+                        if (name.text == "mut") name = look.next();
                         const auto after = look.next();
                         return name.kind == Kind::Identifier && name.text != "mut" &&
                             (after.text == "=" || after.text == ":"); }() &&
@@ -8065,6 +8068,7 @@ private:
                 binding.assignable = token_.text == "let";
                 binding.owner_mutable = binding.owner_mutable || binding.assignable;
                 advance();
+                binding.declared_mut = binding.assignable && accept("mut");
                 reject_unlowered_result_type();
                 binding.name = identifier();
                 // Distinguish actor capabilities from scalar data before IR.
@@ -8192,7 +8196,7 @@ private:
                 binding.initializer = expression();
             }
             require(";");
-            if (!binding.class_name.empty()) class_receivers_.insert(binding.name);
+            if (!binding.class_name.empty() || constructs_class(binding)) class_receivers_.insert(binding.name);
             // Only a function-local, stack-constructed const record is
             // currently eligible for pattern field projection. Parameters,
             // borrowed aliases, mutable owners and nested scopes are not.
@@ -8268,9 +8272,9 @@ private:
                     local->owner_mutable = true;
                 } else {
                     local->inferred_scalar = true;
-                    local->owner_mutable = false;
                 }
                 require(";");
+                if (constructs_class(*local)) class_receivers_.insert(local->name);
                 statement.branch_local = std::move(local);
                 return statement;
             }
@@ -8300,7 +8304,9 @@ private:
                 // resolved against the predecessor's checked type environment.
                 local->name = identifier();
                 local->inferred_scalar = true;
+                local->declared_mut = explicit_mutable;
                 require("="); local->initializer = expression(); require(";");
+                if (constructs_class(*local)) class_receivers_.insert(local->name);
                 statement.branch_local = std::move(local); return statement;
             }
             const std::string first = type_name(); std::string type;
@@ -14574,6 +14580,11 @@ private:
         return true;
     }
 
+    static bool constructs_class(const LocalBinding& binding) {
+        return binding.inferred_scalar && binding.initializer &&
+            binding.initializer->kind == Expression::Kind::RecordConstruct;
+    }
+
     // `Array<int> xs = make();` binds the array a function returned.
     bool int_array_result(LocalBinding& binding) {
         if (binding.array_element_type != ScalarType::I64 || !binding.array_record_class.empty() ||
@@ -16618,6 +16629,7 @@ private:
                     // Receivers and arguments follow their own signatures.
                     if (expression.kind == Expression::Kind::Call ||
                             expression.kind == Expression::Kind::ArrayCall ||
+                            expression.kind == Expression::Kind::SumAccess ||
                             expression.kind == Expression::Kind::Field) continue;
                     scalar_children(expression, [&](const Expression& child) { pending.push_back(&child); });
                 }
@@ -17768,6 +17780,7 @@ void resolve_and_validate_program(Program& program) {
             "NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED: verified namespace AST requires typed cross-unit lowering");
     if (!program.imports.empty())
         throw std::runtime_error("native imports require filesystem module resolution");
+    inferred_owners::lower(program);
     array_signatures::lower(program);
     constructor_bodies::lower(program);
     resolve_native_methods(program);

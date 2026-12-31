@@ -46,7 +46,6 @@ public:
         });
         if (!used) return;
         for (const auto& fn : program_.functions) {
-            if (fn.return_class == kClass) makers_.insert(fn.name);
             for (std::size_t i = 0; i < fn.parameters.size(); ++i)
                 if (fn.parameters[i].class_name == kClass)
                     takers_[fn.name + "/" + std::to_string(fn.parameters.size())].insert(i);
@@ -66,7 +65,6 @@ private:
     using K = Expression::Kind;
     Program& program_;
     std::set<std::size_t> literals_; // lengths of the array literals in use
-    std::unordered_set<std::string> makers_; // functions that return Array<int>
     std::unordered_map<std::string, std::unordered_set<std::size_t>> takers_; // name/arity -> Array<int> slots
     std::unordered_set<std::string> candidates_; // local arrays of this function
     std::unordered_set<std::string> held_; // names stored in the class
@@ -180,7 +178,7 @@ private:
             if (parameter.class_name == kClass) held_.insert(parameter.name);
         everything(fn, [&](LocalBinding& binding) {
             if (plain_int_array(binding)) candidates_.insert(binding.name);
-            receive(binding);
+            if (binding.class_name == kClass) held_.insert(binding.name);
         }, [&](std::unique_ptr<Expression>& expr) { passed(*expr); });
         if (fn.return_class == kClass) {
             // Returning an owner already moves it: `return take! xs` is `return xs`.
@@ -225,21 +223,6 @@ private:
         binding.int_array = binding.assignable = false;
         binding.class_name = kClass;
     }
-    // `let xs = make();` where make returns Array<int>.
-    void receive(LocalBinding& binding) {
-        if (binding.inferred_scalar && binding.initializer && binding.initializer->kind == K::Call &&
-                makers_.count(binding.initializer->name)) {
-            binding.inferred_scalar = false;
-            // A plain `let` can be assigned as a scalar, but does not permit
-            // changes to the array; `val` does.
-            if (binding.assignable) binding.owner_mutable = false;
-            binding.assignable = false;
-            binding.record_view = true;
-            binding.class_name = kClass;
-        }
-        if (binding.class_name == kClass) held_.insert(binding.name);
-    }
-
     bool held(const Expression* expr) const {
         return expr && expr->kind == K::Variable && held_.count(expr->name);
     }
