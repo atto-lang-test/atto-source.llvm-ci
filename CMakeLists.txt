@@ -5956,7 +5956,7 @@ if(BUILD_TESTING)
         --diagnostic "NATIVE_ACTOR_STRING_SOURCE_SEND_UNSUPPORTED")
     oreslang_contract_test(reject_native_string_mail_field_escape
         source-actor-string-field-escape-reject.atto
-        --diagnostic "actor field requires int")
+        --diagnostic "sealed actor state action type")
     oreslang_contract_test(reject_native_http_claim_forged_ticket
         source-http-claim-forged-ticket-reject.atto --diagnostic "NATIVE_HTTP_CLAIM_REQUIRES_MAIL")
     oreslang_contract_test(reject_native_http_claim_escape
