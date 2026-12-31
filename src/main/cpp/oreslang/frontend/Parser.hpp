@@ -472,7 +472,7 @@ struct ActorFieldWrite {
 };
 
 struct Statement {
-    enum class Kind { Call, FieldWrite, ScalarWrite, Defer, Conditional, ScopedLocal, ArrayCommitFilled, ForEach, ForIndex, Loop, Break, Continue, Return, UsingTelemetrySpan, TelemetryLogInfo };
+    enum class Kind { Call, FieldWrite, ScalarWrite, Defer, Conditional, ScopedLocal, ArrayCommitFilled, ForEach, ForIndex, Loop, Break, Continue, Return, Throw, UsingTelemetrySpan, TelemetryLogInfo };
     Kind kind;
     // Scoped scalar or readonly leaf record. ForEach uses an implicit element
     // binding (no initializer); expression is its named array source and
@@ -485,6 +485,8 @@ struct Statement {
     // alias is compile-time-only;
     // no guest-visible pointer, dynamic handle or actor message transfer.
     std::string telemetry_operation;
+    // Throw: the literal message of `throw! new Error("...")`.
+    std::string throw_message;
     // ForIndex: branch_local initializer, condition and checked next value.
     std::unique_ptr<Expression> loop_step;
     // Dedicated compiler intrinsic, never lowered as a guest-callable

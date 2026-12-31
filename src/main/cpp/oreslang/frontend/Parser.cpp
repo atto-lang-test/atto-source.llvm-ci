@@ -8283,6 +8283,42 @@ private:
             }
             return false;
         };
+        // True when no path reaches the end of the block. Unlike a guard's
+        // failure block, which must return, throwing counts here (spec 29).
+        std::function<bool(const std::vector<Statement>&)> never_falls_through;
+        never_falls_through = [&](const std::vector<Statement>& body) -> bool {
+            if (body.empty()) return false;
+            const Statement& last = body.back();
+            return last.kind == Statement::Kind::Return || last.kind == Statement::Kind::Throw ||
+                (last.kind == Statement::Kind::Conditional &&
+                    never_falls_through(last.then_statements) &&
+                    never_falls_through(last.else_statements));
+        };
+        bool terminal_try_finally = false;
+        // throw! new Error("literal"). No handler can catch it here: general
+        // catch is rejected, and trap takes no call. So it always ends the
+        // program (spec 07), after the pending defers have run.
+        const auto throw_statement = [&]() -> Statement {
+            Lexer look = lexer_;
+            Token next = look.next();
+            if (next.text == "!") next = look.next();
+            const Token type = look.next(), open = look.next(), message = look.next(), close = look.next();
+            if (next.text != "new" || type.text != "Error" || open.text != "(" ||
+                    message.kind != Kind::String || close.text != ")")
+                fail("native throw requires new Error with a literal message");
+            if (terminal_try_finally || value.async_source_i64)
+                fail("native throw cannot leave a try or async body");
+            Statement thrown;
+            thrown.kind = Statement::Kind::Throw;
+            thrown.offset = token_.offset;
+            advance();
+            accept("!");
+            require("new"); require("Error"); require("(");
+            thrown.throw_message = string_literal(token_.text);
+            advance();
+            require(")"); require(";");
+            return thrown;
+        };
         // First native guest log slice: the message must be a source literal,
         // not an expression whose to_string could park or run arbitrary code.
         // Codegen requires a separately bound static (rid,sid) manifest row.
@@ -8477,6 +8513,11 @@ private:
                     fail("return/break/continue cannot escape finally; finally is cleanup-only");
                 if (finally_scope && (token_.text == "defer" || token_.text == "try"))
                     fail("native finally nested defer/try requires scoped cleanup lowering");
+                if (token_.text == "throw" && !finally_scope) {
+                    actions.push_back(throw_statement());
+                    if (!at_close()) fail("native statement follows terminal throw");
+                    continue;
+                }
                 if (accept_return_marker()) {
                     if (!value.return_class.empty()) fail("structured class return requires ownership-aware exit lowering");
                     statement.kind = Statement::Kind::Return;
@@ -8970,7 +9011,6 @@ private:
         };
 
         bool return_guards_started = false;
-        bool terminal_try_finally = false;
         std::size_t branch_count = 0;
         // Legacy guards are emitted after the statement list. When the next
         // conditional needs structured CFG, move the preceding guards into
@@ -9317,13 +9357,17 @@ private:
                 // hoist the else arm and use its return as the function result.
                 if (!value.returns_void && !value.statements.empty() && !terminal_try_finally) {
                     Statement& last = value.statements.back();
+                    if (last.kind == Statement::Kind::Throw) {
+                        require("}");
+                        return value;
+                    }
                     // The existing structured-return emitter joins real return
                     // edges through a cleanup snapshot. Preserve nested terminal
                     // conditionals rather than hoisting an arm across its scope.
                     if (last.kind == Statement::Kind::Conditional &&
                             value.return_class.empty() &&
                             (value.return_type == ScalarType::I64 || value.return_type == ScalarType::Bool) &&
-                            guard_failure_exits(value.statements)) {
+                            never_falls_through(value.statements)) {
                         require("}");
                         return value;
                     }
@@ -9360,6 +9404,11 @@ private:
                     value.statements.push_back(dispatch_statement());
                     continue;
                 }
+            }
+            if (token_.text == "throw") {
+                value.statements.push_back(throw_statement());
+                if (token_.text != "}") fail("native statement follows terminal throw");
+                continue;
             }
             if (token_.text == "guard") {
                 if (terminal_try_finally)
@@ -16041,7 +16090,8 @@ private:
                     return;
                 }
                 if (stmt.kind == Statement::Kind::Break ||
-                        stmt.kind == Statement::Kind::Continue) return;
+                        stmt.kind == Statement::Kind::Continue ||
+                        stmt.kind == Statement::Kind::Throw) return;
                 if (stmt.kind == Statement::Kind::Return) {
                     if (stmt.expression) validate_expression(*stmt.expression, names, functions);
                     return;
