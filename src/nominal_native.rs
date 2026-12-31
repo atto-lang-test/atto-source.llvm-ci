@@ -2180,9 +2180,22 @@ fn close_arrays(builder: &mut FunctionBuilder<'_>, arrays: &ArrayImports<FuncRef
     let zero = constant(builder, 0);
     retire_arrays_to(builder, arrays, context, zero, zero);
 }
+#[cfg(test)]
+thread_local! {
+    /// Lets a test start an invocation as if earlier requests had run.
+    static FIRST_ARRAY_GENERATION: std::cell::Cell<i64> = const { std::cell::Cell::new(1) };
+}
+#[cfg(test)]
+fn first_array_generation() -> i64 {
+    FIRST_ARRAY_GENERATION.get()
+}
+#[cfg(not(test))]
+fn first_array_generation() -> i64 {
+    1
+}
 fn init_array_context(builder: &mut FunctionBuilder<'_>, context: Value) {
     let zero = constant(builder, 0);
-    let first = constant(builder, 1);
+    let first = constant(builder, first_array_generation());
     for offset in [
         ARRAY_COUNT,
         REGION_COUNT,

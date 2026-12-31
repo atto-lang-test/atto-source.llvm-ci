@@ -46,6 +46,11 @@ struct GenericParameter {
     std::string default_type; // empty when required, int or earlier slot otherwise
 };
 
+inline constexpr const char* kMixedCaret =
+    "mixed operands are not allowed: operator '^^' takes two bools (exclusive or) or two ints (bitwise XOR)";
+inline constexpr const char* kIntegerOnlyXor =
+    "bool operands are not allowed: '^^=' and Integer.bitXor are integer XOR; use the '^^' or 'xor' operator";
+
 struct Expression {
     enum class Kind {
         Integer, Boolean, String, Console, Variable,
@@ -62,6 +67,9 @@ struct Expression {
     std::size_t member_offset = 0; // Field and ArrayCall: where the member name starts
     std::int64_t integer = 0;
     bool boolean = false;
+    // BitXor written as infix `^^`: two bools or two ints. `^^=` and
+    // Integer.bitXor leave this false and stay integer-only.
+    bool infix_caret = false;
     // Minted ONLY by the parser for a compiler-owned Box<int>.get() call.
     // The raw Box owner is non-Copy and must never lower as an i64 value.
     bool native_box_read = false;
@@ -662,7 +670,7 @@ inline bool valid_bounded_actor_churn(const Function& fn) {
 /** Frozen scheduler tier, distinct from ActorGroup-wide parallelism. */
 enum class MaxActorThreads : std::uint8_t { LOW = 1, MEDIUM = 2, HIGH = 3 };
 
-enum class ActorIngress { LegacyI64, MailI64, MailString };
+enum class ActorIngress { LegacyI64, MailString };
 
 inline constexpr char native_http_method_slot[] = "$http_exchange_method";
 inline constexpr char native_http_target_slot[] = "$http_exchange_target";
@@ -737,9 +745,13 @@ struct ActorDecl {
     // The trusted host supplies the connection per actor incarnation. The
     // source binding is consumed only by this terminal socket read.
     std::optional<std::uint64_t> hosted_socket_deadline_ns;
-    bool canonical_receive() const { return ingress != ActorIngress::LegacyI64; }
+    bool canonical_receive() const { return sealed_receive || ingress != ActorIngress::LegacyI64; }
     std::vector<LocalBinding> fields; // bounded, actor-confined integer slots
-    Function on_message; // one native scalar handler, with an internal i64 ABI
+    Function on_message; // exactly one synchronous pub on_message(int): int
+    // Written as receive(ActorMail<int>): void. on_message then holds its
+    // lowering: `mail.value` is the parameter and the self.send value (0 if
+    // none) is the turn result the runtime records.
+    bool sealed_receive = false;
     std::size_t offset = 0;
     MaxActorThreads max_actor_threads = MaxActorThreads::LOW;
     // Native synchronous logical receiver frames. Lifetime 0 means uncapped.

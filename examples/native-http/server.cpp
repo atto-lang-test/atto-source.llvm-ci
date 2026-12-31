@@ -506,6 +506,7 @@ struct Actor {
     OresNativeActorScheduler* worker_pool = nullptr;
     OresNativeActorRef pool_supervisor{};
     bool reclaim_pending = false;
+    std::atomic<bool> deadline_waiting{false};
     std::atomic<bool> reclaim_ready{false};
     OresNativeActorRef ref{};
     OresActorI64Heap* heap = nullptr;
@@ -592,7 +593,9 @@ class Server {
     OresNativeWakeTicket drain_watch{};
     std::atomic<std::int64_t> drain_timeout_ms{-1};
     std::atomic<bool> drain_expired{false};
-    bool drain_due = false;
+    bool drain_due = false, drain_final = false;
+    // Extra time for actors that were only waiting for their deadline to retire.
+    static constexpr std::uint64_t retire_grace_ns = 250'000'000;
     std::uint64_t retry_generation = 0;
 #if defined(ORES_NATIVE_HTTP_SOURCE_ROOT)
     static constexpr bool source_root_mode = true;
@@ -1569,6 +1572,7 @@ public:
                 ++a.abandoned_receives;
                 ++a.cleanup_turns;
                 if (waiting.deadline != ReceiveDeadline::none) {
+                    a.deadline_waiting.store(false, std::memory_order_release);
                     (void)ores_native_actor_scheduler_cancel_wake_timer(s.worker_scheduler(a), waiting.wake);
                     auto& c = s.connections[waiting.payload & 1023u];
                     c.close = true;
@@ -1804,11 +1808,13 @@ public:
         const auto remaining = elapsed < request_timeout_ns ? request_timeout_ns - elapsed : 1;
         if (!ores_native_actor_scheduler_arm_wake_timer(pool, waiting.wake, remaining))
             require(ores_native_actor_scheduler_publish_wake(pool, waiting.wake, ORES_NATIVE_WAKE_FAILED) == ORES_NATIVE_WAKE_PUBLISHED);
+        a.deadline_waiting.store(true, std::memory_order_release);
     }
     void finish_receive_deadline(Actor& a, PendingResponse& waiting, OresNativeWakeOutcome) {
         const auto payload = waiting.payload;
         auto& c = connections[payload & 1023u];
         const auto kind = waiting.deadline;
+        a.deadline_waiting.store(false, std::memory_order_release);
         require(c.busy && c.actor == a.index && c.exchange.token().generation == (payload >> 10));
         require(ores_native_actor_scheduler_complete_retained_data(worker_scheduler(a), waiting.retained));
         waiting = {};
@@ -2259,13 +2265,21 @@ public:
         for (unsigned n = 0; n < 256; ++n) {
             Fd client(::accept(listener.get(), nullptr, nullptr));
             if (client.get() < 0) {
-                if (errno == EINTR) continue;
+                if (errno == EINTR || errno == ECONNABORTED) continue;
                 if (errno == EAGAIN || errno == EWOULDBLOCK) return;
                 throw std::system_error(errno, std::generic_category(), "accept");
             }
-            nonblocking(client.get());
-            int one = 1;
-            system_check(::setsockopt(client.get(), IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0, "TCP_NODELAY");
+            // A client may reset before it is accepted. macOS then refuses to
+            // set options on its socket, which ends only that connection.
+            try {
+                nonblocking(client.get());
+                int one = 1;
+                system_check(::setsockopt(client.get(), IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) == 0, "TCP_NODELAY");
+            } catch (const std::system_error& error) {
+                if (error.code().value() != EINVAL && error.code().value() != ECONNRESET) throw;
+                ++errors;
+                continue;
+            }
             auto it = std::find_if(connections.begin(), connections.end(), [](const auto& c) { return !c.used && c.incarnation != UINT32_MAX; });
             if (it == connections.end() || (!source_root_mode && live == listener_capacity)) { ++errors; continue; }
             auto i = static_cast<std::size_t>(it - connections.begin());
@@ -2550,11 +2564,13 @@ public:
     void arm_drain_deadline() {
         const auto timeout = drain_timeout_ms.load(std::memory_order_acquire);
         if (!closing || timeout < 0 || drain_watch.slot_generation || drain_due || drain_expired.load(std::memory_order_relaxed)) return;
+        const std::uint64_t generation = drain_final ? 2 : 1;
         require(ores_native_actor_scheduler_reserve_wake(scheduler, transport, transport,
-            drain_slot, 1, 1, 1, &drain_watch));
+            drain_slot, generation, 1, generation, &drain_watch));
         require(ores_native_actor_scheduler_transfer_wake(scheduler, drain_watch));
         const auto milliseconds = static_cast<std::uint64_t>(std::min<std::int64_t>(timeout, 86400000));
-        require(ores_native_actor_scheduler_arm_wake_timer(scheduler, drain_watch, std::max<std::uint64_t>(milliseconds * 1000000, 1)));
+        require(ores_native_actor_scheduler_arm_wake_timer(scheduler, drain_watch,
+            drain_final ? retire_grace_ns : std::max<std::uint64_t>(milliseconds * 1000000, 1)));
     }
     void abort_undrained() {
         for (std::size_t i = 0; i < connections.size(); ++i) {
@@ -2565,6 +2581,17 @@ public:
             if (c.busy) (void)::shutdown(c.fd.get(), SHUT_RDWR);
             else release(i);
         }
+    }
+    // An actor whose receive has returned but that never ended itself runs no
+    // guest code. It only waits for its request deadline, so end it now.
+    bool stop_deadline_waiters() {
+        bool stopped = false;
+        for (auto& a : actors)
+            if (a.deadline_waiting.exchange(false, std::memory_order_acq_rel)) {
+                (void)ores_native_actor_scheduler_stop_sealed(worker_scheduler(a), a.ref);
+                stopped = true;
+            }
+        return stopped;
     }
     void control_turn() {
         ++control_turns;
@@ -2626,9 +2653,15 @@ public:
         }
         arm_drain_deadline();
         if (drain_due && !drain_expired.load(std::memory_order_relaxed)) {
-            abort_undrained();
+            if (!drain_final) {
+                abort_undrained();
+                drain_final = true;
+                drain_due = false;
+                if (stop_deadline_waiters() && in_flight) arm_drain_deadline();
+                else drain_due = true;
+            }
 #if defined(ORES_NATIVE_HTTP_SOURCE_ROOT)
-            if (in_flight) {
+            if (drain_due && in_flight) {
                 drain_expired.store(true, std::memory_order_release);
                 publish_root_wait(root_context, RootAwait::shutdown, ORES_NATIVE_WAKE_READY);
                 for (auto& lane : serve_lanes) publish_root_wait(lane, RootAwait::shutdown, ORES_NATIVE_WAKE_READY);

@@ -15,10 +15,21 @@ set -euo pipefail
 opts="${ATTO_GATE_OPTS:-0 2}"   # run one level per process to parallelize
 for o in $opts; do case "$o" in 0|2) ;; *) echo "bad ATTO_GATE_OPTS" >&2; exit 2 ;; esac; done
 test -n "${opts// /}"
+# Counter sources in the canonical receive(ActorMail<int>) form and in the older
+# on_message(int) form must both pass everything. One form per process.
+if [ -z "${ATTO_GATE_FORM:-}" ]; then
+  for form in receive on_message; do ATTO_GATE_FORM="$form" bash "${BASH_SOURCE[0]}"; done
+  exit 0
+fi
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 llvmc="${ATTOLANG_LLVMC:-${ORESLANG_LLVMC:?set ATTOLANG_LLVMC to the built oreslang-llvmc}}"
 clang="${CLANG:-clang}"
 fx="$root/tests/fixtures/atto-hot-deploy"
+case "$ATTO_GATE_FORM" in
+  receive) sources="$fx-receive"; result=void ;;
+  on_message) sources="$fx"; result=int ;;
+  *) echo "bad ATTO_GATE_FORM" >&2; exit 2 ;;
+esac
 rt="$root/src/main/cpp/oreslang/runtime"
 work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
 
@@ -31,13 +42,18 @@ case "$(uname -s)" in
 esac
 
 for v in counter-v1 counter-v2 counter-v3-unhealthy counter-v4-schema counter-v5-renamed counter-v7-nonconstant; do
-  "$llvmc" --target=host "$fx/$v.atto" >"$work/$v.ll"
+  "$llvmc" --target=host "$sources/$v.atto" >"$work/$v.ll"
   grep -Eq '^@atto_actor_Counter_abi_v1 = constant \[8 x i64\]' "$work/$v.ll"
   grep -Eq 'define .*@oreslang_actor_Counter_on_message\(' "$work/$v.ll"
 done
 # v1..v3 share state schema + protocol identity; v4 (extra field) must not.
 abi() { grep -E '^@atto_actor_Counter_abi_v1' "$work/$1.ll" | sed -E 's/.*\[8 x i64\] \[//; s/\].*//'; }
 test "$(abi counter-v1)" = "$(abi counter-v2)"
+# The DATA protocol id is FNV-1a-64 of a string every backend shares, so a
+# receive actor has the same identity on LLVM, Java, .NET and Cranelift, and
+# never upgrades from (or to) an on_message actor by accident.
+fnv1a64() { local h=$((0xcbf29ce484222325)) i; for ((i = 0; i < ${#1}; ++i)); do h=$(((h ^ $(printf '%d' "'${1:i:1}")) * 0x100000001b3)); done; echo "$h"; }
+test "$(abi counter-v1 | tr -d ' ' | cut -d, -f5)" = "i64$(fnv1a64 "atto.actor.protocol.v1|Counter|on_message(int)->$result")"
 test "$(abi counter-v1)" = "$(abi counter-v3-unhealthy)"
 test "$(abi counter-v1)" != "$(abi counter-v4-schema)"
 
@@ -115,4 +131,4 @@ if [ -n "${ATTO_COMMON_SOURCE:-}" ]; then
   grep -q '^ATTO_STDLIB_DEPLOY_ROUTE_GUEST_PASS ' "$work/out-stdlib"
   echo "ATTO_STDLIB_DEPLOY_ROUTE_SHARED_SOURCE sha256=$(shasum -a 256 "$shared" | cut -d' ' -f1)"
 fi
-echo "ATTO_ACTOR_HOT_DEPLOY_V1_GATE_PASS opt=${opts// /,} sanitizers=asan,ubsan stdlib_guest=$( [ -n "${ATTO_COMMON_SOURCE:-}" ] && echo executed || echo not_requested )"
+echo "ATTO_ACTOR_HOT_DEPLOY_V1_GATE_PASS form=$ATTO_GATE_FORM opt=${opts// /,} sanitizers=asan,ubsan stdlib_guest=$( [ -n "${ATTO_COMMON_SOURCE:-}" ] && echo executed || echo not_requested )"

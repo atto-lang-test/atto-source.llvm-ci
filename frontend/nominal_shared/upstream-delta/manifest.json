@@ -1,7 +1,7 @@
 {
   "repository": "atto-lang/atto-source.cranelift",
-  "commit": "032585b483b0a23d34ed2f8e2c2fb69485c245c7",
-  "tree": "ff871c0d30ce49c2c8079e3d1b5acd06f7f79b99",
+  "commit": "7dfafbd642fb942be2264bb738f0bcf82559516e",
+  "tree": "c50bce84ae05a296008195384e4a8bbdb6b313fa",
   "files": {
     "frontend/nominal_shared/src/frontend/nominal.rs": {
       "upstream": "src/frontend/nominal.rs",
@@ -33,7 +33,7 @@
     },
     "src/nominal_native.rs": {
       "upstream": "src/nominal_native.rs",
-      "blob": "fdc63974631333efc7de9fbae0e29e14c1833df1"
+      "blob": "ab863a03ace59b764fb3d175ade84b30fd7d4f5a"
     },
     "src/nominal_http_native.rs": {
       "upstream": "src/nominal_http_native.rs",
@@ -41,7 +41,7 @@
     },
     "src/nominal_http_program.rs": {
       "upstream": "src/nominal_http_program.rs",
-      "blob": "55edd23d68cd9543e38254f84ba40954bfd00123"
+      "blob": "709e2465dd1cb6ee5caf9f862c9e1ad327146425"
     },
     "src/nominal_cli_native.rs": {
       "upstream": "src/nominal_cli_native.rs",

@@ -9,10 +9,10 @@ import class NormalizeHeaders, ValidatePayload, EnrichTrace from "./middleware";
 
 @ActorMiddleware(NormalizeHeaders, ValidatePayload, EnrichTrace)
 define http actor Orders as
-    receive(HttpMessage request): void {
+    receive(ActorMail<HttpMessage> message): void {
         // Already sanitized and admitted under this actor request ticket.
-        const req = request.get_request();
-        const res = request.get_response();
+        const req = message.value.get_request();
+        const res = message.value.get_response();
     }
 end
 ```

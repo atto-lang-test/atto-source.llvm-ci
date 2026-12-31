@@ -28,6 +28,7 @@
 #include "oreslang/types/InvertedProductionSourceMir.hpp"
 #include "oreslang/types/NativeSumTypes.hpp"
 
+#include <array>
 #include <algorithm>
 #include <charconv>
 #include <limits>
@@ -185,6 +186,12 @@ std::size_t template_close(std::string_view source, std::size_t from,
     }
 }
 
+// `and`, `or` and `xor` are infix Boolean operators. Like `stop`, they may still
+// name a callable (`option.or(a, b)`), but never a variable, parameter or field.
+constexpr bool boolean_operator_word(std::string_view name) {
+    return name == "and" || name == "or" || name == "xor";
+}
+
 bool reserved(std::string_view name) {
     // Keep these reserved even while their grammar is unsupported.
     // Contextual words (borrow, critical, enum, gen, pure, requires, serial,
@@ -200,7 +207,7 @@ bool reserved(std::string_view name) {
         "nlex", "trap", "actor", "isoactor", "def", "fnc", "routine",
         "while", "for", "of", "loop", "block", "break", "continue", "yield",
         "super", "elseif", "elif", "switch", "match", "matches", "is",
-        "default", "eq", "neq", "And", "Or", "Xor", "nb", "select", "readch", "writech",
+        "default", "eq", "neq", "And", "Or", "Xor", "and", "or", "xor", "nb", "select", "readch", "writech",
         "cb", "shared", "untrusted", "type", "types", "typeof",
         "interface", "trait", "struct", "impl", "abstract", "void", "Iterator", "AsyncIterator",
         "static", "pub", "private", "return", "defer", "throw", "raise",
@@ -340,13 +347,24 @@ public:
             // Transfer aliases require the same complete-bang ASCII separator
             // as the Rust frontend. Comparisons and bare identifiers are inert.
             const bool effect_bang = first == "throw" || first == "raise" || first == "panic";
-            if ((effect_bang || first == "take" || first == "move" || first == "mut") &&
+            // Keep this list in step with frontend/src/lexer.rs.
+            static constexpr std::array<std::string_view, 21> operation_bangs{
+                "trap", "copy", "take", "move", "borrow", "share", "mut", "pin", "drop",
+                "pipe", "rpipe", "stop", "expand", "checkpoint", "fork", "migrate",
+                "hibernate", "restore", "suspend", "resume", "terminate"};
+            const bool operation_bang =
+                std::find(operation_bangs.begin(), operation_bangs.end(), first) != operation_bangs.end();
+            if ((effect_bang || operation_bang) &&
                     at_ < source_.size() && source_[at_] == '!' &&
                     source_.substr(at_, 2) != "!=" &&
                     !(source_.substr(at_, 3) == "!eq" &&
                       (at_ + 3 == source_.size() || !identifier_part_at(source_, at_ + 3)))) {
-                const auto after = at_ + 1;
-                if (after == source_.size() ||
+                // copy!! and trap!? are complete two-character suffixes.
+                const bool wide = at_ + 1 < source_.size() &&
+                    ((first == "copy" && source_[at_ + 1] == '!') ||
+                     (first == "trap" && source_[at_ + 1] == '?'));
+                const auto after = at_ + (wide ? 2 : 1);
+                if (after >= source_.size() ||
                         std::string_view(" \t\r\n\v\f").find(source_[after]) == std::string_view::npos)
                     throw LexicalDiagnostic("E_BANG_KEYWORD_WHITESPACE", start, after,
                         effect_bang ? "whitespace required after bang keyword" :
@@ -893,7 +911,8 @@ bool native_capture_free_task_tree(
             expr.kind == K::NotEqual || expr.kind == K::Less ||
             expr.kind == K::LessEqual || expr.kind == K::Greater ||
             expr.kind == K::GreaterEqual || expr.kind == K::LogicalAnd ||
-            expr.kind == K::LogicalOr || expr.kind == K::LogicalXor) &&
+            expr.kind == K::LogicalOr || expr.kind == K::LogicalXor ||
+            expr.kind == K::BitXor) &&
             expr.left && expr.right)
         return native_capture_free_task_tree(*expr.left, depth + 1) &&
             native_capture_free_task_tree(*expr.right, depth + 1);
@@ -930,7 +949,8 @@ bool native_async_i64_tree(
             expr.kind == K::NotEqual || expr.kind == K::Less ||
             expr.kind == K::LessEqual || expr.kind == K::Greater ||
             expr.kind == K::GreaterEqual || expr.kind == K::LogicalAnd ||
-            expr.kind == K::LogicalOr || expr.kind == K::LogicalXor) &&
+            expr.kind == K::LogicalOr || expr.kind == K::LogicalXor ||
+            expr.kind == K::BitXor) &&
             expr.left && expr.right)
         return native_async_i64_tree(
                 *expr.left, allowed_parameter, depth + 1) &&
@@ -1015,6 +1035,7 @@ std::unique_ptr<Expression> clone_native_expression(const Expression& source) {
     result->boolean = source.boolean;
     result->identity_comparison = source.identity_comparison;
     result->string_length_access = source.string_length_access;
+    result->infix_caret = source.infix_caret;
     result->resolved_type = source.resolved_type;
     result->cast_target = source.cast_target;
     result->resolved_class = source.resolved_class;
@@ -2977,13 +2998,13 @@ public:
                     ModuleImport imported;
                     imported.offset = offset;
                     imported.selected_function = true;
-                    imported.selected_module = identifier();
+                    imported.selected_module = callable_identifier();
                     imported.local_name = imported.selected_module;
                     selected.push_back(std::move(imported));
                 } while (accept(","));
                 if (accept("as")) {
                     if (selected.size() != 1) fail("named import aliases require exactly one selected name");
-                    selected.front().local_name = identifier();
+                    selected.front().local_name = callable_identifier();
                 }
                 require("from");
                 if (token_.kind != Kind::String) fail("native function import requires a quoted source path");
@@ -4144,7 +4165,7 @@ private:
                     fail("TYPE_ONLY_MEMBER_BUDGET: maximum 128 method signatures");
                 require("fnc");
                 TypeOnlyDecl::Method method;
-                method.name = identifier();
+                method.name = callable_identifier();
                 require("(");
                 std::unordered_set<std::string> formal_names;
                 if (!accept(")")) {
@@ -4640,7 +4661,7 @@ private:
             if (!accept("fnc")) {
                 fail("native i64 contracts only admit fnc signatures");
             }
-            method.name = identifier();
+            method.name = callable_identifier();
             if (!seen.insert(method.name).second) {
                 fail("duplicate native module contract method");
             }
@@ -4676,6 +4697,228 @@ private:
         require(braced ? "}" : "end");
         if (result.methods.empty()) fail("empty native module contract is unsupported");
         return result;
+    }
+
+    // Spelling no source identifier can have, so a bare `mail` never resolves.
+    static constexpr const char* kActorMailValue = "mail.value";
+
+    [[noreturn]] void receive_unsupported(const std::string& detail) const {
+        fail("NATIVE_ACTOR_INGRESS_UNSUPPORTED: native actor receive/private abstract slots unsupported: " + detail);
+    }
+
+    /** `state { let int count: 0 ... }`: literal int fields, reachable only
+     * through self.handle_state guards. */
+    void sealed_actor_state(ActorDecl& actor, std::unordered_set<std::string>& names) {
+        const char* unsupported =
+            "native actor state { ... } requires sealed handle_state lowering; legacy scalar actor fields are not this contract";
+        require("state");
+        if (!accept("{")) fail(unsupported);
+        while (!accept("}")) {
+            if ((token_.text != "let" && token_.text != "val") || peek_next().text != "int") fail(unsupported);
+            if (actor.fields.size() == 16) fail("native actor field limit exceeded (16)");
+            LocalBinding field;
+            field.offset = token_.offset;
+            field.field_mutable = token_.text == "let";
+            advance();
+            require("int");
+            field.name = identifier();
+            if (!names.insert(field.name).second) fail("duplicate actor field '" + field.name + "'");
+            if (!accept(":") && !accept("=")) fail(unsupported);
+            const bool negative = accept("-");
+            if (token_.kind != Kind::Integer) fail("native actor state field requires an int literal");
+            field.initializer = expression();
+            if (field.initializer->kind != Expression::Kind::Integer)
+                fail("native actor state field requires an int literal");
+            if (negative) {
+                auto value = make_expression(Expression::Kind::Negate, field.offset);
+                value->left = std::move(field.initializer);
+                field.initializer = std::move(value);
+            }
+            accept(";");
+            actor.fields.push_back(std::move(field));
+        }
+        if (actor.fields.empty() || token_.text != "receive") fail(unsupported);
+    }
+
+    /** `|s| ->` after a guard kind; returns with the guard name in scope. */
+    void open_state_guard() {
+        require("|");
+        receive_guard_ = identifier();
+        if (receive_guard_ == receive_mail_ || receive_fields_->count(receive_guard_))
+            fail("actor state guard name shadows a field or the message");
+        require("|");
+        require("->");
+    }
+
+    /** `handle_state(critical-<kind>`, with `self .` already consumed. */
+    void open_handle_state(const char* kind) {
+        require("handle_state");
+        require("(");
+        require("critical");
+        require("-");
+        if (token_.text != kind)
+            fail(std::string("actor state guard: expected critical-") + kind + " here");
+        advance();
+    }
+
+    /** After `self .`: the only member other than send is handle_state. */
+    void require_handle_state() {
+        if (token_.text == "handle_state") return;
+        if (peek_next().text == "(") receive_unsupported("a receive body may only use handle_state and send one reply");
+        fail("E_SEALED: actor state is reachable only through self.handle_state");
+    }
+
+    void receive_field_write(Function& method) {
+        ActorFieldWrite write;
+        write.offset = token_.offset;
+        write.field = identifier();
+        if (!receive_fields_->count(write.field)) fail("unknown actor field '" + write.field + "'");
+        require("=");
+        write.expression = expression();
+        method.actor_field_writes.push_back(std::move(write));
+    }
+
+    /** The canonical handler, for one int per message:
+     *    receive(ActorMail<int> mail): void {
+     *      self.handle_state(critical-write |s| -> { s.f = <expr>; });
+     *      self.send(<expr>);                                   // optional, last
+     *      return;
+     *    }
+     *  or `-> void :: ... end`. Fields are sealed however they are declared
+     *  (atto-spec decision 2026-12-22). Anything else is refused by name. */
+    void canonical_receive(ActorDecl& actor, const std::unordered_set<std::string>& names) {
+        Function method;
+        method.offset = token_.offset;
+        method.exported = true;
+        method.name = "on_message";
+        require("receive");
+        require("(");
+        if (token_.text != "ActorMail") receive_unsupported("receive takes exactly one ActorMail<int>");
+        advance();
+        require("<");
+        if (token_.text != "int") receive_unsupported("NATIVE_ACTOR_RECEIVES_TYPE_UNSUPPORTED: native DATA admits int or String");
+        advance();
+        require(">");
+        const std::string mail = identifier();
+        if (names.count(mail)) fail("actor message shadows field '" + mail + "'");
+        if (token_.text != ")") receive_unsupported("receive takes exactly one ActorMail<int>");
+        require(")");
+        require_return_type_separator();
+        require("void");
+        const bool block = accept("::");
+        if (!block) require("{");
+        const char* close = block ? "end" : "}";
+        auto end_statement = [&] { if (block) accept(";"); else require(";"); };
+
+        struct Scope { Parser& p; ~Scope() {
+            p.receive_fields_ = nullptr; p.receive_mail_.clear(); p.receive_guard_.clear();
+        } } scope{*this};
+        receive_fields_ = &names;
+        receive_mail_ = mail;
+        Parameter value;
+        value.name = kActorMailValue;
+        method.parameters.push_back(std::move(value));
+
+        while (token_.text != close && token_.text != "return") {
+            if (token_.text != "self")
+                receive_unsupported("a receive body may only use handle_state and send one reply");
+            require("self");
+            require(".");
+            if (token_.text == "send" && peek_next().text == "(") {
+                require("send");
+                require("(");
+                method.result = expression();
+                require(")");
+                end_statement();
+                // Later effects would run before the reply is recorded.
+                if (token_.text != close && token_.text != "return")
+                    receive_unsupported("self.send must be the last action of receive");
+                break;
+            }
+            require_handle_state();
+            open_handle_state("write");
+            open_state_guard();
+            require("{");
+            do {
+                if (token_.text != receive_guard_) receive_unsupported("a critical-write guard may only assign state fields");
+                require(receive_guard_.c_str());
+                require(".");
+                receive_field_write(method);
+                if (token_.text != "}") require(";");
+            } while (token_.text != "}");
+            require("}");
+            receive_guard_.clear();
+            require(")");
+            end_statement();
+        }
+        if (accept("return")) end_statement();
+        require(close);
+        if (!method.result) method.result = make_expression(Expression::Kind::Integer, method.offset);
+        actor.sealed_receive = true;
+        actor.on_message = std::move(method);
+    }
+
+    /** Names inside receive: `mail.value`, `self.f`, or `s.f` in a guard.
+     *  Returns null when the token is none of these. */
+    std::unique_ptr<Expression> receive_operand() {
+        const auto offset = token_.offset;
+        auto variable = [&](std::string name) {
+            auto e = make_expression(Expression::Kind::Variable, offset);
+            e->name = std::move(name);
+            return e;
+        };
+        auto field = [&] {
+            const std::string name = identifier();
+            if (!receive_fields_->count(name)) fail("unknown actor field '" + name + "'");
+            return variable(name);
+        };
+        if (token_.text == receive_mail_) {
+            advance();
+            if (token_.text != "." || peek_next().text != "value")
+                fail("E_ACTOR_MAIL_VALUE: use " + receive_mail_ + ".value; a message is never unwrapped silently");
+            require(".");
+            require("value");
+            return variable(kActorMailValue);
+        }
+        if (!receive_guard_.empty() && token_.text == receive_guard_) {
+            advance();
+            require(".");
+            return field();
+        }
+        if (token_.text == "self") {
+            if (!receive_guard_.empty()) fail("actor state guard may not use self");
+            advance();
+            require(".");
+            require_handle_state();
+            open_handle_state("read");
+            open_state_guard();
+            auto result = expression();
+            receive_guard_.clear();
+            require(")");
+            return result;
+        }
+        if (receive_fields_->count(std::string(token_.text)) && peek_next().text != "(")
+            fail("E_SEALED: actor field '" + std::string(token_.text) + "' is reachable only through self.handle_state");
+        return nullptr;
+    }
+
+    /** True when the receive ahead, after an optional state block, carries String mail. */
+    bool string_receive_ahead() {
+        Lexer probe = lexer_;
+        auto token = token_;
+        if (token.text == "state") {
+            for (unsigned depth = 0;;) {
+                token = probe.next();
+                if (token.kind == Kind::End) return false;
+                if (token.text == "{") ++depth;
+                else if (token.text == "}" && --depth == 0) break;
+                else if (!depth) return false;
+            }
+            token = probe.next();
+        }
+        if (token.text == "susp" || token.text == "suspends") token = probe.next();
+        return token.text == "receive" && probe.next().text == "(" && probe.next().text == "ActorMail" &&
+               probe.next().text == "<" && probe.next().text == "String";
     }
 
     ActorDecl actor_with_domain() {
@@ -4734,6 +4977,20 @@ private:
         require("as");
         const bool braced = accept("{");
         std::unordered_set<std::string> names;
+        const bool string_receive = unary_http || string_receive_ahead();
+        // An explicit method marker does not authorize runtime ingress.
+        auto explicit_receive = [&]() {
+            return token_.text == "mtd" && peek_next().text == "receive";
+        };
+        if ((token_.text == "receive" && !string_receive) || explicit_receive()) {
+            fail("NATIVE_ACTOR_INGRESS_UNSUPPORTED: native actor receive/private abstract slots unsupported: native ActorMail<T> receive and actor outputs require typed message and mailbox lowering; receive(ActorMail<int>) requires at least one scalar field");
+        }
+        if (token_.text == "state" && !string_receive) {
+            sealed_actor_state(actor, names);
+            canonical_receive(actor, names);
+            require(braced ? "}" : "end");
+            return actor;
+        }
         if (accept("state")) {
             actor.sealed_state = true;
             require("{");
@@ -4777,9 +5034,14 @@ private:
         if (token_.text == "final") {
             fail("native final actor fields require typed field initialization and ownership lowering");
         }
+        if (token_.text == "receive" && !unary_http && !string_receive_ahead()) {
+            canonical_receive(actor, names);
+            require(braced ? "}" : "end");
+            return actor;
+        }
         // Public, attached and virtual receives require a different admission
         // proof from this inline private DATA entry point.
-        if (token_.text == "external" ||
+        if (explicit_receive() || token_.text == "external" ||
                 (token_.text == "pub" && peek_next().text == "receive") ||
                 (token_.text == "private" && peek_next().text == "abstract") ||
                 token_.text == "abstract")
@@ -4798,11 +5060,10 @@ private:
             if (!accept("ActorMail"))
                 fail("NATIVE_ACTOR_INGRESS_UNSUPPORTED: native actor receive requires one inline ActorMail binding");
             require("<");
-            ScalarType payload_type = ScalarType::I64;
-            if (unary_http) { require("HttpRequest"); payload_type = ScalarType::String; }
-            else if (accept("String")) payload_type = ScalarType::String;
-            else if (!accept("int"))
-                fail("NATIVE_ACTOR_RECEIVES_TYPE_UNSUPPORTED: native DATA admits int or String");
+            const ScalarType payload_type = ScalarType::String;
+            if (unary_http) require("HttpRequest");
+            else if (!accept("String"))
+                fail("NATIVE_ACTOR_INGRESS_UNSUPPORTED: NATIVE_ACTOR_RECEIVES_TYPE_UNSUPPORTED: native DATA admits int or String; only String mail may suspend");
             if (declared_payload && *declared_payload != payload_type)
                 fail("NATIVE_ACTOR_RECEIVES_TYPE_MISMATCH: receives and ActorMail must name the same type");
             require(">");
@@ -4812,9 +5073,7 @@ private:
             require(")");
             require_return_separator();
             require(unary_http ? "HttpResponse" : "void");
-            if (actor.fields.empty() && payload_type == ScalarType::I64)
-                fail("native ActorMail<T> receive and actor outputs require typed message and mailbox lowering; the scalar receive requires at least one scalar field");
-            actor.ingress = payload_type == ScalarType::String ? ActorIngress::MailString : ActorIngress::MailI64;
+            actor.ingress = ActorIngress::MailString;
             method.name = "receive";
             Parameter payload;
             payload.name = "$actor_mail_payload";
@@ -5478,7 +5737,7 @@ private:
                         fail("native duplicate instance method introducer");
                 }
                 if (prefix_method || (name.kind == Kind::Identifier &&
-                    (!reserved(name.text) || name.text == "pattern") &&
+                    (!reserved(name.text) || name.text == "pattern" || boolean_operator_word(name.text)) &&
                     (after.text == "(" || after.text == "<"))) {
                     if (token_.text == "method") fail("obsolete method introducer; use mtd");
                     advance();
@@ -5486,7 +5745,7 @@ private:
                 }
             }
             const bool method_ahead = scalar_return_prefix_ahead() ||
-                (token_.kind == Kind::Identifier && token_.text != "constructor" && token_.text != "initialize" && (!reserved(token_.text) || token_.text == "pattern")
+                (token_.kind == Kind::Identifier && token_.text != "constructor" && token_.text != "initialize" && (!reserved(token_.text) || token_.text == "pattern" || boolean_operator_word(token_.text))
                 && [&] { Lexer look = lexer_; const auto next = look.next().text; return next == "(" || next == "<"; }());
             if (method_marker && !method_ahead)
                 fail("native method introducer must precede a callable signature");
@@ -6189,7 +6448,7 @@ private:
     Function extension_method(bool exported) {
         extension_offset_ = token_.offset;
         require("mtd");
-        extension_method_name_ = identifier();
+        extension_method_name_ = callable_identifier();
         if (extension_method_name_ == "init" || extension_method_name_ == "main")
             fail("EXTENSION_RESERVED_NAME: extension method cannot use a reserved lifecycle or entrypoint name");
         require("on");
@@ -6733,7 +6992,8 @@ private:
         } else if (!wrapped) {
             return false;
         }
-        if (next.kind != Kind::Identifier || (reserved(next.text) && next.text != "pattern"))
+        if (next.kind != Kind::Identifier || (reserved(next.text) && next.text != "pattern" &&
+                !boolean_operator_word(next.text)))
             return false;
         const auto open = rest.next();
         return open.kind == Kind::Symbol && open.text == "(";
@@ -6928,7 +7188,7 @@ private:
                 fail("native async/foreign return prefix requires separate ABI qualification");
             consume_scalar_return_prefix(value);
         }
-        const auto member_name = identifier();
+        const auto member_name = callable_identifier();
         value.name = owner.empty() ? member_name : static_member
             ? native_static_member_name(owner, member_name) : owner + "." + member_name;
         if (types::protected_core_identity(value.name))
@@ -11942,9 +12202,15 @@ private:
         return value;
     }
 
+    // Infix position only: the caller has just parsed a complete left operand.
+    bool at_operator(std::string_view symbol, std::string_view word) const {
+        return (token_.kind == Kind::Symbol && token_.text == symbol) ||
+            (token_.kind == Kind::Identifier && token_.text == word);
+    }
+
     std::unique_ptr<Expression> logical_or() {
         auto left = logical_and();
-        while (token_.text == "||") {
+        while (at_operator("||", "or")) {
             const auto offset = token_.offset;
             advance();
             auto expr = make_expression(Expression::Kind::LogicalOr, offset);
@@ -11970,12 +12236,16 @@ private:
 
     std::unique_ptr<Expression> integer_xor() {
         auto left = integer_and();
-        // Adjacent ^^ is signed-i64 XOR. Equality binds more tightly,
-        // as in the current Java grammar; named Xor remains Boolean.
-        while (token_.text == "^^") {
+        // Equality binds more tightly than either spelling. `xor` takes bools
+        // only. `^^` is chosen by its checked operand types: two bools give
+        // exclusive or, two ints give signed-i64 XOR, a mix is rejected.
+        while (at_operator("^^", "xor")) {
             const auto offset = token_.offset;
+            const bool caret = token_.kind == Kind::Symbol;
             advance();
-            auto expr = make_expression(Expression::Kind::BitXor, offset);
+            auto expr = make_expression(caret ? Expression::Kind::BitXor
+                                              : Expression::Kind::LogicalXor, offset);
+            expr->infix_caret = caret;
             expr->left = std::move(left);
             expr->right = integer_and();
             left = std::move(expr);
@@ -11999,7 +12269,7 @@ private:
 
     std::unique_ptr<Expression> logical_and() {
         auto left = integer_or();
-        while (token_.text == "&&") {
+        while (at_operator("&&", "and")) {
             const auto offset = token_.offset;
             advance();
             auto expr = make_expression(Expression::Kind::LogicalAnd, offset);
@@ -13509,6 +13779,8 @@ private:
 
     std::unique_ptr<Expression> primary_operand() {
         const auto offset = token_.offset;
+        if (receive_fields_ && token_.kind == Kind::Identifier)
+            if (auto operand = receive_operand()) return operand;
         if (token_.kind == Kind::Symbol && token_.text == "(") {
             const auto next = peek_next();
             if (next.kind == Kind::Symbol && (next.text == "->" || next.text == "||"))
@@ -14108,8 +14380,9 @@ private:
         }
         const bool extension_self = extension_header_active_ && token_.text == "self";
         if (token_.kind != Kind::Identifier || (reserved(token_.text) && token_.text != "pattern" &&
-                !sum_variant(token_.text) &&
+                !sum_variant(token_.text) && !callable_word_ahead() &&
                 !(token_.text == "self" && (!method_scope_.empty() || extension_self)))) {
+            if (token_.kind == Kind::Identifier) reject_operator_word_operand();
             fail("expected int expression");
         }
         auto expr = make_expression(Expression::Kind::Variable, offset);
@@ -14118,8 +14391,8 @@ private:
             advance();
         }
         else if (sum_variant(token_.text)) { expr->name = token_.text; advance(); }
-        else expr->name = identifier();
-        if (module_names_.count(expr->name) && accept(".")) expr->name += "." + identifier();
+        else expr->name = callable_identifier();
+        if (module_names_.count(expr->name) && accept(".")) expr->name += "." + callable_identifier();
         if (token_.text == "!") return macro_expression(expr->name, offset);
         if (generic_call_type_arguments_ahead()) {
             require("<");
@@ -14225,7 +14498,7 @@ private:
             if (native_iterator_projection_ && accept("done"))
                 field->name = "done";
             else
-                field->name = identifier();
+                field->name = callable_identifier();
             if (field->left && field->left->kind == Expression::Kind::Variable &&
                     box_receivers_.count(field->left->name)) {
                 if (field->left->native_box_read || field->name != "get")
@@ -14355,7 +14628,7 @@ private:
         }
         if (accept("class")) entry.kind = FileExport::Kind::Class;
         else if (accept("fnc")) entry.kind = FileExport::Kind::Fnc;
-        entry.name = identifier();
+        entry.name = callable_identifier();
         require(";");
         if (program.exports.size() >= 1024) fail("EXPORT_SOURCE_LIMIT: too many file exports");
         program.exports.push_back(std::move(entry));
@@ -14661,7 +14934,31 @@ private:
         return name;
     }
 
+    bool callable_word_ahead() const {
+        if (!boolean_operator_word(token_.text)) return false;
+        Lexer lookahead = lexer_;
+        const auto next = lookahead.next();
+        return next.kind == Kind::Symbol && (next.text == "(" || next.text == "<");
+    }
+
+    void reject_operator_word_operand() {
+        if (boolean_operator_word(token_.text))
+            fail("'" + std::string(token_.text) + "' is a Boolean operator and needs an operand on each side");
+    }
+
+    // A function, method or member name: the only names the operator words may take.
+    std::string callable_identifier() {
+        if (token_.kind != Kind::Identifier || !boolean_operator_word(token_.text))
+            return identifier();
+        std::string result(token_.text);
+        advance();
+        return result;
+    }
+
     std::string identifier() {
+        if (token_.kind == Kind::Identifier && boolean_operator_word(token_.text))
+            fail("'" + std::string(token_.text) + "' is a Boolean operator; it may name a "
+                 "function or method, not a variable, parameter, field or type");
         // SelectPlan and SelectCase are source-level linear ownership
         // capabilities, never ordinary scalar/class identifiers. Reject
         // their native use explicitly; generic parser errors are not a
@@ -15530,9 +15827,11 @@ private:
                 ScalarType right = validate_scalar_expression(
                     *expr.right, variables, functions, depth + 1);
                 if (expr.kind == Expression::Kind::BitXor &&
-                    (left == ScalarType::Bool || right == ScalarType::Bool))
-                    throw std::runtime_error(
-                        "boolean '^^' operator is not allowed: '^^' is integer XOR; use Xor(bool, bool)");
+                    (left == ScalarType::Bool || right == ScalarType::Bool)) {
+                    if (!expr.infix_caret) throw std::runtime_error(kIntegerOnlyXor);
+                    if (left != right) throw std::runtime_error(kMixedCaret);
+                    return expr.resolved_type = ScalarType::Bool;
+                }
                 require_type(left, ScalarType::I64, "arithmetic");
                 require_type(right, ScalarType::I64, "arithmetic");
                 return ScalarType::I64;
@@ -16101,7 +16400,6 @@ private:
             validate_expression(*method.result, fields, functions);
             if (functions.count("oreslang_actor_" + actor.name + "_init") ||
                     functions.count("oreslang_actor_" + actor.name + "_on_message") ||
-                    functions.count("oreslang_actor_" + actor.name + "_receive_i64") ||
                     functions.count("oreslang_actor_" + actor.name + "_receive_string"))
                 throw std::runtime_error("conflicting generated actor symbol");
         }
@@ -17540,6 +17838,10 @@ private:
     std::string actor_state_guard_binding_;
     std::string actor_mail_binding_;
     std::string actor_http_exchange_binding_;
+    // Inside canonical receive(ActorMail<int> mail): the names it may use.
+    const std::unordered_set<std::string>* receive_fields_ = nullptr;
+    std::string receive_mail_;
+    std::string receive_guard_;
     bool native_iterator_projection_ = false;
     bool continuation_void_root_ = false;
     bool continuation_join_required_ = false;
