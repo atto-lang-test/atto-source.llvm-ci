@@ -1,15 +1,18 @@
-// A rename with no way back. It fails for an actor whose total is 13, and
-// keeps the same number of fields, so slot counts cannot tell it from v1.
-define actor Counter as
-  state {
-    let int sum: 0
-    let int count: 0
-    let int spare: 1
-  }
+// v3 with a way back, so a failed migration can be rolled back.
+define serial actor Counter as
+  let int sum = 0;
+  let int count = 0;
+  let int spare = 1;
 
   upgrade from (int total, int count, int scratch) as |old, s| -> {
     s.sum = old.total + Integer.div_trunc(0, old.total - 13);
     drop! old.scratch;
+  }
+
+  downgrade to (int total, int count, int scratch) as |cur, s| -> {
+    s.total = cur.sum;
+    s.scratch = 9;
+    drop! cur.spare;
   }
 
   receive(ActorMail<int> mail): void {

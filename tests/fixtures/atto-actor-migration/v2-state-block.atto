@@ -1,5 +1,4 @@
-// Renames total, computes average, carries count and drops scratch. The header
-// is not in declaration order on purpose. The way back exists.
+// v2 with its state in a block. The schema, and so the upgrade, is the same.
 define actor Counter as
   state {
     let int average: 0

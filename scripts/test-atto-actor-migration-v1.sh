@@ -32,16 +32,16 @@ for source in "$fx"/refused/*.atto; do
   grep -Fq "$want" "$work/err" || { cat "$work/err" >&2; fail "$source: expected '$want'"; }
   refused=$((refused + 1))
 done
-test "$refused" -ge 17
+test "$refused" -eq 18
 echo "ATTO_MIGRATION_REFUSED_PASS files=$refused"
 
 versions=(v1 v2 v3-one-way v4-may-fail v5-on-start)
-"$llvmc" --target=host "$fx/counter-serial-v2.atto" >"$work/serial-v2.ll"
+"$llvmc" --target=host "$fx/v2-state-block.atto" >"$work/v2-state-block.ll"
 for v in "${versions[@]}"; do
-  "$llvmc" --target=host "--actor-state-manifest=$work/$v.manifest" "$fx/counter-$v.atto" >"$work/$v.ll"
+  "$llvmc" --target=host "--actor-state-manifest=$work/$v.manifest" "$fx/$v.atto" >"$work/$v.ll"
 done
-check() { "$llvmc" --target=host "--upgrade-from=$work/$1.manifest" "$fx/counter-$2.atto" 2>"$work/err"; }
-for pair in "v1 v2" "v1 v3-one-way" "v1 v4-may-fail" "v1 v5-on-start" "v2 v5-on-start" "v1 serial-v2"; do
+check() { "$llvmc" --target=host "--upgrade-from=$work/$1.manifest" "$fx/$2.atto" 2>"$work/err"; }
+for pair in "v1 v2" "v1 v3-one-way" "v1 v4-may-fail" "v1 v5-on-start" "v2 v5-on-start" "v1 v2-state-block"; do
   read -r from to <<<"$pair"
   check "$from" "$to" | cmp - "$work/$to.ll" || fail "$from -> $to should be accepted"
 done
