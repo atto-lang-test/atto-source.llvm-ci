@@ -14,7 +14,7 @@ import tempfile
 
 
 def actor(name):
-    return (f"define actor {name} as {{\n"
+    return (f"define serial actor {name} as {{\n"
             "let total: int = 0;\n"
             "pub fnc on_message(int n): int { total = total + n; return total; }\n"
             "}\n")
