@@ -289,6 +289,7 @@ struct LocalBinding {
     bool field_mutable = false; // actor-owned fields only
     mutable ScalarType scalar_type = ScalarType::I64;
     bool inferred_scalar = false; // resolved by scalar type pass, never assume i64
+    bool inferred_match = false; // match subject or payload; typed by the Option/Result pass
     std::string pending_type_alias; // transparent compile-time alias identity
     std::size_t offset = 0;
     std::string sum_type;
@@ -953,6 +954,15 @@ Program parse_verified_strict_i64(std::string_view source, int language_version 
 // Standalone host protocol artifact admission. Scalar main is optional.
 Program parse_verified_protocol_actor_library(std::string_view source, int language_version = 0);
 
+// A file may open with `define module X as ... end` and go on with other
+// declarations. The parser then returns the module alone and reports its source
+// range in `leading`; the loader parses the rest with X in `bound`.
+struct InlineModules {
+    struct Range { std::size_t begin = 0, end = 0; };
+    std::vector<std::string> bound;
+    std::optional<Range> leading;
+};
+
 // Internal module-linking stages: syntax trees are NOT admitted for codegen.
 // resolve_and_validate_program must run after all module names are resolved.
 Program parse_unresolved_program(std::string_view source, bool experimental_owned_int = false,
@@ -960,7 +970,8 @@ Program parse_unresolved_program(std::string_view source, bool experimental_owne
                                  bool experimental_pointer_int_aot = false,
                                  int language_version = 0,
                                  bool relative_import_unit = false,
-                                 bool legacy_source = false);
+                                 bool legacy_source = false,
+                                 InlineModules* inline_modules = nullptr);
 // HOST-ONLY preparatory AST: caller must supply already authenticated frozen
 // source bytes, and only the verified package graph may consume the result.
 // Unlike parse_program(), this must never authorize IR or guest execution.

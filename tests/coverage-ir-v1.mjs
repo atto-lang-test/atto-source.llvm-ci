@@ -114,6 +114,34 @@ pub fnc main(): int {
     "main/0/site/9 region 10:3 1",
   ], 10);
 
+  // `while` tests before every iteration; `continue` still runs a for update.
+  run(`pub fnc main(): int {
+  let int n = 0;
+  while n < 3 do
+    set n <- n + 1;
+  done
+  for (let int i = 0; i < 4; set i <- i + 1) {
+    if i == 1 { continue; }
+    set n <- n + i;
+  }
+  return n;
+}
+`, [
+    "main/0 function 1:9 1",
+    "main/0/coverage/9 branch 7:5 3",
+    "main/0/g2 branch 7:10 1",
+    "main/0/site/0 region 2:3 1",
+    "main/0/site/1 region 3:3 1",
+    "main/0/site/2 region 4:5 3",
+    "main/0/site/3 region 6:3 1",
+    "main/0/site/4 region 6:8 1",
+    "main/0/site/5 region 7:5 4",
+    "main/0/site/6 region 7:17 1",
+    "main/0/site/7 region 8:5 3",
+    "main/0/site/8 region 6:30 4",
+    "main/0/site/9 region 10:3 1",
+  ], 8);
+
   // Refusals are explicit and publish nothing.
   for (const [name, source] of Object.entries({
     class: "define class C as\n  pub final int x: 20;\nend\npub fnc main(): int {\n  let C c = new C();\n  return c.x;\n}\n",

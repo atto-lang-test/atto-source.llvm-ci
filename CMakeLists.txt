@@ -4555,13 +4555,13 @@ if(BUILD_TESTING)
     # heap-owned continuations exist. The harness rejects any partial LLVM IR.
     oreslang_contract_test(native_rt_while_loop_failclosed
         native-rt-while-reject.ores
-        --diagnostic "native realtime source loop requires verified LLVM continuation lowering")
+        --diagnostic "native rt cooperate requires verified heap-owned continuation lowering")
     oreslang_contract_test(native_rt_for_loop_failclosed
         native-rt-for-reject.ores
         --diagnostic "native realtime source loop requires verified LLVM continuation lowering")
     oreslang_contract_test(native_rt_unbounded_loop_failclosed
         native-rt-loop-reject.ores
-        --diagnostic "native realtime source loop requires verified LLVM continuation lowering")
+        --diagnostic "native rt cooperate requires verified heap-owned continuation lowering")
     oreslang_contract_test(native_rt_cooperate_failclosed
         native-rt-cooperate-reject.ores
         --diagnostic "native rt cooperate requires verified heap-owned continuation lowering")
@@ -4570,13 +4570,13 @@ if(BUILD_TESTING)
         --diagnostic "native rt cooperate requires verified heap-owned continuation lowering")
     oreslang_contract_test(native_rt_nested_while_failclosed
         native-rt-nested-while-reject.ores
-        --diagnostic "native realtime source loop requires verified LLVM continuation lowering")
+        --diagnostic "native rt cooperate requires verified heap-owned continuation lowering")
     oreslang_contract_test(native_rt_nested_for_failclosed
         native-rt-nested-for-reject.ores
         --diagnostic "native realtime source loop requires verified LLVM continuation lowering")
     oreslang_contract_test(native_rt_nested_loop_failclosed
         native-rt-nested-loop-reject.ores
-        --diagnostic "native realtime source loop requires verified LLVM continuation lowering")
+        --diagnostic "native rt cooperate requires verified heap-owned continuation lowering")
     oreslang_contract_test(native_rt_nested_cooperate_failclosed
         native-rt-nested-cooperate-reject.ores
         --diagnostic "native rt cooperate requires verified heap-owned continuation lowering")

@@ -230,9 +230,8 @@ private:
                 return;
             }
             case Kind::Loop:
-                if (word(stmt.offset) != "loop") unsupported("a rewritten loop");
                 statement_site(stmt.coverage_site, stmt.offset);
-                for (auto& inner : stmt.then_statements) statement(inner);
+                for (auto& inner : loop_body(stmt)) statement(inner);
                 return;
             case Kind::ForEach:
                 statement_site(stmt.coverage_site, stmt.offset);
@@ -263,6 +262,21 @@ private:
     static void local_name(const LocalBinding& local) {
         if (local.name.find('$') != std::string::npos && local.name.rfind("$effect", 0) != 0)
             unsupported("a compiler-made local");
+    }
+
+    // `while c body` arrives as `loop { if c body else break; }`. The hidden
+    // branch has no sites, but its condition takes a guard number.
+    std::vector<Statement>& loop_body(Statement& loop) {
+        const auto& head = word(loop.offset);
+        if (head == "loop") return loop.then_statements;
+        auto& body = loop.then_statements;
+        if (head != "while" || body.size() != 1 || body[0].offset != loop.offset ||
+                body[0].kind != Statement::Kind::Conditional ||
+                body[0].else_statements.size() != 1 ||
+                body[0].else_statements[0].kind != Statement::Kind::Break)
+            unsupported("a rewritten loop");
+        ++guards_;
+        return body[0].then_statements;
     }
 
     void claim_binding(std::size_t loop) {
