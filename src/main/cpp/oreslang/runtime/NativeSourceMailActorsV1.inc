@@ -95,6 +95,13 @@ struct MailCode {
     MailLease image;
     const OresSourceMailActorDescriptorV1 *descriptor = nullptr;
 };
+// Which code the actors of one type run while an operator rolls it out.
+struct MailRollout {
+    std::shared_ptr<MailImage> stable, candidate;
+    MailLease keep_stable, keep_candidate;
+    uint64_t salt = 0, generation = 0;
+    uint32_t share = 0; // of 10000
+};
 struct MailSlot {
     int64_t value = 0;
     char *text = nullptr;

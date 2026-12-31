@@ -53,6 +53,8 @@ no path or port to connect to, and guest code cannot reach the socket.
 | `publish ACTOR IMAGE GENERATION` | `ok generation=N` |
 | `rollback ACTOR GENERATION` | `ok generation=N` |
 | `unload IMAGE` | `ok` |
+| `rollout STABLE CANDIDATE SHARE SALT GENERATION TYPE` | `ok generation=N` |
+| `rollouts` | `rollout stable=N candidate=N share=N salt=N generation=N TYPE` for each, then `ok` |
 
 `GENERATION` is the value the operator last saw. If the actor has changed since,
 the request is refused with `STALE_GENERATION`. `ok` means that the change is
@@ -67,14 +69,34 @@ uses it, and `unload` answers `BUSY` until then. After a rollback, `rollback`
 is refused until something is published again, so it cannot bring back the
 version that was just rejected.
 
+## Rolling out a type
+
+`publish` moves one actor. `rollout` decides the code of every actor of one
+type, both the live ones and those created later. `SHARE` of 10000 actors get
+the candidate image and the others the stable one. The choice uses the shared
+`deploy_route` bucket of `SALT` and the actor's address, so an actor keeps its
+place while the share grows.
+
+```text
+rollout 1 2 500 7 0 Counter        5% of the counters on image 2
+rollout 1 2 5000 7 1 Counter       half; nobody moves back
+rollout 1 2 0 7 2 Counter          abort
+rollout 2 2 0 7 3 Counter          promote: image 2 is the stable code
+```
+
+The program itself is image 1. `GENERATION` counts the rollouts of that type
+and starts at 0. Either every live actor of the type can take the images, or
+nothing changes. A rollout keeps its images loaded until the next one names
+others.
+
 Requests are handled by the thread that waits for the program to end. An
 upgrade adds no thread and does not block a carrier.
 
 ## Not in this version
 
-- New actors of the same type still start on the code of whoever spawns them.
-- One request moves one actor. Canary cohorts by key, receipts and the canary
-  controller exist only for the older actor profile so far.
+- Without a rollout, a new actor starts on the code of whoever spawns it.
+- Buckets use the actor's address, not a business key such as a tenant.
+- Receipts and the canary controller exist only for the older actor profile.
 - State migration.
 
 ## Tests

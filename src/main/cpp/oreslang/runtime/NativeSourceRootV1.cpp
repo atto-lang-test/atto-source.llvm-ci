@@ -416,6 +416,7 @@ struct Request {
 };
 struct MailActor;
 struct MailImage;
+struct MailRollout;
 struct LocalActor;
 struct MailMessage {
     uint64_t sequence = 0, ordinal = 0;
@@ -568,6 +569,7 @@ struct OresSourceRootContextV1 {
     const MailImage *mail_program = nullptr;
     std::map<std::string, size_t> mail_types;
     uint64_t mail_image_ids = 1;
+    std::map<size_t, std::shared_ptr<MailRollout>> mail_rollouts; // by actor type; guarded by mailbox_mutex
     std::map<int64_t, LocalActor> actors;
     size_t mail_unspawned = 0; // reserved slots without a start
     std::vector<LocalActor *> mail_slots;
@@ -5151,6 +5153,9 @@ static int32_t mail_reserve(OresSourceRootContextV1 &context, int64_t caller, ui
     if (!entry.ref.scheduler_domain)
         return ORES_SOURCE_OP_DENIED;
     const auto id = entry.id;
+#if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
+    mail_start_code_locked(context, id, *entry.mail);
+#endif
     out = &context.actors.emplace(id, std::move(entry)).first->second;
     context.mail_slots[out->ref.actor_slot] = out;
     ++context.mail_unspawned;

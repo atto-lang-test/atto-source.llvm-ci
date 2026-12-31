@@ -44,7 +44,15 @@ extern const AttoSourceMailContractV1 atto_source_mail_contract_table_v1[];
  *   publish ACTOR IMAGE GENERATION      ok generation=N
  *   rollback ACTOR GENERATION           ok generation=N
  *   unload IMAGE                        ok
- * GENERATION is the actor's generation as the operator last saw it; anything
+ *   rollout STABLE CANDIDATE SHARE SALT GENERATION TYPE
+ *                                       ok generation=N
+ *   rollouts                            one "rollout ..." line each, then ok
+ * A rollout decides the code of every actor of one type, those that exist and
+ * those that are created later: CANDIDATE for SHARE of 10000 actors, chosen by
+ * the shared deploy_route bucket of the actor's address, and STABLE for the
+ * others. Its GENERATION is 0 before the first. It holds both images until the
+ * next rollout of that type names others.
+ * GENERATION is otherwise the actor's generation as the operator last saw it; anything
  * else is refused, so two operators cannot overwrite each other. A refusal is
  * "error CODE NAME" and changes nothing. The codes are those of
  * AttoDeployStatusV1. "ok" means that the change is recorded; "actors" shows
