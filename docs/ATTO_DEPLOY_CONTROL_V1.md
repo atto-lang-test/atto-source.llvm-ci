@@ -35,6 +35,31 @@ atto-deploy promote  --cohort pricing     # or: rollback, then abort
 `$DIGEST` comes from the build record. Computing it from the file being
 deployed would check nothing.
 
+## Automatic canary
+
+The process can run the whole rollout by itself:
+
+```sh
+atto-deploy stage  --cohort pricing --image pricing-v2.so --sha256 "$DIGEST"
+atto-deploy canary --cohort pricing --steps 1,10,50,100 --samples 500 --step-timeout 120
+```
+
+At each step the new version must handle 500 good messages within 120 seconds.
+After the last step it is promoted, and recorded if there is a store. It is
+rolled back and dropped when it fails more often than `--failures` allows
+(default 0) or a step runs out of time. A message that fails counts as a failure,
+and so does an actor that the host calls unhealthy
+(`atto_deploy_control_set_health_v1`).
+
+- The canary runs inside `poll`. It goes on if the controller goes away.
+- Other changes return `BUSY` while it runs. `atto-deploy rollback` stops it.
+- A step that assigns no actor to the new version passes at once. With 48 actors,
+  1 percent may be none.
+- A version with another state layout takes the single step 100. It cannot be
+  rolled back: after a failure the canary is `halted`, and the actors stay on the
+  new version until an operator acts.
+- If the process dies during a canary, the next one runs the old version.
+
 ## Surviving a restart
 
 Without a store, a restarted process runs the code it was built with. With one,
@@ -70,9 +95,8 @@ atto_deploy_control_started_v1(control);   /* once the service is healthy */
 - **One process per store.** A second process gets `BUSY`. The directory must be
   private to the user, like the socket's.
 
-If the host promotes through the cohort API directly, for example with the
-automatic canary controller, the store does not see it and keeps the earlier
-record.
+If the host promotes through the cohort API directly, the store does not see it
+and keeps the earlier record.
 
 ## Who may connect
 
@@ -94,6 +118,8 @@ tab-separated fields, starting with `atto-deploy-control/1`:
 | Stage | `stage`, cohort, namespace, sequence, epoch, SHA-256 (lower-case hex), absolute path |
 | Traffic | `traffic`, cohort, namespace, sequence, epoch, basis points (0 to 10000) |
 | Promote or abort | `promote` or `abort`, cohort, namespace, sequence, epoch |
+| Start a canary | `canary-start`, cohort, namespace, sequence, epoch, basis points of each step (`100,1000,10000`), then `samples,milliseconds,failures`: the first two per step, the last in total |
+| Stop a canary | `canary-cancel`, cohort, namespace, sequence |
 | Look up a receipt | `receipt`, cohort, namespace, sequence |
 
 The reply starts with `atto-deploy-control/1`, the numeric status and its name
@@ -103,7 +129,8 @@ The reply starts with `atto-deploy-control/1`, the numeric status and its name
 `inspect` shows the version that runs now as `stable`, and the one the next
 process would run as `after_restart`. Both are a digest or `host`, the built-in
 version. `unconfirmed_starts` appears when starts have been counted. The reply to
-`promote` has the same lines.
+`promote` has the same lines. After a canary has started, `canary`,
+`canary_step`, `canary_samples` (in this step) and `canary_failures` follow.
 
 For a change, `ran 1` means the operation ran, now or earlier (`replayed 1`), and
 `result` is its outcome. `ran 0` means nothing ran for this request.
@@ -125,8 +152,8 @@ Receipts live in memory: after a restart, old IDs return `OUTCOME_UNKNOWN`. The
   machine with one command; the processes do not know about each other.
 - LLVM only, for cohorts of source actors (`AttoActorCohortV1`). The
   general-actor runtime is not connected.
-- The automatic canary controller is not reachable through the endpoint. While
-  the host runs one, manual changes return `BUSY`.
+- An automatic canary covers one process. If the host runs its own through the
+  cohort API, `inspect` does not show it and changes return `BUSY`.
 - Receipts and actor state do not survive a restart.
 - The store has been tested against killed processes, not power loss.
 - A client that stalls holds the endpoint for up to 2 seconds in each direction.
@@ -140,4 +167,5 @@ lost or repeated, and that actor state was kept. A second program sends malforme
 and hostile requests. A third part kills processes with `SIGKILL` and restarts
 them on the same store, with crashing versions, damaged files, a store that
 cannot be written and a new base build. A fourth changes three processes with one
-command while one of them loses replies, hangs or dies. All run at -O0 and -O2 with ASan and UBSan.
+command while one of them loses replies, hangs or dies. A fifth lets canaries
+promote and roll back by themselves. All run at -O0 and -O2 with ASan and UBSan.

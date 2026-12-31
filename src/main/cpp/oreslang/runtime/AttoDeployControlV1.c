@@ -27,6 +27,7 @@
 #define NAME_MAX_BYTES 63
 #define TYPE_MAX_BYTES 127
 #define MAX_FIELDS 8
+#define CANARY_TICK_MS 50
 
 typedef struct { int known; int from_host; uint8_t sha[32]; } ImageName;
 
@@ -49,6 +50,14 @@ typedef struct {
     uint64_t starts;
     int unsaved;   /* `stable` was promoted here and is not recorded yet */
     StageRecord stages[ATTO_DEPLOY_RECEIPT_CAPACITY];
+    /* The automatic canary started here, and its latest report. */
+    int canary_runs;
+    uint32_t canary_steps;
+    AttoCanaryReportV1 canary;
+    AttoDeployHealthV1 healthy;
+    void* health_context;
+    /* A resent start must carry its first start time to match its receipt. */
+    struct { uint64_t sequence, now; } canary_starts[ATTO_DEPLOY_RECEIPT_CAPACITY];
 } Cohort;
 
 /* `restored` names the cohort a recorded image was loaded for. Its first actors
@@ -263,6 +272,42 @@ AttoDeployStatusV1 atto_deploy_control_add_cohort_v1(
     return ATTO_DEPLOY_OK;
 }
 
+/* --- automatic canary ---------------------------------------------------- */
+
+AttoDeployStatusV1 atto_deploy_control_set_health_v1(
+        AttoDeployControlV1* c, const char* name, AttoDeployHealthV1 healthy, void* context) {
+    Cohort* e = c && name ? find(c, name) : NULL;
+    if (!e) return ATTO_DEPLOY_INVALID_ARGUMENT;
+    if (e->canary_runs) return ATTO_DEPLOY_BUSY;
+    e->healthy = healthy;
+    e->health_context = context;
+    return ATTO_DEPLOY_OK;
+}
+
+static void save_promoted(AttoDeployControlV1* c);
+
+/* One controller step for each canary started here. Returns how many still run. */
+static int run_canaries(AttoDeployControlV1* c) {
+    int running = 0;
+    for (size_t i = 0; i < c->count; ++i) {
+        Cohort* e = &c->cohorts[i];
+        if (!e->canary_runs) continue;
+        const int current = atto_actor_cohort_epoch_v1(e->cohort) == e->epoch;
+        (void)atto_actor_cohort_canary_tick_v1(e->cohort, (uint64_t)now_ms(), &e->canary);
+        if (current) {
+            e->epoch = e->canary.routing_epoch;
+            e->bps = e->canary.candidate_bps;
+        }
+        if (e->canary.phase == ATTO_CANARY_RUNNING || e->canary.phase == ATTO_CANARY_ROLLING_BACK) { running++; continue; }
+        e->canary_runs = 0;
+        if (current && e->canary.phase == ATTO_CANARY_PROMOTED) { e->stable = e->candidate; e->unsaved = 1; }
+        if (current && e->canary.phase != ATTO_CANARY_HALTED) e->candidate = (ImageName){0};
+        save_promoted(c);
+        sweep(c);
+    }
+    return running;
+}
+
 /* --- store --------------------------------------------------------------- */
 
 AttoDeployStatusV1 atto_deploy_control_use_store_v1(AttoDeployControlV1* c, const char* directory, const char* base) {
@@ -398,6 +443,11 @@ static void inspect(AttoDeployControlV1* c, Reply* r) {
         put_image(r, "stable", &e->stable, epoch == e->epoch);
         put_image(r, "candidate", &e->candidate, epoch == e->epoch);
         put_after_restart(e, r);
+        if (e->canary.phase != ATTO_CANARY_IDLE) {
+            static const char* const phases[] = {"idle", "running", "rolling-back", "promoted", "rolled-back", "halted"};
+            put(r, "canary\t%s\ncanary_step\t%" PRIu32 "/%" PRIu32 "\ncanary_samples\t%" PRIu64 "\ncanary_failures\t%" PRIu64 "\n",
+                phases[e->canary.phase], e->canary.step + 1, e->canary_steps, e->canary.samples, e->canary.failures);
+        }
     }
 }
 
@@ -422,8 +472,8 @@ static void remember(Cohort* e, const AttoDeployOperationReceiptV1* got, uint64_
     e->bps = got->routing.candidate_bps;
     if (got->status != ATTO_DEPLOY_OK) return;
     if (got->kind == ATTO_DEPLOY_OP_STAGE) {
-        e->candidate = (ImageName){.known = 1};
-        memcpy(e->candidate.sha, sha, 32);
+        e->candidate = named(sha);
+        e->canary = (AttoCanaryReportV1){.phase = ATTO_CANARY_IDLE};
     } else if (got->kind == ATTO_DEPLOY_OP_PROMOTE) {
         e->stable = e->candidate;
         e->unsaved = 1;
@@ -481,6 +531,53 @@ static AttoDeployStatusV1 stage(AttoDeployControlV1* c, Cohort* e, AttoDeployOpe
     return st;
 }
 
+/* "100,1000,10000" and "<samples per step>,<milliseconds per step>,<failures allowed>" */
+static int parse_policy(char* steps, char* limits, AttoCanaryPolicyV1* p) {
+    uint64_t v[ATTO_CANARY_MAX_STEPS] = {0};
+    size_t n = 0;
+    for (char *at = steps, *next; at; at = next, ++n) {
+        next = strchr(at, ',');
+        if (next) *next++ = '\0';
+        if (n == ATTO_CANARY_MAX_STEPS || !parse_u64(at, &v[n]) || v[n] > ATTO_DEPLOY_BPS_TOTAL) return 0;
+        p->steps_bps[n] = (uint32_t)v[n];
+    }
+    p->step_count = (uint32_t)n;
+    n = 0;
+    for (char *at = limits, *next; at; at = next, ++n) {
+        next = strchr(at, ',');
+        if (next) *next++ = '\0';
+        if (n == 3 || !parse_u64(at, &v[n]) || v[n] > INT64_MAX) return 0;
+    }
+    p->min_samples = v[0];
+    p->max_ticks = v[1];
+    p->max_failures = v[2];
+    return n == 3;
+}
+
+static AttoDeployStatusV1 canary(Cohort* e, AttoDeployOperationIdV1 id, AttoDeployRequestV1* q,
+                                 AttoDeployOperationReceiptV1* got) {
+    const size_t slot = id.sequence % ATTO_DEPLOY_RECEIPT_CAPACITY;
+    if (q->kind == ATTO_DEPLOY_OP_CANARY_START) {
+        q->policy.healthy = e->healthy;
+        q->policy.context = e->health_context;
+        q->now = e->canary_starts[slot].sequence == id.sequence ? e->canary_starts[slot].now : (uint64_t)now_ms();
+    }
+    const uint64_t before = atto_actor_cohort_epoch_v1(e->cohort);
+    const AttoDeployStatusV1 st = atto_actor_cohort_operation_submit_v1(e->cohort, id, q, got);
+    if (!got->operation.sequence || got->replayed) return st;
+    if (q->kind == ATTO_DEPLOY_OP_CANARY_START) {
+        e->canary_starts[slot].sequence = id.sequence;
+        e->canary_starts[slot].now = q->now;
+        if (st == ATTO_DEPLOY_OK) {
+            e->canary_runs = 1;
+            e->canary_steps = q->policy.step_count;
+            e->canary = (AttoCanaryReportV1){.phase = ATTO_CANARY_RUNNING};
+        }
+    }
+    remember(e, got, before, NULL);
+    return st;
+}
+
 /* Returns 1 if the request was a mutation. */
 static int answer(AttoDeployControlV1* c, char* line, Reply* r) {
     char* f[MAX_FIELDS];
@@ -510,12 +607,24 @@ static int answer(AttoDeployControlV1* c, char* line, Reply* r) {
             put_receipt(r, st, &got);
             return 0;
         }
+        if (has_id && n == 5 && strcmp(verb, "canary-cancel") == 0) {
+            AttoDeployRequestV1 q = {.kind = ATTO_DEPLOY_OP_CANARY_CANCEL};
+            const AttoDeployStatusV1 st = canary(e, id, &q, &got);
+            put_receipt(r, st, &got);
+            return 1;
+        }
         uint64_t epoch = 0, bps = 0;
         uint8_t sha[32];
         if (has_id && n >= 6 && parse_u64(f[5], &epoch)) {
             AttoDeployRequestV1 q = {.expected_epoch = epoch};
             if (n == 8 && strcmp(verb, "stage") == 0 && atto_deploy_unhex_v1(f[6], sha) && f[7][0] == '/') {
                 const AttoDeployStatusV1 st = stage(c, e, id, epoch, sha, f[7], &got);
+                put_receipt(r, st, &got);
+                return 1;
+            }
+            if (n == 8 && strcmp(verb, "canary-start") == 0 && parse_policy(f[6], f[7], &q.policy)) {
+                q.kind = ATTO_DEPLOY_OP_CANARY_START;
+                const AttoDeployStatusV1 st = canary(e, id, &q, &got);
                 put_receipt(r, st, &got);
                 return 1;
             }
@@ -608,7 +717,13 @@ static void serve(AttoDeployControlV1* c, int fd) {
 
 int atto_deploy_control_poll_v1(AttoDeployControlV1* c, int timeout_ms) {
     if (!c || timeout_ms < 0) return -1;
-    int result = wait_fd(c->fd, POLLIN, now_ms() + timeout_ms);
+    const int64_t deadline = now_ms() + timeout_ms;
+    int result, running;
+    do {
+        running = run_canaries(c);
+        const int64_t slice = now_ms() + CANARY_TICK_MS;
+        result = wait_fd(c->fd, POLLIN, running && slice < deadline ? slice : deadline);
+    } while (result == 0 && now_ms() < deadline);
     if (result == 1) {
         const int fd = accept(c->fd, NULL, NULL);
         if (fd >= 0) {
@@ -619,6 +734,7 @@ int atto_deploy_control_poll_v1(AttoDeployControlV1* c, int timeout_ms) {
             const int quiet = 1;
 #endif
             if (quiet && set_flags(fd)) serve(c, fd);
+            (void)run_canaries(c);   /* a cancel takes effect before its image is unloaded */
             close(fd);
         } else {
             /* The client left before accept, or a passing shortage. */
