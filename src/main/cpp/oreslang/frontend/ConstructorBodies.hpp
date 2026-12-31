@@ -60,11 +60,11 @@ private:
             return field.int_array || (nested != classes_.end() && owns_arrays(*nested->second));
         });
     }
-    // See NativeClassLayout::in_place.
-    bool in_place(const ClassDecl& cls) const {
+    // See NativeClassLayouts::requires_owned_result.
+    bool owned_result(const ClassDecl& cls) const {
         return std::any_of(cls.fields.begin(), cls.fields.end(), [&](const ClassField& field) {
             const auto nested = classes_.find(field.class_name);
-            return field.int_array || (nested != classes_.end() ? in_place(*nested->second) : !field.final_field);
+            return field.int_array || (nested != classes_.end() ? owned_result(*nested->second) : !field.final_field);
         });
     }
     // `return new C(...)` can move array arguments out, but not arrays that the
@@ -250,11 +250,10 @@ private:
     void scoped(LocalBinding& binding) {
         const auto found = classes_.find(binding.class_name);
         if (found == classes_.end() || !binding.record_view || !binding.initializer ||
-                !in_place(*found->second)) return;
+                !owned_result(*found->second)) return;
         if (binding.initializer->kind == Expression::Kind::RecordConstruct &&
                 binding.initializer->name == binding.class_name)
             call_factory(*binding.initializer, *found->second);
-        binding.explicit_factory_take = true;
     }
     void local(LocalBinding& binding) {
         expression(binding.initializer.get());

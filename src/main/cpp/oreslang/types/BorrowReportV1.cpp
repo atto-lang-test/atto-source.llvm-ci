@@ -89,6 +89,27 @@ bool is_scalar_operator(K kind) {
     }
 }
 
+/** Why a callable is outside the profile, or null when it may be lowered. */
+const char* outside_profile(const Function& fn) {
+    if (!fn.generic_parameters.empty()) return "generic callable";
+    if (fn.scalar_while || fn.bounded_actor_churn) return "compiler-staged loop frame";
+    if (!fn.actor_spawns.empty() || !fn.actor_sends.empty() || !fn.actor_stops.empty() ||
+            !fn.actor_actions.empty() || !fn.actor_field_writes.empty() ||
+            !fn.ready_await_actor.empty() || !fn.done_await_actor.empty() ||
+            !fn.ready_future_name.empty() || !fn.ready_future_actor.empty())
+        return "actor lifecycle or send";
+    if (fn.async_source_i64 || !fn.source_tasks.empty() || !fn.actor_task_await_name.empty() ||
+            !fn.future_pipelines.empty())
+        return "async, task or future callable";
+    if (fn.caught_throw_value || !fn.caught_throw_defers.empty() || !fn.catch_binding.empty())
+        return "caught throw";
+    // native_internal only hides a symbol from the object's exports (every
+    // method carries it); the body is ordinary checked source.
+    if (fn.foreign_import || !fn.c_export_u32_symbol.empty()) return "foreign or C-export callable";
+    if (fn.has_declared_effects) return "callable with declared effects";
+    return nullptr;
+}
+
 /** Structured lowering of one admitted function to canonical MIR. */
 class Lowering {
 public:
@@ -96,25 +117,15 @@ public:
 
     std::string lower(const Function& fn, std::string_view git_sha,
                       std::string_view source_sha, std::uint64_t function_id) {
-        if (!fn.generic_parameters.empty() || fn.scalar_while || fn.bounded_actor_churn ||
-                !fn.actor_spawns.empty() || !fn.source_tasks.empty() ||
-                !fn.actor_task_await_name.empty() || !fn.future_pipelines.empty() ||
-                fn.async_source_i64 || !fn.ready_await_actor.empty() ||
-                !fn.done_await_actor.empty() || !fn.ready_future_name.empty() ||
-                !fn.actor_sends.empty() || !fn.actor_stops.empty() ||
-                !fn.actor_actions.empty() || !fn.actor_field_writes.empty() ||
-                fn.caught_throw_value || !fn.caught_throw_defers.empty() ||
-                fn.foreign_import || fn.native_internal || !fn.c_export_u32_symbol.empty() ||
-                fn.has_declared_effects || !fn.return_sum.empty() || !fn.method_owner.empty())
-            throw Unsupported("generic, actor, async, throwing, foreign or effectful callable outside " +
-                              std::string(kProfile));
+        if (const char* reason = outside_profile(fn))
+            throw Unsupported(std::string(reason) + " outside " + std::string(kProfile));
         if (!fn.return_class.empty())
             throw Unsupported("owned or borrowed class result");
         new_block();
         for (const auto& p : fn.parameters) {
-            if (!p.generic_type.empty() || !p.sum_type.empty() || !p.structural_contract.empty() ||
+            if (!p.generic_type.empty() || !p.structural_contract.empty() ||
                     !p.structural_fields.empty() || !p.pending_type_alias.empty())
-                throw Unsupported("generic, sum, alias or structural parameter");
+                throw Unsupported("generic, alias or structural parameter");
             if (p.mode != Parameter::Mode::Value) {
                 borrowed_parameter(p.name, p.mode == Parameter::Mode::BorrowMut, p.class_name.empty());
                 continue;
@@ -174,6 +185,18 @@ private:
     std::map<std::uint64_t, bool> copy_;
     std::map<std::string, std::string> class_of_;
     std::map<std::string, LoanLocal> loans_; // borrow parameters, live for the whole body
+    // Names bound by each open nested statement list, innermost last. The
+    // function body itself is not a scope here: the canonical exit drops
+    // release its owners.
+    std::vector<std::vector<std::string>> scopes_;
+    /** An enclosing loop: the scopes a jump leaves and the edges it adds. */
+    struct LoopFrame {
+        std::size_t scope_depth;
+        std::vector<std::size_t> breaks;
+        std::vector<std::size_t> continues;
+    };
+    std::vector<LoopFrame> loops_;
+    std::size_t returns_ = 0;
     std::vector<std::vector<std::string>> blocks_;
     std::vector<std::vector<std::size_t>> successors_;
     std::size_t current_ = 0;
@@ -184,11 +207,15 @@ private:
     void binding(const LocalBinding& b) {
         if (b.heap_owned || b.native_box_i64 || b.int_array || b.record_view ||
                 !b.task_await_name.empty() || !b.future_await_name.empty() ||
-                b.explicit_factory_take || !b.sum_type.empty() || !b.array_record_class.empty() ||
+                b.explicit_factory_take || !b.array_record_class.empty() ||
                 !b.pending_type_alias.empty())
-            throw Unsupported("heap, array, record-view, sum or awaited binding");
+            throw Unsupported("heap, array, record-view or awaited binding");
         if (owners_.count(b.name) || loans_.count(b.name))
             throw Unsupported("shadowing binding '" + b.name + "'");
+        // A nested scope only ends Copy locals. An owner bound inside one would
+        // need its own release at the scope end and on every jump out of it.
+        if (!scopes_.empty() && (b.move_class || b.new_class))
+            throw Unsupported("class owner bound inside a nested scope");
         if (b.move_class) {
             if (b.move_source.empty() || !class_of_.count(b.move_source))
                 throw Unsupported("move of a non-local class");
@@ -213,20 +240,104 @@ private:
         if (!b.initializer) throw Unsupported("binding without initializer");
         effects(*b.initializer, 0);
         define(b.name, true);
+        if (!scopes_.empty()) scopes_.back().push_back(b.name);
     }
 
-    /** Lower a nested statement list. True when every path through it returned. */
+    /**
+     * Lower a nested statement list as a lexical scope. True when no path
+     * falls out of its end (each one returned or jumped).
+     */
     bool statements(const std::vector<Statement>& list) {
-        for (std::size_t i = 0; i < list.size(); ++i) {
-            if (statement(list[i])) {
-                if (i + 1 != list.size()) throw Unsupported("unreachable statements after return");
-                return true;
-            }
+        scopes_.emplace_back();
+        bool ended = false;
+        for (std::size_t i = 0; i < list.size() && !ended; ++i) {
+            ended = statement(list[i]);
+            if (ended && i + 1 != list.size())
+                throw Unsupported("unreachable statements after a return or jump");
         }
+        if (!ended) drop_scope(scopes_.back());
+        close_scope();
+        return ended;
+    }
+
+    /**
+     * A scope's Copy locals free nothing, but their storage ends here: a loop
+     * body introduces them again on the next iteration.
+     */
+    void drop_scope(const std::vector<std::string>& names) {
+        for (auto it = names.rbegin(); it != names.rend(); ++it)
+            emit("{\"op\":\"Drop\",\"owner\":" + std::to_string(owner(*it)) + "}");
+    }
+
+    void close_scope() {
+        for (const auto& name : scopes_.back()) owners_.erase(name);
+        scopes_.pop_back();
+    }
+
+    /** `break` / `continue`: end the scopes left, then record the edge. */
+    void jump(bool is_break) {
+        if (loops_.empty()) throw Unsupported("jump outside a loop");
+        for (std::size_t i = scopes_.size(); i > loops_.back().scope_depth; --i)
+            drop_scope(scopes_[i - 1]);
+        (is_break ? loops_.back().breaks : loops_.back().continues).push_back(current_);
+    }
+
+    /**
+     * entry -> head -> body -> [step ->] head. With a condition the head tests
+     * it and has an exit edge; `break` adds more. `continue` goes to the step
+     * (or the head). The parser spells `while c { b }` as
+     * `loop { if c { b } else { break; } }`. True when nothing leaves the loop
+     * except returns.
+     */
+    bool loop(const std::vector<Statement>& body, const Expression* condition,
+              const Expression* step, const std::string& counter) {
+        const std::size_t returns_before = returns_;
+        const std::size_t entry = current_;
+        const std::size_t head = new_block();
+        successors_[entry].push_back(head);
+        if (condition) {
+            effects(*condition, 0);
+            const std::size_t first = new_block(); // grows successors_
+            successors_[head].push_back(first);
+        }
+        loops_.push_back({scopes_.size(), {}, {}});
+        const bool ended = statements(body);
+        const LoopFrame frame = std::move(loops_.back());
+        loops_.pop_back();
+        std::vector<std::size_t> backs = frame.continues;
+        if (!ended) backs.push_back(current_);
+        if (step && !backs.empty()) {
+            const std::size_t update = new_block();
+            for (const std::size_t block : backs) successors_[block].push_back(update);
+            effects(*step, 0);
+            emit("{\"op\":\"Write\",\"owner\":" + std::to_string(owner(counter)) + "}");
+            backs.assign(1, current_);
+        }
+        for (const std::size_t block : backs) successors_[block].push_back(head);
+        std::vector<std::size_t> exits = frame.breaks;
+        if (condition) exits.push_back(head);
+        if (exits.empty()) {
+            if (returns_ == returns_before) throw Unsupported("loop without an exit");
+            return true;
+        }
+        const std::size_t after = new_block();
+        for (const std::size_t block : exits) successors_[block].push_back(after);
         return false;
     }
 
-    /** if / else as a structured CFG: test -> then, else -> join. True when both arms return. */
+    /** `for (let i = a; c; i = s) { b }`: the counter's scope is the loop. */
+    bool for_index(const Statement& s) {
+        if (!s.branch_local || !s.condition || !s.loop_step) throw Unsupported("incomplete index loop");
+        scopes_.emplace_back();
+        binding(*s.branch_local);
+        const bool ended = loop(s.then_statements, s.condition.get(), s.loop_step.get(),
+                                s.branch_local->name);
+        if (!ended) drop_scope(scopes_.back());
+        close_scope();
+        return ended;
+    }
+
+    /** if / else as a structured CFG: test -> then, else -> join. True when neither arm falls through. */
     bool conditional(const Statement& s) {
         if (s.branch_local) throw Unsupported("branch-local binding");
         if (s.condition) effects(*s.condition, 0);
@@ -252,7 +363,7 @@ private:
         return false;
     }
 
-    /** One statement. True when it returned on every path. */
+    /** One statement. True when every path through it returned or jumped. */
     bool statement(const Statement& s) {
         switch (s.kind) {
             case Statement::Kind::Return:
@@ -260,6 +371,24 @@ private:
                 return true;
             case Statement::Kind::Conditional:
                 return conditional(s);
+            case Statement::Kind::Loop:
+                return loop(s.then_statements, nullptr, nullptr, {});
+            case Statement::Kind::ForIndex:
+                return for_index(s);
+            case Statement::Kind::Break:
+            case Statement::Kind::Continue:
+                jump(s.kind == Statement::Kind::Break);
+                return true;
+            case Statement::Kind::UsingTelemetrySpan:
+                // The span token is compiler-owned; the body is an ordinary scope.
+                return statements(s.then_statements);
+            case Statement::Kind::TelemetryLogInfo:
+                if (s.expression) throw Unsupported("log-info with an operand");
+                return false;
+            case Statement::Kind::ScopedLocal:
+                if (!s.branch_local) throw Unsupported("scoped local without a binding");
+                binding(*s.branch_local);
+                return false;
             case Statement::Kind::Call:
                 if (!s.expression) throw Unsupported("call statement without a call");
                 effects(*s.expression, 0);
@@ -296,6 +425,7 @@ private:
     /** The value read by a return, then the body's loans end and the path exits. */
     void returned(const Expression* value) {
         if (value) effects(*value, 0);
+        ++returns_;
         for (const auto& entry : loans_)
             emit("{\"op\":\"EndBorrow\",\"loan\":" + std::to_string(entry.second.loan) + "}");
         emit("{\"op\":\"Return\"}");
@@ -321,9 +451,10 @@ private:
     /** Ownership effects of evaluating a scalar-valued expression, left to right. */
     void effects(const Expression& e, unsigned depth) {
         if (depth > kMaxDepth) throw Unsupported("expression depth budget exceeded");
-        if (e.native_box_read || e.trap_origin || e.pipeline_stage || !e.sum_type.empty() ||
-                !e.recur_names.empty())
-            throw Unsupported("box, trap, pipeline, sum or recur expression");
+        // A pipeline stage is an ordinary call whose first argument is the
+        // piped value, so it needs no case of its own.
+        if (e.native_box_read || e.trap_origin || !e.recur_names.empty())
+            throw Unsupported("box, trap or recur expression");
         switch (e.kind) {
             case K::Integer: case K::Boolean: case K::String:
                 return;
@@ -341,7 +472,11 @@ private:
                 read_name(root);
                 return;
             }
-            case K::Console:
+            // The first operand of a write is `left`; the rest are arguments.
+            // Option and Result hold scalars here, so building one or reading
+            // its payload only reads the operands.
+            case K::Console: case K::SumConstruct: case K::SumAccess:
+                if (e.left) effects(*e.left, depth + 1);
                 for (const auto& arg : e.arguments) if (arg) effects(*arg, depth + 1);
                 return;
             case K::Conditional:
@@ -381,8 +516,7 @@ private:
     const Function* callee(const Expression& call) const {
         const Function* found = nullptr;
         for (const auto& fn : program_.functions) {
-            if (fn.name != call.name || fn.parameters.size() != call.arguments.size() ||
-                    !fn.method_owner.empty()) continue;
+            if (fn.name != call.name || fn.parameters.size() != call.arguments.size()) continue;
             if (found) throw Unsupported("overloaded callee");
             found = &fn;
         }
@@ -399,8 +533,7 @@ private:
             throw Unsupported("generic or named-argument call");
         const Function* fn = callee(e);
         if (!fn) throw Unsupported("call of an unknown function or arity mismatch");
-        if (!fn->return_class.empty() || !fn->return_sum.empty())
-            throw Unsupported("call with a class or sum result");
+        if (!fn->return_class.empty()) throw Unsupported("call with a class result");
         std::vector<std::uint64_t> call_loans;
         for (std::size_t i = 0; i < e.arguments.size(); ++i) {
             const Expression& arg = *e.arguments[i];

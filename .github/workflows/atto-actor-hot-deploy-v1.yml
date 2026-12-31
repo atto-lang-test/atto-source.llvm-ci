@@ -3,6 +3,10 @@ on:
   pull_request:
     paths:
       - 'src/main/cpp/oreslang/runtime/AttoActorDeployV1.*'
+      - 'src/main/cpp/oreslang/runtime/AttoDeployControlV1.*'
+      - 'src/main/cpp/oreslang/runtime/AttoDeployStoreV1.*'
+      - 'tests/atto_deploy_control_v1_test.c'
+      - 'scripts/test-atto-deploy-control-v1.sh'
       - 'src/main/cpp/oreslang/runtime/AttoImageIdentityV1.h'
       - 'tests/atto_image_identity_v1_test.c'
       - 'src/main/cpp/oreslang/runtime/SourceActorBootstrap.*'
@@ -41,6 +45,13 @@ jobs:
           repository: atto-lang/atto-common-source
           path: _common
           persist-credentials: false
+      - name: Deploy CLI
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-deploy.rs
+          ref: 5651b6eb5b23137d1a60f05cf8a6b30552ded3d3
+          path: _deploy
+          persist-credentials: false
       - name: Build compiler and run the hot deploy gate
         env:
           EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -67,3 +78,10 @@ jobs:
           set -euo pipefail
           ATTOLANG_LLVMC="$PWD/build/oreslang-llvmc" CC=clang CXX=clang++ \
             timeout 600 scripts/test-atto-actor-upgrade-check-v1.sh
+      - name: Deploy to a running process with the atto-deploy CLI
+        run: |
+          set -euo pipefail
+          cargo build --locked --manifest-path _deploy/cli/Cargo.toml --target-dir "$RUNNER_TEMP/deploy"
+          ATTOLANG_LLVMC="$PWD/build/oreslang-llvmc" CLANG=clang CC=clang ATTO_DEPLOY_CLI="$RUNNER_TEMP/deploy/debug/atto-deploy" \
+            timeout 300 scripts/test-atto-deploy-control-v1.sh | tee "$RUNNER_TEMP/control.log"
+          grep -q '^ATTO_DEPLOY_CONTROL_V1_GATE_PASS .* cli=executed ssh=executed$' "$RUNNER_TEMP/control.log"

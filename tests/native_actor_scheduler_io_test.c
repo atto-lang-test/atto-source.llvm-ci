@@ -208,6 +208,52 @@ static void close_fixture(Fixture* f) {
     free(f);
 }
 
+static void test_blocking_fd_does_not_consume_wake(void) {
+    Fixture* f = open_fixture(1, 1);
+    int sv[2]; pair(sv);
+    const int flags = fcntl(sv[0], F_GETFL);
+    CHECK(flags >= 0 && (flags & O_NONBLOCK));
+    CHECK(fcntl(sv[0], F_SETFL, flags & ~O_NONBLOCK) == 0);
+    OresNativeWakeTicket t = ticket(f, 0, 0);
+    CHECK(!ores_native_actor_scheduler_arm_wake_io(f->s, t, sv[0], ORES_NATIVE_IO_READABLE));
+    CHECK(!ores_native_actor_scheduler_arm_wake_io_timeout(
+        f->s, t, sv[0], ORES_NATIVE_IO_READABLE, 2000 * MS));
+    CHECK(!ores_native_actor_scheduler_pending_io_watches(f->s));
+    CHECK(!ores_native_actor_scheduler_pending_timers(f->s));
+    CHECK(fcntl(sv[0], F_GETFL) == (flags & ~O_NONBLOCK));
+    CHECK(fcntl(sv[0], F_SETFL, flags) == 0);
+    CHECK(ores_native_actor_scheduler_arm_wake_io_timeout(
+        f->s, t, sv[0], ORES_NATIVE_IO_READABLE, 2000 * MS));
+    CHECK(write(sv[1], "x", 1) == 1);
+    await_wake(f, 0, 2000);
+    CHECK(atomic_load(&f->outcome[0]) == ORES_NATIVE_WAKE_READY);
+    CHECK(atomic_load(&f->io_events[0]) & ORES_NATIVE_IO_READABLE);
+    CHECK(!ores_native_actor_scheduler_pending_io_watches(f->s));
+    CHECK(!ores_native_actor_scheduler_pending_timers(f->s));
+    close_fixture(f);
+    close(sv[0]); close(sv[1]);
+}
+
+/* A pure observer takes ordinary blocking input and leaves its flags alone. */
+static void test_observer_accepts_blocking_fd(void) {
+    Fixture* f = open_fixture(1, 1);
+    int sv[2]; pair(sv);
+    const int flags = fcntl(sv[0], F_GETFL);
+    CHECK(flags >= 0 && fcntl(sv[0], F_SETFL, flags & ~O_NONBLOCK) == 0);
+    OresNativeWakeTicket t = ticket(f, 0, 0);
+    CHECK(!ores_native_actor_scheduler_arm_wake_io(f->s, t, sv[0], ORES_NATIVE_IO_READABLE));
+    CHECK(ores_native_actor_scheduler_arm_wake_io_observe(f->s, t, sv[0], ORES_NATIVE_IO_READABLE));
+    CHECK(ores_native_actor_scheduler_pending_io_watches(f->s) == 1);
+    CHECK(write(sv[1], "x", 1) == 1);
+    await_wake(f, 0, 2000);
+    CHECK(atomic_load(&f->outcome[0]) == ORES_NATIVE_WAKE_READY);
+    CHECK(atomic_load(&f->io_events[0]) & ORES_NATIVE_IO_READABLE);
+    CHECK(fcntl(sv[0], F_GETFL) == (flags & ~O_NONBLOCK));
+    CHECK(!ores_native_actor_scheduler_pending_io_watches(f->s));
+    close_fixture(f);
+    close(sv[0]); close(sv[1]);
+}
+
 static void test_readiness_wakes_parked_keeper(void) {
     Fixture* f = open_fixture(2, 0);
     int sv[2]; pair(sv);
@@ -257,13 +303,25 @@ static void test_readiness_wakes_parked_keeper(void) {
 }
 
 static void test_read_with_deadline(void) {
-    Fixture* f = open_fixture(2, 1);
+    Fixture* f = open_fixture_with_capacity(2, 1);
     int sv[2]; pair(sv);
     /* Data wins: the deadline is disarmed. */
     OresNativeWakeTicket t = ticket(f, 3, 3);
-    CHECK(ores_native_actor_scheduler_arm_wake_io(f->s, t, sv[0], ORES_NATIVE_IO_READABLE));
-    CHECK(ores_native_actor_scheduler_arm_wake_timer(f->s, t, 3600ull * 1000 * MS));
+    CHECK(!ores_native_actor_scheduler_arm_wake_io_timeout(
+        f->s, t, sv[0], ORES_NATIVE_IO_READABLE, UINT64_MAX));
+    CHECK(ores_native_actor_scheduler_pending_timers(f->s) == 0);
+    CHECK(ores_native_actor_scheduler_pending_io_watches(f->s) == 0);
+    /* Already-readable descriptors can publish as soon as admission unlocks. */
     CHECK(write(sv[1], "y", 1) == 1);
+    OresNativeWakeTicket holder = ticket(f, 2, 2);
+    CHECK(ores_native_actor_scheduler_arm_wake_timer(f->s, holder, 3600ull * 1000 * MS));
+    CHECK(!ores_native_actor_scheduler_arm_wake_io_timeout(
+        f->s, t, sv[0], ORES_NATIVE_IO_READABLE, 3600ull * 1000 * MS));
+    CHECK(ores_native_actor_scheduler_pending_io_watches(f->s) == 0);
+    CHECK(ores_native_actor_scheduler_pending_timers(f->s) == 1);
+    CHECK(ores_native_actor_scheduler_abort_transferred_wake(f->s, holder));
+    CHECK(ores_native_actor_scheduler_arm_wake_io_timeout(
+        f->s, t, sv[0], ORES_NATIVE_IO_READABLE, 3600ull * 1000 * MS));
     await_wake(f, 3, 2000);
     CHECK(atomic_load(&f->io_events[3]) & ORES_NATIVE_IO_READABLE);
     CHECK(atomic_load(&f->reason[3]) == ORES_NATIVE_REASON_IO_WAIT);
@@ -272,8 +330,8 @@ static void test_read_with_deadline(void) {
     /* Deadline wins: the watch is deregistered, I/O mask is 0. */
     OresNativeWakeTicket d = ticket(f, 4, 4);
     const uint64_t armed = now_ns();
-    CHECK(ores_native_actor_scheduler_arm_wake_io(f->s, d, sv[0], ORES_NATIVE_IO_READABLE));
-    CHECK(ores_native_actor_scheduler_arm_wake_timer(f->s, d, 30 * MS));
+    CHECK(ores_native_actor_scheduler_arm_wake_io_timeout(
+        f->s, d, sv[0], ORES_NATIVE_IO_READABLE, 30 * MS));
     await_wake(f, 4, 2000);
     CHECK(atomic_load(&f->io_events[4]) == 0);
     CHECK(atomic_load(&f->reason[4]) == ORES_NATIVE_REASON_IO_WAIT);
@@ -408,6 +466,27 @@ static void test_busy_carrier_delivers_readiness(void) {
     close_fixture(f);
 }
 
+/* A busy carrier's nonblocking poll must not swallow the signal that tells the
+ * parked keeper about an earlier deadline. Nothing else runs after each round,
+ * so a lost signal leaves its timer asleep until the check below gives up. */
+static void test_busy_poll_keeps_keeper_signal(void) {
+    Fixture* f = open_fixture(4, 1);
+    int sv[2]; pair(sv);
+    OresNativeWakeTicket watch = ticket(f, 10, 10);
+    CHECK(ores_native_actor_scheduler_arm_wake_io(f->s, watch, sv[0], ORES_NATIVE_IO_READABLE));
+    for (uint64_t id = 100; id < 1000; ++id) {
+        OresNativeWakeTicket t = ticket(f, 20, id);
+        for (size_t a = 30; a < 34; ++a) CHECK(ores_native_actor_scheduler_send(f->s, f->actors[a], 0));
+        CHECK(ores_native_actor_scheduler_arm_wake_timer(f->s, t, 2 * MS));
+        await_wake(f, id, 2000);
+    }
+    CHECK(write(sv[1], "k", 1) == 1);
+    await_wake(f, 10, 2000);
+    CHECK(ores_native_actor_scheduler_drain(f->s));
+    close(sv[0]); close(sv[1]);
+    close_fixture(f);
+}
+
 static void test_many_watches(void) {
     enum { N = 256 };
     Fixture* f = open_fixture(4, 0);
@@ -430,7 +509,7 @@ static void test_many_watches(void) {
 }
 
 static void test_retire_with_armed_watches(void) {
-    Fixture* f = open_fixture(2, 1);
+    Fixture* f = open_fixture(2, 1024);
     int sv[8][2];
     for (int i = 0; i < 8; ++i) {
         pair(sv[i]);
@@ -664,7 +743,114 @@ static void test_atomic_io_admission(void) {
     close(sv[0]); close(sv[1]);
 }
 
+/* Queue all work before driving one carrier. No timing sleeps or helper
+ * threads can accidentally empty a full mailbox or answer a silent peer. */
+enum { SILENT = 40, HEALTHY = 2048, FAILURES = 32, BOX = 4,
+       PARENT = SILENT + HEALTHY, FIRST_CHILD = PARENT + 1, TOTAL = FIRST_CHILD + FAILURES };
+typedef struct {
+    OresNativeActorScheduler* s;
+    int fd[SILENT][2];
+    unsigned char seen[TOTAL];
+    int notices, neighbors, replies, released;
+    uint64_t start, progress;
+} Pressure;
+
+static void pressure_data(void* raw, size_t actor, uint64_t message) {
+    Pressure* p = raw;
+    CHECK(actor >= SILENT && actor <= PARENT && !p->released);
+    if (actor == PARENT) {
+        CHECK(message == p->seen[actor]++);
+    } else {
+        CHECK(message == actor && !p->seen[actor]++);
+        ++p->neighbors;
+    }
+}
+
+static void pressure_notice(void* raw, size_t actor, OresNativeActorTerminalFailure failure) {
+    Pressure* p = raw;
+    size_t child = failure.child.actor_slot;
+    CHECK(actor == PARENT && failure.kind == ORES_NATIVE_CONTROL_PANIC && !p->released);
+    CHECK(child >= FIRST_CHILD && child < TOTAL && !p->seen[child]++);
+    CHECK(ores_native_actor_scheduler_try_send(p->s, failure.child, 0) == ORES_NATIVE_SEND_UNHEALTHY);
+    ++p->notices;
+}
+
+static void pressure_wake(void* raw, size_t actor, OresNativeWakeTicket t, OresNativeWakeOutcome outcome) {
+    Pressure* p = raw;
+    CHECK(p->released && actor < SILENT && !p->seen[actor]++);
+    CHECK(t.continuation_slot == actor + 1 && outcome == ORES_NATIVE_WAKE_READY);
+    CHECK(ores_native_actor_scheduler_current_wake_io_events(p->s, t) & ORES_NATIVE_IO_READABLE);
+    unsigned char byte;
+    CHECK(read(p->fd[actor][0], &byte, 1) == 1 && byte == actor);
+    ++p->replies;
+}
+
+static void pressure_after_turn(void* raw) {
+    Pressure* p = raw;
+    if (!p->released && p->notices == FAILURES && p->neighbors == HEALTHY && p->seen[PARENT] == BOX) {
+        CHECK(ores_native_actor_scheduler_pending_io_watches(p->s) == SILENT);
+        p->progress = now_ns() - p->start;
+        p->released = 1;
+        for (int i = SILENT - 1; i >= 0; --i) {
+            unsigned char byte = (unsigned char)i;
+            CHECK(write(p->fd[i][1], &byte, 1) == 1);
+        }
+    }
+    if (p->replies == SILENT) ores_native_actor_scheduler_retire(p->s);
+}
+
+static void test_control_and_data_with_silent_peers(void) {
+    Pressure p = {0};
+    OresNativeActorSchedulerOptions options = {
+        .actor_count = TOTAL, .per_actor_capacity = BOX, .workers = 1,
+        .on_message = pressure_data, .on_wake = pressure_wake, .on_panic = pressure_notice, .ctx = &p
+    };
+    p.s = ores_native_actor_scheduler_open_on_caller(&options);
+    CHECK(p.s && ores_native_actor_scheduler_configure_io(p.s, SILENT));
+    OresNativeActorRef parent = ores_native_actor_scheduler_spawn(p.s, PARENT);
+    OresNativeActorRef children[FAILURES];
+    for (int i = 0; i < SILENT; ++i) {
+        pair(p.fd[i]);
+        OresNativeActorRef ref = ores_native_actor_scheduler_spawn(p.s, (size_t)i);
+        OresNativeWakeTicket t;
+        CHECK(ores_native_actor_scheduler_reserve_wake(p.s, ref, ref, (uint64_t)i + 1, 1, 1, 1, &t));
+        CHECK(ores_native_actor_scheduler_transfer_wake(p.s, t));
+        CHECK(ores_native_actor_scheduler_arm_wake_io(p.s, t, p.fd[i][0], ORES_NATIVE_IO_READABLE));
+    }
+    for (int j = 0; j < BOX; ++j) CHECK(ores_native_actor_scheduler_send(p.s, parent, (uint64_t)j));
+    CHECK(ores_native_actor_scheduler_try_send(p.s, parent, BOX) == ORES_NATIVE_SEND_MAILBOX_FULL);
+    for (size_t i = SILENT; i < PARENT; ++i) {
+        CHECK(ores_native_actor_scheduler_send(p.s, ores_native_actor_scheduler_spawn(p.s, i), i));
+    }
+    p.start = now_ns();
+    for (size_t i = 0; i < FAILURES; ++i) {
+        children[i] = ores_native_actor_scheduler_spawn(p.s, FIRST_CHILD + i);
+        CHECK(ores_native_actor_scheduler_bind_supervisor(p.s, parent, children[i]));
+        for (int j = 0; j < BOX; ++j) CHECK(ores_native_actor_scheduler_send(p.s, children[i], (uint64_t)j));
+        CHECK(ores_native_actor_scheduler_try_send(p.s, children[i], BOX) == ORES_NATIVE_SEND_MAILBOX_FULL);
+        OresNativeActorTerminalFailure event = { .child = children[i], .kind = ORES_NATIVE_CONTROL_PANIC };
+        CHECK(ores_native_actor_scheduler_publish_failure(p.s, parent, event));
+        CHECK(!ores_native_actor_scheduler_publish_failure(p.s, parent, event));
+    }
+    CHECK(ores_native_actor_scheduler_run_on_caller(p.s, pressure_after_turn, &p));
+    CHECK(ores_native_actor_scheduler_drain(p.s));
+    CHECK(p.released && p.replies == SILENT && !ores_native_actor_scheduler_pending_io_watches(p.s));
+    for (int i = 0; i < FAILURES; ++i) {
+        OresNativeActorTerminalState end;
+        CHECK(ores_native_actor_scheduler_terminal_state(p.s, children[i], &end));
+        CHECK(end.accepted_user_messages == BOX && end.abandoned_user_messages == BOX);
+        CHECK(end.processed_user_messages == 0);
+    }
+    CHECK(ores_native_actor_scheduler_try_destroy(p.s));
+    for (int i = 0; i < SILENT; ++i) { close(p.fd[i][0]); close(p.fd[i][1]); }
+    printf("IO_PRESSURE native_host readers=%d neighbors=%d notices=%d progress_ns=%llu\n",
+           SILENT, HEALTHY, FAILURES, (unsigned long long)p.progress);
+}
+
 int main(void) {
+    test_control_and_data_with_silent_peers();
+    test_blocking_fd_does_not_consume_wake();
+    test_observer_accepts_blocking_fd();
     test_integrated_caller_loop();
     test_atomic_io_admission();
     test_data_release_publication_order();
@@ -676,6 +862,7 @@ int main(void) {
     test_publish_cancel_race();
     test_stop_releases_watch();
     test_busy_carrier_delivers_readiness();
+    test_busy_poll_keeps_keeper_signal();
     test_many_watches();
     test_retire_with_armed_watches();
     puts("NATIVE_SCHEDULER_IO_PARK_PASS");

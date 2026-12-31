@@ -117,6 +117,10 @@ run_case(stdout_write "${fixtures}/stdout_write.atto" 0)
 run_case(expect_ok "${fixtures}/expect_ok.atto" 42)
 run_case(expect_err "${fixtures}/expect_err.atto" nonzero)
 run_case(import_fnc "${fixtures}/import_fnc/main.atto" 0)
+run_case(dotted_modules "${fixtures}/dotted_modules/main.atto" 42)
+run_case(dotted_inline_modules "${fixtures}/dotted_inline_modules.atto" 42)
+run_case(template_module_calls "${fixtures}/template_module_calls.atto" 42)
+run_case(public_modules "${fixtures}/public_modules/main.atto" 42)
 run_case(attolang_equality "${fixtures}/attolang_equality.atto" 0)
 run_case(do_ifnot_unless "${fixtures}/do_ifnot_unless.atto" 7)
 # Recover the Boolean-domain coverage from historical #788 without replacing
@@ -477,6 +481,27 @@ reject_closed_world_case(unregistered_reflection
   "fnc main(): int { return Reflect.get(1); }\n")
 reject_closed_world_case(runtime_nested_class
   "fnc main(): int { define class Mutable as end; return 0; }\n")
+
+# Dotted module names are one flat logical name (atto-spec import-selectors-v1).
+set(dotted "import module foo.bar from \"./lib.atto\";\n")
+reject_case(dotted_module_name_must_match
+  "${dotted}fnc main(): int { return foo.bar.shown(1); }\n" "does not declare selected module")
+reject_case(dotted_module_ambiguous_local
+  "${dotted}fnc main(): int { val int foo = 1; return foo + foo.bar.shown(1); }\n" "E_MODULE_PATH_AMBIGUOUS")
+reject_case(dotted_module_ambiguous_in_template
+  "define module foo.bar { pub fnc one(): string { return \"1\"; } }\nfnc main(): int { val int foo = 1; stdio.stdout.println(`\${foo.bar.one()}`); return foo; }\n" "E_MODULE_PATH_AMBIGUOUS")
+reject_case(dotted_inline_module_prefix
+  "define module foo.bar { pub fnc one(): int { return 1; } }\nfnc main(): int { return foo.one(); }\n" "foo")
+reject_case(dotted_module_too_deep
+  "define module a.b.c.d.e.f.g.h.i as fnc main(): int { return 1; } end\n" "exceeds 8 components")
+reject_case(dotted_module_trailing_dot
+  "define module foo. as fnc main(): int { return 1; } end\n" "expected fnc")
+reject_case(dotted_module_reserved_component
+  "define module foo.class as fnc main(): int { return 1; } end\n" "expected fnc")
+reject_case(braced_module_needs_brace
+  "define module foo.bar { fnc main(): int { return 1; } end\n" "expected fnc")
+reject_case(as_module_needs_end
+  "define module foo.bar as fnc main(): int { return 1; } }\n" "expected fnc")
 
 if(failures GREATER 0)
   message(FATAL_ERROR "atto parity syntax: ${failures} failure(s)")
