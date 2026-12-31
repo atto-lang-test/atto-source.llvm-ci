@@ -4862,7 +4862,7 @@ private:
         // never legacy on_message(int). Reject both Self spellings before
         // attempting method lowering; never accidentally interpret a hook as
         // an actor field or untrusted callable entrypoint.
-        if (token_.text == "receive" || explicit_receive() || token_.text == "external" ||
+        if (token_.text == "receive" || token_.text == "on_start" || explicit_receive() || token_.text == "external" ||
                 (token_.text == "pub" && peek_next().text == "receive") ||
                 (token_.text == "private" && peek_next().text == "abstract") ||
                 token_.text == "abstract")
@@ -4911,6 +4911,13 @@ private:
         if (method.name != "on_message") fail("native actor supports only on_message");
         require("(");
         if (token_.text == "@") fail("native @Default actor method formal requires checked annotation ABI lowering");
+        // An explicit receiver names the existing actor instance, as in Java.
+        // It is neither a user argument nor part of the overload identity.
+        if (accept("self")) {
+            require(",");
+            if (token_.text == ")")
+                fail("receiver 'self' must be followed by a value parameter after ','");
+        }
         require("int");
         Parameter param;
         param.name = identifier();
@@ -4980,6 +4987,9 @@ private:
             // The hosted backend uses the task plan instead of this result.
             method.result = make_expression(Expression::Kind::Integer, method.offset);
             actor.on_message = std::move(method);
+            if (token_.text == "pub" || token_.text == "mtd" ||
+                    token_.text == "fnc" || token_.text == "on_message")
+                fail("native actor permits only one on_message slot; self is not an overload parameter");
             if (braced) require("}");
             else require("end");
             return actor;
@@ -5052,6 +5062,9 @@ private:
         require(";");
         require("}");
         actor.on_message = std::move(method);
+        if (token_.text == "pub" || token_.text == "mtd" ||
+                token_.text == "fnc" || token_.text == "on_message")
+            fail("native actor permits only one on_message slot; self is not an overload parameter");
         if (braced) require("}");
         else require("end");
         return actor;
