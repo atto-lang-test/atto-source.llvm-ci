@@ -261,7 +261,8 @@ fnc create(int n): Crate {
 pub fnc main(): int {
   val Crate guarded = create(0);
   val Crate fallthrough = create(1);
-  return guarded.value + fallthrough.value - 42;
+  if (1 eq 1) { let mut Crate local = create(1); local.value = 9; } else { } fi
+  return guarded.value + fallthrough.value * 6 - 42;
 }
 """
 
