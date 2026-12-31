@@ -1,7 +1,10 @@
-define actor Worker as
+define serial actor Worker receives String as
   let int slot = 0;
-  receive(ActorMail<String> mail): void {
-    self.slot = mail.value;
+  susp receive(ActorMail<String> mail): void {
+    val request = http.claim(mail.value);
+    val body = await request.body_text();
+    self.slot = body;
+    await request.respond(200, "text/plain", body);
     return;
   }
 end

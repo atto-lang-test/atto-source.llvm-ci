@@ -1,4 +1,4 @@
-define actor Worker as
+define serial actor Worker as
   let int status = 0;
   susp receive(ActorMail<String> mail) -> void {
     val request = http.claim(mail.value);

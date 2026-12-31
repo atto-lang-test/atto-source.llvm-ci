@@ -12,7 +12,9 @@
 > field is sealed in any actor. The native compiler accepts `define serial actor`
 > for mailbox actors; `define serial http actor` is still refused. The older
 > `on_message(int): int` handler has no `handle_state`, so an actor whose
-> handler uses a field must be `serial`.
+> handler uses a field must be `serial`. The same holds for a `receive` that
+> answers HTTP requests: `examples/native-http/worker.atto` counts inside
+> `handle_state`, and `serial_worker.atto` uses its fields directly.
 
 **Normative syntax as of October 12, 2026.** This branch originated under
 an older experimental grammar. The archived prototype below is not a

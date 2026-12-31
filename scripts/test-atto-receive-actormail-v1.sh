@@ -140,6 +140,16 @@ for how in '@ActorFrameBudget(2)' '@ActorMaxThreads(MaxActorThreads.LOW)'; do
   printf '%s define serial actor Counter as\n%s\nend\n' "$how" "$P $M { total = total + n; return total; }" >"$work/a.atto"
   "$llvmc" --target=host "$work/a.atto" >"$work/out" 2>"$work/err" || { echo "FAIL refused: $how"; cat "$work/err"; exit 1; }
 done
+# a receive that answers HTTP requests follows the same rule
+http() { n=$((n + 1)); printf 'define %s W receives String as\n%s\nsusp receive(ActorMail<String> m): void { val r = http.claim(m.value); val b = await r.body_text(); %s }\nend\n' "$2" "$P" "$3" >"$work/a.atto"
+  if "$llvmc" --target=host "$work/a.atto" >"$work/out" 2>"$work/err"; then test -z "$1" || { echo "FAIL accepted http: $3"; exit 1; }
+  else test -n "$1" && test ! -s "$work/out" && grep -qF -- "$1" "$work/err" || { echo "FAIL http, wanted '$1': $3"; cat "$work/err"; exit 1; }; fi; }
+SET='set self.total <- self.total + 1;' ANSWER='await r.respond(200, "text/plain", b);'
+http '' actor "$ANSWER"
+http '' 'serial actor' "$SET $ANSWER"
+http 'only through self.handle_state' actor "$SET $ANSWER"
+http 'only through self.handle_state' actor "self.total = 1; $ANSWER"
+http 'only through self.handle_state' actor 'await r.respond(self.total, "text/plain", b);'
 KIND='serial http actor'
 no HTTP_ACTOR_BACKEND_UNSUPPORTED "$P $R { return; }"
 KIND=actor

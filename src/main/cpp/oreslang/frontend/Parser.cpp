@@ -5071,10 +5071,13 @@ private:
                                : ", or directly in a 'define serial actor'";
     }
 
-    /** `name` was written in an on_message body, bare or after `self .`. */
+    /** `name` was written in a handler body, bare or after `self .`. */
     void require_serial_handler_field(const std::string& name) const {
-        if (sealed_handler_fields_ && sealed_handler_fields_->count(name))
-            fail("E_SEALED: on_message reads and writes actor field '" + name +
+        if (!sealed_handler_fields_ || !sealed_handler_fields_->count(name)) return;
+        if (handler_has_guards_)
+            fail("E_SEALED: actor field '" + name +
+                 "' is reachable only through self.handle_state, or directly in a 'define serial actor'");
+        fail("E_SEALED: on_message reads and writes actor field '" + name +
                  "' directly, so the actor must be declared 'define serial actor'");
     }
 
@@ -5926,11 +5929,13 @@ private:
                                       std::unordered_set<std::string>& names,
                                       bool suspends_actor, bool suspends_receive, bool braced) {
         // Only an actor that handles one message at a time may name its fields
-        // directly. on_message has no handle_state, so it needs 'serial' to use
-        // any field. A parameter that shadows a field gets its own error later.
-        auto handler_fields = names;
+        // directly. Any other needs a state block and handle_state, which
+        // on_message does not have. A parameter that shadows a field gets its own error later.
+        std::unordered_set<std::string> handler_fields; // not names: that has locals too
+        for (const auto& field : actor.fields) handler_fields.insert(field.name);
         if (!method.parameters.empty()) handler_fields.erase(method.parameters.front().name);
-        if (!actor.serial && !actor.canonical_receive()) sealed_handler_fields_ = &handler_fields;
+        if (!actor.serial) sealed_handler_fields_ = &handler_fields;
+        handler_has_guards_ = actor.canonical_receive();
         struct SealedFieldsScope {
             const std::unordered_set<std::string>*& fields;
             ~SealedFieldsScope() { fields = nullptr; }
@@ -18513,6 +18518,7 @@ private:
     bool actor_handler_active_ = false;
     // Fields such a body may not name, because its actor is not serial.
     const std::unordered_set<std::string>* sealed_handler_fields_ = nullptr;
+    bool handler_has_guards_ = false; // it is a receive, so handle_state exists
     bool actor_unary_http_active_ = false;
     bool actor_sealed_state_active_ = false;
     std::string actor_state_guard_binding_;
