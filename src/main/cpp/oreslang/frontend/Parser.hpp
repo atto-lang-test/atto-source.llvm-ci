@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 #include "oreslang/types/PointerIntHIR.hpp"
 #include "oreslang/types/FunctionEffects.hpp"
@@ -302,6 +303,7 @@ struct LocalBinding {
     bool record_view = false; // class-valued initializer: leaf view or uniquely owned array-containing call result
     std::string class_name; // only stack-constructed, bounded multi-field i64 class
     bool new_class = false;
+    bool constructor_filled = false; // the constructor's own `$fill` call follows
     // Pure scalar constructor arguments, evaluated once at call site.
     std::vector<std::unique_ptr<Expression>> constructor_arguments;
     // Restricted local stack-only explicit class move.
@@ -362,6 +364,9 @@ struct ClassDecl {
     std::vector<ClassField> fields;
     bool explicit_constructor = false;
     bool constructor_exported = false;
+    // A constructor with a statement body; see ConstructorBodies.hpp.
+    std::string constructor_check; // function run before the object exists, or empty
+    bool constructor_fill = false; // method `$fill` runs on the built object
     std::vector<std::string> constructor_parameters;
     std::vector<ScalarType> constructor_parameter_types;
 };
@@ -502,7 +507,7 @@ struct ActorFieldWrite {
 };
 
 struct Statement {
-    enum class Kind { Call, FieldWrite, ScalarWrite, Defer, Conditional, ScopedLocal, ArrayCommitFilled, ForEach, ForIndex, Loop, Break, Continue, Return, UsingTelemetrySpan, TelemetryLogInfo };
+    enum class Kind { Call, FieldWrite, ScalarWrite, Defer, Conditional, ScopedLocal, ArrayCommitFilled, ForEach, ForIndex, Loop, Break, Continue, Return, Throw, UsingTelemetrySpan, TelemetryLogInfo };
     Kind kind;
     // Scoped scalar or readonly leaf record. ForEach uses an implicit element
     // binding (no initializer); expression is its named array source and
@@ -515,6 +520,8 @@ struct Statement {
     // alias is compile-time-only;
     // no guest-visible pointer, dynamic handle or actor message transfer.
     std::string telemetry_operation;
+    // Throw: the literal message of `throw! new Error("...")`.
+    std::string throw_message;
     // ForIndex: branch_local initializer, condition and checked next value.
     std::unique_ptr<Expression> loop_step;
     // Dedicated compiler intrinsic, never lowered as a guest-callable
@@ -692,6 +699,19 @@ inline bool valid_bounded_actor_churn(const Function& fn) {
 /** Frozen scheduler tier, distinct from ActorGroup-wide parallelism. */
 enum class MaxActorThreads : std::uint8_t { LOW = 1, MEDIUM = 2, HIGH = 3 };
 
+/** `upgrade from (int a, int b) as |old, s| -> { ... }`, or `downgrade to`.
+ *  `header` is the complete other schema. Each write builds one field of the
+ *  new state from fields of the state being read; a field that is not written
+ *  is carried by name, or starts at its literal (atto-spec proposal
+ *  actor-upgrade-from-syntax-v1). */
+struct ActorMigration {
+    bool reverse = false;
+    std::vector<std::string> header;
+    std::vector<ActorFieldWrite> writes;
+    std::unordered_set<std::string> dropped;
+    std::size_t offset = 0;
+};
+
 enum class ActorIngress { LegacyI64, MailString };
 
 inline constexpr char native_http_method_slot[] = "$http_exchange_method";
@@ -782,6 +802,7 @@ struct ActorDecl {
     // the field initializers and before the first message. A hot upgrade keeps
     // the incarnation, so it never runs this again.
     std::unique_ptr<Function> on_start;
+    std::vector<ActorMigration> migrations;
     std::size_t offset = 0;
     MaxActorThreads max_actor_threads = MaxActorThreads::LOW;
     // Native synchronous logical receiver frames. Lifetime 0 means uncapped.
