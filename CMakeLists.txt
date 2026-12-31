@@ -3258,6 +3258,16 @@ if(BUILD_TESTING)
             "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/void-implicit-return"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/void_implicit_return.cmake")
     set_tests_properties(native_void_implicit_return PROPERTIES TIMEOUT 180)
+    # Guard failure blocks: both spellings, and every way to leave one.
+    add_test(NAME native_guard_failure_exits
+        COMMAND "${CMAKE_COMMAND}"
+            "-DCOMPILER=$<TARGET_FILE:oreslang-llvmc>"
+            "-DCLANG=${ORE_SOURCE_I64_CLANG}"
+            "-DRUNTIME=${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/oreslang/runtime/NativeStringRegion.c"
+            "-DINCLUDE=${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp"
+            "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/guard-failure-exits"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/guard_failure_exits.cmake")
+    set_tests_properties(native_guard_failure_exits PROPERTIES TIMEOUT 180)
     # First executable-level tree-shaking proof: main/pub roots plus transitive
     # direct calls. Size is measured but not thresholded for this tiny ELF fixture.
     add_test(NAME native_tree_shaking_direct_calls
