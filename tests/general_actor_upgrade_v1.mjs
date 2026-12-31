@@ -2,7 +2,8 @@
 // Upgrades one live general actor in a running compiled program.
 //
 //   node tests/general_actor_upgrade_v1.mjs --compiler PATH [--sanitize 1] [--carriers 2,8] [--rounds 2]
-//   Set --emit "emit-hosted-nominal-object-v1" for a compiler that writes objects itself.
+//   --emit emit-hosted-nominal-object-v1    for a compiler that writes objects itself
+//   --image-compiler PATH, --image-emit     build the images with another compiler
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -17,8 +18,8 @@ const option = (name, value) => {
 };
 const root = resolve(import.meta.dirname, '..');
 const programs = join(root, 'tests/fixtures/general-actor-upgrade-v1');
-const compiler = resolve(option('compiler'));
-const objects = option('emit');
+const forProgram = { compiler: resolve(option('compiler')), emit: option('emit') };
+const forImages = option('image-compiler') ? { compiler: resolve(option('image-compiler')), emit: option('image-emit') } : forProgram;
 const clang = option('cc', 'clang');
 const sanitize = option('sanitize', '0');
 const run = promisify(execFile);
@@ -51,11 +52,11 @@ const unloadable = {
   'message-class': change(v1, ['Entry', 'Record']),
 };
 
-async function compile(name, source) {
+async function compile(name, source, { compiler, emit }) {
   const guest = join(work, `${name}.atto`), object = join(work, `${name}.o`);
   writeFileSync(guest, source);
-  if (objects) {
-    const { stdout } = await run(compiler, [objects, guest], { encoding: 'buffer', maxBuffer: 1 << 26 });
+  if (emit) {
+    const { stdout } = await run(compiler, [emit, guest], { encoding: 'buffer', maxBuffer: 1 << 26 });
     writeFileSync(object, stdout);
   } else {
     await run(compiler, ['--emit-nominal-llvm-v1', guest, '-o', join(work, `${name}.ll`)]);
@@ -65,11 +66,11 @@ async function compile(name, source) {
 }
 async function image(name, source) {
   const path = join(work, `${name}.image`);
-  await run('bash', [join(root, 'scripts/build-actor-image.sh'), await compile(name, source), path]);
+  await run('bash', [join(root, 'scripts/build-actor-image.sh'), await compile(name, source, forImages), path]);
   return { path, sha256: createHash('sha256').update(readFileSync(path)).digest('hex') };
 }
 async function program(name, source) {
-  await run('bash', [join(root, 'scripts/build-native-source-cli.sh'), await compile(name, source), join(work, name)],
+  await run('bash', [join(root, 'scripts/build-native-source-cli.sh'), await compile(name, source, forProgram), join(work, name)],
     { env: { ...process.env, ATTO_ACTOR_UPGRADE: '1', SANITIZE: sanitize } });
   return join(work, name, 'native-cli');
 }
