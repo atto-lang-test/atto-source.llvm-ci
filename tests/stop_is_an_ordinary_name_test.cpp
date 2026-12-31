@@ -26,14 +26,15 @@ int main() try {
         "define actor Worker as { let total: int = 0; "
         "pub fnc on_message(int n): int { total = total + n; return total; } } "
         "pub fnc main(): int { const worker = spawn Worker(); worker.send(1); ";
-    // The last spelling stays only for the pinned M4 source.
-    for (const std::string stop : {"stop! worker;", "stop! /* gap */ worker;", "worker.stop();", "stop worker;"}) {
+    for (const std::string stop : {"stop! worker;", "stop! /* gap */ worker;", "worker.stop();"}) {
         const auto program = oreslang::parse_program(worker + stop + " return 0; }");
         require(program.functions.back().actor_stops == std::vector<std::string>{"worker"},
                 "actor stop was not recorded: " + stop);
     }
     require(rejection(worker + "stop!worker; return 0; }").find("E_BANG_KEYWORD_WHITESPACE") !=
                 std::string::npos, "stop! needs whitespace");
+    require(rejection(worker + "stop worker; return 0; }").find("E_STOP_REQUIRES_BANG") !=
+                std::string::npos, "the bare spelling needs a precise error");
     require(!rejection(worker + "return 0; }").empty(), "an actor that is never stopped");
 
     // A class value's own stop method is a call, never an actor stop.

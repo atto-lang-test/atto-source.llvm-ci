@@ -13,7 +13,7 @@ pub fnc main(): int {
   first.send(7);
   second.send(9);
   first.send(8);
-  stop first;
-  stop second;
+  stop! first;
+  stop! second;
   return 43;
 }

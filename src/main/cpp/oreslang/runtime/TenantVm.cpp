@@ -286,12 +286,15 @@ const int kFaultSignals[] = {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP};
 
 void chain_previous(int signal, siginfo_t* info, void* context) {
     const struct sigaction& previous = g_previous[signal];
-    if (previous.sa_flags & SA_SIGINFO) {
-        previous.sa_sigaction(signal, info, context);
-    } else if (previous.sa_handler == SIG_IGN) {
+    // Darwin can retain SA_SIGINFO on a default disposition. The sentinel
+    // takes precedence over the calling convention, or we call address zero
+    // and fault recursively instead of handing the host fault back to the OS.
+    if (previous.sa_handler == SIG_IGN) {
         return;
     } else if (previous.sa_handler == SIG_DFL) {
         if (signal != kInterruptSignal) ::signal(signal, SIG_DFL); // returning re-executes the fault, now fatal
+    } else if (previous.sa_flags & SA_SIGINFO) {
+        previous.sa_sigaction(signal, info, context);
     } else {
         previous.sa_handler(signal);
     }

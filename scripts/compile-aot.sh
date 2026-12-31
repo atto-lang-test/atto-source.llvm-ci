@@ -121,6 +121,14 @@ fi
 if grep -Eq 'declare .*@oreslang_int_array_' "$work/program.ll"; then
   runtime_sources+=("$root/src/main/cpp/oreslang/runtime/NativeIntArrayRegion.c")
 fi
+if grep -Eq 'declare .*@ores_owned_sum_' "$work/program.ll"; then
+  runtime_sources+=("$root/src/main/cpp/oreslang/runtime/NativeOwnedNominalSum.c")
+  # A class containing only fixed scalar leaves still links this bridge's
+  # shared array transfer and cleanup authorities.
+  if ! grep -Eq 'declare .*@oreslang_int_array_' "$work/program.ll"; then
+    runtime_sources+=("$root/src/main/cpp/oreslang/runtime/NativeIntArrayRegion.c")
+  fi
+fi
 if grep -Eq 'declare .*@ores_string_split_literal' "$work/program.ll"; then
   # Compiler-generated String.split_literal owns a checked Array<String>.
   # Keep the cross-region helper separate from the basic String runtime

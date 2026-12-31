@@ -233,9 +233,9 @@ def verify_native_owned_ir(ir, name):
 # fixtures/mailbox-linearizability-v1/manifest.json. This pins the actual
 # guest fixture being compiled; do not replace it with a host-only simulation.
 _CANONICAL_ACTOR_GUEST_BLOBS = {
-    "source-actor-send.ores": "3050260bd65b019a2b00191fba9086971409511b",
-    "source-actor-interleaved-stop.ores": "c7488835f34e926dfa4c8766c8917301fe84da09",
-    "source-actor-send-after-stop.ores": "ba046cb355fd16d9b5f6f7b39ace45356ef497db",
+    "source-actor-send.ores": "91ff7f86b3fab3b62eb62d9abda45040a34d937e",
+    "source-actor-interleaved-stop.ores": "9032ea6424903a0503c3624d0121a2133cb91fd4",
+    "source-actor-send-after-stop.ores": "d7ad6d0207532dc05dd44741de5e3c0365f9456a",
 }
 
 def require_canonical_actor_guest_blobs(fixtures):
