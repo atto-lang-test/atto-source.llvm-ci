@@ -5303,7 +5303,154 @@ private:
         actor.on_message = std::move(method);
     }
 
-    /** `on_start` and `receive`, each at most once, in either order. */
+    /** `upgrade from (...)` or `downgrade to (...)`; see ActorMigration. */
+    bool at_actor_migration() const {
+        return (token_.text == "upgrade" && peek_next().text == "from") ||
+               (token_.text == "downgrade" && peek_next().text == "to");
+    }
+
+    /** Only arithmetic over the fields being read. No call can be checked for
+     * effects here, so none is allowed. */
+    void require_pure_migration(const Expression* e, const ActorMigration& block,
+                                std::unordered_set<std::string>& read) const {
+        using K = Expression::Kind;
+        if (!e) return;
+        switch (e->kind) {
+            case K::Variable:
+                if (block.dropped.count(e->name))
+                    fail("E_UPGRADE_STATE_DUPLICATED: field '" + e->name + "' is read after drop!");
+                read.insert(e->name);
+                break;
+            case K::Integer: case K::Boolean: case K::Negate: case K::Abs: case K::LogicalNot:
+            case K::Add: case K::Subtract: case K::Multiply: case K::Divide: case K::Remainder: case K::Modulo:
+            case K::BitAnd: case K::BitXor: case K::BitOr:
+            case K::ShiftLeft: case K::ShiftRight: case K::ShiftUnsignedRight:
+            case K::Equal: case K::NotEqual: case K::Less: case K::LessEqual: case K::Greater: case K::GreaterEqual:
+            case K::LogicalAnd: case K::LogicalOr: case K::LogicalXor: case K::Conditional:
+                break;
+            default:
+                fail("E_UPGRADE_MIGRATE_IMPURE: a migration block may only use constants, arithmetic and the fields it is given, not calls or the new state");
+        }
+        for (const auto* part : {e->left.get(), e->right.get(), e->condition.get(), e->condition_lhs.get(),
+                                 e->condition_rhs.get(), e->when_true.get(), e->when_false.get()})
+            require_pure_migration(part, block, read);
+    }
+
+    void actor_migration(ActorDecl& actor, const ActorState& state) {
+        ActorMigration block;
+        block.offset = token_.offset;
+        block.reverse = token_.text == "downgrade";
+        advance();
+        advance();
+        const std::string title = block.reverse ? "downgrade to" : "upgrade from";
+        std::unordered_set<std::string> header;
+        require("(");
+        do {
+            if (token_.text != "int") fail(title + ": native actor fields are int-only; write 'int name'");
+            advance();
+            block.header.push_back(identifier());
+            if (!header.insert(block.header.back()).second)
+                fail(title + ": duplicate field '" + block.header.back() + "'");
+        } while (accept(","));
+        require(")");
+        if (header == state.names)
+            fail(title + ": these are the actor's own fields, so there is nothing to migrate");
+        for (const auto& other : actor.migrations)
+            if (other.reverse == block.reverse && header == std::unordered_set<std::string>(
+                    other.header.begin(), other.header.end()))
+                fail(title + ": two blocks name the same fields");
+        // Read one schema, build the other.
+        const auto& source = block.reverse ? state.names : header;
+        const auto& target = block.reverse ? header : state.names;
+
+        struct Scope { Parser& p; ~Scope() { p.receive_fields_ = nullptr; p.receive_guard_.clear(); } } scope{*this};
+        receive_fields_ = &source;
+        require("as");
+        require("|");
+        const std::string from = identifier();
+        require(",");
+        const std::string to = identifier();
+        require("|");
+        if (from == to || source.count(from) || source.count(to) || target.count(from) || target.count(to))
+            fail(title + ": the two binders need names of their own");
+        receive_guard_ = from;
+        require("->");
+        require("{");
+        std::unordered_set<std::string> written, read;
+        while (token_.text != "}") {
+            if (token_.text == "drop") {
+                advance();
+                require("!");
+                if (token_.text != from) fail(title + ": drop! takes a field of '" + from + "'");
+                advance();
+                require(".");
+                const std::string name = identifier();
+                if (!source.count(name)) fail("unknown actor field '" + name + "'");
+                if (!block.dropped.insert(name).second) fail("field '" + name + "' is dropped twice");
+            } else if (token_.text == to) {
+                ActorFieldWrite write;
+                write.offset = token_.offset;
+                advance();
+                require(".");
+                write.field = identifier();
+                if (!target.count(write.field)) fail("unknown actor field '" + write.field + "'");
+                if (!written.insert(write.field).second)
+                    fail("E_UPGRADE_STATE_DUPLICATED: field '" + write.field + "' is assigned twice");
+                require("=");
+                write.expression = expression();
+                require_pure_migration(write.expression.get(), block, read);
+                block.writes.push_back(std::move(write));
+            } else {
+                fail("E_UPGRADE_MIGRATE_IMPURE: a migration block may only assign fields of '" + to +
+                     "' and drop! fields of '" + from + "'");
+            }
+            require(";");
+        }
+        require("}");
+        // Nothing disappears unless the source says so.
+        const auto disposed = [&](const std::string& name) {
+            if (!read.count(name) && !block.dropped.count(name) && (written.count(name) || !target.count(name)))
+                fail("E_UPGRADE_FIELD_UNDISPOSED: " + title + ": field '" + name +
+                     "' is neither read nor carried; use it or write 'drop! " + from + "." + name + ";'");
+        };
+        if (block.reverse) for (const auto& field : actor.fields) disposed(field.name);
+        else for (const auto& name : block.header) disposed(name);
+        actor.migrations.push_back(std::move(block));
+    }
+
+    /** Every field a block builds is assigned, carried, or has a literal that
+     * on_start does not replace. Checked last, because on_start may follow. */
+    void require_migration_sources(const ActorDecl& actor, const ActorState& state) const {
+        for (const auto& block : actor.migrations) {
+            const auto written = [&](const std::string& name) {
+                for (const auto& write : block.writes) if (write.field == name) return true;
+                return false;
+            };
+            const auto unsourced = [&](const std::string& name) {
+                fail(std::string("E_UPGRADE_FIELD_UNSOURCED: ") + (block.reverse ? "downgrade to" : "upgrade from") +
+                     ": field '" + name + "' is neither assigned nor carried");
+            };
+            if (block.reverse) {
+                for (const auto& name : block.header)
+                    if (!written(name) && (!state.names.count(name) || block.dropped.count(name))) unsourced(name);
+                continue;
+            }
+            const std::unordered_set<std::string> header(block.header.begin(), block.header.end());
+            for (const auto& field : actor.fields) {
+                if (written(field.name) || (header.count(field.name) && !block.dropped.count(field.name))) continue;
+                const auto* literal = field.initializer.get();
+                if (literal && literal->kind == Expression::Kind::Negate) literal = literal->left.get();
+                bool starts = literal && literal->kind == Expression::Kind::Integer && !state.unassigned.count(field.name);
+                if (actor.on_start)
+                    for (const auto& step : actor.on_start->actor_field_writes)
+                        if (!step.binds_local && step.field == field.name) starts = false;
+                if (!starts) unsourced(field.name);
+            }
+        }
+    }
+
+    /** `on_start` and `receive`, each at most once, and any migration blocks,
+     *  in any order. */
     void canonical_hooks(ActorDecl& actor, ActorState state, bool sealed = true) {
         actor.fields = std::move(state.fields);
         serial_receive_ = actor.serial;
@@ -5311,8 +5458,10 @@ private:
         while (true) {
             if (token_.text == "on_start") actor_on_start(actor, state);
             else if (token_.text == "receive") canonical_receive(actor, state.names);
+            else if (at_actor_migration()) actor_migration(actor, state);
             else break;
         }
+        require_migration_sources(actor, state);
         if (!actor.sealed_receive) receive_unsupported("an actor needs one receive(ActorMail<int>) handler");
         if (!actor.on_start && !state.unassigned.empty())
             fail("E_STATE_UNINITIALIZED: field '" + first_unassigned(actor, state.unassigned) +
@@ -5448,7 +5597,7 @@ private:
         auto explicit_receive = [&]() {
             return token_.text == "mtd" && peek_next().text == "receive";
         };
-        if (token_.text == "receive" || token_.text == "on_start") {
+        if (token_.text == "receive" || token_.text == "on_start" || at_actor_migration()) {
             if (auto state = find_attached_state(actor.name)) {
                 attached_actors_.insert(actor.name);
                 canonical_hooks(actor, std::move(*state));
@@ -5511,7 +5660,7 @@ private:
             fail("native final actor fields require typed field initialization and ownership lowering");
         }
         if ((token_.text == "receive" && !unary_http && !string_receive_ahead()) ||
-                (token_.text == "on_start" && !actor.fields.empty())) {
+                ((token_.text == "on_start" || at_actor_migration()) && !actor.fields.empty())) {
             ActorState state;
             state.fields = std::move(actor.fields);
             state.names = std::move(names);
@@ -17036,6 +17185,15 @@ private:
                 auto visible = fields;
                 visible.erase(parameter);
                 validate_steps(*actor.on_start, visible);
+            }
+            // A migration block computes ints from the ints of the other schema.
+            for (const auto& block : actor.migrations) {
+                std::unordered_map<std::string, ScalarType> source;
+                if (block.reverse) for (const auto& field : actor.fields) source.emplace(field.name, ScalarType::I64);
+                else for (const auto& name : block.header) source.emplace(name, ScalarType::I64);
+                for (const auto& write : block.writes)
+                    if (validate_scalar_expression(*write.expression, source, functions) != ScalarType::I64)
+                        throw std::runtime_error("migration of actor field '" + write.field + "' needs an int");
             }
             if (actor.http_response) {
                 if (!actor.http_response->content_type)

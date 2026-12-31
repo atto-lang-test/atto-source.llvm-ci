@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 #include "oreslang/types/PointerIntHIR.hpp"
 #include "oreslang/types/FunctionEffects.hpp"
@@ -692,6 +693,19 @@ inline bool valid_bounded_actor_churn(const Function& fn) {
 /** Frozen scheduler tier, distinct from ActorGroup-wide parallelism. */
 enum class MaxActorThreads : std::uint8_t { LOW = 1, MEDIUM = 2, HIGH = 3 };
 
+/** `upgrade from (int a, int b) as |old, s| -> { ... }`, or `downgrade to`.
+ *  `header` is the complete other schema. Each write builds one field of the
+ *  new state from fields of the state being read; a field that is not written
+ *  is carried by name, or starts at its literal (atto-spec proposal
+ *  actor-upgrade-from-syntax-v1). */
+struct ActorMigration {
+    bool reverse = false;
+    std::vector<std::string> header;
+    std::vector<ActorFieldWrite> writes;
+    std::unordered_set<std::string> dropped;
+    std::size_t offset = 0;
+};
+
 enum class ActorIngress { LegacyI64, MailString };
 
 inline constexpr char native_http_method_slot[] = "$http_exchange_method";
@@ -782,6 +796,7 @@ struct ActorDecl {
     // the field initializers and before the first message. A hot upgrade keeps
     // the incarnation, so it never runs this again.
     std::unique_ptr<Function> on_start;
+    std::vector<ActorMigration> migrations;
     std::size_t offset = 0;
     MaxActorThreads max_actor_threads = MaxActorThreads::LOW;
     // Native synchronous logical receiver frames. Lifetime 0 means uncapped.
