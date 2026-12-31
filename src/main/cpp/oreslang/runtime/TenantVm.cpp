@@ -434,7 +434,10 @@ struct TenantVmHost::Core {
     std::atomic<std::uint64_t> traps_contained{0};
     std::atomic<std::uint64_t> kills_delivered{0};
 
-    OresVmHostApi api{};
+    // One table for the whole process. Compiled modules keep its address in a global, and one module
+    // can serve several hosts, so a table inside a host would dangle once that host is gone. Every
+    // callback finds its host from the current carrier, so the table needs no state of its own.
+    static const OresVmHostApi api;
 
     // ------------------------------------------------------------- scheduling
 
@@ -1352,18 +1355,16 @@ std::future<TurnResult> ready_result(Status status) {
 }
 } // namespace
 
+const OresVmHostApi TenantVmHost::Core::api = {
+    ORES_VM_GUEST_ABI_VERSION, &Core::host_alloc, &Core::host_free, &Core::host_send,
+    &Core::host_spawn,         &Core::host_stop,  &trap_from_guest,
+};
+
 TenantVmHost::TenantVmHost(HostLimits limits) : core_(std::make_shared<Core>(limits)) {
     if (limits.carriers == 0 || limits.max_vms == 0 || limits.carrier_stack_bytes < 2 * kHostCallStackBytes)
         throw std::invalid_argument("TenantVmHost limits");
     install_handlers_once();
     Core* core = core_.get();
-    core->api.abi_version = ORES_VM_GUEST_ABI_VERSION;
-    core->api.alloc = &Core::host_alloc;
-    core->api.free = &Core::host_free;
-    core->api.send = &Core::host_send;
-    core->api.spawn = &Core::host_spawn;
-    core->api.stop = &Core::host_stop;
-    core->api.trap = &trap_from_guest;
 
     const auto give_up = [core](const char* what) {
         core->stop_carriers(); // nothing else can be running yet, and Core must not outlive a carrier
