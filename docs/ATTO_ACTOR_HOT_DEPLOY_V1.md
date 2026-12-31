@@ -93,6 +93,68 @@ stops replying is not detected at staging.
 `receive(ActorMail<String> mail)` compiles for the hosted HTTP runtime and has no hot
 deploy fixture yet. Refused with a reason: other message types, `on_start`, actor methods, other
 effects in `receive`, and Wasm or embedded targets.
+A receive body may also bind ints (`val x = ...;`) and update a field with
+`+=`, `-=` or `*=`. The state can be attached from outside the actor, before or
+after it, with `define state on actor Counter as { ... }`; it compiles to the
+same image as an inline `state` block. An actor has exactly one of the two.
+
+### `on_start`
+
+`on_start(): void using state.write { ... }` runs once per incarnation, after
+the field initializers and before the first message. Consequences for deploys:
+
+- A hot upgrade or a rollback keeps the incarnation, so it never runs
+  `on_start`. A restart is a new incarnation and runs the `on_start` of the
+  image it starts on.
+- A field may be declared without a value (`let int total;`) only if
+  `on_start` assigns it before any read. The compiler proves this; nothing
+  defaults to zero.
+- If `on_start` panics, the incarnation never becomes ready, no message runs,
+  and the root supervisor gets the panic. Other actors keep running.
+- A field that is new in the candidate and assigned by its `on_start` has no
+  value an upgraded incarnation could take, even when it also declares one. The
+  candidate is refused (`ATTO_DEPLOY_INCOMPATIBLE`, "computed" in the
+  compile-time check).
+
+`on_start` must declare the guards it uses (`using state.read, state.write`).
+On `receive` the clause may be left out, as in the chapter 05 example, but a
+clause that is written must cover the guards used.
+
+Refused with a reason: other message types, printing from an actor, actor
+methods, other effects in a hook, and Wasm or embedded targets.
+
+## Loading an image
+
+`atto_actor_image_load_verified_v1` takes the SHA-256 the caller expects. The
+file is read once, checked, and a private copy of those bytes is loaded, so:
+
+- a file with any other digest is refused before any of its code runs;
+- replacing the file during or after loading changes nothing.
+
+Take the expected digest from an authenticated source such as the release
+record. Computing it from the file being loaded proves nothing. Signatures and
+the libraries an image links to are not checked here.
+`atto_actor_image_load_v1` skips the comparison and is for local development.
+
+## Operation receipts
+
+A controller that loses the reply to a request can send it again safely. Get
+an ID with `atto_actor_cohort_operation_issue_v1`, then pass it to
+`atto_actor_cohort_operation_submit_v1` with a stage, traffic, promote, abort,
+canary start or canary cancel request.
+
+- Same ID, same request: it runs once, and later calls return the first
+  receipt. This includes refusals, so a retry after fixing the cause needs a
+  new ID.
+- Same ID, different request: `11 OPERATION_CONFLICT`.
+- The last 32 receipts are kept. An older ID is `12 RECEIPT_EXPIRED` and never
+  runs again. So is an ID that a later one overtook.
+- An ID from another cohort, or from before a process restart, is
+  `13 OUTCOME_UNKNOWN`. Inspect the cohort instead of resending.
+
+Receipts are in memory only. The direct calls (`set_traffic` and so on) still
+work and leave no receipt. The rules are shared with every backend:
+atto-common-source `stdlib/core/deploy_receipt.atto`.
 
 ## Automatic canary control
 
@@ -178,6 +240,9 @@ executed its compiled handler. The root receives exactly one PANIC after
 physical finalization, a stable sibling continues serving, and the host
 restarts the retired child on the candidate image. The source-actor test
 covers the runtime root supervisor; nested Director policy is a separate gate.
+`atto_actor_on_start_v1_test.c` covers `on_start`: a message sent before the
+actor is ready, upgrade, rollback, restart on either image, a panic during
+startup, and the refused new field.
 -O0 and -O2, ASan + UBSan. On macOS use Apple clang as `CC`: Homebrew
 LLVM 21's ASan runtime deadlocks in its own initialization on macOS 26.
 
