@@ -45,6 +45,23 @@ if(NOT TENANT_VM_SANITIZE AND NOT TENANT_VM_TSAN)
         COMMAND tenant_vm_test a_host_fault_stays_fatal --default-siginfo)
     set_tests_properties(tenant_vm_default_siginfo PROPERTIES TIMEOUT 15)
 endif()
+# The host's own checks on numbers that guests choose: as shipped, mispredicted, and without the clamps.
+if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT TENANT_VM_SANITIZE AND NOT TENANT_VM_TSAN) # needs __builtin_assume
+    foreach(variant "" _mispredicted _unclamped)
+        set(name "tenant_vm_host_speculation${variant}_test")
+        add_executable(${name} host_speculation_test.cpp "${ROOT}/src/main/cpp/oreslang/runtime/TenantVm.cpp")
+        target_compile_options(${name} PRIVATE -O2) # the optimizer is part of what is under test
+        target_link_libraries(${name} PRIVATE Threads::Threads)
+        if(variant)
+            target_compile_definitions(${name} PRIVATE ORES_VM_TEST_MISPREDICT)
+        endif()
+        if(variant STREQUAL "_unclamped")
+            target_compile_definitions(${name} PRIVATE ORES_VM_TEST_NO_CLAMP)
+        endif()
+        add_test(NAME ${name} COMMAND ${name})
+        set_tests_properties(${name} PROPERTIES TIMEOUT 60)
+    endforeach()
+endif()
 add_executable(tenant_vm_restart_backoff_test restart_backoff_test.cpp)
 add_test(NAME tenant_vm_restart_backoff_test COMMAND tenant_vm_restart_backoff_test)
 set_tests_properties(tenant_vm_restart_backoff_test PROPERTIES TIMEOUT 30)
@@ -250,6 +267,17 @@ if(WAT2WASM AND WASM2C AND WASM_RT_INCLUDE AND LOWER_CLANG AND Python3_FOUND)
         "${LOWER}" --wat2wasm "${WAT2WASM}" --runner "$<TARGET_FILE:tenant_vm_lowered_test>" --hostile "${HOSTILE}"
         --lowered-root "${GEN}" ${LOWER_ARGS})
     set_tests_properties(tenant_vm_admission_test PROPERTIES TIMEOUT 900)
+    # What an embedding host in any language has to pass, here in plain C on the shared library.
+    if(NOT TENANT_VM_SANITIZE AND NOT TENANT_VM_TSAN)
+        add_subdirectory("${ROOT}/tools/tenant-vm" libtenantvm)
+        add_executable(tenant_vm_hostile_suite hostile-suite/runner.c)
+        target_link_libraries(tenant_vm_hostile_suite PRIVATE tenantvm Threads::Threads)
+        add_dependencies(tenant_vm_hostile_suite tenant_vm_lowered_guests)
+        add_test(NAME tenant_vm_hostile_suite COMMAND "${CMAKE_COMMAND}" -DRUNNER=$<TARGET_FILE:tenant_vm_hostile_suite>
+            "-DGUEST=${GEN}/hostile_bounds" "-DCASES=${CMAKE_CURRENT_LIST_DIR}/hostile-suite/cases.tsv"
+            -P "${CMAKE_CURRENT_LIST_DIR}/hostile-suite/run.cmake")
+        set_tests_properties(tenant_vm_hostile_suite PROPERTIES TIMEOUT 120)
+    endif()
     if(TENANT_VM_REQUIRE_ATTO_GUESTS)
         # Require the compiler-dependent source cases, not just the hostile .wat suite.
         add_test(NAME tenant_vm_source_main COMMAND tenant_vm_lowered_test "${GEN}" atto_main_spawns_sends_and_stops)
