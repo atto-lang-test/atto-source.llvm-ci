@@ -6459,7 +6459,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             builder.SetInsertPoint(failed);
             builder.CreateRet(llvm::ConstantInt::get(i32, 1));
             builder.SetInsertPoint(publish);
-            auto* fmt = builder.CreateGlobalStringPtr("%lld\n", "strict.i64.format");
+            auto* fmt = builder.CreateGlobalString("%lld\n", "strict.i64.format");
             auto print = module.getOrInsertFunction("printf",
                 llvm::FunctionType::get(i32, {fmt->getType()}, true));
             auto* written = builder.CreateCall(print, {fmt, result});
