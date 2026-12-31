@@ -3,6 +3,7 @@
 mod frontend;
 mod functional_pipelines;
 mod module_link;
+mod module_names;
 
 pub use frontend::nominal::{
     ERROR_SCHEMA, ERROR_HAS_FIELDS, IO_ERROR_SCHEMA, DB_ERROR_SCHEMA, SELECT_RESULT_SCHEMA, CliOp, SupervisorSelection, ActorProtocol, ActorValueLayout, ActorValueShape, GenericActorSignature, MAIL_SCHEMA, PIPE_ERROR_SCHEMA, PipeActorSignature, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA, MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA, ActorSignature, ActorStateField, Binary, Function, FlatShape, HttpOp, BytesOp, NioOp, NIO_PAIR_SCHEMA, Instruction, StreamStage, LoopScratch, TrapLayers, ProcessOp,

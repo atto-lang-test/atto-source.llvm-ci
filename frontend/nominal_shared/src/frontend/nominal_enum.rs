@@ -11,11 +11,23 @@ const ENUM_SCHEMA: i64 = 1 << 27;
 /// The ordinal, plus at most 31 cells after nested enums are flattened.
 const MAX_CELLS: usize = 32;
 
+/// One field of a variant: its name (none for `Count: int`) and its type.
+type RawField = (Option<String>, TypeSyntax);
+
 #[derive(Clone)]
 pub(super) struct RawEnum {
     name: String,
     public: bool,
-    variants: Vec<(String, Vec<(Option<String>, TypeSyntax)>)>,
+    variants: Vec<(String, Vec<RawField>)>,
+}
+impl RawEnum {
+    pub(super) fn export(&self) -> (&str, bool) {
+        (&self.name, self.public)
+    }
+    pub(super) fn types_mut(&mut self) -> impl Iterator<Item = &mut TypeSyntax> {
+        let fields = self.variants.iter_mut().flat_map(|(_, fields)| fields);
+        fields.map(|(_, ty)| ty)
+    }
 }
 struct Variant {
     name: String,
@@ -75,6 +87,9 @@ enum PatternPayload {
 type Arm<T> = (Pattern, T);
 
 impl Pattern {
+    pub(super) fn guard_mut(&mut self) -> Option<&mut Expr> {
+        self.guard.as_mut()
+    }
     /// The arms `Ok(v)` and `Full(v)` are also read for built-in outcomes.
     pub(super) fn single(name: &str, binding: Option<String>) -> Self {
         Self {
@@ -151,7 +166,7 @@ impl Parser {
             variants,
         })
     }
-    fn pattern(&mut self) -> Result<Pattern, String> {
+    pub(super) fn pattern(&mut self) -> Result<Pattern, String> {
         self.need("on")?;
         let literal = match self.peek() {
             "true" | "false" => Some(Literal::Bool(self.peek() == "true")),
@@ -395,6 +410,18 @@ impl Declarations {
         } else {
             Ty::Data(id)
         }
+    }
+    /// Every variant in order, because a value stores its position.
+    pub(super) fn enum_contract(&self, id: usize) -> String {
+        let variants = self.enums[id].variants.iter().map(|variant| {
+            let fields = variant.fields.iter().map(|(name, ty, _)| {
+                let name = name.as_deref().unwrap_or_default();
+                format!("{name}:{};", self.contract_type(*ty))
+            });
+            let fields: String = fields.collect();
+            format!("{}{{{fields}}}", variant.name)
+        });
+        variants.collect::<Vec<_>>().join(",")
     }
     pub(super) fn enum_schema(id: usize) -> i64 {
         ENUM_SCHEMA + id as i64
@@ -678,7 +705,11 @@ impl Checker<'_> {
         ty: Ty,
         subject: usize,
         arms: &'p [Arm<T>],
+        lender: Option<usize>,
     ) -> Result<Vec<Lowered<'p, T>>, String> {
+        if matches!(ty, Ty::Option(_) | Ty::Result(_)) {
+            return self.sum_patterns(ty, subject, arms, lender);
+        }
         let (Ty::Enum(id) | Ty::Data(id)) = ty else {
             return Self::literal_patterns(ty, subject, arms);
         };
@@ -766,6 +797,100 @@ impl Checker<'_> {
         }
         Ok(lowered)
     }
+    /// `on Some(v)` and `on None`, or `on Ok(v)` and `on Err(e)`.
+    fn sum_patterns<'p, T>(
+        &self,
+        ty: Ty,
+        subject: usize,
+        arms: &'p [Arm<T>],
+        lender: Option<usize>,
+    ) -> Result<Vec<Lowered<'p, T>>, String> {
+        if lender.is_none() && !self.declarations.copy_sum(ty) {
+            return Err(error(
+                "E_TYPE: this match requires int, bool, String, enum, or nested Option and Result payloads",
+            ));
+        }
+        let schema = Declarations::sum_schema(ty).expect("sum schema");
+        let option = matches!(ty, Ty::Option(_));
+        let mut seen = HashSet::new();
+        let mut lowered = Vec::new();
+        for (position, (pattern, body)) in arms.iter().enumerate() {
+            if pattern.literal.is_some() || pattern.alias.is_some() {
+                return Err(error("E_TYPE: an Option or Result pattern names a variant"));
+            }
+            let [name] = pattern.path.as_slice() else {
+                return Err(error("E_TYPE: an Option or Result pattern names a variant"));
+            };
+            let guard = pattern.guard.as_ref();
+            if name == "_" {
+                if position + 1 != arms.len()
+                    || guard.is_some()
+                    || !matches!(pattern.payload, PatternPayload::None)
+                {
+                    return Err(error("the arm `on _` must come last and binds nothing"));
+                }
+                if seen.len() == 2 {
+                    return Err(error("the arm `on _` can never run"));
+                }
+                lowered.push((Value::Int(1), vec![], None, body));
+                return Ok(lowered);
+            }
+            let tag = match (name.as_str(), option) {
+                ("Some", true) | ("Ok", false) => 1,
+                ("None", true) | ("Err", false) => 0,
+                _ => return Err(error(format!("unknown variant {name} in pattern"))),
+            };
+            // A guarded arm may not run, so it covers nothing.
+            if seen.contains(&tag) || guard.is_none() && !seen.insert(tag) {
+                return Err(error("E_DUPLICATE: duplicate match arm"));
+            }
+            let sum = || Box::new(Value::Local(subject));
+            let bindings = match &pattern.payload {
+                PatternPayload::None if name == "None" => vec![],
+                PatternPayload::Single(binding) if name != "None" => vec![(
+                    self.declarations.sum_payload(ty, tag == 1)?,
+                    binding.as_str(),
+                    Value::SumUnwrap(schema, tag, sum()),
+                )],
+                _ => return Err(error(format!("malformed payload in pattern {name}"))),
+            };
+            lowered.push((Value::SumTest(schema, tag, sum()), bindings, guard, body));
+        }
+        if seen.len() != 2 {
+            return Err(error("E_EXHAUSTIVE: match does not cover every variant"));
+        }
+        Ok(lowered)
+    }
+    /// The value a match reads. Reading an `Option` or `Result` of plain
+    /// values holds no loan, so its arms may use the same name.
+    pub(super) fn match_subject(
+        &mut self,
+        scope: &mut Scope,
+        target: &Expr,
+    ) -> Result<TypedValue, String> {
+        let loans = self.temporary_loans.clone();
+        let subject = self.expression(scope, target)?;
+        if self.declarations.copy_sum(subject.ty) {
+            self.temporary_loans = loans;
+        }
+        Ok(subject)
+    }
+    /// The owner that a match reads an `Option` or `Result` of owned payloads
+    /// from. The arms may read the payload while that owner stays lent.
+    pub(super) fn match_lender(&self, subject: &TypedValue) -> Option<usize> {
+        (matches!(subject.ty, Ty::Option(_) | Ty::Result(_))
+            && subject.access == Access::Read
+            && !self.declarations.copy_sum(subject.ty))
+        .then_some(subject.root)
+        .flatten()
+    }
+    /// Lets a borrowed `Option` or `Result` of plain values be returned.
+    pub(super) fn share_copy_sum(&self, value: TypedValue) -> TypedValue {
+        if value.access == Access::Read && self.declarations.copy_sum(value.ty) {
+            return TypedValue::owned(value.ty, value.value);
+        }
+        value
+    }
     /// Arms such as `on 0 -> ...` over an int or bool.
     fn literal_patterns<T>(
         ty: Ty,
@@ -819,6 +944,7 @@ impl Checker<'_> {
         test: Value,
         bindings: &[(Ty, &str, Value)],
         guard: Option<&Expr>,
+        lender: Option<usize>,
     ) -> Result<Value, String> {
         let Some(guard) = guard else {
             return Ok(test);
@@ -827,7 +953,7 @@ impl Checker<'_> {
             return Err(error("a match guard compares values without calls"));
         }
         let mut arm = scope.clone();
-        let code = self.bind_pattern(&mut arm, bindings)?;
+        let code = self.bind_pattern(&mut arm, bindings, lender)?;
         let guard = self.expression(&mut arm, guard)?.expect(Ty::Bool, false)?;
         Ok(Value::Choose(
             Box::new(test),
@@ -839,6 +965,7 @@ impl Checker<'_> {
         &mut self,
         arm: &mut Scope,
         bindings: &[(Ty, &str, Value)],
+        lender: Option<usize>,
     ) -> Result<Vec<Instruction>, String> {
         let mut code = Vec::new();
         for (ty, name, value) in bindings {
@@ -847,9 +974,14 @@ impl Checker<'_> {
                     arm,
                     (*name).to_owned(),
                     *ty,
-                    Access::Copy,
+                    // A nested Option or Result is read through the value matched.
+                    if ty.owner() {
+                        Access::Read
+                    } else {
+                        Access::Copy
+                    },
                     BindingFlavor::Read,
-                    None,
+                    lender.filter(|_| ty.owner()),
                 )?;
                 code.push(Instruction::Let(index, value.clone()));
             }
@@ -862,7 +994,7 @@ impl Checker<'_> {
         target: &Expr,
         arms: &[Arm<Vec<Stmt>>],
     ) -> Result<(Vec<Instruction>, bool), String> {
-        let subject = self.expression(scope, target)?;
+        let subject = self.match_subject(scope, target)?;
         self.enum_match_value(scope, subject, arms)
     }
     pub(super) fn enum_match_value(
@@ -872,10 +1004,11 @@ impl Checker<'_> {
         arms: &[Arm<Vec<Stmt>>],
     ) -> Result<(Vec<Instruction>, bool), String> {
         let ty = subject.ty;
+        let lender = self.match_lender(&subject);
         let local = self.hidden_local(ty)?;
         let mut lowered = Vec::new();
-        for (test, bindings, guard, body) in self.enum_patterns(ty, local, arms)? {
-            let condition = self.guarded(scope, test, &bindings, guard)?;
+        for (test, bindings, guard, body) in self.enum_patterns(ty, local, arms, lender)? {
+            let condition = self.guarded(scope, test, &bindings, guard, lender)?;
             lowered.push((condition, bindings, body.as_slice()));
         }
         self.exclusive_arms(
@@ -883,6 +1016,7 @@ impl Checker<'_> {
             vec![Instruction::Let(local, subject.value)],
             lowered,
             false,
+            lender,
         )
     }
     pub(super) fn enum_value_match(
@@ -892,16 +1026,17 @@ impl Checker<'_> {
         arms: &[Arm<Expr>],
         expected: Option<Ty>,
     ) -> Result<TypedValue, String> {
-        let subject = self.expression(scope, target)?;
+        let subject = self.match_subject(scope, target)?;
+        let lender = self.match_lender(&subject);
         let local = self.hidden_local(subject.ty)?;
         let mut result = expected;
         let mut lowered = Vec::new();
         let mut moved = scope.clone();
         let taken = self.state_taken.clone();
-        for (test, bindings, guard, body) in self.enum_patterns(subject.ty, local, arms)? {
-            let condition = self.guarded(scope, test, &bindings, guard)?;
+        for (test, bindings, guard, body) in self.enum_patterns(subject.ty, local, arms, lender)? {
+            let condition = self.guarded(scope, test, &bindings, guard, lender)?;
             let mut arm = scope.clone();
-            let code = self.bind_pattern(&mut arm, &bindings)?;
+            let code = self.bind_pattern(&mut arm, &bindings, lender)?;
             let value = self.expression_expected(&mut arm, body, result)?;
             if self.state_taken != taken {
                 return Err(error("critical state take inside a match expression"));
@@ -910,7 +1045,9 @@ impl Checker<'_> {
                 return Err(error("E_TYPE: match arms have different types"));
             }
             result = Some(value.ty);
-            let value = value.expect(value_type(result), value_type(result).owner())?;
+            let value = self
+                .share_copy_sum(value)
+                .expect(value_type(result), value_type(result).owner())?;
             let value = if code.is_empty() {
                 value
             } else {

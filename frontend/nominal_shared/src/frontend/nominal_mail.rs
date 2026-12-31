@@ -22,6 +22,14 @@ pub struct MailActorSignature {
     /// Methods are ordinary functions, checked even when nothing calls them.
     methods: HashMap<usize, (bool, bool)>,
 }
+/// The actor's types written out by name. Class and enum numbers are private to
+/// one compiled module, so this text is what tells a separately compiled
+/// version of the actor that it has the same messages, arguments and state.
+pub struct MailActorContract {
+    pub messages: String,
+    pub init: String,
+    pub state: String,
+}
 /// One descriptor of the compiled general actor table. Hooks index `tasks`.
 pub struct MailActorProgram {
     pub name: String,
@@ -29,6 +37,7 @@ pub struct MailActorProgram {
     pub messages: Vec<ActorValueLayout>,
     pub init: Vec<ActorValueLayout>,
     pub state_kinds: Vec<u64>,
+    pub contract: MailActorContract,
     pub start: usize,
     pub receive: usize,
     pub tear_down: Option<usize>,
@@ -80,17 +89,26 @@ impl Parser {
         };
         Ok(Some(Stmt::Set(target, value)))
     }
-    /// `mtd (mut self: Actor) name(...)`, `(self: Actor)` or `(Actor self)`.
-    pub(super) fn actor_method(&mut self) -> Result<(String, RawFunction, (bool, bool)), String> {
+    /// `mtd (mut self: Owner) name(...)`, `(self: Owner)`, `(Owner self)` or
+    /// `(Owner)`. The owner is a class or an actor of the same unit.
+    pub(super) fn outside_method(&mut self, public: bool) -> Result<OutsideMethod, String> {
         self.need("(")?;
-        let mutable = self.eat("mut");
-        let actor = if self.eat("self") {
+        let receiver_mut = self.eat("mut");
+        let targets = self.targets.len();
+        let (owner, type_parameters, named) = if self.eat("self") {
             self.need(":")?;
-            self.name()?
+            (self.name()?, self.type_parameters()?, true)
         } else {
-            let actor = self.name()?;
-            self.need("self")?;
-            actor
+            (self.name()?, self.type_parameters()?, self.eat("self"))
+        };
+        let receiver = match (receiver_mut, named) {
+            (true, true) => ReceiverMode::Write,
+            (true, false) => {
+                return Err(error("a mutable receiver is written `mut self: Owner`"));
+            }
+            (false, true) => ReceiverMode::Read,
+            // `(Owner)` says nothing about the receiver, so the body decides.
+            (false, false) => ReceiverMode::Implicit,
         };
         self.need(")")?;
         let name = self.name()?;
@@ -101,11 +119,11 @@ impl Parser {
         let result = self.ty(0)?;
         // Without a clause the receiver decides: `mut self` may write.
         let effects = if self.peek() == "using" {
-            self.actor_effects()?
+            Some(self.actor_effects()?)
         } else {
-            (true, mutable)
+            None
         };
-        if effects.1 && !mutable {
+        if effects.is_some_and(|(_, write)| write) && !receiver_mut {
             return Err(error("E_STATE: `using state.write` requires `mut self`"));
         }
         self.need("{")?;
@@ -113,11 +131,17 @@ impl Parser {
         let body = self.statements(&["}"], 0)?;
         self.need("}")?;
         self.settle(&mut params);
-        Ok((
-            actor,
-            actor_function(name, false, params, result, body),
+        if !type_parameters.is_empty() {
+            self.no_targets_since(targets)?;
+        }
+        Ok(OutsideMethod {
+            owner,
+            type_parameters,
+            public,
+            receiver,
             effects,
-        ))
+            function: actor_function(name, false, params, result, body),
+        })
     }
     pub(super) fn actor_field(&mut self, attached: bool) -> Result<RawField, String> {
         let mutable = if self.eat("let") {
@@ -155,9 +179,11 @@ pub(super) fn actor_function(
     RawFunction {
         name,
         type_parameter: None,
+        type_parameters: Vec::new(),
+        copy: false,
         lifetimes: Vec::new(),
         public: false,
-        receiver_mut: false,
+        receiver: Receiver::implicit(),
         routine: false,
         suspends,
         static_method: false,
@@ -179,6 +205,53 @@ pub(super) fn add_actor_field(fields: &mut Vec<RawField>, field: RawField) -> Re
     }
     fields.push(field);
     Ok(())
+}
+/// A method declared outside its owner. `effects` is an explicit
+/// `using state...` clause, which only an actor can have.
+pub(super) struct OutsideMethod {
+    pub(super) owner: String,
+    type_parameters: Vec<String>,
+    public: bool,
+    receiver: ReceiverMode,
+    effects: Option<(bool, bool)>,
+    function: RawFunction,
+}
+impl OutsideMethod {
+    pub(super) fn add_to_actor(self, actor: &mut RawActor) -> Result<(), String> {
+        if !self.type_parameters.is_empty() {
+            return Err(error("E_GENERIC: actors have no type parameters"));
+        }
+        let effects = self
+            .effects
+            .unwrap_or((true, self.receiver == ReceiverMode::Write));
+        add_actor_member(&mut actor.members, self.function, effects)
+    }
+    pub(super) fn add_to_class(self, class: &mut RawClass) -> Result<(), String> {
+        if self.effects.is_some() {
+            return Err(error("E_STATE: a class method has no `using state` clause"));
+        }
+        if self.type_parameters != class.type_parameters {
+            return Err(error(format!(
+                "E_GENERIC: the receiver must repeat the type parameters of class {}",
+                class.name
+            )));
+        }
+        let mut method = self.function;
+        if class
+            .methods
+            .iter()
+            .any(|known| known.name == method.name && known.params.len() == method.params.len())
+        {
+            return Err(error(format!(
+                "E_DUPLICATE: method {} of class {}",
+                method.name, class.name
+            )));
+        }
+        method.public = self.public;
+        method.receiver.mode = self.receiver;
+        class.methods.push(method);
+        Ok(())
+    }
 }
 pub(super) fn add_actor_member(
     members: &mut Vec<(RawFunction, (bool, bool))>,
@@ -750,7 +823,7 @@ impl Checker<'_> {
                 body.as_slice(),
             ));
         }
-        self.exclusive_arms(scope, vec![], lowered, false)
+        self.exclusive_arms(scope, vec![], lowered, false, None)
     }
     /// `do match result over on Ok(v) -> {...} on Err(e) -> {...} end`.
     pub(super) fn result_match(
@@ -759,18 +832,27 @@ impl Checker<'_> {
         target: &Expr,
         arms: &[(i64, Option<String>, Vec<Stmt>)],
     ) -> Result<(Vec<Instruction>, bool), String> {
-        let receipt = if let Expr::Name(name) = target {
-            self.consume(scope, name)?
-        } else {
-            self.expression(scope, target)?
+        let receipt = match target {
+            Expr::Name(name)
+                if !scope.get(name).is_some_and(|binding| {
+                    binding.access == Access::Read || self.declarations.copy_sum(binding.ty)
+                }) =>
+            {
+                self.consume(scope, name)?
+            }
+            _ => self.match_subject(scope, target)?,
         };
-        if matches!(receipt.ty, Ty::Enum(_) | Ty::Data(_)) {
+        if matches!(receipt.ty, Ty::Enum(_) | Ty::Data(_)) || self.declarations.copy_sum(receipt.ty)
+        {
             return self.outcome_enum(scope, receipt, arms);
         }
         let [(first, _, _), (second, _, _)] = arms else {
             return Err(error("result match requires one Ok arm and one Err arm"));
         };
-        if !matches!(receipt.ty, Ty::Result(_)) || receipt.access != Access::Own || first == second
+        let lender = self.match_lender(&receipt);
+        if !matches!(receipt.ty, Ty::Result(_))
+            || (receipt.access != Access::Own && lender.is_none())
+            || first == second
         {
             return Err(error("result match requires an owned Result"));
         }
@@ -779,9 +861,9 @@ impl Checker<'_> {
             &mut scope.clone(),
             format!("$result{}", self.locals),
             receipt.ty,
-            Access::Own,
+            receipt.access,
             BindingFlavor::Read,
-            None,
+            lender,
         )?;
         let mut lowered = Vec::new();
         for (tag, name, body) in arms {
@@ -800,7 +882,8 @@ impl Checker<'_> {
             scope,
             vec![Instruction::Let(local, receipt.value)],
             lowered,
-            true,
+            lender.is_none(),
+            lender,
         )
     }
     /// Lowers arms of which exactly one runs, joining ownership after them.
@@ -813,6 +896,7 @@ impl Checker<'_> {
         mut code: Vec<Instruction>,
         arms: Vec<(Value, Vec<(Ty, &str, Value)>, &[Stmt])>,
         owned: bool,
+        lender: Option<usize>,
     ) -> Result<(Vec<Instruction>, bool), String> {
         self.uses_text = true;
         let mut chain = vec![Instruction::Panic(Value::Text("invalid match tag".into()))];
@@ -838,7 +922,7 @@ impl Checker<'_> {
                         Access::Copy
                     },
                     BindingFlavor::Read,
-                    None,
+                    lender.filter(|_| ty.owner()),
                 )?;
                 selected.push(Instruction::Let(index, value));
             }
@@ -1058,6 +1142,93 @@ impl Declarations {
             .init_types
             .clone())
     }
+    fn mail_contract(
+        &self,
+        actor: &ActorSignature,
+        mail: &MailActorSignature,
+    ) -> MailActorContract {
+        let list = |types: &[Ty]| {
+            let types: Vec<_> = types.iter().map(|ty| self.contract_type(*ty)).collect();
+            types.join(",")
+        };
+        let fields = actor.fields.iter().map(|field| {
+            let binding = if field.mutable { "let" } else { "val" };
+            format!("{binding} {}:{};", field.name, self.contract_type(field.ty))
+        });
+        MailActorContract {
+            messages: list(&mail.messages),
+            init: list(&mail.init_types),
+            state: fields.collect(),
+        }
+    }
+    /// A type by its full name and shape. Types here already have a transfer
+    /// layout or are state fields, so they are finite.
+    pub(super) fn contract_type(&self, ty: Ty) -> String {
+        let named = |names: &HashMap<(usize, String), usize>, id: usize| {
+            let found = names.iter().filter(|(_, value)| **value == id).min();
+            found.map_or_else(String::new, |((unit, name), _)| {
+                self.unit_name(*unit) + name
+            })
+        };
+        match ty {
+            Ty::Int => "int".into(),
+            Ty::Bool => "bool".into(),
+            Ty::Text => "String".into(),
+            Ty::Bytes => "bytes".into(),
+            Ty::Void => "void".into(),
+            Ty::Array(id) => format!("[{}]", self.contract_type(self.array_element(id))),
+            Ty::Option(id) => {
+                let value = self.option_types.borrow()[id];
+                format!("Option<{}>", self.contract_type(value))
+            }
+            Ty::Result(id) => {
+                let (ok, err) = self.result_types.borrow()[id];
+                format!(
+                    "Result<{},{}>",
+                    self.contract_type(ok),
+                    self.contract_type(err)
+                )
+            }
+            Ty::Channel(id) => {
+                let value = self.channel_types.borrow()[id];
+                format!("Channel<{}>", self.contract_type(value))
+            }
+            Ty::ActorRef(id) => format!("ActorRef<{}>", self.actors[id].name),
+            Ty::Class(id) => {
+                let fields = self.classes[id].fields.iter().map(|field| {
+                    let binding = if field.mutable { "let" } else { "val" };
+                    format!("{binding} {}:{};", field.name, self.contract_type(field.ty))
+                });
+                let fields: String = fields.collect();
+                format!("class {}{{{fields}}}", named(&self.class_names, id))
+            }
+            Ty::Enum(id) | Ty::Data(id) => {
+                let name = match self.target_message(ty) {
+                    Some(message) => format!("ActorTargets<{}>", self.contract_type(message)),
+                    None => named(&self.enum_names, id),
+                };
+                format!("enum {name}{{{}}}", self.enum_contract(id))
+            }
+            // Not a message, argument or state type. The text says so, and the
+            // runtime refuses to upgrade an actor whose contract holds it.
+            _ => "?".into(),
+        }
+    }
+    fn unit_name(&self, unit: usize) -> String {
+        let unit = &self.units[unit];
+        let mut name = String::new();
+        for part in [
+            unit.namespace.as_deref(),
+            unit.module.as_ref().map(|(module, _)| module.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            name += part;
+            name.push('.');
+        }
+        name
+    }
     pub(super) fn mail_programs(&self, tasks: &HashMap<usize, usize>) -> Vec<MailActorProgram> {
         self.actors
             .iter()
@@ -1069,6 +1240,7 @@ impl Declarations {
                     messages: mail.message_layouts.clone(),
                     init: mail.init_layouts.clone(),
                     state_kinds: mail.state_kinds.clone(),
+                    contract: self.mail_contract(actor, mail),
                     start: tasks[&actor.init.expect("start hook")],
                     receive: tasks[&actor.function],
                     tear_down: actor.retire.map(|hook| tasks[&hook]),

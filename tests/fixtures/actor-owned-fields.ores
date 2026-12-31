@@ -1,5 +1,5 @@
 // Scalar actor storage survives separate admitted turns, with one ingress.
-define actor Counter as {
+define serial actor Counter as {
   const base: int = 40;
   val delta: int = 2;
   let total: int = 0;

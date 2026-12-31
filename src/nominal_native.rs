@@ -1,4 +1,4 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift 5c2952f64473.
+//! Nominal graph SSA planning pinned from atto-source.cranelift 01c30777e277.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
@@ -134,6 +134,7 @@ struct TextImports<T> {
     concat: T,
     equal: T,
     starts_with: T,
+    contains: T,
     scalar_length: T,
     replace: T,
 }
@@ -147,6 +148,7 @@ struct ArrayImports<T> {
     pop: Option<T>,
     set: Option<T>,
     decode_codepoints: Option<T>,
+    split: Option<T>,
     encode_codepoints: Option<T>,
     drop: T,
     end: T,
@@ -169,6 +171,8 @@ struct Imports<T> {
     new_mutable: T,
     check: T,
     check_shape: T,
+    /// The schema of a live record, for a call with several implementations.
+    schema: Option<T>,
     get: T,
     set: T,
     text: Option<TextImports<T>>,
@@ -198,6 +202,8 @@ impl Imports<FuncId> {
             uses_process,
             uses_pop,
             uses_codepoints,
+            uses_split,
+            uses_dispatch,
             uses_array_set,
             uses_cli,
             ..
@@ -292,6 +298,7 @@ impl Imports<FuncId> {
                 concat: import("ores_string_concat", 2, I64)?,
                 equal: import("ores_string_equal", 2, I64)?,
                 starts_with: import("ores_string_starts_with", 2, I64)?,
+                contains: import("ores_string_contains_literal", 2, I64)?,
                 scalar_length: import("ores_string_scalar_length", 1, I64)?,
                 replace: import("ores_string_replace_literal", 3, I64)?,
             })
@@ -338,6 +345,11 @@ impl Imports<FuncId> {
                 } else {
                     None
                 },
+                split: if uses_split {
+                    Some(import("ores_string_split_literal", 4, I32)?)
+                } else {
+                    None
+                },
                 encode_codepoints: if uses_codepoints {
                     Some(import("ores_string_region_encode_codepoints", 3, I32)?)
                 } else {
@@ -361,6 +373,9 @@ impl Imports<FuncId> {
             new_mutable: import("ores_record_new_mutable", 4, I64)?,
             check: import("ores_record_check", 2, I64)?,
             check_shape: import("ores_record_check_shape", 3, I64)?,
+            schema: uses_dispatch
+                .then(|| import("ores_record_schema", 1, I64))
+                .transpose()?,
             get: import("ores_record_get", 3, I64)?,
             set: import("ores_record_set", 4, I64)?,
             text,
@@ -414,6 +429,7 @@ impl Imports<FuncId> {
             new_mutable: reference(self.new_mutable),
             check: reference(self.check),
             check_shape: reference(self.check_shape),
+            schema: self.schema.map(&mut reference),
             get: reference(self.get),
             set: reference(self.set),
             process: self.process.as_ref().map(|process| ProcessImports {
@@ -436,6 +452,7 @@ impl Imports<FuncId> {
                 pop: arrays.pop.map(&mut reference),
                 set: arrays.set.map(&mut reference),
                 decode_codepoints: arrays.decode_codepoints.map(&mut reference),
+                split: arrays.split.map(&mut reference),
                 encode_codepoints: arrays.encode_codepoints.map(&mut reference),
                 drop: reference(arrays.drop),
                 end: reference(arrays.end),
@@ -450,6 +467,7 @@ impl Imports<FuncId> {
                 concat: reference(text.concat),
                 equal: reference(text.equal),
                 starts_with: reference(text.starts_with),
+                contains: reference(text.contains),
                 scalar_length: reference(text.scalar_length),
                 replace: reference(text.replace),
             }),
@@ -465,6 +483,7 @@ enum LocalStorage {
 struct PreparedOutput {
     ty: Ty,
     stderr: bool,
+    newline: bool,
 }
 
 fn tail_output(function: &Function) -> Option<PreparedOutput> {
@@ -475,10 +494,11 @@ fn tail_output(function: &Function) -> Option<PreparedOutput> {
         return None;
     }
     match &function.body[function.body.len() - 2..] {
-        [Instruction::Eval(Guest::Print(ty, stderr, _)), Instruction::Return(None)] => {
+        [Instruction::Eval(Guest::Print(ty, stderr, newline, _)), Instruction::Return(None)] => {
             Some(PreparedOutput {
                 ty: *ty,
                 stderr: *stderr,
+                newline: *newline,
             })
         }
         _ => None,
@@ -865,7 +885,13 @@ impl Lower<'_, '_> {
         self.builder.switch_to_block(done);
         self.builder.seal_block(done);
     }
-    fn print(&mut self, ty: Ty, stderr: bool, value: Value) -> Result<Value, String> {
+    fn print(
+        &mut self,
+        ty: Ty,
+        stderr: bool,
+        newline: bool,
+        value: Value,
+    ) -> Result<Value, String> {
         if self.imports.http.is_some() {
             return Err("E_HTTP_STDIO_CONTINUATION_UNIMPLEMENTED".into());
         }
@@ -898,6 +924,9 @@ impl Lower<'_, '_> {
             .ins()
             .load(I64, MemFlagsData::new(), length_slot, 0);
         self.write_all(write, fd, ptr, length);
+        if !newline {
+            return Ok(constant(self.builder, 0));
+        }
         let newline = self
             .texts
             .get("\n")
@@ -1013,13 +1042,40 @@ impl Lower<'_, '_> {
                         value
                     }
                     Binary::BitAnd => self.builder.ins().band(lhs, rhs),
-                    Binary::LogicalShiftRight => {
+                    Binary::BitXor => self.builder.ins().bxor(lhs, rhs),
+                    Binary::Rem | Binary::Mod => {
+                        one_guard(self.builder, rhs, self.fail);
+                        // MIN rem -1 is 0, but a native remainder may trap on
+                        // it. Every value rem 1 is 0 too, so divide by 1.
+                        let negative_one = self.builder.ins().icmp_imm_s(IntCC::Equal, rhs, -1);
+                        let one = constant(self.builder, 1);
+                        let divisor = self.builder.ins().select(negative_one, one, rhs);
+                        let rest = self.builder.ins().srem(lhs, divisor);
+                        if *op == Binary::Rem {
+                            rest
+                        } else {
+                            let size = self.builder.ins().iabs(rhs);
+                            let raised = self.builder.ins().iadd(rest, size);
+                            let negative =
+                                self.builder
+                                    .ins()
+                                    .icmp_imm_s(IntCC::SignedLessThan, rest, 0);
+                            self.builder.ins().select(negative, raised, rest)
+                        }
+                    }
+                    Binary::ShiftLeft
+                    | Binary::LogicalShiftRight
+                    | Binary::ArithmeticShiftRight => {
                         let valid =
                             self.builder
                                 .ins()
                                 .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, rhs, 63);
                         self.fault_unless(valid, control::SHIFT_COUNT);
-                        self.builder.ins().ushr(lhs, rhs)
+                        match op {
+                            Binary::ShiftLeft => self.builder.ins().ishl(lhs, rhs),
+                            Binary::LogicalShiftRight => self.builder.ins().ushr(lhs, rhs),
+                            _ => self.builder.ins().sshr(lhs, rhs),
+                        }
                     }
                     Binary::Div => {
                         self.fault_unless(rhs, control::ZERO_DIVISOR);
@@ -1106,37 +1162,14 @@ impl Lower<'_, '_> {
                 let field = constant(self.builder, 1);
                 call(self.builder, self.imports.get, &[sum, schema, field])
             }
-            Guest::InterfaceCast(interface, class, object) => {
-                let object = self.expression(object)?;
-                let class = constant(self.builder, *class as i64);
-                self.allocate_record((1 << 22) + *interface as i64, 0, &[class, object])?
-            }
-            Guest::InterfaceCall(interface, targets, receiver, arguments) => {
-                let receiver = self.expression(receiver)?;
+            // The object's own schema names its class; no wrapper is needed.
+            Guest::InterfaceCast(object) => self.expression(object)?,
+            Guest::InterfaceCall(targets, receiver, arguments) => {
+                let object = self.expression(receiver)?;
                 let mut args = Vec::new();
                 for argument in arguments {
                     args.push(self.expression(argument)?);
                 }
-                let schema = constant(self.builder, (1 << 22) + *interface as i64);
-                let fields = constant(self.builder, 2);
-                let status = call(
-                    self.builder,
-                    self.imports.check_shape,
-                    &[receiver, schema, fields],
-                );
-                zero_guard(self.builder, status, self.fail);
-                let class_index = constant(self.builder, 0);
-                let object_index = constant(self.builder, 1);
-                let class_id = call(
-                    self.builder,
-                    self.imports.get,
-                    &[receiver, schema, class_index],
-                );
-                let object = call(
-                    self.builder,
-                    self.imports.get,
-                    &[receiver, schema, object_index],
-                );
                 if targets.is_empty() {
                     // No concrete class in this closed graph can produce an
                     // interface owner. Any attempted call fails closed.
@@ -1146,19 +1179,27 @@ impl Lower<'_, '_> {
                 } else {
                     let join = self.builder.create_block();
                     self.builder.append_block_param(join, I64);
+                    // A failed `check` ends the program, so it cannot be used to try
+                    // one class after another.
+                    let found = if let [(class, _)] = targets.as_slice() {
+                        let schema = constant(self.builder, *class as i64 + 1);
+                        let status = call(self.builder, self.imports.check, &[object, schema]);
+                        zero_guard(self.builder, status, self.fail);
+                        schema
+                    } else {
+                        let schema = self.imports.schema.ok_or("E_NOMINAL_DISPATCH_ABI")?;
+                        call(self.builder, schema, &[object])
+                    };
                     for (class, function) in targets {
                         let selected =
                             self.builder
                                 .ins()
-                                .icmp_imm_s(IntCC::Equal, class_id, *class as i64);
+                                .icmp_imm_s(IntCC::Equal, found, *class as i64 + 1);
                         let target = self.builder.create_block();
                         let next = self.builder.create_block();
                         self.builder.ins().brif(selected, target, &[], next, &[]);
                         self.builder.switch_to_block(target);
                         self.builder.seal_block(target);
-                        let schema = constant(self.builder, *class as i64 + 1);
-                        let status = call(self.builder, self.imports.check, &[object, schema]);
-                        zero_guard(self.builder, status, self.fail);
                         let depth = self.builder.ins().iadd_imm_s(self.depth, 1);
                         let mut actuals = vec![depth];
                         actuals.extend(self.array_context);
@@ -1455,9 +1496,9 @@ impl Lower<'_, '_> {
                 guard(self.builder, valid, self.fail);
                 result
             }
-            Guest::Print(ty, stderr, value) => {
+            Guest::Print(ty, stderr, newline, value) => {
                 let value = self.expression(value)?;
-                self.print(*ty, *stderr, value)?
+                self.print(*ty, *stderr, *newline, value)?
             }
             Guest::TextCodepoints(receiver) => {
                 let text = self.expression(receiver)?;
@@ -1537,6 +1578,36 @@ impl Lower<'_, '_> {
                 let result = call(self.builder, runtime.starts_with, &[receiver, prefix]);
                 self.healthy_text()?;
                 result
+            }
+            Guest::TextContains(receiver, needle) => {
+                let receiver = self.expression(receiver)?;
+                let needle = self.expression(needle)?;
+                let runtime = self.imports.text.as_ref().ok_or("E_NOMINAL_TEXT_ABI")?;
+                let result = call(self.builder, runtime.contains, &[receiver, needle]);
+                self.healthy_text()?;
+                result
+            }
+            Guest::TextSplit(receiver, separator) => {
+                let receiver = self.expression(receiver)?;
+                let separator = self.expression(separator)?;
+                // The runtime ends the process on an empty separator; fail the guest instead.
+                let runtime = self.imports.text.as_ref().ok_or("E_NOMINAL_TEXT_ABI")?;
+                let length = call(self.builder, runtime.scalar_length, &[separator]);
+                self.healthy_text()?;
+                let valid = self.builder.ins().icmp_imm_s(IntCC::NotEqual, length, 0);
+                guard(self.builder, valid, self.fail);
+                let array = self.array_allocate(&[])?;
+                let (region, token) = self.writable_array(array)?;
+                let split = self
+                    .imports
+                    .arrays
+                    .as_ref()
+                    .and_then(|arrays| arrays.split)
+                    .ok_or("E_NOMINAL_STRING_SPLIT_ABI")?;
+                let status = call(self.builder, split, &[region, token, receiver, separator]);
+                let ok = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 0);
+                guard(self.builder, ok, self.fail);
+                array
             }
             Guest::Replace(receiver, needle, replacement) => {
                 let receiver = self.expression(receiver)?;
@@ -1716,7 +1787,7 @@ impl Lower<'_, '_> {
                         return Ok(true);
                     }
                 }
-                Instruction::SetField(class, field, ty, receiver, rhs) => {
+                Instruction::SetField(class, field, ty, receiver, rhs, moved) => {
                     let receiver = self.expression(receiver)?;
                     let value = self.expression(rhs)?;
                     let schema = constant(self.builder, *class as i64 + 1);
@@ -1730,7 +1801,7 @@ impl Lower<'_, '_> {
                         // generation before the record can publish replacement.
                         self.writable_array(value)?;
                         let (region, token) = self.writable_array(current)?;
-                        Some((current, region, token))
+                        (!moved).then_some((current, region, token))
                     } else {
                         None
                     };
@@ -1840,9 +1911,9 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
         | Guest::TextCodepoints(value)
         | Guest::SumTest(_, _, value)
         | Guest::SumUnwrap(_, _, value)
-        | Guest::Print(_, _, value)
+        | Guest::Print(_, _, _, value)
         | Guest::ToText(_, value)
-        | Guest::InterfaceCast(_, _, value)
+        | Guest::InterfaceCast(value)
         | Guest::Await(_, value)
         | Guest::ArrayPop(_, value) => collect_expr(value, texts, calls),
         Guest::Binary(_, left, right)
@@ -1852,7 +1923,9 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
         | Guest::SumUnwrapOr(_, left, right)
         | Guest::ArrayAdd(left, right, _)
         | Guest::FlatArrayAdd(_, left, right)
-        | Guest::StartsWith(left, right) => {
+        | Guest::StartsWith(left, right)
+        | Guest::TextContains(left, right)
+        | Guest::TextSplit(left, right) => {
             collect_expr(left, texts, calls);
             collect_expr(right, texts, calls);
         }
@@ -1932,7 +2005,7 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
                 collect_expr(arg, texts, calls);
             }
         }
-        Guest::InterfaceCall(_, targets, receiver, args) => {
+        Guest::InterfaceCall(targets, receiver, args) => {
             calls.extend(targets.iter().map(|(_, function)| *function));
             collect_expr(receiver, texts, calls);
             for arg in args {
@@ -1988,7 +2061,7 @@ fn collect_code(code: &[Instruction], texts: &mut BTreeMap<String, ()>, calls: &
                 collect_expr(array, texts, calls);
                 collect_code(body, texts, calls);
             }
-            Instruction::SetField(_, _, _, receiver, value) => {
+            Instruction::SetField(_, _, _, receiver, value, _) => {
                 collect_expr(receiver, texts, calls);
                 collect_expr(value, texts, calls);
             }
@@ -2148,7 +2221,7 @@ fn emit_function(
         if lower.statements(&function.body[..split])? {
             return Err("E_HTTP_STDIO_PREPARE_EARLY_RETURN".into());
         }
-        let Instruction::Eval(Guest::Print(_, _, value)) = &function.body[split] else {
+        let Instruction::Eval(Guest::Print(_, _, _, value)) = &function.body[split] else {
             return Err("E_HTTP_STDIO_PREPARE".into());
         };
         let prepared = lower.expression(value)?;

@@ -117,6 +117,10 @@ run_case(stdout_write "${fixtures}/stdout_write.atto" 0)
 run_case(expect_ok "${fixtures}/expect_ok.atto" 42)
 run_case(expect_err "${fixtures}/expect_err.atto" nonzero)
 run_case(import_fnc "${fixtures}/import_fnc/main.atto" 0)
+run_case(dotted_modules "${fixtures}/dotted_modules/main.atto" 42)
+run_case(dotted_inline_modules "${fixtures}/dotted_inline_modules.atto" 42)
+run_case(template_module_calls "${fixtures}/template_module_calls.atto" 42)
+run_case(public_modules "${fixtures}/public_modules/main.atto" 42)
 run_case(attolang_equality "${fixtures}/attolang_equality.atto" 0)
 run_case(do_ifnot_unless "${fixtures}/do_ifnot_unless.atto" 7)
 # Recover the Boolean-domain coverage from historical #788 without replacing
@@ -173,11 +177,27 @@ endforeach()
 run_case(do_ifnot_loop_break "${fixtures}/do_ifnot_loop_break.atto" 3)
 run_case(do_unless_loop_break "${fixtures}/do_unless_loop_break.atto" 4)
 run_case(do_ifnot_nested_loops "${fixtures}/do_ifnot_nested_loops.atto" 2)
+run_case(loop_bodies "${fixtures}/loop_bodies.atto" 42)
+run_case(general_loops "${fixtures}/general_loops.atto" 42)
+run_case(loop_owners "${fixtures}/loop_owners.atto" 42)
+run_case(constructor_bodies "${fixtures}/constructor_bodies.atto" 42)
+run_case(inline_modules "${fixtures}/inline_modules.atto" 42)
+run_case(sum_match "${fixtures}/sum_match.atto" 42)
+run_case(sum_match_once "${fixtures}/sum_match_once.atto" 42)
 # Real compiler + LLVM IR + clang + process exit status, not parser-only fixtures.
 run_case(comma_body_fnc_routine "${fixtures}/comma_body_fncs.atto" 42)
 run_case(comma_body_mtd "${fixtures}/comma_body_methods.atto" 42)
 run_case(comma_body_named_pipe "${fixtures}/comma_body_named_pipe.atto" 42)
 
+
+# Constructor bodies: a field must hold a value before statements that could
+# read it, and a final field is written once.
+reject_case(constructor_field_unset
+  "define pub class R as\n final int limit;\n pub constructor(int c) { if c < 1 do throw! new Error(\"a\"); fi }\n pub v(): int { return self.limit; }\nend\npub fnc main(): int { val R r = new R(3); return r.v(); }\n"
+  "E_CONSTRUCTOR_FIELD_INIT")
+reject_case(constructor_final_twice
+  "define pub class R as\n final int limit;\n pub constructor(int c) { if c < 1 do throw! new Error(\"a\"); fi self.limit = c; self.limit = 3; }\n pub v(): int { return self.limit; }\nend\npub fnc main(): int { val R r = new R(3); return r.v(); }\n"
+  "cannot reassign final class field")
 
 # Strict native scalar equality enforces identical operand types. The
 # accepted aliases are all lowered to static comparison instructions.
@@ -240,19 +260,113 @@ reject_case(stdout_write_two_args
 reject_case(stdout_unknown_member
   "fnc main(): void {\n  stdio.stdout.flush(\"a\");\n  return;\n}\n"
   "unsupported native stdio.stdout operation")
-reject_case(scalar_loop_rejects_host_effects
-  "pub fnc main(): int { let int i = 0; loop { stdio.stdout.write(i); break; } return i; }\n"
-  "native scalar loop requires pure scalar writes and structured loop control")
-reject_case(scalar_loop_rejects_owned_resources
-  "pub fnc main(): int { loop { let int inner = 1; break; } return 0; }\n"
-  "native scalar loop requires pure scalar writes and structured loop control")
+reject_case(loop_local_ends_with_body
+  "pub fnc main(): int { loop { let int inner = 1; break; } return inner; }\n"
+  "unknown parameter 'inner'")
+reject_case(loop_local_shadows_outer
+  "pub fnc main(): int { let int n = 0; loop { let int n = 1; break; } return n; }\n"
+  "duplicate branch-local name 'n'")
+# A break or continue must not carry a move of an outer value out of the loop.
+reject_case(loop_break_after_outer_move
+  "pub fnc main(): int { let int score = 42; let int got = 0; loop { got = rt take score; break; } return got; }\n"
+  "break/continue must preserve outer owners and loans")
+reject_case(loop_continue_after_outer_move
+  "pub fnc main(): int { let int score = 42; let int got = 0; for (let int i = 0; i < 2; set i <- i + 1) { got = rt take score; continue; } return got; }\n"
+  "break/continue must preserve outer owners and loans")
+reject_case(for_of_writes_borrowed_array
+  "pub fnc main(): int { let mut Array<int> v = new Array<int>(); v.add(1); for (const x of v) { v.add(x); break; } return 0; }\n"
+  "conflicts with active class loan")
+# match on Option/Result: both variants, each once, and only payloads we can hold.
+reject_case(sum_match_missing_variant
+  "fnc f(Option<int> x): int { match x over on Some(v) -> { return v; } end return 0; }\nfnc main(): int { return f(None); }\n"
+  "must cover both variants")
+reject_case(sum_match_duplicate_variant
+  "fnc f(Option<int> x): int { match x over on Some(v) -> { return v; } on Some(w) -> { return w; } on None -> { return 0; } end }\nfnc main(): int { return f(None); }\n"
+  "duplicate native match pattern 'Some'")
+reject_case(sum_match_mixed_families
+  "fnc f(Option<int> x): int { match x over on Some(v) -> { return v; } on Err(e) -> { return e; } end }\nfnc main(): int { return f(None); }\n"
+  "cannot mix Option and Result patterns")
+reject_case(sum_match_wrong_family
+  "fnc f(Option<int> x): int { match x over on Ok(v) -> { return v; } on Err(e) -> { return e; } end }\nfnc main(): int { return f(None); }\n"
+  "unsupported native sum method or arity")
+reject_case(sum_match_wildcard_first
+  "fnc f(Option<int> x): int { match x over on Some(v) -> { return v; } on _ -> { return 0; } on None -> { return 1; } end }\nfnc main(): int { return f(None); }\n"
+  "wildcard arm must be last")
+reject_case(sum_match_guard
+  "fnc f(Option<int> x): int { match x over on Some(v) when v > 1 -> { return v; } on _ -> { return 0; } end }\nfnc main(): int { return f(None); }\n"
+  "guards, aliases and typed arms are unsupported")
+reject_case(sum_match_nested_pattern
+  "fnc f(Option<int> x): int { match x over on Some(Some(v)) -> { return v; } on _ -> { return 0; } end }\nfnc main(): int { return f(None); }\n"
+  "expected non-keyword identifier")
+reject_case(sum_match_payload_escapes
+  "fnc f(Option<int> x): int { match x over on Some(v) -> { } on None -> { } end return v; }\nfnc main(): int { return f(None); }\n"
+  "unknown parameter 'v'")
+reject_case(sum_match_one_arm_falls_through
+  "fnc f(Option<int> x): int { match x over on Some(v) -> { return v; } on None -> { } end }\nfnc main(): int { return f(None); }\n"
+  "RETURN_EXPLICIT_REQUIRED")
+reject_case(sum_match_scalar_subject
+  "fnc f(int x): int { match x over on Some(v) -> { return v; } on None -> { return 0; } end }\nfnc main(): int { return f(1); }\n"
+  "native match needs an Option or Result subject")
+reject_case(sum_match_payload_type
+  "fnc f(Option<bool> x): int { match x over on Some(v) -> { return v; } on None -> { return 0; } end }\nfnc main(): int { return f(None); }\n"
+  "structured return requires int, got bool")
 
-reject_case(scalar_loop_rejects_early_return
-  "pub fnc main(): int { loop { do ifnot false then return 4; fi } return 0; }\n"
-  "native scalar loop requires pure scalar writes and structured loop control")
+# A module that shares its file keeps its members private and its name unique.
+reject_case(inline_module_private_member
+  "define module A as\n  fnc secret(): int { return 1; }\nend\nfnc main(): int { return A.secret(); }\n"
+  "imported function is private: 'A.secret'")
+reject_case(inline_module_unqualified_member
+  "define module A as\n  pub fnc one(): int { return 1; }\nend\nfnc main(): int { return one(); }\n"
+  "unknown function")
+reject_case(inline_module_cannot_see_file_functions
+  "define module A as\n  pub fnc one(): int { return helper(); }\nend\nfnc helper(): int { return 1; }\nfnc main(): int { return A.one(); }\n"
+  "unknown function")
+reject_case(inline_module_duplicate
+  "define module A as\n  pub fnc one(): int { return 1; }\nend\ndefine module A as\n  pub fnc two(): int { return 2; }\nend\nfnc main(): int { return A.one(); }\n"
+  "duplicate module 'A'")
+reject_case(inline_module_name_shadowed
+  "define module A as\n  pub fnc one(): int { return 1; }\nend\nfnc main(): int { val int A = 2; return A; }\n"
+  "cannot be shadowed: 'A'")
+# The error is on the last line; its byte offset must count the module's text.
+reject_case(inline_module_error_offset
+  "define module A as\n  pub fnc one(): int { return 1; }\nend\nfnc main(): int { return ]; }\n"
+  "at byte 83")
+
+# Loop bodies (atto-spec 27): one closing word, no empty condition, no post-test
+# suffix read as a second loop, and the same purity rule for every spelling.
+reject_case(loop_body_missing_close
+  "pub fnc main(): int { let int i = 0; while i < 3 do i = i + 1; return i; }\n"
+  "expected 'end'")
+reject_case(loop_body_two_closes
+  "pub fnc main(): int { loop do { break; } end return 0; }\n"
+  "expected")
+reject_case(while_empty_condition
+  "pub fnc main(): int { while () { } return 0; }\n"
+  "while requires a condition")
+reject_case(while_integer_condition
+  "pub fnc main(): int { let int i = 0; while 1 do i = i + 1; done return i; }\n"
+  "native if condition")
+reject_case(while_writes_parameter
+  "fnc f(int n): int { while n > 0 do n = n - 1; done return n; }\npub fnc main(): int { return f(3); }\n"
+  "E_IMMUTABLE_REBIND")
+reject_case(loop_post_test_suffix
+  "pub fnc main(): int { let int i = 0; loop { i = i + 1; break; } while (i < 3); return i; }\n"
+  "native post-test loop is unsupported")
+reject_case(break_needs_loop
+  "pub fnc main(): int { let int n = 0; for (let int i = 0; i < 3; set i <- i + 1) do set n <- i; done if true do break; fi return n; }\n"
+  "break/continue requires an enclosing loop")
+reject_target_case(while_denied_hard_rt
+  "pub fnc main(): int { let int i = 0; while i < 3 do i = i + 1; done return i; }\n"
+  "requires WCET/termination" "--profile=native-hard-rt")
+reject_target_case(while_denied_wasm32
+  "pub fnc main(): int { let int i = 0; while i < 3 do i = i + 1; done return i; }\n"
+  "requires WCET/termination" "--target=wasm32")
+reject_target_case(while_denied_cortex_m
+  "pub fnc main(): int { let int i = 0; while i < 3 do i = i + 1; done return i; }\n"
+  "requires WCET/termination" "--target=thumbv7m-none-eabi")
 reject_case(scalar_loop_rejects_unscoped_continue
   "pub fnc main(): int { do ifnot false then continue; fi return 0; }\n"
-  "native break/continue in conditional arms requires verified loop continuation lowering")
+  "break/continue requires an enclosing loop")
 reject_target_case(scalar_loop_denied_hard_rt
   "pub fnc main(): int { loop { break; } return 0; }\n"
   "requires WCET/termination" "--profile=native-hard-rt")
@@ -265,7 +379,7 @@ reject_target_case(scalar_loop_denied_cortex_m
 
 reject_case(ifnot_break_requires_native_continuation
   "pub fnc main(): int { do ifnot false then break; fi return 0; }\n"
-  "native break/continue in conditional arms requires verified loop continuation lowering")
+  "break/continue requires an enclosing loop")
 reject_case(unless_value_break_not_an_expression
   "pub fnc main(): int { return unless true then break else 7 fi; }\n"
   "value if/ifnot/unless branch must produce a value")
@@ -342,6 +456,27 @@ reject_closed_world_case(unregistered_reflection
   "fnc main(): int { return Reflect.get(1); }\n")
 reject_closed_world_case(runtime_nested_class
   "fnc main(): int { define class Mutable as end; return 0; }\n")
+
+# Dotted module names are one flat logical name (atto-spec import-selectors-v1).
+set(dotted "import module foo.bar from \"./lib.atto\";\n")
+reject_case(dotted_module_name_must_match
+  "${dotted}fnc main(): int { return foo.bar.shown(1); }\n" "does not declare selected module")
+reject_case(dotted_module_ambiguous_local
+  "${dotted}fnc main(): int { val int foo = 1; return foo + foo.bar.shown(1); }\n" "E_MODULE_PATH_AMBIGUOUS")
+reject_case(dotted_module_ambiguous_in_template
+  "define module foo.bar { pub fnc one(): string { return \"1\"; } }\nfnc main(): int { val int foo = 1; stdio.stdout.println(`\${foo.bar.one()}`); return foo; }\n" "E_MODULE_PATH_AMBIGUOUS")
+reject_case(dotted_inline_module_prefix
+  "define module foo.bar { pub fnc one(): int { return 1; } }\nfnc main(): int { return foo.one(); }\n" "foo")
+reject_case(dotted_module_too_deep
+  "define module a.b.c.d.e.f.g.h.i as fnc main(): int { return 1; } end\n" "exceeds 8 components")
+reject_case(dotted_module_trailing_dot
+  "define module foo. as fnc main(): int { return 1; } end\n" "expected fnc")
+reject_case(dotted_module_reserved_component
+  "define module foo.class as fnc main(): int { return 1; } end\n" "expected fnc")
+reject_case(braced_module_needs_brace
+  "define module foo.bar { fnc main(): int { return 1; } end\n" "expected fnc")
+reject_case(as_module_needs_end
+  "define module foo.bar as fnc main(): int { return 1; } }\n" "expected fnc")
 
 if(failures GREATER 0)
   message(FATAL_ERROR "atto parity syntax: ${failures} failure(s)")

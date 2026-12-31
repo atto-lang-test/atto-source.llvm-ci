@@ -47,6 +47,8 @@ fn builder_class(index: usize) -> RawClass {
     };
     RawClass {
         name: format!("$ActorTargetsBuilder{index}"),
+        type_parameters: vec![],
+        copy: false,
         public: true,
         fields: vec![
             field("$entries", "String", true),
@@ -306,6 +308,7 @@ impl Checker<'_> {
                                 Ty::Text,
                                 Value::Local(index),
                                 concat(entries(), Value::Local(added)),
+                                false,
                             );
                             Ok(Some(TypedValue::plain(
                                 Ty::Void,

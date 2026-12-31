@@ -2,7 +2,7 @@
 +++ b/src/nominal_native.rs
 @@ -1,2 +1,2 @@
 -//! Independent native code generation for the synchronous nominal graph.
-+//! Nominal graph SSA planning pinned from atto-source.cranelift 5c2952f64473.
++//! Nominal graph SSA planning pinned from atto-source.cranelift 01c30777e277.
  //! Checked record/String ABI operations are shared with native runtimes; the
 @@ -4,13 +4,12 @@
  use crate::nominal_frontend::{
@@ -29,58 +29,60 @@
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      name: &str,
-@@ -190,3 +189,3 @@
+@@ -194,3 +193,3 @@
      fn declare(
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          program: &Program,
-@@ -383,3 +382,3 @@
+@@ -398,3 +397,3 @@
          &self,
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          ctx: &mut cranelift_codegen::Context,
-@@ -478,9 +477,8 @@
+@@ -497,10 +496,9 @@
      match &function.body[function.body.len() - 2..] {
 -        [
--            Instruction::Eval(Guest::Print(ty, stderr, _)),
+-            Instruction::Eval(Guest::Print(ty, stderr, newline, _)),
 -            Instruction::Return(None),
 -        ] => Some(PreparedOutput {
 -            ty: *ty,
 -            stderr: *stderr,
+-            newline: *newline,
 -        }),
-+        [Instruction::Eval(Guest::Print(ty, stderr, _)), Instruction::Return(None)] => {
++        [Instruction::Eval(Guest::Print(ty, stderr, newline, _)), Instruction::Return(None)] => {
 +            Some(PreparedOutput {
 +                ty: *ty,
 +                stderr: *stderr,
++                newline: *newline,
 +            })
 +        }
          _ => None,
-@@ -502,3 +500,3 @@
+@@ -522,3 +520,3 @@
  fn serve_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -522,3 +520,3 @@
+@@ -542,3 +540,3 @@
  fn task_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -547,3 +545,3 @@
+@@ -567,3 +565,3 @@
  fn v2_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -2066,3 +2064,3 @@
+@@ -2139,3 +2137,3 @@
  fn emit_function(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2289,3 +2287,3 @@
+@@ -2362,3 +2360,3 @@
  fn emit_wrapper(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2386,17 +2384,11 @@
+@@ -2459,17 +2457,11 @@
  
 -fn object_module() -> Result<ObjectModule, String> {
 -    let mut flags = settings::builder();
@@ -105,7 +107,7 @@
 +) -> Result<String, String> {
 +    let mut module = IrModule::new();
      if module.target_config().pointer_type() != I64 {
-@@ -2656,3 +2648,3 @@
+@@ -2729,3 +2721,3 @@
      }
 -    module.finish().emit().map_err(|e| e.to_string())
 -}

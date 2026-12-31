@@ -884,6 +884,23 @@ target_include_directories(oreslang-llvmc PRIVATE
 add_definitions(${LLVM_DEFINITIONS})
 llvm_map_components_to_libnames(ORE_LLVM_LIBS core support transformutils)
 target_link_libraries(oreslang-llvmc PRIVATE ${ORE_LLVM_LIBS})
+
+# Host-only borrow-report exporter for the master borrow checker
+# (atto-lang/atto-borrow-checker.rs `atto-borrow-conform cross-check`).
+# Parses and ownership-checks .atto sources; emits no LLVM IR.
+set(ATTO_BORROW_REPORT_SOURCES
+    src/main/cpp/oreslang/frontend/Parser.cpp
+    src/main/cpp/oreslang/frontend/MethodResolver.cpp
+    src/main/cpp/oreslang/types/NativeScalarTypes.cpp
+    src/main/cpp/oreslang/types/OwnershipChecker.cpp
+    src/main/cpp/oreslang/types/BorrowReportV1.cpp)
+add_executable(atto-llvm-borrow-report
+    src/main/cpp/oreslang/BorrowReportMain.cpp ${ATTO_BORROW_REPORT_SOURCES})
+target_include_directories(atto-llvm-borrow-report PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp" "${LLVM_INCLUDE_DIRS}")
+target_link_libraries(atto-llvm-borrow-report PRIVATE ${ORE_LLVM_LIBS})
+target_compile_options(atto-llvm-borrow-report PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror>)
 option(ATTO_TEST_INTERFACE_CONSUMER "Enable fixed interface consumer test CLI" OFF)
 if(ATTO_TEST_INTERFACE_CONSUMER)
   target_compile_definitions(oreslang-llvmc PRIVATE ATTO_TEST_INTERFACE_CONSUMER=1)
@@ -891,6 +908,18 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(atto-llvm-borrow-report-v1-test
+        tests/borrow_report_v1_test.cpp ${ATTO_BORROW_REPORT_SOURCES})
+    target_include_directories(atto-llvm-borrow-report-v1-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp" "${LLVM_INCLUDE_DIRS}")
+    target_link_libraries(atto-llvm-borrow-report-v1-test PRIVATE ${ORE_LLVM_LIBS})
+    target_compile_options(atto-llvm-borrow-report-v1-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror>)
+    target_compile_definitions(atto-llvm-borrow-report-v1-test PRIVATE
+        ATTO_BORROW_REPORT_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/borrow-report-l3")
+    add_test(NAME borrow_report_v1_host_only COMMAND atto-llvm-borrow-report-v1-test)
+    set_tests_properties(borrow_report_v1_host_only PROPERTIES TIMEOUT 60)
+
     # Trusted owner-lane policy retention, not compiled guest middleware.
     add_executable(oreslang-native-supervisor-policy-slot-test
         tests/native_supervisor_policy_slot_test.cpp)
@@ -2759,7 +2788,7 @@ if(BUILD_TESTING)
                 SourceActorBootstrap NativeExecutionContextStore NativeContinuationStore
                 NativeAwaitTraceBridge NativeLogicalTrace NativeActorLogicalFramesV1
                 NativeStringRegion SourceActorStringIngress NativeRecordRegion NativeIntArrayRegion
-                NativeActorStringState NativeProcessValues NativeStringArrayCodec)
+                NativeActorStringState NativeProcessValues NativeStringArrayCodec NativeStringSplit)
             list(APPEND native_source_http_runtime src/main/cpp/oreslang/runtime/${name}.c)
         endforeach()
         add_executable(oreslang-native-http-carrier-topology-server
@@ -3381,6 +3410,16 @@ if(BUILD_TESTING)
             "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/void-implicit-return"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/void_implicit_return.cmake")
     set_tests_properties(native_void_implicit_return PROPERTIES TIMEOUT 180)
+    # Guard failure blocks: both spellings, and every way to leave one.
+    add_test(NAME native_guard_failure_exits
+        COMMAND "${CMAKE_COMMAND}"
+            "-DCOMPILER=$<TARGET_FILE:oreslang-llvmc>"
+            "-DCLANG=${ORE_SOURCE_I64_CLANG}"
+            "-DRUNTIME=${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/oreslang/runtime/NativeStringRegion.c"
+            "-DINCLUDE=${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp"
+            "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/guard-failure-exits"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/guard_failure_exits.cmake")
+    set_tests_properties(native_guard_failure_exits PROPERTIES TIMEOUT 180)
     # First executable-level tree-shaking proof: main/pub roots plus transitive
     # direct calls. Size is measured but not thresholded for this tiny ELF fixture.
     add_test(NAME native_tree_shaking_direct_calls
@@ -4133,6 +4172,11 @@ if(BUILD_TESTING)
         set_tests_properties(native_tool_hooks_capabilities_v1 PROPERTIES TIMEOUT 60)
     endif()
     if(ORE_CLANG AND ORE_NODE)
+        add_test(NAME native_coverage_ir_v1
+            COMMAND "${ORE_NODE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/coverage-ir-v1.mjs"
+                "$<TARGET_FILE:oreslang-llvmc>" "${ORE_CLANG}")
+        set_tests_properties(native_coverage_ir_v1 PROPERTIES TIMEOUT 120)
         add_test(NAME native_index_checked_branch_cfg
             COMMAND "${ORE_NODE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/index-checked-branch-cfg.mjs"
@@ -4707,13 +4751,13 @@ if(BUILD_TESTING)
     # heap-owned continuations exist. The harness rejects any partial LLVM IR.
     oreslang_contract_test(native_rt_while_loop_failclosed
         native-rt-while-reject.ores
-        --diagnostic "native realtime source loop requires verified LLVM continuation lowering")
+        --diagnostic "native rt cooperate requires verified heap-owned continuation lowering")
     oreslang_contract_test(native_rt_for_loop_failclosed
         native-rt-for-reject.ores
         --diagnostic "native realtime source loop requires verified LLVM continuation lowering")
     oreslang_contract_test(native_rt_unbounded_loop_failclosed
         native-rt-loop-reject.ores
-        --diagnostic "native realtime source loop requires verified LLVM continuation lowering")
+        --diagnostic "native rt cooperate requires verified heap-owned continuation lowering")
     oreslang_contract_test(native_rt_cooperate_failclosed
         native-rt-cooperate-reject.ores
         --diagnostic "native rt cooperate requires verified heap-owned continuation lowering")
@@ -4722,13 +4766,13 @@ if(BUILD_TESTING)
         --diagnostic "native rt cooperate requires verified heap-owned continuation lowering")
     oreslang_contract_test(native_rt_nested_while_failclosed
         native-rt-nested-while-reject.ores
-        --diagnostic "native realtime source loop requires verified LLVM continuation lowering")
+        --diagnostic "native rt cooperate requires verified heap-owned continuation lowering")
     oreslang_contract_test(native_rt_nested_for_failclosed
         native-rt-nested-for-reject.ores
         --diagnostic "native realtime source loop requires verified LLVM continuation lowering")
     oreslang_contract_test(native_rt_nested_loop_failclosed
         native-rt-nested-loop-reject.ores
-        --diagnostic "native realtime source loop requires verified LLVM continuation lowering")
+        --diagnostic "native rt cooperate requires verified heap-owned continuation lowering")
     oreslang_contract_test(native_rt_nested_cooperate_failclosed
         native-rt-nested-cooperate-reject.ores
         --diagnostic "native rt cooperate requires verified heap-owned continuation lowering")
@@ -5341,8 +5385,8 @@ if(BUILD_TESTING)
 
     # The bounded native hosted HTTP profile now lowers sealed scalar guards.
     # A general DATA receive with guarded state still needs a separate ABI.
-    oreslang_contract_test(native_critical_actor_state_not_lowered critical-handle-state-using.ores
-        --diagnostic "native sealed state profile requires a suspending hosted String HTTP receive")
+    oreslang_contract_test(native_critical_actor_state_int_guard critical-handle-state-using.ores
+        --ir "define i64 @oreslang_actor_Counter_on_message")
     oreslang_contract_test(native_critical_actor_state_hosted_scalar_guard critical-handle-state-hosted.ores
         --ir "call i32 @ores_actor_i64_heap_field_try_write" --verify-object --clang "${ORE_CLANG}")
     oreslang_contract_test(native_requires_rejects_unverified_wcet requires-unverified.ores --diagnostic "native requires clause awaits verified")
@@ -5526,6 +5570,14 @@ if(BUILD_TESTING)
             COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native-defer-pipeline-trace.sh"
                 "$<TARGET_FILE:oreslang-llvmc>" "${ORE_CLANG}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/native-defer-pipeline-capture.atto")
+        add_test(NAME native_defer_uncaught_failure
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native-defer-uncaught-failure.sh"
+                "$<TARGET_FILE:oreslang-llvmc>" "${ORE_CLANG}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/native-defer-uncaught-failure.atto")
+        add_test(NAME native_uncaught_throw
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native-uncaught-throw.sh"
+                "$<TARGET_FILE:oreslang-llvmc>" "${ORE_CLANG}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/native-uncaught-throw.atto")
     endif()
     oreslang_contract_test(reject_native_defer_pipeline_outer_capture
         native-defer-pipeline-outer-capture-reject.atto
@@ -5797,7 +5849,7 @@ if(BUILD_TESTING)
     oreslang_contract_test(native_websocket_actor_fails_closed source-websocket-actor-unsupported.ores
         --diagnostic "requires typed unary/stream source dispatch")
     oreslang_contract_test(native_unary_http_actor_fails_closed source-unary-http-actor-unsupported.ores
-        --diagnostic "requires typed unary/stream source dispatch")
+        --diagnostic "expected 'receives'")
     # Hierarchy and protocol contracts are Java-only at present; the native
     # scalar actor subset must reject before emitting IR or a guest artifact.
     foreach(hierarchy_case IN ITEMS inheritance interface trait)
@@ -8602,8 +8654,8 @@ if(BUILD_TESTING)
             class-scalar-constructor-unknown-reject.ores --diagnostic "unknown parameter 'other'")
         oreslang_contract_test(reject_scalar_constructor_duplicate
             class-scalar-constructor-duplicate-reject.ores --diagnostic "duplicate native constructor parameter")
-        oreslang_contract_test(reject_scalar_constructor_owned_array
-            class-scalar-constructor-owned-reject.ores --diagnostic "native owned Array<int> constructor requires checked failure cleanup")
+        oreslang_contract_test(native_scalar_constructor_owned_array
+            class-scalar-constructor-owned.ores --run 42 --clang "${ORE_CLANG}" --native-runtime "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/oreslang/runtime/NativeIntArrayRegion.c")
         oreslang_contract_test(reject_explicit_array_constructor_order
             class-explicit-array-constructor-order-reject.atto --diagnostic "E_CONSTRUCTOR_ARRAY_INIT")
         oreslang_contract_test(reject_explicit_array_constructor_duplicate

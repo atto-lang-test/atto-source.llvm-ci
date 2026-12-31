@@ -52,8 +52,8 @@ capacity. When a staged candidate's state schema differs, the deploy layer
 derives a migration (atto-spec #662 §3, #684): fields with the same name and
 type are carried, and newly added fields take their compile-time constant
 initializer. A removed or renamed field (renames are never inferred), a
-retyped field, or a new field without a constant initializer needs an
-explicit migrator and is refused at staging (`ATTO_DEPLOY_INCOMPATIBLE`).
+retyped field, or a new field without a constant initializer needs a migration
+block (below); without one it is refused at staging (`ATTO_DEPLOY_INCOMPATIBLE`).
 
 On adoption the actor's own lane runs `atto_actor_heap_migrate_v1` (llvm
 #2146): a fresh heap with the same incarnation, then a pure bounded transform,
@@ -62,10 +62,52 @@ migration fails, the old heap and route stay live and the member reports
 unhealthy (`atto_source_actor_route_failure_v1`). No publication may supersede
 an unadopted migration (`ATTO_ACTOR_CODE_MIGRATION_PENDING`).
 
-There is no reverse migrator in v1, so a migrating candidate is promote-all or
-abort-before-routing. A partial canary, or moving migrated members back,
-returns `ATTO_DEPLOY_ROLLBACK_UNAVAILABLE` (9) (#662 §5). The old heap is not
+Without a `downgrade to` block in the candidate, a migrating candidate is
+promote-all or abort-before-routing. A partial canary, or moving migrated
+members back, returns `ATTO_DEPLOY_ROLLBACK_UNAVAILABLE` (9) (#662 §5). The old heap is not
 retained across a canary.
+
+### Migration blocks
+
+The syntax and rules are in atto-spec, `proposals/actor-upgrade-from-syntax-v1.md`.
+Cranelift, Java and .NET compile the same files from
+`tests/fixtures/atto-actor-migration`.
+
+```atto
+upgrade from (int total, int count, int scratch) as |old, s| -> {
+  s.sum = old.total;
+  s.average = if old.count eq 0 then 0 else Integer.div_trunc(old.total, old.count) fi;
+  drop! old.scratch;
+}
+downgrade to (int total, int count, int scratch) as |cur, s| -> {
+  s.total = cur.sum;
+  s.scratch = 0;
+  drop! cur.average;
+}
+```
+
+- The header lists every field of the other version, in any order. A block
+  applies only if the names and types match exactly. An actor may have several
+  `upgrade from` blocks, so it can skip versions.
+- A field with the same name on both sides is carried unless it is assigned.
+  Any other new field needs a value (`E_UPGRADE_FIELD_UNSOURCED`), and any
+  other old field must be read or dropped with `drop!`
+  (`E_UPGRADE_FIELD_UNDISPOSED`).
+- A block may use constants, arithmetic and conditionals over the old fields.
+  Calls, `self`, output and reads of the new state are refused.
+- If its arithmetic fails (overflow, division by zero), the actor keeps its old
+  state and code. It then accepts only code for that old schema.
+- A written block wins over the derived rules. The target's `upgrade from` is
+  tried first, then the source's `downgrade to`.
+- With a `downgrade to` for the stable version, a candidate may take part of the
+  traffic, be routed back, and be rolled back by the canary controller. Writes
+  made on the new version are converted, not lost. Whatever the block drops is
+  gone.
+- `on_start` still does not run on an upgrade, but a block may assign the field
+  it would have set.
+- The image that holds a block stays loaded until every actor has run it.
+
+Gate: `scripts/test-atto-actor-migration-v1.sh`.
 
 ## Actor source forms
 
@@ -75,13 +117,15 @@ each (`ATTO_GATE_FORM`):
 - `receive(ActorMail<int> mail): void`, or `-> void :: ... end`: the form
   atto-spec chapter 05 requires. Fields are declared in a
   `state { let int f: 0 }` block or as plain `let int f = 0;`. Either way they
-  are sealed: only `self.handle_state(critical-write |s| -> { ... })` and
+  are sealed in an ordinary actor: only `self.handle_state(critical-write |s| -> { ... })` and
   `self.handle_state(critical-read |s| -> ...)` reach them, and `self.f` is
   `E_SEALED` (atto-spec decision 2026-12-22). The message is
   `mail.value`; a bare `mail` is an error. `self.send(x)` is optional and must
   come last. Its value is recorded as the turn's result (0 without one). There
   is no output subscriber on this runtime.
-- `pub fnc on_message(int amount): int`: the older form.
+- `pub fnc on_message(int amount): int`: the older form. It names fields
+  directly and has no `handle_state`, so an actor that uses any field this way
+  must be a `define serial actor`; otherwise the compiler reports `E_SEALED`.
 
 A receive actor has the DATA protocol `on_message(int)->void`, the same string
 and id as Java and Cranelift. The two forms are different protocols, so a
@@ -93,6 +137,68 @@ stops replying is not detected at staging.
 `receive(ActorMail<String> mail)` compiles for the hosted HTTP runtime and has no hot
 deploy fixture yet. Refused with a reason: other message types, `on_start`, actor methods, other
 effects in `receive`, and Wasm or embedded targets.
+A receive body may also bind ints (`val x = ...;`) and update a field with
+`+=`, `-=` or `*=`. The state can be attached from outside the actor, before or
+after it, with `define state on actor Counter as { ... }`; it compiles to the
+same image as an inline `state` block. An actor has exactly one of the two.
+
+### `on_start`
+
+`on_start(): void using state.write { ... }` runs once per incarnation, after
+the field initializers and before the first message. Consequences for deploys:
+
+- A hot upgrade or a rollback keeps the incarnation, so it never runs
+  `on_start`. A restart is a new incarnation and runs the `on_start` of the
+  image it starts on.
+- A field may be declared without a value (`let int total;`) only if
+  `on_start` assigns it before any read. The compiler proves this; nothing
+  defaults to zero.
+- If `on_start` panics, the incarnation never becomes ready, no message runs,
+  and the root supervisor gets the panic. Other actors keep running.
+- A field that is new in the candidate and assigned by its `on_start` has no
+  value an upgraded incarnation could take, even when it also declares one. Unless
+  an `upgrade from` block assigns it, the candidate is refused (`ATTO_DEPLOY_INCOMPATIBLE`, "computed" in the
+  compile-time check).
+
+`on_start` must declare the guards it uses (`using state.read, state.write`).
+On `receive` the clause may be left out, as in the chapter 05 example, but a
+clause that is written must cover the guards used.
+
+Refused with a reason: other message types, printing from an actor, actor
+methods, other effects in a hook, and Wasm or embedded targets.
+
+## Loading an image
+
+`atto_actor_image_load_verified_v1` takes the SHA-256 the caller expects. The
+file is read once, checked, and a private copy of those bytes is loaded, so:
+
+- a file with any other digest is refused before any of its code runs;
+- replacing the file during or after loading changes nothing.
+
+Take the expected digest from an authenticated source such as the release
+record. Computing it from the file being loaded proves nothing. Signatures and
+the libraries an image links to are not checked here.
+`atto_actor_image_load_v1` skips the comparison and is for local development.
+
+## Operation receipts
+
+A controller that loses the reply to a request can send it again safely. Get
+an ID with `atto_actor_cohort_operation_issue_v1`, then pass it to
+`atto_actor_cohort_operation_submit_v1` with a stage, traffic, promote, abort,
+canary start or canary cancel request.
+
+- Same ID, same request: it runs once, and later calls return the first
+  receipt. This includes refusals, so a retry after fixing the cause needs a
+  new ID.
+- Same ID, different request: `11 OPERATION_CONFLICT`.
+- The last 32 receipts are kept. An older ID is `12 RECEIPT_EXPIRED` and never
+  runs again. So is an ID that a later one overtook.
+- An ID from another cohort, or from before a process restart, is
+  `13 OUTCOME_UNKNOWN`. Inspect the cohort instead of resending.
+
+Receipts are in memory only. The direct calls (`set_traffic` and so on) still
+work and leave no receipt. The rules are shared with every backend:
+atto-common-source `stdlib/core/deploy_receipt.atto`.
 
 ## Automatic canary control
 
@@ -111,8 +217,8 @@ rules in atto-common-source `stdlib/core/canary_control.atto`.
   of 0, the first bad member fences the whole candidate before the next tick.
   Direct sends to an actor ID bypass this check, and messages already queued
   are not recalled.
-- A schema-changing candidate goes straight to 100% and is promoted only after
-  every actor has migrated. If it fails it is fenced and HALTED, because it
+- A schema-changing candidate without a `downgrade to` block goes straight to
+  100% and is promoted only after every actor has migrated. If it fails it is fenced and HALTED, because it
   cannot roll back; an operator decides.
 - Not covered: latency or backlog signals, controller state that survives a
   process restart, and coordination across processes.
@@ -137,7 +243,7 @@ manifest, and names the field:
 
 | Diagnostic | Cause |
 | --- | --- |
-| `E_UPGRADE_MIGRATE_MISSING` | field removed, renamed or retyped |
+| `E_UPGRADE_MIGRATE_MISSING` | field removed, renamed or retyped, and no `upgrade from` block names exactly the previous fields |
 | `E_UPGRADE_FIELD_UNSOURCED` | new field without a literal initializer |
 | `E_UPGRADE_SEAM_INCOMPATIBLE` | message protocol, supervisor contract or receiver profile changed |
 | `E_UPGRADE_ACTOR_REMOVED` | actor missing from the new version |
@@ -178,6 +284,9 @@ executed its compiled handler. The root receives exactly one PANIC after
 physical finalization, a stable sibling continues serving, and the host
 restarts the retired child on the candidate image. The source-actor test
 covers the runtime root supervisor; nested Director policy is a separate gate.
+`atto_actor_on_start_v1_test.c` covers `on_start`: a message sent before the
+actor is ready, upgrade, rollback, restart on either image, a panic during
+startup, and the refused new field.
 -O0 and -O2, ASan + UBSan. On macOS use Apple clang as `CC`: Homebrew
 LLVM 21's ASan runtime deadlocks in its own initialization on macOS 26.
 

@@ -12,6 +12,8 @@ pub enum LinkedImportKind {
     #[allow(dead_code)]
     Function,
     Module,
+    /// The public declarations of a file that declares no module.
+    Namespace,
 }
 
 pub struct LinkedUnit {

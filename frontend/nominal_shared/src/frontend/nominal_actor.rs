@@ -713,6 +713,8 @@ impl Checker<'_> {
         let shape = self.declarations.actor_value_shape(result).ok();
         let layout = self.declarations.actor_value_layout(result)?;
         let signature = Signature {
+            checked_on_call: false,
+            copy: false,
             name: "$task".into(),
             unit: self.signature.unit,
             owner: None,
@@ -721,6 +723,7 @@ impl Checker<'_> {
             routine: false,
             suspends: true,
             actor: None,
+            implicit_receiver: false,
             params: vec![],
             result,
             named_lifetime: None,
@@ -771,6 +774,8 @@ impl Checker<'_> {
             external_reads: HashSet::new(),
             uses_pop: false,
             uses_codepoints: false,
+            uses_split: false,
+            uses_dispatch: false,
             uses_array_set: false,
             serve_callbacks: HashSet::new(),
             claimed_http: false,
@@ -792,6 +797,7 @@ impl Checker<'_> {
             temporary_exclusive: HashSet::new(),
             suspension_count: 0,
             audit: None,
+            receiver_effects: None,
         };
         let (mut instructions, returned) = inner.statements(&mut task_scope, body)?;
         if !returned {
@@ -860,6 +866,8 @@ impl Checker<'_> {
         self.uses_cli = true;
         self.uses_pop |= inner.uses_pop;
         self.uses_codepoints |= inner.uses_codepoints;
+        self.uses_split |= inner.uses_split;
+        self.uses_dispatch |= inner.uses_dispatch;
         self.uses_array_set |= inner.uses_array_set;
         let spawns_tasks = !inner.tasks.is_empty();
         self.tasks.extend(inner.tasks);
