@@ -64,7 +64,7 @@ struct AttoDeployControlV1 {
     size_t count;
     Loaded* loaded;
     int store;   /* -1: none */
-    char store_path[PATH_MAX];
+    char store_path[PATH_MAX - 80];   /* leaves room for a file name */
     char base[ATTO_DEPLOY_STORE_TEXT + 1];
 #ifdef ATTO_DEPLOY_CONTROL_TESTING
     unsigned drop;
@@ -267,7 +267,7 @@ AttoDeployStatusV1 atto_deploy_control_add_cohort_v1(
 
 AttoDeployStatusV1 atto_deploy_control_use_store_v1(AttoDeployControlV1* c, const char* directory, const char* base) {
     if (!c || c->store >= 0 || c->count || !directory || directory[0] != '/'
-        || strlen(directory) + 80 >= sizeof c->store_path || !plain_text(base, ATTO_DEPLOY_STORE_TEXT, "._-"))
+        || strlen(directory) >= sizeof c->store_path || !plain_text(base, ATTO_DEPLOY_STORE_TEXT, "._-"))
         return ATTO_DEPLOY_INVALID_ARGUMENT;
     const int store = atto_deploy_store_open_v1(directory);
     if (store < 0) return store == -2 ? ATTO_DEPLOY_BUSY : ATTO_DEPLOY_INVALID_ARGUMENT;
