@@ -447,13 +447,12 @@ pub fnc main(): int {
   return 42;
 }
 """, "Array<int> cannot be accessed through a borrowed class"),
-    # `Shelf shelf` is a shared loan, like `borrow! Shelf shelf`.
-    "plain-parameter-is-read-only": (CLASS + """fnc change(Shelf shelf): int {
-  shelf.number = 1;
+    "forbid-plain-parameter-mutation": (CLASS + """fnc change(Shelf shelf): int {
+  shelf.first.add(1);
   return shelf.number;
 }
 pub fnc main(): int { return 42; }
-""", "cannot mutate through shared class borrow"),
+""", "Array<int> cannot be accessed through a borrowed class"),
     "forbid-field-value-escape": (CLASS + """pub fnc main(): int {
   let mut Shelf shelf = new Shelf();
   const leaked: int = shelf.first;

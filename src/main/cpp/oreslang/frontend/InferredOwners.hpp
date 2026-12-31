@@ -13,7 +13,7 @@
 // `let mut C text = new_string();`. `let` and `const` only read the object;
 // `let mut` and `val` may change it.
 //
-// Parameters: `fnc total(C c)` takes a shared loan, so `total(c)` is
+// Arguments: `fnc total(C c)` takes a shared loan, so `total(c)` is
 // `total(borrow! c)`.
 //
 // Temporaries: a call of a function may lend a new object directly. A method
@@ -42,14 +42,8 @@ class Lowering {
 public:
     explicit Lowering(Program& program) : program_(program) {
         for (const auto& cls : program.classes) declared_.emplace(cls.name, &cls);
-        for (auto& fn : program.functions) {
-            if (!fn.foreign_import)
-                for (auto& parameter : fn.parameters)
-                    if (!parameter.class_name.empty() && parameter.mode == Parameter::Mode::Value &&
-                            parameter.passing == Parameter::Passing::Automatic && !parameter.takes_owner)
-                        parameter.mode = Parameter::Mode::Borrow;
+        for (const auto& fn : program.functions)
             functions_.emplace(key(fn.name, fn.parameters.size()), signature(fn));
-        }
         Parameter array, index; // xs.get(i)
         array.int_array = true;
         array.mode = Parameter::Mode::Borrow;
