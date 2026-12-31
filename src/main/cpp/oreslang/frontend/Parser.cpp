@@ -28,6 +28,7 @@
 #include "oreslang/types/InvertedProductionSourceMir.hpp"
 #include "oreslang/types/NativeSumTypes.hpp"
 
+#include <array>
 #include <algorithm>
 #include <charconv>
 #include <limits>
@@ -185,6 +186,12 @@ std::size_t template_close(std::string_view source, std::size_t from,
     }
 }
 
+// `and`, `or` and `xor` are infix Boolean operators. Like `stop`, they may still
+// name a callable (`option.or(a, b)`), but never a variable, parameter or field.
+constexpr bool boolean_operator_word(std::string_view name) {
+    return name == "and" || name == "or" || name == "xor";
+}
+
 bool reserved(std::string_view name) {
     // Keep these reserved even while their grammar is unsupported.
     // Contextual words (borrow, critical, enum, gen, pure, requires, serial,
@@ -200,7 +207,7 @@ bool reserved(std::string_view name) {
         "nlex", "trap", "actor", "isoactor", "def", "fnc", "routine",
         "while", "for", "of", "loop", "block", "break", "continue", "yield",
         "super", "elseif", "elif", "switch", "match", "matches", "is",
-        "default", "eq", "neq", "And", "Or", "Xor", "nb", "select", "readch", "writech",
+        "default", "eq", "neq", "And", "Or", "Xor", "and", "or", "xor", "nb", "select", "readch", "writech",
         "cb", "shared", "untrusted", "type", "types", "typeof",
         "interface", "trait", "struct", "impl", "abstract", "void", "Iterator", "AsyncIterator",
         "static", "pub", "private", "return", "defer", "throw", "raise",
@@ -340,13 +347,24 @@ public:
             // Transfer aliases require the same complete-bang ASCII separator
             // as the Rust frontend. Comparisons and bare identifiers are inert.
             const bool effect_bang = first == "throw" || first == "raise" || first == "panic";
-            if ((effect_bang || first == "take" || first == "move" || first == "mut") &&
+            // Keep this list in step with frontend/src/lexer.rs.
+            static constexpr std::array<std::string_view, 21> operation_bangs{
+                "trap", "copy", "take", "move", "borrow", "share", "mut", "pin", "drop",
+                "pipe", "rpipe", "stop", "expand", "checkpoint", "fork", "migrate",
+                "hibernate", "restore", "suspend", "resume", "terminate"};
+            const bool operation_bang =
+                std::find(operation_bangs.begin(), operation_bangs.end(), first) != operation_bangs.end();
+            if ((effect_bang || operation_bang) &&
                     at_ < source_.size() && source_[at_] == '!' &&
                     source_.substr(at_, 2) != "!=" &&
                     !(source_.substr(at_, 3) == "!eq" &&
                       (at_ + 3 == source_.size() || !identifier_part_at(source_, at_ + 3)))) {
-                const auto after = at_ + 1;
-                if (after == source_.size() ||
+                // copy!! and trap!? are complete two-character suffixes.
+                const bool wide = at_ + 1 < source_.size() &&
+                    ((first == "copy" && source_[at_ + 1] == '!') ||
+                     (first == "trap" && source_[at_ + 1] == '?'));
+                const auto after = at_ + (wide ? 2 : 1);
+                if (after >= source_.size() ||
                         std::string_view(" \t\r\n\v\f").find(source_[after]) == std::string_view::npos)
                     throw LexicalDiagnostic("E_BANG_KEYWORD_WHITESPACE", start, after,
                         effect_bang ? "whitespace required after bang keyword" :
@@ -880,7 +898,8 @@ bool native_capture_free_task_tree(
             expr.kind == K::NotEqual || expr.kind == K::Less ||
             expr.kind == K::LessEqual || expr.kind == K::Greater ||
             expr.kind == K::GreaterEqual || expr.kind == K::LogicalAnd ||
-            expr.kind == K::LogicalOr || expr.kind == K::LogicalXor) &&
+            expr.kind == K::LogicalOr || expr.kind == K::LogicalXor ||
+            expr.kind == K::BitXor) &&
             expr.left && expr.right)
         return native_capture_free_task_tree(*expr.left, depth + 1) &&
             native_capture_free_task_tree(*expr.right, depth + 1);
@@ -917,7 +936,8 @@ bool native_async_i64_tree(
             expr.kind == K::NotEqual || expr.kind == K::Less ||
             expr.kind == K::LessEqual || expr.kind == K::Greater ||
             expr.kind == K::GreaterEqual || expr.kind == K::LogicalAnd ||
-            expr.kind == K::LogicalOr || expr.kind == K::LogicalXor) &&
+            expr.kind == K::LogicalOr || expr.kind == K::LogicalXor ||
+            expr.kind == K::BitXor) &&
             expr.left && expr.right)
         return native_async_i64_tree(
                 *expr.left, allowed_parameter, depth + 1) &&
@@ -1000,6 +1020,7 @@ std::unique_ptr<Expression> clone_native_expression(const Expression& source) {
     auto result = make_expression(source.kind, source.offset);
     result->integer = source.integer;
     result->boolean = source.boolean;
+    result->infix_caret = source.infix_caret;
     result->resolved_type = source.resolved_type;
     result->cast_target = source.cast_target;
     result->resolved_class = source.resolved_class;
@@ -2917,13 +2938,13 @@ public:
                     ModuleImport imported;
                     imported.offset = offset;
                     imported.selected_function = true;
-                    imported.selected_module = identifier();
+                    imported.selected_module = callable_identifier();
                     imported.local_name = imported.selected_module;
                     selected.push_back(std::move(imported));
                 } while (accept(","));
                 if (accept("as")) {
                     if (selected.size() != 1) fail("named import aliases require exactly one selected name");
-                    selected.front().local_name = identifier();
+                    selected.front().local_name = callable_identifier();
                 }
                 require("from");
                 if (token_.kind != Kind::String) fail("native function import requires a quoted source path");
@@ -4072,7 +4093,7 @@ private:
                     fail("TYPE_ONLY_MEMBER_BUDGET: maximum 128 method signatures");
                 require("fnc");
                 TypeOnlyDecl::Method method;
-                method.name = identifier();
+                method.name = callable_identifier();
                 require("(");
                 std::unordered_set<std::string> formal_names;
                 if (!accept(")")) {
@@ -4520,7 +4541,7 @@ private:
             if (!accept("fnc")) {
                 fail("native i64 contracts only admit fnc signatures");
             }
-            method.name = identifier();
+            method.name = callable_identifier();
             if (!seen.insert(method.name).second) {
                 fail("duplicate native module contract method");
             }
@@ -5112,7 +5133,7 @@ private:
                         fail("native duplicate instance method introducer");
                 }
                 if (prefix_method || (name.kind == Kind::Identifier &&
-                    (!reserved(name.text) || name.text == "pattern") &&
+                    (!reserved(name.text) || name.text == "pattern" || boolean_operator_word(name.text)) &&
                     (after.text == "(" || after.text == "<"))) {
                     if (token_.text == "method") fail("obsolete method introducer; use mtd");
                     advance();
@@ -5120,7 +5141,7 @@ private:
                 }
             }
             const bool method_ahead = scalar_return_prefix_ahead() ||
-                (token_.kind == Kind::Identifier && token_.text != "constructor" && token_.text != "initialize" && (!reserved(token_.text) || token_.text == "pattern")
+                (token_.kind == Kind::Identifier && token_.text != "constructor" && token_.text != "initialize" && (!reserved(token_.text) || token_.text == "pattern" || boolean_operator_word(token_.text))
                 && [&] { Lexer look = lexer_; const auto next = look.next().text; return next == "(" || next == "<"; }());
             if (method_marker && !method_ahead)
                 fail("native method introducer must precede a callable signature");
@@ -5810,7 +5831,7 @@ private:
     Function extension_method(bool exported) {
         extension_offset_ = token_.offset;
         require("mtd");
-        extension_method_name_ = identifier();
+        extension_method_name_ = callable_identifier();
         if (extension_method_name_ == "init" || extension_method_name_ == "main")
             fail("EXTENSION_RESERVED_NAME: extension method cannot use a reserved lifecycle or entrypoint name");
         require("on");
@@ -6354,7 +6375,8 @@ private:
         } else if (!wrapped) {
             return false;
         }
-        if (next.kind != Kind::Identifier || (reserved(next.text) && next.text != "pattern"))
+        if (next.kind != Kind::Identifier || (reserved(next.text) && next.text != "pattern" &&
+                !boolean_operator_word(next.text)))
             return false;
         const auto open = rest.next();
         return open.kind == Kind::Symbol && open.text == "(";
@@ -6545,7 +6567,7 @@ private:
                 fail("native async/foreign return prefix requires separate ABI qualification");
             consume_scalar_return_prefix(value);
         }
-        value.name = owner.empty() ? identifier() : owner + "." + identifier();
+        value.name = owner.empty() ? callable_identifier() : owner + "." + callable_identifier();
         if (types::protected_core_identity(value.name))
             fail("E_PRELUDE_SPOOF: callable cannot replace compiler-owned core identity");
         if (native_reserved_io_callable_name(value.name))
@@ -11377,9 +11399,15 @@ private:
         return value;
     }
 
+    // Infix position only: the caller has just parsed a complete left operand.
+    bool at_operator(std::string_view symbol, std::string_view word) const {
+        return (token_.kind == Kind::Symbol && token_.text == symbol) ||
+            (token_.kind == Kind::Identifier && token_.text == word);
+    }
+
     std::unique_ptr<Expression> logical_or() {
         auto left = logical_and();
-        while (token_.text == "||") {
+        while (at_operator("||", "or")) {
             const auto offset = token_.offset;
             advance();
             auto expr = make_expression(Expression::Kind::LogicalOr, offset);
@@ -11405,12 +11433,16 @@ private:
 
     std::unique_ptr<Expression> integer_xor() {
         auto left = integer_and();
-        // Adjacent ^^ is signed-i64 XOR. Equality binds more tightly,
-        // as in the current Java grammar; named Xor remains Boolean.
-        while (token_.text == "^^") {
+        // Equality binds more tightly than either spelling. `xor` takes bools
+        // only. `^^` is chosen by its checked operand types: two bools give
+        // exclusive or, two ints give signed-i64 XOR, a mix is rejected.
+        while (at_operator("^^", "xor")) {
             const auto offset = token_.offset;
+            const bool caret = token_.kind == Kind::Symbol;
             advance();
-            auto expr = make_expression(Expression::Kind::BitXor, offset);
+            auto expr = make_expression(caret ? Expression::Kind::BitXor
+                                              : Expression::Kind::LogicalXor, offset);
+            expr->infix_caret = caret;
             expr->left = std::move(left);
             expr->right = integer_and();
             left = std::move(expr);
@@ -11434,7 +11466,7 @@ private:
 
     std::unique_ptr<Expression> logical_and() {
         auto left = integer_or();
-        while (token_.text == "&&") {
+        while (at_operator("&&", "and")) {
             const auto offset = token_.offset;
             advance();
             auto expr = make_expression(Expression::Kind::LogicalAnd, offset);
@@ -13470,8 +13502,9 @@ private:
         }
         const bool extension_self = extension_header_active_ && token_.text == "self";
         if (token_.kind != Kind::Identifier || (reserved(token_.text) && token_.text != "pattern" &&
-                !sum_variant(token_.text) &&
+                !sum_variant(token_.text) && !callable_word_ahead() &&
                 !(token_.text == "self" && (!method_scope_.empty() || extension_self)))) {
+            if (token_.kind == Kind::Identifier) reject_operator_word_operand();
             fail("expected int expression");
         }
         auto expr = make_expression(Expression::Kind::Variable, offset);
@@ -13480,8 +13513,8 @@ private:
             advance();
         }
         else if (sum_variant(token_.text)) { expr->name = token_.text; advance(); }
-        else expr->name = identifier();
-        if (module_names_.count(expr->name) && accept(".")) expr->name += "." + identifier();
+        else expr->name = callable_identifier();
+        if (module_names_.count(expr->name) && accept(".")) expr->name += "." + callable_identifier();
         if (token_.text == "!") return macro_expression(expr->name, offset);
         if (generic_call_type_arguments_ahead()) {
             require("<");
@@ -13571,7 +13604,7 @@ private:
             if (native_iterator_projection_ && accept("done"))
                 field->name = "done";
             else
-                field->name = identifier();
+                field->name = callable_identifier();
             if (field->left && field->left->kind == Expression::Kind::Variable &&
                     box_receivers_.count(field->left->name)) {
                 if (field->left->native_box_read || field->name != "get")
@@ -13701,7 +13734,7 @@ private:
         }
         if (accept("class")) entry.kind = FileExport::Kind::Class;
         else if (accept("fnc")) entry.kind = FileExport::Kind::Fnc;
-        entry.name = identifier();
+        entry.name = callable_identifier();
         require(";");
         if (program.exports.size() >= 1024) fail("EXPORT_SOURCE_LIMIT: too many file exports");
         program.exports.push_back(std::move(entry));
@@ -13970,7 +14003,31 @@ private:
         return name;
     }
 
+    bool callable_word_ahead() const {
+        if (!boolean_operator_word(token_.text)) return false;
+        Lexer lookahead = lexer_;
+        const auto next = lookahead.next();
+        return next.kind == Kind::Symbol && (next.text == "(" || next.text == "<");
+    }
+
+    void reject_operator_word_operand() {
+        if (boolean_operator_word(token_.text))
+            fail("'" + std::string(token_.text) + "' is a Boolean operator and needs an operand on each side");
+    }
+
+    // A function, method or member name: the only names the operator words may take.
+    std::string callable_identifier() {
+        if (token_.kind != Kind::Identifier || !boolean_operator_word(token_.text))
+            return identifier();
+        std::string result(token_.text);
+        advance();
+        return result;
+    }
+
     std::string identifier() {
+        if (token_.kind == Kind::Identifier && boolean_operator_word(token_.text))
+            fail("'" + std::string(token_.text) + "' is a Boolean operator; it may name a "
+                 "function or method, not a variable, parameter, field or type");
         // SelectPlan and SelectCase are source-level linear ownership
         // capabilities, never ordinary scalar/class identifiers. Reject
         // their native use explicitly; generic parser errors are not a
@@ -14723,9 +14780,11 @@ private:
                 ScalarType right = validate_scalar_expression(
                     *expr.right, variables, functions, depth + 1);
                 if (expr.kind == Expression::Kind::BitXor &&
-                    (left == ScalarType::Bool || right == ScalarType::Bool))
-                    throw std::runtime_error(
-                        "boolean '^^' operator is not allowed: '^^' is integer XOR; use Xor(bool, bool)");
+                    (left == ScalarType::Bool || right == ScalarType::Bool)) {
+                    if (!expr.infix_caret) throw std::runtime_error(kIntegerOnlyXor);
+                    if (left != right) throw std::runtime_error(kMixedCaret);
+                    return expr.resolved_type = ScalarType::Bool;
+                }
                 require_type(left, ScalarType::I64, "arithmetic");
                 require_type(right, ScalarType::I64, "arithmetic");
                 return ScalarType::I64;
