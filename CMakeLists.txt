@@ -2923,6 +2923,15 @@ if(BUILD_TESTING)
             --compiler "$<TARGET_FILE:oreslang-llvmc>")
     set_tests_properties(native_value_pipe_tuple_v1_unsupported_admission
         PROPERTIES TIMEOUT 180 LABELS "compiler;tuple;unsupported")
+
+    # Native compiler admission only. Does not certify a critical mutex,
+    # suspended continuation or five-backend guest runtime parity.
+    add_test(NAME native_critical_suspends_modifier_admission
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_critical_suspends_modifiers.py"
+            --compiler "$<TARGET_FILE:oreslang-llvmc>")
+    set_tests_properties(native_critical_suspends_modifier_admission PROPERTIES TIMEOUT 120)
+
     add_test(NAME native_realtime_profile_cli
         COMMAND "${ORES_RUST_TEST_HARNESS_BIN}"
             realtime-profile "$<TARGET_FILE:oreslang-llvmc>")
@@ -7204,6 +7213,18 @@ if(BUILD_TESTING)
     set_tests_properties(native_immutable_snapshot_critical_publication_host_only
         PROPERTIES TIMEOUT 45)
 
+
+    # Native host substrate test: immediate try-critical never queues or
+    # bypasses a FIFO waiter. Not source-level Oreslang guest execution.
+    add_executable(oreslang-critical-try-admission-test tests/critical_try_admission_test.cpp)
+    target_include_directories(oreslang-critical-try-admission-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_link_libraries(oreslang-critical-try-admission-test PRIVATE Threads::Threads)
+    target_compile_options(oreslang-critical-try-admission-test PRIVATE
+        -Wall -Wextra -Wpedantic -Werror)
+    add_test(NAME native_logical_try_critical_fifo
+        COMMAND oreslang-critical-try-admission-test)
+    set_tests_properties(native_logical_try_critical_fifo PROPERTIES TIMEOUT 30)
     add_executable(oreslang-function-effects-test tests/function_effects_test.cpp)
     target_include_directories(oreslang-function-effects-test PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
