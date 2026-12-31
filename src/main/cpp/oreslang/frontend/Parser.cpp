@@ -689,17 +689,30 @@ bool nonthrowing_protected_read(const Expression& expr) {
            expr.left->kind == Expression::Kind::Variable;
 }
 
+// A scalar read through an owner: a field, an array element, or a resolved
+// instance method. The ordinary type and loan checks validate its operands.
+bool scalar_owner_read(const Expression& expr) {
+    if (expr.kind == Expression::Kind::Field) return !expr.native_box_read;
+    if (expr.kind == Expression::Kind::ArrayCall) return true;
+    return expr.kind == Expression::Kind::Call && expr.name.find('.') != std::string::npos
+        && !expr.arguments.empty() && expr.arguments.front()
+        && (expr.arguments.front()->kind == Expression::Kind::Borrow
+            || expr.arguments.front()->kind == Expression::Kind::BorrowMut);
+}
+
 // Restrict arithmetic to checked scalar reads. General calls, array
 // mutations, ownership transfers and suspension are excluded. Explicit
 // updates may also use checked division outside the narrow loop island.
 bool native_pure_scalar_tree(const Expression& expr, std::size_t depth = 1,
-                             bool allow_checked_division = false) {
+                             bool allow_checked_division = false,
+                             bool allow_owner_reads = false) {
     require_expression_depth(depth, expr);
+    if (allow_owner_reads && scalar_owner_read(expr)) return true;
     if (nonthrowing_protected_read(expr)) return true;
     if (expr.kind == Expression::Kind::Negate ||
             expr.kind == Expression::Kind::Abs ||
             expr.kind == Expression::Kind::LogicalNot)
-        return expr.left && native_pure_scalar_tree(*expr.left, depth + 1, allow_checked_division);
+        return expr.left && native_pure_scalar_tree(*expr.left, depth + 1, allow_checked_division, allow_owner_reads);
     if (expr.kind == Expression::Kind::Add ||
             expr.kind == Expression::Kind::Subtract ||
             expr.kind == Expression::Kind::Multiply ||
@@ -722,17 +735,17 @@ bool native_pure_scalar_tree(const Expression& expr, std::size_t depth = 1,
             expr.kind == Expression::Kind::LogicalOr ||
             expr.kind == Expression::Kind::LogicalXor)
         return expr.left && expr.right &&
-            native_pure_scalar_tree(*expr.left, depth + 1, allow_checked_division) &&
-            native_pure_scalar_tree(*expr.right, depth + 1, allow_checked_division);
+            native_pure_scalar_tree(*expr.left, depth + 1, allow_checked_division, allow_owner_reads) &&
+            native_pure_scalar_tree(*expr.right, depth + 1, allow_checked_division, allow_owner_reads);
     if (expr.kind == Expression::Kind::Conditional)
         return (expr.condition ||
                 (expr.condition_lhs && expr.condition_rhs)) &&
             expr.when_true && expr.when_false &&
-            (!expr.condition || native_pure_scalar_tree(*expr.condition, depth + 1, allow_checked_division)) &&
-            (!expr.condition_lhs || native_pure_scalar_tree(*expr.condition_lhs, depth + 1, allow_checked_division)) &&
-            (!expr.condition_rhs || native_pure_scalar_tree(*expr.condition_rhs, depth + 1, allow_checked_division)) &&
-            native_pure_scalar_tree(*expr.when_true, depth + 1, allow_checked_division) &&
-            native_pure_scalar_tree(*expr.when_false, depth + 1, allow_checked_division);
+            (!expr.condition || native_pure_scalar_tree(*expr.condition, depth + 1, allow_checked_division, allow_owner_reads)) &&
+            (!expr.condition_lhs || native_pure_scalar_tree(*expr.condition_lhs, depth + 1, allow_checked_division, allow_owner_reads)) &&
+            (!expr.condition_rhs || native_pure_scalar_tree(*expr.condition_rhs, depth + 1, allow_checked_division, allow_owner_reads)) &&
+            native_pure_scalar_tree(*expr.when_true, depth + 1, allow_checked_division, allow_owner_reads) &&
+            native_pure_scalar_tree(*expr.when_false, depth + 1, allow_checked_division, allow_owner_reads);
     return false;
 }
 
@@ -16662,12 +16675,13 @@ private:
             };
             auto check_update_rhs = [&](const Expression& rhs, const TypeMap& env,
                                         const ScopedNominals& nominals) {
-                if (!native_pure_scalar_tree(rhs, 1, true))
+                if (!native_pure_scalar_tree(rhs, 1, true, true))
                     throw std::runtime_error("E_OWNERSHIP: native update arrow requires a pure scalar expression");
                 std::vector<const Expression*> pending{&rhs};
                 while (!pending.empty()) {
                     const Expression& expression = *pending.back();
                     pending.pop_back();
+                    if (scalar_owner_read(expression)) continue;
                     if (expression.kind == Expression::Kind::Field || expression.native_box_read)
                         throw std::runtime_error("E_OWNERSHIP: native update arrow requires direct intrinsic scalar reads");
                     if (expression.kind == Expression::Kind::Variable)
