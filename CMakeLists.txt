@@ -5173,6 +5173,15 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-structural-v2.py" --${mode})
         set_tests_properties(structural_tuple_contract_v2_${mode} PROPERTIES TIMEOUT 30)
     endforeach()
+    if(ORE_CLANG)
+        oreslang_contract_test(native_logical_borrow_take_accept
+            logical-borrow-compiler-v1/owned-take-positive.atto
+            --ir "define" --run 0 --stdout "42" --clang "${ORE_CLANG}"
+            --native-runtime "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/oreslang/runtime/NativeStringRegion.c")
+    endif()
+    oreslang_contract_test(native_logical_borrow_use_after_take_reject
+        logical-borrow-compiler-v1/use-after-take-reject.atto
+        --diagnostic "use of explicitly moved int 'owner'")
     # Scalar std/assert cases shared with the other compilers; no guest runs here.
     execute_process(COMMAND "${Python3_EXECUTABLE}" -c "import jsonschema"
         RESULT_VARIABLE ORE_JSONSCHEMA_MISSING OUTPUT_QUIET ERROR_QUIET)
