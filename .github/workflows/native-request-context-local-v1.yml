@@ -32,8 +32,8 @@ jobs:
           set -euo pipefail
           test "$(git hash-object src/main/cpp/oreslang/runtime/RequestContextLocalV1.hpp)" = "ba5cd36c98074ea8f38866226fee039378455b60"
           test "$(git hash-object tests/native_request_context_local_v1_test.cpp)" = "d27547867bc4b5babc3c6a97e8fc2ed4938fd8b5"
-          test "$(git hash-object src/main/cpp/oreslang/runtime/NativeActorScheduler.c)" = "bb40d55164e8b96ea6a500faeafc3793b0cdabe2"
-          test "$(git hash-object src/main/cpp/oreslang/runtime/NativeActorScheduler.h)" = "b4f9aa10f87a7b05491edd294e93dec10b24346b"
+          test "$(git hash-object src/main/cpp/oreslang/runtime/NativeActorScheduler.c)" = "a81524ce63555fbeab31284ba9b05aca78d100e2"
+          test "$(git hash-object src/main/cpp/oreslang/runtime/NativeActorScheduler.h)" = "38a9ffc5f9376c2db13ebfa6d114f887a131fd9f"
           test "$(git hash-object src/main/cpp/oreslang/runtime/TaskCancellation.hpp)" = "ace206fb018bc0447d3c29eba582aed1708edcc2"
       - name: Compile and execute real actor two-request isolation
         shell: bash
