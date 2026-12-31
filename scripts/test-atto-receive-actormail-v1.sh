@@ -148,3 +148,4 @@ attached no E_STATE_OWNER_KIND 'define class Holder as end' "$P $B" 'define stat
 attached no E_STATE_OWNER_KIND '' "$P $B" 'define state on class Counter as { let int total: 4 }'
 attached no 'actor receive/private abstract slots unsupported' '' "$B" 'define state on actor Other as { let int total: 4 }'
 echo "ATTO_RECEIVE_ACTORMAIL_V1_PASS cases=$n"
+
