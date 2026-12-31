@@ -23,7 +23,7 @@ int main() try {
     require(names.functions.size() == 2, "stop must name a function, a parameter and a local");
 
     const std::string worker =
-        "define actor Worker as { let total: int = 0; "
+        "define serial actor Worker as { let total: int = 0; "
         "pub fnc on_message(int n): int { total = total + n; return total; } } "
         "pub fnc main(): int { const worker = spawn Worker(); worker.send(1); ";
     for (const std::string stop : {"stop! worker;", "stop! /* gap */ worker;", "worker.stop();"}) {
