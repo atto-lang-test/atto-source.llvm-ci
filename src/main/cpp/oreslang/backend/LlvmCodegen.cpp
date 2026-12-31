@@ -1,6 +1,7 @@
 #include "oreslang/types/NativeNumericErrorAbi.hpp"
 #include "oreslang/types/ActorSendOrder.hpp"
 #include "oreslang/backend/LlvmCodegen.hpp"
+#include "oreslang/frontend/ArraySignatures.hpp"
 #include "oreslang/backend/VerifiedScalarPromotionV1.hpp"
 #include "oreslang/backend/IndexVerifiedLlvmCfgV1.hpp"
 #include "oreslang/backend/IndexCfgReceiptBudgetV1.hpp"
@@ -655,8 +656,13 @@ llvm::Value* lower(const Expression& expr,
                     {llvm::ConstantInt::get(i64, moves->record_schemas->at(expr.sum_type)),
                      llvm::ConstantInt::get(i64, 2), fields}, "array.get_copy.option");
             }
-            if (expr.name == "add" && args.size() == 1) {
-                llvm::Value* status = builder.CreateCall(moves->array_add,
+            const bool codepoints = expr.name == array_signatures::kAddCodepoints;
+            if ((codepoints || expr.name == "add") && args.size() == 1) {
+                // Both take (region, array, value) and return a status.
+                llvm::FunctionCallee callee = moves->array_add;
+                if (codepoints) callee = builder.GetInsertBlock()->getModule()->getOrInsertFunction(
+                    "atto_string_add_codepoints", callee.getFunctionType());
+                llvm::Value* status = builder.CreateCall(callee,
                     {selected_region, handle, args[0]}, "array.add.status");
                 llvm::BasicBlock* proceed = llvm::BasicBlock::Create(
                     builder.getContext(), "array.add.ok", builder.GetInsertBlock()->getParent());

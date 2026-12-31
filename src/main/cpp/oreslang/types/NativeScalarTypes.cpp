@@ -264,6 +264,12 @@ void validate_native_scalar_types(const Program& program) {
                     return Type{Kind::Array, "String"};
                 }
                 if (owner.kind != Kind::Array) fail(e.offset, "array receiver");
+                if (e.name == array_signatures::kAddCodepoints) {
+                    if (owner.name != "int" || e.arguments.size() != 1) fail(e.offset, "codepoints destination");
+                    require(expression(*e.arguments[0], locals), scalar(ScalarType::String),
+                            e.offset, "codepoints requires a String receiver");
+                    return scalar(false);
+                }
                 const Type element = owner.name == "String" ? scalar(ScalarType::String) : owner.name == "int" ? scalar(false)
                     : Type{Kind::Class, immutable_record(owner.name).name};
                 for (std::size_t i = 0; i < e.arguments.size(); ++i) {

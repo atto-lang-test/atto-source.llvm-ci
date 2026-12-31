@@ -184,6 +184,8 @@ run_case(array_parameters "${fixtures}/array_parameters.atto" 42)
 run_case(array_field_replace "${fixtures}/array_field_replace.atto" 42)
 run_case(array_literals "${fixtures}/array_literals.atto" 42)
 run_case(inferred_class_locals "${fixtures}/inferred_class_locals.atto" 42)
+run_case(string_codepoints "${fixtures}/string_codepoints.atto" 42)
+run_case(unnamed_class_values "${fixtures}/unnamed_class_values.atto" 42)
 run_case(module_class_types "${fixtures}/module_class_types.atto" 42)
 run_case(inline_modules "${fixtures}/inline_modules.atto" 42)
 run_case(sum_match "${fixtures}/sum_match.atto" 42)
@@ -214,6 +216,21 @@ reject_case(array_literal_bool_element
 reject_case(array_field_replace_shared_self
   "define class W as\n  let mut Array<int> xs = new Array<int>();\n  pub swap(self): void { let mut Array<int> next = new Array<int>(); set self.xs <- take! next; }\nend\npub fnc main(): int { return 0; }\n"
   "Array<int> destination requires exclusive let mut class")
+reject_case(plain_class_parameter_write
+  "define class C as\n  let mut int n;\n  constructor(int v) { self.n = v; }\n  pub add(mut self, int k): int { set self.n <- self.n + k; return self.n; }\nend\nfnc make(int v): C { return new C(v); }\nfnc bad(C c): int { return c.add(1); }\npub fnc main(): int { let mut c = make(3); return bad(c); }\n"
+  "cannot mutably reborrow shared parameter 'c'")
+reject_case(temporary_argument_order
+  "define class C as\n  let mut int n;\n  constructor(int v) { self.n = v; }\n  pub add(mut self, int k): int { set self.n <- self.n + k; return self.n; }\nend\nfnc make(int v): C { return new C(v); }\nfnc two(C a, int b): int { return b; }\npub fnc main(): int { let mut c = make(3); return two(make(1), c.add(1)); }\n"
+  "borrowed argument requires explicit")
+reject_case(complement_of_bool
+  "pub fnc main(): int { let bool b = true; return ~b; }\n"
+  "bool operands are not allowed")
+reject_case(loop_step_other_counter
+  "pub fnc main(): int { let int s = 0; for (let i = 0; i < 3; s++) do set s <- s + i; done return s; }\n"
+  "native index loop must update its own counter")
+reject_case(codepoints_of_int
+  "pub fnc main(): int { let int x = 3; let p = x.codepoints(); return p.size; }\n"
+  "requires string, got int")
 reject_case(array_parameter_alias
   "fnc both(borrow! Array<int> a, borrow! mut Array<int> b): void { b.add(a.size); }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); both(borrow! a, borrow! mut a); return 0; }\n"
   "conflicting active native borrow of 'a'")

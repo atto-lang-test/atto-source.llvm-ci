@@ -79,9 +79,9 @@ execute_process(
 if(parameter_status STREQUAL "0" OR NOT parameter_ir STREQUAL "")
   message(FATAL_ERROR "actor-region-v1 accepted a class-valued helper parameter or emitted partial IR")
 endif()
-# Main's ownership checker rejects a by-value class parameter before the
-# profile gate; the profile itself says "class-valued parameters and returns".
-if(NOT parameter_diagnostic MATCHES "class-valued parameters and returns|by-value class parameter 'value' requires exclusive borrow")
+# A plain class parameter is a shared loan, which the sealed scalar profile has
+# no ABI for; the actor-region profile says "class-valued parameters and returns".
+if(NOT parameter_diagnostic MATCHES "class-valued parameters and returns|non-scalar or borrowed parameter ABI")
   message(FATAL_ERROR "actor-region-v1 class-parameter negative returned unexpected diagnostic: ${parameter_diagnostic}")
 endif()
 

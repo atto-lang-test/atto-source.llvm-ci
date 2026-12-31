@@ -211,8 +211,8 @@ pub fnc main():int{let ValueCell v=new ValueCell(42);return v.read();}
           pub fnc main():int{let B.ValueCell b=new B.ValueCell();return read(rt borrow b);}''',
           {'a.ores':'define module A as pub define class ValueCell as let int value=42;pub read():int{return self.value;}end end',
            'b.ores':'define module B as pub define class ValueCell as let int value=42;pub read():int{return self.value;}end end'},'borrowed argument type mismatch'),
-        ('byvalue-class-method-argument', '''define class ValueCell as let int value=42;
-          pub read(ValueCell other):int{return 1;}end pub fnc main():int{return 0;}''',{},'by-value class parameter'),
+        ('plain-class-method-argument-is-read-only', '''define class ValueCell as let int value=42;
+          pub read(ValueCell other):int{other.value=1;return 1;}end pub fnc main():int{return 0;}''',{},'cannot mutate through shared class borrow'),
         ('static-not-reinterpreted', '''define class ValueCell as let int value=42;
           pub static fnc read():int{return 1;}end pub fnc main():int{return 0;}''',{},'expected'),
         # Source-only ancestry is NOT native class lowering: these must reject

@@ -1087,7 +1087,7 @@ fn main() {
         ("owning-return-borrowed-field", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc bad(borrow ArrayOwnerFixture value):ArrayOwnerFixture{return new ArrayOwnerFixture(value.values);}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("owning-return-deferred-source-reuse", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc observe_owner(borrow ArrayOwnerFixture value):void{return;}fnc bad():ArrayOwnerFixture{val Array<int> a=new Array<int>();val ArrayOwnerFixture value=new ArrayOwnerFixture(a);defer observe_owner(rt borrow value);return value;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("owning-result-use-after-class-move", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc make():ArrayOwnerFixture{val Array<int> a=new Array<int>();return new ArrayOwnerFixture(a);}pub fnc main():int{val ArrayOwnerFixture a=make();let mut ArrayOwnerFixture b=rt take a;return a.values.size;}".to_owned(), foo.to_owned()),
-        ("owning-result-by-value-call", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc make():ArrayOwnerFixture{val Array<int> a=new Array<int>();return new ArrayOwnerFixture(a);}fnc observe_owner(ArrayOwnerFixture value):int{return value.values.size;}pub fnc main():int{val ArrayOwnerFixture b=make();return observe_owner(b);}".to_owned(), foo.to_owned()),
+        ("owning-result-by-value-call", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc make():ArrayOwnerFixture{val Array<int> a=new Array<int>();return new ArrayOwnerFixture(a);}fnc observe_owner(ArrayOwnerFixture value):int{value.values.add(1);return value.values.size;}pub fnc main():int{val ArrayOwnerFixture b=make();return observe_owner(b);}".to_owned(), foo.to_owned()),
         ("record-return-deferred-owner-reuse", "define class Item as pub val int code;end fnc observe(borrow Item value):void{return;}fnc bad(bool first):Item{val Item value=new Item(42);defer observe(rt borrow value);return first?value:value;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("record-return-integer-forgery", "define class Item as pub val int code;end fnc bad():Item{return 42;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("record-return-wrong-nominal", "define class A as pub val int code;end define class B as pub val int code;end fnc bad():A{return new B(1);}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
@@ -1300,7 +1300,7 @@ fn main() {
             "owning-return-borrowed-field" => Some("named lexical array"),
             "owning-return-deferred-source-reuse" => Some("borrow of moved class"),
             "owning-result-use-after-class-move" => Some("use-after-move"),
-            "owning-result-by-value-call" => Some("by-value class parameter"),
+            "owning-result-by-value-call" => Some("Array<int> cannot be accessed through a borrowed class"),
             "record-return-integer-forgery" | "record-return-wrong-nominal" |
             "record-return-handle-as-int" => Some("return type"),
             "record-return-mutable-identity" => Some("immutable scalar/String fields"),

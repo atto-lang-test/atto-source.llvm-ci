@@ -9,6 +9,9 @@
 // Passing an array is then an ordinary class loan, and returning one is an
 // ordinary owned class result, with the same ownership checks and cleanup.
 //
+// `text.codepoints()` is a call of a generated function too:
+// `$codepoints(String): Array<int>`.
+//
 // An array literal `[a, b]` is a call of a generated function that makes the
 // array: `$array_of_2(int, int): Array<int>`.
 //
@@ -31,15 +34,27 @@ namespace oreslang::array_signatures {
 inline constexpr const char* kClass = "Array<int>";
 inline constexpr const char* kItems = "items";
 inline constexpr const char* kLiteral = "$array_of_";
+inline constexpr const char* kCodepoints = "$codepoints";
+inline constexpr const char* kAddCodepoints = "add$codepoints"; // xs.add$codepoints(text)
 
 class Lowering {
 public:
     explicit Lowering(Program& program) : program_(program) {}
 
-    void run() {
-        for (auto& fn : program_.functions)
-            everything(fn, [](LocalBinding&) {}, [&](std::unique_ptr<Expression>& expr) { literals(*expr); });
+    // Adds the functions behind array literals and `text.codepoints()`.
+    void generate() {
+        // A class may declare its own codepoints(); then the name means that method.
+        const bool taken = std::any_of(program_.classes.begin(), program_.classes.end(), [](const ClassDecl& cls) {
+            return std::any_of(cls.methods.begin(), cls.methods.end(),
+                [](const ClassMethod& method) { return method.name == "codepoints"; });
+        });
+        const auto visit = [&](std::unique_ptr<Expression>& expr) { made(*expr, !taken); };
+        for (auto& fn : program_.functions) everything(fn, [](LocalBinding&) {}, visit);
         for (const auto size : literals_) program_.functions.push_back(maker(size));
+        if (codepoints_) program_.functions.push_back(codepoints());
+    }
+
+    void run() {
         const bool used = std::any_of(program_.functions.begin(), program_.functions.end(), [](const Function& fn) {
             return fn.return_class == kClass || std::any_of(fn.parameters.begin(), fn.parameters.end(),
                 [](const Parameter& parameter) { return parameter.class_name == kClass; });
@@ -65,6 +80,7 @@ private:
     using K = Expression::Kind;
     Program& program_;
     std::set<std::size_t> literals_; // lengths of the array literals in use
+    bool codepoints_ = false; // `text.codepoints()` is used
     std::unordered_map<std::string, std::unordered_set<std::size_t>> takers_; // name/arity -> Array<int> slots
     std::unordered_set<std::string> candidates_; // local arrays of this function
     std::unordered_set<std::string> held_; // names stored in the class
@@ -106,9 +122,17 @@ private:
         if (fn.result) visit(fn.result);
     }
 
-    void literals(Expression& expr) {
+    void made(Expression& expr, bool text) {
+        children(expr, [&](std::unique_ptr<Expression>& child) { made(*child, text); });
         if (expr.kind == K::Call && expr.name.rfind(kLiteral, 0) == 0) literals_.insert(expr.arguments.size());
-        children(expr, [&](std::unique_ptr<Expression>& child) { literals(*child); });
+        if (expr.kind == K::Call && expr.name == kCodepoints) codepoints_ = true; // of a literal
+        if (text && expr.kind == K::ArrayCall && expr.name == "codepoints" && expr.left && expr.arguments.empty()) {
+            expr.kind = K::Call;
+            expr.name = kCodepoints;
+            expr.arguments.push_back(std::move(expr.left));
+            expr.argument_names.assign(1, {});
+            codepoints_ = true;
+        }
     }
     static std::unique_ptr<Expression> name(const std::string& text) {
         auto out = std::make_unique<Expression>();
@@ -119,21 +143,28 @@ private:
     // fnc $array_of_2(int $value0, int $value1): Array<int> {
     //   let mut Array<int> $made = new Array<int>(); $made.add($value0); $made.add($value1); return $made; }
     static Function maker(std::size_t size) {
+        return fill(kLiteral + std::to_string(size), size, ScalarType::I64, "add");
+    }
+    // fnc $codepoints(String $value0): Array<int> {
+    //   let mut Array<int> $made = new Array<int>(); $made.add$codepoints($value0); return $made; }
+    static Function codepoints() { return fill(kCodepoints, 1, ScalarType::String, kAddCodepoints); }
+    static Function fill(const std::string& called, std::size_t parameters, ScalarType type, const char* effect) {
         Function fn;
-        fn.name = kLiteral + std::to_string(size);
+        fn.name = called;
         fn.return_class = kClass;
         LocalBinding made;
         made.name = "$made";
         made.int_array = made.owner_mutable = true;
         fn.locals.push_back(std::move(made));
-        for (std::size_t i = 0; i < size; ++i) {
+        for (std::size_t i = 0; i < parameters; ++i) {
             Parameter value;
             value.name = "$value" + std::to_string(i);
+            value.scalar_type = type;
             LocalBinding add;
             add.name = "$effect" + std::to_string(i);
             add.initializer = std::make_unique<Expression>();
             add.initializer->kind = K::ArrayCall;
-            add.initializer->name = "add";
+            add.initializer->name = effect;
             add.initializer->left = name("$made");
             add.initializer->arguments.push_back(name(value.name));
             add.initializer->argument_names.emplace_back();
@@ -266,6 +297,7 @@ private:
     }
 };
 
+inline void generate(Program& program) { Lowering(program).generate(); }
 inline void lower(Program& program) { Lowering(program).run(); }
 
 }  // namespace oreslang::array_signatures

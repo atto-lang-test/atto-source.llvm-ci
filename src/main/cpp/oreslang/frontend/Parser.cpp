@@ -232,6 +232,33 @@ struct LexicalDiagnostic final : std::runtime_error {
           code(id), start_byte(begin), end_byte(end) {}
 };
 
+// `~map(...)`, `~record(...)` and `~(name: ...)` build or match aggregates.
+// `text` is what follows the tilde.
+bool tilde_aggregate(std::string_view text) {
+    const auto word = [&] {
+        const auto end = std::find_if_not(text.begin(), text.end(), [](unsigned char c) {
+            return std::isalnum(c) || c == '_'; });
+        const auto size = static_cast<std::size_t>(end - text.begin());
+        const auto out = text.substr(0, size);
+        text.remove_prefix(size);
+        return out;
+    };
+    const auto space = [&] {
+        while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
+    };
+    const auto name = word();
+    space();
+    if (name == "map" || name == "record") return true;
+    if (!name.empty()) return !text.empty() && text.front() == '{';
+    if (text.empty() || text.front() != '(') return text.empty() || text.front() == '{' || text.front() == '[';
+    text.remove_prefix(1);
+    space();
+    if (!text.empty() && text.front() == ')') return true;
+    if (word().empty()) return false;
+    space();
+    return !text.empty() && text.front() == ':';
+}
+
 class Lexer {
 public:
     explicit Lexer(std::string_view source, std::size_t unsafe_base_offset = 0,
@@ -580,13 +607,12 @@ public:
         // The `~map(...)` / `~record(...)` / `~(...)` aggregate
         // proposals require typed product/Map layout, lifetime and
         // transactional admission. Reject them before accidental scalar
-        // codegen or pseudo-object fallback. Ordinary unary '~' is likewise
-        // unavailable in this restricted native scalar frontend.
+        // codegen or pseudo-object fallback. Before anything else, '~' is the
+        // bitwise complement of an int.
         if (ch == '~') {
             // Only a tilde directly following the source keyword
-            // 'structural' is lexically admitted. Every other tilde spelling
-            // retains the original lexical fail-closed gate (including Map
-            // constructors, unary '~', and bare record patterns).
+            // 'structural' opens an aggregate. Map constructors and bare
+            // record patterns are refused here.
             constexpr std::string_view marker = "structural";
             std::size_t before = start;
             while (before > 0 &&
@@ -598,6 +624,10 @@ public:
                      !identifier_before(source_, before - marker.size()))) {
                 ++at_;
                 return {Kind::Symbol, source_.substr(start, 1), start};
+            }
+            if (!tilde_aggregate(source_.substr(at_ + 1))) {
+                ++at_;
+                return {Kind::Symbol, source_.substr(start, 1), start}; // bitwise complement
             }
             throw std::runtime_error(
                 "native tilde map/record literal unsupported until typed aggregate "
@@ -722,6 +752,7 @@ bool native_pure_scalar_tree(const Expression& expr, std::size_t depth = 1,
     require_expression_depth(depth, expr);
     if (nonthrowing_protected_read(expr)) return true;
     if (explicit_update && (expr.kind == Expression::Kind::Call ||
+                            expr.kind == Expression::Kind::String ||
                             expr.kind == Expression::Kind::ArrayCall ||
                             expr.kind == Expression::Kind::SumAccess ||
                             expr.kind == Expression::Kind::Field)) return true;
@@ -8356,9 +8387,10 @@ private:
         foreach_statement = [&]() {
             Lexer look = lexer_;
             const auto open = look.next(), mode = look.next(), name = look.next(), of = look.next();
-            if (open.text == "(" && mode.text == "let" && name.text == "int") {
+            if (open.text == "(" && mode.text == "let" && name.kind == Kind::Identifier &&
+                    (name.text == "int" || name.text == "mut" || of.text == "=")) {
                 Statement loop; loop.kind = Statement::Kind::ForIndex; loop.offset = token_.offset;
-                require("for"); require("("); require("let"); require("int");
+                require("for"); require("("); require("let"); accept("mut"); accept("int");
                 loop.branch_local = std::make_unique<LocalBinding>();
                 loop.branch_local->name = identifier(); loop.branch_local->offset = loop.offset;
                 loop.branch_local->owner_mutable = true; loop.branch_local->assignable = true;
@@ -8366,9 +8398,25 @@ private:
                 loop.condition = expression(); require(";");
                 loop.scalar_update_arrow = accept("set");
                 if (identifier() != loop.branch_local->name) fail("native index loop must update its own counter");
-                if (loop.scalar_update_arrow) require_binding_arrow();
-                else require("=");
-                loop.loop_step = expression(); require(")");
+                // `i++` and `i--` exist only here (spec 16).
+                const bool up = token_.text == "+";
+                if (up || token_.text == "-") {
+                    const Token again = peek_next();
+                    if (again.text != token_.text || again.offset != token_.offset + 1)
+                        fail("native index loop update requires ++, -- or an assignment");
+                    auto step = make_expression(up ? Expression::Kind::Add : Expression::Kind::Subtract, token_.offset);
+                    step->left = make_expression(Expression::Kind::Variable, token_.offset);
+                    step->left->name = loop.branch_local->name;
+                    step->right = make_expression(Expression::Kind::Integer, token_.offset);
+                    step->right->integer = 1;
+                    advance(); advance();
+                    loop.loop_step = std::move(step);
+                } else {
+                    if (loop.scalar_update_arrow) require_binding_arrow();
+                    else require("=");
+                    loop.loop_step = expression();
+                }
+                require(")");
                 const LoopDepth inside(loop_depth);
                 loop.then_statements = loop_body(); return loop;
             }
@@ -12491,6 +12539,15 @@ private:
             expr->left = unary();
             return expr;
         }
+        if (token_.kind == Kind::Symbol && token_.text == "~") {
+            // ~x is x ^ -1.
+            auto expr = make_expression(Expression::Kind::BitXor, token_.offset);
+            advance();
+            expr->left = unary();
+            expr->right = make_expression(Expression::Kind::Integer, expr->offset);
+            expr->right->integer = -1;
+            return expr;
+        }
         if (token_.text == "!" || token_.text == "\xc2\xac") {
             const auto offset = token_.offset;
             advance();
@@ -14267,6 +14324,15 @@ private:
                     require(")");
                 }
             }
+            if (field->kind == Expression::Kind::ArrayCall && field->name == "codepoints" &&
+                    field->arguments.empty() && field->left->kind == Expression::Kind::String) {
+                // A literal has no methods of its own; see ArraySignatures.hpp.
+                extension_only_members_.erase(field->member_offset);
+                field->kind = Expression::Kind::Call;
+                field->name = array_signatures::kCodepoints;
+                field->arguments.push_back(std::move(field->left));
+                field->argument_names.emplace_back();
+            }
             expr = std::move(field);
             if (token_.text == "!") {
                 fail("NATIVE_MACRO_EXPANDER_REQUIRED: macro invocation is compile-time syntax; "
@@ -14591,7 +14657,8 @@ private:
                 token_.text == "new") return false;
         if (token_.text == "take" && peek_next().text == "!") { advance(); advance(); }
         binding.initializer = expression();
-        if (binding.initializer->kind != Expression::Kind::Call)
+        if (binding.initializer->kind != Expression::Kind::Call &&
+                binding.initializer->kind != Expression::Kind::ArrayCall)
             fail("native Array<int> initializer requires new Array<int>() or a direct function result");
         binding.class_name = array_signatures::kClass;
         binding.record_view = true;
@@ -15270,8 +15337,9 @@ private:
                 if (expr.left) receiver = native_place_key(*expr.left);
                 const auto element_slot = variables.find(receiver + ".$element");
                 const ScalarType element = element_slot == variables.end() ? ScalarType::I64 : element_slot->second;
+                const bool codepoints = expr.name == array_signatures::kAddCodepoints;
                 const std::size_t expected = expr.name == "get" ||
-                    expr.name == "get_copy" || expr.name == "add"
+                    expr.name == "get_copy" || expr.name == "add" || codepoints
                     ? 1 : expr.name == "set" ? 2 : 0;
                 if (expected == 0 || expr.arguments.size() != expected)
                     throw std::runtime_error("native Array<int> effect supports only add(value) or set(index,value); scalar expression supports only get(index) at byte " +
@@ -15282,7 +15350,8 @@ private:
                         *argument, variables, functions, depth + 1);
                     const bool index = (expr.name == "get" ||
                         expr.name == "get_copy" || expr.name == "set") && i == 0;
-                    if (actual != (index ? ScalarType::I64 : element))
+                    if (codepoints && actual == ScalarType::String) continue;
+                    if (codepoints || actual != (index ? ScalarType::I64 : element))
                         throw std::runtime_error(std::string(element == ScalarType::I64
                             ? "native Array<int> arguments require int, got "
                             : "native Array<String> argument type mismatch, got ") +
@@ -16610,9 +16679,9 @@ private:
             auto require_intrinsic_binding = [&](const std::string& name, const TypeMap& env,
                                                   const ScopedNominals& nominals) {
                 const auto found = env.find(name);
-                if (found == env.end() || found->second == ScalarType::String ||
+                if (found == env.end() ||
                         nonintrinsic_bindings.count(name) || nominals.count(name))
-                    throw std::runtime_error("E_OWNERSHIP: native update arrow requires intrinsic int/bool binding '" + name + "'");
+                    throw std::runtime_error("E_OWNERSHIP: native update arrow requires an int, bool or String binding '" + name + "'");
             };
             auto check_update_rhs = [&](const Expression& rhs, const TypeMap& env,
                                         const ScopedNominals& nominals) {
@@ -17780,6 +17849,7 @@ void resolve_and_validate_program(Program& program) {
             "NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED: verified namespace AST requires typed cross-unit lowering");
     if (!program.imports.empty())
         throw std::runtime_error("native imports require filesystem module resolution");
+    array_signatures::generate(program);
     inferred_owners::lower(program);
     array_signatures::lower(program);
     constructor_bodies::lower(program);
