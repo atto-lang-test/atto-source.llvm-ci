@@ -5167,6 +5167,12 @@ if(BUILD_TESTING)
         native-assert-unlinked-nested-import-reject.ores
         --diagnostic "native contract imports require a validated cross-unit linker"
         --parser-diagnostic)
+    foreach(mode IN ITEMS check self-test)
+        add_test(NAME structural_tuple_contract_v2_${mode}
+            COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/scripts/check-structural-v2.py" --${mode})
+        set_tests_properties(structural_tuple_contract_v2_${mode} PROPERTIES TIMEOUT 30)
+    endforeach()
     # Scalar std/assert cases shared with the other compilers; no guest runs here.
     execute_process(COMMAND "${Python3_EXECUTABLE}" -c "import jsonschema"
         RESULT_VARIABLE ORE_JSONSCHEMA_MISSING OUTPUT_QUIET ERROR_QUIET)
