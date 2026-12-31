@@ -13264,3 +13264,26 @@ if(BUILD_TESTING AND TARGET oreslang-llvmc)
     set_tests_properties(native_callback_context_provenance
         PROPERTIES TIMEOUT 30)
 endif()
+
+# Keyword-delimited callables: `::` and newline bodies lower natively; every
+# spelling without a native body, and tuple returns, must emit no IR.
+if(BUILD_TESTING AND TARGET oreslang-llvmc)
+    find_program(ORE_CLANG NAMES clang REQUIRED)
+    oreslang_contract_test(native_end_delimited_newline_body_runs
+        end-delimited-fnc-newline.ores --run 7 --clang "${ORE_CLANG}")
+    oreslang_contract_test(native_end_delimited_double_colon_body_runs
+        end-delimited-fnc-double-colon.ores --run 9 --clang "${ORE_CLANG}")
+    foreach(form IN ITEMS fnc-as fnc-as-do-select fnc-comment-boundary roundtrip routine-as)
+        oreslang_contract_test(native_end_delimited_${form}_failclosed
+            end-delimited-${form}-reject.ores --diagnostic "expected '{'")
+    endforeach()
+    oreslang_contract_test(native_end_delimited_fnc-do_failclosed
+        end-delimited-fnc-do-reject.ores
+        --diagnostic "native async/channel/select boundary unsupported")
+    oreslang_contract_test(native_end_delimited_fnc-higher-order_failclosed
+        end-delimited-fnc-higher-order-reject.ores
+        --diagnostic "expected non-keyword identifier")
+    oreslang_contract_test(native_tuple_return_type_failclosed
+        tuple-return-type-reject.ores
+        --diagnostic "native positional tuple return requires verified tuple ABI lowering")
+endif()
