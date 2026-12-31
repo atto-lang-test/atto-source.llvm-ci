@@ -18,8 +18,8 @@ permissions:
 
 jobs:
   ownership:
-    uses: atto-lang/atto-borrow-checker.rs/.github/workflows/shared-ownership-programs.yml@543598faa7324bdc168e0fce1adf7414af4da413
+    uses: atto-lang/atto-borrow-checker.rs/.github/workflows/shared-ownership-programs.yml@16d40dc5a67f1868da1fc665d9793f088efb23a9
     with:
       compilers: '["llvm"]'
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      checker-ref: 543598faa7324bdc168e0fce1adf7414af4da413
+      checker-ref: 16d40dc5a67f1868da1fc665d9793f088efb23a9
