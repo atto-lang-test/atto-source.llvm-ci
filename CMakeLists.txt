@@ -13287,3 +13287,23 @@ if(BUILD_TESTING AND TARGET oreslang-llvmc)
         tuple-return-type-reject.ores
         --diagnostic "native positional tuple return requires verified tuple ABI lowering")
 endif()
+
+# Structural syntax must not turn into nominal calls or successful scalar IR.
+# A scalar `match` is supported; it must give the selected arm's value.
+if(BUILD_TESTING AND TARGET oreslang-llvmc)
+    foreach(surface IN ITEMS callable routine)
+        oreslang_contract_test(native_structural_${surface}_fail_closed
+            structural-${surface}-unsupported.ores
+            --diagnostic "native structural callable requires verified shape constraints")
+    endforeach()
+    foreach(surface IN ITEMS param routine-param)
+        oreslang_contract_test(native_structural_${surface}_fail_closed
+            structural-${surface}-unsupported.ores
+            --diagnostic "native structural parameter requires verified structural shape")
+    endforeach()
+    oreslang_contract_test(native_structural_match-statement_fail_closed
+        structural-match-statement-unsupported.ores
+        --diagnostic "expected class field assignment or function call statement")
+    oreslang_contract_test(native_scalar_match_default_value_runs
+        scalar-match-default-value.ores --run 5 --clang "${ORE_CLANG}")
+endif()
