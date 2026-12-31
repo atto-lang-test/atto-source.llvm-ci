@@ -5,7 +5,8 @@
 //! handle where the store is bound and passes the handles a callee needs as
 //! extra arguments, so a method called for each row loads none. It runs on
 //! checked code and changes no result. A function with an operation outside
-//! the inventory of `operands` keeps its code and its signature.
+//! the inventory of `operands` keeps its code and its signature. The hooks of a
+//! general actor take part as callers; a handle may stay live across a wait.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -13,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 type Column = (usize, usize);
 
 /// The direct operands of `value`, or `None` outside the inventory.
-/// `Block` also holds code, which the callers visit first.
+/// What `nested` returns for the value is code, which the callers visit first.
 fn operands(value: &mut Value) -> Option<Vec<&mut Value>> {
     Some(match value {
         Value::Int(_) | Value::Text(_) | Value::Local(_) | Value::Process(_) => vec![],
@@ -30,6 +31,10 @@ fn operands(value: &mut Value) -> Option<Vec<&mut Value>> {
         | Value::InterfaceCast(_, _, a)
         | Value::Print(_, _, a)
         | Value::ToText(_, a)
+        | Value::Await(_, a)
+        | Value::TrapAwait(_, a)
+        | Value::StateGuard(_, a)
+        | Value::ActorInline(_, a)
         | Value::Block(_, a) => vec![a],
         Value::Binary(_, a, b)
         | Value::StartsWith(a, b)
@@ -46,6 +51,8 @@ fn operands(value: &mut Value) -> Option<Vec<&mut Value>> {
         Value::New(_, _, all)
         | Value::ArrayNew(all)
         | Value::Product(_, all)
+        | Value::Cli(_, all)
+        | Value::SuspCall(_, all)
         | Value::Call(_, all)
         | Value::CallOrdered(_, all, _) => all.iter_mut().collect(),
         Value::InterfaceCall(_, _, receiver, all) => {
@@ -56,6 +63,15 @@ fn operands(value: &mut Value) -> Option<Vec<&mut Value>> {
         Value::Sum(_, _, payload) => payload.iter_mut().map(|a| a.as_mut()).collect(),
         _ => return None,
     })
+}
+/// The code that runs before the result of `value` is evaluated.
+fn nested(value: &mut Value) -> Option<&mut Vec<Instruction>> {
+    match value {
+        Value::Block(code, _) | Value::StateGuard(code, _) | Value::ActorInline(code, _) => {
+            Some(code)
+        }
+        _ => None,
+    }
 }
 /// The local a call argument ends in, when it is a place.
 fn place(argument: &Value) -> Option<usize> {
@@ -138,7 +154,7 @@ impl Collector<'_> {
         Some(())
     }
     fn value(&mut self, value: &mut Value) -> Option<()> {
-        if let Value::Block(code, _) = value {
+        if let Some(code) = nested(value) {
             self.code(code)?;
         }
         for operand in operands(value)? {
@@ -273,7 +289,7 @@ impl Rewriter<'_> {
         *code = result;
     }
     fn value(&mut self, value: &mut Value) {
-        if let Value::Block(code, _) = value {
+        if let Some(code) = nested(value) {
             self.code(code);
         }
         for operand in operands(value).expect("collected inventory") {
@@ -324,11 +340,13 @@ impl Rewriter<'_> {
     }
 }
 
-/// `fixed` lists functions that are entered by other means than a call.
+/// `hooks` are the tasks that run a general actor. `fixed` lists functions
+/// that are entered by other means than a call.
 pub(super) fn load_once(
     declarations: &Declarations,
     functions: &mut [Function],
-    tasks: &[TaskSignature],
+    tasks: &mut [TaskSignature],
+    hooks: &HashSet<usize>,
     fixed: impl Iterator<Item = usize>,
 ) {
     if declarations
@@ -339,9 +357,17 @@ pub(super) fn load_once(
         return;
     }
     let mut fixed: HashSet<usize> = fixed.collect();
-    for task in tasks {
-        fixed.extend(purity::called(&task.function));
+    let called = functions.len();
+    let mut functions: Vec<&mut Function> = functions.iter_mut().collect();
+    for (index, task) in tasks.iter_mut().enumerate() {
+        if hooks.contains(&index) {
+            functions.push(&mut task.function);
+        } else {
+            fixed.extend(purity::called(&task.function));
+        }
     }
+    // Only the runtime enters a hook.
+    fixed.extend(called..functions.len());
     let store = |ty: &Ty| match ty {
         Ty::Class(class) if declarations.classes[*class].rows.is_some() => Some(*class),
         _ => None,
@@ -355,7 +381,8 @@ pub(super) fn load_once(
         .collect();
     let mut uses: Vec<Option<Uses>> = Vec::with_capacity(functions.len());
     for (index, function) in functions.iter().enumerate() {
-        let plain = !function.suspends && !function.routine && function.actor.is_none();
+        let plain =
+            index >= called || !function.suspends && !function.routine && function.actor.is_none();
         let mut collector = Collector {
             declarations,
             uses: Uses::default(),
@@ -495,7 +522,7 @@ mod tests {
     }
     fn value(read: &mut Value, inside: bool) -> usize {
         let mut count = usize::from(inside && matches!(read, Value::Field(..)));
-        if let Value::Block(code, _) = read {
+        if let Some(code) = nested(read) {
             count += loads(code, inside);
         }
         let operands = operands(read).expect("known operation");
@@ -533,5 +560,38 @@ mod tests {
             .map(|function| loads(&mut function.body, false))
             .sum();
         assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn loops_in_an_actor_hook_load_no_handles() {
+        let source = "define inverted class P as
+               pub let int x; pub let int v;
+               pub constructor(int x) { self.x = x; self.v = 1; }
+               pub step(mut self)(): void { self.x = self.x + self.v; return; }
+             end
+             define actor World as
+               state { let InvertedArray<P> ps = new InvertedArray<P>(); }
+               advance(int by): void using state.write {
+                 self.handle_state(critical-write |s| -> {
+                   for (let int t = 0; t < by; t++) { for (borrow! mut p of s.ps) { p.step(); } }
+                 });
+                 return;
+               }
+               susp receive(ActorMail<int> mail): void using state.write {
+                 val int n = mail.value;
+                 await process.sleep_async(n);
+                 self.handle_state(critical-write |s| -> {
+                   s.ps.push(new P(n));
+                   for (let int i = 0; i < s.ps.size; i++) { s.ps[i].step(); }
+                 });
+                 self.advance(n);
+                 return;
+               }
+             end
+             pub fnc main(): int { val w = spawn World(); w.send(1); return 0; }";
+        let mut program = parse(source, &[]).unwrap();
+        let receive = program.mail_actors[0].receive;
+        let hook = &mut program.tasks[receive].function;
+        assert_eq!(loads(&mut hook.body, false), 0);
     }
 }
