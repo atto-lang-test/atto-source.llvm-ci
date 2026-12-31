@@ -190,6 +190,8 @@ public:
                     expression(unit, field.initializer_expression.get());
                 }
                 cls.name = unit.prefix + cls.name;
+                if (!cls.constructor_check.empty())
+                    cls.constructor_check = unit.prefix + cls.constructor_check;
                 linked.classes.push_back(std::move(cls));
             }
             // Root actors may call statically imported scalar helpers. Their

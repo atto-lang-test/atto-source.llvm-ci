@@ -5368,6 +5368,10 @@ if(BUILD_TESTING)
             COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native-defer-uncaught-failure.sh"
                 "$<TARGET_FILE:oreslang-llvmc>" "${ORE_CLANG}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/native-defer-uncaught-failure.atto")
+        add_test(NAME native_uncaught_throw
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native-uncaught-throw.sh"
+                "$<TARGET_FILE:oreslang-llvmc>" "${ORE_CLANG}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/native-uncaught-throw.atto")
     endif()
     oreslang_contract_test(reject_native_defer_pipeline_outer_capture
         native-defer-pipeline-outer-capture-reject.atto
@@ -8390,8 +8394,8 @@ if(BUILD_TESTING)
             class-scalar-constructor-unknown-reject.ores --diagnostic "unknown parameter 'other'")
         oreslang_contract_test(reject_scalar_constructor_duplicate
             class-scalar-constructor-duplicate-reject.ores --diagnostic "duplicate native constructor parameter")
-        oreslang_contract_test(reject_scalar_constructor_owned_array
-            class-scalar-constructor-owned-reject.ores --diagnostic "native owned Array<int> constructor requires checked failure cleanup")
+        oreslang_contract_test(native_scalar_constructor_owned_array
+            class-scalar-constructor-owned.ores --run 42 --clang "${ORE_CLANG}" --native-runtime "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/oreslang/runtime/NativeIntArrayRegion.c")
         oreslang_contract_test(reject_explicit_array_constructor_order
             class-explicit-array-constructor-order-reject.atto --diagnostic "E_CONSTRUCTOR_ARRAY_INIT")
         oreslang_contract_test(reject_explicit_array_constructor_duplicate

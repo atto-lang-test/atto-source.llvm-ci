@@ -23,6 +23,7 @@
 #include "oreslang/frontend/GpuKernelSourceLink.hpp"
 #include "oreslang/frontend/GpuKernelBodyHir.hpp"
 #include "oreslang/frontend/GpuKernelOpenClSource.hpp"
+#include "oreslang/frontend/ConstructorBodies.hpp"
 #include "oreslang/frontend/MethodResolver.hpp"
 #include "oreslang/types/NativeScalarTypes.hpp"
 #include "oreslang/types/InvertedProductionSourceMir.hpp"
@@ -5383,6 +5384,10 @@ private:
                 methods_.push_back(std::move(method));
                 continue;
             }
+            if (token_.text == "constructor" && constructor_statements_ahead()) {
+                constructor_statements(result, publicly_visible);
+                continue;
+            }
             if (token_.text == "constructor" || token_.text == "initialize") {
                 const bool typed_initialize = token_.text == "initialize";
                 advance();
@@ -5675,9 +5680,6 @@ private:
             if (!field.sum_type.empty() && result.explicit_constructor) fail("native sum field constructor requires checked nominal parameters");
             if (!field.class_name.empty() && result.explicit_constructor)
                 fail("native nested owned class constructor requires checked parameter ownership");
-            if (field.int_array && result.explicit_constructor &&
-                    !checked_fresh_arrays.count(field.name))
-                fail("native owned Array<int> constructor requires checked failure cleanup");
             if (!field.initializer_expression) continue;
             const bool literal_sum = !field.sum_type.empty() && field.initializer_expression->kind == Expression::Kind::SumConstruct &&
                 std::all_of(field.initializer_expression->arguments.begin(), field.initializer_expression->arguments.end(), [](const auto& arg) {
@@ -6632,6 +6634,123 @@ private:
         }
     }
 
+    // A constructor body that branches, loops or throws. Simpler bodies keep
+    // the initializer-only path and its diagnostics.
+    bool constructor_statements_ahead() const {
+        Lexer look = lexer_;
+        Token next = look.next();
+        while (next.kind != Kind::End && next.text != "{") next = look.next();
+        std::size_t depth = 1;
+        while (next.kind != Kind::End && depth) {
+            next = look.next();
+            if (next.kind == Kind::String) continue;
+            if (next.text == "{") ++depth;
+            else if (next.text == "}") --depth;
+            else if (next.text == "if" || next.text == "ifnot" || next.text == "unless" ||
+                    next.text == "for" || next.text == "while" || next.text == "loop" ||
+                    next.text == "throw") return true;
+        }
+        return false;
+    }
+
+    static bool reads_name(const Expression* expr, const std::string& name) {
+        if (!expr) return false;
+        if (expr->name == name) return true;
+        for (const auto* child : {expr->left.get(), expr->right.get(), expr->condition.get(),
+                expr->condition_lhs.get(), expr->condition_rhs.get(), expr->when_true.get(), expr->when_false.get()})
+            if (reads_name(child, name)) return true;
+        for (const auto* group : {&expr->arguments, &expr->recur_initializers, &expr->recur_predicates,
+                &expr->recur_results, &expr->recur_updates})
+            for (const auto& item : *group) if (reads_name(item.get(), name)) return true;
+        return false;
+    }
+
+    static void return_zero(std::vector<Statement>& body) {
+        for (auto& item : body) {
+            if (item.kind == Statement::Kind::Return && !item.expression)
+                item.expression = make_expression(Expression::Kind::Integer, item.offset);
+            return_zero(item.then_statements);
+            return_zero(item.else_statements);
+        }
+    }
+
+    // Split the body as ConstructorBodies.hpp describes.
+    void constructor_statements(ClassDecl& cls, bool visible) {
+        if (cls.explicit_constructor)
+            fail("native class may declare only one scalar constructor/initialize");
+        cls.explicit_constructor = true;
+        cls.constructor_exported = visible;
+        constructing_ = true;
+        Function body = function(cls.name, visible);
+        if (!body.locals.empty())
+            fail("E_CONSTRUCTOR_LOCAL: a local at the start of a constructor body is not lowered yet");
+        if (!body.early_returns.empty())
+            fail("E_CONSTRUCTOR_RETURN: a leading conditional return in a constructor is not lowered yet");
+        for (std::size_t i = 1; i < body.parameters.size(); ++i) {
+            const auto& parameter = body.parameters[i];
+            if (parameter.scalar_type != ScalarType::I64 || !parameter.class_name.empty() ||
+                    !parameter.sum_type.empty() || !parameter.pending_type_alias.empty() ||
+                    parameter.mode != Parameter::Mode::Value)
+                fail("native constructor with a statement body supports int parameters");
+            cls.constructor_parameters.push_back(parameter.name);
+            cls.constructor_parameter_types.push_back(ScalarType::I64);
+        }
+        const auto zero = [&] { return make_expression(Expression::Kind::Integer, body.offset); };
+        auto next = body.statements.begin();
+        const auto end = body.statements.end();
+        Function check;
+        for (; next != end && next->kind == Statement::Kind::Conditional && next->condition &&
+                next->else_statements.empty() && next->then_statements.size() == 1 &&
+                next->then_statements.front().kind == Statement::Kind::Throw &&
+                !reads_name(next->condition.get(), "self"); ++next)
+            check.statements.push_back(std::move(*next));
+        if (!check.statements.empty()) {
+            check.name = "$check_" + cls.name;
+            check.offset = body.offset;
+            for (std::size_t i = 1; i < body.parameters.size(); ++i) {
+                Parameter copy;
+                copy.name = body.parameters[i].name;
+                check.parameters.push_back(std::move(copy));
+            }
+            check.result = zero();
+            cls.constructor_check = check.name;
+            methods_.push_back(std::move(check));
+        }
+        for (; next != end && next->kind == Statement::Kind::FieldWrite && next->receiver == "self"; ++next) {
+            const auto field = std::find_if(cls.fields.begin(), cls.fields.end(),
+                [&](const ClassField& item) { return item.name == next->field; });
+            if (field == cls.fields.end() || field->int_array || !field->class_name.empty() ||
+                    !field->sum_type.empty() || field->scalar_type != ScalarType::I64 ||
+                    !next->expression || reads_name(next->expression.get(), "self") ||
+                    !native_constructor_scalar_tree(*next->expression)) break;
+            const bool blank = field->constructor_argument && !field->initializer_expression;
+            const bool literal_default = !field->constructor_argument && !field->final_field &&
+                field->initializer_expression &&
+                field->initializer_expression->kind == Expression::Kind::Integer;
+            if (!blank && !literal_default) break;
+            field->initializer_expression = std::move(next->expression);
+            field->constructor_argument = false;
+        }
+        for (const auto& field : cls.fields)
+            if (field.constructor_argument)
+                fail("E_CONSTRUCTOR_FIELD_INIT: field '" + field.name +
+                    "' needs a value before the constructor's other statements");
+        if (next == end) return;
+        body.statements.erase(body.statements.begin(), next);
+        return_zero(body.statements);
+        body.name = cls.name + ".$fill";
+        body.returns_void = false;
+        body.result = zero();
+        ClassMethod signature;
+        signature.name = "$fill";
+        signature.arity = native_source_value_arity(body.parameters.size(), true);
+        signature.public_member = true;
+        signature.mutable_receiver = true;
+        cls.methods.push_back(std::move(signature));
+        cls.constructor_fill = true;
+        methods_.push_back(std::move(body));
+    }
+
     Function function(std::string owner = {}, bool visible = false) {
         struct Restore { std::string& target; std::string prior; ~Restore() { target = std::move(prior); } } restore{method_scope_, method_scope_};
         method_scope_ = owner;
@@ -6651,6 +6770,7 @@ private:
         class_literal_locals_.clear();
         Function value;
         bool prefix_result = false;
+        bool constructing_body = false;
         value.method_owner = owner;
         const bool alias_extension = extension_header_active_;
         value.offset = alias_extension ? extension_offset_ : token_.offset;
@@ -6784,11 +6904,18 @@ private:
             fail("native reader/writer critical declaration requires compiler-checked RW gate and scheduler-owned logical permits");
         }
         prefix_result = scalar_return_prefix_ahead();
+        const bool constructing = constructing_;
+        constructing_ = false;
         if (prefix_result) {
             if (source_async || value.foreign_import)
                 fail("native async/foreign return prefix requires separate ABI qualification");
             consume_scalar_return_prefix(value);
         }
+        if (constructing) {
+            require("constructor");
+            value.name = owner + ".$init";
+            constructing_body = true;
+        } else
         value.name = owner.empty() ? callable_identifier() : owner + "." + callable_identifier();
         if (types::protected_core_identity(value.name))
             fail("E_PRELUDE_SPOOF: callable cannot replace compiler-owned core identity");
@@ -6845,7 +6972,7 @@ private:
         if (!owner.empty()) {
             Parameter receiver;
             receiver.name = "self"; receiver.class_name = owner;
-            receiver.mode = external_class_receiver_mutable_
+            receiver.mode = external_class_receiver_mutable_ || constructing_body
                 ? Parameter::Mode::BorrowMut : Parameter::Mode::Borrow;
             if (external_class_receiver_active_ &&
                     (token_.text == "self" ||
@@ -6976,6 +7103,7 @@ private:
         reject_unlowered_result_type();
         for (const auto& parameter : value.parameters)
             if (!parameter.class_name.empty()) class_receivers_.insert(parameter.name);
+        if (constructing_body) value.returns_void = prefix_result = true;
         const bool arrow_return_type = !prefix_result && !accept(":");
         if (prefix_result && (token_.text == ":" || token_.text == "->"))
             fail("E_RETURN_ANNOTATION: native duplicate callable return annotation");
@@ -17077,6 +17205,7 @@ private:
     std::size_t macro_expansions_ = 0;
     std::unordered_set<std::string> function_import_names_;
     std::string method_scope_;
+    bool constructing_ = false; // the next function() call reads a constructor
     std::unordered_set<std::string> class_receivers_;
     std::unordered_set<std::string> box_receivers_;
     std::unordered_map<std::string, std::string> class_literal_locals_;
@@ -17555,6 +17684,7 @@ void resolve_and_validate_program(Program& program) {
             "NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED: verified namespace AST requires typed cross-unit lowering");
     if (!program.imports.empty())
         throw std::runtime_error("native imports require filesystem module resolution");
+    constructor_bodies::lower(program);
     resolve_native_methods(program);
     resolve_native_sums(program);
     resolve_future_pipeline_contracts(program);

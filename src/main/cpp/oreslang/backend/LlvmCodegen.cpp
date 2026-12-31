@@ -4373,7 +4373,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                     ? awaited_result
                     : (fn.result
                         ? lower_return(*fn.result)
-                        : nullptr);
+                        : (fn.returns_void ? nullptr : llvm::ConstantInt::get(i64, 0))); // unreachable: every path threw
                 branch_to_cleanup(result);
             }
             builder.SetInsertPoint(cleanup);

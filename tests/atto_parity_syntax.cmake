@@ -176,6 +176,7 @@ run_case(do_ifnot_nested_loops "${fixtures}/do_ifnot_nested_loops.atto" 2)
 run_case(loop_bodies "${fixtures}/loop_bodies.atto" 42)
 run_case(general_loops "${fixtures}/general_loops.atto" 42)
 run_case(loop_owners "${fixtures}/loop_owners.atto" 42)
+run_case(constructor_bodies "${fixtures}/constructor_bodies.atto" 42)
 run_case(inline_modules "${fixtures}/inline_modules.atto" 42)
 run_case(sum_match "${fixtures}/sum_match.atto" 42)
 run_case(sum_match_once "${fixtures}/sum_match_once.atto" 42)
@@ -184,6 +185,15 @@ run_case(comma_body_fnc_routine "${fixtures}/comma_body_fncs.atto" 42)
 run_case(comma_body_mtd "${fixtures}/comma_body_methods.atto" 42)
 run_case(comma_body_named_pipe "${fixtures}/comma_body_named_pipe.atto" 42)
 
+
+# Constructor bodies: a field must hold a value before statements that could
+# read it, and a final field is written once.
+reject_case(constructor_field_unset
+  "define pub class R as\n final int limit;\n pub constructor(int c) { if c < 1 do throw! new Error(\"a\"); fi }\n pub v(): int { return self.limit; }\nend\npub fnc main(): int { val R r = new R(3); return r.v(); }\n"
+  "E_CONSTRUCTOR_FIELD_INIT")
+reject_case(constructor_final_twice
+  "define pub class R as\n final int limit;\n pub constructor(int c) { if c < 1 do throw! new Error(\"a\"); fi self.limit = c; self.limit = 3; }\n pub v(): int { return self.limit; }\nend\npub fnc main(): int { val R r = new R(3); return r.v(); }\n"
+  "cannot reassign final class field")
 
 # Strict native scalar equality enforces identical operand types. The
 # accepted aliases are all lowered to static comparison instructions.

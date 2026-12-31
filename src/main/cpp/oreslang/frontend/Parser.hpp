@@ -277,6 +277,7 @@ struct LocalBinding {
     bool record_view = false; // class-valued initializer: leaf view or uniquely owned array-containing call result
     std::string class_name; // only stack-constructed, bounded multi-field i64 class
     bool new_class = false;
+    bool constructor_filled = false; // the constructor's own `$fill` call follows
     // Pure scalar constructor arguments, evaluated once at call site.
     std::vector<std::unique_ptr<Expression>> constructor_arguments;
     // Restricted local stack-only explicit class move.
@@ -332,6 +333,9 @@ struct ClassDecl {
     std::vector<ClassField> fields;
     bool explicit_constructor = false;
     bool constructor_exported = false;
+    // A constructor with a statement body; see ConstructorBodies.hpp.
+    std::string constructor_check; // function run before the object exists, or empty
+    bool constructor_fill = false; // method `$fill` runs on the built object
     std::vector<std::string> constructor_parameters;
     std::vector<ScalarType> constructor_parameter_types;
 };
