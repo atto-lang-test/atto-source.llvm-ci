@@ -875,6 +875,7 @@ add_executable(oreslang-llvmc
     src/main/cpp/oreslang/types/OwnershipChecker.cpp
     src/main/cpp/oreslang/backend/LlvmCodegen.cpp
     src/main/cpp/oreslang/backend/EbpfXdpCodegen.cpp
+    src/main/cpp/oreslang/backend/OrcJitRunner.cpp
     src/main/cpp/oreslang/backend/ScalarLoopLowering.cpp
 )
 
@@ -884,7 +885,10 @@ target_include_directories(oreslang-llvmc PRIVATE
 )
 add_definitions(${LLVM_DEFINITIONS})
 llvm_map_components_to_libnames(ORE_LLVM_LIBS core support transformutils)
-target_link_libraries(oreslang-llvmc PRIVATE ${ORE_LLVM_LIBS})
+# Only --jit needs a host code generator. ORC emission requires nativecodegen,
+# not merely the native target's metadata (LLVM's HowToUseLLJIT example).
+llvm_map_components_to_libnames(ORE_ORC_LIBS irreader orcjit executionengine nativecodegen)
+target_link_libraries(oreslang-llvmc PRIVATE ${ORE_LLVM_LIBS} ${ORE_ORC_LIBS})
 option(ATTO_TEST_INTERFACE_CONSUMER "Enable fixed interface consumer test CLI" OFF)
 if(ATTO_TEST_INTERFACE_CONSUMER)
   target_compile_definitions(oreslang-llvmc PRIVATE ATTO_TEST_INTERFACE_CONSUMER=1)
@@ -13421,4 +13425,28 @@ if(BUILD_TESTING AND TARGET oreslang-llvmc)
     add_test(NAME native_borrow_loan_release_invariant
         COMMAND oreslang-native-loan-invariant-test)
     set_tests_properties(native_borrow_loan_release_invariant PROPERTIES TIMEOUT 20)
+endif()
+
+if(BUILD_TESTING AND TARGET oreslang-llvmc)
+    # Closed-module admission and native lookup, without the source parser.
+    add_executable(oreslang-orc-jit-host-admission-test
+        tests/orc_jit_host_admission.cpp
+        src/main/cpp/oreslang/backend/OrcJitRunner.cpp)
+    target_include_directories(oreslang-orc-jit-host-admission-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp"
+        "${LLVM_INCLUDE_DIRS}")
+    target_link_libraries(oreslang-orc-jit-host-admission-test
+        PRIVATE ${ORE_LLVM_LIBS} ${ORE_ORC_LIBS})
+    add_test(NAME native_orc_jit_host_admission
+        COMMAND "$<TARGET_FILE:oreslang-orc-jit-host-admission-test>")
+    set_tests_properties(native_orc_jit_host_admission PROPERTIES TIMEOUT 30)
+
+    # ORC and Clang execute the same compiler-generated IR with identical
+    # observable process status; there is no interpreter fallback.
+    add_test(NAME native_orc_jit_compiled_source
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_orc_jit_execution.py"
+            --compiler "$<TARGET_FILE:oreslang-llvmc>"
+            --clang "${ORE_CLANG}")
+    set_tests_properties(native_orc_jit_compiled_source PROPERTIES TIMEOUT 120)
 endif()

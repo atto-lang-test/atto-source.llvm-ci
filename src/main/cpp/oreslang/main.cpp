@@ -1,6 +1,7 @@
 #include "oreslang/frontend/NativeDependencyV1.hpp"
 #include "oreslang/frontend/ClosedMetadataScalarV1.hpp"
 #include "oreslang/backend/LlvmCodegen.hpp"
+#include "oreslang/backend/OrcJitRunner.hpp"
 #include "oreslang/backend/CheckedI32Source.hpp"
 #include "oreslang/backend/TypedOverflowRecoveryV1.hpp"
 #include "oreslang/frontend/AttoIndexDeclarationsV1.hpp"
@@ -55,6 +56,7 @@
 #include <utility>
 #include <iterator>
 #include <stdexcept>
+#include <streambuf>
 #include <string>
 #include <array>
 #include <string_view>
@@ -775,7 +777,7 @@ static void require_actor_region_v1_aot_graph(const oreslang::Program& program) 
     }
 }
 
-int main(int argc, char** argv) {
+static int compile_command(int argc, char** argv) {
     if (argc > 1 && (std::string_view(argv[1]) == "--native-dep-v1" ||
                      std::string_view(argv[1]) == "--native-session-v1"))
         return oreslang::native_dep_v1::run(argc, argv);
@@ -2079,7 +2081,7 @@ int main(int argc, char** argv) {
     if (admittedLevel != oreslang::CoreLog::Level::Off)
         coreLog.reset(new (std::nothrow) oreslang::CoreLog(admittedLevel));
     if (path == nullptr) {
-        std::cerr << "usage: oreslang-llvmc [--experimental-ebpf-xdp-ir] [--emit-scalar-effect-ir] [--guest-abi=tenant-vm|atto-wasm-actor-v1] [--experimental-pointer-int-aot] [--experimental-nominal-enum-v1] [--experimental-static-ffi-i64-aot] [--ffi-grant=atto.math.i64.v1] [--release|--strict-aot|--hard-rt] [--freestanding] [--deployment-profile=ebpf-xdp|ebpf-tc|carrier-linux|fpga-hls|asic-rtl (not yet certified)] [--allocator-provider=bounded-arena] [--library-profile=core|std] [--constraint-descriptors] [--aot-profile=sealed-scalar-v1|sealed-class-fields-v1|actor-region-v1] [--tree-shake] [--tree-shake-root=name ...] [--profile=native-hard-rt] [--check|--analyze] [--rt-check] [--rt-entry=name/arity] [--rt-report=path] [--target=host|wasm32|wasm32-unknown-unknown|thumbv7m-none-eabi|x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|i686-unknown-linux-gnu|armv7-unknown-linux-gnueabihf] [--experimental-owned-int] [--experimental-rt-scalar-loop] [--isolate-entry=name --tenant-execution=trusted|untrusted] [--core-log-level=off|error|warn|info|debug|trace] [--no-core-log] <source.atto|source.ores>\n"
+        std::cerr << "usage: oreslang-llvmc [--jit] [--experimental-ebpf-xdp-ir] [--emit-scalar-effect-ir] [--guest-abi=tenant-vm|atto-wasm-actor-v1] [--experimental-pointer-int-aot] [--experimental-nominal-enum-v1] [--experimental-static-ffi-i64-aot] [--ffi-grant=atto.math.i64.v1] [--release|--strict-aot|--hard-rt] [--freestanding] [--deployment-profile=ebpf-xdp|ebpf-tc|carrier-linux|fpga-hls|asic-rtl (not yet certified)] [--allocator-provider=bounded-arena] [--library-profile=core|std] [--constraint-descriptors] [--aot-profile=sealed-scalar-v1|sealed-class-fields-v1|actor-region-v1] [--tree-shake] [--tree-shake-root=name ...] [--profile=native-hard-rt] [--check|--analyze] [--rt-check] [--rt-entry=name/arity] [--rt-report=path] [--target=host|wasm32|wasm32-unknown-unknown|thumbv7m-none-eabi|x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|i686-unknown-linux-gnu|armv7-unknown-linux-gnueabihf] [--experimental-owned-int] [--experimental-rt-scalar-loop] [--isolate-entry=name --tenant-execution=trusted|untrusted] [--core-log-level=off|error|warn|info|debug|trace] [--no-core-log] <source.atto|source.ores>\n"
                   << "Supported: int functions/parameters, return arithmetic, and same-module calls.\n";
         return 2;
     }
@@ -2881,4 +2883,52 @@ int main(int argc, char** argv) {
         if (coreLog) coreLog->dump(stderr);
         return 1;
     }
+}
+
+// --jit runs the ordinary compile with its output captured, then executes that
+// IR in process. The driver has many emission paths; capturing them all means
+// none can print IR and report success without executing the program.
+static int jit_command(int argc, char** argv) {
+    std::vector<char*> forwarded;
+    bool seen = false;
+    for (int i = 0; i < argc; ++i) {
+        const std::string_view arg(argv[i]);
+        if (i && arg == "--jit") {
+            if (seen) { std::cerr << "duplicate JIT option\n"; return 2; }
+            seen = true;
+            continue;
+        }
+        if (i && !arg.empty() && arg[0] == '-' && arg != "--tree-shake" &&
+                arg.rfind("--tree-shake-root=", 0) != 0 && arg != "--target=host" &&
+                arg.rfind("--core-log-level=", 0) != 0 && arg != "--no-core-log") {
+            std::cerr << "ORC JIT requires a trusted host program without other compiler modes\n";
+            return 2;
+        }
+        forwarded.push_back(argv[i]);
+    }
+    const int count = static_cast<int>(forwarded.size());
+    forwarded.push_back(nullptr);
+    std::ostringstream captured;
+    int status = 0;
+    {
+        struct Redirect {
+            std::streambuf* previous;
+            explicit Redirect(std::streambuf* target) : previous(std::cout.rdbuf(target)) {}
+            ~Redirect() { std::cout.rdbuf(previous); }
+        } redirect(captured.rdbuf());
+        status = compile_command(count, forwarded.data());
+    }
+    if (status != 0) return status;
+    try {
+        return oreslang::execute_host_llvm_ir_with_orc(captured.str());
+    } catch (const std::exception& error) {
+        std::cerr << "oreslang-llvmc: " << error.what() << '\n';
+        return 1;
+    }
+}
+
+int main(int argc, char** argv) {
+    for (int i = 1; i < argc; ++i)
+        if (std::string_view(argv[i]) == "--jit") return jit_command(argc, argv);
+    return compile_command(argc, argv);
 }
