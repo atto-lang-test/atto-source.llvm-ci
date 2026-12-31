@@ -13307,3 +13307,16 @@ if(BUILD_TESTING AND TARGET oreslang-llvmc)
     oreslang_contract_test(native_scalar_match_default_value_runs
         scalar-match-default-value.ores --run 5 --clang "${ORE_CLANG}")
 endif()
+
+# Real production-compiler/LLVM-IR/Clang guest gate, not a host-only model.
+if(BUILD_TESTING AND TARGET oreslang-llvmc)
+  add_test(
+    NAME atto_option_suffix_guest_v1
+    COMMAND ${CMAKE_COMMAND}
+      "-DATTO_OPTION_LLVM_CLI=$<TARGET_FILE:oreslang-llvmc>"
+      "-DATTO_OPTION_FIXTURE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/option-suffix-v1"
+      "-DATTO_OPTION_CLANG=${ORE_CLANG}"
+      "-DATTO_OPTION_INCLUDE_DIR=${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp"
+      -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/atto_option_suffix_native_gate.cmake")
+  set_tests_properties(atto_option_suffix_guest_v1 PROPERTIES TIMEOUT 180)
+endif()

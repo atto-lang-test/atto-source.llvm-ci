@@ -5183,6 +5183,12 @@ private:
                 field.scalar_type = accept("bool") ? ScalarType::Bool :
                     (accept("String") || accept("string")) ? ScalarType::String : ScalarType::I64;
                 if (field.scalar_type == ScalarType::I64 && field.sum_type.empty()) require("int");
+                if (token_.text == "?") {
+                    if (!field.sum_type.empty())
+                        fail("E_OPTION_TYPE_ABI_UNSUPPORTED: 'T?' supports only int, bool and String payloads");
+                    field.sum_type = optional_scalar_suffix(field.scalar_type);
+                    field.scalar_type = ScalarType::I64;
+                }
                 field.name = identifier();
                 if (!seen.insert(field.name).second)
                     fail("duplicate class field '" + field.name + "'");
@@ -6518,9 +6524,14 @@ private:
                     else if (is_sum_name(type)) parameter.sum_type = type;
                     else parameter.class_name = type;
                 }
-                if (token_.text == "?")
-                    fail("E_OPTION_TYPE_ABI_UNSUPPORTED: 'T? name' is a required Option<T> "
-                         "slot, not omittable; versioned Option payload ABI is not implemented");
+                if (token_.text == "?") {
+                    // 'T? name' is a required Option<T> slot, not omittable.
+                    if (!parameter.class_name.empty() || !parameter.generic_type.empty() ||
+                            !parameter.pending_type_alias.empty() || !parameter.sum_type.empty())
+                        fail("E_OPTION_TYPE_ABI_UNSUPPORTED: 'T?' supports only int, bool and String payloads");
+                    parameter.sum_type = optional_scalar_suffix(parameter.scalar_type);
+                    parameter.scalar_type = ScalarType::I64;
+                }
                 if (!name_first && alias_extension && token_.text == "self")
                     fail("EXTENSION_SELF_SHADOW: explicit extension parameter cannot be named self");
                 if (!name_first) parameter.name = identifier();
@@ -6550,15 +6561,19 @@ private:
         if (!prefix_result && (token_.text == "tuple" || token_.text == "structural") &&
                 (peek_next().text == "(" || peek_next().text == "tuple"))
             fail("native positional tuple return requires verified tuple ABI lowering");
+        bool scalar_result = false;
         if (!prefix_result) {
         value.returns_void = accept("void");
         if (!value.returns_void) {
             if (accept("int")) {
                 value.return_type = ScalarType::I64;
+                scalar_result = true;
             } else if (accept_boolean_type()) {
                 value.return_type = ScalarType::Bool;
+                scalar_result = true;
             } else if (accept("string") || accept("String")) {
                 value.return_type = ScalarType::String;
+                scalar_result = true;
             } else if (accept_pending_scalar_alias(value.pending_return_type_alias)) {
                 // Deferred scalar aliases are admitted only after full resolution.
             } else if (token_.kind == Kind::Identifier &&
@@ -6577,9 +6592,12 @@ private:
             }
         }
         }
-        if (token_.text == "?")
-            fail("E_OPTION_RETURN_ABI_UNSUPPORTED: type-level '?' returns Option<T>, "
-                 "not an omitted argument; native tagged return ABI is missing");
+        if (token_.text == "?") {
+            if (!scalar_result)
+                fail("E_OPTION_RETURN_ABI_UNSUPPORTED: 'T?' returns support only int, bool and String payloads");
+            value.return_sum = optional_scalar_suffix(value.return_type);
+            value.return_type = ScalarType::I64;
+        }
         if (accept("using")) {
             value.has_declared_effects = true;
             do {
@@ -7173,10 +7191,16 @@ private:
                 } else {
                     binding.scalar_type = accept_boolean_type() ? ScalarType::Bool : (accept("String") || accept("string")) ? ScalarType::String : ScalarType::I64;
                     if (binding.scalar_type == ScalarType::I64) require("int");
+                    if (token_.text == "?") {
+                        binding.sum_type = optional_scalar_suffix(binding.scalar_type);
+                        binding.scalar_type = ScalarType::I64;
+                    }
                 }
                 if (!type_right_const) binding.name = identifier();
                 if (token_.text == ";") fail("E_MISSING_INITIALIZER: explicit initializer required");
                 require("=");
+                if (!binding.sum_type.empty() && token_.text == "await")
+                    fail("E_OPTION_TYPE_ABI_UNSUPPORTED: an optional local cannot be initialized by await");
                 // Lower a terminal unary `pending |> std.await` through
                 // the *same* checked Future/Task await slot and ownership
                 // obligations as `await pending`. No implicit flattening,
@@ -7694,7 +7718,11 @@ private:
             }
             auto type_name = [&]() -> std::string {
                 for (const auto* scalar : {"int", "bool", "string", "String"})
-                    if (accept(scalar)) return scalar;
+                    if (accept(scalar)) {
+                        const auto option = optional_scalar_suffix(scalar[0] == 'i' ? ScalarType::I64 :
+                            scalar[0] == 'b' ? ScalarType::Bool : ScalarType::String);
+                        return option.empty() ? std::string(scalar) : option;
+                    }
                 return type_identifier();
             };
             if (token_.kind == Kind::Identifier && peek_next().text == "=") {
@@ -13733,6 +13761,24 @@ private:
     void array_element(LocalBinding& binding) {
         if (accept("String") || accept("string")) binding.array_element_type = ScalarType::String;
         else if (!accept("int")) binding.array_record_class = type_identifier();
+    }
+
+    // Type-position `T?` on a scalar is exactly `Option<T>`: a required slot,
+    // unrelated to an omittable `name?`. Returns the registered Option name,
+    // or an empty string when there is no suffix.
+    std::string optional_scalar_suffix(ScalarType payload) {
+        if (!accept("?")) return {};
+        if (token_.text == "?")
+            fail("E_OPTION_TYPE_DUPLICATE: repeated '?' type suffix is invalid");
+        NativeSumType type;
+        type.kind = NativeSumType::Kind::Option;
+        type.value_type = payload;
+        type.name = payload == ScalarType::String ? "Option<String>" :
+            payload == ScalarType::Bool ? "Option<bool>" : "Option<int>";
+        if (std::none_of(sum_types_.begin(), sum_types_.end(),
+                [&](const NativeSumType& t) { return t.name == type.name; }))
+            sum_types_.push_back(type);
+        return type.name;
     }
 
     std::string type_identifier() {
