@@ -1,12 +1,12 @@
 // Source ordering: finalization of First must precede Second's later sends.
-define actor First as {
+define serial actor First as {
   let total: int = 0;
   pub fnc on_message(int n): int {
     total = total + n;
     return total;
   }
 }
-define actor Second as {
+define serial actor Second as {
   let total: int = 0;
   pub fnc on_message(int n): int {
     total = total + n;

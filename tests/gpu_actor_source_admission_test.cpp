@@ -45,7 +45,7 @@ int main() {
 
     // Ordinary actor admission must not be downgraded into GPU rejection.
     auto actor = oreslang::parse_program(R"(
-        define actor Worker as {
+        define serial actor Worker as {
             let total: int = 0;
             pub fnc on_message(int n): int {
                 total = total + n;
