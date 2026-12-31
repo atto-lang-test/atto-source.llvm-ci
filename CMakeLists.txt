@@ -784,6 +784,50 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+    # This checks a real source parser/typed nullary-enum lowering contract.
+    # It is host-only: generated LLVM IR/native guest tests are separate.
+    add_executable(oreslang-native-nominal-enum-v1-source-test
+        tests/native_nominal_enum_v1_source_test.cpp)
+    target_include_directories(oreslang-native-nominal-enum-v1-source-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(oreslang-native-nominal-enum-v1-source-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror>)
+    add_test(NAME native_nominal_enum_v1_source_admission
+        COMMAND oreslang-native-nominal-enum-v1-source-test)
+    set_tests_properties(native_nominal_enum_v1_source_admission PROPERTIES TIMEOUT 20)
+    add_executable(oreslang-native-nominal-function-v2-source-test
+        tests/native_nominal_enum_function_v2_test.cpp)
+    target_include_directories(oreslang-native-nominal-function-v2-source-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(oreslang-native-nominal-function-v2-source-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror>)
+    add_test(NAME native_nominal_function_v2_source_admission
+        COMMAND oreslang-native-nominal-function-v2-source-test)
+    set_tests_properties(native_nominal_function_v2_source_admission PROPERTIES TIMEOUT 20)
+    # V3 opt-in frontend slice for canonical closed nullary enum variants,
+    # scoped case aliases, and compile-time-only return of Copy enum values.
+    # This host test is NOT LLVM native guest execution or actor payload parity.
+    add_executable(oreslang-native-nominal-alias-v3-source-test
+        tests/native_nominal_enum_alias_v3_test.cpp)
+    target_include_directories(oreslang-native-nominal-alias-v3-source-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(oreslang-native-nominal-alias-v3-source-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror>)
+    add_test(NAME native_nominal_alias_v3_source_admission
+        COMMAND oreslang-native-nominal-alias-v3-source-test)
+    set_tests_properties(native_nominal_alias_v3_source_admission PROPERTIES TIMEOUT 20)
+
+    # V4: actual local nominal Copy-int payload case typing and scalar
+    # lowering, not a general Bytes/actor payload ABI or a guest AOT receipt.
+    add_executable(oreslang-native-nominal-payload-v4-source-test
+        tests/native_nominal_enum_payload_v4_test.cpp)
+    target_include_directories(oreslang-native-nominal-payload-v4-source-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(oreslang-native-nominal-payload-v4-source-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror>)
+    add_test(NAME native_nominal_payload_v4_source_admission
+        COMMAND oreslang-native-nominal-payload-v4-source-test)
+    set_tests_properties(native_nominal_payload_v4_source_admission PROPERTIES TIMEOUT 20)
     # Host-only Symbol tagged-key wire v1 foundation. This does not yet
     # establish LLVM guest lowering or Unicode NFC/full Java parity.
     add_executable(oreslang-symbol-key-codec-v1-test

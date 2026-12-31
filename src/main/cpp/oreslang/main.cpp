@@ -18,6 +18,7 @@
 #include "oreslang/backend/ActorRegionV2Guest.hpp"
 #include "oreslang/backend/GpuG1AttoSaxpySource.hpp"
 #include "oreslang/frontend/Parser.hpp"
+#include "oreslang/frontend/NominalEnumV1.hpp"
 #include "oreslang/frontend/NamedRecursiveScalarSource.hpp"
 #include "oreslang/frontend/StaticFfiI64Aot.hpp"
 #include "oreslang/types/InvertedProductionSourceMir.hpp"
@@ -1408,6 +1409,7 @@ int main(int argc, char** argv) {
     }
     bool stable_local_scalar_modules = false;
     bool experimental_owned_int = false;
+    bool experimental_nominal_enum_v1 = false;
     bool experimental_rt_scalar_loop = false;
     bool experimental_pointer_int_aot = false;
     bool experimental_static_ffi_i64 = false;
@@ -1669,6 +1671,11 @@ int main(int argc, char** argv) {
                 std::cerr << "duplicate rt scalar loop option\n"; return 2;
             }
             experimental_rt_scalar_loop = true;
+        } else if (arg == "--experimental-nominal-enum-v1") {
+            if (experimental_nominal_enum_v1) {
+                std::cerr << "duplicate nominal enum v1 option\n"; return 2;
+            }
+            experimental_nominal_enum_v1 = true;
         } else if (arg == "--experimental-static-ffi-i64-aot") {
             if (experimental_static_ffi_i64) {
                 std::cerr << "duplicate static FFI i64 AOT option\n"; return 2;
@@ -2023,7 +2030,7 @@ int main(int argc, char** argv) {
     if (admittedLevel != oreslang::CoreLog::Level::Off)
         coreLog.reset(new (std::nothrow) oreslang::CoreLog(admittedLevel));
     if (path == nullptr) {
-        std::cerr << "usage: oreslang-llvmc [--guest-abi=tenant-vm|atto-wasm-actor-v1] [--experimental-pointer-int-aot] [--experimental-static-ffi-i64-aot] [--ffi-grant=atto.math.i64.v1] [--release|--strict-aot|--hard-rt] [--freestanding] [--deployment-profile=ebpf-xdp|ebpf-tc|carrier-linux|fpga-hls|asic-rtl (not yet certified)] [--allocator-provider=bounded-arena] [--library-profile=core|std] [--constraint-descriptors] [--aot-profile=sealed-scalar-v1|sealed-class-fields-v1|actor-region-v1] [--tree-shake] [--tree-shake-root=name ...] [--profile=native-hard-rt] [--check|--analyze] [--rt-check] [--rt-entry=name/arity] [--rt-report=path] [--target=host|wasm32|wasm32-unknown-unknown|thumbv7m-none-eabi|x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|i686-unknown-linux-gnu|armv7-unknown-linux-gnueabihf] [--experimental-owned-int] [--experimental-rt-scalar-loop] [--isolate-entry=name --tenant-execution=trusted|untrusted] [--core-log-level=off|error|warn|info|debug|trace] [--no-core-log] <source.atto|source.ores>\n"
+        std::cerr << "usage: oreslang-llvmc [--guest-abi=tenant-vm|atto-wasm-actor-v1] [--experimental-pointer-int-aot] [--experimental-nominal-enum-v1] [--experimental-static-ffi-i64-aot] [--ffi-grant=atto.math.i64.v1] [--release|--strict-aot|--hard-rt] [--freestanding] [--deployment-profile=ebpf-xdp|ebpf-tc|carrier-linux|fpga-hls|asic-rtl (not yet certified)] [--allocator-provider=bounded-arena] [--library-profile=core|std] [--constraint-descriptors] [--aot-profile=sealed-scalar-v1|sealed-class-fields-v1|actor-region-v1] [--tree-shake] [--tree-shake-root=name ...] [--profile=native-hard-rt] [--check|--analyze] [--rt-check] [--rt-entry=name/arity] [--rt-report=path] [--target=host|wasm32|wasm32-unknown-unknown|thumbv7m-none-eabi|x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|i686-unknown-linux-gnu|armv7-unknown-linux-gnueabihf] [--experimental-owned-int] [--experimental-rt-scalar-loop] [--isolate-entry=name --tenant-execution=trusted|untrusted] [--core-log-level=off|error|warn|info|debug|trace] [--no-core-log] <source.atto|source.ores>\n"
                   << "Supported: int functions/parameters, return arithmetic, and same-module calls.\n";
         return 2;
     }
@@ -2177,8 +2184,24 @@ int main(int argc, char** argv) {
             std::cout << oreslang::protocol_actor_codegen::emit(program);
             return 0;
         }
+
+        // Keep nominal source confined to this explicit compiler-owned
+        // lowering lane. The original file was read and authenticated above;
+        // the synthetic scalar text is never accepted as guest source and
+        // cannot introduce imports, external enum parameters, or raw tags.
+        if (experimental_nominal_enum_v1 &&
+                (experimental_owned_int || experimental_rt_scalar_loop ||
+                 wasm32_target || cortex_m_target || native_hard_rt_profile ||
+                 rt_check_only || rt_report_seen || constraint_descriptors_only ||
+                 tree_shake || !tree_shake_roots.empty() ||
+                 isolate_entry_seen || bounded_allocator_provider ||
+                 library_profile_seen))
+            throw std::runtime_error(
+                "ADT v1 nominal enum lowering supports only isolated host-native source");
+        const std::string admitted_text = experimental_nominal_enum_v1
+            ? oreslang::frontend::lower_nominal_enum_v1(text) : text;
         auto ast = oreslang::load_native_program(
-            path, text, source_identity, experimental_owned_int,
+            path, admitted_text, source_identity, experimental_owned_int,
             experimental_rt_scalar_loop, !wasm32_target && !cortex_m_target,
             admitted_provider_bits, static_ffi_i64_capability, language_version,
             stable_local_scalar_modules);
