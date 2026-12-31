@@ -1190,6 +1190,7 @@ void repeated_failures_end_only_that_actor() {
     s.limits.restart_window_ms = 60000;
     s.limits.restart_backoff_ms = 1;
     s.limits.mailbox_capacity = 16;
+    s.limits.turn_deadline_ms = 200;
     auto v = host.open(s);
     REQUIRE_OK(v);
     auto a = host.spawn_actor(v.handle, KIND_RESTARTABLE);
@@ -1202,12 +1203,13 @@ void repeated_failures_end_only_that_actor() {
         CHECK_STATUS(host.call(a.actor, words({RESTART_ADD_THEN_TRAP, 1})).get().status, Status::ActorRestarted);
         CHECK_STATUS(host.call(a.actor, words({RESTART_ADD, 1})).get().status, Status::Ok);
     }
-    // Mail queued behind the last failure is reported, not dropped.
-    auto last = host.call(a.actor, words({RESTART_ADD_THEN_TRAP, 1}));
+    // Mail queued behind the last failure is reported, not dropped. That turn fails by its deadline, which
+    // leaves time to queue the mail; after an instant failure the actor could be gone already.
+    auto last = host.call(a.actor, words({RESTART_SPIN_IN_HOST_CALLS, 0}));
     auto queued = host.call(a.actor, words({RESTART_ADD, 1}));
     const TurnResult ended = last.get();
     CHECK_STATUS(ended.status, Status::ActorTerminated);
-    CHECK_REASON(ended.failure, FailReason::Trap);
+    CHECK_REASON(ended.failure, FailReason::TurnDeadline);
     CHECK_STATUS(queued.get().status, Status::ActorTerminated);
     CHECK_STATUS(host.call(a.actor, words({RESTART_ADD, 1})).get().status, Status::ActorTerminated);
     CHECK_STATUS(host.stop_actor(a.actor), Status::ActorTerminated);

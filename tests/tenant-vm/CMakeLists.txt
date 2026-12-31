@@ -62,6 +62,13 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT TENANT_VM_SANITIZE AND NOT TENA
         set_tests_properties(${name} PROPERTIES TIMEOUT 60)
     endforeach()
 endif()
+# Its own process, because the handlers it installs have to come before the first host.
+add_executable(tenant_vm_signal_chaining_test signal_chaining_test.cpp "${ROOT}/src/main/cpp/oreslang/runtime/TenantVm.cpp")
+target_link_libraries(tenant_vm_signal_chaining_test PRIVATE Threads::Threads)
+if(NOT TENANT_VM_SANITIZE AND NOT TENANT_VM_TSAN) # sanitizers own SIGSEGV
+    add_test(NAME tenant_vm_signal_chaining_test COMMAND tenant_vm_signal_chaining_test)
+    set_tests_properties(tenant_vm_signal_chaining_test PROPERTIES TIMEOUT 30)
+endif()
 add_executable(tenant_vm_restart_backoff_test restart_backoff_test.cpp)
 add_test(NAME tenant_vm_restart_backoff_test COMMAND tenant_vm_restart_backoff_test)
 set_tests_properties(tenant_vm_restart_backoff_test PROPERTIES TIMEOUT 30)

@@ -1,4 +1,4 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift ab9930427527.
+//! Nominal graph SSA planning pinned from atto-source.cranelift d8c5d85e4cda.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
@@ -35,6 +35,8 @@ mod actor_v2;
 use crate::nominal_frontend::ActorValueLayout;
 #[path = "nominal_mail_native.rs"]
 mod mail;
+#[path = "nominal_mail_schema_native.rs"]
+mod mail_schema;
 use actor_v2::{AccessIds, ChannelProbeImports, LayoutData, PipeImports, V2Imports};
 use mail::MailImports;
 
@@ -168,6 +170,8 @@ struct Imports<T> {
     new_mutable: T,
     check: T,
     check_shape: T,
+    /// The schema of a live record, for a call with several implementations.
+    schema: Option<T>,
     get: T,
     set: T,
     text: Option<TextImports<T>>,
@@ -198,6 +202,7 @@ impl Imports<FuncId> {
             uses_pop,
             uses_codepoints,
             uses_split,
+            uses_dispatch,
             uses_array_set,
             uses_cli,
             ..
@@ -367,6 +372,9 @@ impl Imports<FuncId> {
             new_mutable: import("ores_record_new_mutable", 4, I64)?,
             check: import("ores_record_check", 2, I64)?,
             check_shape: import("ores_record_check_shape", 3, I64)?,
+            schema: uses_dispatch
+                .then(|| import("ores_record_schema", 1, I64))
+                .transpose()?,
             get: import("ores_record_get", 3, I64)?,
             set: import("ores_record_set", 4, I64)?,
             text,
@@ -420,6 +428,7 @@ impl Imports<FuncId> {
             new_mutable: reference(self.new_mutable),
             check: reference(self.check),
             check_shape: reference(self.check_shape),
+            schema: self.schema.map(&mut reference),
             get: reference(self.get),
             set: reference(self.set),
             process: self.process.as_ref().map(|process| ProcessImports {
@@ -1145,37 +1154,14 @@ impl Lower<'_, '_> {
                 let field = constant(self.builder, 1);
                 call(self.builder, self.imports.get, &[sum, schema, field])
             }
-            Guest::InterfaceCast(interface, class, object) => {
-                let object = self.expression(object)?;
-                let class = constant(self.builder, *class as i64);
-                self.allocate_record((1 << 22) + *interface as i64, 0, &[class, object])?
-            }
-            Guest::InterfaceCall(interface, targets, receiver, arguments) => {
-                let receiver = self.expression(receiver)?;
+            // The object's own schema names its class; no wrapper is needed.
+            Guest::InterfaceCast(object) => self.expression(object)?,
+            Guest::InterfaceCall(targets, receiver, arguments) => {
+                let object = self.expression(receiver)?;
                 let mut args = Vec::new();
                 for argument in arguments {
                     args.push(self.expression(argument)?);
                 }
-                let schema = constant(self.builder, (1 << 22) + *interface as i64);
-                let fields = constant(self.builder, 2);
-                let status = call(
-                    self.builder,
-                    self.imports.check_shape,
-                    &[receiver, schema, fields],
-                );
-                zero_guard(self.builder, status, self.fail);
-                let class_index = constant(self.builder, 0);
-                let object_index = constant(self.builder, 1);
-                let class_id = call(
-                    self.builder,
-                    self.imports.get,
-                    &[receiver, schema, class_index],
-                );
-                let object = call(
-                    self.builder,
-                    self.imports.get,
-                    &[receiver, schema, object_index],
-                );
                 if targets.is_empty() {
                     // No concrete class in this closed graph can produce an
                     // interface owner. Any attempted call fails closed.
@@ -1185,19 +1171,27 @@ impl Lower<'_, '_> {
                 } else {
                     let join = self.builder.create_block();
                     self.builder.append_block_param(join, I64);
+                    // A failed `check` ends the program, so it cannot be used to try
+                    // one class after another.
+                    let found = if let [(class, _)] = targets.as_slice() {
+                        let schema = constant(self.builder, *class as i64 + 1);
+                        let status = call(self.builder, self.imports.check, &[object, schema]);
+                        zero_guard(self.builder, status, self.fail);
+                        schema
+                    } else {
+                        let schema = self.imports.schema.ok_or("E_NOMINAL_DISPATCH_ABI")?;
+                        call(self.builder, schema, &[object])
+                    };
                     for (class, function) in targets {
                         let selected =
                             self.builder
                                 .ins()
-                                .icmp_imm_s(IntCC::Equal, class_id, *class as i64);
+                                .icmp_imm_s(IntCC::Equal, found, *class as i64 + 1);
                         let target = self.builder.create_block();
                         let next = self.builder.create_block();
                         self.builder.ins().brif(selected, target, &[], next, &[]);
                         self.builder.switch_to_block(target);
                         self.builder.seal_block(target);
-                        let schema = constant(self.builder, *class as i64 + 1);
-                        let status = call(self.builder, self.imports.check, &[object, schema]);
-                        zero_guard(self.builder, status, self.fail);
                         let depth = self.builder.ins().iadd_imm_s(self.depth, 1);
                         let mut actuals = vec![depth];
                         actuals.extend(self.array_context);
@@ -1929,7 +1923,7 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
         | Guest::SumUnwrap(_, _, value)
         | Guest::Print(_, _, _, value)
         | Guest::ToText(_, value)
-        | Guest::InterfaceCast(_, _, value)
+        | Guest::InterfaceCast(value)
         | Guest::Await(_, value)
         | Guest::ArrayPop(_, value) => collect_expr(value, texts, calls),
         Guest::Binary(_, left, right)
@@ -2017,7 +2011,7 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
                 collect_expr(arg, texts, calls);
             }
         }
-        Guest::InterfaceCall(_, targets, receiver, args) => {
+        Guest::InterfaceCall(targets, receiver, args) => {
             calls.extend(targets.iter().map(|(_, function)| *function));
             collect_expr(receiver, texts, calls);
             for arg in args {
