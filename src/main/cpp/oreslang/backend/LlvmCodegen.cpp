@@ -5405,6 +5405,16 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
     }
     // A zero mask starts no writer, so such programs gain no runtime import.
     if (native_main && console_mask) drain_console_before_traps(module);
+
+    /* Cortex-M admission above rejects caught throws/effects and only lowers
+     * bounded synchronous scalar code. Mark every definition/declaration
+     * nounwind so ARM EHABI does not synthesize __aeabi_unwind_cpp_pr0 for
+     * ordinary non-leaf runtime calls in an otherwise no-libc image. */
+    if (cortex_m_target) {
+        for (auto& function : module.functions())
+            function.addFnAttr(llvm::Attribute::NoUnwind);
+    }
+
     std::string diagnostics;
     llvm::raw_string_ostream errors(diagnostics);
     if (llvm::verifyModule(module, &errors)) {
