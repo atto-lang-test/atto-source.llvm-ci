@@ -16,9 +16,9 @@ NEGATIVES = [
     ("pub-critical-suspends", "pub critical suspends fnc main(): int { return 42; }",
      "E_CRITICAL_SUSPENDS_DECL"),
     ("critical-pub-body", "critical fnc main(): int { return 42; }",
-     "E_CRITICAL_UNSUPPORTED"),
+     "E_CRITICAL_UNLOWERED"),
     ("pub-critical", "pub critical fnc main(): int { return 42; }",
-     "E_CRITICAL_UNSUPPORTED"),
+     "E_CRITICAL_UNLOWERED"),
     ("suspends-pub", "suspends fnc main(): int { return 42; }",
      "native suspends declaration requires suspension-aware borrow checking"),
 ]
