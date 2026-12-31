@@ -462,10 +462,12 @@ struct ActorAction {
     std::size_t index = 0;
 };
 
+// One step of an actor hook, in source order.
 struct ActorFieldWrite {
-    std::string field;
+    std::string field; // actor field, or the new name when binds_local
     std::unique_ptr<Expression> expression;
     std::size_t offset = 0;
+    bool binds_local = false; // `val name = <int>;`, visible to later steps
 };
 
 struct Statement {
@@ -654,6 +656,10 @@ struct ActorDecl {
     // lowering: `mail.value` is the parameter and the self.send value (0 if
     // none) is the turn result the runtime records.
     bool canonical_receive = false;
+    // `on_start(): void`, or null. Its steps run once per incarnation, after
+    // the field initializers and before the first message. A hot upgrade keeps
+    // the incarnation, so it never runs this again.
+    std::unique_ptr<Function> on_start;
     std::size_t offset = 0;
     MaxActorThreads max_actor_threads = MaxActorThreads::LOW;
     // Native synchronous logical receiver frames. Lifetime 0 means uncapped.

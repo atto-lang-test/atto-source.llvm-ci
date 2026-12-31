@@ -3160,7 +3160,8 @@ public:
                 accept("as");
                 wrapped_module = true;
             } else {
-                if (accept("class")) { auto cls = class_declaration(); cls.exported = exported; remember_class_scalar_fields(cls); program.classes.push_back(std::move(cls)); }
+                if (at_attached_state()) attached_state(program);
+                else if (accept("class")) { auto cls = class_declaration(); cls.exported = exported; remember_class_scalar_fields(cls); program.classes.push_back(std::move(cls)); }
                 else if (accept("actor")) program.actors.push_back(actor_declaration());
                 else if (accept_transform_pipe_modifier()) {
                     require("actor");
@@ -3409,6 +3410,7 @@ public:
                     program.functions.push_back(function({}, public_class));
                     continue;
                 }
+                if (!public_class && at_attached_state()) { attached_state(program); continue; }
                 if (public_class && token_.text != "class") fail("native pub define currently supports only class declarations");
                 if (accept("serial")) {
                     require("actor");
@@ -4157,6 +4159,8 @@ private:
             if (!declared.insert(actor.name).second)
                 fail("NATIVE_ACTOR_DUPLICATE_DEFINITION: duplicate actor '" + actor.name + "'");
         }
+        for (const auto& pending : attached_states_)
+            fail("E_STATE_OWNER_UNRESOLVED: no actor '" + pending.first + "' for the attached state");
         for (const auto& forward : actor_forwards_) {
             const std::string& name = forward.first;
             if (forward.second != program.module)
@@ -4586,23 +4590,39 @@ private:
         fail("NATIVE_ACTOR_INGRESS_UNSUPPORTED: native actor receive/private abstract slots unsupported: " + detail);
     }
 
-    /** `state { let int count: 0 ... }`: literal int fields, reachable only
-     * through self.handle_state guards. */
-    void sealed_actor_state(ActorDecl& actor, std::unordered_set<std::string>& names) {
+    struct ActorState {
+        std::vector<LocalBinding> fields;
+        std::unordered_set<std::string> names;
+        std::unordered_set<std::string> unassigned; // declared without a value
+    };
+
+    /** `{ let int count: 0  let int total; }`: int fields, reachable only
+     * through self.handle_state guards. A field without a literal must be
+     * assigned by on_start; nothing defaults to zero. */
+    ActorState actor_state_block() {
         const char* unsupported =
             "native actor state { ... } requires sealed handle_state lowering; legacy scalar actor fields are not this contract";
-        require("state");
+        ActorState state;
         if (!accept("{")) fail(unsupported);
         while (!accept("}")) {
             if ((token_.text != "let" && token_.text != "val") || peek_next().text != "int") fail(unsupported);
-            if (actor.fields.size() == 16) fail("native actor field limit exceeded (16)");
+            if (state.fields.size() == 16) fail("native actor field limit exceeded (16)");
             LocalBinding field;
             field.offset = token_.offset;
             field.field_mutable = token_.text == "let";
             advance();
             require("int");
             field.name = identifier();
-            if (!names.insert(field.name).second) fail("duplicate actor field '" + field.name + "'");
+            if (!state.names.insert(field.name).second) fail("duplicate actor field '" + field.name + "'");
+            if (accept(";")) {
+                if (!field.field_mutable)
+                    fail("E_STATE_UNINITIALIZED: val field '" + field.name + "' needs an initializer");
+                // A placeholder no guest read can observe: see unassigned_state_.
+                field.initializer = make_expression(Expression::Kind::Integer, field.offset);
+                state.unassigned.insert(field.name);
+                state.fields.push_back(std::move(field));
+                continue;
+            }
             if (!accept(":") && !accept("=")) fail(unsupported);
             const bool negative = accept("-");
             if (token_.kind != Kind::Integer) fail("native actor state field requires an int literal");
@@ -4615,17 +4635,109 @@ private:
                 field.initializer = std::move(value);
             }
             accept(";");
-            actor.fields.push_back(std::move(field));
+            state.fields.push_back(std::move(field));
         }
-        if (actor.fields.empty() || token_.text != "receive") fail(unsupported);
+        if (state.fields.empty()) fail(unsupported);
+        return state;
+    }
+
+    bool at_attached_state() const { return token_.text == "state" && peek_next().text == "on"; }
+
+    /** `state on actor Counter as { ... }`, with `define` already consumed.
+     * Its `}` ends the declaration. */
+    std::pair<std::string, ActorState> attached_state_declaration() {
+        require("state");
+        require("on");
+        if (token_.text != "actor") fail("E_STATE_OWNER_KIND: attached state belongs to an actor");
+        advance();
+        std::string owner = identifier();
+        require("as");
+        return {std::move(owner), actor_state_block()};
+    }
+
+    /** The declaration may precede or follow its actor. One that follows was
+     * already read by find_attached_state, so here it is only checked. */
+    void attached_state(const Program& program) {
+        const std::string_view previous = attached_owner_kind(program);
+        auto [owner, state] = attached_state_declaration();
+        if (!attached_owners_.insert(owner).second)
+            fail("E_STATE_DUPLICATE: actor '" + owner + "' has more than one state declaration");
+        if (previous == "class")
+            fail("E_STATE_OWNER_KIND: '" + owner + "' is a class; attached state belongs to an actor");
+        if (previous == "inline")
+            fail("E_STATE_DUPLICATE: actor '" + owner + "' already declares its state inline");
+        if (previous.empty()) attached_states_.emplace(owner, std::move(state));
+    }
+
+    /** What the owner of the attached state at the cursor already is. */
+    std::string_view attached_owner_kind(const Program& program) const {
+        Lexer look = lexer_; // at `on actor <Owner>`
+        look.next();
+        look.next();
+        const std::string owner(look.next().text);
+        for (const auto& cls : program.classes) if (cls.name == owner) return "class";
+        for (const auto& actor : program.actors)
+            if (actor.name == owner) return attached_actors_.count(owner) ? "attached" : "inline";
+        return {};
+    }
+
+    /** State attached to `owner` before or after the cursor, if any. */
+    std::optional<ActorState> find_attached_state(const std::string& owner) {
+        if (const auto prior = attached_states_.find(owner); prior != attached_states_.end()) {
+            std::optional<ActorState> state(std::move(prior->second));
+            attached_states_.erase(prior);
+            return state;
+        }
+        const Lexer resume = lexer_;
+        const Token current = token_;
+        std::optional<ActorState> state;
+        while (!state && token_.kind != Kind::End) {
+            if (!accept("define") || !at_attached_state()) { if (token_.text != "define") advance(); continue; }
+            Lexer look = lexer_;
+            look.next();
+            look.next();
+            if (look.next().text == owner) state = attached_state_declaration().second;
+        }
+        lexer_ = resume;
+        token_ = current;
+        return state;
+    }
+
+    // Effects a hook declares for its own state.
+    enum StateEffect : unsigned { kStateRead = 1, kStateWrite = 2 };
+
+    /** `using state.read, state.write` after a hook's return type. */
+    std::optional<unsigned> state_effects() {
+        if (!accept("using")) return std::nullopt;
+        unsigned declared = 0;
+        do {
+            if (token_.text != "state") receive_unsupported("an actor hook may only declare state.read and state.write");
+            advance();
+            require(".");
+            const std::string mode = identifier();
+            const unsigned effect = mode == "read" ? kStateRead : mode == "write" ? kStateWrite : 0;
+            if (!effect) fail("unknown function effect 'state." + mode + "'");
+            if (declared & effect) fail("duplicate function effect 'state." + mode + "'");
+            declared |= effect;
+        } while (accept(","));
+        return declared;
+    }
+
+    void require_state_effects(std::optional<unsigned> declared, const char* hook) const {
+        const unsigned missing = used_state_effects_ & ~declared.value_or(0);
+        if (missing)
+            fail(std::string("E_STATE_EFFECT: ") + hook + " uses critical-" +
+                 (missing & kStateWrite ? "write" : "read") + " and must declare 'using state." +
+                 (missing & kStateWrite ? "write'" : "read'"));
     }
 
     /** `|s| ->` after a guard kind; returns with the guard name in scope. */
     void open_state_guard() {
         require("|");
         receive_guard_ = identifier();
-        if (receive_guard_ == receive_mail_ || receive_fields_->count(receive_guard_))
-            fail("actor state guard name shadows a field or the message");
+        if (receive_guard_ == receive_mail_ || receive_fields_->count(receive_guard_) ||
+                hook_locals_.count(receive_guard_))
+            fail("actor state guard name shadows a field, a local or the message");
         require("|");
         require("->");
     }
@@ -4638,35 +4750,172 @@ private:
         require("-");
         if (token_.text != kind)
             fail(std::string("actor state guard: expected critical-") + kind + " here");
+        used_state_effects_ |= token_.text == "write" ? kStateWrite : kStateRead;
         advance();
     }
 
     /** After `self .`: the only member other than send is handle_state. */
     void require_handle_state() {
         if (token_.text == "handle_state") return;
+        if (token_.text == "on_start" || token_.text == "receive")
+            fail("E_ACTOR_HOOK_CALL: only the runtime calls " + std::string(token_.text));
         if (peek_next().text == "(") receive_unsupported("a receive body may only use handle_state and send one reply");
         fail("E_SEALED: actor state is reachable only through self.handle_state");
     }
 
+    /** `f = <expr>` or `f += <expr>` (also -= and *=), after `s .`. */
     void receive_field_write(Function& method) {
         ActorFieldWrite write;
         write.offset = token_.offset;
         write.field = identifier();
         if (!receive_fields_->count(write.field)) fail("unknown actor field '" + write.field + "'");
-        require("=");
-        write.expression = expression();
+        using Op = Expression::Kind;
+        const Op op = token_.text == "+" ? Op::Add : token_.text == "-" ? Op::Subtract
+                    : token_.text == "*" ? Op::Multiply : Op::Integer;
+        if (op != Op::Integer) {
+            if (peek_next().text != "=" || peek_next().offset != token_.offset + 1)
+                fail("a critical-write guard may only assign state fields");
+            require_state_assigned(write.field);
+            auto update = make_expression(op, token_.offset);
+            advance();
+            require("=");
+            update->left = make_expression(Expression::Kind::Variable, write.offset);
+            update->left->name = write.field;
+            update->right = expression();
+            write.expression = std::move(update);
+        } else {
+            require("=");
+            write.expression = expression();
+        }
+        unassigned_state_.erase(write.field);
         method.actor_field_writes.push_back(std::move(write));
     }
 
+    void require_state_assigned(const std::string& name) const {
+        if (unassigned_state_.count(name))
+            fail("E_STATE_UNINITIALIZED: field '" + name + "' is read before on_start assigns it");
+    }
+
+    /** `handle_state(critical-write |s| -> { s.f = <expr>; ... })` */
+    void critical_write(Function& method) {
+        open_handle_state("write");
+        open_state_guard();
+        require("{");
+        do {
+            if (token_.text != receive_guard_) receive_unsupported("a critical-write guard may only assign state fields");
+            require(receive_guard_.c_str());
+            require(".");
+            receive_field_write(method);
+            if (token_.text != "}") require(";");
+        } while (token_.text != "}");
+        require("}");
+        receive_guard_.clear();
+        require(")");
+    }
+
+    /** `val name = <expr>`: an int visible to the rest of the hook. */
+    void hook_local(Function& method) {
+        require("val");
+        if (token_.text == "int") advance();
+        ActorFieldWrite local;
+        local.offset = token_.offset;
+        local.binds_local = true;
+        local.field = identifier();
+        if (receive_fields_->count(local.field) || local.field == receive_mail_)
+            fail("actor local '" + local.field + "' shadows a field or the message");
+        require("=");
+        local.expression = expression();
+        if (!hook_locals_.insert(local.field).second) fail("duplicate actor local '" + local.field + "'");
+        method.actor_field_writes.push_back(std::move(local));
+    }
+
+    /** The statements of receive or on_start, up to and including the close:
+     *    self.handle_state(critical-write |s| -> { s.f = <expr>; });
+     *    val x = <expr>;
+     *    self.send(<expr>);             // receive only: optional, last
+     *    return;                        // optional
+     *  The body is `{ ... }` or `:: ... end`. Anything else is refused. */
+    void hook_body(Function& method, const std::unordered_set<std::string>& names,
+                   const std::string& mail) {
+        const bool block = accept("::");
+        if (!block) require("{");
+        const char* close = block ? "end" : "}";
+        auto end_statement = [&] { if (block) accept(";"); else require(";"); };
+
+        struct Scope { Parser& p; ~Scope() {
+            p.receive_fields_ = nullptr; p.receive_mail_.clear(); p.receive_guard_.clear();
+            p.hook_locals_.clear();
+        } } scope{*this};
+        receive_fields_ = &names;
+        receive_mail_ = mail;
+        used_state_effects_ = 0;
+        while (token_.text != close && token_.text != "return") {
+            if (token_.text == "val") {
+                hook_local(method);
+                end_statement();
+                continue;
+            }
+            if (token_.text == "stdio")
+                receive_unsupported("printing from an actor needs a non-blocking output queue");
+            if (token_.text != "self")
+                receive_unsupported("a receive body may only use handle_state and send one reply");
+            require("self");
+            require(".");
+            if (token_.text == "send" && peek_next().text == "(") {
+                if (mail.empty()) receive_unsupported("on_start has no message to reply to");
+                require("send");
+                require("(");
+                method.result = expression();
+                require(")");
+                end_statement();
+                // Later effects would run before the reply is recorded.
+                if (token_.text != close && token_.text != "return")
+                    receive_unsupported("self.send must be the last action of receive");
+                break;
+            }
+            require_handle_state();
+            critical_write(method);
+            end_statement();
+        }
+        if (accept("return")) end_statement();
+        require(close);
+    }
+
+    /** `on_start(): void using state.write { ... }`. It must assign every
+     * field declared without a value, before reading it. */
+    void actor_on_start(ActorDecl& actor, const ActorState& state) {
+        if (actor.on_start) fail("duplicate actor hook 'on_start'");
+        auto hook = std::make_unique<Function>();
+        hook->offset = token_.offset;
+        hook->name = "on_start";
+        hook->returns_void = true;
+        require("on_start");
+        require("(");
+        if (token_.text != ")") fail("on_start takes no parameters");
+        require(")");
+        require_return_type_separator();
+        require("void");
+        const auto effects = state_effects();
+        unassigned_state_ = state.unassigned;
+        hook_body(*hook, state.names, {});
+        require_state_effects(effects, "on_start");
+        if (!unassigned_state_.empty())
+            fail("E_STATE_UNINITIALIZED: on_start does not assign field '" + first_unassigned(actor, unassigned_state_) + "'");
+        actor.on_start = std::move(hook);
+    }
+
+    static std::string first_unassigned(const ActorDecl& actor, const std::unordered_set<std::string>& names) {
+        for (const auto& field : actor.fields) if (names.count(field.name)) return field.name;
+        return {};
+    }
+
     /** The canonical handler, for one int per message:
-     *    receive(ActorMail<int> mail): void {
-     *      self.handle_state(critical-write |s| -> { s.f = <expr>; });
-     *      self.send(<expr>);                                   // optional, last
-     *      return;
-     *    }
-     *  or `-> void :: ... end`. Fields are sealed however they are declared
-     *  (atto-spec decision 2026-12-22). Anything else is refused by name. */
+     *    receive(ActorMail<int> mail): void using state.write { ... }
+     *  Fields are sealed however they are declared (atto-spec decision
+     *  2026-12-22). The effects clause may be omitted, as in chapter 5; one
+     *  that is written must cover the guards used. */
     void canonical_receive(ActorDecl& actor, const std::unordered_set<std::string>& names) {
+        if (actor.canonical_receive) fail("duplicate actor hook 'receive'");
         Function method;
         method.offset = token_.offset;
         method.exported = true;
@@ -4685,57 +4934,29 @@ private:
         require(")");
         require_return_type_separator();
         require("void");
-        const bool block = accept("::");
-        if (!block) require("{");
-        const char* close = block ? "end" : "}";
-        auto end_statement = [&] { if (block) accept(";"); else require(";"); };
-
-        struct Scope { Parser& p; ~Scope() {
-            p.receive_fields_ = nullptr; p.receive_mail_.clear(); p.receive_guard_.clear();
-        } } scope{*this};
-        receive_fields_ = &names;
-        receive_mail_ = mail;
+        const auto effects = state_effects();
         Parameter value;
         value.name = kActorMailValue;
         method.parameters.push_back(std::move(value));
-
-        while (token_.text != close && token_.text != "return") {
-            if (token_.text != "self")
-                receive_unsupported("a receive body may only use handle_state and send one reply");
-            require("self");
-            require(".");
-            if (token_.text == "send" && peek_next().text == "(") {
-                require("send");
-                require("(");
-                method.result = expression();
-                require(")");
-                end_statement();
-                // Later effects would run before the reply is recorded.
-                if (token_.text != close && token_.text != "return")
-                    receive_unsupported("self.send must be the last action of receive");
-                break;
-            }
-            require_handle_state();
-            open_handle_state("write");
-            open_state_guard();
-            require("{");
-            do {
-                if (token_.text != receive_guard_) receive_unsupported("a critical-write guard may only assign state fields");
-                require(receive_guard_.c_str());
-                require(".");
-                receive_field_write(method);
-                if (token_.text != "}") require(";");
-            } while (token_.text != "}");
-            require("}");
-            receive_guard_.clear();
-            require(")");
-            end_statement();
-        }
-        if (accept("return")) end_statement();
-        require(close);
+        hook_body(method, names, mail);
+        if (effects) require_state_effects(effects, "receive");
         if (!method.result) method.result = make_expression(Expression::Kind::Integer, method.offset);
         actor.canonical_receive = true;
         actor.on_message = std::move(method);
+    }
+
+    /** `on_start` and `receive`, each at most once, in either order. */
+    void canonical_hooks(ActorDecl& actor, ActorState state) {
+        actor.fields = std::move(state.fields);
+        while (true) {
+            if (token_.text == "on_start") actor_on_start(actor, state);
+            else if (token_.text == "receive") canonical_receive(actor, state.names);
+            else break;
+        }
+        if (!actor.canonical_receive) receive_unsupported("an actor needs one receive(ActorMail<int>) handler");
+        if (!actor.on_start && !state.unassigned.empty())
+            fail("E_STATE_UNINITIALIZED: field '" + first_unassigned(actor, state.unassigned) +
+                 "' has no value; give it one or assign it in on_start");
     }
 
     /** Names inside receive: `mail.value`, `self.f`, or `s.f` in a guard.
@@ -4750,9 +4971,10 @@ private:
         auto field = [&] {
             const std::string name = identifier();
             if (!receive_fields_->count(name)) fail("unknown actor field '" + name + "'");
+            require_state_assigned(name);
             return variable(name);
         };
-        if (token_.text == receive_mail_) {
+        if (!receive_mail_.empty() && token_.text == receive_mail_) {
             advance();
             if (token_.text != "." || peek_next().text != "value")
                 fail("E_ACTOR_MAIL_VALUE: use " + receive_mail_ + ".value; a message is never unwrapped silently");
@@ -4821,13 +5043,23 @@ private:
         auto explicit_receive = [&]() {
             return token_.text == "mtd" && peek_next().text == "receive";
         };
+        if (token_.text == "receive" || token_.text == "on_start") {
+            if (auto state = find_attached_state(actor.name)) {
+                attached_actors_.insert(actor.name);
+                canonical_hooks(actor, std::move(*state));
+                require(braced ? "}" : "end");
+                return actor;
+            }
+        }
+        if (attached_states_.count(actor.name))
+            fail("E_STATE_DUPLICATE: actor '" + actor.name + "' already has attached state");
         if (token_.text == "receive" || explicit_receive()) {
             fail("native actor receive/private abstract slots unsupported: ActorMail<T>, explicit/implicit Self receiver, originating-slot authority and trusted mailbox virtual dispatch lowering required; no IR may be emitted; native ActorMail<T> receive and actor outputs require typed message and mailbox lowering; unsupported");
         }
         std::unordered_set<std::string> names;
         if (token_.text == "state") {
-            sealed_actor_state(actor, names);
-            canonical_receive(actor, names);
+            advance();
+            canonical_hooks(actor, actor_state_block());
             require(braced ? "}" : "end");
             return actor;
         }
@@ -4853,8 +5085,11 @@ private:
         if (token_.text == "final") {
             fail("native final actor fields require typed field initialization and ownership lowering");
         }
-        if (token_.text == "receive" && !actor.fields.empty()) {
-            canonical_receive(actor, names);
+        if ((token_.text == "receive" || token_.text == "on_start") && !actor.fields.empty()) {
+            ActorState state;
+            state.fields = std::move(actor.fields);
+            state.names = std::move(names);
+            canonical_hooks(actor, std::move(state));
             require(braced ? "}" : "end");
             return actor;
         }
@@ -15294,11 +15529,23 @@ private:
                         "actor owned local shadows field, parameter or previous owner '" +
                         local.name + "'");
             }
-            for (const auto& write : method.actor_field_writes) {
-                if (!mutables.count(write.field))
-                    throw std::runtime_error("cannot assign immutable or unknown actor field '" + write.field + "'");
-                validate_expression(*write.expression, fields, functions);
+            const auto validate_steps = [&](const Function& hook, std::unordered_set<std::string>& visible) {
+                for (const auto& write : hook.actor_field_writes) {
+                    if (!write.binds_local && !mutables.count(write.field))
+                        throw std::runtime_error("cannot assign immutable or unknown actor field '" + write.field + "'");
+                    validate_expression(*write.expression, visible, functions);
+                    if (write.binds_local && !visible.insert(write.field).second)
+                        throw std::runtime_error("duplicate actor local '" + write.field + "'");
+                }
+            };
+            if (actor.on_start) {
+                if (!actor.canonical_receive || !actor.on_start->parameters.empty() || actor.on_start->result)
+                    throw std::runtime_error("native actor on_start takes no message and returns void");
+                auto visible = fields;
+                visible.erase(parameter);
+                validate_steps(*actor.on_start, visible);
             }
+            validate_steps(method, fields);
             // Staging the syntax is NOT sufficient to admit a producer.
             // Re-check its typed, capture-free ownership at the semantic
             // boundary, independently of the parser's lexical shape guard.
@@ -16712,6 +16959,12 @@ private:
     const std::unordered_set<std::string>* receive_fields_ = nullptr;
     std::string receive_mail_;
     std::string receive_guard_;
+    std::unordered_set<std::string> hook_locals_;
+    std::unordered_set<std::string> unassigned_state_; // while parsing on_start
+    unsigned used_state_effects_ = 0;
+    std::unordered_map<std::string, ActorState> attached_states_; // waiting for their actor
+    std::unordered_set<std::string> attached_owners_; // every owner named so far
+    std::unordered_set<std::string> attached_actors_; // actors that took attached state
     bool native_iterator_projection_ = false;
     bool continuation_join_required_ = false;
     bool continuation_join_seen_ = false;
