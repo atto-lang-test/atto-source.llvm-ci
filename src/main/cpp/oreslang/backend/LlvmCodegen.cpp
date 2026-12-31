@@ -40,6 +40,7 @@
 #include "oreslang/backend/LlvmCompat.hpp"
 #include "oreslang/backend/AttoActorCodeImageV1.hpp"
 #include "oreslang/backend/NativeActorPanicContainmentV1.hpp"
+#include "oreslang/backend/NativePendingCleanupV1.hpp"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
@@ -228,8 +229,7 @@ llvm::Value* checked_signed_arithmetic(llvm::IRBuilder<>& builder,
     builder.CreateCondBr(overflow, failed, proceed);
     if (!failure) {
         builder.SetInsertPoint(failed);
-        builder.CreateCall(native_trap(*module));
-        builder.CreateUnreachable();
+        pending_cleanup_v1::fail_operation(builder);
     }
     builder.SetInsertPoint(proceed);
     return value;
@@ -396,6 +396,9 @@ llvm::Value* lower(const Expression& expr,
             const bool expect = expr.name == "expect";
             llvm::Value* fallback = expr.arguments.empty() || expect ? nullptr : lower(*expr.arguments[0], builder, i64, storage, field_storage, functions, moves);
             const auto schema = moves->record_schemas->at(expr.sum_type);
+            if (expr.name == "$value" || expr.name == "$error") // the enclosing match tested the tag
+                return builder.CreateCall(moves->record_get, {handle, llvm::ConstantInt::get(i64, schema),
+                    llvm::ConstantInt::get(i64, expr.name == "$error" ? 2 : 1)}, "sum.matched");
             auto* tag = checked_sum_tag(builder, i64, handle, schema, type.kind == NativeSumType::Kind::Option ? 2 : 3, moves->sum_check, moves->record_get);
             const bool option = type.kind == NativeSumType::Kind::Option;
             if (expr.name == "is_some" || expr.name == "is_none" || expr.name == "is_ok" || expr.name == "is_err") {
@@ -753,8 +756,7 @@ llvm::Value* lower(const Expression& expr,
             auto* valid = llvm::BasicBlock::Create(builder.getContext(), "i32.range.valid", parent);
             builder.CreateCondBr(builder.CreateICmpEQ(value, extended), valid, invalid);
             builder.SetInsertPoint(invalid);
-            builder.CreateCall(native_trap(*module));
-            builder.CreateUnreachable();
+            pending_cleanup_v1::fail_operation(builder);
             builder.SetInsertPoint(valid);
             return extended;
         }
@@ -769,8 +771,7 @@ llvm::Value* lower(const Expression& expr,
             auto* valid = llvm::BasicBlock::Create(builder.getContext(), "refinement.bounds.valid", parent);
             builder.CreateCondBr(builder.CreateOr(below, above), invalid, valid);
             builder.SetInsertPoint(invalid);
-            builder.CreateCall(native_trap(*parent->getParent()));
-            builder.CreateUnreachable();
+            pending_cleanup_v1::fail_operation(builder);
             builder.SetInsertPoint(valid);
             return value;
         }
@@ -867,16 +868,14 @@ llvm::Value* lower(const Expression& expr,
             auto* valid = llvm::BasicBlock::Create(builder.getContext(), "quantity.div.valid", parent);
             builder.CreateCondBr(builder.CreateICmpEQ(right, llvm::ConstantInt::get(i64, 0)), zero, range);
             builder.SetInsertPoint(zero);
-            builder.CreateCall(native_trap(*module));
-            builder.CreateUnreachable();
+            pending_cleanup_v1::fail_operation(builder);
             builder.SetInsertPoint(range);
             auto* minimum = llvm::ConstantInt::get(i64, UINT64_C(1) << 63);
             auto* minus_one = llvm::ConstantInt::getSigned(i64, -1);
             auto* outside = builder.CreateAnd(builder.CreateICmpEQ(left, minimum), builder.CreateICmpEQ(right, minus_one));
             builder.CreateCondBr(outside, overflow, valid);
             builder.SetInsertPoint(overflow);
-            builder.CreateCall(native_trap(*module));
-            builder.CreateUnreachable();
+            pending_cleanup_v1::fail_operation(builder);
             builder.SetInsertPoint(valid);
             return builder.CreateSDiv(left, right, "quantity.div");
         }
@@ -904,8 +903,7 @@ llvm::Value* lower(const Expression& expr,
                 distance, llvm::ConstantInt::get(i64, 64)), valid, invalid);
             if (!failure) {
                 builder.SetInsertPoint(invalid);
-                builder.CreateCall(native_trap(*module));
-                builder.CreateUnreachable();
+                pending_cleanup_v1::fail_operation(builder);
             }
             builder.SetInsertPoint(valid);
             if (expr.kind == Expression::Kind::ShiftLeft)
@@ -933,8 +931,7 @@ llvm::Value* lower(const Expression& expr,
             auto* fault = builder.CreateOr(zero, overflow, "div.fault");
             builder.CreateCondBr(fault, failed, proceed);
             builder.SetInsertPoint(failed);
-            builder.CreateCall(native_trap(*parent->getParent()));
-            builder.CreateUnreachable();
+            pending_cleanup_v1::fail_operation(builder);
             builder.SetInsertPoint(proceed);
             // Defined even in a constant-folded unreachable success block.
             auto* safe = builder.CreateSelect(fault, llvm::ConstantInt::get(i64, 1), rhs);
@@ -955,8 +952,7 @@ llvm::Value* lower(const Expression& expr,
             builder.CreateCondBr(builder.CreateICmpEQ(right, llvm::ConstantInt::get(i64, 0), "rem.zero"),
                 failed, proceed);
             builder.SetInsertPoint(failed);
-            builder.CreateCall(native_trap(*module));
-            builder.CreateUnreachable();
+            pending_cleanup_v1::fail_operation(builder);
             builder.SetInsertPoint(proceed);
             // Any value modulo -1 is 0, including INT64_MIN, but LLVM srem INT64_MIN, -1
             // is poison. srem by 1 is also 0, so divide by 1 in that case instead.
@@ -2120,6 +2116,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
     for (const auto& actor : source.actors) {
         for (const auto& field : actor.fields) scan_string(field.initializer.get());
         scan_function(actor.on_message);
+        if (actor.on_start) scan_function(*actor.on_start);
     }
     if (string_runtime || record_runtime || owning_result_runtime || iteration_runtime) {
         if (!native_main || !source.actors.empty() || std::any_of(source.functions.begin(), source.functions.end(),
@@ -3397,6 +3394,14 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             lexical_slots.push_back({binding.name, slot, binding.heap_owned, 8});
         }
         std::vector<const Statement*> deferred_effects;
+        std::vector<pending_cleanup_v1::Node> pending_cleanups;
+        const auto lower_deferred = [&](const Statement& effect, llvm::IRBuilder<>& at,
+                                        const RegionMoveLowering& moves) {
+            auto* value = lower(*effect.expression, at, i64, storage, field_storage,
+                declarations, &moves);
+            if (!effect.receiver.empty())
+                at.CreateStore(value, field_storage.at(field_key(effect.receiver, effect.field)));
+        };
         auto lower_effect = [&](const Statement& effect) {
             if (effect.kind == Statement::Kind::ScalarWrite) {
                 auto* value = lower(*effect.expression, builder, i64, storage, field_storage, declarations, &region_moves);
@@ -3752,9 +3757,21 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         };
         std::function<void(const std::vector<Statement>&)> lower_arm;
         std::function<void(const Statement&)> lower_control;
-        // Only lexical, synchronous scalar loop backedges are admitted.
-        // The source validator prohibits scoped owners, calls and suspension.
-        std::vector<std::pair<llvm::BasicBlock*, llvm::BasicBlock*>> loop_targets;
+        // Only lexical, synchronous loop edges are admitted. A break or
+        // continue leaves every scope and span opened since the loop body began.
+        struct LoopTargets {
+            llvm::BasicBlock* next;
+            llvm::BasicBlock* leave;
+            std::size_t scopes;
+            std::size_t spans;
+        };
+        std::vector<LoopTargets> loop_targets;
+        auto lower_loop_body = [&](const std::vector<Statement>& body, llvm::BasicBlock* next,
+                llvm::BasicBlock* leave, std::size_t scopes) {
+            loop_targets.push_back({next, leave, scopes, active_telemetry_scopes.size()});
+            lower_arm(body);
+            loop_targets.pop_back();
+        };
         lower_arm = [&](const std::vector<Statement>& arm) {
             const auto scope_start = active_scopes.size();
             for (const auto& action : arm) {
@@ -3783,9 +3800,12 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                     stmt.kind == Statement::Kind::Continue) {
                 if (loop_targets.empty())
                     throw std::runtime_error("native break/continue has no lexical loop");
-                builder.CreateBr(stmt.kind == Statement::Kind::Break
-                    ? loop_targets.back().second
-                    : loop_targets.back().first);
+                const LoopTargets target = loop_targets.back();
+                for (auto i = active_telemetry_scopes.size(); i > target.spans; --i)
+                    builder.CreateCall(telemetryEnd, {active_telemetry_scopes[i - 1]});
+                for (auto i = active_scopes.size(); i > target.scopes; --i)
+                    finish_scope(active_scopes[i - 1]);
+                builder.CreateBr(stmt.kind == Statement::Kind::Break ? target.leave : target.next);
                 return;
             }
             if (stmt.kind == Statement::Kind::Loop) {
@@ -3796,9 +3816,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 builder.SetInsertPoint(header);
                 builder.CreateBr(body);
                 builder.SetInsertPoint(body);
-                loop_targets.emplace_back(header, exit);
-                lower_arm(stmt.then_statements);
-                loop_targets.pop_back();
+                lower_loop_body(stmt.then_statements, header, exit, active_scopes.size());
                 if (!native_block_has_terminator(builder.GetInsertBlock()))
                     builder.CreateBr(header);
                 builder.SetInsertPoint(exit);
@@ -3838,12 +3856,17 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 const auto counter = scoped_value(*stmt.branch_local, initial); active_scopes.push_back(counter);
                 auto* header = llvm::BasicBlock::Create(context, "for.index.header", function);
                 auto* body = llvm::BasicBlock::Create(context, "for.index.body", function);
+                auto* step = llvm::BasicBlock::Create(context, "for.index.step", function);
                 auto* exit = llvm::BasicBlock::Create(context, "for.index.exit", function);
                 builder.CreateBr(header); builder.SetInsertPoint(header);
                 auto* condition = lower(*stmt.condition, builder, i64, storage, field_storage, declarations, &region_moves);
                 builder.CreateCondBr(builder.CreateICmpNE(condition, llvm::ConstantInt::get(i64, 0)), body, exit);
-                builder.SetInsertPoint(body); lower_arm(stmt.then_statements);
-                if (!native_block_has_terminator(builder.GetInsertBlock())) {
+                builder.SetInsertPoint(body);
+                lower_loop_body(stmt.then_statements, step, exit, active_scopes.size());
+                if (!native_block_has_terminator(builder.GetInsertBlock())) builder.CreateBr(step);
+                if (llvm::pred_empty(step)) step->eraseFromParent();
+                else {
+                    builder.SetInsertPoint(step);
                     auto* next = lower(*stmt.loop_step, builder, i64, storage, field_storage, declarations, &region_moves);
                     builder.CreateStore(next, counter.address); builder.CreateBr(header);
                 }
@@ -3856,6 +3879,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 auto* entrance = builder.GetInsertBlock();
                 auto* header = llvm::BasicBlock::Create(context, "foreach.header", function);
                 auto* body = llvm::BasicBlock::Create(context, "foreach.body", function);
+                auto* step = llvm::BasicBlock::Create(context, "foreach.step", function);
                 auto* exit = llvm::BasicBlock::Create(context, "foreach.exit", function);
                 builder.CreateBr(header); builder.SetInsertPoint(header);
                 auto* index = builder.CreatePHI(i64, 2, "foreach.index");
@@ -3863,13 +3887,19 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 builder.CreateCondBr(builder.CreateICmpULT(index, length), body, exit);
                 builder.SetInsertPoint(body);
                 auto* element = builder.CreateCall(arrayGet, {selected, handle, index});
+                // The element belongs to the iteration, so break/continue end it too.
+                const auto outer_scopes = active_scopes.size();
                 auto scope = scoped_value(*stmt.branch_local, element); active_scopes.push_back(scope);
-                lower_arm(stmt.then_statements); active_scopes.pop_back();
+                lower_loop_body(stmt.then_statements, step, exit, outer_scopes); active_scopes.pop_back();
                 if (!native_block_has_terminator(builder.GetInsertBlock())) {
-                    end_scope(scope);
+                    end_scope(scope); builder.CreateBr(step);
+                } else forget_scope(scope);
+                if (llvm::pred_empty(step)) step->eraseFromParent();
+                else {
+                    builder.SetInsertPoint(step);
                     auto* next = builder.CreateAdd(index, llvm::ConstantInt::get(i64, 1));
                     auto* tail = builder.GetInsertBlock(); builder.CreateBr(header); index->addIncoming(next, tail);
-                } else forget_scope(scope);
+                }
                 builder.SetInsertPoint(exit); return;
             }
             llvm::Value* condition = nullptr;
@@ -3915,6 +3945,20 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         for (const auto& stmt : fn.statements) {
             if (stmt.kind == Statement::Kind::Defer) {
                 deferred_effects.push_back(&stmt);
+                pending_cleanups.push_back(pending_cleanup_v1::link(builder,
+                    !wasm32_target && !cortex_m_target,
+                    [&](llvm::IRBuilder<>& at, llvm::Function& body) {
+                        // Resource failure inside the cleanup is terminal: the
+                        // frame's own status exit is not reachable from here.
+                        auto* denied = llvm::BasicBlock::Create(context, "cleanup.failed", &body);
+                        auto moves = region_moves;
+                        if (moves.resource_failure) moves.resource_failure = denied;
+                        if (moves.checked_failure) moves.checked_failure = denied;
+                        lower_deferred(stmt, at, moves);
+                        if (denied->use_empty()) { denied->eraseFromParent(); return; }
+                        llvm::IRBuilder<> failed(denied);
+                        pending_cleanup_v1::fail_operation(failed);
+                    }));
                 continue;
             }
             if (native_block_has_terminator(builder.GetInsertBlock())) break;
@@ -4340,6 +4384,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             if (array_region != nullptr) builder.CreateCall(arrayClose, {array_region});
             if (region != nullptr) builder.CreateCall(regionClose, {region});
         };
+        llvm::BasicBlock* ordinary_exit = nullptr;  // set only with pending cleanups
         if (fn.early_returns.empty() && deferred_effects.empty() && !structured_returns) {
             // Maintain stable native IR (ret i64 42, for example) for
             // functions without a multi-exit cleanup obligation.
@@ -4450,21 +4495,14 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             }
             builder.SetInsertPoint(cleanup);
             // Capture the return before deferred calls can mutate class fields.
-            for (auto it = deferred_effects.rbegin(); it != deferred_effects.rend(); ++it) {
-                const Statement& effect = **it;
-                if (effect.receiver.empty()) {
-                    lower(*effect.expression, builder, i64, storage, field_storage,
-                        declarations, &region_moves);
-                } else {
-                    llvm::Value* updated = lower(*effect.expression, builder, i64,
-                        storage, field_storage, declarations, &region_moves);
-                    builder.CreateStore(updated, field_storage.at(
-                        field_key(effect.receiver, effect.field)));
-                }
+            for (std::size_t k = deferred_effects.size(); k != 0; --k) {
+                pending_cleanup_v1::unlink(builder, pending_cleanups.at(k - 1));
+                lower_deferred(*deferred_effects[k - 1], builder, region_moves);
             }
             emit_lexical_cleanup();
             if (fn.returns_void) builder.CreateRetVoid();
             else builder.CreateRet(builder.CreateLoad(i64, return_snapshot, "return.snapshot"));
+            if (!pending_cleanups.empty()) ordinary_exit = builder.GetInsertBlock();
         }
         if (array_failure) {
             builder.SetInsertPoint(array_failure);
@@ -4539,6 +4577,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             builder.CreateCall(arrayAbort, {});
             builder.CreateUnreachable();
         }
+        if (ordinary_exit) pending_cleanup_v1::restore_on_other_returns(*function, ordinary_exit);
         if (bounded_scalar_recursion) {
             llvm::IRBuilder<> failure(frame_failed);
             failure.CreateRet(llvm::ConstantInt::get(i64, 0));
@@ -4890,7 +4929,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
 
     // Native source actors execute only on OresVM scheduler turns. The
     // portable guest below uses an independent, no-import single-actor ABI.
-    std::vector<std::pair<const ActorDecl*, actor_panic_v1::HandlerSites>> actorPanicSites;
+    std::vector<std::pair<llvm::Function*, actor_panic_v1::HandlerSites>> actorPanicSites;
     if (!wasm32_target) for (const auto& actor : source.actors) {
         // Code-image descriptor v1: lets a trusted hot-deploy loader check
         // that an independently compiled image targets the same actor-owned
@@ -4937,13 +4976,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         llvm::Value* epoch = &*a++;
         const std::unordered_map<std::string, llvm::Value*> noStorage;
         const std::unordered_map<std::string, llvm::Function*> noFunctions;
-        for (std::size_t i=0; i<actor.fields.size(); ++i) {
-            const auto& field=actor.fields[i];
-            llvm::Value* initialValue = lower(*field.initializer, init, i64,
-                noStorage, noStorage, noFunctions);
-            auto* admitted = init.CreateCall(fieldInit,
-                {heap, domain, epoch, llvm::ConstantInt::get(i64, i), initialValue,
-                 llvm::ConstantInt::get(i32, field.field_mutable ? 1 : 0)});
+        const auto admit_init = [&](llvm::Value* admitted) {
             auto* denied = llvm::BasicBlock::Create(context, "init.denied", ctor);
             auto* ok = llvm::BasicBlock::Create(context, "init.ok", ctor);
             init.CreateCondBr(init.CreateICmpNE(admitted, llvm::ConstantInt::get(i32, 0)),
@@ -4953,6 +4986,46 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false)));
             init.CreateRetVoid();
             init.SetInsertPoint(ok);
+        };
+        std::vector<llvm::Value*> initialValues;
+        for (std::size_t i=0; i<actor.fields.size(); ++i) {
+            const auto& field=actor.fields[i];
+            llvm::Value* initialValue = lower(*field.initializer, init, i64,
+                noStorage, noStorage, noFunctions);
+            initialValues.push_back(initialValue);
+            admit_init(init.CreateCall(fieldInit,
+                {heap, domain, epoch, llvm::ConstantInt::get(i64, i), initialValue,
+                 llvm::ConstantInt::get(i32, field.field_mutable ? 1 : 0)}));
+        }
+        // on_start runs inside the constructor turn, so the runtime already
+        // holds every message until it returns, and a panic in it fails the
+        // activation instead of publishing a half-started actor.
+        if (actor.on_start) {
+            std::unordered_map<std::string, llvm::Value*> slots, no_fields;
+            for (std::size_t i = 0; i < actor.fields.size(); ++i) {
+                auto* slot = init.CreateAlloca(i64, nullptr, actor.fields[i].name + ".slot");
+                init.CreateStore(initialValues[i], slot);
+                slots.emplace(actor.fields[i].name, slot);
+            }
+            for (const auto& step : actor.on_start->actor_field_writes) {
+                auto* value = lower(*step.expression, init, i64, slots, no_fields, declarations);
+                if (step.binds_local) {
+                    auto* slot = init.CreateAlloca(i64, nullptr, step.field + ".slot");
+                    init.CreateStore(value, slot);
+                    slots.emplace(step.field, slot);
+                    continue;
+                }
+                const auto field = std::find_if(actor.fields.begin(), actor.fields.end(),
+                    [&](const LocalBinding& f) { return f.name == step.field; });
+                if (field == actor.fields.end() || !field->field_mutable)
+                    throw std::runtime_error("invalid actor on_start field write lowering");
+                admit_init(init.CreateCall(fieldWrite, {heap, domain, epoch,
+                    llvm::ConstantInt::get(i64, std::distance(actor.fields.begin(), field)), value}));
+                init.CreateStore(value, slots.at(step.field));
+            }
+            actor_panic_v1::HandlerSites sites;
+            sites.note(*ctor, {});
+            actorPanicSites.emplace_back(ctor, std::move(sites));
         }
         init.CreateRetVoid();
 
@@ -5052,6 +5125,15 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             actor_owned_tokens.push_back(token);
         }
         for (const auto& write : actor.on_message.actor_field_writes) {
+            if (write.binds_local) {
+                auto* bound = lower(*write.expression, builder, i64, values, emptyFields, declarations);
+                panic_sites.note(*handler, actor_owned_tokens);
+                auto* slot = builder.CreateAlloca(i64, nullptr, write.field + ".slot");
+                builder.CreateStore(bound, slot);
+                if (!values.emplace(write.field, slot).second)
+                    throw std::runtime_error("invalid actor local lowering");
+                continue;
+            }
             auto field = std::find_if(actor.fields.begin(), actor.fields.end(),
                 [&](const LocalBinding& f) { return f.name == write.field; });
             if (field == actor.fields.end() || !field->field_mutable)
@@ -5066,7 +5148,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         llvm::Value* result = lower(*actor.on_message.result, builder, i64, values,
             emptyFields, declarations);
         panic_sites.note(*handler, actor_owned_tokens);
-        actorPanicSites.emplace_back(&actor, std::move(panic_sites));
+        actorPanicSites.emplace_back(handler, std::move(panic_sites));
         // The native actor scheduler admits no next message until the current
         // synchronous handler has dropped all temporary owners in LIFO order.
         for (auto it = actor_owned_tokens.rbegin();
@@ -5547,20 +5629,22 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         b.SetInsertPoint(bad_arithmetic);
         b.CreateRet(llvm::ConstantInt::get(i32, ORES_GUEST_OVERFLOW));
     }
+    pending_cleanup_v1::finish(module);
     // Every function body exists now, so handlers can be bound to contained
     // copies of the functions they call.
     if (!actorPanicSites.empty()) {
         std::vector<llvm::Function*> handlers;
-        for (const auto& site : actorPanicSites) handlers.push_back(actorHandlers.at(site.first->name));
+        for (const auto& site : actorPanicSites) handlers.push_back(site.first);
         const auto contained = actor_panic_v1::contain_callees(module, handlers);
         auto panic = module.getOrInsertFunction("oreslang_source_actor_panic",
             llvm::FunctionType::get(llvm::Type::getVoidTy(context), {}, false));
-        for (auto& [actor, sites] : actorPanicSites) {
-            auto* handler = actorHandlers.at(actor->name);
-            sites.finish(contained, panic, [&, handler](llvm::IRBuilder<>& b, llvm::Value* token) {
+        for (auto& entry : actorPanicSites) {
+            auto* handler = entry.first; // or a constructor: same first three arguments
+            entry.second.finish(contained, panic, [&, handler](llvm::IRBuilder<>& b, llvm::Value* token) {
                 b.CreateCall(actorScopedDrop,
                     {handler->getArg(0), handler->getArg(1), handler->getArg(2), token});
             });
+            pending_cleanup_v1::isolate_turn(*handler);
         }
     }
     // A zero mask starts no writer, so such programs gain no runtime import.
