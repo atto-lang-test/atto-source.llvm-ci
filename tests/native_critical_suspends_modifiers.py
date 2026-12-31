@@ -10,11 +10,11 @@ import tempfile
 # syntax failure or stdout/IR emission must fail the test.
 NEGATIVES = [
     ("critical-suspends", "critical suspends fnc main(): int { return 42; }",
-     "E_CALLABLE_MODIFIERS"),
+     "E_CRITICAL_SUSPENDS_DECL"),
     ("suspends-critical", "suspends critical fnc main(): int { return 42; }",
-     "E_CALLABLE_MODIFIERS"),
+     "E_CRITICAL_SUSPENDS_DECL"),
     ("pub-critical-suspends", "pub critical suspends fnc main(): int { return 42; }",
-     "E_CALLABLE_MODIFIERS"),
+     "E_CRITICAL_SUSPENDS_DECL"),
     ("critical-pub-body", "critical fnc main(): int { return 42; }",
      "E_CRITICAL_UNSUPPORTED"),
     ("pub-critical", "pub critical fnc main(): int { return 42; }",
