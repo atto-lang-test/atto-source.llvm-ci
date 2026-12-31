@@ -200,6 +200,14 @@ void drain_console_before_traps(llvm::Module& module) {
     for (auto* trap : traps) llvm::IRBuilder<>(trap).CreateCall(flush);
 }
 
+// Both operands are already lowered, so exclusive or always evaluates both.
+llvm::Value* boolean_xor(llvm::IRBuilder<>& builder, llvm::Value* left,
+                         llvm::Value* right, llvm::Type* i64) {
+    llvm::Value* lb = builder.CreateICmpNE(left, llvm::ConstantInt::get(i64, 0), "xor.left.i1");
+    llvm::Value* rb = builder.CreateICmpNE(right, llvm::ConstantInt::get(i64, 0), "xor.right.i1");
+    return builder.CreateZExt(builder.CreateXor(lb, rb, "xor.i1"), i64, "xor.bool");
+}
+
 llvm::Value* checked_signed_arithmetic(llvm::IRBuilder<>& builder,
                                       llvm::Intrinsic::ID operation,
                                       llvm::Value* left, llvm::Value* right,
@@ -1092,6 +1100,8 @@ llvm::Value* lower(const Expression& expr,
         case Expression::Kind::BitXor: {
             llvm::Value* left = lower(*expr.left, builder, i64, storage, field_storage, functions, moves);
             llvm::Value* right = lower(*expr.right, builder, i64, storage, field_storage, functions, moves);
+            if (expr.resolved_type == ScalarType::Bool)
+                return boolean_xor(builder, left, right, i64);
             return builder.CreateXor(left, right, "bitxor");
         }
         case Expression::Kind::LogicalNot: {
@@ -1138,9 +1148,7 @@ llvm::Value* lower(const Expression& expr,
         case Expression::Kind::LogicalXor: {
             llvm::Value* left = lower(*expr.left, builder, i64, storage, field_storage, functions, moves);
             llvm::Value* right = lower(*expr.right, builder, i64, storage, field_storage, functions, moves);
-            llvm::Value* lb = builder.CreateICmpNE(left, llvm::ConstantInt::get(i64, 0), "xor.left.i1");
-            llvm::Value* rb = builder.CreateICmpNE(right, llvm::ConstantInt::get(i64, 0), "xor.right.i1");
-            return builder.CreateZExt(builder.CreateXor(lb, rb, "xor.i1"), i64, "xor.bool");
+            return boolean_xor(builder, left, right, i64);
         }
         case Expression::Kind::LogicalAnd:
         case Expression::Kind::LogicalOr: {
@@ -2498,7 +2506,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         if (wasm32_target || cortex_m_target || tenant_vm_guest || bounded_allocator_provider)
             throw std::runtime_error("hosted Linux cross target conflicts with another target selector");
         const auto profile = TargetAbi::parse(hosted_linux_triple);
-        if (!profile.experimental_hosted_linux_ir())
+        if (!profile.experimental_hosted_linux_ir() && !profile.experimental_android_aarch64_scalar_ir())
             throw std::runtime_error("target has no hosted Linux IR lowering");
 #if LLVM_VERSION_MAJOR >= 21
         module.setTargetTriple(llvm::Triple(std::string(profile.triple())));
