@@ -81,6 +81,8 @@ struct Uses {
     columns: BTreeSet<Column>,
     /// Callee, its parameter, and the caller's local passed there.
     passed: BTreeSet<(usize, usize, usize)>,
+    /// A local and the local it was bound to: two names for one value.
+    names: BTreeSet<(usize, usize)>,
     bound: HashMap<usize, usize>,
 }
 struct Collector<'a> {
@@ -94,6 +96,8 @@ impl Collector<'_> {
                 Instruction::Let(local, value) => {
                     *self.uses.bound.entry(*local).or_default() += 1;
                     self.value(value)?;
+                    let named = place(value).map(|other| (*local, other));
+                    self.uses.names.extend(named);
                 }
                 Instruction::Set(local, value) => {
                     // A store is never assigned; count it so it is left alone.
@@ -199,13 +203,17 @@ impl Rewriter<'_> {
             None => Value::Field(class, field, Box::new(Value::Local(store))),
         }
     }
-    /// Loads the handles of the store just bound to `store`.
-    fn load(&self, store: usize, code: &mut Vec<Instruction>) {
+    /// Loads the handles of the store just bound to `store`. When that is
+    /// another name for the store in `source`, its handles are already loaded.
+    fn load(&self, store: usize, source: Option<usize>, code: &mut Vec<Instruction>) {
         let Ty::Class(class) = self.local_types[store] else {
             return;
         };
         for ((_, field), handle) in self.handles.range((store, 0)..(store + 1, 0)) {
-            let read = Value::Field(class, *field, Box::new(Value::Local(store)));
+            let read = match source {
+                Some(source) => self.column(class, *field, source),
+                None => Value::Field(class, *field, Box::new(Value::Local(store))),
+            };
             code.push(Instruction::Let(*handle, read));
         }
     }
@@ -217,7 +225,7 @@ impl Rewriter<'_> {
                 Instruction::Let(local, value) => {
                     self.value(value);
                     *local = self.moved(*local);
-                    bound = Some(*local);
+                    bound = Some((*local, place(value)));
                 }
                 Instruction::Set(local, value) => {
                     self.value(value);
@@ -258,8 +266,8 @@ impl Rewriter<'_> {
                 }
             }
             result.push(instruction);
-            if let Some(local) = bound {
-                self.load(local, &mut result);
+            if let Some((local, source)) = bound {
+                self.load(local, source, &mut result);
             }
         }
         *code = result;
@@ -376,6 +384,11 @@ pub(super) fn load_once(
                     found.extend(read.map(|(_, field)| (*local, *field)));
                 }
             }
+            // `ps[i]` binds the store again; its columns are those of `ps`.
+            for (local, source) in &own.names {
+                let read = own.columns.range((*local, 0)..(*local + 1, 0));
+                found.extend(read.map(|(_, field)| (*source, *field)));
+            }
             let own = uses[index].as_mut().expect("known function");
             for column in found {
                 changed |= own.columns.insert(column);
@@ -442,12 +455,83 @@ pub(super) fn load_once(
         rewriter.code(&mut body);
         let mut code = Vec::new();
         for local in entered {
-            rewriter.load(local, &mut code);
+            rewriter.load(local, None, &mut code);
         }
         code.append(&mut body);
         function.body = code;
         function.parameters += shift;
         function.locals = rewriter.local_types.len();
         function.local_types = rewriter.local_types;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Field reads inside loops. The program below has no ordinary objects,
+    /// so each one loads a column handle again.
+    fn loads(code: &mut [Instruction], inside: bool) -> usize {
+        let mut count = 0;
+        for instruction in code {
+            count += match instruction {
+                Instruction::For(init, condition, step, body, _) => {
+                    loads(init, inside)
+                        + value(condition, true)
+                        + loads(step, true)
+                        + loads(body, true)
+                }
+                Instruction::If(condition, yes, no) => {
+                    value(condition, inside) + loads(yes, inside) + loads(no, inside)
+                }
+                Instruction::Let(_, read)
+                | Instruction::Set(_, read)
+                | Instruction::Eval(read)
+                | Instruction::Return(Some(read)) => value(read, inside),
+                _ => 0,
+            };
+        }
+        count
+    }
+    fn value(read: &mut Value, inside: bool) -> usize {
+        let mut count = usize::from(inside && matches!(read, Value::Field(..)));
+        if let Value::Block(code, _) = read {
+            count += loads(code, inside);
+        }
+        let operands = operands(read).expect("known operation");
+        count
+            + operands
+                .into_iter()
+                .map(|a| value(a, inside))
+                .sum::<usize>()
+    }
+
+    #[test]
+    fn index_loops_load_no_handles() {
+        let source = "define inverted class P as
+               pub let int x; pub let int v;
+               pub constructor(int x) { self.x = x; self.v = 1; }
+               pub step(mut self)(): void { self.x = self.x + self.v; return; }
+             end
+             fnc sum(InvertedArray<P> ps): int {
+               let int sum = 0;
+               for (let int i = 0; i < ps.size; i++) { sum = sum + ps[i].x; }
+               return sum;
+             }
+             pub fnc main(): int {
+               const mut ps = new InvertedArray<P>();
+               ps.push(new P(1)); ps.push(new P(2));
+               for (let int s = 0; s < 3; s++) {
+                 for (let int i = 0; i < ps.size; i++) { if (ps[i].v == 1) { ps[i].step(); } }
+               }
+               return sum(ps);
+             }";
+        let mut program = parse(source, &[]).unwrap();
+        let count: usize = program
+            .functions
+            .iter_mut()
+            .map(|function| loads(&mut function.body, false))
+            .sum();
+        assert_eq!(count, 0);
     }
 }

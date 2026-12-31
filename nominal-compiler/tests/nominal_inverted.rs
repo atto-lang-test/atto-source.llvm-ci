@@ -519,6 +519,56 @@ fn handles_follow_named_arguments_recursion_and_other_callers() {
 }
 
 #[test]
+fn index_loops_keep_stores_apart() {
+    check(
+        &format!(
+            "{POINT}
+             define class Pair as
+               val mut InvertedArray<Point> a = new InvertedArray<Point>();
+               val mut InvertedArray<Point> b = new InvertedArray<Point>();
+               pub fill(mut self)(int n): void {{
+                 for (let int i = 0; i < n; i++) {{ self.a.push(i, 1); self.b.push(i * 10, 2); }}
+                 return;
+               }}
+               pub mix(mut self)(): void {{
+                 for (let int i = 0; i < self.a.size; i++) {{
+                   self.a[i].x = self.a[i].x + self.b[i].x;
+                   self.b[i].y = self.a[i].y + i;
+                 }}
+                 return;
+               }}
+               pub sum(): int {{ return cross(b: self.a, a: self.b) * 100 + cross(self.a, self.b); }}
+             end
+             fnc cross(InvertedArray<Point> a, InvertedArray<Point> b): int {{
+               let int sum = 0;
+               for (let int i = 0; i < a.size; i++) {{
+                 for (let int j = 0; j < b.size; j++) {{ sum = sum + a[i].x * b[j].y; }}
+               }}
+               return sum;
+             }}
+             pub fnc main(): int {{
+               const mut pair = new Pair(); pair.fill(3); pair.mix();
+               const mut ps = new InvertedArray<Point>(); ps.push(5, 6);
+               // The store grows while the loop runs.
+               for (let int i = 0; i < ps.size; i++) {{
+                 if (ps.size < 4) {{ ps.push(ps[i].x + 1, i); }}
+                 ps[i].y = ps[i].y + ps.size;
+               }}
+               let int total = 0;
+               for (let int turn = 0; turn < 2; turn++) {{
+                 const mut fresh = new InvertedArray<Point>(); fresh.push(turn, 7);
+                 for (let int i = 0; i < fresh.size; i++) {{ total = total * 10 + fresh[i].x + fresh[i].y; }}
+               }}
+               return pair.sum() * 1000000 + ps[3].x * 10000 + ps[3].y * 100 + total;
+             }}"
+        ),
+        // a = (0,1) (11,1) (22,1); b = (0,1) (10,2) (20,3);
+        // cross(b, a) = 30 * 3, cross(a, b) = 33 * 6; ps[3] = (8, 2 + 4)
+        9_198_080_678,
+    );
+}
+
+#[test]
 fn sixteen_columns_and_a_suspending_caller() {
     let names: Vec<String> = (0..16).map(|at| format!("f{at}")).collect();
     let fields: String = names

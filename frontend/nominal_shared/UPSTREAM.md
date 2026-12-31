@@ -1,8 +1,8 @@
 # Source frontend provenance
 
 Source repository: `atto-lang/atto-source.cranelift` (authorized local Git checkout).
-Pinned source commit: `1be0c42d12500397547a78d05316306fd05b344a`.
-Pinned source tree: `4ee785f89e73089c9832409241fd2bb20a56909a`.
+Pinned source commit: `ba2b7934bbe4d9487153ba03895660882273c263`.
+Pinned source tree: `33c6bed6d653208b3dd923bc9c55770548f67f2e`.
 
 This source-only crate carries the checked nominal AST, type and ownership graph,
 HTTP capability declarations, and validated source package graph resolver.
@@ -29,7 +29,7 @@ standard library tracked in `vendor/atto-stdlib/lock.json`.
 | `src/frontend/nominal_enum.rs` | `bfba34aa4309e49365f8cd14de7acee09be7ea83` |
 | `src/frontend/nominal_targets.rs` | `319248d9420a5d27c5a51fb8d73d2dd1ccf10464` |
 | `src/frontend/nominal_inverted.rs` | `5950c3ffe2cef3d0e73d8b257eca3c3dd2d0d561` |
-| `src/frontend/nominal_columns.rs` | `d5ab139c62e9e1516dcca0a3add2cef71336dff5` |
+| `src/frontend/nominal_columns.rs` | `7add75dbe7c4369ac3c5ce8c95dd01756878a7b3` |
 | `src/frontend/nominal_stream.rs` | `0d6b2fc6edb149fc8d31e1e268cbd619207e8596` |
 | `src/frontend/nominal_purity.rs` | `3c0ab511add818d69fdf54ff935a670537429055` |
 | `src/frontend.rs` | `a868ee1b5e9f21255f586962730e9f5a4d794389` |
@@ -49,6 +49,6 @@ The JSON text object source matches atto-common-source `fe680e4707acaea61ef9e2a6
 
 After synchronizing the root shared-library lock, reproducibly refresh using an authorized local source checkout:
 
-    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift 1be0c42d12500397547a78d05316306fd05b344a . --alloc-string-source 5848329e3954efc2d05f255d48926325b22fe1a2 --json-text-source fe680e4707acaea61ef9e2a6c487c55782dda3b1
+    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift ba2b7934bbe4d9487153ba03895660882273c263 . --alloc-string-source 5848329e3954efc2d05f255d48926325b22fe1a2 --json-text-source fe680e4707acaea61ef9e2a6c487c55782dda3b1
 
 Use the standalone Cargo manifest for graph and linker tests. This check does not assert that a backend emitted or executed native code.
