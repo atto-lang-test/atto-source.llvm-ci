@@ -193,6 +193,9 @@ run_case(comma_body_named_pipe "${fixtures}/comma_body_named_pipe.atto" 42)
 
 # Constructor bodies: a field must hold a value before statements that could
 # read it, and a final field is written once.
+reject_case(array_result_write_through_let
+  "fnc make(): Array<int> { let mut Array<int> a = new Array<int>(); return a; }\npub fnc main(): int { let a = make(); a.add(1); return a.size; }\n"
+  "Array<int> mutation requires live let mut owner")
 reject_case(array_parameter_alias
   "fnc both(borrow! Array<int> a, borrow! mut Array<int> b): void { b.add(a.size); }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); both(borrow! a, borrow! mut a); return 0; }\n"
   "conflicting active native borrow of 'a'")
