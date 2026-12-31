@@ -195,9 +195,10 @@ inline ManifestLayout validate_manifest(const std::string& manifest_bytes) {
 }
 
 /**
- * Java-compatible native source extension policy:
+ * Native source extension policy (spec 09):
  *   - explicit .atto / .ores stays authoritative;
- *   - implicit imports select an existing .atto entry before legacy .ores;
+ *   - implicit canonical imports select only .atto;
+ *   - implicit legacy imports may fall back to .ores when .atto is absent;
  *   - a nonregular/dangling/symlinked .atto entry NEVER triggers .ores fallback.
  *
  * This is a lexical leaf-admission check, not a descriptor-pinned security
@@ -217,7 +218,7 @@ inline void require_regular_atto_leaf_if_present(const fs::path& path) {
             "canonical .atto source entry must be a regular non-symlink file");
 }
 
-inline fs::path resolve_native_source_suffix(fs::path candidate) {
+inline fs::path resolve_native_source_suffix(fs::path candidate, bool canonical_atto_importer = false) {
     auto extension = candidate.extension().string();
     for (char& value : extension)
         value = static_cast<char>(std::tolower(static_cast<unsigned char>(value)));
@@ -236,7 +237,7 @@ inline fs::path resolve_native_source_suffix(fs::path candidate) {
         require_regular_atto_leaf_if_present(modern);
         return modern;
     }
-    if (exists_marker(legacy)) return legacy;
+    if (!canonical_atto_importer && exists_marker(legacy)) return legacy;
     // Let canonical admission report the missing source. Never search other
     // file types, and never downgrade an existing (even invalid) .atto entry.
     return modern;
@@ -384,7 +385,7 @@ inline std::filesystem::path resolve_project_root_import(
         throw std::runtime_error("configured native project.root escapes package root");
 
     fs::path candidate = source_root_spelled / fs::path(std::string(suffix));
-    candidate = resolve_native_source_suffix(candidate);
+    candidate = resolve_native_source_suffix(candidate, importing_source.extension() == ".atto");
     require_exact_spelling(source_root_spelled,
                            candidate.lexically_relative(source_root_spelled));
     // Compare like with like: canonical configured root against the canonical

@@ -106,12 +106,14 @@ impl Walker {
         Ok(())
     }
 
+    // An unreachable arm here is a safety rule that never runs.
+    #[deny(unreachable_patterns)]
     fn statements(&mut self, statements: &[TStmt], depth: usize) -> Result<(), String> {
         self.tick(depth)?;
         for statement in statements {
             self.tick(depth)?;
             match statement {
-                TStmt::InitializeField(_, value, _) | TStmt::Set(_, value) | TStmt::Expr(value) => self.expr(value, depth + 1)?,
+                TStmt::Set(_, value) | TStmt::Expr(value) => self.expr(value, depth + 1)?,
                 TStmt::Return(Some(value)) => self.expr(value, depth + 1)?,
                 TStmt::Return(None) | TStmt::Break | TStmt::Continue |
                 TStmt::Unreachable => {}
