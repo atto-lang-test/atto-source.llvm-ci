@@ -107,6 +107,18 @@ def shutdown_leaves_stuck_handler(binary, carriers):
         client.close()
 
 
+def shutdown_ends_lingering_actors(binary, carriers):
+    # Their code has finished, so they must not count as active any more.
+    with Guest(binary, carriers) as guest:
+        for _ in range(3):
+            assert guest.request("/ok") == (200, b"ok")
+        client = guest.open("/silent")
+        time.sleep(0.2)
+        assert guest.request("/stop") == (200, b"ok")
+        guest.finish(0, "0\n", 5)
+        client.close()
+
+
 def build(compiler, name, work):
     clang = os.environ.get("CLANG", "clang")
     ir, guest = work / f"{name}.ll", work / f"{name}.o"
@@ -124,7 +136,9 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         serve = build(compiler, "serve", Path(directory))
         stuck = build(compiler, "stuck-handler", Path(directory))
+        linger = build(compiler, "lingering-actor", Path(directory))
         for carriers in (1, 4):
+            shutdown_ends_lingering_actors(linger, carriers)
             client_resets(serve, carriers)
             guest_fault_stops(serve, carriers)
             shutdown_aborts_slow_reader(serve, carriers)
