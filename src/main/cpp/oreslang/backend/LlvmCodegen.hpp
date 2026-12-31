@@ -27,6 +27,13 @@ std::string emit_verified_llvm_ir(const Program& source, bool wasm32_target = fa
 
 std::string emit_verified_scalar_cfg_v1(const Program&, std::string_view source, std::string_view unit);
 
+// The ordinary host IR plus one counter per atto.tool-hooks.v1 site, and the
+// atto-coverage v1 map naming them. Fails unless removing the counters gives
+// back exactly the ordinary IR.
+struct CoverageIr { std::string ir, map; };
+CoverageIr emit_coverage_ir_v1(std::string_view source, std::string_view unit,
+                               std::string_view compiler_sha256);
+
 // Host-owned, restricted interface-only consumer. The host independently
 // admits the release and chooses the namespace module and logical slot.
 // No filesystem source resolution or arbitrary foreign symbol authority.
