@@ -676,7 +676,10 @@ impl Emitter<'_> {
                         let negative_one = self.fresh();
                         let divisor = self.fresh();
                         let ty = self.vtype(args[1])?;
-                        self.line(format!("{negative_one} = icmp eq {}, -1", self.typed(args[1])?));
+                        self.line(format!(
+                            "{negative_one} = icmp eq {}, -1",
+                            self.typed(args[1])?
+                        ));
                         self.line(format!(
                             "{divisor} = select i1 {negative_one}, {ty} 1, {}",
                             self.typed(args[1])?
@@ -955,7 +958,11 @@ mod tests {
         ] {
             let llvm = remainder_program(left, right, rest, size);
             for optimize in ["-O0", "-O2"] {
-                assert_eq!(run(&llvm, optimize), Some(42), "{left} srem {right} {optimize}");
+                assert_eq!(
+                    run(&llvm, optimize),
+                    Some(42),
+                    "{left} srem {right} {optimize}"
+                );
             }
         }
         let zero = remainder_program(1, 0, 0, 1);
