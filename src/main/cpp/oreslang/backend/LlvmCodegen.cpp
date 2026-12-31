@@ -2174,7 +2174,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         if (wasm32_target || cortex_m_target || tenant_vm_guest || bounded_allocator_provider)
             throw std::runtime_error("hosted Linux cross target conflicts with another target selector");
         const auto profile = TargetAbi::parse(hosted_linux_triple);
-        if (!profile.experimental_hosted_linux_ir())
+        if (!profile.experimental_hosted_linux_ir() && !profile.experimental_android_aarch64_scalar_ir())
             throw std::runtime_error("target has no hosted Linux IR lowering");
 #if LLVM_VERSION_MAJOR >= 21
         module.setTargetTriple(llvm::Triple(std::string(profile.triple())));

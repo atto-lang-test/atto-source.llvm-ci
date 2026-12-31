@@ -1420,6 +1420,7 @@ int main(int argc, char** argv) {
     bool owner_backed_inverted_abi = false;
     bool cortex_m_target = false;
     std::string hosted_linux_triple;
+    bool android_aarch64_target = false;
     bool tenant_vm_guest = false;
     bool atto_scalar_actor_abi = false;
     bool target_seen = false;
@@ -1757,7 +1758,9 @@ int main(int argc, char** argv) {
                 wasm32_target = oreslang::TargetAbi::parse("wasm32-unknown-unknown").experimental_wasm32_ir();
             } else {
                 try {
-                    if (oreslang::TargetAbi::parse(target).experimental_hosted_linux_ir()) {
+                    const auto profile = oreslang::TargetAbi::parse(target);
+                    android_aarch64_target = profile.experimental_android_aarch64_scalar_ir();
+                    if (android_aarch64_target || profile.experimental_hosted_linux_ir()) {
                         hosted_linux_triple = target;
                     } else {
                         std::cerr << "target has no certified IR/ABI lowering: " << target << '\n';
@@ -2407,6 +2410,56 @@ int main(int argc, char** argv) {
                 throw std::runtime_error(
                     "native-hard-rt admission failed [" + report.diagnostic +
                     "]: " + report.reason);
+            }
+        }
+
+        if (android_aarch64_target) {
+            // Pilot surface: import-free int functions without a main. Actors,
+            // classes, heap ownership, suspension and effects stay rejected.
+            if (experimental_owned_int || experimental_rt_scalar_loop ||
+                !ast.module.empty() || !ast.classes.empty() || !ast.actors.empty() ||
+                !ast.sum_types.empty() || !ast.generators.empty() ||
+                !ast.cooperative_loops.empty() || ast.functions.empty())
+                throw std::runtime_error("android aarch64 target supports only import-free scalar functions");
+            constexpr std::size_t max_functions = 32;
+            constexpr std::size_t max_parameters = 8;
+            constexpr std::size_t max_expression_nodes = 4096;
+            constexpr std::size_t max_expression_depth = 32;
+            if (ast.functions.size() > max_functions)
+                throw std::runtime_error("android aarch64 function count exceeds 32");
+            std::size_t expression_nodes = 0;
+            std::function<bool(const oreslang::Expression&, std::size_t)> scalar =
+                [&](const oreslang::Expression& expr, std::size_t depth) -> bool {
+                if (depth > max_expression_depth || ++expression_nodes > max_expression_nodes)
+                    throw std::runtime_error("android aarch64 scalar expression budget exceeded");
+                using Kind = oreslang::Expression::Kind;
+                switch (expr.kind) {
+                    case Kind::Integer: case Kind::Variable: return true;
+                    case Kind::Negate: return expr.left && scalar(*expr.left, depth + 1);
+                    case Kind::Add: case Kind::Subtract: case Kind::Multiply:
+                        return expr.left && expr.right &&
+                               scalar(*expr.left, depth + 1) && scalar(*expr.right, depth + 1);
+                    default: return false;
+                }
+            };
+            for (const auto& fn : ast.functions) {
+                if (fn.name == "main" || fn.returns_void || !fn.result ||
+                    !fn.locals.empty() || !fn.statements.empty() ||
+                    !fn.early_returns.empty() || !fn.actor_spawns.empty() ||
+                    !fn.actor_sends.empty() || !fn.actor_stops.empty() ||
+                    !fn.actor_actions.empty() || !fn.actor_field_writes.empty() ||
+                    fn.scalar_while || fn.caught_throw_value ||
+                    !fn.caught_throw_defers.empty() || fn.has_declared_effects)
+                    throw std::runtime_error("android aarch64 target rejects main, effects or non-scalar functions");
+                if (fn.parameters.size() > max_parameters)
+                    throw std::runtime_error("android aarch64 parameter budget exceeded");
+                for (const auto& param : fn.parameters)
+                    if (!param.class_name.empty() || !param.sum_type.empty() || !param.generic_type.empty() ||
+                        param.scalar_type != oreslang::ScalarType::I64 ||
+                        param.mode != oreslang::Parameter::Mode::Value)
+                        throw std::runtime_error("android aarch64 target requires value int parameters");
+                if (!scalar(*fn.result, 0))
+                    throw std::runtime_error("android aarch64 target requires bounded scalar expressions");
             }
         }
 
