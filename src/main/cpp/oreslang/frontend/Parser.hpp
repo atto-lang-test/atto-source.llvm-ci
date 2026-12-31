@@ -23,6 +23,9 @@ std::string emit_direct_pair_module(std::string_view source);
 // both into i64 slots/results; bool values are always normalized to 0 or 1.
 enum class ScalarType { I64, Bool, String };
 
+// No coverage counter: the value of every site field outside a coverage build.
+inline constexpr std::uint32_t kNoCoverageSite = UINT32_MAX;
+
 // Sum payloads are values, never untyped integer handles or class pointers.
 struct NativeSumType {
     enum class Kind { Option, Result };
@@ -45,6 +48,11 @@ struct GenericParameter {
     std::string default_type; // empty when required, int or earlier slot otherwise
 };
 
+inline constexpr const char* kMixedCaret =
+    "mixed operands are not allowed: operator '^^' takes two bools (exclusive or) or two ints (bitwise XOR)";
+inline constexpr const char* kIntegerOnlyXor =
+    "bool operands are not allowed: '^^=' and Integer.bitXor are integer XOR; use the '^^' or 'xor' operator";
+
 struct Expression {
     enum class Kind {
         Integer, Boolean, String, Console, Variable,
@@ -58,8 +66,12 @@ struct Expression {
     };
     Kind kind;
     std::size_t offset = 0;
+    std::size_t member_offset = 0; // Field and ArrayCall: where the member name starts
     std::int64_t integer = 0;
     bool boolean = false;
+    // BitXor written as infix `^^`: two bools or two ints. `^^=` and
+    // Integer.bitXor leave this false and stay integer-only.
+    bool infix_caret = false;
     // Minted ONLY by the parser for a compiler-owned Box<int>.get() call.
     // The raw Box owner is non-Copy and must never lower as an i64 value.
     bool native_box_read = false;
@@ -179,11 +191,55 @@ inline bool native_trap_pure_integer(const Expression& e, std::size_t depth = 0)
         case Expression::Kind::Add:
         case Expression::Kind::Subtract:
         case Expression::Kind::Multiply:
+        case Expression::Kind::Remainder:
+        case Expression::Kind::Modulo:
             return e.left && e.right &&
                 native_trap_pure_integer(*e.left, depth + 1) &&
                 native_trap_pure_integer(*e.right, depth + 1);
         default: return false;
     }
+}
+
+ // Called only after the closed-expression admission predicate has succeeded.
+ // Keep restricted runtime profiles fail-closed rather than introducing a
+ // new terminal trap admission or claiming recoverable cleanup.
+inline bool native_trap_contains_remainder(const Expression& e) {
+    if (e.kind == Expression::Kind::Remainder || e.kind == Expression::Kind::Modulo)
+        return true;
+    return (e.left && native_trap_contains_remainder(*e.left)) ||
+           (e.right && native_trap_contains_remainder(*e.right));
+}
+
+// Dynamic recovery remains a named rem/mod expression profile. The separate
+// closed predicate is still used by callers requiring constant expressions.
+// Type and ownership passes must independently validate every scalar read.
+inline bool native_trap_plain_scalar_tree(const Expression& e, std::size_t depth = 0) {
+    using K = Expression::Kind;
+    if (depth > 64 || e.native_box_read || !e.resolved_class.empty() ||
+        !e.sum_type.empty() || e.trap_origin || e.pipeline_stage ||
+        !e.arguments.empty() || !e.argument_names.empty() ||
+        !e.type_arguments.empty() || e.type_arguments_present ||
+        e.condition || e.condition_lhs || e.condition_rhs ||
+        e.when_true || e.when_false || !e.recur_names.empty() ||
+        !e.recur_initializers.empty() || !e.recur_predicates.empty() ||
+        !e.recur_results.empty() || !e.recur_updates.empty()) return false;
+    switch (e.kind) {
+        case K::Integer:
+        case K::Variable:
+            return !e.left && !e.right;
+        case K::Negate:
+            return e.left && !e.right && native_trap_plain_scalar_tree(*e.left, depth + 1);
+        case K::Add: case K::Subtract: case K::Multiply:
+        case K::Remainder: case K::Modulo:
+            return e.left && e.right &&
+                native_trap_plain_scalar_tree(*e.left, depth + 1) &&
+                native_trap_plain_scalar_tree(*e.right, depth + 1);
+        default: return false;
+    }
+}
+inline bool native_trap_recoverable_integer(const Expression& e) {
+    return native_trap_pure_integer(e) ||
+        (native_trap_plain_scalar_tree(e) && native_trap_contains_remainder(e));
 }
 
 
@@ -233,6 +289,7 @@ struct LocalBinding {
     bool field_mutable = false; // actor-owned fields only
     mutable ScalarType scalar_type = ScalarType::I64;
     bool inferred_scalar = false; // resolved by scalar type pass, never assume i64
+    bool inferred_match = false; // match subject or payload; typed by the Option/Result pass
     std::string pending_type_alias; // transparent compile-time alias identity
     std::size_t offset = 0;
     std::string sum_type;
@@ -244,6 +301,7 @@ struct LocalBinding {
     std::string future_await_name;
     bool assignable = false; // mutable lexical slot, distinct from referent capability
     bool explicit_factory_take = false; // direct owned class result, not a place move or record view loan
+    std::uint32_t coverage_site = kNoCoverageSite;
 };
 
 struct ClassField {
@@ -409,10 +467,12 @@ struct ActorAction {
     std::size_t index = 0;
 };
 
+// One step of an actor hook, in source order.
 struct ActorFieldWrite {
-    std::string field;
+    std::string field; // actor field, or the new name when binds_local
     std::unique_ptr<Expression> expression;
     std::size_t offset = 0;
+    bool binds_local = false; // `val name = <int>;`, visible to later steps
 };
 
 struct Statement {
@@ -447,6 +507,15 @@ struct Statement {
     // Only statically lowered factory callbacks carry this marker.
     // Ordinary delayed direct calls retain their legacy contract.
     bool static_defer_factory = false;
+    // The explicit update arrow currently supports proven intrinsic scalar
+    // bindings only. The scalar and ownership passes still check each store.
+    bool scalar_update_arrow = false;
+    // Counters set by CoveragePlanV1.hpp: this statement, its true arm, and its
+    // false path (an else arm or a missing else). A for loop keeps the update
+    // clause in coverage_else; its initializer is branch_local.
+    std::uint32_t coverage_site = kNoCoverageSite;
+    std::uint32_t coverage_then = kNoCoverageSite;
+    std::uint32_t coverage_else = kNoCoverageSite;
 };
 
 // Side-effect-free equality guard with return-only taken branch.
@@ -462,6 +531,11 @@ struct GuardedReturn {
     std::unique_ptr<Expression> rhs;
     std::unique_ptr<Expression> result;
     std::size_t offset = 0;
+    std::size_t return_offset = 0; // the return marker; offset is the `if`
+    std::uint32_t coverage_site = kNoCoverageSite;
+    std::uint32_t coverage_then = kNoCoverageSite;
+    std::uint32_t coverage_else = kNoCoverageSite;
+    std::uint32_t coverage_return = kNoCoverageSite;
 };
 
 // Experimental LLVM AOT-only, single-owner scalar loop frame. The grammar
@@ -540,6 +614,10 @@ struct Function {
     FunctionEffects declared_effects{};
     bool has_declared_effects = false;
     std::string return_sum;
+    bool has_terminal_return = false;
+    std::size_t return_offset = 0; // the final return marker, if there is one
+    std::uint32_t coverage_entry = kNoCoverageSite;
+    std::uint32_t coverage_return = kNoCoverageSite;
 };
 
 // Rechecked by both parser admission and LLVM codegen, including forged ASTs.
@@ -589,11 +667,23 @@ enum class MaxActorThreads : std::uint8_t { LOW = 1, MEDIUM = 2, HIGH = 3 };
 
 struct ActorDecl {
     std::string name;
+    // `define serial actor`. Every native handler already runs to completion
+    // before the next message and the mailbox is the only way in, so this
+    // changes only what the source may write: direct `self.f`.
+    bool serial = false;
     // Contract metadata: native scalar actor transport is always int-only.
     // Explicit 'sends' remains rejected until transitive effects exist.
     bool declared_receives_i64 = false;
     std::vector<LocalBinding> fields; // bounded, actor-confined integer slots
     Function on_message; // exactly one synchronous pub on_message(int): int
+    // Written as receive(ActorMail<int>): void. on_message then holds its
+    // lowering: `mail.value` is the parameter and the self.send value (0 if
+    // none) is the turn result the runtime records.
+    bool canonical_receive = false;
+    // `on_start(): void`, or null. Its steps run once per incarnation, after
+    // the field initializers and before the first message. A hot upgrade keeps
+    // the incarnation, so it never runs this again.
+    std::unique_ptr<Function> on_start;
     std::size_t offset = 0;
     MaxActorThreads max_actor_threads = MaxActorThreads::LOW;
     // Native synchronous logical receiver frames. Lifetime 0 means uncapped.
@@ -868,6 +958,15 @@ Program parse_verified_strict_i64(std::string_view source, int language_version 
 // Standalone host protocol artifact admission. Scalar main is optional.
 Program parse_verified_protocol_actor_library(std::string_view source, int language_version = 0);
 
+// A file may open with `define module X as ... end` and go on with other
+// declarations. The parser then returns the module alone and reports its source
+// range in `leading`; the loader parses the rest with X in `bound`.
+struct InlineModules {
+    struct Range { std::size_t begin = 0, end = 0; };
+    std::vector<std::string> bound;
+    std::optional<Range> leading;
+};
+
 // Internal module-linking stages: syntax trees are NOT admitted for codegen.
 // resolve_and_validate_program must run after all module names are resolved.
 Program parse_unresolved_program(std::string_view source, bool experimental_owned_int = false,
@@ -875,7 +974,8 @@ Program parse_unresolved_program(std::string_view source, bool experimental_owne
                                  bool experimental_pointer_int_aot = false,
                                  int language_version = 0,
                                  bool relative_import_unit = false,
-                                 bool legacy_source = false);
+                                 bool legacy_source = false,
+                                 InlineModules* inline_modules = nullptr);
 // HOST-ONLY preparatory AST: caller must supply already authenticated frozen
 // source bytes, and only the verified package graph may consume the result.
 // Unlike parse_program(), this must never authorize IR or guest execution.

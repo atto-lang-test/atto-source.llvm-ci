@@ -35,5 +35,7 @@ positive pub-define 'pub define fnc main(): int { return 42; }'
 positive private-helper 'define fnc answer(): int { return 42; } pub fnc main(): int { return answer(); }'
 positive following-function 'fnc answer(): int { return 42; } define pub fnc main(): int { return answer(); }'
 negative duplicate-pub 'pub define pub fnc main(): int { return 42; }' 'duplicate pub modifier'
-negative public-module 'define pub module M as pub fnc main(): int { return 42; } end' 'native public module wrapper is not supported'
-echo DEFINED_CALLABLE_NATIVE_PASS positives=4 optimizations=2 negatives=2
+positive public-module 'define pub module M as pub fnc main(): int { return 42; } end'
+positive pub-define-module 'pub define module M { pub fnc main(): int { return 42; } }'
+negative public-actor 'define pub serial actor A as end pub fnc main(): int { return 42; }' 'only class and module declarations'
+echo DEFINED_CALLABLE_NATIVE_PASS positives=6 optimizations=2 negatives=2

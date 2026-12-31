@@ -111,6 +111,10 @@ void validate_native_scalar_types(const Program& program) {
                 const bool option = type.kind == NativeSumType::Kind::Option;
                 const bool query = option ? e.name == "is_some" || e.name == "is_none" : e.name == "is_ok" || e.name == "is_err";
                 const bool with_argument = e.name == "unwrap_or" || e.name == "expect";
+                if (e.name == "$value" || (e.name == "$error" && !option)) {
+                    if (!e.arguments.empty()) fail(e.offset, "sum member or payload arity");
+                    return scalar(e.name == "$error" ? type.error_type : type.value_type);
+                }
                 if ((!query && e.name != "unwrap" && e.name != "unwrap_or" && e.name != "expect") || e.arguments.size() != (with_argument ? 1u : 0u))
                     fail(e.offset, "sum member or payload arity");
                 if (e.name == "expect") require(expression(*e.arguments.at(0), locals), scalar(ScalarType::String), e.offset, "expect message type");
@@ -211,11 +215,14 @@ void validate_native_scalar_types(const Program& program) {
                 return left;
             }
             case E::BitXor: {
-                // atto-spec ch.16 (owner decision 2026-11-20): ^^ is integer
-                // XOR only; Boolean XOR is the explicit Xor(bool, bool) call.
+                // atto-spec ch.16 (owner decision 2026-12-26): infix ^^ is
+                // exclusive or on two bools and bitwise XOR on two ints.
                 const auto left = expression(*e.left, locals), right = expression(*e.right, locals);
-                if (left.kind == Kind::Bool || right.kind == Kind::Bool)
-                    fail(e.offset, "boolean '^^' operator is not allowed: '^^' is integer XOR; use Xor(bool, bool)");
+                if (left.kind == Kind::Bool || right.kind == Kind::Bool) {
+                    if (!e.infix_caret) fail(e.offset, kIntegerOnlyXor);
+                    if (left.kind != right.kind) fail(e.offset, kMixedCaret);
+                    return scalar(true);
+                }
                 require(left, scalar(false), e.offset, "arithmetic requires int");
                 require(right, scalar(false), e.offset, "arithmetic requires int");
                 return scalar(false);
@@ -437,11 +444,14 @@ void validate_native_scalar_types(const Program& program) {
             else compare(*guard.lhs, *guard.rhs, locals);
             require(expression(*guard.result, locals), result, guard.offset, "guarded return type");
         }
+        for (const auto& write : fn.actor_field_writes) {
+            require(expression(*write.expression, locals), scalar(false), write.offset,
+                    write.binds_local ? "actor local requires int" : "actor field requires int");
+            if (write.binds_local) locals.emplace(write.field, scalar(false));
+        }
         if (fn.result) require(expression(*fn.result, locals), result, fn.offset, "return type");
         for (const auto& send : fn.actor_sends)
             require(expression(*send.payload, locals), scalar(false), send.offset, "actor message requires int");
-        for (const auto& write : fn.actor_field_writes)
-            require(expression(*write.expression, locals), scalar(false), write.offset, "actor field requires int");
     };
     for (const auto& fn : program.functions) {
         if (fn.name == "main" && (fn.return_type != ScalarType::I64 || !fn.return_class.empty() || !fn.return_sum.empty())) fail(fn.offset, "OS entrypoint requires int or void");
@@ -453,6 +463,7 @@ void validate_native_scalar_types(const Program& program) {
             require(expression(*field.initializer, fields), scalar(false), field.offset, "actor initializer requires int");
             fields.emplace(field.name, scalar(false));
         }
+        if (actor.on_start) function(*actor.on_start, fields);
         function(actor.on_message, std::move(fields));
     }
 }

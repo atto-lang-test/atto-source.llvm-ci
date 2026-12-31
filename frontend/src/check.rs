@@ -190,6 +190,8 @@ pub struct TE {
 #[derive(Clone, Debug)]
 pub enum TStmt {
     Set(u32, TE),
+    /// Checked scalar initializer, separate from scratch zeroing and reassignment.
+    InitializeField(u32, TE, u32),
     /// store `value` into the field at `offset` of `obj`
     FieldSet {
         obj: TE,
@@ -353,6 +355,7 @@ struct Globals<'a> {
     actors: Vec<ActorInfo>,
     type_names: &'a [(String, Pos)],
     native_readonly_candidate: bool,
+    native_portable_provider_candidate: bool,
 }
 
 /// Where the code being checked lives.
@@ -676,7 +679,7 @@ fn generator_arg(f: &Func, target: &Func, args: &[Expr]) -> Option<TGenArg> {
 }
 
 pub fn check(p: &Program) -> R<TProgram> {
-    check_impl(p, false)
+    check_impl(p, false, false)
 }
 
 /// Candidate typed tree only; whole-tree native admission must follow.
@@ -684,10 +687,38 @@ pub fn check(p: &Program) -> R<TProgram> {
 /// the closed readonly stack-object profile before emitting any artifact.
 /// Never select this candidate checker for ordinary browser or native code.
 pub fn check_native_readonly_candidate(p: &Program) -> R<TProgram> {
-    check_impl(p, true)
+    check_impl(p, true, false)
 }
 
-fn check_impl(p: &Program, native_readonly_candidate: bool) -> R<TProgram> {
+/// Candidate typed tree for the closed native scalar status/out provider only.
+/// The native emitter must check the typed tree and lower arithmetic failures
+/// to ordinary status returns. Never use for ordinary browser/native targets.
+pub fn check_native_portable_provider_candidate(p: &Program) -> R<TProgram> {
+    let deny = || Diagnostic::new(Pos::default(), "E_PORTABLE_PROVIDER", "closed scalar provider required");
+    if !p.classes.is_empty() || !p.enums.is_empty() || !p.actors.is_empty()
+        || p.actor_interface.is_some() || !p.type_names.is_empty() {
+        return Err(deny());
+    }
+    let [f] = p.funcs.as_slice() else { return Err(deny()); };
+    if f.name != "main" || f.is_generator || !f.params.is_empty() || f.ret != Type::Int {
+        return Err(deny());
+    }
+    let [Stmt::Return(Some(e), _)] = f.body.as_slice() else { return Err(deny()); };
+    fn closed(e: &Expr, depth: usize, budget: &mut usize) -> bool {
+        *budget += 1;
+        if depth > 32 || *budget > 256 { return false; }
+        match &e.kind {
+            ExprKind::Int(_) => true,
+            ExprKind::Unary(UnOp::Neg | UnOp::Plus, inner) => closed(inner, depth + 1, budget),
+            ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, a, b) =>
+                closed(a, depth + 1, budget) && closed(b, depth + 1, budget),
+            _ => false,
+        }
+    }
+    if !closed(e, 0, &mut 0) { return Err(deny()); }
+    check_impl(p, false, true)
+}
+fn check_impl(p: &Program, native_readonly_candidate: bool, native_portable_provider_candidate: bool) -> R<TProgram> {
     // Independently validate source and synthesized parameter metadata.
     // Inspect ASTs independently of parsing, including generated signatures.
     let params = p.funcs.iter().flat_map(|f| f.params.iter())
@@ -1168,6 +1199,7 @@ fn check_impl(p: &Program, native_readonly_candidate: bool) -> R<TProgram> {
         actors,
         type_names: tn,
         native_readonly_candidate,
+        native_portable_provider_candidate,
     };
 
     let nested_root_type = |t: Type| matches!(t, Type::Class(ci)
@@ -1739,7 +1771,7 @@ fn returns(body: &[TStmt]) -> bool {
 /// Whether any expression node in `body` satisfies `f`.
 fn any_in_stmts(body: &[TStmt], f: &dyn Fn(&TE) -> bool) -> bool {
     body.iter().any(|s| match s {
-        TStmt::Set(_, e) | TStmt::GlobalSet(_, e) | TStmt::Expr(e) | TStmt::Throw(e) | TStmt::Return(Some(e)) => any_in(e, f),
+        TStmt::InitializeField(_, e, _) | TStmt::Set(_, e) | TStmt::GlobalSet(_, e) | TStmt::Expr(e) | TStmt::Throw(e) | TStmt::Return(Some(e)) => any_in(e, f),
         TStmt::FieldSet { obj, value, .. } => any_in(obj, f) || any_in(value, f),
         TStmt::If(arms, other) => {
             arms.iter().any(|(c, b)| any_in(c, f) || any_in_stmts(b, f)) || other.as_ref().is_some_and(|b| any_in_stmts(b, f))
@@ -1932,7 +1964,7 @@ impl<'a> FnCx<'a> {
 
     fn pure_inline_scalar_body(body: &[TStmt]) -> bool {
         body.iter().all(|s| match s {
-            TStmt::Set(_, value) | TStmt::Expr(value) =>
+            TStmt::InitializeField(_, value, _) | TStmt::Set(_, value) | TStmt::Expr(value) =>
                 Self::pure_inline_scalar_value(value),
             TStmt::Block(nested) => Self::pure_inline_scalar_body(nested),
             TStmt::If(arms, otherwise) => arms.iter().all(|(cond, branch)|
@@ -2076,9 +2108,14 @@ impl<'a> FnCx<'a> {
                         }
                     }
                 }
-                TStmt::Set(slot, v)
+                // Dollar-prefixed internal identifiers cannot be spelled by guest code.
+                if name.starts_with("$struct_field_") || name.starts_with("$struct_copy_") || name.starts_with("$struct_shape_") {
+                    let field = name.rsplit_once('_').and_then(|(_, n)| n.parse().ok())
+                        .ok_or_else(|| Diagnostic::new(*pos, "E_STRUCT_SLOT", "invalid internal field slot"))?;
+                    TStmt::InitializeField(slot, v, field)
+                } else { TStmt::Set(slot, v) }
             }
-            Stmt::Assign { name, value, pos } => {
+            Stmt::Assign { name, value, arrow, pos } => {
                 let (slot, ty, mutable, mail) = match self.lookup(name) {
                     Some(l) => (l.slot, l.ty, l.mutable, l.mail.is_some()),
                     None => return Err(Diagnostic::new(*pos, "E_UNBOUND", format!("unknown name '{name}'"))),
@@ -2093,6 +2130,10 @@ impl<'a> FnCx<'a> {
                 if self.has_mutable_nested(ty) {
                     return Err(Diagnostic::new(*pos, "E_COPY_UNPROVEN", "mutable nested root rebinding is unproved"));
                 }
+                if *arrow && transfers_place(value, ty) {
+                    return Err(Diagnostic::new(value.pos, "E_OWNERSHIP",
+                        format!("transferring a named {} with '<-' is not supported by the browser compiler yet; use a fresh value", self.tn(ty))));
+                }
                 let v = self.consume_expected(value, ty)?;
                 if v.ty != ty {
                     return Err(type_err(
@@ -2104,7 +2145,12 @@ impl<'a> FnCx<'a> {
                 self.fresh_copy_roots.remove(&slot);
                 // a reassigned object binding owns a value again
                 self.moved.remove(&slot);
-                TStmt::Set(slot, v)
+                // Dollar-prefixed internal identifiers cannot be spelled by guest code.
+                if name.starts_with("$struct_scratch_") {
+                    let field = name.rsplit_once('_').and_then(|(_, n)| n.parse().ok())
+                        .ok_or_else(|| Diagnostic::new(*pos, "E_STRUCT_SLOT", "invalid internal field slot"))?;
+                    TStmt::InitializeField(slot, v, field)
+                } else { TStmt::Set(slot, v) }
             }
             Stmt::FieldAssign { target, field, value, pos } => self.field_assign(target, field, value, *pos)?,
             Stmt::Expr(e) => {
@@ -2162,7 +2208,7 @@ impl<'a> FnCx<'a> {
                         return Err(type_err(
                             e.pos,
                             format!("return value has type {} but expected {}", self.tn(v.ty), self.tn(t)),
-                        ));
+                        ).type_mismatch(self.tn(t), self.tn(v.ty)));
                     }
                     TStmt::Return(Some(v))
                 }
@@ -3018,6 +3064,23 @@ impl<'a> FnCx<'a> {
     /// assignment, argument, return): naming an object local moves it.
     fn consume(&mut self, e: &Expr) -> R<TE> {
         let v = self.value(e)?;
+        // A string is immutable, but an owned result from a receiver loan
+        // still needs an explicit snapshot. Ordinary comparisons use value().
+        fn from_receiver(expr: &Expr) -> bool {
+            match &expr.kind {
+                ExprKind::Member(base, _) => {
+                    let mut root = base.as_ref();
+                    while let ExprKind::Member(parent, _) = &root.kind { root = parent; }
+                    matches!(root.kind, ExprKind::SelfRef)
+                }
+                ExprKind::Ternary(_, left, right) => from_receiver(left) || from_receiver(right),
+                _ => false,
+            }
+        }
+        if v.ty == Type::Str && from_receiver(e) {
+            return Err(Diagnostic::new(e.pos, "E_MOVE_FROM_BORROWED_FIELD",
+                "owned string extraction from a borrowed field requires copy! on the field"));
+        }
         if self.has_mutable_nested(v.ty) && !matches!(e.kind, ExprKind::New(..)) {
             return Err(Diagnostic::new(e.pos, "E_COPY_UNPROVEN", "mutable nested root cannot escape lexical identity tracking"));
         }
@@ -3255,7 +3318,7 @@ impl<'a> FnCx<'a> {
                             Some(-1) => literal(&a).is_some_and(|n| n != i64::MIN),
                             Some(_) => true,
                         };
-                        if !safe {
+                        if !safe && !self.g.native_portable_provider_candidate {
                             if !self.dead_division_arm {
                                 return Err(Diagnostic::new(pos, "E_UNSUPPORTED",
                                     "checked integer division requires a proven nonzero divisor and no MIN/-1 overflow, or typed ordinary-error lowering"));
@@ -3441,7 +3504,7 @@ impl<'a> FnCx<'a> {
                 }
                 Some(l) => {
                     if self.moved.contains(&l.slot) {
-                        return Err(Diagnostic::new(pos, "E_MOVED", format!("use of moved value '{name}'")));
+                        return Err(Diagnostic::new(pos, "E_MOVED", format!("use of moved value '{name}'")).moved_value_access());
                     }
                     TE {
                         e: TExpr::Local(l.slot),
@@ -4463,4 +4526,20 @@ pub fn check_target_actor_interface(program: &Program) -> R<()> {
         }
     }
     Ok(())
+}
+
+/// Whether `value` names an existing place whose type is neither copied as a
+/// scalar nor tracked by the class move checker. `<-` retires such a source,
+/// which this compiler cannot prove, so the caller must reject it.
+fn transfers_place(value: &Expr, ty: Type) -> bool {
+    if matches!(ty, Type::Int | Type::Bool | Type::Float | Type::Enum(_) | Type::ActorRef(_) | Type::Class(_)) {
+        return false;
+    }
+    match &value.kind {
+        // `None` is a constructor, not a binding.
+        ExprKind::Var(name) => name != "None",
+        ExprKind::Member(..) => true,
+        ExprKind::Ternary(_, yes, no) => transfers_place(yes, ty) || transfers_place(no, ty),
+        _ => false,
+    }
 }

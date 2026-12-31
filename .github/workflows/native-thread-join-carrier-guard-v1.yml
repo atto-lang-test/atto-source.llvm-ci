@@ -43,8 +43,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git hash-object src/main/cpp/oreslang/runtime/NativeActorScheduler.c)" = "185f9aeec559ae712a8c1a1c8d8f97894e5dceac"
-          test "$(git hash-object src/main/cpp/oreslang/runtime/NativeActorScheduler.h)" = "311c9f767eb5aaf79e73153185a9449a94956366"
+          test "$(git hash-object src/main/cpp/oreslang/runtime/NativeActorScheduler.c)" = "9b8a6af26085d12fdde6f0782f28519f79ea13b5"
+          test "$(git hash-object src/main/cpp/oreslang/runtime/NativeActorScheduler.h)" = "1d81c2af1258cb9de453e1a3a83b51cda3f03e34"
           test "$(git hash-object src/main/cpp/oreslang/runtime/NativeThreadV1.c)" = "6d01bec02d52d7c48aa7507108655f287cd0e5e0"
           test "$(git hash-object src/main/cpp/oreslang/runtime/NativeThreadV1.h)" = "17988cf14d66c8686fe26f1c802c9c8d14c1a9e6"
           test "$(git hash-object src/main/cpp/oreslang/runtime/NativeThreadJoinCarrierGuardV1.h)" = "2bc79a7219c8654c09941bc0b389a0ea640650e0"

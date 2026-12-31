@@ -217,7 +217,7 @@ inline void resolve_native_sums(Program& program) {
                     e = std::move(*preserved);
                     return inner;
                 }
-                if (!native_trap_pure_integer(operand))
+                if (!native_trap_recoverable_integer(operand))
                     throw std::runtime_error("invalid native trap AST: operand must be a pure i64 expression");
                 if (!expected.empty() && expected != "Result<int,Error>")
                     throw std::runtime_error("native trap yields exactly Result<int, Error>, no Option or erased result conversion");
@@ -340,7 +340,12 @@ inline void resolve_native_sums(Program& program) {
                 // expect(msg) is unwrap with a caller message (Java: panic "msg: <payload>").
                 // The native slice prints a literal message only, so require a literal.
                 const bool expect = e.name == "expect";
-                if ((!query && !unwrap && !fallback && !expect) || e.arguments.size() != (fallback || expect ? 1u : 0u))
+                // Only a match arm that has proved the variant reads these.
+                const bool matched_error = !option && e.name == "$error";
+                const bool matched = e.name == "$value" || matched_error;
+                if (matched_error && type.trap_error)
+                    throw std::runtime_error("native match cannot bind an Error payload yet; use Err(_)");
+                if ((!query && !unwrap && !fallback && !expect && !matched) || e.arguments.size() != (fallback || expect ? 1u : 0u))
                     throw std::runtime_error("unsupported native sum method or arity '" + e.name + "'");
                 if (expect && e.arguments[0]->kind != E::String)
                     throw std::runtime_error("native Option/Result.expect requires a string literal message");
@@ -351,9 +356,11 @@ inline void resolve_native_sums(Program& program) {
                         throw std::runtime_error("native sum unwrap_or fallback type does not match payload");
                 }
                 e.kind = E::SumAccess; e.sum_type = owner.sum;
-                e.resolved_type = query ? ScalarType::Bool : type.value_type;
+                e.resolved_type = query ? ScalarType::Bool : matched_error ? type.error_type : type.value_type;
                 return {e.resolved_type};
             }
+            if (e.name.rfind('$', 0) == 0)
+                throw std::runtime_error("native match needs an Option or Result subject");
             return {owner.element, {}, owner.element_class};
         }
         if (e.kind == E::Conditional) {
@@ -432,7 +439,15 @@ inline void resolve_native_sums(Program& program) {
         statements = [&](std::vector<Statement>& items, Env& scope) {
             for (auto& item : items) {
                 validate_native_sum_statement_shape(item);
-                if (item.branch_local && item.branch_local->initializer) expression(*item.branch_local->initializer, scope, item.branch_local->sum_type);
+                if (item.branch_local && item.branch_local->initializer) {
+                    const auto actual = expression(*item.branch_local->initializer, scope, item.branch_local->sum_type);
+                    if (item.branch_local->inferred_match) {
+                        if (!actual.cls.empty() || actual.array)
+                            throw std::runtime_error("native match needs an Option or Result subject");
+                        item.branch_local->sum_type = actual.sum;
+                        item.branch_local->scalar_type = actual.scalar;
+                    }
+                }
                 if (item.kind == Statement::Kind::ForEach || item.kind == Statement::Kind::ForIndex) {
                     if (item.expression) expression(*item.expression, scope, {});
                     Env body = scope; body.emplace(item.branch_local->name, local_hint(*item.branch_local));
@@ -474,6 +489,9 @@ inline void resolve_native_sums(Program& program) {
         }
     };
     for (auto& fn : program.functions) function(fn);
-    for (auto& actor : program.actors) function(actor.on_message);
+    for (auto& actor : program.actors) {
+        function(actor.on_message);
+        if (actor.on_start) function(*actor.on_start);
+    }
 }
 }

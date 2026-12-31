@@ -67,6 +67,117 @@ abort-before-routing. A partial canary, or moving migrated members back,
 returns `ATTO_DEPLOY_ROLLBACK_UNAVAILABLE` (9) (#662 §5). The old heap is not
 retained across a canary.
 
+## Actor source forms
+
+Both handler forms compile to the same image, and the gate runs in full on
+each (`ATTO_GATE_FORM`):
+
+- `receive(ActorMail<int> mail): void`, or `-> void :: ... end`: the form
+  atto-spec chapter 05 requires. Fields are declared in a
+  `state { let int f: 0 }` block or as plain `let int f = 0;`. Either way they
+  are sealed: only `self.handle_state(critical-write |s| -> { ... })` and
+  `self.handle_state(critical-read |s| -> ...)` reach them, and `self.f` is
+  `E_SEALED` (atto-spec decision 2026-12-22). The message is
+  `mail.value`; a bare `mail` is an error. `self.send(x)` is optional and must
+  come last. Its value is recorded as the turn's result (0 without one). There
+  is no output subscriber on this runtime.
+- `pub fnc on_message(int amount): int`: the older form.
+
+A receive actor has the DATA protocol `on_message(int)->void`, the same string
+and id as Java and Cranelift. The two forms are different protocols, so a
+hot upgrade between them is refused; moving an actor to `receive` needs a
+restart. Both ways of declaring fields give the same schema, so versions can mix them.
+`self.send` is not part of the protocol id on any backend, so a version that
+stops replying is not detected at staging.
+
+A receive body may also bind ints (`val x = ...;`) and update a field with
+`+=`, `-=` or `*=`. The state can be attached from outside the actor, before or
+after it, with `define state on actor Counter as { ... }`; it compiles to the
+same image as an inline `state` block. An actor has exactly one of the two.
+
+### `on_start`
+
+`on_start(): void using state.write { ... }` runs once per incarnation, after
+the field initializers and before the first message. Consequences for deploys:
+
+- A hot upgrade or a rollback keeps the incarnation, so it never runs
+  `on_start`. A restart is a new incarnation and runs the `on_start` of the
+  image it starts on.
+- A field may be declared without a value (`let int total;`) only if
+  `on_start` assigns it before any read. The compiler proves this; nothing
+  defaults to zero.
+- If `on_start` panics, the incarnation never becomes ready, no message runs,
+  and the root supervisor gets the panic. Other actors keep running.
+- A field that is new in the candidate and assigned by its `on_start` has no
+  value an upgraded incarnation could take, even when it also declares one. The
+  candidate is refused (`ATTO_DEPLOY_INCOMPATIBLE`, "computed" in the
+  compile-time check).
+
+`on_start` must declare the guards it uses (`using state.read, state.write`).
+On `receive` the clause may be left out, as in the chapter 05 example, but a
+clause that is written must cover the guards used.
+
+Refused with a reason: other message types, printing from an actor, actor
+methods, other effects in a hook, and Wasm or embedded targets.
+
+## Loading an image
+
+`atto_actor_image_load_verified_v1` takes the SHA-256 the caller expects. The
+file is read once, checked, and a private copy of those bytes is loaded, so:
+
+- a file with any other digest is refused before any of its code runs;
+- replacing the file during or after loading changes nothing.
+
+Take the expected digest from an authenticated source such as the release
+record. Computing it from the file being loaded proves nothing. Signatures and
+the libraries an image links to are not checked here.
+`atto_actor_image_load_v1` skips the comparison and is for local development.
+
+## Operation receipts
+
+A controller that loses the reply to a request can send it again safely. Get
+an ID with `atto_actor_cohort_operation_issue_v1`, then pass it to
+`atto_actor_cohort_operation_submit_v1` with a stage, traffic, promote, abort,
+canary start or canary cancel request.
+
+- Same ID, same request: it runs once, and later calls return the first
+  receipt. This includes refusals, so a retry after fixing the cause needs a
+  new ID.
+- Same ID, different request: `11 OPERATION_CONFLICT`.
+- The last 32 receipts are kept. An older ID is `12 RECEIPT_EXPIRED` and never
+  runs again. So is an ID that a later one overtook.
+- An ID from another cohort, or from before a process restart, is
+  `13 OUTCOME_UNKNOWN`. Inspect the cohort instead of resending.
+
+Receipts are in memory only. The direct calls (`set_traffic` and so on) still
+work and leave no receipt. The rules are shared with every backend:
+atto-common-source `stdlib/core/deploy_receipt.atto`.
+
+## Automatic canary control
+
+`atto_actor_cohort_canary_start_v1` takes the traffic steps, the successes
+needed per step, a per-step deadline and a failure limit. The host then calls
+`atto_actor_cohort_canary_tick_v1` with a nondecreasing time; the controller
+owns no thread or clock. It advances, promotes or rolls back using the shared
+rules in atto-common-source `stdlib/core/canary_control.atto`.
+
+- Only turns the candidate image ran are evidence
+  (`atto_source_actor_code_evidence_v1`).
+- Crashes, refused adoptions, failed host health checks and lost candidate
+  incarnations are failures. Silence until the deadline also rolls back.
+- `atto_actor_cohort_try_send_v1` rechecks eligibility for every message and
+  returns `NO_ELIGIBLE_ROUTE` (10) instead of rerouting. With a failure limit
+  of 0, the first bad member fences the whole candidate before the next tick.
+  Direct sends to an actor ID bypass this check, and messages already queued
+  are not recalled.
+- A schema-changing candidate goes straight to 100% and is promoted only after
+  every actor has migrated. If it fails it is fenced and HALTED, because it
+  cannot roll back; an operator decides.
+- Not covered: latency or backlog signals, controller state that survives a
+  process restart, and coordination across processes.
+
+A crashed canary used to make `set_traffic(0)` fail and return the healthy
+canaries to the bad image. A stopped member is now only reassigned.
 ## Compile-time upgrade check
 
 Staging refuses a bad upgrade late, when the image is already built. The
@@ -105,9 +216,7 @@ no `.atto` fixture.
 
 Synchronous scalar receivers only (the suspending Task profile is refused).
 Native actor fields are int-only today, so the retype refusal is implemented
-but has no fixture yet. One process; volatile receipts. Health is receipt- and
-predicate-based; message admission does not yet recheck candidate health
-(#662 §8, #664). The UHL-1 `ores_hot_load_v1.h` adapter is unchanged.
+but has no fixture yet. One process; volatile receipts. Health is receipt- and predicate-based. The UHL-1 `ores_hot_load_v1.h` adapter is unchanged.
 
 ## Gate
 
@@ -128,6 +237,9 @@ executed its compiled handler. The root receives exactly one PANIC after
 physical finalization, a stable sibling continues serving, and the host
 restarts the retired child on the candidate image. The source-actor test
 covers the runtime root supervisor; nested Director policy is a separate gate.
+`atto_actor_on_start_v1_test.c` covers `on_start`: a message sent before the
+actor is ready, upgrade, rollback, restart on either image, a panic during
+startup, and the refused new field.
 -O0 and -O2, ASan + UBSan. On macOS use Apple clang as `CC`: Homebrew
 LLVM 21's ASan runtime deadlocks in its own initialization on macOS 26.
 

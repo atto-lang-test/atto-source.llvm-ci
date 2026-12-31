@@ -609,6 +609,7 @@ void check_caught_throw_scalar_read(const Expression& expr, Locals& locals,
             return;
         }
         case Expression::Kind::Negate:
+        case Expression::Kind::Abs:
         case Expression::Kind::LogicalNot:
         case Expression::Kind::Cast:
             check_caught_throw_scalar_read(*expr.left, locals, functions);
@@ -654,7 +655,16 @@ void check_caught_throw_scalar_read(const Expression& expr, Locals& locals,
 
 } // namespace
 
+namespace {
+thread_local OwnershipCheckOrder* check_order_observer = nullptr;
+} // namespace
+
+void set_ownership_check_order_observer(OwnershipCheckOrder* observer) {
+    check_order_observer = observer;
+}
+
 void validate_i64_ownership(Program& program) {
+    if (check_order_observer) *check_order_observer = OwnershipCheckOrder{true, false, {}};
     if (program.pointer_int_plan) {
         // Pointer<int> cannot be smuggled through an i64 scalar, class or
         // actor plan: only a dedicated nominal pointer HIR is admitted.
@@ -731,7 +741,8 @@ void validate_i64_ownership(Program& program) {
                     expr.kind == K::NotEqual || expr.kind == K::Less ||
                     expr.kind == K::LessEqual || expr.kind == K::Greater ||
                     expr.kind == K::GreaterEqual || expr.kind == K::LogicalAnd ||
-                    expr.kind == K::LogicalOr || expr.kind == K::LogicalXor) {
+                    expr.kind == K::LogicalOr || expr.kind == K::LogicalXor ||
+                    expr.kind == K::BitXor) {
                 if (!expr.left || !expr.right)
                     throw std::runtime_error("ownership violation: missing binary operand");
                 pure(*expr.left);
@@ -767,6 +778,7 @@ void validate_i64_ownership(Program& program) {
     }
 
     for (const auto& function : program.functions) {
+        if (check_order_observer) check_order_observer->functions.push_back(function.name);
         Locals locals;
         for (const auto& param : function.parameters) {
             if (!param.class_name.empty()) {
@@ -939,7 +951,8 @@ void validate_i64_ownership(Program& program) {
                             expr.kind == K::NotEqual || expr.kind == K::Less ||
                             expr.kind == K::LessEqual || expr.kind == K::Greater ||
                             expr.kind == K::GreaterEqual || expr.kind == K::LogicalAnd ||
-                            expr.kind == K::LogicalOr || expr.kind == K::LogicalXor) &&
+                            expr.kind == K::LogicalOr || expr.kind == K::LogicalXor ||
+                            expr.kind == K::BitXor) &&
                             expr.left && expr.right) {
                         validate_scalar(*expr.left);
                         validate_scalar(*expr.right);
@@ -1058,11 +1071,29 @@ void validate_i64_ownership(Program& program) {
             for (const auto& action : body) if (action.kind == Statement::Kind::ScopedLocal)
                 state.erase(action.branch_local->name);
         };
+        // State at the head of each enclosing loop, innermost last.
+        std::vector<Locals> loop_entries;
+        auto loop_effects = [&](const std::vector<Statement>& body, const Locals& entry, Locals& state) {
+            loop_entries.push_back(entry);
+            scoped_effects(body, state);
+            loop_entries.pop_back();
+        };
         check_effect = [&](const Statement& stmt, Locals& state) {
             if (stmt.kind == Statement::Kind::Break ||
                     stmt.kind == Statement::Kind::Continue) {
-                if (!scalar_loop_depth)
-                    throw std::runtime_error("ownership violation: break/continue outside native scalar loop");
+                if (loop_entries.empty())
+                    throw std::runtime_error("ownership violation: break/continue outside a loop");
+                // Both edges rejoin code that was checked against the loop's
+                // entry state. Owners declared inside the loop are finished on
+                // the edge; everything older must be exactly as it was.
+                Locals leaving;
+                for (const auto& outer : loop_entries.back()) {
+                    const auto now = state.find(outer.first);
+                    if (now != state.end()) leaving.emplace(outer.first, now->second);
+                }
+                if (!same_affine_state(loop_entries.back(), leaving))
+                    throw std::runtime_error(
+                        "ownership violation: break/continue must preserve outer owners and loans");
                 return;
             }
             if (stmt.kind == Statement::Kind::Loop) {
@@ -1073,7 +1104,7 @@ void validate_i64_ownership(Program& program) {
                     ~Depth() { --n; }
                 } scoped_depth{scalar_loop_depth};
                 Locals body = state;
-                scoped_effects(stmt.then_statements, body);
+                loop_effects(stmt.then_statements, state, body);
                 if (!same_affine_state(state, body))
                     throw std::runtime_error(
                         "ownership violation: scalar loop backedge changes affine ownership/loans");
@@ -1145,7 +1176,7 @@ void validate_i64_ownership(Program& program) {
                 Locals body = entrance;
                 check_value(*stmt.condition, body, functions);
                 if (!same_affine_state(entrance, body)) throw std::runtime_error("index condition must preserve ownership");
-                scoped_effects(stmt.then_statements, body);
+                loop_effects(stmt.then_statements, entrance, body);
                 check_value(*stmt.loop_step, body, functions);
                 if (!same_affine_state(entrance, body))
                     throw std::runtime_error("ownership violation: index back-edge must preserve outer owners and loans");
@@ -1162,7 +1193,7 @@ void validate_i64_ownership(Program& program) {
                 const auto& iterator = *stmt.branch_local;
                 if (!body.emplace(iterator.name, scoped_entry(iterator)).second)
                     throw std::runtime_error("native for-of element shadows live owner");
-                scoped_effects(stmt.then_statements, body);
+                loop_effects(stmt.then_statements, entrance, body);
                 body.erase(iterator.name);
                 if (!same_affine_state(entrance, body))
                     throw std::runtime_error("ownership violation: for-of back-edge must preserve outer owners and loans");
@@ -1669,6 +1700,7 @@ void validate_i64_ownership(Program& program) {
         ownership::verify(cfg);
 
     }
+    if (check_order_observer) check_order_observer->functions_done = true;
 
     // Publication is compilation-unit atomic. First validate every ownership
     // admission without mutating any pipeline authority. Only after all chains

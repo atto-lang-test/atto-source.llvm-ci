@@ -38,9 +38,9 @@ pub fnc main(): int { return 0; }
 end
 pub fnc main(): int { return 0; }
 """, ACTOR_DIAG),
-    "actor-implicit-self-receive": ("""define actor Worker as
+    "actor-non-int-mail-receive": ("""define actor Worker as
   let state: int = 0;
-  receive(ActorMail<int> mail): void { return; }
+  receive(ActorMail<String> mail): void { return; }
 end
 pub fnc main(): int { return 0; }
 """, ACTOR_DIAG),

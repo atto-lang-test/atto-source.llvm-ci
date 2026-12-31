@@ -2,6 +2,17 @@
 
 # atto-source.llvm
 
+## Guest execution requirements
+
+[Atto execution policy](https://github.com/atto-lang/atto-spec/pull/951) requires **full guest AOT** even during development and debugging. OresVM dispatches compiled entries. No Atto interpreter, first-use compilation or fallback is permitted. Reject unsupported paths before emitting executable code.
+
+JIT may only optimize existing compiled paths or instrument authorized side effects such as logs and traces. Sealed images forbid both forms of JIT. Test the same artifact with JIT disabled first. Compare results, errors, application effects and cleanup after enabling and removing optional probes. Qualify guest and process zero-GC separately.
+
+**Dependency linkage and call dispatch are independent.** Static linkage includes a dependency in the image. Dynamic linkage binds an authenticated, ABI-compatible precompiled module before its initializers run. Either can use a fixed call target or select among admitted compiled targets at runtime. For example, a shared library can export one fixed function, and a static executable can use a vtable. Mixed linkage chooses per dependency. Sealed builds require static guest linkage but still permit closed dynamic dispatch. Neither choice authorizes runtime compilation or live rebinding. Only actors may upgrade under the separate generation protocol. See [package linkage](https://github.com/atto-lang/atto-spec/blob/main/language/package-linkage-profiles-v1.md).
+
+Link a runnable native image with every reachable actor, resume and drop entry. Exercise cold paths with LLVM tools unavailable. A relocatable object alone is insufficient.
+
+
 LLVM-based AttoLang compiler and native runtime for high-performance and real-time systems.
 
 ## Native backend design role
@@ -21,6 +32,12 @@ Forge is the opinionated adaptive production backend; Cranelift is the rapid-com
 - Require exact-head positive and negative guest receipts, named toolchains and targets, nonzero executed steps, and separately identified host/model tests. A bounded model check is not an unbounded implementation proof.
 
 **Roadmap, not current feature support:** these priorities describe the intended architecture, not implemented APIs, measured performance rankings, or certified parity. The existing implementation and evidence sections below remain authoritative about present scope.
+
+## iPhone and Android
+
+**Planned, not working yet.** This is the compiler chosen for both iPhone and Android. Atto code and actors will compile ahead of time to a native library, and a thin Swift or Kotlin app will draw the screens and call into it. Today the Android target accepts only simple integer functions, and there is no iOS target.
+
+The first step is one small actor program on an iPhone simulator and an Android emulator. See the [full plan](https://github.com/atto-lang/atto-platform.mobile/blob/main/docs/IPHONE_ANDROID_PLAN.md).
 
 ## Naming and specification migration
 
