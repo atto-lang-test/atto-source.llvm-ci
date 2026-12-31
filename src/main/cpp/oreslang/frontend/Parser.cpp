@@ -8076,12 +8076,14 @@ private:
         // They may change owned scalar state only when both predecessors
         // agree at the join; checked below by the ownership verifier.
         std::function<std::vector<Statement>(bool, bool)> branch_arm;
+        std::function<std::vector<Statement>(bool, bool, bool)> block_arm;
         std::function<Statement()> dispatch_statement;
         std::function<Statement()> using_telemetry_span;
         std::function<Statement()> telemetry_log_info;
         std::unordered_set<std::string> active_trace_aliases;
         std::function<Statement()> foreach_statement;
         std::function<Statement()> scalar_loop_statement;
+        std::function<std::vector<Statement>()> loop_body;
         std::size_t scalar_loop_depth = 0;
         auto scoped_local = [&](bool ordered_root) {
             Statement statement; statement.kind = Statement::Kind::ScopedLocal;
@@ -8205,8 +8207,8 @@ private:
                 if (identifier() != loop.branch_local->name) fail("native index loop must update its own counter");
                 if (loop.scalar_update_arrow) require_binding_arrow();
                 else require("=");
-                loop.loop_step = expression(); require(")"); require("{");
-                loop.then_statements = branch_arm(false, false); require("}"); return loop;
+                loop.loop_step = expression(); require(")");
+                loop.then_statements = loop_body(); return loop;
             }
             if (open.text != "(" || (mode.text != "const" && mode.text != "val") ||
                     name.kind != Kind::Identifier || of.text != "of")
@@ -8219,30 +8221,64 @@ private:
             loop.branch_local = std::make_unique<LocalBinding>();
             loop.branch_local->offset = token_.offset;
             loop.branch_local->name = identifier();
-            require("of"); loop.expression = expression(); require(")"); require("{");
+            require("of"); loop.expression = expression(); require(")");
             const auto receivers = class_receivers_;
             class_receivers_.insert(loop.branch_local->name);
-            loop.then_statements = branch_arm(false, false);
+            loop.then_statements = loop_body();
             class_receivers_ = receivers;
-            require("}"); return loop;
+            return loop;
+        };
+        // atto-spec 27: `{ ... }`, `do { ... }`, or `do ... done` / `do ... end`.
+        loop_body = [&]() -> std::vector<Statement> {
+            if (accept("do") && token_.text != "{") {
+                auto body = block_arm(false, false, true);
+                if (!accept("done")) require("end");
+                return body;
+            }
+            require("{");
+            auto body = branch_arm(false, false);
+            require("}");
+            return body;
         };
         scalar_loop_statement = [&]() -> Statement {
             Statement stmt;
             stmt.kind = Statement::Kind::Loop;
             stmt.offset = token_.offset;
-            // Only the braced scalar island is admitted; `loop do ... done` and
-            // other loop forms keep main's fail-closed continuation diagnostic.
-            if (peek_next().text != "{")
-                fail("native realtime source loop requires verified LLVM continuation lowering");
-            require("loop"); require("{");
+            const bool pretest = accept("while");
+            std::unique_ptr<Expression> condition;
+            if (pretest) {
+                if (token_.text == "(" && peek_next().text == ")")
+                    fail("while requires a condition");
+                condition = expression();
+                if (token_.text == ";" && (peek_next().text == "do" || peek_next().text == "{")) advance();
+            }
+            else require("loop");
             if (++scalar_loop_depth > 16)
                 fail("native scalar loop nesting exceeds 16");
             struct LoopDepth {
                 std::size_t& depth;
                 ~LoopDepth() { --depth; }
             } scoped_depth{scalar_loop_depth};
-            stmt.then_statements = branch_arm(false, false);
-            require("}");
+            stmt.then_statements = loop_body();
+            if (pretest) {
+                // `while c body` is `loop { if c { body } else { break; } }`: the
+                // condition runs before every iteration, including after `continue`.
+                Statement test;
+                test.kind = Statement::Kind::Conditional;
+                test.offset = stmt.offset;
+                test.condition = std::move(condition);
+                test.then_statements = std::move(stmt.then_statements);
+                Statement leave;
+                leave.kind = Statement::Kind::Break;
+                leave.offset = stmt.offset;
+                test.else_statements.push_back(std::move(leave));
+                stmt.then_statements.clear();
+                stmt.then_statements.push_back(std::move(test));
+            } else if (!accept(";") && token_.text == "while") {
+                // The spec reads this `while` as the loop's post-test suffix, so it
+                // must not be taken for a separate statement.
+                fail("native post-test loop is unsupported; write ';' after the loop to start a separate while");
+            }
             if (!native_scalar_loop_body(stmt.then_statements))
                 fail("native scalar loop requires pure scalar writes and structured loop control; owner, call, suspension and cleanup are unsupported");
             const auto check_scalar_writes = [&](const auto& self,
@@ -8331,6 +8367,9 @@ private:
         };
 
         branch_arm = [&](bool finally_scope, bool then_scope) {
+            return block_arm(finally_scope, then_scope, false);
+        };
+        block_arm = [&](bool finally_scope, bool then_scope, bool do_scope) {
             if (++statement_depth > 16) fail("native structured statement depth exceeds 16");
             struct Depth { std::size_t& n; ~Depth() { --n; } } depth{statement_depth};
             struct KeywordIfScope {
@@ -8341,8 +8380,13 @@ private:
             } keyword_if{active_keyword_if, then_scope};
             struct Receivers { std::unordered_set<std::string>& target; std::unordered_set<std::string> saved;
                 ~Receivers() { target = std::move(saved); } } receivers{class_receivers_, class_receivers_};
+            const auto at_close = [&]() {
+                return token_.text == "}"
+                    || (then_scope && (token_.text == "fi" || token_.text == "else" || token_.text == "elif"))
+                    || (do_scope && (token_.text == "done" || token_.text == "end"));
+            };
             std::vector<Statement> actions;
-            while (token_.text != "}" && !(legacy_source_ && token_.text == "fi") && (!then_scope || (token_.text != "fi" && token_.text != "else" && token_.text != "elif"))) {
+            while (!at_close() && !(legacy_source_ && token_.text == "fi")) {
                 if (token_.kind == Kind::End || actions.size() == 16)
                     fail("native conditional arm limit exceeded (16)");
                 if (token_.text == "using" && peek_next().kind == Kind::Identifier && !finally_scope) {
@@ -8354,7 +8398,7 @@ private:
                 if (token_.text == "for" && !finally_scope) {
                     actions.push_back(foreach_statement()); continue;
                 }
-                if (token_.text == "loop" && !finally_scope) {
+                if ((token_.text == "loop" || token_.text == "while") && !finally_scope) {
                     actions.push_back(scalar_loop_statement());
                     continue;
                 }
@@ -8465,11 +8509,10 @@ private:
                     if (!value.return_class.empty()) fail("structured class return requires ownership-aware exit lowering");
                     statement.kind = Statement::Kind::Return;
                     if (!value.returns_void) statement.expression = return_expression();
-                    if (!accept(";") && token_.text != "}"
-                            && (!then_scope || (token_.text != "fi" && token_.text != "else" && token_.text != "elif")))
+                    if (!accept(";") && !at_close())
                         fail("native return requires ';' or a closing block delimiter");
                     actions.push_back(std::move(statement));
-                    if (token_.text != "}" && (!then_scope || (token_.text != "fi" && token_.text != "else" && token_.text != "elif")))
+                    if (!at_close())
                         fail("native statement follows terminal return");
                     continue;
                 }
@@ -9146,14 +9189,11 @@ private:
                     fail("native for-of cannot enter protected/return-guard scope");
                 value.statements.push_back(foreach_statement()); continue;
             }
-            if (token_.text == "loop") {
+            if (token_.text == "loop" || token_.text == "while") {
                 if (terminal_try_finally || return_guards_started)
                     fail("native scalar loops cannot enter protected or return-guard scope");
                 value.statements.push_back(scalar_loop_statement());
                 continue;
-            }
-            if (token_.text == "while" || token_.text == "for") {
-                fail("native realtime source loop requires verified LLVM continuation lowering");
             }
             if (token_.text == "try") {
                 if (terminal_try_finally || return_guards_started)
@@ -16801,6 +16841,14 @@ private:
             fail("native rt fail requires verified exceptional unwind and cleanup lowering");
         }
     }
+    // `do` also opens loop and if bodies; only these forms can suspend.
+    bool do_starts_suspension() const {
+        const auto next = peek_next().text;
+        return next == "select" || next == "nb-select" || next == "nb" ||
+            next == "readch" || next == "writech" || next == "await" || next == "async" ||
+            next == "task";
+    }
+
     [[noreturn]] void fail(const std::string& reason) const {
         if (token_.text == "gpu" || token_.text == "cpu" || token_.text == "quantum") {
             const char* domain = token_.text == "cpu"
@@ -16834,7 +16882,7 @@ private:
         if (token_.text == "select" || token_.text == "nb-select" ||
             token_.text == "readch" || token_.text == "writech" ||
             token_.text == "nb" ||
-            token_.text == "do" || token_.text == "await" ||
+            (token_.text == "do" && do_starts_suspension()) || token_.text == "await" ||
             token_.text == "yield" || token_.text == "cooperate") {
             throw std::runtime_error(
                 "native async/channel/select boundary unsupported: "

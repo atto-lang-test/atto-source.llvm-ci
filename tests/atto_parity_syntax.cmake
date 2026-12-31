@@ -173,6 +173,7 @@ endforeach()
 run_case(do_ifnot_loop_break "${fixtures}/do_ifnot_loop_break.atto" 3)
 run_case(do_unless_loop_break "${fixtures}/do_unless_loop_break.atto" 4)
 run_case(do_ifnot_nested_loops "${fixtures}/do_ifnot_nested_loops.atto" 2)
+run_case(loop_bodies "${fixtures}/loop_bodies.atto" 42)
 # Real compiler + LLVM IR + clang + process exit status, not parser-only fixtures.
 run_case(comma_body_fnc_routine "${fixtures}/comma_body_fncs.atto" 42)
 run_case(comma_body_mtd "${fixtures}/comma_body_methods.atto" 42)
@@ -250,6 +251,44 @@ reject_case(scalar_loop_rejects_owned_resources
 reject_case(scalar_loop_rejects_early_return
   "pub fnc main(): int { loop { do ifnot false then return 4; fi } return 0; }\n"
   "native scalar loop requires pure scalar writes and structured loop control")
+# Loop bodies (atto-spec 27): one closing word, no empty condition, no post-test
+# suffix read as a second loop, and the same purity rule for every spelling.
+reject_case(loop_body_missing_close
+  "pub fnc main(): int { let int i = 0; while i < 3 do i = i + 1; return i; }\n"
+  "expected 'end'")
+reject_case(loop_body_two_closes
+  "pub fnc main(): int { loop do { break; } end return 0; }\n"
+  "expected")
+reject_case(while_empty_condition
+  "pub fnc main(): int { while () { } return 0; }\n"
+  "while requires a condition")
+reject_case(while_integer_condition
+  "pub fnc main(): int { let int i = 0; while 1 do i = i + 1; done return i; }\n"
+  "native if condition")
+reject_case(while_call_condition
+  "fnc more(int n): bool { return n < 3; }\npub fnc main(): int { let int i = 0; while more(i) do i = i + 1; done return i; }\n"
+  "native scalar loop requires pure scalar writes and structured loop control")
+reject_case(while_rejects_host_effects
+  "pub fnc main(): int { let int i = 0; while i < 3 do stdio.stdout.write(i); i = i + 1; done return i; }\n"
+  "native scalar loop requires pure scalar writes and structured loop control")
+reject_case(while_writes_parameter
+  "fnc f(int n): int { while n > 0 do n = n - 1; done return n; }\npub fnc main(): int { return f(3); }\n"
+  "native scalar loop writes require a mutable lexical int")
+reject_case(loop_post_test_suffix
+  "pub fnc main(): int { let int i = 0; loop { i = i + 1; break; } while (i < 3); return i; }\n"
+  "native post-test loop is unsupported")
+reject_case(for_do_break_needs_loop
+  "pub fnc main(): int { for (let int i = 0; i < 3; set i <- i + 1) do break; done return 0; }\n"
+  "native break/continue in conditional arms requires verified loop continuation lowering")
+reject_target_case(while_denied_hard_rt
+  "pub fnc main(): int { let int i = 0; while i < 3 do i = i + 1; done return i; }\n"
+  "requires WCET/termination" "--profile=native-hard-rt")
+reject_target_case(while_denied_wasm32
+  "pub fnc main(): int { let int i = 0; while i < 3 do i = i + 1; done return i; }\n"
+  "requires WCET/termination" "--target=wasm32")
+reject_target_case(while_denied_cortex_m
+  "pub fnc main(): int { let int i = 0; while i < 3 do i = i + 1; done return i; }\n"
+  "requires WCET/termination" "--target=thumbv7m-none-eabi")
 reject_case(scalar_loop_rejects_unscoped_continue
   "pub fnc main(): int { do ifnot false then continue; fi return 0; }\n"
   "native break/continue in conditional arms requires verified loop continuation lowering")
