@@ -30,13 +30,13 @@ runtime_c=("$rt/AttoDeployControlV1.c" "$rt/AttoDeployStoreV1.c" "$rt/AttoActorD
            "$rt/NativeAwaitTraceBridge.c" "$rt/NativeLogicalTrace.c" "$rt/NativeActorLogicalFramesV1.c")
 sum() { shasum -a 256 "$1" | cut -d' ' -f1; }
 
-# Promoted versions across real process deaths. Runs inside gate().
-restarts() (
-  dir="$dir/restarts"; store="$dir/store"; mkdir -m 700 "$dir" "$store"
+# Helpers for a test that owns one process with a store. Runs inside gate().
+one_process() {
+  name="$1"; dir="$dir/$name"; store="$dir/store"; mkdir -m 700 "$dir" "$store"
   export ATTO_DEPLOY_SOCKET="$dir/ctl.sock"
   c=(--cohort counter); host=0
   trap 'chmod 700 "$store"; [ "$host" = 0 ] || kill -9 "$host" 2>/dev/null || true' EXIT
-  fail() { echo "ATTO_DEPLOY_RESTART_FAIL opt=$opt line ${BASH_LINENO[*]} $*" >&2; cat "$dir/cli" "$dir/err" >&2; ls -l "$store" >&2; exit 1; }
+  fail() { echo "ATTO_DEPLOY_FAIL $name opt=$opt line ${BASH_LINENO[*]} $*" >&2; cat "$dir/cli" "$dir/err" >&2; ls -l "$store" >&2; exit 1; }
   start() { # BASE : a new process
     rm -f "$dir/in" "$dir/out"; mkfifo "$dir/in" "$dir/out"
     "$dir/../host" serve "$ATTO_DEPLOY_SOCKET" "$store" "$1" <"$dir/in" >"$dir/out" 2>"$dir/err" & host=$!
@@ -56,7 +56,52 @@ restarts() (
   runs() { want 0 inspect; said "stable\t$1"; said "after_restart\t$2"; }
   ramp() { want 0 stage "${c[@]}" --image "$1" --sha256 "$2"; want 0 traffic "${c[@]}" --percent 100; }
   stored() { [ "$(ls -A "$store" | sort)" = "$(printf '%s\n' "$@" | sort)" ] || fail "want in store: $*"; }
+  finish() { echo quit >&3; wait "$host" || fail "host exit"; host=0
+             grep -qE 'ERROR: AddressSanitizer|runtime error' "$dir/err" && fail sanitizer; echo "$1 opt=$opt"; }
   s2="$(sum "$v2")"; s3="$(sum "$v3")"; s4="$(sum "$v4")"
+}
+
+# The process ramps, promotes and rolls back by itself. Runs inside gate().
+canary() (
+  one_process canary
+  stage() { want 0 stage "${c[@]}" --image "$1" --sha256 "$2"; }
+  ramp=(canary "${c[@]}" --steps 10,50,100 --samples 50 --step-timeout 60)
+  stuck=(canary "${c[@]}" --steps 10,100 --samples 1000000000 --step-timeout)
+  start build-a
+  want 1 "${ramp[@]}"; said 'result\tNO_CANDIDATE'
+
+  # A good version is promoted, and that survives a restart too.
+  stage "$v2" "$s2"; want 0 "${ramp[@]}"; said 'canary\tpromoted'; said 'canary_step\t3/3'; said 'canary_failures\t0'
+  said "stable\t$s2"; said 'candidate\tnone'; said "after_restart\t$s2"; probe 0 48 0
+  die; start build-a; runs "$s2" "$s2"; probe 0 48 0
+
+  # A version that gives wrong answers never gets past the first step.
+  stage "$v3" "$s3"; want 1 "${ramp[@]}"; said 'status\tCANARY_ROLLED_BACK'; said 'canary_step\t1/3'
+  said 'on_candidate\t0'; said 'candidate\tnone'; runs "$s2" "$s2"; probe 0 48 0
+
+  # Too few messages in time is a failure as well.
+  stage "$v2" "$s2"; want 1 "${stuck[@]}" 1; said 'status\tCANARY_ROLLED_BACK'; said 'canary_failures\t0'
+
+  # A running canary refuses other changes and yields to rollback. Its start survives lost replies.
+  stage "$v2" "$s2"; echo 'drop 2' >&3; read -r -t 120 line <&4
+  want 0 "${stuck[@]}" 600 --wait 0; said 'replayed\t1'; said 'candidate_bps\t1000'
+  want 1 traffic "${c[@]}" --percent 50; said 'result\tBUSY'; want 1 promote "${c[@]}"; said 'result\tBUSY'
+  want 0 rollback "${c[@]}"; said 'kind\tcanary-cancel'
+  want 0 inspect; said 'canary\trolled-back'; said 'candidate\tnone'; probe 0 48 0
+
+  # Nobody needs to watch: one look after a silence, because each request also moves the canary on.
+  stage "$v3" "$s3"; want 0 "${ramp[@]}" --wait 0
+  sleep 4; want 0 inspect; said 'canary\trolled-back'
+
+  # A new state layout cannot be tried on some of the actors, only on all.
+  stage "$v4" "$s4"; want 1 "${ramp[@]}"; said 'result\tROLLBACK_UNAVAILABLE'
+  want 0 canary "${c[@]}" --steps 100 --samples 200 --step-timeout 60; said "stable\t$s4"; said "after_restart\t$s4"
+  finish ATTO_DEPLOY_CANARY_PASS
+)
+
+# Promoted versions across real process deaths. Runs inside gate().
+restarts() (
+  one_process restarts
 
   # Only a promoted version comes back, from the store's own copy.
   start build-a; runs host host
@@ -99,9 +144,7 @@ restarts() (
   # An ordinary release replaces the deploy, for good.
   start build-b; runs host host; probe 48 0 0; stored
   die; start build-a; runs host host
-  echo quit >&3; wait "$host" || fail "host exit"; host=0
-  grep -qE 'ERROR: AddressSanitizer|runtime error' "$dir/err" && fail sanitizer
-  echo "ATTO_DEPLOY_RESTART_PASS opt=$opt"
+  finish ATTO_DEPLOY_RESTART_PASS
 )
 
 # One command, three processes. Runs inside gate().
@@ -179,11 +222,12 @@ gate() (
   [ -n "$cli" ] || { wait "$self"; exit; }
   restarts & restarts=$!
   fleet & fleet=$!
+  canary & canary=$!
 
   mkfifo "$dir/in" "$dir/out"
   export ATTO_DEPLOY_SOCKET="$dir/run/ctl.sock"
   "$dir/host" serve "$ATTO_DEPLOY_SOCKET" <"$dir/in" >"$dir/out" 2>"$dir/err" & host=$!
-  trap 'kill "$host" "$self" "$restarts" "$fleet" 2>/dev/null || true' EXIT
+  trap 'kill "$host" "$self" "$restarts" "$fleet" "$canary" 2>/dev/null || true' EXIT
   exec 3>"$dir/in" 4<"$dir/out"
   hear() { read -r -t 120 line <&4 || { echo "host stopped" >&2; tail -20 "$dir/err" >&2; exit 1; }; }
   fail() { echo "ATTO_DEPLOY_CLI_FAIL opt=$opt $*" >&2; cat "$dir/cli" "$dir/cli-err" "$dir/err" >&2; exit 1; }
@@ -238,6 +282,7 @@ gate() (
   wait "$self" || fail "raw protocol test"
   wait "$restarts" || fail "restart test"
   wait "$fleet" || fail "several-process test"
+  wait "$canary" || fail "canary test"
   trap - EXIT
   grep -qE 'ERROR: AddressSanitizer|runtime error' "$dir/err" && fail sanitizer
   [ ! -e "$ATTO_DEPLOY_SOCKET" ] || fail "socket left behind"
