@@ -95,12 +95,6 @@ pub fnc main(): int {
   return n;
 }
 """, "ownership violation: conditional CFG predecessor ownership mismatch"),
-    "branch-local-construction": (PAIR + """
-pub fnc main(): int {
-  if (1 eq 1) { let mut Pair p = new Pair(); } else { } fi
-  return 42;
-}
-""", "native branch-local class owner requires destructor/drop lowering"),
     "branch-local-defer": ("""
 fnc update(): void { return; }
 pub fnc main(): int {
@@ -254,18 +248,23 @@ pub fnc main(): int {
 }
 """, "native scalar local requires int, bool or checked scalar alias")
 
-NEGATIVE["guard-class-return-denied"] = ("""
+POSITIVE["guard-class-return"] = """
 define class Crate as
   pub let int value = 42;
 end
 fnc create(int n): Crate {
   guard n > 0 { return new Crate(); }
-  return new Crate();
+  let mut Crate other = new Crate();
+  other.value = 7;
+  return other;
 }
 pub fnc main(): int {
-  return 42;
+  let Crate empty = create(0);
+  let Crate full = create(1);
+  if (1 eq 1) { let mut Crate local = create(1); local.value = 9; } else { } fi
+  return full.value * 6 + empty.value - 42;
 }
-""", "structured class return requires ownership-aware exit lowering")
+"""
 
 
 # Execute the same Git-blob-identical canonical .atto files registered in all

@@ -67,7 +67,7 @@ void validate_native_scalar_types(const Program& program) {
     std::unordered_map<std::string, const Function*> functions;
     for (const auto& cls : program.classes) classes.emplace(cls.name, &cls);
     const NativeClassLayouts layouts(program);
-    auto owns_arrays = [&](const std::string& name) { return classes.count(name) && layouts.at(name).owns_arrays; };
+    auto in_place = [&](const std::string& name) { return classes.count(name) && layouts.at(name).in_place; };
     auto immutable_record = [&](const std::string& name) -> const ClassDecl& {
         if (!classes.count(name)) fail(0, "unknown record class '" + name + "'");
         for (const auto& leaf : layouts.at(name).leaves)
@@ -279,7 +279,7 @@ void validate_native_scalar_types(const Program& program) {
                 return e.name == "get" ? element : scalar(false);
             }
             case E::RecordConstruct: {
-                const bool owning = owns_arrays(e.name);
+                const bool owning = in_place(e.name);
                 const auto& cls = owning ? *classes.at(e.name) : immutable_record(e.name);
                 if (owning) for (const auto& field : cls.fields)
                     if (field.int_array && !field.constructor_argument)
@@ -339,11 +339,11 @@ void validate_native_scalar_types(const Program& program) {
     }
     std::function<void(const Function&, Locals)> function;
     function = [&](const Function& fn, Locals locals) {
-        if (!fn.return_class.empty() && !owns_arrays(fn.return_class)) (void)immutable_record(fn.return_class);
+        if (!fn.return_class.empty() && !in_place(fn.return_class)) (void)immutable_record(fn.return_class);
         for (const auto& parameter : fn.parameters) locals.emplace(parameter.name, parameter_type(parameter));
         for (const auto& binding : fn.locals) {
             if (binding.record_view) {
-                if (owns_arrays(binding.class_name)) {
+                if (in_place(binding.class_name)) {
                     std::function<bool(const Expression&)> owning_call_tree = [&](const Expression& e) {
                         return e.kind == Expression::Kind::Call ||
                             (e.kind == Expression::Kind::Conditional && owning_call_tree(*e.when_true) && owning_call_tree(*e.when_false));
@@ -403,16 +403,9 @@ void validate_native_scalar_types(const Program& program) {
                 } else if (item.kind == Statement::Kind::ScopedLocal) {
                     const auto& binding = *item.branch_local;
                     if (binding.explicit_factory_take) {
-                        const bool root = std::any_of(fn.statements.begin(), fn.statements.end(),
-                            [&](const Statement& statement) { return &statement == &item; });
-                        if (!root || fn.name != "main" || !fn.parameters.empty() ||
-                                fn.returns_void || fn.return_type != ScalarType::I64 ||
-                                !fn.return_class.empty() || !binding.owner_mutable ||
-                                binding.assignable || !binding.record_view ||
-                                !owns_arrays(binding.class_name) ||
-                                !layouts.at(binding.class_name).subobjects.empty() ||
+                        if (binding.assignable || !binding.record_view || !in_place(binding.class_name) ||
                                 !binding.initializer || binding.initializer->kind != Expression::Kind::Call)
-                            fail(binding.offset, "E_ORDERED_OWNER_PROFILE: requires exact flat root factory result");
+                            fail(binding.offset, "E_ORDERED_OWNER_PROFILE: requires a direct class result");
                     } else if (!binding.class_name.empty()) (void)immutable_record(binding.class_name);
                     if (!binding.array_record_class.empty()) (void)immutable_record(binding.array_record_class);
                     if (binding.initializer) require(expression(*binding.initializer, scope), local_type(binding), binding.offset, "branch local initializer");

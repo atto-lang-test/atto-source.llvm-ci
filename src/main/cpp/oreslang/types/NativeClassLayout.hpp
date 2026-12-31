@@ -32,6 +32,9 @@ struct NativeClassLayout {
     std::unordered_map<std::string, std::string> subobjects;
     std::unordered_map<std::string, std::size_t> offsets;
     bool owns_arrays = false;
+    // A result of this class is written into storage the caller provides. A
+    // class with a reassignable field has identity, so it is never snapshotted.
+    bool in_place = false;
     unsigned depth = 1;
 };
 class NativeClassLayouts {
@@ -49,6 +52,7 @@ class NativeClassLayouts {
             if (field.class_name.empty()) {
                 layout.leaves.push_back({field.name, &field, {{name, &field}}});
                 layout.owns_arrays |= field.int_array;
+                layout.in_place |= field.int_array || !field.final_field;
             } else {
                 if (!field.final_field || !field.constructor_argument)
                     throw std::runtime_error("nested owned class field requires a fixed declaration-only slot");
@@ -70,6 +74,7 @@ class NativeClassLayouts {
                     layout.leaves.push_back(std::move(expanded));
                 }
                 layout.owns_arrays |= child.owns_arrays;
+                layout.in_place |= child.in_place;
             }
             if (layout.leaves.size() > 16) throw std::runtime_error("native expanded class field limit exceeds 16");
         }

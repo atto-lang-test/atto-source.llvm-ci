@@ -899,17 +899,15 @@ void validate_i64_ownership(Program& program) {
                 types::validate_future_pipeline_chain(future->plans);
             } else if (binding.record_view) {
                 check_value(*binding.initializer, locals, functions);
-                const bool owning = !class_arrays.at(binding.class_name).empty();
+                const bool owning = layouts.at(binding.class_name).in_place;
                 if (binding.explicit_factory_take) {
                     const auto& init = *binding.initializer;
                     if (!owning || init.kind != Expression::Kind::Call)
-                        reject(init, "explicit factory take requires an owned array-containing class result");
+                        reject(init, "explicit factory take requires an owned class result");
                     const auto called = functions.find(native_function_slot(init.name, init.arguments.size()));
                     if (called == functions.end() || called->second->return_class != binding.class_name)
                         reject(init, "explicit factory take requires matching nominal class result");
                 }
-                if (owning && !binding.owner_mutable)
-                    throw std::runtime_error("owning class result requires val or let mut owner");
                 entry.record_view = !owning;
                 entry.mode = owning ? Mode::Value : Mode::Borrow;
                 entry.mutable_owner = owning && binding.owner_mutable;
@@ -1000,15 +998,10 @@ void validate_i64_ownership(Program& program) {
                 entry.class_array_fields = class_arrays.at(binding.class_name);
                 entry.final_fields = class_finals.at(binding.class_name);
                 entry.public_fields = layouts.accessible(binding.class_name, function.method_owner);
-                if (!entry.class_array_fields.empty() && !binding.owner_mutable)
-                    throw std::runtime_error("ownership violation: class with Array<int> fields requires let mut owner");
             } else if (binding.move_class) {
                 // Transfer the whole class's unique array-owned places, not
                 // individual fields. A source with moved fields or live
                 // borrows is rejected below before any IR is generated.
-                if (!class_arrays.at(binding.class_name).empty() &&
-                        !binding.owner_mutable)
-                    throw std::runtime_error("ownership violation: moved Array<int> class requires let mut owner");
                 const auto found = locals.find(binding.move_source);
                 if (found == locals.end() || found->second.class_name != binding.class_name)
                     throw std::runtime_error("ownership violation: class move type mismatch at byte " +
@@ -1039,6 +1032,62 @@ void validate_i64_ownership(Program& program) {
             function.statements.end(), [](const Statement& stmt) {
                 return stmt.kind == Statement::Kind::Conditional;
             });
+        const bool owning_return = class_arrays.count(function.return_class) &&
+            layouts.at(function.return_class).in_place;
+        // Leaf records snapshot into root storage. Owning aggregates instead
+        // move their array owners into a caller-provided region before cleanup.
+        std::function<void(const Expression&, Locals&)> check_return;
+        check_return = [&](const Expression& expr, Locals& state) {
+            if (!function.return_class.empty() && expr.kind == Expression::Kind::Variable) {
+                auto& owner = local(expr, state);
+                if (owner.class_name != function.return_class || owner.moved || owner.exclusive_loan ||
+                        (owner.mode != Mode::Value && (!owner.record_view || owning_return)) || owner.shared_loans ||
+                        !owner.moved_fields.empty() || (!owning_return && (!owner.class_array_fields.empty() ||
+                        owner.final_fields.size() != owner.class_fields.size())))
+                    reject(expr, "record return requires a live transferable owner or immutable leaf without active loans");
+                if (owner.mode == Mode::Value) owner.moved = true;
+                return;
+            }
+            if (!function.return_class.empty() && expr.kind == Expression::Kind::RecordConstruct) {
+                const auto cls = std::find_if(program.classes.begin(), program.classes.end(),
+                    [&](const ClassDecl& c) { return c.name == expr.name; });
+                if (cls == program.classes.end() || cls->name != function.return_class ||
+                        expr.arguments.size() != cls->constructor_parameters.size())
+                    reject(expr, "record return type/arity mismatch");
+                for (std::size_t i = 0; i < expr.arguments.size(); ++i) {
+                    const auto* field = constructor_field(*cls, i);
+                    const auto& arg = *expr.arguments[i];
+                    if (field && !field->class_name.empty()) {
+                        const Expression& source = arg.kind == Expression::Kind::Take && arg.left ? *arg.left : arg;
+                        if (source.kind != Expression::Kind::Variable) reject(arg, "nested return constructor requires named class owner");
+                        auto& owner = local(source, state);
+                        if (owner.class_name != field->class_name || owner.mode != Mode::Value || owner.moved ||
+                                owner.exclusive_loan || owner.shared_loans || !owner.moved_fields.empty())
+                            reject(arg, "nested return constructor requires live unique complete owner");
+                        owner.moved = true; continue;
+                    }
+                    if (!field || !field->int_array) { check_value(arg, state, functions); continue; }
+                    const auto& source = arg.kind == Expression::Kind::Take && arg.left ? *arg.left : arg;
+                    if (source.kind != Expression::Kind::Variable)
+                        reject(arg, "owning return constructor requires a named lexical array");
+                    auto& owner = local(source, state);
+                    if (!owner.int_array || owner.mode != Mode::Value || owner.moved || owner.shared_loans || owner.exclusive_loan)
+                        reject(arg, "owning return constructor requires a live unique array");
+                    owner.moved = true;
+                }
+                return;
+            }
+            if (!function.return_class.empty() && expr.kind == Expression::Kind::Conditional) {
+                if (expr.condition) check_value(*expr.condition, state, functions);
+                else { check_value(*expr.condition_lhs, state, functions); check_value(*expr.condition_rhs, state, functions); }
+                Locals yes = state, no = state;
+                check_return(*expr.when_true, yes); check_return(*expr.when_false, no);
+                if (!same_affine_state(yes, no)) reject(expr, "record return ternary ownership mismatch");
+                state = std::move(yes);
+                return;
+            }
+            check_value(expr, state, functions);
+        };
         std::vector<Locals> structured_exits;
         std::unordered_set<std::string> root_names;
         for (const auto& item : locals) root_names.insert(item.first);
@@ -1156,12 +1205,17 @@ void validate_i64_ownership(Program& program) {
                 state = std::move(yes); return;
             }
             if (stmt.kind == Statement::Kind::Return) {
-                const Locals before = state;
-                if (stmt.expression) check_value(*stmt.expression, state, functions);
-                if (!same_affine_state(before, state))
-                    throw std::runtime_error("structured return ownership transfer requires terminal-edge analysis");
+                // Nothing after the return sees the moved owner, so only the
+                // exit's own copy of the state records the move.
+                Locals taken = state;
+                if (stmt.expression && !function.return_class.empty()) check_return(*stmt.expression, taken);
+                else {
+                    if (stmt.expression) check_value(*stmt.expression, taken, functions);
+                    if (!same_affine_state(state, taken))
+                        throw std::runtime_error("structured return ownership transfer requires terminal-edge analysis");
+                }
                 Locals exit;
-                for (const auto& name : root_names) exit.emplace(name, state.at(name));
+                for (const auto& name : root_names) exit.emplace(name, taken.at(name));
                 for (const auto& loan : iteration_loans) if (exit.count(loan.first)) {
                     if (exit.at(loan.first).shared_loans < loan.second) throw std::runtime_error("internal loop loan accounting");
                     exit.at(loan.first).shared_loans -= loan.second;
@@ -1210,30 +1264,16 @@ void validate_i64_ownership(Program& program) {
                     throw std::runtime_error("ownership violation: branch local shadows live owner at byte " +
                         std::to_string(local.offset));
                 if (local.explicit_factory_take) {
-                    // Independently authenticate this bounded root-only profile.
-                    // The existing factory ABI transfers array handles directly
-                    // into caller-owned storage; never reinterpret an i64 result.
-                    const bool ordered_root = std::any_of(function.statements.begin(),
-                        function.statements.end(), [&](const Statement& item) { return &item == &stmt; });
-                    if (!ordered_root || function.name != "main" || !function.parameters.empty() ||
-                            function.returns_void || function.return_type != ScalarType::I64 ||
-                            !function.return_class.empty() || !local.owner_mutable ||
-                            local.assignable || !local.record_view || local.class_name.empty() ||
-                            !class_arrays.count(local.class_name) ||
-                            class_arrays.at(local.class_name).empty() ||
-                            !layouts.at(local.class_name).subobjects.empty() ||
+                    // The factory ABI writes directly into caller-owned
+                    // storage; never reinterpret an i64 result.
+                    if (local.assignable || !local.record_view || !class_arrays.count(local.class_name) ||
+                            !layouts.at(local.class_name).in_place ||
                             !local.initializer || local.initializer->kind != Expression::Kind::Call)
-                        throw std::runtime_error("E_ORDERED_OWNER_PROFILE: requires flat owned factory in native main");
+                        throw std::runtime_error("E_ORDERED_OWNER_PROFILE: requires a direct class result");
                     const auto& init = *local.initializer;
                     const auto called = functions.find(native_function_slot(init.name, init.arguments.size()));
                     if (called == functions.end() || called->second->return_class != local.class_name)
                         reject(init, "E_ORDERED_OWNER_PROFILE: matching nominal owned result required");
-                    // First slice: no owner-taking argument, nested call or
-                    // effectful evaluation. Ordinary scalar literal arguments.
-                    for (const auto& arg : init.arguments)
-                        if (arg->kind != Expression::Kind::Integer &&
-                                arg->kind != Expression::Kind::Boolean)
-                            reject(*arg, "E_ORDERED_OWNER_PROFILE: literal factory arguments required");
                     check_value(init, state, functions);
                 } else if (local.int_array && local.initializer) {
                     const Expression& split = *local.initializer;
@@ -1467,62 +1507,6 @@ void validate_i64_ownership(Program& program) {
                 throw std::runtime_error("native caught throw binding shadows live local");
         }
         const Locals cfg_entry = locals;
-        const bool owning_return = class_arrays.count(function.return_class) &&
-            !class_arrays.at(function.return_class).empty();
-        // Leaf records snapshot into root storage. Owning aggregates instead
-        // move their array owners into a caller-provided region before cleanup.
-        std::function<void(const Expression&, Locals&)> check_return;
-        check_return = [&](const Expression& expr, Locals& state) {
-            if (!function.return_class.empty() && expr.kind == Expression::Kind::Variable) {
-                auto& owner = local(expr, state);
-                if (owner.class_name != function.return_class || owner.moved || owner.exclusive_loan ||
-                        (owner.mode != Mode::Value && (!owner.record_view || owning_return)) || owner.shared_loans ||
-                        !owner.moved_fields.empty() || (!owning_return && (!owner.class_array_fields.empty() ||
-                        owner.final_fields.size() != owner.class_fields.size())))
-                    reject(expr, "record return requires a live transferable owner or immutable leaf without active loans");
-                if (owner.mode == Mode::Value) owner.moved = true;
-                return;
-            }
-            if (!function.return_class.empty() && expr.kind == Expression::Kind::RecordConstruct) {
-                const auto cls = std::find_if(program.classes.begin(), program.classes.end(),
-                    [&](const ClassDecl& c) { return c.name == expr.name; });
-                if (cls == program.classes.end() || cls->name != function.return_class ||
-                        expr.arguments.size() != cls->constructor_parameters.size())
-                    reject(expr, "record return type/arity mismatch");
-                for (std::size_t i = 0; i < expr.arguments.size(); ++i) {
-                    const auto* field = constructor_field(*cls, i);
-                    const auto& arg = *expr.arguments[i];
-                    if (field && !field->class_name.empty()) {
-                        const Expression& source = arg.kind == Expression::Kind::Take && arg.left ? *arg.left : arg;
-                        if (source.kind != Expression::Kind::Variable) reject(arg, "nested return constructor requires named class owner");
-                        auto& owner = local(source, state);
-                        if (owner.class_name != field->class_name || owner.mode != Mode::Value || owner.moved ||
-                                owner.exclusive_loan || owner.shared_loans || !owner.moved_fields.empty())
-                            reject(arg, "nested return constructor requires live unique complete owner");
-                        owner.moved = true; continue;
-                    }
-                    if (!field || !field->int_array) { check_value(arg, state, functions); continue; }
-                    const auto& source = arg.kind == Expression::Kind::Take && arg.left ? *arg.left : arg;
-                    if (source.kind != Expression::Kind::Variable)
-                        reject(arg, "owning return constructor requires a named lexical array");
-                    auto& owner = local(source, state);
-                    if (!owner.int_array || owner.mode != Mode::Value || owner.moved || owner.shared_loans || owner.exclusive_loan)
-                        reject(arg, "owning return constructor requires a live unique array");
-                    owner.moved = true;
-                }
-                return;
-            }
-            if (!function.return_class.empty() && expr.kind == Expression::Kind::Conditional) {
-                if (expr.condition) check_value(*expr.condition, state, functions);
-                else { check_value(*expr.condition_lhs, state, functions); check_value(*expr.condition_rhs, state, functions); }
-                Locals yes = state, no = state;
-                check_return(*expr.when_true, yes); check_return(*expr.when_false, no);
-                if (!same_affine_state(yes, no)) reject(expr, "record return ternary ownership mismatch");
-                state = std::move(yes);
-                return;
-            }
-            check_value(expr, state, functions);
-        };
         // Analyze each taken return independently. Even an explicit scalar
         // rt take in one return branch does not move that value in the
         // fallthrough path, which has a different live ownership state.
