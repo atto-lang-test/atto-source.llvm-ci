@@ -124,11 +124,7 @@ pub(super) struct LayoutData {
     pub(super) edges: DataId,
     pub(super) layout: DataId,
 }
-pub(super) fn data(
-    module: &mut IrModule,
-    name: &str,
-    bytes: Vec<u8>,
-) -> Result<DataId, String> {
+pub(super) fn data(module: &mut IrModule, name: &str, bytes: Vec<u8>) -> Result<DataId, String> {
     let id = module
         .declare_data(name, Linkage::Local, false, false)
         .map_err(|e| e.to_string())?;
