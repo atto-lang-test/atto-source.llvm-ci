@@ -1,4 +1,4 @@
-define actor Worker as {
+define serial actor Worker as {
   let total: int = 0;
   pub fnc on_message(int n): int {
     const temp: owned int = not_yet_declared + n;

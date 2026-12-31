@@ -1,6 +1,6 @@
 // Atto hot deploy v1 fixture: new field whose initializer is not a
 // compile-time constant. Not derivable; staging must refuse it.
-define actor Counter as {
+define serial actor Counter as {
     let total: int = 0;
     let seen: int = 1 + 1;
     pub fnc on_message(int amount): int {

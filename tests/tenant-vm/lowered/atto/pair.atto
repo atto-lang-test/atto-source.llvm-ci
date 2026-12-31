@@ -4,7 +4,7 @@ fnc one_after_work(int n, int total): int {
   if (n eq 0) { return 1; } fi
   return one_after_work(n - 1, total + n);
 }
-define actor Pair as {
+define serial actor Pair as {
   let first: int = 0;
   let second: int = 0;
   pub fnc on_message(int n): int {
