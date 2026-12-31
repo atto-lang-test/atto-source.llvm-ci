@@ -229,6 +229,16 @@ struct LexicalDiagnostic final : std::runtime_error {
           code(id), start_byte(begin), end_byte(end) {}
 };
 
+// Dotted module names of one source file (atto-spec import-selectors-v1).
+// `foo.bar.baz` is one flat logical name: it is not nested in `foo.bar`, and
+// no prefix has to exist. The lexer returns each such path as one identifier.
+struct ModulePaths {
+    static constexpr std::size_t kMaxComponents = 8;
+    std::set<std::string, std::less<>> declared; // every path in a module header
+    std::set<std::string, std::less<>> bound;    // paths that qualify a member here
+    std::set<std::string, std::less<>> roots;    // first component of each path
+};
+
 class Lexer {
 public:
     explicit Lexer(std::string_view source, std::size_t unsafe_base_offset = 0,
@@ -276,7 +286,54 @@ private:
         }
     }
 public:
+    void use_module_paths(std::shared_ptr<const ModulePaths> paths) {
+        module_paths_ = std::move(paths);
+    }
+
     Token next() {
+        Token token = scan();
+        if (!module_paths_) return token;
+        const std::string_view before = std::exchange(previous_, spelling(token));
+        if (token.kind != Kind::Identifier || before == "." ||
+                !module_paths_->roots.count(token.text)) return token;
+        return module_path(token, before == "module");
+    }
+
+private:
+    // Quoted text never counts as a keyword or a dot.
+    static std::string_view spelling(const Token& token) {
+        return token.kind == Kind::Identifier || token.kind == Kind::Symbol ? token.text : std::string_view{};
+    }
+    // Longest known path that starts at `first`. Outside a header, a path only
+    // counts when it qualifies a member, so `foo.bar` in `foo.bar.f()` wins
+    // over `foo`, and a plain `foo` stays an ordinary name.
+    Token module_path(const Token first, bool header) {
+        const auto& known = header ? module_paths_->declared : module_paths_->bound;
+        const std::size_t resume = at_;
+        std::string path(first.text);
+        Token result = first;
+        std::size_t accepted = resume;
+        for (std::size_t count = 1; count <= ModulePaths::kMaxComponents; ++count) {
+            const std::size_t end = at_;
+            const bool dot = spelling(scan()) == ".";
+            const auto found = known.find(path);
+            if (count > 1 && found != known.end() && (header || dot)) {
+                // A path split by blanks or comments has no contiguous spelling.
+                const auto raw = source_.substr(first.offset, end - first.offset);
+                result.text = raw == path ? raw : std::string_view(*found);
+                accepted = end;
+            }
+            if (!dot) break;
+            const Token part = scan();
+            if (part.kind != Kind::Identifier) break;
+            path.append(1, '.').append(part.text);
+        }
+        at_ = accepted;
+        previous_ = result.text;
+        return result;
+    }
+
+    Token scan() {
         skip_trivia();
         if (at_ == source_.size()) return {Kind::End, {}, at_};
         const std::size_t start = at_;
@@ -630,6 +687,8 @@ private:
     std::size_t at_ = 0;
     bool allow_pointer_int_ = false; // only the exact opt-in closed-world profile
     ChannelLexing channel_lexing_;
+    std::shared_ptr<const ModulePaths> module_paths_;
+    std::string_view previous_; // last token text, kept only with module_paths_
 };
 
 std::unique_ptr<Expression> make_expression(Expression::Kind kind,
@@ -1220,6 +1279,90 @@ bool namespace_checked_scalar_main(const Program& program) {
         && !program.functions.front().caught_throw_value;
 }
 
+// A local, parameter or field named like the first component of a used module
+// path could also own the path. Neither reading may win silently. A function
+// that does not use the path keeps the name free.
+void reject_ambiguous_module_paths(Lexer look, const ModulePaths& paths,
+                                   const std::set<std::string, std::less<>>& modules) {
+    std::vector<Token> uses;
+    std::unordered_set<std::string_view> names;
+    const auto finish = [&] {
+        for (const Token& use : uses) {
+            const auto root = use.text.substr(0, use.text.find('.'));
+            if (names.count(root))
+                throw std::runtime_error("E_MODULE_PATH_AMBIGUOUS: '" + std::string(root) +
+                    "' starts a dotted module name and is also a name in this scope; rename it or "
+                    "import the module with 'as' (at byte " + std::to_string(use.offset) + ")");
+        }
+        uses.clear();
+        names.clear();
+    };
+    Token before{Kind::End, {}, 0};
+    for (Token token = look.next(), next; token.kind != Kind::End; before = token, token = next) {
+        next = look.next();
+        if (token.kind != Kind::Identifier) continue;
+        const bool callable = token.text == "fnc" || token.text == "routine" || token.text == "mtd";
+        if (token.text == "define" || token.text == "class" ||
+                (callable && next.kind == Kind::Identifier)) finish();
+        if (before.text == "." || before.text == "module") continue;
+        if (paths.bound.count(token.text)) uses.push_back(token);
+        else if (paths.roots.count(token.text) && !modules.count(token.text)) names.insert(token.text);
+    }
+    finish();
+}
+
+// Null when the file has no dotted module name, which keeps its tokens exact.
+std::shared_ptr<const ModulePaths> dotted_module_paths(std::string_view source, Lexer look) {
+    if (source.find("module") == std::string_view::npos) return nullptr;
+    auto paths = std::make_shared<ModulePaths>();
+    std::set<std::string, std::less<>> modules; // one-component module bindings
+    Lexer joined = look;
+    try {
+        Token before{Kind::End, {}, 0}, token = look.next();
+        while (token.kind != Kind::End) {
+            const bool imported = before.text == "import";
+            const bool header = token.kind == Kind::Identifier && token.text == "module" &&
+                before.kind == Kind::Identifier &&
+                (imported || before.text == "define" || before.text == "pub");
+            before = token;
+            token = look.next();
+            if (!header || token.kind != Kind::Identifier) continue;
+            const std::string root(token.text);
+            std::string path = root;
+            std::size_t count = 1;
+            before = token;
+            while ((token = look.next()).kind == Kind::Symbol && token.text == ".") {
+                before = token;
+                token = look.next();
+                if (token.kind != Kind::Identifier || reserved(token.text)) break;
+                if (++count <= ModulePaths::kMaxComponents)
+                    path.append(1, '.').append(token.text);
+                before = token;
+            }
+            if (count > ModulePaths::kMaxComponents)
+                throw std::length_error("module name exceeds 8 components at byte " +
+                                        std::to_string(before.offset));
+            // `import module a.b as x` binds only x.
+            const bool bound = !(imported && token.text == "as");
+            if (count == 1) {
+                if (bound) modules.insert(root);
+                continue;
+            }
+            paths->declared.insert(path);
+            if (bound) paths->bound.insert(path);
+            paths->roots.insert(root);
+        }
+    } catch (const std::length_error& error) {
+        throw std::runtime_error(error.what());
+    } catch (const std::runtime_error&) {
+        return nullptr; // The parser reports the same lexical error in place.
+    }
+    if (paths->declared.empty()) return nullptr;
+    joined.use_module_paths(paths);
+    reject_ambiguous_module_paths(joined, *paths, modules);
+    return paths;
+}
+
 class Parser {
 public:
     explicit Parser(std::string_view source, bool experimental_owned_int,
@@ -1232,7 +1375,6 @@ public:
         : source_(source),
           lexer_(source, unsafe_base_offset, experimental_pointer_int_aot,
                  native_continuation ? ChannelLexing::ClosedTask : ChannelLexing::Reject),
-          token_(lexer_.next()),
           unsafe_base_offset_(unsafe_base_offset),
           experimental_owned_int_(experimental_owned_int),
           experimental_rt_scalar_loop_(experimental_rt_scalar_loop),
@@ -1243,6 +1385,8 @@ public:
           legacy_source_(legacy_source) {
         if (language_version_ < 0 || language_version_ > 2)
             throw std::runtime_error("E_LANGUAGE_VERSION: expected 1 or 2");
+        lexer_.use_module_paths(dotted_module_paths(source_, lexer_));
+        token_ = lexer_.next();
         if (!experimental_pointer_int_aot_) reject_unlowered_with_update();
     }
 
@@ -3003,6 +3147,7 @@ public:
             fail("NAMESPACE_HEADER_ORDER: namespace header must precede imports and declarations");
         }
         bool wrapped_module = false;
+        std::string_view module_end = "end"; // "}" for `define module M { ... }`
         if (token_.text == "import")
             fail("native contract imports require a validated cross-unit linker");
         // An external mtd receive/init is an actor runtime-only entrypoint,
@@ -3157,7 +3302,8 @@ public:
                 if (accept("conforms")) {
                     do program.conforms.push_back(identifier()); while (accept(","));
                 }
-                accept("as");
+                if (accept("{")) module_end = "}";
+                else accept("as");
                 wrapped_module = true;
             } else {
                 if (at_attached_state()) attached_state(program);
@@ -3171,7 +3317,7 @@ public:
             break;
         }
         while (token_.kind != Kind::End
-                && !(wrapped_module && token_.text == "end")) {
+                && !(wrapped_module && token_.text == module_end)) {
             if (token_.text == "export") {
                 // File-level export metadata must not be minted inside a
                 // module wrapper and treated as a root symbol capability.
@@ -3477,7 +3623,7 @@ public:
             for (auto& helper : closed_nullary_helpers_)
                 program.functions.push_back(std::move(helper));
         }
-        if (wrapped_module) require("end");
+        if (wrapped_module) require(module_end);
         validate_actor_forwards(program);
         if (token_.kind != Kind::End) fail("unexpected trailing source");
         resolve_scalar_generator_delegation(program);

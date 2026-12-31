@@ -524,6 +524,12 @@ private:
         }
         return index;
     }
+    // A module name may itself contain dots, so its longest binding owns the member.
+    static std::size_t module_dot(const Unit& unit, const std::string& name) {
+        for (auto dot = name.rfind('.'); dot != std::string::npos && dot != 0; dot = name.rfind('.', dot - 1))
+            if (unit.dependencies.count(name.substr(0, dot))) return dot;
+        return name.find('.');
+    }
     static void binding_name(const Unit& unit, const std::string& name) {
         if (unit.dependencies.count(name) || unit.class_imports.count(name) || unit.function_imports.count(name))
             fail(unit, "native module import binding cannot be shadowed: '" + name + "'");
@@ -542,7 +548,7 @@ private:
             return;
         }
         if (expr->kind != Expression::Kind::Call || lexical_methods.count(expr->name)) return;
-        const auto dot = expr->name.find('.');
+        const auto dot = module_dot(unit, expr->name);
         const Unit* target = &unit;
         std::string member = expr->name;
         bool external = false;
@@ -573,7 +579,7 @@ private:
             return target.prefix + imported->second.second;
         }
         if (unit.classes.count(name)) return unit.prefix + name;
-        const auto dot = name.find('.');
+        const auto dot = module_dot(unit, name);
         if (dot == std::string::npos) return name;
         const auto dependency = unit.dependencies.find(name.substr(0, dot));
         if (dependency == unit.dependencies.end()) fail(unit, "unknown module in class type");
