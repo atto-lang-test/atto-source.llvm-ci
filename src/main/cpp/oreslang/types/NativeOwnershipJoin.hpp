@@ -40,6 +40,7 @@ struct LocalOwnership {
     std::unordered_set<std::size_t> live_exclusive_tickets;
     std::string class_name;
     std::string element_loan_root; // lexical array projection freezes this owner
+    std::size_t element_loan_ticket = 0; // that loan's ticket in its owner
     std::unordered_set<std::string> mutable_paths;
     std::unordered_map<std::string, std::string> subobjects;
     std::unordered_set<std::string> class_fields;
@@ -77,6 +78,7 @@ inline bool same_affine_state(const Locals& left, const Locals& right) {
             a.live_exclusive_tickets != b.live_exclusive_tickets ||
             a.class_name != b.class_name ||
             a.element_loan_root != b.element_loan_root ||
+            a.element_loan_ticket != b.element_loan_ticket ||
             a.mutable_paths != b.mutable_paths ||
             a.subobjects != b.subobjects ||
             a.class_fields != b.class_fields ||

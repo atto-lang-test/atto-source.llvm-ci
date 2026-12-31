@@ -10,7 +10,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <span>
 #include <stdexcept>
 #include <utility>
 
@@ -398,10 +397,26 @@ public:
         return result;
     }
 
+    // Borrowed range of caller-owned elements. The runtime builds as C++17,
+    // which has no std::span.
+    template <class T>
+    class Range {
+    public:
+        template <class Container>
+        Range(Container&& items) : data_(items.data()), size_(items.size()) {}
+        Range(T* data, std::size_t size) : data_(data), size_(size) {}
+        T* data() const { return data_; }
+        std::size_t size() const { return size_; }
+        T& operator[](std::size_t i) const { return data_[i]; }
+    private:
+        T* data_;
+        std::size_t size_;
+    };
+
     // Only the supplied endpoints participate in validation, locking and cleanup.
     static CombinationReadResult<64> try_read_group_deferred(
-            std::span<NativeSelectableI64Channel* const> channels,
-            std::size_t quorum, std::span<NotificationBatch> notifications) {
+            Range<NativeSelectableI64Channel* const> channels,
+            std::size_t quorum, Range<NotificationBatch> notifications) {
         const auto width=channels.size();
         if (width<2 || width>64 || notifications.size()!=width)
             throw std::invalid_argument("invalid read width");

@@ -144,6 +144,26 @@ struct Loan {
     std::size_t ticket = 0;
 };
 
+// Every loan, however it is taken, needs a ticket: release() refuses one without.
+std::size_t issue_loan_ticket(const Expression& expr, LocalOwnership& source, bool exclusive) {
+    if (source.next_loan_ticket == std::numeric_limits<std::size_t>::max())
+        reject(expr, "internal ownership error: loan identity space exhausted");
+    const std::size_t ticket = source.next_loan_ticket;
+    auto& live = exclusive ? source.live_exclusive_tickets : source.live_shared_tickets;
+    if (!live.insert(ticket).second)
+        reject(expr, "internal ownership error: duplicate loan identity");
+    ++source.next_loan_ticket;
+    return ticket;
+}
+
+// Loan of a whole array, for the array itself or for one of its elements.
+std::size_t take_array_loan(const Expression& expr, LocalOwnership& owner, bool exclusive) {
+    const std::size_t ticket = issue_loan_ticket(expr, owner, exclusive);
+    if (exclusive) owner.exclusive_loan = true;
+    else ++owner.shared_loans;
+    return ticket;
+}
+
 // Only named scalar storage and admitted scalar-class layouts are addressable.
 // A call loan lasts through evaluation of every later argument and the call.
 // Reborrows retain the caller's provenance; shared-to-exclusive escalation,
@@ -215,13 +235,7 @@ Loan acquire(const Expression& expr, Mode expected, Locals& locals) {
         reject(expr, "E_BORROW: conflicting active native borrow of '" + root->name + "'");
     // Reserve the identity before mutating loan counters: insertion can
     // allocate, and failure must leave the source state unchanged.
-    if (source.next_loan_ticket == std::numeric_limits<std::size_t>::max())
-        reject(expr, "internal ownership error: loan identity space exhausted");
-    const std::size_t ticket = source.next_loan_ticket;
-    auto& live = exclusive ? source.live_exclusive_tickets : source.live_shared_tickets;
-    if (!live.insert(ticket).second)
-        reject(expr, "internal ownership error: duplicate loan identity");
-    ++source.next_loan_ticket;
+    const std::size_t ticket = issue_loan_ticket(expr, source, exclusive);
     if (exclusive) {
         source.exclusive_loan = true;
         if (direct) source.direct_exclusive_loans.insert(projection);
@@ -333,10 +347,9 @@ void check_call(const Expression& expr, Locals& locals, const Functions& functio
                 reject(argument, "array call loan mode mismatch");
             auto& owner = array_owner(*argument.left, locals, exclusive);
             const auto root = native_place(*argument.left).first;
-            if (exclusive) owner.exclusive_loan = true;
-            else ++owner.shared_loans;
+            const std::size_t ticket = take_array_loan(argument, owner, exclusive);
             argument.native_array_loan = true;
-            loans.push_back({root, exclusive, false, {}, {}});
+            loans.push_back({root, exclusive, false, {}, {}, ticket});
             continue;
         }
         if (parameter.mode == Mode::Borrow && !parameter.class_name.empty()) {
@@ -426,9 +439,8 @@ void check_call(const Expression& expr, Locals& locals, const Functions& functio
                 const bool exclusive = parameter.mode == Mode::BorrowMut;
                 auto& owner = array_owner(*element.left, locals, exclusive);
                 const auto place = native_place(*element.left);
-                if (exclusive) owner.exclusive_loan = true;
-                else ++owner.shared_loans;
-                loan = {place.first, exclusive, false, element.resolved_class, {}};
+                const std::size_t ticket = take_array_loan(argument, owner, exclusive);
+                loan = {place.first, exclusive, false, element.resolved_class, {}, ticket};
                 element.array_element_loan = true;
             } else {
                 loan = acquire(argument, parameter.mode, locals);
@@ -1215,11 +1227,11 @@ void validate_i64_ownership(Program& program) {
                 check_value(*projection.arguments.front(), locals, functions);
                 const bool exclusive = loan.kind == Expression::Kind::BorrowMut;
                 auto& owner = array_owner(*projection.left, locals, exclusive);
-                if (exclusive) owner.exclusive_loan = true;
-                else ++owner.shared_loans;
+                const std::size_t ticket = take_array_loan(loan, owner, exclusive);
                 entry.mode = exclusive ? Mode::BorrowMut : Mode::Borrow;
                 entry.incoming_borrow = true;
                 entry.element_loan_root = native_place(*projection.left).first;
+                entry.element_loan_ticket = ticket;
                 entry.mutable_paths = layouts.mutable_paths(binding.class_name);
                 entry.subobjects = layouts.at(binding.class_name).subobjects;
                 entry.class_fields = class_fields.at(binding.class_name);
@@ -1459,7 +1471,8 @@ void validate_i64_ownership(Program& program) {
             auto found = state.find(name);
             if (found == state.end() || found->second.element_loan_root.empty()) return;
             release({found->second.element_loan_root,
-                found->second.mode == Mode::BorrowMut, false, found->second.class_name, {}}, state);
+                found->second.mode == Mode::BorrowMut, false, found->second.class_name, {},
+                found->second.element_loan_ticket}, state);
             found->second.element_loan_root.clear();
         };
         auto scoped_effects = [&](const std::vector<Statement>& body, Locals& state) {
@@ -1634,10 +1647,10 @@ void validate_i64_ownership(Program& program) {
                     check_value(*projection.arguments.front(), state, functions);
                     const bool exclusive = local.initializer->kind == Expression::Kind::BorrowMut;
                     auto& owner = array_owner(*projection.left, state, exclusive);
-                    if (exclusive) owner.exclusive_loan = true;
-                    else ++owner.shared_loans;
+                    const std::size_t ticket = take_array_loan(projection, owner, exclusive);
                     auto entry = scoped_entry(local);
                     entry.element_loan_root = native_place(*projection.left).first;
+                    entry.element_loan_ticket = ticket;
                     state.emplace(local.name, std::move(entry));
                     return;
                 }
