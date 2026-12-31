@@ -255,13 +255,13 @@ reject_case(scalar_loop_rejects_early_return
 # suffix read as a second loop, and the same purity rule for every spelling.
 reject_case(loop_body_missing_close
   "pub fnc main(): int { let int i = 0; while i < 3 do i = i + 1; return i; }\n"
-  "native statement follows terminal return")
+  "expected 'end'")
 reject_case(loop_body_two_closes
   "pub fnc main(): int { loop do { break; } end return 0; }\n"
   "expected")
 reject_case(while_empty_condition
   "pub fnc main(): int { while () { } return 0; }\n"
-  "expected")
+  "while requires a condition")
 reject_case(while_integer_condition
   "pub fnc main(): int { let int i = 0; while 1 do i = i + 1; done return i; }\n"
   "native if condition")

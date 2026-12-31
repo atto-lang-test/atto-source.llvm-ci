@@ -8030,6 +8030,8 @@ private:
             const bool pretest = accept("while");
             std::unique_ptr<Expression> condition;
             if (pretest) {
+                if (token_.text == "(" && peek_next().text == ")")
+                    fail("while requires a condition");
                 condition = expression();
                 if (token_.text == ";" && (peek_next().text == "do" || peek_next().text == "{")) advance();
             }
