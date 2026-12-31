@@ -2,7 +2,7 @@
 +++ b/src/nominal_native.rs
 @@ -1,2 +1,2 @@
 -//! Independent native code generation for the synchronous nominal graph.
-+//! Nominal graph SSA planning pinned from atto-source.cranelift fb416045a36b.
++//! Nominal graph SSA planning pinned from atto-source.cranelift 1be0c42d1250.
  //! Checked record/String ABI operations are shared with native runtimes; the
 @@ -4,13 +4,12 @@
  use crate::nominal_frontend::{
@@ -70,17 +70,17 @@
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -2026,3 +2024,3 @@
+@@ -2064,3 +2062,3 @@
  fn emit_function(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2242,3 +2240,3 @@
+@@ -2280,3 +2278,3 @@
  fn emit_wrapper(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2339,17 +2337,11 @@
+@@ -2377,17 +2375,11 @@
  
 -fn object_module() -> Result<ObjectModule, String> {
 -    let mut flags = settings::builder();
@@ -105,7 +105,7 @@
 +) -> Result<String, String> {
 +    let mut module = IrModule::new();
      if module.target_config().pointer_type() != I64 {
-@@ -2603,3 +2595,3 @@
+@@ -2641,3 +2633,3 @@
      }
 -    module.finish().emit().map_err(|e| e.to_string())
 -}

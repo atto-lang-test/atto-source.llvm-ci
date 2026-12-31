@@ -27,12 +27,12 @@
 +        "std/json_text_object" => Some(include_str!("../../../stdlib/std/json_text_object.atto")),
 +        "alloc/string" => Some(include_str!("../../../stdlib/alloc/string.atto")),
          _ => None,
-@@ -105,3 +103,3 @@
+@@ -116,3 +114,3 @@
      {
 -        return Err("E_PIPE_TAGGED_SUM_UNSUPPORTED: typed Option/Result/trap is unsupported by the Cranelift scalar backend".into());
 +        return Err("E_PIPE_TAGGED_SUM_UNSUPPORTED: typed sum constructors are reserved import identifiers".into());
      }
-@@ -827,19 +825,3 @@
+@@ -838,19 +836,3 @@
  
 -/// Link explicitly named public scalar helpers and modules in a manifest-backed
 -/// single-package source graph. The resulting validated graph is lowered
@@ -53,7 +53,7 @@
 -
 +/// Resolve the named nominal source graph.
  pub(crate) fn load_nominal_linked_units(
-@@ -967,2 +949,3 @@
+@@ -978,2 +960,3 @@
              let source = load_bounded(&path, self.module_bytes)?;
 +            crate::frontend::reject_source_unicode_controls(&source)?;
              let (source, imports) = match source_with_import_header(&source)? {

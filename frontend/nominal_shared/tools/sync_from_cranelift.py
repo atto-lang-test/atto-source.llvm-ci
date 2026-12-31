@@ -82,6 +82,10 @@ def main():
     if "mod targets;" in nominal:
         targets = read("src/frontend/nominal_targets.rs")
         write("src/frontend/nominal_targets.rs", targets.replace("pub(crate)", "pub"))
+    for module in ("inverted", "columns"):
+        if f"mod {module};" in nominal:
+            path = f"src/frontend/nominal_{module}.rs"
+            write(path, read(path).replace("pub(crate)", "pub"))
     if "mod stream;" in nominal:
         stream = read("src/frontend/nominal_stream.rs")
         write("src/frontend/nominal_stream.rs", stream.replace("pub(crate)", "pub"))
@@ -103,7 +107,7 @@ def main():
     write("src/frontend/quoted_source.rs", read("src/quoted_source.rs"))
 
     scalar = read("src/functional_pipelines_core.rs")
-    sum_name = excerpt(scalar, "pub(crate) fn reserved_sum_name(", "\nfn lex_scalar(")
+    sum_name = excerpt(scalar, "pub(crate) fn reserved_sum_name(", "\n/// `<-` is one token only after")
     linked = excerpt(scalar, "#[derive(Clone, Copy, PartialEq, Eq)]\npub(crate) enum LinkedImportKind",
                      "\n/// Preserve the separately parsed function graph").replace("pub(crate)", "pub")
     write("src/functional_pipelines.rs",

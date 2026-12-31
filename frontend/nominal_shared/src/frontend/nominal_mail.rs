@@ -80,42 +80,58 @@ impl Parser {
         };
         Ok(Some(Stmt::Set(target, value)))
     }
-    /// `mtd (mut self: Actor) name(...)`, `(self: Actor)` or `(Actor self)`.
-    pub(super) fn actor_method(&mut self) -> Result<(String, RawFunction, (bool, bool)), String> {
+    /// `mtd (mut self: Owner) name(...)`, `(self: Owner)`, `(Owner self)` or
+    /// `(Owner)`. The owner is a class or an actor of the same unit.
+    pub(super) fn outside_method(&mut self, public: bool) -> Result<OutsideMethod, String> {
         self.need("(")?;
-        let mutable = self.eat("mut");
-        let actor = if self.eat("self") {
+        let receiver_mut = self.eat("mut");
+        let owner = if self.eat("self") {
             self.need(":")?;
             self.name()?
         } else {
-            let actor = self.name()?;
-            self.need("self")?;
-            actor
+            let owner = self.name()?;
+            if !self.eat("self") && receiver_mut {
+                return Err(error("a mutable receiver is written `mut self: Owner`"));
+            }
+            owner
         };
         self.need(")")?;
         let name = self.name()?;
         let (params, _) = self.parameters(false)?;
+        self.method_tail(owner, public, receiver_mut, name, params)
+    }
+    /// The result type, effects and body of a method declared outside its owner.
+    pub(super) fn method_tail(
+        &mut self,
+        owner: String,
+        public: bool,
+        receiver_mut: bool,
+        name: String,
+        params: Vec<Parameter>,
+    ) -> Result<OutsideMethod, String> {
         if !self.eat(":") {
             self.need("->")?;
         }
         let result = self.ty(0)?;
         // Without a clause the receiver decides: `mut self` may write.
         let effects = if self.peek() == "using" {
-            self.actor_effects()?
+            Some(self.actor_effects()?)
         } else {
-            (true, mutable)
+            None
         };
-        if effects.1 && !mutable {
+        if effects.is_some_and(|(_, write)| write) && !receiver_mut {
             return Err(error("E_STATE: `using state.write` requires `mut self`"));
         }
         self.need("{")?;
         let body = self.statements(&["}"], 0)?;
         self.need("}")?;
-        Ok((
-            actor,
-            actor_function(name, false, params, result, body),
+        Ok(OutsideMethod {
+            owner,
+            public,
+            receiver_mut,
             effects,
-        ))
+            function: actor_function(name, false, params, result, body),
+        })
     }
     pub(super) fn actor_field(&mut self, attached: bool) -> Result<RawField, String> {
         let mutable = if self.eat("let") {
@@ -177,6 +193,41 @@ pub(super) fn add_actor_field(fields: &mut Vec<RawField>, field: RawField) -> Re
     }
     fields.push(field);
     Ok(())
+}
+/// A method declared outside its owner. `effects` is an explicit
+/// `using state...` clause, which only an actor can have.
+pub(super) struct OutsideMethod {
+    pub(super) owner: String,
+    public: bool,
+    receiver_mut: bool,
+    effects: Option<(bool, bool)>,
+    function: RawFunction,
+}
+impl OutsideMethod {
+    pub(super) fn add_to_actor(self, actor: &mut RawActor) -> Result<(), String> {
+        let effects = self.effects.unwrap_or((true, self.receiver_mut));
+        add_actor_member(&mut actor.members, self.function, effects)
+    }
+    pub(super) fn add_to_class(self, class: &mut RawClass) -> Result<(), String> {
+        if self.effects.is_some() {
+            return Err(error("E_STATE: a class method has no `using state` clause"));
+        }
+        let mut method = self.function;
+        if class
+            .methods
+            .iter()
+            .any(|known| known.name == method.name && known.params.len() == method.params.len())
+        {
+            return Err(error(format!(
+                "E_DUPLICATE: method {} of class {}",
+                method.name, class.name
+            )));
+        }
+        method.public = self.public;
+        method.receiver_mut = self.receiver_mut;
+        class.methods.push(method);
+        Ok(())
+    }
 }
 pub(super) fn add_actor_member(
     members: &mut Vec<(RawFunction, (bool, bool))>,
@@ -638,12 +689,18 @@ impl Checker<'_> {
         target: &Expr,
         arms: &[(i64, Option<String>, Vec<Stmt>)],
     ) -> Result<(Vec<Instruction>, bool), String> {
-        let receipt = if let Expr::Name(name) = target {
-            self.consume(scope, name)?
-        } else {
-            self.expression(scope, target)?
+        let receipt = match target {
+            Expr::Name(name)
+                if !scope
+                    .get(name)
+                    .is_some_and(|binding| self.declarations.copy_sum(binding.ty)) =>
+            {
+                self.consume(scope, name)?
+            }
+            _ => self.match_subject(scope, target)?,
         };
-        if matches!(receipt.ty, Ty::Enum(_) | Ty::Data(_)) {
+        if matches!(receipt.ty, Ty::Enum(_) | Ty::Data(_)) || self.declarations.copy_sum(receipt.ty)
+        {
             return self.outcome_enum(scope, receipt, arms);
         }
         let [(first, _, _), (second, _, _)] = arms else {
@@ -950,10 +1007,10 @@ pub const SEND_ERROR_SCHEMA: i64 = (1 << 25) + 9;
 pub(super) const RESULT_OK: i64 = 11;
 pub(super) const RESULT_ERR: i64 = 12;
 
-fn contains_return(body: &[Stmt]) -> bool {
+pub(super) fn contains_return(body: &[Stmt]) -> bool {
     body.iter().any(|statement| match statement {
         Stmt::Return(_) => true,
-        Stmt::For(_, _, _, body) | Stmt::ForEach(_, _, body) | Stmt::Loop(body) => {
+        Stmt::For(_, _, _, body) | Stmt::ForEach(_, _, _, body) | Stmt::Loop(body) => {
             contains_return(body)
         }
         Stmt::If(_, yes, no) | Stmt::Try(yes, _, no) => contains_return(yes) || contains_return(no),

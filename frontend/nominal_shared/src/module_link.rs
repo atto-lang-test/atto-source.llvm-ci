@@ -78,13 +78,24 @@ fn parse_import_line(line: &str) -> Result<NamedImport, String> {
                 .iter()
                 .any(|prefix| path.starts_with(prefix))
         });
-    let namespace = namespace_prefix.is_some()
+    // `import namespace x from "./file.atto";` binds a file's public
+    // declarations; every other namespace selector names a library unit.
+    let file_namespace = namespace_prefix
+        .and_then(|rest| rest.split_once(" from "))
+        .map(|(_, path)| path.trim_start().trim_start_matches(['"', '\'']))
+        .is_some_and(|path| {
+            ["./", "../", "+"]
+                .iter()
+                .any(|prefix| path.starts_with(prefix))
+        });
+    let namespace = (namespace_prefix.is_some() && !file_namespace)
         || (builtin_selector
             && !remainder.starts_with("module ")
             && !remainder.starts_with("fnc "));
     let remainder = namespace_prefix.unwrap_or(remainder);
     let (kind, remainder) = match remainder.strip_prefix("module ") {
         Some(selector) => (LinkedImportKind::Module, selector),
+        None if file_namespace => (LinkedImportKind::Namespace, remainder),
         None if namespace => (LinkedImportKind::Module, remainder),
         None => (
             LinkedImportKind::Function,
@@ -118,7 +129,7 @@ fn parse_import_line(line: &str) -> Result<NamedImport, String> {
         .strip_prefix('"')
         .and_then(|p| p.strip_suffix('"'))
         .or_else(|| {
-            if package || namespace {
+            if package || namespace || file_namespace {
                 literal
                     .strip_prefix('\'')
                     .and_then(|p| p.strip_suffix('\''))

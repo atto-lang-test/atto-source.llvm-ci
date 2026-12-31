@@ -263,7 +263,12 @@ impl Parser {
         depth: usize,
     ) -> Result<Result<Expr, Expr>, String> {
         let token = |at: usize| self.tokens.get(self.at + at).map_or("", String::as_str);
-        if !matches!(callee, Expr::Member(..)) || token(0) != "{" || token(2) != ":" {
+        let named = match &callee {
+            Expr::Member(..) => true,
+            Expr::Name(name) => name.starts_with(char::is_uppercase),
+            _ => false,
+        };
+        if !named || token(0) != "{" || token(2) != ":" {
             return Ok(Err(callee));
         }
         self.at += 1;
@@ -678,6 +683,9 @@ impl Checker<'_> {
         subject: usize,
         arms: &'p [Arm<T>],
     ) -> Result<Vec<Lowered<'p, T>>, String> {
+        if matches!(ty, Ty::Option(_) | Ty::Result(_)) {
+            return self.sum_patterns(ty, subject, arms);
+        }
         let (Ty::Enum(id) | Ty::Data(id)) = ty else {
             return Self::literal_patterns(ty, subject, arms);
         };
@@ -764,6 +772,90 @@ impl Checker<'_> {
             return Err(error("E_EXHAUSTIVE: match does not cover every variant"));
         }
         Ok(lowered)
+    }
+    /// `on Some(v)` and `on None`, or `on Ok(v)` and `on Err(e)`.
+    fn sum_patterns<'p, T>(
+        &self,
+        ty: Ty,
+        subject: usize,
+        arms: &'p [Arm<T>],
+    ) -> Result<Vec<Lowered<'p, T>>, String> {
+        if !self.declarations.copy_sum(ty) {
+            return Err(error(
+                "E_TYPE: this match requires int, bool, String or enum payloads",
+            ));
+        }
+        let schema = Declarations::sum_schema(ty).expect("sum schema");
+        let option = matches!(ty, Ty::Option(_));
+        let mut seen = HashSet::new();
+        let mut lowered = Vec::new();
+        for (position, (pattern, body)) in arms.iter().enumerate() {
+            if pattern.literal.is_some() || pattern.alias.is_some() {
+                return Err(error("E_TYPE: an Option or Result pattern names a variant"));
+            }
+            let [name] = pattern.path.as_slice() else {
+                return Err(error("E_TYPE: an Option or Result pattern names a variant"));
+            };
+            let guard = pattern.guard.as_ref();
+            if name == "_" {
+                if position + 1 != arms.len()
+                    || guard.is_some()
+                    || !matches!(pattern.payload, PatternPayload::None)
+                {
+                    return Err(error("the arm `on _` must come last and binds nothing"));
+                }
+                if seen.len() == 2 {
+                    return Err(error("the arm `on _` can never run"));
+                }
+                lowered.push((Value::Int(1), vec![], None, body));
+                return Ok(lowered);
+            }
+            let tag = match (name.as_str(), option) {
+                ("Some", true) | ("Ok", false) => 1,
+                ("None", true) | ("Err", false) => 0,
+                _ => return Err(error(format!("unknown variant {name} in pattern"))),
+            };
+            // A guarded arm may not run, so it covers nothing.
+            if seen.contains(&tag) || guard.is_none() && !seen.insert(tag) {
+                return Err(error("E_DUPLICATE: duplicate match arm"));
+            }
+            let sum = || Box::new(Value::Local(subject));
+            let bindings = match &pattern.payload {
+                PatternPayload::None if name == "None" => vec![],
+                PatternPayload::Single(binding) if name != "None" => vec![(
+                    self.declarations.sum_payload(ty, tag == 1)?,
+                    binding.as_str(),
+                    Value::SumUnwrap(schema, tag, sum()),
+                )],
+                _ => return Err(error(format!("malformed payload in pattern {name}"))),
+            };
+            lowered.push((Value::SumTest(schema, tag, sum()), bindings, guard, body));
+        }
+        if seen.len() != 2 {
+            return Err(error("E_EXHAUSTIVE: match does not cover every variant"));
+        }
+        Ok(lowered)
+    }
+    /// The value a match reads. Reading an `Option` or `Result` of plain
+    /// values holds no loan, so its arms may use the same name.
+    pub(super) fn match_subject(
+        &mut self,
+        scope: &mut Scope,
+        target: &Expr,
+    ) -> Result<TypedValue, String> {
+        let loans = self.temporary_loans.clone();
+        let subject = self.expression(scope, target)?;
+        if self.declarations.copy_sum(subject.ty) {
+            self.temporary_loans = loans;
+        }
+        Ok(subject)
+    }
+    /// Lets a borrowed `Option` or `Result` of plain values be returned.
+    pub(super) fn share_copy_sum(&self, value: TypedValue) -> TypedValue {
+        if value.access == Access::Read && self.declarations.copy_sum(value.ty) {
+            return TypedValue::owned(value.ty, value.value);
+        }
+        value
     }
     /// Arms such as `on 0 -> ...` over an int or bool.
     fn literal_patterns<T>(
@@ -861,7 +953,7 @@ impl Checker<'_> {
         target: &Expr,
         arms: &[Arm<Vec<Stmt>>],
     ) -> Result<(Vec<Instruction>, bool), String> {
-        let subject = self.expression(scope, target)?;
+        let subject = self.match_subject(scope, target)?;
         self.enum_match_value(scope, subject, arms)
     }
     pub(super) fn enum_match_value(
@@ -886,7 +978,7 @@ impl Checker<'_> {
         arms: &[Arm<Expr>],
         expected: Option<Ty>,
     ) -> Result<TypedValue, String> {
-        let subject = self.expression(scope, target)?;
+        let subject = self.match_subject(scope, target)?;
         let local = self.hidden_local(subject.ty)?;
         let mut result = expected;
         let mut lowered = Vec::new();
@@ -904,7 +996,9 @@ impl Checker<'_> {
                 return Err(error("E_TYPE: match arms have different types"));
             }
             result = Some(value.ty);
-            let value = value.expect(value_type(result), value_type(result).owner())?;
+            let value = self
+                .share_copy_sum(value)
+                .expect(value_type(result), value_type(result).owner())?;
             let value = if code.is_empty() {
                 value
             } else {

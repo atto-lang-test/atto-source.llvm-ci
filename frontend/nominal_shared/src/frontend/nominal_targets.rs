@@ -48,6 +48,8 @@ fn builder_class(index: usize) -> RawClass {
     RawClass {
         name: format!("$ActorTargetsBuilder{index}"),
         public: true,
+        value_type: false,
+        inverted: false,
         fields: vec![
             field("$entries", "String", true),
             field("$limit", "int", false),

@@ -1,4 +1,4 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift fb416045a36b.
+//! Nominal graph SSA planning pinned from atto-source.cranelift 1be0c42d1250.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
@@ -657,6 +657,37 @@ impl Lower<'_, '_> {
         one_guard(self.builder, token, self.fail);
         Ok((region, token))
     }
+    /// Removes the last element: whether there was one, and its bits.
+    fn pop_element(&mut self, array: &Guest) -> Result<[Value; 2], String> {
+        let array = self.expression(array)?;
+        let (region, token) = self.writable_array(array)?;
+        let pop = self
+            .imports
+            .arrays
+            .as_ref()
+            .and_then(|arrays| arrays.pop)
+            .ok_or("E_NOMINAL_POP_ABI")?;
+        let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            8,
+            3,
+        ));
+        let address = self.builder.ins().stack_addr(I64, slot, 0);
+        let zero = constant(self.builder, 0);
+        self.builder
+            .ins()
+            .store(MemFlagsData::new(), zero, address, 0);
+        // This root-owned array table stores typed logical handles as
+        // elements. Its physical allocations remain rooted at the
+        // invocation; pop moves the logical element with no copy.
+        let state = call(self.builder, pop, &[region, token, zero, address, zero]);
+        let tag = self.builder.ins().uextend(I64, state);
+        let payload = self
+            .builder
+            .ins()
+            .load(I64, MemFlagsData::new(), address, 0);
+        Ok([tag, payload])
+    }
     fn writable_array(&mut self, array: Value) -> Result<(Value, Value), String> {
         self.writable_array_typed(array, false)
     }
@@ -1003,13 +1034,40 @@ impl Lower<'_, '_> {
                         value
                     }
                     Binary::BitAnd => self.builder.ins().band(lhs, rhs),
-                    Binary::LogicalShiftRight => {
+                    Binary::BitXor => self.builder.ins().bxor(lhs, rhs),
+                    Binary::Rem | Binary::Mod => {
+                        one_guard(self.builder, rhs, self.fail);
+                        // MIN rem -1 is 0, but a native remainder may trap on
+                        // it. Every value rem 1 is 0 too, so divide by 1.
+                        let negative_one = self.builder.ins().icmp_imm_s(IntCC::Equal, rhs, -1);
+                        let one = constant(self.builder, 1);
+                        let divisor = self.builder.ins().select(negative_one, one, rhs);
+                        let rest = self.builder.ins().srem(lhs, divisor);
+                        if *op == Binary::Rem {
+                            rest
+                        } else {
+                            let size = self.builder.ins().iabs(rhs);
+                            let raised = self.builder.ins().iadd(rest, size);
+                            let negative =
+                                self.builder
+                                    .ins()
+                                    .icmp_imm_s(IntCC::SignedLessThan, rest, 0);
+                            self.builder.ins().select(negative, raised, rest)
+                        }
+                    }
+                    Binary::ShiftLeft
+                    | Binary::LogicalShiftRight
+                    | Binary::ArithmeticShiftRight => {
                         let valid =
                             self.builder
                                 .ins()
                                 .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, rhs, 63);
                         guard(self.builder, valid, self.fail);
-                        self.builder.ins().ushr(lhs, rhs)
+                        match op {
+                            Binary::ShiftLeft => self.builder.ins().ishl(lhs, rhs),
+                            Binary::LogicalShiftRight => self.builder.ins().ushr(lhs, rhs),
+                            _ => self.builder.ins().sshr(lhs, rhs),
+                        }
                     }
                     Binary::Div => {
                         one_guard(self.builder, rhs, self.fail);
@@ -1324,35 +1382,10 @@ impl Lower<'_, '_> {
                 constant(self.builder, 0)
             }
             Guest::ArrayPop(schema, array) => {
-                let array = self.expression(array)?;
-                let (region, token) = self.writable_array(array)?;
-                let pop = self
-                    .imports
-                    .arrays
-                    .as_ref()
-                    .and_then(|arrays| arrays.pop)
-                    .ok_or("E_NOMINAL_POP_ABI")?;
-                let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let address = self.builder.ins().stack_addr(I64, slot, 0);
-                let zero = constant(self.builder, 0);
-                self.builder
-                    .ins()
-                    .store(MemFlagsData::new(), zero, address, 0);
-                // This root-owned array table stores typed logical handles as
-                // elements. Its physical allocations remain rooted at the
-                // invocation; pop moves the logical element with no copy.
-                let state = call(self.builder, pop, &[region, token, zero, address, zero]);
-                let tag = self.builder.ins().uextend(I64, state);
-                let payload = self
-                    .builder
-                    .ins()
-                    .load(I64, MemFlagsData::new(), address, 0);
-                self.allocate_record(*schema, 0, &[tag, payload])?
+                let popped = self.pop_element(array)?;
+                self.allocate_record(*schema, 0, &popped)?
             }
+            Guest::Row(..) => return Err("E_NOMINAL_ROW_PLACE".into()),
             Guest::Http(op, args) => self.http_operation(*op, args)?,
             Guest::Cli(op, args) => self.cli_operation(*op, args)?,
             Guest::TaskSpawnV2(index, layout, actor, text, channel, captures) => {
@@ -1773,6 +1806,10 @@ impl Lower<'_, '_> {
                             .store(MemFlagsData::new(), zero, address, 0);
                     }
                 }
+                // An unused popped element needs no Option record.
+                Instruction::Eval(Guest::ArrayPop(_, array)) => {
+                    self.pop_element(array)?;
+                }
                 Instruction::Eval(expr) => {
                     self.expression(expr)?;
                 }
@@ -1854,6 +1891,7 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
         | Guest::Await(_, value)
         | Guest::ArrayPop(_, value) => collect_expr(value, texts, calls),
         Guest::Binary(_, left, right)
+        | Guest::Row(left, right)
         | Guest::ArrayGet(left, right)
         | Guest::ArrayGetCopy(_, left, right)
         | Guest::ProductIndex(_, _, left, right)

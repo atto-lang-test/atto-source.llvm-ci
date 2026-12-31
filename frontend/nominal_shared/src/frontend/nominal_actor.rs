@@ -790,6 +790,7 @@ impl Checker<'_> {
             temporary_exclusive: HashSet::new(),
             suspension_count: 0,
             audit: None,
+            checked_rows: HashSet::new(),
         };
         let (mut instructions, returned) = inner.statements(&mut task_scope, body)?;
         if !returned {

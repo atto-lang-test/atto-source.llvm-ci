@@ -32,7 +32,7 @@
 +    pub receive: usize,
 +    pub tear_down: Option<usize>,
  }
-@@ -948,3 +948,3 @@
+@@ -1005,3 +1005,3 @@
  }
 -pub(crate) const SEND_ERROR_SCHEMA: i64 = (1 << 25) + 9;
 +pub const SEND_ERROR_SCHEMA: i64 = (1 << 25) + 9;
