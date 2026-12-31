@@ -2628,6 +2628,36 @@ if(BUILD_TESTING)
     target_compile_options(oreslang-native-http-exchange-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     add_test(NAME native_http_exchange_generation_ownership COMMAND oreslang-native-http-exchange-test)
     set_tests_properties(native_http_exchange_generation_ownership PROPERTIES TIMEOUT 20)
+    # Three-pool source HTTP profile: real server, scheduler and sockets, with a
+    # small handwritten guest. Same inputs as scripts/build-native-source-http.sh;
+    # this is NOT compiled .atto guest proof.
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND AND (APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
+        set(native_source_http_runtime)
+        foreach(name IN ITEMS NativeActorScheduler ActorOwnedI64Heap NativeOresVM NativeActorFuture
+                SourceActorBootstrap NativeExecutionContextStore NativeContinuationStore
+                NativeAwaitTraceBridge NativeLogicalTrace NativeActorLogicalFramesV1
+                NativeStringRegion SourceActorStringIngress NativeRecordRegion NativeIntArrayRegion
+                NativeActorStringState NativeProcessValues NativeStringArrayCodec)
+            list(APPEND native_source_http_runtime src/main/cpp/oreslang/runtime/${name}.c)
+        endforeach()
+        add_executable(oreslang-native-http-carrier-topology-server
+            examples/native-http/server.cpp
+            src/main/cpp/oreslang/runtime/NativeHttpActorTurn.cpp
+            src/main/cpp/oreslang/runtime/NativeHttpClientV1.cpp
+            src/main/cpp/oreslang/runtime/NativeSourceHttpActorOperationsV1.cpp
+            tests/native_http_carrier_topology_guest.c ${native_source_http_runtime})
+        target_compile_definitions(oreslang-native-http-carrier-topology-server PRIVATE ORES_NATIVE_HTTP_SOURCE_ROOT=1)
+        target_compile_features(oreslang-native-http-carrier-topology-server PRIVATE cxx_std_17)
+        set_target_properties(oreslang-native-http-carrier-topology-server PROPERTIES
+            C_STANDARD 11 C_STANDARD_REQUIRED ON)
+        target_include_directories(oreslang-native-http-carrier-topology-server PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+        target_link_libraries(oreslang-native-http-carrier-topology-server PRIVATE Threads::Threads)
+        add_test(NAME native_http_carrier_topology COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_http_carrier_topology.py" --fixture
+            --server $<TARGET_FILE:oreslang-native-http-carrier-topology-server>)
+        set_tests_properties(native_http_carrier_topology PROPERTIES TIMEOUT 120)
+    endif()
 
     # Host-only trusted pointer substrate. This is NOT a source-level unsafe
     # pointer permission, compiler lowering, or LLVM guest execution proof.
