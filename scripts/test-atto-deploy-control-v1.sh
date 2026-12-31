@@ -220,22 +220,23 @@ other_machine() (
   PATH="$dir/bin:$PATH" want 2 stage "${c[@]}" "${far[@]}" --source "$fx/counter-v1.atto"; grep -q 'this machine is Plan9' "$dir/err" || fail reason
 
   # The connection dies while a canary is watched: the command logs in again and sees the end.
-  watched() { # VERSION SHA : start a canary that cannot finish, and wait until it is being watched
-    want 0 stage "${c[@]}" "${far[@]}" --image "$1" --sha256 "$2"; clean; : >"$dir/watch-err"
+  watched() { # start a canary that cannot finish, of a good version, and wait until it is being watched
+    want 0 stage "${c[@]}" "${far[@]}" --image "$v2" --sha256 "$s2"; clean; : >"$dir/watch-err"
     "$cli" canary "${c[@]}" "${far[@]}" --steps 10,100 --samples 1000000000 --step-timeout 600 >"$dir/watch" 2>"$dir/watch-err" & watcher=$!
-    for _ in $(seq 600); do grep -q '^step 1' "$dir/watch-err" && break; sleep 0.1; done
+    for _ in $(seq 600); do grep -q '^step 1' "$dir/watch-err" && break; kill -0 "$watcher" || break; sleep 0.1; done
     child="$(pgrep -P "$(pgrep -P "$watcher")")" || fail "no ssh: $(cat "$dir/watch-err")"   # the command starts a shell that starts ssh
   }
-  watched "$v2" "$s2"; kill -9 "$child"
+  watched; kill -9 "$child"
   want 0 rollback "${c[@]}" --socket "$near"; said 'kind\tcanary-cancel'
   code=0; wait "$watcher" || code=$?
   [ "$code" = 1 ] && grep -qx "canary$(printf '\t')rolled-back" "$dir/watch" || fail "lost the canary, exit $code: $(cat "$dir/watch-err")"
 
   # The command itself is killed: its ssh ends and nothing stays behind.
-  watched "$v3" "$s3"; kill -9 "$watcher"; wait "$watcher" 2>/dev/null || true
+  watched; kill -9 "$watcher"; wait "$watcher" 2>/dev/null || true
   for _ in $(seq 100); do kill -0 "$child" 2>/dev/null || break; sleep 0.1; done
   kill -0 "$child" 2>/dev/null && fail "ssh outlived the command"
-  clean; sleep 1; ls -d "${TMPDIR:-/tmp}/atto-$watcher-"* /tmp/atto-"$watcher"-* 2>/dev/null && fail "local directory left"
+  clean; sleep 1
+  for left in "${TMPDIR:-/tmp}/atto-$watcher-"* "/tmp/atto-$watcher-"*; do [ ! -e "$left" ] || fail "$left was left behind"; done
 
   # No room for uploads: a stage is refused, going back still works.
   chmod 500 "$dir/uploads"

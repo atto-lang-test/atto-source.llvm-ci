@@ -49,7 +49,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: atto-lang/atto-deploy.rs
-          ref: 51e7e17b71d760ed62f9c86f17c93aec37f5f1b1
+          ref: 5651b6eb5b23137d1a60f05cf8a6b30552ded3d3
           path: _deploy
           persist-credentials: false
       - name: Build compiler and run the hot deploy gate
