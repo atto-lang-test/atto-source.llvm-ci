@@ -13,6 +13,7 @@ on:
       - 'tests/atto_actor_hot_deploy_v1_test.c'
       - 'tests/atto_canary_controller_v1_test.c'
       - 'tests/atto_deploy_receipts_v1_test.c'
+      - 'tests/atto_image_digest_v1_test.c'
       - 'tests/atto_stdlib_deploy_route_guest.c'
       - 'tests/fixtures/atto-hot-deploy/**'
       - 'tests/fixtures/atto-hot-deploy-receive/**'

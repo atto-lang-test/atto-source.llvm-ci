@@ -93,6 +93,19 @@ stops replying is not detected at staging.
 Refused with a reason: other message types, `on_start`, actor methods, other
 effects in `receive`, and Wasm or embedded targets.
 
+## Loading an image
+
+`atto_actor_image_load_verified_v1` takes the SHA-256 the caller expects. The
+file is read once, checked, and a private copy of those bytes is loaded, so:
+
+- a file with any other digest is refused before any of its code runs;
+- replacing the file during or after loading changes nothing.
+
+Take the expected digest from an authenticated source such as the release
+record. Computing it from the file being loaded proves nothing. Signatures and
+the libraries an image links to are not checked here.
+`atto_actor_image_load_v1` skips the comparison and is for local development.
+
 ## Operation receipts
 
 A controller that loses the reply to a request can send it again safely. Get

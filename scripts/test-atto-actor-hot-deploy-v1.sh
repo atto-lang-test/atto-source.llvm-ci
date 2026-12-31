@@ -120,6 +120,19 @@ for opt in $opts; do
   ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
     "$work/receipts-O$opt" "$work/counter-v2-O$opt.$so_ext" "$fx/receipt-vectors-v1.txt" | tee "$work/out-receipts-O$opt"
   grep -q "^ATTO_DEPLOY_RECEIPTS_V1_PASS " "$work/out-receipts-O$opt"
+  # Digest-checked loading. The digests come from shasum, not from the runtime.
+  "$cc" -O"$opt" -g "${san[@]}" -std=c11 -pthread -I "$root/src/main/cpp" \
+    "$work/counter-v1-O$opt.o" "$root/tests/atto_image_digest_v1_test.c" "${runtime_c[@]}" \
+    ${host_flags[@]+"${host_flags[@]}"} -o "$work/digest-O$opt"
+  "$cc" -fPIC "${so_flags[@]}" -DATTO_CONSTRUCTOR_IMAGE "$root/tests/atto_image_digest_v1_test.c" -o "$work/constructor-O$opt.$so_ext"
+  sum() { shasum -a 256 "$1" | cut -d' ' -f1; }
+  images=("$work/counter-v2-O$opt.$so_ext" "$work/counter-v3-unhealthy-O$opt.$so_ext" "$work/constructor-O$opt.$so_ext")
+  mkdir "$work/swap-O$opt" "$work/tmp-O$opt"
+  TMPDIR="$work/tmp-O$opt" ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 "$work/digest-O$opt" "$work/swap-O$opt" \
+    "${images[0]}" "$(sum "${images[0]}")" "${images[1]}" "$(sum "${images[1]}")" "${images[2]}" "$(sum "${images[2]}")" \
+    | tee "$work/out-digest-O$opt"
+  grep -q "^ATTO_IMAGE_DIGEST_V1_PASS " "$work/out-digest-O$opt"
+  test -z "$(ls -A "$work/tmp-O$opt")"   # no copy left behind
   # Independent SHA-256 of every printed old-heap digest preimage (HU07, HU14).
   for hu in HU07 HU14; do
     pre="$(grep -m1 "^ATTO_HEAP_DIGEST_PREIMAGE hu=$hu " "$work/out-O$opt")"

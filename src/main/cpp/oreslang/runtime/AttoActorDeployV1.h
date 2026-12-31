@@ -27,7 +27,7 @@
  *   - one process; operation receipts are kept in memory only, and there is
  *     no distributed placement.
  * Descriptor digests are compatibility identifiers, not authority. The image
- * SHA-256 is provenance for audit, not a signature check.
+ * SHA-256 names the exact bytes that were loaded; it is not a signature check.
  */
 #include "oreslang/runtime/SourceActorBootstrap.h"
 
@@ -86,11 +86,20 @@ AttoDeployStatusV1 atto_actor_image_static_v1(
     OresSourceActorInit init, OresSourceActorMessage on_message,
     AttoActorImageV1** out);
 
-/* dlopen(RTLD_NOW|RTLD_LOCAL) an independently compiled shared object and
- * resolve `oreslang_actor_<type>_{init,on_message}` and `atto_actor_<type>_abi_v1`
- * from the loader lookup scope. Native constructors and dependency code may run
- * during dlopen. Trusted immutable artifacts only; the path digest is not a
- * signature or a binding to the exact mapped bytes. */
+/* Load an independently compiled shared object, but only if its SHA-256 is
+ * expected_sha256; otherwise INVALID_ARTIFACT, and none of its code has run.
+ * Use a digest from an authenticated source, never one computed from `path`.
+ *
+ * The file is read once and a private copy of those bytes is loaded, so
+ * replacing `path` at any time cannot change what runs. Resolves
+ * `oreslang_actor_<type>_{init,on_message}` and `atto_actor_<type>_abi_v1`.
+ * Constructors run during loading, and libraries it links to are not covered
+ * by the digest. Trusted artifacts only: tenant code belongs in a tenant VM. */
+AttoDeployStatusV1 atto_actor_image_load_verified_v1(
+    const char* path, const uint8_t expected_sha256[32], const char* actor_type,
+    AttoActorImageV1** out);
+
+/* The same without an expected digest, for local development. */
 AttoDeployStatusV1 atto_actor_image_load_v1(
     const char* path, const char* actor_type, AttoActorImageV1** out);
 
