@@ -16,6 +16,6 @@ define serial actor Sink as {
 }
 pub fnc main(): int {
   const graph = spawn Source() rpipe! spawn Sink();
-  stop graph;
+  stop! graph;
   return 43;
 }
