@@ -306,7 +306,8 @@ struct OresNativeActorScheduler {
     uint64_t timers_fired, timers_cancelled;
     /* I/O PARK (contracts/v1/CONTROL_LOOP_V1.md): carrier-integrated
      * readiness. The keeper blocks in epoll/kqueue with the next timer
-     * deadline as timeout; busy carriers poll nonblocking at a bounded rate.
+     * deadline as timeout; when no keeper owns the poller, busy carriers
+     * poll nonblocking at a bounded rate under the scheduler lock.
      * Preallocated watch table; tokens are (generation << 32) | (index + 1). */
     int io_enabled;
     int io_poll_fd;
@@ -3168,6 +3169,9 @@ static size_t io_deliver_locked(OresNativeActorScheduler* s, const IoEvent* ev, 
 }
 
 static size_t poll_io_nonblocking_locked(OresNativeActorScheduler* s, uint64_t* polls) {
+    /* The parked keeper owns the poller even while outside the scheduler
+     * lock. Only take the nonblocking poll role when that lease is free. */
+    if (s->timer_keeper_waiting) return 0;
     const uint64_t now = timer_now_locked(s);
     if (now - s->io_last_poll < IO_POLL_INTERVAL_NS) return 0;
     s->io_last_poll = now;
@@ -3242,6 +3246,9 @@ int ores_native_actor_scheduler_configure_io(
         s->io_wake_fd = wake_fd;
         if (!s->timer_origin) s->timer_origin = monotonic_ns();
         if (!s->timer_wheel) s->timer_wait_until = UINT64_MAX;
+        /* An existing timer keeper may still be parked on timer_cv. Wake
+         * it before switching subsequent signals to the kernel poller. */
+        if (s->timer_keeper_waiting) keeper_signal_locked(s);
         s->io_enabled = 1;
     } else {
         if (poll_fd >= 0) close(poll_fd);
