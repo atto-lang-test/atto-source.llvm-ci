@@ -21,6 +21,8 @@ test('alloc tier is bounded, owner-local, no clock or I/O, disabled path does no
 });
 test('static probe IDs preserve Java/common-source registry identity',()=>{
  const records=[...ids.matchAll(/pub fnc ([a-z0-9_]+)\(\) -> int \{ return (\d+); \}/g)];
- assert.deepEqual(records.map(m=>Number(m[2])),[23,24,25,26,27,28,29]);
+ assert.deepEqual(records.map(m=>Number(m[2])),[26,27,28,29]);
+ // 23..25 belong to the actor runtime and are not in the core registry.
+ assert.doesNotMatch(ids,/pub fnc (?:actor|scheduler)_/);
  assert.equal(new Set(records.map(m=>m[1])).size,records.length);
 });
