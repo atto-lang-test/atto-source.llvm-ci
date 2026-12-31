@@ -23,6 +23,9 @@ std::string emit_direct_pair_module(std::string_view source);
 // both into i64 slots/results; bool values are always normalized to 0 or 1.
 enum class ScalarType { I64, Bool, String };
 
+// No coverage counter: the value of every site field outside a coverage build.
+inline constexpr std::uint32_t kNoCoverageSite = UINT32_MAX;
+
 // Sum payloads are values, never untyped integer handles or class pointers.
 struct NativeSumType {
     enum class Kind { Option, Result };
@@ -309,6 +312,7 @@ struct LocalBinding {
     mutable ScalarType scalar_type = ScalarType::I64;
     bool inferred_scalar = false; // resolved by scalar type pass, never assume i64
     bool inferred_val_referent = false; // val inference retains writable nominal contents
+    bool inferred_match = false; // match subject or payload; typed by the Option/Result pass
     std::string pending_type_alias; // transparent compile-time alias identity
     std::size_t offset = 0;
     std::string sum_type;
@@ -321,6 +325,7 @@ struct LocalBinding {
     bool assignable = false; // mutable lexical slot, distinct from referent capability
     bool explicit_factory_take = false; // direct owned class result, not a place move or record view loan
     std::string shared_class;
+    std::uint32_t coverage_site = kNoCoverageSite;
 };
 
 struct ClassField {
@@ -488,10 +493,12 @@ struct ActorAction {
     std::size_t index = 0;
 };
 
+// One step of an actor hook, in source order.
 struct ActorFieldWrite {
-    std::string field;
+    std::string field; // actor field, or the new name when binds_local
     std::unique_ptr<Expression> expression;
     std::size_t offset = 0;
+    bool binds_local = false; // `val name = <int>;`, visible to later steps
 };
 
 struct Statement {
@@ -529,6 +536,12 @@ struct Statement {
     // The explicit update arrow currently supports proven intrinsic scalar
     // bindings only. The scalar and ownership passes still check each store.
     bool scalar_update_arrow = false;
+    // Counters set by CoveragePlanV1.hpp: this statement, its true arm, and its
+    // false path (an else arm or a missing else). A for loop keeps the update
+    // clause in coverage_else; its initializer is branch_local.
+    std::uint32_t coverage_site = kNoCoverageSite;
+    std::uint32_t coverage_then = kNoCoverageSite;
+    std::uint32_t coverage_else = kNoCoverageSite;
 };
 
 // Side-effect-free equality guard with return-only taken branch.
@@ -544,6 +557,11 @@ struct GuardedReturn {
     std::unique_ptr<Expression> rhs;
     std::unique_ptr<Expression> result;
     std::size_t offset = 0;
+    std::size_t return_offset = 0; // the return marker; offset is the `if`
+    std::uint32_t coverage_site = kNoCoverageSite;
+    std::uint32_t coverage_then = kNoCoverageSite;
+    std::uint32_t coverage_else = kNoCoverageSite;
+    std::uint32_t coverage_return = kNoCoverageSite;
 };
 
 // Experimental LLVM AOT-only, single-owner scalar loop frame. The grammar
@@ -623,6 +641,10 @@ struct Function {
     FunctionEffects declared_effects{};
     bool has_declared_effects = false;
     std::string return_sum;
+    bool has_terminal_return = false;
+    std::size_t return_offset = 0; // the final return marker, if there is one
+    std::uint32_t coverage_entry = kNoCoverageSite;
+    std::uint32_t coverage_return = kNoCoverageSite;
 };
 
 // Rechecked by both parser admission and LLVM codegen, including forged ASTs.
@@ -746,12 +768,20 @@ struct ActorDecl {
     // source binding is consumed only by this terminal socket read.
     std::optional<std::uint64_t> hosted_socket_deadline_ns;
     bool canonical_receive() const { return sealed_receive || ingress != ActorIngress::LegacyI64; }
+    // `define serial actor`. Every native handler already runs to completion
+    // before the next message and the mailbox is the only way in, so this
+    // changes only what the source may write: direct `self.f`.
+    bool serial = false;
     std::vector<LocalBinding> fields; // bounded, actor-confined integer slots
     Function on_message; // exactly one synchronous pub on_message(int): int
     // Written as receive(ActorMail<int>): void. on_message then holds its
     // lowering: `mail.value` is the parameter and the self.send value (0 if
     // none) is the turn result the runtime records.
     bool sealed_receive = false;
+    // `on_start(): void`, or null. Its steps run once per incarnation, after
+    // the field initializers and before the first message. A hot upgrade keeps
+    // the incarnation, so it never runs this again.
+    std::unique_ptr<Function> on_start;
     std::size_t offset = 0;
     MaxActorThreads max_actor_threads = MaxActorThreads::LOW;
     // Native synchronous logical receiver frames. Lifetime 0 means uncapped.
@@ -1030,6 +1060,15 @@ Program parse_verified_strict_i64(std::string_view source, int language_version 
 // Standalone host protocol artifact admission. Scalar main is optional.
 Program parse_verified_protocol_actor_library(std::string_view source, int language_version = 0);
 
+// A file may open with `define module X as ... end` and go on with other
+// declarations. The parser then returns the module alone and reports its source
+// range in `leading`; the loader parses the rest with X in `bound`.
+struct InlineModules {
+    struct Range { std::size_t begin = 0, end = 0; };
+    std::vector<std::string> bound;
+    std::optional<Range> leading;
+};
+
 // Internal module-linking stages: syntax trees are NOT admitted for codegen.
 // resolve_and_validate_program must run after all module names are resolved.
 Program parse_unresolved_program(std::string_view source, bool experimental_owned_int = false,
@@ -1037,7 +1076,8 @@ Program parse_unresolved_program(std::string_view source, bool experimental_owne
                                  bool experimental_pointer_int_aot = false,
                                  int language_version = 0,
                                  bool relative_import_unit = false,
-                                 bool legacy_source = false, bool package_export_unit = false);
+                                 bool legacy_source = false, bool package_export_unit = false,
+                                 InlineModules* inline_modules = nullptr);
 // HOST-ONLY preparatory AST: caller must supply already authenticated frozen
 // source bytes, and only the verified package graph may consume the result.
 // Unlike parse_program(), this must never authorize IR or guest execution.
