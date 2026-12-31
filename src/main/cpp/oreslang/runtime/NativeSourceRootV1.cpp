@@ -1484,6 +1484,10 @@ bool complete_local_pending_locked(OresSourceRootContextV1 &context, Pending &pe
     }
     return pending.completed;
 }
+// What a wait in a schedule trace is for: an id, or a deadline.
+[[maybe_unused]] long long schedule_object(const Pending &pending) {
+    return static_cast<long long>(pending.kind == PendingKind::sleep ? static_cast<int64_t>(pending.deadline) : pending.future);
+}
 bool local_pending(PendingKind kind) {
     return kind == PendingKind::actor_spawn || kind == PendingKind::actor_request || kind == PendingKind::actor_done ||
            kind == PendingKind::task_join || kind == PendingKind::channel_read || kind == PendingKind::channel_write ||
@@ -2589,7 +2593,7 @@ void task_turn(OresSourceTaskContextV1 &task, bool resume, bool cancelled) {
     if (status == ORES_SOURCE_ROOT_SUSPENDED && task.pending.kind != PendingKind::none &&
         !task.pending.completed) {
         ATTO_SCHEDULE_RECORD("K %lld %d %lld", (long long)task.id, static_cast<int>(task.pending.kind),
-                             (long long)task.pending.future);
+                             schedule_object(task.pending));
         task_detach(task);
         task_arm(task);
     } else {
@@ -2858,7 +2862,7 @@ void guest_turn(OresSourceRootContextV1 &context, bool resume) {
         }
         if (status == ORES_SOURCE_ROOT_SUSPENDED && context.pending.kind != PendingKind::none &&
             !context.pending.completed) {
-            ATTO_SCHEDULE_RECORD("K 0 %d %lld", static_cast<int>(context.pending.kind), (long long)context.pending.future);
+            ATTO_SCHEDULE_RECORD("K 0 %d %lld", static_cast<int>(context.pending.kind), schedule_object(context.pending));
             detach(context);
             arm_pending(context);
         } else if (status == ORES_SOURCE_ROOT_COMPLETED && context.pending.kind == PendingKind::none &&

@@ -742,6 +742,7 @@ static void controlled_time_locked(OresNativeActorScheduler* s) {
         s->timer_next = 0;
         published = poll_timers_locked(s);
     }
+    atto_schedule_record("C %llu", (unsigned long long)atto_schedule_clock_ns());
 }
 /* One carrier runs everything, so any lane with work could be the next one to
  * reach a carrier in a real run, and a timer could fire before any of them.

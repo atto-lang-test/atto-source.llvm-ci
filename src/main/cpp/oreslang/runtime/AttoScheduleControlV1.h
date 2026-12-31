@@ -31,11 +31,12 @@
  *   n TYPE state|messages TEXT  the compiler's contract text
  *   D LANE KIND LANES...        the turn that runs, then every lane that could;
  *                               the first D is step 0
+ *   C NANOSECONDS               the clock, after a step that let time pass
  *   V STEP LANE                 the plan asked for a lane that could not run
  *   A ACTOR LANE FRAME TYPE SERIAL   an actor was created by FRAME
  *   G FRAME ACTOR               its start was requested
  *   B FRAME ACTOR ROLE SEQ ORD  a receive (1), start (0) or tear_down (2) began
- *   K FRAME KIND OBJECT         it is waiting
+ *   K FRAME KIND OBJECT         it is waiting; for a sleep OBJECT is the deadline
  *   H FRAME KIND OBJECT         that wait is over
  *   E FRAME OK                  it ended
  *   T FRAME TASK                a task was started

@@ -497,7 +497,7 @@ void mail_run(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, b
         parked = status == ORES_SOURCE_ROOT_SUSPENDED && task.pending.kind != PendingKind::none && !task.pending.completed;
         if (parked) {
             ATTO_SCHEDULE_RECORD("K %lld %d %lld", (long long)id, static_cast<int>(task.pending.kind),
-                                 (long long)task.pending.future);
+                                 schedule_object(task.pending));
             task_detach(task);
         } else {
             if (task.pending.kind != PendingKind::none)
