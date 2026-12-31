@@ -2133,7 +2133,8 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             throw std::runtime_error("invalid native HTTP actor claim plan");
         if (actor.canonical_receive() &&
                 (wasm32_target || cortex_m_target || tenant_vm_guest))
-            throw std::runtime_error("native ActorMail receive requires the hosted DATA mailbox");
+            throw std::runtime_error(
+                "NATIVE_ACTOR_INGRESS_UNSUPPORTED: native actor receive/private abstract slots unsupported: native ActorMail receive requires the hosted DATA mailbox");
         if (actor.hosted_socket_deadline_ns) {
             if (wasm32_target || cortex_m_target || tenant_vm_guest)
                 throw std::runtime_error(
@@ -2860,7 +2861,6 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             } else if (actor.on_message.actor_task_await_name.empty()) {
                 const char* suffix = "on_message";
                 if (actor.ingress == ActorIngress::MailString) suffix = "receive_string";
-                else if (actor.ingress == ActorIngress::MailI64) suffix = "receive_i64";
                 auto* actorHandler = llvm::Function::Create(
                     llvm::FunctionType::get(i64, {native_ptr, i64, i64, i64}, false),
                     llvm::Function::ExternalLinkage, prefix + suffix, module);

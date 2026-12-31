@@ -670,7 +670,7 @@ inline bool valid_bounded_actor_churn(const Function& fn) {
 /** Frozen scheduler tier, distinct from ActorGroup-wide parallelism. */
 enum class MaxActorThreads : std::uint8_t { LOW = 1, MEDIUM = 2, HIGH = 3 };
 
-enum class ActorIngress { LegacyI64, MailI64, MailString };
+enum class ActorIngress { LegacyI64, MailString };
 
 inline constexpr char native_http_method_slot[] = "$http_exchange_method";
 inline constexpr char native_http_target_slot[] = "$http_exchange_target";
@@ -745,9 +745,13 @@ struct ActorDecl {
     // The trusted host supplies the connection per actor incarnation. The
     // source binding is consumed only by this terminal socket read.
     std::optional<std::uint64_t> hosted_socket_deadline_ns;
-    bool canonical_receive() const { return ingress != ActorIngress::LegacyI64; }
+    bool canonical_receive() const { return sealed_receive || ingress != ActorIngress::LegacyI64; }
     std::vector<LocalBinding> fields; // bounded, actor-confined integer slots
-    Function on_message; // one native scalar handler, with an internal i64 ABI
+    Function on_message; // exactly one synchronous pub on_message(int): int
+    // Written as receive(ActorMail<int>): void. on_message then holds its
+    // lowering: `mail.value` is the parameter and the self.send value (0 if
+    // none) is the turn result the runtime records.
+    bool sealed_receive = false;
     std::size_t offset = 0;
     MaxActorThreads max_actor_threads = MaxActorThreads::LOW;
     // Native synchronous logical receiver frames. Lifetime 0 means uncapped.
