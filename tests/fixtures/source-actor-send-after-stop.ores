@@ -8,7 +8,7 @@ define actor Worker as {
 }
 pub fnc main(): int {
   const worker = spawn Worker();
-  stop worker;
+  stop! worker;
   worker.send(1);
   return 43;
 }

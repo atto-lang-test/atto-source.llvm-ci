@@ -5,7 +5,7 @@ define actor Worker as {
 fnc answer(): int { return 43; }
 pub fnc main(): int {
   const worker = spawn Worker();
-  stop worker;
+  stop! worker;
   await worker.get_done();
   return answer();
 }

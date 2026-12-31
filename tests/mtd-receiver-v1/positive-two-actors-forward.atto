@@ -23,7 +23,7 @@ pub fnc main(): int {
   const two = spawn Foo2();
   one.send(1);
   two.send(2);
-  stop one;
-  stop two;
+  stop! one;
+  stop! two;
   return 42;
 }

@@ -48,8 +48,8 @@ pub fnc main(): int {
   const timer: ActorRef<Timed> = spawn Timed();
   const parked: ActorRef<Parked> = spawn Parked();
   worker.send(19);
-  stop worker;
-  stop timer;
-  stop parked;
+  stop! worker;
+  stop! timer;
+  stop! parked;
   return 42;
 }

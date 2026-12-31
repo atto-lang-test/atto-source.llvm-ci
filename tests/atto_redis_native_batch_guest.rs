@@ -48,7 +48,7 @@ fn verify_guest_source(source: &str) {
     assert!(source.contains("digest = digest * 1000"));
     assert!(source.contains("pub fnc on_message(int batch): int"));
     assert!(source.contains("await worker.get_ready();"));
-    assert!(source.contains("stop worker;"));
+    assert!(source.contains("stop! worker;"));
     for line in ["return 207;", "return 209;"] {
         assert!(!source.contains(line),
             "GET results must derive from owned state, not fixed oracle literals");

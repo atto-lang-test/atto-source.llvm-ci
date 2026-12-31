@@ -13,6 +13,6 @@ define actor Ordered as {
 pub fnc main(): int {
   const a = spawn Ordered();
   a.send(2);
-  stop a;
+  stop! a;
   return 43;
 }

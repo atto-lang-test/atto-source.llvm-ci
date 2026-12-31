@@ -9,6 +9,6 @@ define actor Worker as {
 }
 pub fnc main(): int {
   const worker: ActorRef<Worker> = spawn Worker();
-  stop worker;
+  stop! worker;
   return 43;
 }

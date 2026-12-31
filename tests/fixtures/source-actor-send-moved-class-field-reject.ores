@@ -13,6 +13,6 @@ pub fnc main(): int {
   let Pair moved = rt take p;
   const worker = spawn Worker();
   worker.send(p.value);
-  stop worker;
+  stop! worker;
   return 43;
 }

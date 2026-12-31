@@ -17,7 +17,7 @@ pub fnc main(): int {
     right.send(8);
     left.send(3);
     left.send(4);
-    stop left;
-    stop right;
+    stop! left;
+    stop! right;
     return 43;
 }

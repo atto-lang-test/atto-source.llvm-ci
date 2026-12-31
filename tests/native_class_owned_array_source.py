@@ -404,7 +404,7 @@ pub fnc main(): int {
   const items = spawn Worker();
   let mut ValueCell box = new ValueCell();
   box.items.send(5);
-  stop items;
+  stop! items;
   return 42;
 }
 """, "native actor send requires direct named ActorRef receiver"),
@@ -589,7 +589,7 @@ def check(compiler, clang, source_root, sanitizers):
 pub fnc main(): int {
   const worker = spawn Worker();
   worker.send(1);
-  stop worker;
+  stop! worker;
   return 42;
 }
 """, encoding="utf-8")

@@ -17,6 +17,6 @@ pub fnc main(): int {
   partition.send(3);
   partition.send(4);
   partition.send(5);
-  stop partition;
+  stop! partition;
   return 43;
 }
