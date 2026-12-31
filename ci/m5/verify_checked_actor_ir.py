@@ -13,7 +13,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "fixtures/m4/shared_actor_counter.atto"
-EXPECTED_BLOB = "0f9aca24deb195d7f604a1bfb944e237629803f4"
+EXPECTED_BLOB = "7cd7440192f8393e451a287743e2cbcd4602170f"
 
 def blob(data):
     return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
@@ -74,7 +74,7 @@ def main():
             # Pony capabilities are a *semantic inspiration*, not AttoLang
             # aliases or a second grammar. The checked LLVM source path must
             # refuse them rather than erasing capability annotations.
-            ("pony_iso_keyword", "define actor Counter as", "define actor Counter iso as"),
+            ("pony_iso_keyword", "define serial actor Counter as", "define serial actor Counter iso as"),
             ("pony_trn_keyword", "let total: int = 0;", "let total: int trn = 0;"),
             ("pony_ref_keyword", "let total: int = 0;", "let total: int ref = 0;"),
             ("pony_val_keyword", "let total: int = 0;", "let total: int val = 0;"),

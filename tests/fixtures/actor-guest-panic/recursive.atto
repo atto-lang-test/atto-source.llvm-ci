@@ -8,7 +8,7 @@ fnc countdown(int n): int {
     if (n <= 0) { return 0; }
     return countdown(n - 1);
 }
-define actor Fragile as {
+define serial actor Fragile as {
     let total: int = 0;
     pub fnc on_message(int amount): int {
         total = total + fact(amount, 1);

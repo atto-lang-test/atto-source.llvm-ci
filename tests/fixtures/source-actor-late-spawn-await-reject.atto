@@ -1,6 +1,6 @@
 // Executed AOT guest: retire A while B lives, then spawn C in the same pool.
 // A, B and C must use distinct actor heap state and deterministic reclamation.
-define actor Counter as {
+define serial actor Counter as {
   let total: int = 0;
   pub fnc on_message(int n): int {
     total = total + n;

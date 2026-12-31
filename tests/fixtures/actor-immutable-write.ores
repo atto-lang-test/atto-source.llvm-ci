@@ -1,4 +1,4 @@
-define actor Counter as {
+define serial actor Counter as {
   const immutable: int = 40;
   pub fnc on_message(int message): int {
     immutable = 41;

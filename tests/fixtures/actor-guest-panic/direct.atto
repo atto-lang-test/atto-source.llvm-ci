@@ -1,5 +1,5 @@
 // A checked-arithmetic panic in one actor must fail only that actor.
-define actor Fragile as {
+define serial actor Fragile as {
     let total: int = 0;
     pub fnc on_message(int amount): int {
         total = total + amount;
