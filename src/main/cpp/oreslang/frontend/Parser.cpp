@@ -3071,15 +3071,6 @@ public:
                 require(";");
                 fail("package namespace imports require a verified package-export linker");
             }
-            if (token_.text == "extension") {
-                // `import extension from ...` still names a namespace.
-                Lexer look = lexer_;
-                const Token next = look.next();
-                if (next.text == "(" || next.text == "[" ||
-                        (next.kind == Kind::Identifier && next.text != "from"))
-                    fail("E_UNSUPPORTED: 'import extension' is not supported yet; "
-                         "extension methods work only in the file that declares them");
-            }
             // Parse namespace selectors to validate their syntax and collisions;
             // ordinary execution still rejects their distinct AST records below.
             if (token_.text == "contract")
@@ -3133,6 +3124,9 @@ public:
                 if (selected.package_selector.size() > 128)
                     fail("native namespace package selector exceeds 128 bytes");
                 const auto& selector = selected.package_selector;
+                if (selector.rfind("./", 0) == 0 || selector.rfind("../", 0) == 0)
+                    fail("E_UNSUPPORTED: a source file is not a namespace selector here; "
+                         "invalid native namespace package alias");
                 if (selector != "+/") {
                     if (!((selector.front() >= 'A' && selector.front() <= 'Z')
                             || (selector.front() >= 'a' && selector.front() <= 'z')))
@@ -3151,41 +3145,12 @@ public:
                     fail("native namespace import limit exceeded (32)");
                 continue;
             }
-            if (accept("fnc")) {
-                // Java-compatible named function import: `import fnc a, b from "p";`
-                // or `import fnc a as b from "p";`. One import record per name;
-                // the module loader binds each to the target file's pub function.
-                std::vector<ModuleImport> selected;
-                const std::size_t offset = token_.offset;
-                do {
-                    ModuleImport imported;
-                    imported.offset = offset;
-                    imported.selected_function = true;
-                    imported.selected_module = callable_identifier();
-                    imported.local_name = imported.selected_module;
-                    selected.push_back(std::move(imported));
-                } while (accept(","));
-                if (accept("as")) {
-                    if (selected.size() != 1) fail("named import aliases require exactly one selected name");
-                    selected.front().local_name = callable_identifier();
-                }
-                require("from");
-                if (token_.kind != Kind::String) fail("native function import requires a quoted source path");
-                const std::string path(token_.text);
-                if (path.empty() || path.size() > 4096) fail("native import path must contain 1..4096 bytes");
-                for (unsigned char ch : path)
-                    if (ch < 32 || ch == 127 || ch == '\\')
-                        fail("native import path escapes/control characters unsupported");
-                advance();
-                require(";");
-                for (auto& imported : selected) {
-                    if (module_names_.count(imported.local_name) || !function_import_names_.insert(imported.local_name).second)
-                        fail("duplicate imported function binding '" + imported.local_name + "'");
-                    imported.path = path;
-                    program.imports.push_back(std::move(imported));
-                }
+            if (token_.text == "fnc" || at_import_kind("extension")) {
+                named_import_declaration(program);
                 continue;
             }
+            if (token_.text == "(" || token_.text == "[")
+                fail("E_UNSUPPORTED: delimited mixed import lists are not supported yet");
             ModuleImport imported;
             imported.offset = token_.offset;
             imported.selected_class = accept("class");
@@ -3461,10 +3426,11 @@ public:
                 continue;
             }
             if (scalar_extension_ahead()) {
-                // Visibility matters only to `import extension`, which has no
-                // lowering yet; the generated name is never exported.
-                accept("pub");
+                // Visibility matters only to other files; the generated
+                // function itself is never exported.
+                const bool visible = accept("pub");
                 program.functions.push_back(scalar_extension_method());
+                scalar_extensions_.at(extension_method_name_).exported = visible;
                 continue;
             }
             // A receiver-first mtd is a declaration, not a standalone function.
@@ -3755,11 +3721,11 @@ public:
             // source FFI can acquire identity/dispatch authority here.
             const bool checked_scalar_main = namespace_checked_scalar_main(program);
             // Only the existing explicit relative-file function linker may
-            // consume this contextual core/types source identity. The
-            // standalone parser and final resolver retain their existing gates.
-            const bool linked_types = relative_import_unit_ &&
-                program.namespace_name == "types" &&
-                program.module.empty() && program.imports.empty() &&
+            // consume a function-only file with a namespace header. The header
+            // grants no `import namespace` identity here. The standalone
+            // parser and final resolver retain their existing gates.
+            const bool linked_functions = relative_import_unit_ &&
+                program.module.empty() &&
                 program.namespace_imports.empty() && program.exports.empty() &&
                 program.classes.empty() && program.actors.empty() &&
                 program.sum_types.empty() && program.contracts.empty() &&
@@ -3777,7 +3743,7 @@ public:
                 program.type_only_declarations.empty() && program.type_constraint_descriptors.empty() &&
                 program.inverted_structs.empty() && !program.inverted_main && !program.pointer_int_plan &&
                 program.cooperative_loops.empty() && program.generators.empty();
-            if (!checked_scalar_main && !linked_types && !checked_package_module)
+            if (!checked_scalar_main && !linked_functions && !checked_package_module)
                 fail("NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED: only standalone checked scalar main and verified scalar package modules are native-lowered");
         }
         if (!provisional_kinds.empty())
@@ -3788,9 +3754,22 @@ public:
         compile_type_constraint_descriptors(program);
         lower_extension_calls(program);
         resolve_alias_uses(program);
-        scalar_extensions::CallLowering(program, sum_types_, scalar_extensions_,
-                                        function_import_names_,
-                                        std::move(extension_only_members_)).run();
+        bool imports_extension = false;
+        for (const auto& imported : program.imports) {
+            if (!imported.selected_extension) continue;
+            imports_extension = true;
+            if (extension_name_exists(imported.local_name))
+                throw std::runtime_error("E_DUPLICATE: this file already declares an extension method named '" +
+                    imported.local_name + "' at byte " + std::to_string(imported.offset));
+        }
+        program.scalar_extensions.declared = std::move(scalar_extensions_);
+        program.scalar_extensions.pending = std::move(extension_only_members_);
+        // Receiver types can depend on imported declarations.
+        program.scalar_extensions.deferred = !program.imports.empty() &&
+            (imports_extension || !program.scalar_extensions.declared.empty() ||
+             !program.scalar_extensions.pending.empty());
+        if (!program.scalar_extensions.deferred)
+            scalar_extensions::CallLowering(program, sum_types_).run();
         // Even an otherwise empty unit containing only a GPU kernel must
         // never be silently admitted as a host-only or empty native program.
         if (!gpu_kernel_source_signatures_.empty())
@@ -7008,6 +6987,91 @@ private:
         methods_.push_back(std::move(method));
     }
 
+    // Whether `word` is used here as an import kind, not as a selected name:
+    // `import extension from "./x.atto"` names a namespace.
+    bool at_import_kind(std::string_view word) const {
+        if (token_.kind != Kind::Identifier || token_.text != word) return false;
+        Lexer look = lexer_;
+        const Token next = look.next();
+        return next.text == "(" || next.text == "[" ||
+            (next.kind == Kind::Identifier && next.text != "from" && next.text != "as");
+    }
+
+    // import fnc a, b from "p";             import extension a, b as c from "p";
+    // import fnc a as b, extension [c, d as e] from "p";
+    // One record per name. The module loader binds each to the target file.
+    void named_import_declaration(Program& program) {
+        std::vector<ModuleImport> selected;
+        const std::size_t offset = token_.offset;
+        bool aliased = false, extension = false, inherited_kind = false;
+        std::size_t kinds = 0;
+        const auto select = [&] {
+            ModuleImport imported;
+            imported.offset = extension ? token_.offset : offset;
+            imported.selected_function = !extension;
+            imported.selected_extension = extension;
+            const auto name = [&] { return extension ? identifier() : callable_identifier(); };
+            imported.selected_module = name();
+            imported.local_name = imported.selected_module;
+            if (accept("as")) {
+                aliased = true;
+                imported.local_name = name();
+            }
+            if (extension && scalar_extensions::reserved_method_name(imported.local_name))
+                fail("E_EXTENSION_SHADOWS_MEMBER: '" + imported.local_name +
+                     "' is a compiler-owned member name");
+            selected.push_back(std::move(imported));
+        };
+        do {
+            for (const auto* kind : {"class", "module", "namespace", "ns", "const", "actor",
+                                     "enum", "type", "trait", "interface"})
+                if (at_import_kind(kind))
+                    fail(std::string("E_UNSUPPORTED: 'import ") + kind +
+                         "' cannot be combined with other import kinds yet");
+            if (token_.text == "fnc" || at_import_kind("extension")) {
+                extension = token_.text == "extension";
+                advance();
+                ++kinds;
+            } else {
+                inherited_kind = true;
+            }
+            if (extension && (token_.text == "(" || token_.text == "[")) {
+                const std::string_view closer = token_.text == "(" ? ")" : "]";
+                advance();
+                do select(); while (accept(","));
+                require(closer);
+            } else {
+                select();
+            }
+        } while (accept(","));
+        if (kinds > 1 && inherited_kind)
+            fail("E_SYNTAX: a mixed import list must repeat the kind for every name");
+        const bool functions_only = std::all_of(selected.begin(), selected.end(),
+            [](const ModuleImport& item) { return item.selected_function; });
+        if (functions_only && aliased && selected.size() != 1)
+            fail("named import aliases require exactly one selected name");
+        require("from");
+        if (!functions_only && token_.kind != Kind::String)
+            fail("E_UNSUPPORTED: 'import extension' supports only quoted source file paths");
+        if (token_.kind != Kind::String) fail("native function import requires a quoted source path");
+        const std::string path(token_.text);
+        if (path.empty() || path.size() > 4096) fail("native import path must contain 1..4096 bytes");
+        for (unsigned char ch : path)
+            if (ch < 32 || ch == 127 || ch == '\\')
+                fail("native import path escapes/control characters unsupported");
+        advance();
+        require(";");
+        for (auto& imported : selected) {
+            // Extension names stay out of the value and function namespace.
+            if (imported.selected_function &&
+                    (module_names_.count(imported.local_name) ||
+                     !function_import_names_.insert(imported.local_name).second))
+                fail("duplicate imported function binding '" + imported.local_name + "'");
+            imported.path = path;
+            program.imports.push_back(std::move(imported));
+        }
+    }
+
     // `extension` is contextual: a modifier only directly before `mtd`.
     bool scalar_extension_ahead() const {
         Lexer look = lexer_;
@@ -7084,7 +7148,8 @@ private:
         if (token_.text == "<")
             fail("E_UNSUPPORTED: generic extension methods are not supported yet");
         if (extension_name_exists(method) ||
-                !scalar_extensions_.emplace(method, extension_offset_).second)
+                !scalar_extensions_.emplace(
+                    method, ScalarExtensions::Declaration{extension_offset_, false}).second)
             fail("E_DUPLICATE: this file already declares an extension method named '" + method + "'");
 
         scalar_extension_self_ = &self;
@@ -18888,7 +18953,7 @@ private:
         std::unordered_map<std::string, std::unordered_set<std::size_t>>> extension_methods_;
     std::unordered_set<std::string> extension_public_slots_;
     // Extensions on int and bool: method name to declaration offset.
-    std::map<std::string, std::size_t> scalar_extensions_;
+    std::map<std::string, ScalarExtensions::Declaration> scalar_extensions_;
     // Members written on a literal or parenthesized receiver. Nothing else
     // accepts them, so each one must become an extension call.
     std::set<std::size_t> extension_only_members_;
@@ -19272,6 +19337,8 @@ Program parse_unresolved_program(std::string_view source, bool experimental_owne
 }
 
 void resolve_and_validate_program(Program& program) {
+    if (program.scalar_extensions.deferred)
+        throw std::runtime_error("E_UNSUPPORTED: extension methods in a file with imports need the module loader");
     // parse_native_continuation verifies scalar ownership, endpoint identity,
     // single observation and matched sends/receives before admitting the plan.
     if (program.native_continuation) return;

@@ -1,12 +1,14 @@
 #pragma once
-// Same-file extension methods on int and bool (atto-spec S-64, draft):
+// Extension methods on int and bool (atto-spec S-64, draft):
 //
 //     extension mtd (int self) is_even(): bool { ... }
+//     import extension is_odd from "./ints.atto";
 //     n.is_even()
 //
 // The parser turns each declaration into one ordinary static function under a
-// name source cannot spell. This pass runs once aliases are resolved. It types
-// each member-call receiver and rewrites a match into a plain Call. The
+// name source cannot spell. This pass runs per file once aliases are resolved,
+// or once every file is loaded if the file has imports. It types each
+// member-call receiver and rewrites a match into a plain Call. The
 // existing ownership and scalar passes then check that Call like any other, so
 // a typing mistake here can only cause a rejection.
 #include "oreslang/frontend/Parser.hpp"
@@ -44,29 +46,70 @@ inline bool generic_or_runtime_type(std::string_view name) {
     throw std::runtime_error(message + " at byte " + std::to_string(offset));
 }
 
+// What a file sees of other files, keyed by the importing file's spelling.
+struct Imports {
+    struct Extension {
+        std::string call_name;
+        const Function* function = nullptr;
+    };
+    std::map<std::string, std::vector<Extension>> extensions;
+    std::map<std::string, std::vector<const Function*>> functions; // and "Class.method"
+    std::map<std::string, const ClassDecl*> classes;
+    std::vector<NativeSumType> sums;
+};
+
+inline const Function* declaration(const Program& program, const std::string& method) {
+    const auto name = function_name(method);
+    for (const auto& fn : program.functions)
+        if (fn.name == name && !fn.parameters.empty()) return &fn;
+    throw std::runtime_error("internal missing extension function");
+}
+
+inline const char* type_name(ScalarType type) {
+    return type == ScalarType::I64 ? "int" : type == ScalarType::Bool ? "bool" : "string";
+}
+
 class CallLowering {
 public:
-    // `extensions` maps a method name to its declaration offset. `pending`
-    // holds member offsets that are legal only as extension calls.
-    CallLowering(Program& program, const std::vector<NativeSumType>& sums,
-                 const std::map<std::string, std::size_t>& extensions,
-                 const std::unordered_set<std::string>& imported_functions,
-                 std::set<std::size_t> pending)
-        : program_(program), sums_(sums), extensions_(extensions),
-          imported_(imported_functions), pending_(std::move(pending)) {}
+    CallLowering(Program& program, const std::vector<NativeSumType>& sums, Imports imports = {})
+        : program_(program), sums_(sums), imports_(std::move(imports)),
+          pending_(program.scalar_extensions.pending) {}
 
     void run() {
-        if (extensions_.empty() && pending_.empty()) return;
+        const auto& declared = program_.scalar_extensions.declared;
+        if (declared.empty() && imports_.extensions.empty() && pending_.empty()) return;
         for (const auto& fn : program_.functions) {
             // One name, one extension or free function per file.
-            const auto clash = extensions_.find(fn.name);
-            if (clash != extensions_.end() && fn.method_owner.empty())
+            const auto clash = declared.find(fn.name);
+            if (clash != declared.end() && fn.method_owner.empty())
                 fail("E_DUPLICATE: '" + fn.name +
                      "' is declared as both a function and an extension method",
-                     std::max(clash->second, fn.offset));
-            signatures_.emplace(std::make_pair(fn.name, fn.parameters.size()), &fn);
+                     std::max(clash->second.offset, fn.offset));
+            signatures_.emplace(std::make_pair(fn.name, fn.parameters.size()), Signature{&fn, false});
+            function_names_.insert(fn.name);
         }
-        for (const auto& cls : program_.classes) classes_.emplace(cls.name, &cls);
+        for (const auto& cls : program_.classes) classes_.emplace(cls.name, Nominal{&cls, false});
+        for (const auto& [name, overloads] : imports_.functions) {
+            function_names_.insert(name);
+            for (const auto* fn : overloads)
+                signatures_.emplace(std::make_pair(name, fn->parameters.size()), Signature{fn, true});
+        }
+        for (const auto& [name, cls] : imports_.classes) classes_.emplace(name, Nominal{cls, true});
+        // Two active extensions may share a name only for different receivers.
+        extensions_ = imports_.extensions;
+        for (const auto& [name, active] : extensions_)
+            for (const auto& [call_name, fn] : active)
+                signatures_.emplace(std::make_pair(call_name, fn->parameters.size()), Signature{fn, true});
+        for (const auto& [name, entry] : declared) {
+            const auto* own = declaration(program_, name);
+            auto& active = extensions_[name];
+            for (const auto& other : active)
+                if (receiver_type(other) == own->parameters.front().scalar_type)
+                    fail("E_DUPLICATE: extension method '" + name + "' on " +
+                         type_name(receiver_type(other)) + " is both declared and imported",
+                         entry.offset);
+            active.push_back({own->name, own});
+        }
 
         for (auto& cls : program_.classes) {
             Scope scope;
@@ -99,15 +142,24 @@ private:
         std::string name;                    // Class, Sum, or a record Array element
     };
     using Scope = std::unordered_map<std::string, Type>;
+    // `foreign` declarations name their class types from another file.
+    struct Signature { const Function* function; bool foreign; };
+    struct Nominal { const ClassDecl* declaration; bool foreign; };
+
+    static ScalarType receiver_type(const Imports::Extension& extension) {
+        return extension.function->parameters.front().scalar_type;
+    }
+
+    static Type visible(Type type, bool foreign) {
+        const bool names_class = type.kind == Type::Kind::Class ||
+            (type.kind == Type::Kind::Array && !type.name.empty());
+        return foreign && names_class ? Type{} : type;
+    }
 
     static Type scalar(ScalarType type) { return {Type::Kind::Scalar, type, {}}; }
     static Type nominal(Type::Kind kind, const std::string& name) {
         return {kind, ScalarType::I64, name};
     }
-    static const char* type_name(ScalarType type) {
-        return type == ScalarType::I64 ? "int" : type == ScalarType::Bool ? "bool" : "string";
-    }
-
     static Type element_type(const Type& array) {
         return array.name.empty() ? scalar(array.scalar) : nominal(Type::Kind::Class, array.name);
     }
@@ -128,6 +180,10 @@ private:
         if (declared.kind == Type::Kind::Scalar && binding.inferred_scalar)
             return binding.initializer ? type_of(*binding.initializer, scope) : Type{};
         return declared;
+    }
+
+    static Type result_type(const Signature& signature) {
+        return visible(result_type(*signature.function), signature.foreign);
     }
 
     static Type result_type(const Function& fn) {
@@ -172,7 +228,7 @@ private:
                 return e.when_true ? type_of(*e.when_true, scope) : Type{};
             case K::Call: {
                 const auto found = signatures_.find({e.name, e.arguments.size()});
-                return found == signatures_.end() ? Type{} : result_type(*found->second);
+                return found == signatures_.end() ? Type{} : result_type(found->second);
             }
             case K::Field: {
                 if (!e.left) return {};
@@ -182,8 +238,9 @@ private:
                 const auto cls = owner.kind == Type::Kind::Class
                     ? classes_.find(owner.name) : classes_.end();
                 if (cls == classes_.end()) return {};
-                for (const auto& field : cls->second->fields)
-                    if (field.name == e.name) return slot_type(field);
+                for (const auto& field : cls->second.declaration->fields)
+                    if (field.name == e.name)
+                        return visible(slot_type(field), cls->second.foreign);
                 return {};
             }
             case K::ArrayCall: {
@@ -194,15 +251,19 @@ private:
                 if (owner.kind == Type::Kind::Class) {
                     const auto found = signatures_.find(
                         {owner.name + "." + e.name, e.arguments.size() + 1});
-                    return found == signatures_.end() ? Type{} : result_type(*found->second);
+                    return found == signatures_.end() ? Type{} : result_type(found->second);
                 }
                 if (owner.kind != Type::Kind::Sum) return {};
                 if (e.name == "is_some" || e.name == "is_none" ||
                         e.name == "is_ok" || e.name == "is_err")
                     return scalar(ScalarType::Bool);
                 if (e.name == "unwrap" || e.name == "unwrap_or" || e.name == "expect")
-                    for (const auto& sum : sums_)
-                        if (sum.name == owner.name) return scalar(sum.value_type);
+                    for (const auto* sums : {&sums_, &imports_.sums})
+                        for (const auto& sum : *sums)
+                            if (sum.name == owner.name)
+                                return sum.value_class.empty()
+                                    ? scalar(sum.value_type)
+                                    : nominal(Type::Kind::Class, sum.value_class);
                 return {};
             }
             default: return {};
@@ -218,7 +279,7 @@ private:
         for (auto& argument : e.arguments) expression(argument, scope);
 
         if (e.kind == Expression::Kind::Call) {
-            if (extensions_.count(e.name) && !imported_.count(e.name))
+            if (extensions_.count(e.name) && !function_names_.count(e.name))
                 fail("E_UNBOUND: '" + e.name + "' is an extension method; call it as receiver." +
                      e.name + "(...)", e.offset);
             return;
@@ -241,11 +302,14 @@ private:
         if (!declared)
             fail("E_TYPE: unknown member '" + e.name + "' on " + type_name(receiver.scalar),
                  e.member_offset);
-        const Function& target = extension(e.name);
-        const ScalarType expected = target.parameters.front().scalar_type;
-        if (expected != receiver.scalar)
+        const auto& active = extensions_.at(e.name);
+        const auto match = std::find_if(active.begin(), active.end(),
+            [&](const auto& extension) { return receiver_type(extension) == receiver.scalar; });
+        if (match == active.end())
             fail("E_TYPE: extension method '" + e.name + "' is declared for " +
-                 type_name(expected) + ", not " + type_name(receiver.scalar), e.member_offset);
+                 (active.size() > 1 ? "int and bool" : type_name(receiver_type(active.front()))) +
+                 ", not " + type_name(receiver.scalar), e.member_offset);
+        const Function& target = *match->function;
         if (!called)
             fail("E_UNSUPPORTED: '" + e.name + "' is an extension method; call it with ()",
                  e.member_offset);
@@ -258,20 +322,13 @@ private:
         auto call = std::make_unique<Expression>();
         call->kind = Expression::Kind::Call;
         call->offset = e.offset;
-        call->name = target.name;
+        call->name = match->call_name;
         call->arguments.push_back(std::move(e.left));
         call->argument_names = std::move(e.argument_names);
         call->argument_names.resize(e.arguments.size());
         call->argument_names.insert(call->argument_names.begin(), std::string{});
         for (auto& argument : e.arguments) call->arguments.push_back(std::move(argument));
         slot = std::move(call);
-    }
-
-    const Function& extension(const std::string& method) const {
-        const auto name = function_name(method);
-        for (const auto& fn : program_.functions)
-            if (fn.name == name && !fn.parameters.empty()) return fn;
-        throw std::runtime_error("internal missing extension function");
     }
 
     void binding(LocalBinding& local, Scope& scope) {
@@ -327,11 +384,12 @@ private:
 
     Program& program_;
     const std::vector<NativeSumType>& sums_;
-    const std::map<std::string, std::size_t>& extensions_;
-    const std::unordered_set<std::string>& imported_;
+    Imports imports_;
     std::set<std::size_t> pending_;
-    std::map<std::pair<std::string, std::size_t>, const Function*> signatures_;
-    std::unordered_map<std::string, const ClassDecl*> classes_;
+    std::map<std::string, std::vector<Imports::Extension>> extensions_; // active, by name
+    std::map<std::pair<std::string, std::size_t>, Signature> signatures_;
+    std::unordered_set<std::string> function_names_;
+    std::unordered_map<std::string, Nominal> classes_;
 };
 
 } // namespace oreslang::scalar_extensions
