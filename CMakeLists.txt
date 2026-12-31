@@ -2788,7 +2788,7 @@ if(BUILD_TESTING)
                 SourceActorBootstrap NativeExecutionContextStore NativeContinuationStore
                 NativeAwaitTraceBridge NativeLogicalTrace NativeActorLogicalFramesV1
                 NativeStringRegion SourceActorStringIngress NativeRecordRegion NativeIntArrayRegion
-                NativeActorStringState NativeProcessValues NativeStringArrayCodec)
+                NativeActorStringState NativeProcessValues NativeStringArrayCodec NativeStringSplit)
             list(APPEND native_source_http_runtime src/main/cpp/oreslang/runtime/${name}.c)
         endforeach()
         add_executable(oreslang-native-http-carrier-topology-server
@@ -5385,8 +5385,8 @@ if(BUILD_TESTING)
 
     # The bounded native hosted HTTP profile now lowers sealed scalar guards.
     # A general DATA receive with guarded state still needs a separate ABI.
-    oreslang_contract_test(native_critical_actor_state_not_lowered critical-handle-state-using.ores
-        --diagnostic "a critical-write guard may only assign state fields")
+    oreslang_contract_test(native_critical_actor_state_int_guard critical-handle-state-using.ores
+        --ir "define i64 @oreslang_actor_Counter_on_message")
     oreslang_contract_test(native_critical_actor_state_hosted_scalar_guard critical-handle-state-hosted.ores
         --ir "call i32 @ores_actor_i64_heap_field_try_write" --verify-object --clang "${ORE_CLANG}")
     oreslang_contract_test(native_requires_rejects_unverified_wcet requires-unverified.ores --diagnostic "native requires clause awaits verified")
@@ -5574,6 +5574,10 @@ if(BUILD_TESTING)
             COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native-defer-uncaught-failure.sh"
                 "$<TARGET_FILE:oreslang-llvmc>" "${ORE_CLANG}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/native-defer-uncaught-failure.atto")
+        add_test(NAME native_uncaught_throw
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native-uncaught-throw.sh"
+                "$<TARGET_FILE:oreslang-llvmc>" "${ORE_CLANG}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/native-uncaught-throw.atto")
     endif()
     oreslang_contract_test(reject_native_defer_pipeline_outer_capture
         native-defer-pipeline-outer-capture-reject.atto
@@ -8650,8 +8654,8 @@ if(BUILD_TESTING)
             class-scalar-constructor-unknown-reject.ores --diagnostic "unknown parameter 'other'")
         oreslang_contract_test(reject_scalar_constructor_duplicate
             class-scalar-constructor-duplicate-reject.ores --diagnostic "duplicate native constructor parameter")
-        oreslang_contract_test(reject_scalar_constructor_owned_array
-            class-scalar-constructor-owned-reject.ores --diagnostic "native owned Array<int> constructor requires checked failure cleanup")
+        oreslang_contract_test(native_scalar_constructor_owned_array
+            class-scalar-constructor-owned.ores --run 42 --clang "${ORE_CLANG}" --native-runtime "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp/oreslang/runtime/NativeIntArrayRegion.c")
         oreslang_contract_test(reject_explicit_array_constructor_order
             class-explicit-array-constructor-order-reject.atto --diagnostic "E_CONSTRUCTOR_ARRAY_INIT")
         oreslang_contract_test(reject_explicit_array_constructor_duplicate

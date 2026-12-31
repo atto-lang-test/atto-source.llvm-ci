@@ -56,6 +56,25 @@ typedef struct AttoActorCodeAbiV1 {
     uint64_t slot_capacity;          /* heap slots: fields + handler-owned temporaries */
 } AttoActorCodeAbiV1;
 
+/* One `upgrade from (...)` or `downgrade to (...)` block, compiled into the
+ * image of the actor that declares it. Mirrors the compiler-emitted
+ * `atto_actor_<Type>_migrations_v1` (optional symbol). `fields` holds two words
+ * per field of the block's header: the FNV-1a-64 name id and the type tag.
+ *   upgrade:   run(NULL, header order, own field order)
+ *   downgrade: run(NULL, own field order, header order)
+ * `run` is pure and returns nonzero if checked arithmetic fails. */
+#define ATTO_ACTOR_MIGRATION_FIELDS_MAX 16u
+typedef struct AttoActorMigrationV1 {
+    uint64_t reverse;                /* 0 upgrade from, 1 downgrade to */
+    uint64_t field_count;
+    const uint64_t* fields;
+    AttoActorStateMigrateV1 run;
+} AttoActorMigrationV1;
+typedef struct AttoActorMigrationsV1 {
+    uint64_t count;
+    const AttoActorMigrationV1* entries;
+} AttoActorMigrationsV1;
+
 typedef enum AttoDeployStatusV1 {
     ATTO_DEPLOY_OK = 0,
     ATTO_DEPLOY_INVALID_ARTIFACT = 1,  /* unreadable, missing symbols, bad descriptor */
@@ -66,7 +85,7 @@ typedef enum AttoDeployStatusV1 {
     ATTO_DEPLOY_BAD_MEMBER = 6,        /* actor unknown, stopping, or generation drift */
     ATTO_DEPLOY_INVALID_ARGUMENT = 7,
     ATTO_DEPLOY_RESOURCE_LIMIT = 8,
-    ATTO_DEPLOY_ROLLBACK_UNAVAILABLE = 9, /* no reverse migrator for a schema change */
+    ATTO_DEPLOY_ROLLBACK_UNAVAILABLE = 9, /* no `downgrade to` for a schema change */
     ATTO_DEPLOY_NO_ELIGIBLE_ROUTE = 10, /* the assigned member may not take new messages */
     ATTO_DEPLOY_OPERATION_CONFLICT = 11, /* this operation ID belongs to a different request */
     ATTO_DEPLOY_RECEIPT_EXPIRED = 12,    /* too old to run; its receipt is gone */
@@ -102,6 +121,11 @@ AttoDeployStatusV1 atto_actor_image_load_verified_v1(
 /* The same without an expected digest, for local development. */
 AttoDeployStatusV1 atto_actor_image_load_v1(
     const char* path, const char* actor_type, AttoActorImageV1** out);
+
+/* Attach the compiler's migration blocks to a static image, once, before it is
+ * used in a cohort. Loaded images find theirs by symbol. */
+AttoDeployStatusV1 atto_actor_image_static_migrations_v1(
+    AttoActorImageV1* image, const AttoActorMigrationsV1* migrations);
 
 const AttoActorCodeAbiV1* atto_actor_image_abi_v1(const AttoActorImageV1* image);
 /* 32 bytes; all zero for a static image. */
