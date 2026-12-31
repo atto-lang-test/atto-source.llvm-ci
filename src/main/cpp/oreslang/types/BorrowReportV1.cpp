@@ -204,17 +204,16 @@ private:
     std::uint64_t next_loan_ = 1;
 
     void binding(const LocalBinding& b) {
-        if (b.heap_owned || b.native_box_i64 || b.int_array || b.record_view ||
+        // A scoped `C d = new C()` keeps its constructor as an expression.
+        const bool constructed = b.record_view && b.initializer &&
+            b.initializer->kind == K::RecordConstruct && b.initializer->name == b.class_name;
+        if (b.heap_owned || b.native_box_i64 || b.int_array || (b.record_view && !constructed) ||
                 !b.task_await_name.empty() || !b.future_await_name.empty() ||
                 b.explicit_factory_take || !b.array_record_class.empty() ||
                 !b.pending_type_alias.empty())
             throw Unsupported("heap, array, record-view or awaited binding");
         if (owners_.count(b.name) || loans_.count(b.name))
             throw Unsupported("shadowing binding '" + b.name + "'");
-        // A nested scope only ends Copy locals. An owner bound inside one would
-        // need its own release at the scope end and on every jump out of it.
-        if (!scopes_.empty() && (b.move_class || b.new_class))
-            throw Unsupported("class owner bound inside a nested scope");
         if (b.move_class) {
             if (b.move_source.empty() || !class_of_.count(b.move_source))
                 throw Unsupported("move of a non-local class");
@@ -223,16 +222,18 @@ private:
             emit("{\"op\":\"Move\",\"from\":" + std::to_string(from) + ",\"into\":" +
                  std::to_string(into) + "}");
             class_of_[b.name] = b.class_name.empty() ? class_of_.at(b.move_source) : b.class_name;
+            if (!scopes_.empty()) scopes_.back().push_back(b.name);
             return;
         }
-        if (b.new_class) {
+        if (b.new_class || constructed) {
             if (b.class_name.empty()) throw Unsupported("constructor without a class");
-            for (const auto& arg : b.constructor_arguments) {
+            for (const auto& arg : constructed ? b.initializer->arguments : b.constructor_arguments) {
                 if (!arg) throw Unsupported("missing constructor argument");
                 effects(*arg, 0);
             }
             define(b.name, false);
             class_of_[b.name] = b.class_name;
+            if (!scopes_.empty()) scopes_.back().push_back(b.name);
             return;
         }
         if (!b.class_name.empty()) throw Unsupported("class binding other than new or move");
@@ -260,16 +261,23 @@ private:
     }
 
     /**
-     * A scope's Copy locals free nothing, but their storage ends here: a loop
-     * body introduces them again on the next iteration.
+     * A scope's locals end here: a loop body introduces them again on the next
+     * iteration. A class owner may have been moved on some path before this
+     * edge, so it is released only if this scope still owns it.
      */
     void drop_scope(const std::vector<std::string>& names) {
-        for (auto it = names.rbegin(); it != names.rend(); ++it)
-            emit("{\"op\":\"Drop\",\"owner\":" + std::to_string(owner(*it)) + "}");
+        for (auto it = names.rbegin(); it != names.rend(); ++it) {
+            const std::uint64_t id = owner(*it);
+            emit(std::string("{\"op\":\"") + (copy_.at(id) ? "Drop" : "DropIfOwned") +
+                 "\",\"owner\":" + std::to_string(id) + "}");
+        }
     }
 
     void close_scope() {
-        for (const auto& name : scopes_.back()) owners_.erase(name);
+        for (const auto& name : scopes_.back()) {
+            owners_.erase(name);
+            class_of_.erase(name);
+        }
         scopes_.pop_back();
     }
 

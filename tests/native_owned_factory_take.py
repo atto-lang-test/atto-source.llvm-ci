@@ -73,9 +73,11 @@ def main():
                                   "E_BANG_KEYWORD_WHITESPACE"))
             negatives.append(("let mut Bag b = " + spelling + "!(make()); return 0;",
                               "E_BANG_KEYWORD_WHITESPACE"))
-        # Preserve fail-closed ownership admission before scoped class cleanup exists.
-        negatives.append(("if true; do let mut Bag b = take! make(); fi return 0;",
-                          "native branch-local class owner requires destructor/drop lowering"))
+        # A nested scope owns a factory result, but not a constructor with arrays.
+        negatives.append(("if true; do let Bag b = take! make(); fi return 0;",
+                          "native owned factory result requires let mut owner"))
+        negatives.append(("if true; do let mut Bag b = new Bag(); fi return 0;",
+                          "native scoped owned class requires a typed factory or fresh flat constructor"))
         for i, (body, diagnostic) in enumerate(negatives):
             source = root / f"negative{i}.atto"
             source.write_text(DEFS + "pub fnc main():int { " + body + " }\n")

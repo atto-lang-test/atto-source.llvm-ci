@@ -137,14 +137,15 @@ fnc calculate(int x): int {
 }
 pub fnc main(): int { return calculate(42); }
 """, "duplicate branch-local name 'x'"),
-    "nontrivial-class": (RECORD + """
+    "readonly-class-write": (RECORD + """
 pub fnc main(): int {
   if (1 eq 1) {
     let Record r = new Record();
+    r.score = 2;
   } else { } fi
   return 42;
 }
-""", "branch-local class owner requires destructor/drop lowering"),
+""", "class mutation requires let mut owner"),
     "experimental-owned-region": ("""
 pub fnc main(): int {
   if (1 eq 1) {

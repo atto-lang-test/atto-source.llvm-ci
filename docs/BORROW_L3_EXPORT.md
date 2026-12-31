@@ -58,8 +58,8 @@ The profile admits:
   `Result`, whose payloads are always scalars in this compiler. The Java
   checker classifies these types the same way.
 - **Locals:** scalar initializers, `new` class owners (non-Copy) and
-  class-to-class moves (`Move`, which introduces its target owner). Class
-  owners must be bound in the function body, not in a nested scope.
+  class-to-class moves (`Move`, which introduces its target owner), in the
+  function body or in a nested scope.
 - **Statements:**
   - direct calls, including `|>` stages, and stdio writes, which read every
     operand;
@@ -77,7 +77,9 @@ The profile admits:
 Owners of the function body are released by the canonical exit drops. A nested
 scope emits `Drop` for its own Copy locals on every edge that leaves it: the
 fall-through, `break` and `continue`. Without that, a loop body would introduce
-a live owner again on the next iteration (`E_OWNER_DEF_REUSED`).
+a live owner again on the next iteration (`E_OWNER_DEF_REUSED`). A class owner
+of the scope gets `DropIfOwned` instead, because it may have been moved on some
+path to that edge.
 
 A loop is `entry -> head -> body -> [step ->] head`. `continue` goes to the step
 (or the head), and `break` goes to the exit. A loop that nothing can leave is
@@ -95,9 +97,9 @@ Outside the profile, and so not exported:
 
 Master checker: atto-borrow-checker.rs d7520e1, hybrid engine.
 
-**Ownership fixtures** (`tests/fixtures/borrow-report-l3`): 15 programs, 7
-accepted and 8 rejected. They cover moves, shared and exclusive loans, loops and
-branches. The LLVM checker and the master agree on all 15 verdicts and on the
+**Ownership fixtures** (`tests/fixtures/borrow-report-l3`): 20 programs, 10
+accepted and 10 rejected. They cover moves, shared and exclusive loans, loops,
+branches and owners declared in nested scopes. The LLVM checker and the master agree on all 20 verdicts and on the
 error family.
 
 **Whole corpus**: the `.atto` files in this repository plus the

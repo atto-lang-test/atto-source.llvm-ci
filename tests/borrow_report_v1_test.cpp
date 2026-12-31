@@ -182,7 +182,23 @@ int main() {
                            : has(r, "\"verdict\":\"accept\"")),
                "ownership fixture " + name, r);
     }
-    expect(accepted >= 7 && refused >= 8, "ownership fixtures are present", "");
+    expect(accepted >= 10 && refused >= 10, "ownership fixtures are present", "");
+
+    // A class owner bound in a nested scope ends with it on every edge, and
+    // only if the scope still owns it: here it was moved on the way out.
+    const std::string scoped = record(report(
+        "define class C as\n  pub let int x = 1;\nend\n"
+        "pub fnc main(): int {\n  let int k = 0;\n"
+        "  while k < 3 { let mut C c = new C(); k = k + c.x; let mut C d = rt take c; k = k + d.x; }\n"
+        "  return k;\n}\n",
+        "scoped.atto", kSha), "main");
+    expect(has(scoped, "\"verdict\":\"accept\"") &&
+               count(scoped, "{\"op\":\"Init\",\"owner\":2,\"copy\":false,") == 1 &&
+               has(scoped, "{\"op\":\"Move\",\"from\":2,\"into\":3}") &&
+               count(scoped, "{\"op\":\"DropIfOwned\",\"owner\":2}") == 1 &&
+               count(scoped, "{\"op\":\"DropIfOwned\",\"owner\":3}") == 1 &&
+               !has(scoped, "{\"op\":\"Drop\",\"owner\":2}"),
+           "scoped class owners are released at the scope end if still owned", scoped);
 
     expect(code_of("E_IMMUTABLE_REBIND: cannot reassign") == "E_IMMUTABLE_REBIND", "explicit code prefix", "");
     expect(code_of("ownership violation: use-after-move class field") == "E_MOVED", "move family", "");

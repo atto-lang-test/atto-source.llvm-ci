@@ -8877,11 +8877,16 @@ private:
                     binding.class_name = type;
                     if (!accept("new")) {
                         binding.initializer = expression();
-                        if (binding.initializer->kind != Expression::Kind::Call &&
+                        if (binding.initializer->kind == Expression::Kind::Take &&
+                                binding.initializer->left->kind == Expression::Kind::Variable) {
+                            binding.move_source = binding.initializer->left->name;
+                            binding.move_class = true;
+                            binding.initializer.reset();
+                        } else if (binding.initializer->kind != Expression::Kind::Call &&
                                 binding.initializer->kind != Expression::Kind::Conditional &&
                                 binding.initializer->kind != Expression::Kind::ArrayCall)
                             fail("native class initializer requires new or immutable record value");
-                        binding.record_view = true;
+                        else binding.record_view = true;
                     } else {
                     if (type_identifier() != type) fail("class constructor type mismatch");
                     require("(");
@@ -9181,7 +9186,36 @@ private:
             explicit LoopDepth(std::size_t& enclosing) : depth(++enclosing) {}
             ~LoopDepth() { --depth; }
         };
-        auto scoped_local = [&](bool ordered_root) {
+        // The value of a class local declared in a nested scope or after an
+        // effect: a constructor, a record or owned factory result, or a move
+        // of a named owner (returned as Take of that variable).
+        auto class_owner_initializer = [&](bool mutable_owner) {
+            // `move!` is the historical alias of `take!`.
+            const bool alias = token_.text == "move";
+            if (alias || (token_.text == "take" && peek_next().text == "!")) {
+                Lexer probe = lexer_;
+                const Token bang = probe.next();
+                if (bang.text == "!" && bang.offset != token_.offset + token_.text.size())
+                    fail("E_BANG_KEYWORD_WHITESPACE: take! and move! require an adjacent bang");
+            }
+            std::unique_ptr<Expression> source;
+            if (alias && peek_next().text == "!") {
+                source = make_expression(Expression::Kind::Take, token_.offset);
+                advance(); require("!");
+                source->left = unary();
+            } else source = expression();
+            if (source->kind == Expression::Kind::Take) {
+                if (source->left->kind == Expression::Kind::Variable) return source;
+                if (source->left->kind != Expression::Kind::Call)
+                    fail("native class take requires a local owner or direct owned factory result");
+                if (!mutable_owner) fail("native owned factory result requires let mut owner");
+                return std::move(source->left);
+            }
+            if (mutable_owner && source->kind != Expression::Kind::RecordConstruct)
+                fail("native class move requires explicit take! or rt take (move! is an alias)");
+            return source;
+        };
+        auto scoped_local = [&]() {
             Statement statement; statement.kind = Statement::Kind::ScopedLocal;
             statement.offset = token_.offset;
             if (at_literal_transfer_binding()) {
@@ -9270,26 +9304,26 @@ private:
                 local->owner_mutable = false;
             }
             else {
-                if (mutable_slot && (!ordered_root || !explicit_mutable ||
-                        value.name != "main" || !value.parameters.empty() ||
-                        value.return_type != ScalarType::I64 || !value.return_class.empty() ||
-                        value.returns_void))
-                    fail("native branch-local class owner requires destructor/drop lowering");
                 local->class_name = type; local->record_view = true;
+                // A class slot is never reassigned; `let mut` only grants
+                // mutation of its referent, exactly like `val`.
                 if (mutable_slot) {
-                    require("="); require("rt"); require("take");
-                    local->initializer = expression();
-                    if (local->initializer->kind != Expression::Kind::Call)
-                        fail("ordered class owner requires direct owned factory result");
-                    local->explicit_factory_take = true;
                     local->assignable = false;
-                    require(";");
-                    class_receivers_.insert(local->name);
-                    statement.branch_local = std::move(local); return statement;
+                    local->owner_mutable = explicit_mutable;
                 }
+                require("="); local->initializer = class_owner_initializer(mutable_slot && explicit_mutable);
+                require(";");
+                if (local->initializer->kind == Expression::Kind::Take) {
+                    // The slot takes over the named owner's storage.
+                    local->move_source = local->initializer->left->name;
+                    local->move_class = true;
+                    local->record_view = false;
+                    local->initializer.reset();
+                }
+                class_receivers_.insert(local->name);
+                statement.branch_local = std::move(local); return statement;
             }
             require("="); local->initializer = expression(); require(";");
-            if (!local->class_name.empty()) class_receivers_.insert(local->name);
             statement.branch_local = std::move(local); return statement;
         };
         std::size_t statement_depth = 0;
@@ -9717,7 +9751,7 @@ private:
                 if (token_.text == "const" || token_.text == "val" || token_.text == "let" ||
                         token_.text == "int" || token_.text == "bool" ||
                         token_.text == "string" || token_.text == "String") {
-                    actions.push_back(scoped_local(false));
+                    actions.push_back(scoped_local());
                     continue;
                 }
                 if (at_scalar_transfer_set()) {
@@ -10179,6 +10213,7 @@ private:
                         || references(references, stmt.array_commit_length.get())
                         || (stmt.branch_local
                             && (stmt.branch_local->name == scope.receiver
+                                || stmt.branch_local->move_source == scope.receiver
                                 || references(references, stmt.branch_local->initializer.get()))))
                     return true;
                 for (const auto& arg : stmt.array_commit_values)
@@ -10758,7 +10793,7 @@ private:
             if (token_.text == "const" || token_.text == "val" || token_.text == "let" ||
                         token_.text == "int" || token_.text == "bool" ||
                         token_.text == "string" || token_.text == "String") {
-                value.statements.push_back(scoped_local(true)); continue;
+                value.statements.push_back(scoped_local()); continue;
             }
             if (token_.text == "await") {
                 const std::size_t await_offset = token_.offset;
@@ -17658,6 +17693,8 @@ private:
                 if (stmt.kind == Statement::Kind::ScopedLocal) {
                     const LocalBinding& local = *stmt.branch_local;
                     if (local.initializer) validate_expression(*local.initializer, names, functions);
+                    if (local.move_class && !names.count(local.move_source))
+                        throw std::runtime_error("unknown class move source '" + local.move_source + "'");
                     if (!names.insert(local.name).second)
                         throw std::runtime_error("duplicate branch-local name '" +
                             local.name + "' at byte " + std::to_string(local.offset));
