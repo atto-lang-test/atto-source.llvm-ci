@@ -2697,6 +2697,8 @@ public:
      * Reject these forms explicitly rather than silently compiling a
      * declaration as an ordinary fixed-int actor or losing its transport. */
     void reject_unsupported_actor_family_prefix() {
+        // `unary http actor` has typed request/response lowering.
+        if (token_.text == "unary" && peek_next().text == "http") return;
         std::string role;
         std::string transport;
         if (accept("unary")) role = "unary";
@@ -4805,6 +4807,9 @@ private:
         require(")");
         require_return_type_separator();
         require("void");
+        if (token_.text == "using")
+            receive_unsupported("native sealed state profile requires a suspending hosted String HTTP receive; "
+                                "receive(ActorMail<int>) takes no using clause");
         const bool block = accept("::");
         if (!block) require("{");
         const char* close = block ? "end" : "}";

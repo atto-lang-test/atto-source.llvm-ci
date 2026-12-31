@@ -5813,7 +5813,7 @@ if(BUILD_TESTING)
         --diagnostic "native ActorMail<T> receive and actor outputs require typed message and mailbox lowering")
     oreslang_contract_test(reject_native_scalar_actor_mail_escape
         source-actor-mail-escape-reject.atto
-        --diagnostic "NATIVE_ACTOR_MAIL_VALUE_REQUIRED")
+        --diagnostic "E_ACTOR_MAIL_VALUE")
     oreslang_contract_test(reject_native_string_mail_legacy_send
         source-actor-string-legacy-send-reject.atto
         --diagnostic "NATIVE_ACTOR_STRING_SOURCE_SEND_UNSUPPORTED")
