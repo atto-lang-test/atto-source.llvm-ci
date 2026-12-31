@@ -1,6 +1,7 @@
 #include "oreslang/types/NativeScalarTypes.hpp"
 #include "oreslang/types/NativeClassLayout.hpp"
 #include "oreslang/types/NativeSumTypes.hpp"
+#include "oreslang/frontend/ArraySignatures.hpp"
 #include "oreslang/frontend/CallableSelector.hpp"
 #include <functional>
 #include <stdexcept>
@@ -149,7 +150,13 @@ void validate_native_scalar_types(const Program& program) {
                 return it->second;
             }
             case E::Field: return field_type(expression(*e.left, locals), e.name, e.offset);
-            case E::Copy: case E::Take: case E::Share: case E::Borrow: case E::BorrowMut:
+            case E::Borrow: case E::BorrowMut: {
+                // An array field lent to a call; see ArraySignatures.hpp.
+                const auto lent = expression(*e.left, locals);
+                return e.left->kind == E::Field && lent == Type{Kind::Array, "int"}
+                    ? Type{Kind::Class, array_signatures::kClass} : lent;
+            }
+            case E::Copy: case E::Take: case E::Share:
                 return expression(*e.left, locals);
             case E::DeepCopy: {
                 const auto operand = expression(*e.left, locals);

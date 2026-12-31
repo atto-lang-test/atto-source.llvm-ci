@@ -180,6 +180,7 @@ run_case(constructor_bodies "${fixtures}/constructor_bodies.atto" 42)
 run_case(class_owners "${fixtures}/class_owners.atto" 42)
 run_case(class_owner_returns "${fixtures}/class_owner_returns.atto" 42)
 run_case(class_owner_bindings "${fixtures}/class_owner_bindings.atto" 42)
+run_case(array_parameters "${fixtures}/array_parameters.atto" 42)
 run_case(module_class_types "${fixtures}/module_class_types.atto" 42)
 run_case(inline_modules "${fixtures}/inline_modules.atto" 42)
 run_case(sum_match "${fixtures}/sum_match.atto" 42)
@@ -192,6 +193,30 @@ run_case(comma_body_named_pipe "${fixtures}/comma_body_named_pipe.atto" 42)
 
 # Constructor bodies: a field must hold a value before statements that could
 # read it, and a final field is written once.
+reject_case(array_parameter_alias
+  "fnc both(borrow! Array<int> a, borrow! mut Array<int> b): void { b.add(a.size); }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); both(borrow! a, borrow! mut a); return 0; }\n"
+  "conflicting active native borrow of 'a'")
+reject_case(array_parameter_write_shared
+  "fnc put(borrow! Array<int> a): void { a.add(1); }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); put(borrow! a); return 0; }\n"
+  "Array<int> cannot be accessed through a borrowed class")
+reject_case(array_parameter_implicit_mut
+  "fnc put(borrow! mut Array<int> a): void { a.add(1); }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); put(a); return 0; }\n"
+  "borrow mode does not match borrowed parameter")
+reject_case(array_parameter_return_loan
+  "fnc same(borrow! Array<int> a): Array<int> { return a; }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); let b = same(a); return b.size; }\n"
+  "record return requires a live transferable owner")
+reject_case(array_parameter_shared_self
+  "fnc put(borrow! mut Array<int> a): void { a.add(1); }\ndefine class Held as\n  let mut Array<int> items = new Array<int>();\n  pub grow(): void { put(borrow! mut self.items); }\nend\npub fnc main(): int { let mut Held h = new Held(); h.grow(); return 0; }\n"
+  "cannot mutably reborrow shared parameter 'self'")
+reject_case(array_parameter_private_field
+  "fnc count(borrow! Array<int> a): int { return a.size; }\ndefine class Held as\n  let mut Array<int> items = new Array<int>();\nend\npub fnc main(): int { let mut Held h = new Held(); return count(borrow! h.items); }\n"
+  "private class field 'Held.items' is not accessible")
+reject_case(array_parameter_string_field
+  "fnc count(borrow! Array<int> a): int { return a.size; }\ndefine class Held as\n  pub let mut Array<String> items = new Array<String>();\nend\npub fnc main(): int { let mut Held h = new Held(); return count(borrow! h.items); }\n"
+  "type differs from parameter")
+reject_case(array_parameter_element
+  "fnc count(borrow! Array<String> a): int { return a.size; }\npub fnc main(): int { return 0; }\n"
+  "native function signatures support only Array<int> arrays")
 reject_case(class_owner_use_after_move
   "define pub class Bag as\n let mut Array<int> data = new Array<int>();\n pub push(mut self)(int v): void { self.data.add(v); return; }\n pub size(): int { return self.data.size; }\nend\nfnc bag(): Bag { return new Bag(); }\npub fnc main(): int { let mut Bag a = bag(); let mut Bag b = take! a; return a.size(); }\n"
   "ownership violation: borrow of moved class 'a'")

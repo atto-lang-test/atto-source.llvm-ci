@@ -1,0 +1,238 @@
+#pragma once
+// Array<int> in function signatures.
+//
+// A function parameter or result of type Array<int> uses the compiler-owned
+// class named `Array<int>` (no source name can contain '<'):
+//
+//   class Array<int> { pub let mut Array<int> items = new Array<int>(); }
+//
+// Passing an array is then an ordinary class loan, and returning one is an
+// ordinary owned class result, with the same ownership checks and cleanup.
+//
+// The parser gives such parameters and results that class name. This pass adds
+// the class, stores each local array that is passed to a call or returned in
+// it, and turns `xs.add(v)` into `xs.items.add(v)` for those names. A program
+// without Array<int> in a signature is left as it was.
+#include <algorithm>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+
+#include "oreslang/frontend/Parser.hpp"
+
+namespace oreslang::array_signatures {
+
+inline constexpr const char* kClass = "Array<int>";
+inline constexpr const char* kItems = "items";
+
+class Lowering {
+public:
+    explicit Lowering(Program& program) : program_(program) {}
+
+    void run() {
+        const bool used = std::any_of(program_.functions.begin(), program_.functions.end(), [](const Function& fn) {
+            return fn.return_class == kClass || std::any_of(fn.parameters.begin(), fn.parameters.end(),
+                [](const Parameter& parameter) { return parameter.class_name == kClass; });
+        });
+        if (!used) return;
+        for (const auto& fn : program_.functions) {
+            if (fn.return_class == kClass) makers_.insert(fn.name);
+            for (std::size_t i = 0; i < fn.parameters.size(); ++i)
+                if (fn.parameters[i].class_name == kClass)
+                    takers_[fn.name + "/" + std::to_string(fn.parameters.size())].insert(i);
+        }
+        for (auto& fn : program_.functions) function(fn);
+        ClassField items;
+        items.name = kItems;
+        items.public_member = items.int_array = items.mutable_referent = true;
+        ClassDecl cls;
+        cls.name = kClass;
+        cls.exported = true;
+        cls.fields.push_back(std::move(items));
+        program_.classes.push_back(std::move(cls));
+    }
+
+private:
+    using K = Expression::Kind;
+    Program& program_;
+    std::unordered_set<std::string> makers_; // functions that return Array<int>
+    std::unordered_map<std::string, std::unordered_set<std::size_t>> takers_; // name/arity -> Array<int> slots
+    std::unordered_set<std::string> candidates_; // local arrays of this function
+    std::unordered_set<std::string> held_; // names stored in the class
+
+    template <typename Visit>
+    static void children(Expression& expr, Visit&& visit) {
+        for (auto* child : {&expr.left, &expr.right, &expr.condition, &expr.condition_lhs, &expr.condition_rhs,
+                &expr.when_true, &expr.when_false}) if (*child) visit(*child);
+        for (auto* group : {&expr.arguments, &expr.recur_initializers, &expr.recur_predicates,
+                &expr.recur_results, &expr.recur_updates})
+            for (auto& item : *group) if (item) visit(item);
+    }
+    template <typename Visit>
+    static void expressions(LocalBinding& binding, Visit&& visit) {
+        if (binding.initializer) visit(binding.initializer);
+        for (auto& argument : binding.constructor_arguments) if (argument) visit(argument);
+    }
+    // `binding` sees each block-scoped local, `visit` each outermost expression.
+    template <typename Binding, typename Visit>
+    static void statement(Statement& item, Binding&& binding, Visit&& visit) {
+        if (item.branch_local) {
+            if (item.kind == Statement::Kind::ScopedLocal) binding(*item.branch_local);
+            expressions(*item.branch_local, visit);
+        }
+        for (auto* child : {&item.expression, &item.condition, &item.condition_lhs, &item.condition_rhs,
+                &item.loop_step, &item.array_commit_length}) if (*child) visit(*child);
+        for (auto& value : item.array_commit_values) if (value) visit(value);
+        for (auto& child : item.then_statements) statement(child, binding, visit);
+        for (auto& child : item.else_statements) statement(child, binding, visit);
+    }
+    template <typename Binding, typename Visit>
+    static void everything(Function& fn, Binding&& binding, Visit&& visit) {
+        for (auto& item : fn.locals) { binding(item); expressions(item, visit); }
+        for (auto& item : fn.statements) statement(item, binding, visit);
+        for (auto& item : fn.caught_throw_defers) statement(item, binding, visit);
+        for (auto& guard : fn.early_returns)
+            for (auto* child : {&guard.condition, &guard.lhs, &guard.rhs, &guard.result}) if (*child) visit(*child);
+        if (fn.caught_throw_value) visit(fn.caught_throw_value);
+        if (fn.result) visit(fn.result);
+    }
+
+    static const std::string* loaned_name(const Expression& expr) {
+        const Expression* place = &expr;
+        if ((place->kind == K::Borrow || place->kind == K::BorrowMut || place->kind == K::Take) && place->left)
+            place = place->left.get();
+        return place->kind == K::Variable ? &place->name : nullptr;
+    }
+    static bool plain_int_array(const LocalBinding& binding) {
+        return binding.int_array && !binding.initializer && binding.array_record_class.empty() &&
+            binding.array_element_type == ScalarType::I64;
+    }
+
+    // Names of local arrays that leave the function through a call.
+    void passed(Expression& expr) {
+        if (expr.kind == K::Call || expr.kind == K::ArrayCall)
+            for (const auto& argument : expr.arguments) hold(argument.get());
+        children(expr, [&](std::unique_ptr<Expression>& child) { passed(*child); });
+    }
+    void hold(const Expression* value) {
+        const auto* name = value ? loaned_name(*value) : nullptr;
+        if (name && candidates_.count(*name)) held_.insert(*name);
+    }
+    void returned(const Statement& item) {
+        if (item.kind == Statement::Kind::Return) hold(item.expression.get());
+        for (const auto& child : item.then_statements) returned(child);
+        for (const auto& child : item.else_statements) returned(child);
+    }
+
+    void function(Function& fn) {
+        candidates_.clear();
+        held_.clear();
+        for (const auto& parameter : fn.parameters)
+            if (parameter.class_name == kClass) held_.insert(parameter.name);
+        everything(fn, [&](LocalBinding& binding) {
+            if (plain_int_array(binding)) candidates_.insert(binding.name);
+            receive(binding);
+        }, [&](std::unique_ptr<Expression>& expr) { passed(*expr); });
+        if (fn.return_class == kClass) {
+            // Returning an owner already moves it: `return take! xs` is `return xs`.
+            untake(fn.result);
+            for (auto& guard : fn.early_returns) untake(guard.result);
+            for (auto& item : fn.statements) untake_returns(item);
+            hold(fn.result.get());
+            for (const auto& guard : fn.early_returns) hold(guard.result.get());
+            for (const auto& item : fn.statements) returned(item);
+        }
+        for (auto& binding : fn.locals) if (plain_int_array(binding) && held_.count(binding.name)) {
+            into_class(binding);
+            binding.new_class = true;
+        }
+        everything(fn, [&](LocalBinding& binding) {
+            if (!plain_int_array(binding) || !held_.count(binding.name)) return;
+            into_class(binding);
+            binding.record_view = true;
+            binding.initializer = std::make_unique<Expression>();
+            binding.initializer->kind = K::RecordConstruct;
+            binding.initializer->offset = binding.offset;
+            binding.initializer->name = kClass;
+        }, [&](std::unique_ptr<Expression>& expr) { use(expr); });
+        for (auto& item : fn.statements) iterate(item);
+    }
+    void iterate(Statement& item) {
+        if (item.kind == Statement::Kind::ForEach && held(item.expression.get())) select_items(item.expression);
+        for (auto& child : item.then_statements) iterate(child);
+        for (auto& child : item.else_statements) iterate(child);
+    }
+    static void untake(std::unique_ptr<Expression>& value) {
+        if (!value || value->kind != K::Take || !value->left || value->left->kind != K::Variable) return;
+        auto owner = std::move(value->left);
+        value = std::move(owner);
+    }
+    static void untake_returns(Statement& item) {
+        if (item.kind == Statement::Kind::Return) untake(item.expression);
+        for (auto& child : item.then_statements) untake_returns(child);
+        for (auto& child : item.else_statements) untake_returns(child);
+    }
+    static void into_class(LocalBinding& binding) {
+        binding.int_array = binding.assignable = false;
+        binding.class_name = kClass;
+    }
+    // `let xs = make();` where make returns Array<int>.
+    void receive(LocalBinding& binding) {
+        if (binding.inferred_scalar && binding.initializer && binding.initializer->kind == K::Call &&
+                makers_.count(binding.initializer->name)) {
+            binding.inferred_scalar = false;
+            binding.assignable = false;
+            binding.record_view = true;
+            binding.class_name = kClass;
+        }
+        if (binding.class_name == kClass) held_.insert(binding.name);
+    }
+
+    bool held(const Expression* expr) const {
+        return expr && expr->kind == K::Variable && held_.count(expr->name);
+    }
+    // `f(self.bytes)` for a positional Array<int> parameter of f.
+    bool array_field(const Expression& call, std::size_t index) const {
+        if (call.kind != K::Call || call.arguments[index]->kind != K::Field ||
+                (index < call.argument_names.size() && !call.argument_names[index].empty())) return false;
+        const auto found = takers_.find(call.name + "/" + std::to_string(call.arguments.size()));
+        return found != takers_.end() && found->second.count(index);
+    }
+    static void select_items(std::unique_ptr<Expression>& place) {
+        auto field = std::make_unique<Expression>();
+        field->kind = K::Field;
+        field->offset = field->member_offset = place->offset;
+        field->name = kItems;
+        field->left = std::move(place);
+        place = std::move(field);
+    }
+    void use(std::unique_ptr<Expression>& expr) {
+        // `self.bytes = take! xs` moves the array itself, not the class around it.
+        const bool selected = (expr->kind == K::ArrayCall || expr->kind == K::Field || expr->kind == K::Take) &&
+            held(expr->left.get());
+        if (selected) select_items(expr->left);
+        const bool call = expr->kind == K::Call || expr->kind == K::ArrayCall;
+        if (call)
+            for (std::size_t i = 0; i < expr->arguments.size(); ++i) {
+                auto& argument = expr->arguments[i];
+                if (!held(argument.get()) && !array_field(*expr, i)) continue;
+                // `f(xs)` is `f(borrow! xs)`.
+                auto loan = std::make_unique<Expression>();
+                loan->kind = K::Borrow;
+                loan->offset = argument->offset;
+                loan->left = std::move(argument);
+                argument = std::move(loan);
+            }
+        children(*expr, [&](std::unique_ptr<Expression>& child) {
+            if (selected && &child == &expr->left) return;
+            const bool moved_argument = call && child->kind == K::Take && &child != &expr->left;
+            if (!moved_argument) use(child);
+        });
+    }
+};
+
+inline void lower(Program& program) { Lowering(program).run(); }
+
+}  // namespace oreslang::array_signatures

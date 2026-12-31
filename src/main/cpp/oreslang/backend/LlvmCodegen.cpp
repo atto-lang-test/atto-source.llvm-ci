@@ -1222,7 +1222,12 @@ llvm::Value* lower(const Expression& expr,
                 if (!arg.left || (arg.left->kind != Expression::Kind::Variable && arg.left->kind != Expression::Kind::Field) ||
                         (arg.kind != Expression::Kind::Borrow && arg.kind != Expression::Kind::BorrowMut))
                     throw std::runtime_error("collection class argument lacks named borrowed provenance");
-                ordered.push_back(moves->class_array_regions->at(native_place_key(*arg.left)));
+                const auto place = native_place_key(*arg.left);
+                // A lent array field lives in the region of the object that holds it.
+                const bool array_field = arg.left->kind == Expression::Kind::Field &&
+                    moves->array_fields && moves->array_fields->count(place);
+                ordered.push_back(array_field ? receiver_array_region(*arg.left, moves)
+                    : moves->class_array_regions->at(place));
             }
             if (owning) {
                 if (!moves->result_destination)

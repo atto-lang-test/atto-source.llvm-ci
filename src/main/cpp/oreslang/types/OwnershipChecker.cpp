@@ -3,6 +3,7 @@
 #include "oreslang/types/NativeOwnershipJoin.hpp"
 #include "oreslang/types/PointerIntOwnership.hpp"
 #include "oreslang/types/NativeClassLayout.hpp"
+#include "oreslang/frontend/ArraySignatures.hpp"
 #include "oreslang/frontend/CallableSelector.hpp"
 #include "oreslang/types/OwnershipCfg.hpp"
 
@@ -106,7 +107,9 @@ struct Loan {
 // A call loan lasts through evaluation of every later argument and the call.
 // Reborrows retain the caller's provenance; shared-to-exclusive escalation,
 // temporary loans, escaping references and unsupported projections fail closed.
-Loan acquire(const Expression& expr, Mode expected, Locals& locals) {
+// `array_slot`: the parameter is an Array<int>, so an array field of a class
+// can be lent. That loan covers the whole object.
+Loan acquire(const Expression& expr, Mode expected, Locals& locals, bool array_slot) {
     const bool exclusive = expr.kind == Expression::Kind::BorrowMut;
     if (expr.kind != Expression::Kind::Borrow &&
         expr.kind != Expression::Kind::BorrowMut)
@@ -117,13 +120,15 @@ Loan acquire(const Expression& expr, Mode expected, Locals& locals) {
         reject(expr, "native borrow requires an addressable named int parameter");
     const Expression* root = expr.left.get();
     std::string projection;
+    bool array_field = false;
     if (root->kind == Expression::Kind::Field) {
         const auto place = native_place(*root);
         projection = place.second;
         while (root->kind == Expression::Kind::Field) root = root->left.get();
         LocalOwnership& projected_owner = checked_field(place.first, projection, expr.offset, locals);
         if (exclusive && !projected_owner.mutable_paths.count(projection)) reject(expr, "ownership violation: mutable projection crosses final or readonly field");
-        if (!projected_owner.subobjects.count(projection) && (projected_owner.class_array_fields.count(projection) ||
+        array_field = array_slot && projected_owner.class_array_fields.count(projection) != 0;
+        if (!array_field && !projected_owner.subobjects.count(projection) && (projected_owner.class_array_fields.count(projection) ||
                 !projected_owner.class_array_fields.empty()))
             reject(expr, "ownership violation: native projected borrow requires primitive-only class fields");
         if (projected_owner.moved_fields.count(projection)) reject(expr, "ownership violation: cannot borrow a moved class field");
@@ -178,6 +183,7 @@ Loan acquire(const Expression& expr, Mode expected, Locals& locals) {
         ++source.shared_loans;
         if (direct) ++source.direct_shared_loans[projection];
     }
+    if (array_field) return {root->name, exclusive, false, array_signatures::kClass, {}};
     const auto child = source.subobjects.find(projection);
     return {root->name, exclusive, !projection.empty() && child == source.subobjects.end(),
         child == source.subobjects.end() ? std::string{} : child->second,
@@ -280,7 +286,7 @@ void check_call(const Expression& expr, Locals& locals, const Functions& functio
             }
             // Identical lifetime, alias, type and moved-state checks for both
             // spellings. The normalized node also drives ordinary LLVM lowering.
-            Loan loan = acquire(argument, parameter.mode, locals);
+            Loan loan = acquire(argument, parameter.mode, locals, parameter.class_name == array_signatures::kClass);
             const auto& source = locals.at(loan.name);
             // A class-field projection supplies a borrowed i64 pointer,
             // not a borrowed class pointer. Only proven direct scalar slots

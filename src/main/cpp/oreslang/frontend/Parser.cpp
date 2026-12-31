@@ -23,6 +23,7 @@
 #include "oreslang/frontend/GpuKernelSourceLink.hpp"
 #include "oreslang/frontend/GpuKernelBodyHir.hpp"
 #include "oreslang/frontend/GpuKernelOpenClSource.hpp"
+#include "oreslang/frontend/ArraySignatures.hpp"
 #include "oreslang/frontend/ConstructorBodies.hpp"
 #include "oreslang/frontend/MethodResolver.hpp"
 #include "oreslang/types/NativeScalarTypes.hpp"
@@ -7067,7 +7068,11 @@ private:
                 // unsupported structural type after name and ownership parsing.
                 if (token_.kind == Kind::Identifier && token_.text == "structural")
                     fail("native structural parameter requires verified structural shape and ABI lowering");
-                if (accept("int")) {
+                if (accept_int_array_type()) {
+                    // A plain parameter is a shared loan of the caller's array.
+                    parameter.class_name = array_signatures::kClass;
+                    if (parameter.mode == Parameter::Mode::Value) parameter.mode = Parameter::Mode::Borrow;
+                } else if (accept("int")) {
                     parameter.scalar_type = ScalarType::I64;
                 } else if (accept_boolean_type()) {
                     parameter.scalar_type = ScalarType::Bool;
@@ -7113,7 +7118,8 @@ private:
         }
         reject_unlowered_result_type();
         for (const auto& parameter : value.parameters)
-            if (!parameter.class_name.empty()) class_receivers_.insert(parameter.name);
+            if (!parameter.class_name.empty() && parameter.class_name != array_signatures::kClass)
+                class_receivers_.insert(parameter.name);
         if (constructing_body) value.returns_void = prefix_result = true;
         const bool arrow_return_type = !prefix_result && !accept(":");
         if (prefix_result && (token_.text == ":" || token_.text == "->"))
@@ -7125,7 +7131,10 @@ private:
         if (!prefix_result) {
         value.returns_void = accept("void");
         if (!value.returns_void) {
-            if (accept("int")) {
+            if (accept_int_array_type()) {
+                value.return_class = array_signatures::kClass;
+                value.return_type = ScalarType::I64;
+            } else if (accept("int")) {
                 value.return_type = ScalarType::I64;
             } else if (accept_boolean_type()) {
                 value.return_type = ScalarType::Bool;
@@ -7856,6 +7865,8 @@ private:
                 advance(); require("Array"); require("<");
                 array_element(binding);
                 require(">"); binding.name = identifier(); require("=");
+                binding.owner_mutable = true;
+                if (!int_array_result(binding)) {
                 require("new"); require("Array"); require("<");
                 if (!binding.array_record_class.empty()) {
                     if (type_identifier() != binding.array_record_class) fail("array constructor element type mismatch");
@@ -7863,7 +7874,8 @@ private:
                     if (!accept("String")) require("string");
                 } else require("int");
                 require(">"); require("("); require(")");
-                binding.int_array = binding.owner_mutable = true;
+                binding.int_array = true;
+                }
             } else if (token_.text == "val" && [&] {
                     // An inferred owned Array<String> is admitted only
                     // for String.split_literal(String); the result has a
@@ -7961,14 +7973,15 @@ private:
                     // Native slice #265: only a lexical, exclusively owned Array<int>.
                     // No implicit copies, fields, captures, cross-call transfers, or
                     // suspension can enter the current synchronous array ABI.
-                    if (!binding.owner_mutable)
-                        fail("native Array<int> requires let mut owner");
                     require("Array");
                     require("<");
                     array_element(binding);
                     require(">");
                     binding.name = identifier();
                     require("=");
+                    if (!int_array_result(binding)) {
+                    if (!binding.owner_mutable)
+                        fail("native Array<int> requires let mut owner");
                     require("new");
                     require("Array");
                     require("<");
@@ -7981,6 +7994,7 @@ private:
                     require("(");
                     require(")");
                     binding.int_array = true;
+                    }
                 } else {
                 binding.class_name = type_identifier();
                 binding.name = identifier();
@@ -8263,8 +8277,11 @@ private:
             if (accept("Array")) {
                 local->owner_mutable = mutable_slot ? explicit_mutable : mutable_referent;
                 require("<"); array_element(*local); require(">");
-                local->int_array = true;
                 local->name = identifier(); require("=");
+                if (int_array_result(*local)) {
+                    require(";"); statement.branch_local = std::move(local); return statement;
+                }
+                local->int_array = true;
                 require("new"); require("Array"); require("<");
                 LocalBinding constructed; array_element(constructed); require(">");
                 if (constructed.array_element_type != local->array_element_type ||
@@ -14515,6 +14532,31 @@ private:
         if (!accept(":")) require("->");
     }
 
+    // `Array<int>` in a signature; see ArraySignatures.hpp.
+    bool accept_int_array_type() {
+        if (token_.text != "Array") return false;
+        Lexer look = lexer_;
+        if (look.next().text != "<") return false;
+        if (look.next().text != "int")
+            fail("native function signatures support only Array<int> arrays");
+        advance(); require("<"); require("int"); require(">");
+        return true;
+    }
+
+    // `Array<int> xs = make();` binds the array a function returned.
+    bool int_array_result(LocalBinding& binding) {
+        if (binding.array_element_type != ScalarType::I64 || !binding.array_record_class.empty() ||
+                token_.text == "new") return false;
+        if (token_.text == "take" && peek_next().text == "!") { advance(); advance(); }
+        binding.initializer = expression();
+        if (binding.initializer->kind != Expression::Kind::Call)
+            fail("native Array<int> initializer requires new Array<int>() or a direct function result");
+        binding.class_name = array_signatures::kClass;
+        binding.record_view = true;
+        binding.assignable = false;
+        return true;
+    }
+
     void array_element(LocalBinding& binding) {
         if (accept("String") || accept("string")) binding.array_element_type = ScalarType::String;
         else if (!accept("int")) binding.array_record_class = type_identifier();
@@ -17695,6 +17737,7 @@ void resolve_and_validate_program(Program& program) {
             "NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED: verified namespace AST requires typed cross-unit lowering");
     if (!program.imports.empty())
         throw std::runtime_error("native imports require filesystem module resolution");
+    array_signatures::lower(program);
     constructor_bodies::lower(program);
     resolve_native_methods(program);
     resolve_native_sums(program);
