@@ -121,8 +121,8 @@ Receipts live in memory: after a restart, old IDs return `OUTCOME_UNKNOWN`. The
 
 ## Limits
 
-- One process. A rollout over several processes is the controller's job and is
-  not implemented.
+- One process per socket. `atto-deploy` can change several processes on one
+  machine with one command; the processes do not know about each other.
 - LLVM only, for cohorts of source actors (`AttoActorCohortV1`). The
   general-actor runtime is not connected.
 - The automatic canary controller is not reachable through the endpoint. While
@@ -139,4 +139,5 @@ binary. After every step it checks which code each actor ran, that no message wa
 lost or repeated, and that actor state was kept. A second program sends malformed
 and hostile requests. A third part kills processes with `SIGKILL` and restarts
 them on the same store, with crashing versions, damaged files, a store that
-cannot be written and a new base build. All run at -O0 and -O2 with ASan and UBSan.
+cannot be written and a new base build. A fourth changes three processes with one
+command while one of them loses replies, hangs or dies. All run at -O0 and -O2 with ASan and UBSan.
