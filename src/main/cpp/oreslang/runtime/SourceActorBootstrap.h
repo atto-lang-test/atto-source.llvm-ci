@@ -174,7 +174,8 @@ enum {
     ATTO_ACTOR_CODE_UNSUPPORTED = 3,   /* e.g. suspending Task<int> receiver profile */
     ATTO_ACTOR_CODE_SHAPE_MISMATCH = 4,
     ATTO_ACTOR_CODE_EXHAUSTED = 5,
-    ATTO_ACTOR_CODE_MIGRATION_PENDING = 6 /* an unadopted schema migration is pending */
+    ATTO_ACTOR_CODE_MIGRATION_PENDING = 6, /* an unadopted schema migration is pending */
+    ATTO_ACTOR_CODE_MIGRATION_FAILED = 7   /* the last migration failed; settle it first */
 };
 
 /* Non-null lease objects are exclusive one-shot transfers and must not be
@@ -235,6 +236,13 @@ int atto_source_actor_code_evidence_v1(OresSourceActorId actor, AttoActorCodeEvi
 /* 0 = last migrating adoption succeeded (or none), >0 = heap status of the
  * failed one, -1 = unknown/stale ID. */
 int atto_source_actor_route_failure_v1(OresSourceActorId actor);
+/* After a failed migration the actor still runs the code and state it had
+ * before, but publishers may already count on the new layout, and slot counts
+ * alone cannot tell the two apart (a renamed field keeps the count). Every
+ * publication is refused with MIGRATION_FAILED until the publisher calls this
+ * to confirm that it knows the old schema is live. Returns 1 if there was
+ * such a failure, which admits one publication; otherwise 0. */
+int atto_source_actor_settle_failed_migration_v1(OresSourceActorId actor);
 /* Old-heap field values around the last migrating adoption that reached the
  * migrator: `before` = the values the migrator was given; `after` = the old
  * heap re-read after a refusal (valid only then). Returns 1 if recorded and
