@@ -10,7 +10,7 @@ end
 fnc foo(): int { return 0; }
 
 fnc main(): int {
-  let c = new Counter();
+  val c = new Counter();
   stdio.stdout.println(c.plus(1));
   return c.plus(1) + c.path() + foo();
 }
