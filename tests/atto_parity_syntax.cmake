@@ -119,6 +119,7 @@ run_case(expect_err "${fixtures}/expect_err.atto" nonzero)
 run_case(import_fnc "${fixtures}/import_fnc/main.atto" 0)
 run_case(dotted_modules "${fixtures}/dotted_modules/main.atto" 42)
 run_case(dotted_inline_modules "${fixtures}/dotted_inline_modules.atto" 42)
+run_case(dotted_module_scopes "${fixtures}/dotted_module_scopes.atto" 42)
 run_case(template_module_calls "${fixtures}/template_module_calls.atto" 42)
 run_case(public_modules "${fixtures}/public_modules/main.atto" 42)
 run_case(attolang_equality "${fixtures}/attolang_equality.atto" 0)
@@ -455,6 +456,10 @@ reject_case(dotted_module_ambiguous_local
   "${dotted}fnc main(): int { val int foo = 1; return foo + foo.bar.shown(1); }\n" "E_MODULE_PATH_AMBIGUOUS")
 reject_case(dotted_module_ambiguous_in_template
   "define module foo.bar { pub fnc one(): string { return \"1\"; } }\nfnc main(): int { val int foo = 1; stdio.stdout.println(`\${foo.bar.one()}`); return foo; }\n" "E_MODULE_PATH_AMBIGUOUS")
+reject_case(dotted_module_ambiguous_with_short_module
+  "define module foo.bar { pub fnc one(): int { return 1; } }\ndefine module foo { pub fnc two(): int { return 2; } }\nfnc main(): int { val int foo = 1; return foo + foo.bar.one(); }\n" "E_MODULE_PATH_AMBIGUOUS")
+reject_case(dotted_module_ambiguous_field
+  "define module foo.bar { pub fnc one(): int { return 1; } }\ndefine class C as\n  let int foo = 1;\n  pub fnc path(mut self): int { return self.foo + foo.bar.one(); }\nend\nfnc main(): int { return 1; }\n" "E_MODULE_PATH_AMBIGUOUS")
 reject_case(dotted_inline_module_prefix
   "define module foo.bar { pub fnc one(): int { return 1; } }\nfnc main(): int { return foo.one(); }\n" "foo")
 reject_case(dotted_module_too_deep
