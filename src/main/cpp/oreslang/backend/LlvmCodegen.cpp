@@ -1861,6 +1861,11 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
 
     for (const auto& actor : source.actors) {
         const auto& method = actor.on_message;
+        // Only the hosted scheduler delivers one message per turn and records
+        // its result; the embedded and Wasm guest ABIs have no such contract.
+        if (actor.canonical_receive && (wasm32_target || cortex_m_target || tenant_vm_guest))
+            throw std::runtime_error(
+                "NATIVE_ACTOR_INGRESS_UNSUPPORTED: native actor receive/private abstract slots unsupported: receive(ActorMail<int>) requires the hosted native scheduler");
         if (!method.actor_task_await_name.empty() || !method.source_tasks.empty()) {
             if (wasm32_target || cortex_m_target || tenant_vm_guest)
                 throw std::runtime_error(

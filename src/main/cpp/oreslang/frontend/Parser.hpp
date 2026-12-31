@@ -650,6 +650,10 @@ struct ActorDecl {
     bool declared_receives_i64 = false;
     std::vector<LocalBinding> fields; // bounded, actor-confined integer slots
     Function on_message; // exactly one synchronous pub on_message(int): int
+    // Written as receive(ActorMail<int>): void. on_message then holds its
+    // lowering: `mail.value` is the parameter and the self.send value (0 if
+    // none) is the turn result the runtime records.
+    bool canonical_receive = false;
     std::size_t offset = 0;
     MaxActorThreads max_actor_threads = MaxActorThreads::LOW;
     // Native synchronous logical receiver frames. Lifetime 0 means uncapped.

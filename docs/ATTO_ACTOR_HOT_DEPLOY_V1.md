@@ -67,6 +67,32 @@ abort-before-routing. A partial canary, or moving migrated members back,
 returns `ATTO_DEPLOY_ROLLBACK_UNAVAILABLE` (9) (#662 §5). The old heap is not
 retained across a canary.
 
+## Actor source forms
+
+Both handler forms compile to the same image, and the gate runs in full on
+each (`ATTO_GATE_FORM`):
+
+- `receive(ActorMail<int> mail): void`, or `-> void :: ... end`: the form
+  atto-spec chapter 05 requires. Fields are declared in a
+  `state { let int f: 0 }` block or as plain `let int f = 0;`. Either way they
+  are sealed: only `self.handle_state(critical-write |s| -> { ... })` and
+  `self.handle_state(critical-read |s| -> ...)` reach them, and `self.f` is
+  `E_SEALED` (atto-spec decision 2026-12-22). The message is
+  `mail.value`; a bare `mail` is an error. `self.send(x)` is optional and must
+  come last. Its value is recorded as the turn's result (0 without one). There
+  is no output subscriber on this runtime.
+- `pub fnc on_message(int amount): int`: the older form.
+
+A receive actor has the DATA protocol `on_message(int)->void`, the same string
+and id as Java and Cranelift. The two forms are different protocols, so a
+hot upgrade between them is refused; moving an actor to `receive` needs a
+restart. Both ways of declaring fields give the same schema, so versions can mix them.
+`self.send` is not part of the protocol id on any backend, so a version that
+stops replying is not detected at staging.
+
+Refused with a reason: other message types, `on_start`, actor methods, other
+effects in `receive`, and Wasm or embedded targets.
+
 ## Automatic canary control
 
 `atto_actor_cohort_canary_start_v1` takes the traffic steps, the successes

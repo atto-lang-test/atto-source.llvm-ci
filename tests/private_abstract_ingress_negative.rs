@@ -38,7 +38,7 @@ fn main() {
         Case { name: "class-pub-abstract", source: "define class Base as\n pub abstract mtd hook(): int;\nend\npub fnc main(): int { return 0; }\n", diagnostic: ABSTRACT },
         Case { name: "class-inherits", source: "define class Child extends Base as\nend\npub fnc main(): int { return 0; }\n", diagnostic: ABSTRACT },
         Case { name: "class-from-parent", source: "define class Child from Base as\nend\npub fnc main(): int { return 0; }\n", diagnostic: ABSTRACT },
-        Case { name: "actor-implicit-self-receive", source: "define actor Worker as\n let count: int = 0;\n receive(ActorMail<int> mail): void { return; }\nend\npub fnc main(): int { return 0; }\n", diagnostic: INGRESS },
+        Case { name: "actor-non-int-mail-receive", source: "define actor Worker as\n let count: int = 0;\n receive(ActorMail<String> mail): void { return; }\nend\npub fnc main(): int { return 0; }\n", diagnostic: INGRESS },
         Case { name: "actor-explicit-self-receive", source: "define actor Worker as\n let count: int = 0;\n receive(self, ActorMail<int> mail): void { return; }\nend\npub fnc main(): int { return 0; }\n", diagnostic: INGRESS },
         Case { name: "actor-pub-receive", source: "define actor Worker as\n let count: int = 0;\n pub receive(ActorMail<int> mail): void { return; }\nend\npub fnc main(): int { return 0; }\n", diagnostic: INGRESS },
         Case { name: "actor-private-abstract", source: "define actor Worker as\n let count: int = 0;\n private abstract receive(ActorMail<int> mail): void;\nend\npub fnc main(): int { return 0; }\n", diagnostic: INGRESS },
