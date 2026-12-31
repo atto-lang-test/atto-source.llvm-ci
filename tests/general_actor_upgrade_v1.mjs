@@ -26,6 +26,18 @@ const run = promisify(execFile);
 const work = mkdtempSync(join(realpathSync(tmpdir()), 'atto-actor-upgrade-'));
 const v1 = readFileSync(join(programs, 'v1.atto'), 'utf8');
 const v2 = readFileSync(join(programs, 'v2.atto'), 'utf8');
+const fleet = readFileSync(join(programs, 'fleet.atto'), 'utf8');
+
+// deploy_route in atto-common-source, checked against its shared vectors.
+const bucket = (salt, key) => {
+  const word = (value) => BigInt.asUintN(64, value);
+  let z = word((key ^ salt) + 0x9e3779b97f4a7c15n);
+  z = word((z ^ (z >> 30n)) * 0xbf58476d1ce4e5b9n);
+  z = word((z ^ (z >> 27n)) * 0x94d049bb133111ebn);
+  return Number((z ^ (z >> 31n)) % 10000n);
+};
+for (const [salt, key, expected] of [[0n, 1n, 2465], [0n, 0x1efan, 7935], [2n ** 64n - 1n, 0x9e3779b97f4a7c15n, 3067]])
+  assert.equal(bucket(salt, key), expected);
 
 const change = (text, ...pairs) => {
   for (const [from, to] of pairs) {
@@ -49,6 +61,7 @@ const unloadable = {
   'variant-order': change(v1, ['  Fail,\n  Label { text: String },', '  Label { text: String },\n  Fail,']),
   'variant-name': change(v1, ['Slow {', 'Sleep {']),
   'message-field': change(v1, ['pub val int total;\n  pub val String text;', 'pub val int total;\n  pub val String line;'], ['mail.value.text +', 'mail.value.line +']),
+  // Only the class name differs.
   'message-class': change(v1, ['Entry', 'Record']),
 };
 
@@ -141,6 +154,8 @@ class Running {
   }
 }
 
+// These scenarios run the fleet program; the others run v1.
+const fleets = new Set(['a type is rolled out by share']);
 const scenarios = {
   // Idle upgrade, new code on kept state, rollback, unload.
   async 'upgrade and roll back'(app, images) {
@@ -256,6 +271,58 @@ const scenarios = {
     await app.finish();
     assert.equal(seen().length, sent);
   },
+  // A share of the type moves, new actors follow the same rule, and raising the
+  // share never moves an actor back.
+  async 'a type is rolled out by share'(app, images) {
+    const workers = async (count) => {
+      for (;;) {
+        const lines = (await app.ask('actors')).filter((line) => line.split(' ')[2] === 'Worker');
+        const list = lines.map((line) => ({ id: BigInt(line.split(' ')[1]), image: Number(/image=(\d+)/.exec(line)[1]), settled: /generation=(\d+) adopted=\1 /.test(line) }));
+        if (list.length === count && list.every((each) => each.settled)) return list;
+      }
+    };
+    const placed = (list, share, candidate, stable = 1) => {
+      for (const { id, image } of list) assert.equal(image, bucket(7n, id) < share ? candidate : stable, `worker ${id} at ${share}`);
+      return list.filter(({ image }) => image === candidate).length;
+    };
+    const spawn = async (from, to) => {
+      for (let i = from; i < to; ++i) app.send('new');
+      await app.until('workers are missing', () => app.lines.filter((line) => line.includes(' worker ')).length >= to);
+    };
+    await spawn(0, 100);
+    const id = await app.load(images.fleet2), other = await app.load(images.fleetState);
+    await app.done(`rollout 1 ${other} 100 7 0 Worker`, 'error 2 INCOMPATIBLE');
+    await app.done(`rollout 1 ${id} 100 7 1 Worker`, 'error 3 STALE_GENERATION');
+    await app.done(`rollout 1 ${id} 10001 7 0 Worker`, 'error 7 INVALID_ARGUMENT');
+    await app.done(`rollout 1 ${id} 100 7 0 Nobody`, 'error 7 INVALID_ARGUMENT');
+    assert.equal(placed(await workers(100), 0, id), 0);
+    await app.done(`rollout 1 ${id} 2000 7 0 Worker`, 'ok generation=1');
+    const few = placed(await workers(100), 2000, id);
+    assert(few > 5 && few < 40, `${few} of 100 moved`);
+    await spawn(100, 200);
+    const more = placed(await workers(200), 2000, id);
+    assert(more > few);
+    assert.equal(app.lines.filter((line) => line.startsWith('v2 worker ')).length, more - few, 'new workers run the code they were given');
+    await app.done(`rollout 1 ${id} 6000 7 1 Worker`, 'ok generation=2');
+    placed(await workers(200), 6000, id);
+    await app.done(`unload ${id}`, 'error 4 BUSY');
+    // Abort: everyone is back, and the image can go once no rollout names it.
+    await app.done(`rollout 1 ${id} 0 7 2 Worker`, 'ok generation=3');
+    assert.equal(placed(await workers(200), 0, id), 0);
+    await app.done(`unload ${id}`, 'error 4 BUSY');
+    assert.deepEqual(await app.ask('rollouts'), [`rollout stable=1 candidate=${id} share=0 salt=7 generation=3 Worker`, 'ok']);
+    await app.done('rollout 1 1 0 7 3 Worker', 'ok generation=4');
+    await app.done(`unload ${id}`, 'ok');
+    // Promote another copy: it becomes the stable code for everyone.
+    const last = await app.load(images.fleet2);
+    await app.done(`rollout 1 ${last} 10000 7 4 Worker`, 'ok generation=5');
+    await app.done(`rollout ${last} ${last} 0 7 5 Worker`, 'ok generation=6');
+    const before = app.lines.length;
+    await spawn(200, 220);
+    assert((await workers(220)).every(({ image }) => image === last));
+    assert(app.lines.slice(before).every((line) => line.startsWith('v2 worker ')));
+    await app.finish();
+  },
   // The operator goes away; the program does not notice.
   async 'operator disconnects'(app) {
     app.child.stdio[3].end();
@@ -265,9 +332,13 @@ const scenarios = {
 };
 
 try {
-  const binary = await program('v1', v1);
+  const binary = await program('v1', v1), fleetBinary = await program('fleet', fleet);
   const images = {};
-  await Promise.all(Object.entries({ v2, ...refused, ...unloadable }).map(async ([name, source]) => { images[name] = await image(name, source); }));
+  await Promise.all(Object.entries({
+    v2, ...refused, ...unloadable,
+    fleet2: change(fleet, ['"v1 worker', '"v2 worker']),
+    fleetState: change(fleet, ['let int jobs = 0;', 'let int jobs = 0;\n  let bool busy = false;']),
+  }).map(async ([name, source]) => { images[name] = await image(name, source); }));
   const text = join(work, 'text.image');
   writeFileSync(text, 'not a shared object');
   images.text = { path: text, sha256: createHash('sha256').update('not a shared object').digest('hex') };
@@ -276,7 +347,7 @@ try {
   const total = cases.length;
   await Promise.all(Array.from({ length: 4 }, async () => {
     for (let next; (next = cases.shift());) {
-      const [name, count] = next, app = new Running(binary, count);
+      const [name, count] = next, app = new Running(fleets.has(name) ? fleetBinary : binary, count);
       try {
         await app.line('ready');
         await scenarios[name](app, images);

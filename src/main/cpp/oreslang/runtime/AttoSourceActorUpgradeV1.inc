@@ -83,6 +83,41 @@ int upgrade_load(OresSourceRootContextV1 &context, const std::string &path, cons
     context.mail_images.push_back(std::move(image));
     return ATTO_UPGRADE_OK;
 }
+// deploy_route in atto-common-source: a key belongs to the candidate if its
+// bucket is below the share. Raising the share only ever adds keys.
+uint32_t rollout_bucket(uint64_t salt, uint64_t key) {
+    uint64_t z = (key ^ salt) + UINT64_C(0x9e3779b97f4a7c15);
+    z = (z ^ (z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    z = (z ^ (z >> 27)) * UINT64_C(0x94d049bb133111eb);
+    return static_cast<uint32_t>((z ^ (z >> 31)) % 10000);
+}
+const MailImage &rollout_image(const MailRollout &rollout, int64_t actor) {
+    return rollout_bucket(rollout.salt, static_cast<uint64_t>(actor)) < rollout.share ? *rollout.candidate : *rollout.stable;
+}
+// Whether an actor of this type may go from one image to another as it is.
+bool same_code_shape(const MailImage &from, const MailImage &to, size_t type) {
+    const auto a = mail_position(from, type), b = mail_position(to, type);
+    return b < to.types.size() && valid_contract(from.contracts[a]) && same_actor(from.contracts[a], to.contracts[b]) &&
+           from.descriptors[a]->serial == to.descriptors[b]->serial;
+}
+void upgrade_route_locked(OresSourceRootContextV1 &context, LocalActor &actor, const MailImage &image, bool rollback) {
+    auto &mail = *actor.mail;
+    // A second rollback would return to the code that was just rejected.
+    mail.previous = rollback ? 0 : mail.route.image.get()->id;
+    mail.route = {MailLease(image), image.find(mail.type)};
+    ++mail.generation;
+    mail_kick_locked(context, actor);
+}
+// A new actor starts on the code its type is being rolled out with, unless
+// its creator was compiled with another idea of what that actor is.
+void mail_start_code_locked(OresSourceRootContextV1 &context, int64_t id, MailActor &mail) {
+    const auto found = context.mail_rollouts.find(mail.type);
+    if (found == context.mail_rollouts.end())
+        return;
+    const auto &image = rollout_image(*found->second, id);
+    if (&image != mail.route.image.get() && same_code_shape(*mail.route.image.get(), image, mail.type))
+        mail.code = mail.route = {MailLease(image), image.find(mail.type)};
+}
 int upgrade_publish(OresSourceRootContextV1 &context, int64_t id, uint64_t image_id, uint64_t &generation, bool rollback) {
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
     const auto found = context.actors.find(id);
@@ -99,16 +134,48 @@ int upgrade_publish(OresSourceRootContextV1 &context, int64_t id, uint64_t image
     const auto &current = *mail.route.image.get();
     if (image.get() == &current)
         return ATTO_UPGRADE_INVALID_ARGUMENT;
-    const auto from = mail_position(current, mail.type), to = mail_position(*image, mail.type);
-    if (to == image->types.size() || !same_actor(current.contracts[from], image->contracts[to]) ||
-        current.descriptors[from]->serial != image->descriptors[to]->serial ||
-        !valid_contract(current.contracts[from]))
+    if (!same_code_shape(current, *image, mail.type))
         return ATTO_UPGRADE_INCOMPATIBLE;
-    // A second rollback would return to the code that was just rejected.
-    mail.previous = rollback ? 0 : current.id;
-    mail.route = {MailLease(*image), image->descriptors[to]};
-    generation = ++mail.generation;
-    mail_kick_locked(context, found->second);
+    upgrade_route_locked(context, found->second, *image, rollback);
+    generation = mail.generation;
+    return ATTO_UPGRADE_OK;
+}
+// Moves every actor of the type to where the new shares put it, or none.
+int upgrade_rollout(OresSourceRootContextV1 &context, uint64_t stable, uint64_t candidate, uint64_t share, uint64_t salt,
+                    uint64_t &generation, const std::string &name) {
+    auto next = std::make_shared<MailRollout>();
+    next->stable = mail_image(context, stable);
+    next->candidate = mail_image(context, candidate);
+    const auto type = context.mail_types.find(name);
+    if (!next->stable || !next->candidate || share > 10000 || type == context.mail_types.end() ||
+        !next->stable->find(type->second) || !next->candidate->find(type->second))
+        return ATTO_UPGRADE_INVALID_ARGUMENT;
+    const auto number = type->second;
+    if (!same_code_shape(*next->stable, *next->candidate, number))
+        return ATTO_UPGRADE_INCOMPATIBLE;
+    next->keep_stable = MailLease(*next->stable);
+    next->keep_candidate = MailLease(*next->candidate);
+    next->share = static_cast<uint32_t>(share);
+    next->salt = salt;
+    std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+    const auto current = context.mail_rollouts.find(number);
+    if (generation != (current == context.mail_rollouts.end() ? 0 : current->second->generation) || generation == UINT64_MAX)
+        return ATTO_UPGRADE_STALE_GENERATION;
+    std::vector<LocalActor *> moving;
+    for (auto &[id, actor] : context.actors) {
+        if (!actor.mail || actor.mail->type != number || actor.mail->ended || actor.mail->stopping || actor.mail->dropped)
+            continue;
+        const auto *from = actor.mail->route.image.get();
+        if (from == &rollout_image(*next, id))
+            continue;
+        if (!same_code_shape(*from, *next->stable, number))
+            return ATTO_UPGRADE_INCOMPATIBLE;
+        moving.push_back(&actor);
+    }
+    for (auto *actor : moving)
+        upgrade_route_locked(context, *actor, rollout_image(*next, actor->id), false);
+    generation = ++(next->generation = generation);
+    context.mail_rollouts[number] = std::move(next);
     return ATTO_UPGRADE_OK;
 }
 int upgrade_unload(OresSourceRootContextV1 &context, uint64_t id) {
@@ -159,6 +226,17 @@ class ActorControl {
         }
         answer(ATTO_UPGRADE_OK);
     }
+    void list_rollouts(OresSourceRootContextV1 &context) {
+        std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+        for (const auto &[name, type] : context.mail_types)
+            if (const auto found = context.mail_rollouts.find(type); found != context.mail_rollouts.end()) {
+                const auto &rollout = *found->second;
+                output_ += "rollout stable=" + std::to_string(rollout.stable->id) + " candidate=" + std::to_string(rollout.candidate->id) +
+                           " share=" + std::to_string(rollout.share) + " salt=" + std::to_string(rollout.salt) +
+                           " generation=" + std::to_string(rollout.generation) + " " + name + "\n";
+            }
+        answer(ATTO_UPGRADE_OK);
+    }
     void list_images(OresSourceRootContextV1 &context) {
         for (const auto &image : context.mail_images)
             output_ += "image " + std::to_string(image->id) + " " + (image->library ? image->sha256 : "program") +
@@ -180,12 +258,18 @@ class ActorControl {
     void request(OresSourceRootContextV1 &context, std::string_view rest) {
         const auto name = word(rest);
         int64_t actor = 0;
-        uint64_t image = 0, generation = 0;
+        uint64_t image = 0, generation = 0, candidate = 0, share = 0, salt = 0;
         if (name == "actors" && rest.empty())
             list_actors(context);
         else if (name == "images" && rest.empty())
             list_images(context);
-        else if (name == "load") {
+        else if (name == "rollouts" && rest.empty())
+            list_rollouts(context);
+        else if (name == "rollout" && number(rest, image) && number(rest, candidate) && number(rest, share) &&
+                 number(rest, salt) && number(rest, generation) && !rest.empty()) {
+            const auto status = upgrade_rollout(context, image, candidate, share, salt, generation, std::string(rest));
+            answer(status, " generation=" + std::to_string(generation));
+        } else if (name == "load") {
             const std::string sha256(word(rest)), path(rest);
             const bool usable = !path.empty() && path[0] == '/' && path.find('\0') == std::string::npos;
             const auto status = usable ? upgrade_load(context, path, sha256, image) : ATTO_UPGRADE_INVALID_ARGUMENT;
