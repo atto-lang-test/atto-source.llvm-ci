@@ -1158,6 +1158,26 @@ enum NativeEntry<'a> {
     Provider(&'a str, usize),
 }
 
+/// Names the collection feature behind a parse failure. Used only once parsing
+/// has failed, so it never refuses source this compiler can lower, such as a
+/// user type called Map. Strings and comments are not tokens and cannot match.
+fn unlowered_collection(toks: &[atto_compiler::lexer::Token]) -> Option<&'static str> {
+    use atto_compiler::lexer::Tok;
+    let word = |i: usize| match toks.get(i).map(|t| &t.tok) { Some(Tok::Ident(w)) => w.as_str(), _ => "" };
+    let is = |i: usize, tok: Tok| toks.get(i).is_some_and(|t| t.tok == tok);
+    if (0..toks.len()).any(|i| matches!(word(i), "Map" | "Entry") && is(i + 1, Tok::Lt)) {
+        return Some("E_UNSUPPORTED_MAP_ENTRY: native Map/Entry ownership, allocation and typed lowering are not implemented");
+    }
+    if (0..toks.len()).any(|i| word(i) == "Record" && !word(i + 1).is_empty()) {
+        return Some("E_UNSUPPORTED_RECORD: native closed Record field typing and mutable slot lowering are not implemented");
+    }
+    if (0..toks.len()).any(|i| is(i + 1, Tok::LBracket)
+        && matches!(toks.get(i + 2).map(|t| &t.tok), Some(Tok::Str(_))) && !word(i).is_empty()) {
+        return Some("E_UNSUPPORTED_INDEX_WRITE: string keys need a typed Map or closed Record; a nominal struct has no bracket index");
+    }
+    None
+}
+
 fn admit_ir_impl(
     source: &str, profile: LibraryProfile,
     effect_profile: Option<effect_check::Profile>,
@@ -1241,11 +1261,13 @@ fn admit_ir_impl(
     } else if target_native::requires_target_link(&toks) {
         target_native::lower(&toks)?
     } else if profile == LibraryProfile::FreestandingCore && effect_profile.is_none() {
+        let missing = unlowered_collection(&toks);
         atto_compiler::parser::Parser::parse_freestanding_named_literals(toks)
-            .map_err(|e|e.to_string())?
+            .map_err(|e| missing.map_or_else(|| e.to_string(), str::to_owned))?
     } else {
+        let missing = unlowered_collection(&toks);
         atto_compiler::parser::Parser::new(toks).parse_program()
-            .map_err(|e|e.to_string())?
+            .map_err(|e| missing.map_or_else(|| e.to_string(), str::to_owned))?
     };
     if let Some(library) = linked_http {
         // Merge independently checked source units at the AST boundary, not
@@ -2440,5 +2462,55 @@ mod debug_probes_v1_tests {
             .expect("probed actor compile");
         assert!(probed_ir.contains("define void @atto_actor_receive"));
         assert!(probed_ir.contains("call void @__atto_dbg_on_actor_enter(i64 %dbg_actor_id, i64 0)"), "{probed_ir}");
+    }
+}
+
+#[cfg(test)]
+mod map_entry_feature_admission_tests {
+    use super::compile_ir;
+
+    #[test]
+    fn first_class_dual_ascriptions_fail_closed_until_real_guest_lowering() {
+        let source = include_str!("../tests/fixtures/map-entry/dual-entry-add.atto");
+        let error = compile_ir(source).expect_err("no native Map/Entry guest lowering exists");
+        assert!(error.contains("E_UNSUPPORTED_MAP_ENTRY"), "{error}");
+    }
+
+    #[test]
+    fn empty_typed_map_fails_closed_instead_of_emitting_scalar_stub() {
+        let source = include_str!("../tests/fixtures/map-entry/empty-map.atto");
+        let error = compile_ir(source).expect_err("typed Map cannot be lowered as scalar");
+        assert!(error.contains("E_UNSUPPORTED_MAP_ENTRY"), "{error}");
+    }
+
+    #[test]
+    fn quoted_operator_text_does_not_impersonate_entry_tokens() {
+        let source = include_str!("../tests/fixtures/map-entry/string-pseudocode.atto");
+        let error = compile_ir(source).expect_err("string guest runtime is unsupported here");
+        assert!(!error.contains("E_UNSUPPORTED_MAP_ENTRY"), "{error}");
+    }
+
+    #[test]
+    fn comments_do_not_impersonate_map_or_entry_tokens() {
+        let source = include_str!("../tests/fixtures/map-entry/comment-pseudocode.atto");
+        let ir = compile_ir(source).expect("ordinary scalar guest should remain executable");
+        assert!(ir.contains("define i32 @main"), "{ir}");
+    }
+
+    #[test]
+    fn record_and_struct_string_indexes_name_the_missing_feature() {
+        for (source, expected) in [
+            (include_str!("../tests/fixtures/map-entry/record-static-write.atto"), "E_UNSUPPORTED_RECORD"),
+            (include_str!("../tests/fixtures/map-entry/struct-bracket-denied.atto"), "E_UNSUPPORTED_INDEX_WRITE"),
+        ] {
+            let error = compile_ir(source).expect_err("index write is not lowered");
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn unrelated_syntax_errors_keep_their_own_diagnostic() {
+        let error = compile_ir("pub fnc main(): int { return (42; }").unwrap_err();
+        assert!(!error.contains("E_UNSUPPORTED_"), "{error}");
     }
 }
