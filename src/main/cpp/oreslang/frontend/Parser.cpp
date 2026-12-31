@@ -3319,7 +3319,8 @@ public:
                 program.functions.push_back(function({}, exported));
                 continue;
             }
-            if (exported && token_.text != "class") fail("native public module wrapper is not supported in the i64 subset");
+            if (exported && token_.text != "class" && token_.text != "module")
+                fail("native pub define currently supports only class and module declarations");
             if (accept("module")) {
                 if (!local_class_kinds.empty())
                     fail("NATIVE_KIND_SCOPE_UNSUPPORTED: custom declaration descriptors do not enter modules");
