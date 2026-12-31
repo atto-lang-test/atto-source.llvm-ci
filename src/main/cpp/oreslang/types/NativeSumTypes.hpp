@@ -489,6 +489,9 @@ inline void resolve_native_sums(Program& program) {
         }
     };
     for (auto& fn : program.functions) function(fn);
-    for (auto& actor : program.actors) function(actor.on_message);
+    for (auto& actor : program.actors) {
+        function(actor.on_message);
+        if (actor.on_start) function(*actor.on_start);
+    }
 }
 }
