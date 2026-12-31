@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Exact generated native guests; regular files are intentionally not NIO sinks.
+# Exact generated native guests.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
