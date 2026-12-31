@@ -3118,10 +3118,6 @@ public:
                 continue;
             }
             if (exported && token_.text != "class") fail("native public module wrapper is not supported in the i64 subset");
-            if (accept("serial")) {
-                require("actor");
-                fail("native serial actor requires shared HTTP/message lane lowering");
-            }
             if (accept("module")) {
                 if (!local_class_kinds.empty())
                     fail("NATIVE_KIND_SCOPE_UNSUPPORTED: custom declaration descriptors do not enter modules");
@@ -3141,6 +3137,10 @@ public:
                 if (at_attached_state()) attached_state(program);
                 else if (accept("class")) { auto cls = class_declaration(); cls.exported = exported; remember_class_scalar_fields(cls); program.classes.push_back(std::move(cls)); }
                 else if (accept("actor")) program.actors.push_back(actor_declaration());
+                else if (accept("serial")) {
+                    require("actor");
+                    program.actors.push_back(actor_declaration(true));
+                }
                 else if (accept_transform_pipe_modifier()) {
                     require("actor");
                     fail("native transform-pipe actor requires typed pipeline role and transport lowering");
@@ -3392,9 +3392,9 @@ public:
                 if (public_class && token_.text != "class") fail("native pub define currently supports only class declarations");
                 if (accept("serial")) {
                     require("actor");
-                    fail("native serial actor requires shared HTTP/message lane lowering");
+                    program.actors.push_back(actor_declaration(true));
                 }
-                if (accept("enum")) {
+                else if (accept("enum")) {
                     if (token_.text != "MaxActorThreads")
                         fail("native user-defined tagged enum requires ADT layout and constructor lowering; expected 'MaxActorThreads'");
                     built_in_actor_threads_enum();
@@ -4747,7 +4747,18 @@ private:
         if (token_.text == "on_start" || token_.text == "receive")
             fail("E_ACTOR_HOOK_CALL: only the runtime calls " + std::string(token_.text));
         if (peek_next().text == "(") receive_unsupported("a receive body may only use handle_state and send one reply");
-        fail("E_SEALED: actor state is reachable only through self.handle_state");
+        if (direct_state_) fail("unknown actor field '" + std::string(token_.text) + "'");
+        fail(std::string("E_SEALED: actor state is reachable only through self.handle_state") + direct_state_hint());
+    }
+
+    /** Direct `self.f` belongs to a serial actor's plain fields. */
+    const char* direct_state_hint() const {
+        return serial_receive_ ? "; a 'state { ... }' field is sealed in a serial actor too"
+                               : ", or directly in a 'define serial actor'";
+    }
+
+    bool at_direct_field() const {
+        return direct_state_ && receive_fields_->count(std::string(token_.text)) && peek_next().text != "(";
     }
 
     /** `f = <expr>` or `f += <expr>` (also -= and *=), after `s .`. */
@@ -4818,6 +4829,7 @@ private:
 
     /** The statements of receive or on_start, up to and including the close:
      *    self.handle_state(critical-write |s| -> { s.f = <expr>; });
+     *    self.f = <expr>;               // plain field of a serial actor
      *    val x = <expr>;
      *    self.send(<expr>);             // receive only: optional, last
      *    return;                        // optional
@@ -4860,6 +4872,11 @@ private:
                     receive_unsupported("self.send must be the last action of receive");
                 break;
             }
+            if (at_direct_field()) {
+                receive_field_write(method);
+                end_statement();
+                continue;
+            }
             require_handle_state();
             critical_write(method);
             end_statement();
@@ -4899,7 +4916,7 @@ private:
     /** The canonical handler, for one int per message:
      *    receive(ActorMail<int> mail): void using state.write { ... }
      *  Fields are sealed however they are declared (atto-spec decision
-     *  2026-12-22). The effects clause may be omitted, as in chapter 5; one
+     *  2026-12-22), except the plain fields of a serial actor. The effects clause may be omitted, as in chapter 5; one
      *  that is written must cover the guards used. */
     void canonical_receive(ActorDecl& actor, const std::unordered_set<std::string>& names) {
         if (actor.canonical_receive) fail("duplicate actor hook 'receive'");
@@ -4933,8 +4950,10 @@ private:
     }
 
     /** `on_start` and `receive`, each at most once, in either order. */
-    void canonical_hooks(ActorDecl& actor, ActorState state) {
+    void canonical_hooks(ActorDecl& actor, ActorState state, bool sealed = true) {
         actor.fields = std::move(state.fields);
+        serial_receive_ = actor.serial;
+        direct_state_ = actor.serial && !sealed;
         while (true) {
             if (token_.text == "on_start") actor_on_start(actor, state);
             else if (token_.text == "receive") canonical_receive(actor, state.names);
@@ -4978,6 +4997,7 @@ private:
             if (!receive_guard_.empty()) fail("actor state guard may not use self");
             advance();
             require(".");
+            if (at_direct_field()) return field();
             require_handle_state();
             open_handle_state("read");
             open_state_guard();
@@ -4987,12 +5007,13 @@ private:
             return result;
         }
         if (receive_fields_->count(std::string(token_.text)) && peek_next().text != "(")
-            fail("E_SEALED: actor field '" + std::string(token_.text) + "' is reachable only through self.handle_state");
+            fail("E_SEALED: actor field '" + std::string(token_.text) + "' is reachable only through self.handle_state" + direct_state_hint());
         return nullptr;
     }
 
-    ActorDecl actor_declaration() {
+    ActorDecl actor_declaration(bool serial = false) {
         ActorDecl actor;
+        actor.serial = serial;
         actor.offset = token_.offset;
         actor.name = nominal_declaration_name();
         if (callable_nominal_name(actor.name))
@@ -5076,7 +5097,7 @@ private:
             ActorState state;
             state.fields = std::move(actor.fields);
             state.names = std::move(names);
-            canonical_hooks(actor, std::move(state));
+            canonical_hooks(actor, std::move(state), false);
             require(braced ? "}" : "end");
             return actor;
         }
@@ -17075,6 +17096,8 @@ private:
     std::unordered_set<std::string> hook_locals_;
     std::unordered_set<std::string> unassigned_state_; // while parsing on_start
     unsigned used_state_effects_ = 0;
+    bool serial_receive_ = false; // the hooks being parsed belong to a serial actor
+    bool direct_state_ = false;   // and its fields may be named directly
     std::unordered_map<std::string, ActorState> attached_states_; // waiting for their actor
     std::unordered_set<std::string> attached_owners_; // every owner named so far
     std::unordered_set<std::string> attached_actors_; // actors that took attached state
