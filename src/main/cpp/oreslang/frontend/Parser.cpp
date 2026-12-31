@@ -8098,6 +8098,7 @@ private:
         std::function<std::vector<Statement>(bool, bool)> branch_arm;
         std::function<std::vector<Statement>(bool, bool, bool)> block_arm;
         std::function<Statement()> dispatch_statement;
+        std::function<void(std::vector<Statement>&, bool)> sum_match;
         std::function<Statement()> using_telemetry_span;
         std::function<Statement()> telemetry_log_info;
         std::unordered_set<std::string> active_trace_aliases;
@@ -8510,6 +8511,11 @@ private:
                     close_conditional(then_form, active_keyword_if);
                     actions.push_back(std::move(statement)); continue;
                 }
+                if (const bool returning = token_.text == "return"; !finally_scope && sum_match_ahead(returning)) {
+                    sum_match(actions, returning);
+                    if (returning && !at_close()) fail("native statement follows terminal return");
+                    continue;
+                }
                 if ((token_.text == "break" || token_.text == "continue") &&
                         scalar_loop_depth > 0 && !finally_scope) {
                     statement.kind = token_.text == "break"
@@ -8601,6 +8607,111 @@ private:
                 actions.push_back(std::move(statement));
             }
             return actions;
+        };
+        // `match s over on Some(v) -> ... on None -> ... end` is a tag test whose
+        // arms read the payload they just proved present. After `return`, every
+        // arm is an expression and becomes a return statement.
+        sum_match = [&](std::vector<Statement>& out, bool returning) {
+            const auto offset = token_.offset;
+            if (returning) {
+                require("return");
+                if (value.returns_void) fail("RETURN_VOID_VALUE: void function cannot return a value");
+                if (!value.return_class.empty())
+                    fail("structured class return requires ownership-aware exit lowering");
+            }
+            require("match");
+            auto subject = expression();
+            require("over");
+            const auto inferred_local = [&](std::string name, std::unique_ptr<Expression> initializer) {
+                Statement local;
+                local.kind = Statement::Kind::ScopedLocal;
+                local.offset = offset;
+                local.branch_local = std::make_unique<LocalBinding>();
+                local.branch_local->name = std::move(name);
+                local.branch_local->offset = offset;
+                local.branch_local->inferred_match = true;
+                local.branch_local->initializer = std::move(initializer);
+                return local;
+            };
+            const auto read_subject = [&](const char* member) {
+                auto read = make_expression(Expression::Kind::ArrayCall, offset);
+                read->member_offset = offset;
+                read->name = member;
+                read->left = make_expression(Expression::Kind::Variable, offset);
+                read->left->name = subject->name;
+                return read;
+            };
+            if (subject->kind != Expression::Kind::Variable) {
+                // Evaluate the subject once. No source name can contain '$'.
+                const auto name = "$match_" + std::to_string(offset);
+                out.push_back(inferred_local(name, std::move(subject)));
+                subject = make_expression(Expression::Kind::Variable, offset);
+                subject->name = name;
+            }
+            struct Arm { bool seen = false; std::vector<Statement> body; };
+            Arm value_arm, other_arm, rest_arm;
+            std::optional<bool> option;
+            const auto arm_body = [&]() -> std::vector<Statement> {
+                if (token_.text == "when" || token_.text == "as" || token_.text == ":")
+                    fail("native Option/Result match guards, aliases and typed arms are unsupported");
+                require("->");
+                std::vector<Statement> body;
+                if (returning) {
+                    Statement leave;
+                    leave.kind = Statement::Kind::Return;
+                    leave.offset = token_.offset;
+                    leave.expression = expression();
+                    body.push_back(std::move(leave));
+                    accept(",");
+                } else if (accept("{")) {
+                    body = branch_arm(false, false);
+                    require("}");
+                } else {
+                    body = block_arm(false, false, true);
+                    require("end");
+                }
+                return body;
+            };
+            while (token_.text != "end") {
+                require("on");
+                if (rest_arm.seen) fail("native Option/Result match wildcard arm must be last");
+                if (accept("_")) {
+                    rest_arm = {true, arm_body()};
+                    continue;
+                }
+                const std::string variant(token_.text);
+                if (!sum_variant(variant))
+                    fail("native Option/Result match arm must be Some, None, Ok, Err or '_'");
+                advance();
+                const bool of_option = variant == "Some" || variant == "None";
+                if (option && *option != of_option)
+                    fail("native match cannot mix Option and Result patterns");
+                option = of_option;
+                const bool has_value = variant == "Some" || variant == "Ok";
+                auto& arm = has_value ? value_arm : other_arm;
+                if (arm.seen) fail("duplicate native match pattern '" + variant + "'");
+                std::string payload;
+                if (variant != "None") {
+                    require("(");
+                    if (token_.text != ")" && !accept("_")) payload = identifier();
+                    require(")");
+                }
+                arm = {true, arm_body()};
+                if (!payload.empty())
+                    arm.body.insert(arm.body.begin(), inferred_local(
+                        payload, read_subject(has_value ? "$value" : "$error")));
+            }
+            require("end");
+            accept(";");
+            if (!option || ((!value_arm.seen || !other_arm.seen) && !rest_arm.seen))
+                fail("native Option/Result match must cover both variants or end with 'on _'");
+            Statement test;
+            test.kind = Statement::Kind::Conditional;
+            test.offset = offset;
+            test.condition = read_subject(*option ? "is_some" : "is_ok");
+            test.then_statements = std::move((value_arm.seen ? value_arm : rest_arm).body);
+            test.else_statements = std::move((other_arm.seen ? other_arm : rest_arm).body);
+            out.push_back(std::move(test));
         };
         dispatch_statement = [&]() {
             const auto offset = token_.offset;
@@ -8967,7 +9078,16 @@ private:
             value.early_returns.clear();
             return_guards_started = false;
         };
-        while ((token_.text != "return" && token_.text != "^")) {
+        while ((token_.text != "return" && token_.text != "^") || sum_match_ahead(token_.text == "return")) {
+            if (const bool returning = token_.text == "return"; sum_match_ahead(returning)) {
+                if (terminal_try_finally)
+                    fail("native terminal try supports only return guards and final return");
+                promote_scalar_return_guards();
+                if (++branch_count > 128) fail("native conditional CFG limit exceeded (128)");
+                sum_match(value.statements, returning);
+                if (returning && token_.text != "}") fail("native statement follows terminal return");
+                continue;
+            }
             if (token_.text == "do") {
                 Lexer next = lexer_;
                 const auto first = next.next().text;
@@ -9256,7 +9376,7 @@ private:
                     // conditionals rather than hoisting an arm across its scope.
                     if (last.kind == Statement::Kind::Conditional &&
                             value.return_class.empty() &&
-                            value.return_type == ScalarType::I64 &&
+                            (value.return_type == ScalarType::I64 || value.return_type == ScalarType::Bool) &&
                             guard_failure_exits(value.statements)) {
                         require("}");
                         return value;
@@ -16861,6 +16981,23 @@ private:
             fail("native rt fail requires verified exceptional unwind and cleanup lowering");
         }
     }
+    // `match <subject> over on Some|None|Ok|Err`, optionally after `return`.
+    bool sum_match_ahead(bool after_return) const {
+        Lexer probe = lexer_;
+        if ((after_return ? probe.next().text : token_.text) != "match") return false;
+        std::size_t depth = 0;
+        for (std::size_t budget = 0; budget < 256; ++budget) {
+            const Token next = probe.next();
+            if (next.kind == Kind::End || next.text == ";" || next.text == "{" || next.text == "}")
+                return false;
+            if (next.text == "(") ++depth;
+            else if (next.text == ")" && depth) --depth;
+            else if (next.text == "over" && !depth)
+                return probe.next().text == "on" && sum_variant(probe.next().text);
+        }
+        return false;
+    }
+
     // `do` also opens loop and if bodies; only these forms can suspend.
     bool do_starts_suspension() const {
         const auto next = peek_next().text;
