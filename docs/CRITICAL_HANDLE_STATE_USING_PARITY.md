@@ -6,11 +6,11 @@
 > below that describe a serial "waiver" of the `critical` marker for writes are
 > historical and superseded by this rule.
 >
-> **Update (2026-12-31):** the plain fields of a `define serial actor` may also be
-> read and written directly as `self.f`, because it handles one message at a
-> time. Every other actor uses `self.handle_state(...)`, and a `state { ... }`
-> field is sealed in any actor. The native compiler accepts `define serial actor`
-> for mailbox actors; `define serial http actor` is still refused.
+> **Update (2026-12-31):** every actor reads and writes its state only through
+> `handle_state`, serial actors included, whether a field is plain or declared in
+> `state { ... }`. A runtime may skip the lock for a serial actor; the source looks
+> the same. The native compiler accepts `define serial actor` for mailbox actors;
+> `define serial http actor` is still refused.
 
 **Normative syntax as of October 12, 2026.** This branch originated under
 an older experimental grammar. The archived prototype below is not a

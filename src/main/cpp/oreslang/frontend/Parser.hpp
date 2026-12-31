@@ -669,7 +669,8 @@ struct ActorDecl {
     std::string name;
     // `define serial actor`. Every native handler already runs to completion
     // before the next message and the mailbox is the only way in, so this
-    // changes only what the source may write: direct `self.f`.
+    // changes neither the emitted code nor how state is reached: a serial
+    // actor uses handle_state like any other.
     bool serial = false;
     // Contract metadata: native scalar actor transport is always int-only.
     // Explicit 'sends' remains rejected until transitive effects exist.
