@@ -174,6 +174,8 @@ run_case(do_ifnot_loop_break "${fixtures}/do_ifnot_loop_break.atto" 3)
 run_case(do_unless_loop_break "${fixtures}/do_unless_loop_break.atto" 4)
 run_case(do_ifnot_nested_loops "${fixtures}/do_ifnot_nested_loops.atto" 2)
 run_case(loop_bodies "${fixtures}/loop_bodies.atto" 42)
+run_case(general_loops "${fixtures}/general_loops.atto" 42)
+run_case(loop_owners "${fixtures}/loop_owners.atto" 42)
 run_case(inline_modules "${fixtures}/inline_modules.atto" 42)
 run_case(sum_match "${fixtures}/sum_match.atto" 42)
 run_case(sum_match_once "${fixtures}/sum_match_once.atto" 42)
@@ -244,16 +246,22 @@ reject_case(stdout_write_two_args
 reject_case(stdout_unknown_member
   "fnc main(): void {\n  stdio.stdout.flush(\"a\");\n  return;\n}\n"
   "unsupported native stdio.stdout operation")
-reject_case(scalar_loop_rejects_host_effects
-  "pub fnc main(): int { let int i = 0; loop { stdio.stdout.write(i); break; } return i; }\n"
-  "native scalar loop requires pure scalar writes and structured loop control")
-reject_case(scalar_loop_rejects_owned_resources
-  "pub fnc main(): int { loop { let int inner = 1; break; } return 0; }\n"
-  "native scalar loop requires pure scalar writes and structured loop control")
-
-reject_case(scalar_loop_rejects_early_return
-  "pub fnc main(): int { loop { do ifnot false then return 4; fi } return 0; }\n"
-  "native scalar loop requires pure scalar writes and structured loop control")
+reject_case(loop_local_ends_with_body
+  "pub fnc main(): int { loop { let int inner = 1; break; } return inner; }\n"
+  "unknown parameter 'inner'")
+reject_case(loop_local_shadows_outer
+  "pub fnc main(): int { let int n = 0; loop { let int n = 1; break; } return n; }\n"
+  "duplicate branch-local name 'n'")
+# A break or continue must not carry a move of an outer value out of the loop.
+reject_case(loop_break_after_outer_move
+  "pub fnc main(): int { let int score = 42; let int got = 0; loop { got = rt take score; break; } return got; }\n"
+  "break/continue must preserve outer owners and loans")
+reject_case(loop_continue_after_outer_move
+  "pub fnc main(): int { let int score = 42; let int got = 0; for (let int i = 0; i < 2; set i <- i + 1) { got = rt take score; continue; } return got; }\n"
+  "break/continue must preserve outer owners and loans")
+reject_case(for_of_writes_borrowed_array
+  "pub fnc main(): int { let mut Array<int> v = new Array<int>(); v.add(1); for (const x of v) { v.add(x); break; } return 0; }\n"
+  "conflicts with active class loan")
 # match on Option/Result: both variants, each once, and only payloads we can hold.
 reject_case(sum_match_missing_variant
   "fnc f(Option<int> x): int { match x over on Some(v) -> { return v; } end return 0; }\nfnc main(): int { return f(None); }\n"
@@ -324,21 +332,15 @@ reject_case(while_empty_condition
 reject_case(while_integer_condition
   "pub fnc main(): int { let int i = 0; while 1 do i = i + 1; done return i; }\n"
   "native if condition")
-reject_case(while_call_condition
-  "fnc more(int n): bool { return n < 3; }\npub fnc main(): int { let int i = 0; while more(i) do i = i + 1; done return i; }\n"
-  "native scalar loop requires pure scalar writes and structured loop control")
-reject_case(while_rejects_host_effects
-  "pub fnc main(): int { let int i = 0; while i < 3 do stdio.stdout.write(i); i = i + 1; done return i; }\n"
-  "native scalar loop requires pure scalar writes and structured loop control")
 reject_case(while_writes_parameter
   "fnc f(int n): int { while n > 0 do n = n - 1; done return n; }\npub fnc main(): int { return f(3); }\n"
-  "native scalar loop writes require a mutable lexical int")
+  "E_IMMUTABLE_REBIND")
 reject_case(loop_post_test_suffix
   "pub fnc main(): int { let int i = 0; loop { i = i + 1; break; } while (i < 3); return i; }\n"
   "native post-test loop is unsupported")
-reject_case(for_do_break_needs_loop
-  "pub fnc main(): int { for (let int i = 0; i < 3; set i <- i + 1) do break; done return 0; }\n"
-  "native break/continue in conditional arms requires verified loop continuation lowering")
+reject_case(break_needs_loop
+  "pub fnc main(): int { let int n = 0; for (let int i = 0; i < 3; set i <- i + 1) do set n <- i; done if true do break; fi return n; }\n"
+  "break/continue requires an enclosing loop")
 reject_target_case(while_denied_hard_rt
   "pub fnc main(): int { let int i = 0; while i < 3 do i = i + 1; done return i; }\n"
   "requires WCET/termination" "--profile=native-hard-rt")
@@ -350,7 +352,7 @@ reject_target_case(while_denied_cortex_m
   "requires WCET/termination" "--target=thumbv7m-none-eabi")
 reject_case(scalar_loop_rejects_unscoped_continue
   "pub fnc main(): int { do ifnot false then continue; fi return 0; }\n"
-  "native break/continue in conditional arms requires verified loop continuation lowering")
+  "break/continue requires an enclosing loop")
 reject_target_case(scalar_loop_denied_hard_rt
   "pub fnc main(): int { loop { break; } return 0; }\n"
   "requires WCET/termination" "--profile=native-hard-rt")
@@ -363,7 +365,7 @@ reject_target_case(scalar_loop_denied_cortex_m
 
 reject_case(ifnot_break_requires_native_continuation
   "pub fnc main(): int { do ifnot false then break; fi return 0; }\n"
-  "native break/continue in conditional arms requires verified loop continuation lowering")
+  "break/continue requires an enclosing loop")
 reject_case(unless_value_break_not_an_expression
   "pub fnc main(): int { return unless true then break else 7 fi; }\n"
   "value if/ifnot/unless branch must produce a value")
