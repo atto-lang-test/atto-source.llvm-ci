@@ -1246,6 +1246,13 @@ public:
         if (!experimental_pointer_int_aot_) reject_unlowered_with_update();
     }
 
+    void admit_inline_modules(InlineModules* modules) {
+        inline_modules_ = modules;
+        if (!modules) return;
+        modules->leading.reset();
+        module_names_.insert(modules->bound.begin(), modules->bound.end());
+    }
+
     // Shared by the ordinary callable parser and the closed aggregate
     // lowerer. A two-token "byval p" or "rebind p" can name a nominal
     // type. Neither that spelling nor a name-first binding is a modifier.
@@ -3003,6 +3010,7 @@ public:
             fail("NAMESPACE_HEADER_ORDER: namespace header must precede imports and declarations");
         }
         bool wrapped_module = false;
+        std::optional<std::size_t> leading_module;
         if (token_.text == "import")
             fail("native contract imports require a validated cross-unit linker");
         // An external mtd receive/init is an actor runtime-only entrypoint,
@@ -3055,6 +3063,7 @@ public:
                      "sealed state and mailbox lowering require a verified "
                      "same-manifest namespace source set");
             }
+            const auto declaration_offset = token_.offset;
             bool exported = accept("pub");
             require("define");
             if (token_.text == "sealed" || token_.text == "final")
@@ -3153,6 +3162,10 @@ public:
                     fail("NATIVE_KIND_SCOPE_UNSUPPORTED: custom declaration descriptors do not enter modules");
                 if (!defined_type_aliases_.empty() || !forwards_.empty())
                     fail("native module wrapper cannot import file-root forward aliases");
+                if (program.functions.empty() && methods_.empty() && program.contracts.empty() &&
+                        program.exports.empty() && program.type_only_declarations.empty() &&
+                        program.inverted_structs.empty())
+                    leading_module = declaration_offset;
                 program.module = identifier();
                 if (accept("conforms")) {
                     do program.conforms.push_back(identifier()); while (accept(","));
@@ -3475,7 +3488,14 @@ public:
             for (auto& helper : closed_nullary_helpers_)
                 program.functions.push_back(std::move(helper));
         }
-        if (wrapped_module) require("end");
+        if (wrapped_module) {
+            const auto module_end = token_.offset + token_.text.size();
+            require("end");
+            if (inline_modules_ && leading_module && token_.kind != Kind::End) {
+                inline_modules_->leading = InlineModules::Range{*leading_module, module_end};
+                while (token_.kind != Kind::End) advance();
+            }
+        }
         validate_actor_forwards(program);
         if (token_.kind != Kind::End) fail("unexpected trailing source");
         resolve_scalar_generator_delegation(program);
@@ -16660,6 +16680,7 @@ private:
     std::size_t unsafe_base_offset_ = 0;
     std::size_t last_token_end_ = 0;
     std::unordered_set<std::string> module_names_;
+    InlineModules* inline_modules_ = nullptr;
     std::unordered_map<std::string, MacroKind> macros_;
     std::size_t macro_expansions_ = 0;
     std::unordered_set<std::string> function_import_names_;
@@ -17031,7 +17052,7 @@ Program parse_verified_namespace_source_unresolved(
 Program parse_unresolved_program(std::string_view source, bool experimental_owned_int,
                       bool experimental_rt_scalar_loop, bool experimental_pointer_int_aot,
                       int language_version, bool relative_import_unit,
-                      bool legacy_source) {
+                      bool legacy_source, InlineModules* inline_modules) {
     if (!relative_import_unit && !experimental_pointer_int_aot &&
             !experimental_owned_int && !experimental_rt_scalar_loop &&
             native_continuation_ahead(source)) {
@@ -17043,10 +17064,12 @@ Program parse_unresolved_program(std::string_view source, bool experimental_owne
         reject_unlowered_mutex_constructor(source, experimental_pointer_int_aot);
         reject_unlowered_ensemble_publication(source, experimental_pointer_int_aot);
     }
-    Program program = Parser(source, experimental_owned_int,
-                             experimental_rt_scalar_loop, false, 0,
-                             experimental_pointer_int_aot, language_version,
-                             relative_import_unit, false, legacy_source).parse();
+    Parser parser(source, experimental_owned_int,
+                  experimental_rt_scalar_loop, false, 0,
+                  experimental_pointer_int_aot, language_version,
+                  relative_import_unit, false, legacy_source);
+    parser.admit_inline_modules(inline_modules);
+    Program program = parser.parse();
     if (experimental_rt_scalar_loop &&
             (program.functions.size() != 1 || !program.functions.front().scalar_while ||
              !program.classes.empty() || !program.actors.empty() ||
