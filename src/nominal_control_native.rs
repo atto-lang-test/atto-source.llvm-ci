@@ -5,7 +5,7 @@
 //! suspended frame and a running one follow the same edges.
 
 use super::*;
-use crate::nominal_frontend::TrapLayers;
+use crate::nominal_frontend::{TrapLayers, ERROR_HAS_FIELDS};
 
 /// Set in the call depth of code that runs for an actor. A panic there skips
 /// cleanup, because the actor's whole heap is reclaimed with it.
@@ -222,30 +222,50 @@ impl<'b> Lower<'_, 'b> {
         let field = constant(self.builder, 1);
         call(self.builder, self.imports.get, &[sum, schema, field])
     }
-    /// The error to report for an uncaught one. An error class has no message
-    /// yet, so the report says its name.
-    pub(super) fn named_error(&mut self, names: &[String], error: Value) -> Result<Value, String> {
-        if names.is_empty() {
-            return Ok(error);
-        }
+    /// The class name of an uncaught error, or zero for plain Error.
+    pub(super) fn error_name(
+        &mut self,
+        classes: &[(i64, String)],
+        error: Value,
+    ) -> Result<Value, String> {
         let join = self.error_block();
-        let schema = constant(self.builder, crate::nominal_frontend::ERROR_SCHEMA);
-        let field = constant(self.builder, 0);
-        let code = call(self.builder, self.imports.get, &[error, schema, field]);
-        for (class, name) in names.iter().enumerate() {
-            let code_word = (class as i64 + 1) << IDENTITY_SHIFT;
-            let yes = self.builder.create_block();
-            let no = self.builder.create_block();
-            let this = self.builder.ins().icmp_imm_s(IntCC::Equal, code, code_word);
-            self.builder.ins().brif(this, yes, &[], no, &[]);
-            self.builder.switch_to_block(yes);
-            self.builder.seal_block(yes);
-            let named = self.error_record(code_word, name)?;
-            self.builder.ins().jump(join, &[BlockArg::Value(named)]);
-            self.builder.switch_to_block(no);
-            self.builder.seal_block(no);
+        if !classes.is_empty() {
+            let schema = constant(self.builder, crate::nominal_frontend::ERROR_SCHEMA);
+            let field = constant(self.builder, 0);
+            let code = call(self.builder, self.imports.get, &[error, schema, field]);
+            for (identity, name) in classes {
+                let yes = self.builder.create_block();
+                let no = self.builder.create_block();
+                let this = self.builder.ins().icmp_imm_s(IntCC::Equal, code, *identity);
+                self.builder.ins().brif(this, yes, &[], no, &[]);
+                self.builder.switch_to_block(yes);
+                self.builder.seal_block(yes);
+                let name = self.expression(&Guest::Text(name.clone()))?;
+                self.builder.ins().jump(join, &[BlockArg::Value(name)]);
+                self.builder.switch_to_block(no);
+                self.builder.seal_block(no);
+            }
         }
-        self.builder.ins().jump(join, &[BlockArg::Value(error)]);
+        let none = constant(self.builder, 0);
+        self.builder.ins().jump(join, &[BlockArg::Value(none)]);
+        self.builder.switch_to_block(join);
+        self.builder.seal_block(join);
+        Ok(self.builder.block_params(join)[0])
+    }
+    /// An Error the runtime published as a code word and a message. For a
+    /// class with fields the second word is the whole record.
+    pub(super) fn published_error(&mut self, code: Value, message: Value) -> Result<Value, String> {
+        let join = self.error_block();
+        let build = self.builder.create_block();
+        let whole = self.builder.ins().band_imm_s(code, ERROR_HAS_FIELDS);
+        self.builder
+            .ins()
+            .brif(whole, join, &[BlockArg::Value(message)], build, &[]);
+        self.builder.switch_to_block(build);
+        self.builder.seal_block(build);
+        let record =
+            self.allocate_record(crate::nominal_frontend::ERROR_SCHEMA, 0, &[code, message])?;
+        self.builder.ins().jump(join, &[BlockArg::Value(record)]);
         self.builder.switch_to_block(join);
         self.builder.seal_block(join);
         Ok(self.builder.block_params(join)[0])

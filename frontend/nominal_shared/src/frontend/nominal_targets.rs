@@ -55,6 +55,7 @@ fn builder_class(index: usize) -> RawClass {
         methods: vec![],
         constructor: None,
         implements: vec![],
+        extends: None,
     }
 }
 /// One builder class for each written `ActorTargets<T>`; equal types share

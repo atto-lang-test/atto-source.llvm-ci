@@ -1,4 +1,4 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift 4ad123b53597.
+//! Nominal graph SSA planning pinned from atto-source.cranelift d1a94210e02c.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
@@ -2411,7 +2411,7 @@ pub(crate) fn emit_with_address_sanitizer(
     let mut pending = vec![program.entry];
     if !program.tasks.is_empty() || program.uses_cli {
         control::error_texts(&mut literals);
-        literals.extend(program.errors.iter().map(|name| (name.clone(), ())));
+        literals.extend(program.errors.iter().map(|(_, name)| (name.clone(), ())));
     }
     for task in &program.tasks {
         let mut called = Vec::new();

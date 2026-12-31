@@ -1,90 +1,137 @@
-//! Error classes, `define class Foo extends Error as end`, and typed catch
-//! clauses.
+//! Error classes, `define class Foo extends Error as ... end`, and typed
+//! catch clauses.
 //!
-//! Every error is one record: a code word and a message. The upper half of
-//! the code word names the class, zero for plain Error, so a class survives
-//! each boundary that carries the code. Widening to a parent changes only
-//! the static type; the record and its identity stay the same.
+//! Every error is one record: a code word and a message, then for a class
+//! with fields a shape word and the fields. The upper half of the code word
+//! names the class, zero for plain Error. A task boundary copies the whole
+//! record, so the class and its fields survive it. Widening to a parent
+//! changes only the static type.
 //!
-//! Classes have no fields and no constructor of their own yet, and their
-//! inherited message is empty.
+//! A class that implements Throwable, Raisable or Panicable without extending
+//! Error uses the same record as its envelope. It is not an Error: it does
+//! not widen to one, and `catch (Error e)` passes it by.
 
 use super::*;
 
 /// Built-in names that a declaration cannot take over.
 pub(super) fn reserved(name: &str) -> Result<(), String> {
-    if name == "Error" || capability(name) {
+    if name == "Error" || capability(name).is_some() {
         return Err(error(format!("E_RESERVED: {name} is a built-in type")));
     }
     Ok(())
 }
-/// The marker interfaces that Error implements and its subclasses inherit.
-pub(super) fn capability(name: &str) -> bool {
-    matches!(name, "Throwable" | "Raisable" | "Panicable")
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Capability {
+    Throwable,
+    Raisable,
+    Panicable,
 }
-fn identity(class: usize) -> i64 {
-    (class as i64 + 1) << 32
+fn capability(name: &str) -> Option<Capability> {
+    Some(match name {
+        "Throwable" => Capability::Throwable,
+        "Raisable" => Capability::Raisable,
+        "Panicable" => Capability::Panicable,
+        _ => return None,
+    })
+}
+pub(super) fn named_capability(ty: &TypeSyntax) -> Option<Capability> {
+    match ty.name.as_slice() {
+        [name] if ty.args.is_empty() => capability(name),
+        _ => None,
+    }
 }
 const CODE_MASK: i64 = 0xffff_ffff;
+/// Set in the code word of a class with fields, which the runtime then
+/// copies too.
+pub const ERROR_HAS_FIELDS: i64 = 1 << 61;
+const FIRST_FIELD: usize = 3;
+/// A record holds 16 words.
+const MAX_ERROR_FIELDS: usize = 16 - FIRST_FIELD;
 
 #[derive(Clone)]
 pub(super) struct RawError {
     name: String,
     public: bool,
-    parent: TypeSyntax,
+    parent: Option<TypeSyntax>,
+    capabilities: Vec<Capability>,
+    fields: Vec<RawField>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Parent {
+    Error,
+    Class(usize),
+    /// It extends nothing and is thrown on its own capabilities.
+    None,
 }
 pub(super) struct ErrorClass {
+    unit: usize,
     public: bool,
     name: String,
-    parent: Option<usize>,
+    parent: Parent,
+    capabilities: Vec<Capability>,
+    /// The inherited fields first.
+    fields: Vec<ErrorField>,
+}
+#[derive(Clone)]
+struct ErrorField {
+    unit: usize,
+    name: String,
+    ty: Ty,
+    public: bool,
+    init: Option<Expr>,
 }
 
 impl Parser {
-    pub(super) fn declares_error(&self) -> bool {
-        self.tokens
-            .get(self.at + 1)
-            .is_some_and(|token| token == "extends")
-    }
-    pub(super) fn error_class(&mut self, public: bool) -> Result<RawError, String> {
-        let name = self.name()?;
-        reserved(&name)?;
-        self.need("extends")?;
-        let parent = self.ty(0)?;
-        if self.eat("implements") {
-            loop {
-                let interface = self.ty(0)?;
-                if !matches!(interface.name.as_slice(), [name] if capability(name)) {
-                    return Err(error(
-                        "E_ERROR_CLASS: an error class implements only Throwable, Raisable and Panicable",
-                    ));
-                }
-                if !self.eat(",") {
-                    break;
-                }
-            }
+    /// A class declaration, which declares an error if it extends one or
+    /// implements one of the three capabilities.
+    pub(super) fn class_or_error(
+        &mut self,
+        public: bool,
+        classes: &mut Vec<RawClass>,
+        errors: &mut Vec<RawError>,
+    ) -> Result<(), String> {
+        let mut class = self.class(public)?;
+        let capabilities: Vec<_> = class
+            .implements
+            .iter()
+            .filter_map(named_capability)
+            .collect();
+        if class.extends.is_none() && capabilities.is_empty() {
+            classes.push(class);
+            return Ok(());
         }
-        self.need("as")?;
-        if !self.eat("end") {
+        if capabilities.len() != class.implements.len() {
             return Err(error(
-                "E_ERROR_CLASS: an error class cannot have fields, methods or a constructor yet",
+                "E_ERROR_CLASS: an error class implements only Throwable, Raisable and Panicable",
             ));
         }
-        Ok(RawError {
-            name,
+        if class.constructor.is_some() || !class.methods.is_empty() {
+            return Err(error(
+                "E_ERROR_CLASS: an error class cannot have methods or its own constructor yet",
+            ));
+        }
+        if class.fields.iter().any(|field| field.mutable) {
+            return Err(error("E_ERROR_CLASS: the fields of an error class are val"));
+        }
+        errors.push(RawError {
+            name: class.name,
             public,
-            parent,
-        })
+            parent: class.extends.take(),
+            capabilities,
+            fields: class.fields,
+        });
+        Ok(())
     }
-    /// The catch clauses of `guarded`: `catch {`, `catch (e) {` and
-    /// `catch (Type e) {`. The first clause whose type matches runs; an error
-    /// that none matches is thrown on, unchanged.
+    /// The catch clauses of `guarded`: `catch {` and `catch (e) {` take
+    /// everything thrown, `catch (Type e) {` what is a Type. The first clause
+    /// that matches runs; an error that none matches is thrown on, unchanged.
     pub(super) fn catches(&mut self, guarded: Vec<Stmt>, depth: usize) -> Result<Stmt, String> {
         let hidden = format!("$failure{}", self.at);
         let mut clauses = Vec::new();
         while self.eat("catch") {
             if matches!(clauses.last(), Some((None, _, _))) {
                 return Err(error(
-                    "E_CATCH_UNREACHABLE: an earlier catch takes every Error",
+                    "E_CATCH_UNREACHABLE: an earlier catch takes everything",
                 ));
             }
             let mut ty = None;
@@ -95,10 +142,7 @@ impl Parser {
                     .get(self.at + 1)
                     .is_none_or(|token| token != ")")
                 {
-                    let selected = self.ty(0)?;
-                    let every = matches!(selected.name.as_slice(), [name] if name == "Error")
-                        && selected.args.is_empty();
-                    ty = (!every).then_some(selected);
+                    ty = Some(self.ty(0)?);
                 }
                 name = self.name()?;
                 self.need(")")?;
@@ -156,12 +200,16 @@ impl Declarations {
                     return Err(error("E_DUPLICATE: duplicate error class name"));
                 }
                 self.errors.push(ErrorClass {
+                    unit,
                     public: raw.public,
                     name: raw.name,
-                    parent: None,
+                    parent: Parent::None,
+                    capabilities: raw.capabilities,
+                    fields: Vec::new(),
                 });
             }
         }
+        let mut raws = Vec::new();
         for unit in 0..self.units.len() {
             for raw in self.units[unit].errors.clone() {
                 let class = self.error_names[&(unit, raw.name.clone())];
@@ -176,30 +224,101 @@ impl Declarations {
                         raw.name
                     )));
                 }
-                self.errors[class].parent = match self.resolve_type(unit, &raw.parent)? {
-                    Ty::Error => None,
-                    Ty::ErrorClass(parent) => Some(parent),
-                    _ => {
-                        return Err(error(
-                            "E_CLASS_EXTENDS: only Error and its subclasses can be extended",
-                        ));
-                    }
-                };
+                if let Some(parent) = &raw.parent {
+                    self.errors[class].parent = match self.resolve_type(unit, parent)? {
+                        Ty::Error => Parent::Error,
+                        Ty::ErrorClass(parent) => Parent::Class(parent),
+                        _ => {
+                            return Err(error(
+                                "E_CLASS_EXTENDS: only Error and classes that can be thrown can be extended",
+                            ));
+                        }
+                    };
+                }
+                raws.push(raw);
             }
         }
         for class in 0..self.errors.len() {
-            let mut at = class;
-            for _ in 0..self.errors.len() {
-                match self.errors[at].parent {
-                    Some(parent) => at = parent,
-                    None => break,
+            let mut fields = Vec::new();
+            for at in self.error_ancestry(class)?.into_iter().rev() {
+                let unit = self.errors[at].unit;
+                for raw in &raws[at].fields {
+                    let ty = self.resolve_type(unit, &raw.ty)?;
+                    if !matches!(ty, Ty::Int | Ty::Bool | Ty::Text) {
+                        return Err(error(
+                            "E_ERROR_CLASS: a field of an error class is an int, a bool or a String",
+                        ));
+                    }
+                    if raw.init.as_ref().is_some_and(|init| {
+                        !matches!(init, Expr::Int(_) | Expr::Bool(_) | Expr::Text(_))
+                    }) {
+                        return Err(error(
+                            "E_ERROR_CLASS: a default field value of an error class is a literal",
+                        ));
+                    }
+                    let inherited = matches!(raw.name.as_str(), "code" | "message")
+                        && self.extends_error(class);
+                    if inherited
+                        || fields
+                            .iter()
+                            .any(|field: &ErrorField| field.name == raw.name)
+                    {
+                        return Err(error(format!(
+                            "E_DUPLICATE: {} already has a field {}",
+                            self.errors[class].name, raw.name
+                        )));
+                    }
+                    fields.push(ErrorField {
+                        unit,
+                        name: raw.name.clone(),
+                        ty,
+                        public: raw.public,
+                        init: raw.init.clone(),
+                    });
                 }
             }
-            if self.errors[at].parent.is_some() {
-                return Err(error("E_CLASS_EXTENDS: an error class extends itself"));
+            if fields.len() > MAX_ERROR_FIELDS {
+                return Err(error("E_ERROR_CLASS: too many fields in an error class"));
             }
+            self.errors[class].fields = fields;
         }
         Ok(())
+    }
+    /// `class` and the classes it extends, itself first.
+    fn error_ancestry(&self, class: usize) -> Result<Vec<usize>, String> {
+        let mut classes = vec![class];
+        while let Parent::Class(parent) = self.errors[classes[classes.len() - 1]].parent {
+            if classes.contains(&parent) {
+                return Err(error("E_CLASS_EXTENDS: an error class extends itself"));
+            }
+            classes.push(parent);
+        }
+        Ok(classes)
+    }
+    fn error_root(&self, mut class: usize) -> usize {
+        while let Parent::Class(parent) = self.errors[class].parent {
+            class = parent;
+        }
+        class
+    }
+    fn extends_error(&self, class: usize) -> bool {
+        self.errors[self.error_root(class)].parent == Parent::Error
+    }
+    fn error_can(&self, class: usize, capability: Capability) -> bool {
+        self.extends_error(class)
+            || self.error_ancestry(class).is_ok_and(|classes| {
+                classes
+                    .iter()
+                    .any(|class| self.errors[*class].capabilities.contains(&capability))
+            })
+    }
+    fn error_identity(&self, class: usize) -> i64 {
+        let fields = if self.errors[class].fields.is_empty() {
+            0
+        } else {
+            ERROR_HAS_FIELDS
+        };
+        fields | (class as i64 + 1) << 32
     }
     pub(super) fn named_error(
         &self,
@@ -215,45 +334,149 @@ impl Declarations {
         }
         Ok(Some(Ty::ErrorClass(class)))
     }
-    pub(super) fn error_class_names(&self) -> Vec<String> {
-        self.errors.iter().map(|class| class.name.clone()).collect()
+    /// The code word and the name of every class.
+    pub(super) fn error_identities(&self) -> Vec<(i64, String)> {
+        self.errors
+            .iter()
+            .enumerate()
+            .map(|(class, declared)| (self.error_identity(class), declared.name.clone()))
+            .collect()
     }
     /// Whether every `from` is a `to`.
     pub(super) fn error_widens(&self, from: Ty, to: Ty) -> bool {
-        let Ty::ErrorClass(mut class) = from else {
+        let Ty::ErrorClass(class) = from else {
             return false;
         };
-        loop {
-            if to == Ty::ErrorClass(class) {
-                return true;
-            }
-            match self.errors[class].parent {
-                Some(parent) => class = parent,
-                None => return to == Ty::Error,
-            }
+        match to {
+            Ty::Error => self.extends_error(class),
+            Ty::ErrorClass(to) => self
+                .error_ancestry(class)
+                .is_ok_and(|classes| classes.contains(&to)),
+            _ => false,
         }
     }
 }
 
 impl Checker<'_> {
+    /// `new Foo("text", field, ...)`: the message of an Error, then the
+    /// fields without a default, inherited ones first. `new Foo()` leaves the
+    /// message empty when no field needs a value.
     pub(super) fn new_error(
         &mut self,
+        scope: &mut Scope,
         class: usize,
         arguments: &[Expr],
     ) -> Result<TypedValue, String> {
-        if !arguments.is_empty() {
-            return Err(error(
-                "E_ERROR_CLASS: the constructor of an error class takes no arguments yet",
-            ));
-        }
         self.uses_text = true;
+        let declared = &self.declarations.errors[class];
+        let fields = declared.fields.clone();
+        let needed = fields.iter().filter(|field| field.init.is_none()).count();
+        let mut given = arguments.iter();
+        let mut message = Value::Text(String::new());
+        let has_message = self.declarations.extends_error(class);
+        if has_message && !(arguments.is_empty() && needed == 0) {
+            let Some(text) = given.next() else {
+                return Err(error(format!(
+                    "E_ERROR_CLASS: {} takes a message, then its fields",
+                    declared.name
+                )));
+            };
+            message = self
+                .expression_expected(scope, text, Some(Ty::Text))?
+                .expect(Ty::Text, false)?;
+        }
+        if given.len() != needed {
+            return Err(error(format!(
+                "E_ERROR_CLASS: {} takes {}{needed} field values, found {}",
+                self.declarations.errors[class].name,
+                if has_message { "a message and " } else { "" },
+                given.len()
+            )));
+        }
+        let mut record = vec![Value::Int(self.declarations.error_identity(class)), message];
+        if !fields.is_empty() {
+            let texts = fields
+                .iter()
+                .enumerate()
+                .filter(|(_, field)| field.ty == Ty::Text)
+                .fold(0, |mask, (index, _)| mask | 1 << index);
+            record.push(Value::Int(fields.len() as i64 | texts << 8));
+        }
+        for field in &fields {
+            let value = match &field.init {
+                Some(init) => init,
+                None => given.next().expect("checked arity"),
+            };
+            record.push(
+                self.expression_expected(scope, value, Some(field.ty))?
+                    .expect(field.ty, false)?,
+            );
+        }
         Ok(TypedValue::owned(
             Ty::ErrorClass(class),
-            Value::Product(
-                ERROR_SCHEMA,
-                vec![Value::Int(identity(class)), Value::Text(String::new())],
-            ),
+            Value::Product(ERROR_SCHEMA, record),
         ))
+    }
+    /// The operand of `throw!`, `raise!` or `panic!` as an error record.
+    pub(super) fn capable(
+        &self,
+        value: TypedValue,
+        capability: Capability,
+        fresh: bool,
+    ) -> Result<Value, String> {
+        let can = match value.ty {
+            // What a catch took may be a class without the capability.
+            Ty::Error => {
+                fresh
+                    || (0..self.declarations.errors.len())
+                        .all(|class| self.declarations.error_can(class, capability))
+                    || capability == Capability::Throwable
+            }
+            Ty::ErrorClass(class) => self.declarations.error_can(class, capability),
+            _ => false,
+        };
+        if !can {
+            return Err(error(match capability {
+                Capability::Throwable => {
+                    "E_FAILURE_TRAIT: throw! requires an Error or a class that implements Throwable"
+                }
+                Capability::Raisable => {
+                    "E_FAILURE_TRAIT: raise! requires an Error or a class that implements Raisable"
+                }
+                Capability::Panicable => {
+                    "E_FAILURE_TRAIT: panic! requires an Error or a class that implements Panicable"
+                }
+            }));
+        }
+        let ty = value.ty;
+        value.expect(ty, true)
+    }
+    /// A field an error class declares, or None for `code` and `message`.
+    pub(super) fn error_field(
+        &self,
+        class: usize,
+        name: &str,
+        receiver: &Value,
+    ) -> Result<Option<TypedValue>, String> {
+        let declared = &self.declarations.errors[class];
+        let Some(index) = declared.fields.iter().position(|field| field.name == name) else {
+            if self.declarations.extends_error(class) && matches!(name, "code" | "message") {
+                return Ok(None);
+            }
+            return Err(error(format!("unknown field {name}")));
+        };
+        let field = &declared.fields[index];
+        if !field.public && field.unit != self.signature.unit {
+            return Err(error("private field"));
+        }
+        Ok(Some(TypedValue::plain(
+            field.ty,
+            Value::Field(
+                (ERROR_SCHEMA - 1) as usize,
+                FIRST_FIELD + index,
+                Box::new(receiver.clone()),
+            ),
+        )))
     }
     /// `code` without the class.
     pub(super) fn error_code(value: Value) -> Value {
@@ -271,30 +494,37 @@ impl Checker<'_> {
         ty: &TypeSyntax,
     ) -> Result<TypedValue, String> {
         let selected = self.declarations.resolve_type(self.signature.unit, ty)?;
-        if !matches!(selected, Ty::ErrorClass(_)) {
+        if !matches!(selected, Ty::Error | Ty::ErrorClass(_)) {
             return Err(error(
-                "E_CATCH_TYPE: a catch clause names Error or one of its subclasses",
+                "E_CATCH_TYPE: a catch clause names Error or a class that can be thrown",
             ));
         }
         let failure = Self::local(scope, name)?.index;
+        // Errors the runtime makes have no class here, so for Error the test
+        // rules out the classes that are not one.
+        let every = selected == Ty::Error;
         let test = (0..self.declarations.errors.len())
             .filter(|class| {
                 self.declarations
                     .error_widens(Ty::ErrorClass(*class), selected)
+                    != every
             })
             .map(|class| {
                 Value::Binary(
-                    Binary::Eq,
+                    if every { Binary::Ne } else { Binary::Eq },
                     Box::new(Value::Field(
                         (ERROR_SCHEMA - 1) as usize,
                         0,
                         Box::new(Value::Local(failure)),
                     )),
-                    Box::new(Value::Int(identity(class))),
+                    Box::new(Value::Int(self.declarations.error_identity(class))),
                 )
             })
-            .reduce(|left, right| Value::Binary(Binary::Or, Box::new(left), Box::new(right)))
-            .expect("a class is its own subclass");
+            .reduce(|left, right| {
+                let join = if every { Binary::And } else { Binary::Or };
+                Value::Binary(join, Box::new(left), Box::new(right))
+            })
+            .unwrap_or(Value::Int(1));
         Ok(TypedValue::plain(Ty::Bool, test))
     }
     /// The caught error `name`, as the type its clause tested.

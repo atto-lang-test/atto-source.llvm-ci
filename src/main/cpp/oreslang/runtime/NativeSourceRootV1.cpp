@@ -84,7 +84,19 @@ struct Failure {
     // The upper half names the class of a guest Error. Zero is plain Error.
     int64_t code = 0;
     std::string message;
+    // The fields of a guest error class. Bit i of texts marks a text.
+    struct Fields {
+        int64_t shape = 0;
+        std::vector<int64_t> scalars;
+        std::vector<std::string> texts;
+    };
+    std::shared_ptr<const Fields> fields{};
 };
+// A guest Error record: its code word and message, then for a class with
+// fields their count and text mask and the fields.
+constexpr int64_t error_schema = 1 << 25;
+constexpr int64_t error_has_fields = INT64_C(1) << 61;
+constexpr int64_t error_first_field = 3, max_error_fields = 13;
 Failure io_failure(int code, std::string_view operation) {
     return {code, std::string(operation) + ": " + std::strerror(code)};
 }
@@ -213,15 +225,50 @@ bool publish_failure(const Failure &failure, OresSourceErrorV1 &out) {
     if (!message)
         return false;
     out = {failure.code, message};
-    return true;
+    if (!failure.fields)
+        return true;
+    // An error with fields is published as its whole record.
+    const auto &fields = *failure.fields;
+    std::array<int64_t, error_first_field + max_error_fields> record{failure.code, message, fields.shape};
+    size_t count = error_first_field;
+    for (size_t i = 0; i < fields.scalars.size(); ++i) {
+        auto value = fields.scalars[i];
+        if ((fields.shape >> 8) & (INT64_C(1) << i)) {
+            value = publish_string(fields.texts[static_cast<size_t>(value)]);
+            if (!value)
+                return false;
+        }
+        record[count++] = value;
+    }
+    out.message = ores_record_new(error_schema, static_cast<int64_t>(count), record.data());
+    return out.message != 0;
 }
-// The code and message of a guest Error, read while its region is attached.
-constexpr int64_t error_schema = 1 << 25;
+// A guest Error, read while its region is attached.
 std::optional<Failure> guest_failure(int64_t error) {
     auto message = string_value(ores_record_get(error, error_schema, 1));
     if (!message)
         return std::nullopt;
-    return Failure{ores_record_get(error, error_schema, 0), std::move(*message)};
+    Failure failure{ores_record_get(error, error_schema, 0), std::move(*message)};
+    if (!(failure.code & error_has_fields))
+        return failure;
+    auto fields = std::make_shared<Failure::Fields>();
+    fields->shape = ores_record_get(error, error_schema, 2);
+    const auto count = fields->shape & 0xff;
+    if (count > max_error_fields)
+        return std::nullopt;
+    for (int64_t i = 0; i < count; ++i) {
+        auto value = ores_record_get(error, error_schema, error_first_field + i);
+        if ((fields->shape >> 8) & (INT64_C(1) << i)) {
+            auto text = string_value(value);
+            if (!text)
+                return std::nullopt;
+            value = static_cast<int64_t>(fields->texts.size());
+            fields->texts.push_back(std::move(*text));
+        }
+        fields->scalars.push_back(value);
+    }
+    failure.fields = std::move(fields);
+    return failure;
 }
 // Cancellation resumes a frame with cleanup once, at the point where it is
 // suspended, and the guest takes that point's failure edge. Its cleanup then
@@ -3491,11 +3538,18 @@ FrameStack *active_frames(MailActor **mail) {
     return root ? &root->frames : nullptr;
 }
 } // namespace
-extern "C" int32_t ores_source_root_uncaught_error(int64_t error) {
+// class_name is a text, or zero for plain Error.
+extern "C" int32_t ores_source_root_uncaught_error(int64_t error, int64_t class_name) {
     auto *root = current();
     auto failure = root ? guest_failure(error) : std::nullopt;
     if (!failure)
         return ORES_SOURCE_OP_DENIED;
+    if (class_name) {
+        auto name = string_value(class_name);
+        if (!name)
+            return ORES_SOURCE_OP_DENIED;
+        failure->message = failure->message.empty() ? std::move(*name) : *name + ": " + failure->message;
+    }
     root->terminal_failure = std::move(failure);
     return ORES_SOURCE_OP_OK;
 }

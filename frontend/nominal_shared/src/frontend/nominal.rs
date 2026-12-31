@@ -31,6 +31,7 @@ mod mail;
 mod stream;
 #[path = "nominal_targets.rs"]
 mod targets;
+pub use errors::ERROR_HAS_FIELDS;
 pub use generic_actor::{
     ActorProtocol, ActorValueLayout, ActorValueShape, GenericActorSignature, MAIL_SCHEMA,
     PIPE_ERROR_SCHEMA, PipeActorSignature, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA,
@@ -195,6 +196,7 @@ struct RawClass {
     methods: Vec<RawFunction>,
     constructor: Option<RawConstructor>,
     implements: Vec<TypeSyntax>,
+    extends: Option<TypeSyntax>,
 }
 #[derive(Clone)]
 struct RawInterface {
@@ -1632,16 +1634,15 @@ impl Parser {
     fn class(&mut self, public: bool) -> Result<RawClass, String> {
         let name = self.name()?;
         errors::reserved(&name)?;
+        let extends = if self.eat("extends") {
+            Some(self.ty(0)?)
+        } else {
+            None
+        };
         let mut implements = Vec::new();
         if self.eat("implements") {
             loop {
-                let interface = self.ty(0)?;
-                if matches!(interface.name.as_slice(), [name] if errors::capability(name)) {
-                    return Err(error(
-                        "E_FAILURE_TRAIT: only Error and the classes that extend it can be thrown, raised or panicked",
-                    ));
-                }
-                implements.push(interface);
+                implements.push(self.ty(0)?);
                 if !self.eat(",") {
                     break;
                 }
@@ -1722,6 +1723,7 @@ impl Parser {
             methods,
             constructor,
             implements,
+            extends,
         })
     }
     fn interface(&mut self, public: bool) -> Result<RawInterface, String> {
@@ -2038,18 +2040,10 @@ impl Parser {
                     actors.push(self.actor(public)?);
                 } else {
                     self.need("class")?;
-                    if self.declares_error() {
-                        errors.push(self.error_class(public)?);
-                    } else {
-                        classes.push(self.class(public)?);
-                    }
+                    self.class_or_error(public, &mut classes, &mut errors)?;
                 }
             } else if self.eat("class") {
-                if self.declares_error() {
-                    errors.push(self.error_class(public)?);
-                } else {
-                    classes.push(self.class(public)?);
-                }
+                self.class_or_error(public, &mut classes, &mut errors)?;
             } else {
                 let suspends = self.eat("susp");
                 let routine = !self.eat("fnc");
@@ -2546,8 +2540,8 @@ pub struct Program {
     pub channels: Vec<ActorValueLayout>,
     pub serve_callbacks: Vec<usize>,
     pub mail_actors: Vec<MailActorProgram>,
-    /// Names of the error classes, for the report of an uncaught one.
-    pub errors: Vec<String>,
+    /// The code word and name of each error class, to report an uncaught one.
+    pub errors: Vec<(i64, String)>,
 }
 struct TypedValue {
     ty: Ty,
@@ -4696,10 +4690,9 @@ impl Checker<'_> {
             && self.declarations.sum_payload(value.ty, false)? == Ty::Error
         {
             let schema = Declarations::sum_schema(value.ty).expect("Result schema");
-            return Ok(TypedValue::owned(
-                value.ty,
-                Value::TrapCall(schema, true, Box::new(value.value)),
-            ));
+            let payload = self.declarations.sum_payload(value.ty, true)?;
+            let value = Value::TrapCall(schema, true, Box::new(value.value));
+            return self.present(payload, value, preserve);
         }
         let wrapped = self.trapped_schema(value.ty);
         self.trapped(
@@ -4740,14 +4733,28 @@ impl Checker<'_> {
             inner: Declarations::sum_schema(operand).expect("sum schema"),
             option,
         };
-        Ok(TypedValue::owned(
-            ty,
-            Value::TrapFlat(layers, Box::new(value)),
-        ))
+        let value = Value::TrapFlat(layers, Box::new(value));
+        if option {
+            return Ok(TypedValue::owned(ty, value));
+        }
+        self.present(payload, value, preserve)
+    }
+    /// Unwraps the Option inside `value`, a `Result<payload, Error>`.
+    fn present(&self, payload: Ty, value: Value, preserve: bool) -> Result<TypedValue, String> {
+        if preserve || !matches!(payload, Ty::Option(_)) {
+            let ty = self.declarations.result_type(payload, Ty::Error);
+            return Ok(TypedValue::owned(ty, value));
+        }
+        self.trapped(payload, value, false)
     }
     /// The operand of `throw!`, `raise!` or `panic!`. Error implements
     /// Throwable, Raisable and Panicable, and its subclasses inherit them.
-    fn failure_value(&mut self, scope: &mut Scope, expression: &Expr) -> Result<Value, String> {
+    fn failure_value(
+        &mut self,
+        scope: &mut Scope,
+        expression: &Expr,
+        capability: errors::Capability,
+    ) -> Result<Value, String> {
         let value = match expression {
             Expr::Name(name)
                 if matches!(Self::local(scope, name)?.ty, Ty::Error | Ty::ErrorClass(_)) =>
@@ -4772,16 +4779,11 @@ impl Checker<'_> {
                     unreachable!("checked callee")
                 };
                 let class = self.declarations.error_names[&(self.signature.unit, name.clone())];
-                self.new_error(class, args)?
+                self.new_error(scope, class, args)?
             }
             _ => self.expression(scope, expression)?,
         };
-        if !matches!(value.ty, Ty::Error | Ty::ErrorClass(_)) {
-            return Err(error(
-                "E_FAILURE_TRAIT: throw!, raise! and panic! require an Error or a class that extends it",
-            ));
-        }
-        self.expect_value(value, Ty::Error, true)
+        self.capable(value, capability, matches!(expression, Expr::New(..)))
     }
     /// Checks a cleanup in the scope it was registered in. Everything the
     /// protected statements may have moved is gone by the time it runs.
@@ -5729,6 +5731,11 @@ impl Checker<'_> {
                     receiver.ty,
                     Ty::Error | Ty::ErrorClass(_) | Ty::IoError | Ty::DbError | Ty::SendError
                 ) {
+                    if let Ty::ErrorClass(class) = receiver.ty
+                        && let Some(field) = self.error_field(class, name, &receiver.value)?
+                    {
+                        return Ok(field);
+                    }
                     let (field, ty) = match name.as_str() {
                         "code" => (0, Ty::Int),
                         "message" => (1, Ty::Text),
@@ -5831,7 +5838,7 @@ impl Checker<'_> {
                     ));
                 }
                 if let Ty::ErrorClass(class) = ty {
-                    return self.new_error(class, arguments);
+                    return self.new_error(scope, class, arguments);
                 }
                 let Ty::Class(class) = ty else {
                     return Err(error("new requires nominal class"));
@@ -7904,7 +7911,12 @@ impl Checker<'_> {
                     )));
                 }
                 Stmt::Panic(expression) | Stmt::Throw(expression) | Stmt::Raise(expression) => {
-                    let failure = self.failure_value(scope, expression)?;
+                    let capability = match statement {
+                        Stmt::Throw(_) => errors::Capability::Throwable,
+                        Stmt::Raise(_) => errors::Capability::Raisable,
+                        _ => errors::Capability::Panicable,
+                    };
+                    let failure = self.failure_value(scope, expression, capability)?;
                     if matches!(statement, Stmt::Throw(_))
                         && let Some(audit) = &mut self.audit
                     {
@@ -8514,7 +8526,7 @@ fn checked(
     let mail_actors = declarations.mail_programs(&mail_tasks);
     Ok(entry.map(|entry| Program {
         mail_actors,
-        errors: declarations.error_class_names(),
+        errors: declarations.error_identities(),
         functions,
         entry,
         uses_text,

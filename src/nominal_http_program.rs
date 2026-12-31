@@ -2301,14 +2301,14 @@ fn emit_root(
         lower.raised = None;
         let error = lower.builder.block_params(uncaught)[0];
         let error = lower.caught_error(error)?;
-        let error = lower.named_error(&program.errors, error)?;
+        let name = lower.error_name(&program.errors, error)?;
         let report = lower
             .imports
             .cli
             .as_ref()
             .ok_or("E_CLI_RUNTIME")?
             .root_error;
-        call(lower.builder, report, &[error]);
+        call(lower.builder, report, &[error, name]);
         lower.builder.ins().jump(fail, &[]);
     }
     let resumes = root.resumes;

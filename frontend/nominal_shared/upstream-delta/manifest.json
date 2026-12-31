@@ -1,11 +1,11 @@
 {
   "repository": "atto-lang/atto-source.cranelift",
-  "commit": "4ad123b53597c099221f0ba7e3aade4e1492f3ad",
-  "tree": "b66498344551f17c9caf44f5b948c82d7e9b73f0",
+  "commit": "d1a94210e02c1c800b61e8b639b07746b6ce2a38",
+  "tree": "076656bc5eb1e205b6a3fce72547645ac89a4e04",
   "files": {
     "frontend/nominal_shared/src/frontend/nominal.rs": {
       "upstream": "src/frontend/nominal.rs",
-      "blob": "155b0d52a38b3d38b1c7e470477a61101bfc0997"
+      "blob": "327ee42fbf826f20af8e09a1451789689457ff14"
     },
     "frontend/nominal_shared/src/frontend/nominal_http.rs": {
       "upstream": "src/frontend/nominal_http.rs",
@@ -29,7 +29,7 @@
     },
     "frontend/nominal_shared/src/frontend/nominal_error.rs": {
       "upstream": "src/frontend/nominal_error.rs",
-      "blob": "6ac7f587d134f6105d818db4f09435e33d4ccaa8"
+      "blob": "1ce5e2bed36ff0b5a7a8e842611ee2d4975c276e"
     },
     "frontend/nominal_shared/src/frontend/nominal_mail.rs": {
       "upstream": "src/frontend/nominal_mail.rs",
@@ -41,7 +41,7 @@
     },
     "frontend/nominal_shared/src/frontend/nominal_targets.rs": {
       "upstream": "src/frontend/nominal_targets.rs",
-      "blob": "e4d21743786b330460ab8bdccc84b0ef105c668f"
+      "blob": "96e1780733f776d512ddc42e41f050df4c45ccee"
     },
     "frontend/nominal_shared/src/frontend/nominal_purity.rs": {
       "upstream": "src/frontend/nominal_purity.rs",
@@ -49,7 +49,7 @@
     },
     "src/nominal_native.rs": {
       "upstream": "src/nominal_native.rs",
-      "blob": "5c8a42ca7c5319acb8e8765d6092200969018095"
+      "blob": "2e24e5d4ccd33eadb83aadc6ebf7dc0cb597c052"
     },
     "src/nominal_http_native.rs": {
       "upstream": "src/nominal_http_native.rs",
@@ -57,11 +57,11 @@
     },
     "src/nominal_http_program.rs": {
       "upstream": "src/nominal_http_program.rs",
-      "blob": "a382d686465cdfa204cc2711ddd51bce5f87e4b5"
+      "blob": "98fbd9e14e981f77884c6b882a1edc7ccc436c67"
     },
     "src/nominal_cli_native.rs": {
       "upstream": "src/nominal_cli_native.rs",
-      "blob": "079dc01cde8cf572e4d3ed54513909bb374f0351"
+      "blob": "5e796a7c736e5b707891d1ff7a311cef8eb9d7f0"
     },
     "src/nominal_actor_native.rs": {
       "upstream": "src/nominal_actor_native.rs",
@@ -73,7 +73,7 @@
     },
     "src/nominal_control_native.rs": {
       "upstream": "src/nominal_control_native.rs",
-      "blob": "467d1c52c318cae84b818f2bf432bbf851b37213"
+      "blob": "e20917907f3e71d3f460cf6c45998e42b202ec7d"
     },
     "src/nominal_mail_native.rs": {
       "upstream": "src/nominal_mail_native.rs",

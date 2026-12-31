@@ -21,7 +21,7 @@ cli_imports! {
     set_exit_code: "ores_source_root_set_exit_code", 1;
     scratch_begin: "ores_source_root_scratch_begin", 1;
     scratch_end: "ores_source_root_scratch_end", 1;
-    root_error: "ores_source_root_uncaught_error", 1;
+    root_error: "ores_source_root_uncaught_error", 2;
     frame_push: "ores_source_cli_frame_push", 2;
     frame_pop: "ores_source_cli_frame_pop", 2;
     cleanup_state: "ores_source_cli_cleanup_state", 1;
@@ -281,6 +281,9 @@ impl Lower<'_, '_> {
             .ins()
             .load(I64, MemFlagsData::new(), error, offset + 8);
         one_guard(self.builder, msg, self.fail);
+        if schema == crate::nominal_frontend::ERROR_SCHEMA {
+            return self.published_error(code, msg);
+        }
         self.allocate_record(schema, 0, &[code, msg])
     }
     pub(super) fn cli_trapped_error(&mut self) -> Result<Value, String> {
