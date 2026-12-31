@@ -36,8 +36,8 @@ code dependency.
 
 The graph planner and descriptor emission were adapted from the same exact
 source revision as the typed frontend, atto-source.cranelift
-`9fbe66b6a15f7d46dc1d9083decea6c2a675920e` (tree
-`d02a2ac25cf3ab3824278b910716f63fc0f1ea9e`), updated from the initial 435a83d extraction. Their original blobs are:
+`992a96eaab20620995ee678a19e3f2a2d8c5988a` (tree
+`a5d4277fe929bb748210819dee9ad04a22a7ccee`), updated from the initial 435a83d extraction. Their original blobs are:
 
 | Upstream file | Git blob |
 | --- | --- |
@@ -49,6 +49,12 @@ source revision as the typed frontend, atto-source.cranelift
 | `src/nominal_actor_v2_native.rs` | `a575f0b0470d1966a7499b4a6a8bdc8bd2dc83fc` |
 | `src/nominal_nio_native.rs` | `915087fb2596b67d329404a7e28b51bee652b756` |
 | `src/http_actor_native.rs` (descriptor subsection) | `d9ae06153bf6fb571ce034d94647bfabbbbc2c76` |
+
+`upstream-delta/` records every local difference in the copied files, and
+`tools/check_upstream_delta.py` (CTest `native_nominal_upstream_delta`) fails
+on any other difference. `frontend/mod.rs`, `functional_pipelines.rs`, `lib.rs`
+and `src/nominal_http_descriptor.rs` are assembled from excerpts and are not
+covered by that check.
 
 The LLVM collector replaces the object module, uses the graph library's own
 verification, and publishes text IR through the normal compiler output staging.

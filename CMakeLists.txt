@@ -2842,6 +2842,16 @@ if(BUILD_TESTING)
     set_tests_properties(native_int_array_model_differential PROPERTIES TIMEOUT 90)
 
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    # Files copied from atto-source.cranelift may differ only as recorded.
+    add_test(NAME native_nominal_upstream_delta
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/frontend/nominal_shared/tools/check_upstream_delta.py")
+    add_test(NAME native_nominal_upstream_delta_rejections
+        COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nominal_upstream_delta.py")
+    set_tests_properties(native_nominal_upstream_delta native_nominal_upstream_delta_rejections
+        PROPERTIES TIMEOUT 60)
+
     add_test(NAME native_tuple_v2_compiler_owned_gate
         COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_tuple_v2_gate.py"
