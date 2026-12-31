@@ -166,6 +166,7 @@ endif()
 if(WAT2WASM AND WASM2C AND WASM_RT_INCLUDE AND LOWER_CLANG AND Python3_FOUND)
     set(LOWER "${CMAKE_CURRENT_LIST_DIR}/../../tools/tenant-vm/lower_guest.py")
     set(ADAPTER "${CMAKE_CURRENT_LIST_DIR}/../../tools/tenant-vm/guest_adapter.c")
+    set(CLAMPS "${CMAKE_CURRENT_LIST_DIR}/../../tools/tenant-vm/guest_speculation.h")
     set(GEN "${CMAKE_CURRENT_BINARY_DIR}/lowered")
     set(LOWER_ARGS --include "${ROOT}/src/main/cpp" --adapter "${ADAPTER}" --wasm-rt-include "${WASM_RT_INCLUDE}"
         --clang "${LOWER_CLANG}" --wat2wasm "${WAT2WASM}" --wasm2c "${WASM2C}")
@@ -173,12 +174,18 @@ if(WAT2WASM AND WASM2C AND WASM_RT_INCLUDE AND LOWER_CLANG AND Python3_FOUND)
     function(lower_guest name input)
         add_custom_command(OUTPUT "${GEN}/${name}/manifest.json"
             COMMAND "${Python3_EXECUTABLE}" "${LOWER}" "${input}" --out "${GEN}/${name}" ${LOWER_ARGS} ${ARGN}
-            DEPENDS "${input}" "${LOWER}" "${ADAPTER}" VERBATIM)
+            DEPENDS "${input}" "${LOWER}" "${ADAPTER}" "${CLAMPS}" VERBATIM)
         set(LOWERED_OUTPUTS ${LOWERED_OUTPUTS} "${GEN}/${name}/manifest.json" PARENT_SCOPE)
     endfunction()
     set(HOSTILE "${CMAKE_CURRENT_LIST_DIR}/lowered/hostile.wat")
     lower_guest(hostile_bounds "${HOSTILE}" --mode bounds)
     lower_guest(hostile_guard "${HOSTILE}" --mode guard)
+    # Speculative clamps: as shipped, with every check mispredicted, and with the clamps gone as well.
+    set(SPECULATION "${CMAKE_CURRENT_LIST_DIR}/lowered/speculation.wat")
+    lower_guest(speculation "${SPECULATION}")
+    lower_guest(speculation_mispredicted "${SPECULATION}" --test-define ORES_VM_TEST_MISPREDICT=1)
+    lower_guest(speculation_unclamped "${SPECULATION}" --test-define ORES_VM_TEST_MISPREDICT=1
+        --test-define ORES_VM_TEST_NO_CLAMP=1)
 
     set(ATTO_DEFINITION "")
     if(TENANT_VM_WASM_LD AND (TENANT_VM_ATTO_COMPILER OR TENANT_VM_ATTO_IR_DIR))
@@ -227,6 +234,18 @@ if(WAT2WASM AND WASM2C AND WASM_RT_INCLUDE AND LOWER_CLANG AND Python3_FOUND)
     endif()
     add_test(NAME tenant_vm_lowered_test COMMAND tenant_vm_lowered_test "${GEN}")
     set_tests_properties(tenant_vm_lowered_test PROPERTIES TIMEOUT 300)
+    find_program(TENANT_VM_OBJDUMP NAMES objdump llvm-objdump)
+    add_executable(tenant_vm_speculation_test lowered/speculation_test.cpp
+        "${ROOT}/src/main/cpp/oreslang/runtime/TenantVm.cpp"
+        "${ROOT}/src/main/cpp/oreslang/runtime/TenantVmGuestLoader.cpp")
+    target_link_libraries(tenant_vm_speculation_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+    add_dependencies(tenant_vm_speculation_test tenant_vm_lowered_guests)
+    if(TENANT_VM_SANITIZE)
+        target_compile_options(tenant_vm_speculation_test PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(tenant_vm_speculation_test PRIVATE -fsanitize=address,undefined)
+    endif()
+    add_test(NAME tenant_vm_speculation_test COMMAND tenant_vm_speculation_test "${GEN}" "${TENANT_VM_OBJDUMP}")
+    set_tests_properties(tenant_vm_speculation_test PROPERTIES TIMEOUT 60)
     add_test(NAME tenant_vm_admission_test COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/lowered/admission_test.py"
         "${LOWER}" --wat2wasm "${WAT2WASM}" --runner "$<TARGET_FILE:tenant_vm_lowered_test>" --hostile "${HOSTILE}"
         --lowered-root "${GEN}" ${LOWER_ARGS})
