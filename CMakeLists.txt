@@ -884,6 +884,23 @@ target_include_directories(oreslang-llvmc PRIVATE
 add_definitions(${LLVM_DEFINITIONS})
 llvm_map_components_to_libnames(ORE_LLVM_LIBS core support transformutils)
 target_link_libraries(oreslang-llvmc PRIVATE ${ORE_LLVM_LIBS})
+
+# Host-only borrow-report exporter for the master borrow checker
+# (atto-lang/atto-borrow-checker.rs `atto-borrow-conform cross-check`).
+# Parses and ownership-checks .atto sources; emits no LLVM IR.
+set(ATTO_BORROW_REPORT_SOURCES
+    src/main/cpp/oreslang/frontend/Parser.cpp
+    src/main/cpp/oreslang/frontend/MethodResolver.cpp
+    src/main/cpp/oreslang/types/NativeScalarTypes.cpp
+    src/main/cpp/oreslang/types/OwnershipChecker.cpp
+    src/main/cpp/oreslang/types/BorrowReportV1.cpp)
+add_executable(atto-llvm-borrow-report
+    src/main/cpp/oreslang/BorrowReportMain.cpp ${ATTO_BORROW_REPORT_SOURCES})
+target_include_directories(atto-llvm-borrow-report PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp" "${LLVM_INCLUDE_DIRS}")
+target_link_libraries(atto-llvm-borrow-report PRIVATE ${ORE_LLVM_LIBS})
+target_compile_options(atto-llvm-borrow-report PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror>)
 option(ATTO_TEST_INTERFACE_CONSUMER "Enable fixed interface consumer test CLI" OFF)
 if(ATTO_TEST_INTERFACE_CONSUMER)
   target_compile_definitions(oreslang-llvmc PRIVATE ATTO_TEST_INTERFACE_CONSUMER=1)
@@ -891,6 +908,16 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(atto-llvm-borrow-report-v1-test
+        tests/borrow_report_v1_test.cpp ${ATTO_BORROW_REPORT_SOURCES})
+    target_include_directories(atto-llvm-borrow-report-v1-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp" "${LLVM_INCLUDE_DIRS}")
+    target_link_libraries(atto-llvm-borrow-report-v1-test PRIVATE ${ORE_LLVM_LIBS})
+    target_compile_options(atto-llvm-borrow-report-v1-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror>)
+    add_test(NAME borrow_report_v1_host_only COMMAND atto-llvm-borrow-report-v1-test)
+    set_tests_properties(borrow_report_v1_host_only PROPERTIES TIMEOUT 60)
+
     # Trusted owner-lane policy retention, not compiled guest middleware.
     add_executable(oreslang-native-supervisor-policy-slot-test
         tests/native_supervisor_policy_slot_test.cpp)
