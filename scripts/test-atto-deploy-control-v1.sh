@@ -99,6 +99,32 @@ canary() (
   finish ATTO_DEPLOY_CANARY_PASS
 )
 
+# From an .atto file to running code with one command. Runs inside gate().
+from_source() (
+  one_process from_source; keep="$dir/keep"; mkdir "$keep"; export CLANG="$clang" ATTOLANG_LLVMC="$llvmc"
+  value() { awk -F'\t' -v k="$1" '$1==k{print $2}' "$dir/cli"; }
+  start build-a
+  want 0 build --source "$fx/counter-v2.atto" --out "$keep"; built="$(value sha256)"; [ "$(sum "$(value image)")" = "$built" ] || fail digest
+  mkdir "$dir/again"; want 0 build --source "$fx/counter-v2.atto" --out "$dir/again"; said "sha256\t$built"   # the same every time
+  want 0 build --source "$fx/counter-v1.atto" --out "$keep"; v1_layout="$(value manifest)"
+
+  want 0 stage "${c[@]}" --source "$fx/counter-v2.atto" --upgrade-from "$v1_layout"
+  want 0 inspect; said "candidate\t$built"; probe 48 0 0
+  want 0 traffic "${c[@]}" --percent 100; want 0 promote "${c[@]}"; probe 0 48 0
+
+  # Build, stage and canary in one command, for a bad version and a good one.
+  auto=(canary "${c[@]}" --steps 10,100 --samples 50 --step-timeout 60 --source)
+  want 1 "${auto[@]}" "$fx/counter-v3-unhealthy.atto"; said 'status\tCANARY_ROLLED_BACK'; runs "$built" "$built"
+  want 0 "${auto[@]}" "$fx/counter-v1.atto"; said 'canary\tpromoted'; probe 48 0 0
+  now="$(value stable)"; die; start build-a; runs "$now" "$now"; probe 48 0 0
+
+  # What does not compile, or cannot take over the actors, never reaches the process.
+  want 2 stage "${c[@]}" --source "$fx/counter-v5-renamed.atto" --upgrade-from "$v1_layout"
+  echo 'define actor Counter as {' >"$dir/broken.atto"; want 2 "${auto[@]}" "$dir/broken.atto"
+  want 0 inspect; said 'candidate\tnone'; said 'images\t1'
+  finish ATTO_DEPLOY_SOURCE_PASS
+)
+
 # Promoted versions across real process deaths. Runs inside gate().
 restarts() (
   one_process restarts
@@ -223,11 +249,12 @@ gate() (
   restarts & restarts=$!
   fleet & fleet=$!
   canary & canary=$!
+  from_source & from_source=$!
 
   mkfifo "$dir/in" "$dir/out"
   export ATTO_DEPLOY_SOCKET="$dir/run/ctl.sock"
   "$dir/host" serve "$ATTO_DEPLOY_SOCKET" <"$dir/in" >"$dir/out" 2>"$dir/err" & host=$!
-  trap 'kill "$host" "$self" "$restarts" "$fleet" "$canary" 2>/dev/null || true' EXIT
+  trap 'kill "$host" "$self" "$restarts" "$fleet" "$canary" "$from_source" 2>/dev/null || true' EXIT
   exec 3>"$dir/in" 4<"$dir/out"
   hear() { read -r -t 120 line <&4 || { echo "host stopped" >&2; tail -20 "$dir/err" >&2; exit 1; }; }
   fail() { echo "ATTO_DEPLOY_CLI_FAIL opt=$opt $*" >&2; cat "$dir/cli" "$dir/cli-err" "$dir/err" >&2; exit 1; }
@@ -283,6 +310,7 @@ gate() (
   wait "$restarts" || fail "restart test"
   wait "$fleet" || fail "several-process test"
   wait "$canary" || fail "canary test"
+  wait "$from_source" || fail "source test"
   trap - EXIT
   grep -qE 'ERROR: AddressSanitizer|runtime error' "$dir/err" && fail sanitizer
   [ ! -e "$ATTO_DEPLOY_SOCKET" ] || fail "socket left behind"
