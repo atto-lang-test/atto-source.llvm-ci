@@ -9639,10 +9639,13 @@ mod library_checks {
         ] {
             assert!(check(&main(body), &[]).is_err(), "{body}");
         }
-        let escape = format!(
-            "{declarations} fnc escape(mut Cell target): Cell {{ return target; }} pub fnc main(): int {{ return 0; }}"
+        // A `mut` parameter may keep its value, but only when the call gives it up.
+        let escape = |argument: &str| format!(
+            "{declarations} fnc escape(mut Cell target): Cell {{ return target; }} pub fnc main(): int {{ val cell = new Cell(); val kept = escape({argument}); return kept.value; }}"
         );
-        assert!(check(&escape, &[]).is_err());
+        assert!(check(&escape("take! cell"), &[]).is_ok(), "{:?}", check(&escape("take! cell"), &[]));
+        let diagnostic = check(&escape("borrow! cell"), &[]).unwrap_err();
+        assert!(diagnostic.contains("E_OWNERSHIP"), "{diagnostic}");
         let suspend = format!(
             "{declarations} susp fnc park(mut Cell target): int {{ await process.sleep_async(1); return target.value; }} pub susp fnc main(): int {{ val cell = new Cell(); return await park(borrow! cell); }}"
         );
