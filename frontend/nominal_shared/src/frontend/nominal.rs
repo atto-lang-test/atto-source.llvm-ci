@@ -42,6 +42,7 @@ const MAX_SOURCE: usize = 64 * 1024;
 const MAX_TOKENS: usize = 32768;
 const MAX_DEPTH: usize = 48;
 const MAX_FIELDS: usize = 16;
+const MAX_PARENTS: usize = 8;
 const MAX_ARGUMENTS: usize = 128;
 const MAX_FUNCTIONS: usize = 512;
 const MAX_CLASSES: usize = 512;
@@ -240,7 +241,10 @@ struct RawClass {
 #[derive(Clone)]
 struct RawInterface {
     name: String,
+    /// Not empty only for a generic interface, like `RawClass::type_parameters`.
+    type_parameters: Vec<String>,
     public: bool,
+    parents: Vec<TypeSyntax>,
     methods: Vec<RawInterfaceMethod>,
 }
 #[derive(Clone)]
@@ -1813,6 +1817,19 @@ impl Parser {
     }
     fn interface(&mut self, public: bool) -> Result<RawInterface, String> {
         let name = self.name()?;
+        let type_parameters = self.type_parameters()?;
+        let mut parents = Vec::new();
+        if self.eat("extends") {
+            loop {
+                parents.push(self.ty(0)?);
+                if parents.len() > MAX_PARENTS {
+                    return Err(error("interface parent limit"));
+                }
+                if !self.eat(",") {
+                    break;
+                }
+            }
+        }
         self.need("as")?;
         let mut methods = Vec::new();
         while !self.eat("end") {
@@ -1836,7 +1853,9 @@ impl Parser {
         }
         Ok(RawInterface {
             name,
+            type_parameters,
             public,
+            parents,
             methods,
         })
     }
@@ -2618,8 +2637,9 @@ pub enum Value {
     SumTest(i64, i64, Box<Value>),
     SumUnwrap(i64, i64, Box<Value>),
     SumUnwrapOr(i64, Box<Value>, Box<Value>),
-    InterfaceCast(usize, usize, Box<Value>),
-    InterfaceCall(usize, Vec<(usize, usize)>, Box<Value>, Vec<Value>),
+    InterfaceCast(Box<Value>),
+    /// The class and function of each implementation, the receiver, arguments.
+    InterfaceCall(Vec<(usize, usize)>, Box<Value>, Vec<Value>),
     /// Writes a value: whether to stderr, and whether to end the line.
     Print(Ty, bool, bool, Box<Value>),
     ToText(Ty, Box<Value>),
@@ -2715,6 +2735,8 @@ pub struct Program {
     pub uses_pop: bool,
     pub uses_codepoints: bool,
     pub uses_split: bool,
+    /// An interface call has to choose between implementations.
+    pub uses_dispatch: bool,
     pub uses_array_set: bool,
     pub actors: Vec<ActorSignature>,
     pub tasks: Vec<TaskSignature>,
@@ -2798,6 +2820,8 @@ struct Field {
 }
 struct Interface {
     public: bool,
+    /// Every interface this one extends, directly or not.
+    ancestors: Vec<usize>,
     methods: HashMap<(String, usize), InterfaceMethod>,
 }
 #[derive(Clone)]
@@ -2805,6 +2829,18 @@ struct InterfaceMethod {
     receiver_mut: bool,
     params: Vec<Formal>,
     result: Ty,
+}
+impl InterfaceMethod {
+    /// Parameter names are not part of the contract.
+    fn same_contract(&self, other: &Self) -> bool {
+        self.receiver_mut == other.receiver_mut
+            && self.result == other.result
+            && self
+                .params
+                .iter()
+                .zip(&other.params)
+                .all(|(a, b)| a.ty == b.ty && a.loan == b.loan)
+    }
 }
 struct Class {
     unit: usize,
@@ -3245,6 +3281,69 @@ impl Declarations {
             return Ok(ty);
         }
         Err(error(format!("unknown class or interface {name}")))
+    }
+
+    /// Adds the methods of parent interfaces, so that a call needs one lookup.
+    fn inherit_interfaces(&mut self) -> Result<(), String> {
+        let mut parents = vec![Vec::new(); self.interfaces.len()];
+        for unit in 0..self.units.len() {
+            for interface in &self.units[unit].interfaces {
+                let index = self.interface_names[&(unit, interface.name.clone())];
+                for parent in &interface.parents {
+                    let Ty::Interface(parent) = self.resolve_type(unit, parent)? else {
+                        return Err(error("extends requires an interface"));
+                    };
+                    if parents[index].contains(&parent) {
+                        return Err(error("duplicate parent interface"));
+                    }
+                    parents[index].push(parent);
+                }
+            }
+        }
+        let mut done = vec![false; parents.len()];
+        while let Some(index) = (0..parents.len())
+            .find(|index| !done[*index] && parents[*index].iter().all(|parent| done[*parent]))
+        {
+            for parent in &parents[index] {
+                let inherited = self.interfaces[*parent].methods.clone();
+                let mut ancestors = self.interfaces[*parent].ancestors.clone();
+                ancestors.push(*parent);
+                let child = &mut self.interfaces[index];
+                for ancestor in ancestors {
+                    if !child.ancestors.contains(&ancestor) {
+                        child.ancestors.push(ancestor);
+                    }
+                }
+                for (key, method) in inherited {
+                    match child.methods.get(&key) {
+                        Some(own) if !own.same_contract(&method) => {
+                            return Err(error(format!(
+                                "interface method {} has two different signatures",
+                                key.0
+                            )));
+                        }
+                        Some(_) => {}
+                        None => {
+                            child.methods.insert(key, method);
+                        }
+                    }
+                }
+            }
+            done[index] = true;
+        }
+        if done.contains(&false) {
+            return Err(error("an interface cannot extend itself"));
+        }
+        Ok(())
+    }
+
+    /// Whether every value of `from` is also a value of `to`.
+    fn is_interface(&self, from: Ty, to: usize) -> bool {
+        match from {
+            Ty::Class(class) => self.implements.contains(&(class, to)),
+            Ty::Interface(interface) => self.interfaces[interface].ancestors.contains(&to),
+            _ => false,
+        }
     }
 
     fn frozen(&self, index: usize) -> bool {
@@ -3922,6 +4021,7 @@ impl Declarations {
                 }
                 result.interfaces.push(Interface {
                     public: interface.public,
+                    ancestors: Vec::new(),
                     methods: HashMap::new(),
                 });
             }
@@ -3975,6 +4075,7 @@ impl Declarations {
                 }
             }
         }
+        result.inherit_interfaces()?;
         for unit in 0..result.units.len() {
             for class in result.units[unit].classes.clone() {
                 let id = result.class_names[&(unit, class.name.clone())];
@@ -4438,6 +4539,7 @@ impl Declarations {
         for unit in 0..result.units.len() {
             for class in result.units[unit].classes.clone() {
                 let id = result.class_names[&(unit, class.name)];
+                let mut named = HashSet::new();
                 for interface in class.implements {
                     if interface.name.as_slice() == ["UnaryRequest"] {
                         continue;
@@ -4445,8 +4547,13 @@ impl Declarations {
                     let Ty::Interface(interface) = result.resolve_type(unit, &interface)? else {
                         return Err(error("implements requires interface"));
                     };
-                    if !result.implements.insert((id, interface)) {
+                    if !named.insert(interface) {
                         return Err(error("duplicate implemented interface"));
+                    }
+                    // A class also implements what its interfaces extend.
+                    result.implements.insert((id, interface));
+                    for ancestor in result.interfaces[interface].ancestors.clone() {
+                        result.implements.insert((id, ancestor));
                     }
                 }
             }
@@ -4609,6 +4716,7 @@ struct Checker<'a> {
     uses_pop: bool,
     uses_codepoints: bool,
     uses_split: bool,
+    uses_dispatch: bool,
     uses_array_set: bool,
     serve_callbacks: HashSet<usize>,
     claimed_http: bool,
@@ -4659,6 +4767,7 @@ impl<'d> Checker<'d> {
             uses_pop: false,
             uses_codepoints: false,
             uses_split: false,
+            uses_dispatch: false,
             uses_array_set: false,
             serve_callbacks: HashSet::new(),
             claimed_http: false,
@@ -4756,18 +4865,26 @@ impl<'d> Checker<'d> {
         {
             return Ok(TypedValue::owned(expected, value.value));
         }
-        if let (Ty::Class(class), Ty::Interface(interface)) = (value.ty, expected) {
-            if !self.declarations.implements.contains(&(class, interface))
-                || value.access != Access::Own
-            {
-                return Err(error(
-                    "interface conversion requires declared owned implementation",
-                ));
+        // The interface value is the object itself, so a loan stays a loan of the
+        // same object, with the same rights.
+        if let Ty::Interface(interface) = expected {
+            if !self.declarations.is_interface(value.ty, interface) {
+                return Err(error(format!(
+                    "{:?} does not implement the interface it is used as",
+                    value.ty
+                )));
             }
-            return Ok(TypedValue::owned(
-                expected,
-                Value::InterfaceCast(interface, class, Box::new(value.value)),
-            ));
+            let access = value.access;
+            let cast = Value::InterfaceCast(Box::new(value.value));
+            return Ok(if access == Access::Own {
+                TypedValue::owned(expected, cast)
+            } else {
+                TypedValue {
+                    ty: expected,
+                    value: cast,
+                    ..value
+                }
+            });
         }
         Err(error(format!(
             "type mismatch: expected {expected:?}, found {:?}",
@@ -6916,13 +7033,10 @@ impl<'d> Checker<'d> {
                             })
                             .collect::<Vec<_>>();
                         targets.sort_unstable();
+                        self.uses_dispatch |= targets.len() > 1;
                         let ty = contract.result;
-                        let value = Value::InterfaceCall(
-                            interface,
-                            targets,
-                            Box::new(receiver.value),
-                            arguments,
-                        );
+                        let value =
+                            Value::InterfaceCall(targets, Box::new(receiver.value), arguments);
                         return Ok(if ty.owner() {
                             TypedValue::owned(ty, value)
                         } else {
@@ -8840,6 +8954,7 @@ fn checked(
     let mut uses_pop = false;
     let mut uses_codepoints = false;
     let mut uses_split = false;
+    let mut uses_dispatch = false;
     let mut uses_array_set = false;
     let mut serve_callbacks = HashSet::new();
     let mut scheduled = HashSet::new();
@@ -8906,6 +9021,7 @@ fn checked(
         uses_pop |= checker.uses_pop;
         uses_codepoints |= checker.uses_codepoints;
         uses_split |= checker.uses_split;
+        uses_dispatch |= checker.uses_dispatch;
         uses_array_set |= checker.uses_array_set;
         serve_callbacks.extend(checker.serve_callbacks);
     }
@@ -8947,6 +9063,7 @@ fn checked(
         uses_pop,
         uses_codepoints,
         uses_split,
+        uses_dispatch,
         uses_array_set,
         actors: declarations.actors,
         tasks,

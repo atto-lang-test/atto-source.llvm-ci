@@ -1,8 +1,8 @@
 # Source frontend provenance
 
 Source repository: `atto-lang/atto-source.cranelift` (authorized local Git checkout).
-Pinned source commit: `ab993042752782fc1a1b7e30043570fdfa03fad5`.
-Pinned source tree: `58e7fb55f3392c568dcf2441d593c773da6e64ac`.
+Pinned source commit: `6c165e8b3505d635083e1664088847141cc4143b`.
+Pinned source tree: `8cd6e84d45d13a229bba334e509c2025d0b1df12`.
 
 This source-only crate carries the checked nominal AST, type and ownership graph,
 HTTP capability declarations, and validated source package graph resolver.
@@ -19,18 +19,18 @@ standard library tracked in `vendor/atto-stdlib/lock.json`.
 
 | Upstream path | Git blob |
 | --- | --- |
-| `src/frontend/nominal.rs` | `c24f7b1114bbe28694645cad7b9958d4611efe8b` |
+| `src/frontend/nominal.rs` | `73201ebf14a1a120f33e4aa0580c9ba31760acbe` |
 | `src/frontend/nominal_borrow_audit.rs` | `71dc949d3653177cde0bbc374d1c469d4d4dd64a` |
 | `src/frontend/nominal_http.rs` | `0715d136f575f9c65f246efaf9ed21cdb0c99166` |
 | `src/frontend/nominal_nio.rs` | `ca7f0fac71c3ddc9318b079e11536dd4a342bb47` |
 | `src/frontend/nominal_cli.rs` | `26891da01cf9ae642627e17dd578fe48822375e4` |
-| `src/frontend/nominal_actor.rs` | `efd0310f7cd97680572c1c3a4bdee2d5e96457a2` |
-| `src/frontend/nominal_generics.rs` | `5511205090d587332cdce25f90b7daa2161bcef5` |
+| `src/frontend/nominal_actor.rs` | `4bbd768468ce5b3318dd84fbc0b73545c7290a9f` |
+| `src/frontend/nominal_generics.rs` | `ed7933e453fae6664b3c54ac9ede2cf329ecdbca` |
 | `src/frontend/nominal_mail.rs` | `576eae135791f4092b89be38e20b1be9c586253e` |
 | `src/frontend/nominal_enum.rs` | `716f95303943e378f98c13c60ef033ae1a1ebc0d` |
 | `src/frontend/nominal_targets.rs` | `81b10bb9aa7f107b21f81d9c9f4f4e04992df1e8` |
 | `src/frontend/nominal_stream.rs` | `0d6b2fc6edb149fc8d31e1e268cbd619207e8596` |
-| `src/frontend/nominal_purity.rs` | `49d352aa25b62b023233317b55ed0c177a5252a5` |
+| `src/frontend/nominal_purity.rs` | `8abca138cf2f73a88044983f42298f309c1b89e0` |
 | `src/frontend.rs` | `d4fe180a08f9db740420e7dcaa71b2744d257ae0` |
 | `src/quoted_source.rs` | `b98689d7cf5e4a7c55c3cb65b7fe98642640bbbe` |
 | `src/functional_pipelines_core.rs` | `d80e33f9da1c46cbf4eb1dae482ded4c8500de1c` |
@@ -41,14 +41,14 @@ standard library tracked in `vendor/atto-stdlib/lock.json`.
 | `stdlib/core/html_text_width_v1.atto` | `9ca030338f9d1010929fddab60a0c927a11c7784` |
 | `stdlib/core/utf8_width_v1.atto` | `32d92d04bc6b59f690e1852cfb8a58c9c8003472` |
 | `stdlib/alloc/string.atto` | `e901c2ed5e21a5b0a3a0b591df3c2cf2a78b1acc` |
-| `stdlib/std/json_text_object.atto` | `9f3a880a6f019bf52c96bd995a675db6fdc5556e` |
+| `stdlib/std/json_text_object.atto` | `099efad36e53995887f1a1d95acc2e900b4351c5` |
 
-The allocation String source matches atto-common-source `5848329e3954efc2d05f255d48926325b22fe1a2`, SHA-256 `d195cf2965d8170206b0aa400a6a50fbc53d1dd9e4da16c8739f432aab9dae47`.
+The allocation String source matches atto-common-source `5eea9d7378d4d8d05a06d4413060a72c02e872f4`, SHA-256 `d195cf2965d8170206b0aa400a6a50fbc53d1dd9e4da16c8739f432aab9dae47`.
 
-The JSON text object source matches atto-common-source `fe680e4707acaea61ef9e2a6c487c55782dda3b1`, SHA-256 `9af2e99122c6957aa5b183d54df68c852b1c01e55ad1437043219e2480d2e780`.
+The JSON text object source matches atto-common-source `5eea9d7378d4d8d05a06d4413060a72c02e872f4`, SHA-256 `e7a64d0e2f6acce55df7e35a19a569ee7711e408a0811e5b89517e6d381f5fee`.
 
 After synchronizing the root shared-library lock, reproducibly refresh using an authorized local source checkout:
 
-    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift ab993042752782fc1a1b7e30043570fdfa03fad5 . --alloc-string-source 5848329e3954efc2d05f255d48926325b22fe1a2 --json-text-source fe680e4707acaea61ef9e2a6c487c55782dda3b1
+    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift 6c165e8b3505d635083e1664088847141cc4143b . --alloc-string-source 5eea9d7378d4d8d05a06d4413060a72c02e872f4 --json-text-source 5eea9d7378d4d8d05a06d4413060a72c02e872f4
 
 Use the standalone Cargo manifest for graph and linker tests. This check does not assert that a backend emitted or executed native code.
