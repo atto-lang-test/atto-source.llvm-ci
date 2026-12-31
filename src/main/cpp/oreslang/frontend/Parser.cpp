@@ -8562,17 +8562,16 @@ private:
                 }
                 continue;
             }
-            // Instance void methods may have empty bodies or fall through,
-            // just as in the Java reference frontend. The native entrypoint
-            // also retains its existing implicit-success fallthrough. Non-void
-            // functions continue to require an explicit final return.
-            if (token_.text == "}" && value.returns_void &&
-                    ((!owner.empty()) || (value.name == "main" && value.parameters.empty()))) {
+            // All void functions and methods may fall through; this is
+            // independent of export status, function name, and arity.
+            // A non-void return obligation is never discharged by a local,
+            // expression or nested lambda. Keep source and lowerer aligned.
+            if (token_.text == "}" && value.returns_void) {
                 require("}");
                 return value;
             }
             if (token_.kind == Kind::End || token_.text == "}") {
-                if (return_guards_started) fail("expected 'return'");
+                if (return_guards_started) fail("RETURN_EXPLICIT_REQUIRED: expected 'return'");
                 // Definite return as in the Java reference: a final
                 // `if c then return a; else S...; return b; fi`. The then-arm always
                 // returns, so this is exactly `if c then return a; fi S...; return b;`:
@@ -8604,7 +8603,7 @@ private:
                         return value;
                     }
                 }
-                fail("missing final return");
+                fail("RETURN_EXPLICIT_REQUIRED: missing final return");
             }
             // The initial native finally slice admits only guarded returns
             // and a terminal return in the protected region. No potentially
@@ -9109,52 +9108,65 @@ private:
             require(";");
             value.statements.push_back(std::move(statement));
         }
-        require_return_marker();
-        if (!value.returns_void) {
-            // Capture authority is local to this terminal immediate call.
-            std::unordered_set<std::string> captures;
-            if (owner.empty() && value.name == "main" &&
-                value.parameters.empty() && value.generic_parameters.empty() &&
-                !value.async_source_i64 && !value.foreign_import &&
-                !value.has_declared_effects && value.return_type == ScalarType::I64 &&
-                value.pending_return_type_alias.empty() && value.return_class.empty() &&
-                value.return_sum.empty() && !value.locals.empty() && value.locals.size() <= 8 &&
-                value.statements.empty() && value.early_returns.empty() &&
-                value.actor_spawns.empty() && value.actor_actions.empty() &&
-                value.actor_sends.empty() && value.actor_stops.empty() &&
-                value.actor_field_writes.empty() && value.source_tasks.empty() &&
-                value.future_pipelines.empty() && value.ready_await_actor.empty() &&
-                value.done_await_actor.empty() && value.ready_future_name.empty() &&
-                value.actor_task_await_name.empty() && !value.scalar_while &&
-                !value.caught_throw_value && value.caught_throw_defers.empty() &&
-                !terminal_try_finally && closed_typed_terminal_ahead()) {
-                std::size_t capture_initializer_budget = 256;
-                for (const auto& local : value.locals) {
-                    if (local.assignable || local.owner_mutable || local.field_mutable || local.heap_owned ||
-                        local.native_box_i64 || local.int_array || !local.class_name.empty() ||
-                        local.record_view || local.new_class || local.move_class ||
-                        local.explicit_factory_take || !local.pending_type_alias.empty() ||
-                        !local.sum_type.empty() || !local.task_await_name.empty() ||
-                        !local.future_await_name.empty() ||
-                        local.scalar_type != ScalarType::I64 || !local.initializer ||
-                        !capture_scalar_initializer(*local.initializer, captures, capture_initializer_budget) ||
-                        !captures.insert(local.name).second) {
-                        captures.clear(); break;
+        // An ordinary non-void function/method must explicitly return a
+        // value. Only a void body may fall through to its closing brace.
+        // Braceless expression lambdas have a different AST/result contract;
+        // this statement-bodied function parser must never infer a value.
+        const bool terminal_return = accept_return_marker();
+        if (!terminal_return && !value.returns_void)
+            fail("RETURN_EXPLICIT_REQUIRED: non-void function requires explicit return");
+        if (terminal_return) {
+            if (!value.returns_void) {
+                if (token_.text == ";" || token_.text == "}")
+                    fail("RETURN_VALUE_REQUIRED: non-void return requires a value");
+                // Capture authority is local to this terminal immediate call.
+                std::unordered_set<std::string> captures;
+                if (owner.empty() && value.name == "main" &&
+                    value.parameters.empty() && value.generic_parameters.empty() &&
+                    !value.async_source_i64 && !value.foreign_import &&
+                    !value.has_declared_effects && value.return_type == ScalarType::I64 &&
+                    value.pending_return_type_alias.empty() && value.return_class.empty() &&
+                    value.return_sum.empty() && !value.locals.empty() && value.locals.size() <= 8 &&
+                    value.statements.empty() && value.early_returns.empty() &&
+                    value.actor_spawns.empty() && value.actor_actions.empty() &&
+                    value.actor_sends.empty() && value.actor_stops.empty() &&
+                    value.actor_field_writes.empty() && value.source_tasks.empty() &&
+                    value.future_pipelines.empty() && value.ready_await_actor.empty() &&
+                    value.done_await_actor.empty() && value.ready_future_name.empty() &&
+                    value.actor_task_await_name.empty() && !value.scalar_while &&
+                    !value.caught_throw_value && value.caught_throw_defers.empty() &&
+                    !terminal_try_finally && closed_typed_terminal_ahead()) {
+                    std::size_t capture_initializer_budget = 256;
+                    for (const auto& local : value.locals) {
+                        if (local.assignable || local.owner_mutable || local.field_mutable || local.heap_owned ||
+                            local.native_box_i64 || local.int_array || !local.class_name.empty() ||
+                            local.record_view || local.new_class || local.move_class ||
+                            local.explicit_factory_take || !local.pending_type_alias.empty() ||
+                            !local.sum_type.empty() || !local.task_await_name.empty() ||
+                            !local.future_await_name.empty() ||
+                            local.scalar_type != ScalarType::I64 || !local.initializer ||
+                            !capture_scalar_initializer(*local.initializer, captures, capture_initializer_budget) ||
+                            !captures.insert(local.name).second) {
+                            captures.clear(); break;
+                        }
                     }
                 }
+                if (captures.empty()) value.result = return_expression();
+                else value.result = closed_typed_scalar_call(&captures);
+                if (value.scalar_while &&
+                        (value.result->kind != Expression::Kind::Variable ||
+                         value.result->name != value.scalar_while->counter))
+                    fail("experimental scalar loop must return the counter");
+                if (value.bounded_actor_churn && !valid_bounded_actor_churn(value))
+                    fail("bounded actor churn requires the exact scoped actor and final counter");
+                if (terminal_try_finally && !nonthrowing_protected_read(*value.result))
+                    fail("native protected try return requires nonthrowing scalar/field read");
+            } else if (token_.text != ";" && token_.text != "}") {
+                fail("RETURN_VOID_VALUE: void function cannot return a value");
             }
-            if (captures.empty()) value.result = return_expression();
-            else value.result = closed_typed_scalar_call(&captures);
-            if (value.scalar_while &&
-                    (value.result->kind != Expression::Kind::Variable ||
-                     value.result->name != value.scalar_while->counter))
-                fail("experimental scalar loop must return the counter");
-            if (value.bounded_actor_churn && !valid_bounded_actor_churn(value))
-                fail("bounded actor churn requires the exact scoped actor and final counter");
-            if (terminal_try_finally && !nonthrowing_protected_read(*value.result))
-                fail("native protected try return requires nonthrowing scalar/field read");
+            if (!accept(";") && token_.text != "}")
+                fail("expected ';' or closing return brace");
         }
-        if (!accept(";") && token_.text != "}") fail("expected ';' or closing return brace");
         if (terminal_try_finally) {
             require("}");
             // Java/Graal syntax requires catch. This native subset has no
