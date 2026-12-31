@@ -10,7 +10,9 @@
 > read and written directly as `self.f`, because it handles one message at a
 > time. Every other actor uses `self.handle_state(...)`, and a `state { ... }`
 > field is sealed in any actor. The native compiler accepts `define serial actor`
-> for mailbox actors; `define serial http actor` is still refused.
+> for mailbox actors; `define serial http actor` is still refused. The older
+> `on_message(int): int` handler has no `handle_state`, so an actor whose
+> handler uses a field must be `serial`.
 
 **Normative syntax as of October 12, 2026.** This branch originated under
 an older experimental grammar. The archived prototype below is not a
