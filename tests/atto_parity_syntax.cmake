@@ -175,6 +175,8 @@ run_case(do_unless_loop_break "${fixtures}/do_unless_loop_break.atto" 4)
 run_case(do_ifnot_nested_loops "${fixtures}/do_ifnot_nested_loops.atto" 2)
 run_case(loop_bodies "${fixtures}/loop_bodies.atto" 42)
 run_case(inline_modules "${fixtures}/inline_modules.atto" 42)
+run_case(sum_match "${fixtures}/sum_match.atto" 42)
+run_case(sum_match_once "${fixtures}/sum_match_once.atto" 42)
 # Real compiler + LLVM IR + clang + process exit status, not parser-only fixtures.
 run_case(comma_body_fnc_routine "${fixtures}/comma_body_fncs.atto" 42)
 run_case(comma_body_mtd "${fixtures}/comma_body_methods.atto" 42)
@@ -252,6 +254,41 @@ reject_case(scalar_loop_rejects_owned_resources
 reject_case(scalar_loop_rejects_early_return
   "pub fnc main(): int { loop { do ifnot false then return 4; fi } return 0; }\n"
   "native scalar loop requires pure scalar writes and structured loop control")
+# match on Option/Result: both variants, each once, and only payloads we can hold.
+reject_case(sum_match_missing_variant
+  "fnc f(Option<int> x): int { match x over on Some(v) -> { return v; } end return 0; }\nfnc main(): int { return f(None); }\n"
+  "must cover both variants")
+reject_case(sum_match_duplicate_variant
+  "fnc f(Option<int> x): int { match x over on Some(v) -> { return v; } on Some(w) -> { return w; } on None -> { return 0; } end }\nfnc main(): int { return f(None); }\n"
+  "duplicate native match pattern 'Some'")
+reject_case(sum_match_mixed_families
+  "fnc f(Option<int> x): int { match x over on Some(v) -> { return v; } on Err(e) -> { return e; } end }\nfnc main(): int { return f(None); }\n"
+  "cannot mix Option and Result patterns")
+reject_case(sum_match_wrong_family
+  "fnc f(Option<int> x): int { match x over on Ok(v) -> { return v; } on Err(e) -> { return e; } end }\nfnc main(): int { return f(None); }\n"
+  "unsupported native sum method or arity")
+reject_case(sum_match_wildcard_first
+  "fnc f(Option<int> x): int { match x over on Some(v) -> { return v; } on _ -> { return 0; } on None -> { return 1; } end }\nfnc main(): int { return f(None); }\n"
+  "wildcard arm must be last")
+reject_case(sum_match_guard
+  "fnc f(Option<int> x): int { match x over on Some(v) when v > 1 -> { return v; } on _ -> { return 0; } end }\nfnc main(): int { return f(None); }\n"
+  "guards, aliases and typed arms are unsupported")
+reject_case(sum_match_nested_pattern
+  "fnc f(Option<int> x): int { match x over on Some(Some(v)) -> { return v; } on _ -> { return 0; } end }\nfnc main(): int { return f(None); }\n"
+  "expected non-keyword identifier")
+reject_case(sum_match_payload_escapes
+  "fnc f(Option<int> x): int { match x over on Some(v) -> { } on None -> { } end return v; }\nfnc main(): int { return f(None); }\n"
+  "unknown parameter 'v'")
+reject_case(sum_match_one_arm_falls_through
+  "fnc f(Option<int> x): int { match x over on Some(v) -> { return v; } on None -> { } end }\nfnc main(): int { return f(None); }\n"
+  "RETURN_EXPLICIT_REQUIRED")
+reject_case(sum_match_scalar_subject
+  "fnc f(int x): int { match x over on Some(v) -> { return v; } on None -> { return 0; } end }\nfnc main(): int { return f(1); }\n"
+  "native match needs an Option or Result subject")
+reject_case(sum_match_payload_type
+  "fnc f(Option<bool> x): int { match x over on Some(v) -> { return v; } on None -> { return 0; } end }\nfnc main(): int { return f(None); }\n"
+  "structured return requires int, got bool")
+
 # A module that shares its file keeps its members private and its name unique.
 reject_case(inline_module_private_member
   "define module A as\n  fnc secret(): int { return 1; }\nend\nfnc main(): int { return A.secret(); }\n"
