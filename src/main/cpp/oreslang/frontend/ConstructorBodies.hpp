@@ -60,11 +60,11 @@ private:
             return field.int_array || (nested != classes_.end() && owns_arrays(*nested->second));
         });
     }
-    // See NativeClassLayout::in_place.
-    bool in_place(const ClassDecl& cls) const {
+    // See NativeClassLayouts::requires_owned_result.
+    bool owned_result(const ClassDecl& cls) const {
         return std::any_of(cls.fields.begin(), cls.fields.end(), [&](const ClassField& field) {
             const auto nested = classes_.find(field.class_name);
-            return field.int_array || (nested != classes_.end() ? in_place(*nested->second) : !field.final_field);
+            return field.int_array || (nested != classes_.end() ? owned_result(*nested->second) : !field.final_field);
         });
     }
     // `return new C(...)` can move array arguments out, but not arrays that the
@@ -233,12 +233,25 @@ private:
             if (found != classes_.end() && (has_body(*found->second) || creates_arrays(*found->second)))
                 call_factory(*expr, *found->second);
         }
+        if (expr->kind == Expression::Kind::Call || expr->kind == Expression::Kind::ArrayCall)
+            for (auto& argument : expr->arguments)
+                lent(argument && argument->kind == Expression::Kind::Borrow ? argument->left.get() : argument.get());
         for (auto* child : {expr->left.get(), expr->right.get(), expr->condition.get(),
                 expr->condition_lhs.get(), expr->condition_rhs.get(), expr->when_true.get(), expr->when_false.get()})
             expression(child);
         for (auto* group : {&expr->arguments, &expr->recur_initializers, &expr->recur_predicates,
                 &expr->recur_results, &expr->recur_updates})
             for (auto& item : *group) expression(item.get());
+    }
+    // A call borrows `new C(1)` from storage that a factory fills.
+    void lent(Expression* made) {
+        if (!made || made->kind != Expression::Kind::RecordConstruct) return;
+        const auto found = classes_.find(made->name);
+        if (found == classes_.end() || !owned_result(*found->second)) return;
+        const auto& fields = found->second->fields;
+        const bool scalars = std::none_of(fields.begin(), fields.end(), [](const ClassField& field) {
+            return field.constructor_argument && (field.int_array || !field.class_name.empty()); });
+        if (scalars) call_factory(*made, *found->second);
     }
     void call_factory(Expression& expr, const ClassDecl& cls) {
         require_arity(cls, expr.arguments.size());
@@ -250,11 +263,10 @@ private:
     void scoped(LocalBinding& binding) {
         const auto found = classes_.find(binding.class_name);
         if (found == classes_.end() || !binding.record_view || !binding.initializer ||
-                !in_place(*found->second)) return;
+                !owned_result(*found->second)) return;
         if (binding.initializer->kind == Expression::Kind::RecordConstruct &&
                 binding.initializer->name == binding.class_name)
             call_factory(*binding.initializer, *found->second);
-        binding.explicit_factory_take = true;
     }
     void local(LocalBinding& binding) {
         expression(binding.initializer.get());

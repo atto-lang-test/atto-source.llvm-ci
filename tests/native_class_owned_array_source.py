@@ -396,7 +396,7 @@ pub fnc main(): int {
     "nested-actor-send-colliding-local": ("""define class ValueCell as
   pub let int items = 0;
 end
-define actor Worker as {
+define serial actor Worker as {
   let total: int = 0;
   pub on_message(int n): int { return total + n; }
 }
@@ -586,7 +586,7 @@ def check(compiler, clang, source_root, sanitizers):
         # ActorRef.send(...) call. This is a compiler/IR control: the isolated
         # test runner does not link the actor scheduler runtime.
         actor_source = work / "direct-actor-send.ores"
-        actor_source.write_text("""define actor Worker as {
+        actor_source.write_text("""define serial actor Worker as {
   let total: int = 0;
   pub on_message(int n): int { return total + n; }
 }

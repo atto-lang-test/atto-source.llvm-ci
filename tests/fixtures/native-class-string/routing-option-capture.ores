@@ -27,14 +27,14 @@
     }
 
     pub at(int offset) -> Option<String> {
-      if offset < 0 || offset >= self.count_value; then
+      if offset < 0 || offset >= self.count_value do
         return None;
       fi
       return Some(self.path_value.segment_at(self.start_index + offset));
     }
 
     pub one() -> Option<String> {
-      if self.count_value != 1; then
+      if self.count_value != 1 do
         return None;
       fi
       return Some(self.path_value.segment_at(self.start_index));

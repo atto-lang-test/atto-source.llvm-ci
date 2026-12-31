@@ -1,13 +1,13 @@
 #pragma once
-// Array<int> in function signatures.
+// Functions that return Array<int>.
 //
-// A function parameter or result of type Array<int> uses the compiler-owned
-// class named `Array<int>` (no source name can contain '<'):
+// A result of type Array<int> uses the compiler-owned class named
+// `Array<int>` (no source name can contain '<'):
 //
 //   class Array<int> { pub let mut Array<int> items = new Array<int>(); }
 //
-// Passing an array is then an ordinary class loan, and returning one is an
-// ordinary owned class result, with the same ownership checks and cleanup.
+// Returning an array is then an ordinary owned class result, with the same
+// ownership checks and cleanup. Array parameters are native array loans.
 //
 // `text.codepoints()` is a call of a generated function too:
 // `$codepoints(String): Array<int>`.
@@ -15,10 +15,10 @@
 // An array literal `[a, b]` is a call of a generated function that makes the
 // array: `$array_of_2(int, int): Array<int>`.
 //
-// The parser gives such parameters and results that class name. This pass adds
-// the class, stores each local array that is passed to a call or returned in
-// it, and turns `xs.add(v)` into `xs.items.add(v)` for those names. A program
-// without Array<int> in a signature is left as it was.
+// The parser gives such results that class name. This pass adds the class,
+// stores each local array that is returned in it, and turns `xs.add(v)` into
+// `xs.items.add(v)` and `total(xs)` into `total(borrow! xs.items)` for those
+// names. A program that returns no Array<int> is left as it was.
 #include <algorithm>
 #include <memory>
 #include <set>
@@ -55,16 +55,9 @@ public:
     }
 
     void run() {
-        const bool used = std::any_of(program_.functions.begin(), program_.functions.end(), [](const Function& fn) {
-            return fn.return_class == kClass || std::any_of(fn.parameters.begin(), fn.parameters.end(),
-                [](const Parameter& parameter) { return parameter.class_name == kClass; });
-        });
+        const bool used = std::any_of(program_.functions.begin(), program_.functions.end(),
+            [](const Function& fn) { return fn.return_class == kClass; });
         if (!used) return;
-        for (const auto& fn : program_.functions) {
-            for (std::size_t i = 0; i < fn.parameters.size(); ++i)
-                if (fn.parameters[i].class_name == kClass)
-                    takers_[fn.name + "/" + std::to_string(fn.parameters.size())].insert(i);
-        }
         for (auto& fn : program_.functions) function(fn);
         ClassField items;
         items.name = kItems;
@@ -81,7 +74,6 @@ private:
     Program& program_;
     std::set<std::size_t> literals_; // lengths of the array literals in use
     bool codepoints_ = false; // `text.codepoints()` is used
-    std::unordered_map<std::string, std::unordered_set<std::size_t>> takers_; // name/arity -> Array<int> slots
     std::unordered_set<std::string> candidates_; // local arrays of this function
     std::unordered_set<std::string> held_; // names stored in the class
 
@@ -186,12 +178,6 @@ private:
             binding.array_element_type == ScalarType::I64;
     }
 
-    // Names of local arrays that leave the function through a call.
-    void passed(Expression& expr) {
-        if (expr.kind == K::Call || expr.kind == K::ArrayCall)
-            for (const auto& argument : expr.arguments) hold(argument.get());
-        children(expr, [&](std::unique_ptr<Expression>& child) { passed(*child); });
-    }
     void hold(const Expression* value) {
         const auto* name = value ? loaned_name(*value) : nullptr;
         if (name && candidates_.count(*name)) held_.insert(*name);
@@ -205,12 +191,10 @@ private:
     void function(Function& fn) {
         candidates_.clear();
         held_.clear();
-        for (const auto& parameter : fn.parameters)
-            if (parameter.class_name == kClass) held_.insert(parameter.name);
         everything(fn, [&](LocalBinding& binding) {
             if (plain_int_array(binding)) candidates_.insert(binding.name);
             if (binding.class_name == kClass) held_.insert(binding.name);
-        }, [&](std::unique_ptr<Expression>& expr) { passed(*expr); });
+        }, [](std::unique_ptr<Expression>&) {});
         if (fn.return_class == kClass) {
             // Returning an owner already moves it: `return take! xs` is `return xs`.
             untake(fn.result);
@@ -257,13 +241,6 @@ private:
     bool held(const Expression* expr) const {
         return expr && expr->kind == K::Variable && held_.count(expr->name);
     }
-    // `f(self.bytes)` for a positional Array<int> parameter of f.
-    bool array_field(const Expression& call, std::size_t index) const {
-        if (call.kind != K::Call || call.arguments[index]->kind != K::Field ||
-                (index < call.argument_names.size() && !call.argument_names[index].empty())) return false;
-        const auto found = takers_.find(call.name + "/" + std::to_string(call.arguments.size()));
-        return found != takers_.end() && found->second.count(index);
-    }
     static void select_items(std::unique_ptr<Expression>& place) {
         auto field = std::make_unique<Expression>();
         field->kind = K::Field;
@@ -274,14 +251,12 @@ private:
     }
     void use(std::unique_ptr<Expression>& expr) {
         // `self.bytes = take! xs` moves the array itself, not the class around it.
-        const bool selected = (expr->kind == K::ArrayCall || expr->kind == K::Field || expr->kind == K::Take) &&
-            held(expr->left.get());
+        const bool selected = (expr->kind == K::ArrayCall || expr->kind == K::Field || expr->kind == K::Take ||
+            expr->kind == K::Borrow || expr->kind == K::BorrowMut) && held(expr->left.get());
         if (selected) select_items(expr->left);
-        const bool call = expr->kind == K::Call || expr->kind == K::ArrayCall;
-        if (call)
-            for (std::size_t i = 0; i < expr->arguments.size(); ++i) {
-                auto& argument = expr->arguments[i];
-                if (!held(argument.get()) && !array_field(*expr, i)) continue;
+        if (expr->kind == K::Call || expr->kind == K::ArrayCall)
+            for (auto& argument : expr->arguments) {
+                if (!held(argument.get())) continue;
                 // `f(xs)` is `f(borrow! xs)`.
                 auto loan = std::make_unique<Expression>();
                 loan->kind = K::Borrow;
@@ -291,8 +266,7 @@ private:
             }
         children(*expr, [&](std::unique_ptr<Expression>& child) {
             if (selected && &child == &expr->left) return;
-            const bool moved_argument = call && child->kind == K::Take && &child != &expr->left;
-            if (!moved_argument) use(child);
+            use(child);
         });
     }
 };

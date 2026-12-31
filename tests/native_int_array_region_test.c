@@ -60,6 +60,48 @@ static void positives(void) {
     oreslang_int_array_region_close(maximum);
 }
 
+/* The additive hosted region limit keeps the original 64-place contract.
+ * A forest larger than a legacy destination must transfer atomically into
+ * a larger region while preserving every child identity and value. */
+static void extended_region_forests(void) {
+    OresNativeIntArrayRegion* source = NULL;
+    require(oreslang_int_array_try_region_open_with_limit(128, &source) == ORES_NATIVE_ARRAY_OK);
+    OresNativeIntArrayRegion* unchanged = source;
+    require(oreslang_int_array_try_region_open_with_limit(1025, &unchanged) == ORES_NATIVE_ARRAY_LIMIT);
+    require(unchanged == source);
+    OresNativeIntArrayHandle parent = oreslang_int_array_new(source);
+    for (uint64_t i = 0; i < 100; ++i) {
+        OresNativeIntArrayHandle child = oreslang_int_array_new(source);
+        oreslang_int_array_add(source, child, (int64_t)i);
+        OresNativeIntArrayHandle* child_places[] = {&child};
+        require(oreslang_int_array_try_add_owned(source, parent, (int64_t)child,
+            1, child_places) == ORES_NATIVE_ARRAY_OK && child == 0);
+    }
+    OresNativeIntArrayRegion* legacy = oreslang_int_array_region_open();
+    OresNativeIntArrayHandle moved = 0;
+    OresNativeIntArrayHandle* dest[] = {&moved};
+    OresNativeIntArrayHandle* from[] = {&parent};
+    require(oreslang_int_array_try_transfer_many(source, legacy, 1, dest, from) == ORES_NATIVE_ARRAY_LIMIT);
+    require(parent && !moved && oreslang_int_array_length(source, parent) == 100);
+    oreslang_int_array_region_close(legacy);
+    OresNativeIntArrayRegion* destination = NULL;
+    require(oreslang_int_array_try_region_open_with_limit(128, &destination) == ORES_NATIVE_ARRAY_OK);
+    require(oreslang_int_array_try_transfer_many(source, destination, 1, dest, from) == ORES_NATIVE_ARRAY_OK);
+    require(!parent && moved);
+    for (uint64_t i = 0; i < 100; ++i) {
+        OresNativeIntArrayHandle child = (OresNativeIntArrayHandle)oreslang_int_array_get(destination, moved, i);
+        require(oreslang_int_array_get(destination, child, 0) == (int64_t)i);
+    }
+    oreslang_int_array_region_close(source);
+    oreslang_int_array_drop(destination, moved);
+    OresNativeIntArrayHandle handles[128];
+    for (uint64_t i = 0; i < 128; ++i) handles[i] = oreslang_int_array_new(destination);
+    OresNativeIntArrayHandle sentinel = 42;
+    require(oreslang_int_array_try_new(destination, &sentinel) == ORES_NATIVE_ARRAY_LIMIT && sentinel == 42);
+    for (uint64_t i = 0; i < 128; ++i) oreslang_int_array_drop(destination, handles[i]);
+    oreslang_int_array_region_close(destination);
+}
+
 /* Host ABI only: signed 64-bit boundaries and owned-copy independence. */
 static void checked_copy_boundaries(void) {
     OresNativeIntArrayRegion* region = oreslang_int_array_region_open();
@@ -173,6 +215,7 @@ static void must_abort(int type) {
 
 int main(void) {
     positives();
+    extended_region_forests();
     checked_copy_boundaries();
 #if defined(__unix__) || defined(__APPLE__)
     for (int i = 0; i <= 14; ++i) must_abort(i);

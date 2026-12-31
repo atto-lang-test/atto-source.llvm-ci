@@ -16,8 +16,8 @@
 // Parameters: `fnc total(C c)` takes a shared loan, so `total(c)` is
 // `total(borrow! c)`.
 //
-// Temporaries: an object that is only used inside one expression has no owner
-// to borrow from. `make(3).get(i)` becomes a call of a generated function:
+// Temporaries: a call of a function may lend a new object directly. A method
+// call may not, and neither may an array: `make(3).get(i)` becomes a call of a generated function:
 //
 //   fnc $with0(int $from0, int $from1): int {
 //     let mut C $made0 = make($from0); return $made0.get($from1); }
@@ -46,12 +46,12 @@ public:
             if (!fn.foreign_import)
                 for (auto& parameter : fn.parameters)
                     if (!parameter.class_name.empty() && parameter.mode == Parameter::Mode::Value &&
-                            parameter.passing == Parameter::Passing::Automatic)
+                            parameter.passing == Parameter::Passing::Automatic && !parameter.takes_owner)
                         parameter.mode = Parameter::Mode::Borrow;
             functions_.emplace(key(fn.name, fn.parameters.size()), signature(fn));
         }
         Parameter array, index; // xs.get(i)
-        array.class_name = array_signatures::kClass;
+        array.int_array = true;
         array.mode = Parameter::Mode::Borrow;
         Signature get;
         get.parameters = {array, index};
@@ -136,7 +136,8 @@ private:
         binding.class_name = std::move(type);
         binding.inferred_scalar = false;
         // `let` alone lets a scalar be assigned, but not an object be changed.
-        if (binding.assignable) binding.owner_mutable = binding.declared_mut;
+        binding.owner_mutable = binding.assignable ? binding.declared_mut
+            : binding.owner_mutable || binding.inferred_val_referent;
         binding.assignable = false;
         return true;
     }
@@ -204,15 +205,23 @@ private:
         }
         return index + self < target.parameters.size() ? &target.parameters[index + self] : nullptr;
     }
-    // `total(c)` is `total(borrow! c)`. ArraySignatures.hpp does this for arrays.
+    // `total(c)` is `total(borrow! c)`, and an array literal is lent as it stands.
     void lend(Expression& call) const {
         const auto* target = called(call);
         if (!target) return;
         for (std::size_t i = 0; i < call.arguments.size(); ++i) {
             auto& argument = call.arguments[i];
             const auto* parameter = parameter_of(*target, call, i);
+            if (parameter && parameter->int_array && argument->kind == K::Call &&
+                    argument->name.rfind(array_signatures::kLiteral, 0) == 0) {
+                argument->kind = K::ArrayConstruct;
+                argument->name = "int";
+                argument->array_literal = true;
+                argument->argument_names.clear();
+                continue;
+            }
             if (!parameter || parameter->mode != Parameter::Mode::Borrow || parameter->class_name.empty() ||
-                    parameter->class_name == array_signatures::kClass || argument->kind != K::Variable ||
+                    argument->kind != K::Variable ||
                     class_of(*argument) != parameter->class_name) continue;
             auto loan = node(K::Borrow, argument->offset);
             loan->left = std::move(argument);
@@ -312,7 +321,7 @@ private:
         return true;
     }
     static bool lent(const Expression& argument, const Parameter& parameter) {
-        return parameter.mode == Parameter::Mode::Borrow && !parameter.class_name.empty() &&
+        return parameter.mode == Parameter::Mode::Borrow && (parameter.int_array || !parameter.class_name.empty()) &&
             argument.kind != K::BorrowMut;
     }
     static Expr copy(const Expression& expr) {
@@ -345,7 +354,7 @@ private:
                 const auto* parameter = parameter_of(*target, *expr, i);
                 const auto& argument = *expr->arguments[i];
                 found = parameter && lent(argument, *parameter) &&
-                    temporary(argument.kind == K::Borrow ? argument.left.get() : &argument);
+                    (parameter->int_array || expr->kind == K::ArrayCall) && temporary(argument.kind == K::Borrow ? argument.left.get() : &argument);
             }
         if (!found) return;
         Wrapper out;

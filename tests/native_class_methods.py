@@ -4,6 +4,7 @@ import argparse
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 COUNTER = '''pub define class Counter as
@@ -26,6 +27,17 @@ def main():
     p.add_argument('--java-command',nargs='+')
     a=p.parse_args()
     positives=[
+        ('canonical-field-set-arrow', {'main.atto': 'define class Flag as pub let int count=2; end pub fnc main():int{val Flag f=new Flag();set f.count <- f.count+40;return f.count;}'}),
+        ('canonical-mut-parameter-reloan', {'main.atto': """
+          define class Budget as pub let int remaining=40;end
+          fnc change(mut Budget b):void{set b.remaining <- b.remaining+1;return;}
+          fnc forward(mut Budget b):void{change(b);change(b);return;}
+          pub fnc main():int{val Budget b=new Budget();forward(mut b);return b.remaining;}
+        """}),
+        ('canonical-val-mut-field', {'main.atto': """
+          define class Holder as pub val mut int fixed=42; end
+          pub fnc main():int{val Holder h=new Holder();return h.fixed;}
+        """}),
         ('private-field-read', {'main.ores':COUNTER+'pub fnc main():int{let Counter c=new Counter();return c.read()+2;}'}),
         ('mutable-receiver', {'main.ores':COUNTER+'pub fnc main():int{let mut Counter c=new Counter();c.add(2);return c.read();}'}),
         ('private-self-call', {'main.ores':'''define class ValueCell as let int value=42;
@@ -108,6 +120,28 @@ def main():
           pub y(mut self, int n):int{return self.value+n;}end
           pub fnc main():int{let mut ValueCell b=new ValueCell();return b.x(1)+b.y(1);}'''}),
     ])
+    positives.extend([
+        ('static-overload', {'main.ores': '''define class Counter as
+          pub static fnc answer():int{return 2;}
+          pub static fnc answer(int n):int{return 40+n;}end
+          pub fnc main():int{return Counter.answer(Counter.answer());}'''}),
+        ('static-private-in-class', {'main.ores': '''define class Counter as
+          static fnc base():int{return 40;}
+          pub static fnc answer():int{return Counter.base()+2;}end
+          pub fnc main():int{return Counter.answer();}'''}),
+        ('static-and-instance-same-arity', {'main.ores': '''define class Counter as let int value=40;
+          pub static fnc answer():int{return 2;} pub answer():int{return self.value;}end
+          pub fnc main():int{let Counter c=new Counter();return Counter.answer()+c.answer();}'''}),
+        ('static-imported-class', {'main.ores': '''import module Lib from "./lib.atto";
+          pub fnc main():int{return Lib.Counter.answer();}''',
+          'lib.atto': '''define module Lib as pub define class Counter as
+          pub static fnc answer():int{return 42;}end end'''}),
+        ('static-imported-module-helper', {'main.ores': '''import module Lib from "./lib.atto";
+          pub fnc main():int{return Lib.answer();}''',
+          'lib.atto': '''define module Lib as define class Counter as
+          pub static fnc answer():int{return 42;}end
+          pub fnc answer():int{return Counter.answer();}end'''}),
+    ])
     positives.append(('single-body-typed', {'main.atto':'''pub define class ValueCell as
   final int value;
   pub initialize(int start):void {self.value=start;}
@@ -140,6 +174,16 @@ pub fnc main():int{let ValueCell v=new ValueCell(42);return v.read();}
             'main.atto': (implicit_self / (case + '.atto')).read_text()
         }))
     negatives=[
+        ('canonical-mut-owner-missing-request',
+         'define class Budget as pub let int remaining=40;end fnc change(mut Budget b):void{set b.remaining <- 42;return;} pub fnc main():int{val Budget b=new Budget();change(b);return b.remaining;}',
+         {}, 'borrowed argument requires explicit'),
+        ('canonical-mut-readonly-upgrade',
+         'define class Budget as pub let int remaining=40;end fnc change(mut Budget b):void{set b.remaining <- 42;return;} fnc forward(borrow! Budget b):void{change(mut b);return;} pub fnc main():int{return 0;}',
+         {}, 'cannot mutably reborrow shared parameter'),
+        ('canonical-mut-double-loan',
+         'define class Budget as pub let int remaining=40;end fnc change(mut Budget a, mut Budget b):void{set a.remaining <- b.remaining;return;} pub fnc main():int{val Budget b=new Budget();change(mut b, mut b);return b.remaining;}',
+         {}, 'active native borrow'),
+        ('canonical-private-field-set-arrow', 'define class Flag as let int count=2;end pub fnc main():int{val Flag f=new Flag();set f.count <- 42;return 0;}',{},'private class field'),
         ('public-constructor-private-class', 'define class ValueCell as let int value=42;pub constructor(){return;}end pub fnc main():int{return 0;}',{},'public constructor requires a public class'),
         ('field-method-collision', 'define class ValueCell as let int read=42;pub read():int{return 42;}end pub fnc main():int{return 0;}',{},'field/method name collision'),
         ('split-arrow-not-an-operator', 'define class ValueCell as let int value=42;pub read() - > int{return self.value;}end pub fnc main():int{return 0;}',{},"expected '->'"),
@@ -213,8 +257,18 @@ pub fnc main():int{let ValueCell v=new ValueCell(42);return v.read();}
            'b.ores':'define module B as pub define class ValueCell as let int value=42;pub read():int{return self.value;}end end'},'borrowed argument type mismatch'),
         ('plain-class-method-argument-is-read-only', '''define class ValueCell as let int value=42;
           pub read(ValueCell other):int{other.value=1;return 1;}end pub fnc main():int{return 0;}''',{},'cannot mutate through shared class borrow'),
-        ('static-not-reinterpreted', '''define class ValueCell as let int value=42;
-          pub static fnc read():int{return 1;}end pub fnc main():int{return 0;}''',{},'expected'),
+        ('static-no-instance-receiver', '''define class ValueCell as let int value=42;
+          pub static fnc read():int{return 1;}end
+          pub fnc main():int{let ValueCell cell=new ValueCell();return cell.read();}''',{},'unknown method'),
+        ('instance-no-type-receiver', '''define class ValueCell as let int value=42;
+          pub read():int{return self.value;}end pub fnc main():int{return ValueCell.read();}''',{},'unknown static member'),
+        ('private-static-member', '''define class ValueCell as static fnc read():int{return 42;}end
+          pub fnc main():int{return ValueCell.read();}''',{},'private static member'),
+        ('static-no-self', '''define class ValueCell as let int value=42;
+          pub static fnc read():int{return self.value;}end pub fnc main():int{return 0;}''',{},'expected int expression'),
+        ('duplicate-static-member', '''define class ValueCell as
+          pub static fnc read():int{return 42;} static fnc read():int{return 0;}end
+          pub fnc main():int{return 0;}''',{},'duplicate native static member'),
         # Source-only ancestry is NOT native class lowering: these must reject
         # before producing LLVM IR, regardless of whether main uses the class.
         ('class-inheritance-vtable-unimplemented', '''define class Base as
@@ -260,7 +314,7 @@ pub fnc main():int{let ValueCell v=new ValueCell(42);return v.read();}
         ('implicit-index-binder-shadows-in-loop',
          (implicit_self / 'index-binder-shadows-in-loop.atto').read_text(), {},
          'unqualified method call is shadowed'),
-        ('implicit-sealed-actor-not-ready',
+        ('implicit-sealed-actor-missing-canonical-receive',
          (implicit_self / 'sealed-actor-not-ready.atto').read_text(), {},
          'an actor needs one receive(ActorMail<int>) handler'),
     ])
@@ -293,7 +347,10 @@ pub fnc main():int{let ValueCell v=new ValueCell(42);return v.read();}
                 # followed by an apparent successful exit as an execution pass.
                 guest_env=os.environ.copy()
                 if a.sanitize:
-                    guest_env['ASAN_OPTIONS']='detect_leaks=1:halt_on_error=1:abort_on_error=1'
+                    # LeakSanitizer is unsupported by Apple ASan; keep fatal
+                    # ASan/UBSan enabled, and retain leak detection elsewhere.
+                    leaks = 0 if sys.platform == 'darwin' else 1
+                    guest_env['ASAN_OPTIONS']=f'detect_leaks={leaks}:halt_on_error=1:abort_on_error=1'
                     guest_env['UBSAN_OPTIONS']='halt_on_error=1:abort_on_error=1'
                 ran=run([str(executable)],env=guest_env)
                 if ran.returncode!=42 or ('AddressSanitizer' in ran.stderr or 'runtime error:' in ran.stderr):

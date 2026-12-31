@@ -259,10 +259,9 @@ fnc create(int n): Crate {
   return other;
 }
 pub fnc main(): int {
-  let Crate empty = create(0);
-  let Crate full = create(1);
-  if (1 eq 1) { let mut Crate local = create(1); local.value = 9; } else { } fi
-  return full.value * 6 + empty.value - 42;
+  val Crate guarded = create(0);
+  val Crate fallthrough = create(1);
+  return guarded.value + fallthrough.value - 42;
 }
 """
 

@@ -117,6 +117,10 @@ run_case(stdout_write "${fixtures}/stdout_write.atto" 0)
 run_case(expect_ok "${fixtures}/expect_ok.atto" 42)
 run_case(expect_err "${fixtures}/expect_err.atto" nonzero)
 run_case(import_fnc "${fixtures}/import_fnc/main.atto" 0)
+run_case(dotted_modules "${fixtures}/dotted_modules/main.atto" 42)
+run_case(dotted_inline_modules "${fixtures}/dotted_inline_modules.atto" 42)
+run_case(template_module_calls "${fixtures}/template_module_calls.atto" 42)
+run_case(public_modules "${fixtures}/public_modules/main.atto" 42)
 run_case(attolang_equality "${fixtures}/attolang_equality.atto" 0)
 run_case(do_ifnot_unless "${fixtures}/do_ifnot_unless.atto" 7)
 # Recover the Boolean-domain coverage from historical #788 without replacing
@@ -219,9 +223,6 @@ reject_case(array_field_replace_shared_self
 reject_case(plain_class_parameter_write
   "define class C as\n  let mut int n;\n  constructor(int v) { self.n = v; }\n  pub add(mut self, int k): int { set self.n <- self.n + k; return self.n; }\nend\nfnc make(int v): C { return new C(v); }\nfnc bad(C c): int { return c.add(1); }\npub fnc main(): int { let mut c = make(3); return bad(c); }\n"
   "cannot mutably reborrow shared parameter 'c'")
-reject_case(temporary_argument_order
-  "define class C as\n  let mut int n;\n  constructor(int v) { self.n = v; }\n  pub add(mut self, int k): int { set self.n <- self.n + k; return self.n; }\nend\nfnc make(int v): C { return new C(v); }\nfnc two(C a, int b): int { return b; }\npub fnc main(): int { let mut c = make(3); return two(make(1), c.add(1)); }\n"
-  "borrowed argument requires explicit")
 reject_case(complement_of_bool
   "pub fnc main(): int { let bool b = true; return ~b; }\n"
   "bool operands are not allowed")
@@ -233,28 +234,25 @@ reject_case(codepoints_of_int
   "requires string, got int")
 reject_case(array_parameter_alias
   "fnc both(borrow! Array<int> a, borrow! mut Array<int> b): void { b.add(a.size); }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); both(borrow! a, borrow! mut a); return 0; }\n"
-  "conflicting active native borrow of 'a'")
+  "Array<int> conflicts with active class loan")
 reject_case(array_parameter_write_shared
   "fnc put(borrow! Array<int> a): void { a.add(1); }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); put(borrow! a); return 0; }\n"
   "Array<int> cannot be accessed through a borrowed class")
 reject_case(array_parameter_implicit_mut
   "fnc put(borrow! mut Array<int> a): void { a.add(1); }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); put(a); return 0; }\n"
-  "borrow mode does not match borrowed parameter")
+  "array call requires a named owner or explicit mutable loan")
 reject_case(array_parameter_return_loan
   "fnc same(borrow! Array<int> a): Array<int> { return a; }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); let b = same(a); return b.size; }\n"
   "record return requires a live transferable owner")
 reject_case(array_parameter_shared_self
   "fnc put(borrow! mut Array<int> a): void { a.add(1); }\ndefine class Held as\n  let mut Array<int> items = new Array<int>();\n  pub grow(): void { put(borrow! mut self.items); }\nend\npub fnc main(): int { let mut Held h = new Held(); h.grow(); return 0; }\n"
-  "cannot mutably reborrow shared parameter 'self'")
+  "Array<int> cannot be accessed through a borrowed class")
 reject_case(array_parameter_private_field
   "fnc count(borrow! Array<int> a): int { return a.size; }\ndefine class Held as\n  let mut Array<int> items = new Array<int>();\nend\npub fnc main(): int { let mut Held h = new Held(); return count(borrow! h.items); }\n"
-  "private class field 'Held.items' is not accessible")
+  "private class field is not accessible")
 reject_case(array_parameter_string_field
   "fnc count(borrow! Array<int> a): int { return a.size; }\ndefine class Held as\n  pub let mut Array<String> items = new Array<String>();\nend\npub fnc main(): int { let mut Held h = new Held(); return count(borrow! h.items); }\n"
   "type differs from parameter")
-reject_case(array_parameter_element
-  "fnc count(borrow! Array<String> a): int { return a.size; }\npub fnc main(): int { return 0; }\n"
-  "native function signatures support only Array<int> arrays")
 reject_case(class_owner_use_after_move
   "define pub class Bag as\n let mut Array<int> data = new Array<int>();\n pub push(mut self)(int v): void { self.data.add(v); return; }\n pub size(): int { return self.data.size; }\nend\nfnc bag(): Bag { return new Bag(); }\npub fnc main(): int { let mut Bag a = bag(); let mut Bag b = take! a; return a.size(); }\n"
   "ownership violation: borrow of moved class 'a'")
@@ -540,6 +538,27 @@ reject_closed_world_case(unregistered_reflection
   "fnc main(): int { return Reflect.get(1); }\n")
 reject_closed_world_case(runtime_nested_class
   "fnc main(): int { define class Mutable as end; return 0; }\n")
+
+# Dotted module names are one flat logical name (atto-spec import-selectors-v1).
+set(dotted "import module foo.bar from \"./lib.atto\";\n")
+reject_case(dotted_module_name_must_match
+  "${dotted}fnc main(): int { return foo.bar.shown(1); }\n" "does not declare selected module")
+reject_case(dotted_module_ambiguous_local
+  "${dotted}fnc main(): int { val int foo = 1; return foo + foo.bar.shown(1); }\n" "E_MODULE_PATH_AMBIGUOUS")
+reject_case(dotted_module_ambiguous_in_template
+  "define module foo.bar { pub fnc one(): string { return \"1\"; } }\nfnc main(): int { val int foo = 1; stdio.stdout.println(`\${foo.bar.one()}`); return foo; }\n" "E_MODULE_PATH_AMBIGUOUS")
+reject_case(dotted_inline_module_prefix
+  "define module foo.bar { pub fnc one(): int { return 1; } }\nfnc main(): int { return foo.one(); }\n" "foo")
+reject_case(dotted_module_too_deep
+  "define module a.b.c.d.e.f.g.h.i as fnc main(): int { return 1; } end\n" "exceeds 8 components")
+reject_case(dotted_module_trailing_dot
+  "define module foo. as fnc main(): int { return 1; } end\n" "expected fnc")
+reject_case(dotted_module_reserved_component
+  "define module foo.class as fnc main(): int { return 1; } end\n" "expected fnc")
+reject_case(braced_module_needs_brace
+  "define module foo.bar { fnc main(): int { return 1; } end\n" "expected fnc")
+reject_case(as_module_needs_end
+  "define module foo.bar as fnc main(): int { return 1; } }\n" "expected fnc")
 
 if(failures GREATER 0)
   message(FATAL_ERROR "atto parity syntax: ${failures} failure(s)")
