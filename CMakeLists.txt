@@ -2311,6 +2311,7 @@ if(BUILD_TESTING)
     add_executable(oreslang-native-string-region-test
         tests/native_string_region_test.c src/main/cpp/oreslang/runtime/NativeStringRegion.c)
     target_include_directories(oreslang-native-string-region-test PRIVATE src/main/cpp)
+    target_compile_definitions(oreslang-native-string-region-test PRIVATE ORESLANG_STRING_TEST_GENERATION=1)
     set_target_properties(oreslang-native-string-region-test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED YES)
     target_compile_options(oreslang-native-string-region-test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic -Werror)
     target_link_libraries(oreslang-native-string-region-test PRIVATE Threads::Threads)

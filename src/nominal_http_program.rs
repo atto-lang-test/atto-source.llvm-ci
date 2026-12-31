@@ -136,7 +136,7 @@ pub(super) fn begin_array_scratch(builder: &mut FunctionBuilder<'_>, context: Va
     let admitted =
         builder
             .ins()
-            .icmp_imm_s(IntCC::UnsignedLessThan, generation, i64::from(i32::MAX));
+            .icmp_imm_s(IntCC::UnsignedLessThan, generation, ARRAY_GENERATION_LIMIT);
     guard(builder, admitted, fail);
     let next = builder.ins().iadd_imm_s(generation, 1);
     builder
