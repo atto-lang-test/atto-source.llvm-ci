@@ -13378,3 +13378,22 @@ if(BUILD_TESTING AND TARGET oreslang-llvmc)
       -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/atto_option_suffix_native_gate.cmake")
   set_tests_properties(atto_option_suffix_guest_v1 PROPERTIES TIMEOUT 180)
 endif()
+
+if(BUILD_TESTING AND TARGET oreslang-llvmc)
+    # Verify native checker accounting invariants directly; no JIT or
+    # runtime ABI is needed to detect silent size_t underflow.
+    add_executable(oreslang-native-loan-invariant-test
+        tests/native_loan_release_invariant_test.cpp
+        src/main/cpp/oreslang/frontend/Parser.cpp
+        src/main/cpp/oreslang/frontend/MethodResolver.cpp
+        src/main/cpp/oreslang/types/NativeScalarTypes.cpp)
+    target_include_directories(oreslang-native-loan-invariant-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp"
+        "${LLVM_INCLUDE_DIRS}")
+    target_link_libraries(oreslang-native-loan-invariant-test PRIVATE ${ORE_LLVM_LIBS})
+    target_compile_options(oreslang-native-loan-invariant-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic>)
+    add_test(NAME native_borrow_loan_release_invariant
+        COMMAND oreslang-native-loan-invariant-test)
+    set_tests_properties(native_borrow_loan_release_invariant PROPERTIES TIMEOUT 20)
+endif()

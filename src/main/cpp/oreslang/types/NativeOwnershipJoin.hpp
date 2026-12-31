@@ -2,6 +2,7 @@
 
 #include "oreslang/frontend/Parser.hpp"
 
+#include <cstddef>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -30,6 +31,12 @@ struct LocalOwnership {
     // in a uniquely owned flat class. All other loans remain root-wide.
     std::unordered_map<std::string, std::size_t> direct_shared_loans;
     std::unordered_set<std::string> direct_exclusive_loans;
+    // A count alone cannot detect replay of one loan while another stays live.
+    // Ticket identity is compiler-local and never reaches generated code; zero
+    // is never issued. Disjoint fields may hold several exclusive loans.
+    std::size_t next_loan_ticket = 1;
+    std::unordered_set<std::size_t> live_shared_tickets;
+    std::unordered_set<std::size_t> live_exclusive_tickets;
     std::string class_name;
     std::unordered_set<std::string> mutable_paths;
     std::unordered_map<std::string, std::string> subobjects;
@@ -63,6 +70,8 @@ inline bool same_affine_state(const Locals& left, const Locals& right) {
             a.exclusive_loan != b.exclusive_loan ||
             a.direct_shared_loans != b.direct_shared_loans ||
             a.direct_exclusive_loans != b.direct_exclusive_loans ||
+            a.live_shared_tickets != b.live_shared_tickets ||
+            a.live_exclusive_tickets != b.live_exclusive_tickets ||
             a.class_name != b.class_name ||
             a.mutable_paths != b.mutable_paths ||
             a.subobjects != b.subobjects ||
