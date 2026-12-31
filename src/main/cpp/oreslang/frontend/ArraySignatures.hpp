@@ -183,6 +183,9 @@ private:
         if (binding.inferred_scalar && binding.initializer && binding.initializer->kind == K::Call &&
                 makers_.count(binding.initializer->name)) {
             binding.inferred_scalar = false;
+            // A plain `let` can be assigned as a scalar, but does not permit
+            // changes to the array; `val` does.
+            if (binding.assignable) binding.owner_mutable = false;
             binding.assignable = false;
             binding.record_view = true;
             binding.class_name = kClass;
