@@ -46,10 +46,48 @@ void oreslang_int_array_unhandled_resource_failure(uint32_t status);
 
 OresNativeIntArrayStatus oreslang_int_array_try_region_open(
     OresNativeIntArrayRegion** out_region);
+/* Hosted CLI text/JSON profile admits one Mi scalar elements per owner. */
+OresNativeIntArrayStatus oreslang_int_array_try_region_open_cli(
+    OresNativeIntArrayRegion** out_region);
+/* Hosted typed nested-collection regions may select a checked larger slot
+ * bound (1..1024). The legacy opener retains 64 slots and the same element
+ * budget. Invalid/quota or allocation failure leaves out_region unchanged. */
+OresNativeIntArrayStatus oreslang_int_array_try_region_open_with_limit(
+    uint64_t slot_limit, OresNativeIntArrayRegion** out_region);
 OresNativeIntArrayStatus oreslang_int_array_try_new(
     OresNativeIntArrayRegion* region, OresNativeIntArrayHandle* out_handle);
 OresNativeIntArrayStatus oreslang_int_array_try_reserve(
     OresNativeIntArrayRegion* region, OresNativeIntArrayHandle handle, uint64_t capacity);
+/* Append a typed owning element and consume its nested array owner places.
+ * The compiler proves the element layout and supplies all direct owning
+ * array leaves. On success the parent element holds those unique tokens;
+ * dropping/transferring the parent also drops/transfers the descendants.
+ * On quota/allocation failure the parent and all source places are unchanged.
+ * This ABI does not mint a loan: source borrow/lifetime checking remains
+ * responsible for accesses to the adopted child tokens.
+ */
+OresNativeIntArrayStatus oreslang_int_array_try_add_owned(
+    OresNativeIntArrayRegion* region, OresNativeIntArrayHandle parent,
+    int64_t element, uint64_t child_count,
+    OresNativeIntArrayHandle* const child_places[]);
+/* Variant used when a method builds an element's children in its local
+ * region and appends into a borrowed caller-owned array. Failed append
+ * restores the complete source ownership forest before returning status.
+ */
+OresNativeIntArrayStatus oreslang_int_array_try_add_owned_from_region(
+    OresNativeIntArrayRegion* source_region,
+    OresNativeIntArrayRegion* destination_region,
+    OresNativeIntArrayHandle parent, int64_t element,
+    uint64_t child_count, OresNativeIntArrayHandle* const child_places[]);
+/* Move the last typed element out of its owner. On Some (1), all its
+ * direct array children become independent owners, published in original
+ * constructor-leaf order into initially zero child slots. Empty (0) leaves
+ * every output unchanged. Exact child count and unique output places must
+ * be proven by the compiler; mismatches are fatal, not absence.
+ */
+int oreslang_int_array_try_pop_owned(OresNativeIntArrayRegion* region,
+    OresNativeIntArrayHandle parent, uint64_t expected_children,
+    int64_t* element_out, OresNativeIntArrayHandle children_out[]);
 OresNativeIntArrayStatus oreslang_int_array_try_add(
     OresNativeIntArrayRegion* region, OresNativeIntArrayHandle handle, int64_t value);
 
@@ -144,6 +182,13 @@ void oreslang_int_array_test_corrupt_length(
  */
 void oreslang_int_array_test_corrupt_region_accounting(
     OresNativeIntArrayRegion* region, uint64_t live, uint64_t reserved);
+/* Test-only corruption of one slot's ownership edge and child count. */
+void oreslang_int_array_test_corrupt_owner(
+    OresNativeIntArrayRegion* region, OresNativeIntArrayHandle handle,
+    OresNativeIntArrayHandle parent, uint64_t index, uint64_t ordinal,
+    uint64_t direct_children);
+/* Slot and table visits made by region validation since the last call. */
+uint64_t oreslang_int_array_test_take_validation_steps(void);
 #endif
 #ifdef __cplusplus
 }

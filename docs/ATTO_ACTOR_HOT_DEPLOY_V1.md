@@ -90,6 +90,9 @@ restart. Both ways of declaring fields give the same schema, so versions can mix
 `self.send` is not part of the protocol id on any backend, so a version that
 stops replying is not detected at staging.
 
+`receive(ActorMail<String> mail)` compiles for the hosted HTTP runtime and has no hot
+deploy fixture yet. Refused with a reason: other message types, `on_start`, actor methods, other
+effects in `receive`, and Wasm or embedded targets.
 A receive body may also bind ints (`val x = ...;`) and update a field with
 `+=`, `-=` or `*=`. The state can be attached from outside the actor, before or
 after it, with `define state on actor Counter as { ... }`; it compiles to the
