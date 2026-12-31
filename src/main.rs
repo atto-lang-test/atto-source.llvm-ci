@@ -16,7 +16,6 @@ mod nominal_native;
 mod http_actor_native;
 mod portable_diagnostics_v1;
 mod launcher_check;
-mod closed_module;
 /// Experimental compiler metadata identity, not resolver or cache authority.
 pub mod incremental_declaration_id;
 mod owned_unwind;
@@ -1206,12 +1205,8 @@ fn compile_ir_impl_with_probes(
         let candidate = check::check_native_readonly_candidate(&program).map_err(|e| e.to_string())?;
         return native_readonly::emit(&program, &candidate);
     }
-    let mut program = if closed_module::present(&toks) {
-        if profile != LibraryProfile::Hosted || effect_profile.is_some() || linked_http.is_some() || partitions.is_some() {
-            return Err("E_UNSUPPORTED_NATIVE_MODULE: incompatible profile".into());
-        }
-        closed_module::lower(&toks)?
-    } else if target_native::requires_target_link(&toks) {
+    let toks = atto_compiler::module_lower::lower(toks).map_err(|e| e.to_string())?;
+    let mut program = if target_native::requires_target_link(&toks) {
         target_native::lower(&toks)?
     } else if profile == LibraryProfile::FreestandingCore && effect_profile.is_none() {
         atto_compiler::parser::Parser::parse_freestanding_named_literals(toks)
@@ -1788,6 +1783,35 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_local_modules_lower_to_plain_native_functions() {
+        for (open, close) in [("as", "end"), ("{", "}")] {
+            for name in ["foo", "foo.bar.baz"] {
+                let source = format!(
+                    "define module {name} {open} fnc one(): int {{ return 1; }}
+                       pub fnc add(int n): int {{ if n > 0 {{ return n + one(); }} return 0; }} {close}
+                     pub fnc main(): int {{ return {name}.add(41); }}");
+                for profile in [LibraryProfile::Hosted, LibraryProfile::FreestandingCore] {
+                    let ir = compile_ir_with_profile(&source, profile).unwrap_or_else(|e| panic!("{source}: {e}"));
+                    assert_eq!(ir.matches("define internal i64 @atto_func_").count(), 3, "{ir}");
+                }
+                assert!(compile_ir(&source.replace(".add(41)", ".one()")).unwrap_err().contains("E_PRIVATE"));
+            }
+        }
+    }
+
+    #[test]
+    fn module_symbols_never_collide() {
+        // Every module, dotted or not, keeps its own member of the same name.
+        let names = ["A", "A_B", "B", "B_C", "A.B", "A.B_C", "A_B.C", "A.B.C"];
+        let modules: String = names.iter().enumerate().map(|(value, name)|
+            format!("define module {name} {{ pub fnc f(): int {{ return {value}; }} }} ")).collect();
+        for (value, name) in names.iter().enumerate() {
+            let ir = compile_ir(&format!("{modules} pub fnc main(): int {{ return {name}.f(); }}")).unwrap();
+            assert!(ir.contains(&format!("call i64 @atto_func_{value}(")), "{name}: {ir}");
+        }
+    }
 
     #[test]
     fn compiled_http_namespace_imports_real_backend_owned_ast() {

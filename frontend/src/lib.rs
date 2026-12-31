@@ -26,6 +26,9 @@ pub mod reactive_plan;
 /// Declaration-only architecture metadata preview; not executable admission.
 pub mod architecture_metadata_v1;
 pub mod parser;
+/// File-local modules, plain or dotted, flattened before parsing.
+pub mod module_lower;
+mod module_names;
 mod contextual_ir;
 mod contextual_specialization;
 mod struct_value_guest;
@@ -143,6 +146,7 @@ fn compile_observed(source: &str, native_c: bool, isolated: bool, mut observe: i
         return Err(Diagnostic::new(pos, "E_UNSUPPORTED_CONTINUOUS_PIPE",
             "typed pipe/rpipe DATA graph is planned but no guest transport or PipeHandle exists"));
     }
+    let toks = module_lower::lower(toks)?;
     // Attached nominal struct syntax has its own target AST. Never route it
     // through identity-bearing class or structural shape lowering. Locate
     // top-level declaration headers using lexer tokens, not source text.
