@@ -120,6 +120,7 @@ run_case(import_fnc "${fixtures}/import_fnc/main.atto" 0)
 run_case(dotted_modules "${fixtures}/dotted_modules/main.atto" 42)
 run_case(dotted_inline_modules "${fixtures}/dotted_inline_modules.atto" 42)
 run_case(template_module_calls "${fixtures}/template_module_calls.atto" 42)
+run_case(public_modules "${fixtures}/public_modules/main.atto" 42)
 run_case(attolang_equality "${fixtures}/attolang_equality.atto" 0)
 run_case(do_ifnot_unless "${fixtures}/do_ifnot_unless.atto" 7)
 # Recover the Boolean-domain coverage from historical #788 without replacing
