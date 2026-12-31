@@ -3197,6 +3197,13 @@ static size_t poll_io_nonblocking_locked(OresNativeActorScheduler* s, uint64_t* 
     if (polls) ++*polls;
     IoEvent ev[IO_BATCH];
     const int n = io_wait(s, ev, IO_BATCH, 0);
+#if defined(ORES_SCHED_IO_KQUEUE)
+    /* EV_CLEAR gives a keeper signal to whichever carrier reads it first.
+     * Hand it back: the parked keeper may still need it to learn about an
+     * earlier deadline. An eventfd stays readable until the keeper drains it. */
+    for (int i = 0; i < n; ++i)
+        if (ev[i].token == IO_WAKE_TOKEN && s->timer_keeper_waiting) keeper_signal_locked(s);
+#endif
     return n > 0 ? io_deliver_locked(s, ev, n) : 0;
 }
 

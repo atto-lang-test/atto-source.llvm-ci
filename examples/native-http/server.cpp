@@ -1480,7 +1480,9 @@ public:
         auto& domain = s.source_domain<isolated>();
         require(slot == s.actors.size() && payload == 0);
         require(ores_native_actor_scheduler_is_current_actor(domain.scheduler, domain.supervisor));
-        domain.control_queued.store(false, std::memory_order_release);
+        // An exchange, not a store: a notifier that still saw true relies on
+        // this turn seeing the work it published before.
+        (void)domain.control_queued.exchange(false, std::memory_order_acq_rel);
         std::size_t index;
         for (std::size_t count = 0; count < 64 && domain.reclaim_queue.try_pop(index); ++count) {
             auto& a = s.actors.at(index);
@@ -1702,7 +1704,9 @@ public:
 #endif
         require(index == s.actors.size() && payload == 0);
         require(ores_native_actor_scheduler_is_current_actor(s.scheduler, s.transport));
-        s.control_queued.store(false, std::memory_order_release);
+        // An exchange, not a store: a notifier that still saw true relies on
+        // this turn seeing the work it published before.
+        (void)s.control_queued.exchange(false, std::memory_order_acq_rel);
         s.control_turn();
     }
     bool reserve_receive_wake(Actor& a, Connection& c, std::size_t slot,
