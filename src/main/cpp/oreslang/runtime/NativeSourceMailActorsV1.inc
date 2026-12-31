@@ -57,10 +57,6 @@ struct MailSlot {
     char *text = nullptr;
     size_t bytes = 0;
 };
-struct MailMessage {
-    uint64_t sequence = 0, ordinal = 0;
-    ores::source_transfer::FrozenValue payload;
-};
 enum class MailRole { start, receive, tear_down };
 struct MailFrame {
     std::unique_ptr<OresSourceTaskContextV1> task;
@@ -76,6 +72,7 @@ struct MailActor {
     std::vector<OresNativeWakeTicket> waiters;
     uint64_t next_sequence = 0;
     size_t outstanding = 0; // accepted messages whose receive has not settled
+    size_t reserved = 0;    // accepted messages of senders that have not committed
     bool start_counted = false, stopping = false, forced = false, ended = false, kicked = false;
     // Lane state.
     std::unique_ptr<MailHeap> heap = std::make_unique<MailHeap>();
@@ -150,9 +147,39 @@ void mail_report(const OresSourceRootContextV1 &context, const LocalActor &actor
     if (context.stdio[2] >= 0)
         (void)!::write(context.stdio[2], text.data(), text.size());
 }
-// State is written to a private copy. An explicit suspension or a completed
-// receive commits it; a failed turn restores the last committed values.
-void mail_commit(MailActor &mail) {
+void mail_publish(OresSourceRootContextV1 &context, LocalActor &sender) {
+    std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+    for (auto &[target, message] : sender.outbox) {
+        if (target->mail->ended) {
+            wipe(message.payload);
+            continue;
+        }
+        --target->mail->reserved;
+        target->mail->inbox.push_back(std::move(message));
+        mail_kick_locked(context, *target);
+    }
+    sender.outbox.clear();
+}
+void mail_discard(OresSourceRootContextV1 &context, LocalActor &sender) {
+    std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+    for (auto &[target, message] : sender.outbox) {
+        wipe(message.payload);
+        if (target->mail->ended)
+            continue;
+        --target->mail->reserved;
+        --target->mail->outstanding;
+        mail_settle_locked(context, 1);
+        if (target->mail->stopping)
+            mail_kick_locked(context, *target);
+    }
+    sender.outbox.clear();
+}
+// State is written to a private copy, and sends wait in the outbox. An
+// explicit suspension or a completed receive commits both; a failed turn
+// restores the last committed values and its messages are never delivered.
+void mail_commit(OresSourceRootContextV1 &context, LocalActor &actor) {
+    auto &mail = *actor.mail;
+    mail_publish(context, actor);
     for (size_t i = 0; i < mail.live.size(); ++i) {
         if (mail.committed[i].text && mail.committed[i].text != mail.live[i].text)
             mail.heap->release(mail.committed[i].text);
@@ -252,6 +279,7 @@ size_t mail_abandon_all(OresSourceRootContextV1 &context, MailActor &mail) {
 void mail_end(OresSourceRootContextV1 &context, LocalActor &actor, bool failed) {
     auto &mail = *actor.mail;
     (void)mail_abandon_all(context, mail);
+    mail_discard(context, actor);
     mail.live.clear();
     mail.committed.clear();
     mail.stored.reset();
@@ -261,6 +289,7 @@ void mail_end(OresSourceRootContextV1 &context, LocalActor &actor, bool failed) 
     for (auto &message : mail.inbox)
         wipe(message.payload);
     mail.inbox.clear();
+    mail.reserved = 0;
     for (auto &value : actor.init_values)
         wipe(value);
     actor.init_values.clear();
@@ -287,7 +316,7 @@ void mail_started(OresSourceRootContextV1 &context, LocalActor &actor) {
         }
         mail.stored.reset();
     }
-    mail_commit(mail);
+    mail_commit(context, actor);
     mail.started = true;
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
     actor.init_completed = actor.initialized = true;
@@ -300,6 +329,7 @@ void mail_started(OresSourceRootContextV1 &context, LocalActor &actor) {
 // runs its start hook again and then takes over the last committed state.
 void mail_failed(OresSourceRootContextV1 &context, LocalActor &actor) {
     auto &mail = *actor.mail;
+    mail_discard(context, actor);
     const auto now = now_ns();
     while (!mail.failures.empty() && now - mail.failures.front() > mail_restart_window_ns)
         mail.failures.pop_front();
@@ -386,7 +416,7 @@ void mail_run(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, b
         if (task.pending.kind == PendingKind::write)
             mail.holder = id;
         else
-            mail_commit(mail);
+            mail_commit(context, actor);
         mail_arm(context, actor, task);
         return;
     }
@@ -402,10 +432,11 @@ void mail_run(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, b
     }
     if (role == MailRole::start)
         mail_started(context, actor);
-    else if (role == MailRole::tear_down)
+    else if (role == MailRole::tear_down) {
+        mail_publish(context, actor);
         mail_end(context, actor, false);
-    else {
-        mail_commit(mail);
+    } else {
+        mail_commit(context, actor);
         std::lock_guard<std::mutex> guard(context.mailbox_mutex);
         --mail.outstanding;
         mail_settle_locked(context, 1);

@@ -400,8 +400,20 @@ struct Request {
     OresNativeWakeTicket waiter{};
 };
 struct MailActor;
+struct LocalActor;
+struct MailMessage {
+    uint64_t sequence = 0, ordinal = 0;
+    ores::source_transfer::FrozenValue payload;
+};
+// A send of the running turn. The target already counts it, so its room is
+// reserved, but the message is published only when the turn commits.
+struct MailOutgoing {
+    LocalActor *target = nullptr;
+    MailMessage message;
+};
 struct LocalActor {
     std::shared_ptr<MailActor> mail; // a general actor; the other profiles leave it empty
+    std::vector<MailOutgoing> outbox; // lane state: sends of the running turn
     ores::source_bytes::Region bytes;
     OresNativeActorRef ref{};
     int64_t id = 0, owner_task = 0;
@@ -901,6 +913,8 @@ bool load_pipe_descriptors(OresSourceRootContextV1 &context) {
 #endif
 }
 void mail_force_locked(OresSourceRootContextV1 &context, LocalActor &actor);
+void mail_publish(OresSourceRootContextV1 &context, LocalActor &sender);
+void mail_discard(OresSourceRootContextV1 &context, LocalActor &sender);
 void mail_stop_locked(OresSourceRootContextV1 &context, LocalActor &actor);
 void mail_wait_locked(LocalActor &actor, OresNativeWakeTicket ticket);
 bool mail_drained_locked(OresSourceRootContextV1 &context);
@@ -1868,6 +1882,9 @@ void actor_receive_pipe(OresSourceRootContextV1 &context, LocalActor &actor, Req
     if (status == ORES_SOURCE_ROOT_SUSPENDED && actor.pipe_pending.kind != PendingKind::none && !actor.pipe_pending.completed) {
         active_actor = nullptr;
         actor_detach(actor);
+        // An explicit suspension commits the turn; implicit output does not.
+        if (actor.pipe_pending.kind != PendingKind::write)
+            mail_publish(context, actor);
         arm_pipe_actor(context, actor);
         return;
     }
@@ -1885,6 +1902,10 @@ void actor_receive_pipe(OresSourceRootContextV1 &context, LocalActor &actor, Req
     actor.scratch_arrays = actor.scratch_strings = actor.scratch_records = false;
     active_actor = nullptr;
     actor_detach(actor);
+    if (success)
+        mail_publish(context, actor);
+    else
+        mail_discard(context, actor);
     finish_pipe_actor(context, actor, request, success, cancelled, ordinary_throw);
 }
 void actor_pipe_wake(OresSourceRootContextV1 &context, size_t slot, OresNativeWakeTicket ticket, OresNativeWakeOutcome outcome) {
@@ -5139,15 +5160,20 @@ extern "C" int32_t ores_source_mail_send(int64_t id, uint64_t ordinal, int64_t p
             refused = {ORES_SOURCE_SEND_TERMINATED, "TERMINATED: actor " + mail.name + " has ended"};
         else if (mail.stopping)
             refused = {ORES_SOURCE_SEND_CLOSED, "CLOSED: actor " + mail.name + " is stopping"};
-        else if (mail.inbox.size() >= mail_capacity)
+        else if (mail.inbox.size() + mail.reserved >= mail_capacity)
             refused = {ORES_SOURCE_SEND_FULL, "FULL: mailbox of actor " + mail.name + " is full"};
         else {
             message.sequence = mail.next_sequence++;
             *out = static_cast<int64_t>(message.sequence);
-            mail.inbox.push_back(std::move(message));
             ++mail.outstanding;
             ++context->mail_outstanding;
-            mail_kick_locked(*context, *actor);
+            if (auto *sender = current_mail() ? active_task->home : active_actor ? active_actor->actor : nullptr) {
+                ++mail.reserved;
+                sender->outbox.push_back({actor, std::move(message)});
+            } else {
+                mail.inbox.push_back(std::move(message));
+                mail_kick_locked(*context, *actor);
+            }
             return ORES_SOURCE_OP_OK;
         }
     }
