@@ -3,19 +3,30 @@
  * Control plane only: allocations here happen on the controller thread or in
  * a lease release (outside guest turns), never inside a compiled receiver.
  */
+#if defined(__linux__)
+#define _GNU_SOURCE   /* memfd_create, file seals */
+#else
 #define _POSIX_C_SOURCE 200809L
+#define _DARWIN_C_SOURCE   /* mkdtemp */
+#endif
 #include "oreslang/runtime/AttoActorDeployV1.h"
 #include "oreslang/runtime/AttoImageIdentityV1.h"
 
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/random.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
-/* ---- SHA-256 (provenance digest only) --------------------------------- */
+/* ---- SHA-256 (image identity) --------------------------------- */
 
 typedef struct { uint32_t h[8]; uint64_t bytes; uint8_t buf[64]; size_t used; } Sha256;
 
@@ -78,16 +89,71 @@ static void sha256_final(Sha256* s, uint8_t out[32]) {
     }
 }
 
-static int sha256_file(const char* path, uint8_t out[32]) {
-    FILE* f = fopen(path, "rb");
-    if (!f) return 0;
-    Sha256 s; sha256_init(&s);
-    uint8_t chunk[8192]; size_t n;
-    while ((n = fread(chunk, 1, sizeof chunk, f)) > 0) sha256_update(&s, chunk, n);
-    const int ok = !ferror(f);
-    fclose(f);
-    if (ok) sha256_final(&s, out);
-    return ok;
+/* ---- loading exactly the bytes that were hashed ------------------------- */
+
+#define IMAGE_MAX_BYTES ((off_t)256 << 20)
+
+/* Read a regular file whole. *bytes is malloc'd. */
+static int read_file(const char* path, uint8_t** bytes, size_t* size) {
+    struct stat st;
+    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);   /* never block on a FIFO */
+    if (fd < 0) return 0;
+    uint8_t* data = NULL;
+    size_t used = 0;
+    int ok = fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 && st.st_size <= IMAGE_MAX_BYTES
+        && (data = (uint8_t*)malloc((size_t)st.st_size)) != NULL;
+    while (ok && used < (size_t)st.st_size) {
+        const ssize_t n = read(fd, data + used, (size_t)st.st_size - used);
+        if (n > 0) used += (size_t)n;
+        else if (n == 0 || errno != EINTR) ok = 0;
+    }
+    close(fd);
+    if (!ok) { free(data); return 0; }
+    *bytes = data;
+    *size = used;
+    return 1;
+}
+
+static int write_all(int fd, const uint8_t* bytes, size_t size) {
+    for (size_t done = 0; done < size;) {
+        const ssize_t n = write(fd, bytes + done, size - done);
+        if (n > 0) done += (size_t)n;
+        else if (n == 0 || errno != EINTR) return 0;
+    }
+    return 1;
+}
+
+/* dlopen a private copy: a sealed memory file on Linux, elsewhere a file in a
+ * directory only this user can enter, removed once mapped. The loader returns
+ * an already loaded library when names match, so every name is unique. */
+static void* open_copy(const uint8_t* bytes, size_t size) {
+    static atomic_uint_fast64_t copies = 0;
+    const char* tmp = getenv("TMPDIR");
+    char directory[PATH_MAX], name[PATH_MAX];
+    int n = snprintf(directory, sizeof directory, "%s/atto-image-XXXXXX", tmp && *tmp ? tmp : "/tmp");
+    if (n < 0 || (size_t)n >= sizeof directory || !mkdtemp(directory)) return NULL;
+    n = snprintf(name, sizeof name, "%s/%llu.image", directory,
+                 (unsigned long long)atomic_fetch_add_explicit(&copies, 1, memory_order_relaxed));
+    void* dl = NULL;
+    int fd = -1;
+    if (n > 0 && (size_t)n < sizeof name) {
+#if defined(__linux__)
+        char target[64];
+        fd = memfd_create("atto-actor-image", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        snprintf(target, sizeof target, "/proc/self/fd/%d", fd);
+        if (fd >= 0 && write_all(fd, bytes, size)
+            && fcntl(fd, F_ADD_SEALS, F_SEAL_SEAL | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE) == 0
+            && symlink(target, name) == 0)
+            dl = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+#else
+        fd = open(name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0500);
+        if (fd >= 0 && write_all(fd, bytes, size)) dl = dlopen(name, RTLD_NOW | RTLD_LOCAL);
+#endif
+        if (fd >= 0) close(fd);
+        unlink(name);
+    }
+    rmdir(directory);
+    return dl;
 }
 
 /* ---- images ------------------------------------------------------------ */
@@ -207,12 +273,19 @@ AttoDeployStatusV1 atto_actor_image_static_v1(
     return ATTO_DEPLOY_OK;
 }
 
-AttoDeployStatusV1 atto_actor_image_load_v1(
-        const char* path, const char* actor_type, AttoActorImageV1** out) {
+static AttoDeployStatusV1 image_load(
+        const char* path, const uint8_t* expected, const char* actor_type, AttoActorImageV1** out) {
     if (!out || !path || !type_name_ok(actor_type)) return ATTO_DEPLOY_INVALID_ARGUMENT;
+    uint8_t* bytes;
+    size_t size;
+    if (!read_file(path, &bytes, &size)) return ATTO_DEPLOY_INVALID_ARTIFACT;
     uint8_t digest[32];
-    if (!sha256_file(path, digest)) return ATTO_DEPLOY_INVALID_ARTIFACT;
-    void* dl = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    Sha256 sha;
+    sha256_init(&sha);
+    sha256_update(&sha, bytes, size);
+    sha256_final(&sha, digest);
+    void* dl = expected && memcmp(digest, expected, sizeof digest) != 0 ? NULL : open_copy(bytes, size);
+    free(bytes);
     if (!dl) return ATTO_DEPLOY_INVALID_ARTIFACT;
     char name[256];
     snprintf(name, sizeof name, "atto_actor_%s_abi_v1", actor_type);
@@ -235,6 +308,17 @@ AttoDeployStatusV1 atto_actor_image_load_v1(
     if (!copy_fields(image, fields_table)) { image_free(image); dlclose(dl); return ATTO_DEPLOY_INVALID_ARTIFACT; }
     *out = image;
     return ATTO_DEPLOY_OK;
+}
+
+AttoDeployStatusV1 atto_actor_image_load_v1(
+        const char* path, const char* actor_type, AttoActorImageV1** out) {
+    return image_load(path, NULL, actor_type, out);
+}
+
+AttoDeployStatusV1 atto_actor_image_load_verified_v1(
+        const char* path, const uint8_t expected_sha256[32], const char* actor_type,
+        AttoActorImageV1** out) {
+    return expected_sha256 ? image_load(path, expected_sha256, actor_type, out) : ATTO_DEPLOY_INVALID_ARGUMENT;
 }
 
 const AttoActorCodeAbiV1* atto_actor_image_abi_v1(const AttoActorImageV1* i) { return i ? &i->abi : NULL; }
