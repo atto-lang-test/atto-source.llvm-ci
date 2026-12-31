@@ -24,11 +24,85 @@ case "$(uname -s)" in
 esac
 versions=(counter-v1 counter-v2 counter-v3-unhealthy counter-v4-schema)
 for v in "${versions[@]}"; do "$llvmc" --target=host "$fx/$v.atto" >"$work/$v.ll"; done
-runtime_c=("$rt/AttoDeployControlV1.c" "$rt/AttoActorDeployV1.c" "$rt/ActorOwnedI64Heap.c" "$rt/NativeActorScheduler.c"
+runtime_c=("$rt/AttoDeployControlV1.c" "$rt/AttoDeployStoreV1.c" "$rt/AttoActorDeployV1.c" "$rt/ActorOwnedI64Heap.c" "$rt/NativeActorScheduler.c"
            "$rt/NativeOresVM.c" "$rt/NativeActorFuture.c" "$rt/SourceActorBootstrap.c"
            "$rt/NativeExecutionContextStore.c" "$rt/NativeContinuationStore.c"
            "$rt/NativeAwaitTraceBridge.c" "$rt/NativeLogicalTrace.c" "$rt/NativeActorLogicalFramesV1.c")
 sum() { shasum -a 256 "$1" | cut -d' ' -f1; }
+
+# Promoted versions across real process deaths. Runs inside gate().
+restarts() (
+  dir="$dir/restarts"; store="$dir/store"; mkdir -m 700 "$dir" "$store"
+  export ATTO_DEPLOY_SOCKET="$dir/ctl.sock"
+  c=(--cohort counter); host=0
+  trap 'chmod 700 "$store"; [ "$host" = 0 ] || kill -9 "$host" 2>/dev/null || true' EXIT
+  fail() { echo "ATTO_DEPLOY_RESTART_FAIL opt=$opt line ${BASH_LINENO[*]} $*" >&2; cat "$dir/cli" "$dir/err" >&2; ls -l "$store" >&2; exit 1; }
+  start() { # BASE : a new process
+    rm -f "$dir/in" "$dir/out"; mkfifo "$dir/in" "$dir/out"
+    "$dir/../host" serve "$ATTO_DEPLOY_SOCKET" "$store" "$1" <"$dir/in" >"$dir/out" 2>"$dir/err" & host=$!
+    exec 3>"$dir/in" 4<"$dir/out"
+    read -r -t 120 line <&4 || fail "no start"
+  }
+  die() { kill -9 "$host"; wait "$host" 2>/dev/null || true; host=0; exec 3>&- 4<&-; }
+  dies() { # EXIT ARGS... : this start must end by itself
+    local code=0 expect="$1"; shift
+    "$dir/../host" serve "$dir/other.sock" "$store" "$@" </dev/null >/dev/null 2>"$dir/err" || code=$?
+    [ "$code" = "$expect" ] || fail "exit $code, want $expect"; }
+  want() { local code=0 expect="$1"; shift; "$cli" "$@" >"$dir/cli" 2>>"$dir/err" || code=$?
+           [ "$code" = "$expect" ] || fail "exit $code, want $expect: $*"; }
+  said() { grep -qx "$(printf '%b' "$1")" "$dir/cli" || fail "missing: $1"; }
+  probe() { echo probe >&3; read -r -t 120 line <&4 || fail "host stopped"
+            [ "$line" = "$(printf 'probe\tonce=%s\ttwice=%s\twrong=%s' "$@")" ] || fail "got '$line', want $*"; }
+  runs() { want 0 inspect; said "stable\t$1"; said "after_restart\t$2"; }
+  ramp() { want 0 stage "${c[@]}" --image "$1" --sha256 "$2"; want 0 traffic "${c[@]}" --percent 100; }
+  stored() { [ "$(ls -A "$store" | sort)" = "$(printf '%s\n' "$@" | sort)" ] || fail "want in store: $*"; }
+  s2="$(sum "$v2")"; s3="$(sum "$v3")"; s4="$(sum "$v4")"
+
+  # Only a promoted version comes back, from the store's own copy.
+  start build-a; runs host host
+  cp "$v2" "$dir/v2"; ramp "$dir/v2" "$s2"; echo damaged >"$dir/v2"
+  want 0 inspect; said 'after_restart\thost'; probe 0 48 0
+  die; start build-a; runs host host; probe 48 0 0; stored
+  ramp "$v2" "$s2"; want 0 promote "${c[@]}"; said "stable\t$s2"; said "after_restart\t$s2"
+  die; start build-a; runs "$s2" "$s2"; probe 0 48 0
+  dies 14 build-a                                            # the store is in use
+
+  # Going back after a promote is recorded too, and old copies are removed.
+  ramp "$v3" "$s3"; want 0 promote "${c[@]}"; probe 0 0 48
+  want 0 inspect; said 'images\t2'                          # the image the actors started from stays loaded
+  ramp "$v2" "$s2"; want 0 promote "${c[@]}"; stored "$s2.image" counter.record
+  die; start build-a; runs "$s2" "$s2"; probe 0 48 0
+
+  # The store cannot be written: a stage is refused, a promote says what a restart would run.
+  chmod 500 "$store"
+  want 1 stage "${c[@]}" --image "$v3" --sha256 "$s3"; said 'status\tRESOURCE_LIMIT'; said 'ran\t0'
+  chmod 700 "$store"; ramp "$v3" "$s3"; chmod 500 "$store"
+  want 0 promote "${c[@]}"; said "stable\t$s3"; said "after_restart\t$s2"
+  chmod 700 "$store"; runs "$s3" "$s3"                       # written at the next request
+  die
+
+  # A version that crashes on start is given up after three attempts.
+  dies 9 build-a crash; dies 9 build-a crash; start build-a; runs "$s3" "$s3"   # a good start resets the count
+  die; for _ in 1 2 3; do dies 9 build-a crash; done
+  start build-a; runs host host; said 'unconfirmed_starts\t3'; probe 48 0 0
+  die; start build-a; runs host host                         # and stays given up
+
+  # A version with another state layout starts with its own layout.
+  ramp "$v4" "$s4"; want 0 promote "${c[@]}"; die; start build-a; runs "$s4" "$s4"; probe 48 0 0; die
+
+  # Damage is reported, never run.
+  cp "$store/$s4.image" "$dir/good"; printf x >>"$store/$s4.image"; dies 11 build-a; cp "$dir/good" "$store/$s4.image"
+  cp "$store/counter.record" "$dir/good"; printf x >>"$store/counter.record"; dies 11 build-a
+  head -c 40 "$dir/good" >"$store/counter.record"; dies 11 build-a; cp "$dir/good" "$store/counter.record"
+  start build-a; runs "$s4" "$s4"; die
+
+  # An ordinary release replaces the deploy, for good.
+  start build-b; runs host host; probe 48 0 0; stored
+  die; start build-a; runs host host
+  echo quit >&3; wait "$host" || fail "host exit"; host=0
+  grep -qE 'ERROR: AddressSanitizer|runtime error' "$dir/err" && fail sanitizer
+  echo "ATTO_DEPLOY_RESTART_PASS opt=$opt"
+)
 
 gate() (
   opt="$1"; dir="$work/O$opt"; mkdir -m 700 "$dir" "$dir/run" "$dir/self"
@@ -43,11 +117,12 @@ gate() (
   v2="$dir/counter-v2.$so_ext"; v3="$dir/counter-v3-unhealthy.$so_ext"; v4="$dir/counter-v4-schema.$so_ext"
   "$dir/host" self "$dir/self" "$v2" "$(sum "$v2")" "$v3" "$(sum "$v3")" & self=$!
   [ -n "$cli" ] || { wait "$self"; exit; }
+  restarts & restarts=$!
 
   mkfifo "$dir/in" "$dir/out"
   export ATTO_DEPLOY_SOCKET="$dir/run/ctl.sock"
   "$dir/host" serve "$ATTO_DEPLOY_SOCKET" <"$dir/in" >"$dir/out" 2>"$dir/err" & host=$!
-  trap 'kill "$host" "$self" 2>/dev/null || true' EXIT
+  trap 'kill "$host" "$self" "$restarts" 2>/dev/null || true' EXIT
   exec 3>"$dir/in" 4<"$dir/out"
   hear() { read -r -t 120 line <&4 || { echo "host stopped" >&2; tail -20 "$dir/err" >&2; exit 1; }; }
   fail() { echo "ATTO_DEPLOY_CLI_FAIL opt=$opt $*" >&2; cat "$dir/cli" "$dir/cli-err" "$dir/err" >&2; exit 1; }
@@ -100,6 +175,7 @@ gate() (
   exec 3>&-
   wait "$host" || fail "host exit"
   wait "$self" || fail "raw protocol test"
+  wait "$restarts" || fail "restart test"
   trap - EXIT
   grep -qE 'ERROR: AddressSanitizer|runtime error' "$dir/err" && fail sanitizer
   [ ! -e "$ATTO_DEPLOY_SOCKET" ] || fail "socket left behind"

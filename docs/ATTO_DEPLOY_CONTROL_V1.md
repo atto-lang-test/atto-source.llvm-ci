@@ -35,6 +35,45 @@ atto-deploy promote  --cohort pricing     # or: rollback, then abort
 `$DIGEST` comes from the build record. Computing it from the file being
 deployed would check nothing.
 
+## Surviving a restart
+
+Without a store, a restarted process runs the code it was built with. With one,
+it runs the last promoted version:
+
+```c
+atto_deploy_control_open_v1("/run/shop/deploy/ctl.sock", &control);
+atto_deploy_control_use_store_v1(control, "/var/lib/shop/deploy", BUILD_COMMIT);
+AttoActorImageV1* image;
+if (atto_deploy_control_restore_v1(control, "pricing", "Pricing", &image) != ATTO_DEPLOY_OK) report();
+if (!image) image = built_in;
+/* spawn the actors from image, open the cohort with it, add the cohort */
+atto_deploy_control_started_v1(control);   /* once the service is healthy */
+```
+
+- **What is kept.** Staging copies the image into the store, so the original file
+  can go away. Promoting writes a small record that names the copy by SHA-256.
+  A version that was staged or had traffic but was never promoted is not kept.
+  Neither are actor state and operation receipts.
+- **Going back.** To return to an earlier version after a promote, stage and
+  promote that version. The record follows.
+- **At start.** The copy is loaded only if its bytes still match the recorded
+  digest. A damaged record or image is reported and never run.
+- **Crash on start.** Each start is counted before any code of the image runs,
+  and `started` resets the count. After three starts without it, the built-in
+  version runs until something is promoted again. A host that never calls
+  `started` therefore loses the promoted version at its fourth start.
+- **Ordinary releases win.** A record made on another base build is deleted, even
+  if that build comes back later.
+- **Failed writes.** If the store cannot be written, staging is refused. A
+  promote still happens, its reply shows that a restart would run something
+  else, and the write is tried again at each following request.
+- **One process per store.** A second process gets `BUSY`. The directory must be
+  private to the user, like the socket's.
+
+If the host promotes through the cohort API directly, for example with the
+automatic canary controller, the store does not see it and keeps the earlier
+record.
+
 ## Who may connect
 
 - The socket's directory must belong to the process's user and give no access to
@@ -61,6 +100,11 @@ The reply starts with `atto-deploy-control/1`, the numeric status and its name
 (`AttoDeployStatusV1`). `key<TAB>value` lines follow, and the last line is
 `end`. A reply without `end` was cut short and must be treated as lost.
 
+`inspect` shows the version that runs now as `stable`, and the one the next
+process would run as `after_restart`. Both are a digest or `host`, the built-in
+version. `unconfirmed_starts` appears when starts have been counted. The reply to
+`promote` has the same lines.
+
 For a change, `ran 1` means the operation ran, now or earlier (`replayed 1`), and
 `result` is its outcome. `ran 0` means nothing ran for this request.
 
@@ -83,8 +127,8 @@ Receipts live in memory: after a restart, old IDs return `OUTCOME_UNKNOWN`. The
   general-actor runtime is not connected.
 - The automatic canary controller is not reachable through the endpoint. While
   the host runs one, manual changes return `BUSY`.
-- Nothing survives a restart: a restarted process runs the code it was built
-  with, not the promoted version.
+- Receipts and actor state do not survive a restart.
+- The store has been tested against killed processes, not power loss.
 - A client that stalls holds the endpoint for up to 2 seconds in each direction.
 
 ## Test
@@ -93,4 +137,6 @@ Receipts live in memory: after a restart, old IDs return `OUTCOME_UNKNOWN`. The
 with 48 of them under constant load, and deploys to it with the `atto-deploy`
 binary. After every step it checks which code each actor ran, that no message was
 lost or repeated, and that actor state was kept. A second program sends malformed
-and hostile requests. Both run at -O0 and -O2 with ASan and UBSan.
+and hostile requests. A third part kills processes with `SIGKILL` and restarts
+them on the same store, with crashing versions, damaged files, a store that
+cannot be written and a new base build. All run at -O0 and -O2 with ASan and UBSan.
