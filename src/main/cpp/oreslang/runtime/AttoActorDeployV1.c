@@ -277,6 +277,7 @@ typedef struct {
     uint64_t seen_ok;
     uint64_t seen_failed;
     int fault_counted;
+    int only_reassigned;   /* this incarnation was dead when routed: it never got the image */
 } Member;
 
 struct AttoActorCohortV1 {
@@ -359,6 +360,11 @@ AttoDeployStatusV1 atto_actor_cohort_add_v1(
     return st;
 }
 
+static void reset_evidence(Member* m) {
+    m->seen_ok = m->seen_failed = 0;
+    m->fault_counted = 0;
+}
+
 AttoDeployStatusV1 atto_actor_cohort_restart_member_v1(
         AttoActorCohortV1* c, OresSourceActorId failed, AttoDeployRestartV1* out) {
     if (!c || !out) return ATTO_DEPLOY_INVALID_ARGUMENT;
@@ -383,8 +389,8 @@ AttoDeployStatusV1 atto_actor_cohort_restart_member_v1(
          * fault was already counted; no healthy explanation is assumed. */
         if (m->on_candidate && c->canary.phase == ATTO_CANARY_RUNNING && !m->fault_counted)
             c->canary.failures++;
-        m->seen_ok = m->seen_failed = 0;
-        m->fault_counted = 0;
+        reset_evidence(m);
+        m->only_reassigned = 0;
         m->actor = fresh;
         m->generation = 1;
         m->failed_baseline = 0;
@@ -495,11 +501,6 @@ AttoDeployStatusV1 atto_actor_cohort_stage_v1(AttoActorCohortV1* c, AttoActorIma
     return st;
 }
 
-static void reset_evidence(Member* m) {
-    m->seen_ok = m->seen_failed = 0;
-    m->fault_counted = 0;
-}
-
 static AttoDeployStatusV1 publish_status(int rc) {
     switch (rc) {
         case ATTO_ACTOR_CODE_OK: return ATTO_DEPLOY_OK;
@@ -535,10 +536,12 @@ static AttoDeployStatusV1 route_member(Member* m, const AttoActorImageV1* from,
         m->on_candidate = to_candidate;
         reset_evidence(m);
         m->fault_counted = 1;        /* the new image never ran here */
+        m->only_reassigned = 1;
         return ATTO_DEPLOY_OK;
     }
     if (rc != ATTO_ACTOR_CODE_OK) return publish_status(rc);
     reset_evidence(m);
+    m->only_reassigned = 0;
     m->generation = next;
     m->on_candidate = to_candidate;
     m->failed_baseline = failed_count(m->actor);
@@ -765,6 +768,7 @@ static size_t collect_evidence(AttoActorCohortV1* c, size_t* members) {
         Member* m = &c->members[i];
         if (!m->on_candidate) continue;
         ++*members;
+        if (m->only_reassigned) continue;   /* its counters belong to the old image */
         AttoActorCodeEvidenceV1 e;
         if (!atto_source_actor_code_evidence_v1(m->actor, &e)) {
             if (!m->fault_counted) { c->canary.failures++; m->fault_counted = 1; }
