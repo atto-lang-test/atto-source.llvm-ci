@@ -8,7 +8,7 @@ define serial actor Worker as {
 }
 pub fnc main(): int {
   const worker: ActorRef<Worker> = spawn Worker();
-  stop worker;
+  stop! worker;
   await worker.get_done();
   return 43;
 }
