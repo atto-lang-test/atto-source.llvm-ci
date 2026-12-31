@@ -4351,18 +4351,35 @@ private:
             const bool braces = accept("{");
             if (!braces) require("as");
             std::unordered_set<std::string> member_names;
+            std::unordered_set<std::string> field_names;
+            std::unordered_set<std::string> method_names;
             while (token_.kind != Kind::End &&
                     token_.text != (braces ? "}" : "end")) {
-                // Structural interface field layouts are not yet admitted.
+                // Parse the field shape so duplicates get their own error, without
+                // exposing a runtime structural ABI before lowering is ready.
                 if (decl.kind == TypeOnlyDecl::Kind::Interface &&
                         token_.kind == Kind::Identifier && !reserved(token_.text) &&
-                        peek_next().text == ":")
-                    fail("native structural interface field requires verified shape metadata and ABI lowering");
+                        peek_next().text == ":") {
+                    if (decl.fields.size() >= 16)
+                        fail("STRUCTURAL_FIELD_BUDGET: maximum 16 interface shape fields");
+                    TypeOnlyDecl::Field field;
+                    field.name = identifier();
+                    if (method_names.count(field.name) || !field_names.insert(field.name).second)
+                        fail("TYPE_ONLY_DUPLICATE_MEMBER: duplicate or colliding interface field '" + field.name + "'");
+                    require(":");
+                    field.type_name = type_only_scalar(false);
+                    require(";");
+                    decl.fields.push_back(std::move(field));
+                    continue;
+                }
                 if (decl.methods.size() >= 128)
                     fail("TYPE_ONLY_MEMBER_BUDGET: maximum 128 method signatures");
                 require("fnc");
                 TypeOnlyDecl::Method method;
                 method.name = callable_identifier();
+                if (field_names.count(method.name))
+                    fail("TYPE_ONLY_DUPLICATE_MEMBER: interface field/method name collision '" + method.name + "'");
+                method_names.insert(method.name);
                 require("(");
                 std::unordered_set<std::string> formal_names;
                 if (!accept(")")) {
@@ -4405,6 +4422,11 @@ private:
                 decl.methods.push_back(std::move(method));
             }
             require(braces ? "}" : "end");
+            // Keep field-only and mixed interface declarations fail-closed
+            // until the ownership and native projection lowering are integrated.
+            // Do not publish partial metadata into the Program catalog.
+            if (!decl.fields.empty())
+                fail("STRUCTURAL_DECLARATION_LOWERING_PENDING: native readonly projection lowering not yet integrated");
         }
         if (program.type_only_declarations.size() >= 1024)
             fail("TYPE_ONLY_DECL_BUDGET: maximum 1024 type-only declarations");
@@ -6116,6 +6138,13 @@ private:
         if (method.name != "on_message") fail("native actor supports only on_message");
         require("(");
         if (token_.text == "@") fail("native @Default actor method formal requires checked annotation ABI lowering");
+        // An explicit receiver names the existing actor instance, as in Java.
+        // It is neither a user argument nor part of the overload identity.
+        if (accept("self")) {
+            require(",");
+            if (token_.text == ")")
+                fail("receiver 'self' must be followed by a value parameter after ','");
+        }
         const bool socket_formal = accept("NioConnection");
         if (socket_formal && !suspends_actor)
             fail("NATIVE_HOST_SOCKET_SUSPENDS_REQUIRED: NioConnection read needs a suspends actor");
@@ -6202,6 +6231,9 @@ private:
             // The hosted backend uses the task plan instead of this result.
             method.result = make_expression(Expression::Kind::Integer, method.offset);
             actor.on_message = std::move(method);
+            if (token_.text == "pub" || token_.text == "mtd" ||
+                    token_.text == "fnc" || token_.text == "on_message")
+                fail("native actor permits only one on_message slot; self is not an overload parameter");
             if (braced) require("}");
             else require("end");
             return actor;
@@ -6305,6 +6337,9 @@ private:
         }
         require("}");
         actor.on_message = std::move(method);
+        if (token_.text == "pub" || token_.text == "mtd" ||
+                token_.text == "fnc" || token_.text == "on_message")
+            fail("native actor permits only one on_message slot; self is not an overload parameter");
         if (braced) require("}");
         else require("end");
         return actor;
@@ -6681,6 +6716,12 @@ private:
                 field.scalar_type = accept("bool") ? ScalarType::Bool :
                     (accept("String") || accept("string")) ? ScalarType::String : ScalarType::I64;
                 if (field.scalar_type == ScalarType::I64 && field.sum_type.empty()) require("int");
+                if (token_.text == "?") {
+                    if (!field.sum_type.empty())
+                        fail("E_OPTION_TYPE_ABI_UNSUPPORTED: 'T?' supports only int, bool and String payloads");
+                    field.sum_type = optional_scalar_suffix(field.scalar_type);
+                    field.scalar_type = ScalarType::I64;
+                }
                 field.name = identifier();
                 if (!seen.insert(field.name).second)
                     fail("duplicate class field '" + field.name + "'");
@@ -8179,9 +8220,14 @@ private:
                     fail("native mut formal requires a nominal class referent");
                 if (parameter.takes_owner && parameter.class_name.empty())
                     fail("native take! formal requires a nominal class owner");
-                if (token_.text == "?")
-                    fail("E_OPTION_TYPE_ABI_UNSUPPORTED: 'T? name' is a required Option<T> "
-                         "slot, not omittable; versioned Option payload ABI is not implemented");
+                if (token_.text == "?") {
+                    // 'T? name' is a required Option<T> slot, not omittable.
+                    if (!parameter.class_name.empty() || !parameter.generic_type.empty() ||
+                            !parameter.pending_type_alias.empty() || !parameter.sum_type.empty())
+                        fail("E_OPTION_TYPE_ABI_UNSUPPORTED: 'T?' supports only int, bool and String payloads");
+                    parameter.sum_type = optional_scalar_suffix(parameter.scalar_type);
+                    parameter.scalar_type = ScalarType::I64;
+                }
                 if (!name_first && alias_extension && token_.text == "self")
                     fail("EXTENSION_SELF_SHADOW: explicit extension parameter cannot be named self");
                 if (!name_first) parameter.name = identifier();
@@ -8212,15 +8258,19 @@ private:
         if (!prefix_result && (token_.text == "tuple" || token_.text == "structural") &&
                 (peek_next().text == "(" || peek_next().text == "tuple"))
             fail("native positional tuple return requires verified tuple ABI lowering");
+        bool scalar_result = false;
         if (!prefix_result) {
         value.returns_void = accept("void");
         if (!value.returns_void) {
             if (accept("int")) {
                 value.return_type = ScalarType::I64;
+                scalar_result = true;
             } else if (accept_boolean_type()) {
                 value.return_type = ScalarType::Bool;
+                scalar_result = true;
             } else if (accept("string") || accept("String")) {
                 value.return_type = ScalarType::String;
+                scalar_result = true;
             } else if (accept_pending_scalar_alias(value.pending_return_type_alias)) {
                 // Deferred scalar aliases are admitted only after full resolution.
             } else if (token_.kind == Kind::Identifier &&
@@ -8241,9 +8291,12 @@ private:
             }
         }
         }
-        if (token_.text == "?")
-            fail("E_OPTION_RETURN_ABI_UNSUPPORTED: type-level '?' returns Option<T>, "
-                 "not an omitted argument; native tagged return ABI is missing");
+        if (token_.text == "?") {
+            if (!scalar_result)
+                fail("E_OPTION_RETURN_ABI_UNSUPPORTED: 'T?' returns support only int, bool and String payloads");
+            value.return_sum = optional_scalar_suffix(value.return_type);
+            value.return_type = ScalarType::I64;
+        }
         if (accept("using")) {
             value.has_declared_effects = true;
             do {
@@ -8843,10 +8896,16 @@ private:
                 } else {
                     binding.scalar_type = accept_boolean_type() ? ScalarType::Bool : (accept("String") || accept("string")) ? ScalarType::String : ScalarType::I64;
                     if (binding.scalar_type == ScalarType::I64) require("int");
+                    if (token_.text == "?") {
+                        binding.sum_type = optional_scalar_suffix(binding.scalar_type);
+                        binding.scalar_type = ScalarType::I64;
+                    }
                 }
                 if (!type_right_const) binding.name = identifier();
                 if (token_.text == ";") fail("E_MISSING_INITIALIZER: explicit initializer required");
                 require("=");
+                if (!binding.sum_type.empty() && token_.text == "await")
+                    fail("E_OPTION_TYPE_ABI_UNSUPPORTED: an optional local cannot be initialized by await");
                 // Lower a terminal unary `pending |> std.await` through
                 // the *same* checked Future/Task await slot and ownership
                 // obligations as `await pending`. No implicit flattening,
@@ -8942,8 +9001,11 @@ private:
                 binding.name = "$effect" + std::to_string(value.locals.size());
                 binding.initializer = primary();
                 if (binding.initializer->kind != Expression::Kind::ArrayCall ||
-                        (binding.initializer->name != "add" && binding.initializer->name != "set"))
-                    fail("native array effect supports only add(value) or set(index,value)");
+                        (binding.initializer->name != "add" &&
+                         binding.initializer->name != "set" &&
+                         binding.initializer->name != "clear" &&
+                         binding.initializer->name != "reserve"))
+                    fail("native array effect supports only add(value), set(index,value), clear() or reserve(capacity)");
             } else if (token_.text == "stdio" ||
                        (token_.text == "process" && peek_next().text == ".")) {
                 // ANF: discard an effect's integer status in an unspellable
@@ -9413,7 +9475,11 @@ private:
             }
             auto type_name = [&]() -> std::string {
                 for (const auto* scalar : {"int", "bool", "string", "String"})
-                    if (accept(scalar)) return scalar;
+                    if (accept(scalar)) {
+                        const auto option = optional_scalar_suffix(scalar[0] == 'i' ? ScalarType::I64 :
+                            scalar[0] == 'b' ? ScalarType::Bool : ScalarType::String);
+                        return option.empty() ? std::string(scalar) : option;
+                    }
                 return type_identifier();
             };
             if (token_.kind == Kind::Identifier && peek_next().text == "=") {
@@ -15886,6 +15952,24 @@ private:
         else if (!accept("int")) binding.array_record_class = type_identifier();
     }
 
+    // Type-position `T?` on a scalar is exactly `Option<T>`: a required slot,
+    // unrelated to an omittable `name?`. Returns the registered Option name,
+    // or an empty string when there is no suffix.
+    std::string optional_scalar_suffix(ScalarType payload) {
+        if (!accept("?")) return {};
+        if (token_.text == "?")
+            fail("E_OPTION_TYPE_DUPLICATE: repeated '?' type suffix is invalid");
+        NativeSumType type;
+        type.kind = NativeSumType::Kind::Option;
+        type.value_type = payload;
+        type.name = payload == ScalarType::String ? "Option<String>" :
+            payload == ScalarType::Bool ? "Option<bool>" : "Option<int>";
+        if (std::none_of(sum_types_.begin(), sum_types_.end(),
+                [&](const NativeSumType& t) { return t.name == type.name; }))
+            sum_types_.push_back(type);
+        return type.name;
+    }
+
     std::string type_identifier() {
         reject_unlowered_result_type();
         if (token_.text == "any" || token_.text == "unknown")
@@ -16688,10 +16772,16 @@ private:
                 const auto element_slot = variables.find(receiver + ".$element");
                 const ScalarType element = element_slot == variables.end() ? ScalarType::I64 : element_slot->second;
                 const std::size_t expected = expr.name == "get" ||
-                    expr.name == "get_copy" || expr.name == "add"
+                    expr.name == "get_copy" || expr.name == "add" ||
+                    expr.name == "reserve"
                     ? 1 : expr.name == "set" ? 2 : 0;
-                if (expected == 0 || expr.arguments.size() != expected)
-                    throw std::runtime_error("native Array<int> effect supports only add(value) or set(index,value); scalar expression supports only get(index) at byte " +
+                // clear() is a capacity-preserving length reset: a nullary
+                // effect, never an allocating scalar expression.
+                const bool clear_effect = expr.name == "clear";
+                if (clear_effect ?
+                        !expr.arguments.empty() :
+                        (expected == 0 || expr.arguments.size() != expected))
+                    throw std::runtime_error("native Array<int> effect supports only add(value), set(index,value), clear() or reserve(capacity); scalar expression supports only get(index) at byte " +
                         std::to_string(expr.offset));
                 for (std::size_t i = 0; i < expr.arguments.size(); ++i) {
                     const auto& argument = expr.arguments[i];
@@ -16699,7 +16789,10 @@ private:
                         *argument, variables, functions, depth + 1);
                     const bool index = (expr.name == "get" ||
                         expr.name == "get_copy" || expr.name == "set") && i == 0;
-                    if (actual != (index ? ScalarType::I64 : element))
+                    // reserve(capacity) takes a scalar count, not an element;
+                    // for Array<String> the count is still an int.
+                    const bool count = expr.name == "reserve" && i == 0;
+                    if (actual != (index || count ? ScalarType::I64 : element))
                         throw std::runtime_error(std::string(element == ScalarType::I64
                             ? "native Array<int> arguments require int, got "
                             : "native Array<String> argument type mismatch, got ") +
