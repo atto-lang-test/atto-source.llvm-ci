@@ -23,7 +23,7 @@ ok "$Z $R { $G s.total = s.total + s.step + m.value; }); self.send(self.handle_s
 INGRESS=NATIVE_ACTOR_INGRESS_UNSUPPORTED
 # the message
 no "$INGRESS" "$P receive(int m): void { return; }"
-no "$INGRESS" "$P receive(ActorMail<String> m): void { return; }"
+no "$INGRESS" "$P receive(ActorMail<bool> m): void { return; }"
 no "$INGRESS" "$P receive(ActorMail<int> m, int x): void { return; }"
 no "$INGRESS" "$P receive(self, ActorMail<int> m): void { return; }"
 no "$INGRESS" "$P pub receive(ActorMail<int> m): void { return; }"
