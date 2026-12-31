@@ -44,6 +44,8 @@ jobs:
         run: |
           cargo +1.97.0 build --locked --manifest-path nominal-compiler/Cargo.toml --bins
           cargo +1.97.0 test --locked --manifest-path nominal-compiler/Cargo.toml --bin atto-llvm
+      - name: Run compiled HTTP guests against resetting and stalled clients
+        run: python3 tests/native_http_client_faults.py nominal-compiler/target/debug/atto-llvm
   llvm-smoke:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
