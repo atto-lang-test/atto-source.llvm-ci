@@ -711,20 +711,24 @@ bool nonthrowing_protected_read(const Expression& expr) {
 }
 
 // Restrict arithmetic to checked scalar reads. General calls, array
-// mutations, ownership transfers and suspension are excluded. Explicit
-// updates may also use checked division outside the narrow loop island.
+// mutations, ownership transfers and suspension are excluded. The source of
+// an explicit update (`set x <- ...`) may also divide, call and read fields:
+// it is evaluated once, and the type and ownership passes check each operand.
 bool native_pure_scalar_tree(const Expression& expr, std::size_t depth = 1,
-                             bool allow_checked_division = false) {
+                             bool explicit_update = false) {
     require_expression_depth(depth, expr);
     if (nonthrowing_protected_read(expr)) return true;
+    if (explicit_update && (expr.kind == Expression::Kind::Call ||
+                            expr.kind == Expression::Kind::ArrayCall ||
+                            expr.kind == Expression::Kind::Field)) return true;
     if (expr.kind == Expression::Kind::Negate ||
             expr.kind == Expression::Kind::Abs ||
             expr.kind == Expression::Kind::LogicalNot)
-        return expr.left && native_pure_scalar_tree(*expr.left, depth + 1, allow_checked_division);
+        return expr.left && native_pure_scalar_tree(*expr.left, depth + 1, explicit_update);
     if (expr.kind == Expression::Kind::Add ||
             expr.kind == Expression::Kind::Subtract ||
             expr.kind == Expression::Kind::Multiply ||
-            (allow_checked_division && expr.kind == Expression::Kind::Divide) ||
+            (explicit_update && expr.kind == Expression::Kind::Divide) ||
             expr.kind == Expression::Kind::Remainder ||
             expr.kind == Expression::Kind::ShiftLeft ||
             expr.kind == Expression::Kind::ShiftRight ||
@@ -743,57 +747,18 @@ bool native_pure_scalar_tree(const Expression& expr, std::size_t depth = 1,
             expr.kind == Expression::Kind::LogicalOr ||
             expr.kind == Expression::Kind::LogicalXor)
         return expr.left && expr.right &&
-            native_pure_scalar_tree(*expr.left, depth + 1, allow_checked_division) &&
-            native_pure_scalar_tree(*expr.right, depth + 1, allow_checked_division);
+            native_pure_scalar_tree(*expr.left, depth + 1, explicit_update) &&
+            native_pure_scalar_tree(*expr.right, depth + 1, explicit_update);
     if (expr.kind == Expression::Kind::Conditional)
         return (expr.condition ||
                 (expr.condition_lhs && expr.condition_rhs)) &&
             expr.when_true && expr.when_false &&
-            (!expr.condition || native_pure_scalar_tree(*expr.condition, depth + 1, allow_checked_division)) &&
-            (!expr.condition_lhs || native_pure_scalar_tree(*expr.condition_lhs, depth + 1, allow_checked_division)) &&
-            (!expr.condition_rhs || native_pure_scalar_tree(*expr.condition_rhs, depth + 1, allow_checked_division)) &&
-            native_pure_scalar_tree(*expr.when_true, depth + 1, allow_checked_division) &&
-            native_pure_scalar_tree(*expr.when_false, depth + 1, allow_checked_division);
+            (!expr.condition || native_pure_scalar_tree(*expr.condition, depth + 1, explicit_update)) &&
+            (!expr.condition_lhs || native_pure_scalar_tree(*expr.condition_lhs, depth + 1, explicit_update)) &&
+            (!expr.condition_rhs || native_pure_scalar_tree(*expr.condition_rhs, depth + 1, explicit_update)) &&
+            native_pure_scalar_tree(*expr.when_true, depth + 1, explicit_update) &&
+            native_pure_scalar_tree(*expr.when_false, depth + 1, explicit_update);
     return false;
-}
-
-// First native loop-continuation island: the loop owns no new lexical
-// resources or actor effects, and every backedge sees the same stack slots.
-// No calls, class/array ownership, defer, throw, suspension, or scoped locals
-// can enter this CFG until path-sensitive drop/borrow proofs are available.
-bool native_scalar_loop_body(const std::vector<Statement>& body,
-                             std::size_t depth = 1) {
-    if (depth > 16 || body.empty() || body.size() > 16) return false;
-    for (const auto& stmt : body) {
-        switch (stmt.kind) {
-            case Statement::Kind::Break:
-            case Statement::Kind::Continue:
-                break;
-            case Statement::Kind::ScalarWrite:
-                if (stmt.receiver.empty() || !stmt.expression ||
-                        !native_pure_scalar_tree(*stmt.expression))
-                    return false;
-                break;
-            case Statement::Kind::Conditional:
-                if (!stmt.condition ||
-                        !native_pure_scalar_tree(*stmt.condition))
-                    return false;
-                if (!stmt.then_statements.empty() &&
-                        !native_scalar_loop_body(stmt.then_statements, depth + 1))
-                    return false;
-                if (!stmt.else_statements.empty() &&
-                        !native_scalar_loop_body(stmt.else_statements, depth + 1))
-                    return false;
-                break;
-            case Statement::Kind::Loop:
-                if (!native_scalar_loop_body(stmt.then_statements, depth + 1))
-                    return false;
-                break;
-            default:
-                return false;
-        }
-    }
-    return true;
 }
 
 // Conservative first native const-evaluator admission: only literal and
@@ -7868,7 +7833,13 @@ private:
         std::function<Statement()> foreach_statement;
         std::function<Statement()> scalar_loop_statement;
         std::function<std::vector<Statement>()> loop_body;
-        std::size_t scalar_loop_depth = 0;
+        // Lexical loops (loop, while, for) around the statement being parsed.
+        std::size_t loop_depth = 0;
+        struct LoopDepth {
+            std::size_t& depth;
+            explicit LoopDepth(std::size_t& enclosing) : depth(++enclosing) {}
+            ~LoopDepth() { --depth; }
+        };
         auto scoped_local = [&](bool ordered_root) {
             Statement statement; statement.kind = Statement::Kind::ScopedLocal;
             statement.offset = token_.offset;
@@ -7992,6 +7963,7 @@ private:
                 if (loop.scalar_update_arrow) require_binding_arrow();
                 else require("=");
                 loop.loop_step = expression(); require(")");
+                const LoopDepth inside(loop_depth);
                 loop.then_statements = loop_body(); return loop;
             }
             if (open.text != "(" || (mode.text != "const" && mode.text != "val") ||
@@ -8008,6 +7980,7 @@ private:
             require("of"); loop.expression = expression(); require(")");
             const auto receivers = class_receivers_;
             class_receivers_.insert(loop.branch_local->name);
+            const LoopDepth inside(loop_depth);
             loop.then_statements = loop_body();
             class_receivers_ = receivers;
             return loop;
@@ -8037,12 +8010,8 @@ private:
                 if (token_.text == ";" && (peek_next().text == "do" || peek_next().text == "{")) advance();
             }
             else require("loop");
-            if (++scalar_loop_depth > 16)
-                fail("native scalar loop nesting exceeds 16");
-            struct LoopDepth {
-                std::size_t& depth;
-                ~LoopDepth() { --depth; }
-            } scoped_depth{scalar_loop_depth};
+            const LoopDepth inside(loop_depth);
+            if (loop_depth > 16) fail("native scalar loop nesting exceeds 16");
             stmt.then_statements = loop_body();
             if (pretest) {
                 // `while c body` is `loop { if c { body } else { break; } }`: the
@@ -8063,27 +8032,6 @@ private:
                 // must not be taken for a separate statement.
                 fail("native post-test loop is unsupported; write ';' after the loop to start a separate while");
             }
-            if (!native_scalar_loop_body(stmt.then_statements))
-                fail("native scalar loop requires pure scalar writes and structured loop control; owner, call, suspension and cleanup are unsupported");
-            const auto check_scalar_writes = [&](const auto& self,
-                    const std::vector<Statement>& body) -> void {
-                for (const auto& item : body) {
-                    if (item.kind == Statement::Kind::ScalarWrite) {
-                        const auto local = std::find_if(value.locals.begin(), value.locals.end(),
-                            [&](const LocalBinding& binding) { return binding.name == item.receiver; });
-                        if (local == value.locals.end() || !local->owner_mutable ||
-                                local->heap_owned || local->int_array ||
-                                !local->class_name.empty() ||
-                                local->scalar_type != ScalarType::I64)
-                            fail("native scalar loop writes require a mutable lexical int, not an owner or parameter");
-                    }
-                    if (!item.then_statements.empty())
-                        self(self, item.then_statements);
-                    if (!item.else_statements.empty())
-                        self(self, item.else_statements);
-                }
-            };
-            check_scalar_writes(check_scalar_writes, stmt.then_statements);
             return stmt;
         };
         // Only a syntactically proven terminal failure path may be emitted as a
@@ -8280,7 +8228,7 @@ private:
                     continue;
                 }
                 if ((token_.text == "break" || token_.text == "continue") &&
-                        scalar_loop_depth > 0 && !finally_scope) {
+                        loop_depth > 0 && !finally_scope) {
                     statement.kind = token_.text == "break"
                         ? Statement::Kind::Break : Statement::Kind::Continue;
                     advance(); require(";");
@@ -8288,7 +8236,7 @@ private:
                     continue;
                 }
                 if ((token_.text == "break" || token_.text == "continue") && !finally_scope)
-                    fail("native break/continue in conditional arms requires verified loop continuation lowering");
+                    fail("break/continue requires an enclosing loop");
                 if (finally_scope && ((token_.text == "return" || token_.text == "^") ||
                         token_.text == "break" || token_.text == "continue"))
                     fail("return/break/continue cannot escape finally; finally is cleanup-only");
@@ -15311,6 +15259,7 @@ private:
             }
             std::function<bool(const Statement&)> ordered_frame = [&](const Statement& s) {
                 return s.kind == Statement::Kind::ScopedLocal || s.kind == Statement::Kind::ScalarWrite ||
+                    s.kind == Statement::Kind::Loop ||
                     std::any_of(s.then_statements.begin(), s.then_statements.end(), ordered_frame) ||
                     std::any_of(s.else_statements.begin(), s.else_statements.end(), ordered_frame);
             };
@@ -16146,15 +16095,19 @@ private:
             auto check_update_rhs = [&](const Expression& rhs, const TypeMap& env,
                                         const ScopedNominals& nominals) {
                 if (!native_pure_scalar_tree(rhs, 1, true))
-                    throw std::runtime_error("E_OWNERSHIP: native update arrow requires a pure scalar expression");
+                    throw std::runtime_error("E_OWNERSHIP: native update arrow requires a scalar expression");
                 std::vector<const Expression*> pending{&rhs};
                 while (!pending.empty()) {
                     const Expression& expression = *pending.back();
                     pending.pop_back();
-                    if (expression.kind == Expression::Kind::Field || expression.native_box_read)
+                    if (expression.native_box_read)
                         throw std::runtime_error("E_OWNERSHIP: native update arrow requires direct intrinsic scalar reads");
                     if (expression.kind == Expression::Kind::Variable)
                         require_intrinsic_binding(expression.name, env, nominals);
+                    // Receivers and arguments follow their own signatures.
+                    if (expression.kind == Expression::Kind::Call ||
+                            expression.kind == Expression::Kind::ArrayCall ||
+                            expression.kind == Expression::Kind::Field) continue;
                     scalar_children(expression, [&](const Expression& child) { pending.push_back(&child); });
                 }
             };

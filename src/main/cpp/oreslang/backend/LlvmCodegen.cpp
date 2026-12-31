@@ -3631,9 +3631,21 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         };
         std::function<void(const std::vector<Statement>&)> lower_arm;
         std::function<void(const Statement&)> lower_control;
-        // Only lexical, synchronous scalar loop backedges are admitted.
-        // The source validator prohibits scoped owners, calls and suspension.
-        std::vector<std::pair<llvm::BasicBlock*, llvm::BasicBlock*>> loop_targets;
+        // Only lexical, synchronous loop edges are admitted. A break or
+        // continue leaves every scope and span opened since the loop body began.
+        struct LoopTargets {
+            llvm::BasicBlock* next;
+            llvm::BasicBlock* leave;
+            std::size_t scopes;
+            std::size_t spans;
+        };
+        std::vector<LoopTargets> loop_targets;
+        auto lower_loop_body = [&](const std::vector<Statement>& body, llvm::BasicBlock* next,
+                llvm::BasicBlock* leave, std::size_t scopes) {
+            loop_targets.push_back({next, leave, scopes, active_telemetry_scopes.size()});
+            lower_arm(body);
+            loop_targets.pop_back();
+        };
         lower_arm = [&](const std::vector<Statement>& arm) {
             const auto scope_start = active_scopes.size();
             for (const auto& action : arm) {
@@ -3662,9 +3674,12 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                     stmt.kind == Statement::Kind::Continue) {
                 if (loop_targets.empty())
                     throw std::runtime_error("native break/continue has no lexical loop");
-                builder.CreateBr(stmt.kind == Statement::Kind::Break
-                    ? loop_targets.back().second
-                    : loop_targets.back().first);
+                const LoopTargets target = loop_targets.back();
+                for (auto i = active_telemetry_scopes.size(); i > target.spans; --i)
+                    builder.CreateCall(telemetryEnd, {active_telemetry_scopes[i - 1]});
+                for (auto i = active_scopes.size(); i > target.scopes; --i)
+                    finish_scope(active_scopes[i - 1]);
+                builder.CreateBr(stmt.kind == Statement::Kind::Break ? target.leave : target.next);
                 return;
             }
             if (stmt.kind == Statement::Kind::Loop) {
@@ -3675,9 +3690,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 builder.SetInsertPoint(header);
                 builder.CreateBr(body);
                 builder.SetInsertPoint(body);
-                loop_targets.emplace_back(header, exit);
-                lower_arm(stmt.then_statements);
-                loop_targets.pop_back();
+                lower_loop_body(stmt.then_statements, header, exit, active_scopes.size());
                 if (!native_block_has_terminator(builder.GetInsertBlock()))
                     builder.CreateBr(header);
                 builder.SetInsertPoint(exit);
@@ -3717,12 +3730,17 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 const auto counter = scoped_value(*stmt.branch_local, initial); active_scopes.push_back(counter);
                 auto* header = llvm::BasicBlock::Create(context, "for.index.header", function);
                 auto* body = llvm::BasicBlock::Create(context, "for.index.body", function);
+                auto* step = llvm::BasicBlock::Create(context, "for.index.step", function);
                 auto* exit = llvm::BasicBlock::Create(context, "for.index.exit", function);
                 builder.CreateBr(header); builder.SetInsertPoint(header);
                 auto* condition = lower(*stmt.condition, builder, i64, storage, field_storage, declarations, &region_moves);
                 builder.CreateCondBr(builder.CreateICmpNE(condition, llvm::ConstantInt::get(i64, 0)), body, exit);
-                builder.SetInsertPoint(body); lower_arm(stmt.then_statements);
-                if (!native_block_has_terminator(builder.GetInsertBlock())) {
+                builder.SetInsertPoint(body);
+                lower_loop_body(stmt.then_statements, step, exit, active_scopes.size());
+                if (!native_block_has_terminator(builder.GetInsertBlock())) builder.CreateBr(step);
+                if (llvm::pred_empty(step)) step->eraseFromParent();
+                else {
+                    builder.SetInsertPoint(step);
                     auto* next = lower(*stmt.loop_step, builder, i64, storage, field_storage, declarations, &region_moves);
                     builder.CreateStore(next, counter.address); builder.CreateBr(header);
                 }
@@ -3735,6 +3753,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 auto* entrance = builder.GetInsertBlock();
                 auto* header = llvm::BasicBlock::Create(context, "foreach.header", function);
                 auto* body = llvm::BasicBlock::Create(context, "foreach.body", function);
+                auto* step = llvm::BasicBlock::Create(context, "foreach.step", function);
                 auto* exit = llvm::BasicBlock::Create(context, "foreach.exit", function);
                 builder.CreateBr(header); builder.SetInsertPoint(header);
                 auto* index = builder.CreatePHI(i64, 2, "foreach.index");
@@ -3742,13 +3761,19 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 builder.CreateCondBr(builder.CreateICmpULT(index, length), body, exit);
                 builder.SetInsertPoint(body);
                 auto* element = builder.CreateCall(arrayGet, {selected, handle, index});
+                // The element belongs to the iteration, so break/continue end it too.
+                const auto outer_scopes = active_scopes.size();
                 auto scope = scoped_value(*stmt.branch_local, element); active_scopes.push_back(scope);
-                lower_arm(stmt.then_statements); active_scopes.pop_back();
+                lower_loop_body(stmt.then_statements, step, exit, outer_scopes); active_scopes.pop_back();
                 if (!native_block_has_terminator(builder.GetInsertBlock())) {
-                    end_scope(scope);
+                    end_scope(scope); builder.CreateBr(step);
+                } else forget_scope(scope);
+                if (llvm::pred_empty(step)) step->eraseFromParent();
+                else {
+                    builder.SetInsertPoint(step);
                     auto* next = builder.CreateAdd(index, llvm::ConstantInt::get(i64, 1));
                     auto* tail = builder.GetInsertBlock(); builder.CreateBr(header); index->addIncoming(next, tail);
-                } else forget_scope(scope);
+                }
                 builder.SetInsertPoint(exit); return;
             }
             llvm::Value* condition = nullptr;
