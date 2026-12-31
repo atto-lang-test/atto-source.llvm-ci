@@ -1,5 +1,5 @@
 // stop! is the same graceful actor stop, not force-stop or cancellation.
-define actor Worker as {
+define serial actor Worker as {
   const base: int = 40;
   let total: int = 0;
   pub fnc on_message(int n): int { return base + n; }

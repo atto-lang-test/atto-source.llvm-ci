@@ -1,6 +1,6 @@
 // The panic happens while the handler owns temporaries on the actor heap.
 // They must be dropped before the turn fails.
-define actor Fragile as {
+define serial actor Fragile as {
     let total: int = 0;
     pub fnc on_message(int n): int {
         const first: owned int = total + n;

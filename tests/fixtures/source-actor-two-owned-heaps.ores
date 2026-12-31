@@ -1,7 +1,7 @@
 // Two actors run one compiled handler but own separate native i64 heap slots.
 // Every message issues and drops two owned temporaries; persistent totals are
 // different and must remain isolated even though deliveries are interleaved.
-define actor Worker as {
+define serial actor Worker as {
   let total: int = 0;
   pub fnc on_message(int n): int {
     const previous: owned int = total + n;

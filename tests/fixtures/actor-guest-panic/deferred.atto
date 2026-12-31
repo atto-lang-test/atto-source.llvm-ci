@@ -5,7 +5,7 @@ fnc square(int n): int {
     defer n |> (|int x| -> || -> { note(x); });
     return n * n;
 }
-define actor Fragile as {
+define serial actor Fragile as {
     let total: int = 0;
     pub fnc on_message(int amount): int {
         total = total + square(amount);
