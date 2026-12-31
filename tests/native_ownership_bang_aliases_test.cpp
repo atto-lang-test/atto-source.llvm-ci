@@ -382,12 +382,15 @@ int main(int argc, char** argv) {
         if (program.functions.empty() || !program.functions[0].result)
             throw std::runtime_error("compiler ownership admission missing");
     }
-    // Current-main reconciliation of the narrow #1121 literal transfer pilot.
-    // Actual native parser/type/ownership admission, not object execution.
+    // Native parser/type/ownership admission for literal bindings and
+    // explicit updates of verified intrinsic scalar slots.
     for (const auto* body : {"let a <- 42; return a;",
                              "let int a <- 42; return a;",
                              "let int a = 0; set a <- 42; return a;",
                              "let int a = 0; set a = 42; return a;",
+                             "let int a = 10; let int b = 16; set a <- a + b; return a + b;",
+                             "let int a = 84; set a <- a / 2; return a;",
+                             "let bool flag = false; set flag <- !flag; return flag ? 42 : 0;",
                              "let bool flag <- true; return flag ? 42 : 0;",
                              "let bool flag <- false; set flag <- true; return flag ? 42 : 0;"}) {
         const auto program = oreslang::parse_program(
@@ -414,18 +417,23 @@ int main(int argc, char** argv) {
             throw std::runtime_error(std::string("native arrow unexpectedly admitted: ") + body);
     }
     for (const auto* body : {"let b = 42; let a <- b; return a;",
-                             "let a <- 21 + 21; return a;",
-                             "let a = 0; set a <- 21 + 21; return a;"}) {
+                             "let a <- 21 + 21; return a;"}) {
         semantic_reject(std::string("pub fnc main(): int { ") + body + " }",
                         "E_OWNERSHIP: native arrow pilot requires intrinsic int or bool literal");
     }
     // Scoped arrows retain ordinary branch-local type and ownership checks.
     for (const auto* body : {
             "if true { let int a <- 42; return a; } else { return 0; } return 0;",
-            "if true { let int a <- 0; set a <- 42; return a; } else { return 0; } return 0;"}) {
+            "if true { let int a <- 0; set a <- 42; return a; } else { return 0; } return 0;",
+            "if true { let int a = 21; set a <- a * 2; return a; } else { return 0; } return 0;",
+            "let int n = 0; for (let int i = 0; i < 7; set i <- i + 1) { set n <- n + 6; } return n;"}) {
         (void)oreslang::parse_program(std::string("pub fnc main(): int { ") + body + " }");
     }
     semantic_reject("pub fnc main(): int { if true { let int a <- 21 + 21; return a; } else { return 0; } return 0; }",
                     "E_OWNERSHIP: native arrow pilot requires intrinsic int or bool literal");
+    semantic_reject("fnc value(): int { return 42; } pub fnc main(): int { let int a = 0; set a <- value(); return a; }",
+                    "E_OWNERSHIP: native update arrow requires a pure scalar expression");
+    semantic_reject("pub fnc main(): int { let String a = \"text\"; set a <- a; return 42; }",
+                    "E_OWNERSHIP: native update arrow requires intrinsic int/bool binding");
     return 0;
 }

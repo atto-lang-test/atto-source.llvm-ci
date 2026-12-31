@@ -689,18 +689,21 @@ bool nonthrowing_protected_read(const Expression& expr) {
            expr.left->kind == Expression::Kind::Variable;
 }
 
-// Arithmetic over checked scalar reads is nonthrowing. Never admit
-// general calls, array mutations, ownership transfers, or suspension.
-bool native_pure_scalar_tree(const Expression& expr, std::size_t depth = 1) {
+// Restrict arithmetic to checked scalar reads. General calls, array
+// mutations, ownership transfers and suspension are excluded. Explicit
+// updates may also use checked division outside the narrow loop island.
+bool native_pure_scalar_tree(const Expression& expr, std::size_t depth = 1,
+                             bool allow_checked_division = false) {
     require_expression_depth(depth, expr);
     if (nonthrowing_protected_read(expr)) return true;
     if (expr.kind == Expression::Kind::Negate ||
             expr.kind == Expression::Kind::Abs ||
             expr.kind == Expression::Kind::LogicalNot)
-        return expr.left && native_pure_scalar_tree(*expr.left, depth + 1);
+        return expr.left && native_pure_scalar_tree(*expr.left, depth + 1, allow_checked_division);
     if (expr.kind == Expression::Kind::Add ||
             expr.kind == Expression::Kind::Subtract ||
             expr.kind == Expression::Kind::Multiply ||
+            (allow_checked_division && expr.kind == Expression::Kind::Divide) ||
             expr.kind == Expression::Kind::Remainder ||
             expr.kind == Expression::Kind::ShiftLeft ||
             expr.kind == Expression::Kind::ShiftRight ||
@@ -719,17 +722,17 @@ bool native_pure_scalar_tree(const Expression& expr, std::size_t depth = 1) {
             expr.kind == Expression::Kind::LogicalOr ||
             expr.kind == Expression::Kind::LogicalXor)
         return expr.left && expr.right &&
-            native_pure_scalar_tree(*expr.left, depth + 1) &&
-            native_pure_scalar_tree(*expr.right, depth + 1);
+            native_pure_scalar_tree(*expr.left, depth + 1, allow_checked_division) &&
+            native_pure_scalar_tree(*expr.right, depth + 1, allow_checked_division);
     if (expr.kind == Expression::Kind::Conditional)
         return (expr.condition ||
                 (expr.condition_lhs && expr.condition_rhs)) &&
             expr.when_true && expr.when_false &&
-            (!expr.condition || native_pure_scalar_tree(*expr.condition, depth + 1)) &&
-            (!expr.condition_lhs || native_pure_scalar_tree(*expr.condition_lhs, depth + 1)) &&
-            (!expr.condition_rhs || native_pure_scalar_tree(*expr.condition_rhs, depth + 1)) &&
-            native_pure_scalar_tree(*expr.when_true, depth + 1) &&
-            native_pure_scalar_tree(*expr.when_false, depth + 1);
+            (!expr.condition || native_pure_scalar_tree(*expr.condition, depth + 1, allow_checked_division)) &&
+            (!expr.condition_lhs || native_pure_scalar_tree(*expr.condition_lhs, depth + 1, allow_checked_division)) &&
+            (!expr.condition_rhs || native_pure_scalar_tree(*expr.condition_rhs, depth + 1, allow_checked_division)) &&
+            native_pure_scalar_tree(*expr.when_true, depth + 1, allow_checked_division) &&
+            native_pure_scalar_tree(*expr.when_false, depth + 1, allow_checked_division);
     return false;
 }
 
@@ -7590,8 +7593,11 @@ private:
                 loop.branch_local->owner_mutable = true; loop.branch_local->assignable = true;
                 require("="); loop.branch_local->initializer = expression(); require(";");
                 loop.condition = expression(); require(";");
+                loop.scalar_update_arrow = accept("set");
                 if (identifier() != loop.branch_local->name) fail("native index loop must update its own counter");
-                require("="); loop.loop_step = expression(); require(")"); require("{");
+                if (loop.scalar_update_arrow) require_binding_arrow();
+                else require("=");
+                loop.loop_step = expression(); require(")"); require("{");
                 loop.then_statements = branch_arm(false, false); require("}"); return loop;
             }
             if (open.text != "(" || (mode.text != "const" && mode.text != "val") ||
@@ -7865,8 +7871,8 @@ private:
                     actions.push_back(scoped_local(false));
                     continue;
                 }
-                if (at_literal_transfer_set()) {
-                    actions.push_back(literal_transfer_set());
+                if (at_scalar_update_arrow()) {
+                    actions.push_back(scalar_update_arrow());
                     continue;
                 }
                 // Contextual `set name = expr` shares the existing scalar-write checks.
@@ -9026,10 +9032,9 @@ private:
                                                value.actor_stops.size() - 1});
                 continue;
             }
-            // Contextual literal transfer is admitted only in the existing
-            // top-level scalar statement path. Plain assignment is unchanged.
-            if (at_literal_transfer_set()) {
-                value.statements.push_back(literal_transfer_set());
+            // Explicit scalar updates share the checked scalar-write path.
+            if (at_scalar_update_arrow()) {
+                value.statements.push_back(scalar_update_arrow());
                 continue;
             }
             // Contextual `set name = expr` shares the existing scalar-write checks.
@@ -13360,7 +13365,7 @@ private:
         const auto second = probe.next();
         return binding_arrow_pair(first, second);
     }
-    bool at_literal_transfer_set() const {
+    bool at_scalar_update_arrow() const {
         if (token_.text != "set") return false;
         Lexer probe = lexer_;
         if (probe.next().kind != Kind::Identifier) return false;
@@ -13404,14 +13409,15 @@ private:
         }
         return binding;
     }
-    Statement literal_transfer_set() {
+    Statement scalar_update_arrow() {
         Statement statement;
         statement.offset = token_.offset;
         statement.kind = Statement::Kind::ScalarWrite;
         require("set");
         statement.receiver = identifier();
         require_binding_arrow();
-        statement.expression = literal_transfer_rhs();
+        statement.scalar_update_arrow = true;
+        statement.expression = expression();
         require(";");
         return statement;
     }
@@ -15486,12 +15492,48 @@ private:
             }
 
             using ScopedNominals = std::unordered_set<std::string>;
+            ScopedNominals nonintrinsic_bindings;
+            for (const auto& local : fn.locals) {
+                if (local.heap_owned || local.native_box_i64 || local.int_array ||
+                        local.record_view || !local.class_name.empty() || !local.sum_type.empty())
+                    nonintrinsic_bindings.insert(local.name);
+            }
+            for (const auto& parameter : fn.parameters) {
+                if (!parameter.class_name.empty() || !parameter.sum_type.empty() ||
+                        !parameter.generic_type.empty() || !parameter.structural_contract.empty())
+                    nonintrinsic_bindings.insert(parameter.name);
+            }
+            for (const auto& actor : fn.actor_spawns)
+                nonintrinsic_bindings.insert(actor.name);
+            auto require_intrinsic_binding = [&](const std::string& name, const TypeMap& env,
+                                                  const ScopedNominals& nominals) {
+                const auto found = env.find(name);
+                if (found == env.end() || found->second == ScalarType::String ||
+                        nonintrinsic_bindings.count(name) || nominals.count(name))
+                    throw std::runtime_error("E_OWNERSHIP: native update arrow requires intrinsic int/bool binding '" + name + "'");
+            };
+            auto check_update_rhs = [&](const Expression& rhs, const TypeMap& env,
+                                        const ScopedNominals& nominals) {
+                if (!native_pure_scalar_tree(rhs, 1, true))
+                    throw std::runtime_error("E_OWNERSHIP: native update arrow requires a pure scalar expression");
+                std::vector<const Expression*> pending{&rhs};
+                while (!pending.empty()) {
+                    const Expression& expression = *pending.back();
+                    pending.pop_back();
+                    if (expression.kind == Expression::Kind::Field || expression.native_box_read)
+                        throw std::runtime_error("E_OWNERSHIP: native update arrow requires direct intrinsic scalar reads");
+                    if (expression.kind == Expression::Kind::Variable)
+                        require_intrinsic_binding(expression.name, env, nominals);
+                    scalar_children(expression, [&](const Expression& child) { pending.push_back(&child); });
+                }
+            };
             std::function<void(const Statement&, TypeMap&, AssignableMap&, ScopedNominals&)> check_statement_types;
             check_statement_types = [&](const Statement& stmt, TypeMap& env, AssignableMap& assignable,
                                         ScopedNominals& nominals) {
                 auto scoped_type = [&](const LocalBinding& local, TypeMap& scope,
                                        AssignableMap& permissions, ScopedNominals& scoped_nominals) {
-                    if (local.int_array || local.heap_owned || !local.class_name.empty() || !local.sum_type.empty())
+                    if (local.int_array || local.heap_owned || local.native_box_i64 ||
+                            local.record_view || !local.class_name.empty() || !local.sum_type.empty())
                         scoped_nominals.insert(local.name);
                     scope.emplace(local.name, local.scalar_type);
                     permissions.emplace(local.name, local.assignable);
@@ -15514,6 +15556,8 @@ private:
                     ScopedNominals body_nominals = nominals;
                     scoped_type(*stmt.branch_local, body, body_assignable, body_nominals);
                     require_scalar(*stmt.condition, ScalarType::Bool, "index condition", body);
+                    if (stmt.scalar_update_arrow)
+                        check_update_rhs(*stmt.loop_step, body, body_nominals);
                     require_scalar(*stmt.loop_step, ScalarType::I64, "index update", body);
                     for (const auto& action : stmt.then_statements)
                         check_statement_types(action, body, body_assignable, body_nominals);
@@ -15609,6 +15653,10 @@ private:
                     if (permission == assignable.end() || !permission->second)
                         throw std::runtime_error(
                             "E_IMMUTABLE_REBIND: cannot reassign immutable scalar local '" + stmt.receiver + "'");
+                    if (stmt.scalar_update_arrow) {
+                        require_intrinsic_binding(stmt.receiver, env, nominals);
+                        check_update_rhs(*stmt.expression, env, nominals);
+                    }
                     require_scalar(*stmt.expression, env.at(stmt.receiver),
                         "native scalar assignment", env);
                     return;
