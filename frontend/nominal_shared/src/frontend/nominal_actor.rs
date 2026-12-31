@@ -577,6 +577,9 @@ impl Checker<'_> {
                         Ok(TypedValue::owned(Ty::TaskReady(payload), receiver.value))
                     }
                     "cancel_task" => {
+                        // Cancellation is part of the recursive value runtime,
+                        // even when this task's own result is a plain scalar.
+                        self.uses_arrays = true;
                         Ok(self.cli_value(Ty::Void, CliOp::TaskCancel, vec![receiver.value]))
                     }
                     _ => Err(error("unknown task control method")),

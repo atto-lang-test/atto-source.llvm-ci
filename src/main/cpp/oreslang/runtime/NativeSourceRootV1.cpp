@@ -1117,6 +1117,22 @@ void abandon_task_pending_locked(OresSourceRootContextV1 &context, OresSourceTas
     }
     task.pending = {};
 }
+// Nobody can await an abandoned request, so its receipt goes with its reply.
+void reap_abandoned_requests_locked(OresSourceRootContextV1 &context) {
+    for (auto i = context.requests.begin(); i != context.requests.end();)
+        i = i->second->abandoned && i->second->completed ? context.requests.erase(i) : std::next(i);
+}
+// A cancelled or failed task may end before it awaits a request it admitted.
+void abandon_task_requests_locked(OresSourceRootContextV1 &context, int64_t task_id) {
+    for (auto &[id, request] : context.requests) {
+        (void)id;
+        if (request->caller_task == task_id) {
+            request->waiter = {};
+            request->abandoned = true;
+        }
+    }
+    reap_abandoned_requests_locked(context);
+}
 void notify_pipe_graph_locked(OresSourceRootContextV1 &context, int64_t graph_id) {
     if (!graph_id)
         return;
@@ -1715,6 +1731,7 @@ void actor_control_v2(void *raw, size_t slot, uint64_t payload) {
         if (context.actors.at(request->actor).ref.actor_slot == slot && !request->completed)
             fail_request(context, *request, ORES_SOURCE_REQUEST_REPLY_ERROR, io_failure(ECANCELED, "actor stopped"));
     }
+    reap_abandoned_requests_locked(context);
 }
 void actor_receive_v2(OresSourceRootContextV1 &context, LocalActor &actor, Request &request) {
     require(actor.initialized && actor.descriptor_v2 && request.payload_v2 &&
@@ -1990,6 +2007,7 @@ void child_failure(void *raw, size_t slot, OresNativeActorTerminalFailure termin
             if (request->actor == handle && !request->started && !request->completed)
                 fail_request(context, *request, ORES_SOURCE_REQUEST_REPLY_ERROR, io_failure(EIO, "actor failure"));
         }
+        reap_abandoned_requests_locked(context);
         return;
     }
     require(false); // A receipt must belong to a registered exact child.
@@ -2341,6 +2359,7 @@ void task_finish(OresSourceTaskContextV1 &task, bool success, int64_t result) {
         // Revoke it before retiring the graph, including STOP/SIGTERM races
         // where all stages finish before the cancelled task gets its turn.
         abandon_task_pending_locked(context, task);
+        abandon_task_requests_locked(context, task.id);
         require(pipe_children_done(context, task.id));
         for (auto graph = context.pipe_graphs.begin(); graph != context.pipe_graphs.end();) {
             if (graph->second.owner_task == task.id) {

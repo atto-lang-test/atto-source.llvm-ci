@@ -1568,13 +1568,13 @@ impl Parser {
             if self.peek() == "state" && self.tokens.get(self.at + 1).is_some_and(|t| t == "{") {
                 self.at += 2;
                 while !self.eat("}") {
-                    let field = self.actor_field()?;
+                    let field = self.actor_field(false)?;
                     mail::add_actor_field(&mut fields, field)?;
                 }
                 continue;
             }
             if matches!(self.peek(), "let" | "val") {
-                let field = self.actor_field()?;
+                let field = self.actor_field(false)?;
                 mail::add_actor_field(&mut fields, field)?;
                 continue;
             }
@@ -1737,7 +1737,7 @@ impl Parser {
                     self.need("{")?;
                     let mut fields = Vec::new();
                     while !self.eat("}") {
-                        let field = self.actor_field()?;
+                        let field = self.actor_field(true)?;
                         mail::add_actor_field(&mut fields, field)?;
                     }
                     attached.push((actor, fields));

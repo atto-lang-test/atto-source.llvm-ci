@@ -104,7 +104,7 @@ impl Parser {
             (true, mutable),
         ))
     }
-    pub(super) fn actor_field(&mut self) -> Result<RawField, String> {
+    pub(super) fn actor_field(&mut self, attached: bool) -> Result<RawField, String> {
         let mutable = if self.eat("let") {
             true
         } else {
@@ -113,7 +113,8 @@ impl Parser {
         };
         let ty = self.ty(0)?;
         let name = self.name()?;
-        let init = if self.eat("=") {
+        // An attached state block may write `let int count: 0;`.
+        let init = if self.eat("=") || (attached && self.eat(":")) {
             Some(self.expr(0, 0)?)
         } else {
             None

@@ -253,6 +253,7 @@ impl Imports<FuncId> {
             .iter()
             .any(|a| a.pipe.is_some() || a.generic.as_ref().is_some_and(|g| g.v2))
             || program.tasks.iter().any(|t| t.layout.is_some())
+            || (uses_arrays && !program.tasks.is_empty())
             || !program.channels.is_empty())
         .then(|| V2Imports::declare(module))
         .transpose()?;

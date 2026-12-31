@@ -40,14 +40,31 @@ case "$mail_symbols" in
     2) mail_flag=-DORES_SOURCE_HAS_MAIL_ACTORS=1 ;;
     *) printf 'incomplete general actor descriptor inventory\n' >&2; exit 2 ;;
 esac
+# A caller that links many guests against one unchanged checkout can name a
+# directory for the runtime objects, so they compile once per set of flags.
+units="$output"
+if [[ -n "${ATTO_RUNTIME_OBJECTS:-}" ]]; then
+    units="$ATTO_RUNTIME_OBJECTS/$(printf '%s ' "${flags[@]}" "$actor_flag" "$pipe_flag" "$network_flag" "$mail_flag" | shasum -a 256 | cut -c1-16)"
+    mkdir -p "$units"
+fi
+unit() { # unit NAME COMMAND...: compile NAME.o unless this run already has it
+    local target="$units/$1.o"
+    shift
+    if [[ "$units" == "$output" || ! -f "$target" ]]; then
+        "$@" -o "$target.$$"
+        mv -f "$target.$$" "$target"
+    fi
+    runtime+=("$target")
+}
 for name in NativeActorScheduler ActorOwnedI64Heap NativeOresVM NativeActorFuture SourceActorBootstrap \
     NativeExecutionContextStore NativeContinuationStore NativeAwaitTraceBridge NativeLogicalTrace \
     NativeActorLogicalFramesV1 NativeStringRegion SourceActorStringIngress NativeRecordRegion NativeIntArrayRegion NativeProcessValues NativeStringArrayCodec NativeRecordTextRetention; do
-    "$clang" "${flags[@]}" -std=c11 -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.c" -o "$output/$name.o"
-    runtime+=("$output/$name.o")
+    unit "$name" "$clang" "${flags[@]}" -std=c11 -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.c"
 done
-"$cxx" "${flags[@]}" "$actor_flag" "$pipe_flag" "$network_flag" "$mail_flag" -std=c++17 -Wall -Wextra -Wpedantic -Werror -pthread -I "$root/src/main/cpp" \
-    "$root/src/main/cpp/oreslang/runtime/NativeSourceRootV1.cpp" "$root/src/main/cpp/oreslang/runtime/NativeSourceTransferV2.cpp" "$root/src/main/cpp/oreslang/runtime/NativeSourceBytesV1.cpp" "$root/src/main/cpp/oreslang/runtime/NativeSourceTcpV1.cpp" "$object" "${runtime[@]}" -lsqlite3 -o "$output/native-cli"
+for name in NativeSourceRootV1 NativeSourceTransferV2 NativeSourceBytesV1 NativeSourceTcpV1; do
+    unit "$name" "$cxx" "${flags[@]}" "$actor_flag" "$pipe_flag" "$network_flag" "$mail_flag" -std=c++17 -Wall -Wextra -Wpedantic -Werror -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.cpp"
+done
+"$cxx" "${flags[@]}" -pthread "$object" "${runtime[@]}" -lsqlite3 -o "$output/native-cli"
 python3 - "$root" "$output" "$object" "$clang" "$cxx" "${SANITIZE:-0}" <<'PY_RECEIPT'
 import hashlib
 import json
