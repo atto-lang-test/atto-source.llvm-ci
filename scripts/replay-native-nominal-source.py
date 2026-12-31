@@ -31,6 +31,7 @@ STANDALONE_RUNTIME = (
     "NativeIntArrayRegion",
     "NativeStringRegion",
     "NativeStringArrayCodec",
+    "NativeStringSplit",
     "NativeRecordTextRetention",
     "NativeProcessValues",
 )

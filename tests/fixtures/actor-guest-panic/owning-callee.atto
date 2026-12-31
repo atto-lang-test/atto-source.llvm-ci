@@ -4,7 +4,7 @@ fnc boxed(int n): int {
     const cell: owned int = n * n;
     return cell * n;
 }
-define actor Fragile as {
+define serial actor Fragile as {
     let total: int = 0;
     pub fnc on_message(int amount): int {
         total = total + boxed(amount);

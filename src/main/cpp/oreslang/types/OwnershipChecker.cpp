@@ -1458,6 +1458,7 @@ void validate_i64_ownership(Program& program) {
                         "ownership violation: break/continue must preserve outer owners and loans");
                 return;
             }
+            if (stmt.kind == Statement::Kind::Throw) return; // the process ends here
             if (stmt.kind == Statement::Kind::Loop) {
                 if (++scalar_loop_depth > 16)
                     throw std::runtime_error("ownership violation: native scalar loop nesting limit");
