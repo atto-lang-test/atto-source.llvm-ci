@@ -5331,12 +5331,10 @@ extern "C" int32_t ores_source_mail_report(int64_t report, uint64_t what, int64_
         *out = statuses[static_cast<size_t>(index)] - '0';
     return ORES_SOURCE_OP_OK;
 }
-extern "C" int32_t ores_source_mail_restarted(uint64_t keep_writes, int64_t *out) {
+extern "C" int32_t ores_source_mail_restarted(int64_t *out) {
     auto *mail = current_mail();
     if (!mail || !out || mail->started)
         return ORES_SOURCE_OP_DENIED;
-    if (keep_writes)
-        mail->stored.reset();
     *out = mail->restarted;
     return ORES_SOURCE_OP_OK;
 }

@@ -27,7 +27,7 @@ impl MailImports<FuncId> {
         Ok(Self {
             spawn: import("ores_source_mail_spawn", 6)?,
             send: import("ores_source_mail_send", 6)?,
-            restarted: import("ores_source_mail_restarted", 2)?,
+            restarted: import("ores_source_mail_restarted", 1)?,
             reserve: import("ores_source_mail_reserve", 2)?,
             start: import("ores_source_mail_start", 4)?,
             slot_drop: import("ores_source_mail_slot_drop", 1)?,
@@ -93,10 +93,7 @@ impl Lower<'_, '_> {
                     true,
                 )
             }
-            CliOp::MailRestarted(keep) => {
-                let keep = constant(self.builder, i64::from(keep));
-                Ok(self.http_out(runtime.restarted, vec![keep]))
-            }
+            CliOp::MailRestarted => Ok(self.http_out(runtime.restarted, vec![])),
             CliOp::MailReserve(ordinal) => {
                 let ordinal = constant(self.builder, ordinal as i64);
                 Ok(self.http_out(runtime.reserve, vec![ordinal]))

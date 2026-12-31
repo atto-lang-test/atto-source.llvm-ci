@@ -4123,8 +4123,6 @@ struct Checker<'a> {
     claimed_http: bool,
     reply_protocol: Option<usize>,
     state_taken: HashSet<usize>,
-    /// Immutable actor state the start hook has assigned.
-    state_initialized: HashSet<usize>,
     /// Inside the `init` of a general actor.
     in_init: bool,
     state_guard: Option<(String, bool)>,
@@ -4473,6 +4471,9 @@ impl Checker<'_> {
         Ok(())
     }
     fn consume(&mut self, scope: &mut Scope, name: &str) -> Result<TypedValue, String> {
+        if let Some(list) = self.take_targets(scope, name)? {
+            return Ok(list);
+        }
         if let (Some(audit), Some(binding)) = (&mut self.audit, scope.get(name)) {
             audit.take(binding);
         }
@@ -4780,8 +4781,9 @@ impl Checker<'_> {
 
     fn guard_statements_allowed(name: &str, body: &[Stmt]) -> bool {
         body.iter().all(|stmt| match stmt {
-            Stmt::Set(Expr::Member(receiver, _), rhs) => {
-                matches!(receiver.as_ref(), Expr::Name(binding) if binding == name)
+            Stmt::Set(place, rhs) => {
+                matches!(Self::first_value(place).0, Expr::Member(receiver, _)
+                    if matches!(receiver.as_ref(), Expr::Name(binding) if binding == name))
                     && Self::guard_expression_allowed(rhs)
             }
             Stmt::Let(_, _, value, _) => Self::guard_expression_allowed(value),
@@ -6716,10 +6718,12 @@ impl Checker<'_> {
                 continue;
             };
             Self::check_loop_loan(original, next)?;
-            if original.ty.owner()
-                && (next.moved != original.moved
-                    || next.moved_fields != original.moved_fields
-                    || next.task_result_consumed != original.task_result_consumed)
+            // A taken target list is no owner, but its name ended as well.
+            if next.moved && !original.moved
+                || original.ty.owner()
+                    && (next.moved != original.moved
+                        || next.moved_fields != original.moved_fields
+                        || next.task_result_consumed != original.task_result_consumed)
             {
                 return Err(error("loop-carried owner move has no ownership join"));
             }
@@ -7132,7 +7136,7 @@ impl Checker<'_> {
                     }
                     result.push(Instruction::Let(index, expression));
                 }
-                Stmt::Set(target, value) => match target {
+                Stmt::Set(target, value) => match Self::first_value(target).0 {
                     Expr::Name(name) => {
                         let binding = scope
                             .get(name)
@@ -7192,16 +7196,20 @@ impl Checker<'_> {
                             self.uses_cli = true;
                             continue;
                         }
-                        if binding.moved || !binding.flavor.rebinds() || binding.ty.owner() {
+                        let list = self.declarations.target_message(binding.ty).is_some();
+                        if binding.moved && !list || !binding.flavor.rebinds() || binding.ty.owner()
+                        {
                             return Err(error("set requires a rebindable scalar"));
                         }
                         let value = self.expression(scope, value)?.expect(binding.ty, false)?;
                         let value = self.hoist_numeric_continuations(value, &mut result)?;
                         result.push(Instruction::Set(binding.index, value));
+                        scope.get_mut(name).expect("checked binding").moved = false;
                     }
                     Expr::Member(receiver, name) => {
                         if let Some((index, ty, mutable)) = self.state_member(receiver, name)? {
-                            if !(mutable || self.initializes_state(index)?)
+                            let first = Self::first_value(target).1;
+                            if !(mutable || first)
                                 || !self.state_guard.as_ref().is_some_and(|(_, write)| *write)
                             {
                                 return Err(error(
@@ -7216,9 +7224,14 @@ impl Checker<'_> {
                                 let rhs = self
                                     .expression_expected(scope, value, Some(ty))?
                                     .expect(ty, ty.owner())?;
-                                result.push(Instruction::Eval(
+                                let write = vec![Instruction::Eval(
                                     self.generic_state_set(index, ty, rhs)?.value,
-                                ));
+                                )];
+                                result.extend(if first {
+                                    self.keep_after_restart(write)
+                                } else {
+                                    write
+                                });
                                 continue;
                             }
                             let rhs = self.expression(scope, value)?.expect(ty, false)?;
@@ -7955,7 +7968,6 @@ fn checked(
             claimed_http: false,
             reply_protocol: None,
             state_taken: HashSet::new(),
-            state_initialized: HashSet::new(),
             in_init: false,
             state_guard: None,
             actor_member_stack: Vec::new(),
