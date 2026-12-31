@@ -76,6 +76,12 @@ def main():
     if "mod mail;" in nominal:
         mail = read("src/frontend/nominal_mail.rs")
         write("src/frontend/nominal_mail.rs", mail.replace("pub(crate)", "pub"))
+    if "mod enums;" in nominal:
+        enums = read("src/frontend/nominal_enum.rs")
+        write("src/frontend/nominal_enum.rs", enums.replace("pub(crate)", "pub"))
+    if "mod targets;" in nominal:
+        targets = read("src/frontend/nominal_targets.rs")
+        write("src/frontend/nominal_targets.rs", targets.replace("pub(crate)", "pub"))
     if "mod stream;" in nominal:
         stream = read("src/frontend/nominal_stream.rs")
         write("src/frontend/nominal_stream.rs", stream.replace("pub(crate)", "pub"))

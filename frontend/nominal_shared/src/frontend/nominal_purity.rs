@@ -228,7 +228,7 @@ impl<'a> Effects<'a> {
                 self.statements(body);
                 self.value(result);
             }
-            Value::ActorInline(body, result) => {
+            Value::ActorInline(body, result) | Value::Block(body, result) => {
                 self.statements(body);
                 self.value(result);
             }
@@ -274,6 +274,13 @@ fn actor_cli(op: CliOp) -> bool {
                 | CliOp::ActorStop
                 | CliOp::MailSpawn(..)
                 | CliOp::MailSend(..)
+                | CliOp::MailReserve(_)
+                | CliOp::MailRestarted(_)
+                | CliOp::MailStart
+                | CliOp::MailSlotDrop
+                | CliOp::MailTargets
+                | CliOp::MailBroadcast
+                | CliOp::MailReport
                 | CliOp::MailStateGet(_)
                 | CliOp::MailStateSet(_)
         )

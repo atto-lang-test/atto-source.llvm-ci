@@ -21,6 +21,7 @@ cli_imports! {
     set_exit_code: "ores_source_root_set_exit_code", 1;
     scratch_begin: "ores_source_root_scratch_begin", 1;
     scratch_end: "ores_source_root_scratch_end", 1;
+    root_error: "ores_source_root_uncaught_error", 1;
     frame_push: "ores_source_cli_frame_push", 2;
     frame_pop: "ores_source_cli_frame_pop", 2;
     args_count: "ores_source_cli_args_count", 1;
@@ -543,6 +544,13 @@ impl Lower<'_, '_> {
             op,
             CliOp::MailSpawn(..)
                 | CliOp::MailSend(..)
+                | CliOp::MailReserve(_)
+                | CliOp::MailRestarted(_)
+                | CliOp::MailStart
+                | CliOp::MailSlotDrop
+                | CliOp::MailTargets
+                | CliOp::MailBroadcast
+                | CliOp::MailReport
                 | CliOp::MailStateGet(_)
                 | CliOp::MailStateSet(_)
         ) {
@@ -655,6 +663,13 @@ impl Lower<'_, '_> {
             | CliOp::PipeSpawn(..)
             | CliOp::MailSpawn(..)
             | CliOp::MailSend(..)
+            | CliOp::MailReserve(_)
+            | CliOp::MailRestarted(_)
+            | CliOp::MailStart
+            | CliOp::MailSlotDrop
+            | CliOp::MailTargets
+            | CliOp::MailBroadcast
+            | CliOp::MailReport
             | CliOp::MailStateGet(_)
             | CliOp::MailStateSet(_) => unreachable!(),
             CliOp::StreamNext(..) => return Err("E_STREAM_NEXT_REQUIRES_CONTINUATION".into()),

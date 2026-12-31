@@ -88,6 +88,15 @@ pub enum CliOp {
     PipeEmit,
     MailSpawn(usize, SupervisorSelection),
     MailSend(usize, i64),
+    MailReserve(usize),
+    /// Whether this start hook follows a restart, and whether its state
+    /// writes then outlive the stored state.
+    MailRestarted(bool),
+    MailStart,
+    MailSlotDrop,
+    MailTargets,
+    MailBroadcast,
+    MailReport,
     MailStateGet(usize),
     MailStateSet(usize),
 }
@@ -114,6 +123,9 @@ impl Checker<'_> {
         } else {
             self.expression(scope, target)?
         };
+        if matches!(receipt.ty, Ty::Enum(_) | Ty::Data(_)) {
+            return self.outcome_enum(scope, receipt, arms);
+        }
         let Ty::TryWrite(id) = receipt.ty else {
             return Err(error("immediate write match requires TryWriteResult"));
         };
@@ -674,7 +686,9 @@ pub(super) fn rebinds_outer_text(
     local_types: &[Ty],
 ) -> bool {
     code.iter().any(|instruction| match instruction {
-        Instruction::Set(index, _) => *index < local_start && local_types[*index] == Ty::Text,
+        Instruction::Set(index, _) => {
+            *index < local_start && matches!(local_types[*index], Ty::Text | Ty::Data(_))
+        }
         Instruction::If(_, yes, no) | Instruction::Try(yes, _, no) => {
             rebinds_outer_text(yes, local_start, local_types)
                 || rebinds_outer_text(no, local_start, local_types)

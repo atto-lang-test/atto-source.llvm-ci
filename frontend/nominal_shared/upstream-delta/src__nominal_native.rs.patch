@@ -2,7 +2,7 @@
 +++ b/src/nominal_native.rs
 @@ -1,2 +1,2 @@
 -//! Independent native code generation for the synchronous nominal graph.
-+//! Nominal graph SSA planning pinned from atto-source.cranelift fb416045a36b.
++//! Nominal graph SSA planning pinned from atto-source.cranelift 588b62b2306e.
  //! Checked record/String ABI operations are shared with native runtimes; the
 @@ -4,13 +4,12 @@
  use crate::nominal_frontend::{
@@ -24,22 +24,22 @@
 -use cranelift_object::{ObjectBuilder, ObjectModule};
 +use cranelift_module::{DataDescription, FuncId, Linkage};
  use std::collections::{BTreeMap, BTreeSet};
-@@ -71,3 +70,3 @@
+@@ -74,3 +73,3 @@
  fn declare(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      name: &str,
-@@ -187,3 +186,3 @@
+@@ -190,3 +189,3 @@
      fn declare(
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          program: &Program,
-@@ -380,3 +379,3 @@
+@@ -383,3 +382,3 @@
          &self,
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          ctx: &mut cranelift_codegen::Context,
-@@ -475,9 +474,8 @@
+@@ -478,9 +477,8 @@
      match &function.body[function.body.len() - 2..] {
 -        [
 -            Instruction::Eval(Guest::Print(ty, stderr, _)),
@@ -55,32 +55,32 @@
 +            })
 +        }
          _ => None,
-@@ -497,3 +495,3 @@
+@@ -502,3 +500,3 @@
  fn serve_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -517,3 +515,3 @@
+@@ -522,3 +520,3 @@
  fn task_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -542,3 +540,3 @@
+@@ -547,3 +545,3 @@
  fn v2_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -2015,3 +2013,3 @@
+@@ -2058,3 +2056,3 @@
  fn emit_function(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2231,3 +2229,3 @@
+@@ -2281,3 +2279,3 @@
  fn emit_wrapper(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2328,17 +2326,11 @@
+@@ -2378,17 +2376,11 @@
  
 -fn object_module() -> Result<ObjectModule, String> {
 -    let mut flags = settings::builder();
@@ -105,7 +105,7 @@
 +) -> Result<String, String> {
 +    let mut module = IrModule::new();
      if module.target_config().pointer_type() != I64 {
-@@ -2592,3 +2584,3 @@
+@@ -2647,3 +2639,3 @@
      }
 -    module.finish().emit().map_err(|e| e.to_string())
 -}

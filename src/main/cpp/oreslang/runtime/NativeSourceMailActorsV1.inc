@@ -73,18 +73,19 @@ struct MailActor {
     uint64_t next_sequence = 0;
     size_t outstanding = 0; // accepted messages whose receive has not settled
     size_t reserved = 0;    // accepted messages of senders that have not committed
+    bool spawned = false, dropped = false; // a reserved slot until spawned
     bool start_counted = false, stopping = false, forced = false, ended = false, kicked = false;
     // Lane state.
     std::unique_ptr<MailHeap> heap = std::make_unique<MailHeap>();
     std::vector<MailSlot> live, committed;
-    std::optional<std::vector<MailSlot>> stored; // carried over a restart
+    std::optional<std::vector<MailSlot>> stored; // replaces what a restarted initializer writes
     std::map<int64_t, MailFrame> frames;
     std::deque<std::pair<int64_t, OresNativeWakeOutcome>> held;
     std::deque<uint64_t> failures;
     size_t receives = 0, tickets = 0;
     int64_t exclusive = 0; // the start or tear_down hook runs alone
     int64_t holder = 0;    // waits for output the source did not await
-    bool started = false;
+    bool started = false, restarted = false;
 };
 void mail_kick_locked(OresSourceRootContextV1 &context, LocalActor &actor) {
     auto &mail = *actor.mail;
@@ -97,6 +98,20 @@ void mail_force_locked(OresSourceRootContextV1 &context, LocalActor &actor) {
     actor.mail->forced = actor.mail->stopping = true;
     if (!actor.mail->ended)
         mail_kick_locked(context, actor);
+}
+// Ends a slot that was never spawned; its queued mail is refused.
+void mail_drop_slot_locked(OresSourceRootContextV1 &context, LocalActor &actor) {
+    if (actor.mail->spawned || actor.mail->dropped)
+        return;
+    --context.mail_unspawned;
+    actor.mail->dropped = true;
+    mail_force_locked(context, actor);
+}
+// The slots a finished or failed frame, or main (0), still holds.
+void mail_drop_slots_locked(OresSourceRootContextV1 &context, int64_t owner) {
+    for (auto &[id, actor] : context.actors)
+        if (actor.mail && actor.owner_task == owner)
+            mail_drop_slot_locked(context, actor);
 }
 void mail_stop_locked(OresSourceRootContextV1 &context, LocalActor &actor) {
     if (actor.mail->stopping)
@@ -120,6 +135,7 @@ void *mail_storage(LocalActor &actor, size_t bytes, size_t alignment) {
 // After main returns: first every accepted message finishes, then actors stop
 // one at a time, newest first, so a child always ends before its creator.
 bool mail_drained_locked(OresSourceRootContextV1 &context) {
+    mail_drop_slots_locked(context, 0);
     if (context.mail_outstanding)
         return false;
     for (auto found = context.actors.rbegin(); found != context.actors.rend(); ++found) {
@@ -227,6 +243,11 @@ void mail_drop_frame(OresSourceRootContextV1 &context, OresSourceTaskContextV1 &
         (void)ores_string_region_scratch_end();
         task.scratch = false;
     }
+    {
+        std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+        if (context.mail_unspawned)
+            mail_drop_slots_locked(context, task.id);
+    }
     if (task.pending.kind == PendingKind::write) {
         std::lock_guard<std::recursive_mutex> guard(context.output_mutex);
         const auto owner = context.output_owners.find(task.pending.fd);
@@ -329,7 +350,7 @@ void mail_started(OresSourceRootContextV1 &context, LocalActor &actor) {
 }
 // The failed message and every suspended receive of this incarnation are
 // abandoned. Messages that never started wait for the next incarnation, which
-// runs its start hook again and then takes over the last committed state.
+// takes over the last committed state and then runs its start hook again.
 void mail_failed(OresSourceRootContextV1 &context, LocalActor &actor) {
     auto &mail = *actor.mail;
     mail_discard(context, actor);
@@ -346,20 +367,23 @@ void mail_failed(OresSourceRootContextV1 &context, LocalActor &actor) {
     const auto abandoned = 1 + mail_abandon_all(context, mail);
     mail_rollback(mail);
     auto heap = std::make_unique<MailHeap>();
-    std::vector<MailSlot> stored = mail.committed;
-    for (auto &slot : stored) {
-        if (!slot.text)
-            continue;
-        auto *copy = static_cast<char *>(heap->allocate(slot.bytes));
-        require(copy);
-        std::memcpy(copy, slot.text, slot.bytes);
-        slot.text = copy;
-    }
-    mail.stored = std::move(stored);
-    mail.heap = std::move(heap);
-    mail.live.assign(mail.live.size(), {});
+    const auto copy = [&heap](std::vector<MailSlot> slots) {
+        for (auto &slot : slots) {
+            if (!slot.text)
+                continue;
+            auto *text = static_cast<char *>(heap->allocate(slot.bytes));
+            require(text);
+            std::memcpy(text, slot.text, slot.bytes);
+            slot.text = text;
+        }
+        return slots;
+    };
+    mail.stored = copy(mail.committed);
+    mail.live = copy(mail.committed);
     mail.committed = mail.live;
+    mail.heap = std::move(heap);
     mail.started = false;
+    mail.restarted = true;
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
     mail.start_counted = true;
     ++context.mail_outstanding;
@@ -502,6 +526,8 @@ void mail_next(OresSourceRootContextV1 &context, LocalActor &actor) {
         context.finished.notify_all();
         return;
     }
+    if (!mail.spawned && !mail.forced)
+        return;
     const auto maximum = mail.descriptor->serial ? 1 : mail_live_receives;
     const bool idle = !mail.exclusive && !mail.holder;
     if (mail.forced || (!mail.holder && !mail.held.empty()) || (idle && !mail.started) ||
@@ -515,7 +541,7 @@ void mail_turn(OresSourceRootContextV1 &context, LocalActor &actor) {
     {
         std::lock_guard<std::mutex> guard(context.mailbox_mutex);
         mail.kicked = false;
-        if (mail.ended)
+        if (mail.ended || (!mail.spawned && !mail.forced))
             return;
         forced = mail.forced;
         const bool idle = !forced && mail.started && !mail.exclusive && !mail.holder && mail.held.empty();

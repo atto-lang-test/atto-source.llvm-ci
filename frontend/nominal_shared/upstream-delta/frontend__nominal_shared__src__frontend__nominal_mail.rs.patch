@@ -10,8 +10,8 @@
 +    pub messages: Vec<Ty>,
 +    pub init_types: Vec<Ty>,
 +    pub state_kinds: Vec<u64>,
-     pub(super) message_layouts: Vec<ActorValueLayout>,
-@@ -21,11 +21,11 @@
+     /// First runtime cell of each state field; an enum takes several.
+@@ -25,11 +25,11 @@
  /// One descriptor of the compiled general actor table. Hooks index `tasks`.
 -pub(crate) struct MailActorProgram {
 -    pub(crate) name: String,
@@ -32,7 +32,7 @@
 +    pub receive: usize,
 +    pub tear_down: Option<usize>,
  }
-@@ -790,3 +790,3 @@
+@@ -948,3 +948,3 @@
  }
 -pub(crate) const SEND_ERROR_SCHEMA: i64 = (1 << 25) + 9;
 +pub const SEND_ERROR_SCHEMA: i64 = (1 << 25) + 9;

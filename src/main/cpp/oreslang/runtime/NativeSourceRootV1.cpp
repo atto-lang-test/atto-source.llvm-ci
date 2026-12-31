@@ -16,6 +16,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <csignal>
@@ -566,6 +567,7 @@ struct OresSourceRootContextV1 {
     std::vector<OresSourcePipeActorDescriptorV1> pipe_descriptors;
     std::map<int64_t, LocalActor> actors;
     std::vector<const OresSourceMailActorDescriptorV1 *> mail_descriptors;
+    size_t mail_unspawned = 0; // reserved slots without a start
     std::vector<LocalActor *> mail_slots;
     size_t mail_outstanding = 0; // accepted messages and start hooks not settled
     bool mail_failed = false;
@@ -5187,21 +5189,9 @@ extern "C" int32_t ores_source_cli_pipe_emit_result(void) {
 }
 
 // General actor operations called by compiled guests.
-extern "C" int32_t ores_source_mail_spawn(uint64_t index, const int64_t *args, uint64_t count,
-                                          const OresSourceValueAccessV2 *access, uint64_t workers, int64_t *out) {
-    int64_t caller = 0;
-    Pending *pending = nullptr;
-    auto *context = request_caller(caller, pending, true);
-    if (!context || !out || pending->kind != PendingKind::none || index >= context->mail_descriptors.size() || (count && !args))
-        return ORES_SOURCE_OP_DENIED;
-    const auto &descriptor = *context->mail_descriptors[index];
-    if (count != descriptor.init_count)
-        return ORES_SOURCE_OP_DENIED;
+static int32_t mail_reserve(OresSourceRootContextV1 &context, int64_t caller, uint64_t index, bool workers, LocalActor *&out) {
+    const auto &descriptor = *context.mail_descriptors[index];
     LocalActor entry;
-    entry.init_values.resize(count);
-    for (uint64_t i = 0; i < count; ++i)
-        if (!ores::source_transfer::freeze_owned(descriptor.init_shapes[i], access, args[i], entry.init_values[i]))
-            return ORES_SOURCE_OP_DENIED;
     entry.mail = std::make_shared<MailActor>();
     entry.mail->descriptor = &descriptor;
     entry.mail->name.assign(descriptor.name_utf8, descriptor.name_bytes);
@@ -5209,30 +5199,141 @@ extern "C" int32_t ores_source_mail_spawn(uint64_t index, const int64_t *args, u
     entry.mail->committed.resize(descriptor.state_count);
     // An actor's own spawn inherits the supervisor that authorized the actor.
     const bool under_workers = workers || (active_task && active_task->home && active_task->home->under_workers);
-    std::lock_guard<std::mutex> guard(context->mailbox_mutex);
+    std::lock_guard<std::mutex> guard(context.mailbox_mutex);
     OresNativeActorRef parent{};
-    const auto admission = spawn_parent_locked(*context, under_workers, parent);
+    const auto admission = spawn_parent_locked(context, under_workers, parent);
     if (admission != ORES_SOURCE_OP_OK)
         return admission;
-    if (context->next_actor_slot > max_actor_slots) {
-        (caller ? active_task->operation_failure : context->terminal_failure) =
+    if (context.next_actor_slot > max_actor_slots) {
+        (caller ? active_task->operation_failure : context.terminal_failure) =
             io_failure(EAGAIN, "E_SPAWN_QUOTA: native actor limit");
         return ORES_SOURCE_OP_DENIED;
     }
-    entry.id = context->new_handle();
+    entry.id = context.new_handle();
     entry.owner_task = caller;
     entry.under_workers = under_workers;
-    entry.ref = spawn_registered_actor_locked(*context, parent, entry.under_workers);
+    entry.ref = spawn_registered_actor_locked(context, parent, entry.under_workers);
     if (!entry.ref.scheduler_domain)
         return ORES_SOURCE_OP_DENIED;
     const auto id = entry.id;
-    auto &actor = context->actors.emplace(id, std::move(entry)).first->second;
-    context->mail_slots[actor.ref.actor_slot] = &actor;
-    actor.mail->start_counted = true;
-    ++context->mail_outstanding;
-    mail_kick_locked(*context, actor);
-    *out = id;
+    out = &context.actors.emplace(id, std::move(entry)).first->second;
+    context.mail_slots[out->ref.actor_slot] = out;
+    ++context.mail_unspawned;
     return ORES_SOURCE_OP_OK;
+}
+static bool mail_init_values(const OresSourceMailActorDescriptorV1 &descriptor, const int64_t *args, uint64_t count,
+                             const OresSourceValueAccessV2 *access, std::vector<ores::source_transfer::FrozenValue> &values) {
+    if (count != descriptor.init_count || (count && !args))
+        return false;
+    values.resize(count);
+    for (uint64_t i = 0; i < count; ++i)
+        if (!ores::source_transfer::freeze_owned(descriptor.init_shapes[i], access, args[i], values[i]))
+            return false;
+    return true;
+}
+static void mail_start(OresSourceRootContextV1 &context, LocalActor &actor, std::vector<ores::source_transfer::FrozenValue> values) {
+    std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+    actor.mail->spawned = true;
+    --context.mail_unspawned;
+    if (actor.mail->ended || actor.mail->forced)
+        return;
+    actor.init_values = std::move(values);
+    actor.mail->start_counted = true;
+    ++context.mail_outstanding;
+    mail_kick_locked(context, actor);
+}
+extern "C" int32_t ores_source_mail_spawn(uint64_t index, const int64_t *args, uint64_t count,
+                                          const OresSourceValueAccessV2 *access, uint64_t workers, int64_t *out) {
+    int64_t caller = 0;
+    Pending *pending = nullptr;
+    auto *context = request_caller(caller, pending, true);
+    std::vector<ores::source_transfer::FrozenValue> values;
+    if (!context || !out || pending->kind != PendingKind::none || index >= context->mail_descriptors.size() ||
+        !mail_init_values(*context->mail_descriptors[index], args, count, access, values))
+        return ORES_SOURCE_OP_DENIED;
+    LocalActor *actor = nullptr;
+    if (const auto status = mail_reserve(*context, caller, index, workers, actor); status != ORES_SOURCE_OP_OK)
+        return status;
+    mail_start(*context, *actor, std::move(values));
+    *out = actor->id;
+    return ORES_SOURCE_OP_OK;
+}
+static LocalActor *mail_target(OresSourceRootContextV1 &context, int64_t id) {
+    std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+    const auto found = context.actors.find(id);
+    return found == context.actors.end() || !found->second.mail ? nullptr : &found->second;
+}
+// A slot is an actor whose mailbox is open and whose start is still to come.
+extern "C" int32_t ores_source_mail_reserve(uint64_t index, int64_t *out) {
+    int64_t caller = 0;
+    Pending *pending = nullptr;
+    auto *context = request_caller(caller, pending, true);
+    if (!context || !out || pending->kind != PendingKind::none || index >= context->mail_descriptors.size())
+        return ORES_SOURCE_OP_DENIED;
+    LocalActor *actor = nullptr;
+    if (const auto status = mail_reserve(*context, caller, index, false, actor); status != ORES_SOURCE_OP_OK)
+        return status;
+    *out = actor->id;
+    return ORES_SOURCE_OP_OK;
+}
+extern "C" int32_t ores_source_mail_start(int64_t id, const int64_t *args, uint64_t count, const OresSourceValueAccessV2 *access) {
+    int64_t caller = 0;
+    Pending *pending = nullptr;
+    auto *context = request_caller(caller, pending, true);
+    auto *actor = context && pending->kind == PendingKind::none ? mail_target(*context, id) : nullptr;
+    std::vector<ores::source_transfer::FrozenValue> values;
+    if (!actor || actor->mail->spawned || actor->mail->dropped ||
+        !mail_init_values(*actor->mail->descriptor, args, count, access, values))
+        return ORES_SOURCE_OP_DENIED;
+    mail_start(*context, *actor, std::move(values));
+    return ORES_SOURCE_OP_OK;
+}
+// Leaving the slot's scope. A slot that was spawned is an ordinary actor.
+extern "C" int32_t ores_source_mail_slot_drop(int64_t id) {
+    int64_t caller = 0;
+    Pending *pending = nullptr;
+    auto *context = request_caller(caller, pending, true);
+    auto *actor = context ? mail_target(*context, id) : nullptr;
+    if (!actor)
+        return ORES_SOURCE_OP_DENIED;
+    std::lock_guard<std::mutex> guard(context->mailbox_mutex);
+    mail_drop_slot_locked(*context, *actor);
+    return ORES_SOURCE_OP_OK;
+}
+// Reserves room for one message, or says why the mailbox refuses it.
+static bool mail_admit(OresSourceRootContextV1 &context, LocalActor &actor, uint64_t ordinal, int64_t payload,
+                       const OresSourceValueAccessV2 *access, int64_t &sequence, Failure &refused) {
+    auto &mail = *actor.mail;
+    MailMessage message;
+    message.ordinal = ordinal;
+    if (ordinal >= mail.descriptor->message_count ||
+        !ores::source_transfer::freeze_owned(mail.descriptor->messages[ordinal], access, payload, message.payload))
+        return false;
+    {
+        std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+        if (mail.ended || mail.dropped)
+            refused = {ORES_SOURCE_SEND_TERMINATED, "TERMINATED: actor " + mail.name + " has ended"};
+        else if (mail.stopping)
+            refused = {ORES_SOURCE_SEND_CLOSED, "CLOSED: actor " + mail.name + " is stopping"};
+        else if (mail.inbox.size() + mail.reserved >= mail_capacity)
+            refused = {ORES_SOURCE_SEND_FULL, "FULL: mailbox of actor " + mail.name + " is full"};
+        else {
+            message.sequence = mail.next_sequence++;
+            sequence = static_cast<int64_t>(message.sequence);
+            ++mail.outstanding;
+            ++context.mail_outstanding;
+            if (auto *sender = current_mail() ? active_task->home : active_actor ? active_actor->actor : nullptr) {
+                ++mail.reserved;
+                sender->outbox.push_back({&actor, std::move(message)});
+            } else {
+                mail.inbox.push_back(std::move(message));
+                mail_kick_locked(context, actor);
+            }
+            return true;
+        }
+    }
+    wipe(message.payload);
+    return true;
 }
 extern "C" int32_t ores_source_mail_send(int64_t id, uint64_t ordinal, int64_t payload,
                                          const OresSourceValueAccessV2 *access, int64_t *out, OresSourceErrorV1 *error) {
@@ -5241,46 +5342,105 @@ extern "C" int32_t ores_source_mail_send(int64_t id, uint64_t ordinal, int64_t p
     auto *context = request_caller(caller, pending, true);
     if (!context || !out || !error || pending->kind != PendingKind::none)
         return ORES_SOURCE_OP_DENIED;
-    LocalActor *actor = nullptr;
-    {
-        std::lock_guard<std::mutex> guard(context->mailbox_mutex);
-        const auto found = context->actors.find(id);
-        if (found == context->actors.end() || !found->second.mail)
-            return ORES_SOURCE_OP_DENIED;
-        actor = &found->second;
-    }
-    auto &mail = *actor->mail;
-    MailMessage message;
-    message.ordinal = ordinal;
-    if (ordinal >= mail.descriptor->message_count ||
-        !ores::source_transfer::freeze_owned(mail.descriptor->messages[ordinal], access, payload, message.payload))
-        return ORES_SOURCE_OP_DENIED;
+    auto *actor = mail_target(*context, id);
     Failure refused;
-    {
-        std::lock_guard<std::mutex> guard(context->mailbox_mutex);
-        if (mail.ended)
-            refused = {ORES_SOURCE_SEND_TERMINATED, "TERMINATED: actor " + mail.name + " has ended"};
-        else if (mail.stopping)
-            refused = {ORES_SOURCE_SEND_CLOSED, "CLOSED: actor " + mail.name + " is stopping"};
-        else if (mail.inbox.size() + mail.reserved >= mail_capacity)
-            refused = {ORES_SOURCE_SEND_FULL, "FULL: mailbox of actor " + mail.name + " is full"};
-        else {
-            message.sequence = mail.next_sequence++;
-            *out = static_cast<int64_t>(message.sequence);
-            ++mail.outstanding;
-            ++context->mail_outstanding;
-            if (auto *sender = current_mail() ? active_task->home : active_actor ? active_actor->actor : nullptr) {
-                ++mail.reserved;
-                sender->outbox.push_back({actor, std::move(message)});
-            } else {
-                mail.inbox.push_back(std::move(message));
-                mail_kick_locked(*context, *actor);
-            }
-            return ORES_SOURCE_OP_OK;
-        }
+    if (!actor || !mail_admit(*context, *actor, ordinal, payload, access, *out, refused))
+        return ORES_SOURCE_OP_DENIED;
+    return refused.code ? failure(refused, error) : ORES_SOURCE_OP_OK;
+}
+// A target list is the text "actor:message,actor:message,...".
+static bool mail_next_target(std::string_view &entries, int64_t &actor, uint64_t &ordinal) {
+    const auto *end = entries.data() + entries.size();
+    const auto [colon, first] = std::from_chars(entries.data(), end, actor);
+    if (first != std::errc{} || colon == end || *colon != ':')
+        return false;
+    const auto [comma, second] = std::from_chars(colon + 1, end, ordinal);
+    if (second != std::errc{} || comma == end || *comma != ',')
+        return false;
+    entries.remove_prefix(static_cast<size_t>(comma + 1 - entries.data()));
+    return true;
+}
+static bool mail_text(int64_t value, std::string_view &text) {
+    const char *data = nullptr;
+    size_t bytes = 0;
+    if (!ores_string_region_view(value, &data, &bytes))
+        return false;
+    text = {data, bytes};
+    return true;
+}
+// 0 for a valid list, else one more than the TargetsError variant.
+extern "C" int32_t ores_source_mail_targets(int64_t list, int64_t limit, int64_t *out) {
+    int64_t caller = 0;
+    Pending *pending = nullptr;
+    auto *context = request_caller(caller, pending, true);
+    std::string_view entries;
+    if (!context || !out || !mail_text(list, entries))
+        return ORES_SOURCE_OP_DENIED;
+    enum : int64_t { valid, duplicate, invalid, too_many };
+    constexpr int64_t most = 256;
+    std::set<int64_t> known;
+    int64_t actor = 0;
+    uint64_t ordinal = 0;
+    *out = limit < 0 || limit > most ? too_many : valid;
+    while (*out == valid && !entries.empty()) {
+        if (!mail_next_target(entries, actor, ordinal))
+            return ORES_SOURCE_OP_DENIED;
+        if (!mail_target(*context, actor))
+            *out = invalid;
+        else if (!known.insert(actor).second)
+            *out = duplicate;
+        else if (known.size() > static_cast<size_t>(limit))
+            *out = too_many;
     }
-    wipe(message.payload);
-    return failure(refused, error);
+    return ORES_SOURCE_OP_OK;
+}
+// Tries every target in order. The report has one DeliveryStatus digit each.
+extern "C" int32_t ores_source_mail_broadcast(int64_t list, int64_t payload, const OresSourceValueAccessV2 *access, int64_t *out) {
+    int64_t caller = 0;
+    Pending *pending = nullptr;
+    auto *context = request_caller(caller, pending, true);
+    std::string_view view;
+    if (!context || !out || !current_mail() || pending->kind != PendingKind::none || !mail_text(list, view))
+        return ORES_SOURCE_OP_DENIED;
+    std::string report;
+    int64_t id = 0, sequence = 0;
+    uint64_t ordinal = 0;
+    while (!view.empty()) {
+        Failure refused;
+        LocalActor *actor = nullptr;
+        if (!mail_next_target(view, id, ordinal) || !(actor = mail_target(*context, id)) ||
+            !mail_admit(*context, *actor, ordinal, payload, access, sequence, refused))
+            return ORES_SOURCE_OP_DENIED;
+        report += refused.code == ORES_SOURCE_SEND_FULL ? '1'
+            : refused.code == ORES_SOURCE_SEND_CLOSED ? '2'
+            : refused.code == ORES_SOURCE_SEND_TERMINATED ? '3' : '0';
+    }
+    *out = publish_string(report);
+    return *out ? ORES_SOURCE_OP_OK : ORES_SOURCE_OP_DENIED;
+}
+// what: 0 the status at an index, 1 the count, 2 the admitted count.
+extern "C" int32_t ores_source_mail_report(int64_t report, uint64_t what, int64_t index, int64_t *out) {
+    std::string_view statuses;
+    if (!out || what > 2 || !mail_text(report, statuses))
+        return ORES_SOURCE_OP_DENIED;
+    if (what == 1)
+        *out = static_cast<int64_t>(statuses.size());
+    else if (what == 2)
+        *out = std::count(statuses.begin(), statuses.end(), '0');
+    else if (index < 0 || static_cast<size_t>(index) >= statuses.size())
+        return ORES_SOURCE_OP_DENIED;
+    else
+        *out = statuses[static_cast<size_t>(index)] - '0';
+    return ORES_SOURCE_OP_OK;
+}
+extern "C" int32_t ores_source_mail_restarted(uint64_t keep_writes, int64_t *out) {
+    auto *mail = current_mail();
+    if (!mail || !out || mail->started)
+        return ORES_SOURCE_OP_DENIED;
+    if (keep_writes)
+        mail->stored.reset();
+    *out = mail->restarted;
+    return ORES_SOURCE_OP_OK;
 }
 extern "C" int32_t ores_source_mail_state_get(uint64_t field, int64_t *out) {
     auto *mail = current_mail();

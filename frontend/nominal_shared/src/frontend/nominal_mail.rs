@@ -8,6 +8,8 @@ pub struct MailActorSignature {
     pub messages: Vec<Ty>,
     pub init_types: Vec<Ty>,
     pub state_kinds: Vec<u64>,
+    /// First runtime cell of each state field; an enum takes several.
+    state_cells: Vec<usize>,
     pub(super) message_layouts: Vec<ActorValueLayout>,
     pub(super) init_layouts: Vec<ActorValueLayout>,
     mail_name: String,
@@ -15,6 +17,8 @@ pub struct MailActorSignature {
     /// actor declares both init(...) and on_start().
     defaults: Vec<Option<Expr>>,
     on_start: Option<(RawFunction, (bool, bool))>,
+    /// The start hook is `init`, which a restart does not run again.
+    init_once: bool,
     /// Methods are ordinary functions, checked even when nothing calls them.
     methods: HashMap<usize, (bool, bool)>,
 }
@@ -95,13 +99,22 @@ impl Parser {
             self.need("->")?;
         }
         let result = self.ty(0)?;
+        // Without a clause the receiver decides: `mut self` may write.
+        let effects = if self.peek() == "using" {
+            self.actor_effects()?
+        } else {
+            (true, mutable)
+        };
+        if effects.1 && !mutable {
+            return Err(error("E_STATE: `using state.write` requires `mut self`"));
+        }
         self.need("{")?;
         let body = self.statements(&["}"], 0)?;
         self.need("}")?;
         Ok((
             actor,
             actor_function(name, false, params, result, body),
-            (true, mutable),
+            effects,
         ))
     }
     pub(super) fn actor_field(&mut self, attached: bool) -> Result<RawField, String> {
@@ -220,10 +233,12 @@ impl Declarations {
         }
         let payload = self.resolve_type(unit, &message.ty.args[0])?;
         let messages = self.union_members(payload);
-        if messages
-            .iter()
-            .any(|ty| !matches!(ty, Ty::Int | Ty::Bool | Ty::Text | Ty::Class(_)))
-        {
+        if messages.iter().any(|ty| {
+            !matches!(
+                ty,
+                Ty::Int | Ty::Bool | Ty::Text | Ty::Class(_) | Ty::Enum(_) | Ty::Data(_)
+            )
+        }) {
             return Err(error("E_TYPE: unsupported ActorMail payload"));
         }
         let layouts = |types: &[Ty]| {
@@ -233,6 +248,12 @@ impl Declarations {
                 .collect::<Result<Vec<_>, _>>()
         };
         let message_layouts = layouts(&messages)?;
+        let init_once = actor.init_written;
+        if let Some((init, _)) = actor.init.as_ref().filter(|_| init_once)
+            && init.suspends
+        {
+            return Err(error("E_STATE: init cannot suspend"));
+        }
         let (first, on_start) = match (actor.init, actor.on_start) {
             (Some(init), started) => (init, started),
             (None, Some(started)) => (started, None),
@@ -259,20 +280,35 @@ impl Declarations {
             }
             assigned_fields(&second.body, &mut assigned);
         }
-        let (mut fields, mut defaults, mut state_kinds) = (vec![], vec![], vec![]);
+        let (mut fields, mut defaults) = (vec![], vec![]);
+        let (mut state_kinds, mut state_cells) = (vec![], vec![]);
         for field in actor.fields {
             let ty = self.resolve_type(unit, &field.ty)?;
-            state_kinds.push(match ty {
-                Ty::Int => 1,
-                Ty::ActorRef(target) if self.is_mail_actor(target) => 1,
-                Ty::Bool => 2,
-                Ty::Text => 3,
-                _ => {
-                    return Err(error(
-                        "E_STATE: actor state fields are int, bool, String or ActorRef",
-                    ));
-                }
-            });
+            state_cells.push(state_kinds.len());
+            if let Some(cells) = self.enum_cells(ty) {
+                state_kinds.extend(
+                    cells
+                        .iter()
+                        .map(|kind| if *kind == Ty::Text { 3 } else { 1 }),
+                );
+            } else {
+                state_kinds.push(match ty {
+                    Ty::Int => 1,
+                    Ty::ActorRef(target) if self.is_mail_actor(target) => 1,
+                    Ty::Bool => 2,
+                    Ty::Text => 3,
+                    _ => {
+                        return Err(error(
+                            "E_STATE: actor state fields are int, bool, String, enum or ActorRef",
+                        ));
+                    }
+                });
+            }
+            if self.target_message(ty).is_some() && (field.mutable || field.init.is_some()) {
+                return Err(error(
+                    "E_STATE: an ActorTargets field is `val` and set by init",
+                ));
+            }
             if field.init.is_none() && !assigned.contains(&field.name) {
                 return Err(error(format!(
                     "E_INIT: actor state {} has no initial value and the start hook does not always assign it",
@@ -331,11 +367,13 @@ impl Declarations {
                 messages,
                 init_types,
                 state_kinds,
+                state_cells,
                 message_layouts,
                 init_layouts,
                 mail_name: message.name,
                 defaults,
                 on_start,
+                init_once,
                 methods,
             }),
             isolated: actor.isolated,
@@ -406,6 +444,7 @@ impl Checker<'_> {
         let start = self.signature.name.starts_with("$actor_init_");
         let mut captures = Vec::new();
         let mut code = Vec::new();
+        let once = start && mail.init_once;
         self.uses_cli = true;
         self.uses_text = true;
         self.uses_arrays = true;
@@ -433,10 +472,8 @@ impl Checker<'_> {
                     let value = self
                         .expression_expected(&mut Scope::new(), initial, Some(field.ty))?
                         .expect(field.ty, false)?;
-                    code.push(Instruction::Eval(Value::Cli(
-                        CliOp::MailStateSet(index),
-                        vec![value],
-                    )));
+                    let write = self.mail_state_write(actor, index, field.ty, value)?;
+                    code.push(Instruction::Eval(write));
                 }
             }
         }
@@ -447,10 +484,28 @@ impl Checker<'_> {
         {
             body = first;
         }
+        // A restart keeps its stored state: it skips the defaults and `init`.
+        let suspends = self.member_suspends;
+        if once {
+            self.in_init = true;
+            self.member_suspends = Some(false);
+        } else if start {
+            code = self.unless_restarted(code);
+        }
         let (statements, mut returned) = self
             .statements(scope, body)
             .map_err(|failure| format!("{failure} in callable {}", self.signature.name))?;
+        self.in_init = false;
+        self.member_suspends = suspends;
         code.extend(statements);
+        if once {
+            if on_start.is_none() && !returned {
+                code.push(Instruction::Return(None));
+            }
+            let first = self.unless_restarted(code);
+            code = first;
+            returned = false;
+        }
         Self::require_consumed_try_writes(scope, 0)?;
         if let Some((hook, effects)) = on_start {
             if returned || contains_return(body) {
@@ -484,6 +539,19 @@ impl Checker<'_> {
             captures,
             layout: Some(self.declarations.actor_value_layout(Ty::Void)?),
         })
+    }
+    fn unless_restarted(&mut self, code: Vec<Instruction>) -> Vec<Instruction> {
+        if code.is_empty() {
+            return code;
+        }
+        let restarted = self
+            .cli_value(
+                Ty::Bool,
+                CliOp::MailRestarted(self.mail_actor().is_some_and(|mail| mail.init_once)),
+                vec![],
+            )
+            .value;
+        vec![Instruction::If(restarted, vec![], code)]
     }
     /// `mail.value` and `mail.sequence`; the token itself is not a value.
     pub(super) fn mail_member(
@@ -557,9 +625,7 @@ impl Checker<'_> {
                     Box::new(Value::Local(2)),
                     Box::new(Value::Int(ordinal as i64)),
                 ),
-                ty,
-                name.as_str(),
-                Value::Local(0),
+                vec![(ty, name.as_str(), Value::Local(0))],
                 body.as_slice(),
             ));
         }
@@ -577,6 +643,9 @@ impl Checker<'_> {
         } else {
             self.expression(scope, target)?
         };
+        if matches!(receipt.ty, Ty::Enum(_) | Ty::Data(_)) {
+            return self.outcome_enum(scope, receipt, arms);
+        }
         let [(first, _, _), (second, _, _)] = arms else {
             return Err(error("result match requires one Ok arm and one Err arm"));
         };
@@ -598,29 +667,36 @@ impl Checker<'_> {
             let tag = i64::from(*tag == RESULT_OK);
             lowered.push((
                 Value::SumTest(schema, tag, Box::new(Value::Local(local))),
-                self.declarations.sum_payload(receipt.ty, tag == 1)?,
-                name.as_deref().unwrap_or("_"),
-                Value::SumUnwrap(schema, tag, Box::new(Value::Local(local))),
+                vec![(
+                    self.declarations.sum_payload(receipt.ty, tag == 1)?,
+                    name.as_deref().unwrap_or("_"),
+                    Value::SumUnwrap(schema, tag, Box::new(Value::Local(local))),
+                )],
                 body.as_slice(),
             ));
         }
         self.exclusive_arms(scope, vec![Instruction::Let(local, receipt.value)], lowered)
     }
     /// Lowers arms of which exactly one runs, joining ownership after them.
-    fn exclusive_arms(
+    #[allow(clippy::type_complexity)]
+    pub(super) fn exclusive_arms(
         &mut self,
         scope: &mut Scope,
         mut code: Vec<Instruction>,
-        arms: Vec<(Value, Ty, &str, Value, &[Stmt])>,
+        arms: Vec<(Value, Vec<(Ty, &str, Value)>, &[Stmt])>,
     ) -> Result<(Vec<Instruction>, bool), String> {
+        self.uses_text = true;
         let mut chain = vec![Instruction::Panic(Value::Text("invalid match tag".into()))];
         let mut all_return = true;
         let mut continuing: Option<Scope> = None;
         let mut moved = scope.clone();
-        for (condition, ty, name, value, body) in arms.into_iter().rev() {
+        for (condition, bindings, body) in arms.into_iter().rev() {
             let mut arm_scope = scope.clone();
             let mut selected = Vec::new();
-            if name != "_" && ty != Ty::Void {
+            for (ty, name, value) in bindings {
+                if name == "_" || ty == Ty::Void {
+                    continue;
+                }
                 let index = self.bind(
                     &mut arm_scope,
                     name.to_owned(),
@@ -668,7 +744,67 @@ impl Checker<'_> {
         )
     }
     pub(super) fn mail_state_read(&mut self, index: usize, ty: Ty) -> TypedValue {
-        self.cli_value(ty, CliOp::MailStateGet(index), vec![])
+        let actor = self.signature.actor.expect("mail actor state");
+        let first = self
+            .declarations
+            .mail(actor)
+            .expect("mail actor")
+            .state_cells[index];
+        if let Ty::Data(id) = ty {
+            self.uses_cli = true;
+            let count = self.declarations.enum_cells(ty).map_or(0, <[Ty]>::len);
+            let cells = (0..count)
+                .map(|at| Value::Cli(CliOp::MailStateGet(first + at), vec![]))
+                .collect();
+            return TypedValue::plain(ty, Value::Product(Declarations::enum_schema(id), cells));
+        }
+        self.cli_value(ty, CliOp::MailStateGet(first), vec![])
+    }
+    /// A start hook assigns a `val` field without an initial value once.
+    pub(super) fn initializes_state(&mut self, index: usize) -> Result<bool, String> {
+        let Some(actor) = self.signature.actor.filter(|_| self.mail_actor().is_some()) else {
+            return Ok(false);
+        };
+        let field = &self.declarations.actors[actor].fields[index];
+        let once = self.mail_actor().is_some_and(|mail| mail.init_once);
+        if field.has_initial
+            || !self.signature.name.starts_with("$actor_init_")
+            || once && !self.in_init
+        {
+            return Ok(false);
+        }
+        if !self.state_initialized.insert(index) {
+            return Err(error(format!("E_STATE: {} is assigned twice", field.name)));
+        }
+        Ok(true)
+    }
+    pub(super) fn mail_state_write(
+        &mut self,
+        actor: usize,
+        index: usize,
+        ty: Ty,
+        value: Value,
+    ) -> Result<Value, String> {
+        self.uses_cli = true;
+        let first = self
+            .declarations
+            .mail(actor)
+            .expect("mail actor")
+            .state_cells[index];
+        let set = |at: usize, value| Value::Cli(CliOp::MailStateSet(first + at), vec![value]);
+        if !matches!(ty, Ty::Data(_)) {
+            return Ok(set(0, value));
+        }
+        let (local, cells) = self.enum_projection(ty)?;
+        let mut writes: Vec<Value> = cells
+            .into_iter()
+            .enumerate()
+            .map(|(at, v)| set(at, v))
+            .collect();
+        let last = writes.pop().expect("enum cell");
+        let mut code = vec![Instruction::Let(local, value)];
+        code.extend(writes.into_iter().map(Instruction::Eval));
+        Ok(Value::Block(code, Box::new(last)))
     }
     pub(super) fn mail_spawn(
         &mut self,
@@ -686,6 +822,21 @@ impl Checker<'_> {
                 "mailbox resource policy not supported on general actors",
             ));
         }
+        let operands = self.mail_init_operands(scope, id, args)?;
+        let ordinal = self.declarations.mail_index(id);
+        Ok(self.cli_value(
+            Ty::ActorRef(id),
+            CliOp::MailSpawn(ordinal, selection),
+            operands,
+        ))
+    }
+    /// The arguments of `init`, evaluated in order.
+    pub(super) fn mail_init_operands(
+        &mut self,
+        scope: &mut Scope,
+        id: usize,
+        args: &[Expr],
+    ) -> Result<Vec<Value>, String> {
         let types = self.declarations.mail_init_types(id)?;
         if args.len() != types.len() {
             return Err(error("E_TYPE: actor init arity"));
@@ -699,14 +850,7 @@ impl Checker<'_> {
                     .expect(ty, ty.owner())?,
             );
         }
-        let ordinal = (0..id)
-            .filter(|actor| self.declarations.is_mail_actor(*actor))
-            .count();
-        Ok(self.cli_value(
-            Ty::ActorRef(id),
-            CliOp::MailSpawn(ordinal, selection),
-            operands,
-        ))
+        Ok(operands)
     }
     pub(super) fn mail_method(
         &mut self,
@@ -723,6 +867,9 @@ impl Checker<'_> {
         }
         match (name, args) {
             ("send", [message]) => {
+                if self.in_init {
+                    return Err(error("E_STATE: init cannot send"));
+                }
                 self.uses_arrays = true;
                 let messages = self
                     .declarations
@@ -762,6 +909,17 @@ impl Checker<'_> {
     }
 }
 impl Declarations {
+    /// Position in the compiled table of general actors.
+    pub(super) fn mail_index(&self, id: usize) -> usize {
+        (0..id).filter(|actor| self.is_mail_actor(*actor)).count()
+    }
+    /// Position of `message` in an actor's mail type.
+    pub(super) fn mail_ordinal(&self, actor: usize, message: Ty) -> Option<usize> {
+        self.mail(actor)?
+            .messages
+            .iter()
+            .position(|ty| *ty == message)
+    }
     fn mail_init_types(&self, id: usize) -> Result<Vec<Ty>, String> {
         Ok(self
             .mail(id)
@@ -802,6 +960,7 @@ pub(super) fn contains_return(body: &[Stmt]) -> bool {
         Stmt::Protect(body, cleanup) => contains_return(body) || contains_return(&cleanup.body),
         Stmt::ActorMatch(_, arms) => arms.iter().any(|(_, _, body)| contains_return(body)),
         Stmt::TryWriteMatch(_, arms) => arms.iter().any(|(_, _, body)| contains_return(body)),
+        Stmt::EnumMatch(_, arms) => arms.iter().any(|(_, body)| contains_return(body)),
         _ => false,
     })
 }
