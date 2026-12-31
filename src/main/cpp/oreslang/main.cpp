@@ -31,6 +31,7 @@
 #include "oreslang/frontend/LibraryProfile.hpp"
 #include "oreslang/frontend/CoreLibrarySources.hpp"
 #include "oreslang/runtime/TargetAbi.hpp"
+#include "oreslang/backend/EbpfXdpCodegen.hpp"
 #include "oreslang/runtime/DeploymentProfile.hpp"
 #include "oreslang/types/ScalarEffectIr.hpp"
 #include "oreslang/runtime/CoreLog.hpp"
@@ -1441,6 +1442,8 @@ int main(int argc, char** argv) {
     bool rt_check_only = false;
     bool analyze_only = false;
     bool emit_scalar_effect_ir = false;
+    bool experimental_ebpf_xdp_ir = false;
+    std::string deployment_profile;
     bool frontend_check_only = false;
     bool emit_protocol_actors = false;
     bool gpu_g1_kernel_ir = false;
@@ -1570,6 +1573,11 @@ int main(int argc, char** argv) {
         } else if (arg == "--analyze") {
             if (analyze_only) { std::cerr << "duplicate analyze option\n"; return 2; }
             analyze_only = true;
+        } else if (arg == "--experimental-ebpf-xdp-ir") {
+            if (experimental_ebpf_xdp_ir) {
+                std::cerr << "duplicate experimental eBPF XDP IR option\n"; return 2;
+            }
+            experimental_ebpf_xdp_ir = true;
         } else if (arg == "--emit-scalar-effect-ir") {
             if (emit_scalar_effect_ir) { std::cerr << "duplicate effect-IR option\n"; return 2; }
             emit_scalar_effect_ir = true;
@@ -1652,10 +1660,13 @@ int main(int argc, char** argv) {
             // generic host IR is never evidence of a qualified XDP, Linux
             // carrier, FPGA or ASIC artifact. Until a certified emitter and
             // its independent validators exist, refuse before source I/O.
+            if (!deployment_profile.empty()) {
+                std::cerr << "duplicate deployment profile option\n"; return 2;
+            }
             try {
                 const auto profile = oreslang::DeploymentProfile::parse(
                     arg.substr(std::string_view("--deployment-profile=").size()));
-                profile.require_certified_emitter();
+                deployment_profile = std::string(profile.name());
             } catch (const std::exception& error) {
                 std::cerr << error.what() << '\n';
                 return 2;
@@ -1978,6 +1989,27 @@ int main(int argc, char** argv) {
                 oreslang::frontend::CoreProviderRequirement::Allocator)
             : 0u;
 
+    // Explicit experimental XDP IR is a development artifact only. It does not
+    // certify verifier acceptance or authorize kernel attachment.
+    const bool ebpf_xdp_target = deployment_profile == "ebpf-xdp" && experimental_ebpf_xdp_ir &&
+        !target_seen && !experimental_owned_int && !experimental_rt_scalar_loop &&
+        !experimental_pointer_int_aot && !experimental_static_ffi_i64 && !tree_shake &&
+        !native_hard_rt_profile && !rt_check_only && !rt_entry_seen && !rt_report_seen &&
+        !analyze_only && !frontend_check_only && !emit_scalar_effect_ir &&
+        !constraint_descriptors_only && !isolate_entry_seen && !source_log_manifest_seen &&
+        !allocator_provider_seen && !tenant_vm_guest && !freestanding;
+    if (experimental_ebpf_xdp_ir && !ebpf_xdp_target) {
+        std::cerr << "experimental eBPF XDP IR requires only --deployment-profile=ebpf-xdp (no --target or runtime experiments)\n";
+        return 2;
+    }
+    if (!deployment_profile.empty() && !ebpf_xdp_target) {
+        try {
+            oreslang::DeploymentProfile::parse(deployment_profile).require_certified_emitter();
+        } catch (const std::exception& error) {
+            std::cerr << error.what() << '\n';
+            return 2;
+        }
+    }
     if (emit_scalar_effect_ir &&
             (analyze_only || frontend_check_only || constraint_descriptors_only ||
              tree_shake || !tree_shake_roots.empty() || experimental_owned_int ||
@@ -2047,7 +2079,7 @@ int main(int argc, char** argv) {
     if (admittedLevel != oreslang::CoreLog::Level::Off)
         coreLog.reset(new (std::nothrow) oreslang::CoreLog(admittedLevel));
     if (path == nullptr) {
-        std::cerr << "usage: oreslang-llvmc [--emit-scalar-effect-ir] [--guest-abi=tenant-vm|atto-wasm-actor-v1] [--experimental-pointer-int-aot] [--experimental-nominal-enum-v1] [--experimental-static-ffi-i64-aot] [--ffi-grant=atto.math.i64.v1] [--release|--strict-aot|--hard-rt] [--freestanding] [--deployment-profile=ebpf-xdp|ebpf-tc|carrier-linux|fpga-hls|asic-rtl (not yet certified)] [--allocator-provider=bounded-arena] [--library-profile=core|std] [--constraint-descriptors] [--aot-profile=sealed-scalar-v1|sealed-class-fields-v1|actor-region-v1] [--tree-shake] [--tree-shake-root=name ...] [--profile=native-hard-rt] [--check|--analyze] [--rt-check] [--rt-entry=name/arity] [--rt-report=path] [--target=host|wasm32|wasm32-unknown-unknown|thumbv7m-none-eabi|x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|i686-unknown-linux-gnu|armv7-unknown-linux-gnueabihf] [--experimental-owned-int] [--experimental-rt-scalar-loop] [--isolate-entry=name --tenant-execution=trusted|untrusted] [--core-log-level=off|error|warn|info|debug|trace] [--no-core-log] <source.atto|source.ores>\n"
+        std::cerr << "usage: oreslang-llvmc [--experimental-ebpf-xdp-ir] [--emit-scalar-effect-ir] [--guest-abi=tenant-vm|atto-wasm-actor-v1] [--experimental-pointer-int-aot] [--experimental-nominal-enum-v1] [--experimental-static-ffi-i64-aot] [--ffi-grant=atto.math.i64.v1] [--release|--strict-aot|--hard-rt] [--freestanding] [--deployment-profile=ebpf-xdp|ebpf-tc|carrier-linux|fpga-hls|asic-rtl (not yet certified)] [--allocator-provider=bounded-arena] [--library-profile=core|std] [--constraint-descriptors] [--aot-profile=sealed-scalar-v1|sealed-class-fields-v1|actor-region-v1] [--tree-shake] [--tree-shake-root=name ...] [--profile=native-hard-rt] [--check|--analyze] [--rt-check] [--rt-entry=name/arity] [--rt-report=path] [--target=host|wasm32|wasm32-unknown-unknown|thumbv7m-none-eabi|x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|i686-unknown-linux-gnu|armv7-unknown-linux-gnueabihf] [--experimental-owned-int] [--experimental-rt-scalar-loop] [--isolate-entry=name --tenant-execution=trusted|untrusted] [--core-log-level=off|error|warn|info|debug|trace] [--no-core-log] <source.atto|source.ores>\n"
                   << "Supported: int functions/parameters, return arithmetic, and same-module calls.\n";
         return 2;
     }
@@ -2055,8 +2087,10 @@ int main(int argc, char** argv) {
     std::string source_namespace;
     try {
         std::cout.exceptions(std::ios::badbit | std::ios::failbit);
-        const std::size_t kMaxSourceBytes = cortex_m_target ? 128u * 1024u : 8u * 1024u * 1024u;
-        const char* source_overflow = cortex_m_target
+        const std::size_t kMaxSourceBytes = ebpf_xdp_target ? 16u * 1024u :
+            (cortex_m_target ? 128u * 1024u : 8u * 1024u * 1024u);
+        const char* source_overflow = ebpf_xdp_target
+            ? "eBPF XDP source exceeds 16 KiB admission limit" : cortex_m_target
             ? "cortex-m source exceeds 128 KiB limit"
             : "native source exceeds 8 MiB admission limit";
         const SourceIdentity expected_source_identity =
@@ -2385,6 +2419,13 @@ int main(int argc, char** argv) {
             // This is after the real parser, linker and type/ownership gates.
             // Never emit IR or execute guest code in the analysis path.
             return print_native_analysis_v0(ast);
+        }
+
+        if (ebpf_xdp_target) {
+            std::cout << oreslang::emit_experimental_ebpf_xdp_ir(ast);
+            std::cout.flush();
+            if (coreLog) coreLog->dump(stderr);
+            return 0;
         }
 
         if (emit_scalar_effect_ir) {

@@ -3,6 +3,7 @@
 // This is *model-only* arithmetic work, NOT authenticated source provenance,
 // memory-safety certification or a hardware WCET/stack guarantee.
 #include "oreslang/frontend/Parser.hpp"
+#include "oreslang/types/ScalarOnlyShape.hpp"
 #include <algorithm>
 #include <cctype>
 #include <cstddef>
@@ -18,6 +19,7 @@ inline std::string emit_native_scalar_effect_ir_v1(const Program& program) {
             !program.actors.empty() || !program.cooperative_loops.empty() ||
             program.functions.empty() || program.functions.size() > 1024)
         throw std::runtime_error("effect IR v1 requires bounded scalar-only module");
+    require_scalar_only_shape(program, "effect IR v1");
     constexpr std::size_t kMaxOperations = 100000;
     constexpr std::size_t kMaxDepth = 64;
     std::size_t total = 0;

@@ -69,6 +69,12 @@ int main() {
     p.functions[0].has_declared_effects = true;
     assert(rejected(p));
     p = scalar_program();
+    p.functions[0].source_tasks.emplace_back();
+    assert(rejected(p));
+    p = scalar_program();
+    p.functions[0].return_type = ScalarType::Bool;
+    assert(rejected(p));
+    p = scalar_program();
     for (unsigned i = 0; i < 70; ++i)
         p.functions[0].result = expression(Expression::Kind::Multiply,
             std::move(p.functions[0].result),
