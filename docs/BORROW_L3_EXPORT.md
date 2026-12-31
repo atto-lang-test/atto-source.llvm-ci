@@ -68,7 +68,7 @@ The profile admits:
   - `if` / `else` as a structured CFG (test, two arms, join), which also
     covers `match` on `Option` and `Result`;
   - `loop`, `while` and index `for`, with `break` and `continue`;
-  - `return` anywhere.
+  - `return` anywhere. A returned class owner is moved out (`Move`).
 - **Calls:** a class argument to a borrowed formal is a call-scoped loan
   (`Borrow` before the call, `EndBorrow` after it). A borrow local passed on is
   a read through its loan.
@@ -88,7 +88,6 @@ not exported.
 Outside the profile, and so not exported:
 
 - generic, actor, async and throwing callables, and declared effects;
-- class results;
 - `for ... of` over arrays;
 - heap, array, record-view and box bindings;
 - a mutable reborrow of a borrowed parameter.

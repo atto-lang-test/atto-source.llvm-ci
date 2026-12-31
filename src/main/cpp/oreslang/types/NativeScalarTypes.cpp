@@ -556,16 +556,9 @@ void validate_native_scalar_types(const Program& program) {
                             fail(binding.offset, "native Shared<T> requires a fixed readonly local");
                     }
                     if (binding.explicit_factory_take) {
-                        const bool root = std::any_of(fn.statements.begin(), fn.statements.end(),
-                            [&](const Statement& statement) { return &statement == &item; });
-                        if (!root || fn.name != "main" || !fn.parameters.empty() ||
-                                fn.returns_void || fn.return_type != ScalarType::I64 ||
-                                !fn.return_class.empty() || !binding.owner_mutable ||
-                                binding.assignable || !binding.record_view ||
-                                !layouts.at(binding.class_name).owns_arrays ||
-                                !layouts.at(binding.class_name).subobjects.empty() ||
+                        if (binding.assignable || !binding.record_view || !owned_result(binding.class_name) ||
                                 !binding.initializer || binding.initializer->kind != Expression::Kind::Call)
-                            fail(binding.offset, "E_ORDERED_OWNER_PROFILE: requires exact flat root factory result");
+                            fail(binding.offset, "E_ORDERED_OWNER_PROFILE: requires a direct class result");
                     } else if (binding.projected_array_loan) {
                         if (!binding.initializer || !binding.initializer->left ||
                                 !binding.initializer->left->indexed_projection ||
@@ -582,8 +575,7 @@ void validate_native_scalar_types(const Program& program) {
                                 !layouts.at(binding.class_name).owns_arrays &&
                                 layouts.at(binding.class_name).subobjects.empty() &&
                                 binding.initializer->kind == Expression::Kind::RecordConstruct;
-                            if ((!factory && !flat_constructor) ||
-                                    (layouts.at(binding.class_name).owns_arrays && !binding.owner_mutable))
+                            if (!factory && !flat_constructor)
                                 fail(binding.offset, "scoped owned class result requires a typed factory or fresh flat constructor");
                         } else (void)immutable_record(binding.class_name);
                     }

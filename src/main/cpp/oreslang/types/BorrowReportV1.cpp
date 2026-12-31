@@ -119,8 +119,7 @@ public:
                       std::string_view source_sha, std::uint64_t function_id) {
         if (const char* reason = outside_profile(fn))
             throw Unsupported(std::string(reason) + " outside " + std::string(kProfile));
-        if (!fn.return_class.empty())
-            throw Unsupported("owned or borrowed class result");
+        result_class_ = fn.return_class;
         new_block();
         for (const auto& p : fn.parameters) {
             if (!p.generic_type.empty() || !p.structural_contract.empty() ||
@@ -196,6 +195,7 @@ private:
         std::vector<std::size_t> continues;
     };
     std::vector<LoopFrame> loops_;
+    std::string result_class_;
     std::size_t returns_ = 0;
     std::vector<std::vector<std::string>> blocks_;
     std::vector<std::vector<std::size_t>> successors_;
@@ -205,12 +205,16 @@ private:
     std::uint64_t next_loan_ = 1;
 
     void binding(const LocalBinding& b) {
-        // A scoped `C d = new C()` keeps its constructor as an expression.
+        // `C d = new C()` in a block keeps its constructor as an expression,
+        // or calls the function generated for it. Any other call that returns
+        // the class makes a new owner in the same way.
         const bool constructed = b.record_view && b.initializer &&
             b.initializer->kind == K::RecordConstruct && b.initializer->name == b.class_name;
-        if (b.heap_owned || b.native_box_i64 || b.int_array || (b.record_view && !constructed) ||
+        const bool called = b.record_view && b.initializer && !b.class_name.empty() &&
+            b.initializer->kind == K::Call;
+        if (b.heap_owned || b.native_box_i64 || b.int_array || (b.record_view && !constructed && !called) ||
                 !b.task_await_name.empty() || !b.future_await_name.empty() ||
-                b.explicit_factory_take || !b.array_record_class.empty() ||
+                (b.explicit_factory_take && !called) || !b.array_record_class.empty() ||
                 !b.pending_type_alias.empty())
             throw Unsupported("heap, array, record-view or awaited binding");
         if (owners_.count(b.name) || loans_.count(b.name))
@@ -226,9 +230,10 @@ private:
             if (!scopes_.empty()) scopes_.back().push_back(b.name);
             return;
         }
-        if (b.new_class || constructed) {
+        if (b.new_class || constructed || called) {
             if (b.class_name.empty()) throw Unsupported("constructor without a class");
-            for (const auto& arg : constructed ? b.initializer->arguments : b.constructor_arguments) {
+            if (called) call(*b.initializer, 0, b.class_name);
+            else for (const auto& arg : constructed ? b.initializer->arguments : b.constructor_arguments) {
                 if (!arg) throw Unsupported("missing constructor argument");
                 effects(*arg, 0);
             }
@@ -432,11 +437,32 @@ private:
 
     /** The value read by a return, then the body's loans end and the path exits. */
     void returned(const Expression* value) {
-        if (value) effects(*value, 0);
+        if (!result_class_.empty()) class_result(value);
+        else if (value) effects(*value, 0);
         ++returns_;
         for (const auto& entry : loans_)
             emit("{\"op\":\"EndBorrow\",\"loan\":" + std::to_string(entry.second.loan) + "}");
         emit("{\"op\":\"Return\"}");
+    }
+
+    /** A returned class leaves the function: an owner moves out, or is made here. */
+    void class_result(const Expression* value) {
+        if (value && value->kind == K::Variable && class_of_.count(value->name)) {
+            const std::uint64_t from = owner(value->name);
+            const std::uint64_t into = next_owner_++;
+            emit("{\"op\":\"Move\",\"from\":" + std::to_string(from) + ",\"into\":" + std::to_string(into) + "}");
+            return;
+        }
+        const bool constructed = value && value->kind == K::RecordConstruct && value->name == result_class_;
+        if (!constructed && !(value && value->kind == K::Call))
+            throw Unsupported("class result that is not an owner, a constructor or a call");
+        if (!constructed) call(*value, 0, result_class_);
+        else for (const auto& arg : value->arguments) {
+            if (!arg) throw Unsupported("missing constructor argument");
+            effects(*arg, 0);
+        }
+        const std::uint64_t made = next_owner_++;
+        emit("{\"op\":\"Init\",\"owner\":" + std::to_string(made) + ",\"copy\":false,\"send\":false}");
     }
 
     /** The root local of a field path `x.a.b`, or empty. */
@@ -534,14 +560,15 @@ private:
     /**
      * A direct call: arguments left to right. A class argument to a borrow
      * formal is a call-scoped loan (Borrow before, EndBorrow after); a borrow
-     * local passed on is a read through its loan. Scalars are reads.
+     * local passed on is a read through its loan. Scalars are reads. Only a
+     * binding may take a class result, and it names the class it expects.
      */
-    void call(const Expression& e, unsigned depth) {
+    void call(const Expression& e, unsigned depth, const std::string& result_class = {}) {
         if (e.type_arguments_present || !e.type_arguments.empty() || e.named_pun)
             throw Unsupported("generic or named-argument call");
         const Function* fn = callee(e);
         if (!fn) throw Unsupported("call of an unknown function or arity mismatch");
-        if (!fn->return_class.empty()) throw Unsupported("call with a class result");
+        if (fn->return_class != result_class) throw Unsupported("call with a class result");
         std::vector<std::uint64_t> call_loans;
         for (std::size_t i = 0; i < e.arguments.size(); ++i) {
             const Expression& arg = *e.arguments[i];
@@ -690,7 +717,7 @@ std::string code_of(std::string_view message) {
     // Ownership family codes (atto-borrow-checker.rs conformance registry).
     if (contains(message, "moved") || contains(message, "move ") || contains(message, "take"))
         return "E_MOVED";
-    if (contains(message, "conflict")) return "E_BORROW";
+    if (contains(message, "conflict") || contains(message, "record return requires")) return "E_BORROW";
     if (contains(message, "mutable") || contains(message, "exclusive") || contains(message, "let mut"))
         return "E_MUTABILITY";
     if (contains(message, "loan") || contains(message, "borrow")) return "E_BORROW";

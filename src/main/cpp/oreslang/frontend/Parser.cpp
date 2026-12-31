@@ -196,7 +196,7 @@ constexpr bool boolean_operator_word(std::string_view name) {
 bool reserved(std::string_view name) {
     // Keep these reserved even while their grammar is unsupported.
     // Contextual words (borrow, critical, enum, gen, pure, requires, serial,
-    // structural, suspend, using) are ordinary identifiers, as in the Java
+    // shared, structural, suspend, using) are ordinary identifiers, as in the Java
     // lexer (KeywordTaxonomyLexerExecutionTest) and the spec ch.23 taxonomy;
     // the parser recognizes them only at their declaration/modifier sites.
     static constexpr std::string_view words[] = {
@@ -209,7 +209,7 @@ bool reserved(std::string_view name) {
         "while", "for", "of", "loop", "block", "break", "continue", "yield",
         "super", "elseif", "elif", "switch", "match", "matches", "is",
         "default", "eq", "neq", "And", "Or", "Xor", "and", "or", "xor", "nb", "select", "readch", "writech",
-        "cb", "shared", "untrusted", "type", "types", "typeof",
+        "cb", "untrusted", "type", "types", "typeof",
         "interface", "trait", "struct", "impl", "abstract", "void", "Iterator", "AsyncIterator",
         "static", "pub", "private", "return", "defer", "throw", "raise",
         "panic", "recover", "val", "const",
@@ -7623,6 +7623,16 @@ private:
             (t.text == "int" || t.text == "bool" || t.text == "boolean" || t.text == "void");
     }
 
+    // After a type's first identifier: `.B.C name` or just `name`.
+    static bool type_name_then_identifier(Lexer rest) {
+        Token next = rest.next();
+        while (next.kind == Kind::Symbol && next.text == ".") {
+            if (rest.next().kind != Kind::Identifier) return false;
+            next = rest.next();
+        }
+        return next.kind == Kind::Identifier;
+    }
+
     static bool scalar_return_prefix_ahead(Token first, Lexer rest) {
         const bool wrapped = first.kind == Kind::Symbol && first.text == "<";
         if (wrapped) {
@@ -9121,7 +9131,7 @@ private:
                         require(")");
                     }
                     binding.new_class = true;
-                } else if (!binding.owner_mutable && token_.text != "rt" &&
+                } else if (token_.text != "rt" &&
                         ![&] {
                             if (token_.text != "take" && token_.text != "move") return false;
                             Lexer probe = lexer_;
@@ -9132,6 +9142,10 @@ private:
                     // rejects an owning array-containing result without a
                     // mutable owner, and raw local aliases remain forbidden.
                     binding.initializer = expression();
+                    // A function result is bound directly; only a named owner
+                    // needs an explicit take (copyable-ownership-v1).
+                    if (binding.owner_mutable && binding.initializer->kind == Expression::Kind::Variable)
+                        fail("native class move requires explicit take! or rt take (move! is an alias)");
                     if (binding.initializer->kind != Expression::Kind::Call &&
                             binding.initializer->kind != Expression::Kind::Conditional &&
                             binding.initializer->kind != Expression::Kind::ArrayCall)
@@ -9141,8 +9155,6 @@ private:
                     if (accept("rt")) {
                         require("take");
                     } else {
-                        if (token_.text != "take" && token_.text != "move")
-                            fail("native class move requires explicit take! or rt take (move! is an alias)");
                         Lexer probe = lexer_;
                         const Token bang = probe.next();
                         if (bang.text != "!" ||
@@ -9160,8 +9172,6 @@ private:
                         binding.move_source = source->name;
                         binding.move_class = true;
                     } else if (source->kind == Expression::Kind::Call) {
-                        if (!binding.owner_mutable)
-                            fail("native owned factory result requires let mut owner");
                         binding.initializer = std::move(source);
                         binding.record_view = true;
                         binding.explicit_factory_take = true;
@@ -9345,7 +9355,7 @@ private:
         // The value of a class local declared in a nested scope or after an
         // effect: a constructor, a record or owned factory result, or a move
         // of a named owner (returned as Take of that variable).
-        auto class_owner_initializer = [&](bool mutable_owner) {
+        auto class_owner_initializer = [&](bool mutable_owner, bool& factory_take) {
             // `move!` is the historical alias of `take!`.
             const bool alias = token_.text == "move";
             if (alias || (token_.text == "take" && peek_next().text == "!")) {
@@ -9364,11 +9374,16 @@ private:
                 if (source->left->kind == Expression::Kind::Variable) return source;
                 if (source->left->kind != Expression::Kind::Call)
                     fail("native class take requires a local owner or direct owned factory result");
-                if (!mutable_owner) fail("native owned factory result requires let mut owner");
+                // Taking a fresh result reports a failed allocation to the caller.
+                factory_take = true;
                 return std::move(source->left);
             }
-            if (mutable_owner && source->kind != Expression::Kind::RecordConstruct)
+            if (mutable_owner && source->kind == Expression::Kind::Variable)
                 fail("native class move requires explicit take! or rt take (move! is an alias)");
+            if (mutable_owner && source->kind != Expression::Kind::Call &&
+                    source->kind != Expression::Kind::ArrayCall &&
+                    source->kind != Expression::Kind::RecordConstruct)
+                fail("a class owner inside a block requires new, take! or a direct function result");
             return source;
         };
         auto scoped_local = [&]() {
@@ -9460,14 +9475,18 @@ private:
                 local->owner_mutable = false;
             }
             else {
+                // ConstructorBodies.hpp decides, once every class is known,
+                // whether this binding owns its object or views a record.
                 local->class_name = type; local->record_view = true;
                 // A class slot is never reassigned; `let mut` only grants
                 // mutation of its referent, exactly like `val`.
                 if (mutable_slot) {
-                    local->assignable = false;
                     local->owner_mutable = explicit_mutable;
+                    local->assignable = false;
                 }
-                require("="); local->initializer = class_owner_initializer(mutable_slot && explicit_mutable);
+                require("=");
+                local->initializer = class_owner_initializer(mutable_slot && explicit_mutable,
+                    local->explicit_factory_take);
                 require(";");
                 if (local->initializer->kind == Expression::Kind::Take) {
                     // The slot takes over the named owner's storage.
@@ -10019,8 +10038,6 @@ private:
             if (returning) {
                 require("return");
                 if (value.returns_void) fail("RETURN_VOID_VALUE: void function cannot return a value");
-                if (!value.return_class.empty())
-                    fail("structured class return requires ownership-aware exit lowering");
             }
             require("match");
             auto subject = expression();
@@ -10194,8 +10211,6 @@ private:
                 statement.offset = token_.offset;
                 if (!accept_return_marker())
                     fail("native colon switch currently requires one explicit return per case");
-                if (!value.return_class.empty())
-                    fail("structured class return requires ownership-aware exit lowering");
                 statement.kind = Statement::Kind::Return;
                 if (!value.returns_void) statement.expression = expression();
                 require(";");
@@ -10782,7 +10797,6 @@ private:
                     // edges through a cleanup snapshot. Preserve nested terminal
                     // conditionals rather than hoisting an arm across its scope.
                     if (last.kind == Statement::Kind::Conditional &&
-                            value.return_class.empty() &&
                             (value.return_type == ScalarType::I64 || value.return_type == ScalarType::Bool) &&
                             never_falls_through(value.statements)) {
                         require("}");

@@ -16,6 +16,17 @@ RECORD = (
 )
 
 GUESTS = {
+    "class-owner": RECORD + """
+pub fnc main(): int {
+  let mut Record total = new Record();
+  if (1 eq 1) {
+    let mut Record r = new Record();
+    store(rt mut borrow r, 42);
+    total.score = r.score;
+  } else { } fi
+  return total.score;
+}
+""",
     "both-branches": RECORD + """
 fnc choose(borrow mut Record r, int n): void {
   if (n eq 0) {
@@ -146,6 +157,14 @@ pub fnc main(): int {
   return 42;
 }
 """, "class mutation requires let mut owner"),
+    "owner-after-branch": (RECORD + """
+pub fnc main(): int {
+  if (1 eq 1) {
+    let Record r = new Record();
+  } else { } fi
+  return r.score;
+}
+""", "unknown parameter 'r'"),
     "experimental-owned-region": ("""
 pub fnc main(): int {
   if (1 eq 1) {

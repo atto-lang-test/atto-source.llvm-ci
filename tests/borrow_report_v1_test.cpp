@@ -155,15 +155,21 @@ int main() {
                has(record(method, "main"), "{\"op\":\"Borrow\",\"owner\":1,\"loan\":1,\"kind\":\"Mutable\"}"),
            "a mut receiver is an exclusive loan on both sides", method);
 
-    // Outside the profile: a reason, never a partial MIR.
+    // A returned class moves out of the function, and the caller owns it.
     const std::string result = report(
         "define class R as\n  pub let int x = 1;\nend\n"
-        "fnc make(): R { return new R(); }\npub fnc main(): int { return 0; }\n",
+        "fnc fresh(): R { return new R(); }\n"
+        "fnc named(): R { let mut R r = new R(); return r; }\n"
+        "fnc twice(): R { let mut R r = new R(); let mut R s = take! r; return r; }\n"
+        "pub fnc main(): int { return 0; }\n",
         "result.atto", kSha);
-    const std::string unexported = record(result, "make");
-    expect(!has(result, "\"function\":\"make\"") ||
-               (has(unexported, "\"mirUnavailable\":") && !has(unexported, "\"mir\":{")),
-           "class results fail closed", result);
+    expect(has(result, "\"code\":\"E_MOVED\"") && has(result, "return of moved class 'r'"),
+           "returning a moved class is a move error", result);
+    const std::string twice = record(result, "twice");
+    expect(has(twice, "{\"op\":\"Move\",\"from\":1,\"into\":2}") &&
+               has(twice, "{\"op\":\"Move\",\"from\":1,\"into\":3}"),
+           "a returned owner is moved out", twice);
+    expect(has(record(result, "fresh"), "\"op\":\"Init\""), "a returned constructor is an owner", result);
 
     // Ownership corpus: ok-* must be accepted and reject-* rejected with an
     // ownership code, and every main must carry MIR for the master checker.

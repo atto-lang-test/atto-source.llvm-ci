@@ -979,8 +979,6 @@ void validate_i64_ownership(Program& program) {
         if (found == locals.end() || found->second.class_name != binding.class_name)
             throw std::runtime_error("ownership violation: class move type mismatch at byte " +
                 std::to_string(binding.offset));
-        if (!class_arrays.at(binding.class_name).empty() && !binding.owner_mutable)
-            throw std::runtime_error("ownership violation: moved Array<int> class requires let mut owner");
         auto& source = found->second;
         // A class with only final fields, constructed in a nested scope, is
         // held as a shared immutable record instead of an owned slot.
@@ -1232,8 +1230,6 @@ void validate_i64_ownership(Program& program) {
                     if (called == functions.end() || called->second->return_class != binding.class_name)
                         reject(init, "explicit factory take requires matching nominal class result");
                 }
-                if (!class_arrays.at(binding.class_name).empty() && !binding.owner_mutable)
-                    throw std::runtime_error("owning class result requires val or let mut owner");
                 const bool consumed_sum = binding.initializer->kind == Expression::Kind::SumAccess &&
                     !binding.initializer->nominal_sum_payload.empty();
                 entry.record_view = !owning && !consumed_sum;
@@ -1330,8 +1326,6 @@ void validate_i64_ownership(Program& program) {
                 entry.class_array_fields = class_arrays.at(binding.class_name);
                 entry.final_fields = class_finals.at(binding.class_name);
                 entry.public_fields = layouts.accessible(binding.class_name, function.method_owner);
-                if (!entry.class_array_fields.empty() && !binding.owner_mutable)
-                    throw std::runtime_error("ownership violation: class with Array<int> fields requires let mut owner");
             } else if (binding.move_class) {
                 take_class(binding, locals, entry);
             } else {
@@ -1355,7 +1349,8 @@ void validate_i64_ownership(Program& program) {
         check_return = [&](const Expression& expr, Locals& state) {
             if (!function.return_class.empty() && expr.kind == Expression::Kind::Variable) {
                 auto& owner = local(expr, state);
-                if (owner.class_name != function.return_class || owner.moved || owner.exclusive_loan ||
+                if (owner.moved) reject(expr, "ownership violation: return of moved class '" + expr.name + "'");
+                if (owner.class_name != function.return_class || owner.exclusive_loan ||
                         (owner.mode != Mode::Value && (!owner.record_view || owning_return)) || owner.shared_loans ||
                         !owner.moved_fields.empty() || (!owning_return && (!owner.class_array_fields.empty() ||
                         owner.final_fields.size() != owner.class_fields.size())))
@@ -1413,8 +1408,7 @@ void validate_i64_ownership(Program& program) {
                          (binding.initializer->kind == Expression::Kind::SumAccess && !binding.initializer->nominal_sum_payload.empty()));
                     const bool flat_constructor = binding.initializer && class_arrays.at(binding.class_name).empty() &&
                         layouts.at(binding.class_name).subobjects.empty() && binding.initializer->kind == Expression::Kind::RecordConstruct;
-                    if (!binding.record_view || (!factory && !flat_constructor) ||
-                            (!class_arrays.at(binding.class_name).empty() && !binding.owner_mutable))
+                    if (!binding.record_view || (!factory && !flat_constructor))
                         throw std::runtime_error("native scoped owned class requires a typed factory or fresh flat constructor: " +
                             binding.name + " (" + binding.class_name + ") at byte " + std::to_string(binding.offset));
                 }
@@ -1645,30 +1639,16 @@ void validate_i64_ownership(Program& program) {
                     return;
                 }
                 if (local.explicit_factory_take) {
-                    // Independently authenticate this bounded root-only profile.
-                    // The existing factory ABI transfers array handles directly
-                    // into caller-owned storage; never reinterpret an i64 result.
-                    const bool ordered_root = std::any_of(function.statements.begin(),
-                        function.statements.end(), [&](const Statement& item) { return &item == &stmt; });
-                    if (!ordered_root || function.name != "main" || !function.parameters.empty() ||
-                            function.returns_void || function.return_type != ScalarType::I64 ||
-                            !function.return_class.empty() || !local.owner_mutable ||
-                            local.assignable || !local.record_view || local.class_name.empty() ||
-                            !class_arrays.count(local.class_name) ||
-                            class_arrays.at(local.class_name).empty() ||
-                            !layouts.at(local.class_name).subobjects.empty() ||
+                    // The factory ABI writes directly into caller-owned
+                    // storage; never reinterpret an i64 result.
+                    if (local.assignable || !local.record_view || !class_arrays.count(local.class_name) ||
+                            !layouts.requires_owned_result(local.class_name) ||
                             !local.initializer || local.initializer->kind != Expression::Kind::Call)
-                        throw std::runtime_error("E_ORDERED_OWNER_PROFILE: requires flat owned factory in native main");
+                        throw std::runtime_error("E_ORDERED_OWNER_PROFILE: requires a direct class result");
                     const auto& init = *local.initializer;
                     const auto called = functions.find(native_function_slot(init.name, init.arguments.size()));
                     if (called == functions.end() || called->second->return_class != local.class_name)
                         reject(init, "E_ORDERED_OWNER_PROFILE: matching nominal owned result required");
-                    // First slice: no owner-taking argument, nested call or
-                    // effectful evaluation. Ordinary scalar literal arguments.
-                    for (const auto& arg : init.arguments)
-                        if (arg->kind != Expression::Kind::Integer &&
-                                arg->kind != Expression::Kind::Boolean)
-                            reject(*arg, "E_ORDERED_OWNER_PROFILE: literal factory arguments required");
                     check_value(init, state, functions);
                 } else if (local.int_array && local.initializer) {
                     const Expression& split = *local.initializer;

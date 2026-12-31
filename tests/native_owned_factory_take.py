@@ -34,7 +34,7 @@ def main():
     runtime = ROOT / "src/main/cpp/oreslang/runtime/NativeIntArrayRegion.c"
     with tempfile.TemporaryDirectory(prefix="owned-factory-") as root:
         root = Path(root)
-        initializers = ["take! make()", "rt take make()", "take! (make())", "move! make()"]
+        initializers = ["make()", "take! make()", "rt take make()", "take! (make())", "move! make()"]
         for spelling in ("take", "move"):
             for gap in ("\t", "\n", "\r\n", "\v", "\f", " /* gap */ "):
                 initializers.append(spelling + "!" + gap + "make()")
@@ -42,7 +42,7 @@ def main():
             source = root / f"positive{i}.atto"
             source.write_text(DEFS + "pub fnc main():int { let mut Bag b = " + initializer +
                               "; let mut Bag moved = " + ("move!" if initializer.startswith("move!") else "take!") +
-                              " b; return moved.size() == 1 ? 42 : 7; }\n")
+                              " b; let int size = moved.size(); return size == 1 ? 42 : 7; }\n")
             emitted = run([compiler, str(source)])
             assert emitted.returncode == 0 and "@main" in emitted.stdout, emitted.stderr
             ir = source.with_suffix(".ll")
@@ -57,11 +57,10 @@ def main():
         negatives = [
             ("let mut Other b = take! make(); return 0;", "matching nominal class result"),
             ("let mut Bag b = take! scalar(); return 0;", "matching nominal class result"),
-            ("let Bag b = take! make(); return 0;", "requires let mut owner"),
             ("let mut Bag b = take! make(); let mut Bag c = take! b; return b.size();", "move"),
             ("let mut Bag b = move! make(); let mut Bag c = move! b; return b.size();", "move"),
             ("let mut Other b = move! make(); return 0;", "matching nominal class result"),
-            ("let Bag b = make(); return 0;", "owning class result requires"),
+            ("let mut Bag b = make(); let mut Bag c = b; return b.size();", "requires explicit take!"),
             ("let mut Bag b = take! make(); let Bag alias = b; return 0;", "immutable record value"),
         ]
         for spelling in ("take", "move"):
@@ -73,11 +72,8 @@ def main():
                                   "E_BANG_KEYWORD_WHITESPACE"))
             negatives.append(("let mut Bag b = " + spelling + "!(make()); return 0;",
                               "E_BANG_KEYWORD_WHITESPACE"))
-        # A nested scope owns a factory result, but not a constructor with arrays.
-        negatives.append(("if true; do let Bag b = take! make(); fi return 0;",
-                          "native owned factory result requires let mut owner"))
-        negatives.append(("if true; do let mut Bag b = new Bag(); fi return 0;",
-                          "native scoped owned class requires a typed factory or fresh flat constructor"))
+        # An owner inside a block ends with the block.
+        negatives.append(("if true; do let mut Bag b = make(); fi return b.size();", "unknown parameter 'b'"))
         for i, (body, diagnostic) in enumerate(negatives):
             source = root / f"negative{i}.atto"
             source.write_text(DEFS + "pub fnc main():int { " + body + " }\n")
