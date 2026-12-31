@@ -3064,6 +3064,23 @@ impl<'a> FnCx<'a> {
     /// assignment, argument, return): naming an object local moves it.
     fn consume(&mut self, e: &Expr) -> R<TE> {
         let v = self.value(e)?;
+        // A string is immutable, but an owned result from a receiver loan
+        // still needs an explicit snapshot. Ordinary comparisons use value().
+        fn from_receiver(expr: &Expr) -> bool {
+            match &expr.kind {
+                ExprKind::Member(base, _) => {
+                    let mut root = base.as_ref();
+                    while let ExprKind::Member(parent, _) = &root.kind { root = parent; }
+                    matches!(root.kind, ExprKind::SelfRef)
+                }
+                ExprKind::Ternary(_, left, right) => from_receiver(left) || from_receiver(right),
+                _ => false,
+            }
+        }
+        if v.ty == Type::Str && from_receiver(e) {
+            return Err(Diagnostic::new(e.pos, "E_MOVE_FROM_BORROWED_FIELD",
+                "owned string extraction from a borrowed field requires copy! on the field"));
+        }
         if self.has_mutable_nested(v.ty) && !matches!(e.kind, ExprKind::New(..)) {
             return Err(Diagnostic::new(e.pos, "E_COPY_UNPROVEN", "mutable nested root cannot escape lexical identity tracking"));
         }

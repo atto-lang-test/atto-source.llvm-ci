@@ -111,7 +111,7 @@ impl Walker {
         for statement in statements {
             self.tick(depth)?;
             match statement {
-                TStmt::Set(_, value) | TStmt::Expr(value) => self.expr(value, depth + 1)?,
+                TStmt::InitializeField(_, value, _) | TStmt::Set(_, value) | TStmt::Expr(value) => self.expr(value, depth + 1)?,
                 TStmt::Return(Some(value)) => self.expr(value, depth + 1)?,
                 TStmt::Return(None) | TStmt::Break | TStmt::Continue |
                 TStmt::Unreachable => {}

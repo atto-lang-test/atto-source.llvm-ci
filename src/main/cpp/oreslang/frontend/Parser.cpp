@@ -6,6 +6,7 @@
 #include "oreslang/runtime/SourceContinuation.h"
 #include "oreslang/runtime/SourceActorBootstrap.h"
 #include "oreslang/frontend/Parser.hpp"
+#include "oreslang/frontend/ScalarExtensionMethods.hpp"
 #include "pipe_template_segments_v1.hpp"
 #include "oreslang/frontend/NamedRecursiveScalarSource.hpp"
 #include "oreslang/frontend/SourceInput.hpp"
@@ -33,7 +34,9 @@
 #include <memory>
 #include <cstring>
 #include <cstdio>
+#include <map>
 #include <optional>
+#include <set>
 #include <functional>
 #include <cctype>
 #include <stdexcept>
@@ -2850,6 +2853,15 @@ public:
                 require(";");
                 fail("package namespace imports require a verified package-export linker");
             }
+            if (token_.text == "extension") {
+                // `import extension from ...` still names a namespace.
+                Lexer look = lexer_;
+                const Token next = look.next();
+                if (next.text == "(" || next.text == "[" ||
+                        (next.kind == Kind::Identifier && next.text != "from"))
+                    fail("E_UNSUPPORTED: 'import extension' is not supported yet; "
+                         "extension methods work only in the file that declares them");
+            }
             // Outside the host-only verified-metadata mode, namespace imports stay
             // fail-closed here; in that mode they are parsed into metadata and
             // still rejected for compilation below.
@@ -3198,6 +3210,13 @@ public:
                 } while (!accept("end"));
                 continue;
             }
+            if (scalar_extension_ahead()) {
+                // Visibility matters only to `import extension`, which has no
+                // lowering yet; the generated name is never exported.
+                accept("pub");
+                program.functions.push_back(scalar_extension_method());
+                continue;
+            }
             // A receiver-first mtd is a declaration, not a standalone function.
             // Preserve the previous define mtd name on Alias form separately.
             if (token_.text == "mtd" ||
@@ -3445,10 +3464,32 @@ public:
         if (!verified_namespace_metadata_only_ && !program.namespace_imports.empty())
             fail("NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED: native namespace imports require verified v2 package manifests and cross-unit lowering");
         validate_type_only_declarations(program);
+        // Executable namespace admission is deliberately restricted to one
+        // standalone, unlinked actor plus a trusted zero-argument main. The
+        // actor name remains file-local: no imports, cross-unit exports,
+        // secondary code generators or public host C symbols can refer to it.
+        // This does NOT enable general namespace actor/async/NIO lowering.
+        const bool standalone_namespace_actor =
+            program.imports.empty() && program.namespace_imports.empty() &&
+            program.exports.empty() && program.module.empty() &&
+            program.actors.size() == 1 && program.functions.size() == 1 &&
+            program.functions.front().name == "main" &&
+            program.functions.front().exported &&
+            program.functions.front().parameters.empty() &&
+            program.functions.front().method_owner.empty() &&
+            !program.functions.front().native_internal &&
+            program.functions.front().c_export_u32_symbol.empty() &&
+            !program.functions.front().async_source_i64 &&
+            program.classes.empty() && program.sum_types.empty() &&
+            program.inverted_structs.empty() && program.contracts.empty() &&
+            program.type_only_declarations.empty() &&
+            program.cooperative_loops.empty() &&
+            program.generators.empty() && program.conforms.empty();
         if (!verified_namespace_metadata_only_ && !program.namespace_name.empty() &&
                 (!program.functions.empty() || !program.classes.empty() ||
                  !program.actors.empty() || !program.inverted_structs.empty() || !program.contracts.empty() ||
-                 !program.cooperative_loops.empty() || !program.generators.empty())) {
+                 !program.cooperative_loops.empty() || !program.generators.empty()) &&
+                !standalone_namespace_actor) {
             // First real native namespace execution slice: exactly one
             // standalone, pure, zero-arg scalar main returning checked literal arithmetic.
             // No imports, namespace cross-file linking, actors, closures or
@@ -3479,6 +3520,9 @@ public:
         compile_type_constraint_descriptors(program);
         lower_extension_calls(program);
         resolve_alias_uses(program);
+        scalar_extensions::CallLowering(program, sum_types_, scalar_extensions_,
+                                        function_import_names_,
+                                        std::move(extension_only_members_)).run();
         // Even an otherwise empty unit containing only a GPU kernel must
         // never be silently admitted as a host-only or empty native program.
         if (!gpu_kernel_source_signatures_.empty())
@@ -5464,6 +5508,94 @@ private:
         methods_.push_back(std::move(method));
     }
 
+    // `extension` is contextual: a modifier only directly before `mtd`.
+    bool scalar_extension_ahead() const {
+        Lexer look = lexer_;
+        if (token_.text == "extension") return look.next().text == "mtd";
+        return token_.text == "pub" && look.next().text == "extension" &&
+            look.next().text == "mtd";
+    }
+
+    // The keyword that declares `name` as a nominal type in this file, or "".
+    std::string declared_nominal_kind(std::string_view name) const {
+        Lexer look(source_);
+        for (Token word = look.next(), next; word.kind != Kind::End; word = next) {
+            next = look.next();
+            if (next.text == name && next.kind == Kind::Identifier &&
+                    (word.text == "class" || word.text == "struct" || word.text == "enum" ||
+                     word.text == "record" || word.text == "actor" ||
+                     word.text == "interface" || word.text == "trait"))
+                return std::string(word.text);
+        }
+        return {};
+    }
+
+    // extension mtd (T self) name(...), (self: T) or (mut self: T), where T is
+    // int, bool or a transparent alias of one. See ScalarExtensionMethods.hpp.
+    Function scalar_extension_method() {
+        const auto header = "E_SYNTAX: expected 'extension mtd (T self) name(...)', "
+                            "'(self: T)' or '(mut self: T)'";
+        const auto expect = [&](std::string_view text) {
+            if (!accept(text)) fail(header);
+        };
+        extension_offset_ = token_.offset;
+        require("extension");
+        require("mtd");
+        expect("(");
+        bool mutable_receiver = accept("mut");
+        const bool self_first = accept("self");
+        if (self_first) expect(":");
+        else if (mutable_receiver) fail(header);
+
+        Parameter self;
+        self.name = "self";
+        const std::string type(token_.text);
+        if (accept("int")) {
+            self.scalar_type = ScalarType::I64;
+        } else if (accept_boolean_type()) {
+            self.scalar_type = ScalarType::Bool;
+        } else {
+            if (token_.kind != Kind::Identifier)
+                fail("E_EXTENSION_RECEIVER: extension receiver must be a named, non-generic type");
+            const std::string kind = declared_nominal_kind(type);
+            if (scalar_extensions::generic_or_runtime_type(type) || peek_next().text == "<" ||
+                    kind == "actor" || kind == "interface" || kind == "trait")
+                fail("E_EXTENSION_RECEIVER: '" + type + "' cannot be an extension receiver");
+            if (!kind.empty())
+                fail("E_EXTENSION_OWNED: " + kind + " '" + type +
+                     "' is declared in this file; declare an ordinary 'mtd (" + type +
+                     " self)' method");
+            if (!accept_pending_scalar_alias(self.pending_type_alias))
+                fail("E_UNSUPPORTED: extension methods currently support only int and bool "
+                     "receivers, not '" + type + "'");
+        }
+        if (!self_first) {
+            mutable_receiver = accept("mut");
+            expect("self");
+        }
+        expect(")");
+        if (mutable_receiver)
+            fail("E_EXTENSION_RECEIVER: scalar receiver '" + type + "' cannot be 'mut'");
+
+        const std::string name(token_.text);
+        if (scalar_extensions::reserved_method_name(name))
+            fail("E_EXTENSION_SHADOWS_MEMBER: '" + name + "' is a compiler-owned member name");
+        const std::string method = identifier();
+        if (token_.text == "<")
+            fail("E_UNSUPPORTED: generic extension methods are not supported yet");
+        if (extension_name_exists(method) ||
+                !scalar_extensions_.emplace(method, extension_offset_).second)
+            fail("E_DUPLICATE: this file already declares an extension method named '" + method + "'");
+
+        scalar_extension_self_ = &self;
+        extension_method_name_ = method;
+        extension_header_active_ = true;
+        Function value = function();
+        extension_header_active_ = false;
+        scalar_extension_self_ = nullptr;
+        return value;
+    }
+
     Function extension_method(bool exported) {
         extension_offset_ = token_.offset;
         require("mtd");
@@ -5483,6 +5615,9 @@ private:
         Function value = function();
         extension_header_active_ = false;
         value.exported = false;
+        if (scalar_extensions_.count(extension_method_name_))
+            fail("E_DUPLICATE: this file already declares an extension method named '" +
+                 extension_method_name_ + "'");
         const std::size_t explicit_arity = value.parameters.empty()
             ? 0 : value.parameters.size() - 1;
         auto& slots = extension_methods_[extension_receiver_alias_][extension_method_name_];
@@ -6068,8 +6203,9 @@ private:
             if (!owner.empty())
                 fail("extension method cannot also be a class method");
             value.exported = false;
-            value.name = extension_function_name(
-                extension_receiver_alias_, extension_method_name_);
+            value.name = scalar_extension_self_
+                ? scalar_extensions::function_name(extension_method_name_)
+                : extension_function_name(extension_receiver_alias_, extension_method_name_);
         } else {
             if (owner.empty()) {
                 const bool inline_public = accept("pub");
@@ -6242,7 +6378,9 @@ private:
             fail("native entrypoint main cannot be generic");
         }
         require("(");
-        if (alias_extension) {
+        if (scalar_extension_self_) {
+            value.parameters.push_back(*scalar_extension_self_);
+        } else if (alias_extension) {
             Parameter self;
             self.name = "self";
             self.pending_type_alias = extension_receiver_alias_;
@@ -8568,11 +8706,10 @@ private:
                 }
                 continue;
             }
-            // All void functions and methods may fall through; this is
-            // independent of export status, function name, and arity.
-            // A non-void return obligation is never discharged by a local,
-            // expression or nested lambda. Keep source and lowerer aligned.
-            if (token_.text == "}" && value.returns_void) {
+            // Void bodies may be empty or fall through, as in the Java
+            // reference frontend. Non-void functions still need an explicit
+            // final return. In a protected try, `}` closes the try instead.
+            if (token_.text == "}" && value.returns_void && !terminal_try_finally) {
                 require("}");
                 return value;
             }
@@ -11359,7 +11496,7 @@ private:
             // resolution, without admitting calls, allocations or effects.
             // The resolver erases the redundant trap only for checked Result
             // values; scalar variables and owned compound payloads stay closed.
-            if (!native_trap_pure_integer(*payload) &&
+            if (!native_trap_recoverable_integer(*payload) &&
                     payload->kind != Expression::Kind::Variable &&
                     !(payload->kind == Expression::Kind::SumConstruct && payload->trap_origin))
                 fail("native trap operand unsupported: only pure integer literals and checked arithmetic are lowered, or existing Result values");
@@ -12581,6 +12718,11 @@ private:
     }
 
     std::unique_ptr<Expression> primary() {
+        auto expr = primary_operand();
+        return token_.text == "." ? member_suffix(std::move(expr), true) : std::move(expr);
+    }
+
+    std::unique_ptr<Expression> primary_operand() {
         const auto offset = token_.offset;
         if (token_.kind == Kind::Symbol && token_.text == "(") {
             const auto next = peek_next();
@@ -13200,10 +13342,18 @@ private:
                 fail("native sum constructor requires its exact positional payload arity");
             expr->kind = Expression::Kind::SumConstruct;
         }
+        return member_suffix(std::move(expr), false);
+    }
+
+    std::unique_ptr<Expression> member_suffix(std::unique_ptr<Expression> expr,
+                                              bool extension_only) {
+        const auto offset = expr->offset;
         // Class-owned array expressions are intentionally limited to one
         // field selection followed by a native array method or .size.
         while (accept(".")) {
             auto field = make_expression(Expression::Kind::Field, offset);
+            field->member_offset = token_.offset;
+            if (extension_only) extension_only_members_.insert(token_.offset);
             field->left = std::move(expr);
             if (native_iterator_projection_ && accept("done"))
                 field->name = "done";
@@ -13702,11 +13852,15 @@ private:
                                                     std::size_t base_offset) {
         Parser nested(source, experimental_owned_int_, experimental_rt_scalar_loop_,
                       false, unsafe_base_offset_ + base_offset);
+        nested.extension_header_active_ = extension_header_active_;
         auto expr = nested.expression();
         if (nested.token_.kind != Kind::End)
             nested.fail("expected end of template interpolation expression");
+        for (const auto member : nested.extension_only_members_)
+            extension_only_members_.insert(member + base_offset);
         std::function<void(Expression&)> rebase = [&](Expression& node) {
             node.offset += base_offset;
+            node.member_offset += base_offset;
             if (node.left) rebase(*node.left);
             if (node.right) rebase(*node.right);
             if (node.condition) rebase(*node.condition);
@@ -14034,6 +14188,12 @@ private:
                 case Kind::ShiftUnsignedRight: case Kind::Divide: case Kind::DivideQuantity:
                 case Kind::CheckedI32: case Kind::CheckRefinement:
                     continue;
+                case Kind::SumAccess:
+                    // Tag queries and unwrap_or only read an initialized
+                    // Option/Result; the panicking accessors stay rejected.
+                    if (e.name == "is_ok" || e.name == "is_err" || e.name == "is_some" ||
+                        e.name == "is_none" || e.name == "unwrap_or") continue;
+                    reject();
                 case Kind::Call: break;
                 default: reject();
             }
@@ -16065,6 +16225,20 @@ private:
     // No LLVM IR may be emitted until typed field-wise copy/move, drop plans,
     // borrow exclusion and AOT layout reconstruction have been implemented.
     void reject_unlowered_with_update() const {
+        // This is a token-level native source boundary, reached both for the
+        // initial token and after every advance. Never reinterpret a raw
+        // pointer/effect spelling as a user-defined class, generic, routine
+        // or local merely because native IR lowering is incomplete.
+        // Comments, strings, and symbol literals are not identifiers.
+        if (token_.kind == Kind::Identifier &&
+            (token_.text == "unsafe" || token_.text == "Pointer" ||
+             token_.text == "NativePointer" || token_.text == "RawPointer")) {
+            throw std::runtime_error(
+                "NATIVE_POINTER_CAPABILITY_UNSUPPORTED: checked unsafe effects, "
+                "supervisor-minted regions, actor-domain proof and LLVM AOT "
+                "pointer lowering are required at byte "
+                + std::to_string(token_.offset));
+        }
         if (token_.kind == Kind::Identifier && token_.text == "with"
                 && peek_next().text == "{") {
             throw std::runtime_error(
@@ -16184,6 +16358,12 @@ private:
     std::unordered_map<std::string,
         std::unordered_map<std::string, std::unordered_set<std::size_t>>> extension_methods_;
     std::unordered_set<std::string> extension_public_slots_;
+    // Extensions on int and bool: method name to declaration offset.
+    std::map<std::string, std::size_t> scalar_extensions_;
+    // Members written on a literal or parenthesized receiver. Nothing else
+    // accepts them, so each one must become an extension call.
+    std::set<std::size_t> extension_only_members_;
+    const Parameter* scalar_extension_self_ = nullptr; // set while parsing one
     bool extension_header_active_ = false;
     bool external_class_receiver_active_ = false;
     bool external_class_receiver_mutable_ = false;

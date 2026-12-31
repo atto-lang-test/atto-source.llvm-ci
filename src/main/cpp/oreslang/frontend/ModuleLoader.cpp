@@ -2,6 +2,8 @@
 #include "oreslang/frontend/CoreLibrarySources.hpp"
 #include "oreslang/frontend/ImportPathVariables.hpp"
 #include "oreslang/frontend/ProjectRootImport.hpp"
+#include "ImportCycleWarnings.hpp"
+#include <iostream>
 #include <cstdlib>
 #include "oreslang/types/NativeSumTypes.hpp"
 #include <filesystem>
@@ -39,6 +41,7 @@ struct Unit {
     std::unordered_map<std::string, bool> constructor_exports;
 };
 class Loader {
+    frontend::ImportEdges import_edges;
     std::vector<std::unique_ptr<Unit>> units;
     std::size_t bytes = 0, read_bytes = 0, edges = 0;
     std::unordered_map<std::string, std::size_t> paths;
@@ -198,6 +201,8 @@ public:
             }
         }
         resolve_and_validate_program(linked);
+        for (const auto& warning : frontend::import_cycle_warnings(import_edges))
+            std::cerr << warning << '\n';
         return linked;
     }
 private:
@@ -396,7 +401,7 @@ private:
                         fail(current, "unsupported import URI scheme");
                 }
                 fs::path dependency;
-                if (resolved_raw.rfind("+/", 0) == 0) {
+                if (!resolved_raw.empty() && resolved_raw.front() == '+') {
                     try {
                         dependency = resolve_project_root_import(
                             current.path, resolved_raw,
@@ -421,15 +426,26 @@ private:
                     if (!absolute_from_env &&
                             resolved_raw.rfind("./", 0) != 0 &&
                             resolved_raw.rfind("../", 0) != 0)
-                        fail(current, "native imports require relative ./ or ../, project-root +/, or an expanded absolute ${NAME} path");
+                        fail(current, "native imports require relative ./ or ../, project-root +, or an expanded absolute ${NAME} path");
                     if (absolute_from_env && raw.find("${") == std::string::npos)
                         fail(current, "native absolute imports require explicit ${NAME} interpolation");
                     dependency = project_root_import_detail::resolve_native_source_suffix(
-                        absolute_from_env ? source_path : current.path.parent_path() / source_path);
+                        // Fold ".." as text: through a symlinked folder the disk
+                        // would otherwise choose a different file.
+                        absolute_from_env ? source_path
+                            : (current.path.parent_path() / source_path).lexically_normal());
                     std::error_code error;
+                    const fs::path spelled = dependency;
                     dependency = fs::canonical(dependency, error);
                     if (error) fail(current, "cannot resolve native import '" + raw + "'");
                     try {
+                        if (absolute_from_env)
+                            project_root_import_detail::require_exact_spelling({}, spelled);
+                        else
+                            project_root_import_detail::require_exact_spelling(
+                                current.path.parent_path(),
+                                project_root_import_detail::resolve_native_source_suffix(spelled)
+                                    .lexically_relative(current.path.parent_path()));
                         project_root_import_detail::enforce_relative_import_package_boundary(
                             current.path, dependency, absolute_from_env);
                     } catch (const std::exception& boundary_error) {
@@ -473,6 +489,8 @@ private:
             if (imported.local_name == current.program.module)
                 fail(current, "native imported module binding conflicts with containing module");
             const auto& target = *units[selected];
+            if (!current.compiler_owned_library && !target.compiler_owned_library)
+                import_edges[current.path.generic_string()].insert(target.path.generic_string());
             if (imported.selected_function) {
                 const auto found = target.functions.find(imported.selected_module);
                 bool exported = false;

@@ -12,6 +12,9 @@
 # Generated actor code reaches state only through runtime calls, which are
 # instrumented; the IR objects themselves are not sanitizer-instrumented.
 set -euo pipefail
+opts="${ATTO_GATE_OPTS:-0 2}"   # run one level per process to parallelize
+for o in $opts; do case "$o" in 0|2) ;; *) echo "bad ATTO_GATE_OPTS" >&2; exit 2 ;; esac; done
+test -n "${opts// /}"
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 llvmc="${ATTOLANG_LLVMC:-${ORESLANG_LLVMC:?set ATTOLANG_LLVMC to the built oreslang-llvmc}}"
 clang="${CLANG:-clang}"
@@ -43,7 +46,7 @@ runtime_c=("$rt/AttoActorDeployV1.c" "$rt/ActorOwnedI64Heap.c" "$rt/NativeActorS
            "$rt/NativeOresVM.c" "$rt/NativeActorFuture.c" "$rt/SourceActorBootstrap.c"
            "$rt/NativeExecutionContextStore.c" "$rt/NativeContinuationStore.c"
            "$rt/NativeAwaitTraceBridge.c" "$rt/NativeLogicalTrace.c" "$rt/NativeActorLogicalFramesV1.c")
-for opt in 0 2; do
+for opt in $opts; do
   for v in counter-v1 counter-v2 counter-v3-unhealthy counter-v4-schema counter-v5-renamed counter-v7-nonconstant; do
     "$clang" -O"$opt" -fPIC -Wno-override-module -c -x ir "$work/$v.ll" -o "$work/$v-O$opt.o"
   done
@@ -68,6 +71,24 @@ for opt in 0 2; do
                 ATTO_ACTOR_HOT_DEPLOY_V1_PASS; do
     grep -q "^$marker " "$work/out-O$opt"
   done
+  # Automatic canary controller, with the shared stdlib rules compiled by this
+  # backend when ATTO_COMMON_SOURCE provides them.
+  canary_guest=()
+  shared_canary="${ATTO_COMMON_SOURCE:-}/stdlib/core/canary_control.atto"
+  if [ -n "${ATTO_COMMON_SOURCE:-}" ] && [ -f "$shared_canary" ]; then
+    cmp "$ATTO_COMMON_SOURCE/contracts/v1/hot-deploy/canary-vectors-v1.txt" "$fx/canary-vectors-v1.txt"
+    "$llvmc" --target=host "$shared_canary" >"$work/canary_control.ll"
+    "$clang" -O"$opt" -fPIC -Wno-override-module -c -x ir "$work/canary_control.ll" -o "$work/canary_control-O$opt.o"
+    canary_guest=(-DATTO_CANARY_GUEST "$work/canary_control-O$opt.o")
+  fi
+  "$cc" -O"$opt" -g "${san[@]}" -std=c11 -pthread -DORESLANG_SOURCE_ACTOR_TESTING -I "$root/src/main/cpp" \
+    "$work/counter-v1-O$opt.o" "$root/tests/atto_canary_controller_v1_test.c" "${runtime_c[@]}" \
+    ${canary_guest[@]+"${canary_guest[@]}"} ${host_flags[@]+"${host_flags[@]}"} -o "$work/canary-O$opt"
+  ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+    "$work/canary-O$opt" "$work/counter-v2-O$opt.$so_ext" "$work/counter-v3-unhealthy-O$opt.$so_ext" \
+    "$work/counter-v4-schema-O$opt.$so_ext" "$fx/canary-vectors-v1.txt" 2>"$work/canary-err" | tee "$work/out-canary-O$opt" \
+    || { tail -40 "$work/canary-err" >&2; exit 1; }
+  grep -q "^ATTO_CANARY_CONTROLLER_V1_PASS " "$work/out-canary-O$opt"
   # Independent SHA-256 of every printed old-heap digest preimage (HU07, HU14).
   for hu in HU07 HU14; do
     pre="$(grep -m1 "^ATTO_HEAP_DIGEST_PREIMAGE hu=$hu " "$work/out-O$opt")"
@@ -94,4 +115,4 @@ if [ -n "${ATTO_COMMON_SOURCE:-}" ]; then
   grep -q '^ATTO_STDLIB_DEPLOY_ROUTE_GUEST_PASS ' "$work/out-stdlib"
   echo "ATTO_STDLIB_DEPLOY_ROUTE_SHARED_SOURCE sha256=$(shasum -a 256 "$shared" | cut -d' ' -f1)"
 fi
-echo "ATTO_ACTOR_HOT_DEPLOY_V1_GATE_PASS opt=0,2 sanitizers=asan,ubsan stdlib_guest=$( [ -n "${ATTO_COMMON_SOURCE:-}" ] && echo executed || echo not_requested )"
+echo "ATTO_ACTOR_HOT_DEPLOY_V1_GATE_PASS opt=${opts// /,} sanitizers=asan,ubsan stdlib_guest=$( [ -n "${ATTO_COMMON_SOURCE:-}" ] && echo executed || echo not_requested )"
