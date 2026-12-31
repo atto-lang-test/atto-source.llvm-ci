@@ -179,7 +179,7 @@ static RetainedRecord* retained_lookup(int64_t handle) {
 
 /* Validate a handle; on success copy out the header and return the byte offset
  * of field 0. Never returns or caches a pointer: growth may move the arena. */
-static int lookup(int64_t handle, int64_t schema, RecordHeader* header,
+static int locate(int64_t handle, RecordHeader* header,
                   size_t* fields_at, Region** owner) {
     Region* current = current_region();
     const uint64_t generation = ores_region_handle_generation(handle);
@@ -193,24 +193,29 @@ static int lookup(int64_t handle, int64_t schema, RecordHeader* header,
     RetainedRecord* retained = retained_lookup(handle);
     if (retained && current->active && !current->failed) {
         memcpy(header, retained->storage.arena, sizeof *header);
-        if (header->schema != schema) { current->failed = 1; return 0; }
         *fields_at = sizeof(RecordHeader);
         *owner = &retained->storage;
         return 1;
     }
     if (!current->active || current->failed || !r->active || r->failed ||
-            handle <= 0 || schema <= 0 || generation != r->generation || slot == 0 || slot > r->count) {
+            handle <= 0 || generation != r->generation || slot == 0 || slot > r->count) {
         current->failed = 1;
         return 0;
     }
     const size_t at = r->index[slot - 1];
     memcpy(header, r->arena + at, sizeof *header);
-    if (header->schema != schema) {
-        current->failed = 1;
-        return 0;
-    }
     *fields_at = at + sizeof(RecordHeader);
     *owner = r;
+    return 1;
+}
+
+static int lookup(int64_t handle, int64_t schema, RecordHeader* header,
+                  size_t* fields_at, Region** owner) {
+    if (!locate(handle, header, fields_at, owner)) return 0;
+    if (schema <= 0 || header->schema != schema) {
+        current_region()->failed = 1;
+        return 0;
+    }
     return 1;
 }
 
@@ -231,6 +236,13 @@ int64_t ores_record_check(int64_t handle, int64_t schema) {
     size_t at;
     Region* owner;
     return lookup(handle, schema, &header, &at, &owner) ? 0 : 1;
+}
+
+int64_t ores_record_schema(int64_t handle) {
+    RecordHeader header;
+    size_t at;
+    Region* owner;
+    return locate(handle, &header, &at, &owner) ? header.schema : 0;
 }
 
 int64_t ores_record_set(int64_t handle, int64_t schema, int64_t field, int64_t value) {
