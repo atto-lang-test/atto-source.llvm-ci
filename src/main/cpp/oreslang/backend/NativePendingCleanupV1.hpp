@@ -41,6 +41,7 @@ namespace oreslang::pending_cleanup_v1 {
 inline constexpr const char* kTop = "atto.cleanup.top";
 inline constexpr const char* kRun = "atto.cleanup.run";
 inline constexpr const char* kFailure = "atto.failed.operation";
+inline constexpr const char* kThrown = "atto.thrown.error";
 
 inline llvm::Type* pointer(llvm::LLVMContext& context) {
     return native_pointer_type(context, llvm::Type::getInt8Ty(context));
@@ -48,10 +49,19 @@ inline llvm::Type* pointer(llvm::LLVMContext& context) {
 
 // The terminal edge of a failed guest operation. `finish` finds it again by
 // its metadata; traps that guard the runtime itself are not marked.
-inline void fail_operation(llvm::IRBuilder<>& builder) {
+inline llvm::CallInst* fail_operation(llvm::IRBuilder<>& builder) {
     auto* trap = builder.CreateCall(native_trap(*builder.GetInsertBlock()->getModule()));
     trap->setMetadata(kFailure, llvm::MDNode::get(builder.getContext(), {}));
     builder.CreateUnreachable();
+    return trap;
+}
+
+// A source `throw! new Error("...")`. It ends like any failed operation, and
+// carries its message for `report`.
+inline void fail_throw(llvm::IRBuilder<>& builder, const std::string& message) {
+    auto& context = builder.getContext();
+    fail_operation(builder)->setMetadata(kThrown,
+        llvm::MDNode::get(context, {llvm::MDString::get(context, message)}));
 }
 
 inline llvm::GlobalVariable* top(llvm::Module& module, bool threads) {
@@ -193,6 +203,30 @@ inline void finish(llvm::Module& module) {
     if (!head) return;
     auto* run = runner(module, head);
     for (auto* trap : failures) llvm::IRBuilder<>(trap).CreateCall(run);
+}
+
+// Writes the message of each uncaught throw to stderr, after its cleanups and
+// just before the trap. Call once every contained copy exists: those copies
+// return to the supervisor instead of trapping, so they report nothing here.
+inline void report(llvm::Module& module, bool host) {
+    std::vector<llvm::CallInst*> thrown;
+    for (auto& function : module)
+        for (auto& block : function)
+            for (auto& instruction : block)
+                if (instruction.getMetadata(kThrown))
+                    thrown.push_back(llvm::cast<llvm::CallInst>(&instruction));
+    for (auto* trap : thrown) {
+        const auto* note = llvm::cast<llvm::MDString>(trap->getMetadata(kThrown)->getOperand(0).get());
+        const std::string text = "uncaught Error: " + note->getString().str() + "\n";
+        trap->setMetadata(kThrown, nullptr);
+        if (!host) continue;
+        llvm::IRBuilder<> b(trap);
+        auto* bytes = native_global_string_ptr(b, text, "atto.thrown.message");
+        auto* size = b.getInt64Ty();
+        auto write = module.getOrInsertFunction("write",
+            llvm::FunctionType::get(size, {b.getInt32Ty(), bytes->getType(), size}, false));
+        b.CreateCall(write, {b.getInt32(2), bytes, llvm::ConstantInt::get(size, text.size())});
+    }
 }
 
 // A handler's turn may run on a thread that is inside other guest code. That
