@@ -3299,8 +3299,9 @@ public:
                         require(")");
                     } while (accept("@"));
                     require("define");
+                    const bool serial = accept("serial");
                     require("actor");
-                    auto actor = actor_declaration();
+                    auto actor = actor_declaration(serial);
                     actor.frame_budget = depth;
                     actor.lifetime_frame_budget = lifetime;
                     actor.explicit_frame_budget = true;
@@ -3309,8 +3310,9 @@ public:
                 }
                 const MaxActorThreads cap = actor_max_threads_attribute();
                 require("define");
+                const bool serial = accept("serial");
                 require("actor");
-                auto actor = actor_declaration();
+                auto actor = actor_declaration(serial);
                 actor.max_actor_threads = cap;
                 program.actors.push_back(std::move(actor));
             } else if (accept("define")) {
@@ -4757,6 +4759,13 @@ private:
                                : ", or directly in a 'define serial actor'";
     }
 
+    /** `name` was written in an on_message body, bare or after `self .`. */
+    void require_serial_handler_field(const std::string& name) const {
+        if (sealed_handler_fields_ && sealed_handler_fields_->count(name))
+            fail("E_SEALED: on_message reads and writes actor field '" + name +
+                 "' directly, so the actor must be declared 'define serial actor'");
+    }
+
     bool at_direct_field() const {
         return direct_state_ && receive_fields_->count(std::string(token_.text)) && peek_next().text != "(";
     }
@@ -5163,7 +5172,17 @@ private:
         require("int");
         require("{");
         actor_handler_active_ = true;
-        struct HandlerScope { bool& flag; ~HandlerScope() { flag = false; } } handler_scope{actor_handler_active_};
+        // Only an actor that handles one message at a time may name its fields
+        // directly. on_message has no handle_state, so it needs 'serial' to use
+        // any field. A parameter that shadows a field gets its own error later.
+        auto handler_fields = names;
+        handler_fields.erase(method.parameters.front().name);
+        if (!actor.serial) sealed_handler_fields_ = &handler_fields;
+        struct HandlerScope {
+            bool& flag;
+            const std::unordered_set<std::string>*& fields;
+            ~HandlerScope() { flag = false; fields = nullptr; }
+        } handler_scope{actor_handler_active_, sealed_handler_fields_};
         if (suspends_actor) {
             // One capture-free child and an explicit await.
             // No actor 'self'/field, mutable borrow, method argument or guest
@@ -5273,6 +5292,7 @@ private:
             ActorFieldWrite write;
             write.offset = token_.offset;
             if (accept("self")) require(".");
+            require_serial_handler_field(std::string(token_.text));
             write.field = identifier();
             require("=");
             write.expression = expression();
@@ -13841,10 +13861,13 @@ private:
         if (actor_handler_active_ && token_.text == "self") {
             advance();
             require(".");
+            require_serial_handler_field(std::string(token_.text));
             auto field = make_expression(Expression::Kind::Variable, offset);
             field->name = identifier();
             return field;
         }
+        if (actor_handler_active_ && token_.kind == Kind::Identifier && peek_next().text != "(")
+            require_serial_handler_field(std::string(token_.text));
         // Restricted native core gates. Until resolved intrinsic shadowing is
         // implemented these spellings are reserved, not arbitrary user calls.
         if (token_.kind == Kind::Identifier &&
@@ -17099,6 +17122,8 @@ private:
     bool external_class_receiver_mutable_ = false;
     // Inside a native actor on_message body: `self.field` names the actor field.
     bool actor_handler_active_ = false;
+    // Fields such a body may not name, because its actor is not serial.
+    const std::unordered_set<std::string>* sealed_handler_fields_ = nullptr;
     // Inside canonical receive(ActorMail<int> mail): the names it may use.
     const std::unordered_set<std::string>* receive_fields_ = nullptr;
     std::string receive_mail_;

@@ -75,13 +75,15 @@ each (`ATTO_GATE_FORM`):
 - `receive(ActorMail<int> mail): void`, or `-> void :: ... end`: the form
   atto-spec chapter 05 requires. Fields are declared in a
   `state { let int f: 0 }` block or as plain `let int f = 0;`. Either way they
-  are sealed: only `self.handle_state(critical-write |s| -> { ... })` and
+  are sealed in an ordinary actor: only `self.handle_state(critical-write |s| -> { ... })` and
   `self.handle_state(critical-read |s| -> ...)` reach them, and `self.f` is
   `E_SEALED` (atto-spec decision 2026-12-22). The message is
   `mail.value`; a bare `mail` is an error. `self.send(x)` is optional and must
   come last. Its value is recorded as the turn's result (0 without one). There
   is no output subscriber on this runtime.
-- `pub fnc on_message(int amount): int`: the older form.
+- `pub fnc on_message(int amount): int`: the older form. It names fields
+  directly and has no `handle_state`, so an actor that uses any field this way
+  must be a `define serial actor`; otherwise the compiler reports `E_SEALED`.
 
 A receive actor has the DATA protocol `on_message(int)->void`, the same string
 and id as Java and Cranelift. The two forms are different protocols, so a

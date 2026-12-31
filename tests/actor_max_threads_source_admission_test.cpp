@@ -11,7 +11,7 @@ using oreslang::parse_program;
     std::abort(); } } while (false)
 
 static constexpr std::string_view valid_actor = R"(
-define actor Worker as {
+define serial actor Worker as {
   let total: int = 0;
   pub fnc on_message(int n): int {
     total = total + n;

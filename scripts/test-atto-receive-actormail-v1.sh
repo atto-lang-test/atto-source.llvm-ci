@@ -122,6 +122,24 @@ no "unknown actor field" "$P $R { self.nope = 1; return; }"
 no "unknown actor field" "$P $R { self.send(self.nope); return; }"
 no "immutable or unknown actor field" "val int total = 0; $R { self.total = 1; return; }"
 no "must be the last action" "$P $R { self.send(1); self.total = 2; return; }"
+# the older on_message handler has no handle_state, so using a field needs serial
+M='pub fnc on_message(int n): int'
+for how in total self.total; do
+  KIND='serial actor'
+  ok "$P $M { $how = $how + n; return $how; }"
+  KIND=actor
+  no E_SEALED "$P $M { $how = n; return n; }"
+  no E_SEALED "$P $M { return $how; }"
+  no E_SEALED "$P $M { return n + ($how * 2); }"
+done
+ok "$P $M { return n + 1; }"
+no "shadows field" "$P pub fnc on_message(int total): int { return total; }"
+# and serial may follow the attributes an actor can carry
+for how in '@ActorFrameBudget(2)' '@ActorMaxThreads(MaxActorThreads.LOW)'; do
+  n=$((n + 1))
+  printf '%s define serial actor Counter as\n%s\nend\n' "$how" "$P $M { total = total + n; return total; }" >"$work/a.atto"
+  "$llvmc" --target=host "$work/a.atto" >"$work/out" 2>"$work/err" || { echo "FAIL refused: $how"; cat "$work/err"; exit 1; }
+done
 KIND='serial http actor'
 no HTTP_ACTOR_BACKEND_UNSUPPORTED "$P $R { return; }"
 KIND=actor
