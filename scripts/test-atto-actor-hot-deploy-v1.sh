@@ -105,6 +105,21 @@ for opt in $opts; do
     "$work/counter-v4-schema-O$opt.$so_ext" "$fx/canary-vectors-v1.txt" 2>"$work/canary-err" | tee "$work/out-canary-O$opt" \
     || { tail -40 "$work/canary-err" >&2; exit 1; }
   grep -q "^ATTO_CANARY_CONTROLLER_V1_PASS " "$work/out-canary-O$opt"
+  # Operation receipts, with the shared stdlib rules when available.
+  receipt_guest=()
+  shared_receipt="${ATTO_COMMON_SOURCE:-}/stdlib/core/deploy_receipt.atto"
+  if [ -n "${ATTO_COMMON_SOURCE:-}" ] && [ -f "$shared_receipt" ]; then
+    cmp "$ATTO_COMMON_SOURCE/contracts/v1/hot-deploy/receipt-vectors-v1.txt" "$fx/receipt-vectors-v1.txt"
+    "$llvmc" --target=host "$shared_receipt" >"$work/deploy_receipt.ll"
+    "$clang" -O"$opt" -fPIC -Wno-override-module -c -x ir "$work/deploy_receipt.ll" -o "$work/deploy_receipt-O$opt.o"
+    receipt_guest=(-DATTO_RECEIPT_GUEST "$work/deploy_receipt-O$opt.o")
+  fi
+  "$cc" -O"$opt" -g "${san[@]}" -std=c11 -pthread -I "$root/src/main/cpp" \
+    "$work/counter-v1-O$opt.o" "$root/tests/atto_deploy_receipts_v1_test.c" "${runtime_c[@]}" \
+    ${receipt_guest[@]+"${receipt_guest[@]}"} ${host_flags[@]+"${host_flags[@]}"} -o "$work/receipts-O$opt"
+  ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
+    "$work/receipts-O$opt" "$work/counter-v2-O$opt.$so_ext" "$fx/receipt-vectors-v1.txt" | tee "$work/out-receipts-O$opt"
+  grep -q "^ATTO_DEPLOY_RECEIPTS_V1_PASS " "$work/out-receipts-O$opt"
   # Independent SHA-256 of every printed old-heap digest preimage (HU07, HU14).
   for hu in HU07 HU14; do
     pre="$(grep -m1 "^ATTO_HEAP_DIGEST_PREIMAGE hu=$hu " "$work/out-O$opt")"
