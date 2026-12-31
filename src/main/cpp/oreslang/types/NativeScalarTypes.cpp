@@ -111,6 +111,10 @@ void validate_native_scalar_types(const Program& program) {
                 const bool option = type.kind == NativeSumType::Kind::Option;
                 const bool query = option ? e.name == "is_some" || e.name == "is_none" : e.name == "is_ok" || e.name == "is_err";
                 const bool with_argument = e.name == "unwrap_or" || e.name == "expect";
+                if (e.name == "$value" || (e.name == "$error" && !option)) {
+                    if (!e.arguments.empty()) fail(e.offset, "sum member or payload arity");
+                    return scalar(e.name == "$error" ? type.error_type : type.value_type);
+                }
                 if ((!query && e.name != "unwrap" && e.name != "unwrap_or" && e.name != "expect") || e.arguments.size() != (with_argument ? 1u : 0u))
                     fail(e.offset, "sum member or payload arity");
                 if (e.name == "expect") require(expression(*e.arguments.at(0), locals), scalar(ScalarType::String), e.offset, "expect message type");

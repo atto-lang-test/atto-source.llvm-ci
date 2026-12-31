@@ -381,6 +381,9 @@ llvm::Value* lower(const Expression& expr,
             const bool expect = expr.name == "expect";
             llvm::Value* fallback = expr.arguments.empty() || expect ? nullptr : lower(*expr.arguments[0], builder, i64, storage, field_storage, functions, moves);
             const auto schema = moves->record_schemas->at(expr.sum_type);
+            if (expr.name == "$value" || expr.name == "$error") // the enclosing match tested the tag
+                return builder.CreateCall(moves->record_get, {handle, llvm::ConstantInt::get(i64, schema),
+                    llvm::ConstantInt::get(i64, expr.name == "$error" ? 2 : 1)}, "sum.matched");
             auto* tag = checked_sum_tag(builder, i64, handle, schema, type.kind == NativeSumType::Kind::Option ? 2 : 3, moves->sum_check, moves->record_get);
             const bool option = type.kind == NativeSumType::Kind::Option;
             if (expr.name == "is_some" || expr.name == "is_none" || expr.name == "is_ok" || expr.name == "is_err") {

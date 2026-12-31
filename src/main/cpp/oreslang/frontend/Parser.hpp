@@ -286,6 +286,7 @@ struct LocalBinding {
     bool field_mutable = false; // actor-owned fields only
     mutable ScalarType scalar_type = ScalarType::I64;
     bool inferred_scalar = false; // resolved by scalar type pass, never assume i64
+    bool inferred_match = false; // match subject or payload; typed by the Option/Result pass
     std::string pending_type_alias; // transparent compile-time alias identity
     std::size_t offset = 0;
     std::string sum_type;
