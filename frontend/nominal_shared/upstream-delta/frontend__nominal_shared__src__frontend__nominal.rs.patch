@@ -31,12 +31,12 @@
 -pub(crate) enum SupervisorSelection {
 +pub enum SupervisorSelection {
      InheritedLegacy,
-@@ -2415,3 +2415,3 @@
+@@ -2483,3 +2483,3 @@
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 -pub(crate) enum Ty {
 +pub enum Ty {
      Int,
-@@ -2521,6 +2521,6 @@
+@@ -2589,6 +2589,6 @@
  }
 -pub(crate) const ERROR_SCHEMA: i64 = 1 << 25;
 +pub const ERROR_SCHEMA: i64 = 1 << 25;
@@ -45,22 +45,22 @@
 -    pub(crate) fn persistent_array_element(self) -> bool {
 +    pub fn persistent_array_element(self) -> bool {
          matches!(
-@@ -2595,3 +2595,3 @@
+@@ -2663,3 +2663,3 @@
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 -pub(crate) enum Unary {
 +pub enum Unary {
      Not,
-@@ -2600,3 +2600,3 @@
+@@ -2668,3 +2668,3 @@
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 -pub(crate) enum Binary {
 +pub enum Binary {
      Add,
-@@ -2627,3 +2627,3 @@
+@@ -2695,3 +2695,3 @@
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 -pub(crate) enum ProcessOp {
 +pub enum ProcessOp {
      UniqueId,
-@@ -2633,9 +2633,9 @@
+@@ -2701,9 +2701,9 @@
  #[derive(Clone, Copy)]
 -pub(crate) struct FlatShape {
 -    pub(crate) schema: i64,
@@ -75,22 +75,22 @@
 -pub(crate) enum Value {
 +pub enum Value {
      Int(i64),
-@@ -2701,3 +2701,3 @@
+@@ -2769,3 +2769,3 @@
  #[derive(Clone, Copy, PartialEq, Eq)]
 -pub(crate) enum LoopScratch {
 +pub enum LoopScratch {
      None,
-@@ -2707,3 +2707,3 @@
+@@ -2775,3 +2775,3 @@
  #[derive(Clone)]
 -pub(crate) enum Instruction {
 +pub enum Instruction {
      Let(usize, Value),
-@@ -2731,3 +2731,3 @@
+@@ -2799,3 +2799,3 @@
  }
 -pub(crate) fn loop_can_exit(body: &[Instruction]) -> bool {
 +pub fn loop_can_exit(body: &[Instruction]) -> bool {
      body.iter().any(|instruction| match instruction {
-@@ -2740,41 +2740,41 @@
+@@ -2808,41 +2808,41 @@
  }
 -pub(crate) struct Function {
 -    pub(crate) routine: bool,
@@ -168,7 +168,7 @@
 +    pub serve_callbacks: Vec<usize>,
 +    pub mail_actors: Vec<MailActorProgram>,
  }
-@@ -2922,21 +2922,21 @@
+@@ -2990,21 +2990,21 @@
  }
 -pub(crate) struct ActorStateField {
 -    pub(crate) name: String,
@@ -208,17 +208,17 @@
 +    pub init: Option<usize>,
 +    pub retire: Option<usize>,
      retire_effects: (bool, bool),
-@@ -8870,3 +8870,3 @@
+@@ -8947,3 +8947,3 @@
  
 -pub(crate) fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
 +pub fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
      checked(source, imports, true, None)?.ok_or_else(|| error("main is missing"))
-@@ -8877,3 +8877,3 @@
+@@ -8954,3 +8954,3 @@
  /// an actual declared entry, nor silently accept an invalid main.
 -pub(crate) fn check(source: &str, imports: &[LinkedUnit]) -> Result<(), String> {
 +pub fn check(source: &str, imports: &[LinkedUnit]) -> Result<(), String> {
      checked(source, imports, false, None).map(|_| ())
-@@ -8892,3 +8892,3 @@
+@@ -8969,3 +8969,3 @@
  /// publishes guest code. Pre-ownership failures do not invent an MIR.
 -pub(crate) fn borrow_report(
 +pub fn borrow_report(

@@ -1128,13 +1128,14 @@ impl Declarations {
         let unit = &self.units[unit];
         let mut name = String::new();
         for part in [
-            &unit.namespace,
-            &unit.module.as_ref().map(|(module, _)| module.clone()),
-        ] {
-            if let Some(part) = part {
-                name += part;
-                name.push('.');
-            }
+            unit.namespace.as_deref(),
+            unit.module.as_ref().map(|(module, _)| module.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            name += part;
+            name.push('.');
         }
         name
     }

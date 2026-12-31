@@ -44,7 +44,7 @@
 +    pub fields: Vec<MailField>,
 +    pub migrations: Vec<MailMigration>,
  }
-@@ -1167,3 +1167,3 @@
+@@ -1168,3 +1168,3 @@
  }
 -pub(crate) const SEND_ERROR_SCHEMA: i64 = (1 << 25) + 9;
 +pub const SEND_ERROR_SCHEMA: i64 = (1 << 25) + 9;

@@ -11,11 +11,14 @@ const ENUM_SCHEMA: i64 = 1 << 27;
 /// The ordinal, plus at most 31 cells after nested enums are flattened.
 const MAX_CELLS: usize = 32;
 
+/// One field of a variant: its name (none for `Count: int`) and its type.
+type RawField = (Option<String>, TypeSyntax);
+
 #[derive(Clone)]
 pub(super) struct RawEnum {
     name: String,
     public: bool,
-    variants: Vec<(String, Vec<(Option<String>, TypeSyntax)>)>,
+    variants: Vec<(String, Vec<RawField>)>,
 }
 impl RawEnum {
     pub(super) fn export(&self) -> (&str, bool) {
@@ -175,7 +178,7 @@ impl Parser {
             variants,
         })
     }
-    fn pattern(&mut self) -> Result<Pattern, String> {
+    pub(super) fn pattern(&mut self) -> Result<Pattern, String> {
         self.need("on")?;
         let literal = match self.peek() {
             "true" | "false" => Some(Literal::Bool(self.peek() == "true")),

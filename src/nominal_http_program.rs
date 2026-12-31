@@ -4476,6 +4476,27 @@ mod tests {
         let llvm = super::super::emit(&program).expect("native actor LLVM IR");
         assert!(llvm.contains("define i64 @oreslang_source_http_main_init"));
         assert!(llvm.contains("@oreslang_source_actor_frame_http_suspend_timer"));
+
+        // A bare handle_state is the same intrinsic, also when the file has a
+        // function of that name; it never reaches that function or an import.
+        let bare = source.replace("self.handle_state(", "handle_state(");
+        assert_ne!(bare, source);
+        let outside = "fnc handle_state(int x): int { return x; }\n";
+        for text in [bare.clone(), format!("{outside}{bare}")] {
+            let program = nominal_frontend::parse(&text, &[]).expect("bare handle_state");
+            let bare_object = super::super::emit(&program).expect("native actor object");
+            assert!(bare_object.len() > 1000);
+        }
+        for wrong in [
+            "handle_state(1)",
+            "imports::handle_state(critical-read |s| -> s.count)",
+        ] {
+            let text = format!(
+                "{outside}{}",
+                bare.replace("await sleep(1ms);", &format!("val z = {wrong};"))
+            );
+            assert!(nominal_frontend::parse(&text, &[]).is_err(), "{wrong}");
+        }
     }
 
     #[test]
