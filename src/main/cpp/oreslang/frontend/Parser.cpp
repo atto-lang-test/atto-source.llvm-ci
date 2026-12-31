@@ -9251,7 +9251,7 @@ private:
                 conditional.condition = std::move(g.condition);
                 Statement terminal;
                 terminal.kind = Statement::Kind::Return;
-                terminal.offset = g.offset;
+                terminal.offset = g.return_offset;
                 terminal.expression = std::move(g.result);
                 conditional.then_statements.push_back(std::move(terminal));
                 value.statements.push_back(std::move(conditional));
@@ -9662,11 +9662,13 @@ private:
                 // functions use the scalar guarded-return lowering.
                 if (value.returns_void && (token_.text == "return" || token_.text == "^") && peek_next().text != ";")
                     fail("RETURN_VOID_VALUE: void function cannot return a value");
+                const auto return_offset = token_.offset;
                 if (!value.returns_void && accept_return_marker()) {
                     if (value.early_returns.size() == 8)
                         fail("native guarded return limit exceeded (8)");
                     GuardedReturn guard;
                     guard.offset = offset;
+                    guard.return_offset = return_offset;
                     guard.condition = std::move(condition);
                     guard.result = expression();
                     if (terminal_try_finally && !nonthrowing_protected_read(*guard.result))
@@ -9686,7 +9688,7 @@ private:
                         if (++branch_count > 128) fail("native structured return branch limit exceeded (128)");
                         Statement conditional; conditional.kind = Statement::Kind::Conditional; conditional.offset = offset;
                         conditional.condition = std::move(guard.condition);
-                        Statement terminal; terminal.kind = Statement::Kind::Return; terminal.offset = offset;
+                        Statement terminal; terminal.kind = Statement::Kind::Return; terminal.offset = guard.return_offset;
                         terminal.expression = std::move(guard.result); conditional.then_statements.push_back(std::move(terminal));
                         if (then_form) keyword_tail(conditional, do_header);
                         else if (accept("else")) {
@@ -10082,7 +10084,10 @@ private:
         // value. Only a void body may fall through to its closing brace.
         // Braceless expression lambdas have a different AST/result contract;
         // this statement-bodied function parser must never infer a value.
+        const auto terminal_offset = token_.offset;
         const bool terminal_return = accept_return_marker();
+        value.has_terminal_return = terminal_return;
+        value.return_offset = terminal_offset;
         if (!terminal_return && !value.returns_void)
             fail("RETURN_EXPLICIT_REQUIRED: non-void function requires explicit return");
         if (terminal_return) {
