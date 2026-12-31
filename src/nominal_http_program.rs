@@ -17,10 +17,15 @@ const MAX_RESUME_POINTS: usize = 256;
 
 struct ResumeTable {
     blocks: Vec<(i64, Block)>,
+    /// Where a cancelled frame goes instead of a resume block.
+    cancels: Vec<(Block, Block)>,
 }
 impl ResumeTable {
     fn new() -> Self {
-        Self { blocks: Vec::new() }
+        Self {
+            blocks: Vec::new(),
+            cancels: Vec::new(),
+        }
     }
     fn add(&mut self, builder: &mut FunctionBuilder<'_>) -> Result<(i64, Block), String> {
         if self.blocks.len() == MAX_RESUME_POINTS {
@@ -37,10 +42,34 @@ impl ResumeTable {
         dispatch: Block,
         initial: Block,
         pc: Value,
+        cancelled: Option<Value>,
         fail: Block,
     ) {
         builder.switch_to_block(dispatch);
         builder.seal_block(dispatch);
+        if let Some(cancelled) = cancelled {
+            let normal = builder.create_block();
+            let cancel = builder.create_block();
+            builder.ins().brif(cancelled, cancel, &[], normal, &[]);
+            builder.switch_to_block(cancel);
+            builder.seal_block(cancel);
+            for (resume, target) in &self.cancels {
+                let Some((point, _)) = self.blocks.iter().find(|(_, block)| block == resume) else {
+                    continue;
+                };
+                let next = builder.create_block();
+                let selected = builder.ins().icmp_imm_s(IntCC::Equal, pc, *point);
+                builder.ins().brif(selected, *target, &[], next, &[]);
+                builder.switch_to_block(next);
+                builder.seal_block(next);
+            }
+            builder.ins().jump(fail, &[]);
+            builder.switch_to_block(normal);
+            builder.seal_block(normal);
+        }
+        for (_, target) in &self.cancels {
+            builder.seal_block(*target);
+        }
         let mut options = Vec::with_capacity(self.blocks.len() + 1);
         options.push((0, initial));
         options.extend(self.blocks);
@@ -400,6 +429,13 @@ impl RootLower<'_, '_, '_> {
             .builder
             .ins()
             .brif(thrown, target, &args, self.lower.fail, &[]);
+        if self.program.uses_cleanup {
+            // Cancellation passes every catch and trap, like a panic.
+            let cancel = self.lower.builder.create_block();
+            self.lower.builder.switch_to_block(cancel);
+            self.lower.builder.ins().jump(self.lower.fail, &[]);
+            self.resumes.cancels.push((resume, cancel));
+        }
         // This block also has a direct runtime-dispatch predecessor. It is
         // sealed only when the complete PC table has been emitted.
         self.lower.builder.switch_to_block(resume);
@@ -2103,6 +2139,28 @@ fn root_storage(
     guard(builder, success, fail);
     builder.ins().load(I64, MemFlagsData::new(), out, 0)
 }
+/// Asks the runtime what a frame with cleanup needs to know on every entry:
+/// the call depth marked for an actor, and whether this entry only delivers a
+/// cancellation. Asking also tells the runtime that cancelling the frame has
+/// cleanup to run.
+fn cleanup_state(
+    b: &mut FunctionBuilder<'_>,
+    refs: &Imports<FuncRef>,
+    program: &Program,
+    context: Value,
+) -> (Value, Option<Value>) {
+    let Some(cli) = refs.cli.as_ref().filter(|_| program.uses_cleanup) else {
+        return (constant(b, 0), None);
+    };
+    let state = call(b, cli.cleanup_state, &[context]);
+    let state = b.ins().uextend(I64, state);
+    let in_actor = b.ins().band_imm_s(state, 1);
+    let depth = b
+        .ins()
+        .ishl_imm_s(in_actor, control::IN_ACTOR.trailing_zeros() as i64);
+    (depth, Some(b.ins().band_imm_s(state, 2)))
+}
+
 fn emit_root(
     module: &mut IrModule,
     imports: &Imports<FuncId>,
@@ -2159,7 +2217,7 @@ fn emit_root(
     let array_context = layout
         .array_offset
         .map(|offset| builder.ins().iadd_imm_s(storage, i64::from(offset)));
-    let depth = constant(&mut builder, 0);
+    let (depth, cancelled) = cleanup_state(&mut builder, &refs, program, context);
     builder.ins().jump(dispatch, &[]);
     builder.switch_to_block(start);
     let initialized = builder
@@ -2247,7 +2305,7 @@ fn emit_root(
         lower.builder.ins().jump(fail, &[]);
     }
     let resumes = root.resumes;
-    resumes.dispatch(&mut builder, dispatch, start, pc, fail);
+    resumes.dispatch(&mut builder, dispatch, start, pc, cancelled, fail);
     builder.switch_to_block(fail);
     builder.seal_block(fail);
     let failed = constant(&mut builder, ROOT_FAILED);
@@ -2446,7 +2504,7 @@ fn emit_serve_lane(
         return Err("E_HTTP_SERVE_LANE_TERMINATOR".into());
     }
     let resumes = lane.resumes;
-    resumes.dispatch(&mut builder, dispatch, start, pc, fail);
+    resumes.dispatch(&mut builder, dispatch, start, pc, None, fail);
     builder.switch_to_block(fail);
     builder.seal_block(fail);
     let failed = constant(&mut builder, ROOT_FAILED);
@@ -3775,7 +3833,7 @@ fn emit_actor<'a>(
         return Err("E_HTTP_ACTOR_MISSING_TERMINATOR".into());
     }
     let resumes = emitter.resumes;
-    resumes.dispatch(&mut builder, dispatch, start, pc, fail);
+    resumes.dispatch(&mut builder, dispatch, start, pc, None, fail);
     builder.switch_to_block(fail);
     builder.seal_block(fail);
     // The same segment's compiler-owned arrays and record region retire on
@@ -4267,16 +4325,7 @@ fn emit_task(
     let array_context = layout
         .array_offset
         .map(|offset| b.ins().iadd_imm_s(storage, i64::from(offset)));
-    // Only cleanup asks whether the frame belongs to an actor.
-    let depth = match &refs.v2 {
-        Some(v2) if program.uses_cleanup => {
-            let in_actor = call(&mut b, v2.task_in_actor, &[context]);
-            let in_actor = b.ins().uextend(I64, in_actor);
-            b.ins()
-                .ishl_imm_s(in_actor, control::IN_ACTOR.trailing_zeros() as i64)
-        }
-        _ => constant(&mut b, 0),
-    };
+    let (depth, cancelled) = cleanup_state(&mut b, &refs, program, context);
     b.ins().jump(dispatch, &[]);
     b.switch_to_block(start);
     let initialized = b
@@ -4350,7 +4399,8 @@ fn emit_task(
             .store(MemFlagsData::new(), error, out, 0);
         root.return_status(status);
     }
-    root.resumes.dispatch(&mut b, dispatch, start, pc, fail);
+    root.resumes
+        .dispatch(&mut b, dispatch, start, pc, cancelled, fail);
     b.switch_to_block(fail);
     b.seal_block(fail);
     let failed = constant(&mut b, ROOT_FAILED);
@@ -4594,7 +4644,8 @@ pub(super) fn emit_pipe_receive(
     if !root.statements(&function.body)? {
         return Err("E_PIPE_RECEIVE_MISSING_RETURN".into());
     }
-    root.resumes.dispatch(&mut b, dispatch, start, pc, fail);
+    root.resumes
+        .dispatch(&mut b, dispatch, start, pc, None, fail);
     b.switch_to_block(fail);
     b.seal_block(fail);
     let failed = constant(&mut b, ROOT_FAILED);

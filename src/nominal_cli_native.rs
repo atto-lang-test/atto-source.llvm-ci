@@ -24,6 +24,8 @@ cli_imports! {
     root_error: "ores_source_root_uncaught_error", 1;
     frame_push: "ores_source_cli_frame_push", 2;
     frame_pop: "ores_source_cli_frame_pop", 2;
+    cleanup_state: "ores_source_cli_cleanup_state", 1;
+    cleanup_failed: "ores_source_cli_cleanup_failed", 1;
     args_count: "ores_source_cli_args_count", 1;
     arg: "ores_source_cli_arg", 2;
     stdin: "ores_source_cli_stdin", 1;

@@ -27,7 +27,6 @@ v2_imports! {
     scope_begin:"ores_source_cli_task_scope_begin",1;
     scope_finish:"ores_source_cli_task_scope_finish",2;
     scope_result:"ores_source_cli_task_scope_result",0;
-    task_in_actor:"ores_source_cli_task_in_actor",1;
     stream_subscribe:"ores_source_cli_stream_subscribe",3;
     stream_request:"ores_source_cli_stream_request",3;
     stream_next:"ores_source_cli_stream_next",2;

@@ -64,6 +64,8 @@ constexpr size_t max_initial_bytes = 32 * 1024 * 1024;
 constexpr size_t max_handles = 256;
 constexpr uint64_t tail_check_ns = 10000000;
 constexpr uint64_t output_deadline_ns = 10000000000ull;
+// How long cleanup may run once the process is ending.
+constexpr uint64_t cleanup_deadline_ns = 5000000000ull;
 constexpr uint64_t string_bytes = 64 * 1024 * 1024;
 constexpr size_t string_handles = 65536;
 constexpr int error_bad_text = EILSEQ;
@@ -220,6 +222,14 @@ std::optional<Failure> guest_failure(int64_t error) {
         return std::nullopt;
     return Failure{static_cast<int>(ores_record_get(error, error_schema, 0)), std::move(*message)};
 }
+// Cancellation resumes a frame with cleanup once, at the point where it is
+// suspended, and the guest takes that point's failure edge. Its cleanup then
+// runs like any other code of the frame and may suspend.
+struct Unwinding {
+    bool has_cleanup = false; // the frame asked, so cancelling it runs cleanup
+    bool active = false;      // cancelled once and running its cleanup
+    bool deliver = false;     // the next entry takes the failure edge
+};
 // Saved frames of recursive suspending functions. The buffer belongs to one
 // root or task and comes from its actor's heap when it has one.
 struct FrameStack {
@@ -526,6 +536,7 @@ struct OresSourceTaskContextV1 {
     Pending pending;
     bool started = false, completed = false, scratch = false, cancelled = false, guest_prepared = false;
     bool result_discarded = false;
+    Unwinding unwinding;
     OresSourceTaskPrepareV2 prepare_v2 = nullptr;
     std::optional<OresSourceValueLayoutV2> result_layout;
     std::optional<ores::source_transfer::FrozenValue> result_v2;
@@ -586,6 +597,8 @@ struct OresSourceRootContextV1 {
     int exit_code = 0;
     std::optional<Failure> terminal_failure;
     FrameStack frames;
+    Unwinding unwinding;
+    std::atomic<bool> cleanup_over{false}; // cleanup ran out of time
     std::atomic<int> cancellation{0};
     std::mutex wake_mutex, finish_mutex;
     std::condition_variable finished;
@@ -610,6 +623,21 @@ namespace {
 thread_local OresSourceRootContextV1 *active = nullptr;
 thread_local OresSourceGenericActorContextV1 *active_actor = nullptr;
 thread_local OresSourceTaskContextV1 *active_task = nullptr;
+// A frame that runs its cleanup is not cancelled a second time.
+template <typename Frame> bool cleaning(const OresSourceRootContextV1 &context, const Frame &frame) {
+    return frame.unwinding.active && !context.cleanup_over.load(std::memory_order_acquire);
+}
+template <typename Frame> bool begin_cleanup(const OresSourceRootContextV1 &context, Frame &frame) {
+    if (!frame.unwinding.has_cleanup || frame.unwinding.active || context.cleanup_over.load(std::memory_order_acquire))
+        return false;
+    return frame.unwinding.active = frame.unwinding.deliver = true;
+}
+bool root_interrupted(const OresSourceRootContextV1 &context) {
+    return context.cancellation.load(std::memory_order_acquire) && !cleaning(context, context);
+}
+bool task_may_operate(const OresSourceTaskContextV1 &task) {
+    return !task.owner->retiring || cleaning(*task.owner, task);
+}
 OresSourceRootContextV1 *current(bool retirement = false) {
     if (!active || (!retirement && active->retiring) ||
         !ores_native_actor_scheduler_is_current_actor(active->scheduler, active->root))
@@ -1103,6 +1131,8 @@ void cancel_task_locked(OresSourceRootContextV1 &context, OresSourceTaskContextV
         if (child->owner_task == task.id)
             cancel_task_locked(context, *child);
     }
+    if (cleaning(context, task))
+        return;
     if (task.pending.kind == PendingKind::actor_request) {
         const auto request = context.requests.find(task.pending.future);
         if (request != context.requests.end())
@@ -2309,7 +2339,7 @@ void arm_pending(OresSourceRootContextV1 &context) {
     {
         std::lock_guard<std::mutex> lock(context.wake_mutex);
         context.ticket = ticket;
-        if (context.cancellation.load(std::memory_order_acquire)) {
+        if (root_interrupted(context)) {
             require(ores_native_actor_scheduler_publish_wake(
                         context.scheduler, ticket, ORES_NATIVE_WAKE_CANCELLED) == ORES_NATIVE_WAKE_PUBLISHED);
             return;
@@ -2333,7 +2363,7 @@ OresSourceRootContextV1 *request_caller(int64_t &task_id, Pending *&pending, boo
         pending = &active_actor->actor->pipe_pending;
         return active_actor->owner;
     }
-    if (active_task && !active_task->completed && (active_task->home ? mail_frames : !active_task->owner->retiring) &&
+    if (active_task && !active_task->completed && (active_task->home ? mail_frames : task_may_operate(*active_task)) &&
         task_on_lane(*active_task)) {
         task_id = active_task->id;
         pending = &active_task->pending;
@@ -2362,8 +2392,13 @@ void task_arm(OresSourceTaskContextV1 &task) {
     require(ores_native_actor_scheduler_reserve_wake(context.scheduler, context.root, context.root,
                 static_cast<uint64_t>(task.id) + 2, generation, 1, generation, &ticket));
     require(ores_native_actor_scheduler_transfer_wake(context.scheduler, ticket));
+    // The main thread ends overdue cleanup through this ticket.
+    std::lock_guard<std::mutex> lock(context.wake_mutex);
     task.ticket = ticket;
-    arm_readiness(context, task.pending, ticket);
+    if (task.unwinding.active && context.cleanup_over.load(std::memory_order_acquire))
+        (void)ores_native_actor_scheduler_publish_wake(context.scheduler, ticket, ORES_NATIVE_WAKE_CANCELLED);
+    else
+        arm_readiness(context, task.pending, ticket);
 }
 void cancel_task_pipes_locked(OresSourceRootContextV1 &context, int64_t owner) {
     for (auto &[id, graph] : context.pipe_graphs) {
@@ -2533,9 +2568,17 @@ void task_turn(OresSourceTaskContextV1 &task, bool resume, bool cancelled) {
     task_attach(task, !task.started);
     task.started = true;
     int64_t status = ORES_SOURCE_ROOT_FAILED, value = 0;
-    const bool stopping = cancelled || task.cancelled || context.retiring
+    const auto pc = task.pending.pc;
+    bool stopping = cancelled || task.cancelled || context.retiring
         || context.cancellation.load(std::memory_order_acquire);
     task.stopped |= stopping;
+    if (stopping && resume && !task.deferred_completion) {
+        if (begin_cleanup(context, task)) {
+            std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+            abandon_task_pending_locked(context, task);
+        }
+        stopping = !cleaning(context, task);
+    }
     if (task.deferred_completion) {
         // The source callback already finished. The detached task region
         // still owns its result; never resume its guest frame a second time.
@@ -2551,7 +2594,7 @@ void task_turn(OresSourceTaskContextV1 &task, bool resume, bool cancelled) {
                 task.guest_prepared = !task.prepare_v2 || task.prepare_v2(&task, &task.access) == ORES_SOURCE_OP_OK;
             }
             if (task.guest_prepared)
-                status = resume ? task.resume(&task, task.pending.pc, &value) : task.init(&task, &value);
+                status = resume ? task.resume(&task, pc, &value) : task.init(&task, &value);
         } catch (const std::exception &) {
             status = ORES_SOURCE_ROOT_FAILED;
         }
@@ -2673,9 +2716,12 @@ void task_wake(OresSourceRootContextV1 &context, OresNativeWakeTicket ticket, Or
     const auto handle = static_cast<int64_t>(ticket.continuation_slot - 2);
     auto &task = *context.tasks.at(handle);
     require(task.ticket.slot_generation == ticket.slot_generation && task.generation == ticket.continuation_generation);
-    task.ticket = {};
-    if (outcome == ORES_NATIVE_WAKE_CANCELLED || task.cancelled || context.retiring ||
-        context.cancellation.load(std::memory_order_acquire) ||
+    {
+        std::lock_guard<std::mutex> lock(context.wake_mutex);
+        task.ticket = {};
+    }
+    if ((!cleaning(context, task) && (outcome == ORES_NATIVE_WAKE_CANCELLED || task.cancelled ||
+                                     context.retiring || context.cancellation.load(std::memory_order_acquire))) ||
         (outcome != ORES_NATIVE_WAKE_READY && !mark_readiness_failure(context, task.pending))) {
         task_turn(task, true, true);
         return;
@@ -2805,6 +2851,35 @@ void retire(OresSourceRootContextV1 &context, bool success) {
     }
     context.finished.notify_all();
 }
+// Nothing will read the operation a cancelled root was waiting for.
+void abandon_root_pending(OresSourceRootContextV1 &context) {
+    std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+    auto &pending = context.pending;
+    if (pending.kind == PendingKind::task_scope)
+        context.scopes.at(pending.future).waiter = {};
+    else if (pending.kind == PendingKind::actor_spawn)
+        context.actors.at(pending.future).init_waiter = {};
+    else if (pending.kind == PendingKind::pipe_graph)
+        context.pipe_graphs.at(pending.future).waiter = {};
+    else if (pending.kind == PendingKind::actor_request) {
+        const auto request = context.requests.find(pending.future);
+        if (request != context.requests.end()) {
+            request->second->waiter = {};
+            request->second->abandoned = true;
+        }
+        reap_abandoned_requests_locked(context);
+    } else if (pending.kind == PendingKind::task_join) {
+        const auto task = context.tasks.find(pending.future);
+        if (task != context.tasks.end())
+            task->second->waiter = {};
+    } else if (pending.kind == PendingKind::write) {
+        std::lock_guard<std::recursive_mutex> output_guard(context.output_mutex);
+        const auto owner = context.output_owners.find(pending.fd);
+        if (owner != context.output_owners.end() && owner->second == 0)
+            context.output_owners.erase(owner);
+    }
+    pending = {};
+}
 void guest_turn(OresSourceRootContextV1 &context, bool resume) {
     require(!active);
     active = &context;
@@ -2816,13 +2891,16 @@ void guest_turn(OresSourceRootContextV1 &context, bool resume) {
         require(ores_record_region_root_create(&context.records));
         require(ores_record_region_root_attach(context.records));
     }
-    if (context.cancellation.load(std::memory_order_acquire))
+    if (root_interrupted(context))
         retire(context, false);
     else {
+        const auto pc = context.pending.pc;
+        if (context.unwinding.deliver)
+            abandon_root_pending(context);
         ++context.guest_turns;
         int64_t status = ORES_SOURCE_ROOT_FAILED;
         try {
-            status = resume ? oreslang_source_main_resume(&context, context.pending.pc)
+            status = resume ? oreslang_source_main_resume(&context, pc)
                             : oreslang_source_main_init(&context);
         } catch (const std::exception &) {
             // A trusted host allocation failure cannot become a guest value.
@@ -2881,7 +2959,11 @@ void wake(void *raw, size_t slot, OresNativeWakeTicket ticket, OresNativeWakeOut
         context.ticket = {};
     }
     ++context.readiness_wakes;
-    if (outcome == ORES_NATIVE_WAKE_CANCELLED || context.cancellation.load(std::memory_order_acquire)) {
+    if (root_interrupted(context) && context.pending.kind != PendingKind::mail_drain && begin_cleanup(context, context)) {
+        guest_turn(context, true);
+        return;
+    }
+    if (root_interrupted(context) || (outcome == ORES_NATIVE_WAKE_CANCELLED && !cleaning(context, context))) {
         require(!active);
         active = &context;
         ores::source_bytes::Scope byte_scope(context.bytes);
@@ -2914,6 +2996,38 @@ void wake(void *raw, size_t slot, OresNativeWakeTicket ticket, OresNativeWakeOut
     }
     else
         arm_pending(context);
+}
+// Cleanup of an ending process stops at a deadline or at a second signal. The
+// root and its tasks are then dropped where they are suspended.
+void limit_cleanup(OresSourceRootContextV1 &context, const sigset_t &signals, bool root_ended, uint64_t &deadline) {
+    if (context.cleanup_over.load(std::memory_order_acquire))
+        return;
+    const bool signalled = context.cancellation.load(std::memory_order_acquire) != 0;
+    if (!signalled && !root_ended)
+        return;
+    if (!deadline)
+        deadline = now_ns() + cleanup_deadline_ns;
+    sigset_t pending;
+    require(sigpending(&pending) == 0);
+    const bool again = sigismember(&pending, SIGINT) || sigismember(&pending, SIGTERM);
+    if (again) {
+        int signal;
+        require(sigwait(&signals, &signal) == 0);
+        if (!signalled)
+            context.cancellation.store(signal, std::memory_order_release);
+    }
+    if (!again && now_ns() < deadline)
+        return;
+    std::lock_guard<std::mutex> wake_lock(context.wake_mutex);
+    context.cleanup_over.store(true, std::memory_order_release);
+    if (context.unwinding.active && context.ticket.slot_generation)
+        (void)ores_native_actor_scheduler_publish_wake(context.scheduler, context.ticket, ORES_NATIVE_WAKE_CANCELLED);
+    std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+    for (const auto &[id, task] : context.tasks) {
+        (void)id;
+        if (task->unwinding.active && task->ticket.slot_generation)
+            (void)ores_native_actor_scheduler_publish_wake(context.scheduler, task->ticket, ORES_NATIVE_WAKE_CANCELLED);
+    }
 }
 int retained_cleanup(void *, size_t, OresNativeRetainedDataTicket) {
     // The trusted process root always retires its retained DATA in its own
@@ -3000,6 +3114,7 @@ int run(OresSourceRootContextV1 &context) {
     }
     require(ores_native_actor_scheduler_try_send(context.scheduler, context.root, 0) ==
                 ORES_NATIVE_SEND_ACCEPTED);
+    uint64_t cleanup_deadline = 0;
     std::unique_lock<std::mutex> lock(context.finish_mutex);
     while (!context.done) {
         context.finished.wait_for(lock, std::chrono::milliseconds(10));
@@ -3018,6 +3133,7 @@ int run(OresSourceRootContextV1 &context) {
                 (void)ores_native_actor_scheduler_publish_wake(context.scheduler, context.ticket,
                                                                ORES_NATIVE_WAKE_CANCELLED);
         }
+        limit_cleanup(context, signals, false, cleanup_deadline);
     }
     lock.unlock();
     // A root guest can retire before cancelled descendants finish their
@@ -3049,6 +3165,7 @@ int run(OresSourceRootContextV1 &context) {
         }
         if (settled)
             break;
+        limit_cleanup(context, signals, true, cleanup_deadline);
         std::unique_lock<std::mutex> retirement_lock(context.finish_mutex);
         context.finished.wait_for(retirement_lock, std::chrono::milliseconds(10));
     }
@@ -3132,7 +3249,7 @@ struct IoCaller {
 IoCaller io_caller(bool retirement = false, bool mail_frames = false) {
     if (auto *root = current(retirement))
         return {root, 0, &root->pending};
-    if (active_task && (active_task->home ? mail_frames : !active_task->owner->retiring || retirement) &&
+    if (active_task && (active_task->home ? mail_frames : task_may_operate(*active_task) || retirement) &&
         task_on_lane(*active_task))
         return {active_task->owner, active_task->id, &active_task->pending};
     return {};
@@ -3675,7 +3792,8 @@ int readonly_query(void *, int operation, const char *, const char *second, cons
 }
 int query_progress(void *raw) {
     auto &db = *static_cast<Database *>(raw);
-    return (db.cancellation && db.cancellation->load(std::memory_order_acquire)) ||
+    const bool cleanup = active_task ? cleaning(*active_task->owner, *active_task) : active && cleaning(*active, *active);
+    return (!cleanup && db.cancellation && db.cancellation->load(std::memory_order_acquire)) ||
            (db.deadline && now_ns() >= db.deadline);
 }
 constexpr uint64_t query_deadline_ns = 1000000000ull;
@@ -3687,7 +3805,7 @@ struct DatabaseAuthority {
 std::optional<DatabaseAuthority> current_database(bool retirement = false) {
     if (auto *root = current(retirement))
         return DatabaseAuthority{root, &root->connections, &root->statements};
-    if (active_task && (!active_task->owner->retiring || retirement) &&
+    if (active_task && (task_may_operate(*active_task) || retirement) &&
         ores_native_actor_scheduler_is_current_actor(active_task->owner->scheduler, active_task->owner->root))
         return DatabaseAuthority{active_task->owner, &active_task->connections, &active_task->statements};
     if (active_actor && (active_actor->actor->descriptor_v2 || active_actor->actor->descriptor_pipe) &&
@@ -4940,8 +5058,30 @@ extern "C" int32_t ores_source_cli_task_scope_result(void) {
     *pending = {};
     return status;
 }
-extern "C" int32_t ores_source_cli_task_in_actor(OresSourceTaskContextV1 *task) {
-    return task && task == active_task && task->home ? 1 : 0;
+// Called on every entry of a frame that has cleanup. Bit 0: the frame belongs
+// to an actor. Bit 1: this entry only delivers a cancellation.
+extern "C" int32_t ores_source_cli_cleanup_state(void *frame) {
+    if (!frame)
+        return 0;
+    if (frame == active_task && active_task->home)
+        return 1;
+    auto *unwinding = frame == active_task ? &active_task->unwinding : frame == active ? &active->unwinding : nullptr;
+    if (!unwinding)
+        return 0;
+    unwinding->has_cleanup = true;
+    return std::exchange(unwinding->deliver, false) ? 2 : 0;
+}
+// A panic that ended a cleanup. It is the outcome of the frame already, unless
+// the frame was cancelled: that stays the outcome, so the panic is reported.
+extern "C" int32_t ores_source_cli_cleanup_failed(int64_t error) {
+    auto *context = active_task ? active_task->owner : active;
+    if (!context || !(active_task ? active_task->unwinding.active : active->unwinding.active))
+        return ORES_SOURCE_OP_OK;
+    const auto failure = error > 0 ? guest_failure(error) : std::nullopt;
+    const std::string text = "cleanup after cancellation failed" + (failure ? ": " + failure->message : "") + "\n";
+    if (context->stdio[2] >= 0)
+        (void)!::write(context->stdio[2], text.data(), text.size());
+    return ORES_SOURCE_OP_OK;
 }
 extern "C" int32_t ores_source_cli_stream_subscribe(int64_t stream, int64_t max_bytes, int64_t *out) {
     const auto caller = io_caller();

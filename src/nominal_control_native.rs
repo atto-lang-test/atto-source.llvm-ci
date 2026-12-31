@@ -332,15 +332,17 @@ pub(super) trait Control<'a, 'b: 'a> {
         let core = self.core();
         let exits = core.protects.pop().ok_or("E_CLEANUP_SCOPE")?;
         let escaped = core.error_block();
+        let broken = core.builder.create_block();
         core.exception = Some(escaped);
         core.raised = Some(escaped);
-        core.fail = outer_fail;
+        core.fail = broken;
         core.builder.switch_to_block(entry);
         core.builder.seal_block(entry);
         let cleanup_ends = self.run(cleanup)?;
         let core = self.core();
         core.exception = outer_exception;
         core.raised = outer_raised;
+        core.fail = outer_fail;
         if !cleanup_ends {
             let pending = core.load_local(kind)?;
             for exit in [RETURNED, BROKE, CONTINUED, THREW, RAISED] {
@@ -387,8 +389,18 @@ pub(super) trait Control<'a, 'b: 'a> {
         } else if !cleanup_ends {
             core.builder.ins().jump(outer_fail, &[]);
         }
+        core.builder.switch_to_block(broken);
+        core.builder.seal_block(broken);
+        let error = constant(core.builder, HOST_FAILURE);
+        core.builder.ins().jump(escaped, &[BlockArg::Value(error)]);
         core.builder.switch_to_block(escaped);
         core.builder.seal_block(escaped);
+        // The runtime keeps it when a stronger outcome, a cancellation, hides it.
+        if let Some(cli) = &core.imports.cli {
+            let report = cli.cleanup_failed;
+            let error = core.builder.block_params(escaped)[0];
+            call(core.builder, report, &[error]);
+        }
         core.builder.ins().jump(outer_fail, &[]);
         let Some(done) = done else {
             return Ok(true);

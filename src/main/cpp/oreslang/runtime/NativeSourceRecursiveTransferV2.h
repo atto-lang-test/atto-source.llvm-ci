@@ -108,8 +108,12 @@ int32_t ores_source_root_uncaught_error(int64_t error);
 /* Heap frames of recursive suspending functions in the running root or task. */
 int32_t ores_source_cli_frame_push(int64_t bytes, int64_t *out);
 int32_t ores_source_cli_frame_pop(int64_t bytes, int64_t *out);
-/* 1 when the running task belongs to an actor, whose panics skip cleanup. */
-int32_t ores_source_cli_task_in_actor(OresSourceTaskContextV1 *task);
+/* Asked on every entry of a root or task frame that has cleanup. Bit 0: the frame
+   belongs to an actor, whose panics skip cleanup. Bit 1: the frame was cancelled
+   and this entry takes the failure edge of its suspension point. */
+int32_t ores_source_cli_cleanup_state(void *frame);
+/* A panic ended a cleanup. `error` is an Error record, or zero or less. */
+int32_t ores_source_cli_cleanup_failed(int64_t error);
 int32_t ores_source_cli_task_result_v2(const OresSourceValueAccessV2* access, int64_t* out, OresSourceErrorV1* error);
 #ifdef __cplusplus
 }

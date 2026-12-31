@@ -1,7 +1,7 @@
 {
   "repository": "atto-lang/atto-source.cranelift",
-  "commit": "588b62b2306e222d2048d44fc7a91da3edf3f9ac",
-  "tree": "b67e70592eb7ba160546276b8b19b16fa732a857",
+  "commit": "64b692d7db767290a779e9a23ffe12daf0db274a",
+  "tree": "c51498e8c81e77492a5b632406f812411d10c121",
   "files": {
     "frontend/nominal_shared/src/frontend/nominal.rs": {
       "upstream": "src/frontend/nominal.rs",
@@ -53,11 +53,11 @@
     },
     "src/nominal_http_program.rs": {
       "upstream": "src/nominal_http_program.rs",
-      "blob": "edd954b912dc49d4f0238e3f6731cbcf581e5b9a"
+      "blob": "fb41fdf22fae24f88c1e1b3cd05946067fe41ecf"
     },
     "src/nominal_cli_native.rs": {
       "upstream": "src/nominal_cli_native.rs",
-      "blob": "6840952889f1b3669b3d9f71e72f5d945b8f61bf"
+      "blob": "079dc01cde8cf572e4d3ed54513909bb374f0351"
     },
     "src/nominal_actor_native.rs": {
       "upstream": "src/nominal_actor_native.rs",
@@ -65,11 +65,11 @@
     },
     "src/nominal_actor_v2_native.rs": {
       "upstream": "src/nominal_actor_v2_native.rs",
-      "blob": "fccd790cd8e43c7933f715569aeef53c4fa7b4c2"
+      "blob": "a67ab592beac44eaf74121854def7f7ccf577c1a"
     },
     "src/nominal_control_native.rs": {
       "upstream": "src/nominal_control_native.rs",
-      "blob": "3f2f6aab4581b1e058e516a760aeb311918cc562"
+      "blob": "5867f357a47bcae35c3c9efcb0fdc02c4c81e24a"
     },
     "src/nominal_mail_native.rs": {
       "upstream": "src/nominal_mail_native.rs",
