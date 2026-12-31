@@ -791,7 +791,8 @@ struct ActorDecl {
     bool canonical_receive() const { return sealed_receive || ingress != ActorIngress::LegacyI64; }
     // `define serial actor`. Every native handler already runs to completion
     // before the next message and the mailbox is the only way in, so this
-    // changes only what the source may write: direct `self.f`.
+    // changes neither the emitted code nor how state is reached: a serial
+    // actor uses handle_state like any other.
     bool serial = false;
     std::vector<LocalBinding> fields; // bounded, actor-confined integer slots
     Function on_message; // exactly one synchronous pub on_message(int): int
