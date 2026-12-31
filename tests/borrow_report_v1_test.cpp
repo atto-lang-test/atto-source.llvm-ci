@@ -27,6 +27,12 @@ std::string record(const std::string& report, const std::string& function) {
     return {};
 }
 
+std::size_t count(const std::string& s, const std::string& needle) {
+    std::size_t n = 0;
+    for (std::size_t at = s.find(needle); at != std::string::npos; at = s.find(needle, at + needle.size())) ++n;
+    return n;
+}
+
 bool has(const std::string& s, const std::string& needle) {
     return s.find(needle) != std::string::npos;
 }
@@ -96,13 +102,66 @@ int main() {
                has(module, "\"mirUnavailable\":\"rejected before ownership analysis\""),
            "parse error is a module record", parse);
 
+    // A loop is a CFG with a back-edge. Its Copy locals end on every edge out
+    // of the scope: the jump and the fall-through.
+    const std::string loop = record(report(
+        "pub fnc main(): int {\n  let int k = 0;\n"
+        "  loop { let int d = k + 1; if d > 3 { break; } k = d; }\n  return k;\n}\n",
+        "loop.atto", kSha), "main");
+    // 0 entry, 1 head and body, 2 then (break), 3 else, 4 join, 5 exit.
+    expect(has(loop, "\"id\":0,") && has(loop, "\"successors\":[1]") &&
+               has(loop, "\"successors\":[2,3]") && has(loop, "\"successors\":[5]") &&
+               has(loop, "\"successors\":[4]"),
+           "loop exports a back-edge and a break edge", loop);
+    expect(count(loop, "{\"op\":\"Init\",\"owner\":2,") == 1 && count(loop, "{\"op\":\"Drop\",\"owner\":2}") == 2,
+           "a loop-local Copy value ends on the break and on the fall-through", loop);
+
+    // while with continue, and an index loop whose step is the continue target.
+    const std::string jumps = report(
+        "fnc odd_sum(int n): int {\n  let int total = 0;\n"
+        "  for (let int i = 0; i < n; i = i + 1) {\n"
+        "    if Integer.rem(i, 2) == 0 { continue; }\n    total = total + i;\n  }\n  return total;\n}\n"
+        "pub fnc main(): int {\n  let int k = 0;\n"
+        "  while k < 10 { k = k + 1; if k == 5 { continue; } }\n  return odd_sum(k);\n}\n",
+        "jumps.atto", kSha);
+    for (const char* name : {"odd_sum", "main"}) {
+        const std::string r = record(jumps, name);
+        expect(has(r, "\"verdict\":\"accept\"") && has(r, "\"mir\":{"), "loops with continue export", r);
+    }
+    expect(count(record(jumps, "odd_sum"), "{\"op\":\"Drop\",\"owner\":3}") == 1,
+           "the index counter ends once, after the loop", record(jumps, "odd_sum"));
+
+    // A write reads its operand. Without this read the master checker cannot
+    // see a use after move that happens inside the write.
+    const std::string printed = record(report(
+        "define class C as\n  pub let int x = 1;\nend\npub fnc main(): int {\n"
+        "  let mut C c = new C();\n  let mut C d = rt take c;\n"
+        "  stdio.stdout.write(c.x);\n  return d.x;\n}\n",
+        "printed.atto", kSha), "main");
+    expect(has(printed, "\"verdict\":\"reject\",\"code\":\"E_MOVED\"") &&
+               has(printed, "{\"op\":\"Move\",\"from\":1,\"into\":2}") &&
+               has(printed, "{\"op\":\"Read\",\"owner\":1}"),
+           "the operand of a write is read", printed);
+
+    // A method is an ordinary callable whose receiver is a borrowed formal.
+    const std::string method = report(
+        "define class Point as let int x = 40; end\n"
+        "pub mtd (mut self: Point) move_by(int dx): void {\n  self.x = self.x + dx;\n  return;\n}\n"
+        "pub fnc main(): int {\n  let mut Point p = new Point();\n  p.move_by(2);\n  return 0;\n}\n",
+        "method.atto", kSha);
+    expect(has(method, "{\"op\":\"WriteThrough\",\"owner\":1,\"loan\":1}") &&
+               has(record(method, "main"), "{\"op\":\"Borrow\",\"owner\":1,\"loan\":1,\"kind\":\"Mutable\"}"),
+           "a mut receiver is an exclusive loan on both sides", method);
+
     // Outside the profile: a reason, never a partial MIR.
-    const std::string loop = report(
-        "pub fnc main(): int {\n  let int k = 0;\n  loop { k = k + 1; if k > 3 { break; } }\n  return k;\n}\n",
-        "loop.atto", kSha);
-    const std::string unexported = record(loop, "main");
-    expect(unexported.empty() || (has(unexported, "\"mirUnavailable\":") && !has(unexported, "\"mir\":{")),
-           "unsupported statements fail closed", loop);
+    const std::string result = report(
+        "define class R as\n  pub let int x = 1;\nend\n"
+        "fnc make(): R { return new R(); }\npub fnc main(): int { return 0; }\n",
+        "result.atto", kSha);
+    const std::string unexported = record(result, "make");
+    expect(!has(result, "\"function\":\"make\"") ||
+               (has(unexported, "\"mirUnavailable\":") && !has(unexported, "\"mir\":{")),
+           "class results fail closed", result);
 
     expect(code_of("E_IMMUTABLE_REBIND: cannot reassign") == "E_IMMUTABLE_REBIND", "explicit code prefix", "");
     expect(code_of("ownership violation: use-after-move class field") == "E_MOVED", "move family", "");

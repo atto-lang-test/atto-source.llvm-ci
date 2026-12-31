@@ -49,54 +49,76 @@ LLVM diagnostics are plain text, so `code_of` maps each one to a code:
 
 The profile admits:
 
-- **Parameters:** scalar by value (a Copy owner), and borrowed scalar or class
+- **Callables:** functions and methods. A method's receiver is a borrowed
+  formal.
+- **Parameters:** scalars by value (a Copy owner), and borrowed scalar or class
   formals. A borrowed formal is a loan on a synthetic Copy owner that stands
   for the caller's storage.
+- **Values:** `int`, `bool` and `String` are Copy. So are `Option` and
+  `Result`, whose payloads are always scalars in this compiler. The Java
+  checker classifies these types the same way.
 - **Locals:** scalar initializers, `new` class owners (non-Copy) and
-  class-to-class moves (`Move`, which introduces its target owner).
+  class-to-class moves (`Move`, which introduces its target owner). Class
+  owners must be bound in the function body, not in a nested scope.
 - **Statements:**
-  - direct calls;
+  - direct calls, including `|>` stages, and stdio writes, which read every
+    operand;
   - scalar assignment (`Write`);
   - field writes (`Write` on an owner, `WriteThrough` on a mutable loan);
-  - `if` / `else` as a structured CFG (test, two arms, join);
+  - `if` / `else` as a structured CFG (test, two arms, join), which also
+    covers `match` on `Option` and `Result`;
+  - `loop`, `while` and index `for`, with `break` and `continue`;
   - `return` anywhere.
 - **Calls:** a class argument to a borrowed formal is a call-scoped loan
   (`Borrow` before the call, `EndBorrow` after it). A borrow local passed on is
   a read through its loan.
 - **Returns:** a guarded early return is a test block with a returning arm.
 
-Owners of the function body are released by the canonical exit drops.
+Owners of the function body are released by the canonical exit drops. A nested
+scope emits `Drop` for its own Copy locals on every edge that leaves it: the
+fall-through, `break` and `continue`. Without that, a loop body would introduce
+a live owner again on the next iteration (`E_OWNER_DEF_REUSED`).
+
+A loop is `entry -> head -> body -> [step ->] head`. `continue` goes to the step
+(or the head), and `break` goes to the exit. A loop that nothing can leave is
+not exported.
 
 Outside the profile, and so not exported:
 
-- generic, actor, async, throwing and effectful callables;
-- class or sum results;
-- loops;
-- scoped locals;
-- heap, array, record-view and box bindings.
+- generic, actor, async and throwing callables, and declared effects;
+- class results;
+- `for ... of` over arrays;
+- heap, array, record-view and box bindings;
+- a mutable reborrow of a borrowed parameter.
 
 ## Evidence (2026-12-31)
 
-The corpus was 1303 files: the 1137 `.atto` files in this repository plus the
-`atto-platform-conformance` borrow fixtures. The master checker was
+The corpus was the `.atto` files in this repository plus the
+`atto-platform-conformance` borrow fixtures, 1303 files. The master checker was
 atto-borrow-checker.rs d7520e1, using the hybrid engine.
 
-| Result | Count |
-| --- | --- |
-| AGREE | 1162 |
-| ADAPTER_DEFECT | 0 |
-| BACKEND_PERMISSIVE | 0 |
-| CODE_MISMATCH | 0 |
-| BACKEND_STRICTER | 1 |
-| NOT_EXPORTED | 315 |
-| NON_OWNERSHIP_REJECT | 876 |
+| Result | Before loops and scopes | Now |
+| --- | --- | --- |
+| AGREE | 1177 | 1396 |
+| ADAPTER_DEFECT | 0 | 0 |
+| BACKEND_PERMISSIVE | 0 | 0 |
+| CODE_MISMATCH | 0 | 0 |
+| BACKEND_STRICTER | 1 | 2 |
+| OUT_OF_SCOPE | 0 | 1 |
+| NOT_EXPORTED | 344 | 123 |
+| NON_OWNERSHIP_REJECT | 869 | 869 |
 
-All 1161 memory plans are `STATIC`.
+All 1396 memory plans are `STATIC`.
 
-The one BACKEND_STRICTER record is
-`tests/fixtures/audit-immutable-owner.atto`. It is a mutable borrow of an
-immutable `let` owner. MIR v1 has no binding-mutability bit, so the master
-cannot see this rule.
+- **BACKEND_STRICTER:** `tests/fixtures/audit-immutable-owner.atto` and
+  `tests/mtd-receiver-v1/negative-immutable-owner-call.atto`. Both take a
+  mutable loan of an immutable `let` owner. MIR v1 has no binding-mutability
+  bit, so the master cannot see this rule.
+- **OUT_OF_SCOPE:** `philox_word_at` has more locals than the master's owner
+  budget.
+- **NON_OWNERSHIP_REJECT:** mostly parse and type rejects of sources written for
+  other backends.
 
-Most of the 876 non-ownership rejects are parse and type rejects of sources
-written for other backends.
+The first version of this exporter did not read the operand of a stdio write.
+A use after move inside a write was therefore invisible to the master checker.
+Thirteen exported functions gained the missing reads, and all still agree.
