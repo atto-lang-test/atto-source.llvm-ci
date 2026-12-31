@@ -104,6 +104,66 @@ restarts() (
   echo "ATTO_DEPLOY_RESTART_PASS opt=$opt"
 )
 
+# One command, three processes. Runs inside gate().
+fleet() (
+  dir="$dir/fleet"; mkdir -m 700 "$dir"; unset ATTO_DEPLOY_SOCKET
+  hosts=(); all=(); c=(--cohort counter)
+  trap 'for h in "${hosts[@]}"; do kill -9 "$h" 2>/dev/null || true; done' EXIT
+  fail() { echo "ATTO_DEPLOY_FLEET_FAIL opt=$opt line ${BASH_LINENO[*]} $*" >&2; cat "$dir/cli" "$dir/cli-err" "$dir"/err* >&2; exit 1; }
+  for i in 0 1 2; do
+    mkfifo "$dir/in$i" "$dir/out$i"
+    "$dir/../host" serve "$dir/$i.sock" <"$dir/in$i" >"$dir/out$i" 2>"$dir/err$i" & hosts+=($!)
+    eval "exec $((5 + i))<>\"$dir/in$i\""
+    read -r -t 120 line <"$dir/out$i" || fail "no start"
+    all+=(--socket "$dir/$i.sock")
+  done
+  want() { local code=0 expect="$1"; shift; "$cli" "$@" >"$dir/cli" 2>"$dir/cli-err" || code=$?
+           [ "$code" = "$expect" ] || fail "exit $code, want $expect: $*"; }
+  outcomes() { local got; got="$(awk -F'\t' '$1=="outcome"{print $2}' "$dir/cli" | paste -sd, -)"; [ "$got" = "$1" ] || fail "outcomes '$got', want '$1'"; }
+  # each KEY V0 V1 V2 : what every process says now. "-" skips one.
+  each() { local key="$1" i got; shift
+    for i in 0 1 2; do [ "${*:$((i + 1)):1}" = - ] && continue
+      "$cli" inspect --socket "$dir/$i.sock" >"$dir/cli" 2>"$dir/cli-err" || fail "inspect $i"
+      got="$(awk -F'\t' -v k="$key" '$1==k{print $2}' "$dir/cli")"
+      [ "$got" = "${*:$((i + 1)):1}" ] || fail "process $i: $key is $got, want ${*:$((i + 1)):1}"; done; }
+  s2="$(sum "$v2")"; s3="$(sum "$v3")"; stage2=(stage "${c[@]}" --image "$v2" --sha256 "$s2")
+
+  # One process already has it; the command brings the others along.
+  want 0 "${stage2[@]}" --socket "$dir/1.sock"
+  want 0 "${stage2[@]}" "${all[@]}"; outcomes done,already,done; each candidate "$s2" "$s2" "$s2"
+  want 2 traffic "${c[@]}" --percent 10 --epoch 1 "${all[@]}"; want 2 promote "${c[@]}" "${all[@]}"
+  want 0 traffic "${c[@]}" --percent 10 "${all[@]}"; outcomes done,done,done; each candidate_bps 1000 1000 1000
+
+  # The second process loses all four replies to its change: stop there, say so, finish later.
+  echo 'drop 4' >&6; read -r -t 120 line <"$dir/out1"
+  want 3 traffic "${c[@]}" --percent 50 "${all[@]}"; outcomes 'done,unknown,not tried'; each candidate_bps 5000 5000 1000
+  # Only the replies were lost, so that change had run.
+  want 0 traffic "${c[@]}" --percent 50 "${all[@]}"; outcomes already,already,done; each candidate_bps 5000 5000 5000
+
+  # A process that hangs stops a rollout before it starts, but not a rollback.
+  kill -STOP "${hosts[1]}"
+  want 2 traffic "${c[@]}" --percent 100 --timeout 1 "${all[@]}"; each candidate_bps 5000 - 5000
+  want 4 rollback "${c[@]}" --timeout 1 "${all[@]}"; outcomes 'done,not changed,done'; each candidate_bps 0 - 0
+  kill -CONT "${hosts[1]}"; each candidate_bps - 5000 -
+  want 0 rollback "${c[@]}" "${all[@]}"; outcomes already,done,already
+
+  # Promoted in one process only: the same command finishes the others.
+  want 0 traffic "${c[@]}" --percent 100 "${all[@]}"
+  want 0 promote "${c[@]}" --socket "$dir/0.sock"
+  want 0 promote "${c[@]}" "${all[@]}"; outcomes already,done,done; each stable "$s2" "$s2" "$s2"
+
+  # A dead process blocks a change to all, and a process on another version is refused.
+  kill -9 "${hosts[2]}"
+  want 2 stage "${c[@]}" --image "$v3" --sha256 "$s3" "${all[@]}"; each candidate none none -
+  want 2 inspect "${all[@]}"; grep -qx "outcome$(printf '\t')unreachable" "$dir/cli" || fail "dead process not shown"
+  want 0 stage "${c[@]}" --image "$v3" --sha256 "$s3" --socket "$dir/0.sock"
+  want 0 traffic "${c[@]}" --percent 100 --socket "$dir/0.sock"; want 0 promote "${c[@]}" --socket "$dir/0.sock"
+  want 2 stage "${c[@]}" --image "$v2" --sha256 "$s2" --socket "$dir/0.sock" --socket "$dir/1.sock"
+  grep -q 'different current versions' "$dir/cli-err" || fail "wrong reason"
+  for i in 0 1; do kill -0 "${hosts[$i]}" || fail "process $i died"; done
+  echo "ATTO_DEPLOY_FLEET_PASS opt=$opt processes=3"
+)
+
 gate() (
   opt="$1"; dir="$work/O$opt"; mkdir -m 700 "$dir" "$dir/run" "$dir/self"
   export ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1
@@ -118,11 +178,12 @@ gate() (
   "$dir/host" self "$dir/self" "$v2" "$(sum "$v2")" "$v3" "$(sum "$v3")" & self=$!
   [ -n "$cli" ] || { wait "$self"; exit; }
   restarts & restarts=$!
+  fleet & fleet=$!
 
   mkfifo "$dir/in" "$dir/out"
   export ATTO_DEPLOY_SOCKET="$dir/run/ctl.sock"
   "$dir/host" serve "$ATTO_DEPLOY_SOCKET" <"$dir/in" >"$dir/out" 2>"$dir/err" & host=$!
-  trap 'kill "$host" "$self" "$restarts" 2>/dev/null || true' EXIT
+  trap 'kill "$host" "$self" "$restarts" "$fleet" 2>/dev/null || true' EXIT
   exec 3>"$dir/in" 4<"$dir/out"
   hear() { read -r -t 120 line <&4 || { echo "host stopped" >&2; tail -20 "$dir/err" >&2; exit 1; }; }
   fail() { echo "ATTO_DEPLOY_CLI_FAIL opt=$opt $*" >&2; cat "$dir/cli" "$dir/cli-err" "$dir/err" >&2; exit 1; }
@@ -176,6 +237,7 @@ gate() (
   wait "$host" || fail "host exit"
   wait "$self" || fail "raw protocol test"
   wait "$restarts" || fail "restart test"
+  wait "$fleet" || fail "several-process test"
   trap - EXIT
   grep -qE 'ERROR: AddressSanitizer|runtime error' "$dir/err" && fail sanitizer
   [ ! -e "$ATTO_DEPLOY_SOCKET" ] || fail "socket left behind"
