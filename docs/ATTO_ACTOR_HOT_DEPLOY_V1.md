@@ -67,10 +67,11 @@ promote-all or abort-before-routing. A partial canary, or moving migrated
 members back, returns `ATTO_DEPLOY_ROLLBACK_UNAVAILABLE` (9) (#662 §5). The old heap is not
 retained across a canary.
 
-### Migration blocks (prototype)
+### Migration blocks
 
-> The syntax is the proposal in atto-lang/atto-spec#1219. It is not accepted
-> yet and may change.
+The syntax and rules are in atto-spec, `proposals/actor-upgrade-from-syntax-v1.md`.
+Cranelift, Java and .NET compile the same files from
+`tests/fixtures/atto-actor-migration`.
 
 ```atto
 upgrade from (int total, int count, int scratch) as |old, s| -> {
