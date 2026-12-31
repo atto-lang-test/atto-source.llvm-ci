@@ -983,3 +983,4 @@ Program parse_verified_namespace_source_unresolved(std::string_view authenticate
 void resolve_and_validate_program(Program& program);
 
 } // namespace oreslang
+
