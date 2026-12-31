@@ -289,6 +289,7 @@ public:
     void use_module_paths(std::shared_ptr<const ModulePaths> paths) {
         module_paths_ = std::move(paths);
     }
+    bool has_module_paths() const { return module_paths_ != nullptr; }
 
     Token next() {
         Token token = scan();
@@ -1244,6 +1245,31 @@ bool namespace_checked_scalar_main(const Program& program) {
         && !program.functions.front().caught_throw_value;
 }
 
+// Calls `visit(source, offset)` for each `${...}` of a template token. Stops at
+// a malformed one, which the parser reports.
+template <class Visit>
+void template_holes(const Token& token, const Visit& visit) {
+    const std::string_view raw = token.text;
+    if (token.kind == Kind::PipeString) {
+        try {
+            atto::pipe_template_v1::Budget budget;
+            const auto parts = atto::pipe_template_v1::scan_segments(raw, 0, 0, budget);
+            for (const auto& part : parts.holes)
+                visit(raw.substr(part.begin, part.end - part.begin), token.offset + part.begin);
+        } catch (const std::runtime_error&) {}
+        return;
+    }
+    for (std::size_t at = 0; at < raw.size(); ++at) {
+        if (raw[at] == '\\') { ++at; continue; }
+        if (raw.substr(at, 2) != "${") continue;
+        const std::size_t begin = at + 2;
+        try {
+            at = template_interpolation_close(raw, begin, 0, token.offset);
+        } catch (const std::runtime_error&) { return; }
+        visit(raw.substr(begin, at - begin), token.offset + 1 + begin);
+    }
+}
+
 // A local, parameter or field named like the first component of a used module
 // path could also own the path. Neither reading may win silently. A function
 // that does not use the path keeps the name free.
@@ -1262,16 +1288,37 @@ void reject_ambiguous_module_paths(Lexer look, const ModulePaths& paths,
         uses.clear();
         names.clear();
     };
+    const auto name = [&](const Token& token) {
+        if (paths.bound.count(token.text)) uses.push_back(token);
+        else if (paths.roots.count(token.text) && !modules.count(token.text)) names.insert(token.text);
+    };
+    // The names in `${...}` belong to the scope around the template.
+    const std::function<void(std::string_view, std::size_t)> hole = [&](std::string_view source,
+                                                                        std::size_t offset) {
+        try {
+            Lexer inner(source);
+            inner.use_module_paths(std::make_shared<ModulePaths>(paths));
+            Token before{Kind::End, {}, 0};
+            for (Token token = inner.next(); token.kind != Kind::End; before = token, token = inner.next()) {
+                token.offset += offset;
+                if (token.kind == Kind::Template || token.kind == Kind::PipeString)
+                    template_holes(token, hole);
+                else if (token.kind == Kind::Identifier && before.text != ".") name(token);
+            }
+        } catch (const std::runtime_error&) {
+            // The parser reports the same lexical error in place.
+        }
+    };
     Token before{Kind::End, {}, 0};
     for (Token token = look.next(), next; token.kind != Kind::End; before = token, token = next) {
         next = look.next();
+        if (token.kind == Kind::Template || token.kind == Kind::PipeString) template_holes(token, hole);
         if (token.kind != Kind::Identifier) continue;
         const bool callable = token.text == "fnc" || token.text == "routine" || token.text == "mtd";
         if (token.text == "define" || token.text == "class" ||
                 (callable && next.kind == Kind::Identifier)) finish();
         if (before.text == "." || before.text == "module") continue;
-        if (paths.bound.count(token.text)) uses.push_back(token);
-        else if (paths.roots.count(token.text) && !modules.count(token.text)) names.insert(token.text);
+        name(token);
     }
     finish();
 }
@@ -14691,8 +14738,12 @@ private:
 
     std::unique_ptr<Expression> template_expression(std::string_view source,
                                                     std::size_t base_offset) {
+        // The hole has no import lines of its own, so it takes the file's modules.
+        std::vector<std::string> bound;
+        if (lexer_.has_module_paths()) bound.assign(module_names_.begin(), module_names_.end());
         Parser nested(source, experimental_owned_int_, experimental_rt_scalar_loop_,
-                      false, unsafe_base_offset_ + base_offset);
+                      false, unsafe_base_offset_ + base_offset, false, 0, false, false, false, bound);
+        nested.module_names_ = module_names_;
         nested.extension_header_active_ = extension_header_active_;
         auto expr = nested.expression();
         if (nested.token_.kind != Kind::End)

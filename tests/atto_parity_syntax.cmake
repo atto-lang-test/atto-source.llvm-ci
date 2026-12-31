@@ -119,6 +119,7 @@ run_case(expect_err "${fixtures}/expect_err.atto" nonzero)
 run_case(import_fnc "${fixtures}/import_fnc/main.atto" 0)
 run_case(dotted_modules "${fixtures}/dotted_modules/main.atto" 42)
 run_case(dotted_inline_modules "${fixtures}/dotted_inline_modules.atto" 42)
+run_case(template_module_calls "${fixtures}/template_module_calls.atto" 42)
 run_case(attolang_equality "${fixtures}/attolang_equality.atto" 0)
 run_case(do_ifnot_unless "${fixtures}/do_ifnot_unless.atto" 7)
 # Recover the Boolean-domain coverage from historical #788 without replacing
@@ -451,6 +452,8 @@ reject_case(dotted_module_name_must_match
   "${dotted}fnc main(): int { return foo.bar.shown(1); }\n" "does not declare selected module")
 reject_case(dotted_module_ambiguous_local
   "${dotted}fnc main(): int { val int foo = 1; return foo + foo.bar.shown(1); }\n" "E_MODULE_PATH_AMBIGUOUS")
+reject_case(dotted_module_ambiguous_in_template
+  "define module foo.bar { pub fnc one(): string { return \"1\"; } }\nfnc main(): int { val int foo = 1; stdio.stdout.println(`\${foo.bar.one()}`); return foo; }\n" "E_MODULE_PATH_AMBIGUOUS")
 reject_case(dotted_inline_module_prefix
   "define module foo.bar { pub fnc one(): int { return 1; } }\nfnc main(): int { return foo.one(); }\n" "foo")
 reject_case(dotted_module_too_deep
