@@ -127,7 +127,11 @@ fn operation_spec(op: HttpOp) -> Option<(&'static str, usize, bool)> {
     })
 }
 impl HttpImports<FuncId> {
-    pub(super) fn declare(module: &mut IrModule, used: &BTreeSet<HttpOp>) -> Result<Self, String> {
+    pub(super) fn declare(
+        module: &mut IrModule,
+        used: &BTreeSet<HttpOp>,
+        program: &Program,
+    ) -> Result<Self, String> {
         let mut state_init_signature = module.make_signature();
         state_init_signature
             .params
@@ -153,9 +157,8 @@ impl HttpImports<FuncId> {
         if used.contains(&HttpOp::ClientHeaderValues) {
             used.insert(HttpOp::ClientHeaderValueAt);
         }
-        let client = used
-            .iter()
-            .any(|op| {
+        let client = (http_program::handles_failures(program)
+            || used.iter().any(|op| {
                 matches!(
                     op,
                     HttpOp::ClientRequest(_)
@@ -169,17 +172,17 @@ impl HttpImports<FuncId> {
                         | HttpOp::ClientResponseClose
                         | HttpOp::RespondBytes
                 )
+            }))
+        .then(|| -> Result<ClientImports<FuncId>, String> {
+            Ok(ClientImports {
+                invocation_storage: import("ores_source_http_actor_invocation_storage", 4)?,
+                byte_buffer: import("ores_source_http_actor_byte_buffer", 2)?,
+                result_status: import("ores_source_http_future_result_status", 1)?,
+                take_error: import("ores_source_http_future_take_error", 3)?,
+                take_response: import("ores_source_http_future_take_client_response", 2)?,
             })
-            .then(|| -> Result<ClientImports<FuncId>, String> {
-                Ok(ClientImports {
-                    invocation_storage: import("ores_source_http_actor_invocation_storage", 4)?,
-                    byte_buffer: import("ores_source_http_actor_byte_buffer", 2)?,
-                    result_status: import("ores_source_http_future_result_status", 1)?,
-                    take_error: import("ores_source_http_future_take_error", 3)?,
-                    take_response: import("ores_source_http_future_take_client_response", 2)?,
-                })
-            })
-            .transpose()?;
+        })
+        .transpose()?;
         for op in &used {
             if let Some((name, arity, output)) = operation_spec(*op) {
                 operations.insert(

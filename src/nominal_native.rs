@@ -1,4 +1,4 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift 64b692d7db76.
+//! Nominal graph SSA planning pinned from atto-source.cranelift 3949b3c6244a.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
@@ -203,7 +203,7 @@ impl Imports<FuncId> {
             ..
         } = *program;
         let http = http_ops
-            .map(|used| HttpImports::declare(module, used))
+            .map(|used| HttpImports::declare(module, used, program))
             .transpose()?;
         let stdout_write = if uses_stdout {
             let mut signature = module.make_signature();

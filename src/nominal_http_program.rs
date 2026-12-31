@@ -2838,12 +2838,41 @@ struct ActorLower<'a, 'b, 'p> {
     wait: Variable,
     record_open: Value,
     invocation: Option<Value>,
-    trap_error: Option<Block>,
     break_reads: Vec<BTreeSet<usize>>,
 }
+impl<'a, 'b: 'a> Control<'a, 'b> for ActorLower<'a, 'b, '_> {
+    fn core(&mut self) -> &mut Lower<'a, 'b> {
+        &mut self.lower
+    }
+    // Only for receives that keep their locals in invocation storage, where
+    // nothing has to be saved across a suspension.
+    fn run(&mut self, code: &[Instruction]) -> Result<bool, String> {
+        let before = self.initialized.clone();
+        let ends = self.statements(code, &BTreeSet::new())?;
+        self.initialized = before;
+        Ok(ends)
+    }
+    fn value(&mut self, value: &Guest) -> Result<Value, String> {
+        self.lower.expression(value)
+    }
+    fn complete(&mut self, value: Option<Value>) -> Result<(), String> {
+        if let Some(value) = value {
+            let runtime = self
+                .lower
+                .imports
+                .http
+                .as_ref()
+                .ok_or("E_HTTP_ACTOR_RUNTIME")?;
+            let status = call(self.lower.builder, runtime.unary_return, &[value]);
+            self.lower.http_status(status);
+        }
+        self.cleanup()
+    }
+}
 impl ActorLower<'_, '_, '_> {
+    /// Throws the error that a failed client operation left in its future.
     fn client_exception(&mut self, future: Value) -> Result<(), String> {
-        if let Some(target) = self.trap_error {
+        if self.lower.exception.is_some() {
             let function = self
                 .lower
                 .imports
@@ -2872,10 +2901,7 @@ impl ActorLower<'_, '_, '_> {
                 0,
                 &[code, message],
             )?;
-            self.lower
-                .builder
-                .ins()
-                .jump(target, &[BlockArg::Value(error)]);
+            self.lower.throw(error);
         } else {
             let error = constant(self.lower.builder, control::HOST_FAILURE);
             self.lower.throw(error);
@@ -2898,9 +2924,9 @@ impl ActorLower<'_, '_, '_> {
         self.lower.builder.append_block_param(thrown, I64);
         let join = self.lower.builder.create_block();
         self.lower.builder.append_block_param(join, I64);
-        let previous = self.trap_error.replace(thrown);
+        let outer = self.lower.exception.replace(thrown);
         let value = self.await_value(*ty, future, live)?;
-        self.trap_error = previous;
+        self.lower.exception = outer;
         let tag = constant(self.lower.builder, 1);
         let result = self.lower.allocate_record(schema, 0, &[tag, value])?;
         self.lower
@@ -2910,6 +2936,7 @@ impl ActorLower<'_, '_, '_> {
         self.lower.builder.switch_to_block(thrown);
         self.lower.builder.seal_block(thrown);
         let error = self.lower.builder.block_params(thrown)[0];
+        let error = self.lower.caught_error(error)?;
         let tag = constant(self.lower.builder, 0);
         let result = self.lower.allocate_record(schema, 0, &[tag, error])?;
         self.lower
@@ -3374,22 +3401,38 @@ impl ActorLower<'_, '_, '_> {
                     return Ok(true);
                 }
                 Instruction::Return(value) => {
-                    if self.actor.unary {
+                    let value = if self.actor.unary {
                         let value = value.as_ref().ok_or("E_HTTP_UNARY_RETURN_MISSING")?;
-                        let value = self.lower.expression(value)?;
-                        let runtime = self
-                            .lower
-                            .imports
-                            .http
-                            .as_ref()
-                            .ok_or("E_HTTP_ACTOR_RUNTIME")?;
-                        let status = call(self.lower.builder, runtime.unary_return, &[value]);
-                        self.lower.http_status(status);
+                        Some(self.lower.expression(value)?)
                     } else if value.is_some() {
                         return Err("E_HTTP_ORDINARY_RETURN".into());
-                    }
-                    self.cleanup()?;
+                    } else {
+                        None
+                    };
+                    self.finish_return(value)?;
                     return Ok(true);
+                }
+                Instruction::Throw(error) => {
+                    let error = self.lower.expression(error)?;
+                    self.lower.throw(error);
+                    return Ok(true);
+                }
+                Instruction::Raise(error) => {
+                    let error = self.lower.expression(error)?;
+                    self.lower.raise(error);
+                    return Ok(true);
+                }
+                Instruction::Try(body, failure, catch) if self.invocation.is_some() => {
+                    self.initialized.insert(*failure);
+                    if self.lower_try(body, *failure, catch)? {
+                        return Ok(true);
+                    }
+                }
+                Instruction::Protect(body, kind, value, cleanup) if self.invocation.is_some() => {
+                    self.initialized.extend([*kind, *value]);
+                    if self.lower_protect(body, *kind, *value, cleanup)? {
+                        return Ok(true);
+                    }
                 }
                 Instruction::If(condition, yes, no) => {
                     let condition = self.lower.expression(condition)?;
@@ -3438,9 +3481,11 @@ impl ActorLower<'_, '_, '_> {
                     self.lower.builder.switch_to_block(header);
                     let header_live = loop_live(body, &live);
                     self.lower.breaks.push(exit);
+                    self.lower.continues.push(header);
                     self.break_reads.push(live);
                     let done = self.statements(body, &header_live)?;
                     self.break_reads.pop();
+                    self.lower.continues.pop();
                     self.lower.breaks.pop();
                     if !done {
                         self.lower.builder.ins().jump(header, &[]);
@@ -3451,10 +3496,15 @@ impl ActorLower<'_, '_, '_> {
                     self.initialized = before;
                 }
                 Instruction::Break => {
-                    let exit = *self.lower.breaks.last().ok_or("E_HTTP_ACTOR_BREAK")?;
-                    self.lower.builder.ins().jump(exit, &[]);
+                    self.finish_loop_exit(false)?;
                     return Ok(true);
                 }
+                // The liveness of saved locals does not follow this edge.
+                Instruction::Continue if self.invocation.is_some() => {
+                    self.finish_loop_exit(true)?;
+                    return Ok(true);
+                }
+                Instruction::Continue => return Err("E_HTTP_ACTOR_CONTINUE".into()),
                 Instruction::For(init, condition, step, body, _) => {
                     let header_live = for_live(condition, step, body, &live);
                     if self.statements(init, &header_live)? {
@@ -3475,17 +3525,21 @@ impl ActorLower<'_, '_, '_> {
                     self.lower.builder.switch_to_block(iteration);
                     self.lower.builder.seal_block(iteration);
                     self.lower.breaks.push(exit);
+                    self.lower.continues.push(advance);
                     self.break_reads.push(live.clone());
                     let step_live = live_before(step, &header_live, &live);
                     let terminated = self.statements(body, &step_live)?;
+                    self.lower.continues.pop();
                     if !terminated {
                         self.lower.builder.ins().jump(advance, &[]);
                     }
                     self.lower.builder.switch_to_block(advance);
                     self.lower.builder.seal_block(advance);
-                    if !terminated && !self.statements(step, &header_live)? {
-                        self.lower.builder.ins().jump(header, &[]);
-                    } else if terminated {
+                    if !terminated || self.invocation.is_some() {
+                        if !self.statements(step, &header_live)? {
+                            self.lower.builder.ins().jump(header, &[]);
+                        }
+                    } else {
                         // The block has no predecessors when all iteration
                         // paths terminate or break before reaching the step.
                         self.lower.builder.ins().jump(exit, &[]);
@@ -3790,7 +3844,6 @@ fn emit_actor<'a>(
         wait,
         record_open,
         invocation,
-        trap_error: None,
         break_reads: Vec::new(),
     };
     // The native actor ingress authenticates the exact mailbox String through
@@ -4212,6 +4265,35 @@ fn http_statement_ops(code: &[Instruction], ops: &mut BTreeSet<HttpOp>) {
             Instruction::Return(None) | Instruction::Break | Instruction::Continue => {}
         }
     }
+}
+/// Whether an HTTP actor catches failures or has cleanup. Its receive then
+/// keeps every local in invocation storage, so a handler or a cleanup finds
+/// them wherever the receive was suspended.
+pub(super) fn handles_failures(program: &Program) -> bool {
+    fn value(guest: &Guest) -> bool {
+        match guest {
+            Guest::ActorInline(body, result) => code(body) || value(result),
+            Guest::TrapAwait(..) => true,
+            _ => false,
+        }
+    }
+    fn code(body: &[Instruction]) -> bool {
+        body.iter().any(|statement| match statement {
+            Instruction::Try(..) | Instruction::Protect(..) => true,
+            Instruction::Let(_, guest) | Instruction::Set(_, guest) | Instruction::Eval(guest) => {
+                value(guest)
+            }
+            Instruction::If(_, yes, no) => code(yes) || code(no),
+            Instruction::Loop(body, _) | Instruction::ForEach(_, _, _, _, body) => code(body),
+            Instruction::For(init, _, step, body, _) => code(init) || code(step) || code(body),
+            _ => false,
+        })
+    }
+    !program.uses_cli
+        && program
+            .actors
+            .iter()
+            .any(|actor| code(&program.functions[actor.function].body))
 }
 pub(super) fn operations(program: &Program, reachable: &[bool]) -> BTreeSet<HttpOp> {
     let mut ops = BTreeSet::new();
