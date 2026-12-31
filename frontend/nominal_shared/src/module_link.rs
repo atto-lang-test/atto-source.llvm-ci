@@ -36,10 +36,12 @@ fn library_source(specifier: &str) -> Option<&'static str> {
     let selector = specifier.strip_prefix("atto.").unwrap_or(specifier);
     let selector = selector.strip_suffix(".atto").unwrap_or(selector);
     match selector {
-        "core/budget_growth_v2" | "alloc/budget_growth_v2" =>
-            Some(include_str!("../../../stdlib/core/budget_growth_v2.atto")),
-        "core/html_text_width_v1" | "std/html_text_width_v1" =>
-            Some(include_str!("../../../stdlib/core/html_text_width_v1.atto")),
+        "core/budget_growth_v2" | "alloc/budget_growth_v2" => {
+            Some(include_str!("../../../stdlib/core/budget_growth_v2.atto"))
+        }
+        "core/html_text_width_v1" | "std/html_text_width_v1" => {
+            Some(include_str!("../../../stdlib/core/html_text_width_v1.atto"))
+        }
         "core/utf8_width_v1" => Some(include_str!("../../../stdlib/core/utf8_width_v1.atto")),
         // These compiler-owned namespace interfaces carry only a trusted
         // typed provider binding. Their operations require native admission.
@@ -78,13 +80,24 @@ fn parse_import_line(line: &str) -> Result<NamedImport, String> {
                 .iter()
                 .any(|prefix| path.starts_with(prefix))
         });
-    let namespace = namespace_prefix.is_some()
+    // `import namespace x from "./file.atto";` binds a file's public
+    // declarations; every other namespace selector names a library unit.
+    let file_namespace = namespace_prefix
+        .and_then(|rest| rest.split_once(" from "))
+        .map(|(_, path)| path.trim_start().trim_start_matches(['"', '\'']))
+        .is_some_and(|path| {
+            ["./", "../", "+"]
+                .iter()
+                .any(|prefix| path.starts_with(prefix))
+        });
+    let namespace = (namespace_prefix.is_some() && !file_namespace)
         || (builtin_selector
             && !remainder.starts_with("module ")
             && !remainder.starts_with("fnc "));
     let remainder = namespace_prefix.unwrap_or(remainder);
     let (kind, remainder) = match remainder.strip_prefix("module ") {
         Some(selector) => (LinkedImportKind::Module, selector),
+        None if file_namespace => (LinkedImportKind::Namespace, remainder),
         None if namespace => (LinkedImportKind::Module, remainder),
         None => (
             LinkedImportKind::Function,
@@ -94,8 +107,18 @@ fn parse_import_line(line: &str) -> Result<NamedImport, String> {
     let (name, path) = remainder
         .split_once(" from ")
         .ok_or("E_LINK_IMPORT_SYNTAX")?;
-    let (exported_name, local_name) = name.split_once(" as ").unwrap_or((name, name));
-    if !valid_identifier(exported_name) || !valid_identifier(local_name) {
+    let (exported_name, alias) = match name.split_once(" as ") {
+        Some((exported, alias)) => (exported, Some(alias)),
+        None => (name, None),
+    };
+    let local_name = alias.unwrap_or(exported_name);
+    // Only a module may have a dotted name. An alias is always one identifier.
+    let valid_export = if kind == LinkedImportKind::Module && !namespace {
+        crate::module_names::valid(exported_name)
+    } else {
+        valid_identifier(exported_name)
+    };
+    if !valid_export || !alias.is_none_or(valid_identifier) {
         return Err("E_LINK_IMPORT_NAME".into());
     }
     if functional_pipelines::reserved_sum_name(exported_name)
@@ -118,7 +141,7 @@ fn parse_import_line(line: &str) -> Result<NamedImport, String> {
         .strip_prefix('"')
         .and_then(|p| p.strip_suffix('"'))
         .or_else(|| {
-            if package || namespace {
+            if package || namespace || file_namespace {
                 literal
                     .strip_prefix('\'')
                     .and_then(|p| p.strip_suffix('\''))
