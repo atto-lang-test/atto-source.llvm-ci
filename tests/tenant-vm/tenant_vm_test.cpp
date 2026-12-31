@@ -635,7 +635,13 @@ void destructor_retires_everything() {
 void a_host_fault_stays_fatal() {
     TenantVmHost host;
     const pid_t child = fork();
+    if (child < 0) {
+        CHECK(child >= 0);
+        return;
+    }
     if (child == 0) {
+        // Bound a recursive fault in the child even outside CTest.
+        alarm(5);
         volatile std::uintptr_t unmapped = 8;
         *reinterpret_cast<volatile int*>(unmapped) = 1;
         _exit(0); // reached only if the fault was swallowed
@@ -1657,6 +1663,17 @@ const Case cases[] = {
 } // namespace
 
 int main(int argc, char** argv) {
+    // This mode must run before the first VM installs the process handlers.
+    if (argc == 3 && std::strcmp(argv[1], "a_host_fault_stays_fatal") == 0
+            && std::strcmp(argv[2], "--default-siginfo") == 0) {
+        struct sigaction action {};
+        action.sa_handler = SIG_DFL;
+        action.sa_flags = SA_SIGINFO;
+        sigemptyset(&action.sa_mask);
+        for (int sig : {SIGSEGV, SIGBUS}) {
+            if (sigaction(sig, &action, nullptr) != 0) return 1;
+        }
+    }
     int ran = 0, failed = 0;
     for (const Case& c : cases) {
         if (argc > 1 && std::strcmp(argv[1], c.name) != 0) continue;
