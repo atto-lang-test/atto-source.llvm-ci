@@ -93,6 +93,9 @@ SAME(ORES_VM_C_SIGNAL_HANDLER_LOST, Status::SignalHandlerLost);
 SAME(ORES_VM_C_ACTOR_RESTARTED, Status::ActorRestarted);
 SAME(ORES_VM_C_ACTOR_TERMINATED, Status::ActorTerminated);
 SAME(ORES_VM_C_CONFIDENTIAL_COMPUTE_UNAVAILABLE, Status::ConfidentialComputeUnavailable);
+SAME(ATTO_VM_C_NO_CONTRACT, Status::NoContract);
+SAME(ATTO_VM_C_INTERFACE_CHANGED, Status::InterfaceChanged);
+SAME(ATTO_VM_C_STATE_CHANGED, Status::StateChanged);
 SAME(ORES_VM_C_REASON_NONE, FailReason::None);
 SAME(ORES_VM_C_REASON_MEMORY_FAULT, FailReason::MemoryFault);
 SAME(ORES_VM_C_REASON_WILD_ACCESS, FailReason::WildAccess);
@@ -106,19 +109,25 @@ SAME(ORES_VM_C_REASON_HOST_CLOSED, FailReason::HostClosed);
 
 void report(std::int32_t* status, Status value) { if (status) *status = code(value); }
 
-OresVmCVm* open_vm(OresVmCHost* h, const char* tenant_id, const OresVmGuestModule* module,
-                   std::shared_ptr<const void> owner, const VmLimits& limits, std::int32_t* status) {
+OresVmCVm* open_vm(OresVmCHost* h, const char* tenant_id, const LoadedGuest& guest, const VmLimits& limits, std::int32_t* status) {
     auto out = std::make_unique<OresVmCVm>(); // first, so that no VM opens without a handle to end it
     VmSpec spec;
     spec.tenant_id = tenant_id;
-    spec.module = module;
-    spec.module_owner = std::move(owner);
+    spec.module = guest.module;
+    spec.module_owner = guest.owner;
+    spec.contract = guest.contract;
     spec.limits = limits;
     VmOpenResult result = h->host.open(std::move(spec));
     report(status, result.status);
     if (result.status != Status::Ok) return nullptr;
     out->handle = std::move(result.handle);
     return out.release();
+}
+
+LoadedGuest only_module(const OresVmGuestModule* module) {
+    LoadedGuest guest;
+    guest.module = module;
+    return guest;
 }
 
 VmLimits only_deadline(std::uint32_t turn_deadline_ms) {
@@ -146,7 +155,7 @@ void each_limit(C& c, Cpp& cpp, F f) {
     LIMIT(restart_backoff_ms);
 #undef LIMIT
 }
-static_assert(sizeof(OresVmCLimits) == 64 && sizeof(OresVmCUsage) == 80, "other languages have these layouts compiled in");
+static_assert(sizeof(OresVmCLimits) == 64 && sizeof(OresVmCUsage) == 80 && sizeof(AttoVmCUpgrade) == 32, "other languages have these layouts compiled in");
 static_assert(sizeof(VmLimits) == 72, "a new limit has to reach the C API too, in a new version of it");
 
 VmLimits from_c(const OresVmCLimits& in) {
@@ -219,7 +228,7 @@ OresVmCVm* ores_vm_c_open(OresVmCHost* h, const char* tenant_id, const OresVmGue
     report(status, Status::InvalidArgument);
     if (!h || !tenant_id || !module) return nullptr;
     try {
-        return open_vm(h, tenant_id, module, nullptr, only_deadline(turn_deadline_ms), status);
+        return open_vm(h, tenant_id, only_module(module), only_deadline(turn_deadline_ms), status);
     } catch (...) {
         report(status, Status::HostClosed);
         return nullptr;
@@ -243,7 +252,7 @@ OresVmCVm* ores_vm_c_open_guest(OresVmCHost* h, const char* tenant_id, const Ore
     report(status, Status::InvalidArgument);
     if (!h || !tenant_id || !g) return nullptr;
     try {
-        return open_vm(h, tenant_id, g->guest.module, g->guest.owner, only_deadline(turn_deadline_ms), status);
+        return open_vm(h, tenant_id, g->guest, only_deadline(turn_deadline_ms), status);
     } catch (...) {
         report(status, Status::HostClosed);
         return nullptr;
@@ -382,7 +391,7 @@ OresVmCVm* ores_vm_c_open_limited(OresVmCHost* h, const char* tenant_id, const O
     report(status, Status::InvalidArgument);
     if (!h || !tenant_id || !module || !limits) return nullptr;
     try {
-        return open_vm(h, tenant_id, module, nullptr, from_c(*limits), status);
+        return open_vm(h, tenant_id, only_module(module), from_c(*limits), status);
     } catch (...) {
         report(status, Status::HostClosed);
         return nullptr;
@@ -393,7 +402,7 @@ OresVmCVm* ores_vm_c_open_guest_limited(OresVmCHost* h, const char* tenant_id, c
     report(status, Status::InvalidArgument);
     if (!h || !tenant_id || !g || !limits) return nullptr;
     try {
-        return open_vm(h, tenant_id, g->guest.module, g->guest.owner, from_c(*limits), status);
+        return open_vm(h, tenant_id, g->guest, from_c(*limits), status);
     } catch (...) {
         report(status, Status::HostClosed);
         return nullptr;
@@ -579,5 +588,17 @@ OresVmCActor* ores_vm_c_files_open(OresVmCFiles* f, OresVmCVm* v, uint32_t kind,
         say(refused.what());
     }
     return out;
+}
+int32_t atto_vm_c_upgrade(OresVmCHost* h, OresVmCVm* v, const OresVmCGuest* next, uint32_t patience_ms, AttoVmCUpgrade* result) {
+    if (result) *result = {};
+    if (!h || !v || !next) return ORES_VM_C_INVALID_ARGUMENT;
+    try {
+        const LoadedGuest& guest = next->guest;
+        const VmUpgradeResult done = h->host.upgrade(v->handle, {guest.module, guest.owner, guest.contract}, std::chrono::milliseconds(patience_ms));
+        if (result) *result = {done.code_generation, done.switched, done.left, done.kind, 0};
+        return code(done.status);
+    } catch (...) {
+        return ORES_VM_C_BUSY;
+    }
 }
 } // extern "C"
