@@ -30,6 +30,10 @@ its state, and where the host tells it that it was taken over.
 
 New kinds may be added after the old ones.
 
+`atto-lower-guest` writes the contract of a module with typed actors. The module's section `atto.tenant.actors.v1` has the
+messages already. Right after each `actor` line there has to be `state`, a tab, and `atto.state.v1.` with 64 hex digits that
+name the type of its state. If one actor has no such line, the library gets no contract. `--state-bytes` has to stay the same.
+
 ## Actors without state to take over
 
 `main` is one. Such an actor stays on its old code until it ends, and `left` counts them. The old library then stays loaded
@@ -37,7 +41,7 @@ until the tenant ends. Otherwise it is unloaded when `upgrade` returns.
 
 ## Not there yet
 
-- `atto-lower-guest` does not write contracts, so libraries that it makes are refused with `NoContract`.
+- `atto-nominal-wasm` does not yet write the line about an actor's state that a contract needs.
 - The C API, and with it the other host languages, does not offer upgrades.
 - State whose form changed is refused. There are no `upgrade from` blocks here.
 - Mail must have the same types in both versions. Chapter 27 lets old mail finish on the old code.
