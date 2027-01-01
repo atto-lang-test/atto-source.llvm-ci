@@ -42,7 +42,7 @@ jobs:
           git diff --cached --quiet --exit-code
           echo "ATTO_ALLOC_LLVM_GUEST_HEAD=$EXPECTED_HEAD"
           echo "ATTO_ALLOC_LLVM_GUEST_TREE=$(git rev-parse 'HEAD^{tree}')"
-          test "$(git hash-object stdlib/policy/alloc/bitset.atto)" = b4535de338cd94b4262627ad63359a4b8820e5cc
+          test "$(git hash-object stdlib/policy/alloc/bitset.atto)" = af9c4854968cae42ecb0d5385736350f912b30be
           test "$(git hash-object stdlib/policy/alloc/linked_list.atto)" = 7768716d5f1a37682b5fc93ae6b24e5c94110f75
           test "$(git hash-object stdlib/policy/alloc/map.atto)" = 408e1e771d280e55065eeaeef97e0d072e271b4f
       - name: Install LLVM native compiler dependencies

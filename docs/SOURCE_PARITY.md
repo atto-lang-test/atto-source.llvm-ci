@@ -73,21 +73,18 @@ Retain explicit source/version receipts. Follow Java enum AST issue
 and native ADT issue [#314](https://github.com/ores-truffle-oreslang/oreslang-source.llvm/issues/314)
 before claiming general enum/Option/Result parity.
 
-## Numeric division fail-closed parity boundary
+## Division
 
-Java source revision `4fc9148` defines `int / int` with a `float`
-result (the real guest runtime evaluates it as `Double`), so LLVM's
-i64-only expression emitter must **not** infer an i64 quotient or treat
-a lexical rejection as a successful implementation.
+`int / int` is a `double` in AttoLang (atto-spec,
+`decisions/2026-12-31-int-division.md`). The C++ front end has no `double`
+type yet, so it rejects `/` on two ints with `E_INT_DIVISION` before it writes
+any IR. It never returns a truncated int.
 
-The native frontend now recognizes `/` and `%` as operators, then
-rejects each with an **operator-specific diagnostic before LLVM IR**
-because floating-point result typing, division-by-zero policy, and native
-remainder contracts have not yet been lowered or verified. Three
-dedicated CTest negative fixtures require nonzero compiler exit and
-**empty emitted IR**. This is rejection parity, *not* implementation
-or runtime parity. Subsequent work must add typed float IR, promotion,
-zero-divisor/overflow semantics, and differential JVM/AOT/LLVM tests.
+`Integer.div_trunc(a, b)` is whole-number division. It rounds toward zero. A zero
+divisor, or the minimum int divided by -1, is a compile error for literals and a
+checked fault at run time. Use `Integer.rem` or `Integer.mod` in place of `%`.
+
+`/` still works where a value has a unit, and on `i32` values.
 
 ## Native I/O naming contract (future binding admission)
 
