@@ -36,6 +36,35 @@ atto-deploy promote  --cohort pricing     # or: rollback, then abort
 `$DIGEST` comes from the build record. Computing it from the file being
 deployed would check nothing.
 
+## Found by service name
+
+Instead of a path, a host can give the name of its service:
+
+```c
+atto_deploy_control_open_service_v1("pricing", &control);
+```
+
+`atto-deploy inspect --service pricing` then finds every process of that service,
+and `--host web1 --host web2` finds them on other machines. There is no registry:
+the directory is the list.
+
+- **Path.** `DIR/SERVICE/PID.sock`. DIR is `$ATTO_DEPLOY_DIR`, or
+  `/tmp/atto-deploy-UID` with the number of the process's user. A process whose
+  name is taken uses `PID-1.sock` and so on.
+- **Name.** `a` to `z`, `0` to `9`, `.`, `_` and `-`, starting with a letter or
+  digit, at most 48 bytes.
+- **Access.** Both directories are made with mode 0700. One that belongs to
+  another user, or that others can enter, is refused.
+- **After a crash** the socket file stays until the next process of the service
+  starts and removes it. Until then `atto-deploy` reports a process that does not
+  answer, because a busy process can look the same.
+- **Starting together.** A process holds a lock on `DIR/SERVICE/.lock` while it
+  removes dead sockets and creates its own.
+- **systemd.** With `PrivateTmp=yes` the operator sees another `/tmp`. Set
+  `ATTO_DEPLOY_DIR` to a private directory, for the service and for the operator.
+
+A runtime of another backend that follows these rules is found in the same way.
+
 ## Automatic canary
 
 The process can run the whole rollout by itself:
