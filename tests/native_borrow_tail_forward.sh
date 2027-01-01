@@ -55,24 +55,34 @@ for opt in 0 2; do
   test "$rc" = 42
   test ! -s "$tmp/run.err"
 done
-# A plain argument may not acquire exclusive authority, and a plain owner
-# must not silently opt into the broader borrow-default migration.
-for kind in escalation owner spaced; do
-  case "$kind" in
-    escalation)
-      sed 's/fnc calculate(borrow! Data/fnc calculate(borrow! mut Data/' "$root/fixtures/ownership-bang-v1/borrow-class-forward.atto" > "$tmp/$kind.atto" ;;
-    owner)
-      sed 's/process(borrow! data)/process(data)/' "$root/fixtures/ownership-bang-v1/borrow-class-forward.atto" > "$tmp/$kind.atto" ;;
-    spaced)
-      sed 's/borrow! Data/borrow ! Data/' "$root/fixtures/ownership-bang-v1/borrow-class-forward.atto" > "$tmp/$kind.atto" ;;
-  esac
+# Write one changed copy of the program, and insist that it did change.
+variant() {
+  sed "$2" "$root/fixtures/ownership-bang-v1/borrow-class-forward.atto" > "$tmp/$1.atto"
+  if cmp -s "$root/fixtures/ownership-bang-v1/borrow-class-forward.atto" "$tmp/$1.atto"; then
+    echo "the $1 edit no longer matches the fixture" >&2; exit 1
+  fi
+}
+# A plain owner argument is lent for reading: the owner stays usable afterwards.
+variant plain 's/return process(borrow! data)/return process(data)/'
+timeout 60s "$compiler" "$tmp/plain.atto" > "$tmp/guest.ll" 2> "$tmp/compile.err"
+test ! -s "$tmp/compile.err"
+timeout 60s "$clang" -O2 -x ir "$tmp/guest.ll" -o "$tmp/plain"
+rc=0
+timeout 10s "$tmp/plain" > "$tmp/run.out" 2> "$tmp/run.err" || rc=$?
+test "$rc" = 42
+# A plain argument may not acquire exclusive authority, the operator does not
+# belong on a parameter, and its name may not be split.
+variant escalation 's/fnc calculate(Data data)/fnc calculate(mut Data data)/'
+variant signature 's/fnc calculate(Data data)/fnc calculate(borrow! Data data)/'
+variant spaced 's/calculate(borrow! data)/calculate(borrow ! data)/'
+refuse() {
   rc=0
-  timeout 60s "$compiler" "$tmp/$kind.atto" > "$tmp/negative.ll" 2> "$tmp/negative.err" || rc=$?
+  timeout 60s "$compiler" "$tmp/$1.atto" > "$tmp/negative.ll" 2> "$tmp/negative.err" || rc=$?
   test "$rc" = 1
   test ! -s "$tmp/negative.ll"
-  test -s "$tmp/negative.err"
-  if [[ "$kind" != spaced ]]; then
-    grep -F 'borrowed argument requires explicit' "$tmp/negative.err"
-  fi
-done
-echo 'PASS canonical class formal forwarding; implicit/explicit IR equal; O0/O2 exit 42; 3 rejection controls'
+  grep -F "$2" "$tmp/negative.err"
+}
+refuse escalation 'borrowed argument requires explicit'
+refuse signature 'E_SIGNATURE: borrow! belongs at the call, not on a parameter'
+refuse spaced 'undeclared macro invocation'
+echo 'PASS canonical class formal forwarding; implicit/explicit IR equal; O0/O2 exit 42; plain owner lent; 3 rejection controls'
