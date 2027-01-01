@@ -95,8 +95,7 @@ matter. When the fields differ, the runtime uses the first of these that fits:
 
 ```atto
 define actor Store as
-  let String label = "";
-  let int total = 0;
+  state { let String label = ""; let int total = 0; }
 
   upgrade from (String title, int count) as |old, s| -> {
     s.label = old.title;

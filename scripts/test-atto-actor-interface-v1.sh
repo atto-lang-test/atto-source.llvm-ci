@@ -96,12 +96,12 @@ refuse() { # name diagnostic source [option]
   [ ! -s "$work/$1.ll" ] && [ ! -e "$work/$1.attoabi" ] && [ ! -e "$work/$1.attoi" ] || fail "$1 left output"
   echo "ATTO_ACTOR_INTERFACE_REFUSED case=$1"
 }
-one='define actor T as let int a = 1; receive(ActorMail<int> mail): void { return; } end'
+one='define actor T as state { let int a = 1; } receive(ActorMail<int> mail): void { return; } end'
 unsupported=E_ACTOR_INTERFACE_UNSUPPORTED
 refuse two-actors "$unsupported: the program must define exactly one actor" "$one ${one/actor T/actor U}"
 refuse no-actor "$unsupported: the program must define exactly one actor" ''
 refuse on-message "$unsupported: actor T must use receive(ActorMail<int>)" \
-  'define actor T as let int a = 1; pub mtd on_message(int v): int { return v; } end'
+  'define actor T as state { let int a = 1; } pub mtd on_message(int v): int { return v; } end'
 # Its image returns a value without self.send, so it makes no claim about replies.
 "$llvmc" --target=host "$work/on-message.atto" >"$work/old.ll"
 grep -q '@atto_actor_T_fields_v1' "$work/old.ll" || fail "on_message lost its image"

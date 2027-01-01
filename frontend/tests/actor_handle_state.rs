@@ -6,9 +6,7 @@ use atto_compiler::{check::{TExpr, TStmt}, check_source, compile};
 /// One actor with an `int` and a `bool` in state and a fixed `limit`.
 fn actor(receive: &str) -> String {
     format!("define actor Counter as
-  let int total = 0;
-  let bool seen = false;
-  val int limit = 10;
+  state {{ let int total = 0; let bool seen = false; val int limit = 10; }}
   pub fnc current(): int {{ return self.handle_state(critical-read |s| -> s.total); }}
   receive(ActorMail<int> mail): void {{ {receive} return; }}
 end
@@ -80,7 +78,7 @@ fn everything_else_is_refused() {
 #[test]
 fn handle_state_belongs_to_actors() {
     let own = "define actor A as
-  let int n = 0;
+  state { let int n = 0; }
   pub fnc handle_state(int x): int { return x; }
   receive(ActorMail<int> mail): void { return; }
 end
@@ -106,10 +104,10 @@ define actor Child as
   receive(ActorMail<bool> mail): void {{ return; }}
 end
 define actor Silent as
-  let int n = 0;
+  state {{ let int n = 0; }}
 end
 define actor Parent as
-  let int total = 0;
+  state {{ let int total = 0; }}
   fnc tell(ActorRef<Child> to): void {{ to.send(true); return; }}
   receive(ActorMail<int> mail): void {{ {receive} return; }}
 end
@@ -143,7 +141,7 @@ pub fnc main(): int {{ val p = spawn Parent(); p.send(1); return 0; }}");
     // A field's first value still starts nothing.
     let field = "define actor Child as receive(ActorMail<int> mail): void { return; } end
 define actor Parent as
-  let int n = spawn Child();
+  state { let int n = spawn Child(); }
   receive(ActorMail<int> mail): void { return; }
 end
 pub fnc main(): int { return 0; }";

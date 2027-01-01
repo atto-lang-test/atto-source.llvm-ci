@@ -5153,15 +5153,22 @@ private:
         ActorState state;
         if (!accept("{")) fail(unsupported);
         while (!accept("}")) {
-            if ((token_.text != "let" && token_.text != "val") || peek_next().text != "int") fail(unsupported);
+            if (token_.text != "let" && token_.text != "val") fail(unsupported);
             if (state.fields.size() == 16) fail("native actor field limit exceeded (16)");
             LocalBinding field;
             field.offset = token_.offset;
             field.field_mutable = token_.text == "let";
             advance();
-            require("int");
+            // Canonical `let int total = 0;` or native `let total: int = 0;`.
+            const bool type_first = token_.text == "int";
+            if (type_first) advance();
+            else if (peek_next().text != ":") fail(unsupported);
             field.name = identifier();
             if (!state.names.insert(field.name).second) fail("duplicate actor field '" + field.name + "'");
+            if (!type_first) {
+                require(":");
+                if (!accept("int")) fail(unsupported);
+            }
             if (accept(";")) {
                 if (!field.field_mutable)
                     fail("E_STATE_UNINITIALIZED: val field '" + field.name + "' needs an initializer");
@@ -5852,9 +5859,17 @@ private:
         }
         if (token_.text == "state" && !string_receive) {
             advance();
-            canonical_hooks(actor, actor_state_block());
-            require(braced ? "}" : "end");
-            return actor;
+            ActorState state = actor_state_block();
+            // Hooks with ActorMail follow, or the methods of a scalar handler.
+            if (token_.text != "pub" && token_.text != "private" && token_.text != "fnc" && token_.text != "mtd") {
+                canonical_hooks(actor, std::move(state));
+                require(braced ? "}" : "end");
+                return actor;
+            }
+            if (!state.unassigned.empty())
+                fail("E_STATE_UNINITIALIZED: field '" + *state.unassigned.begin() + "' needs an initializer");
+            actor.fields = std::move(state.fields);
+            names = std::move(state.names);
         }
         if (accept("state")) {
             actor.sealed_state = true;
@@ -5876,26 +5891,8 @@ private:
             }
             require("}");
         }
-        while (token_.text == "let" || token_.text == "const" || token_.text == "val") {
-            if (actor.sealed_state) fail("sealed actor state cannot mix direct fields");
-            if (actor.fields.size() == 16) fail("native actor field limit exceeded (16)");
-            LocalBinding field;
-            field.offset = token_.offset;
-            field.field_mutable = token_.text == "let";
-            advance();
-            // Canonical type-first `let int total = 0;` or native `let total: int = 0;`.
-            const bool type_first = accept("int");
-            field.name = identifier();
-            if (!names.insert(field.name).second) fail("duplicate actor field '" + field.name + "'");
-            if (!type_first) {
-                require(":");
-                require("int");
-            }
-            require("=");
-            field.initializer = expression();
-            require(";");
-            actor.fields.push_back(std::move(field));
-        }
+        if (token_.text == "let" || token_.text == "val" || token_.text == "var")
+            fail("E_ACTOR_FIELD: an actor keeps its fields in a state block: state { let int count = 0; }");
         if (token_.text == "final") {
             fail("native final actor fields require typed field initialization and ownership lowering");
         }

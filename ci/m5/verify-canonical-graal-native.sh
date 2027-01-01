@@ -11,7 +11,7 @@ test -x "${JAVA_HOME:-}/bin/native-image" && test -x "$JAVA_HOME/bin/javac" || {
   echo 'M5_CANONICAL_GRAAL_NOT_EXECUTED: actual GraalVM Native Image unavailable' >&2; exit 2
 }
 source="fixtures/m4/shared_actor_counter_v2.atto"
-if [[ "$(git hash-object "$source")" != "78b820bd20f43b91404b94541383c59ecb9ea7f8" ]]; then
+if [[ "$(git hash-object "$source")" != "8a1a394931e76d73b78ac66fae496c34c4d91f75" ]]; then
   echo 'M5_CANONICAL_GRAAL_NOT_EXECUTED: source fixture Git blob mismatch' >&2; exit 2
 fi
 # The code generator itself was copied byte-for-byte from the selected
