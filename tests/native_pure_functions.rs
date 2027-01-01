@@ -120,7 +120,8 @@ const TRAPS: &[(&str, &str)] = &[(
      pub fnc main(): int { return true ? past_max(1) : 0; }",
 )];
 
-/// Name, source, text the diagnostic must contain.
+/// Name, source, text the diagnostic must contain. Where that is `E_PURE`, the
+/// same source without `pure` must compile, so the keyword caused the refusal.
 const REFUSED: &[(&str, &str, &str)] = &[
     (
         "prints",
@@ -188,8 +189,12 @@ const REFUSED: &[(&str, &str, &str)] = &[
         // fill in fields is refused as a whole, so no effect in it can get by.
         "constructor_with_statements",
         "define pub class P as
-           pub int value;
-           pub constructor(int value) { self.value = value; if value > 100 { self.value = 1; } }
+           pub final int value;
+           pub let int n = 0;
+           pub constructor(int value) {
+             self.value = value;
+             if value > 3 do self.n = 1; fi
+           }
          end
          pure fnc f(int x): int { val P p = new P(x); return p.value; }
          pub fnc main(): int { return f(42); }",
@@ -292,6 +297,11 @@ fn refuse(tools: &Tools, name: &str, source: &str, wanted: &str) {
     assert!(!out.status.success(), "{name}: accepted");
     assert!(out.stdout.is_empty(), "{name}: refused but emitted IR");
     assert!(error.contains(wanted), "{name}: wanted {wanted:?}, got {error}");
+    if wanted.starts_with("E_PURE") {
+        let out = tools.compile(name, &source.replace("pure fnc", "fnc"));
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{name}: refused even without `pure`: {error}");
+    }
 }
 
 fn main() {
