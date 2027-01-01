@@ -206,7 +206,19 @@ LoadedGuest load_guest_library_checked(const std::string& path, const std::strin
         out.error = "guest library was built for another ABI version";
         return out;
     }
+    const auto* contract = static_cast<const AttoVmGuestContract*>(dlsym(handle, ATTO_VM_GUEST_CONTRACT_SYMBOL));
+    if (contract) {
+        if (dladdr(contract, &where) == 0 || !where.dli_fname || name != where.dli_fname) {
+            out.error = "guest library resolved to something other than the verified bytes";
+            return out;
+        }
+        if (contract->version != ATTO_VM_CONTRACT_VERSION || contract->kind_count != module->kind_count || !contract->kinds) {
+            out.error = "guest library has a contract that does not fit its module";
+            return out;
+        }
+    }
     out.module = module;
+    out.contract = contract;
     out.owner = owner;
     return out;
 }

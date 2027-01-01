@@ -82,6 +82,9 @@ const char* to_string(Status s) noexcept {
         case Status::ActorRestarted: return "ActorRestarted";
         case Status::ActorTerminated: return "ActorTerminated";
         case Status::ConfidentialComputeUnavailable: return "ConfidentialComputeUnavailable";
+        case Status::NoContract: return "NoContract";
+        case Status::InterfaceChanged: return "InterfaceChanged";
+        case Status::StateChanged: return "StateChanged";
     }
     return "Unknown";
 }
@@ -201,6 +204,12 @@ struct Held {
 
 struct Actor {
     const OresVmGuestKind* kind = nullptr;
+    std::uint32_t kind_index = 0; // the same in every version of the module
+    bool left_behind = false;     // it still runs the code of a version before the VM's. Under Vm::mutex.
+    // The code was switched, so the region and the instance are still as the old code left them. Clearing them is left to
+    // the next turn: a VM can have many actors with much memory, and most of them are idle. Written under Vm::mutex while no
+    // turn runs, and by the only turn that runs.
+    bool stale = false;
     std::uint32_t generation = 0; // bumped at every release, so stale refs never match
     std::uint64_t fs_incarnation = 1; // restart changes this even when actor ref remains
     HostFsLifecycleBinding fs_lifecycle{}; // trusted borrowed service, never guest-visible
@@ -255,6 +264,11 @@ struct Vm {
     std::uint64_t actors_terminated = 0;
     std::uint64_t mail_abandoned = 0;
     std::uint32_t running = 0;
+    bool held = false;            // for an upgrade: no turn starts
+    std::condition_variable idle; // while held, when the last turn has ended or the VM has
+    std::uint64_t code_generation = 1;
+    // Versions that still have actors. They stay for as long as the VM, so that no carrier ever unmaps code.
+    std::vector<std::shared_ptr<const void>> old_code;
     bool enqueued = false;
     bool retired = false;
     std::uint64_t turns = 0;
@@ -609,7 +623,7 @@ struct TenantVmHost::Core {
     // CPU used. That is the fairness rule: a tenant with 5000 busy actors, or with turns 200
     // times longer, gets the same share of a contended carrier as one with a single quick actor.
     void schedule_locked(const std::shared_ptr<Vm>& vm) {
-        if (vm->enqueued || vm->ready.empty() || vm->running >= vm->spec.limits.max_parallel_turns) return;
+        if (vm->held || vm->enqueued || vm->ready.empty() || vm->running >= vm->spec.limits.max_parallel_turns) return;
         const Phase phase = vm->current_phase();
         if (phase != Phase::Running && phase != Phase::Quiescing) return;
         vm->enqueued = true;
@@ -682,7 +696,7 @@ struct TenantVmHost::Core {
             std::lock_guard<std::mutex> lock(vm->mutex);
             vm->enqueued = false;
             const Phase phase = vm->current_phase();
-            if ((phase != Phase::Running && phase != Phase::Quiescing) || vm->ready.empty() ||
+            if ((phase != Phase::Running && phase != Phase::Quiescing) || vm->held || vm->ready.empty() ||
                 vm->running >= vm->spec.limits.max_parallel_turns)
                 return;
             slot = vm->ready.front();
@@ -800,7 +814,7 @@ struct TenantVmHost::Core {
                             bool& over_budget, Settled& settled) {
         actor.lanes_busy &= ~(std::uint64_t{1} << lane);
         --actor.running;
-        --vm->running;
+        if (--vm->running == 0 && vm->held) vm->idle.notify_all();
         const std::uint64_t budget = vm->spec.limits.cpu_budget_ms;
         over_budget = internal::cpu_budget_exceeded(vm->cpu_ns.load(std::memory_order_relaxed), budget);
         const Phase phase = vm->current_phase();
@@ -903,9 +917,19 @@ struct TenantVmHost::Core {
         revoke_actor_fs_locked(actor);
         // Restart preserves actor_ref: deny old tickets on the new incarnation.
         actor.fs_incarnation = internal::next_fs_incarnation(actor.fs_incarnation);
+        clear_memory(vm, actor);
+    }
+    static void clear_memory(Vm& vm, Actor& actor) {
         std::memset(vm.cage + actor.region, 0, actor.region_bytes);
         if (actor.kind->instance_bytes) std::memset(actor.instance.get(), 0, actor.kind->instance_bytes);
         if (actor.heap_allocator) actor.heap_allocator->reset();
+        actor.stale = false;
+    }
+    // The first thing that happens to an actor's memory after a switch.
+    static void take_over(Vm& vm, Actor& actor) {
+        clear_memory(vm, actor);
+        const std::uint32_t one = 1;
+        std::memcpy(actor.instance.get() + vm.spec.contract->kinds[actor.kind_index].taken_over_at, &one, sizeof one);
     }
 
     FailReason classify(const Vm& vm, Carrier* c, std::uint64_t& fault_offset) const {
@@ -967,6 +991,7 @@ struct TenantVmHost::Core {
                        std::uint32_t lane, const Mail& mail) {
         Vm& vm = *shared;
         TurnResult result;
+        if (actor.stale) take_over(vm, actor); // never set for a concurrent actor, so nobody else is in it
         const OresVmGuestKind* kind = actor.kind;
         const auto scratch = static_cast<std::uint32_t>(scratch_offset(actor, lane));
         const auto input_length = static_cast<std::uint32_t>(mail.bytes.size());
@@ -1092,6 +1117,14 @@ struct TenantVmHost::Core {
         return true;
     }
 
+    std::uint32_t lanes_of(const Vm& vm, const OresVmGuestKind& kind) const {
+        return kind.flags & ORES_VM_KIND_CONCURRENT
+            ? std::min({vm.spec.limits.max_parallel_turns, limits.carriers, kMaxLanes}) : 1;
+    }
+    static std::uint64_t region_bytes_of(const OresVmGuestKind& kind, std::uint32_t lanes) {
+        return align_up(std::uint64_t{kind.state_bytes} + kind.heap_bytes + std::uint64_t{lanes} * lane_bytes(kind, lanes), kAlignment);
+    }
+
     Status spawn_locked(const std::shared_ptr<Vm>& vm, std::uint32_t kind_index, std::uint64_t& out_ref,
                         const std::shared_ptr<Service>& service = nullptr) {
         Vm& v = *vm;
@@ -1102,10 +1135,8 @@ struct TenantVmHost::Core {
             kind = &service->kind;
         }
         if (v.live_actors >= v.spec.limits.max_actors) return Status::ActorQuota;
-        const std::uint32_t lanes = kind->flags & ORES_VM_KIND_CONCURRENT
-            ? std::min({v.spec.limits.max_parallel_turns, limits.carriers, kMaxLanes}) : 1;
-        const std::uint64_t wanted = service ? 0 : align_up(std::uint64_t{kind->state_bytes} + kind->heap_bytes +
-                                                            std::uint64_t{lanes} * lane_bytes(*kind, lanes), kAlignment);
+        const std::uint32_t lanes = lanes_of(v, *kind);
+        const std::uint64_t wanted = service ? 0 : region_bytes_of(*kind, lanes);
         if (wanted > kMaxActorBytes) return Status::HeapBudget;
         const auto bytes = static_cast<std::uint32_t>(wanted);
         if (std::uint64_t{kind->instance_bytes} + kind->stored_bytes > v.spec.limits.heap_bytes - std::min(v.spec.limits.heap_bytes, v.instance_bytes))
@@ -1130,6 +1161,9 @@ struct TenantVmHost::Core {
         }
         Actor& actor = *v.actors[slot];
         actor.kind = kind;
+        actor.kind_index = kind_index;
+        actor.left_behind = false;
+        actor.stale = false;
         actor.fs_lifecycle = {};
         actor.fs_bound_owner = {};
         actor.fs_incarnation = 1; // a reused slot has a new actor ref generation
@@ -1187,6 +1221,144 @@ struct TenantVmHost::Core {
         actor.stopping = true;
         revoke_actor_fs_locked(actor);
         release_if_done_locked(vm, actor, slot);
+    }
+
+    // ---------------------------------------------------------------- upgrade
+
+    static bool keeps_state(const AttoVmKindContract& contract) {
+        return std::any_of(std::begin(contract.state_digest), std::end(contract.state_digest), [](std::uint8_t byte) { return byte != 0; });
+    }
+    static bool valid_contract(const AttoVmGuestContract* contract, const OresVmGuestModule& module) {
+        if (!contract || contract->version != ATTO_VM_CONTRACT_VERSION || contract->kind_count != module.kind_count || !contract->kinds)
+            return false;
+        for (std::uint32_t i = 0; i < module.kind_count; ++i) {
+            const std::uint32_t at = contract->kinds[i].taken_over_at, size = module.kinds[i].instance_bytes;
+            if (keeps_state(contract->kinds[i]) &&
+                (!module.kinds[i].stored_bytes || at % sizeof at || size < sizeof at || at > size - sizeof at)) return false;
+        }
+        return true;
+    }
+
+    // What one actor gets with its new code. All of it is there before anything changes.
+    struct Move {
+        std::uint32_t slot = 0;
+        std::uint32_t lanes = 1;
+        std::uint32_t region = 0;
+        std::uint32_t region_bytes = 0;
+        bool new_region = false;
+        std::unique_ptr<std::uint8_t[]> instance; // null: the old one has the right size
+        std::unique_ptr<ActorSlabHeap32> heap_allocator;
+    };
+    // Room in the list, so that giving a region back cannot fail.
+    static void reserve_free_region(Vm& vm, std::uint32_t bytes) {
+        auto& regions = vm.free_regions[bytes];
+        if (regions.size() + vm.actors.size() > regions.capacity()) regions.reserve(regions.size() + 2 * vm.actors.size());
+    }
+
+    // No turn of this VM runs. Either all of its actors move, or nothing has changed.
+    void switch_code_locked(Vm& vm, GuestVersion& next, VmUpgradeResult& out) {
+        const auto refuse = [&](Status status, std::uint32_t kind) { out.status = status; out.kind = kind; };
+        const AttoVmGuestContract& had = *vm.spec.contract;
+        const AttoVmGuestContract& has = *next.contract;
+        // The kind numbers are in the actors' references and in the host's services.
+        for (std::uint32_t i = 0; i < had.kind_count; ++i)
+            if (i >= has.kind_count || std::memcmp(had.kinds[i].interface_digest, has.kinds[i].interface_digest, sizeof has.kinds[i].interface_digest) != 0 ||
+                next.module->kinds[i].scratch_bytes < vm.spec.module->kinds[i].scratch_bytes) // mail that is waiting fits into the old size
+                return refuse(Status::InterfaceChanged, i);
+
+        std::vector<Move> moves;
+        moves.reserve(vm.live_actors);
+        std::uint64_t instance_bytes = vm.instance_bytes;
+        std::size_t left = 0;
+        bool newly_left = false;
+        struct Undo { // gives back the regions of an upgrade that did not happen. Nobody has written to them.
+            Vm& vm;
+            std::vector<Move>& moves;
+            bool done = false;
+            ~Undo() {
+                if (done) return;
+                for (const Move& move : moves) {
+                    if (!move.new_region) continue;
+                    vm.free_regions.find(move.region_bytes)->second.push_back(move.region);
+                    vm.used -= move.region_bytes;
+                }
+            }
+        } undo{vm, moves};
+        for (std::uint32_t slot = 0; slot < vm.actors.size(); ++slot) {
+            const Actor& actor = *vm.actors[slot];
+            if (!actor.live || actor.service) continue;
+            const std::uint32_t index = actor.kind_index;
+            if (actor.left_behind || !keeps_state(had.kinds[index])) {
+                ++left;
+                newly_left = newly_left || !actor.left_behind;
+                continue;
+            }
+            const OresVmGuestKind& to = next.module->kinds[index];
+            if (std::memcmp(had.kinds[index].state_digest, has.kinds[index].state_digest, sizeof has.kinds[index].state_digest) != 0 ||
+                to.stored_bytes != actor.kind->stored_bytes)
+                return refuse(Status::StateChanged, index);
+            moves.emplace_back();
+            Move& move = moves.back();
+            move.slot = slot;
+            move.lanes = lanes_of(vm, to);
+            const std::uint64_t wanted = region_bytes_of(to, move.lanes);
+            instance_bytes = instance_bytes - actor.kind->instance_bytes + to.instance_bytes;
+            if (wanted > kMaxActorBytes || instance_bytes > vm.spec.limits.heap_bytes) return refuse(Status::HeapBudget, index);
+            move.region = actor.region;
+            move.region_bytes = static_cast<std::uint32_t>(wanted);
+            if (to.instance_bytes != actor.kind->instance_bytes)
+                move.instance.reset(new std::uint8_t[std::size_t{to.instance_bytes} + to.stored_bytes]());
+            if (to.heap_bytes) move.heap_allocator = std::make_unique<ActorSlabHeap32>(to.heap_bytes);
+            if (move.region_bytes != actor.region_bytes) {
+                reserve_free_region(vm, actor.region_bytes);
+                reserve_free_region(vm, move.region_bytes);
+                if (!allocate_region_locked(vm, move.region_bytes, move.region)) return refuse(Status::HeapBudget, index);
+                move.new_region = true;
+            }
+        }
+        if (newly_left) vm.old_code.reserve(vm.old_code.size() + 1);
+
+        // Nothing from here on can fail.
+        undo.done = true;
+        for (Move& move : moves) {
+            Actor& actor = *vm.actors[move.slot];
+            const OresVmGuestKind& to = next.module->kinds[actor.kind_index];
+            revoke_actor_fs_locked(actor);
+            actor.fs_incarnation = internal::next_fs_incarnation(actor.fs_incarnation);
+            if (move.instance) {
+                std::memcpy(move.instance.get() + to.instance_bytes, actor.instance.get() + actor.kind->instance_bytes, to.stored_bytes);
+                actor.instance = std::move(move.instance);
+            }
+            if (move.new_region) {
+                std::memset(vm.cage + actor.region, 0, actor.region_bytes);
+                vm.free_regions.find(actor.region_bytes)->second.push_back(actor.region);
+                vm.used -= actor.region_bytes;
+                actor.region = move.region;
+                actor.region_bytes = move.region_bytes;
+            }
+            actor.heap_allocator = std::move(move.heap_allocator);
+            if (actor.heap_allocator) actor.heap_allocator->bind(vm.cage, actor.region + to.state_bytes);
+            actor.kind = &to;
+            actor.lanes = move.lanes;
+            actor.recent_failures_ns.clear(); // those were failures of the old code
+            actor.stale = true;
+        }
+        for (auto& actor : vm.actors) {
+            if (!actor->live) continue;
+            if (actor->service) actor->service->kind.scratch_bytes = next.module->kinds[actor->kind_index].scratch_bytes;
+            else if (!keeps_state(had.kinds[actor->kind_index])) actor->left_behind = true;
+        }
+        vm.instance_bytes = instance_bytes;
+        if (newly_left) vm.old_code.push_back(vm.spec.module_owner);
+        vm.spec.module = next.module;
+        vm.spec.contract = next.contract;
+        vm.spec.module_owner.swap(next.module_owner); // the old code goes with `next`, once the lock is released
+        for (const Move& move : moves)
+            if (move.lanes > 1) take_over(vm, *vm.actors[move.slot]); // its next turns can start side by side
+        out.status = Status::Ok;
+        out.switched = moves.size();
+        out.left = left;
+        out.code_generation = ++vm.code_generation;
     }
 
     // ------------------------------------------------------ what a turn holds until it commits
@@ -1394,7 +1566,7 @@ struct TenantVmHost::Core {
         mail.front().bytes.assign(vm.cage + offset, vm.cage + offset + length);
         mail.front().target = target;
         mail.front().sender = (std::uint64_t{c.actor->generation} << 32) | c.actor_slot;
-        mail.front().sender_kind = static_cast<std::uint32_t>(c.actor->kind - vm.spec.module->kinds);
+        mail.front().sender_kind = c.actor->kind_index;
         if (!charge_mail_locked(vm, length)) return 0;
         ++vm.inflight;
         if (commits(c)) {
@@ -1537,6 +1709,7 @@ struct TenantVmHost::Core {
             }
             vm->ready.clear();
             vm->inflight = 0;
+            vm->idle.notify_all();
         }
         for (auto& mail : doomed) {
             if (!mail.listener) continue;
@@ -2030,6 +2203,51 @@ Status TenantVmHost::stop_actor(const VmActor& ref) {
     return Status::Ok;
 }
 
+VmUpgradeResult TenantVmHost::upgrade(const VmHandle& handle, GuestVersion next, std::chrono::milliseconds patience) {
+    VmUpgradeResult out;
+    if (t_carrier || !valid_module(next.module)) { // a carrier would wait for its own turn
+        out.status = Status::InvalidArgument;
+        return out;
+    }
+    auto vm = core_->resolve(handle.root_, handle.vm_, handle.generation_, out.status);
+    if (!vm) return out;
+    std::unique_lock<std::mutex> lock(vm->mutex);
+    if (vm->current_phase() != Phase::Running) { out.status = Status::NotRunning; return out; }
+    if (vm->held) { out.status = Status::Busy; return out; } // by another upgrade
+    if (!Core::valid_contract(vm->spec.contract, *vm->spec.module) || !Core::valid_contract(next.contract, *next.module)) {
+        out.status = Status::NoContract;
+        return out;
+    }
+    struct Hold { // declared after the lock, so this runs with it
+        Core& core;
+        const std::shared_ptr<Vm>& vm;
+        ~Hold() {
+            vm->held = false;
+            try {
+                core.schedule_locked(vm);
+            } catch (...) { // out of memory. Its next message wakes it.
+            }
+        }
+    };
+    vm->held = true;
+    const Hold hold{*core_, vm};
+    const bool settled = vm->idle.wait_for(lock, std::clamp<std::chrono::milliseconds>(patience, std::chrono::milliseconds(0), std::chrono::hours(1)),
+                                           [&] { return vm->running == 0 || vm->current_phase() != Phase::Running; });
+    if (vm->current_phase() != Phase::Running) {
+        out.status = Status::NotRunning;
+    } else if (!settled) {
+        out.status = Status::Busy;
+    } else {
+        try {
+            core_->switch_code_locked(*vm, next, out);
+        } catch (const std::bad_alloc&) {
+            out = {};
+            out.status = Status::HeapBudget;
+        }
+    }
+    return out;
+}
+
 Status TenantVmHost::begin_shutdown(const VmHandle& handle) {
     Status status = Status::Ok;
     auto vm = core_->resolve(handle.root_, handle.vm_, handle.generation_, status);
@@ -2038,6 +2256,7 @@ Status TenantVmHost::begin_shutdown(const VmHandle& handle) {
         std::lock_guard<std::mutex> lock(vm->mutex);
         if (vm->current_phase() != Phase::Running) return Status::NotRunning;
         vm->phase.store(static_cast<int>(Phase::Quiescing), std::memory_order_seq_cst);
+        vm->idle.notify_all();
         for (auto& actor : vm->actors) Core::revoke_actor_fs_locked(*actor);
     }
     core_->maybe_retire(vm);
@@ -2081,6 +2300,8 @@ VmSnapshot TenantVmHost::snapshot(const VmHandle& handle) const {
     out.mail_lost = vm->mail_lost;
     out.actors_terminated = vm->actors_terminated;
     out.mail_abandoned = vm->mail_abandoned;
+    out.code_generation = vm->code_generation;
+    out.upgrading = vm->held;
     return out;
 }
 

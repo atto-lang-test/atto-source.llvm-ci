@@ -20,6 +20,7 @@
 // from a bug in this runtime. Both share one address space with every tenant, by design.
 #include "oreslang/runtime/TenantVmGuestAbi.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <future>
@@ -54,7 +55,11 @@ enum class Status {
     SignalHandlerLost, // another component replaced our fault handler, so a guest fault would be fatal
     ActorRestarted,    // this turn, or one running beside it, failed. The actor restarted from its stored state and goes on
     ActorTerminated,   // the actor spent its restart budget and has ended; the rest of the VM goes on
-    ConfidentialComputeUnavailable // no verified hardware-TEE attestation provider; never downgrade
+    ConfidentialComputeUnavailable, // no verified hardware-TEE attestation provider; never downgrade
+    // Reasons to refuse an upgrade. Nothing has changed then.
+    NoContract,       // one of the two versions does not say what its actors take and keep
+    InterfaceChanged, // a kind takes or answers something else, is gone, or has another number
+    StateChanged      // a live actor keeps its state in another form than the new version reads
 };
 const char* to_string(Status status) noexcept;
 
@@ -94,7 +99,8 @@ struct VmLimits {
 struct VmSpec {
     std::string tenant_id; // [A-Za-z0-9_.-]{1,128}, not "." or ".."
     const OresVmGuestModule* module = nullptr; // must outlive the VM; no writable globals
-    std::shared_ptr<const void> module_owner;  // released after the VM retires
+    std::shared_ptr<const void> module_owner;  // released after the VM retires, or after an upgrade
+    const AttoVmGuestContract* contract = nullptr; // from the same library. Without it the VM cannot be upgraded.
     VmLimits limits;
     // Host-requested confidentiality, not a guest capability or TEE claim.
     // Until a verified TEE/attestation/key-release provider is integrated,
@@ -144,6 +150,22 @@ struct VmSnapshot {
     std::uint64_t mail_lost = 0;
     std::uint64_t actors_terminated = 0;
     std::uint64_t mail_abandoned = 0;
+    std::uint64_t code_generation = 0; // 1 at first, and one more with each upgrade, also one back to older code
+    bool upgrading = false;            // no turn starts at the moment
+};
+
+// Another version of a tenant's code, as load_guest_library returns it.
+struct GuestVersion {
+    const OresVmGuestModule* module = nullptr;
+    std::shared_ptr<const void> module_owner;
+    const AttoVmGuestContract* contract = nullptr;
+};
+struct VmUpgradeResult {
+    Status status = Status::HostClosed;
+    std::uint32_t kind = 0;            // the first one in the way, if status is InterfaceChanged or StateChanged
+    std::size_t switched = 0;          // actors that now run the new code
+    std::size_t left = 0;              // actors without state to take over. They run the old code until they end.
+    std::uint64_t code_generation = 0; // if status is Ok
 };
 
 struct TurnResult {
@@ -304,6 +326,16 @@ public:
     // No FS callbacks are made available to ABI-v4 or ABI-v5 guest code.
     Status bind_actor_fs_lifecycle(const VmActor& actor,
                                    const HostFsLifecycleBinding& binding);
+
+    // Hot upgrade: the actors of a running VM go on with another version of their code. They keep their references, their
+    // queued mail and the state of their last turn, and no actor runs old code once another runs new code. Starting hooks do
+    // not run again. It works on any actor whose kind has the same interface and the same form of state in both versions.
+    // Going back to an earlier version is another upgrade.
+    //
+    // No new turn starts from here on, and the caller waits for those in progress, up to `patience`. Then the status is Busy.
+    // Other tenants do not wait. Whenever the status is not Ok, the VM goes on as before, and `next` is let go.
+    // Not for a TurnListener, which runs on a carrier: that is refused. A caller admits `next` as it did the first version.
+    VmUpgradeResult upgrade(const VmHandle& vm, GuestVersion next, std::chrono::milliseconds patience);
 
     Status begin_shutdown(const VmHandle& vm);
     Status kill(const VmHandle& vm);
