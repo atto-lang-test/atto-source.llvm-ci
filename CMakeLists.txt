@@ -3325,6 +3325,11 @@ if(BUILD_TESTING)
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_trap_drains_output.sh"
             "$<TARGET_FILE:oreslang-llvmc>" "${ORE_SOURCE_I64_CLANG}")
     set_tests_properties(native_trap_drains_output PROPERTIES TIMEOUT 180)
+    # Console output must work redirected to a file and /dev/null, not only a pipe.
+    add_test(NAME native_stdout_destinations
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_stdout_destinations.sh"
+            "$<TARGET_FILE:oreslang-llvmc>" "${ORE_SOURCE_I64_CLANG}")
+    set_tests_properties(native_stdout_destinations PROPERTIES TIMEOUT 120)
     # Explicit v1/v2 Atto callable-body grammar through the production native
     # source parser, LLVM IR generator, Clang guest and negative no-IR checks.
     add_test(NAME native_atto_callable_language_versions
@@ -12948,6 +12953,16 @@ if(BUILD_TESTING)
   target_compile_options(atto-actor-memory-v1-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME atto_actor_memory_v1 COMMAND atto-actor-memory-v1-test)
   set_tests_properties(atto_actor_memory_v1 PROPERTIES TIMEOUT 120)
+  add_executable(atto-region-memory-v1-test tests/atto_region_memory_v1_test.cpp
+    src/main/cpp/oreslang/runtime/NativeRecordRegion.c
+    src/main/cpp/oreslang/runtime/NativeStringRegion.c
+    src/main/cpp/oreslang/runtime/NativeIntArrayRegion.c)
+  target_include_directories(atto-region-memory-v1-test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+  target_compile_options(atto-region-memory-v1-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  target_link_libraries(atto-region-memory-v1-test PRIVATE Threads::Threads)
+  add_test(NAME atto_region_memory_v1 COMMAND atto-region-memory-v1-test)
+  set_tests_properties(atto_region_memory_v1 PROPERTIES TIMEOUT 120)
   add_executable(oreslang-actor-slab-heap-bench tests/actor_slab_heap_bench.cpp)
   target_include_directories(oreslang-actor-slab-heap-bench PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")

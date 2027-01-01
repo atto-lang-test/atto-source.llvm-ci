@@ -19,6 +19,8 @@ void wipe(ores::source_transfer::FrozenValue &value) {
 }
 // Arrays of one incarnation. `live` is what the source reads and writes.
 // `saved` holds the committed elements of the arrays that this turn changed.
+// Both are in the actor's own heap, like the arrays of its turns, so elements
+// can change hands. They have to be gone before that heap is.
 class MailArrays {
     class Copy {
         OresNativeIntArrayRegion *region_ = nullptr;
@@ -34,8 +36,8 @@ class MailArrays {
             if (region_)
                 oreslang_int_array_region_close(region_);
         }
-        bool open(size_t count) {
-            if (oreslang_int_array_try_region_open_cli(&region_) != ORES_NATIVE_ARRAY_OK)
+        bool open(size_t count, const AttoRegionMemoryV1 *memory) {
+            if (oreslang_int_array_try_region_open_cli_in(&region_, memory) != ORES_NATIVE_ARRAY_OK)
                 return false;
             tokens_.reserve(count);
             for (size_t i = 0; i < count; ++i)
@@ -85,10 +87,10 @@ class MailArrays {
     }
 
   public:
-    static std::unique_ptr<MailArrays> open(size_t count) {
+    static std::unique_ptr<MailArrays> open(size_t count, const AttoRegionMemoryV1 *memory) {
         auto arrays = std::make_unique<MailArrays>();
         arrays->changed_.assign(count, false);
-        return arrays->live_.open(count) && arrays->saved_.open(count) ? std::move(arrays) : nullptr;
+        return arrays->live_.open(count, memory) && arrays->saved_.open(count, memory) ? std::move(arrays) : nullptr;
     }
     size_t size() const { return changed_.size(); }
     void attach(int64_t *region, int64_t *tokens) const {
@@ -112,17 +114,20 @@ class MailArrays {
                 require(live_.exchange(i, saved_.region(), saved_.tokens()[i]));
         commit();
     }
-    // Back to the committed elements, and a copy of them for the next
-    // incarnation. False when the process is out of memory.
-    bool restart() {
+    // The next incarnation's arrays, in its heap: the committed elements, both as
+    // the current and as the stored state. Null when there is no room.
+    std::unique_ptr<MailArrays> restart(const AttoRegionMemoryV1 *memory) {
         rollback();
-        stored_ = std::make_unique<Copy>();
-        bool kept = stored_->open(size());
-        for (size_t i = 0; i < size() && kept; ++i)
-            kept = stored_->copy(i, live_);
-        if (!kept)
-            stored_.reset();
-        return kept;
+        auto next = open(size(), memory);
+        if (!next)
+            return nullptr;
+        next->stored_ = std::make_unique<Copy>();
+        if (!next->stored_->open(size(), memory))
+            return nullptr;
+        for (size_t i = 0; i < size(); ++i)
+            if (!next->live_.copy(i, live_) || !next->stored_->copy(i, live_))
+                return nullptr;
+        return next;
     }
     void keep_writes() { stored_.reset(); }
     void restore() {
@@ -293,6 +298,9 @@ void mail_notify_locked(OresSourceRootContextV1 &context, MailActor &mail) {
 void *mail_storage(LocalActor &actor, size_t bytes, size_t alignment, uint32_t &block) {
     return actor.mail->memory->allocate_frame(bytes, alignment, block);
 }
+const AttoRegionMemoryV1 *task_memory(const OresSourceTaskContextV1 &task) {
+    return task.home ? task.home->mail->memory->regions() : nullptr;
+}
 // Which cells of the actor's current heap are text.
 auto mail_is_text(const MailActor &mail) {
     return [kinds = (mail.move ? mail.move->to : mail.code).descriptor->state_kinds](size_t field) { return kinds[field] == ORES_SOURCE_MAIL_STATE_TEXT; };
@@ -414,6 +422,7 @@ void mail_drop_frame(OresSourceRootContextV1 &context, OresSourceTaskContextV1 &
     require(ores_record_region_root_drop(task.records));
     task.records = nullptr;
     (void)ores_string_region_end();
+    atto_int_array_region_memory(nullptr);
     task.bytes.clear();
     if (task.storage)
         task.home->mail->memory->release_frame(task.storage_block);
@@ -458,8 +467,8 @@ void mail_end(OresSourceRootContextV1 &context, LocalActor &actor, bool failed) 
     auto &mail = *actor.mail;
     (void)mail_abandon_all(context, mail);
     mail_discard(context, actor);
-    mail.memory.reset();
     mail.arrays.reset();
+    mail.memory.reset();
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
     mail.ended = mail.stopping = true;
     mail.route = mail.code = {};
@@ -509,7 +518,8 @@ void mail_failed(OresSourceRootContextV1 &context, LocalActor &actor) {
     mail.failures.push_back(now);
     // Without memory for another incarnation the actor ends as well.
     auto memory = mail.failures.size() > mail_restarts ? nullptr : mail.memory->restart(mail_is_text(mail));
-    if (memory && mail.arrays && !mail.arrays->restart())
+    std::unique_ptr<MailArrays> arrays;
+    if (memory && mail.arrays && !(arrays = mail.arrays->restart(memory->regions())))
         memory.reset();
     if (!memory) {
         mail_report(context, actor, "ended after a failure");
@@ -518,6 +528,7 @@ void mail_failed(OresSourceRootContextV1 &context, LocalActor &actor) {
     }
     mail_report(context, actor, "restarted after a failure");
     const auto abandoned = 1 + mail_abandon_all(context, mail);
+    mail.arrays = std::move(arrays); // the old ones are in the old heap
     mail.memory = std::move(memory);
     mail.started = false;
     mail.restarted = true;
@@ -565,7 +576,8 @@ void mail_run(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, b
         } catch (const std::exception &) {
             status = ORES_SOURCE_ROOT_FAILED;
         }
-        parked = status == ORES_SOURCE_ROOT_SUSPENDED && task.pending.kind != PendingKind::none && !task.pending.completed;
+        parked = status == ORES_SOURCE_ROOT_SUSPENDED && task.pending.kind != PendingKind::none && !task.pending.completed &&
+            ores_string_region_own_spans(); // no room left in the actor heap: the turn fails
         if (parked)
             task_detach(task);
         else {

@@ -348,6 +348,8 @@ static void exchange_and_copy(void) {
     oreslang_int_array_drop(d, b); oreslang_int_array_drop(d, c); oreslang_int_array_drop(s, a);
     oreslang_int_array_region_close(s); oreslang_int_array_region_close(d);
 }
+static void *take_block(void *context, size_t bytes) { (void)context; return calloc(1, bytes); }
+static void give_block(void *context, void *data) { (void)context; free(data); }
 static void invalid_exchange(int mode) {
     signal(SIGABRT, SIG_DFL);
     OresNativeIntArrayRegion *s = oreslang_int_array_region_open(), *d = oreslang_int_array_region_open();
@@ -356,12 +358,18 @@ static void invalid_exchange(int mode) {
     if (mode == 1) (void)oreslang_int_array_try_exchange(s, x, d, a);
     if (mode == 2) (void)oreslang_int_array_try_copy_from(s, a, s, b);
     if (mode == 3) { oreslang_int_array_drop(s, a); (void)oreslang_int_array_try_copy_from(s, a, d, x); }
+    if (mode == 4) {
+        const AttoRegionMemoryV1 memory = {NULL, take_block, give_block};
+        OresNativeIntArrayRegion *own = NULL;
+        CHECK(oreslang_int_array_try_region_open_cli_in(&own, &memory) == ORES_NATIVE_ARRAY_OK);
+        (void)oreslang_int_array_try_exchange(s, a, own, oreslang_int_array_new(own));
+    }
     _exit(0);
 }
 
 int main(void) {
     exchange_and_copy();
-    for (int i = 0; i != 4; ++i) {
+    for (int i = 0; i != 5; ++i) {
         pid_t child = fork(); CHECK(child >= 0);
         if (!child) invalid_exchange(i);
         int status = 0; CHECK(waitpid(child, &status, 0) == child);

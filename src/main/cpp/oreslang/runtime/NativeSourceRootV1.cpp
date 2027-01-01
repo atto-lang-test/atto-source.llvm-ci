@@ -24,6 +24,7 @@
 #include "NativeSourceTransferV2.hpp"
 #include "NativeStringRegion.h"
 #include "NativeStringRegionInternal.h"
+#include "NativeIntArrayRegion.h"
 #include "SourceActorStringIngress.h"
 #include <algorithm>
 #include <array>
@@ -2379,15 +2380,20 @@ OresSourceRootContextV1 *request_caller(int64_t &task_id, Pending *&pending, boo
     }
     return nullptr;
 }
+// What a general actor's frame creates goes in the actor's own heap.
+const AttoRegionMemoryV1 *task_memory(const OresSourceTaskContextV1 &task);
 void task_attach(OresSourceTaskContextV1 &task, bool first) {
+    const auto *memory = task_memory(task);
+    atto_int_array_region_memory(memory);
     if (first) {
-        require(ores_string_region_begin(0) == 0);
-        require(ores_record_region_root_create(&task.records));
+        require(ores_string_region_begin_in(memory) == 0);
+        require(ores_record_region_root_create_in(&task.records, memory));
     } else
         require(ores_string_region_attach(&task.strings));
     require(ores_record_region_root_attach(task.records));
 }
 void task_detach(OresSourceTaskContextV1 &task) {
+    atto_int_array_region_memory(nullptr);
     require(ores_record_region_root_detach(task.records));
     task.strings = ores_string_region_detach(string_bytes, string_handles);
     require(task.strings != nullptr);
@@ -5196,8 +5202,9 @@ static int32_t mail_reserve(OresSourceRootContextV1 &context, int64_t caller, ui
     const auto &state = *entry.mail->code.descriptor;
     const auto arrays = std::count(state.state_kinds, state.state_kinds + state.state_count, uint64_t{ORES_SOURCE_MAIL_STATE_ARRAY});
     entry.mail->memory = atto::runtime::ActorMemory::create(state.state_count);
-    if (arrays)
-        entry.mail->arrays = MailArrays::open(static_cast<size_t>(arrays));
+    // Not in the heap of the actor whose turn this is.
+    if (arrays && entry.mail->memory)
+        entry.mail->arrays = MailArrays::open(static_cast<size_t>(arrays), entry.mail->memory->regions());
     if (!entry.mail->memory || (arrays && !entry.mail->arrays)) {
         (caller ? active_task->operation_failure : context.terminal_failure) =
             io_failure(ENOMEM, "E_SPAWN_QUOTA: no memory for another actor heap");
