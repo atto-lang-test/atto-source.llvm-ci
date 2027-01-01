@@ -5929,7 +5929,7 @@ if(BUILD_TESTING)
     oreslang_contract_test(reject_local_moved_before_read owned-local-use-after-take.ores --diagnostic "use of explicitly moved int")
     oreslang_contract_test(native_owned_local_shared_borrow owned-local-shared-borrow.ores --ir "llvm.lifetime.end")
     oreslang_contract_test(native_owned_local_mutable_borrow owned-local-mutable-borrow.ores --ir "llvm.lifetime.end")
-    oreslang_contract_test(reject_actor unsupported-actor.ores --diagnostic "actor requires at least one scalar field")
+    oreslang_contract_test(reject_actor unsupported-actor.ores --diagnostic "native actor requires pub on_message(int)")
     # New unary/stream/network actor declarations may not be silently lowered
     # to the old fixed-int on_message native actor subset.
     oreslang_contract_test(native_actor_middleware_next_val_fails_closed source-actor-middleware-next-val-unsupported.ores

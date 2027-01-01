@@ -5755,7 +5755,6 @@ private:
             if (unary_http) fail("native unary HTTP actor requires typed inline receive");
             if (declared_payload == ScalarType::String)
                 fail("NATIVE_ACTOR_RECEIVES_TYPE_MISMATCH: String ingress requires inline receive(ActorMail<String>)");
-            if (actor.fields.empty()) fail("actor requires at least one scalar field");
             method.exported = accept("pub");
             suspends_actor = parse_legacy_actor_handler_header(method, hosted_socket);
         }

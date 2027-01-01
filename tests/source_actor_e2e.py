@@ -274,6 +274,8 @@ def main():
         ("source-actor-bare-method.ores", 1, 2, 3),
         ("source-actor-inline-self.ores", 1, 0, None),
         ("source-actor-send.ores", 1, 2, 3),
+        # An actor with no fields still gets one physical heap slot.
+        ("source-actor-checked-id-v1/stateless.atto", 1, 2, 3),
         ("source-actor-grouped-empty.ores", 1, 2, 3),
         ("source-actor-typed-ref.ores", 1, 2, 3),
         ("source-actor-await-ready.ores", 1, 2, 3),
@@ -421,7 +423,7 @@ def main():
         "source-sealed-actor-receive-unsupported.ores":
             "native actor receive/private abstract slots unsupported",
         "source-actor-on-start-unsupported.ores":
-            "actor requires at least one scalar field",
+            "native actor requires pub on_message(int)",
     }
     for name, expected_diagnostic in unsupported_capture_and_hooks.items():
         result = run([args.compiler, str(fixtures / name)])
