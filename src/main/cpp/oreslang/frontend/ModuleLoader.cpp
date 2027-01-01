@@ -4,6 +4,7 @@
 #include "oreslang/frontend/ImportPathVariables.hpp"
 #include "oreslang/frontend/ProjectRootImport.hpp"
 #include "oreslang/frontend/PathPackageGraph.hpp"
+#include "oreslang/frontend/ScalarExtensionMethods.hpp"
 #include "ImportCycleWarnings.hpp"
 #include <iostream>
 #include <cstdlib>
@@ -37,6 +38,9 @@ struct Unit {
     std::unordered_map<std::string, std::pair<std::size_t, std::string>> class_imports;
     // local name -> (unit index, pub function name) from `import fnc`.
     std::unordered_map<std::string, std::pair<std::size_t, std::string>> function_imports;
+    // `import extension`, active in this file only.
+    struct ExtensionImport { std::string local_name; std::size_t unit; std::string method; };
+    std::vector<ExtensionImport> extension_imports;
     // Declaration identities stay immutable while ASTs are moved/qualified.
     std::unordered_map<std::string, std::unordered_map<std::size_t, bool>> functions;
     std::unordered_map<std::string, const HttpResponseForwarder*> http_response_forwarders;
@@ -113,7 +117,7 @@ public:
                 if (!index) {
                     if (fn.name!="main") fail(unit, "stable local scalar consumer requires main");
                     for (const auto& imp:p.imports)
-                        if (imp.selected_class || imp.selected_function)
+                        if (imp.selected_class || imp.selected_function || imp.selected_extension)
                             fail(unit, "stable local scalar profile requires direct module imports");
                     continue;
                 }
@@ -123,6 +127,7 @@ public:
                 unit.prefix=p.module+".";
             }
         }
+        for (std::size_t index = 0; index < units.size(); ++index) lower_extension_calls(index);
         if (units.size() == 1) {
             auto root = std::move(units.front()->program);
             root.foreign_i64_granted = foreign_i64_granted;
@@ -261,6 +266,74 @@ private:
     [[noreturn]] static void fail(const Unit& unit, const std::string& reason) {
         throw std::runtime_error(unit.path.string() + ": " + reason);
     }
+    // Every file is loaded, so imported declarations can type a receiver.
+    void lower_extension_calls(std::size_t index) {
+        auto& unit = *units[index];
+        if (!unit.program.scalar_extensions.deferred) return;
+        scalar_extensions::Imports visible;
+        const auto see_class = [&](const Unit& target, const std::string& local, const std::string& name) {
+            for (const auto& cls : target.program.classes)
+                if (cls.name == name) visible.classes.emplace(local, &cls);
+            for (const auto& fn : target.program.functions)
+                if (fn.method_owner == name && fn.name.rfind(name + ".", 0) == 0)
+                    visible.functions[local + fn.name.substr(name.size())].push_back(&fn);
+        };
+        const auto see_function = [&](const Unit& target, const std::string& local, const std::string& name) {
+            for (const auto& fn : target.program.functions)
+                if (fn.name == name && fn.method_owner.empty()) visible.functions[local].push_back(&fn);
+            for (const auto& sum : target.program.sum_types)
+                if (sum.value_class.empty()) visible.sums.push_back(sum);
+        };
+        for (const auto& [local, source] : unit.function_imports)
+            see_function(*units[source.first], local, source.second);
+        for (const auto& [local, source] : unit.class_imports)
+            see_class(*units[source.first], local, source.second);
+        for (const auto& [local, dependency] : unit.dependencies) {
+            const auto& target = *units[dependency];
+            for (const auto& [name, arities] : target.functions) see_function(target, local + "." + name, name);
+            for (const auto& [name, extension] : target.program.scalar_extensions.declared)
+                see_function(target, local + "." + name, scalar_extensions::function_name(name));
+            for (const auto& name : target.classes) see_class(target, local + "." + name, name);
+        }
+        for (const auto& imported : unit.extension_imports) {
+            const auto method = scalar_extensions::function_name(imported.method);
+            // Source cannot spell this name, so it only links the lowered call.
+            const auto call_name = "$import" + std::to_string(imported.unit) + method;
+            visible.extensions[imported.local_name].push_back(
+                {call_name, scalar_extensions::declaration(units[imported.unit]->program, imported.method)});
+            unit.function_imports.emplace(call_name, std::make_pair(imported.unit, method));
+        }
+        try {
+            scalar_extensions::CallLowering(unit.program, unit.program.sum_types, std::move(visible)).run();
+        } catch (const std::exception& error) {
+            if (index == 0) throw;
+            fail(unit, error.what());
+        }
+        unit.program.scalar_extensions.deferred = false;
+    }
+    void import_extension(Unit& current, const ModuleImport& imported, std::size_t selected) {
+        const auto& target = *units[selected];
+        const auto& name = imported.selected_module;
+        const auto reject = [&](const std::string& reason) {
+            fail(current, reason + " at byte " + std::to_string(imported.offset));
+        };
+        const auto found = target.program.scalar_extensions.declared.find(name);
+        if (found == target.program.scalar_extensions.declared.end()) {
+            if (target.functions.count(name) || target.classes.count(name))
+                reject("E_IMPORT_KIND: '" + name + "' is not an extension method");
+            reject("E_UNBOUND: imported file declares no extension method '" + name + "'");
+        }
+        if (!found->second.exported) reject("E_PRIVATE: extension method '" + name + "' is not pub");
+        const auto receiver = [&](std::size_t unit, const std::string& method) {
+            return scalar_extensions::declaration(units[unit]->program, method)->parameters.front().scalar_type;
+        };
+        for (const auto& other : current.extension_imports)
+            if (other.local_name == imported.local_name &&
+                    receiver(other.unit, other.method) == receiver(selected, name))
+                reject("E_DUPLICATE: extension method '" + imported.local_name + "' on " +
+                       scalar_extensions::type_name(receiver(selected, name)) + " is imported twice");
+        current.extension_imports.push_back({imported.local_name, selected, name});
+    }
     static bool same_file(SourceIdentity left, SourceIdentity right) {
         return left.valid && right.valid && left.device == right.device && left.inode == right.inode;
     }
@@ -342,6 +415,9 @@ private:
             auto& arities = unit->functions[fn.name];
             arities.emplace(fn.parameters.size(), fn.exported);
         }
+        for (const auto& [name, extension] : unit->program.scalar_extensions.declared)
+            for (auto& arity : unit->functions.at(scalar_extensions::function_name(name)))
+                arity.second = extension.exported;
         for (const auto& forwarder : unit->program.http_response_forwarders) {
             if (unit->functions.count(forwarder.name) ||
                     !unit->http_response_forwarders.emplace(forwarder.name, &forwarder).second)
@@ -611,12 +687,21 @@ private:
             if (imported.package_selector &&
                     (!selected_namespace || target.program.namespace_name != *selected_namespace || !target.program.module_exported))
                 fail(current, "E_PACKAGE_NAMESPACE: selected module's physical source does not own the exported namespace");
-            if (target.program.module_exported && (imported.selected_function || imported.selected_class))
+            if (target.program.module_exported &&
+                    (imported.selected_function || imported.selected_class || imported.selected_extension))
                 fail(current, "public module members require a qualified module import");
             if (!current.compiler_owned_library && !target.compiler_owned_library)
                 import_edges[current.path.generic_string()].insert(target.path.generic_string());
+            if (imported.selected_extension) {
+                import_extension(current, imported, selected);
+                continue;
+            }
             if (imported.selected_function) {
                 const auto found = target.functions.find(imported.selected_module);
+                const auto extension = target.program.scalar_extensions.declared.find(imported.selected_module);
+                if (extension != target.program.scalar_extensions.declared.end() && extension->second.exported)
+                    fail(current, "E_IMPORT_KIND: '" + imported.selected_module +
+                        "' is an extension method; use 'import extension " + imported.selected_module + "'");
                 bool exported = false;
                 if (found != target.functions.end())
                     for (const auto& arity : found->second) exported = exported || arity.second;
@@ -720,7 +805,12 @@ private:
                 target = units[imported->second.first].get(); member = imported->second.second; external = true;
             }
         }
-        const auto function = target->functions.find(member);
+        auto function = target->functions.find(member);
+        // `Module.name(receiver, args)` also calls an extension.
+        if (dot != std::string::npos && function == target->functions.end()) {
+            const auto extension = target->functions.find(scalar_extensions::function_name(member));
+            if (extension != target->functions.end()) { function = extension; member = extension->first; }
+        }
         if (!external && member == "to_string" && expr->arguments.size() == 1 &&
                 (function == target->functions.end() || !function->second.count(1))) {
             if (std::any_of(expr->argument_names.begin(), expr->argument_names.end(),
