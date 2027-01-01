@@ -1090,7 +1090,7 @@ void mail_resume(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id
     if (outcome != ORES_NATIVE_WAKE_READY &&
         (outcome == ORES_NATIVE_WAKE_CANCELLED || !mark_readiness_failure(context, task.pending))) {
         const auto role = found->second.role;
-        const bool ending = task.unwinding.active;
+        const bool ending = task.unwinding.active || task.cancelled;
         if (!ending)
             mail_failure_event(context, actor, *found->second.image.get(), task.fault);
         if (ending) {
@@ -1134,11 +1134,10 @@ void mail_cut(MailActor &mail) {
         return; // tear_down goes on to its end
     for (auto &[id, frame] : mail.frames) {
         (void)id;
-        if (frame.role != MailRole::task)
-            frame.task->cancelled = true;
-        if (!frame.closing && frame.task->unwinding.active && frame.task->unwinding.scope)
+        const bool cleans = frame.task->unwinding.cleans();
+        if (frame.role != MailRole::task || (cleans && !frame.closing))
             frame.task->cancelled = true; // taken up when that cleanup is over
-        if (frame.closing || frame.task->unwinding.active)
+        if (frame.closing || cleans)
             continue; // it waits for its tasks, or cleans up already
         frame.cut = frame.task->cancelled = true;
         frame.waits = false;
