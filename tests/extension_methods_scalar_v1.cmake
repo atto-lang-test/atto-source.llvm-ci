@@ -138,8 +138,95 @@ rejects(string_extension "E_UNSUPPORTED" "extension mtd (string self) bad(): int
 rejects(generic_extension "E_UNSUPPORTED" "extension mtd (int self) bad<T>(): int { return 1; }" "return 0;")
 rejects(generated_name "unsupported" "" "return $extension$inc(1);")
 
-set(prelude "import extension inc from \"./x.atto\";\n")
-rejects(import_extension "E_UNSUPPORTED: 'import extension'" "" "return 0;")
+# Imports. Every program below can use these files.
+file(WRITE "${WORK}/ints.atto" [=[
+use namespace ints;
+import extension twice from "./middle.atto";
+pub extension mtd (int self) inc(): int { return self.one() + self; }
+pub extension mtd (int self) plus(int a, int b): int { return self.twice() + a * 10 + b; }
+extension mtd (int self) one(): int { return 1; }
+pub fnc double(int n): int { return n * 2; }
+fnc hidden(int n): int { return n; }
+]=])
+# An import cycle, and a private one() that differs from the one in ints.atto.
+file(WRITE "${WORK}/middle.atto" [=[
+import extension inc from "./ints.atto";
+pub extension mtd (int self) twice(): int { return self.inc() * 2 - self.one(); }
+extension mtd (int self) one(): int { return 2; }
+]=])
+file(WRITE "${WORK}/bools.atto" [=[
+pub extension mtd (bool self) inc(): int { if self { return 1; } return 0; }
+pub extension mtd (bool self) flip(): bool { return !self; }
+pub fnc yes(): bool { return true; }
+pub fnc some(int n): Option<int> { return Some(n); }
+]=])
+file(WRITE "${WORK}/shapes.atto" [=[
+define module Shapes as
+pub define class Cell as pub let int value=42; pub next(): int { return self.value + 1; } end
+pub extension mtd (int self) area(): int { return self * self; }
+extension mtd (int self) secret(): int { return self; }
+end
+]=])
+file(WRITE "${WORK}/bad.atto" [=[
+import extension inc from "./ints.atto";
+pub extension mtd (int self) worse(): int { return true.inc(); }
+]=])
+file(WRITE "${WORK}/ns_class.atto" [=[
+use namespace shapes;
+pub define class Cell as pub let int value=42; end
+]=])
+
+set(prelude [=[
+import fnc double as inc, extension inc from "./ints.atto";
+import extension [plus, inc as up] from "./ints.atto";
+import extension (inc, flip), fnc some from "./bools.atto";
+import fnc yes from "./bools.atto";
+import module Shapes from "./shapes.atto";
+extension mtd (int self) one(): int { return 9; }
+fnc check(int id, bool ok): int { if ok { return 0; } else { stdio.println(id); return 1; } }
+]=])
+runs(imported 0 "" [=[
+val n = 4;
+let Shapes.Cell c = new Shapes.Cell();
+return check(1, n.inc() == 5)
+    + check(2, inc(4) == 8)
+    + check(3, inc(4).up().inc() == 10)
+    + check(4, yes().flip().inc() == 0)
+    + check(5, 3.plus(b: 1, a: 2) == 27)
+    + check(6, some(5).unwrap().inc() == 6)
+    + check(7, n.one() == 9)
+    + check(8, c.value.inc() + c.next().inc() == 87)
+    + check(9, Shapes.area(7).inc() == 50);]=])
+
+# Rejections: file "imports", then the body of main.
+function(rejects_import name diagnostic imports body)
+    set(prelude "${imports}\n")
+    rejects("${name}" "${diagnostic}" "" "${body}")
+endfunction()
+set(inc "import extension inc from \"./ints.atto\";")
+rejects_import(not_activated_by_fnc "E_TYPE: unknown member 'inc'" "import fnc double from \"./ints.atto\";" "return 4.inc();")
+rejects_import(not_activated_by_module "E_TYPE: unknown member 'area'" "import module Shapes from \"./shapes.atto\";" "return 4.area();")
+rejects_import(private_through_module "private" "import module Shapes from \"./shapes.atto\";" "return Shapes.secret(4);")
+rejects_import(imported_twice "E_DUPLICATE" "${inc}\n${inc}" "return 0;")
+rejects_import(alias_conflict "E_DUPLICATE" "import extension inc, plus as inc from \"./ints.atto\";" "return 0;")
+rejects_import(conflicts_with_local "E_DUPLICATE" "${inc}\nextension mtd (int self) inc(): int { return 1; }" "return 0;")
+rejects_import(conflicts_with_alias_method "E_DUPLICATE" "${inc}\ndeclare type Code = int;\ndefine mtd inc on Code(): int { return self; }" "return 0;")
+rejects_import(reserved_alias "E_EXTENSION_SHADOWS_MEMBER" "import extension inc as apply from \"./ints.atto\";" "return 0;")
+rejects_import(function_as_extension "E_IMPORT_KIND" "import extension double from \"./ints.atto\";" "return 0;")
+rejects_import(extension_as_function "E_IMPORT_KIND" "import fnc inc from \"./ints.atto\";" "return 0;")
+rejects_import(private_extension "E_PRIVATE" "import extension one from \"./ints.atto\";" "return 0;")
+rejects_import(unknown_extension "E_UNBOUND" "import extension nope from \"./ints.atto\";" "return 0;")
+rejects_import(no_re_export "E_UNBOUND" "import extension twice from \"./ints.atto\";" "return 0;")
+rejects_import(called_as_function "E_UNBOUND" "${inc}" "return inc(1);")
+rejects_import(no_common_receiver "declared for int and bool, not string" "${inc}\nimport extension inc from \"./bools.atto\";" "val s = \"a\"; return s.inc();")
+rejects_import(error_in_dependency "bad.atto: E_TYPE" "import extension worse from \"./bad.atto\";" "return 1.worse();")
+rejects_import(kind_not_repeated "E_SYNTAX: a mixed import list" "import fnc double, hidden, extension inc from \"./ints.atto\";" "return 0;")
+rejects_import(other_mixed_kind "E_UNSUPPORTED: 'import class'" "import extension inc, class Cell from \"./ints.atto\";" "return 0;")
+rejects_import(package_source "E_UNSUPPORTED" "import extension inc from pkg \"@a.b.c\";" "return 0;")
+rejects_import(namespaced_class "NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED" "import class Cell from \"./ns_class.atto\";" "return 0;")
+rejects_import(private_namespaced_function "private imported function 'hidden'" "import fnc hidden from \"./ints.atto\";" "return 0;")
+# `extension` stays an ordinary name here, not an import kind.
+rejects_import(extension_as_name "expected 'module'" "import extension from \"./ints.atto\";" "return 0;")
 
 get_property(programs GLOBAL PROPERTY programs)
 list(LENGTH programs count)

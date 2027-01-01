@@ -284,6 +284,17 @@ pub(super) fn walk_expr(expr: &mut Expr, visit: &mut Visit<'_>) -> Result<(), St
         | Expr::Cover(_, value)
         | Expr::SelectPlan(value)
         | Expr::Early(value) => walk_expr(value, visit),
+        Expr::Function(lambda) => {
+            for (ty, _) in &mut lambda.params {
+                if let Some(ty) = ty {
+                    visit(Node::Type(ty))?;
+                }
+            }
+            if let Some(ty) = &mut lambda.result {
+                visit(Node::Type(ty))?;
+            }
+            walk_body(&mut lambda.body, visit)
+        }
         Expr::Index(left, right)
         | Expr::Binary(_, left, right)
         | Expr::TryChannelWrite(left, right) => {
@@ -722,6 +733,7 @@ fn shown(ty: &TypeSyntax) -> String {
         [marker, unit, name] if marker == UNIT => format!("{name}@{unit}"),
         [name] if name == "$product" => format!("({})", args.join(", ")),
         [name] if name == "$union" => args.join(" | "),
+        [name] if name == "$fnc" => format!("fnc({}) => {}", args[1..].join(", "), args[0]),
         name if args.is_empty() => name.join("."),
         name => format!("{}<{}>", name.join("."), args.join(", ")),
     }
