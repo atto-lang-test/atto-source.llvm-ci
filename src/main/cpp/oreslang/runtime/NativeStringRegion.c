@@ -786,6 +786,54 @@ int ores_string_region_scratch_end(void) {
     return !atomic_load(&r->failed);
 }
 
+/* One round of a loop: what it publishes after the mark goes when it ends. */
+int64_t ores_string_region_mark(void) {
+    const Region* r = &region;
+    return r->active ? current_handle(r, r->count) : -1;
+}
+/* The caller proves that no string from after the mark is used again, except the
+ * `count` ones in `kept`. Those move down to the mark and get new handles there.
+ * A mark of another scratch turn, or text that a writer thread may still read,
+ * frees nothing. */
+int32_t ores_string_region_release(int64_t mark, int64_t *kept, int64_t count) {
+    Region* r = &region;
+    const size_t base = ores_region_handle_slot(mark);
+    if (mark < 0 || !r->active || r->mask || atomic_load(&r->failed) || base >= r->count ||
+            (r->scratch_active && base < r->scratch_start) || mark != current_handle(r, base)) return 0;
+    size_t top = base;
+    for (size_t from = base;;) {
+        /* The lowest kept string that is still to move. */
+        int64_t next = 0;
+        for (int64_t i = 0; i < count; ++i) {
+            const size_t slot = ores_region_handle_slot(kept[i]);
+            if (slot > from && kept[i] == current_handle(r, slot) && (!next || kept[i] < next)) next = kept[i];
+        }
+        if (!next) break;
+        from = ores_region_handle_slot(next);
+        String value = lookup(next);
+        if (atomic_load(&r->failed)) return 0;
+        if (!value.owned && value.size) {
+            /* It may be a span of a string that goes now. */
+            value.owned = atto_region_take(r->memory, value.size);
+            if (!value.owned) { atomic_store(&r->failed, 1); return 0; }
+            memcpy(value.owned, value.data, value.size);
+            value.data = value.owned;
+        }
+        r->strings[from - 1] = r->strings[top];
+        r->strings[top++] = value;
+        for (int64_t i = 0; i < count; ++i) if (kept[i] == next) kept[i] = -(int64_t)top;
+    }
+    for (int64_t i = 0; i < count; ++i) if (kept[i] < 0) kept[i] = current_handle(r, (size_t)-kept[i]);
+    while (r->count > top) {
+        String* value = &r->strings[--r->count];
+        r->bytes -= value->size;
+        atto_region_give(r->memory, value->owned);
+        *value = (String){0};
+    }
+    if (r->owned_count > base) r->owned_count = base;
+    return 1;
+}
+
 int64_t ores_string_region_end(void) {
     Region *r = &region;
     if (!r->active) return 1;
