@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 int main() {
     using namespace oreslang;
@@ -56,6 +57,23 @@ int main() {
     reject(pre+header+" begin return Integer.div_trunc(84, x); end "+main_source("f(2)"),"E_SYNTAX:");
     reject(pre+header+" { return x; end "+main_source("f(2)"),"E_SYNTAX:");
     reject(pre+header+" :: return x; } "+main_source("f(2)"),"E_SYNTAX:");
+    // Integer.div_trunc takes two values of one integer type (atto-spec #1289).
+    auto narrow = [](std::string_view body) {
+        return "type Narrow = i32 where self > 0; pub fnc main() -> int { " + std::string(body) + " }";
+    };
+    for (std::string_view body : {"val Narrow a = 85; val Narrow b = 2; return Integer.div_trunc(a, b);",
+            "val Narrow a = 85; return Integer.div_trunc(a, 2);", "val Narrow a = 85; return Integer.div_trunc(a, -2);",
+            "val Narrow b = 2; return Integer.div_trunc(85, b);", "val int a = 85; val int b = 2; return Integer.div_trunc(a, b);"})
+        (void)parse_program(narrow(body));
+    for (auto [body, code] : {std::pair<std::string_view, std::string_view>
+            {"val Narrow a = 85; val int b = 2; return Integer.div_trunc(a, b);", "one integer type"},
+            {"val int a = 85; val Narrow b = 2; return Integer.div_trunc(a, b);", "one integer type"},
+            {"val Narrow a = 85; return Integer.div_trunc(a, 4294967296);", "E_I32_RANGE:"}}) {
+        bool refused=false;
+        try { (void)parse_program(narrow(body)); }
+        catch (const std::exception& e) { refused=std::string_view(e.what()).find(code)!=std::string_view::npos; if(!refused) throw; }
+        if(!refused) throw std::runtime_error("mixed integer types unexpectedly admitted: "+std::string(body));
+    }
     reject(main_source("42"),"E_VERIFY_UNSUPPORTED:");
     reject(pre+"type Narrow = i32 where self > 0; "+main_source("42"),"E_VERIFY_UNSUPPORTED:");
     for(std::string_view source:{"fnc f(int x) -> int { if x != 0 { return Integer.div_trunc(42, x); } return 0; } pub fnc main() -> int { return f(1); }",
