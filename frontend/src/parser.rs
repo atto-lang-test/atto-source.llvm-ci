@@ -4668,7 +4668,16 @@ impl Parser {
                     return Err(unsupported(self.pos(), "spread arguments"));
                 }
                 let arg_pos = self.pos();
-                let exclusive = self.eat_word("mut");
+                if self.is_word("mut") {
+                    return Err(Diagnostic::new(arg_pos, "E_CALLSITE_MUT_REQUIRES_BORROW",
+                        "use borrow! at the call site and mut on the parameter"));
+                }
+                let exclusive = self.is_word("borrow") && *self.peek_at(1) == Tok::Bang;
+                if exclusive {
+                    self.advance();
+                    self.advance();
+                    self.eat_word("mut");
+                }
                 // Only a bare positional token can be a hole. Preserve its
                 // identifier until the caller's lexical scope is available.
                 let hole = self.struct_target && !exclusive
