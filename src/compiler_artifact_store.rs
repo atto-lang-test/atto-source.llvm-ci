@@ -22,6 +22,7 @@ const O_CLOEXEC: c_int = 0o2000000;
 const O_PATH: c_int = 0o10000000;
 const LOCK_EX: c_int = 2;
 const LOCK_NB: c_int = 4;
+const LOCK_UN: c_int = 8;
 const PENDING: &str = ".pending";
 extern "C" {
     fn openat(dirfd: c_int, pathname: *const c_char, flags: c_int, ...) -> c_int;
@@ -39,6 +40,21 @@ fn open_child(root:&File,name:&str,flags:c_int,mode:c_int)->io::Result<File>{
     let fd=unsafe{openat(root.as_raw_fd(),name.as_ptr(),flags,mode)};
     if fd<0 {return Err(io::Error::last_os_error());}
     Ok(unsafe{File::from_raw_fd(fd)})
+}
+/// A lock that ends with this value. Closing the descriptor would not be enough:
+/// a process that another thread starts has a copy of it until its exec, and the
+/// lock would last as long as that copy.
+struct Held(File);
+impl Held {
+    fn take(file:File,mode:c_int)->io::Result<Self>{
+        // SAFETY: a valid descriptor, which stays open.
+        if unsafe{flock(file.as_raw_fd(),mode|LOCK_NB)}!=0{return Err(io::Error::last_os_error());}
+        Ok(Self(file))
+    }
+}
+impl Drop for Held {
+    // SAFETY: the descriptor is still open, and it alone has this lock.
+    fn drop(&mut self){let _=unsafe{flock(self.0.as_raw_fd(),LOCK_UN)};}
 }
 fn remove_pending(root:&File)->io::Result<()> {
     let name=CString::new(PENDING).unwrap();
@@ -116,8 +132,7 @@ impl ArtifactStore {
         let root=self.root.directory();
         // Independent open-file description for each writer, even threads
         // sharing this store. Advisory lock serializes cooperating publishers.
-        let lock=open_child(root,".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC,0)?;
-        if unsafe{flock(lock.as_raw_fd(),LOCK_EX|LOCK_NB)}!=0{return Err(io::Error::last_os_error());}
+        let _lock=Held::take(open_child(root,".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC,0)?,LOCK_EX)?;
         // Under the lock, stale pending from an interrupted writer is removed.
         remove_pending(root)?;
         let mut file=open_child(root,PENDING,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0o600)?;
@@ -135,7 +150,6 @@ impl ArtifactStore {
         })();
         if result.is_err(){let _=remove_pending(root);}
         result
-        // Dropping lock closes the independent FD and releases flock.
     }
 }
 #[cfg(test)]
@@ -157,14 +171,14 @@ mod tests {
         let t=Temp::new();let store=ArtifactStore::open(&t.0).unwrap();
         let data=receipt::seal(&KEY,PAYLOAD,&SECRET).unwrap();
         assert!(store.load(&KEY,&SECRET).unwrap().is_none());
-        after_fork(||store.publish(&KEY,&data,&SECRET)).unwrap();
+        store.publish(&KEY,&data,&SECRET).unwrap();
         let status=Command::new(std::env::current_exe().unwrap()).args(["--exact","compiler_artifact_store::tests::child_read","--nocapture"])
             .env("ATTO_CACHE_TEST_CHILD_ROOT",&t.0).status().unwrap();
         assert!(status.success());
         let path=t.0.join(slot(&KEY));
         let mut forged=data.clone();forged[112]^=1;
         let hash=crate::sha256::sha256(&forged[112..]);forged[48..80].copy_from_slice(&hash);
-        assert!(after_fork(||store.publish(&KEY,&forged,&SECRET)).is_err());
+        assert!(store.publish(&KEY,&forged,&SECRET).is_err());
         assert_eq!(store.load(&KEY,&SECRET).unwrap().unwrap(),PAYLOAD);
         fs::write(&path,&forged).unwrap();assert!(store.load(&KEY,&SECRET).is_err());
         let mut altered_key=data.clone();altered_key[39]^=1;
@@ -172,11 +186,11 @@ mod tests {
         let mut wrong_slot=data.clone();wrong_slot[8]^=0x80;
         fs::write(&path,&wrong_slot).unwrap();assert!(store.load(&KEY,&SECRET).is_err());
         fs::write(t.0.join(PENDING),b"partial").unwrap();
-        after_fork(||store.publish(&KEY,&data,&SECRET)).unwrap();
+        store.publish(&KEY,&data,&SECRET).unwrap();
         assert!(!t.0.join(PENDING).exists());
         assert_eq!(store.load(&KEY,&SECRET).unwrap().unwrap(),PAYLOAD);
         let mut other=KEY;other[31]^=1;
-        after_fork(||store.publish(&other,&receipt::seal(&other,b"other",&SECRET).unwrap(),&SECRET)).unwrap();
+        store.publish(&other,&receipt::seal(&other,b"other",&SECRET).unwrap(),&SECRET).unwrap();
         assert!(store.load(&KEY,&SECRET).unwrap().is_none());
         assert_eq!(store.load(&other,&SECRET).unwrap().unwrap(),b"other");
         println!("CACHE_STORE_RUST|second-process|forgery|interrupted-writer|eviction");
@@ -208,7 +222,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let t=Temp::new();let store=ArtifactStore::open(&t.0).unwrap();
         let data=receipt::seal(&KEY,PAYLOAD,&SECRET).unwrap();
-        after_fork(||store.publish(&KEY,&data,&SECRET)).unwrap();
+        store.publish(&KEY,&data,&SECRET).unwrap();
         let path=t.0.join(slot(&KEY));
         for mode in [0o644,0o660,0o604] {
             fs::set_permissions(&path,fs::Permissions::from_mode(mode)).unwrap();
@@ -219,11 +233,23 @@ mod tests {
         println!("CACHE_STORE_RUST|authenticated-but-public-mode-rejected");
     }
     #[test]
+    fn a_copied_descriptor_does_not_keep_the_lock(){
+        let t=Temp::new();let store=ArtifactStore::open(&t.0).unwrap();
+        let data=receipt::seal(&KEY,PAYLOAD,&SECRET).unwrap();
+        let lock=Held::take(open_child(store.root.directory(),".",O_RDONLY|O_DIRECTORY|O_CLOEXEC,0).unwrap(),LOCK_EX).unwrap();
+        // What a process started at this moment has until its exec.
+        let copy=lock.0.try_clone().unwrap();
+        assert_eq!(store.publish(&KEY,&data,&SECRET).unwrap_err().kind(),io::ErrorKind::WouldBlock);
+        drop(lock);
+        store.publish(&KEY,&data,&SECRET).unwrap();
+        drop(copy);
+    }
+    #[test]
     fn root_swap_and_writer_lock(){
         let t=Temp::new();let real=t.0.join("real");
         fs::DirBuilder::new().mode(0o700).create(&real).unwrap();
         let store=ArtifactStore::open(&real).unwrap();let data=receipt::seal(&KEY,PAYLOAD,&SECRET).unwrap();
-        after_fork(||store.publish(&KEY,&data,&SECRET)).unwrap();
+        store.publish(&KEY,&data,&SECRET).unwrap();
         let retired=t.0.join("retired");fs::rename(&real,&retired).unwrap();
         symlink(&retired,&real).unwrap();assert!(ArtifactStore::open(&real).is_err());
         assert_eq!(store.load(&KEY,&SECRET).unwrap().unwrap(),PAYLOAD);
@@ -331,7 +357,7 @@ mod tests {
         let key=fixture_key(A);
         let cold=compile_fixture(A).unwrap();
         let lease=authority.lease("tenant/a",&old,SECRET).unwrap();
-        after_fork(||store.publish(&key,&receipt::seal(&key,&cold,&lease.secret()).unwrap(),&lease.secret())).unwrap();
+        store.publish(&key,&receipt::seal(&key,&cold,&lease.secret()).unwrap(),&lease.secret()).unwrap();
         assert_eq!(store.load(&key,&lease.secret()).unwrap().unwrap(),cold);
         execute_native(&t.0,&cold,42);
         let status=Command::new(std::env::current_exe().unwrap())
