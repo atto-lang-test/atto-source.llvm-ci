@@ -8042,7 +8042,7 @@ if(BUILD_TESTING)
     oreslang_contract_test(reject_reusable_case_write unsupported-select-case-write.ores --diagnostic "native SelectPlan/SelectCase ownership unsupported")
     oreslang_contract_test(reject_undefined undefined-name.ores --diagnostic "unknown parameter")
 
-    # Native i64 is a Copy value: rt copy/rt share are scalar value copies,
+    # Native i64 is a Copy value: rt copy/share! are scalar value copies,
     # while rt take invalidates named scalar binding until function exit.
     # Actual source-compiled, Clang-linked native .atto guest executions.
     # These are executable gates (not parser-only smoke tests) and reuse the
