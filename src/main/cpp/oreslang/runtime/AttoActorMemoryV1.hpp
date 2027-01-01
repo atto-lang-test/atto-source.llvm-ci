@@ -1,13 +1,15 @@
 #pragma once
 
-// The private memory of one general actor incarnation: its state, its text and
-// every saved frame, in one 32-bit actor heap (spec chapter 27, section 1).
+// The private memory of one general actor incarnation: its state, its text,
+// every saved frame, and the records, strings and arrays its turns create, in
+// one 32-bit actor heap (spec chapter 27, section 1).
 //
 // The heap's base address never moves while the actor lives, so compiled code
 // may keep pointers into a saved frame. Everything the runtime itself stores
 // about a block is a 32-bit offset. Only the actor's own turn may call this.
 
 #include "oreslang/runtime/ActorSlabHeap.hpp"
+#include "oreslang/runtime/AttoRegionMemoryV1.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -41,7 +43,18 @@ class ActorMemory {
         config.merge_free_runs_backwards = true;
         return config;
     }
-    ActorMemory() : heap_(config()) {}
+    AttoRegionMemoryV1 regions_;
+    ActorMemory() : heap_(config()) {
+        regions_.context = this;
+        regions_.allocate = [](void *self, size_t bytes) -> void * {
+            uint32_t block = 0;
+            return static_cast<ActorMemory *>(self)->allocate(bytes, block);
+        };
+        regions_.release = [](void *self, void *data) {
+            auto &memory = *static_cast<ActorMemory *>(self);
+            memory.release(memory.heap_.reference(data).storage());
+        };
+    }
 
     void *allocate(size_t bytes, uint32_t &block) {
         const auto ref = heap_.allocate(bytes, 16);
@@ -181,6 +194,10 @@ class ActorMemory {
         return reinterpret_cast<void *>((data + alignment - 1) & ~(uintptr_t{alignment} - 1));
     }
     void release_frame(uint32_t block) { release(block); }
+
+    // For the record, string and array regions of this actor's turns. Valid as
+    // long as this memory, so every frame has to be dropped first.
+    const AttoRegionMemoryV1 *regions() const { return &regions_; }
 
   private:
     template <class IsText> void settle(Cell *to, const Cell *from, IsText is_text) {

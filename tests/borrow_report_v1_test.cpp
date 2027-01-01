@@ -155,15 +155,21 @@ int main() {
                has(record(method, "main"), "{\"op\":\"Borrow\",\"owner\":1,\"loan\":1,\"kind\":\"Mutable\"}"),
            "a mut receiver is an exclusive loan on both sides", method);
 
-    // Outside the profile: a reason, never a partial MIR.
+    // A returned class moves out of the function, and the caller owns it.
     const std::string result = report(
         "define class R as\n  pub let int x = 1;\nend\n"
-        "fnc make(): R { return new R(); }\npub fnc main(): int { return 0; }\n",
+        "fnc fresh(): R { return new R(); }\n"
+        "fnc named(): R { let mut R r = new R(); return r; }\n"
+        "fnc twice(): R { let mut R r = new R(); let mut R s = take! r; return r; }\n"
+        "pub fnc main(): int { return 0; }\n",
         "result.atto", kSha);
-    const std::string unexported = record(result, "make");
-    expect(!has(result, "\"function\":\"make\"") ||
-               (has(unexported, "\"mirUnavailable\":") && !has(unexported, "\"mir\":{")),
-           "class results fail closed", result);
+    expect(has(result, "\"code\":\"E_MOVED\"") && has(result, "return of moved class 'r'"),
+           "returning a moved class is a move error", result);
+    const std::string twice = record(result, "twice");
+    expect(has(twice, "{\"op\":\"Move\",\"from\":1,\"into\":2}") &&
+               has(twice, "{\"op\":\"Move\",\"from\":1,\"into\":3}"),
+           "a returned owner is moved out", twice);
+    expect(has(record(result, "fresh"), "\"op\":\"Init\""), "a returned constructor is an owner", result);
 
     // Ownership corpus: ok-* must be accepted and reject-* rejected with an
     // ownership code, and every main must carry MIR for the master checker.
@@ -182,7 +188,23 @@ int main() {
                            : has(r, "\"verdict\":\"accept\"")),
                "ownership fixture " + name, r);
     }
-    expect(accepted >= 7 && refused >= 8, "ownership fixtures are present", "");
+    expect(accepted >= 10 && refused >= 10, "ownership fixtures are present", "");
+
+    // A class owner bound in a nested scope ends with it on every edge, and
+    // only if the scope still owns it: here it was moved on the way out.
+    const std::string scoped = record(report(
+        "define class C as\n  pub let int x = 1;\nend\n"
+        "pub fnc main(): int {\n  let int k = 0;\n"
+        "  while k < 3 { let mut C c = new C(); k = k + c.x; let mut C d = rt take c; k = k + d.x; }\n"
+        "  return k;\n}\n",
+        "scoped.atto", kSha), "main");
+    expect(has(scoped, "\"verdict\":\"accept\"") &&
+               count(scoped, "{\"op\":\"Init\",\"owner\":2,\"copy\":false,") == 1 &&
+               has(scoped, "{\"op\":\"Move\",\"from\":2,\"into\":3}") &&
+               count(scoped, "{\"op\":\"DropIfOwned\",\"owner\":2}") == 1 &&
+               count(scoped, "{\"op\":\"DropIfOwned\",\"owner\":3}") == 1 &&
+               !has(scoped, "{\"op\":\"Drop\",\"owner\":2}"),
+           "scoped class owners are released at the scope end if still owned", scoped);
 
     expect(code_of("E_IMMUTABLE_REBIND: cannot reassign") == "E_IMMUTABLE_REBIND", "explicit code prefix", "");
     expect(code_of("ownership violation: use-after-move class field") == "E_MOVED", "move family", "");
