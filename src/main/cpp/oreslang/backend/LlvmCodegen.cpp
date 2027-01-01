@@ -35,6 +35,7 @@
 #include "llvm/Config/llvm-config.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Function.h"
@@ -49,6 +50,7 @@
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
+#include "llvm/Transforms/Utils/ModuleUtils.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Type.h"
 #include "llvm/IR/Verifier.h"
@@ -2021,7 +2023,8 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                                   const std::unordered_set<std::string>& interface_declarations,
                                   const char* hosted_linux_triple = nullptr, std::string* cfg_functions = nullptr,
                                   bool atto_scalar_actor_abi = false, bool print_strict_i64 = false,
-                                  CoverageLowering* coverage = nullptr) {
+                                  CoverageLowering* coverage = nullptr,
+                                  std::string_view mcp_descriptor_payload = {}) {
     const bool bounded_scalar_recursion =
         source.bounded_guest_recursion &&
         require_native_guest_call_graph_bounded(source, true);
@@ -7258,6 +7261,31 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         for (auto& function : module.functions())
             function.addFnAttr(llvm::Attribute::NoUnwind);
     }
+    if (!mcp_descriptor_payload.empty()) {
+        // A bounded compiler-generated, public-only descriptor in a read-only
+        // native section. Neither parser nor guest methods run at inspection.
+        if (wasm32_target || cortex_m_target ||
+            mcp_descriptor_payload.size() > 8192 ||
+            mcp_descriptor_payload.find('\0') != std::string_view::npos ||
+            mcp_descriptor_payload.find("atto.mcp.aot-descriptors.m1.v1") ==
+                std::string_view::npos)
+            throw std::runtime_error("invalid native MCP descriptor embedding");
+        if (module.getNamedGlobal("__atto_mcp_descriptor_v1"))
+            throw std::runtime_error("reserved MCP descriptor symbol collision");
+        for (const auto& fn : source.functions)
+            if (fn.name == "__atto_mcp_descriptor_v1")
+                throw std::runtime_error("reserved MCP descriptor source name");
+        auto* bytes = llvm::ConstantDataArray::getString(
+            context, llvm::StringRef(mcp_descriptor_payload.data(),
+                                     mcp_descriptor_payload.size()), true);
+        auto* descriptor = new llvm::GlobalVariable(
+            module, bytes->getType(), true, llvm::GlobalValue::ExternalLinkage,
+            bytes, "__atto_mcp_descriptor_v1");
+        descriptor->setSection(".atto.mcp.v1");
+        descriptor->setAlignment(llvm::Align(1));
+        // llvm.used survives --gc-sections, unlike llvm.compiler.used.
+        llvm::appendToUsed(module, {descriptor});
+    }
     std::string diagnostics;
     llvm::raw_string_ostream errors(diagnostics);
     if (llvm::verifyModule(module, &errors)) {
@@ -7313,10 +7341,12 @@ std::string emit_verified_llvm_ir(const Program& source, bool wasm32_target,
                                   const std::vector<CheckedSourceRoutineV1>& checked_routines,
                                   const std::vector<CheckedLogSiteV1>& checked_sites,
                                   bool tenant_vm_guest, const char* hosted_linux_triple,
-                                  bool atto_scalar_actor_abi, bool print_strict_i64) {
+                                  bool atto_scalar_actor_abi, bool print_strict_i64,
+                                  std::string_view mcp_descriptor_payload) {
     return emit_verified_llvm_ir_impl(source, wasm32_target, cortex_m_target,
         bounded_allocator_provider, isolate_entry, actor_region_v1,
-        checked_routines, checked_sites, tenant_vm_guest, {}, hosted_linux_triple, nullptr, atto_scalar_actor_abi, print_strict_i64);
+        checked_routines, checked_sites, tenant_vm_guest, {}, hosted_linux_triple, nullptr, atto_scalar_actor_abi, print_strict_i64,
+        nullptr, mcp_descriptor_payload);
 }
 
 std::string emit_verified_scalar_cfg_v1(const Program& source, std::string_view text, std::string_view unit) {
