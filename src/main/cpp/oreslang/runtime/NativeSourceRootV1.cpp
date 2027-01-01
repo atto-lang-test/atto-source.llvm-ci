@@ -13,6 +13,7 @@
 #include "AttoActorMemoryV1.hpp"
 #include "AttoScheduleControlV1.h"
 #include "AttoSourceActorUpgradeV1.h"
+#include "AttoSourceThreadV1.h"
 #include "NativeOresVM.h"
 #include "NativeRecordRegion.h"
 #include "NativeSourceActorReplyV1.h"
@@ -51,6 +52,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -77,6 +79,10 @@ constexpr size_t max_actor_slots = max_local_actors;
 constexpr size_t max_channel_capacity = profile_task_limit > max_local_tasks ? 16384 : 256;
 constexpr size_t max_initial_bytes = 32 * 1024 * 1024;
 constexpr size_t max_handles = 256;
+constexpr size_t max_threads = 1024;
+constexpr size_t max_thread_name = 15; // what Linux keeps
+constexpr int64_t min_thread_stack = 256 * 1024, max_thread_stack = 1024 * 1024 * 1024;
+constexpr uint64_t default_thread_stack = 4 * 1024 * 1024;
 constexpr uint64_t tail_check_ns = 10000000;
 constexpr uint64_t output_deadline_ns = 10000000000ull;
 // How long cleanup may run once the process is ending.
@@ -380,7 +386,8 @@ enum class PendingKind {
     net_write,
     net_close,
     sleep,
-    mail_drain
+    mail_drain,
+    thread_join
 };
 struct Pending {
     PendingKind kind = PendingKind::none;
@@ -403,6 +410,7 @@ struct Pending {
 };
 struct ProcessOptions {
     size_t carriers = 4;
+    size_t threads = 0; // how many native threads may run at once
     size_t workers_max_children = max_local_actors;
     bool require_explicit_supervisor = false;
     std::optional<std::string> workers_receipt;
@@ -477,6 +485,11 @@ ProcessOptions options(int argc, char **argv) {
             if (end != raw.size() || !n || n > 64)
                 throw std::runtime_error("invalid carrier count");
             result.carriers = n;
+        } else if (arg == "--threads" && i + 1 < argc) {
+            const std::string_view raw(argv[++i]);
+            const auto [end, code] = std::from_chars(raw.data(), raw.data() + raw.size(), result.threads);
+            if (code != std::errc{} || end != raw.data() + raw.size() || result.threads > max_threads)
+                throw std::runtime_error("invalid thread limit");
 #if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
         } else if (arg == "--actor-events" && i + 1 < argc && result.actor_events < 0) {
             // Opened before the guest runs, so that a wrong path cannot fail a finished program.
@@ -511,7 +524,7 @@ ProcessOptions options(int argc, char **argv) {
 #endif
         } else
             throw std::runtime_error(
-                "source launcher expects --allow-read=PATH, --carriers N, then -- guest arguments");
+                "source launcher expects --allow-read=PATH, --carriers N, --threads N, then -- guest arguments");
     }
     for (; i < argc; ++i) {
         const auto text = std::string_view(argv[i]);
@@ -679,6 +692,22 @@ struct OresSourceTaskContextV1 {
     std::map<int64_t, std::unique_ptr<Statement>> statements;
     OresNativeWakeTicket ticket{}, waiter{}, children_waiter{};
 };
+enum class ThreadState { created, running, finished, ended };
+struct AttoSourceThreadV1 {
+    OresSourceRootContextV1 *owner = nullptr;
+    int64_t owner_task = 0;
+    AttoSourceThreadDescriptorV1 code{};
+    ores::source_transfer::FrozenValue argument;
+    bool argument_taken = false;
+    std::optional<ores::source_transfer::FrozenValue> result;
+    std::optional<Failure> error; // why it cannot start, or how it ended
+    std::string name;
+    uint64_t stack_bytes = default_thread_stack;
+    ThreadState state = ThreadState::created;
+    bool discarded = false;
+    pthread_t system{};
+    OresNativeWakeTicket waiter{};
+};
 struct OresSourceRootContextV1 {
     ores::source_bytes::Region bytes;
     ProcessOptions config;
@@ -732,6 +761,8 @@ struct OresSourceRootContextV1 {
     std::map<int64_t, std::unique_ptr<OresSourceTaskContextV1>> tasks;
     std::map<int64_t, LocalChannel> channels;
     std::map<int64_t, TaskScope> scopes;
+    std::map<int64_t, std::unique_ptr<AttoSourceThreadV1>> threads;
+    size_t running_threads = 0; // system threads that have not ended
     std::map<int64_t, PipeGraph> pipe_graphs;
     std::vector<int64_t> scope_stack;
     // Several lanes write. Taken after mailbox_mutex, never before it.
@@ -1253,6 +1284,7 @@ bool complete_mixed(OresSourceRootContextV1 &context, Pending &pending) {
     }
     return false;
 }
+#include "AttoSourceThreadsV1.inc"
 bool scope_finished(const OresSourceRootContextV1 &context, const TaskScope &scope) {
     for (const auto id : scope.children) {
         const auto found = context.tasks.find(id);
@@ -1297,6 +1329,7 @@ void cancel_task_locked(OresSourceRootContextV1 &context, OresSourceTaskContextV
         if (child != context.tasks.end())
             child->second->waiter = {};
     }
+    release_thread_waiter_locked(context, task.pending);
     if (task.ticket.slot_generation)
         (void)ores_native_actor_scheduler_publish_wake(context.scheduler, task.ticket, ORES_NATIVE_WAKE_CANCELLED);
 }
@@ -1328,6 +1361,7 @@ void abandon_task_pending_locked(OresSourceRootContextV1 &context, OresSourceTas
         if (owner != context.output_owners.end() && owner->second == task.id)
             context.output_owners.erase(owner);
     }
+    release_thread_waiter_locked(context, task.pending);
     task.pending = {};
 }
 // Nobody can await an abandoned request, so its receipt goes with its reply.
@@ -1630,6 +1664,9 @@ bool complete_local_pending_locked(OresSourceRootContextV1 &context, Pending &pe
     case PendingKind::task_join:
         pending.completed = context.tasks.at(pending.future)->completed;
         break;
+    case PendingKind::thread_join:
+        pending.completed = context.threads.at(pending.future)->state >= ThreadState::finished;
+        break;
     default:
         break;
     }
@@ -1644,7 +1681,7 @@ bool local_pending(PendingKind kind) {
            kind == PendingKind::task_join || kind == PendingKind::channel_read || kind == PendingKind::channel_write ||
            kind == PendingKind::mixed_select || kind == PendingKind::task_scope || kind == PendingKind::task_children ||
            kind == PendingKind::pipe_graph || kind == PendingKind::pipe_emit || kind == PendingKind::pipe_retire ||
-           kind == PendingKind::mail_drain;
+           kind == PendingKind::mail_drain || kind == PendingKind::thread_join;
 }
 void arm_local_pending_locked(OresSourceRootContextV1 &context, Pending &pending, OresNativeWakeTicket ticket) {
     if (complete_local_pending_locked(context, pending)) {
@@ -1723,6 +1760,11 @@ void arm_local_pending_locked(OresSourceRootContextV1 &context, Pending &pending
         auto &task = *context.tasks.at(pending.future);
         require(!task.waiter.slot_generation);
         task.waiter = ticket;
+        return;
+    } else if (pending.kind == PendingKind::thread_join) {
+        auto &thread = *context.threads.at(pending.future);
+        require(!thread.waiter.slot_generation);
+        thread.waiter = ticket;
         return;
     }
     // DONE has no external arrival callback; observe actual terminal accounting
@@ -2686,6 +2728,7 @@ void task_finish(OresSourceTaskContextV1 &task, bool success, int64_t result) {
     ATTO_SCHEDULE_RECORD("J %lld", (long long)task.id);
     task.completed = true;
     abandon_task_pending_locked(context, task);
+    discard_threads_locked(context, task.id);
     require(children_finished(context, task.id));
     retire_scope_channels_locked(context, task.id);
     for (auto child = context.tasks.begin(); child != context.tasks.end();) {
@@ -2967,6 +3010,8 @@ void retire(OresSourceRootContextV1 &context, bool success) {
             if (task != context.tasks.end())
                 task->second->waiter = {};
         }
+        release_thread_waiter_locked(context, context.pending);
+        discard_threads_locked(context, 0);
         if (!context.scope_stack.empty())
             success = false;
         for (auto &[id, task] : context.tasks) {
@@ -3251,7 +3296,8 @@ class Nonblocking {
             endpoints[fd] = fd;
         }
     }
-    ~Nonblocking() {
+    ~Nonblocking() { restore(); }
+    void restore() {
         for (int fd = 0; fd < 3; ++fd)
             if (saved_[fd] >= 0)
                 (void)fcntl(fd, F_SETFL, saved_[fd]);
@@ -3401,6 +3447,8 @@ int run(OresSourceRootContextV1 &context) {
         std::unique_lock<std::mutex> retirement_lock(context.finish_mutex);
         context.finished.wait_for(retirement_lock, host_poll);
     }
+    // No task is left that could start another thread.
+    const bool threads_ended = await_threads(context, signals);
     require(ores_native_actor_scheduler_drain(context.scheduler));
     if (context.workers.scheduler_domain) {
         require(ores_native_vm_stop_sealed(context.vm, ORES_NATIVE_VM_MAIN, context.workers));
@@ -3426,6 +3474,12 @@ int run(OresSourceRootContextV1 &context) {
     if (!context.exit_code && !context.cancellation.load(std::memory_order_acquire))
         deploy.started();
 #endif
+    if (!threads_ended) {
+        // The process was told to stop while threads still run. They use the
+        // context, so nothing may be destroyed: leave all of it to the system.
+        endpoints.restore();
+        _exit(context.exit_code);
+    }
     return context.exit_code;
 }
 } // namespace
@@ -4915,6 +4969,7 @@ extern "C" int32_t ores_source_cli_task_result_v2(const OresSourceValueAccessV2 
     *pending = {};
     return status;
 }
+#include "AttoSourceThreadOperationsV1.inc"
 extern "C" int32_t ores_source_cli_task_scratch_begin_v2(OresSourceTaskContextV1 *task) {
     if (!task || active_task != task || task->scratch || !ores_record_region_scratch_begin_exclusive())
         return ORES_SOURCE_OP_DENIED;

@@ -7073,6 +7073,21 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             throw std::runtime_error("invalid promoted closure scalar IR: "+post_errors.str());
     }
     if (cfg_functions) *cfg_functions = index_llvm_cfg_v1::functions(source, module);
+    // LLVM knows C library functions by name, private or not: at -O2 it turned a
+    // call of the program's own labs into the C one. A private function gets
+    // another name, a public one keeps its name and its calls are marked. Last,
+    // because earlier passes find functions by their symbol.
+    for (auto& fn : module) {
+        if (fn.isDeclaration() || !is_c_library_function(fn.getName().str())) continue;
+        if (fn.hasInternalLinkage()) {
+            fn.setName("atto." + fn.getName().str());
+            continue;
+        }
+        for (auto* user : fn.users())
+            if (auto* call = llvm::dyn_cast<llvm::CallBase>(user);
+                    call && call->getCalledOperand() == &fn)
+                call->addFnAttr(llvm::Attribute::NoBuiltin);
+    }
     std::string result;
     llvm::raw_string_ostream output(result);
     module.print(output, nullptr);

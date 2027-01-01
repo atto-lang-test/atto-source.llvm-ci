@@ -1,4 +1,4 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift 38c7e278fe7a.
+//! Nominal graph SSA planning pinned from atto-source.cranelift 69fbf37c365d.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
@@ -942,6 +942,11 @@ impl Lower<'_, '_> {
         let flags = self.apart(Apart::Views);
         self.builder.ins().load(I64, flags, view, VIEW_LENGTH)
     }
+    fn view_read(&mut self, view: usize, index: Value) -> Result<Value, String> {
+        let address = self.view_element(view, index)?;
+        let flags = self.apart(Apart::Elements);
+        Ok(self.builder.ins().load(I64, flags, address, 0))
+    }
     /// The address of one element of a viewed array; fails outside its length.
     /// The array may have grown since the view was taken, so both the length
     /// and the address of the elements are read here.
@@ -1467,9 +1472,19 @@ impl Lower<'_, '_> {
                 self.array_size(token)?
             }
             Guest::ArrayGetCopy(schema, array, index) => {
-                let array = self.expression(array)?;
+                let view = match **array {
+                    Guest::Viewed(view) => Some(view),
+                    _ => None,
+                };
+                let array = match view {
+                    Some(view) => self.load_local(view)?,
+                    None => self.expression(array)?,
+                };
                 let index = self.expression(index)?;
-                let count = self.array_size(array)?;
+                let count = match view {
+                    Some(_) => self.view_size(array),
+                    None => self.array_size(array)?,
+                };
                 let some = self.builder.create_block();
                 let none = self.builder.create_block();
                 let join = self.builder.create_block();
@@ -1481,7 +1496,10 @@ impl Lower<'_, '_> {
                 self.builder.ins().brif(valid, some, &[], none, &[]);
                 self.builder.switch_to_block(some);
                 self.builder.seal_block(some);
-                let value = self.array_read(array, index)?;
+                let value = match view {
+                    Some(view) => self.view_read(view, index)?,
+                    None => self.array_read(array, index)?,
+                };
                 let tag = constant(self.builder, 1);
                 let result = self.allocate_record(*schema, 0, &[tag, value])?;
                 self.builder.ins().jump(join, &[BlockArg::Value(result)]);
@@ -1497,9 +1515,7 @@ impl Lower<'_, '_> {
             Guest::ArrayGet(array, index) => {
                 if let Guest::Viewed(view) = **array {
                     let index = self.expression(index)?;
-                    let address = self.view_element(view, index)?;
-                    let flags = self.apart(Apart::Elements);
-                    return Ok(self.builder.ins().load(I64, flags, address, 0));
+                    return self.view_read(view, index);
                 }
                 let token = self.expression(array)?;
                 let index = self.expression(index)?;
