@@ -264,7 +264,8 @@ const scenarios = {
 if (!forImages.emit) scenarios['the types that a new source changes are found and deployed'] = async (app) => {
   const changed = async (from, to) => {
     const { stdout } = await run(client, ['changed', '--from', join(work, `${from}.atto`), '--source', join(work, `${to}.atto`)], { encoding: 'utf8' });
-    return Object.fromEntries(stdout.trim().split('\n').slice(1).map((line) => line.split('\t')).map(([state, name]) => [name, state]));
+    return Object.fromEntries(stdout.trim().split('\n').slice(1).map((line) => line.split('\t'))
+      .map(([state, name]) => (state === 'main' ? [state, name] : [name, state])));
   };
   assert.deepEqual(await changed('crew', 'crew'), { Worker: 'unchanged', Late: 'unchanged', main: 'unchanged' });
   assert.deepEqual(await changed('crew', 'v2'), { Worker: 'changed', Late: 'changed', main: 'unchanged' });
