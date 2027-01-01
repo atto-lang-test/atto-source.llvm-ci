@@ -44,6 +44,12 @@ nio_imports! {
     close_result: "ores_source_cli_net_close_result", 1;
     sleep: "ores_source_cli_sleep", 2;
     sleep_result: "ores_source_cli_sleep_result", 1;
+    thread_create: "atto_source_thread_create", 7;
+    thread_run: "atto_source_thread_run", 3;
+    thread_join: "atto_source_thread_join", 2;
+    thread_join_result: "atto_source_thread_join_result", 3;
+    thread_argument: "atto_source_thread_argument", 3;
+    thread_return: "atto_source_thread_return", 3;
     task_spawn: "ores_source_cli_task_spawn_v3", 14;
     task_discard: "ores_source_cli_task_discard_result", 1;
 }
@@ -192,7 +198,7 @@ impl Lower<'_, '_> {
         let writer = self.cli_stack(1);
         let error = self.cli_stack(2);
         let status = call(self.builder, function, &[*conn, reader, writer, error]);
-        self.http_status(status);
+        self.receipt_status(status, error)?;
         let reader = self.builder.ins().load(I64, MemFlagsData::new(), reader, 0);
         let writer = self.builder.ins().load(I64, MemFlagsData::new(), writer, 0);
         self.allocate_record(NIO_PAIR_SCHEMA, 0, &[reader, writer])

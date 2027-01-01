@@ -10,6 +10,7 @@
 #define _DARWIN_C_SOURCE   /* mkdtemp */
 #endif
 #include "oreslang/runtime/AttoActorDeployV1.h"
+#include "oreslang/runtime/AttoElfWholeV1.h"
 #include "oreslang/runtime/AttoImageFileV1.h"
 #include "oreslang/runtime/AttoImageIdentityV1.h"
 
@@ -128,6 +129,7 @@ static int write_all(int fd, const uint8_t* bytes, size_t size) {
  * directory only this user can enter, removed once mapped. The loader returns
  * an already loaded library when names match, so every name is unique. */
 static void* open_copy(const uint8_t* bytes, size_t size) {
+    if (atto_elf_is_cut_short_v1(bytes, size)) return NULL;
     static atomic_uint_fast64_t copies = 0;
     const char* tmp = getenv("TMPDIR");
     char directory[PATH_MAX], name[PATH_MAX];
@@ -417,6 +419,17 @@ AttoDeployStatusV1 atto_actor_image_retire_v1(AttoActorImageV1* image) {
 }
 
 /* ---- routing ------------------------------------------------------------ */
+
+uint64_t atto_deploy_text_key_v1(const char* text, size_t bytes) {
+    uint8_t digest[32];
+    uint64_t key = 0;
+    Sha256 s;
+    sha256_init(&s);
+    if (bytes) sha256_update(&s, (const uint8_t*)text, bytes);
+    sha256_final(&s, digest);
+    for (int i = 0; i < 8; ++i) key = key << 8 | digest[i];
+    return key;
+}
 
 uint32_t atto_deploy_bucket_v1(uint64_t salt, uint64_t key) {
     uint64_t z = (key ^ salt) + UINT64_C(0x9e3779b97f4a7c15);
@@ -1188,6 +1201,7 @@ static int canonical_request(const AttoDeployRequestV1* in, AttoDeployRequestV1*
         case ATTO_DEPLOY_OP_STAGE:
             out->candidate = in->candidate;
             out->candidate_id = in->candidate_id;
+            out->key_argument = in->key_argument;
             return 1;
         case ATTO_DEPLOY_OP_SET_TRAFFIC: out->candidate_bps = in->candidate_bps; return 1;
         case ATTO_DEPLOY_OP_PROMOTE:
@@ -1207,7 +1221,7 @@ static int canonical_request(const AttoDeployRequestV1* in, AttoDeployRequestV1*
 static int same_request(const AttoDeployRequestV1* a, const AttoDeployRequestV1* b) {
     const AttoCanaryPolicyV1 *p = &a->policy, *q = &b->policy;
     return a->kind == b->kind && a->expected_epoch == b->expected_epoch
-        && a->candidate == b->candidate && a->candidate_id == b->candidate_id
+        && a->candidate == b->candidate && a->candidate_id == b->candidate_id && a->key_argument == b->key_argument
         && a->candidate_bps == b->candidate_bps && a->now == b->now
         && memcmp(p->steps_bps, q->steps_bps, sizeof p->steps_bps) == 0
         && p->step_count == q->step_count && p->min_samples == q->min_samples
@@ -1295,7 +1309,7 @@ static AttoDeployStatusV1 run_locked(AttoActorCohortV1* c, const AttoDeployReque
     if (canary_owns_routing(c)) return ATTO_DEPLOY_BUSY;
     switch (q->kind) {
         case ATTO_DEPLOY_OP_STAGE:
-            if (!q->candidate || q->candidate->id != q->candidate_id) return ATTO_DEPLOY_INVALID_ARGUMENT;
+            if (!q->candidate || q->candidate->id != q->candidate_id || q->key_argument) return ATTO_DEPLOY_INVALID_ARGUMENT;
             return q->expected_epoch != c->epoch ? ATTO_DEPLOY_STALE_EPOCH : stage_locked(c, q->candidate);
         case ATTO_DEPLOY_OP_SET_TRAFFIC:
             return q->candidate_bps > ATTO_DEPLOY_BPS_TOTAL ? ATTO_DEPLOY_INVALID_ARGUMENT

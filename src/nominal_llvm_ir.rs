@@ -12,6 +12,7 @@ use cranelift_module::{
     DataDescription, DataId, FuncId, Init, Linkage, ModuleDeclarations, ModuleRelocTarget,
 };
 use std::{
+    collections::HashMap,
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
 };
@@ -268,6 +269,7 @@ impl IrModule {
             .unwrap();
         }
         let mut intrinsics = BTreeSet::new();
+        let mut regions = BTreeSet::new();
         for (id, decl) in self.declarations.get_functions() {
             if let Some(function) = self.functions.get(&id) {
                 let mut emitter = Emitter {
@@ -275,6 +277,7 @@ impl IrModule {
                     function,
                     out: &mut out,
                     intrinsics: &mut intrinsics,
+                    regions: &mut regions,
                     temp: 0,
                 };
                 emitter.emit(&self.function_name(id)?, decl.linkage, sanitize_address)?;
@@ -294,6 +297,14 @@ impl IrModule {
         }
         for declaration in intrinsics {
             writeln!(out, "{declaration}").unwrap();
+        }
+        if !regions.is_empty() {
+            writeln!(out, "!0 = !{{!\"atto memory\"}}").unwrap();
+        }
+        for id in regions {
+            let (ty, tag) = (2 * id + 1, 2 * id + 2);
+            writeln!(out, "!{ty} = !{{!\"region {id}\", !0, i64 0}}").unwrap();
+            writeln!(out, "!{tag} = !{{!{ty}, !{ty}, i64 0}}").unwrap();
         }
         Ok(out)
     }
@@ -346,14 +357,27 @@ fn param_types(sig: &Signature) -> Result<String, String> {
         .collect::<Result<Vec<_>, _>>()?
         .join(", "))
 }
+/// The label an edge arrives from and the arguments it passes.
+type IncomingEdge = (String, Vec<Value>);
+
 struct Emitter<'a> {
     module: &'a IrModule,
     function: &'a Function,
     out: &'a mut String,
     intrinsics: &'a mut BTreeSet<String>,
+    regions: &'a mut BTreeSet<u32>,
     temp: usize,
 }
 impl Emitter<'_> {
+    /// Keeps the alias region of a CLIF access. As in CLIF, accesses without
+    /// one form a region of their own: 0 here.
+    fn region(&mut self, inst: ir::Inst) -> String {
+        let dfg = &self.function.dfg;
+        let region = dfg.insts[inst].alias_region(dfg);
+        let id = region.map_or(0, |region| dfg.alias_regions[region].user_id);
+        self.regions.insert(id);
+        format!(", !tbaa !{}", 2 * id + 2)
+    }
     fn line(&mut self, line: impl std::fmt::Display) {
         writeln!(self.out, "  {line}").unwrap();
     }
@@ -405,29 +429,35 @@ impl Emitter<'_> {
         ));
         Ok(result)
     }
-    fn edges(&self, block: Block) -> Result<Vec<(String, Vec<Value>)>, String> {
-        let mut incoming = Vec::new();
-        for predecessor in self.function.layout.blocks() {
-            let Some(last) = self.function.layout.last_inst(predecessor) else {
-                continue;
-            };
-            let mut add = |call: BlockCall, edge: usize| -> Result<(), String> {
-                if call.block(&self.function.dfg.value_lists) == block {
-                    let args = call
-                        .args(&self.function.dfg.value_lists)
-                        .map(|v| v.as_value().ok_or("unsupported LLVM graph edge argument"))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    incoming.push((format!("edge{}_{}", predecessor.as_u32(), edge), args));
-                }
-                Ok(())
-            };
-            match self.function.dfg.insts[last] {
-                InstructionData::Jump { destination, .. } => add(destination, 0)?,
-                InstructionData::Brif { blocks, .. } => {
-                    add(blocks[0], 0)?;
-                    add(blocks[1], 1)?;
-                }
-                _ => {}
+    fn destinations(&self, block: Block) -> Vec<BlockCall> {
+        let Some(last) = self.function.layout.last_inst(block) else {
+            return vec![];
+        };
+        match self.function.dfg.insts[last] {
+            InstructionData::Jump { destination, .. } => vec![destination],
+            InstructionData::Brif { blocks, .. } => blocks.to_vec(),
+            _ => vec![],
+        }
+    }
+    /// The incoming edges of every block that `entry` reaches. A handler that
+    /// nothing jumps to is absent: its phi nodes would have no values.
+    fn edges(&self, entry: Block) -> Result<HashMap<Block, Vec<IncomingEdge>>, String> {
+        let mut incoming = HashMap::from([(entry, Vec::new())]);
+        let mut pending = vec![entry];
+        while let Some(predecessor) = pending.pop() {
+            for (edge, call) in self.destinations(predecessor).into_iter().enumerate() {
+                let args = call
+                    .args(&self.function.dfg.value_lists)
+                    .map(|v| v.as_value().ok_or("unsupported LLVM graph edge argument"))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let block = call.block(&self.function.dfg.value_lists);
+                incoming
+                    .entry(block)
+                    .or_insert_with(|| {
+                        pending.push(block);
+                        Vec::new()
+                    })
+                    .push((format!("edge{}_{}", predecessor.as_u32(), edge), args));
             }
         }
         Ok(incoming)
@@ -462,7 +492,11 @@ impl Emitter<'_> {
             result_type(&self.function.signature)?
         )
         .unwrap();
+        let edges = self.edges(entry)?;
         for block in self.function.layout.blocks() {
+            let Some(incoming) = edges.get(&block) else {
+                continue;
+            };
             writeln!(self.out, "{}:", Self::label(block)).unwrap();
             if block == entry {
                 for (slot, data) in self.function.sized_stack_slots.iter() {
@@ -474,11 +508,7 @@ impl Emitter<'_> {
                     ));
                 }
             } else {
-                let incoming = self.edges(block)?;
                 for (index, param) in self.function.dfg.block_params(block).iter().enumerate() {
-                    if incoming.is_empty() {
-                        return Err("LLVM graph unreachable parameter block".into());
-                    }
                     let args = incoming
                         .iter()
                         .map(|(label, args)| {
@@ -501,16 +531,7 @@ impl Emitter<'_> {
             }
             // Materialize every edge as its own LLVM predecessor. Distinct
             // argument lists to the same destination remain unambiguous.
-            let last = self
-                .function
-                .layout
-                .last_inst(block)
-                .ok_or("empty LLVM graph block")?;
-            let destinations = match self.function.dfg.insts[last] {
-                InstructionData::Jump { destination, .. } => vec![destination],
-                InstructionData::Brif { blocks, .. } => blocks.to_vec(),
-                _ => vec![],
-            };
+            let destinations = self.destinations(block);
             for (i, dest) in destinations.iter().enumerate() {
                 writeln!(self.out, "edge{}_{}:", block.as_u32(), i).unwrap();
                 self.line(format!(
@@ -738,16 +759,18 @@ impl Emitter<'_> {
             }
             InstructionData::Load { arg, offset, .. } if opcode == "load" => {
                 let pointer = self.pointer(arg, i64::from(offset))?;
+                let region = self.region(inst);
                 self.line(format!(
-                    "{} = load {}, ptr {pointer}, align 1",
+                    "{} = load {}, ptr {pointer}, align 1{region}",
                     output(self)?,
                     self.vtype(result()?)?
                 ));
             }
             InstructionData::Store { args, offset, .. } if opcode == "store" => {
                 let pointer = self.pointer(args[1], i64::from(offset))?;
+                let region = self.region(inst);
                 self.line(format!(
-                    "store {}, ptr {pointer}, align 1",
+                    "store {}, ptr {pointer}, align 1{region}",
                     self.typed(args[0])?
                 ));
             }
@@ -968,6 +991,75 @@ mod tests {
         let zero = remainder_program(1, 0, 0, 1);
         for optimize in ["-O0", "-O2"] {
             assert_eq!(run(&zero, optimize), None, "zero divisor {optimize}");
+        }
+    }
+
+    /// Writes 1 to a slot, 2 to a second address and reads the slot back.
+    fn two_regions(first: Option<u32>, second: Option<u32>) -> String {
+        let mut module = IrModule::new();
+        let mut signature = module.make_signature();
+        signature.params.extend([AbiParam::new(types::I64); 2]);
+        signature.returns.push(AbiParam::new(types::I64));
+        let name = module
+            .declare_function("regions", Linkage::Export, &signature)
+            .unwrap();
+        let mut context = module.make_context();
+        context.func.signature = signature;
+        let mut fbc = FunctionBuilderContext::new();
+        let mut b = FunctionBuilder::new(&mut context.func, &mut fbc);
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        b.seal_block(entry);
+        let [first, second] = [first, second].map(|region| {
+            let region = region.map(|user_id| {
+                b.func.dfg.alias_regions.insert(ir::AliasRegionData {
+                    user_id,
+                    description: "test".into(),
+                })
+            });
+            MemFlagsData::new().with_alias_region(region)
+        });
+        let (one, two) = (b.ins().iconst(types::I64, 1), b.ins().iconst(types::I64, 2));
+        let (left, right) = (b.block_params(entry)[0], b.block_params(entry)[1]);
+        b.ins().store(first, one, left, 0);
+        b.ins().store(second, two, right, 0);
+        let read = b.ins().load(types::I64, first, left, 0);
+        b.ins().return_(&[read]);
+        b.finalize(module.target_config());
+        module.define_function(name, &mut context).unwrap();
+        module.finish_llvm(false).unwrap()
+    }
+
+    #[test]
+    fn a_store_changes_only_what_its_alias_region_holds() {
+        let optimized = |llvm: &str| {
+            let mut clang = Command::new("clang")
+                .args(["-O2", "-Wno-override-module", "-S", "-emit-llvm"])
+                .args(["-x", "ir", "-", "-o", "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut input = clang.stdin.take().unwrap();
+            input.write_all(llvm.as_bytes()).unwrap();
+            drop(input);
+            let output = clang.wait_with_output().unwrap();
+            assert!(output.status.success());
+            String::from_utf8(output.stdout).unwrap()
+        };
+        for (first, second, apart) in [
+            (Some(1), Some(2), true),
+            (Some(1), None, true),
+            (Some(1), Some(1), false),
+            (None, None, false),
+        ] {
+            let text = optimized(&two_regions(first, second));
+            assert_eq!(
+                text.contains("ret i64 1"),
+                apart,
+                "{first:?} {second:?}\n{text}"
+            );
         }
     }
 }

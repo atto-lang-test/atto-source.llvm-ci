@@ -9,7 +9,11 @@
 extern void atto_test_image_code_ran(void);
 __attribute__((constructor)) static void on_load(void) { atto_test_image_code_ran(); }
 #else
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE 1 /* truncate */
+#endif
 #include "oreslang/runtime/AttoActorDeployV1.h"
+#include "oreslang/runtime/AttoImageFileV1.h"
 
 #include <pthread.h>
 #include <stdatomic.h>
@@ -36,6 +40,11 @@ static void copy(const char* from, const char* to) {
     size_t n;
     while ((n = fread(buffer, 1, sizeof buffer, in)) > 0) CHECK(fwrite(buffer, 1, n, out) == n);
     CHECK(!ferror(in) && fclose(out) == 0 && fclose(in) == 0);
+}
+static long size_of(const char* path) {
+    struct stat st;
+    CHECK(stat(path, &st) == 0);
+    return (long)st.st_size;
 }
 /* First reply to message 5: v2 counts double (10), v3 replies negative (-5). */
 static int64_t reply(const AttoActorImageV1* image) {
@@ -93,6 +102,25 @@ int main(int argc, char** argv) {
     snprintf(path, sizeof path, "%s/fifo", dir);
     CHECK(mkfifo(path, 0600) == 0);
     CHECK(atto_actor_image_load_verified_v1(path, d2, "Counter", &a) == ATTO_DEPLOY_INVALID_ARTIFACT);
+
+    /* A file whose end is missing is refused, also when the digest is that of
+     * the cut file. Without a check Linux kills the process with SIGBUS. */
+    snprintf(path, sizeof path, "%s/cut", dir);
+    const long whole = size_of(v2), cuts[] = {1, 63, 64, 200, 4096};
+    for (size_t i = 0; i < sizeof cuts / sizeof cuts[0]; ++i) {
+        CHECK(cuts[i] < whole);
+        copy(v2, path);
+        CHECK(truncate(path, cuts[i]) == 0 && atto_file_sha256_v1(path, wrong));
+        CHECK(atto_actor_image_load_verified_v1(path, wrong, "Counter", &a) == ATTO_DEPLOY_INVALID_ARTIFACT && !a);
+    }
+    /* Further on, a cut may only lose what the loader does not need. */
+    for (int eighths = 1; eighths < 8; ++eighths) {
+        copy(v2, path);
+        CHECK(truncate(path, whole / 8 * eighths) == 0 && atto_file_sha256_v1(path, wrong));
+        if (atto_actor_image_load_verified_v1(path, wrong, "Counter", &a) != ATTO_DEPLOY_OK) continue;
+        CHECK(reply(a) == 10 && atto_actor_image_retire_v1(a) == ATTO_DEPLOY_OK);
+        a = NULL;
+    }
 
     /* Overwriting the file in place does not touch a loaded image, and the
      * same path can then supply a different version. */

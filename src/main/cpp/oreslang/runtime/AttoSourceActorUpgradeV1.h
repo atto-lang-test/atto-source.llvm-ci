@@ -17,6 +17,12 @@ extern "C" {
  * and a start or tear_down hook is never split between two images. on_start
  * does not run again. A later restart uses the code that is current then.
  *
+ * A version may have other messages. The actor then stays on its code until it
+ * has handled the last accepted message that the new code cannot read. A new
+ * message that the new code cannot read is refused as CLOSED, and one that only
+ * the new code can read is refused as FULL until the switch.
+ * AttoSourceMailTypesV1.inc says when two messages are the same.
+ *
  * A version may have other state fields. Its image then carries the way from the
  * old state to the new one: the blocks written `upgrade from` in the new
  * version or `downgrade to` in the old one, or nothing when every old field
@@ -33,7 +39,7 @@ extern "C" {
  *
  * Class and enum numbers belong to one compiled module. Every value that
  * crosses between actors is therefore written with the sender's layouts and
- * read with the receiver's; the contract says that both mean the same type. */
+ * read with the receiver's; the contract says which types are the same. */
 enum { ATTO_SOURCE_MAIL_CONTRACT_V1 = 1 };
 typedef struct {
     uint32_t abi_version, struct_size;
@@ -46,6 +52,17 @@ typedef struct {
 } AttoSourceMailContractV1;
 /* One contract for each descriptor, in the same order. */
 extern const AttoSourceMailContractV1 atto_source_mail_contract_table_v1[];
+
+/* `atto_source_mail_arguments_v1`, one for each descriptor in the same order: what
+ * the constructor takes, such as "customer:String,number:int". A type that cannot
+ * choose the actors of a rollout is `other`; the shapes do not tell it, because an
+ * enum, a reference and a double are an int there. Only operators see the names,
+ * and they may differ between versions that fit together. An object of an older
+ * compiler has no such table, so it is looked up by name. */
+typedef struct {
+    const char *text;
+    uint64_t bytes;
+} AttoSourceMailArgumentsV1;
 
 enum { ATTO_SOURCE_MAIL_SCHEMA_V1 = 1 };
 /* One state field, written `name:type` as in the contract. An enum value takes
@@ -110,7 +127,7 @@ extern const AttoSourceMailSchemaV1 atto_source_mail_schema_table_v1[];
  * A rollout decides the code of every actor of one type, those that exist and
  * those that are created later: CANDIDATE for SHARE of 10000 actors, chosen by
  * the shared deploy_route bucket of the actor's address, and STABLE for the
- * others. Its GENERATION is 0 before the first. It holds both images until the
+ * others. (`atto deploy` can choose by a constructor argument instead.) Its GENERATION is 0 before the first. It holds both images until the
  * next rollout of that type names others. A candidate with other state fields
  * is refused with ROLLBACK_UNAVAILABLE for a share below 10000 unless the way
  * back exists too. "progress" counts the live actors of the type: on the code
