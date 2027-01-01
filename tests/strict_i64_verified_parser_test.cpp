@@ -49,7 +49,7 @@ int main() {
     for(std::string_view source:{"fnc f(int x) -> int { if Integer.div_trunc(42, x) > 0 && x != 0 { return 42; } return 0; } pub fnc main() -> int { return f(1); }",
             "fnc f(int x) -> int { if x != 0 { return Integer.div_trunc(-9223372036854775808, x); } return 0; } pub fnc main() -> int { return f(2); }",
             "fnc f(int x) -> int { if x != 0 || Integer.div_trunc(42, x) > 0 { return 42; } return 0; } pub fnc main() -> int { return f(0); }",
-            "fnc f(int x, int y) -> int { if x != 0 { return 42/y; } return 0; } pub fnc main() -> int { return f(1,1); }",
+            "fnc f(int x, int y) -> int { if x != 0 { return Integer.div_trunc(42, y); } return 0; } pub fnc main() -> int { return f(1,1); }",
             "fnc f(int x) -> int { if x != 0 || x == 0 { return Integer.div_trunc(42, x); } return 0; } pub fnc main() -> int { return f(1); }"})reject(pre+std::string(source),"E_VERIFY_UNPROVEN:");
     std::cout << "PASS strict i64 real parser and validators; no native guest claim\n";
 }

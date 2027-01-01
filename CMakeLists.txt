@@ -5324,6 +5324,11 @@ if(BUILD_TESTING)
         --diagnostic "E_INT_DIVISION")
     oreslang_contract_test(native_literal_int_division_refused int-division-literal-refused.atto
         --diagnostic "E_INT_DIVISION")
+    add_test(NAME typed_overflow_int_division
+        COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=$<TARGET_FILE:oreslang-llvmc>"
+            "-DWORK=${CMAKE_CURRENT_BINARY_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/typed_overflow_int_division_v1.cmake")
+    set_tests_properties(typed_overflow_int_division PROPERTIES TIMEOUT 60)
     oreslang_contract_test(native_dynamic_division_terminal numeric-division-float-reject.ores
         --run 4 --clang "${ORE_CLANG}")
     oreslang_contract_test(native_literal_division_precedence numeric-division-precedence-reject.ores
