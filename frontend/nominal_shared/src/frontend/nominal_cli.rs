@@ -87,7 +87,8 @@ pub enum CliOp {
     PipeAwaitDone(i64),
     PipeEmit,
     MailSpawn(usize, SupervisorSelection),
-    MailSend(usize, i64),
+    /// The actor, the position of the message in its mail type, and the schema.
+    MailSend(usize, usize, i64),
     MailReserve(usize),
     /// Whether this start hook follows a restart, and whether its state
     /// writes then outlive the stored state.
