@@ -5385,6 +5385,7 @@ private:
         method.parameters.push_back(std::move(value));
         hook_body(method, names, mail);
         if (effects) require_state_effects(effects, "receive");
+        actor.replies = method.result != nullptr;
         if (!method.result) method.result = make_expression(Expression::Kind::Integer, method.offset);
         actor.sealed_receive = true;
         actor.on_message = std::move(method);
