@@ -298,6 +298,15 @@ struct Parameter {
     std::string array_record_class{};
 };
 
+// `borrow! x` lends to a `mut` formal exclusively, like `borrow! mut x`
+// (atto-spec decision 2026-12-31-ownership-operators-call-site-only).
+inline bool lends_for_writing(const Expression& argument, const Parameter& formal) {
+    return formal.writes_referent && formal.mode == Parameter::Mode::BorrowMut &&
+        argument.kind == Expression::Kind::Borrow && argument.left &&
+        argument.left->kind != Expression::Kind::Call &&
+        argument.left->kind != Expression::Kind::RecordConstruct;
+}
+
 // Immutable, lexical i64 slot with initializer-before-publication semantics.
 struct LocalBinding {
     std::string name;

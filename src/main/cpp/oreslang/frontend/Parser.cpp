@@ -18624,7 +18624,8 @@ private:
                         (argument.kind == Expression::Kind::Variable || argument.kind == Expression::Kind::Field ||
                          argument.kind == Expression::Kind::ArrayConstruct))
                     return true;
-                return argument.left && ((argument.kind == Expression::Kind::Borrow && mode == Parameter::Mode::Borrow) ||
+                return argument.left && (lends_for_writing(argument, formal) ||
+                    (argument.kind == Expression::Kind::Borrow && mode == Parameter::Mode::Borrow) ||
                     (argument.kind == Expression::Kind::BorrowMut && mode == Parameter::Mode::BorrowMut));
             };
             std::function<void(const Expression&, std::size_t)> check_inferred_scalar_shape;

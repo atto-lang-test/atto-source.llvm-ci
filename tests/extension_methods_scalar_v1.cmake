@@ -408,9 +408,10 @@ if p.y != 5 { return 11; }
 if m.scaled(plus: trace(1), by: trace(2)) != 25 { return 12; }
 again(mut p);
 if p.area() != 70 { return 13; }
-if geo.grow(mut p, k: 1) != 80 || geo.area(p) != 80 || geo.area(borrow! p) != 80 { return 14; }
+if geo.grow(borrow! p, k: 1) != 80 || geo.area(p) != 80 || geo.area(borrow! p) != 80 { return 14; }
 if geo.area(make_point()) != 12 || go() != 20 { return 15; }
 if m.sum(m) != 6 || m.next() != 4 { return 16; }
+if geo.grow(borrow! mut p, 1) != 90 || geo.grow(mut p, 1) != 100 { return 17; }
 return 42;]=] "[pt]!\n1\n2\n")
 
 # Rejections: file "imports", then the body of main.
@@ -486,6 +487,8 @@ rejects_import(class_imported_twice "E_DUPLICATE: extension method 'area' on Poi
 rejects_import(class_declared_and_imported "E_DUPLICATE: extension method 'area' on Point is both" "${geo}extension mtd (Point self) area(): int { return 1; }" "return 0;")
 set(geo_ns "${point}import namespace geo from \"./geo.atto\";")
 rejects_import(class_namespace_needs_mut "requires explicit" "${geo_ns}" "let mut Point p = new Point(); return geo.grow(p, 1);")
+rejects_import(class_namespace_const "cannot mutably borrow immutable owner" "${geo_ns}" "const p = new Point(); return geo.grow(borrow! p, 1);")
+rejects_import(class_namespace_alias "conflicts with active mutable borrow" "${geo_ns}" "let mut Point p = new Point(); return geo.grow(borrow! p, p.x);")
 rejects_import(class_namespace_take "E_OWNERSHIP" "${geo_ns}" "let mut Point p = new Point(); return geo.grow(take! p, 1);")
 rejects_import(class_namespace_other "type mismatch" "${geo_ns}import class Point as Other from \"./other.atto\";" "let Other o = new Other(); return geo.area(o);")
 set(ints "import namespace ints from \"./ints.atto\";")

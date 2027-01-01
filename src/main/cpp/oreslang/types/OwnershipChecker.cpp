@@ -336,6 +336,8 @@ void check_call(const Expression& expr, Locals& locals, const Functions& functio
         // parameter's ownership mode. A later argument must observe earlier
         // mutable/shared loans even if its formal slot is numerically lower.
         const Parameter& parameter = parameters[formal];
+        // The checks below require the same writable owner as `borrow! mut x`.
+        if (lends_for_writing(argument, parameter)) argument.kind = Expression::Kind::BorrowMut;
         if (parameter.int_array) {
             const bool exclusive = parameter.mode == Mode::BorrowMut;
             if (parameter.mode == Mode::Value)
