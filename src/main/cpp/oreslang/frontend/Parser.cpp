@@ -1273,14 +1273,65 @@ void template_holes(const Token& token, const Visit& visit) {
     }
 }
 
-// A local, parameter or field named like the first component of a used module
-// path could also own the path. Neither reading may win silently. A function
-// that does not use the path keeps the name free.
-void reject_ambiguous_module_paths(Lexer look, const ModulePaths& paths,
-                                   const std::set<std::string, std::less<>>& modules) {
-    std::vector<Token> uses;
-    std::unordered_set<std::string_view> names;
-    const auto finish = [&] {
+// The names that could also own a dotted module path: the parameters and
+// locals of one callable, and the fields of the class around it. Methods need
+// no keyword, so inside a class a callable also ends where its body closes.
+// Neither reading of such a path may win silently. A callable that does not
+// use the path keeps the name free.
+class ModulePathScopes {
+public:
+    void enter(const Token& token, const Token& next) {
+        const auto text = token.text;
+        if (token.kind == Kind::Identifier) {
+            const bool named = next.kind == Kind::Identifier;
+            if (text == "define") finish_class();
+            else if (named && (text == "class" || text == "actor" || text == "struct")) {
+                finish_class();
+                class_header_ = true;
+            } else if (text == "as" && class_header_) open_class();
+            else if (named && (text == "fnc" || text == "routine" || text == "mtd")) finish();
+            else if ((text == "pub" || text == "private") && class_open_) finish();
+            else if (text == "end" && member_level()) finish_class();
+        } else if (token.kind == Kind::Symbol) {
+            if (text == "(" || text == "[") ++parens_;
+            else if ((text == ")" || text == "]") && parens_ != 0) --parens_;
+            else if (text == "{") {
+                ++depth_;
+                if (class_header_) open_class();
+            } else if (text == "}") {
+                if (depth_ != 0) --depth_;
+                if (class_open_ && depth_ < members_) finish_class();
+                else if (member_level()) finish();
+            }
+        }
+    }
+    void use(const Token& path) { uses_.push_back(path); }
+    void name(std::string_view text) { (member_level() ? fields_ : names_).insert(text); }
+    void finish_class() {
+        finish();
+        reject(class_uses_, fields_);
+        class_uses_.clear();
+        fields_.clear();
+        class_header_ = class_open_ = false;
+    }
+
+private:
+    using Names = std::unordered_set<std::string_view>;
+
+    bool member_level() const { return class_open_ && parens_ == 0 && depth_ == members_; }
+    void open_class() {
+        class_header_ = false;
+        class_open_ = true;
+        members_ = depth_;
+    }
+    // Ends one callable. Its paths still count against the class's fields.
+    void finish() {
+        reject(uses_, names_);
+        if (class_open_) class_uses_.insert(class_uses_.end(), uses_.begin(), uses_.end());
+        uses_.clear();
+        names_.clear();
+    }
+    static void reject(const std::vector<Token>& uses, const Names& names) {
         for (const Token& use : uses) {
             const auto root = use.text.substr(0, use.text.find('.'));
             if (names.count(root))
@@ -1288,25 +1339,38 @@ void reject_ambiguous_module_paths(Lexer look, const ModulePaths& paths,
                     "' starts a dotted module name and is also a name in this scope; rename it or "
                     "import the module with 'as' (at byte " + std::to_string(use.offset) + ")");
         }
-        uses.clear();
-        names.clear();
-    };
-    const auto name = [&](const Token& token) {
-        if (paths.bound.count(token.text)) uses.push_back(token);
-        else if (paths.roots.count(token.text) && !modules.count(token.text)) names.insert(token.text);
+    }
+
+    std::vector<Token> uses_, class_uses_;
+    Names names_, fields_;
+    std::size_t depth_ = 0, parens_ = 0, members_ = 0;
+    bool class_header_ = false, class_open_ = false;
+};
+
+void reject_ambiguous_module_paths(Lexer look, const ModulePaths& paths,
+                                   const std::set<std::string, std::less<>>& modules) {
+    ModulePathScopes scopes;
+    const auto name = [&](const Token& token, std::string_view next) {
+        if (paths.bound.count(token.text)) scopes.use(token);
+        // A call and a one-component module qualifier declare nothing.
+        else if (paths.roots.count(token.text) && next != "(" &&
+                 !(next == "." && modules.count(token.text))) scopes.name(token.text);
     };
     // The names in `${...}` belong to the scope around the template.
+    // `shared` outlives the tokens, whose text may point into it.
+    const auto shared = std::make_shared<ModulePaths>(paths);
     const std::function<void(std::string_view, std::size_t)> hole = [&](std::string_view source,
                                                                         std::size_t offset) {
         try {
             Lexer inner(source);
-            inner.use_module_paths(std::make_shared<ModulePaths>(paths));
+            inner.use_module_paths(shared);
             Token before{Kind::End, {}, 0};
-            for (Token token = inner.next(); token.kind != Kind::End; before = token, token = inner.next()) {
+            for (Token token = inner.next(), next; token.kind != Kind::End; before = token, token = next) {
+                next = inner.next();
                 token.offset += offset;
                 if (token.kind == Kind::Template || token.kind == Kind::PipeString)
                     template_holes(token, hole);
-                else if (token.kind == Kind::Identifier && before.text != ".") name(token);
+                else if (token.kind == Kind::Identifier && before.text != ".") name(token, next.text);
             }
         } catch (const std::runtime_error&) {
             // The parser reports the same lexical error in place.
@@ -1315,15 +1379,13 @@ void reject_ambiguous_module_paths(Lexer look, const ModulePaths& paths,
     Token before{Kind::End, {}, 0};
     for (Token token = look.next(), next; token.kind != Kind::End; before = token, token = next) {
         next = look.next();
+        scopes.enter(token, next);
         if (token.kind == Kind::Template || token.kind == Kind::PipeString) template_holes(token, hole);
         if (token.kind != Kind::Identifier) continue;
-        const bool callable = token.text == "fnc" || token.text == "routine" || token.text == "mtd";
-        if (token.text == "define" || token.text == "class" ||
-                (callable && next.kind == Kind::Identifier)) finish();
         if (before.text == "." || before.text == "module") continue;
-        name(token);
+        name(token, next.text);
     }
-    finish();
+    scopes.finish_class();
 }
 
 // Null when the file has no dotted module name, which keeps its tokens exact.
@@ -5067,11 +5129,8 @@ private:
 
     /** `name` was written in a handler body, bare or after `self .`. */
     void require_sealed_handler_field(const std::string& name) const {
-        if (!sealed_handler_fields_ || !sealed_handler_fields_->count(name)) return;
-        if (handler_has_guards_)
+        if (sealed_handler_fields_ && sealed_handler_fields_->count(name))
             fail("E_SEALED: actor field '" + name + "' is reachable only through self.handle_state");
-        fail("E_SEALED: on_message reads and writes actor field '" + name +
-                 "' directly, so the actor must be declared 'define serial actor'");
     }
 
     /** `++` or `--`, written without a space; null when neither is next. */
@@ -6099,14 +6158,12 @@ private:
     ActorDecl parse_actor_handler_body(ActorDecl actor, Function method,
                                       std::unordered_set<std::string>& names,
                                       bool suspends_actor, bool suspends_receive, bool braced) {
-        // A receive reaches its fields through handle_state, in every actor.
-        // on_message has no handle_state yet, so there a serial actor may still
-        // name them. A parameter that shadows a field gets its own error later.
+        // Every handler reaches its fields through handle_state, in every actor.
+        // A parameter that shadows a field gets its own error later.
         std::unordered_set<std::string> handler_fields; // not names: that has locals too
         for (const auto& field : actor.fields) handler_fields.insert(field.name);
         if (!method.parameters.empty()) handler_fields.erase(method.parameters.front().name);
-        if (!actor.serial || actor.canonical_receive()) sealed_handler_fields_ = &handler_fields;
-        handler_has_guards_ = actor.canonical_receive();
+        sealed_handler_fields_ = &handler_fields;
         struct SealedFieldsScope {
             const std::unordered_set<std::string>*& fields;
             ~SealedFieldsScope() { fields = nullptr; }
@@ -6174,6 +6231,19 @@ private:
             else require("end");
             return actor;
         }
+        // on_message takes the guards receive takes. Its message is a plain int,
+        // so the parameter and the owned temporaries are names a guard may not hide.
+        struct GuardScope {
+            Parser& p;
+            ~GuardScope() {
+                p.receive_fields_ = nullptr; p.receive_guard_.clear(); p.hook_locals_.clear();
+            }
+        } guard_scope{*this};
+        const bool guarded_message = !actor.canonical_receive();
+        if (guarded_message) {
+            receive_fields_ = &handler_fields;
+            hook_locals_.insert(method.parameters.front().name);
+        }
         // The first compiler-lowered per-message owned value slice is
         // deliberately synchronous and immutable. Handler temporaries are
         // allocated in the existing actor heap and dropped before returning;
@@ -6233,13 +6303,23 @@ private:
                 if (!names.insert(local.name).second)
                     fail("duplicate actor temporary owner");
                 local.heap_owned = true;
+                hook_locals_.insert(local.name);
                 method.locals.push_back(std::move(local));
+                continue;
+            }
+            if (guarded_message && token_.text == "self") {
+                advance();
+                require(".");
+                require_handle_state();
+                critical_write(method);
+                require(";");
                 continue;
             }
             ActorFieldWrite write;
             write.offset = token_.offset;
             const bool explicit_update = accept("set");
             if (explicit_update) {
+                if (token_.text != "self") require_sealed_handler_field(std::string(token_.text));
                 require("self"); require(".");
             } else if (accept("self")) require(".");
             require_sealed_handler_field(std::string(token_.text));
@@ -9027,11 +9107,16 @@ private:
                     binding.class_name = type;
                     if (!accept("new")) {
                         binding.initializer = expression();
-                        if (binding.initializer->kind != Expression::Kind::Call &&
+                        if (binding.initializer->kind == Expression::Kind::Take &&
+                                binding.initializer->left->kind == Expression::Kind::Variable) {
+                            binding.move_source = binding.initializer->left->name;
+                            binding.move_class = true;
+                            binding.initializer.reset();
+                        } else if (binding.initializer->kind != Expression::Kind::Call &&
                                 binding.initializer->kind != Expression::Kind::Conditional &&
                                 binding.initializer->kind != Expression::Kind::ArrayCall)
                             fail("native class initializer requires new or immutable record value");
-                        binding.record_view = true;
+                        else binding.record_view = true;
                     } else {
                     if (type_identifier() != type) fail("class constructor type mismatch");
                     require("(");
@@ -9331,6 +9416,40 @@ private:
             explicit LoopDepth(std::size_t& enclosing) : depth(++enclosing) {}
             ~LoopDepth() { --depth; }
         };
+        // The value of a class local declared in a nested scope or after an
+        // effect: a constructor, a record or owned factory result, or a move
+        // of a named owner (returned as Take of that variable).
+        auto class_owner_initializer = [&](bool mutable_owner, bool& factory_take) {
+            // `move!` is the historical alias of `take!`.
+            const bool alias = token_.text == "move";
+            if (alias || (token_.text == "take" && peek_next().text == "!")) {
+                Lexer probe = lexer_;
+                const Token bang = probe.next();
+                if (bang.text == "!" && bang.offset != token_.offset + token_.text.size())
+                    fail("E_BANG_KEYWORD_WHITESPACE: take! and move! require an adjacent bang");
+            }
+            std::unique_ptr<Expression> source;
+            if (alias && peek_next().text == "!") {
+                source = make_expression(Expression::Kind::Take, token_.offset);
+                advance(); require("!");
+                source->left = unary();
+            } else source = expression();
+            if (source->kind == Expression::Kind::Take) {
+                if (source->left->kind == Expression::Kind::Variable) return source;
+                if (source->left->kind != Expression::Kind::Call)
+                    fail("native class take requires a local owner or direct owned factory result");
+                // Taking a fresh result reports a failed allocation to the caller.
+                factory_take = true;
+                return std::move(source->left);
+            }
+            if (mutable_owner && source->kind == Expression::Kind::Variable)
+                fail("native class move requires explicit take! or rt take (move! is an alias)");
+            if (mutable_owner && source->kind != Expression::Kind::Call &&
+                    source->kind != Expression::Kind::ArrayCall &&
+                    source->kind != Expression::Kind::RecordConstruct)
+                fail("a class owner inside a block requires new, take! or a direct function result");
+            return source;
+        };
         auto scoped_local = [&]() {
             Statement statement; statement.kind = Statement::Kind::ScopedLocal;
             statement.offset = token_.offset;
@@ -9423,32 +9542,27 @@ private:
                 // ConstructorBodies.hpp decides, once every class is known,
                 // whether this binding owns its object or views a record.
                 local->class_name = type; local->record_view = true;
+                // A class slot is never reassigned; `let mut` only grants
+                // mutation of its referent, exactly like `val`.
                 if (mutable_slot) {
                     local->owner_mutable = explicit_mutable;
                     local->assignable = false;
-                    require("=");
-                    // Taking a fresh result reports a failed allocation to the caller.
-                    if (accept("rt")) { require("take"); local->explicit_factory_take = true; }
-                    else if (token_.text == "take" || token_.text == "move") {
-                        Lexer probe = lexer_;
-                        const Token bang = probe.next();
-                        if (bang.text != "!" || bang.offset != token_.offset + token_.text.size())
-                            fail("E_BANG_KEYWORD_WHITESPACE: take! and move! require an adjacent bang");
-                        advance(); require("!");
-                        local->explicit_factory_take = true;
-                    }
-                    local->initializer = expression();
-                    if (local->initializer->kind != Expression::Kind::Call &&
-                            local->initializer->kind != Expression::Kind::ArrayCall &&
-                            local->initializer->kind != Expression::Kind::RecordConstruct)
-                        fail("a class owner inside a block requires new or a direct function result");
-                    require(";");
-                    class_receivers_.insert(local->name);
-                    statement.branch_local = std::move(local); return statement;
                 }
+                require("=");
+                local->initializer = class_owner_initializer(mutable_slot && explicit_mutable,
+                    local->explicit_factory_take);
+                require(";");
+                if (local->initializer->kind == Expression::Kind::Take) {
+                    // The slot takes over the named owner's storage.
+                    local->move_source = local->initializer->left->name;
+                    local->move_class = true;
+                    local->record_view = false;
+                    local->initializer.reset();
+                }
+                class_receivers_.insert(local->name);
+                statement.branch_local = std::move(local); return statement;
             }
             require("="); local->initializer = expression(); require(";");
-            if (!local->class_name.empty()) class_receivers_.insert(local->name);
             statement.branch_local = std::move(local); return statement;
         };
         std::size_t statement_depth = 0;
@@ -10375,6 +10489,7 @@ private:
                         || references(references, stmt.array_commit_length.get())
                         || (stmt.branch_local
                             && (stmt.branch_local->name == scope.receiver
+                                || stmt.branch_local->move_source == scope.receiver
                                 || references(references, stmt.branch_local->initializer.get()))))
                     return true;
                 for (const auto& arg : stmt.array_commit_values)
@@ -17895,6 +18010,8 @@ private:
                 if (stmt.kind == Statement::Kind::ScopedLocal) {
                     const LocalBinding& local = *stmt.branch_local;
                     if (local.initializer) validate_expression(*local.initializer, names, functions);
+                    if (local.move_class && !names.count(local.move_source))
+                        throw std::runtime_error("unknown class move source '" + local.move_source + "'");
                     if (!names.insert(local.name).second)
                         throw std::runtime_error("duplicate branch-local name '" +
                             local.name + "' at byte " + std::to_string(local.offset));
@@ -18928,7 +19045,6 @@ private:
     bool actor_handler_active_ = false;
     // Fields such a body may not name directly.
     const std::unordered_set<std::string>* sealed_handler_fields_ = nullptr;
-    bool handler_has_guards_ = false; // it is a receive, so handle_state exists
     bool actor_unary_http_active_ = false;
     bool actor_sealed_state_active_ = false;
     std::string actor_state_guard_binding_;

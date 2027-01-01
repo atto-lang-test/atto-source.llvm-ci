@@ -119,6 +119,7 @@ run_case(expect_err "${fixtures}/expect_err.atto" nonzero)
 run_case(import_fnc "${fixtures}/import_fnc/main.atto" 0)
 run_case(dotted_modules "${fixtures}/dotted_modules/main.atto" 42)
 run_case(dotted_inline_modules "${fixtures}/dotted_inline_modules.atto" 42)
+run_case(dotted_module_scopes "${fixtures}/dotted_module_scopes.atto" 42)
 run_case(template_module_calls "${fixtures}/template_module_calls.atto" 42)
 run_case(public_modules "${fixtures}/public_modules/main.atto" 42)
 run_case(attolang_equality "${fixtures}/attolang_equality.atto" 0)
@@ -188,6 +189,7 @@ run_case(module_class_types "${fixtures}/module_class_types.atto" 42)
 run_case(inline_modules "${fixtures}/inline_modules.atto" 42)
 run_case(sum_match "${fixtures}/sum_match.atto" 42)
 run_case(sum_match_once "${fixtures}/sum_match_once.atto" 42)
+run_case(scoped_class_owner "${fixtures}/scoped_class_owner.atto" 5)
 # Real compiler + LLVM IR + clang + process exit status, not parser-only fixtures.
 run_case(comma_body_fnc_routine "${fixtures}/comma_body_fncs.atto" 42)
 run_case(comma_body_mtd "${fixtures}/comma_body_methods.atto" 42)
@@ -210,13 +212,13 @@ reject_case(class_owner_after_block
   "unknown parameter 'a'")
 reject_case(class_owner_return_after_move
   "define pub class Bag as\n let mut Array<int> data = new Array<int>();\n pub push(mut self)(int v): void { self.data.add(v); return; }\n pub size(): int { return self.data.size; }\nend\nfnc bag(): Bag { return new Bag(); }\nfnc f(): Bag { let mut Bag a = bag(); let mut Bag b = take! a; return a; }\npub fnc main(): int { let Bag c = f(); return c.size(); }\n"
-  "record return requires a live transferable owner or immutable leaf without active loans")
+  "ownership violation: return of moved class 'a'")
 reject_case(class_owner_return_borrowed
   "define pub class Bag as\n let mut Array<int> data = new Array<int>();\n pub push(mut self)(int v): void { self.data.add(v); return; }\n pub size(): int { return self.data.size; }\nend\nfnc bag(): Bag { return new Bag(); }\nfnc f(borrow Bag a): Bag { return a; }\npub fnc main(): int { let mut Bag a = bag(); let Bag c = f(rt borrow a); return c.size(); }\n"
   "record return requires a live transferable owner or immutable leaf without active loans")
 reject_case(class_owner_loop_move
   "define pub class Bag as\n let mut Array<int> data = new Array<int>();\n pub push(mut self)(int v): void { self.data.add(v); return; }\n pub size(): int { return self.data.size; }\nend\nfnc bag(): Bag { return new Bag(); }\npub fnc main(): int { let mut Bag a = bag(); for (let int i = 0; i < 2; set i <- i + 1) do let mut Bag b = take! a; done return 0; }\n"
-  "a class owner inside a block requires new or a direct function result")
+  "requires scoped region/drop lowering")
 reject_case(constructor_field_unset
   "define pub class R as\n final int limit;\n pub constructor(int c) { if c < 1 do throw! new Error(\"a\"); fi }\n pub v(): int { return self.limit; }\nend\npub fnc main(): int { val R r = new R(3); return r.v(); }\n"
   "E_CONSTRUCTOR_FIELD_INIT")
@@ -298,6 +300,31 @@ reject_case(loop_break_after_outer_move
 reject_case(loop_continue_after_outer_move
   "pub fnc main(): int { let int score = 42; let int got = 0; for (let int i = 0; i < 2; set i <- i + 1) { got = rt take score; continue; } return got; }\n"
   "break/continue must preserve outer owners and loans")
+# A class owner moved in a nested scope is moved for every later use.
+reject_case(scoped_owner_used_after_one_branch_moved
+  "define class P as\n  pub let int x = 1;\nend\npub fnc main(): int { let mut P p = new P(); let int k = 3; if k > 1 { let mut P q = rt take p; k = q.x; } return p.x; }\n"
+  "use-after-move class field")
+reject_case(scoped_owner_moved_by_each_iteration
+  "define class P as\n  pub let int x = 1;\nend\npub fnc main(): int { let mut P p = new P(); let int k = 0; for (let int i = 0; i < 2; set i <- i + 1) { let mut P q = rt take p; k = k + q.x; } return k; }\n"
+  "'p' was moved in the loop body")
+reject_case(scoped_owner_moved_then_continue
+  "define class P as\n  pub let int x = 1;\nend\npub fnc main(): int { let mut P p = new P(); let int k = 0; for (let int i = 0; i < 2; set i <- i + 1) { let mut P q = rt take p; k = k + q.x; continue; } return k; }\n"
+  "'p' was moved in the loop body")
+reject_case(scoped_owner_unknown_source
+  "define class P as\n  pub let int x = 1;\nend\npub fnc main(): int { let int k = 3; if k > 1 { let mut P q = rt take z; k = q.x; } return k; }\n"
+  "unknown class move source 'z'")
+reject_case(scoped_owner_alias
+  "define class P as\n  pub let int x = 1;\nend\npub fnc main(): int { let mut P p = new P(); let int k = 3; if k > 1 { let mut P q = p; k = q.x; } return k; }\n"
+  "native class move requires explicit take!")
+reject_case(scoped_owner_readonly_write
+  "define class P as\n  pub let int x = 1;\nend\npub fnc main(): int { let mut P p = new P(); let int k = 3; if k > 1 { const P q = rt take p; q.x = 2; } return k; }\n"
+  "class mutation requires let mut owner")
+reject_case(scoped_owner_bang_gap
+  "define class P as\n  pub let int x = 1;\nend\npub fnc main(): int { let mut P p = new P(); let int k = 3; if k > 1 { let mut P q = move !p; k = q.x; } return k; }\n"
+  "E_BANG_KEYWORD_WHITESPACE")
+reject_case(scoped_owner_move_with_arrays
+  "define class P as\n  pub let int x = 1;\n  pub let mut Array<int> v = new Array<int>();\nend\npub fnc main(): int { let mut P p = new P(); let int k = 3; if k > 1 { let mut P q = rt take p; k = q.x; } return k; }\n"
+  "requires scoped region/drop lowering")
 reject_case(for_of_writes_borrowed_array
   "pub fnc main(): int { let mut Array<int> v = new Array<int>(); v.add(1); for (const x of v) { v.add(x); break; } return 0; }\n"
   "conflicts with active class loan")
@@ -490,6 +517,10 @@ reject_case(dotted_module_ambiguous_local
   "${dotted}fnc main(): int { val int foo = 1; return foo + foo.bar.shown(1); }\n" "E_MODULE_PATH_AMBIGUOUS")
 reject_case(dotted_module_ambiguous_in_template
   "define module foo.bar { pub fnc one(): string { return \"1\"; } }\nfnc main(): int { val int foo = 1; stdio.stdout.println(`\${foo.bar.one()}`); return foo; }\n" "E_MODULE_PATH_AMBIGUOUS")
+reject_case(dotted_module_ambiguous_with_short_module
+  "define module foo.bar { pub fnc one(): int { return 1; } }\ndefine module foo { pub fnc two(): int { return 2; } }\nfnc main(): int { val int foo = 1; return foo + foo.bar.one(); }\n" "E_MODULE_PATH_AMBIGUOUS")
+reject_case(dotted_module_ambiguous_field
+  "define module foo.bar { pub fnc one(): int { return 1; } }\ndefine class C as\n  let int foo = 1;\n  pub fnc path(mut self): int { return self.foo + foo.bar.one(); }\nend\nfnc main(): int { return 1; }\n" "E_MODULE_PATH_AMBIGUOUS")
 reject_case(dotted_inline_module_prefix
   "define module foo.bar { pub fnc one(): int { return 1; } }\nfnc main(): int { return foo.one(); }\n" "foo")
 reject_case(dotted_module_too_deep
