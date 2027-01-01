@@ -177,10 +177,10 @@ void mail_notify_locked(OresSourceRootContextV1 &context, MailActor &mail) {
 void *mail_storage(LocalActor &actor, size_t bytes, size_t alignment, uint32_t &block) {
     return actor.mail->memory->allocate_frame(bytes, alignment, block);
 }
-// Which cells of the actor's current heap are text.
 const AttoRegionMemoryV1 *task_memory(const OresSourceTaskContextV1 &task) {
     return task.home ? task.home->mail->memory->regions() : nullptr;
 }
+// Which cells of the actor's current heap are text.
 auto mail_is_text(const MailActor &mail) {
     return [kinds = (mail.move ? mail.move->to : mail.code).descriptor->state_kinds](size_t field) { return kinds[field] == ORES_SOURCE_MAIL_STATE_TEXT; };
 }
