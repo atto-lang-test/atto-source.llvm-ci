@@ -143,6 +143,7 @@ class DeployType {
         policy.samples = wanted.min_samples;
         policy.step_ns = wanted.max_ticks * 1000000;
         policy.failures = wanted.max_failures;
+        policy.held = wanted.held;
         if (!canary_policy_valid(policy))
             return ATTO_DEPLOY_INVALID_ARGUMENT;
         if (canary_runs())
@@ -156,6 +157,13 @@ class DeployType {
         auto generation = rollout_;
         const auto status = deployed(canary_.start(context_, stable_->id, candidate_->id, std::move(policy), salt(*candidate_), generation, name_));
         return status == ATTO_DEPLOY_OK ? follow_canary() : status;
+    }
+    AttoDeployStatusV1 continue_canary(uint64_t expected_epoch) {
+        if (canary_.view(type_).phase != ATTO_CANARY_RUNNING)
+            return ATTO_DEPLOY_NO_CANDIDATE;
+        if (expected_epoch != epoch_)
+            return ATTO_DEPLOY_STALE_EPOCH;
+        return canary_.release(type_) ? ATTO_DEPLOY_OK : ATTO_DEPLOY_BUSY;
     }
     AttoDeployStatusV1 cancel_canary() {
         if (!canary_runs())
@@ -171,6 +179,8 @@ class DeployType {
             return start_canary(request);
         if (request.kind == ATTO_DEPLOY_OP_CANARY_CANCEL)
             return cancel_canary();
+        if (request.kind == ATTO_DEPLOY_OP_CANARY_CONTINUE)
+            return continue_canary(request.expected_epoch);
         if (canary_runs())
             return ATTO_DEPLOY_BUSY;
         if (request.kind == ATTO_DEPLOY_OP_STAGE)
@@ -236,6 +246,7 @@ class DeployType {
         out->samples = view.samples;
         out->failures = view.failures;
         out->routing_epoch = type.epoch_;
+        out->waiting = out->phase == ATTO_CANARY_RUNNING && view.waiting;
         return status;
     }
     static AttoDeployStatusV1 issue(void *target, AttoDeployOperationIdV1 *out) {
