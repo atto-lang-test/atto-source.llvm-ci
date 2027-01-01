@@ -214,6 +214,10 @@ atto-deploy canary  --cohort Counter --steps 1,10,50,100 --samples 500 --step-ti
 atto-deploy inspect
 ```
 
+With `--actor-control-service shop` instead of `--actor-control-socket`, nobody has
+to know the path. `atto-deploy inspect --service shop` finds all running processes
+of the service, also on [other machines](ATTO_DEPLOY_CONTROL_V1.md#found-by-service-name).
+
 The command can also build the image. It needs the compiler and a clang that
 links the image:
 
@@ -245,7 +249,8 @@ protocol, who may connect and the rules of the store are in
 - **A start counts as good** once the program has run for `--actor-confirm-ms`
   (10000 if not given) or has returned 0. After three starts that were not good,
   the program's own version runs.
-- A program takes either `--actor-control-socket` or `--actor-control-fd`.
+- A program takes one of `--actor-control-service`, `--actor-control-socket` and
+  `--actor-control-fd`.
 - At most 64 types can be deployed to. Others are named on standard error.
 
 ### Rollout by customer

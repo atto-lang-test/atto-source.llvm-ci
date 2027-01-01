@@ -247,6 +247,13 @@ other_machine() (
   want 2 inspect --socket "gone:$near"; want 2 inspect --socket "far:$dir/none.sock"
   want 0 stage "${c[@]}" "${far[@]}" --image "$v3" --sha256 "$s3"; want 0 traffic "${c[@]}" "${far[@]}" --percent 50
   want 4 rollback "${c[@]}" --socket "gone:$near" "${far[@]}"; want 0 inspect --socket "$near"; said 'candidate_bps\t0'
+
+  # Found by the name of its service, which here is the name of its directory.
+  export ATTO_DEPLOY_DIR="${dir%/*}"; named=(--service "$name" --host far)
+  want 0 inspect "${named[@]}" --expect 1; said "process\tfar:$near"
+  want 0 traffic "${c[@]}" "${named[@]}" --percent 50; want 2 traffic "${c[@]}" "${named[@]}" --host gone --percent 0
+  want 4 rollback "${c[@]}" "${named[@]}" --host gone; want 0 inspect --socket "$near"; said 'candidate_bps\t0'
+  want 2 inspect --service none --host far; unset ATTO_DEPLOY_DIR
   : >"$dir/known"; want 2 inspect "${far[@]}"
   clean; finish ATTO_DEPLOY_OTHER_MACHINE_PASS
 )
