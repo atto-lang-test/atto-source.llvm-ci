@@ -135,6 +135,9 @@ if grep -Eq 'declare .*@ores_string_split_literal' "$work/program.ll"; then
   # so existing String-only and Array-only link targets remain independent.
   runtime_sources+=("$root/src/main/cpp/oreslang/runtime/NativeStringSplit.c")
 fi
+if grep -Eq 'declare .*@atto_string_add_codepoints' "$work/program.ll"; then
+  runtime_sources+=("$root/src/main/cpp/oreslang/runtime/NativeStringCodepoints.c")
+fi
 if grep -Eq 'declare .*@(oreslang_source_actor_|ores_actor_)' "$work/program.ll"; then
   # Source actors: the native scheduler, VM and actor-owned i64 heap. Same
   # set tests/source_actor_e2e.py links, minus its test-only receipt define.

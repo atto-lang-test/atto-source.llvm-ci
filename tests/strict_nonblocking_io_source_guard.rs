@@ -64,7 +64,8 @@ fn main() {
         "flags | O_NONBLOCK",
         "S_ISFIFO(status->st_mode)",
         "S_ISSOCK(status->st_mode)",
-        "isatty(fd)",
+        "S_ISCHR(status->st_mode)",
+        "S_ISREG(status->st_mode)",
     ] {
         if !string_text.contains(token) {
             fail(&format!("native stdout async invariant missing: {token}"));
