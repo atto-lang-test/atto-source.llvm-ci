@@ -86,8 +86,8 @@ check_negative negative-actor-forward-duplicate-definition.atto NATIVE_ACTOR_DUP
 check_negative negative-external-actor-mtd.atto NATIVE_MTD_ACTOR_STATE_SEALED
 check_negative negative-declared-actor-type-first-mtd.atto NATIVE_ACTOR_MTD_BACKEND_UNSUPPORTED
 check_negative negative-owner-only-const-write.atto 'cannot mutably borrow immutable owner'
-check_negative negative-readonly-indirect-write.atto 'readonly loan cannot acquire exclusive authority'
+check_negative negative-readonly-indirect-write.atto 'cannot mutably reborrow shared parameter'
 check_negative negative-duplicate-before-class.atto NATIVE_MTD_DUPLICATE_SLOT
 check_negative negative-actor-after-method.atto NATIVE_MTD_LOCAL_CLASS_REQUIRED
-check_negative negative-const-lent-for-writing.atto 'immutable'
+check_negative negative-const-lent-for-writing.atto 'cannot mutably borrow immutable owner'
 echo "PASS: four native guest fixtures (O0/O2) and twenty-one fail-closed cases; sanitized=$sanitized"
