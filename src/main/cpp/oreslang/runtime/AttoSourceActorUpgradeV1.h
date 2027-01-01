@@ -53,6 +53,17 @@ typedef struct {
 /* One contract for each descriptor, in the same order. */
 extern const AttoSourceMailContractV1 atto_source_mail_contract_table_v1[];
 
+/* `atto_source_mail_arguments_v1`, one for each descriptor in the same order: what
+ * the constructor takes, such as "customer:String,number:int". A type that cannot
+ * choose the actors of a rollout is `other`; the shapes do not tell it, because an
+ * enum, a reference and a double are an int there. Only operators see the names,
+ * and they may differ between versions that fit together. An object of an older
+ * compiler has no such table, so it is looked up by name. */
+typedef struct {
+    const char *text;
+    uint64_t bytes;
+} AttoSourceMailArgumentsV1;
+
 enum { ATTO_SOURCE_MAIL_SCHEMA_V1 = 1 };
 /* One state field, written `name:type` as in the contract. An enum value takes
  * several cells. The default is the literal that a new field starts from; it

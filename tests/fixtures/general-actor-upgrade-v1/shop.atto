@@ -17,9 +17,10 @@ define actor Cart as
     stdio.println("v1 cart " + line);
   }
 end
+define enum Tier { Basic, Gold }
 define actor Account as
   let int customer = 0;
-  init(int customer): void using state.write {
+  init(int customer, Tier tier): void using state.write {
     self.handle_state(critical-write |s| -> { s.customer = customer; });
   }
   receive(ActorMail<int> mail): void using state.read {
@@ -40,12 +41,12 @@ pub susp fnc main(): int {
   val d2 = spawn Cart("dan", 2);
   val e2 = spawn Cart("", 2);
   val f2 = spawn Cart("fay", 2);
-  val a3 = spawn Account(0 - 1);
-  val b3 = spawn Account(0);
-  val c3 = spawn Account(1);
-  val d3 = spawn Account(2);
-  val e3 = spawn Account(3);
-  val f3 = spawn Account(9223372036854775807);
+  val a3 = spawn Account(0 - 1, Tier.Basic);
+  val b3 = spawn Account(0, Tier.Basic);
+  val c3 = spawn Account(1, Tier.Basic);
+  val d3 = spawn Account(2, Tier.Basic);
+  val e3 = spawn Account(3, Tier.Basic);
+  val f3 = spawn Account(9223372036854775807, Tier.Basic);
   val slot_ann = ActorSlot<Cart>.reserve();
   val slot_bob = ActorSlot<Cart>.reserve();
   val first = slot_ann.actor_ref();
