@@ -37,6 +37,12 @@ fn folder() -> &'static Path {
     })
 }
 
+/// A number for the next file name.
+fn next() -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 fn finish(command: &mut Command) -> Output {
     let output = command
         .output()
@@ -98,19 +104,33 @@ fn runtime() -> &'static [PathBuf] {
 }
 
 /// The LLVM IR of a program, or what the compiler reported.
-pub fn compile(source: &str) -> Result<PathBuf, String> {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    let guest = folder().join(format!("guest-{id}.atto"));
-    let ir = folder().join(format!("guest-{id}.ll"));
+pub fn compile(source: &str) -> Result<Vec<u8>, String> {
+    compile_package(source, &[])
+}
+
+/// Compiles `source` as `guest.atto` in a package with these other files.
+pub fn compile_package(source: &str, others: &[(&str, &str)]) -> Result<Vec<u8>, String> {
+    let package = folder().join(format!("package-{}", next()));
+    std::fs::create_dir(&package).unwrap();
+    let guest = package.join("guest.atto");
+    let ir = package.join("guest.ll");
     std::fs::write(&guest, source).unwrap();
+    if !others.is_empty() {
+        let manifest = "[package]\nname = \"guest\"\nversion = \"0.0.0\"\n";
+        std::fs::write(package.join(".atto.pkg.toml"), manifest).unwrap();
+    }
+    for (name, text) in others {
+        let file = package.join(name);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
     let built = finish(
         Command::new(env!("CARGO_BIN_EXE_atto-llvm"))
             .arg("--emit-nominal-llvm-v1")
             .args([&guest, Path::new("-o"), &ir]),
     );
     if built.status.success() {
-        Ok(ir)
+        Ok(std::fs::read(ir).unwrap())
     } else {
         Err(String::from_utf8_lossy(&built.stderr).into_owned())
     }
@@ -120,7 +140,20 @@ pub fn compile(source: &str) -> Result<PathBuf, String> {
 /// not a checked failure and panics here.
 #[allow(dead_code)] // not every test that includes this file runs programs so
 pub fn run(source: &str) -> Option<i64> {
-    print(source).map(|text| text.trim().parse().unwrap())
+    run_package(source, &[])
+}
+
+/// `None` is a checked guest failure.
+#[allow(dead_code)]
+pub fn run_package(source: &str, others: &[(&str, &str)]) -> Option<i64> {
+    let ir = compile_package(source, others).unwrap_or_else(|error| panic!("{source}\n{error}"));
+    run_object(ir)
+}
+
+/// `None` is a checked guest failure.
+#[allow(dead_code)]
+pub fn run_object(ir: Vec<u8>) -> Option<i64> {
+    print_ir(&ir).map(|text| text.trim().parse().unwrap())
 }
 
 /// Everything the program prints, ending with the value of `main`.
@@ -129,8 +162,14 @@ pub fn output(source: &str) -> String {
     print(source).expect("checked guest failure")
 }
 
+#[allow(dead_code)]
 fn print(source: &str) -> Option<String> {
-    let ir = compile(source).unwrap_or_else(|error| panic!("{source}\n{error}"));
+    print_ir(&compile(source).unwrap_or_else(|error| panic!("{source}\n{error}")))
+}
+
+fn print_ir(code: &[u8]) -> Option<String> {
+    let ir = folder().join(format!("program-{}.ll", next()));
+    std::fs::write(&ir, code).unwrap();
     let at = |level: &str| {
         let program = ir.with_extension(&level[1..]);
         let mut arguments = vec![level, "-pthread", "-Wno-override-module", text(&ir)];
@@ -141,13 +180,13 @@ fn print(source: &str) -> Option<String> {
         match ran.status.code() {
             Some(0) => Some(String::from_utf8(ran.stdout).unwrap()),
             Some(FAILED) => None,
-            _ => panic!("{level} {}\n{source}", ran.status),
+            _ => panic!("{level} {} {}", ran.status, ir.display()),
         }
     };
     let (optimized, plain) = std::thread::scope(|threads| {
         let plain = threads.spawn(|| at("-O0"));
         (at("-O2"), plain.join().unwrap())
     });
-    assert_eq!(plain, optimized, "-O0 and -O2 differ\n{source}");
+    assert_eq!(plain, optimized, "-O0 and -O2 differ: {}", ir.display());
     plain
 }
