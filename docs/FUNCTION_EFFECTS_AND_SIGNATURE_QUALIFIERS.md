@@ -35,7 +35,15 @@
 - A value conditional may call it. Undeclared functions that the compiler
   proves pure by itself are still accepted there, as before.
 
-Not supported yet: `pure` on methods, and `pure` together with `using`.
+Not supported yet, although the spec allows the last three in a `pure` body:
+
+- `pure` on methods, and `pure` together with `using`.
+- Calling a method.
+- `throw!`.
+- Writing to an object or array that the function itself created.
+
+Functions in the standard library are not marked `pure` yet, so a `pure`
+function cannot call them.
 
 ## Selected proposed surface syntax
 

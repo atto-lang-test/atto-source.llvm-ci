@@ -89,6 +89,13 @@ const ACCEPTED: &[(&str, &str, i32)] = &[
         42,
     ),
     (
+        "imported",
+        "import fnc inc from './honest_lib';
+         pure fnc f(int x): int { return inc(x); }
+         pub fnc main(): int { return true ? f(41) : 0; }",
+        42,
+    ),
+    (
         "pure_is_still_a_name",
         "fnc twice(int pure): int { return pure * 2; }
          pub fnc main(): int { return twice(21); }",
@@ -167,6 +174,27 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "E_UNSUPPORTED: pure fnc 'f'",
     ),
     (
+        // The constructor's own body counts, not only the arguments passed to it.
+        "effect_in_a_constructor_check",
+        "fnc noisy(int x): int { stdio.println(x); return x; }
+         define pub class P as
+           pub final int value;
+           pub constructor(int value) {
+             if noisy(value) < 1 do throw! new Error(\"bad\"); fi
+             self.value = value;
+           }
+         end
+         pure fnc f(int x): int { val P p = new P(x); return p.value; }
+         pub fnc main(): int { return f(1); }",
+        "E_PURE: pure fnc 'f'",
+    ),
+    (
+        "imported_function_that_lies",
+        "import fnc liar from './liar_lib';
+         pub fnc main(): int { return liar(1); }",
+        ".liar' cannot perform I/O",
+    ),
+    (
         "writes_a_borrowed_object",
         "define class Cell as
            pub let int value = 0;
@@ -198,6 +226,12 @@ const REFUSED: &[(&str, &str, &str)] = &[
     ),
     ("async", "pure async fnc f(): int { return 1; } pub fnc main(): int { return 0; }", "after pure"),
     ("repeated", "pure pure fnc f(): int { return 1; } pub fnc main(): int { return 0; }", "after pure"),
+];
+
+/// Files the programs above import. `liar` claims to be pure and prints.
+const MODULES: &[(&str, &str)] = &[
+    ("honest_lib.atto", "pub pure fnc inc(int x): int { return x + 1; }"),
+    ("liar_lib.atto", "pub pure fnc liar(int x): int { stdio.println(x); return x; }"),
 ];
 
 struct Tools {
@@ -245,6 +279,9 @@ fn main() {
     let dir = env::temp_dir().join(format!("atto-native-pure-{}", std::process::id()));
     fs::create_dir_all(&dir).expect("create work directory");
     let tools = Tools { compiler: Path::new(&args[0]).into(), clang: Path::new(&args[1]).into(), dir };
+    for (name, source) in MODULES {
+        fs::write(tools.dir.join(name), source).expect("write module");
+    }
     for (name, source, status) in ACCEPTED {
         for level in ["-O0", "-O2"] {
             let ran = tools.run(name, source, level);
