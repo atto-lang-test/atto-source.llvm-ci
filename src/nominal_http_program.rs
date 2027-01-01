@@ -143,6 +143,9 @@ pub(super) fn begin_array_scratch(builder: &mut FunctionBuilder<'_>, context: Va
     builder
         .ins()
         .store(MemFlagsData::new(), next, context, ARRAY_GENERATION);
+    builder
+        .ins()
+        .store(MemFlagsData::new(), next, context, ARRAY_SCRATCH_GENERATION);
     let one = constant(builder, 1);
     builder
         .ins()
@@ -1972,7 +1975,9 @@ fn emit_root(
         texts: text,
         locals: LocalStorage::Root(storage, 0),
         array_context,
+        array_frame: None,
         actor_heap: None,
+        counters: Counters::Refused,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -2168,7 +2173,9 @@ fn emit_serve_lane(
         texts: text,
         locals: LocalStorage::Root(storage, 0),
         array_context,
+        array_frame: None,
         actor_heap: None,
+        counters: Counters::Refused,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -2493,6 +2500,7 @@ fn live_before(
                 live = joined;
             }
             Instruction::Loop(body, _) => live = loop_live(body, &live),
+            Instruction::Cover(_) => {}
             Instruction::Break | Instruction::Continue => live = break_exit.clone(),
             // These general loop/catch forms are not yet suspendable actor
             // control regions. Keep their analysis conservative.
@@ -3459,7 +3467,9 @@ fn emit_actor<'a>(
             LocalStorage::Ssa(locals)
         },
         array_context,
+        array_frame: None,
         actor_heap: Some([heap, domain, epoch]),
+        counters: Counters::Refused,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -3594,7 +3604,9 @@ fn emit_actor<'a>(
             texts: text,
             locals: LocalStorage::Ssa(locals),
             array_context: None,
+            array_frame: None,
             actor_heap: Some(heap),
+            counters: Counters::Refused,
             depth,
             breaks: Vec::new(),
             continues: Vec::new(),
@@ -3887,7 +3899,10 @@ fn http_statement_ops(code: &[Instruction], ops: &mut BTreeSet<HttpOp>) {
                 http_statement_ops(body, ops);
                 http_statement_ops(catch, ops);
             }
-            Instruction::Return(None) | Instruction::Break | Instruction::Continue => {}
+            Instruction::Return(None)
+            | Instruction::Break
+            | Instruction::Continue
+            | Instruction::Cover(_) => {}
         }
     }
 }
@@ -4025,7 +4040,9 @@ fn emit_task(
         texts,
         locals: LocalStorage::Root(storage, 0),
         array_context,
+        array_frame: None,
         actor_heap: None,
+        counters: Counters::Refused,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -4264,7 +4281,9 @@ pub(super) fn emit_pipe_receive(
         texts,
         locals: LocalStorage::Root(storage, 0),
         array_context: Some(arrays),
+        array_frame: None,
         actor_heap: None,
+        counters: Counters::Refused,
         depth,
         breaks: vec![],
         continues: vec![],

@@ -1,4 +1,4 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift d8c5d85e4cda.
+//! Nominal graph SSA planning pinned from atto-source.cranelift 763019da035c.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
@@ -16,6 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 #[cfg(test)]
 #[path = "nominal_array_generation_test.rs"]
 mod array_generation_test;
+#[path = "nominal_array_lifetime.rs"]
+mod array_lifetime;
 #[path = "nominal_http_native.rs"]
 mod http;
 #[path = "nominal_http_program.rs"]
@@ -44,7 +46,8 @@ const I64: cranelift_codegen::ir::Type = types::I64;
 const I32: cranelift_codegen::ir::Type = types::I32;
 // Each shared ABI region admits 64 live array owners. The invocation
 // owns a bounded table of regions and nonrecycled logical array indices.
-const ARRAYS_PER_REGION: i64 = 64;
+const ARRAYS_PER_REGION: i64 = 1 << ARRAY_REGION_BITS;
+const ARRAY_REGION_BITS: i64 = 6;
 const ROOT_REGION_LIMIT: i64 = 64;
 const MAX_NATIVE_CALL_DEPTH: i64 = 512;
 const ROOT_ARRAY_LIMIT: i64 = ARRAYS_PER_REGION * ROOT_REGION_LIMIT;
@@ -68,7 +71,9 @@ const ARRAY_GENERATIONS: i32 = ARRAY_TOKENS + ROOT_ARRAY_LIMIT as i32 * 8;
 const ARRAY_CLI_ROOT: i32 = ARRAY_GENERATIONS + ROOT_ARRAY_LIMIT as i32 * 8;
 const ARRAY_CLI_SCRATCH: i32 = ARRAY_CLI_ROOT + 8;
 const ARRAY_ACTOR_STATE: i32 = ARRAY_CLI_SCRATCH + 8;
-const ARRAY_CONTEXT_BYTES: i32 = ARRAY_ACTOR_STATE + 8;
+/// The generation of the first array made in the open scratch turn.
+const ARRAY_SCRATCH_GENERATION: i32 = ARRAY_ACTOR_STATE + 8;
+const ARRAY_CONTEXT_BYTES: i32 = ARRAY_SCRATCH_GENERATION + 8;
 fn declare(
     module: &mut IrModule,
     name: &str,
@@ -505,6 +510,8 @@ fn tail_output(function: &Function) -> Option<PreparedOutput> {
 }
 
 struct FunctionGraph<'a> {
+    program: &'a Program,
+    lifetimes: &'a array_lifetime::ArrayLifetimes,
     ids: &'a [Option<FuncId>],
     prepared: &'a [Option<PreparedOutput>],
     serve: &'a BTreeMap<usize, (FuncId, FuncId)>,
@@ -582,6 +589,47 @@ fn v2_refs(
     let access = graph.array_access.map(|ids| ids.references(module, ctx));
     (prepare, layouts, access)
 }
+/// How one function gives back the array slots it used.
+#[derive(Clone, Copy)]
+struct ArrayFrame<'a> {
+    program: &'a Program,
+    lifetimes: &'a array_lifetime::ArrayLifetimes,
+    function: usize,
+    /// Where a return goes when it has arrays to free first.
+    exit: Option<Block>,
+}
+/// What a function does with `Instruction::Cover`.
+#[allow(dead_code)] // this backend only refuses them
+#[derive(Clone, Copy)]
+enum Counters<'a, T> {
+    /// Fails, so that no lane can drop a counter silently.
+    Refused,
+    /// Emits nothing: used to prove that counters are the only difference.
+    Skipped,
+    /// The counter block, and the counter of each site.
+    At(T, &'a [u32]),
+    /// Three call counters for each row, and the row of each function. A
+    /// function only sees its own row.
+    Calls(T, &'a [Option<u32>]),
+}
+/// One past the largest count of a profiler row, so that it means "more".
+const CALLS_MAX: i64 = 1 << 32;
+#[derive(Clone, Copy)]
+enum CallEvent {
+    Entered,
+    Normal,
+    Exceptional,
+}
+impl Counters<'_, cranelift_codegen::ir::GlobalValue> {
+    fn call(&self, builder: &mut FunctionBuilder<'_>, event: CallEvent) {
+        if let Counters::Calls(block, [Some(row)]) = *self {
+            let base = builder.ins().symbol_value(I64, block);
+            let counter = row * 3 + event as u32;
+            unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter} {CALLS_MAX}");
+        }
+    }
+}
+
 struct Lower<'a, 'b> {
     builder: &'a mut FunctionBuilder<'b>,
     imports: Imports<FuncRef>,
@@ -595,7 +643,9 @@ struct Lower<'a, 'b> {
     texts: BTreeMap<String, cranelift_codegen::ir::GlobalValue>,
     locals: LocalStorage,
     array_context: Option<Value>,
+    array_frame: Option<ArrayFrame<'a>>,
     actor_heap: Option<[Value; 3]>,
+    counters: Counters<'a, cranelift_codegen::ir::GlobalValue>,
     depth: Value,
     breaks: Vec<Block>,
     continues: Vec<Block>,
@@ -701,11 +751,14 @@ impl Lower<'_, '_> {
                 .load(I64, MemFlagsData::new(), context, ARRAY_SCRATCH_ACTIVE);
         let no_scratch = self.builder.ins().icmp_imm_s(IntCC::Equal, scratch, 0);
         let generation = self.builder.ins().ushr_imm_s(array, ARRAY_SLOT_BITS);
-        let current = self
-            .builder
-            .ins()
-            .load(I64, MemFlagsData::new(), context, ARRAY_GENERATION);
-        let in_scratch = self.builder.ins().icmp(IntCC::Equal, generation, current);
+        let first =
+            self.builder
+                .ins()
+                .load(I64, MemFlagsData::new(), context, ARRAY_SCRATCH_GENERATION);
+        let in_scratch =
+            self.builder
+                .ins()
+                .icmp(IntCC::UnsignedGreaterThanOrEqual, generation, first);
         let writable = self.builder.ins().bor(no_scratch, in_scratch);
         guard(self.builder, writable, self.fail);
         Ok((region, token))
@@ -723,18 +776,23 @@ impl Lower<'_, '_> {
                 .icmp_imm_s(IntCC::UnsignedLessThan, count, ROOT_ARRAY_LIMIT);
         guard(self.builder, admitted, self.fail);
         let region_slot = region_address(self.builder, context, count);
-        let in_region = self.builder.ins().band_imm_s(count, ARRAYS_PER_REGION - 1);
-        let ready = self.builder.create_block();
-        let create = self.builder.create_block();
-        self.builder.ins().brif(in_region, ready, &[], create, &[]);
-        self.builder.switch_to_block(create);
-        self.builder.seal_block(create);
-        let status = call(self.builder, arrays.begin, &[region_slot]);
-        zero_guard(self.builder, status, self.fail);
+        // Regions stay open when their arrays are freed, so this one may be open.
+        let region_index = self.builder.ins().ushr_imm_s(count, ARRAY_REGION_BITS);
         let opened = self
             .builder
             .ins()
             .load(I64, MemFlagsData::new(), context, REGION_COUNT);
+        let is_open = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, region_index, opened);
+        let ready = self.builder.create_block();
+        let create = self.builder.create_block();
+        self.builder.ins().brif(is_open, ready, &[], create, &[]);
+        self.builder.switch_to_block(create);
+        self.builder.seal_block(create);
+        let status = call(self.builder, arrays.begin, &[region_slot]);
+        zero_guard(self.builder, status, self.fail);
         let opened = self.builder.ins().iadd_imm_s(opened, 1);
         self.builder
             .ins()
@@ -1651,15 +1709,52 @@ impl Lower<'_, '_> {
         self.builder.seal_block(join);
         Ok(self.builder.block_params(join)[0])
     }
+    /// Marks the arrays in use before a loop whose rounds can free their own.
+    fn round_mark(
+        &mut self,
+        condition: &Guest,
+        step: &[Instruction],
+        body: &[Instruction],
+    ) -> Option<Value> {
+        let frame = self.array_frame?;
+        let context = self.array_context?;
+        frame
+            .lifetimes
+            .round_frees(frame.program, frame.function, condition, step, body)
+            .then(|| array_mark(self.builder, context))
+    }
+    fn end_round(&mut self, mark: Option<Value>) -> Result<(), String> {
+        if let Some(mark) = mark {
+            let context = self.array_context.ok_or("E_NOMINAL_ARRAY_CONTEXT")?;
+            let arrays = self.imports.arrays.as_ref().ok_or("E_NOMINAL_ARRAY_ABI")?;
+            release_arrays_to(self.builder, arrays, context, mark);
+        }
+        Ok(())
+    }
     fn statements(&mut self, code: &[Instruction]) -> Result<bool, String> {
         for (position, instr) in code.iter().enumerate() {
             match instr {
+                Instruction::Cover(site) => match self.counters {
+                    Counters::Refused => return Err("E_COVERAGE_UNSUPPORTED".into()),
+                    Counters::Skipped | Counters::Calls(..) => {}
+                    Counters::At(block, order) => {
+                        let base = self.builder.ins().symbol_value(I64, block);
+                        let counter = order[*site as usize];
+                        unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter}");
+                    }
+                },
                 Instruction::Let(index, expr) | Instruction::Set(index, expr) => {
                     let value = self.expression(expr)?;
                     self.store_local(*index, value)?;
                 }
                 Instruction::For(init, condition, step, body, scoped_ingress) => {
                     self.statements(init)?;
+                    // A scoped loop already frees each round with its turn.
+                    let mark = if *scoped_ingress == LoopScratch::None {
+                        self.round_mark(condition, step, body)
+                    } else {
+                        None
+                    };
                     let header = self.builder.create_block();
                     let loop_body = self.builder.create_block();
                     let exit = self.builder.create_block();
@@ -1689,6 +1784,7 @@ impl Lower<'_, '_> {
                     self.builder.switch_to_block(step_block);
                     self.builder.seal_block(step_block);
                     self.statements(step)?;
+                    self.end_round(mark)?;
                     if let Some(owned) = scoped {
                         self.end_cli_iteration(owned)?;
                     }
@@ -1709,6 +1805,7 @@ impl Lower<'_, '_> {
                     self.store_local(*array_index, token)?;
                     let zero = constant(self.builder, 0);
                     self.store_local(*counter_index, zero)?;
+                    let mark = self.round_mark(&Guest::Int(0), &[], body);
                     let header = self.builder.create_block();
                     let loop_body = self.builder.create_block();
                     let exit = self.builder.create_block();
@@ -1739,22 +1836,31 @@ impl Lower<'_, '_> {
                     self.builder.seal_block(step);
                     let next = self.builder.ins().iadd_imm_s(counter, 1);
                     self.store_local(*counter_index, next)?;
+                    self.end_round(mark)?;
                     self.builder.ins().jump(header, &[]);
                     self.builder.seal_block(header);
                     self.builder.switch_to_block(exit);
                     self.builder.seal_block(exit);
                 }
                 Instruction::Loop(body, _) => {
+                    let mark = self.round_mark(&Guest::Int(1), &[], body);
                     let header = self.builder.create_block();
                     let exit = self.builder.create_block();
+                    let round_end = mark.map(|_| self.builder.create_block());
                     self.builder.ins().jump(header, &[]);
                     self.builder.switch_to_block(header);
                     self.breaks.push(exit);
-                    self.continues.push(header);
+                    self.continues.push(round_end.unwrap_or(header));
                     let terminated = self.statements(body)?;
                     self.breaks.pop();
                     self.continues.pop();
                     if !terminated {
+                        self.builder.ins().jump(round_end.unwrap_or(header), &[]);
+                    }
+                    if let Some(round_end) = round_end {
+                        self.builder.switch_to_block(round_end);
+                        self.builder.seal_block(round_end);
+                        self.end_round(mark)?;
                         self.builder.ins().jump(header, &[]);
                     }
                     self.builder.seal_block(header);
@@ -1872,6 +1978,11 @@ impl Lower<'_, '_> {
                         Some(value) => self.expression(value)?,
                         None => constant(self.builder, 0),
                     };
+                    self.counters.call(self.builder, CallEvent::Normal);
+                    if let Some(exit) = self.array_frame.and_then(|frame| frame.exit) {
+                        self.builder.ins().jump(exit, &[BlockArg::Value(value)]);
+                        return Ok(true);
+                    }
                     let success = self.builder.ins().iconst(I32, 0);
                     self.builder.ins().return_(&[value, success]);
                     return Ok(true);
@@ -2052,7 +2163,7 @@ fn collect_code(code: &[Instruction], texts: &mut BTreeMap<String, ()>, calls: &
                 collect_code(no, texts, calls);
             }
             Instruction::Loop(body, _) => collect_code(body, texts, calls),
-            Instruction::Break | Instruction::Continue => {}
+            Instruction::Break | Instruction::Continue | Instruction::Cover(_) => {}
             Instruction::Try(body, _failure_slot, catch) => {
                 collect_code(body, texts, calls);
                 collect_code(catch, texts, calls);
@@ -2103,6 +2214,7 @@ fn emit_function(
     index: usize,
     function: &Function,
     texts: &BTreeMap<String, cranelift_module::DataId>,
+    counters: Counters<'_, cranelift_module::DataId>,
 ) -> Result<(), String> {
     let function_id = graph.ids[index].ok_or("E_NOMINAL_MISSING_FUNCTION")?;
     let mut ctx = module.make_context();
@@ -2129,6 +2241,17 @@ fn emit_function(
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
     let task_callbacks = task_refs(module, &mut ctx, graph);
     let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
+    let counters = match counters {
+        Counters::Refused => Counters::Refused,
+        Counters::Skipped => Counters::Skipped,
+        Counters::At(data, order) => {
+            Counters::At(module.declare_data_in_func(data, &mut ctx.func), order)
+        }
+        Counters::Calls(data, rows) => Counters::Calls(
+            module.declare_data_in_func(data, &mut ctx.func),
+            &rows[index..=index],
+        ),
+    };
     let mut fbctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
     let entry = builder.create_block();
@@ -2152,10 +2275,27 @@ fn emit_function(
         builder
             .ins()
             .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, depth, MAX_NATIVE_CALL_DEPTH);
-    guard(&mut builder, bounded, fail);
+    // A call past the depth limit never enters the function.
+    let refused = match counters {
+        Counters::Calls(..) => builder.create_block(),
+        _ => fail,
+    };
+    guard(&mut builder, bounded, refused);
+    counters.call(&mut builder, CallEvent::Entered);
     for (position, value) in parameters.into_iter().enumerate() {
         builder.def_var(locals[position], value);
     }
+    let array_exit = match array_context {
+        Some(context)
+            if graph.prepared[index].is_none()
+                && graph.lifetimes.call_frees(graph.program, index) =>
+        {
+            let mark = array_mark(&mut builder, context);
+            Some((builder.create_block(), (context, mark)))
+        }
+        _ => None,
+    };
+    let array_exit_imports = imports.arrays;
     let mut lower = Lower {
         builder: &mut builder,
         imports,
@@ -2169,7 +2309,14 @@ fn emit_function(
         texts,
         locals: LocalStorage::Ssa(locals),
         array_context,
+        array_frame: Some(ArrayFrame {
+            program: graph.program,
+            lifetimes: graph.lifetimes,
+            function: index,
+            exit: array_exit.map(|(exit, _)| exit),
+        }),
         actor_heap: None,
+        counters,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -2190,13 +2337,33 @@ fn emit_function(
     } else if !lower.statements(&function.body)? {
         return Err("E_NOMINAL_MISSING_NATIVE_RETURN".into());
     }
+    if let Some((exit, (context, mark))) = array_exit {
+        let arrays = array_exit_imports.as_ref().ok_or("E_NOMINAL_ARRAY_ABI")?;
+        let value = builder.append_block_param(exit, I64);
+        builder.switch_to_block(exit);
+        builder.seal_block(exit);
+        release_arrays_to(&mut builder, arrays, context, mark);
+        let success = builder.ins().iconst(I32, 0);
+        builder.ins().return_(&[value, success]);
+    }
     builder.switch_to_block(fail);
     builder.seal_block(fail);
+    counters.call(&mut builder, CallEvent::Exceptional);
+    if refused != fail {
+        let done = builder.create_block();
+        builder.ins().jump(done, &[]);
+        builder.switch_to_block(refused);
+        builder.seal_block(refused);
+        builder.ins().jump(done, &[]);
+        builder.switch_to_block(done);
+        builder.seal_block(done);
+    }
     let zero = constant(&mut builder, 0);
     let failure = builder.ins().iconst(I32, 1);
     builder.ins().return_(&[zero, failure]);
     builder.switch_to_block(exception);
     builder.seal_block(exception);
+    counters.call(&mut builder, CallEvent::Exceptional);
     let zero = constant(&mut builder, 0);
     let thrown = builder.ins().iconst(I32, 2);
     builder.ins().return_(&[zero, thrown]);
@@ -2206,16 +2373,16 @@ fn emit_function(
         .map_err(|e| e.to_string())
 }
 
-fn retire_arrays_to(
+/// Drops every array made since the mark. Its regions stay open for the next.
+fn drop_arrays_to(
     builder: &mut FunctionBuilder<'_>,
     arrays: &ArrayImports<FuncRef>,
     context: Value,
     array_mark: Value,
-    region_mark: Value,
 ) {
     let header = builder.create_block();
     let drop_block = builder.create_block();
-    let regions = builder.create_block();
+    let dropped = builder.create_block();
     builder.ins().jump(header, &[]);
     builder.switch_to_block(header);
     let count = builder
@@ -2224,7 +2391,7 @@ fn retire_arrays_to(
     let pending = builder
         .ins()
         .icmp(IntCC::UnsignedGreaterThan, count, array_mark);
-    builder.ins().brif(pending, drop_block, &[], regions, &[]);
+    builder.ins().brif(pending, drop_block, &[], dropped, &[]);
     builder.switch_to_block(drop_block);
     builder.seal_block(drop_block);
     let next = builder.ins().iadd_imm_s(count, -1);
@@ -2246,10 +2413,23 @@ fn retire_arrays_to(
         .store(MemFlagsData::new(), next, context, ARRAY_COUNT);
     builder.ins().jump(header, &[]);
     builder.seal_block(header);
+    builder.switch_to_block(dropped);
+    builder.seal_block(dropped);
+}
+fn retire_arrays_to(
+    builder: &mut FunctionBuilder<'_>,
+    arrays: &ArrayImports<FuncRef>,
+    context: Value,
+    array_mark: Value,
+    region_mark: Value,
+) {
+    drop_arrays_to(builder, arrays, context, array_mark);
     // Free every opened native region, including an empty last region
     // whose subsequent array allocation failed.
+    let regions = builder.create_block();
     let close = builder.create_block();
     let end = builder.create_block();
+    builder.ins().jump(regions, &[]);
     builder.switch_to_block(regions);
     let opened = builder
         .ins()
@@ -2271,6 +2451,49 @@ fn retire_arrays_to(
     builder.seal_block(regions);
     builder.switch_to_block(end);
     builder.seal_block(end);
+}
+
+/// The number of array slots in use.
+fn array_mark(builder: &mut FunctionBuilder<'_>, context: Value) -> Value {
+    builder
+        .ins()
+        .load(I64, MemFlagsData::new(), context, ARRAY_COUNT)
+}
+/// Frees every array made since the mark. The caller has shown that none can be
+/// reached any more. The next arrays get a new generation, so a handle that
+/// survived by mistake is refused instead of naming one of them.
+fn release_arrays_to(
+    builder: &mut FunctionBuilder<'_>,
+    arrays: &ArrayImports<FuncRef>,
+    context: Value,
+    mark: Value,
+) {
+    let release = builder.create_block();
+    let done = builder.create_block();
+    let count = builder
+        .ins()
+        .load(I64, MemFlagsData::new(), context, ARRAY_COUNT);
+    let generation = builder
+        .ins()
+        .load(I64, MemFlagsData::new(), context, ARRAY_GENERATION);
+    let grown = builder.ins().icmp(IntCC::UnsignedGreaterThan, count, mark);
+    // Without a generation left to hand out, the arrays stay until the end.
+    let renewable =
+        builder
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedLessThan, generation, ARRAY_GENERATION_LIMIT);
+    let release_now = builder.ins().band(grown, renewable);
+    builder.ins().brif(release_now, release, &[], done, &[]);
+    builder.switch_to_block(release);
+    builder.seal_block(release);
+    drop_arrays_to(builder, arrays, context, mark);
+    let next = builder.ins().iadd_imm_s(generation, 1);
+    builder
+        .ins()
+        .store(MemFlagsData::new(), next, context, ARRAY_GENERATION);
+    builder.ins().jump(done, &[]);
+    builder.switch_to_block(done);
+    builder.seal_block(done);
 }
 
 fn close_arrays(builder: &mut FunctionBuilder<'_>, arrays: &ArrayImports<FuncRef>, context: Value) {
@@ -2302,6 +2525,7 @@ fn init_array_context(builder: &mut FunctionBuilder<'_>, context: Value) {
         ARRAY_CLI_ROOT,
         ARRAY_CLI_SCRATCH,
         ARRAY_ACTOR_STATE,
+        ARRAY_SCRATCH_GENERATION,
     ] {
         builder
             .ins()
@@ -2418,6 +2642,14 @@ pub(crate) fn emit_with_address_sanitizer(
     program: &Program,
     sanitize_address: bool,
 ) -> Result<String, String> {
+    emit_with(program, sanitize_address, |_| Ok(Counters::Refused))
+}
+
+fn emit_with<'a>(
+    program: &Program,
+    sanitize_address: bool,
+    counters: impl FnOnce(&mut IrModule) -> Result<Counters<'a, cranelift_module::DataId>, String>,
+) -> Result<String, String> {
     let mut module = IrModule::new();
     if module.target_config().pointer_type() != I64 {
         return Err("E_NOMINAL_TARGET: 64-bit hosted target required".into());
@@ -2456,6 +2688,10 @@ pub(crate) fn emit_with_address_sanitizer(
                     .serve_callbacks
                     .iter()
                     .any(|index| reachable[*index])));
+    let counters = counters(&mut module)?;
+    if hosted && !matches!(counters, Counters::Refused) {
+        return Err("E_COVERAGE_UNSUPPORTED: hosted programs".into());
+    }
     if hosted && !program.uses_cli && program.actors.is_empty() {
         return Err("E_HTTP_SOURCE_GRAPH: native HTTP actor descriptors required".into());
     }
@@ -2640,7 +2876,10 @@ pub(crate) fn emit_with_address_sanitizer(
     } else {
         None
     };
+    let lifetimes = array_lifetime::ArrayLifetimes::new(program);
     let graph = FunctionGraph {
+        program,
+        lifetimes: &lifetimes,
         ids: &ids,
         prepared: &prepared_outputs,
         serve: &serve_callbacks,
@@ -2652,8 +2891,16 @@ pub(crate) fn emit_with_address_sanitizer(
     };
     for (index, function) in program.functions.iter().enumerate() {
         if ids[index].is_some() {
-            emit_function(&mut module, &imports, &graph, index, function, &texts)
-                .map_err(|error| format!("{error} in native callable {index}"))?;
+            emit_function(
+                &mut module,
+                &imports,
+                &graph,
+                index,
+                function,
+                &texts,
+                counters,
+            )
+            .map_err(|error| format!("{error} in native callable {index}"))?;
         }
     }
     if hosted {
