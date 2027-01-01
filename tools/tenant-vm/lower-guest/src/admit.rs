@@ -1,6 +1,6 @@
 //! What a Wasm module must look like before anything else touches it. Checks the structure that the lowering depends on.
 //! Whether the instructions are valid is wasm2c's job after this.
-use crate::{refuse, Refused};
+use crate::{interface, refuse, Refused};
 use std::collections::{BTreeMap, BTreeSet};
 
 const WASM_MAGIC: &[u8] = b"\0asm\x01\0\0\0";
@@ -8,6 +8,7 @@ pub const PAGE: u64 = 65536;
 const FUNCREF: u8 = 0x70;
 /// i32, i64, f32, f64. No v128, no references.
 const VALUE_TYPES: [u8; 4] = [0x7F, 0x7E, 0x7D, 0x7C];
+const I32: u8 = 0x7F;
 const I64: u8 = 0x7E;
 
 // Lowering time grows much faster than module size: a 2 MiB module with large functions took clang -O2 4m37s, so module
@@ -21,14 +22,31 @@ const MAX_GLOBALS: u32 = 1024;
 
 /// The only functions a module may import, each with exactly this signature. The adapter defines them for this signature,
 /// and C linking would not notice a module that declared another.
-pub const HOST_IMPORTS: [(&str, &[u8], &[u8]); 3] =
-    [("oreslang_vm_spawn", &[I64], &[I64]), ("oreslang_vm_send", &[I64, I64], &[]), ("oreslang_vm_stop", &[I64], &[])];
+pub const HOST_IMPORTS: [(&str, &[u8], &[u8]); 5] = [
+    ("oreslang_vm_spawn", &[I64], &[I64]),
+    ("oreslang_vm_send", &[I64, I64], &[]),
+    ("oreslang_vm_stop", &[I64], &[]),
+    ("atto_vm_send", &[I64, I32, I32], &[I32]),
+    ("atto_vm_stop", &[I64], &[I32]),
+];
 
 #[derive(Debug)]
 pub struct Report {
     pub table_slots: u32,
     pub functions: u32,
     pub exports: BTreeSet<String>,
+    /// What the module says about its actors. Not checked here.
+    pub actors: Option<String>,
+}
+impl Report {
+    pub fn require(&self, exports: &[String]) -> Result<(), Refused> {
+        let missing: Vec<&str> =
+            exports.iter().filter(|name| !self.exports.contains(*name)).map(String::as_str).collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        refuse(format!("missing required exports: {}", missing.join(", ")))
+    }
 }
 
 /// Every read is checked against `end`, which never goes past the end of the data.
@@ -98,7 +116,7 @@ fn section_order(section: u8) -> Option<u8> {
     })
 }
 
-pub fn admit(data: &[u8], required_exports: &[String], memory_bytes: u64) -> Result<Report, Refused> {
+pub fn admit(data: &[u8], memory_bytes: u64) -> Result<Report, Refused> {
     if data.len() > MAX_MODULE_BYTES {
         return refuse(format!("module is {} bytes, limit {MAX_MODULE_BYTES}", data.len()));
     }
@@ -112,11 +130,17 @@ pub fn admit(data: &[u8], required_exports: &[String], memory_bytes: u64) -> Res
     let mut types: Vec<(&[u8], &[u8])> = Vec::new();
     let mut imported = BTreeSet::new();
     let mut exports = BTreeMap::new();
+    let mut actors = None;
     while !module.data.is_empty() {
         let section = module.byte()?;
         let (_, mut body) = module.part("section")?;
         if section == 0 {
-            body.name()?;
+            if body.name()? == interface::SECTION {
+                let text = std::str::from_utf8(body.data).or_else(|_| refuse("the actors' section is not UTF-8"))?;
+                if actors.replace(text.to_string()).is_some() {
+                    return refuse("more than one section about the actors");
+                }
+            }
             continue;
         }
         let Some(order) = section_order(section) else {
@@ -243,12 +267,7 @@ pub fn admit(data: &[u8], required_exports: &[String], memory_bytes: u64) -> Res
     if !memory_imported {
         return refuse("module does not import env.memory");
     }
-    let missing: Vec<&str> =
-        required_exports.iter().filter(|name| !exports.contains_key(*name)).map(String::as_str).collect();
-    if !missing.is_empty() {
-        return refuse(format!("missing required exports: {}", missing.join(", ")));
-    }
-    Ok(Report { table_slots, functions, exports: exports.into_keys().collect() })
+    Ok(Report { table_slots, functions, exports: exports.into_keys().collect(), actors })
 }
 
 #[cfg(test)]
@@ -270,13 +289,24 @@ mod tests {
         section(2, &[b"\x01\x03env\x06memory\x02", limits].concat())
     }
     fn refusal(data: &[u8]) -> String {
-        admit(data, &[], 2 * PAGE).expect_err("was admitted").0
+        admit(data, 2 * PAGE).expect_err("was admitted").0
     }
 
     #[test]
     fn admits_a_module_that_only_imports_its_memory() {
-        let report = admit(&module(&[memory(&[1, 2, 2])]), &[], 2 * PAGE).unwrap();
+        let report = admit(&module(&[memory(&[1, 2, 2])]), 2 * PAGE).unwrap();
         assert_eq!((report.table_slots, report.functions, report.exports.len()), (0, 0, 0));
+        assert!(report.actors.is_none() && report.require(&["turn".into()]).is_err());
+    }
+
+    #[test]
+    fn finds_what_a_module_says_about_its_actors() {
+        let note = |text: &[u8]| section(0, &[b"\x15atto.tenant.actors.v1", text].concat());
+        let with = |notes: &[Vec<u8>]| module(&[&[memory(&[1, 2, 2])], notes].concat());
+        let report = admit(&with(&[section(0, b"\x04name!"), note(b"hi")]), 2 * PAGE).unwrap();
+        assert_eq!(report.actors.as_deref(), Some("hi"));
+        assert!(refusal(&with(&[note(b"hi"), note(b"hi")])).contains("more than one section"));
+        assert!(refusal(&with(&[note(b"\xff")])).contains("not UTF-8"));
     }
 
     /// Hand-assembled, so that no text assembler decides whether the attack gets as far as this.
@@ -323,16 +353,17 @@ mod tests {
             section(7, &[1, 1, b'f', 0, 1]),
             section(10, &[1, 4, 1, 1, I64, 0x0B]),
         ]);
-        let report = admit(&whole, &["f".into()], 2 * PAGE).unwrap();
+        let report = admit(&whole, 2 * PAGE).unwrap();
         assert_eq!((report.table_slots, report.functions), (1, 1));
+        report.require(&["f".into()]).unwrap();
         for length in 0..whole.len() {
-            let _ = admit(&whole[..length], &["f".into()], 2 * PAGE);
+            let _ = admit(&whole[..length], 2 * PAGE);
         }
         for at in 0..whole.len() {
             for value in 0..=255 {
                 let mut changed = whole.clone();
                 changed[at] = value;
-                let _ = admit(&changed, &["f".into()], 2 * PAGE);
+                let _ = admit(&changed, 2 * PAGE);
             }
         }
     }
