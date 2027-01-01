@@ -1,4 +1,5 @@
 #include "oreslang/frontend/MethodResolver.hpp"
+#include "oreslang/frontend/AstNames.hpp"
 #include "oreslang/frontend/CallableSelector.hpp"
 #include "oreslang/types/NativeClassLayout.hpp"
 #include <functional>
@@ -21,6 +22,14 @@ void resolve_native_methods(Program& program) {
             if (!seen_slots.insert(native_function_slot(method.static_member ? native_static_member_name(cls.name, method.name) : method.name, method.arity)).second)
                 throw std::runtime_error("duplicate compiler-owned native method slot");
     }
+    // A mut or rebind formal whose body takes or returns the value owns it, so
+    // every call has to transfer. Any other body only uses it: a call may lend.
+    for (auto& fn : program.functions)
+        for (auto& formal : fn.parameters)
+            if (formal.receives_owner && !formal.takes_owner && ast_names::gives_away(fn, formal.name)) {
+                formal.takes_owner = true;
+                formal.mode = Parameter::Mode::Value;
+            }
     std::unordered_map<std::string, const Function*> functions;
     for (const auto& fn : program.functions)
         functions.emplace(native_function_slot(fn.name, fn.parameters.size()), &fn);
@@ -323,6 +332,27 @@ void resolve_native_methods(Program& program) {
             loan.left->resolved_class = element;
             loan.left->array_element_loan = true;
         };
+        // `val v = borrow! c` names the class c for reading, or for writing
+        // with `borrow! mut`. The ownership pass decides how long it lasts.
+        auto infer_class_loan = [&](LocalBinding& local) {
+            if (!local.initializer || local.projected_array_loan) return;
+            const auto& loan = *local.initializer;
+            if ((loan.kind != Expression::Kind::Borrow && loan.kind != Expression::Kind::BorrowMut) ||
+                    !loan.left || loan.left->kind != Expression::Kind::Variable) return;
+            const auto referent = nominal(*loan.left);
+            if (referent.empty() && !local.named_class_loan) return; // not a class: decided later
+            if (referent.empty() || (!local.class_name.empty() && local.class_name != referent))
+                throw std::runtime_error("native class loan requires an owner of the same class at byte " +
+                    std::to_string(local.offset));
+            if (local.assignable)
+                throw std::runtime_error("native class loan requires a val or const binding at byte " +
+                    std::to_string(local.offset));
+            local.class_name = referent;
+            local.named_class_loan = true;
+            local.inferred_scalar = false;
+            local.record_view = false;
+            local.owner_mutable = loan.kind == Expression::Kind::BorrowMut;
+        };
         std::function<void(Statement&)> statement;
         std::function<void(std::vector<Statement>&)> scoped_statements;
         scoped_statements = [&](std::vector<Statement>& body) {
@@ -403,6 +433,7 @@ void resolve_native_methods(Program& program) {
                 expression(local.initializer.get());
                 infer_class_result(local);
                 infer_element_loan(local);
+                infer_class_loan(local);
                 for (auto& arg : local.constructor_arguments) expression(arg.get());
                 shadowed.insert(local.name);
                 if (local.class_name.empty()) owners.erase(local.name);
@@ -423,6 +454,7 @@ void resolve_native_methods(Program& program) {
             for (auto& arg : local.constructor_arguments) expression(arg.get());
             infer_class_result(local);
             infer_element_loan(local);
+            infer_class_loan(local);
             shadowed.insert(local.name);
             if (!local.class_name.empty()) owners.insert_or_assign(local.name, local.class_name);
             else owners.erase(local.name);
