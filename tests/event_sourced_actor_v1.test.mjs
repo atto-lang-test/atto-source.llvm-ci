@@ -166,7 +166,7 @@ function with_rules(stored, rules) {
 }
 
 describe('event-sourced actors', {concurrency: 4}, () => {
-  test('the C interface refuses operations in the wrong order', {skip: host !== 'c'}, async () => {
+  test('the C interface refuses a wrong order of calls, and threads can share a store', {skip: host !== 'c'}, async () => {
     const [ir, [, library]] = [await compile(bank_source), await host_objects], out = fresh('.host');
     await run(cxx, ['-std=c++17', '-g', '-Wall', '-Wextra', '-Werror', '-pedantic', '-Wno-override-module', ...sanitize, `-I${join(root, 'src/main/cpp/oreslang/runtime')}`,
       join(root, 'tests/event_sourced_c_host_order.cpp'), ir, library, '-lsqlite3', '-o', out]);

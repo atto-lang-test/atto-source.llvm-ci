@@ -1,9 +1,11 @@
-// Calls of the C interface in an unusual order.
+// Calls of the C interface in an unusual order, and from several threads.
 #include "EventSourcedHostV1.h"
 
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <thread>
+#include <vector>
 
 extern "C" const char atto_event_sourced_program_v1[];
 extern "C" void atto_event_sourced_test_fail(std::int32_t count, std::int32_t hide);
@@ -69,6 +71,19 @@ int main(int, char** args) {
     CHECK(finish(third, atto_event_sourced_open_v1(third)) == "0 3 ");
     atto_event_sourced_store_renew_v1(store);
     atto_event_sourced_actor_free_v1(third);
+
+    // Actors on different threads share the store.
+    std::vector<std::thread> threads;
+    for (const std::string name : {"one", "two", "three", "four"}) threads.emplace_back([&, name] {
+        char why[64];
+        auto* mine = atto_event_sourced_actor_new_v1(store, atto_event_sourced_program_v1, view(name), why);
+        CHECK(finish(mine, atto_event_sourced_open_v1(mine)) == "0 0 ");
+        for (int i = 0; i < 50; ++i)
+            CHECK(finish(mine, atto_event_sourced_submit_v1(mine, view("deposit-" + std::to_string(i)), view(deposit))) == "0 " + std::to_string(i + 2) + " ");
+        CHECK(finish(mine, atto_event_sourced_release_v1(mine)) == "0 0 ");
+        atto_event_sourced_actor_free_v1(mine);
+    });
+    for (std::thread& thread : threads) thread.join();
     atto_event_sourced_store_close_v1(store);
     std::puts("ok");
 }
