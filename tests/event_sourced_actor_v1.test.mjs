@@ -265,6 +265,9 @@ describe('event-sourced actors', {concurrency: 4}, () => {
       assert.equal(await owner.say(how), 'armed');
       const reply = await owner.ask(how.replace(' ', '-'), command('Withdraw', {amount: 1}));
       assert.deepEqual([reply.status, reply.version, reply.duplicate, reply.effects?.length], ['COMMITTED', 4 + i, false, 1], how);
+      assert.equal(await owner.say('lose 1'), 'armed');
+      const retry = await owner.ask('in', command('Deposit', {amount: 10}));
+      assert.deepEqual([retry.version, retry.duplicate], [3, true], 'a retry is a retry, also if its own commit fails first');
     }
     assert.equal(await owner.say('lose 3'), 'armed');
     assert.equal((await owner.ask('lost', command('Withdraw', {amount: 1}))).status, 'OUTCOME_UNKNOWN');

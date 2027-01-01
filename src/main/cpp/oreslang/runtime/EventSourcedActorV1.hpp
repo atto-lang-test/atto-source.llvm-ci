@@ -93,8 +93,10 @@ inline Outcome perform(Store& store, const Job& job, const Probe& probe = {}) {
                 case Job::Kind::Append:
                     if (probe) probe("before-append", append.operation);
                     out.receipt = store.append(job.stream, job.epoch, append);
-                    // What an earlier attempt stored is new to the caller.
-                    if (out.unknown) out.receipt->duplicate = false;
+                    // What an earlier attempt stored is new to the caller. A command that was
+                    // stored before this one cannot end at this version, unless it has no events.
+                    if (out.unknown && out.receipt->version == append.expected + static_cast<std::int64_t>(append.events.size()))
+                        out.receipt->duplicate = false;
                     if (probe) probe("after-commit", append.operation);
             }
             out.error.clear();
