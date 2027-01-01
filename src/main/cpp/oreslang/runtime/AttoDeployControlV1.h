@@ -111,6 +111,8 @@ AttoDeployStatusV1 atto_deploy_control_set_health_v1(
  * then the line at fault, or 0. The host must not go on without the check. */
 #ifndef ATTO_DEPLOY_CONTROL_TARGETS_ONLY
 AttoDeployStatusV1 atto_deploy_control_trust_v1(AttoDeployControlV1* control, const char* path, size_t* line);
+/* Whether restore refuses the stored image of this cohort because no trusted key signed it. */
+int atto_deploy_control_untrusted_v1(AttoDeployControlV1* control, const char* name);
 #endif
 
 /* --- surviving a restart (optional) ---------------------------------------

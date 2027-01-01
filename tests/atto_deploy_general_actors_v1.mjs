@@ -771,7 +771,7 @@ const restarts = {
       const sign = async (image, cohort = 'Worker') => (await call('sign', '--key', path, '--cohort', cohort, '--sha256', image.sha256)).match(/^signature\t(.*)$/m)[1];
       return [name, { path, line, sign }];
     })));
-    const trust = (name, ...lines) => { const path = join(directory, name); writeFileSync(path, lines.join('\n')); return ['--actor-control-trust', path]; };
+    const trust = (name, ...lines) => { const path = join(directory, name); writeFileSync(path, lines.join('\n'), { mode: 0o644 }); return ['--actor-control-trust', path]; };
     const [ours, both, others] = [trust('1', '# who may deploy', '', keys.ours.line, ''), trust('2', keys.ours.line, keys.next.line), trust('3', keys.next.line)];
     const store = join(directory, 'store');
     mkdirSync(store, { mode: 0o700 });
@@ -790,6 +790,9 @@ const restarts = {
       ['for another image', `signature:${await keys.ours.sign(v3)}`], ['cut short', `signature:${good.slice(2)}`],
       ['upper case', `signature:${good.toUpperCase()}`], ['nothing signed', `signature:${'0'.repeat(128)}`]])
       assert.match(await stage(v2, ...rest), /^atto-deploy-control\/1\t1\tINVALID_ARTIFACT\nran\t0\nerror\t/, why);
+    // The longest request there is. What the actor type takes from a customer is another question.
+    assert.match(await stage(v2, 'argument:1', 'drain:roll-back', `signature:${good}`), /\t7\tINVALID_ARGUMENT\n(reason\t.*\n)?ran\t1\n/);
+    id[1] = (await ask('issue', 'Worker')).match(/^operation\t\d+:(\d+)$/m)[1];
     for (const rest of [['signature:'], [`signature:${good}`, `signature:${good}`]]) assert.match(await stage(v2, ...rest), /\t7\tINVALID_ARGUMENT\n/);
     assert.deepEqual([(await app.inspect()).images, (await app.inspect()).candidate], ['0', 'none']);
     assert.match(await app.stage(2, v2), /takes only signed images/);
@@ -816,7 +819,7 @@ const restarts = {
       app = await start(binaries.crew, [...options, ...kept]);
       assert.deepEqual(await app.work(), all(version));
       assert.equal((await app.inspect()).after_restart, restart);
-      assert.equal(/actor Worker starts on the program's own version/.test(app.errors), reported, app.errors);
+      assert.equal(/actor Worker starts on the program's own version: no trusted key signed the stored one/.test(app.errors), reported, app.errors);
       await app.finish();
     };
     await begins(ours, 'v2', digest('v2'));

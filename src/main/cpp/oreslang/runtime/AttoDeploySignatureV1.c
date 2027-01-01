@@ -61,7 +61,7 @@ int atto_deploy_trust_read_v1(const char* path, AttoDeployTrustV1* out, size_t* 
     *line = 0;
     const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);   /* never block on a FIFO */
     if (fd < 0) return 0;
-    int whole = 0, ok = fstat(fd, &s) == 0 && S_ISREG(s.st_mode);
+    int whole = 0, ok = fstat(fd, &s) == 0 && S_ISREG(s.st_mode) && !(s.st_mode & (S_IWGRP | S_IWOTH));
     while (ok && !whole && used < sizeof text) {
         const ssize_t n = read(fd, text + used, sizeof text - used);
         if (n > 0) used += (size_t)n;

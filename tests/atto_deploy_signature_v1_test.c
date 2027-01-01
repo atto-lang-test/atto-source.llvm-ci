@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #include "oreslang/runtime/AttoDeploySignatureV1.h"
 #include "oreslang/runtime/AttoDeployStoreV1.h"
@@ -30,7 +31,7 @@ int main(int argc, char** argv) {
     snprintf(file, sizeof file, "%s/keys", argv[2]);
     FILE* f = fopen(argv[1], "r");
     CHECK(f);
-    char row[2048], good[2][200] = {"", ""}, text[4096];
+    char row[2048], good[2][256] = {"", ""}, text[4096];
     size_t vectors = 0, accepted = 0, keys = 0;
     AttoDeployTrustV1 trust;
     size_t line;
@@ -86,6 +87,10 @@ int main(int argc, char** argv) {
     CHECK(reads(many, (size_t)(strstr(many, " k16") - many) - 135, &trust, &line) && trust.count == 16);
     snprintf(text, sizeof text, "p256 %s release\n", a);
     CHECK(!reads(text, strlen(text) + 1, &trust, &line));   /* a zero byte */
+    CHECK(reads(text, strlen(text), &trust, &line));
+    CHECK(chmod(file, 0664) == 0 && !atto_deploy_trust_read_v1(file, &trust, &line) && trust.count == 0);
+    CHECK(chmod(file, 0602) == 0 && !atto_deploy_trust_read_v1(file, &trust, &line));
+    CHECK(chmod(file, 0644) == 0 && atto_deploy_trust_read_v1(file, &trust, &line));
     char* const large = calloc(1, 70000);
     memset(large, '\n', 70000);
     memcpy(large, text, strlen(text));

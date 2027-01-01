@@ -223,8 +223,11 @@ per line, `p256 KEY NAME`, as `atto-deploy keygen` prints it, and at most 16 key
   and `--actor-control-fd`, which has no signatures, cannot be used with keys.
 - **Without trusted keys**, and for [tenants](#tenants), a request with a signature
   is refused (`INVALID_ARGUMENT`) instead of passing unchecked.
+- **Only `stage` needs a key.** Whoever can connect can still move traffic, promote,
+  abort and roll back versions that were staged.
 - **The file must be out of the operator's reach**, or the operator can add a key.
-  The same holds for the start options of the program.
+  The same holds for the start options of the program. A file that its group or
+  others can write is refused.
 
 The format, and what signatures do not stop, are in atto-common-source
 `contracts/v1/hot-deploy/README.md`. P-256 comes from

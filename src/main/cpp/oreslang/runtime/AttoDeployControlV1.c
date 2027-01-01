@@ -491,6 +491,12 @@ AttoDeployStatusV1 atto_deploy_control_trust_v1(AttoDeployControlV1* c, const ch
     if (!c || !path || !line || c->store >= 0 || c->count) return ATTO_DEPLOY_INVALID_ARGUMENT;
     return atto_deploy_trust_read_v1(path, &c->trust, line) ? ATTO_DEPLOY_OK : ATTO_DEPLOY_INVALID_ARTIFACT;
 }
+
+int atto_deploy_control_untrusted_v1(AttoDeployControlV1* c, const char* name) {
+    AttoDeployRecordV1 record;
+    return c && c->store >= 0 && plain_text(name, NAME_MAX_BYTES, "._-") && atto_deploy_store_read_v1(c->store, name, &record) == 1
+        && !allowed(c, name, record.sha, record.signature);
+}
 #endif
 
 AttoDeployStatusV1 atto_deploy_control_use_store_v1(AttoDeployControlV1* c, const char* directory, const char* base) {
