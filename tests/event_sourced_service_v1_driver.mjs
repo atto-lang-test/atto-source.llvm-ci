@@ -17,7 +17,7 @@ export async function build(dir, sanitize) {
   const compiler = process.env.ATTO_LLVM ?? join(root, 'nominal-compiler/target/debug/atto-llvm');
   const [cc, cxx] = [process.env.CC ?? 'clang', process.env.CXX ?? 'clang++'];
   const flags = ['-O1', '-g', '-pthread', ...(sanitize ? [`-fsanitize=${sanitize}`] : [])];
-  const ir = join(dir, 'bank.ll'), host = join(dir, 'host'), objects = [];
+  const ir = join(dir, `bank${process.env.ATTO_ACTOR_OUTPUT ?? '.ll'}`), host = join(dir, 'host'), objects = [];
   const object = (source, command, options) => {
     objects.push(join(dir, `${objects.length}.o`));
     return run(command, [...flags, `-I${runtime}`, `-I${join(root, 'src/main/cpp')}`, ...options, '-c', source, '-o', objects.at(-1)]);

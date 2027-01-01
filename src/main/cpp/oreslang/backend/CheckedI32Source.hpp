@@ -1,6 +1,7 @@
 #pragma once
 // Opt-in closed homogeneous i32 source profile. Bounded ASCII grammar;
 // no imports, calls, effects, mutation, general AST conversion or i64 alias.
+#include "oreslang/frontend/PrimitiveSpelling.hpp"
 #include "oreslang/backend/CheckedI32Lowering.hpp"
 #include "oreslang/backend/CheckedI32Interval.hpp"
 #include "oreslang/backend/CheckedI32Scale.hpp"
@@ -137,7 +138,7 @@ class Compiler {
             else if(std::string_view("(){};:=+-*<>").find(s[i])!=std::string_view::npos) ++i;
             else reject("unsupported token");
             if(tokens.size()==512) reject("token budget");
-            tokens.push_back(s.substr(start,i-start));
+            tokens.push_back(oreslang::frontend::canonical_primitive(s.substr(start,i-start)));
         }
     }
     std::string_view peek() const {return at<tokens.size()?tokens[at]:std::string_view{};}

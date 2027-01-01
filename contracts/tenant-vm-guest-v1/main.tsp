@@ -73,3 +73,60 @@ model GuestManifest {
   kinds: GuestKinds;
   tools: GuestTools;
 }
+
+/** A type that crosses the boundary of an actor. */
+@id("ActorWire")
+model ActorWire {
+  /** The type written out in full, so equal names mean equal types in any build. */
+  @minLength(1)
+  type: string;
+
+  /** atto.type.v1. and the SHA-256 of `type`. */
+  @pattern("^atto\\.type\\.v1\\.[0-9a-f]{64}$")
+  schema: string;
+
+  /** I int, B bool, S String, N nothing, T[..] the parts of an object in order, A[x] array, O[x] Option, R[x,y] Result. */
+  @pattern("^[IBSNTAOR\\[\\],]+$")
+  shape: string;
+}
+
+@id("ActorMessage")
+model ActorMessage {
+  message: ActorWire;
+
+  /** null for an actor that answers nothing. */
+  reply: ActorWire | null;
+}
+
+@id("TypedActor")
+model TypedActor {
+  @minLength(1)
+  name: string;
+
+  /** What has to be its first message, or null if it starts without arguments. */
+  `init`: ActorWire | null;
+
+  @minItems(1)
+  receives: ActorMessage[];
+}
+
+/** actors.json, beside the manifest of a guest whose actors take typed messages. */
+@id("TypedActors")
+model TypedActors {
+  schema: "atto-tenant-vm-actors-v1";
+
+  /** The library it is about. Another value than in the manifest means the file is left from another build. */
+  library_sha256: Sha256;
+
+  /** The most that an actor can keep between two messages. */
+  @minValue(1)
+  @maxValue(512000)
+  state_bytes: uint32;
+
+  /** In the order of their kinds, from 0. */
+  @minItems(1)
+  actors: TypedActor[];
+
+  /** What main replies. Its kind comes after the actors. null if there is none to run. */
+  main: ActorWire | null;
+}
