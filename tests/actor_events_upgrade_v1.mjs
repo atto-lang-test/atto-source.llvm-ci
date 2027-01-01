@@ -4,11 +4,13 @@
 //
 //   node tests/actor_events_upgrade_v1.mjs --compiler PATH [--sanitize 1]
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { image, program, root, Running, sanitize, work } from './general_actor_harness_v1.mjs';
 
 process.env.ATTO_ACTOR_EVENTS = '1';
+const digest = (file) => createHash('sha256').update(readFileSync(file)).digest('hex');
 const source = (name) => readFileSync(join(root, `tests/fixtures/general-actor-upgrade-v1/${name}.atto`), 'utf8');
 // Statement 0, 1, ... for each send in the LLVM IR, in a list named by `byte`.
 const named = (byte) => (ir) => {
@@ -38,8 +40,8 @@ try {
     await app.finish();
 
     const rows = readFileSync(file, 'utf8').split('\n').map((line) => line.split('\t'));
-    // The list of an unloaded image is kept.
-    assert.deepEqual(rows.filter(([kind]) => kind === 'image'), [['image', String(id), 'b2'.repeat(32)], ['image', '1', 'a1'.repeat(32)]]);
+    // Each image has its own file and list, also one that was unloaded.
+    assert.deepEqual(rows.filter(([kind]) => kind === 'image'), [['image', String(id), digest(v2.path), 'b2'.repeat(32)], ['image', '1', digest(binary), 'a1'.repeat(32)]]);
     const events = rows.filter(([kind, , actor]) => kind === 'event' && actor === counter).map(([, , , , by, kind, , , site]) => [Number(by), kind, site !== '-']);
     assert.deepEqual(events, [
       [1, 'receive', false],  // waits

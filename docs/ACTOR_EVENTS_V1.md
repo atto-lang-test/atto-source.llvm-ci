@@ -46,7 +46,7 @@ Tab-separated lines:
 
 ```
 atto-actor-events-v2
-image  ID  SITES
+image  ID  SHA256  SITES
 actor  ID  NAME  KEPT  DROPPED
 event  SEQUENCE  ACTOR  INCARNATION  IMAGE  KIND  PEER  MAIL  SITE
 end  EVENTS
@@ -61,9 +61,13 @@ end  EVENTS
   follow a newer one.
 - `PEER` is the spawned actor or the receiver. `MAIL` is the number of the
   message in the receiver's mailbox. `-` means none.
+- `SHA256` is the digest of the file with the code of an image: the program, as it
+  was when it started, or an image that was loaded later. Images that were
+  unloaded are listed too. `build-receipt.json`, next to the program, has the same
+  digest as `binary_sha256`, with what the program was built from.
 - `SITE` is the statement that spawned or sent, as a row of the compiler's list.
   `-` means that the guest did not say. `SITES` is the digest that names the list
-  of an image; images without a list have no line.
+  of an image, or `-`.
 - A file without the `end` line is not complete.
 - Version 1 had no `image` lines and no `SITE`.
 

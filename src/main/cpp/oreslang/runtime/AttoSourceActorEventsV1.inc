@@ -15,6 +15,13 @@ enum class MailEventKind : uint8_t { spawn, send, receive, panic_notice, restart
 constexpr size_t mail_event_buffer = 256;
 // The digest that names the compiler's list of statements.
 using MailSitesId = std::array<uint8_t, 32>;
+std::string mail_hex(const MailSitesId &digest) {
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string text;
+    for (const auto byte : digest)
+        (text += digits[byte >> 4]) += digits[byte & 15];
+    return text;
+}
 struct MailSite {
     const uint8_t *sites = nullptr;
     uint64_t row = 0;
@@ -43,18 +50,38 @@ class MailEvents {
     size_t kept() const { return static_cast<size_t>(recorded_ - dropped()); }
     const MailEvent &at(size_t index) const { return ring_[(dropped() + index) % ring_.size()]; }
 };
+// The digest of this program's own file, for the reader to tell which build ran.
+std::string mail_program_sha256() {
+#if defined(__APPLE__)
+    uint32_t size = 0;
+    (void)_NSGetExecutablePath(nullptr, &size);
+    std::string path(size, '\0');
+    const bool known = _NSGetExecutablePath(path.data(), &size) == 0;
+#else
+    const std::string path = "/proc/self/exe";
+    const bool known = true;
+#endif
+    MailSitesId digest;
+    if (!known || !atto_file_sha256_v1(path.c_str(), digest.data()))
+        throw std::runtime_error("--actor-events cannot read this program's own file");
+    return mail_hex(digest);
+}
+// A code image that is gone.
+struct MailUnloadedImage {
+    uint64_t id = 0;
+    std::string sha256;
+    std::optional<MailSitesId> sites;
+};
 // All buffers as text. Call it when no lane runs any more.
 class MailEventFile {
     std::string images_, actors_;
     std::vector<std::pair<MailEvent, int64_t>> events_;
 
   public:
-    void sites(uint64_t image, const MailSitesId &id) {
-        static constexpr char digits[] = "0123456789abcdef";
-        images_ += "image\t" + std::to_string(image) + '\t';
-        for (const auto byte : id)
-            (images_ += digits[byte >> 4]) += digits[byte & 15];
-        images_ += '\n';
+    void image(uint64_t id, std::string sha256, const std::optional<MailSitesId> &sites) {
+        // An operator may have written it in capitals.
+        std::transform(sha256.begin(), sha256.end(), sha256.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        images_ += "image\t" + std::to_string(id) + '\t' + sha256 + '\t' + (sites ? mail_hex(*sites) : "-") + '\n';
     }
     void add(int64_t id, std::string_view name, const MailEvents &events) {
         std::string shown(name);

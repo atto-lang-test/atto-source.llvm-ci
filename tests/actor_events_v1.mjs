@@ -5,6 +5,7 @@
 //   --emit emit-hosted-nominal-object-v1    for a compiler that writes objects itself
 import assert from 'node:assert/strict';
 import { execFile, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -61,8 +62,8 @@ function execute(binary, lanes, file) {
   return { code: result.status, out: result.stdout.split('\n').sort(), err: result.stderr };
 }
 
-// Reads a file and checks what is true of every one.
-function read(file) {
+// Reads a file that `binary` wrote and checks what is true of every one.
+function read(file, binary) {
   const text = readFileSync(file, 'utf8');
   assert(text.endsWith('\n'));
   const [version, ...rows] = text.slice(0, -1).split('\n').map((line) => line.split('\t'));
@@ -71,8 +72,8 @@ function read(file) {
   const actors = new Map(), events = [], images = new Map();
   for (const [row, ...fields] of rows) {
     if (row === 'image') {
-      assert(!actors.size && fields.length === 2 && !images.has(fields[0]));
-      images.set(...fields);
+      assert(!actors.size && fields.length === 3 && !images.has(fields[0]));
+      images.set(fields[0], fields.slice(1));
     } else if (row === 'actor') {
       assert(!events.length && fields.length === 4);
       const [id, name, kept, dropped] = fields;
@@ -85,6 +86,10 @@ function read(file) {
       events.push({ sequence: Number(sequence), actor, incarnation: Number(incarnation), image, kind, peer, mail, site });
     }
   }
+  // The only code is the program, and the file names exactly the one that ran.
+  assert.deepEqual([...images.keys()], ['1']);
+  const [code, sites] = images.get('1');
+  assert.equal(code, createHash('sha256').update(readFileSync(binary)).digest('hex'));
   const complete = [...actors.values()].every(({ dropped }) => !dropped);
   const sent = new Set(), received = new Set(), spawned = new Set(), ended = new Set();
   let last = -1;
@@ -100,7 +105,7 @@ function read(file) {
     assert.equal(event.peer !== '-', ['spawn', 'send', 'mailbox_pressure'].includes(event.kind));
     assert(event.peer === '-' || actors.has(event.peer));
     assert.equal(event.mail !== '-', ['send', 'receive'].includes(event.kind));
-    assert(event.site === '-' || (images.has(event.image) && ['spawn', 'send', 'mailbox_pressure'].includes(event.kind)));
+    assert(event.site === '-' || (sites !== '-' && ['spawn', 'send', 'mailbox_pressure'].includes(event.kind)));
     if (event.kind === 'spawn') spawned.add(event.peer);
     if (event.kind === 'send') { assert(!sent.has(key)); sent.add(key); }
     if (event.kind === 'receive') {
@@ -118,7 +123,7 @@ function read(file) {
   }
   const history = (name) => events.filter(({ actor }) => actors.get(actor).name === name)
     .map(({ kind, peer, mail }) => [kind, peer === '-' ? '' : actors.get(peer).name, mail === '-' ? '' : mail].filter(Boolean).join(' '));
-  return { actors, events, images, history };
+  return { actors, events, sites, history };
 }
 
 const checks = {
@@ -155,8 +160,9 @@ try {
       const loud = execute(recorded, lanes, file);
       assert.deepEqual(quiet, expected, `${name}: not asked to record`);
       assert.deepEqual(loud, expected, `${name}: recording`);
-      check(read(file));
-      assert(!read(file).images.size, 'this guest names no statements');
+      const recording = read(file, recorded);
+      check(recording);
+      assert.equal(recording.sites, '-', 'this guest names no statements');
       const before = readFileSync(file);
       const again = execute(recorded, lanes, file);
       assert(again.code !== 0 && again.out.join('') === '' && again.err.includes('--actor-events needs the path of a new file'));
@@ -165,7 +171,7 @@ try {
     // Without the build switch the program has no part of this.
     const file = join(work, `${name}-none.tsv`);
     assert.notEqual(execute(plain, '1', file).code, 0);
-    assert(!existsSync(file) && !readFileSync(plain).includes('atto-actor-events-v1\n'));
+    assert(!existsSync(file) && !readFileSync(plain).includes('atto-actor-events-v2\n'));
   }
   // An event has the statement of its own call, and none if that call named none.
   const calls = { spawn: ['spawn', 'start'], send: ['send', 'broadcast'], mailbox_pressure: ['send', 'broadcast'] };
@@ -175,8 +181,8 @@ try {
     for (const lanes of carriers) {
       const file = join(work, `${name}-sites-${functions.length}-${lanes}.tsv`);
       assert.deepEqual(execute(program, lanes, file), execute(program, lanes), `${name}: recording`);
-      const { events, images } = read(file);
-      assert.deepEqual([...images], [['1', Buffer.from(SITES).toString('hex')]]);
+      const { events, sites } = read(file, program);
+      assert.equal(sites, Buffer.from(SITES).toString('hex'));
       const used = new Set();
       for (const { kind, site } of events.filter((event) => calls[event.kind])) {
         if (site !== '-') assert(calls[kind].includes(rows[Number(site)]), `${kind} at ${rows[Number(site)]}`);

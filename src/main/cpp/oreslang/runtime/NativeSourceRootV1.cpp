@@ -10,6 +10,13 @@
 #include <dlfcn.h>
 #include <sys/socket.h>
 #endif
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+#include "AttoImageFileV1.h"
+#include <cctype>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+#endif
 #include "AttoActorMemoryV1.hpp"
 #include "AttoScheduleControlV1.h"
 #include "AttoSourceActorUpgradeV1.h"
@@ -353,8 +360,12 @@ struct ProcessOptions {
     uint64_t actor_confirm_ns = 10000000000ull;   // when a start on stored versions counts as a good one
 #if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
     int actor_events = -1; // the file for what actors did
+    std::string actor_events_program; // the digest of this program's file
 #endif
 };
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+std::string mail_program_sha256();
+#endif
 ProcessOptions options(int argc, char **argv) {
     ProcessOptions result;
     if (const char *strict = std::getenv("ATTO_REQUIRE_EXPLICIT_SUPERVISOR")) {
@@ -426,7 +437,9 @@ ProcessOptions options(int argc, char **argv) {
                 throw std::runtime_error("invalid thread limit");
 #if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
         } else if (arg == "--actor-events" && i + 1 < argc && result.actor_events < 0) {
-            // Opened before the guest runs, so that a wrong path cannot fail a finished program.
+            // Before the guest runs: nothing here can fail a finished program, and the
+            // program's file is still the one that was started.
+            result.actor_events_program = mail_program_sha256();
             result.actor_events = ::open(argv[++i], O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
             if (result.actor_events < 0)
                 throw std::runtime_error("--actor-events needs the path of a new file");
@@ -692,7 +705,7 @@ struct OresSourceRootContextV1 {
 #if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
     std::atomic<uint64_t> mail_event_sequence{0};
     MailEvents mail_events; // guarded by mailbox_mutex
-    std::vector<std::pair<uint64_t, MailSitesId>> mail_unloaded_sites; // guarded by mailbox_mutex
+    std::vector<MailUnloadedImage> mail_unloaded_images; // guarded by mailbox_mutex
 #endif
     std::vector<LocalActor *> mail_slots;
     size_t mail_outstanding = 0; // accepted messages and start hooks not settled
@@ -2852,11 +2865,10 @@ void write_actor_events(const OresSourceRootContextV1 &context) {
     if (context.config.actor_events < 0)
         return;
     MailEventFile file;
-    for (const auto &[image, sites] : context.mail_unloaded_sites)
-        file.sites(image, sites);
+    for (const auto &image : context.mail_unloaded_images)
+        file.image(image.id, image.sha256, image.sites);
     for (const auto &image : context.mail_images)
-        if (image->sites)
-            file.sites(image->id, *image->sites);
+        file.image(image->id, image->library ? image->sha256 : context.config.actor_events_program, image->sites);
     file.add(0, "main", context.mail_events);
     for (const auto &[id, actor] : context.actors)
         if (actor.mail)
