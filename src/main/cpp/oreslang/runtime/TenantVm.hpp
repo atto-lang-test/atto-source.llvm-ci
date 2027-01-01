@@ -118,6 +118,14 @@ enum class CoreScheduling : std::int32_t {
 };
 enum class CoreSchedulingMode : std::int32_t { Off = 0, IfPossible = 1, Required = 2 };
 
+// Whether a processor forgets what it learned about branches between two tenants. TenantVmPredictorFlush.hpp explains.
+enum class PredictorFlushing : std::int32_t {
+    Off = 0,         // not asked for
+    Active = 1,      // before a carrier runs another tenant than the one before
+    Unavailable = 3, // no kernel module, no permission, or fewer free cores than carriers
+};
+enum class PredictorFlushMode : std::int32_t { Off = 0, IfPossible = 1, Required = 2 };
+
 struct HostLimits {
     std::uint32_t max_vms = 1000;
     std::uint32_t carriers = 8;
@@ -129,6 +137,9 @@ struct HostLimits {
     bool abort_on_wild_access = false;
     // With Required there is no host if the result would be Unavailable.
     CoreSchedulingMode core_scheduling = CoreSchedulingMode::Off;
+    // The same. While it is active, each carrier has a core of its own.
+    PredictorFlushMode predictor_flush = PredictorFlushMode::Off;
+    const char* predictor_flush_device = "/dev/atto_predictor_flush"; // another one is for tests
 };
 
 // Published only after the cage is unmapped and no carrier can be inside this VM.
@@ -325,6 +336,8 @@ public:
     TenantVmHost& operator=(const TenantVmHost&) = delete;
 
     CoreScheduling core_scheduling() const noexcept; // as it was when the carriers started
+    PredictorFlushing predictor_flushing() const noexcept;
+    std::uint64_t predictor_flushes() const noexcept; // so far, by all carriers
 
     VmOpenResult open(VmSpec spec);
     VmSpawnResult spawn_actor(const VmHandle& vm, std::uint32_t kind);

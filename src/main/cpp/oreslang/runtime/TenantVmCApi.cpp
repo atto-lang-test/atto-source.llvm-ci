@@ -228,18 +228,25 @@ OresVmCHost* ores_vm_c_host_new(uint32_t carriers, uint32_t max_vms) {
 void ores_vm_c_host_free(OresVmCHost* h) { delete h; }
 
 OresVmCHost* atto_vm_c_host_new(const AttoVmCHostOptions* options) {
-    if (!options || options->core_scheduling > ATTO_VM_C_CORE_SCHEDULING_REQUIRED) return nullptr;
+    if (!options || options->core_scheduling > ATTO_VM_C_CORE_SCHEDULING_REQUIRED ||
+        options->predictor_flush > ATTO_VM_C_PREDICTOR_FLUSH_REQUIRED)
+        return nullptr;
     for (const uint32_t unknown : options->reserved)
         if (unknown != 0) return nullptr;
     HostLimits limits;
     limits.carriers = options->carriers;
     limits.max_vms = options->max_vms;
     limits.core_scheduling = static_cast<CoreSchedulingMode>(options->core_scheduling);
+    limits.predictor_flush = static_cast<PredictorFlushMode>(options->predictor_flush);
     try { return new OresVmCHost(limits); } catch (...) { return nullptr; }
 }
 int32_t atto_vm_c_core_scheduling(const OresVmCHost* h) {
     return h ? static_cast<int32_t>(h->host.core_scheduling()) : ATTO_VM_C_BESIDE_OFF;
 }
+int32_t atto_vm_c_predictor_flush(const OresVmCHost* h) {
+    return h ? static_cast<int32_t>(h->host.predictor_flushing()) : ATTO_VM_C_PREDICTORS_OFF;
+}
+uint64_t atto_vm_c_predictor_flushes(const OresVmCHost* h) { return h ? h->host.predictor_flushes() : 0; }
 
 OresVmCVm* ores_vm_c_open(OresVmCHost* h, const char* tenant_id, const OresVmGuestModule* module,
                           uint32_t turn_deadline_ms, int32_t* status) {

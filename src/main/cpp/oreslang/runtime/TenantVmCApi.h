@@ -20,7 +20,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define ORES_VM_C_API_VERSION 10u
+#define ORES_VM_C_API_VERSION 11u
 /* Call this first and refuse to run if it is lower than the version you were written for. */
 ORES_VM_C_API uint32_t ores_vm_c_api_version(void);
 
@@ -377,12 +377,36 @@ typedef struct AttoVmCHostOptions {
     uint32_t carriers;
     uint32_t max_vms;
     uint32_t core_scheduling;
-    uint32_t reserved[5]; /* 0. A later version may give one a meaning, and this one then refuses to ignore it */
+    uint32_t predictor_flush; /* since version 11, see below. An older library refuses anything but 0 */
+    uint32_t reserved[4]; /* 0. A later version may give one a meaning, and this one then refuses to ignore it */
 } AttoVmCHostOptions;
 /* As ores_vm_c_host_new. */
 ORES_VM_C_API OresVmCHost* atto_vm_c_host_new(const AttoVmCHostOptions*);
 /* As it was when the host started. ATTO_VM_C_BESIDE_OFF for NULL. */
 ORES_VM_C_API int32_t atto_vm_c_core_scheduling(const OresVmCHost*);
+
+/* ---- Added in version 11: what a processor remembers from one tenant to the next ----
+ *
+ * A processor learns where branches go, and that can steer what it runs ahead of time for the next tenant. With the Linux
+ * module in tools/tenant-vm/kernel, a host can make it forget before it runs another tenant. Each carrier then gets a
+ * core that no other carrier of this process has, because the hardware threads of a core can share what they learn. So a
+ * host can have at most as many carriers as there are free cores.
+ * If a flush fails later, or something moves a carrier away, the process ends. Nothing runs without what was promised. */
+enum {
+    ATTO_VM_C_PREDICTOR_FLUSH_OFF = 0,
+    ATTO_VM_C_PREDICTOR_FLUSH_IF_POSSIBLE = 1,
+    ATTO_VM_C_PREDICTOR_FLUSH_REQUIRED = 2 /* no host if the result would be UNAVAILABLE */
+};
+/* What a host got. */
+enum {
+    ATTO_VM_C_PREDICTORS_OFF = 0,        /* not asked for */
+    ATTO_VM_C_PREDICTORS_FLUSHED = 1,    /* between tenants */
+    ATTO_VM_C_PREDICTORS_UNAVAILABLE = 3 /* no module, no permission, or too few free cores */
+};
+/* ATTO_VM_C_PREDICTORS_OFF for NULL. */
+ORES_VM_C_API int32_t atto_vm_c_predictor_flush(const OresVmCHost*);
+/* How many flushes there were so far. */
+ORES_VM_C_API uint64_t atto_vm_c_predictor_flushes(const OresVmCHost*);
 #ifdef __cplusplus
 }
 #endif

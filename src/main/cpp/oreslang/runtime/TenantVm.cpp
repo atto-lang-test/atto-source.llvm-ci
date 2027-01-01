@@ -1,5 +1,6 @@
 #include "oreslang/runtime/TenantVm.hpp"
 #include "oreslang/runtime/TenantVmCoreScheduling.hpp"
+#include "oreslang/runtime/TenantVmPredictorFlush.hpp"
 #include "oreslang/runtime/TenantVmCpuAccounting.hpp"
 #include "oreslang/runtime/TenantVmRestartBackoff.hpp"
 #include "oreslang/runtime/ActorSlabHeap32.hpp"
@@ -294,7 +295,10 @@ struct Vm {
 struct Carrier {
     pthread_t thread{};
     bool started = false;
+    std::uint32_t number = 0;
     std::promise<CoreScheduling> alone; // set before this carrier looks for work
+    std::promise<bool> stays; // the same, on its processor. Only if the host flushes predictors
+    std::uint64_t flushed_for = 0; // generation of the tenant that ran here last; 0 is none
     void* stack = nullptr;
     std::uint8_t* stack_guard_low = nullptr;
     void* signal_stack = nullptr;
@@ -578,6 +582,8 @@ struct TenantVmHost::Core {
 
     const HostLimits limits;
     CoreScheduling core_scheduling = CoreScheduling::Off; // does not change once the host is built
+    internal::PredictorFlush predictor_flush; // nor does this
+    std::atomic<std::uint64_t> predictor_flushes{0};
     const std::shared_ptr<const void> root = std::make_shared<int>(0);
 
     // Order: Vm::mutex, then ready_mutex. registry_mutex is never held with either.
@@ -677,6 +683,7 @@ struct TenantVmHost::Core {
         t_carrier = c;
         c->alone.set_value(limits.core_scheduling == CoreSchedulingMode::Off ? CoreScheduling::Off
                                                                              : internal::schedule_this_thread_alone());
+        if (predictor_flush.active()) c->stays.set_value(predictor_flush.stay(c->number));
         stack_t alt{};
         alt.ss_sp = c->signal_stack;
         alt.ss_size = kSignalStackBytes;
@@ -747,6 +754,8 @@ struct TenantVmHost::Core {
             schedule_locked(vm); // others of this VM may run in parallel, at the back of the line
         }
 
+        if (predictor_flush.active() && predictor_flush.before_turn(c->number, vm->generation, c->flushed_for))
+            predictor_flushes.fetch_add(1, std::memory_order_relaxed);
         TurnResult result = execute(c, vm, *actor, slot, lane, mail);
 
         bool trapped = false;
@@ -1982,6 +1991,7 @@ struct TenantVmHost::Core {
             if (carrier->stack) munmap(carrier->stack, kCarrierGuardBytes + limits.carrier_stack_bytes);
             if (carrier->signal_stack) munmap(carrier->signal_stack, kSignalStackBytes);
         }
+        predictor_flush.stop(); // the processors are free for another host
     }
 
     std::shared_ptr<Vm> resolve(const std::shared_ptr<const void>& handle_root, const std::weak_ptr<void>& weak,
@@ -2030,9 +2040,12 @@ TenantVmHost::TenantVmHost(HostLimits limits) : core_(std::make_shared<Core>(lim
         core->stop_carriers(); // nothing else can be running yet, and Core must not outlive a carrier
         throw std::runtime_error(what);
     };
+    const bool flushes = limits.predictor_flush != PredictorFlushMode::Off &&
+                         core->predictor_flush.start(limits.predictor_flush_device, limits.carriers);
     for (std::uint32_t i = 0; i < limits.carriers; ++i) {
         auto carrier = std::make_unique<Carrier>();
         carrier->core = core;
+        carrier->number = i;
         const std::size_t total = kCarrierGuardBytes + limits.carrier_stack_bytes;
         void* stack = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         void* signal_stack = mmap(nullptr, kSignalStackBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -2070,6 +2083,13 @@ TenantVmHost::TenantVmHost(HostLimits limits) : core_(std::make_shared<Core>(lim
         core->core_scheduling = std::max(core->core_scheduling, carrier->alone.get_future().get());
     if (limits.core_scheduling == CoreSchedulingMode::Required && core->core_scheduling == CoreScheduling::Unavailable)
         give_up("TenantVmHost: core scheduling is unavailable");
+    bool all_stay = flushes;
+    if (flushes) {
+        for (auto& carrier : core->carriers) all_stay &= carrier->stays.get_future().get();
+        if (!all_stay) core->predictor_flush.stop(); // no carrier looks at it again before the first tenant is open
+    }
+    if (limits.predictor_flush == PredictorFlushMode::Required && !all_stay)
+        give_up("TenantVmHost: predictor flushing is unavailable");
     core->watchdog = std::thread([core] { core->watchdog_main(); });
 }
 
@@ -2089,6 +2109,13 @@ TenantVmHost::~TenantVmHost() {
 }
 
 CoreScheduling TenantVmHost::core_scheduling() const noexcept { return core_->core_scheduling; }
+PredictorFlushing TenantVmHost::predictor_flushing() const noexcept {
+    if (core_->limits.predictor_flush == PredictorFlushMode::Off) return PredictorFlushing::Off;
+    return core_->predictor_flush.active() ? PredictorFlushing::Active : PredictorFlushing::Unavailable;
+}
+std::uint64_t TenantVmHost::predictor_flushes() const noexcept {
+    return core_->predictor_flushes.load(std::memory_order_relaxed);
+}
 
 VmOpenResult TenantVmHost::open(VmSpec spec) {
     VmOpenResult out;
