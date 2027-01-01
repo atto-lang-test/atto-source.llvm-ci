@@ -208,7 +208,8 @@ struct MailRollout {
     std::shared_ptr<MailImage> stable, candidate;
     MailLease keep_stable, keep_candidate;
     uint64_t salt = 0, generation = 0;
-    uint32_t share = 0; // of 10000
+    uint32_t share = 0;    // of 10000
+    uint64_t argument = 0; // see rollout_key_locked
 };
 #if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
 // Text state appears in a schedule trace as a digest.
@@ -251,6 +252,7 @@ struct MailActor {
     uint64_t failed = 0;                  // the last generation whose migration failed
     uint64_t faults = 0;                  // failed receives and hooks of the routed code since the route last changed
     uint64_t drain_deadline = 0;
+    uint64_t key = 0, key_argument = 0; // the key made from that constructor argument; 0: none yet
     bool moving = false;            // the route has other state fields than the code: no new receive starts
     std::unique_ptr<MailMove> move; // set and cleared by the lane, which alone uses what is in it
     std::deque<MailMessage> inbox;
@@ -584,6 +586,7 @@ void mail_failed(OresSourceRootContextV1 &context, LocalActor &actor) {
     while (!mail.failures.empty() && now - mail.failures.front() > mail_restart_window_ns)
         mail.failures.pop_front();
     mail.failures.push_back(now);
+    mail.memory->yield_to_next();
     // Without memory for another incarnation the actor ends as well.
     auto memory = mail.failures.size() > mail_restarts ? nullptr : mail.memory->restart(mail_is_text(mail));
     std::unique_ptr<MailArrays> arrays;
