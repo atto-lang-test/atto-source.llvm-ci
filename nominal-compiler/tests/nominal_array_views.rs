@@ -157,7 +157,7 @@ fn objects_keep_their_arrays_in_fields() {
     check(
         &format!(
             "{GRID}
-             fnc double(borrow! mut Grid grid): void {{
+             fnc double(mut Grid grid): void {{
                for (let int y = 0; y < 4; y++) {{ for (let int x = 0; x < 5; x++) {{ val old = grid.at(x, y); grid.put(x, y, old * 2); }} }}
                return;
              }}
