@@ -5174,10 +5174,12 @@ extern "C" int32_t ores_source_cli_pipe_emit_result(void) {
 static const MailImage *mail_caller(OresSourceRootContextV1 &context) {
     return active_task && active_task->image ? active_task->image : context.mail_program;
 }
-static int32_t mail_reserve(OresSourceRootContextV1 &context, int64_t caller, uint64_t index, bool workers, LocalActor *&out) {
+static int32_t mail_reserve(OresSourceRootContextV1 &context, int64_t caller, uint64_t index, bool workers, LocalActor *&out,
+                            std::vector<ores::source_transfer::FrozenValue> values = {}) {
     const auto &image = *mail_caller(context);
     const auto &descriptor = *image.descriptors[index];
     LocalActor entry;
+    entry.init_values = std::move(values);
     entry.mail = std::make_shared<MailActor>();
     entry.mail->type = image.types[index];
     entry.mail->route = {MailLease(image), &descriptor};
@@ -5197,7 +5199,7 @@ static int32_t mail_reserve(OresSourceRootContextV1 &context, int64_t caller, ui
     }
     entry.id = context.new_handle();
 #if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
-    mail_start_code_locked(context, entry.id, *entry.mail);
+    mail_start_code_locked(context, entry);
 #endif
     const auto &state = *entry.mail->code.descriptor;
     const auto arrays = std::count(state.state_kinds, state.state_kinds + state.state_count, uint64_t{ORES_SOURCE_MAIL_STATE_ARRAY});
@@ -5231,13 +5233,19 @@ static bool mail_init_values(const OresSourceMailActorDescriptorV1 &descriptor, 
             return false;
     return true;
 }
-static void mail_start(OresSourceRootContextV1 &context, LocalActor &actor, std::vector<ores::source_transfer::FrozenValue> values) {
+// `values` are the arguments of an actor that was reserved without them.
+static void mail_start(OresSourceRootContextV1 &context, LocalActor &actor, std::vector<ores::source_transfer::FrozenValue> *values) {
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
     actor.mail->spawned = true;
     --context.mail_unspawned;
     if (actor.mail->ended || actor.mail->forced)
         return;
-    actor.init_values = std::move(values);
+    if (values) {
+        actor.init_values = std::move(*values);
+#if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
+        mail_key_code_locked(context, actor);
+#endif
+    }
     actor.mail->start_counted = true;
     ++context.mail_outstanding;
     mail_kick_locked(context, actor);
@@ -5253,9 +5261,9 @@ extern "C" int32_t ores_source_mail_spawn(uint64_t index, const int64_t *args, u
         !mail_init_values(*image->descriptors[index], args, count, access, values))
         return ORES_SOURCE_OP_DENIED;
     LocalActor *actor = nullptr;
-    if (const auto status = mail_reserve(*context, caller, index, workers, actor); status != ORES_SOURCE_OP_OK)
+    if (const auto status = mail_reserve(*context, caller, index, workers, actor, std::move(values)); status != ORES_SOURCE_OP_OK)
         return status;
-    mail_start(*context, *actor, std::move(values));
+    mail_start(*context, *actor, nullptr);
     *out = actor->id;
     return ORES_SOURCE_OP_OK;
 }
@@ -5288,7 +5296,7 @@ extern "C" int32_t ores_source_mail_start(int64_t id, const int64_t *args, uint6
     if (!descriptor || actor->mail->spawned || actor->mail->dropped ||
         !mail_init_values(*descriptor, args, count, access, values))
         return ORES_SOURCE_OP_DENIED;
-    mail_start(*context, *actor, std::move(values));
+    mail_start(*context, *actor, &values);
     return ORES_SOURCE_OP_OK;
 }
 // Leaving the slot's scope. A slot that was spawned is an ordinary actor.

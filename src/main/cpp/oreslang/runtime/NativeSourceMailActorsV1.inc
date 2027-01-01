@@ -197,7 +197,8 @@ struct MailRollout {
     std::shared_ptr<MailImage> stable, candidate;
     MailLease keep_stable, keep_candidate;
     uint64_t salt = 0, generation = 0;
-    uint32_t share = 0; // of 10000
+    uint32_t share = 0;    // of 10000
+    uint64_t argument = 0; // see rollout_key_locked
 };
 enum class MailRole { start, receive, tear_down, migrate };
 struct MailFrame {
@@ -232,6 +233,7 @@ struct MailActor {
     uint64_t failed = 0;                  // the last generation whose migration failed
     uint64_t faults = 0;                  // failed receives and hooks of the routed code since the route last changed
     uint64_t drain_deadline = 0;
+    uint64_t key = 0, key_argument = 0; // the key made from that constructor argument; 0: none yet
     bool moving = false;            // the route has other state fields than the code: no new receive starts
     std::unique_ptr<MailMove> move; // set and cleared by the lane, which alone uses what is in it
     std::deque<MailMessage> inbox;
