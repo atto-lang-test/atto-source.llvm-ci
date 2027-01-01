@@ -41,7 +41,7 @@ fn expr(e: &TE, next: &mut usize) -> R<String> {
                 BinOp::Ge => format!("(a{i}>=b{i})"),
                 BinOp::And => format!("(a{i}&b{i})"),
                 BinOp::Or => format!("(a{i}|b{i})"),
-                BinOp::Div => return Err(unsupported()),
+                BinOp::Div | BinOp::DivTrunc => return Err(unsupported()),
             };
             format!("({{ {} a{i}={l}; {} b{i}={r}; {op}; }})",ty(a.ty)?,ty(b.ty)?)
         }

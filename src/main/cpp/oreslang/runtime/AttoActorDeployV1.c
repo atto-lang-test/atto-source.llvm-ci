@@ -458,6 +458,7 @@ struct AttoActorCohortV1 {
         uint64_t step_start, last_tick;
         uint64_t samples, failures;
         int fenced;
+        int waiting, released;        /* held: this step passed; its controller let it go */
     } canary;
     AttoDeployReceiptsV1 operations;
     size_t size, capacity;
@@ -1014,7 +1015,8 @@ static void canary_report(const AttoActorCohortV1* c, AttoCanaryReportV1* out) {
     size_t on = 0;
     for (size_t i = 0; i < c->size; ++i) on += c->members[i].on_candidate != 0;
     *out = (AttoCanaryReportV1){c->canary.phase, c->canary.step, c->candidate_bps, on,
-        c->canary.samples, c->canary.failures, c->canary.fenced, c->epoch};
+        c->canary.samples, c->canary.failures, c->canary.fenced, c->epoch,
+        c->canary.phase == ATTO_CANARY_RUNNING && c->canary.waiting};
 }
 
 static AttoDeployStatusV1 canary_start_locked(
@@ -1079,9 +1081,14 @@ AttoDeployStatusV1 atto_actor_cohort_canary_tick_v1(
         /* A schema change is final once promoted, so every member must have
          * migrated first; until then its evidence is incomplete. */
         const uint64_t samples = c->candidate_migrates && unadopted ? 0 : c->canary.samples;
-        switch (atto_canary_decide_v1((int64_t)members, clamp_i64(c->canary.failures),
-                    clamp_i64(p->max_failures), clamp_i64(samples), clamp_i64(p->min_samples),
-                    clamp_i64(now - c->canary.step_start), clamp_i64(p->max_ticks))) {
+        const int64_t elapsed = clamp_i64(now - c->canary.step_start), deadline = clamp_i64(p->max_ticks);
+        AttoCanaryActionV1 action = atto_canary_decide_v1((int64_t)members, clamp_i64(c->canary.failures),
+            clamp_i64(p->max_failures), clamp_i64(samples), clamp_i64(p->min_samples), elapsed, deadline);
+        if (p->held) {
+            c->canary.waiting = action == ATTO_CANARY_ADVANCE;
+            action = atto_canary_held_decide_v1(action, c->canary.released, elapsed, deadline);
+        }
+        switch (action) {
             case ATTO_CANARY_HOLD: break;
             case ATTO_CANARY_ROLLBACK: st = canary_roll_back(c); break;
             case ATTO_CANARY_ADVANCE:
@@ -1094,11 +1101,30 @@ AttoDeployStatusV1 atto_actor_cohort_canary_tick_v1(
                         c->canary.step++;
                         c->canary.step_start = now;
                         c->canary.samples = 0;
+                        c->canary.waiting = c->canary.released = 0;
                     }
                 }
                 break;
         }
     }
+    canary_report(c, out);
+    pthread_mutex_unlock(&c->mutex);
+    return st;
+}
+
+static AttoDeployStatusV1 canary_continue_locked(AttoActorCohortV1* c, uint64_t expected_epoch) {
+    if (c->canary.phase != ATTO_CANARY_RUNNING) return ATTO_DEPLOY_NO_CANDIDATE;
+    if (expected_epoch != c->epoch) return ATTO_DEPLOY_STALE_EPOCH;
+    if (!c->canary.waiting) return ATTO_DEPLOY_BUSY;
+    c->canary.released = 1;
+    return ATTO_DEPLOY_OK;
+}
+
+AttoDeployStatusV1 atto_actor_cohort_canary_continue_v1(
+        AttoActorCohortV1* c, uint64_t expected_epoch, AttoCanaryReportV1* out) {
+    if (!c) return ATTO_DEPLOY_INVALID_ARGUMENT;
+    pthread_mutex_lock(&c->mutex);
+    const AttoDeployStatusV1 st = canary_continue_locked(c, expected_epoch);
     canary_report(c, out);
     pthread_mutex_unlock(&c->mutex);
     return st;
@@ -1165,7 +1191,8 @@ static int canonical_request(const AttoDeployRequestV1* in, AttoDeployRequestV1*
             return 1;
         case ATTO_DEPLOY_OP_SET_TRAFFIC: out->candidate_bps = in->candidate_bps; return 1;
         case ATTO_DEPLOY_OP_PROMOTE:
-        case ATTO_DEPLOY_OP_ABORT: return 1;
+        case ATTO_DEPLOY_OP_ABORT:
+        case ATTO_DEPLOY_OP_CANARY_CONTINUE: return 1;
         case ATTO_DEPLOY_OP_CANARY_START:
             out->policy = in->policy;
             for (uint32_t i = in->policy.step_count; i < ATTO_CANARY_MAX_STEPS; ++i) out->policy.steps_bps[i] = 0;
@@ -1185,7 +1212,7 @@ static int same_request(const AttoDeployRequestV1* a, const AttoDeployRequestV1*
         && memcmp(p->steps_bps, q->steps_bps, sizeof p->steps_bps) == 0
         && p->step_count == q->step_count && p->min_samples == q->min_samples
         && p->max_ticks == q->max_ticks && p->max_failures == q->max_failures
-        && p->healthy == q->healthy && p->context == q->context;
+        && p->healthy == q->healthy && p->context == q->context && p->held == q->held;
 }
 
 static AttoReceiptAdmitV1 look_up(const AttoDeployReceiptsV1* r, AttoDeployOperationIdV1 id,
@@ -1260,8 +1287,9 @@ AttoDeployStatusV1 atto_deploy_receipts_status_v1(
 
 static AttoDeployStatusV1 run_locked(AttoActorCohortV1* c, const AttoDeployRequestV1* q,
                                      AttoDeployRoutingReceiptV1* routing) {
-    /* Start and cancel check who owns routing themselves. */
+    /* These check who owns routing themselves. */
     if (q->kind == ATTO_DEPLOY_OP_CANARY_CANCEL) return canary_cancel_locked(c);
+    if (q->kind == ATTO_DEPLOY_OP_CANARY_CONTINUE) return canary_continue_locked(c, q->expected_epoch);
     if (q->kind == ATTO_DEPLOY_OP_CANARY_START)
         return canary_start_locked(c, &q->policy, q->now, q->expected_epoch);
     if (canary_owns_routing(c)) return ATTO_DEPLOY_BUSY;
