@@ -34,10 +34,9 @@ const TABLES: [&str; 4] = [
     "atto_source_mail_arguments_v1",
 ];
 /// Runtime calls that take an actor type by its position, and where.
-const BY_POSITION: [(&str, usize); 3] = [
+const BY_POSITION: [(&str, usize); 2] = [
     ("ores_source_mail_spawn", 0),
     ("ores_source_mail_reserve", 0),
-    ("ores_source_mail_send", 1),
 ];
 
 pub(super) struct ActorCode {

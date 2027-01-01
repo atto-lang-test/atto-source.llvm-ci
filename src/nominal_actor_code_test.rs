@@ -158,6 +158,14 @@ fn a_position_stands_for_the_type_that_is_there() {
     assert!(changed("another type", PROGRAM, &other).contains("Cart"));
 }
 
+/// A send also passes a number, but that is the message and not the type.
+#[test]
+fn the_name_of_a_type_counts_only_for_code_that_starts_it() {
+    let first = edit(&[("define actor Stock", &format!("{EXTRA}define actor Stock"))]);
+    let renamed = first.replace("Extra", "Other");
+    assert_eq!(changed("renamed", &first, &renamed), "Extra Other");
+}
+
 #[test]
 fn a_program_without_general_actors_has_no_digests() {
     let program = crate::nominal_frontend::parse("pub susp fnc main(): int { return 0; }\n", &[]);
