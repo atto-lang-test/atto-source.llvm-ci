@@ -30,6 +30,11 @@ const RESERVED: &[&str] = &[
     "TryWriteResult",
 ];
 
+/// Whether `name` already means a type everywhere.
+pub(super) fn is_type_word(name: &str) -> bool {
+    RESERVED.contains(&name) || primitive_type(name).is_some()
+}
+
 impl Parser {
     /// `<T, U>` after a declared name.
     pub(super) fn type_parameters(&mut self) -> Result<Vec<String>, String> {
@@ -39,7 +44,7 @@ impl Parser {
         }
         loop {
             let name = self.name()?;
-            if RESERVED.contains(&name.as_str()) || primitive_type(&name).is_some() {
+            if is_type_word(&name) {
                 return Err(error(format!("E_GENERIC: {name} is already a type")));
             }
             if names.contains(&name) {
@@ -173,7 +178,7 @@ fn walk_actor(actor: &mut RawActor, visit: &mut Visit<'_>) -> Result<(), String>
     }
     Ok(())
 }
-fn walk_unit(unit: &mut RawUnit, visit: &mut Visit<'_>) -> Result<(), String> {
+pub(super) fn walk_unit(unit: &mut RawUnit, visit: &mut Visit<'_>) -> Result<(), String> {
     for class in &mut unit.classes {
         walk_class(class, visit)?;
     }
