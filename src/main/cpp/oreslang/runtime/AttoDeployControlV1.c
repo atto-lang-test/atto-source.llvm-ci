@@ -257,15 +257,26 @@ static int open_private(int at, const char* path, int follow) {
 }
 
 /* Without the lock, a process could remove a socket that another one has bound
- * but not yet listened on. The lock ends with its holder. */
-static int lock_service(int dir) {
-    const int fd = openat(dir, ".lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+ * but not yet listened on. The lock ends with its holder. BUSY: another process
+ * kept it. RESOURCE_LIMIT: the file cannot be made, opened or locked. */
+static AttoDeployStatusV1 lock_service(int dir, int* lock) {
     const int64_t deadline = now_ms() + ATTO_DEPLOY_CONTROL_IO_MS;
-    while (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) != 0) {
-        if ((errno != EWOULDBLOCK && errno != EINTR) || now_ms() >= deadline) { close(fd); return -1; }
+    int fd;
+    while ((fd = openat(dir, ".lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600)) < 0) {
+        /* When several processes make the file at once, macOS gives ENOENT to some. */
+        if ((errno != ENOENT && errno != EINTR) || now_ms() >= deadline) return ATTO_DEPLOY_RESOURCE_LIMIT;
+        nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+    }
+    while (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        const int held = errno == EWOULDBLOCK;
+        if ((!held && errno != EINTR) || now_ms() >= deadline) {
+            close(fd);
+            return held ? ATTO_DEPLOY_BUSY : ATTO_DEPLOY_RESOURCE_LIMIT;
+        }
         nanosleep(&(struct timespec){.tv_nsec = 5000000}, NULL);
     }
-    return fd;
+    *lock = fd;
+    return ATTO_DEPLOY_OK;
 }
 
 static void sweep_service(int dir, const char* path) {
@@ -304,10 +315,11 @@ AttoDeployStatusV1 atto_deploy_control_open_service_v1(const char* service, Atto
     const int dir = parent >= 0 ? open_private(parent, service, 0) : -1;
     if (parent >= 0) close(parent);
     if (dir < 0) return ATTO_DEPLOY_INVALID_ARGUMENT;
-    const int lock = lock_service(dir);
-    AttoDeployStatusV1 st = ATTO_DEPLOY_BUSY;
-    if (lock >= 0) {
+    int lock;
+    AttoDeployStatusV1 st = lock_service(dir, &lock);
+    if (st == ATTO_DEPLOY_OK) {
         sweep_service(dir, path);
+        st = ATTO_DEPLOY_BUSY;
         /* Containers that share the directory can have equal process IDs. */
         for (unsigned i = 0; st == ATTO_DEPLOY_BUSY && i < 100; ++i) {
             const int used = i ? snprintf(name, sizeof name, "%s/%ld-%u.sock", path, (long)getpid(), i)
