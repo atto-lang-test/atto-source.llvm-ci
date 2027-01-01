@@ -1,4 +1,5 @@
 #include "oreslang/runtime/NativeIntArrayRegion.h"
+#include "oreslang/runtime/AttoScheduleControlV1.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <stdatomic.h>
@@ -494,6 +495,8 @@ OresNativeIntArrayStatus oreslang_int_array_try_add(
     }
     slot->values[slot->length] = value;
     ++slot->length;
+    ATTO_SCHEDULE_ACCESS(&slot->values[slot->length - 1], ATTO_SCHEDULE_WRITE);
+    ATTO_SCHEDULE_ACCESS(&slot->length, ATTO_SCHEDULE_WRITE);
     return ORES_NATIVE_ARRAY_OK;
 }
 
@@ -561,6 +564,9 @@ int oreslang_int_array_try_pop_owned(OresNativeIntArrayRegion* region,
     }
     if (found != expected_children) fail_closed();
     const int64_t element = parent->values[index];
+    ATTO_SCHEDULE_ACCESS(&parent->values[index], 0);
+    ATTO_SCHEDULE_ACCESS(&parent->values[index], ATTO_SCHEDULE_WRITE);
+    ATTO_SCHEDULE_ACCESS(&parent->length, ATTO_SCHEDULE_WRITE);
     // All outputs and the exact child shape were validated before mutation.
     for (uint64_t i = 0; i < found; ++i) {
         children[i]->parent_token = 0;
@@ -584,13 +590,16 @@ void oreslang_int_array_add(OresNativeIntArrayRegion* region,
 
 uint64_t oreslang_int_array_length(OresNativeIntArrayRegion* region,
                                   OresNativeIntArrayHandle handle) {
-    return require_slot(region, handle)->length;
+    const IntArraySlot* slot = require_slot(region, handle);
+    ATTO_SCHEDULE_ACCESS(&slot->length, 0);
+    return slot->length;
 }
 
 int64_t oreslang_int_array_get(OresNativeIntArrayRegion* region,
                               OresNativeIntArrayHandle handle, uint64_t index) {
     IntArraySlot* slot = require_slot(region, handle);
     if (index >= slot->length) fail_closed();
+    ATTO_SCHEDULE_ACCESS(&slot->values[index], 0);
     return slot->values[index];
 }
 
@@ -601,7 +610,11 @@ int oreslang_int_array_try_get_copy(OresNativeIntArrayRegion* region,
      * way to bypass stale, cross-region or forged authority. */
     IntArraySlot* slot = require_slot(region, handle);
     if (!out_value) fail_closed();
-    if (index < 0 || (uint64_t)index >= slot->length) return 0;
+    if (index < 0 || (uint64_t)index >= slot->length) {
+        ATTO_SCHEDULE_ACCESS(&slot->length, 0);
+        return 0;
+    }
+    ATTO_SCHEDULE_ACCESS(&slot->values[(uint64_t)index], 0);
     *out_value = slot->values[(uint64_t)index];
     return 1;
 }
@@ -617,6 +630,7 @@ void oreslang_int_array_set(OresNativeIntArrayRegion* region,
                     region->arrays[i].parent_index == index)
                 fail_closed(); /* typed replacement must retire the owned element */
     }
+    ATTO_SCHEDULE_ACCESS(&slot->values[index], ATTO_SCHEDULE_WRITE | ATTO_SCHEDULE_CHECKED);
     slot->values[index] = value;
 }
 

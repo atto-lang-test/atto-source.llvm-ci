@@ -5,6 +5,10 @@
  * A program linked with ATTO_SCHEDULE_CONTROL=1 runs every turn on one carrier
  * in an order that the test runner decides, on a virtual clock, and writes
  * down what each turn did. Any other program contains none of this.
+ * ATTO_SCHEDULE_CONTROL=2 also writes down which elements of the arrays in
+ * actor state a turn used. Generated code reaches those without a call, so its
+ * loads and stores have to call the hooks of clang's
+ * -fsanitize-coverage=trace-loads,trace-stores.
  *
  * What the runner can choose at each step is limited to what a real run could
  * do: which of the actors that have work goes next, or that time passes until
@@ -38,6 +42,8 @@
  *   N TYPE NAME                 actor type; then its fields and messages:
  *   n TYPE state|messages TEXT  the compiler's contract text
  *   n TYPE mailbox COUNT        how many messages wait at most
+ *   n TYPE cells COUNTS...      how many FIELD numbers each state field takes:
+ *                               one per column, or per part of an enum
  *   D LANE KIND LANES...        the turn that runs, then every lane that could;
  *                               the first D is step 0
  *   C NANOSECONDS               the clock, after a step that let time pass
@@ -56,6 +62,10 @@
  *   X ACTOR SEQ                 it was dropped because the sending turn failed
  *   O FRAME ACTOR               a stop request
  *   R FRAME FIELD VALUE         a state read;  W the same for a write
+ *   r FRAME FIELD FIRST LAST    with 2: this turn read these elements of an
+ *                               array, or for FIRST -1 its length;  w the same
+ *                               for writes, and v for writes that left the same value.
+ *                               They follow what else the turn did
  *   Q FRAME r|w CHANNEL         a channel item was taken or added
  *   Z ACTOR FIELD VALUE         state when the actor ended
  *   M LANE                      this lane does work that is not described here
@@ -99,8 +109,25 @@ void atto_schedule_idle(void);
 #ifdef __cplusplus
 }
 #endif
+#if ATTO_SCHEDULE_CONTROL >= 2
+/* CHECKED: the length of this array was loaded just before, to check the index. */
+enum { ATTO_SCHEDULE_WRITE = 1, ATTO_SCHEDULE_CHECKED = 2 };
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* `see` hears of every access by this thread, until it is set to NULL. */
+void atto_schedule_on_access(void (*see)(void *context, const void *address, int how), void *context);
+void atto_schedule_access(const void *address, int how);
+#ifdef __cplusplus
+}
+#endif
+#define ATTO_SCHEDULE_ACCESS(address, how) atto_schedule_access(address, how)
+#else
+#define ATTO_SCHEDULE_ACCESS(address, how) ((void)0)
+#endif
 #define ATTO_SCHEDULE_RECORD(...) do { if (atto_schedule_active()) atto_schedule_record(__VA_ARGS__); } while (0)
 #else
 #define ATTO_SCHEDULE_RECORD(...) ((void)0)
+#define ATTO_SCHEDULE_ACCESS(address, how) ((void)0)
 #endif
 #endif
