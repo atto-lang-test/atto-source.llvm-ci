@@ -385,18 +385,46 @@ fn run_arithmetic_trap(program: &str, args: &[&str], signal: i32) -> Option<(i32
     Some((134, out.stdout, String::new()))
 }
 
+// The compiler supports these programs on the host only and must refuse every
+// cross target with this message. Once it accepts one, take it off the list.
+const CHANNEL_REFUSAL: &str = "native channel task requires ordinary hosted AOT";
+const CHURN_REFUSAL: &str = "bounded actor churn requires checked ordinary native trusted-main lowering";
+const HOST_ONLY_FIXTURES: &[(&str, &str)] = &[
+    ("tests/fixtures/inverted-owner-abi/append-write-read.atto", "inverted i64 slice cross target is not qualified"),
+    ("tests/fixtures/native-closed-channel-join-cycle.atto", CHANNEL_REFUSAL),
+    ("tests/fixtures/native-continuation-channel-futures.atto", CHANNEL_REFUSAL),
+    ("tests/fixtures/native-scalar-child-critical.atto", CHANNEL_REFUSAL),
+    ("tests/fixtures/source-actor-bounded-churn-v1/positive-do-done.atto", CHURN_REFUSAL),
+    ("tests/fixtures/source-actor-bounded-churn-v1/positive-zero.atto", CHURN_REFUSAL),
+    ("tests/fixtures/source-actor-bounded-churn-v1/positive.atto", CHURN_REFUSAL),
+];
+/// A refusal is a normal nonzero exit, no IR, and the expected message.
+fn refused_as_expected(result: &Option<(i32, Vec<u8>, String)>, message: &str) -> bool {
+    matches!(result, Some((code, ir, diagnostic))
+        if *code > 0 && ir.is_empty() && diagnostic.contains(&format!("oreslang-llvmc: {message} [file: ")))
+}
+fn check_refusal_guard() {
+    let text = format!("oreslang-llvmc: {CHANNEL_REFUSAL} [file: a.atto]");
+    let result = |code, ir: &[u8], text: &str| Some((code, ir.to_vec(), text.to_owned()));
+    assert!(refused_as_expected(&result(1, b"", &text), CHANNEL_REFUSAL));
+    assert!(!refused_as_expected(&result(0, b"", &text), CHANNEL_REFUSAL));
+    assert!(!refused_as_expected(&result(1, b"ir", &text), CHANNEL_REFUSAL));
+    assert!(!refused_as_expected(&result(1, b"", &text), CHURN_REFUSAL));
+    assert!(!refused_as_expected(&None, CHANNEL_REFUSAL));
+}
+
 // This guest must detect its own deadlock. The runtime then exits with 125, which
 // `timeout` also uses for its own failures, so the message has to be there too.
 const EXPECTED_DEADLOCK_FIXTURE: &str = "tests/fixtures/native-closed-channel-join-cycle.atto";
 const DEADLOCK_MESSAGE: &str = "DeadlockDetectedError: child -channel-> root -join-> child";
-fn run_deadlock(program: &str, args: &[&str]) -> Option<(i32, Vec<u8>, String)> {
+fn run_deadlock(program: &str) -> Option<(i32, Vec<u8>, String)> {
     let out = Command::new("timeout")
         .args(["--kill-after=5s", "--", "120s"])
-        .arg(program).args(args).output()
+        .arg(program).output()
         .unwrap_or_else(|e| fail(&format!("cannot start deadlock guest {program}: {e}")));
     let stderr = String::from_utf8_lossy(&out.stderr);
     if out.status.code() != Some(125) || stderr.trim_end() != DEADLOCK_MESSAGE || !out.stdout.is_empty() {
-        fail(&format!("{program} {args:?}: expected a detected deadlock, observed {:?}, stdout={:?}, stderr={stderr}", out.status, out.stdout));
+        fail(&format!("{program}: expected a detected deadlock, observed {:?}, stdout={:?}, stderr={stderr}", out.status, out.stdout));
     }
     Some((125, out.stdout, String::new()))
 }
@@ -455,6 +483,7 @@ fn main() {
     let o = parse();
     check_identity_guard();
     check_entry_guard();
+    check_refusal_guard();
     let work = env::temp_dir().join(format!("oreslang-cross-matrix-{}", process::id()));
     fs::create_dir(&work).unwrap_or_else(|e| fail(&e.to_string()));
     let required_fixture = work.join("required-wide-i64.atto");
@@ -496,6 +525,7 @@ fn main() {
     let mut required_passed = BTreeSet::new();
     let mut expected_panic_passed = BTreeSet::new();
     let mut arithmetic_traps_passed = BTreeSet::new();
+    let mut host_only_refused = BTreeSet::new();
     let mut required_runtime_passed = BTreeSet::new();
     let p = |name: &str| work.join(name).to_string_lossy().into_owned();
     let mut compared: BTreeMap<String, (usize, usize)> = o.triples.iter().map(|t| (t.clone(), (0, 0))).collect();
@@ -605,7 +635,7 @@ fn main() {
         let host_result = if arithmetic_trap {
             let signal = if cfg!(target_arch="aarch64") { 5 } else { 4 };
             run_arithmetic_trap(&hbin, &[], signal)
-        } else if deadlock { run_deadlock(&hbin, &[]) } else { run_guest(&hbin, &[], expected_panic) };
+        } else if deadlock { run_deadlock(&hbin) } else { run_guest(&hbin, &[], expected_panic) };
         let Some((host_code, host_out, _)) = host_result else { fail(&format!("{name}: host binary did not start")) };
 
         if host_code < 0 { fail(&format!("{name}: host oracle terminated by signal")); }
@@ -631,7 +661,18 @@ fn main() {
             let (ll, obj, bin) = (p(&format!("{stem}.ll")), p(&format!("{stem}.o")), p(&format!("{stem}.bin")));
             // 2. Emit for the triple.
             let target_arg = format!("--target={triple}");
-            let ir = match run(&o.compiler, &[&target_arg, &src]) {
+            let emitted = run(&o.compiler, &[&target_arg, &src]);
+            if let Some((_, message)) = HOST_ONLY_FIXTURES.iter().find(|(path, _)| *path == name.as_str()) {
+                if refused_as_expected(&emitted, message) {
+                    host_only_refused.insert((triple.clone(), name.clone()));
+                    println!("PASS host-only program refused for {triple}: {name}");
+                } else {
+                    failures.push(format!("{triple} {name}: expected the refusal {message:?}, got {:?}",
+                        emitted.map(|(code, ir, text)| (code, ir.len(), text))));
+                }
+                continue;
+            }
+            let ir = match emitted {
                 Some((0, ir, _)) if !ir.is_empty() => ir,
                 other => {
                     failures.push(format!("{triple} {name}: emission failed: {}", other.map(|r| r.2).unwrap_or_default().trim()));
@@ -674,11 +715,11 @@ fn main() {
                     args.push(&bin);
                     if arithmetic_trap {
                         run_arithmetic_trap(&prefix[0], &args, if triple.starts_with("aarch64-") { 5 } else { 4 })
-                    } else if deadlock { run_deadlock(&prefix[0], &args) } else { run_guest(&prefix[0], &args, expected_panic) }
+                    } else { run_guest(&prefix[0], &args, expected_panic) }
                 }
                 None => if arithmetic_trap {
                     run_arithmetic_trap(&bin, &[], if triple.starts_with("aarch64-") { 5 } else { 4 })
-                } else if deadlock { run_deadlock(&bin, &[]) } else { run_guest(&bin, &[], expected_panic) },
+                } else { run_guest(&bin, &[], expected_panic) },
             };
             let entry = compared.get_mut(triple).expect("triple");
             match result {
@@ -725,6 +766,11 @@ fn main() {
             }
         }
         if o.runtime_dir.is_some() {
+            for (fixture, _) in HOST_ONLY_FIXTURES {
+                if !host_only_refused.contains(&(triple.clone(), (*fixture).to_owned())) {
+                    failures.push(format!("{triple}: host-only program {fixture} was not refused"));
+                }
+            }
             if !expected_panic_passed.contains(triple) {
                 failures.push(format!("{triple}: mandatory intentional panic guest did not execute successfully"));
             }
