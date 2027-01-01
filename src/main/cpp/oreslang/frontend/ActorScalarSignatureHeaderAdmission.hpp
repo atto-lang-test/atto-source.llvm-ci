@@ -38,7 +38,7 @@ inline std::string scalar_header_name(ActorHeaderTokens& t) {
         "_","declare","define","actor","contract","namespace","use","pub","private",
         "implements","for","as","mtd","end","int","bool","void","mut",
         "return","true","false","external","async","routine","take","borrow",
-        "init","receive","send","endWithCleanup","tear_down","handle_state",
+        "init","receive","send","end_with_cleanup","tear_down","handle_state",
         "on_panic","on_throw","on_throws","on_raise","on_recover","on_start",
         "on_stop","on_restart"};
     if (denied.count(name)) scalar_header_reject("reserved identifier");

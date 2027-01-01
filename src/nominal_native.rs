@@ -1,4 +1,4 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift e72e29f2abc2.
+//! Nominal graph SSA planning pinned from atto-source.cranelift f5d788fa3947.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
@@ -40,6 +40,8 @@ use crate::nominal_frontend::ActorValueLayout;
 #[path = "nominal_control_native.rs"]
 mod control;
 use control::Control;
+#[path = "nominal_actor_sites.rs"]
+pub(crate) mod actor_sites;
 #[path = "nominal_mail_native.rs"]
 mod mail;
 #[path = "nominal_mail_schema_native.rs"]
@@ -722,7 +724,7 @@ impl Round {
     }
 }
 /// What a function does with `Instruction::Cover`.
-#[allow(dead_code)] // this backend only refuses them
+#[allow(dead_code)] // this backend refuses coverage and call counters
 #[derive(Clone, Copy)]
 enum Counters<'a, T> {
     /// Fails, so that no lane can drop a counter silently.

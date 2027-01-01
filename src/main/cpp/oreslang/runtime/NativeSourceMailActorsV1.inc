@@ -316,6 +316,7 @@ struct MailFrame {
     size_t children = 0;     // its tasks that have not ended
     bool waits = false;      // for its tasks, which put it back on the lane
     bool closing = false;    // it returned `status` and waits for its tasks
+    bool cut = false;        // its actor was told to end, and its cleanup has yet to begin
     int64_t status = 0;
 };
 // How one version's state cells become another's.
@@ -349,6 +350,7 @@ struct MailActor {
     uint64_t drain_deadline = 0;
     uint64_t key = 0, key_argument = 0; // the key made from that constructor argument; 0: none yet
     size_t unread = 0;              // accepted messages that the route cannot read; the code handles them first
+    bool cancelling = false;        // the time for the change is over: unread mail and, if moving, receives are given up
     bool moving = false;            // the route has other state fields than the code: once unread is 0, no new receive starts
     std::unique_ptr<MailMove> move; // set and cleared by the lane, which alone uses what is in it
     std::deque<MailMessage> inbox;
@@ -368,6 +370,7 @@ struct MailActor {
     std::deque<std::pair<int64_t, OresNativeWakeOutcome>> held;
     std::deque<uint64_t> failures;
     size_t receives = 0, tickets = 0;
+    bool unwinding = false; // forced, and the lane has marked the frames
     int64_t exclusive = 0; // the start or tear_down hook runs alone
     int64_t holder = 0;    // waits for output the source did not await
     bool started = false, restarted = false;
@@ -768,6 +771,14 @@ void mail_failed(OresSourceRootContextV1 &context, LocalActor &actor) {
     mail.outstanding -= abandoned;
     mail_settle_locked(context, abandoned);
 }
+// Undoes a turn of an actor that does not restart.
+void mail_rollback(OresSourceRootContextV1 &context, LocalActor &actor) {
+    auto &mail = *actor.mail;
+    mail_discard(context, actor);
+    mail.memory->rollback(mail_is_text(mail));
+    if (mail.arrays)
+        mail.arrays->rollback();
+}
 #include "AttoSourceActorMigrationV1.inc"
 void mail_arm(OresSourceRootContextV1 &context, LocalActor &actor, OresSourceTaskContextV1 &task) {
     require(task.generation != UINT64_MAX);
@@ -853,7 +864,7 @@ void mail_run(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, b
             mail.holder = id;
         else
             mail_commit(context, actor);
-        if (!frame.waits)
+        if (!mail_parked(context, mail, id))
             mail_arm(context, actor, task);
         return;
     }
@@ -870,7 +881,16 @@ void mail_finish(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id
     if (mail_unheard(mail, id))
         status = ORES_SOURCE_ROOT_FAILED;
     const auto ran = std::move(frame.image); // keeps the image loaded until its result is counted
+    const bool cancelled = frame.task->cancelled; // with its actor, which ends after its last frame, or to let it change its code
     mail_forget_frame(mail, id);
+    if (cancelled) {
+        if (role == MailRole::receive && !mail.unwinding) { // only the receive ends
+            std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+            --mail.outstanding;
+            mail_settle_locked(context, 1);
+        }
+        return;
+    }
     if (status != ORES_SOURCE_ROOT_COMPLETED) {
         mail_event(context, &actor, ran.get(), MailEventKind::panic_notice);
         {
@@ -933,6 +953,25 @@ void mail_resume(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id
     if (found == mail.frames.end())
         return;
     auto &task = *found->second.task;
+    if (const auto scope = task.cancelled && !cleaning(context, task) ? 0 : stop_due(context, &task)) {
+        // What its own tasks answer is ready when they have put it back on the lane.
+        const bool own = task.pending.kind == PendingKind::task_join || task.pending.kind == PendingKind::task_scope;
+        if (own ? !task.pending.completed : !ready_before_stop(context, &task, outcome)) {
+            const auto pc = task.pending.pc;
+            {
+                std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+                abandon_task_pending_locked(context, task);
+            }
+            task.pending.pc = pc;
+            stop_body(context, &task, scope);
+        }
+        mail_run(context, actor, id, true, nullptr);
+        return;
+    }
+    if (task.cancelled && found->second.role != MailRole::task && !cleaning(context, task)) {
+        mail_interrupt(context, actor, id); // its actor is ending
+        return;
+    }
     if (found->second.role == MailRole::task) {
         if ((!cleaning(context, task) && (task.cancelled || outcome == ORES_NATIVE_WAKE_CANCELLED)) ||
             (outcome != ORES_NATIVE_WAKE_READY && !mark_readiness_failure(context, task.pending))) {
@@ -947,7 +986,14 @@ void mail_resume(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id
     if (outcome != ORES_NATIVE_WAKE_READY &&
         (outcome == ORES_NATIVE_WAKE_CANCELLED || !mark_readiness_failure(context, task.pending))) {
         const auto role = found->second.role;
-        mail_event(context, &actor, found->second.image.get(), MailEventKind::panic_notice);
+        const bool ending = task.unwinding.active;
+        if (!ending)
+            mail_event(context, &actor, found->second.image.get(), MailEventKind::panic_notice);
+        if (ending) {
+            mail_release_frame(context, task);
+            mail_returned(context, actor, id, ORES_SOURCE_ROOT_FAILED);
+            return;
+        }
         mail_abandon_frame(context, mail, id);
         if (role == MailRole::receive)
             mail_failed(context, actor);
@@ -968,7 +1014,63 @@ bool mail_adopt_locked(MailActor &mail) {
         return mail.started && mail.frames.empty();
     mail.code = mail.route;
     mail.adopted = mail.generation;
+    mail.cancelling = false;
     return false;
+}
+// An actor that was told to end, from here to mail_unwind: its suspended frames
+// run their cleanup first, newest first, so a task before the receive that
+// started it. Each has its own stack, so one that waits does not hold up the
+// others. A task that a cleanup starts is not cancelled.
+void mail_cut(MailActor &mail) {
+    if (std::exchange(mail.unwinding, true))
+        return;
+    for (auto &[id, frame] : mail.frames) {
+        (void)id;
+        if (frame.role != MailRole::task)
+            frame.task->cancelled = true;
+        if (!frame.closing && frame.task->unwinding.active && frame.task->unwinding.scope)
+            frame.task->cancelled = true; // taken up when that cleanup is over
+        if (frame.closing || frame.task->unwinding.active)
+            continue; // it waits for its tasks, or cleans up already
+        frame.cut = frame.task->cancelled = true;
+        frame.waits = false;
+    }
+}
+// True when the lane has something to do for it now.
+bool mail_can_unwind(const OresSourceRootContextV1 &context, const MailActor &mail) {
+    if (!mail.unwinding || mail.frames.empty() || context.cleanup_over.load(std::memory_order_acquire))
+        return true;
+    if (mail.holder)
+        return mail.frames.at(mail.holder).cut;
+    return !mail.held.empty() || std::any_of(mail.frames.begin(), mail.frames.end(), [](const auto &item) { return item.second.cut; });
+}
+void mail_unwind(OresSourceRootContextV1 &context, LocalActor &actor) {
+    auto &mail = *actor.mail;
+    mail_cut(mail);
+    while (!context.cleanup_over.load(std::memory_order_acquire)) {
+        // A turn that waits for its output has not committed yet: it goes first.
+        int64_t id = mail.holder && mail.frames.at(mail.holder).cut ? mail.holder : 0;
+        for (auto frame = mail.frames.rbegin(); !id && !mail.holder && frame != mail.frames.rend(); ++frame)
+            if (frame->second.cut)
+                id = frame->first;
+        if (!id)
+            break;
+        auto &frame = mail.frames.at(id);
+        frame.cut = false;
+        mail.held.erase(std::remove_if(mail.held.begin(), mail.held.end(), [&](const auto &item) { return item.first == id; }),
+                        mail.held.end());
+        if (frame.task->ticket.slot_generation)
+            (void)publish_wake(context, frame.task->ticket, ORES_NATIVE_WAKE_CANCELLED);
+        frame.task->ticket = {};
+        mail_interrupt(context, actor, id);
+    }
+    if (!mail.holder && !mail.held.empty() && !context.cleanup_over.load(std::memory_order_acquire)) {
+        const auto [id, outcome] = mail.held.front();
+        mail.held.pop_front();
+        mail_resume(context, actor, id, outcome);
+    }
+    if (mail.frames.empty() || context.cleanup_over.load(std::memory_order_acquire))
+        mail_end(context, actor, false);
 }
 // Ends every lane callback: keep going while there is runnable work, and
 // retire the physical actor once no wake can still name it.
@@ -993,15 +1095,16 @@ void mail_next(OresSourceRootContextV1 &context, LocalActor &actor) {
     const bool move = mail_adopt_locked(mail);
     const auto maximum = mail.code.descriptor->serial & ORES_SOURCE_MAIL_ACTOR_SERIAL ? 1 : mail_live_receives;
     const bool idle = !mail.exclusive && !mail.holder;
-    if (mail.forced || move || (!mail.holder && !mail.held.empty()) || (idle && !mail.started) ||
-        (idle && (!mail.moving || mail.unread) && !mail.inbox.empty() && mail.receives < maximum) ||
+    if (mail.forced ? mail_can_unwind(context, mail) : move || (!mail.holder && !mail.held.empty()) || (idle && !mail.started) ||
+        mail_gives_way_locked(mail) || (idle && mail_takes_mail(mail) && !mail.inbox.empty() && mail.receives < maximum) ||
         (idle && mail.stopping && !mail.outstanding))
         mail_kick_locked(context, actor);
 }
 void mail_turn(OresSourceRootContextV1 &context, LocalActor &actor) {
     auto &mail = *actor.mail;
     MailMessage message;
-    bool forced = false, move = false, receive = false, finish = false;
+    bool forced = false, move = false, give_way = false, receive = false, finish = false;
+    size_t dropped = 0;
     {
         std::lock_guard<std::mutex> guard(context.mailbox_mutex);
         mail.kicked = false;
@@ -1014,8 +1117,11 @@ void mail_turn(OresSourceRootContextV1 &context, LocalActor &actor) {
             mail.move->to = mail.route;
             mail.move->generation = mail.generation;
         }
-        const bool idle = !forced && !move && mail.started && !mail.exclusive && !mail.holder && mail.held.empty();
-        if (idle && (!mail.moving || mail.unread) && !mail.inbox.empty() && mail.receives < (mail.code.descriptor->serial & ORES_SOURCE_MAIL_ACTOR_SERIAL ? 1 : mail_live_receives)) {
+        give_way = !forced && !move && mail_gives_way_locked(mail);
+        if (give_way)
+            dropped = mail_drop_unread_locked(context, mail);
+        const bool idle = !forced && !move && !give_way && mail.started && !mail.exclusive && !mail.holder && mail.held.empty();
+        if (idle && mail_takes_mail(mail) && !mail.inbox.empty() && mail.receives < (mail.code.descriptor->serial & ORES_SOURCE_MAIL_ACTOR_SERIAL ? 1 : mail_live_receives)) {
             message = std::move(mail.inbox.front());
             mail.inbox.pop_front();
             mail.waiting_bytes -= message.bytes;
@@ -1027,9 +1133,11 @@ void mail_turn(OresSourceRootContextV1 &context, LocalActor &actor) {
             finish = idle && mail.stopping && !mail.outstanding;
     }
     if (forced)
-        mail_end(context, actor, false);
+        mail_unwind(context, actor);
     else if (move)
         mail_move(context, actor);
+    else if (give_way)
+        mail_give_way(context, actor, dropped);
     else if (receive)
         mail_begin(context, actor, MailRole::receive, std::move(message));
     else if (finish && mail.code.descriptor->tear_down.init)
@@ -1055,7 +1163,13 @@ void mail_wake(OresSourceRootContextV1 &context, LocalActor &actor, OresNativeWa
         std::lock_guard<std::mutex> guard(context.mailbox_mutex);
         forced = mail.forced;
     }
-    if (found != mail.frames.end() && !forced) {
+    if (forced)
+        mail_cut(mail);
+    // A cancelled frame gave up the wait it was in. Only what it waits for since
+    // then resumes it.
+    if (found != mail.frames.end() &&
+        (!forced || (!found->second.cut && found->second.task->ticket.slot_generation == ticket.slot_generation &&
+                     found->second.task->generation == ticket.continuation_generation))) {
         auto &task = *found->second.task;
         require(task.ticket.slot_generation == ticket.slot_generation && task.generation == ticket.continuation_generation);
         task.ticket = {};
