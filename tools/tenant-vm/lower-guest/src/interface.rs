@@ -438,7 +438,7 @@ mod tests {
         assert_eq!(contract(&text("", &message)), None);
         assert_eq!(contract(&(text(&state("a"), &message) + "actor\tB\n" + &message)), None); // one is not enough
         let main = contract(&(text(&state("a"), &message) + &wire("main", "int", "I"))).unwrap();
-        assert!(main.ends_with("{0}, 0, 0, 0, 0, 0, 0, 0, 0},\n"), "{main}");
+        assert!(main.ends_with("{0}, 0, 0, 0, 0, 0, 0, 0, 0, 0},\n"), "{main}");
 
         for bad in [
             text(&(state("a") + &state("a")), &message),
@@ -473,7 +473,7 @@ mod tests {
         let without = text("");
         let without = Interface::read(&without).unwrap();
         assert!(!without.says_how_to_migrate(0));
-        assert!(without.contract(|_| true).unwrap().ends_with(" ATTO_VM_MIGRATE_AT, 0, 0, 0, 0},\n"));
+        assert!(without.contract(|_| true).unwrap().ends_with(" ATTO_VM_MIGRATE_AT, 0, 0, 0, 0, ATTO_VM_WAITS_AT},\n"));
         assert_eq!(
             without.contract(|_| true).unwrap().split_once("ATTO_VM_MIGRATE_AT").unwrap().0,
             contract.split_once("ATTO_VM_MIGRATE_AT").unwrap().0
