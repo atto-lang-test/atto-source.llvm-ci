@@ -61,14 +61,31 @@ struct Type {
     std::string name; // of a class or an enum
     std::vector<Part> parts;
 
-    bool has_fields() const; // an enum with at least one field in one of its cases
+    // Of a class and an enum, found once. A reply of a megabyte can hold a million values of an enum with a hundred
+    // thousand cases, so nothing that is done for each value may go through all parts.
+    std::vector<std::uint32_t> by_name; // the parts, sorted by name
+    std::vector<std::uint32_t> filled;  // the cases that have fields
+    std::size_t width = 1;              // how many values an enum takes in a frame: which case, then the fields of all
+    void find_out();
+    const Part* part(const std::string& wanted) const;
+    bool has_fields() const { return !filled.empty(); } // an enum with at least one field in one of its cases
 };
 struct Type::Part {
     std::string name;
     Type type; // of a case: a Class with its fields
 };
-bool Type::has_fields() const {
-    return std::any_of(parts.begin(), parts.end(), [](const Part& c) { return !c.type.parts.empty(); });
+void Type::find_out() {
+    for (std::uint32_t i = 0; i < parts.size(); ++i) {
+        by_name.push_back(i);
+        if (kind != Enum || parts[i].type.parts.empty()) continue;
+        filled.push_back(i);
+        width += parts[i].type.parts.size();
+    }
+    std::sort(by_name.begin(), by_name.end(), [&](std::uint32_t a, std::uint32_t b) { return parts[a].name < parts[b].name; });
+}
+const Type::Part* Type::part(const std::string& wanted) const {
+    const auto at = std::lower_bound(by_name.begin(), by_name.end(), wanted, [&](std::uint32_t i, const std::string& s) { return parts[i].name < s; });
+    return at != by_name.end() && parts[*at].name == wanted ? &parts[*at] : nullptr;
 }
 
 // Reads what `contract_type` in the nominal compiler writes: `class Line{val text:String;val total:int;}`.
@@ -147,6 +164,7 @@ private:
             need(';');
             out.parts.push_back(std::move(field));
         }
+        out.find_out();
     }
 
     Type type(int depth) {
@@ -177,6 +195,7 @@ private:
                 out.parts.push_back(std::move(one));
             } while (take(','));
             need('}');
+            out.find_out();
         } else {
             out.name = name();
             if (out.name == "int") out.kind = Type::Int;
@@ -346,12 +365,10 @@ void write_zero(FrameWriter& out, const Type& type) {
         return;
     case Type::Enum:
         if (!type.has_fields()) return out.integer(0);
-        std::size_t count = 1;
-        for (const Type::Part& one : type.parts) count += one.type.parts.size();
-        out.list(count);
+        out.list(type.width);
         out.integer(0);
-        for (const Type::Part& one : type.parts)
-            for (const Type::Part& field : one.type.parts) write_zero(out, field.type);
+        for (const std::uint32_t one : type.filled)
+            for (const Type::Part& field : type.parts[one].type.parts) write_zero(out, field.type);
         return;
     }
 }
@@ -360,34 +377,35 @@ void write(FrameWriter& out, const Type& type, const Json& value);
 
 void write_fields(FrameWriter& out, const Type& type, const Json& value) {
     if (value.kind != Json::Object) refuse("needs an object");
-    std::size_t found = 0;
-    for (const Type::Part& field : type.parts) {
-        const Json* const member = value.find(field.name);
-        if (!member) refuse("." + field.name + " is missing");
-        ++found;
-        within(".", field.name, [&] { write(out, field.type, *member); });
+    std::vector<const Json*> given(type.parts.size());
+    const std::string* unknown = nullptr;
+    for (const auto& member : value.members) {
+        const Type::Part* const field = type.part(member.first);
+        if (field) given[static_cast<std::size_t>(field - type.parts.data())] = &member.second;
+        else if (!unknown) unknown = &member.first;
     }
-    if (found == value.members.size()) return;
-    for (const auto& member : value.members)
-        if (std::none_of(type.parts.begin(), type.parts.end(), [&](const Type::Part& f) { return f.name == member.first; }))
-            refuse("has no field \"" + member.first + "\"");
+    for (std::size_t i = 0; i < given.size(); ++i) {
+        const Type::Part& field = type.parts[i];
+        if (!given[i]) refuse("." + field.name + " is missing");
+        within(".", field.name, [&] { write(out, field.type, *given[i]); });
+    }
+    if (unknown) refuse("has no field \"" + *unknown + "\"");
 }
 
 void write_enum(FrameWriter& out, const Type& type, const Json& value) {
     const bool bare = value.kind == Json::Text;
     if (!bare && (value.kind != Json::Object || value.members.size() != 1)) refuse("needs \"Case\" or {\"Case\": {...}}");
     const std::string& name = bare ? value.text : value.members[0].first;
-    const auto chosen = std::find_if(type.parts.begin(), type.parts.end(), [&](const Type::Part& c) { return c.name == name; });
-    if (chosen == type.parts.end()) refuse("has no case \"" + name + "\"");
+    const Type::Part* const chosen = type.part(name);
+    if (!chosen) refuse("has no case \"" + name + "\"");
     if (bare != chosen->type.parts.empty()) refuse("the case " + name + (bare ? " needs its fields" : " has no fields, so it is only \"" + name + "\""));
-    const auto index = static_cast<std::int64_t>(chosen - type.parts.begin());
+    const auto index = static_cast<std::int64_t>(chosen - type.parts.data());
     if (!type.has_fields()) return out.integer(index);
-    std::size_t count = 1;
-    for (const Type::Part& one : type.parts) count += one.type.parts.size();
-    out.list(count);
+    out.list(type.width);
     out.integer(index);
-    for (const Type::Part& one : type.parts) {
-        if (&one == &*chosen && !bare) within(".", name, [&] { write_fields(out, one.type, value.members[0].second); });
+    for (const std::uint32_t at : type.filled) {
+        const Type::Part& one = type.parts[at];
+        if (&one == chosen) within(".", name, [&] { write_fields(out, one.type, value.members[0].second); });
         else for (const Type::Part& field : one.type.parts) write_zero(out, field.type);
     }
 }
@@ -495,17 +513,14 @@ void read(JsonWriter& out, const Type& type, FrameReader& in) {
     case Type::Arguments: refuse("not a reply");
     case Type::Enum: {
         const bool fields = type.has_fields();
-        if (fields) {
-            std::size_t count = 1;
-            for (const Type::Part& one : type.parts) count += one.type.parts.size();
-            in.list_of(count);
-        }
+        if (fields) in.list_of(type.width);
         const std::int64_t index = in.integer();
         if (static_cast<std::uint64_t>(index) >= type.parts.size()) refuse("a case that the enum does not have");
         const Type::Part& chosen = type.parts[static_cast<std::size_t>(index)];
         if (chosen.type.parts.empty()) out.string(chosen.name);
-        for (const Type::Part& one : type.parts) {
-            if (&one == &chosen && !one.type.parts.empty()) {
+        for (const std::uint32_t at : type.filled) {
+            const Type::Part& one = type.parts[at];
+            if (&one == &chosen) {
                 out.raw("{");
                 out.string(one.name);
                 out.raw(":");
@@ -573,6 +588,8 @@ Bytes frame(const Wire& wire, const Json& value, const FrameWriter& like) {
     return std::move(out.out);
 }
 
+constexpr int kMaxTried = 64; // types for one value, because each of them reads it again
+
 Bytes choose_frame(const Actor& actor, const std::string& type, const Json& value, const FrameWriter& like) {
     if (type == "init") {
         if (!actor.init) refuse(actor.name + " has no init");
@@ -581,8 +598,10 @@ Bytes choose_frame(const Actor& actor, const std::string& type, const Json& valu
     Bytes out;
     const Wire* fits = nullptr;
     std::string why;
+    int tried = 0;
     for (const Wire& wire : actor.receives) {
         if (!type.empty() && !wire.is_named(type)) continue;
+        if (++tried > kMaxTried) refuse("it could be too many types, so name the type in full");
         Bytes one;
         try {
             one = within("", wire.short_name(), [&] { return frame(wire, value, like); });
@@ -596,6 +615,11 @@ Bytes choose_frame(const Actor& actor, const std::string& type, const Json& valu
     }
     if (!fits) refuse(why.empty() ? actor.name + " does not receive " + (type.empty() ? "messages" : type) : why);
     return out;
+}
+
+Json read_json(const std::string& text, std::size_t most) {
+    if (text.size() > most) refuse("longer than " + std::to_string(most >> 20) + " MiB as JSON");
+    return JsonReader(text).read();
 }
 
 // The type that the frame says it has, or null.
@@ -620,7 +644,7 @@ struct ActorTypes::Data {
 };
 
 ActorTypes::ActorTypes(const std::string& actors_json, const std::string& library_sha256) : data_(std::make_unique<Data>()) {
-    const Json file = JsonReader(actors_json).read();
+    const Json file = read_json(actors_json, kMaxFileBytes);
     if (member(file, "schema", Json::Text).text != "atto-tenant-vm-actors-v1") refuse("not an actors.json of version 1");
     if (member(file, "library_sha256", Json::Text).text != library_sha256) refuse("it is about another library");
     for (const Json& json : member(file, "actors", Json::List).items) {
@@ -651,7 +675,7 @@ ActorTypes::ActorTypes(const std::string& actors_json, const std::string& librar
 ActorTypes::~ActorTypes() = default;
 
 Bytes ActorTypes::to_frame(std::uint32_t kind, const std::string& type, const std::string& json) const {
-    return choose_frame(data_->at(kind), type, JsonReader(json).read(), {});
+    return choose_frame(data_->at(kind), type, read_json(json, kMaxJsonBytes), {});
 }
 
 Bytes ActorTypes::to_frame(std::uint32_t kind, const std::string& type, const std::string& json, const std::vector<Target>& targets) const {
@@ -663,7 +687,7 @@ Bytes ActorTypes::to_frame(std::uint32_t kind, const std::string& type, const st
         if (name != actor) refuse("needs an actor " + actor + ", and target " + std::to_string(n) + " is a " + name);
         return static_cast<std::int64_t>(target.ref);
     };
-    return choose_frame(data_->at(kind), type, JsonReader(json).read(), like);
+    return choose_frame(data_->at(kind), type, read_json(json, kMaxJsonBytes), like);
 }
 
 std::string ActorTypes::from_frame(std::uint32_t kind, const std::uint8_t* frame, std::size_t length) const {
