@@ -6442,6 +6442,13 @@ impl<'d> Checker<'d> {
         {
             return Err(error("duplicate, shadowed or excessive local"));
         }
+        // A local that holds a socket owns it, so it may read and write. A
+        // parameter does what its signature says.
+        let flavor = if ty.nio_capability() && self.locals >= self.signature.params.len() {
+            BindingFlavor::MutableValue
+        } else {
+            flavor
+        };
         let index = self.locals;
         self.locals += 1;
         self.local_types.push(ty);
@@ -12469,6 +12476,65 @@ pub susp fnc main() -> int {
             )
             .is_err()
         );
+    }
+    #[test]
+    fn reading_or_writing_a_socket_parameter_needs_mut() {
+        let read = "val b = await input.read_owned_bytes_async(8); b.close();";
+        let write = "await output.write_owned_bytes_async(Bytes.empty());";
+        let both =
+            "val b = await c.read_owned_bytes_async(8); await c.write_owned_bytes_async(take! b);";
+        let close = |name: &str| format!("await {name}.close_async();");
+        let split = "val (input, output) = c.split();";
+        let in_task = format!(
+            "val t = task<int> {{ {read} {} return 0; }}; await t;",
+            close("input")
+        );
+        let cases = [
+            ("NioReader input", format!("{read} {}", close("input"))),
+            ("NioWriter output", format!("{write} {}", close("output"))),
+            ("NioConnection c", format!("{both} {}", close("c"))),
+            ("NioReader input", in_task),
+        ];
+        for (parameter, body) in &cases {
+            let source =
+                |mode: &str| format!("susp fnc use_it({mode} {parameter}): void {{ {body} }}");
+            let accepted = check(&source("mut"), &[]);
+            assert!(accepted.is_ok(), "{body}: {accepted:?}");
+            let refused = check(&source("rebind"), &[]).unwrap_err();
+            assert!(refused.contains("E_MUTABILITY"), "{body}: {refused}");
+        }
+        // Closing and splitting consume the socket, so `rebind` is enough. The
+        // halves of a split and an accepted connection are locals that own them.
+        let halves = format!(
+            "{split} {read} {write} {} {}",
+            close("input"),
+            close("output")
+        );
+        for (parameter, body) in [
+            ("rebind NioReader input", close("input")),
+            ("rebind NioConnection c", close("c")),
+            ("rebind NioConnection c", halves),
+        ] {
+            let source = format!("susp fnc use_it({parameter}): void {{ {body} }}");
+            assert!(
+                check(&source, &[]).is_ok(),
+                "{body}: {:?}",
+                check(&source, &[])
+            );
+        }
+        for declared in ["val", "let"] {
+            let source = format!(
+                "pub susp fnc main(): int {{ val l = await network.listen_async(\"127.0.0.1\", 0);
+                 {declared} c = await l.accept_async(); {both} {} {} return 0; }}",
+                close("c"),
+                close("l")
+            );
+            assert!(
+                check(&source, &[]).is_ok(),
+                "{declared}: {:?}",
+                check(&source, &[])
+            );
+        }
     }
     #[test]
     fn explicit_shared_val_loans_keep_rooted_read_only_permission() {
