@@ -193,6 +193,7 @@ async function cancelUnderLoad(app, next) {
   let adds = 0, generation = 1, refused = 0;
   const publish = async (image) => {
     const [answer] = await app.ask(`publish ${store} ${image} ${generation}`);
+    app.send('add'); ++adds; // it waits while the receives end
     if (answer === `ok generation=${generation + 1}`) return ++generation;
     // The round before did not wait, and its change was refused: this is the code the actor has.
     assert.equal(answer, 'error 7 INVALID_ARGUMENT');
