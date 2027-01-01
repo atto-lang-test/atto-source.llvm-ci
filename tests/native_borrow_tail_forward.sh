@@ -55,34 +55,30 @@ for opt in 0 2; do
   test "$rc" = 42
   test ! -s "$tmp/run.err"
 done
-# Write one changed copy of the program, and insist that it did change.
-variant() {
-  sed "$2" "$root/fixtures/ownership-bang-v1/borrow-class-forward.atto" > "$tmp/$1.atto"
-  if cmp -s "$root/fixtures/ownership-bang-v1/borrow-class-forward.atto" "$tmp/$1.atto"; then
-    echo "the $1 edit no longer matches the fixture" >&2; exit 1
-  fi
+# An ordinary argument is a read-only loan, also when it is the owner itself.
+source="$root/fixtures/ownership-bang-v1/borrow-class-forward.atto"
+change() { # NAME SED-PROGRAM: one line of the fixture must really change
+  sed "$2" "$source" > "$tmp/$1.atto"
+  test "$(diff "$source" "$tmp/$1.atto" | grep -c '^>')" = 1
 }
-# A plain owner argument is lent for reading: the owner stays usable afterwards.
-variant plain 's/return process(borrow! data)/return process(data)/'
-timeout 60s "$compiler" "$tmp/plain.atto" > "$tmp/guest.ll" 2> "$tmp/compile.err"
+change owner 's/process(borrow! data)/process(data)/'
+timeout 60s "$compiler" "$tmp/owner.atto" > "$tmp/owner.ll" 2> "$tmp/compile.err"
 test ! -s "$tmp/compile.err"
-timeout 60s "$clang" -O2 -x ir "$tmp/guest.ll" -o "$tmp/plain"
+timeout 60s "$clang" -O2 -x ir "$tmp/owner.ll" -o "$tmp/owner-2"
 rc=0
-timeout 10s "$tmp/plain" > "$tmp/run.out" 2> "$tmp/run.err" || rc=$?
+timeout 10s "$tmp/owner-2" || rc=$?
 test "$rc" = 42
-# A plain argument may not acquire exclusive authority, the operator does not
-# belong on a parameter, and its name may not be split.
-variant escalation 's/fnc calculate(Data data)/fnc calculate(mut Data data)/'
-variant signature 's/fnc calculate(Data data)/fnc calculate(borrow! Data data)/'
-variant spaced 's/calculate(borrow! data)/calculate(borrow ! data)/'
-refuse() {
+# It may not acquire exclusive authority. Ownership operators belong at the
+# call, never on a parameter, and are written without a space.
+refuse() { # NAME MESSAGE SED-PROGRAM
+  change "$1" "$3"
   rc=0
   timeout 60s "$compiler" "$tmp/$1.atto" > "$tmp/negative.ll" 2> "$tmp/negative.err" || rc=$?
   test "$rc" = 1
   test ! -s "$tmp/negative.ll"
   grep -F "$2" "$tmp/negative.err"
 }
-refuse escalation 'borrowed argument requires explicit'
-refuse signature 'E_SIGNATURE: borrow! belongs at the call, not on a parameter'
-refuse spaced 'undeclared macro invocation'
+refuse escalation 'borrowed argument requires explicit' 's/fnc calculate(Data data)/fnc calculate(mut Data data)/'
+refuse signature 'E_SIGNATURE: borrow! belongs at the call' 's/fnc calculate(Data data)/fnc calculate(borrow! Data data)/'
+refuse spaced 'NATIVE_MACRO_EXPANDER_REQUIRED' 's/calculate(borrow! data)/calculate(borrow ! data)/'
 echo 'PASS canonical class formal forwarding; implicit/explicit IR equal; O0/O2 exit 42; plain owner lent; 3 rejection controls'

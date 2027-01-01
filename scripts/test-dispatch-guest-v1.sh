@@ -41,8 +41,8 @@ for case_name in direct_call_42 instance_call_42 static_qualified_42; do
         echo 'no native add_one call instruction' >&2; exit 1;
       }
     elif [[ "$case_name" == static_qualified_42 ]]; then
-      grep -Eq 'call .*@"Answer[.][$]static[$]value"[(]' "$ir" || {
-        echo 'no native Answer.value call instruction' >&2; exit 1;
+      grep -Eq 'call .*@"?Answer[.][$]static[$]value"?[(]' "$ir" || {
+        echo 'no native static Answer.value call instruction' >&2; exit 1;
       }
     else
       grep -Eq 'call .*@("?Counter[.]read"?)[(]' "$ir" || {

@@ -6906,7 +6906,13 @@ impl<'d> Checker<'d> {
             && (self.signature.copy
                 || matches!(
                     binding.ty,
-                    Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::Enum(_) | Ty::Data(_)
+                    Ty::Int
+                        | Ty::Double
+                        | Ty::Bool
+                        | Ty::Text
+                        | Ty::Enum(_)
+                        | Ty::Data(_)
+                        | Ty::ActorRef(_)
                 ))
         {
             if self
@@ -9016,6 +9022,12 @@ impl<'d> Checker<'d> {
                                     Box::new(fallback),
                                 ),
                             ));
+                        }
+                        if name == "expect" {
+                            let [message] = args else {
+                                return Err(error("expect requires one String message"));
+                            };
+                            return self.expect_success(scope, receiver, message);
                         }
                         if !args.is_empty() {
                             return Err(error("sum inspection arity"));

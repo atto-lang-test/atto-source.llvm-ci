@@ -125,7 +125,8 @@ for candidate in direct hardlink symlink; do
     if "$root/scripts/compile-aot.sh" "$source" "$output" > "$tmp/alias-$candidate.out" 2> "$tmp/alias-$candidate.err"; then
         echo "no-GC auditor $candidate alias was accepted" >&2; exit 1
     fi
-    # The driver compares identities first, so a symlink to the auditor gets the alias message too.
+    # A symlink to the auditor gets this message too: the driver compares identities
+    # before it refuses symlinks in general.
     grep -Fq 'must not alias' "$tmp/alias-$candidate.err" || {
         echo "auditor $candidate alias rejected for wrong reason" >&2; exit 1;
     }
