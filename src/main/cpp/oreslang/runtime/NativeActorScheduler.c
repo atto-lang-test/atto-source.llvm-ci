@@ -3131,6 +3131,9 @@ int ores_native_actor_scheduler_cancel_wake_timer(
     unlock(s);
     return ok;
 }
+size_t ores_native_actor_scheduler_mailbox_capacity(const OresNativeActorScheduler* s) {
+    return s ? s->per_actor_capacity : 0;
+}
 size_t ores_native_actor_scheduler_pending_timers(OresNativeActorScheduler* s) {
     if (!s) return 0;
     lock(s);
