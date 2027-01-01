@@ -43,8 +43,6 @@ class ActorMemory {
     size_t fields_ = 0;
     // Two rows: what the running turn sees, then the last committed values.
     Cell *live_ = nullptr, *committed_ = nullptr;
-    Cell *stored_ = nullptr; // after a restart: replaces what the initializer writes
-    uint32_t stored_block_ = 0;
 
     static inline size_t actor_limit_ = limit;
     static inline std::optional<oreslang::runtime::SlabSharedBudget> total_;
@@ -165,42 +163,20 @@ class ActorMemory {
     // filled the limit of the process could never start again.
     void yield_to_next() { heap_.yield_shared_budget(); }
 
-    // The next incarnation's memory: this one's committed values, both as the
-    // current state and as the stored state. This memory does not change.
+    // The next incarnation's memory: this one's committed values. This memory
+    // does not change.
     template <class IsText> std::unique_ptr<ActorMemory> restart(IsText is_text) const {
         auto next = create(fields_);
-        if (!next || !fields_)
-            return next;
-        next->stored_ = static_cast<Cell *>(next->allocate(fields_ * sizeof(Cell), next->stored_block_));
-        if (!next->stored_)
+        if (!next)
             return nullptr;
         for (size_t i = 0; i < fields_; ++i) {
             if (!is_text(i))
-                next->live_[i] = next->stored_[i] = committed_[i];
-            else if (!next->store(view(committed_[i]), next->live_[i]) || !next->store(view(committed_[i]), next->stored_[i]))
+                next->live_[i] = committed_[i];
+            else if (!next->store(view(committed_[i]), next->live_[i]))
                 return nullptr;
             next->committed_[i] = next->live_[i];
         }
         return next;
-    }
-    // Both end the stored state: the fields take it over, or it is given up.
-    template <class IsText> void take_stored(IsText is_text) {
-        if (!stored_)
-            return;
-        for (size_t i = 0; i < fields_; ++i) {
-            if (is_text(i) && live_[i] != committed_[i])
-                release_text(live_[i]);
-            live_[i] = stored_[i];
-        }
-        end_stored();
-    }
-    template <class IsText> void drop_stored(IsText is_text) {
-        if (!stored_)
-            return;
-        for (size_t i = 0; i < fields_; ++i)
-            if (is_text(i))
-                release_text(stored_[i]);
-        end_stored();
     }
 
     // Zeroed storage for one saved frame. It stays where it is until `block`
@@ -236,11 +212,6 @@ class ActorMemory {
                 release_text(to[i]);
             to[i] = from[i];
         }
-    }
-    void end_stored() {
-        release(stored_block_);
-        stored_ = nullptr;
-        stored_block_ = 0;
     }
 };
 
