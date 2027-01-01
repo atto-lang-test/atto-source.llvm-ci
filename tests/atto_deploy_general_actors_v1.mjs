@@ -503,7 +503,7 @@ const late = {
     assert.equal((await app.inspect()).drain, undefined);
     await app.until_('the worker does not change', () => app.errors.endsWith('\n'));
     assert.equal(app.errors, 'actor Worker changes its code late: receives cancelled=1 messages lost=0\n');
-    assert(app.lines.includes('v1 closed'));
+    await app.line('v1 closed'); // the report comes first
     assert.deepEqual(await app.work(), all('v2'), 'the count moved along');
     // The next deploy has not asked for it, and the program was not started so.
     await stage(images.slowV3);
