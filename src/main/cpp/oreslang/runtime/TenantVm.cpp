@@ -680,7 +680,16 @@ struct TenantVmHost::Core {
         stack_t alt{};
         alt.ss_sp = c->signal_stack;
         alt.ss_size = kSignalStackBytes;
-        if (sigaltstack(&alt, nullptr) != 0) std::abort();
+        // The stack from before is put back when the thread ends. What set it up, such as a sanitizer, frees the one that is
+        // installed then. That would be ours, which would be freed twice, the second time as somebody else's memory.
+        struct Restore {
+            stack_t before{};
+            ~Restore() {
+                if (before.ss_flags & SS_DISABLE) before.ss_size = kSignalStackBytes; // macOS looks at it even then
+                sigaltstack(&before, nullptr);
+            }
+        } restore;
+        if (sigaltstack(&alt, &restore.before) != 0) std::abort();
         init_signal_mask(*c);
         for (;;) {
             // Work usually arrives within a few turns' time, and going to sleep costs both this
@@ -1362,6 +1371,8 @@ struct TenantVmHost::Core {
     // A kind with state can take other messages than before: begin_old_mail_locked.
     static bool same_interface(const AttoVmGuestContract& had, const OresVmGuestModule& old, const AttoVmGuestContract& has,
                                const OresVmGuestModule& next, std::uint32_t& kind) {
+        kind = 0;
+        if (has.start_bytes != had.start_bytes) return false; // a message is checked for its length once, and looked up in both
         for (kind = 0; kind < had.kind_count && kind < has.kind_count; ++kind)
             if (std::memcmp(had.kinds[kind].interface_digest, has.kinds[kind].interface_digest, sizeof has.kinds[kind].interface_digest) != 0 ||
                 next.kinds[kind].scratch_bytes < old.kinds[kind].scratch_bytes || // mail that is waiting fits into the old size

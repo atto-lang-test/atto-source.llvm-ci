@@ -123,8 +123,12 @@ struct Tenant {
     }
     VmUpgradeResult upgrade(GuestVersion next, Ms patience = patient) { return host.upgrade(vm, std::move(next), patience); }
     void until_running(std::size_t turns) {
-        for (int i = 0; i < 20000 && host.snapshot(vm).running != turns; ++i) std::this_thread::sleep_for(Ms(1));
-        CHECK_EQ(host.snapshot(vm).running, turns);
+        std::size_t running = host.snapshot(vm).running;
+        for (int i = 0; i < 20000 && running != turns; ++i) {
+            std::this_thread::sleep_for(Ms(1));
+            running = host.snapshot(vm).running;
+        }
+        CHECK_EQ(running, turns);
     }
     void until_upgrading() {
         for (int i = 0; i < 20000 && !host.snapshot(vm).upgrading; ++i) std::this_thread::sleep_for(Ms(1));
@@ -281,6 +285,10 @@ void what_does_not_fit_is_refused() {
     refused(Status::NoContract, 0, with({TALLY_READ, TALLY_READ}));
     refused(Status::NoContract, 0, changed(2, [](Changed& c) { c.contracts[KIND_TALLY].messages = nullptr; }));
     refused(Status::NoContract, 0, changed(2, [](Changed& c) { c.start_bytes = 0; }));
+    refused(Status::InterfaceChanged, 0, changed(2, [](Changed& c) { // every message starts with more bytes than before
+        c.start_bytes = 64;
+        for (auto& kind : c.contracts) kind.message_count = 0;
+    }));
     refused(Status::InterfaceChanged, KIND_MAIN, changed(2, [](Changed& c) { c.takes_only(KIND_MAIN, {TALLY_ADD}); })); // it stays on its code
     refused(Status::InvalidArgument, 0, {});
     refused(Status::InvalidArgument, 0, changed(2, [](Changed& c) { c.kinds[KIND_MAIN].flags = 64; }));
