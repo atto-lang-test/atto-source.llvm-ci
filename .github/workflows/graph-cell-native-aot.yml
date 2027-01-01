@@ -40,7 +40,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake ninja-build llvm-dev clang
           cmake -S . -B build/graph-native -G Ninja -DBUILD_TESTING=OFF -DCMAKE_BUILD_TYPE=Release -DLLVM_DIR="$(llvm-config --cmakedir)"
-          cmake --build build/graph-native --target oreslang-llvmc oreslang-no-gc-ir-audit -j 2
+          cmake --build build/graph-native --target oreslang-llvmc -j 2
+          # CMake has a target for the auditor only when BUILD_TESTING is on.
+          rustc --edition=2021 -D warnings scripts/audit_no_gc_ir.rs -o build/graph-native/oreslang-no-gc-ir-audit
       - name: Compile unchanged Atto graph and execute native AOT at O0 and O2
         run: |
           set -euo pipefail
