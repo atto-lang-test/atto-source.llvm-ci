@@ -23,7 +23,7 @@ define module map as
     }
 
     bucket_for(int key): int {
-      let mut int bucket = key % self.bound;
+      let mut int bucket = Integer.rem(key, self.bound);
       if bucket < 0; do bucket = bucket + self.bound; fi
       return bucket;
     }
@@ -86,8 +86,8 @@ define module map as
 
     // mode 0=key count; 1=entry count; 2=overlap count; 3=conflict-free.
     // Negative result indicates a conflicting shared key in mode 2 or 3.
-    scan_matches(borrow IntMap other, int mode): int {
-      let mut int matches = 0;
+    scan_matches(IntMap other, int mode): int {
+      let mut int hits = 0;
       for (let int b = 0; b < self.bound; b = b + 1) {
         let mut int index = self.bucket_heads.get(b);
         let mut int steps = 0;
@@ -95,26 +95,26 @@ define module map as
           if steps >= self.entry_count; do throw! new Error("map: corrupted chain"); fi
           let int key = self.keys.get(index);
           if mode eq 1; do
-            if other.contains_entry(key, self.values.get(index)); do matches = matches + 1; fi
+            if other.contains_entry(key, self.values.get(index)); do hits = hits + 1; fi
           else
             if other.contains_key(key); do
               if mode >= 2 && !other.contains_entry(key, self.values.get(index)); do return -1; fi
-              matches = matches + 1;
+              hits = hits + 1;
             fi
           fi
           index = self.links.get(index);
           steps = steps + 1;
         done
       }
-      return matches;
+      return hits;
     }
 
-    pub same_keys(borrow IntMap other): bool {
+    pub same_keys(IntMap other): bool {
       if self.entry_count neq other.len(); do return false; fi
-      return self.scan_matches(rt borrow other, 0) eq self.entry_count;
+      return self.scan_matches(borrow! other, 0) eq self.entry_count;
     }
 
-    pub has_overlap(borrow IntMap other): bool {
+    pub has_overlap(IntMap other): bool {
       if self.entry_count eq 0 || other.is_empty(); do return false; fi
       for (let int b = 0; b < self.bound; b = b + 1) {
         let mut int index = self.bucket_heads.get(b);
@@ -129,24 +129,24 @@ define module map as
       return false;
     }
 
-    pub contains_keys(borrow IntMap other): bool {
+    pub contains_keys(IntMap other): bool {
       if other.len() > self.entry_count; do return false; fi
-      return self.scan_matches(rt borrow other, 0) eq other.len();
+      return self.scan_matches(borrow! other, 0) eq other.len();
     }
 
-    pub contains_entries(borrow IntMap other): bool {
+    pub contains_entries(IntMap other): bool {
       if other.len() > self.entry_count; do return false; fi
-      return self.scan_matches(rt borrow other, 1) eq other.len();
+      return self.scan_matches(borrow! other, 1) eq other.len();
     }
 
-    pub overlapping_values_equal(borrow IntMap other): bool {
+    pub overlapping_values_equal(IntMap other): bool {
       if self.entry_count eq 0; do return other.len() eq 0; fi
       if other.is_empty(); do return false; fi
-      return self.scan_matches(rt borrow other, 2) > 0;
+      return self.scan_matches(borrow! other, 2) > 0;
     }
 
-    pub conflict_free(borrow IntMap other): bool {
-      return self.scan_matches(rt borrow other, 3) >= 0;
+    pub conflict_free(IntMap other): bool {
+      return self.scan_matches(borrow! other, 3) >= 0;
     }
 
     pub try_insert(mut self)(int key, int value): Result<Option<int>, String> {

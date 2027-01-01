@@ -4078,6 +4078,7 @@ private:
     std::vector<gpu::source_link::Signature> gpu_kernel_source_signatures_;
     std::vector<std::pair<std::string, gpu::body_hir::CheckedBody>> gpu_kernel_typed_body_hirs_;
     std::vector<NativeSumType> sum_types_;
+    bool nested_sum_payload_ = false;
     bool is_sum_name(const std::string& name) const {
         return name.rfind("Option<", 0) == 0 || name.rfind("Result<", 0) == 0;
     }
@@ -15888,6 +15889,9 @@ private:
         Lexer look = lexer_;
         const auto open = look.next(), value = look.next();
         auto comma = look.next();
+        // type_identifier checks a nested Option/Result payload itself.
+        if (open.text == "<" && comma.text == "<" && (value.text == "Option" || value.text == "Result"))
+            return;
         if (comma.text == "." && module_names_.count(std::string(value.text))) {
             if (look.next().kind != Kind::Identifier)
                 fail("expected qualified nominal sum payload");
@@ -15975,6 +15979,18 @@ private:
                     token_.text == "String" || token_.text == "string") {
                 type.value_type = payload();
                 name += "<" + std::string(scalar_name(type.value_type));
+            } else if ((token_.text == "Option" || token_.text == "Result") && peek_next().text == "<") {
+                // One level only: the payload is a scalar sum, never another nesting.
+                if (nested_sum_payload_)
+                    fail("native sum class/compound payload requires ownership and lifetime lowering");
+                nested_sum_payload_ = true;
+                type.value_sum = type_identifier();
+                nested_sum_payload_ = false;
+                const auto inner = std::find_if(sum_types_.begin(), sum_types_.end(),
+                    [&](const NativeSumType& t) { return t.name == type.value_sum; });
+                if (inner == sum_types_.end() || inner->trap_error || !inner->value_class.empty())
+                    fail("native sum class/compound payload requires ownership and lifetime lowering");
+                name += "<" + type.value_sum;
             } else {
                 type.value_class = identifier();
                 if (module_names_.count(type.value_class) && accept("."))

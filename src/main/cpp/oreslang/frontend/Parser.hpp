@@ -38,6 +38,9 @@ struct NativeSumType {
     // minted only by `trap` (spec ch. 7); source cannot construct or read it.
     bool trap_error = false;
     std::string value_class{}; // exact nominal success payload; no implicit i64 coercion
+    // Exact Option/Result success payload, one level deep and scalar only. It is
+    // stored as the inner value's checked record handle.
+    std::string value_sum{};
 };
 
 struct GenericTypeArgument {
