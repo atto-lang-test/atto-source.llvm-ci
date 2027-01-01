@@ -1,11 +1,11 @@
 {
   "repository": "atto-lang/atto-source.cranelift",
-  "commit": "47a438facb5a835ceee86b42f13f241a7410a6df",
-  "tree": "789dcd26ae4434ad4e7c5a7611fdfd83819974cf",
+  "commit": "d6a014ca5b367412526efbb2d06ae385a4bd2280",
+  "tree": "fd71cba8d9102556679bbda6a0e1dcc3958cd369",
   "files": {
     "frontend/nominal_shared/src/frontend/nominal.rs": {
       "upstream": "src/frontend/nominal.rs",
-      "blob": "fa388831b97f32a5799c919f03eca9a232bad7d5"
+      "blob": "f565a3f6c09d9b660fb9cf610e8f4d326f00bca1"
     },
     "frontend/nominal_shared/src/frontend/nominal_http.rs": {
       "upstream": "src/frontend/nominal_http.rs",
@@ -17,23 +17,23 @@
     },
     "frontend/nominal_shared/src/frontend/nominal_cli.rs": {
       "upstream": "src/frontend/nominal_cli.rs",
-      "blob": "c62e5568cae51d6e17cf7990cddc2b0a430554ad"
+      "blob": "0b408ec6e94c725ffc861a83a340701a3d8c8ded"
     },
     "frontend/nominal_shared/src/frontend/nominal_actor.rs": {
       "upstream": "src/frontend/nominal_actor.rs",
-      "blob": "26b8c9bf4583bb255743b196389af00b4fe807be"
+      "blob": "7ec14050b97c196802e6f0510f33a0b6a4201f7e"
     },
     "frontend/nominal_shared/src/frontend/nominal_generics.rs": {
       "upstream": "src/frontend/nominal_generics.rs",
-      "blob": "25e142537e48c50b62f3603d72a78a0eb6c4c4a7"
+      "blob": "3a2e12c437fc7cb975d2071e2b475336db8d97f8"
     },
     "frontend/nominal_shared/src/frontend/nominal_enum.rs": {
       "upstream": "src/frontend/nominal_enum.rs",
-      "blob": "61fa3036624832c1529dee56dad98270128ef587"
+      "blob": "06395dcdca8c27bba9662eed83b021cabccf1cd8"
     },
     "frontend/nominal_shared/src/frontend/nominal_mail.rs": {
       "upstream": "src/frontend/nominal_mail.rs",
-      "blob": "ea66be70dc0924b3c384d27f75fea885b1a072da"
+      "blob": "6c7a6cede9da4de2896fe49eb55a50d403df3ff6"
     },
     "frontend/nominal_shared/src/frontend/nominal_migration.rs": {
       "upstream": "src/frontend/nominal_migration.rs",
@@ -49,15 +49,15 @@
     },
     "frontend/nominal_shared/src/frontend/nominal_targets.rs": {
       "upstream": "src/frontend/nominal_targets.rs",
-      "blob": "f805e97ea53c94220f6b20fd4e35548211d45166"
+      "blob": "e982a5c526a10d7a1d8448b4ba56608ec21281eb"
     },
     "frontend/nominal_shared/src/frontend/nominal_purity.rs": {
       "upstream": "src/frontend/nominal_purity.rs",
-      "blob": "ca06499475aed5cfa72e3310ce7ed23cda0857d0"
+      "blob": "b14f33416ff1c35208f877049d8fa2600aff1286"
     },
     "frontend/nominal_shared/src/frontend/nominal_coverage.rs": {
       "upstream": "src/frontend/nominal_coverage.rs",
-      "blob": "44d54a8fde3ae5de3767527b73e4fc6036cb1c85"
+      "blob": "41e4334adf85a3785b82c4ed2e24362f757b4d18"
     },
     "frontend/nominal_shared/src/frontend/nominal_inverted.rs": {
       "upstream": "src/frontend/nominal_inverted.rs",
@@ -67,9 +67,13 @@
       "upstream": "src/frontend/nominal_columns.rs",
       "blob": "bda327d7bfb92eefb14315009dc67a854caa1977"
     },
+    "frontend/nominal_shared/src/frontend/nominal_function.rs": {
+      "upstream": "src/frontend/nominal_function.rs",
+      "blob": "fb4e2016fe8fc6ec2a8cc73a18d2dd0c73d03e60"
+    },
     "src/nominal_native.rs": {
       "upstream": "src/nominal_native.rs",
-      "blob": "864bf73dd3eaf89b076255c1180970a0e2fc7e5b"
+      "blob": "171ee1dbffe5c6409e27c5f0a796b59d6da5af8d"
     },
     "src/nominal_http_native.rs": {
       "upstream": "src/nominal_http_native.rs",
@@ -93,7 +97,7 @@
     },
     "src/nominal_mail_native.rs": {
       "upstream": "src/nominal_mail_native.rs",
-      "blob": "43a72d5b0d144d597ca2336abedae608b504624f"
+      "blob": "0530aefadd89696ee0fd9dec76e74c439beface3"
     },
     "src/nominal_mail_schema_native.rs": {
       "upstream": "src/nominal_mail_schema_native.rs",
@@ -105,7 +109,7 @@
     },
     "src/nominal_array_lifetime.rs": {
       "upstream": "src/nominal_array_lifetime.rs",
-      "blob": "e272316109d7c711a2085423026e7323f23009dd"
+      "blob": "02e99d9225fcbd90be5d3e0f9875e42f7a2a073e"
     },
     "frontend/nominal_shared/src/frontend/quoted_source.rs": {
       "upstream": "src/quoted_source.rs",

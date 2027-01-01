@@ -42,15 +42,16 @@
 -    pub(crate) negates: Vec<usize>,
 +    pub negates: Vec<usize>,
  }
-@@ -35,9 +35,9 @@
+@@ -35,10 +35,10 @@
  /// A function as it was declared.
 -pub(crate) struct Signature {
 -    pub(crate) function: String,
--    pub(crate) class: Option<String>,
--    pub(crate) receiver: Option<String>,
 +pub struct Signature {
 +    pub function: String,
-+    pub class: Option<String>,
+     /// `class` or `actor`, and its name.
+-    pub(crate) owner: Option<(&'static str, String)>,
+-    pub(crate) receiver: Option<String>,
++    pub owner: Option<(&'static str, String)>,
 +    pub receiver: Option<String>,
      /// Name and type of each parameter.
 -    pub(crate) params: Vec<(String, String)>,
@@ -58,13 +59,18 @@
 +    pub params: Vec<(String, String)>,
 +    pub result: String,
  }
-@@ -45,12 +45,12 @@
+@@ -47,3 +47,3 @@
+     /// Whether this is the `receive` handler of an actor.
+-    pub(crate) fn receives(&self) -> bool {
++    pub fn receives(&self) -> bool {
+         matches!(&self.owner, Some(("actor", name)) if self.function == format!("{name}.receive/1"))
+@@ -53,12 +53,12 @@
  /// A call as it is written. What it reaches is only known after checking.
 -pub(crate) struct CoverCall {
 -    pub(crate) function: String,
 +pub struct CoverCall {
 +    pub function: String,
-     /// `<name>/<arity>`, or `<Class>.constructor/<arity>`.
+     /// `<name>/<arity>`, `<Class>.constructor/<arity>` or `spawn <Actor>`.
 -    pub(crate) written: String,
 +    pub written: String,
      /// The statement that it belongs to, as an index of the sites.
@@ -78,7 +84,7 @@
 +    pub column: usize,
 +    pub guard: Option<usize>,
  }
-@@ -59,7 +59,7 @@
+@@ -67,7 +67,7 @@
  /// other sites.
 -pub(crate) struct Inventory {
 -    pub(crate) sites: Vec<CoverSite>,
@@ -91,18 +97,29 @@
 +    pub signatures: Vec<Signature>,
 +    pub calls: Vec<CoverCall>,
  }
-@@ -461,3 +461,3 @@
- /// The same program as `parse`, with an `Instruction::Cover` at every site.
--pub(crate) fn parse_covered(source: &str) -> Result<(Program, Inventory), String> {
-+pub fn parse_covered(source: &str) -> Result<(Program, Inventory), String> {
+@@ -478,3 +478,3 @@
+ /// Only a `counted` one is for an object; the index takes more programs.
+-pub(crate) fn parse_covered(source: &str, counted: bool) -> Result<(Program, Inventory), String> {
++pub fn parse_covered(source: &str, counted: bool) -> Result<(Program, Inventory), String> {
      let (tokens, starts) = lex_at(source)?;
-@@ -514,3 +514,3 @@
+@@ -539,3 +539,3 @@
  /// itself have none.
 -pub(crate) fn entry_sites(program: &Program, sites: &[CoverSite]) -> Vec<Option<usize>> {
 +pub fn entry_sites(program: &Program, sites: &[CoverSite]) -> Vec<Option<usize>> {
      let entry = |instruction: &Instruction| match instruction {
-@@ -530,3 +530,3 @@
+@@ -553,7 +553,7 @@
+ #[derive(Clone, PartialEq)]
+-pub(crate) struct CallTarget {
++pub struct CallTarget {
+     /// `call`, `spawn` or `send`.
+-    pub(crate) kind: &'static str,
++    pub kind: &'static str,
+     /// More than one for an interface method.
+-    pub(crate) reached: Vec<String>,
++    pub reached: Vec<String>,
+ }
+@@ -563,3 +563,3 @@
  /// only when all calls of its name in the statement reach the same functions.
--pub(crate) fn resolved_calls(program: &Program, inventory: &Inventory) -> Vec<Option<Vec<String>>> {
-+pub fn resolved_calls(program: &Program, inventory: &Inventory) -> Vec<Option<Vec<String>>> {
+-pub(crate) fn resolved_calls(program: &Program, inventory: &Inventory) -> Vec<Option<CallTarget>> {
++pub fn resolved_calls(program: &Program, inventory: &Inventory) -> Vec<Option<CallTarget>> {
      let names: Vec<Option<String>> = entry_sites(program, &inventory.sites)

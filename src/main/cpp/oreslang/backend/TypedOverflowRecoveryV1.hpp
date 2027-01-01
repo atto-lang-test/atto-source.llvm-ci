@@ -45,7 +45,7 @@ class Compiler {
             const auto start=i;
             if(alpha(src[i])){while(i<src.size()&&word(src[i]))++i;}
             else if(digit(src[i])){while(i<src.size()&&digit(src[i]))++i;}
-            else if(std::string_view("(){};,:+-*/").find(src[i])!=std::string_view::npos)++i;
+            else if(std::string_view("(){};,:.+-*/").find(src[i])!=std::string_view::npos)++i;
             else reject("unsupported token");
             if(tokens.size()>=4096)reject("token budget");
             tokens.push_back(src.substr(start,i-start));
@@ -110,6 +110,12 @@ class Compiler {
         if(eat("(")){auto* v=expr(depth+1);need(")");return v;}
         if(!peek().empty()&&digit(peek().front()))return number(literal(false));
         auto n=name();
+        if(n=="Integer"&&eat(".")){
+            if(params.count(n)||helpers.count(n))reject("Integer is shadowed");
+            need("div_trunc");need("(");
+            auto* a=expr(depth+1);need(",");auto* rhs=expr(depth+1);need(")");
+            return arithmetic('/',a,rhs);
+        }
         if(eat("(")){
             if(params.count(n))reject("call shadowed by parameter");
             auto it=helpers.find(n);if(it==helpers.end())reject("unknown/forward/recursive callee");
@@ -134,8 +140,10 @@ class Compiler {
     llvm::Value* product(unsigned depth){
         auto* a=primary(depth);
         while(peek()=="*"||peek()=="/"){
-            const char op=peek().front();++at;
-            auto* rhs=primary(depth);a=arithmetic(op,a,rhs);
+            if(eat("/"))throw std::runtime_error("E_INT_DIVISION: '/' on two ints gives a double, "
+                "which this profile does not have; whole-number division is Integer.div_trunc(a, b)");
+            ++at;
+            auto* rhs=primary(depth);a=arithmetic('*',a,rhs);
         }
         return a;
     }

@@ -336,7 +336,10 @@ pub enum BinOp {
     Add,
     Sub,
     Mul,
+    /// `/`: always a `float`, even on two ints
     Div,
+    /// `Integer.div_trunc(a, b)`: whole-number division, truncating toward zero
+    DivTrunc,
     Eq,
     Ne,
     Lt,
@@ -356,6 +359,7 @@ impl BinOp {
             BinOp::Sub => "-",
             BinOp::Mul => "*",
             BinOp::Div => "/",
+            BinOp::DivTrunc => "Integer.div_trunc",
             BinOp::Eq => "eq",
             BinOp::Ne => "neq",
             BinOp::Lt => "<",
