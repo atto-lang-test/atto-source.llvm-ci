@@ -5,6 +5,7 @@
 //! afterwards; a loop does the same after each round. The analysis only looks
 //! for ways out: a result, a store into something older, or an operation it
 //! does not follow. Anything unclear keeps the arrays until the caller returns.
+//! A thrown or raised error is no way out: its fields cannot hold an array.
 use super::{Function, Guest, Instruction, Program};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,6 +38,7 @@ fn walk_code<'a>(code: &'a [Instruction], visit: &mut dyn FnMut(Node<'a>)) {
             | Instruction::Eval(value)
             | Instruction::Panic(value)
             | Instruction::Throw(value)
+            | Instruction::Raise(value)
             | Instruction::Return(Some(value)) => walk_value(value, visit),
             Instruction::SetField(_, _, _, receiver, value, _) => {
                 walk_value(receiver, visit);
@@ -56,6 +58,10 @@ fn walk_code<'a>(code: &'a [Instruction], visit: &mut dyn FnMut(Node<'a>)) {
             Instruction::Try(body, _, catch) => {
                 walk_code(body, visit);
                 walk_code(catch, visit);
+            }
+            Instruction::Protect(body, _, _, cleanup) => {
+                walk_code(body, visit);
+                walk_code(cleanup, visit);
             }
             Instruction::If(condition, yes, no) => {
                 walk_value(condition, visit);
@@ -86,6 +92,8 @@ fn walk_value<'a>(value: &'a Guest, visit: &mut dyn FnMut(Node<'a>)) {
         | Guest::SumUnwrap(_, _, a)
         | Guest::InterfaceCast(a)
         | Guest::Print(_, _, _, a)
+        | Guest::TrapCall(_, _, a)
+        | Guest::TrapFlat(_, a)
         | Guest::ToText(_, a)
         | Guest::ArrayPop(_, a) => walk_value(a, visit),
         Guest::Binary(_, a, b)
@@ -234,6 +242,12 @@ impl<'a> Region<'a> {
                 Node::Code(Instruction::Try(_, failure, _)) => {
                     region.declared.insert(*failure);
                     bindings.insert(*failure, false);
+                }
+                // How the body ended, and the value it returned or threw.
+                Node::Code(Instruction::Protect(_, kind, value, _)) => {
+                    region.declared.extend([*kind, *value]);
+                    bindings.insert(*kind, false);
+                    bindings.insert(*value, false);
                 }
                 _ => {}
             }
