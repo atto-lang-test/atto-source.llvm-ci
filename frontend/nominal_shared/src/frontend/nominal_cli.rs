@@ -96,7 +96,7 @@ pub enum CliOp {
     MailReserve(usize),
     /// Whether this start hook follows a restart, and whether its state
     /// writes then outlive the stored state.
-    MailRestarted(bool),
+    MailRestarted,
     MailStart,
     MailSlotDrop,
     MailTargets,
@@ -706,6 +706,10 @@ pub(super) fn rebinds_outer_text(
         Instruction::If(_, yes, no) | Instruction::Try(yes, _, no) => {
             rebinds_outer_text(yes, local_start, local_types)
                 || rebinds_outer_text(no, local_start, local_types)
+        }
+        Instruction::Protect(body, _, _, cleanup) => {
+            rebinds_outer_text(body, local_start, local_types)
+                || rebinds_outer_text(cleanup, local_start, local_types)
         }
         Instruction::For(init, _, step, body, _) => {
             rebinds_outer_text(init, local_start, local_types)

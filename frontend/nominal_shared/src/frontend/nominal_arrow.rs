@@ -140,6 +140,17 @@ impl Binding {
             self.access = Access::Read;
         }
     }
+    /// The same for code that may turn `before` into `after` on the way.
+    pub(super) fn join_change(&mut self, before: &Binding, after: &Binding) {
+        let state = |local: &Binding| {
+            let lenders = local.lenders.clone();
+            let gone = local.lender_gone || local.loan_expired;
+            (local.access, local.loan_root, lenders, gone)
+        };
+        if self.index == after.index && state(before) != state(after) {
+            self.join_loans(after);
+        }
+    }
     /// End the loans of locals that are not among `outside`.
     pub(super) fn end_lost_loans(&mut self, outside: &HashSet<usize>) {
         if self.lent_by().any(|root| ends(root, outside)) {

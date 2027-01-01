@@ -93,9 +93,15 @@ impl<'a> Effects<'a> {
                 }
                 Instruction::Loop(body, _) => self.statements(body),
                 Instruction::Break | Instruction::Continue => {}
-                Instruction::Panic(value) | Instruction::Throw(value) => {
+                Instruction::Panic(value)
+                | Instruction::Throw(value)
+                | Instruction::Raise(value) => {
                     self.mark("explicit failure");
                     self.value(value);
+                }
+                Instruction::Protect(body, _, _, cleanup) => {
+                    self.statements(body);
+                    self.statements(cleanup);
                 }
                 Instruction::Try(body, _, catch) => {
                     self.statements(body);
@@ -272,6 +278,7 @@ impl<'a> Effects<'a> {
                 self.calls.insert(*function);
                 self.values(args);
             }
+            Value::TrapCall(_, _, value) | Value::TrapFlat(_, value) => self.value(value),
             Value::HeldAwait(future, _, calls) => {
                 self.mark("await");
                 self.calls
@@ -359,7 +366,7 @@ fn actor_cli(op: CliOp) -> bool {
                 | CliOp::MailSpawn(..)
                 | CliOp::MailSend(..)
                 | CliOp::MailReserve(_)
-                | CliOp::MailRestarted(_)
+                | CliOp::MailRestarted
                 | CliOp::MailStart
                 | CliOp::MailSlotDrop
                 | CliOp::MailTargets

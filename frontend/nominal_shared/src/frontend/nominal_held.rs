@@ -76,7 +76,9 @@ fn parts(value: &mut Value) -> (Option<&mut Vec<Instruction>>, Vec<&mut Value>) 
         | Value::ChannelNew(_, a)
         | Value::Await(_, a)
         | Value::HeldAwait(a, _, _)
-        | Value::TrapAwait(_, a) => vec![&mut **a],
+        | Value::TrapAwait(_, a)
+        | Value::TrapCall(_, _, a)
+        | Value::TrapFlat(_, a) => vec![&mut **a],
         Value::Binary(_, a, b)
         | Value::StartsWith(a, b)
         | Value::TextContains(a, b)
@@ -145,7 +147,8 @@ fn walk(code: &mut [Instruction], visit: &mut Visit) -> Result<(), String> {
             Instruction::Eval(value)
             | Instruction::DropArray(value)
             | Instruction::Panic(value)
-            | Instruction::Throw(value) => walk_value(Place::Elsewhere, value, visit)?,
+            | Instruction::Throw(value)
+            | Instruction::Raise(value) => walk_value(Place::Elsewhere, value, visit)?,
             Instruction::Return(Some(value)) => walk_value(Place::Result, value, visit)?,
             Instruction::SetField(_, _, _, receiver, value, _) => {
                 walk_value(Place::Elsewhere, receiver, visit)?;
@@ -165,6 +168,10 @@ fn walk(code: &mut [Instruction], visit: &mut Visit) -> Result<(), String> {
             Instruction::Try(body, _, catch) => {
                 walk(body, visit)?;
                 walk(catch, visit)?;
+            }
+            Instruction::Protect(body, _, _, cleanup) => {
+                walk(body, visit)?;
+                walk(cleanup, visit)?;
             }
             Instruction::If(condition, yes, no) => {
                 walk_value(Place::Elsewhere, condition, visit)?;

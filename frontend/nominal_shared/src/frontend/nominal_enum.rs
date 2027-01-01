@@ -328,6 +328,7 @@ impl Declarations {
                 if self.class_names.contains_key(&key)
                     || self.interface_names.contains_key(&key)
                     || self.actor_names.contains_key(&key)
+                    || self.error_names.contains_key(&key)
                     || self.enum_names.insert(key, self.enums.len()).is_some()
                 {
                     return Err(error("E_DUPLICATE: duplicate enum name"));
@@ -1049,6 +1050,7 @@ impl Checker<'_> {
             scope,
             vec![Instruction::Let(local, subject.value)],
             lowered,
+            false,
             lender,
         )
     }

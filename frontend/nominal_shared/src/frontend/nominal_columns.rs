@@ -103,6 +103,8 @@ fn operands(value: &mut Value) -> Option<Vec<&mut Value>> {
         | Value::ToText(_, a)
         | Value::Await(_, a)
         | Value::TrapAwait(_, a)
+        | Value::TrapCall(_, _, a)
+        | Value::TrapFlat(_, a)
         | Value::StateGuard(_, a)
         | Value::ActorInline(_, a)
         | Value::Block(_, a) => vec![a],
@@ -220,12 +222,17 @@ impl Collector<'_> {
                 | Instruction::Return(None) => {}
                 Instruction::Panic(value)
                 | Instruction::Throw(value)
+                | Instruction::Raise(value)
                 | Instruction::Eval(value)
                 | Instruction::DropArray(value)
                 | Instruction::Return(Some(value)) => self.value(value)?,
                 Instruction::Try(body, _, catch) => {
                     self.code(body)?;
                     self.code(catch)?;
+                }
+                Instruction::Protect(body, _, _, cleanup) => {
+                    self.code(body)?;
+                    self.code(cleanup)?;
                 }
                 Instruction::If(condition, yes, no) => {
                     self.value(condition)?;
@@ -403,6 +410,7 @@ impl Rewriter<'_> {
                 | Instruction::Return(None) => {}
                 Instruction::Panic(value)
                 | Instruction::Throw(value)
+                | Instruction::Raise(value)
                 | Instruction::Eval(value)
                 | Instruction::DropArray(value)
                 | Instruction::Return(Some(value)) => self.value(value),
@@ -410,6 +418,13 @@ impl Rewriter<'_> {
                     *failure = self.moved(*failure);
                     self.code(body);
                     self.code(catch);
+                }
+                Instruction::Protect(body, kind, value, cleanup) => {
+                    for local in [kind, value] {
+                        *local = self.moved(*local);
+                    }
+                    self.code(body);
+                    self.code(cleanup);
                 }
                 Instruction::If(condition, yes, no) => {
                     self.value(condition);
