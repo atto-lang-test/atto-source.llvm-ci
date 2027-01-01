@@ -5842,9 +5842,13 @@ if(BUILD_TESTING)
     oreslang_contract_test(reject_try_effectful_body
         native-try-effectful-body-reject.ores
         --diagnostic "native terminal try supports only return guards and final return")
+    # A protected return may call a function whose only failure is integer
+    # overflow: the catch covers it. Any other callee stays refused.
+    oreslang_contract_test(native_try_overflow_capable_call_return
+        native-try-overflow-capable-call-return.ores --run 5 --clang "${ORE_CLANG}")
     oreslang_contract_test(reject_try_throw_capable_return
         native-try-throw-capable-return-reject.ores
-        --diagnostic "native protected try return requires nonthrowing scalar/field read")
+        --diagnostic "native overflow catch can call only functions that return int arithmetic")
     # `trap e` now lowers to Option<int> (pure integer operand only). Using
     # it where an int is required must still reject, as on Java: there is no
     # implicit Option flatten/erase into a result, argument or operand.
@@ -7643,8 +7647,8 @@ if(BUILD_TESTING)
     target_compile_options(oreslang-supervisor-failure-lane-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     add_test(NAME native_supervisor_failure_lane COMMAND oreslang-supervisor-failure-lane-test)
     oreslang_contract_test(reject_throw_effect unsupported-throw-effect.ores --diagnostic "native exceptional-control boundary unsupported")
-    oreslang_contract_test(reject_raise_effect unsupported-raise-effect.ores --diagnostic "native exceptional-control boundary unsupported")
-    oreslang_contract_test(reject_panic_effect unsupported-panic-effect.ores --diagnostic "native exceptional-control boundary unsupported")
+    oreslang_contract_test(reject_raise_effect unsupported-raise-effect.ores --diagnostic "raise requires owned non-null canonical std/error.Error")
+    oreslang_contract_test(reject_panic_effect unsupported-panic-effect.ores --diagnostic "panic requires owned non-null canonical std/error.Error")
     oreslang_contract_test(reject_recover_effect unsupported-recover-effect.ores --diagnostic "native exceptional-control boundary unsupported")
 
     add_executable(oreslang-critical-gate-test tests/critical_gate_test.cpp)

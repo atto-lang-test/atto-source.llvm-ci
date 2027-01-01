@@ -187,6 +187,10 @@ def require_real_critical_command(name: str, command: list[str]) -> None:
         expected_evidence = ("ret i64 42" if name == "constant_main" else
             "native rt cooperate requires verified heap-owned continuation lowering"
             if name == "native_rt_while_loop_failclosed" else
+            "raise requires owned non-null canonical std/error.Error"
+            if name == "reject_raise_effect" else
+            "panic requires owned non-null canonical std/error.Error"
+            if name == "reject_panic_effect" else
             "native exceptional-control boundary unsupported")
         if actual_evidence != expected_evidence:
             raise ManifestFailure(f"critical guest fixture requires exact evidence: {name}")
