@@ -4,6 +4,7 @@ on:
     paths:
       - src/main/cpp/oreslang/runtime/**
       - src/nominal_mail_native.rs
+      - src/nominal_array_lifetime.rs
       - frontend/nominal_shared/**
       - scripts/build-native-source-cli.sh
       - scripts/build-actor-image.sh
@@ -12,6 +13,8 @@ on:
       - tests/schedule_control_v1.mjs
       - tests/fixtures/schedule-control-v1/**
       - tests/general_actor_heap_v1.mjs
+      - tests/loop_rounds_v1.mjs
+      - tests/fixtures/loop-rounds-v1/**
       - tests/fixtures/general-actor-heap-v1/**
       - tests/actor_events_v1.mjs
       - tests/actor_events_upgrade_v1.mjs
@@ -52,6 +55,10 @@ jobs:
       - name: Keep what a receive creates in its actor's heap
         run: |
           node tests/general_actor_heap_v1.mjs \
+            --compiler nominal-compiler/target/release/atto-llvm --sanitize ${{ matrix.sanitize }}
+      - name: Free what each round of a loop made
+        run: |
+          node tests/loop_rounds_v1.mjs \
             --compiler nominal-compiler/target/release/atto-llvm --sanitize ${{ matrix.sanitize }}
       - name: Record what actors did
         run: |

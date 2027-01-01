@@ -5,7 +5,7 @@ define actor Text as
   susp receive(ActorMail<int> mail): void {
     let String text = "0123456789abcdef";
     let int i = 0;
-    while i < 20 do set text <- text + text; i++; done // 32 MB in all
+    while i < 20 do set text <- text + text; i++; done // 16 MiB stay
     await process.sleep_async(mail.value);
     stdio.println("text " + to_string(mail.value));
   }
@@ -27,9 +27,11 @@ define actor Objects as
   susp receive(ActorMail<int> mail): void {
     let int i = 0;
     let int sum = 0;
+    let mut Array<Wide> all = new Array<Wide>();
     while i < 60000 do
       val wide = new Wide(i, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11); // 112 bytes
       set sum <- sum + wide.l;
+      all.add(take! wide);
       i++;
     done
     await process.sleep_async(mail.value);
@@ -41,8 +43,9 @@ pub fnc main(): int {
   val numbers = spawn Numbers(); val more = spawn Numbers();
   val objects = spawn Objects(); val many = spawn Objects();
   text.send(1); numbers.send(1); objects.send(1);
-  texts.send(3000); texts.send(3000);
   let int i = 0;
+  while i < 5 do texts.send(3000); i++; done
+  i = 0;
   while i < 9 do more.send(3000); many.send(3000); i++; done
   return 0;
 }

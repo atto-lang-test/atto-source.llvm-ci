@@ -14,6 +14,10 @@ int64_t ores_string_region_begin(int64_t console);
 /* Explicit hosted profile: bit 0 stdout, bit 1 shared stderr/metadata. */
 int64_t ores_string_region_begin_outputs(int64_t mask);
 int64_t ores_string_region_end(void);
+/* Frees the strings of one loop round that nothing uses any more, except those in
+ * `kept`, which get new handles. Returns 1 if it freed or moved any. */
+int64_t ores_string_region_mark(void);
+int32_t ores_string_region_release(int64_t mark, int64_t *kept, int64_t count);
 int32_t ores_string_region_is_healthy(void);
 int64_t ores_string_literal(const char *data, int64_t size);
 /* Compiled literals only: data must stay valid and unchanged for the life of
