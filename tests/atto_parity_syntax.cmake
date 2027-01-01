@@ -206,6 +206,7 @@ run_case(comma_body_fnc_routine "${fixtures}/comma_body_fncs.atto" 42)
 run_case(comma_body_mtd "${fixtures}/comma_body_methods.atto" 42)
 run_case(comma_body_named_pipe "${fixtures}/comma_body_named_pipe.atto" 42)
 run_case(name_first_mut_parameter "${fixtures}/name_first_mut_parameter.atto" 42)
+run_case(lend_copyable_argument "${fixtures}/lend_copyable_argument.atto" 0)
 
 
 # Constructor bodies: a field must hold a value before statements that could

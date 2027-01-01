@@ -94,10 +94,11 @@ void infer_writing_receivers(Program& program) {
 }
 
 /**
- * A `Shared<T> x` parameter owns one count of a frozen object and drops it, so
- * a call that writes `borrow!` passes a new count, exactly as `share!` does.
+ * What `borrow!` passes to a parameter that holds a value of its own. A
+ * `Shared<T> x` parameter drops one count of a frozen object, so the call passes
+ * a new count, exactly as `share!` does. A copyable value is read.
  */
-void share_lent_handles(Program& program) {
+void settle_lent_values(Program& program) {
     std::unordered_map<std::string, const Function*> functions;
     for (const auto& fn : program.functions)
         functions.emplace(native_function_slot(fn.name, fn.parameters.size()), &fn);
@@ -111,10 +112,19 @@ void share_lent_handles(Program& program) {
             const auto formal = label.empty() ? formals.begin() + static_cast<std::ptrdiff_t>(i)
                 : std::find_if(formals.begin(), formals.end(),
                       [&](const Parameter& candidate) { return candidate.name == label; });
-            if (formal != formals.end() && !formal->shared_class.empty() &&
-                    formal->mode == Parameter::Mode::Value &&
-                    call.arguments[i]->kind == Expression::Kind::Borrow)
-                call.arguments[i]->kind = Expression::Kind::Share;
+            auto& argument = *call.arguments[i];
+            if (formal == formals.end() || formal->mode != Parameter::Mode::Value ||
+                    argument.kind != Expression::Kind::Borrow)
+                continue;
+            if (!formal->shared_class.empty()) {
+                argument.kind = Expression::Kind::Share;
+            } else if (formal->class_name.empty() && formal->generic_type.empty() &&
+                    formal->structural_contract.empty() && !formal->int_array && argument.left &&
+                    (argument.left->kind == Expression::Kind::Variable ||
+                     argument.left->kind == Expression::Kind::Field)) {
+                const auto place = std::move(argument.left);
+                argument = std::move(*place);
+            }
         }
     };
     for (const auto& fn : program.functions) ast_names::visit(fn, seen);
@@ -611,6 +621,6 @@ void resolve_native_methods(Program& program) {
             actor_expression(actor.http_response->body.get());
         }
     }
-    share_lent_handles(program);
+    settle_lent_values(program);
 }
 }

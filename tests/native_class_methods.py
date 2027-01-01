@@ -34,6 +34,12 @@ def main():
           fnc twice(other: ValueCell):int{return read(other)+read(borrow! other);}
           fnc both(ValueCell left, ValueCell right):int{return left.value+right.value;}
           pub fnc main():int{let ValueCell c=new ValueCell();return twice(c)+both(c,c)+c.sum(c);}'''}),
+        # `borrow!` of a copyable value into a plain parameter reads it.
+        ('plain-copyable-parameter', {'main.atto': '''define class ValueCell as pub let int value=7;end
+          fnc read(int n):int{return n;}
+          fnc pick(bool b):int{if b do return 1;fi return 0;}
+          pub fnc main():int{let ValueCell c=new ValueCell();val int n=17;val b=true;
+            val int a=read(borrow! n)+read(borrow! c.value);return a+read(n: borrow! n)+pick(borrow! b);}'''}),
         ('canonical-field-set-arrow', {'main.atto': 'define class Flag as pub let int count=2; end pub fnc main():int{val Flag f=new Flag();set f.count <- f.count+40;return f.count;}'}),
         ('canonical-mut-parameter-reloan', {'main.atto': """
           define class Budget as pub let int remaining=40;end
@@ -272,6 +278,8 @@ pub fnc main():int{let ValueCell v=new ValueCell(42);return v.read();}
         ('plain-class-parameter-transfer', '''define class ValueCell as pub let int value=42;end
           fnc read(ValueCell other):int{return other.value;}
           pub fnc main():int{let ValueCell c=new ValueCell();return read(take! c);}''',{},'only reads its value; declare it rebind or mut'),
+        ('plain-copyable-parameter-exclusive', '''fnc read(int n):int{return n;}
+          pub fnc main():int{let int n=1;return read(borrow! mut n);}''',{},'may only be passed to a borrowed parameter'),
         ('plain-class-parameter-after-move', '''define class ValueCell as pub final int value=42;end
           fnc consume(rebind ValueCell other):int{return other.value;}
           fnc read(ValueCell other):int{return other.value;}

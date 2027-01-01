@@ -17,9 +17,9 @@ concurrency:
 
 jobs:
   shared-source:
-    uses: atto-lang/atto-common-source/.github/workflows/shared-stdlib-admission.yml@5eea9d7378d4d8d05a06d4413060a72c02e872f4
+    uses: atto-lang/atto-common-source/.github/workflows/shared-stdlib-admission.yml@06c9b1b76b997881bd8df8ae2de9d721f86646ea
     with:
-      tool_revision: '5eea9d7378d4d8d05a06d4413060a72c02e872f4'
+      tool_revision: '06c9b1b76b997881bd8df8ae2de9d721f86646ea'
       require_lock: true
       profile_backend: 'llvm'
   nominal-compiler:
@@ -139,6 +139,24 @@ jobs:
           ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 \
           UBSAN_OPTIONS=halt_on_error=1 \
             ./build/native-shared-symbol-image-sanitized
+      - name: Verify FSM native harness contracts even under Python optimization
+        run: python3 -O tests/test_fsm_native_harness_contract.py
+      - name: Validate 169 real scalar FSM guest outcomes and compiler rejection
+        run: |
+          python3 tests/native_fsm_scalar_guest.py \
+            --compiler "$(realpath build/oreslang-llvmc)" \
+            --clang "$(command -v clang)" \
+            --source-root .
+      - name: Verify pinned merged trace-oracle source Git identity
+        run: |
+          test "$(git hash-object tests/contracts/fsm_trace_v0.py)" = d39f833a794aeb34397765cc8436dc50156ea6ae
+      - name: Compare 1600 native scalar version/effect projections against shared oracle
+        run: |
+          python3 tests/native_fsm_extended_guest.py \
+            --compiler "$(realpath build/oreslang-llvmc)" \
+            --clang "$(command -v clang)" \
+            --source-root . \
+            --trace-oracle tests/contracts/fsm_trace_v0.py
       - name: Audit full CTest inventory before treating the suite as verified
         run: |
           set -euo pipefail

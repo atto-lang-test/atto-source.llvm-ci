@@ -74,12 +74,13 @@ if(NOT TENANT_VM_SANITIZE AND NOT TENANT_VM_TSAN) # sanitizers own SIGSEGV
     set_tests_properties(tenant_vm_signal_chaining_test PROPERTIES TIMEOUT 30)
 endif()
 # The C API, as hosts in other languages use it.
-foreach(name async_calls limits)
+foreach(name async_calls limits types)
     set(name tenant_vm_${name}_test)
     string(REGEX REPLACE "^tenant_vm_" "" source ${name})
     add_executable(${name} ${source}.cpp
         "${ROOT}/src/main/cpp/oreslang/runtime/TenantVm.cpp"
         "${ROOT}/src/main/cpp/oreslang/runtime/TenantVmGuestLoader.cpp"
+        "${ROOT}/src/main/cpp/oreslang/runtime/TenantVmTypes.cpp"
         "${ROOT}/src/main/cpp/oreslang/runtime/TenantVmCApi.cpp")
     target_link_libraries(${name} PRIVATE tenant_vm_guests Threads::Threads ${CMAKE_DL_LIBS})
     if(TENANT_VM_SANITIZE)
@@ -90,7 +91,11 @@ foreach(name async_calls limits)
         target_compile_options(${name} PRIVATE -fsanitize=thread -fno-omit-frame-pointer)
         target_link_options(${name} PRIVATE -fsanitize=thread)
     endif()
-    add_test(NAME ${name} COMMAND ${name})
+    if(name STREQUAL "tenant_vm_types_test")
+        add_test(NAME ${name} COMMAND ${name} "${CMAKE_CURRENT_LIST_DIR}/typed-frames.tsv")
+    else()
+        add_test(NAME ${name} COMMAND ${name})
+    endif()
     set_tests_properties(${name} PROPERTIES TIMEOUT 60)
 endforeach()
 add_executable(tenant_vm_restart_backoff_test restart_backoff_test.cpp)

@@ -31,6 +31,7 @@
 #include "oreslang/types/NativeScalarTypes.hpp"
 #include "oreslang/types/InvertedProductionSourceMir.hpp"
 #include "oreslang/types/NativeSumTypes.hpp"
+#include "oreslang/types/NominalErrorAdmission.hpp"
 
 #include <array>
 #include <algorithm>
@@ -846,6 +847,26 @@ bool nonthrowing_protected_read(const Expression& expr) {
             expr.kind == Expression::Kind::Variable) return true;
     return expr.kind == Expression::Kind::Field && expr.left &&
            expr.left->kind == Expression::Kind::Variable;
+}
+
+// The protected result of an overflow catch: int arithmetic over reads, plus
+// calls. Code generation checks that each callee is the same kind of arithmetic.
+bool native_overflow_catch_tree(const Expression& expr, bool& may_overflow, std::size_t depth = 1) {
+    require_expression_depth(depth, expr);
+    using K = Expression::Kind;
+    if (expr.kind == K::Integer || expr.kind == K::Variable ||
+            (expr.kind == K::Field && expr.left && expr.left->kind == K::Variable)) return true;
+    const bool unary = expr.kind == K::Negate || expr.kind == K::Abs;
+    if (unary || expr.kind == K::Add || expr.kind == K::Subtract || expr.kind == K::Multiply) {
+        may_overflow = true;
+        return expr.left && native_overflow_catch_tree(*expr.left, may_overflow, depth + 1) &&
+            (unary || (expr.right && native_overflow_catch_tree(*expr.right, may_overflow, depth + 1)));
+    }
+    if (expr.kind != K::Call) return false;
+    may_overflow = true;
+    return std::all_of(expr.arguments.begin(), expr.arguments.end(), [&](const auto& argument) {
+        return argument && native_overflow_catch_tree(*argument, may_overflow, depth + 1);
+    });
 }
 
 // Restrict arithmetic to checked scalar reads. General calls, array
@@ -10034,6 +10055,7 @@ private:
                     never_falls_through(last.else_statements));
         };
         bool terminal_try_finally = false;
+        bool overflow_catch = false;
         // throw! new Error("literal"). No handler can catch it here: general
         // catch is rejected, and trap takes no call. So it always ends the
         // program (spec 07), after the pending defers have run.
@@ -11396,6 +11418,31 @@ private:
                 }
                 continue;
             }
+            if (token_.text == "throw" || token_.text == "raise" ||
+                    token_.text == "panic") {
+                // Outside the narrow legacy caught-int-throw slice, no guest
+                // exceptional operand has a trusted nominal Error proof yet.
+                // Class names or source-supplied imports cannot forge one.
+                const std::string operation(token_.text);
+                advance();
+                ExceptionalOperandProof operand;
+                if (token_.kind == Kind::Integer ||
+                        token_.text == "true" || token_.text == "false")
+                    operand.shape = ExceptionalValueShape::Primitive;
+                else if (token_.kind == Kind::String)
+                    operand.shape = ExceptionalValueShape::String;
+                else if (token_.text == "null")
+                    operand.shape = ExceptionalValueShape::Null;
+                else if (token_.text == "Any")
+                    operand.shape = ExceptionalValueShape::Any;
+                // All other expressions remain Unknown until the native
+                // type resolver provides canonical trusted ancestry metadata.
+                const auto verdict = require_nominal_error_operand(operand, {});
+                fail("native exception/control effect unsupported: " +
+                    operation + " requires owned non-null canonical std/error.Error "
+                    "or proven nominal descendant (" +
+                    std::string(error_operand_verdict_name(verdict)) + ")");
+            }
             if (token_.text != "defer" && exceptional_control(token_.text))
                 fail("native exception/control effect unsupported");
             if (accept("defer")) {
@@ -11701,8 +11748,12 @@ private:
                     fail("experimental scalar loop must return the counter");
                 if (value.bounded_actor_churn && !valid_bounded_actor_churn(value))
                     fail("bounded actor churn requires the exact scoped actor and final counter");
-                if (terminal_try_finally && !nonthrowing_protected_read(*value.result))
-                    fail("native protected try return requires nonthrowing scalar/field read");
+                if (terminal_try_finally && !nonthrowing_protected_read(*value.result)) {
+                    bool may_overflow = false;
+                    if (!native_overflow_catch_tree(*value.result, may_overflow) || !may_overflow)
+                        fail("native protected try return requires nonthrowing scalar/field read or int arithmetic");
+                    overflow_catch = true;
+                }
             } else if (token_.text != ";" && token_.text != "}") {
                 fail("RETURN_VOID_VALUE: void function cannot return a value");
             }
@@ -11711,18 +11762,33 @@ private:
         }
         if (terminal_try_finally) {
             require("}");
-            // Java/Graal syntax requires catch. This native subset has no
-            // throw-capable operations inside try; catch must be empty and
-            // remains unreachable until typed exceptional CFG is implemented.
+            // Only int overflow can throw inside this native try. Any other
+            // protected return makes the handler unreachable by construction,
+            // so it may only return an integer literal and is never lowered.
             require("catch");
             require("(");
-            identifier();
+            std::string caught = identifier();
+            if (token_.kind == Kind::Identifier) {
+                if (caught != "ArithmeticOverflowError" && caught != "Error")
+                    fail("native catch supports ArithmeticOverflowError only");
+                caught = identifier();
+            }
             require(")");
             require("{");
-            // Native try cannot throw: allow the Java-required catch return
-            // only as a literal sentinel. It is unreachable by construction,
-            // never lowered as a fake catch handler.
-            if (accept_return_marker()) {
+            if (overflow_catch) {
+                const auto offset = token_.offset;
+                if (!accept_return_marker()) fail("native overflow catch requires one return");
+                auto recovered = expression();
+                if (!nonthrowing_protected_read(*recovered))
+                    fail("native overflow catch return requires nonthrowing scalar/field read");
+                if ((recovered->kind == Expression::Kind::Field ? recovered->left->name : recovered->name) == caught)
+                    fail("native overflow catch cannot read the caught error");
+                require(";");
+                auto both = make_expression(Expression::Kind::OverflowCatch, offset);
+                both->left = std::move(value.result);
+                both->right = std::move(recovered);
+                value.result = std::move(both);
+            } else if (accept_return_marker()) {
                 if (value.returns_void)
                     fail("native nonthrowing catch return requires int result");
                 if (token_.kind != Kind::Integer)
@@ -11731,7 +11797,7 @@ private:
                 require(";");
             }
             if (token_.text != "}")
-                fail("native nonthrowing catch requires only an optional integer literal return");
+                fail("native catch requires only one return");
             require("}");
             require("finally");
             require("{");
@@ -11919,6 +11985,13 @@ private:
         return factor;
     }
 
+    QuantityUnit read_declared_dimension() {
+        const auto name = identifier();
+        const auto found = quantity_dimensions_.find(name);
+        if (found == quantity_dimensions_.end()) fail("E_UNIT_NAME: unknown or forward dimension");
+        return found->second;
+    }
+
     void quantity_declaration() {
         require("define");
         const bool dimension = accept("dimension");
@@ -11929,8 +12002,23 @@ private:
         if (quantity_dimensions_.count(name) || quantity_units_.count(name))
             fail("E_UNIT_DUPLICATE: quantity name '" + name + "' is already declared");
         if (dimension) {
+            auto vector = QuantityUnit::base(name);
+            if (accept("=")) {
+                if (strict_i64_) fail("E_VERIFY_UNSUPPORTED: compound dimension pilot is not strict-profile admitted");
+                vector = read_declared_dimension();
+                unsigned factors = 1;
+                while (token_.text == "*" || token_.text == "/") {
+                    const bool divide = accept("/");
+                    if (!divide) require("*");
+                    if (++factors > 128) fail("E_UNIT_LIMIT: compound dimension factor budget exceeded");
+                    vector = vector.combine(read_declared_dimension(), divide);
+                }
+                if (vector.powers().empty()) fail("E_UNIT_DIMENSION: empty vector requires explicit nominal kind admission");
+                for (const auto& entry : quantity_dimensions_)
+                    if (entry.second.same_dimension(vector)) fail("E_UNIT_DIMENSION: equal vectors require explicit nominal kind admission");
+            }
             require(";");
-            quantity_dimensions_.emplace(name, QuantityUnit::base(name));
+            quantity_dimensions_.emplace(name, std::move(vector));
             return;
         }
         require(":");
@@ -12228,7 +12316,7 @@ private:
         bool i32 = false;
 
         void require(const RefinedQuantity& actual, const char* category, const std::string& operation) const {
-            if (unit.scalar() && !actual.unit.scalar())
+            if (std::string_view(category) != "E_REFINEMENT_BINDING" && unit.scalar() && !actual.unit.scalar())
                 throw std::runtime_error("E_UNIT_ERASURE: " + operation + " requires dimensionless scale one");
             unit.require_compatible(actual.unit);
             if (!range.includes(actual.range))
@@ -12602,6 +12690,22 @@ private:
         while (token_.kind != Kind::End) {
             if (program.functions.size() >= 64) fail("E_REFINEMENT_LIMIT: too many verified functions");
             if (main_seen) fail("E_REFINEMENT_SCOPE: main must be the final verified function");
+            struct AnnotationSpan { Lexer lexer; Token token; std::size_t previous_end; std::size_t end; bool requires_clause; };
+            std::vector<AnnotationSpan> annotations;
+            while (accept("@")) {
+                if(annotations.size()>=16)fail("E_REFINEMENT_CONTRACT: contract budget");
+                const bool requires_clause=accept("requires");
+                if(!requires_clause&&!accept("ensures"))fail("E_REFINEMENT_CONTRACT: unsupported annotation");
+                require("(");
+                AnnotationSpan span{lexer_,token_,last_token_end_,0,requires_clause};
+                std::size_t count=0;
+                while(token_.text!=")") {
+                    if(token_.kind==Kind::End||++count>32||token_.text=="("||token_.text=="{"||token_.text=="}"||token_.text==";"||token_.text=="@")
+                        fail("E_REFINEMENT_CONTRACT: invalid bounded annotation predicate");
+                    advance();
+                }
+                span.end=token_.offset;annotations.push_back(std::move(span));advance();
+            }
             const bool exported = accept("pub");
             if (!exported) accept("private");
             require("fnc");
@@ -12637,18 +12741,34 @@ private:
             if (main && (!function.parameters.empty() || !declared_result.unit.scalar()
                     || !declared_result.range.includes(VerifiedI64Range())))
                 fail("E_REFINEMENT_EXPORT: main must have signature () -> int");
-            while (accept("requires")) {
+            const auto contract_start = token_.offset;
+            std::size_t clause_count=annotations.size(), next_requires=0;
+            if(main&&clause_count)fail("E_REFINEMENT_CONTRACT: entrypoint annotations");
+            while(true) {
+                while(next_requires<annotations.size()&&!annotations[next_requires].requires_clause)++next_requires;
+                auto resume_lexer=lexer_;auto resume_token=token_;auto resume_end=last_token_end_;
+                const AnnotationSpan* span=next_requires<annotations.size()?&annotations[next_requires++]:nullptr;
+                if(span){lexer_=span->lexer;token_=span->token;last_token_end_=span->previous_end;}
+                else {if(!accept("requires"))break;if(++clause_count>16)fail("E_REFINEMENT_CONTRACT: contract budget");}
                 if (main) fail("E_REFINEMENT_EXPORT: main cannot require caller facts");
                 const auto parameter = identifier();
                 auto actual = verified_locals_.find(parameter);
                 if (actual == verified_locals_.end()) fail("E_REFINEMENT_NAME: requires must name a parameter");
-                actual->second = read_verified_bound(actual->second, read_quantity_comparison());
+                const auto comparison=accept("!=")?std::string("!="):read_quantity_comparison();
+                actual->second = read_verified_bound(actual->second, comparison);
+                if(span){if(token_.offset!=span->end)fail("E_REFINEMENT_CONTRACT: trailing annotation tokens");lexer_=resume_lexer;token_=resume_token;last_token_end_=resume_end;}
             }
             VerifiedFunction signature;
             signature.lowered_name = function.name;
             for (const auto& parameter : function.parameters)
                 signature.parameters.push_back(verified_locals_.at(parameter.name));
-            while (accept("ensures")) {
+            std::size_t next_ensures=0;
+            while(true) {
+                while(next_ensures<annotations.size()&&annotations[next_ensures].requires_clause)++next_ensures;
+                auto resume_lexer=lexer_;auto resume_token=token_;auto resume_end=last_token_end_;
+                const AnnotationSpan* span=next_ensures<annotations.size()?&annotations[next_ensures++]:nullptr;
+                if(span){lexer_=span->lexer;token_=span->token;last_token_end_=span->previous_end;}
+                else {if(!accept("ensures"))break;if(++clause_count>16)fail("E_REFINEMENT_CONTRACT: contract budget");}
                 require("result");
                 const auto op = read_quantity_comparison();
                 if (op == "<=" && token_.kind == Kind::Identifier) {
@@ -12663,9 +12783,23 @@ private:
                 } else {
                     guaranteed_result = read_verified_bound(std::move(guaranteed_result), op);
                 }
+                if(span){if(token_.offset!=span->end)fail("E_REFINEMENT_CONTRACT: trailing annotation tokens");lexer_=resume_lexer;token_=resume_token;last_token_end_=resume_end;}
             }
             signature.result = guaranteed_result;
-            require("{");
+            const bool contracted = !annotations.empty() || token_.offset != contract_start;
+            bool end_delimited = false;
+            if (!accept("{")) {
+                if (accept("::")) end_delimited = true;
+                else if (token_.text == "begin") {
+                    if (contracted && (last_token_end_ > token_.offset ||
+                        source_.substr(last_token_end_, token_.offset-last_token_end_).find('\n') == std::string_view::npos))
+                        fail("E_SYNTAX: contracted begin must start on a later line");
+                    advance();
+                    end_delimited = true;
+                } else fail("E_SYNTAX: expected verified callable body opener");
+            }
+            if (end_delimited && (token_.text == "begin" || token_.text == "::" || token_.text == "{"))
+                fail("E_SYNTAX: combined verified callable body openers");
             if (main && !program.protocol_actors.empty() && token_.text == "val") {
                 auto lookahead = lexer_;
                 if (lookahead.next().kind == Kind::Identifier && lookahead.next().text == "=" &&
@@ -12675,6 +12809,7 @@ private:
                         guaranteed_result.range.maximum() != declared_result.range.maximum() ||
                         !signature.upper_parameters.empty())
                         fail("E_PROTOCOL_GUEST: actor main requires a standalone uncontracted entrypoint");
+                    if (end_delimited) fail("E_PROTOCOL_GUEST: protocol guest still requires braces");
                     parse_protocol_guest(program);
                     return;
                 }
@@ -12684,7 +12819,10 @@ private:
                 LocalBinding local;
                 local.offset = token_.offset;
                 RefinedQuantity type;
-                if (peek_next().text == ":") {
+                const bool inferred = peek_next().text == "=";
+                if (inferred) {
+                    local.name = identifier();
+                } else if (peek_next().text == ":") {
                     local.name = identifier();
                     require(":");
                     type = read_refined_type();
@@ -12694,6 +12832,7 @@ private:
                 }
                 require("=");
                 auto value = verified_expression(0);
+                if (inferred) type = value.type();
                 type.require(value.type(), "E_REFINEMENT_BINDING", "binding " + local.name);
                 require(";");
                 if (!verified_locals_.emplace(local.name, RefinedQuantity{type.unit, value.range, type.i32}).second)
@@ -12711,7 +12850,7 @@ private:
                 if(!strict_statement_block(declared_result,guaranteed_result,signature,function,name,
                         function.statements,{},0,true))
                     fail("E_VERIFY_UNSUPPORTED: strict function must return on all paths");
-                require("}");
+                if (!accept(end_delimited ? "end" : "}")) fail("E_SYNTAX: missing or mismatched verified callable closer");
             } else {
                 if (!accept("return"))
                     fail("E_REFINEMENT_BODY: expected an explicit return after immutable bindings");
@@ -12724,7 +12863,7 @@ private:
                         fail("E_REFINEMENT_POSTCONDITION: cannot prove result <= " + parameter);
                 }
                 require(";");
-                require("}");
+                if (!accept(end_delimited ? "end" : "}")) fail("E_SYNTAX: missing or mismatched verified callable closer");
                 function.result = std::move(result.expression);
             }
             program.functions.push_back(std::move(function));
@@ -12837,7 +12976,8 @@ private:
         if(depth>16)fail("E_VERIFY_UNSUPPORTED: strict block depth");
         constexpr std::string_view prefix="__atto_strict_version_";
         bool returned=false;
-        while(token_.text!="}"){
+        // Only the callable body itself may close with `end`; nested blocks use braces.
+        while(token_.text!="}"&&!(root&&token_.text=="end")){
             if(returned)fail("E_VERIFY_UNSUPPORTED: statement after strict return");
             if(body.size()>=128)fail("E_REFINEMENT_LIMIT: strict statement budget");
             const auto at=token_.offset;
@@ -16848,6 +16988,10 @@ private:
             case Expression::Kind::CheckRefinement:
                 validate_expression(*expr.left, parameters, functions, depth + 1);
                 return;
+            case Expression::Kind::OverflowCatch:
+                validate_expression(*expr.left, parameters, functions, depth + 1);
+                validate_expression(*expr.right, parameters, functions, depth + 1);
+                return;
             case Expression::Kind::Negate:
             case Expression::Kind::CheckedI32:
             case Expression::Kind::Abs:
@@ -17316,6 +17460,11 @@ private:
                 require_type(operand, ScalarType::I64, "checked refinement");
                 return ScalarType::I64;
             }
+            case Expression::Kind::OverflowCatch:
+                for (const auto* side : {expr.left.get(), expr.right.get()})
+                    require_type(validate_scalar_expression(*side, variables, functions, depth + 1),
+                        ScalarType::I64, "overflow catch");
+                return ScalarType::I64;
             case Expression::Kind::Abs: {
                 ScalarType operand = validate_scalar_expression(
                     *expr.left, variables, functions, depth + 1);
@@ -18533,11 +18682,14 @@ private:
                          argument.kind == Expression::Kind::SumAccess || argument.kind == Expression::Kind::Variable ||
                          argument.kind == Expression::Kind::Field))
                     return true;
+                if (!formal.sum_type.empty() && mode == Parameter::Mode::Value &&
+                        argument.kind == Expression::Kind::Variable)
+                    return true;
                 if (formal.int_array && mode == Parameter::Mode::Borrow &&
                         (argument.kind == Expression::Kind::Variable || argument.kind == Expression::Kind::Field ||
                          argument.kind == Expression::Kind::ArrayConstruct))
                     return true;
-                return argument.left && ((argument.kind == Expression::Kind::Borrow && mode == Parameter::Mode::Borrow) ||
+                return argument.left && ((argument.kind == Expression::Kind::Borrow && mode != Parameter::Mode::BorrowMut) ||
                     (argument.kind == Expression::Kind::BorrowMut && mode == Parameter::Mode::BorrowMut) ||
                     (argument.kind == Expression::Kind::Borrow && mode == Parameter::Mode::BorrowMut &&
                      (!formal.class_name.empty() || formal.int_array)));
