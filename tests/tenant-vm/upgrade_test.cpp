@@ -238,7 +238,7 @@ void what_does_not_fit_is_refused() {
     VmLimits limits;
     limits.heap_bytes = 1 << 20;
     Tenant t(host, version(1), "t", limits);
-    const VmActor a = t.spawn(), together = t.spawn(KIND_TOGETHER);
+    const VmActor a = t.spawn(), together = t.spawn(KIND_TOGETHER), main = t.spawn(KIND_MAIN);
     t.ask(a, TALLY_ADD, 5);
     const auto before = host.snapshot(t.vm);
     const auto refused = [&](Status want, std::uint32_t kind, GuestVersion next) {
@@ -276,6 +276,7 @@ void what_does_not_fit_is_refused() {
     refused(Status::HeapBudget, KIND_TOGETHER, changed(2, [](Changed& c) { c.kinds[KIND_TOGETHER].instance_bytes = 1 << 20; }));
     // Form of state matters only where there is state. And there can be more kinds than before.
     host.stop_actor(together);
+    host.stop_actor(main);
     CHECK_STATUS(t.upgrade(changed(2, [](Changed& c) {
         c.contracts[KIND_TOGETHER].state_digest[31] = 1;
         c.kinds.push_back(c.kinds[KIND_TALLY]);
@@ -289,6 +290,71 @@ void what_does_not_fit_is_refused() {
     closed.contract = nullptr;
     Tenant u(host, closed, "u");
     CHECK_STATUS(u.upgrade(version(2)).status, Status::NoContract);
+}
+
+// A version that lacks the last kinds fits once no actor needs them.
+void the_last_kind_can_go() {
+    TenantVmHost host;
+    const auto with_guard = [](Changed& c) {
+        c.kinds.push_back(c.kinds[KIND_TALLY]);
+        c.contracts.push_back(c.contracts[KIND_TALLY]);
+        c.contracts.back().interface_digest[0] = 4;
+    };
+    const std::uint32_t guard = KIND_MAIN + 1;
+    const GuestVersion two = version(1), three = changed(2, with_guard);
+    const GuestVersion other = changed(3, [&](Changed& c) { with_guard(c); c.contracts.back().interface_digest[0] = 5; });
+    CHECK_STATUS(check_upgrade(two, three).status, Status::Ok);
+    CHECK_STATUS(check_upgrade(three, two).status, Status::Ok);
+    CHECK_STATUS(check_upgrade(three, other).status, Status::InterfaceChanged);
+    CHECK_EQ(check_upgrade(three, other).kind, guard);
+
+    Tenant t(host, two);
+    const VmActor a = t.spawn(), early_main = t.spawn(KIND_MAIN);
+    const auto refused = [&] {
+        const auto before = host.snapshot(t.vm);
+        const auto result = t.upgrade(two);
+        CHECK_STATUS(result.status, Status::InterfaceChanged);
+        CHECK_EQ(result.kind, guard);
+        CHECK_EQ(host.snapshot(t.vm).used_bytes, before.used_bytes);
+        CHECK_EQ(host.snapshot(t.vm).code_generation, before.code_generation);
+        CHECK_EQ(t.ask(a, TALLY_ADD, 1).version, 2);
+    };
+    for (int round = 0; round < 3; ++round) {
+        CHECK_STATUS(host.spawn_actor(t.vm, guard).status, Status::BadKind);
+        CHECK_STATUS(t.upgrade(three).status, Status::Ok);
+        const VmActor added = t.spawn(guard);
+        CHECK_EQ(t.ask(added, TALLY_ADD, 7).total, 7); // not what an earlier one had
+        refused();
+        // One that stops still does the work it has.
+        std::vector<std::future<TurnResult>> waiting;
+        for (int i = 0; i < 50; ++i) waiting.push_back(host.call(added, message(TALLY_ADD, 1)));
+        CHECK_STATUS(host.stop_actor(added), Status::Ok);
+        for (auto& reply : waiting) CHECK_STATUS(reply.get().status, Status::Ok);
+        // This main could start one, and the early one cannot.
+        const VmActor main = t.spawn(KIND_MAIN);
+        refused();
+        CHECK_STATUS(host.stop_actor(main), Status::Ok);
+        ServiceQueue queue;
+        const auto service = host.spawn_service(t.vm, guard, queue, 1);
+        CHECK_STATUS(service.status, Status::Ok);
+        refused();
+        CHECK_STATUS(host.stop_actor(service.actor), Status::Ok);
+        const auto back = t.upgrade(two);
+        CHECK_STATUS(back.status, Status::Ok);
+        CHECK_EQ(back.left, 1);
+        CHECK_EQ(t.ask(a, TALLY_READ).version, 1);
+        CHECK_EQ(t.ask(a, TALLY_READ).total, 3 * (round + 1));
+        CHECK_STATUS(host.call(added, message(TALLY_READ)).get().status, Status::UnknownActor);
+    }
+    CHECK_EQ(told(host.call(early_main, message(0)).get()).version, 1);
+
+    // One that stayed on the code with the kind, two versions later.
+    Tenant u(host, three, "u");
+    const VmActor main = u.spawn(KIND_MAIN);
+    CHECK_STATUS(u.upgrade(changed(1, with_guard)).status, Status::Ok);
+    CHECK_STATUS(u.upgrade(two).status, Status::InterfaceChanged);
+    CHECK_STATUS(host.stop_actor(main), Status::Ok);
+    CHECK_STATUS(u.upgrade(two).status, Status::Ok);
 }
 
 void memory_of_another_size() {
@@ -475,7 +541,7 @@ struct Case { const char* name; void (*run)(); };
 const Case cases[] = {
     CASE(actors_go_on_with_the_new_code), CASE(a_restart_right_after_the_switch_loses_nothing),
     CASE(waiting_mail_goes_to_the_new_code_in_order), CASE(an_impatient_upgrade_changes_nothing), CASE(other_tenants_do_not_wait),
-    CASE(what_does_not_fit_is_refused), CASE(memory_of_another_size), CASE(parallel_turns_switch_together),
+    CASE(what_does_not_fit_is_refused), CASE(the_last_kind_can_go), CASE(memory_of_another_size), CASE(parallel_turns_switch_together),
     CASE(main_stays_on_its_code_and_keeps_it_loaded), CASE(services_stay_who_they_are), CASE(a_tenant_can_end_while_an_upgrade_waits),
     CASE(a_listener_cannot_upgrade), CASE(upgrades_under_load)};
 } // namespace

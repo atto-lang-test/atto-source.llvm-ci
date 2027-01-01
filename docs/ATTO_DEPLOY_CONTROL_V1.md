@@ -130,8 +130,11 @@ library from `atto-lower-guest`, so use `--image` and not `--source`.
 - **A tenant switches as a whole**, by a [hot upgrade](TENANT_VM_HOT_UPGRADE_V1.md). Percentages count tenants. Which ones
   try a version follows from the version and the tenant's name, so it is the same in every process, and a tenant that is
   opened meanwhile starts on the code that it would have been switched to. `--key-argument` is refused.
-- **What has to fit.** All actors of both versions need the same numbers, messages and form of state, because going back is an
-  upgrade too. So a version with another kind of actor is refused.
+- **What has to fit.** The actors that both versions have need the same numbers, messages and form of state, because going back
+  is an upgrade too. One version may have more kinds of actor after those.
+- **Added kinds.** A tenant goes back to a version without a kind only when it has no actor of that kind, and no `main` that
+  could start one. Until then it keeps the newer code and is tried again every second, like one without the memory below. So do
+  not rely on `rollback` alone for a version whose new actors live long: deploy a corrected version that has the kind too.
 - **Late tenants.** A tenant with a turn in progress switches when that ends. The change is accepted without waiting for it.
   `on_candidate` counts the tenants that have switched. Until all have, no step of a canary passes, and `promote` and
   `abort` return `BUSY`. `poll` tries them again.
