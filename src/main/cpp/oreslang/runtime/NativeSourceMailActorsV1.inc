@@ -480,6 +480,7 @@ void mail_drop_frame(OresSourceRootContextV1 &context, OresSourceTaskContextV1 &
         std::lock_guard<std::mutex> guard(context.mailbox_mutex);
         if (context.mail_unspawned)
             mail_drop_slots_locked(context, task.id);
+        discard_threads_locked(context, task.id);
     }
     if (task.pending.kind == PendingKind::write) {
         std::lock_guard<std::recursive_mutex> guard(context.output_mutex);
