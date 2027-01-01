@@ -764,12 +764,15 @@ impl Checker<'_> {
             uses_stdout: false,
             uses_process: false,
             uses_http: false,
+            awaits_future: false,
             uses_cli: true,
             uses_channel_probe: false,
             uses_nio: false,
             tail_initial_reads: 0,
             channel_reads: 0,
             tasks: Vec::new(),
+            lambdas: Vec::new(),
+            lambda_base: self.lambda_base + self.lambdas.len(),
             stream_plans: vec![],
             pipe_plans: vec![],
             task_base: self.task_base + self.tasks.len(),
@@ -816,7 +819,9 @@ impl Checker<'_> {
         if inner.uses_http || !inner.serve_callbacks.is_empty() {
             return Err(error("task HTTP host profile unavailable"));
         }
-        let mut indexes = inner.external_reads.into_iter().collect::<Vec<_>>();
+        let mut indexes = std::mem::take(&mut inner.external_reads)
+            .into_iter()
+            .collect::<Vec<_>>();
         indexes.sort_unstable();
         if indexes.len() > 64 {
             return Err(error("task capture limit"));
@@ -863,19 +868,9 @@ impl Checker<'_> {
                 self.external_reads.insert(*index);
             }
         }
-        self.uses_text |= inner.uses_text;
-        self.uses_arrays |= inner.uses_arrays;
-        self.uses_channel_probe |= inner.uses_channel_probe;
-        self.uses_nio |= inner.uses_nio;
-        self.uses_cleanup |= inner.uses_cleanup;
-        self.uses_stdout |= inner.uses_stdout;
-        self.uses_process |= inner.uses_process;
+        self.adopt_uses(&inner);
         self.uses_cli = true;
-        self.uses_pop |= inner.uses_pop;
-        self.uses_codepoints |= inner.uses_codepoints;
-        self.uses_split |= inner.uses_split;
-        self.uses_dispatch |= inner.uses_dispatch;
-        self.uses_array_set |= inner.uses_array_set;
+        self.lambdas.extend(inner.lambdas);
         let spawns_tasks = !inner.tasks.is_empty();
         self.tasks.extend(inner.tasks);
         let index = self.task_base + self.tasks.len();
@@ -904,6 +899,7 @@ impl Checker<'_> {
             captures,
             layout: v2.then(|| layout.clone()),
         });
+        function::not_inside(result)?;
         let Ty::Future(payload) = self.declarations.future_type(result) else {
             unreachable!()
         };

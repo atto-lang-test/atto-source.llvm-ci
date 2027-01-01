@@ -214,6 +214,18 @@ atto-deploy canary  --cohort Counter --steps 1,10,50,100 --samples 500 --step-ti
 atto-deploy inspect
 ```
 
+The command can also build the image. It needs the compiler and a clang that
+links the image:
+
+```sh
+export ATTO_LLVM=/opt/atto/bin/atto-llvm CLANG=clang-22
+atto-deploy stage --cohort Counter --source v2.atto --compiler atto-llvm
+```
+
+With `--compiler atto-cranelift` it runs `$ATTO_CRANELIFT`. Either compiler will
+do, also for a program that the other one compiled. `canary` takes the same
+options, and then builds, stages and tries the version in one command.
+
 Every actor type of the program is one cohort, named like the type. It consists
 of the live actors and of those that are created later. The commands, the
 protocol, who may connect and the rules of the store are in

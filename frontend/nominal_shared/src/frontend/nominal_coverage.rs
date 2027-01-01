@@ -147,6 +147,7 @@ fn type_name(ty: &TypeSyntax) -> String {
     match ty.name.join(".").as_str() {
         "$product" => format!("({})", args.join(",")),
         "$union" => args.join("|"),
+        "$fnc" => format!("fnc({})=>{}", args[1..].join(","), args[0]),
         name if args.is_empty() => name.into(),
         name => format!("{name}<{}>", args.join(",")),
     }

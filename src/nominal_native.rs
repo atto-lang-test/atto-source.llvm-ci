@@ -1,4 +1,4 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift 522ed91ac18e.
+//! Nominal graph SSA planning pinned from atto-source.cranelift 8e7a0db310bf.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
@@ -1258,6 +1258,7 @@ impl Lower<'_, '_> {
             // The object's own schema names its class; no wrapper is needed.
             Guest::InterfaceCast(object) => self.expression(object)?,
             Guest::InterfaceCall(targets, receiver, arguments) => {
+                let targets = targets.list();
                 let object = self.expression(receiver)?;
                 let mut args = Vec::new();
                 for argument in arguments {
@@ -1283,7 +1284,7 @@ impl Lower<'_, '_> {
                         let schema = self.imports.schema.ok_or("E_NOMINAL_DISPATCH_ABI")?;
                         call(self.builder, schema, &[object])
                     };
-                    for (class, function) in targets {
+                    for (class, function) in &targets {
                         let selected =
                             self.builder
                                 .ins()
@@ -1490,6 +1491,7 @@ impl Lower<'_, '_> {
             }
             Guest::CliMixedSelect(..)
             | Guest::SuspCall(..)
+            | Guest::HeldAwait(..)
             | Guest::TrapAwait(..)
             | Guest::StreamSink(..) => {
                 return Err("E_CLI_V2_EXPRESSION_REQUIRES_CONTINUATION".into());
@@ -2111,6 +2113,10 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
                 collect_expr(arm, texts, calls);
             }
         }
+        Guest::HeldAwait(future, _, targets) => {
+            calls.extend(targets.iter().map(|(_, function, _)| *function));
+            collect_expr(future, texts, calls);
+        }
         Guest::SuspCall(function, args) => {
             calls.push(*function);
             for value in args {
@@ -2127,7 +2133,7 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
             }
         }
         Guest::InterfaceCall(targets, receiver, args) => {
-            calls.extend(targets.iter().map(|(_, function)| *function));
+            calls.extend(targets.list().into_iter().map(|(_, function)| function));
             collect_expr(receiver, texts, calls);
             for arg in args {
                 collect_expr(arg, texts, calls);

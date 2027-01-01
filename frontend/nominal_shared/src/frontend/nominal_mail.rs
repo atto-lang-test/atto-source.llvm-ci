@@ -499,7 +499,7 @@ impl Declarations {
         if receive.result.name.as_slice() != ["void"] {
             return Err(error("E_TYPE: actor receive returns void"));
         }
-        let payload = self.resolve_type(unit, &message.ty.args[0])?;
+        let payload = self.resolve_member(unit, &message.ty.args[0])?;
         let messages = self.union_members(payload);
         if messages.iter().any(|ty| {
             !matches!(
@@ -537,7 +537,7 @@ impl Declarations {
             .0
             .params
             .iter()
-            .map(|param| self.resolve_type(unit, &param.ty))
+            .map(|param| self.resolve_member(unit, &param.ty))
             .collect::<Result<Vec<_>, _>>()?;
         let init_layouts = layouts(&init_types)?;
         let mut open: HashMap<String, bool> = actor
@@ -569,7 +569,7 @@ impl Declarations {
         let (mut fields, mut defaults) = (vec![], vec![]);
         let (mut state_kinds, mut slots, mut literals) = (vec![], vec![], vec![]);
         for field in actor.fields {
-            let ty = self.resolve_type(unit, &field.ty)?;
+            let ty = self.resolve_member(unit, &field.ty)?;
             slots.push(StateSlot {
                 name: field.name.clone(),
                 ty,
@@ -1010,10 +1010,8 @@ impl Checker<'_> {
                     ty,
                     if owned && matches!(ty, Ty::Error | Ty::ErrorClass(_)) {
                         Access::Own
-                    } else if ty.owner() {
-                        Access::Read
                     } else {
-                        Access::Copy
+                        self.payload_access(ty, lender)
                     },
                     BindingFlavor::Read,
                     lender.filter(|_| ty.owner()),

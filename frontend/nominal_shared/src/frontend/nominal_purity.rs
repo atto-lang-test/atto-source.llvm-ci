@@ -172,12 +172,11 @@ impl<'a> Effects<'a> {
                 self.values(args);
             }
             Value::InterfaceCall(targets, receiver, args) => {
-                for (_, function) in targets {
-                    self.calls.insert(*function);
-                    self.dispatched.insert(*function);
-                }
-                let reached = targets.iter().map(|(_, function)| *function);
-                let reached = Reach::Functions(reached.collect());
+                let targets = targets.list();
+                let reached: Vec<usize> = targets.iter().map(|(_, function)| *function).collect();
+                self.calls.extend(&reached);
+                self.dispatched.extend(&reached);
+                let reached = Reach::Functions(reached);
                 self.placed.push((self.site, reached));
                 if targets.is_empty() {
                     self.mark("unresolved interface dispatch");
@@ -268,6 +267,12 @@ impl<'a> Effects<'a> {
                 self.values(args);
             }
             Value::TrapCall(_, _, value) | Value::TrapFlat(_, value) => self.value(value),
+            Value::HeldAwait(future, _, calls) => {
+                self.mark("await");
+                self.calls
+                    .extend(calls.iter().map(|(_, function, _)| *function));
+                self.value(future);
+            }
             Value::Await(_, future) | Value::TrapAwait(_, future) => {
                 self.mark("await");
                 self.value(future);
@@ -396,7 +401,7 @@ fn verify_choice(
                 declarations
                     .functions
                     .get(*index)
-                    .map_or("unresolved callable", |function| function.name.as_str())
+                    .map_or("a function value", |function| function.name.as_str())
             })
             .collect::<Vec<_>>();
         if names.is_empty() {
@@ -470,7 +475,7 @@ pub(super) fn check(
         for choice in &summary.conditionals {
             verify_choice(
                 choice,
-                &declarations.callable(index).name,
+                declarations.callable_name(index),
                 &summaries,
                 declarations,
             )?;

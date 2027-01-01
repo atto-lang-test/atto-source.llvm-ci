@@ -6,12 +6,16 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { connect } from 'node:net';
 import { join, resolve } from 'node:path';
-import { change, image, option, program, root, run, Running, sanitize, work } from './general_actor_harness_v1.mjs';
+import { change, clang, forImages, image, option, program, root, run, Running, sanitize, work } from './general_actor_harness_v1.mjs';
 
 const client = resolve(option('deploy'));
 const crew = readFileSync(join(root, 'tests/fixtures/general-actor-upgrade-v1/crew.atto'), 'utf8');
+// The command builds images with the compiler that this test uses for them.
+Object.assign(process.env, { CLANG: clang, ATTO_LLVM: forImages.compiler, ATTO_CRANELIFT: forImages.compiler });
+const fromSource = (name) => ['--source', join(work, `${name}.atto`), '--compiler', forImages.emit ? 'atto-cranelift' : 'atto-llvm'];
 const pause = (ms) => new Promise((next) => setTimeout(next, ms));
 const sockets = mkdtempSync('/tmp/atto-crew.'); // a socket path may have 103 bytes
 
@@ -61,6 +65,8 @@ class Crew extends Running {
     assert.deepEqual(done.map((match) => match[2]).sort(), ['0', '1', '2', '3', '4', '5', '6', '7'], 'every worker did its job once and kept its count');
     return done.map((match) => match[1]);
   }
+  // Messages whose answers do not matter.
+  async push(line) { this.send(line); ++this.jobs; }
   async raw(text, { end = false } = {}) {
     const socket = connect(this.socket);
     let reply = '';
@@ -108,6 +114,23 @@ const scenarios = {
     await app.worker(0, 'promote');
     assert.deepEqual(await app.work(), all('v3'));
     await app.until_('the old version stays loaded', async () => (await app.inspect()).images === '1');
+    await app.finish();
+  },
+  async 'a version is built from its source'(app) {
+    writeFileSync(join(work, 'broken.atto'), 'define module crew as\n');
+    await app.worker(2, 'stage', ...fromSource('broken'));
+    await app.worker(1, 'stage', ...fromSource('otherState'));
+    assert.deepEqual([(await app.inspect()).candidate, (await app.inspect()).images], ['none', '0']);
+    await app.worker(0, 'stage', ...fromSource('v2'));
+    await app.worker(0, 'traffic', '--percent', '100');
+    assert.deepEqual(await app.work(), all('v2'));
+    await app.worker(0, 'promote');
+    let over = false;
+    const ended = app.worker(0, 'canary', ...fromSource('v3'), '--steps', '50,100', '--samples', '4', '--step-timeout', '60').finally(() => { over = true; });
+    ended.catch(() => {});
+    while (!over) await app.work();
+    await ended;
+    assert.deepEqual(await app.work(), all('v3'));
     await app.finish();
   },
   async 'types are deployed one by one'(app) {
@@ -236,8 +259,64 @@ const scenarios = {
   },
 };
 
-// These run the program several times on one store.
+// One command for several processes. `busy` are the ones that get messages.
+function together(apps, busy, ...args) {
+  const child = spawn(client, [args[0], '--cohort', 'Worker', ...apps.flatMap((app) => ['--socket', app.socket]), ...args.slice(1)]);
+  const ended = { child, text: '' };
+  for (const stream of [child.stdout, child.stderr]) stream.setEncoding('utf8').on('data', (more) => { ended.text += more; });
+  ended.load = (async () => { while (ended.code === undefined) { for (const app of busy) await app.work(); await pause(5); } })();
+  ended.exit = new Promise((done) => child.on('close', async (code, signal) => { ended.code = code ?? signal; await ended.load; done(ended.code); }));
+  return ended;
+}
+const stageAll = async (apps, version) => { for (const app of apps) await app.stage(0, version); };
+const canary = (...more) => ['canary', '--steps', '50,100', '--samples', '4', '--step-timeout', '60', ...more];
+
+// These run the program several times, some on one store.
 const restarts = {
+  async 'a canary in several processes promotes in all of them'(start) {
+    const apps = [await start(binaries.crew), await start(binaries.crew), await start(binaries.crew)];
+    const ended = together(apps, apps, ...canary(...fromSource('v2')));
+    assert.equal(await ended.exit, 0, ended.text);
+    assert.equal(ended.text.match(/^outcome\tpromoted$/gm).length, 3, ended.text);
+    for (const app of apps) { assert.deepEqual(await app.work(), all('v2')); await app.finish(); }
+  },
+  async 'one bad process takes the version back from all of them'(start) {
+    const apps = [await start(binaries.crew), await start(binaries.crew), await start(binaries.crew)];
+    await apps[2].work(); // the version fails only in actors that have worked before
+    await stageAll(apps, images.panics);
+    // Messages only until the first failure: afterwards each actor has worked.
+    const ended = together(apps, [], ...canary());
+    await apps[0].until_('the canary has not started', async () => (await Promise.all(apps.map((app) => app.inspect()))).every((each) => each.canary === 'running'));
+    await apps[2].push('all');
+    assert.equal(await ended.exit, 1, ended.text);
+    assert.match(ended.text, /taking the new version back everywhere/);
+    assert.equal(ended.text.match(/^outcome\trolled-back$/gm).length, 3, ended.text);
+    for (const app of apps) {
+      const after = await app.inspect();
+      assert.deepEqual([after.stable, after.candidate, after.candidate_bps], ['host', 'none', '0']);
+      await app.finish();
+    }
+  },
+  async 'without the command every process goes back'(start) {
+    const apps = [await start(binaries.crew), await start(binaries.crew)];
+    await stageAll(apps, images.v2);
+    const ended = together(apps, [apps[0]], 'canary', '--steps', '50,100', '--samples', '4', '--step-timeout', '3');
+    await apps[0].until_('the first process does not wait', async () => (await apps[0].inspect()).canary_waiting === '1');
+    const [waits, other] = [await apps[0].inspect(), await apps[1].inspect()];
+    assert.deepEqual([waits.canary_step, other.canary_step, other.canary_waiting], ['1/2', '1/2', '0'], 'the other process has not passed the step');
+    ended.child.kill('SIGKILL');
+    await ended.exit;
+    for (const app of apps) {
+      await app.until_('the version stays', async () => (await app.inspect()).canary === 'rolled-back');
+      assert.deepEqual(await app.work(), all('v1'));
+    }
+    // What they refuse together changes nothing in any of them.
+    await apps[0].stage(0, images.v2);
+    const refused = together(apps, [], ...canary());
+    assert.equal(await refused.exit, 2, refused.text);
+    assert.equal((await apps[0].inspect()).candidate_bps, '0');
+    for (const app of apps) await app.finish();
+  },
   async 'promoted versions survive a restart'(start, directory) {
     const store = join(directory, 'store');
     mkdirSync(store, { mode: 0o700 });
@@ -348,8 +427,10 @@ try {
     for (let next; (next = cases.shift());) {
       const [name, each] = next;
       let app;
+      const started = [];
       const start = async (binary, options = [], directory = undefined) => {
         app = new Crew(binary, each, { directory, options });
+        started.push(app);
         await app.line('ready');
         return app;
       };
@@ -357,10 +438,10 @@ try {
         if (scenarios[name]) await scenarios[name](await start(binaries.crew));
         else {
           const directory = mkdtempSync(join(sockets, 'r'));
-          await restarts[name]((binary, options) => start(binary, options, directory), directory);
+          await restarts[name]((binary, options) => start(binary, options, options && directory), directory);
         }
       } catch (error) {
-        app?.child.kill('SIGKILL');
+        for (const each of started) each.child.kill('SIGKILL');
         failed.push(`${name} on ${each} carriers: ${error.message}\n${app?.lines.slice(-20).join('\n')}\n${app?.errors}`);
       }
     }
