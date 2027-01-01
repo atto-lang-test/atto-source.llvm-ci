@@ -36,8 +36,8 @@ code dependency.
 
 The graph planner and descriptor emission were adapted from the same exact
 source revision as the typed frontend, atto-source.cranelift
-`f5d788fa39475631412ab8f5a1d7a1c43c5a5dbc` (tree
-`200bc8a6aed07c42c84c3148d1baf7fb359357ab`), updated from the initial 435a83d extraction. Their original blobs are:
+`ef3309a222be9243f96ede1f55cad159ce2955b4` (tree
+`791f755319199a981b5ed6781e1d9251967ed535`), updated from the initial 435a83d extraction. Their original blobs are:
 
 | Upstream file | Git blob |
 | --- | --- |
