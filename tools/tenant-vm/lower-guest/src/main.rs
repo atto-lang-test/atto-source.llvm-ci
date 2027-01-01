@@ -13,6 +13,7 @@
 //! is pinned by digest, and only that digest should be loaded.
 mod admit;
 mod interface;
+mod machine;
 mod sha256;
 mod tools;
 
@@ -52,6 +53,15 @@ const ALLOWED_IMPORTS: &str = "
     ceil ceilf floor floorf trunc truncf nearbyint nearbyintf rint rintf
     sqrt sqrtf fabs fabsf copysign copysignf fmin fminf fmax fmaxf
     __cxa_finalize __cxa_atexit dyld_stub_binder __gmon_start__ _ITM_deregisterTMCloneTable _ITM_registerTMCloneTable";
+/// What the C library's start files and the linker put into each library on Linux.
+const C_LIBRARY_CODE: [&str; 6] = [
+    "deregister_tm_clones",
+    "register_tm_clones",
+    "__do_global_dtors_aux",
+    "_do_global_dtors_aux",
+    "frame_dummy",
+    "__clang_call_terminate",
+];
 const ALLOWED_WRITABLE_SYMBOL: &str = "g_host";
 
 /// Language features of wabt's tools. Each release turns more on by default, and some of them would break the addressing
@@ -403,6 +413,17 @@ fn imports(listing: &str) -> Vec<&str> {
         .collect()
 }
 
+/// The adapter's own functions. Not the names that it only uses, such as those of the tenant's functions, and not those that
+/// the compiler makes up for code it found in several places, because the tenant's code can have the same.
+fn adapter_code(listing: &str) -> String {
+    let own = |line: &&str| {
+        let mut words = line.split_whitespace().rev();
+        let (name, kind) = (words.next().unwrap_or(""), words.next().unwrap_or("U"));
+        !["U", "w", "v"].contains(&kind) && !name.contains("OUTLINED") && !name.contains("w2c_guest_")
+    };
+    listing.lines().filter(own).map(|line| format!("{line}\n")).collect()
+}
+
 /// The build must contain exactly what the adapter says it does: no surprises from wasm2c.
 fn check_library(options: &Options, objects: &[String], library: &str) -> Result<(), Refused> {
     let listing = options.limits.text("nm", &options.nm, &[if MACOS { "-g" } else { "-D" }, "-u", library])?;
@@ -431,7 +452,13 @@ fn check_library(options: &Options, objects: &[String], library: &str) -> Result
             return refuse("thread-local storage in lowered code: it can allocate during a turn");
         }
     }
-    Ok(())
+    let adapter = options.limits.text("nm", &options.nm, &[&objects[1]])?;
+    let adapter = adapter_code(&adapter);
+    let trusted = imports(&adapter).into_iter().chain(C_LIBRARY_CODE).collect();
+    let code = options.limits.text("disassembly", &options.objdump, &["-d", "--no-show-raw-insn", library])?;
+    // A test build without clamps has none to find. With 2 instead of 1 it is refused, which a test wants to see.
+    let clamped = !options.guard && !options.test_defines.iter().any(|define| define == "ORES_VM_TEST_NO_CLAMP=1");
+    machine::check(machine::CPU, &code, &trusted, clamped)
 }
 
 fn compile(options: &Options, work: &Work, report: &Report, actors: &[String]) -> Result<String, Refused> {
@@ -474,6 +501,10 @@ fn compile(options: &Options, work: &Work, report: &Report, actors: &[String]) -
         let object = file(&format!("{name}.o"));
         let mut arguments = flags.clone();
         arguments.extend(["-c".into(), file(from), "-o".into(), object.clone()]);
+        if name == "adapter" {
+            // Code that is moved out of it would look like the tenant's, which must not call the host by itself.
+            arguments.extend(["-mllvm", "-enable-machine-outliner=never"].map(String::from));
+        }
         options.limits.run(&format!("lower {name}"), &options.clang, &arguments)?;
         objects.push(object);
     }
@@ -699,6 +730,14 @@ mod tests {
             ("0000 l    d  .data\t0000 .data\n0000 l     O .data\t0008 g_bad\n0000 l     O .bss.g_host\t0008 g_host\n0000 l     O .data.rel.ro.t\t0008 t\n0000 g     F .text\t0010 f\n", vec!["g_bad", "g_host"])
         };
         assert_eq!(writable_symbols(listing), want);
+    }
+
+    #[test]
+    fn tenant_code_is_never_taken_for_the_adapter() {
+        let listing = "                 U _w2c_guest_turn\n0000000000000010 T _wasm_rt_trap\n0000000000000020 t _OUTLINED_FUNCTION_0\n\
+                       0000000000000030 t w2c_guest_f1\n                 w __gmon_start__\n0000000000000040 t _turn\n";
+        let names: Vec<String> = adapter_code(listing).lines().map(|line| line[19..].to_string()).collect();
+        assert_eq!(names, ["_wasm_rt_trap", "_turn"]);
     }
 
     #[test]
