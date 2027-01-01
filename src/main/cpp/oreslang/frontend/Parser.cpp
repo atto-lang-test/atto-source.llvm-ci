@@ -5861,7 +5861,9 @@ private:
             advance();
             ActorState state = actor_state_block();
             // Hooks with ActorMail follow, or the methods of a scalar handler.
-            if (token_.text != "pub" && token_.text != "private" && token_.text != "fnc" && token_.text != "mtd") {
+            static const std::unordered_set<std::string_view> method_starts{
+                "pub", "private", "external", "abstract", "fnc", "mtd", "on_message"};
+            if (!method_starts.count(token_.text)) {
                 canonical_hooks(actor, std::move(state));
                 require(braced ? "}" : "end");
                 return actor;
