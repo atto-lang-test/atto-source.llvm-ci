@@ -252,6 +252,10 @@ void refusals() {
     CHECK(got["status"] == "INVALID_ARGUMENT" && got["reason"].find("by their name") != std::string::npos);
     got = process.stage(BETTER, "\tdrain:cancel");
     CHECK(got["status"] == "INVALID_ARGUMENT" && got["reason"].find("not for tenants") != std::string::npos);
+    // A signature that nobody can check is not passed over.
+    got = process.stage(BETTER, "\tsignature:" + std::string(128, '1'));
+    CHECK(got["status"] == "INVALID_ARGUMENT" && got["ran"] == "0" && got["error"].find("no keys are trusted here") == 0);
+    CHECK(process.inspect()["trusted_keys"] == "0");
     got = process.stage(OTHER_STATE);
     CHECK(got["status"] == "INCOMPATIBLE" && got["reason"] == "the actor with the number 0 keeps its state in another form, and no upgrade or downgrade block leads there");
     // A stale epoch, which the endpoint refuses itself: not the reason of the one before.
