@@ -217,11 +217,15 @@ inline int64_t mail_digest(bool text, int64_t number, std::string_view view) {
     return number;
 }
 #endif
-enum class MailRole { start, receive, tear_down, migrate };
+enum class MailRole { start, receive, tear_down, migrate, task };
 struct MailFrame {
     MailLease image; // first, so that it is released last
     std::unique_ptr<OresSourceTaskContextV1> task;
     MailRole role = MailRole::receive;
+    size_t children = 0;     // its tasks that have not ended
+    int64_t joins = 0;       // the one it waits for
+    bool closing = false;    // it returned `status` and waits for its tasks
+    int64_t status = 0;
 };
 // How one version's state cells become another's.
 struct MailPlan {
@@ -239,6 +243,8 @@ struct MailMove {
     std::unique_ptr<atto::runtime::ActorMemory> old;
 };
 constexpr size_t mail_capacity = 512, mail_live_receives = 64, mail_restarts = 3;
+constexpr size_t mail_tasks = 128; // of one actor, until they are awaited
+constexpr size_t mail_waits = mail_live_receives + mail_tasks + 8; // its frames, each with one wait
 constexpr uint64_t mail_restart_window_ns = 10000000000ull;
 struct MailActor {
     std::string name;
@@ -266,6 +272,7 @@ struct MailActor {
     std::unique_ptr<atto::runtime::ActorMemory> memory; // this incarnation's state and frames
     std::unique_ptr<MailArrays> arrays;                 // none without an array in state
     std::map<int64_t, MailFrame> frames;
+    std::map<int64_t, std::unique_ptr<OresSourceTaskContextV1>> settled; // tasks that ended and that nobody has awaited
     std::deque<std::pair<int64_t, OresNativeWakeOutcome>> held;
     std::deque<uint64_t> failures;
     size_t receives = 0, tickets = 0;
@@ -508,22 +515,19 @@ void mail_drop_frame(OresSourceRootContextV1 &context, OresSourceTaskContextV1 &
 }
 void mail_forget_frame(MailActor &mail, int64_t id) {
     const auto found = mail.frames.find(id);
+    for (auto i = mail.settled.begin(); i != mail.settled.end();)
+        i = i->second->owner_task == id ? mail.settled.erase(i) : std::next(i);
     if (found->second.role == MailRole::receive)
         --mail.receives;
-    else
+    else if (found->second.role != MailRole::task)
         mail.exclusive = 0;
     if (mail.holder == id)
         mail.holder = 0;
     mail.frames.erase(found);
 }
-// A suspended frame that will never resume. Its armed wake is cancelled and
-// still delivered once; the lane then finds no frame for it.
-void mail_abandon_frame(OresSourceRootContextV1 &context, MailActor &mail, int64_t id) {
-    auto &task = *mail.frames.at(id).task;
+// Drops what a suspended frame still has.
+void mail_release_frame(OresSourceRootContextV1 &context, OresSourceTaskContextV1 &task) {
     require(!active && !active_actor && !active_task);
-    if (task.ticket.slot_generation)
-        (void)publish_wake(context, task.ticket, ORES_NATIVE_WAKE_CANCELLED);
-    task.ticket = {};
     active_task = &task;
     {
         ores::source_bytes::Scope byte_scope(task.bytes);
@@ -531,10 +535,22 @@ void mail_abandon_frame(OresSourceRootContextV1 &context, MailActor &mail, int64
         mail_drop_frame(context, task);
     }
     active_task = nullptr;
+}
+// A suspended frame that will never resume. Its armed wake is cancelled and
+// still delivered once; the lane then finds no frame for it.
+void mail_abandon_frame(OresSourceRootContextV1 &context, MailActor &mail, int64_t id) {
+    const auto &frame = mail.frames.at(id);
+    auto &task = *frame.task;
+    if (task.ticket.slot_generation)
+        (void)publish_wake(context, task.ticket, ORES_NATIVE_WAKE_CANCELLED);
+    task.ticket = {};
+    if (task.started && !frame.closing)
+        mail_release_frame(context, task);
     mail_forget_frame(mail, id);
 }
 size_t mail_abandon_all(OresSourceRootContextV1 &context, MailActor &mail) {
     const auto receives = mail.receives;
+    mail.settled.clear();
     while (!mail.frames.empty())
         mail_abandon_frame(context, mail, mail.frames.begin()->first);
     mail.held.clear();
@@ -661,6 +677,8 @@ void mail_arm(OresSourceRootContextV1 &context, LocalActor &actor, OresSourceTas
     task.ticket = ticket;
     arm_readiness(context, task.pending, ticket);
 }
+void mail_run(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, bool resume, MailMessage *message);
+#include "AttoSourceActorTasksV1.inc"
 void mail_run(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, bool resume, MailMessage *message) {
     auto &mail = *actor.mail;
     auto &frame = mail.frames.at(id);
@@ -680,8 +698,8 @@ void mail_run(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, b
             if (resume)
                 status = task.resume(&task, task.pending.pc, &value);
             else {
-                task.guest_prepared = task.prepare_v2(&task, &task.access) == ORES_SOURCE_OP_OK;
-                if (task.guest_prepared && mail_captures(mail, task, role, *message, actor.init_values))
+                task.guest_prepared = !task.prepare_v2 || task.prepare_v2(&task, &task.access) == ORES_SOURCE_OP_OK;
+                if (task.guest_prepared && (role == MailRole::task || mail_captures(mail, task, role, *message, actor.init_values)))
                     status = task.init(&task, &value);
             }
         } catch (const std::exception &) {
@@ -700,7 +718,10 @@ void mail_run(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, b
         } else {
             if (task.pending.kind != PendingKind::none)
                 status = ORES_SOURCE_ROOT_FAILED;
-            ATTO_SCHEDULE_RECORD("E %lld %d", (long long)id, status == ORES_SOURCE_ROOT_COMPLETED);
+            if (role == MailRole::task)
+                mail_keep_result(task, status, value);
+            else
+                ATTO_SCHEDULE_RECORD("E %lld %d", (long long)id, status == ORES_SOURCE_ROOT_COMPLETED);
             mail_drop_frame(context, task);
         }
     }
@@ -721,9 +742,22 @@ void mail_run(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, b
             mail.holder = id;
         else
             mail_commit(context, actor);
-        mail_arm(context, actor, task);
+        if (!frame.joins) // a task of this actor puts its parent back on the lane itself
+            mail_arm(context, actor, task);
         return;
     }
+    mail_returned(context, actor, id, status);
+}
+void mail_finish(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, int64_t status) {
+    auto &mail = *actor.mail;
+    auto &frame = mail.frames.at(id);
+    const auto role = frame.role;
+    if (role == MailRole::task) {
+        mail_task_finish(context, actor, id, status);
+        return;
+    }
+    if (mail_unheard(mail, id))
+        status = ORES_SOURCE_ROOT_FAILED;
     const auto ran = std::move(frame.image); // keeps the image loaded until its result is counted
     mail_forget_frame(mail, id);
     if (status != ORES_SOURCE_ROOT_COMPLETED) {
@@ -788,6 +822,17 @@ void mail_resume(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id
     if (found == mail.frames.end())
         return;
     auto &task = *found->second.task;
+    if (found->second.role == MailRole::task) {
+        if ((!cleaning(context, task) && (task.cancelled || outcome == ORES_NATIVE_WAKE_CANCELLED)) ||
+            (outcome != ORES_NATIVE_WAKE_READY && !mark_readiness_failure(context, task.pending))) {
+            mail_interrupt(context, actor, id);
+            return;
+        }
+        if (!task.started) {
+            mail_run(context, actor, id, false, nullptr);
+            return;
+        }
+    }
     if (outcome != ORES_NATIVE_WAKE_READY &&
         (outcome == ORES_NATIVE_WAKE_CANCELLED || !mark_readiness_failure(context, task.pending))) {
         const auto role = found->second.role;
