@@ -4507,7 +4507,8 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         };
         auto scoped_value = [&](const LocalBinding& local, llvm::Value* init, llvm::Value* borrowed_array_region = nullptr) {
             const bool record = !local.class_name.empty();
-            const bool owned_record = record && !local.projected_array_loan && !local.array_iteration_loan && class_owns_result(local.class_name);
+            const bool owned_record = record && (local.move_class || (!local.projected_array_loan &&
+                !local.array_iteration_loan && class_owns_result(local.class_name)));
             llvm::Type* shape = record ? static_cast<llvm::Type*>(class_types.at(local.class_name)) : i64;
             const std::size_t bytes = record ? record_classes.at(local.class_name)->fields.size() * 8 : 8;
             // Allocate once per native invocation, never on every back-edge.
@@ -4640,9 +4641,18 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                     }
                 }
                 if (owned_record) {
-                    if (class_owns_arrays(local.class_name) || !local.initializer)
+                    if (class_owns_arrays(local.class_name) || (!local.initializer && !local.move_class))
                         throw std::runtime_error("unchecked scoped owned class factory");
-                    if (local.initializer->kind == Expression::Kind::RecordConstruct) {
+                    if (local.move_class) {
+                        // The class owns no arrays, so nothing has to be
+                        // disarmed in the source: its slot just ends unused.
+                        for (std::size_t i = 0; i < cls.fields.size(); ++i)
+                            builder.CreateStore(builder.CreateLoad(i64,
+                                    field_storage.at(field_key(local.move_source, cls.fields[i].name)),
+                                    local.move_source + "." + cls.fields[i].name + ".take"),
+                                builder.CreateStructGEP(class_types.at(local.class_name), slot,
+                                    static_cast<unsigned>(i)));
+                    } else if (local.initializer->kind == Expression::Kind::RecordConstruct) {
                         ConstructorValues values;
                         ConstructorOwners owners;
                         collect_constructor(*local.initializer, cls, values, owners);

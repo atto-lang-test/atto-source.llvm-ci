@@ -148,6 +148,15 @@ fnc calculate(int x): int {
 }
 pub fnc main(): int { return calculate(42); }
 """, "duplicate branch-local name 'x'"),
+    "readonly-class-write": (RECORD + """
+pub fnc main(): int {
+  if (1 eq 1) {
+    let Record r = new Record();
+    r.score = 2;
+  } else { } fi
+  return 42;
+}
+""", "class mutation requires let mut owner"),
     "owner-after-branch": (RECORD + """
 pub fnc main(): int {
   if (1 eq 1) {
