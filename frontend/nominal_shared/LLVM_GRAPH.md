@@ -36,14 +36,14 @@ code dependency.
 
 The graph planner and descriptor emission were adapted from the same exact
 source revision as the typed frontend, atto-source.cranelift
-`b1cbaef8d01900281dbb336eccfa02ffa4b3895c` (tree
-`88fe82ca5848d22a7f51b956a39b25a3dea87e33`), updated from the initial 435a83d extraction. Their original blobs are:
+`d1316713e338741543cfe4810f25691b62d49e67` (tree
+`67c8c412f0d3fd1fecf9ba80861be130d055fe51`), updated from the initial 435a83d extraction. Their original blobs are:
 
 | Upstream file | Git blob |
 | --- | --- |
-| `src/nominal_native.rs` | `07e998cb3fb7dbcb08a733592e749d9a47523b05` |
+| `src/nominal_native.rs` | `314264495220cc82f6f571b8c02233c09dfcc7d5` |
 | `src/nominal_http_native.rs` | `6faed859e5862443713156550af09d6820a73620` |
-| `src/nominal_http_program.rs` | `d48a1a90349f41b6a3d7b34c2f6eb73fb62f619d` |
+| `src/nominal_http_program.rs` | `c2301c10841c382459498fdb2656245c3563d031` |
 | `src/nominal_cli_native.rs` | `9c0f78c8ccecaac3c00f7e044c5ffe3b6a2395e2` |
 | `src/nominal_actor_native.rs` | `a2e64f82cea3f6bc12eb7bae6247f2c785b815e3` |
 | `src/nominal_actor_v2_native.rs` | `65b517ffa505d6a2710694cbb7552a53d93f6724` |
@@ -95,14 +95,14 @@ source revision as the typed frontend, atto-source.cranelift
 | `src/nominal_nio_native.rs` | `cb30d7d48463f28a143fc8c014d6837ff28da365` |
 | `src/nominal_mail_schema_native.rs` | `bad6b7941391ac0d32ae2e5cef07e74d42c01803` |
 | `src/nominal_array_lifetime.rs` | `f94638d129ef335115a9c46c03630ff601b116c1` |
-| `src/nominal_array_programs.rs` | `b7e4d23272d77f9412637904dcbec6162c03e774` |
+| `src/nominal_array_programs.rs` | `ba65c3a8a6c8c9552fb0381576f027426e53e865` |
 | `src/nominal_array_lifetime.rs` | `e2f054b4f7c3ac8daa96adccc362a6ec1da6d606` |
 | `src/nominal_array_lifetime.rs` | `e272316109d7c711a2085423026e7323f23009dd` |
 | `src/nominal_array_lifetime.rs` | `02e99d9225fcbd90be5d3e0f9875e42f7a2a073e` |
 | `src/nominal_array_lifetime.rs` | `4990585eef4e82f5a8e614ae3fd44017d222e714` |
 | `src/nominal_array_lifetime.rs` | `ebb88c173d1f72da86b53a5d6590de8a5493259c` |
 | `src/nominal_thread_native.rs` | `ce3d156b3782aa6dc7edbfad25d615096549b61e` |
-| `src/http_actor_native.rs` (descriptor subsection) | `d9ae06153bf6fb571ce034d94647bfabbbbc2c76` |
+| `src/http_actor_native.rs` (descriptor subsection) | `f364f643795bd850a495d44bbd079c591ac546f1` |
 
 `upstream-delta/` records every local difference in the copied files, and
 `tools/check_upstream_delta.py` (CTest `native_nominal_upstream_delta`) fails

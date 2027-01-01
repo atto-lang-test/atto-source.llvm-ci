@@ -33,6 +33,10 @@ pub(crate) fn emit_with_address_sanitizer(program: &Program, sanitize_address: b
     native_end = text.index("\n}\n\n", native_start) + 3
     text = text[:native_start] + text[native_end:]
     text = replace_once(text, "let mut module = object_module()?;", "let mut module = IrModule::new();")
+    # The hooks of a fuzzer, like the host object module, exist on Cranelift only.
+    text = replace_once(text, "#[path = \"nominal_module.rs\"]\nmod object;\n", "")
+    text = replace_once(text, "use object::IrModule;\n", "")
+    text = replace_once(text, "    module.close()?;\n", "")
     # Coverage and call counters of nominal programs exist on Cranelift only.
     counted = text.index("/// The object of a program from `parse_covered`.")
     text = text[:counted] + text[text.index("fn emit_with<'a>(", counted):]
@@ -106,6 +110,7 @@ def main():
         text = upstream.replace("ObjectModule", "IrModule")
         text = text.replace("use cranelift_codegen::settings::{self, Configurable};\n", "")
         text = text.replace("Module, default_libcall_names", "").replace("Linkage, };", "Linkage};")
+        text = text.replace("use cranelift_object::ObjectBuilder;", "use crate::nominal_llvm_ir::IrModule;")
         text = text.replace("use cranelift_object::{ObjectBuilder, IrModule};", "use crate::nominal_llvm_ir::IrModule;")
         if name == "nominal_native.rs":
             text = adapt_native(text, commit)
