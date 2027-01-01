@@ -24,7 +24,9 @@ int main() try {
 
     const std::string worker =
         "define serial actor Worker as { let total: int = 0; "
-        "pub fnc on_message(int n): int { total = total + n; return total; } } "
+        "pub fnc on_message(int n): int { "
+        "self.handle_state(critical-write |s| -> { s.total = s.total + n; }); "
+        "return self.handle_state(critical-read |s| -> s.total); } } "
         "pub fnc main(): int { const worker = spawn Worker(); worker.send(1); ";
     for (const std::string stop : {"stop! worker;", "stop! /* gap */ worker;", "worker.stop();"}) {
         const auto program = oreslang::parse_program(worker + stop + " return 0; }");
