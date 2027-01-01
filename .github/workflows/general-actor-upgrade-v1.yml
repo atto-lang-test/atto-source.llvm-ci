@@ -16,6 +16,7 @@ on:
       - tests/loop_rounds_v1.mjs
       - tests/general_actor_mailbox_v1.mjs
       - tests/fixtures/loop-rounds-v1/**
+      - tests/fixtures/general-actor-mailbox-v1/**
       - tests/fixtures/general-actor-heap-v1/**
       - tests/actor_events_v1.mjs
       - tests/actor_events_upgrade_v1.mjs
