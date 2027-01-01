@@ -72,7 +72,8 @@ test('borrow admission saturates and never claims compiler-enforced Cell',()=>{
 test('contract failure and range endpoint guards have required source shape',()=>{
   for(const f of ['requires','ensures','invariant'])
     assert.match(contracts,new RegExp('pub fnc '+f+'\\(bool condition, String message\\): void'));
-  assert.match(contracts,/rt fail\(message\)/);
+  assert.equal((contracts.match(/throw! new Error\(message\);/g) || []).length,4);
+  assert.doesNotMatch(contracts,/\brt\s+fail\b/);
   assert.match(range,/current > 9223372036854775807 - step/);
   assert.match(range,/current < -9223372036854775808 \+ step/);
   assert.match(range,/start <= value && value < limit/);

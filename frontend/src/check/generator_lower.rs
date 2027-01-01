@@ -98,7 +98,7 @@ fn value(expr: &Expr, bindings: &BTreeMap<String, Binding>) -> R<TE> {
                 BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le |
                 BinOp::Gt | BinOp::Ge => (Type::Int, Type::Bool),
                 BinOp::And | BinOp::Or => (Type::Bool, Type::Bool),
-                BinOp::Div => {
+                BinOp::Div | BinOp::DivTrunc => {
                     return Err(blocked(expr.pos,
                         "division in generator continuation is not yet supported"));
                 }

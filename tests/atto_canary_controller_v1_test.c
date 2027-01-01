@@ -1,7 +1,7 @@
 /*
  * Atto automatic canary controller v1 - native end-to-end test with compiled
  * .atto images (v1 linked, v2/v3/v4 loaded). Each scenario uses fresh actors.
- * Usage: test <v2.so> <v3.so> <v4.so> <canary-vectors.txt>
+ * Usage: test <v2.so> <v3.so> <v4.so> <canary-vectors.txt> <canary-held-vectors.txt>
  * With -DATTO_CANARY_GUEST the shared stdlib module, compiled by this backend,
  * is linked too and must agree with the native decision.
  */
@@ -21,6 +21,7 @@ extern const AttoActorCodeAbiV1 atto_actor_Counter_abi_v1;
 extern const uint64_t atto_actor_Counter_fields_v1[];
 #ifdef ATTO_CANARY_GUEST
 extern int64_t canary_decide(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+extern int64_t canary_held_decide(int64_t, int64_t, int64_t, int64_t);
 extern int64_t canary_admits(int64_t, int64_t, int64_t, int64_t);
 extern int64_t canary_step_valid(int64_t, int64_t);
 #endif
@@ -143,6 +144,82 @@ static void decision_vectors(const char* path) {
     printf("ATTO_CANARY_GUEST_PASS vectors=%d guest_equals_native=1\n", n);
 #endif
     printf("ATTO_CANARY_VECTORS_PASS vectors=%d\n", n);
+}
+
+static void held_vectors(const char* path) {
+    FILE* f = fopen(path, "r");
+    char line[256];
+    int n = 0;
+    CHECK(f);
+    while (fgets(line, sizeof line, f)) {
+        long long v[5];
+        if (line[0] == '#') continue;
+        CHECK(sscanf(line, "%lld %lld %lld %lld %lld", v, v+1, v+2, v+3, v+4) == 5);
+        CHECK(atto_canary_held_decide_v1((AttoCanaryActionV1)v[0], (int)v[1], v[2], v[3]) == (AttoCanaryActionV1)v[4]);
+#ifdef ATTO_CANARY_GUEST
+        CHECK(canary_held_decide(v[0], v[1], v[2], v[3]) == v[4]);
+#endif
+        ++n;
+    }
+    fclose(f);
+    CHECK(n == 48);
+    printf("ATTO_CANARY_HELD_VECTORS_PASS vectors=%d\n", n);
+}
+
+static AttoDeployStatusV1 release(uint64_t epoch) { return atto_actor_cohort_canary_continue_v1(cohort, epoch, &rep); }
+/* Enough good messages for one step; a step has 10 ticks. */
+static void pass_step(uint64_t now) {
+    const int c = first(1, -1);
+    for (int i = 0; i < 3; ++i) turn(c);
+    CHECK(tick(now) == ATTO_CANARY_RUNNING && rep.waiting && rep.samples >= 3);
+}
+/* One of several canaries that a controller moves together. */
+static void held_canary(const char* v2, const char* v3) {
+    AttoCanaryPolicyV1 p = policy(0);
+    p.held = 1;
+    open_cohort(v2);
+    CHECK(release(atto_actor_cohort_epoch_v1(cohort)) == ATTO_DEPLOY_NO_CANDIDATE);
+    start(&p, 0);
+    uint64_t epoch = rep.routing_epoch;
+    CHECK(tick(1) == ATTO_CANARY_RUNNING && !rep.waiting);
+    CHECK(release(epoch) == ATTO_DEPLOY_BUSY);                 /* nothing to release yet */
+    pass_step(2);
+    CHECK(tick(9) == ATTO_CANARY_RUNNING && rep.step == 0 && rep.waiting && rep.routing_epoch == epoch);
+    CHECK(release(epoch + 1) == ATTO_DEPLOY_STALE_EPOCH);
+    CHECK(release(epoch) == ATTO_DEPLOY_OK && release(epoch) == ATTO_DEPLOY_OK);
+    CHECK(tick(10) == ATTO_CANARY_RUNNING && rep.step == 1 && !rep.waiting); /* released first: the deadline has lost */
+    CHECK(release(epoch) == ATTO_DEPLOY_STALE_EPOCH);          /* a late copy does not move the next step */
+    pass_step(11);
+    CHECK(release(rep.routing_epoch) == ATTO_DEPLOY_OK);
+    CHECK(tick(12) == ATTO_CANARY_RUNNING && rep.step == 2);
+    pass_step(13);
+    CHECK(tick(21) == ATTO_CANARY_RUNNING && rep.waiting);     /* at 100%, and still not promoted */
+    epoch = rep.routing_epoch;
+    CHECK(release(epoch) == ATTO_DEPLOY_OK && tick(22) == ATTO_CANARY_PROMOTED && !rep.waiting);
+    CHECK(release(epoch) == ATTO_DEPLOY_NO_CANDIDATE);
+    none_on_candidate();
+    close_cohort();
+
+    open_cohort(v2);                                           /* the controller is gone */
+    start(&p, 0);
+    epoch = rep.routing_epoch;
+    pass_step(1);
+    CHECK(tick(9) == ATTO_CANARY_RUNNING && tick(10) == ATTO_CANARY_ROLLED_BACK && !rep.waiting && rep.failures == 0);
+    CHECK(release(epoch) == ATTO_DEPLOY_NO_CANDIDATE);         /* the deadline came first */
+    none_on_candidate();
+    for (int i = 0; i < N; ++i) turn(i);
+    close_cohort();
+
+    open_cohort(v3);                                           /* a failure after the release */
+    p.healthy = NULL;
+    start(&p, 0);
+    pass_step(1);
+    CHECK(release(rep.routing_epoch) == ATTO_DEPLOY_OK);
+    crash(first(1, -1));
+    CHECK(tick(2) == ATTO_CANARY_ROLLED_BACK && rep.failures == 1);
+    none_on_candidate();
+    close_cohort();
+    printf("ATTO_CANARY_HELD_PASS waits=1 release_beats_deadline=1 no_controller_rolls_back=1 failure_beats_release=1\n");
 }
 
 static void healthy_promotes(const char* v2) {
@@ -353,8 +430,10 @@ static void concurrent_rollback(const char* v3) {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    CHECK(argc == 5);
+    CHECK(argc == 6);
     decision_vectors(argv[4]);
+    held_vectors(argv[5]);
+    held_canary(argv[1], argv[2]);
     healthy_promotes(argv[1]);
     bad_reply_rolls_back(argv[2]);
     crash_rolls_back(argv[1]);
@@ -365,6 +444,6 @@ int main(int argc, char** argv) {
     schema_change(argv[3], 1);
     schema_change(argv[3], 0);
     concurrent_rollback(argv[2]);
-    puts("ATTO_CANARY_CONTROLLER_V1_PASS scenarios=10");
+    puts("ATTO_CANARY_CONTROLLER_V1_PASS scenarios=11");
     return 0;
 }

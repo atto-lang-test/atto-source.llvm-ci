@@ -1248,6 +1248,7 @@ impl Lower<'_, '_> {
             // The object's own schema names its class; no wrapper is needed.
             Guest::InterfaceCast(object) => self.expression(object)?,
             Guest::InterfaceCall(targets, receiver, arguments) => {
+                let targets = targets.list();
                 let object = self.expression(receiver)?;
                 let mut args = Vec::new();
                 for argument in arguments {
@@ -1273,7 +1274,7 @@ impl Lower<'_, '_> {
                         let schema = self.imports.schema.ok_or("E_NOMINAL_DISPATCH_ABI")?;
                         call(self.builder, schema, &[object])
                     };
-                    for (class, function) in targets {
+                    for (class, function) in &targets {
                         let selected =
                             self.builder
                                 .ins()
@@ -2136,7 +2137,7 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
             }
         }
         Guest::InterfaceCall(targets, receiver, args) => {
-            calls.extend(targets.iter().map(|(_, function)| *function));
+            calls.extend(targets.list().into_iter().map(|(_, function)| function));
             collect_expr(receiver, texts, calls);
             for arg in args {
                 collect_expr(arg, texts, calls);

@@ -14,7 +14,7 @@ fn validate(e:&TE, imports:&BTreeSet<u32>, used:&mut BTreeSet<u32>, budget:&mut 
     match &e.e {
         TExpr::I64(_)=>Ok(()),
         TExpr::Neg(x)=>validate(x,imports,used,budget,depth+1),
-        TExpr::Bin(BinOp::Add|BinOp::Sub|BinOp::Mul|BinOp::Div,a,b)=>{
+        TExpr::Bin(BinOp::Add|BinOp::Sub|BinOp::Mul|BinOp::DivTrunc,a,b)=>{
             validate(a,imports,used,budget,depth+1)?;
             validate(b,imports,used,budget,depth+1)
         }
@@ -26,7 +26,7 @@ pub(crate) fn compile(source:&str,bindings:&[String])->Result<String,String>{
     if source.len()>4096||bindings.is_empty()||bindings.len()>16{return Err(deny("source or binding budget"));}
     let expr=source.strip_prefix("pub fnc main(): int { return ").and_then(|s|s.strip_suffix("; }\n"))
         .ok_or_else(||deny("exact closed main expression required"))?;
-    if expr.is_empty()||expr.len()>1024||!expr.bytes().all(|b|b.is_ascii_alphanumeric()||b"_ +-*/()".contains(&b))
+    if expr.is_empty()||expr.len()>1024||!expr.replace("Integer.div_trunc(","(").bytes().all(|b|b.is_ascii_alphanumeric()||b"_ +-*/(),".contains(&b))
         ||expr.contains("//")||expr.contains("/*")||expr.contains("*/"){return Err(deny("closed expression syntax"));}
     let mut by_alias=BTreeMap::new();
     let mut identities=BTreeSet::new();
