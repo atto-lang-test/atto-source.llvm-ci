@@ -1,5 +1,5 @@
 // First source-level await slice: no scalar locals cross suspension.
-define actor Worker as {
+define serial actor Worker as {
   let total: int = 0;
   pub fnc on_message(int n): int {
     total = total + n;
@@ -12,6 +12,6 @@ pub fnc main(): int {
   await worker;
   worker.send(1);
   worker.send(2);
-  stop worker;
+  stop! worker;
   return 43;
 }

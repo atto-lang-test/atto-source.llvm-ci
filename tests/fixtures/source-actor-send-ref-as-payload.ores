@@ -1,4 +1,4 @@
-define actor Worker as {
+define serial actor Worker as {
   let total: int = 0;
   pub fnc on_message(int n): int {
     total = total + n;
@@ -8,6 +8,6 @@ define actor Worker as {
 pub fnc main(): int {
   const worker = spawn Worker();
   worker.send(worker);
-  stop worker;
+  stop! worker;
   return 43;
 }

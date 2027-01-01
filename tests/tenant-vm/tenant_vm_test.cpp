@@ -1190,6 +1190,7 @@ void repeated_failures_end_only_that_actor() {
     s.limits.restart_window_ms = 60000;
     s.limits.restart_backoff_ms = 1;
     s.limits.mailbox_capacity = 16;
+    s.limits.turn_deadline_ms = 200;
     auto v = host.open(s);
     REQUIRE_OK(v);
     auto a = host.spawn_actor(v.handle, KIND_RESTARTABLE);
@@ -1202,12 +1203,13 @@ void repeated_failures_end_only_that_actor() {
         CHECK_STATUS(host.call(a.actor, words({RESTART_ADD_THEN_TRAP, 1})).get().status, Status::ActorRestarted);
         CHECK_STATUS(host.call(a.actor, words({RESTART_ADD, 1})).get().status, Status::Ok);
     }
-    // Mail queued behind the last failure is reported, not dropped.
-    auto last = host.call(a.actor, words({RESTART_ADD_THEN_TRAP, 1}));
+    // Mail queued behind the last failure is reported, not dropped. That turn fails by its deadline, which
+    // leaves time to queue the mail; after an instant failure the actor could be gone already.
+    auto last = host.call(a.actor, words({RESTART_SPIN_IN_HOST_CALLS, 0}));
     auto queued = host.call(a.actor, words({RESTART_ADD, 1}));
     const TurnResult ended = last.get();
     CHECK_STATUS(ended.status, Status::ActorTerminated);
-    CHECK_REASON(ended.failure, FailReason::Trap);
+    CHECK_REASON(ended.failure, FailReason::TurnDeadline);
     CHECK_STATUS(queued.get().status, Status::ActorTerminated);
     CHECK_STATUS(host.call(a.actor, words({RESTART_ADD, 1})).get().status, Status::ActorTerminated);
     CHECK_STATUS(host.stop_actor(a.actor), Status::ActorTerminated);
@@ -1426,6 +1428,26 @@ void restart_stress() {
 #endif
 
 // None of these turns can end until all of them have started, so they overlap or the test fails.
+// A compiled module keeps the host API address and may serve several hosts, so a host that ends must
+// not take the table with it.
+void the_host_api_outlives_each_host() {
+    const auto table = [](TenantVmHost& host, const char* tenant) -> std::int64_t {
+        auto v = host.open(spec(tenant));
+        CHECK_STATUS(v.status, Status::Ok);
+        auto a = host.spawn_actor(v.handle, KIND_HOST_TABLE);
+        CHECK_STATUS(a.status, Status::Ok);
+        return word(host.call(a.actor, {}).get().payload);
+    };
+    TenantVmHost keeper;
+    const std::int64_t kept = table(keeper, "before");
+    CHECK(kept != 0);
+    {
+        TenantVmHost brief;
+        CHECK_EQ(table(brief, "brief"), kept);
+    }
+    CHECK_EQ(table(keeper, "after"), kept);
+}
+
 void a_concurrent_actor_runs_turns_in_parallel() {
     TenantVmHost host;
     VmSpec s = spec("t");
@@ -1653,6 +1675,7 @@ const Case cases[] = {
     {"an_unconfined_fault_still_fails_the_vm", an_unconfined_fault_still_fails_the_vm},
     {"a_clean_stop_still_reports_failures", a_clean_stop_still_reports_failures},
     {"restart_stress", restart_stress},
+    {"the_host_api_outlives_each_host", the_host_api_outlives_each_host},
     {"a_concurrent_actor_runs_turns_in_parallel", a_concurrent_actor_runs_turns_in_parallel},
     {"parallel_turns_share_state_and_heap_safely", parallel_turns_share_state_and_heap_safely},
     {"a_failed_turn_ends_the_turns_beside_it", a_failed_turn_ends_the_turns_beside_it},

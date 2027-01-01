@@ -60,6 +60,10 @@ const refused = {
     ['val label = self.handle_state(critical-read |s| -> s.label);', 'val named = self.handle_state(critical-read |s| -> s.label);\n    val label = named ? "yes" : "no";']),
   'init-argument': change(v1, ['init(ActorRef<Log> log)', 'init(ActorRef<Log> log, int first)'], ['spawn Counter(log)', 'spawn Counter(log, 1)']),
   'one-at-a-time': change(v1, ['define actor Counter', 'define serial actor Counter']),
+  // Every field keeps its name and type name; only a type inside it differs (atto-cbc21 HU17).
+  'state-nested-field': change(v1, ['Cents { scale: int }', 'Cents { digits: int }']),
+  'state-nested-type': change(v1, ['Cents { scale: int }', 'Cents { scale: bool }']),
+  'state-nested-variant': change(v1, ['{ Cents { scale: int }, Whole }', '{ Cents { scale: int }, Whole, Tenths }']),
   'no-counter': change(v1, ['define actor Counter', 'define actor Meter'], ['spawn Counter', 'spawn Meter']),
 };
 // Other state fields that need no block: they are the same, in another order,
@@ -78,6 +82,10 @@ const unloadable = {
   'variant-order': change(v1, ['  Fail,\n  Label { text: String },', '  Label { text: String },\n  Fail,']),
   'variant-name': change(v1, ['Slow {', 'Sleep {']),
   'message-field': change(v1, ['pub val int total;\n  pub val String text;', 'pub val int total;\n  pub val String line;'], ['mail.value.text +', 'mail.value.line +']),
+  // A class inside the message differs, and no type name does (atto-cbc21 HU18).
+  'nested-field': change(v1, ['pub val int scale;', 'pub val int digits;']),
+  'nested-type': change(v1, ['pub val int scale;', 'pub val bool scale;'], ['new Money(total, 2)', 'new Money(total, true)']),
+  'nested-order': change(v1, ['pub val int amount;\n  pub val int scale;', 'pub val int scale;\n  pub val int amount;']),
   // Only the class name differs.
   'message-class': change(v1, ['Entry', 'Record']),
 };

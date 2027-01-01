@@ -15,6 +15,7 @@ no() { local want="$1"; shift; actor "$1"; n=$((n + 1))
   test ! -s "$work/out"; grep -qF -- "$want" "$work/err" || { echo "FAIL wrong reason, wanted '$want': $1"; cat "$work/err"; exit 1; }; }
 P='let int total = 0;' Z='state { let int total: -3 val int step: 2 }' R='receive(ActorMail<int> m): void'
 G='self.handle_state(critical-write |s| -> {'
+S='on_start(): void' W='using state.write'
 ok "$P $R { return; }"
 ok "$P $R { }"
 ok "$P $R { $G s.total = m.value; s.total = s.total + 1; }); self.send(self.handle_state(critical-read |s| -> s.total) * 2); return; }"
@@ -51,16 +52,22 @@ no E_ACTOR_MAIL_VALUE "$P $R { $G s.total = m; }); return; }"
 no E_ACTOR_MAIL_VALUE "$P $R { $G s.total = m.sender; }); return; }"
 no "message shadows field" "$P receive(ActorMail<int> total): void { return; }"
 no "expected 'void'" "$P receive(ActorMail<int> m): int { return 1; }"
-# in an ordinary actor state is sealed however it is declared (atto-spec
+# state is sealed however it is declared, in a serial actor too (atto-spec
 # decision 2026-12-22, atto-platform-conformance fixtures/actors/fail/189)
-for D in "$P" "$Z"; do
+for KIND in actor 'serial actor'; do for D in "$P" "$Z"; do
   no E_SEALED "$D $R { self.total = m.value; return; }"
   no E_SEALED "$D $R { self.send(self.total); return; }"
   no E_SEALED "$D $R { self.send(total); return; }"
   no E_SEALED "$D $R { $G s.total = total; }); return; }"
   no "unknown actor field" "$D $R { $G s.nope = 1; }); return; }"
   no "unknown actor field" "$D $R { $G s.total = s.nope; }); return; }"
-done
+  no E_SEALED "$D $R { self.total += m.value; return; }"
+  no E_SEALED "$D $R { val t = self.total; return; }"
+  no E_SEALED "$D $S $W { self.total = 7; } $R { return; }"
+  no "may not use self" "$D $R { $G s.total = self.total + 1; }); return; }"
+  no E_SEALED "$D receive(ActorMail<int> m) -> void :: self.total = m.value end"
+done; done
+KIND=actor
 no "immutable or unknown actor field" "val int total = 0; $R { $G s.total = 1; }); return; }"
 no "immutable or unknown actor field" "$Z $R { $G s.step = 1; }); return; }"
 no "may not use self" "$Z $R { $G s.total = self.handle_state(critical-read |r| -> r.total); }); return; }"
@@ -76,8 +83,8 @@ no "$INGRESS" "$P $R { stdio.println(1); return; }"
 no "$INGRESS" "$P $R { self.stop(); return; }"
 no "$INGRESS" "$P $R { return; }" --target=wasm32
 # on_start: once per incarnation, before the first message
-W='using state.write' RW='using state.read, state.write' U='state { let int total; let int step; }'
-S='on_start(): void' A='s.total = 1; s.step = 2;'
+RW='using state.read, state.write' U='state { let int total; let int step; }'
+A='s.total = 1; s.step = 2;'
 ok "$U $S $W { $G $A }); } $R { return; }"
 ok "$U $R { return; } $S $W { $G $A }); return; }"
 ok "$U $S $RW { $G s.total = 1; }); val x = self.handle_state(critical-read |s| -> s.total); $G s.step = x + 1; }); } $R { return; }"
@@ -121,34 +128,54 @@ no "unknown" "$P $R { val a = b; val b = 1; }"
 no "unknown" "$P $S { val a = 1; } $R { self.send(a); }"
 no "requires int" "$P $R { val a = m.value > 1; }"
 no "only assign state fields" "$P $R { $G s.total + = 1; }); }"
-# a serial actor handles one message at a time, so its plain fields may be
-# named directly; that emits exactly what the guarded form emits
+# a serial actor uses the same guards, and the word serial changes no code
+SUM="$P $S $W { $G s.total = 7; }); } $R { $G s.total += m.value; }); val t = self.handle_state(critical-read |s| -> s.total); self.send(t * 2); }"
+ok "$SUM"
+cp "$work/out" "$work/ordinary"
 KIND='serial actor'
+ok "$SUM"
+cmp "$work/out" "$work/ordinary"
 ok "$P $R { return; }"
-ok "$P $R { $G s.total += m.value; }); val t = self.handle_state(critical-read |s| -> s.total); self.send(t * 2); }"
-cp "$work/out" "$work/guarded"
-ok "$P $R { self.total += m.value; val t = self.total; self.send(t * 2); }"
-cmp "$work/out" "$work/guarded"
-KIND=actor
-ok "$P $R { $G s.total += m.value; }); val t = self.handle_state(critical-read |s| -> s.total); self.send(t * 2); }"
-cmp "$work/out" "$work/guarded"         # nor does the word serial change the code
-KIND='serial actor'
-same "$P $R { self.total = self.total + 1; return; }" "$P $R { set self.total++; return; }" "$P $R { set self.total <- self.total + 1; return; }"
-no E_SEALED "$Z $R { set self.total <- 1; return; }"
-no "unknown actor field" "$P $R { set self.nope <- 1; return; }"
-no "'=' does not follow set" "$P $R { set self.total = 1; return; }"
-no "may only assign state fields" "$P $R { set x <- 1; return; }"
-ok "$P $S { self.total = 7; } $R { self.send(self.total); return; }"
-ok "$P receive(ActorMail<int> m) -> void :: self.total = m.value end"
+ok "$P receive(ActorMail<int> m) -> void :: $G s.total = m.value }) end"
 ok "$Z $R { $G s.total = s.total + s.step + m.value; }); return; }"
-no E_SEALED "$Z $R { self.total = m.value; return; }"
-no E_SEALED "$Z $R { self.send(self.total); return; }"
-no E_SEALED "$P $R { self.send(total); return; }"
-no "may not use self" "$P $R { $G s.total = self.total + 1; }); return; }"
-no "unknown actor field" "$P $R { self.nope = 1; return; }"
-no "unknown actor field" "$P $R { self.send(self.nope); return; }"
-no "immutable or unknown actor field" "val int total = 0; $R { self.total = 1; return; }"
+same "$P $R { $G s.total = s.total + 1; }); return; }" "$P $R { $G set s.total++; }); return; }" "$P $R { $G set s.total <- s.total + 1; }); return; }"
+for how in 'self.total = 1;' 'self.total += m.value;' 'set self.total <- 1;' 'set self.total++;' 'set ++self.total;' 'self.send(self.total);' 'self.send(total);'; do
+  no E_SEALED "$P $R { $how return; }"
+  no E_SEALED "$Z $R { $how return; }"
+done
+no E_SEALED "$P $S { self.total = 7; } $R { return; }"
 no "must be the last action" "$P $R { self.send(1); self.total = 2; return; }"
+no "may only use handle_state" "$P $R { set x <- 1; return; }"
+# the older on_message handler has no handle_state, so using a field needs serial
+M='pub fnc on_message(int n): int'
+for how in total self.total; do
+  KIND='serial actor'
+  ok "$P $M { $how = $how + n; return $how; }"
+  KIND=actor
+  no E_SEALED "$P $M { $how = n; return n; }"
+  no E_SEALED "$P $M { return $how; }"
+  no E_SEALED "$P $M { return n + ($how * 2); }"
+done
+ok "$P $M { return n + 1; }"
+no "shadows field" "$P pub fnc on_message(int total): int { return total; }"
+# and serial may follow the attributes an actor can carry
+for how in '@ActorFrameBudget(2)' '@ActorMaxThreads(MaxActorThreads.LOW)'; do
+  n=$((n + 1))
+  printf '%s define serial actor Counter as\n%s\nend\n' "$how" "$P $M { total = total + n; return total; }" >"$work/a.atto"
+  "$llvmc" --target=host "$work/a.atto" >"$work/out" 2>"$work/err" || { echo "FAIL refused: $how"; cat "$work/err"; exit 1; }
+done
+# a receive that answers HTTP requests follows the same rule, serial or not
+http() { n=$((n + 1)); printf 'define %s W receives String as\n%s\nsusp receive(ActorMail<String> m): void { val r = http.claim(m.value); val b = await r.body_text(); %s }\nend\n' "$2" "$P" "$3" >"$work/a.atto"
+  if "$llvmc" --target=host "$work/a.atto" >"$work/out" 2>"$work/err"; then test -z "$1" || { echo "FAIL accepted http: $3"; exit 1; }
+  else test -n "$1" && test ! -s "$work/out" && grep -qF -- "$1" "$work/err" || { echo "FAIL http, wanted '$1': $3"; cat "$work/err"; exit 1; }; fi; }
+SET='set self.total <- self.total + 1;' ANSWER='await r.respond(200, "text/plain", b);'
+http '' actor "$ANSWER"
+http 'only through self.handle_state' actor "$SET $ANSWER"
+http 'only through self.handle_state' 'serial actor' "$SET $ANSWER"
+http 'only through self.handle_state' actor "self.total = 1; $ANSWER"
+http 'only through self.handle_state' 'serial actor' "self.total = 1; $ANSWER"
+http 'only through self.handle_state' actor 'await r.respond(self.total, "text/plain", b);'
+http 'only through self.handle_state' 'serial actor' 'await r.respond(self.total, "text/plain", b);'
 KIND='serial http actor'
 no HTTP_ACTOR_BACKEND_UNSUPPORTED "$P $R { return; }"
 KIND=actor

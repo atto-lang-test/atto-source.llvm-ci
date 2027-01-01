@@ -308,6 +308,7 @@ impl Checker<'_> {
                 .get(&(class, method.clone(), 1))
                 .copied()
                 .ok_or_else(|| error("HttpServer.serve callback not found"))?;
+            self.declarations.uses_method(callback);
             let signature = &self.declarations.functions[callback];
             if !signature.suspends
                 || signature.result != Ty::Void

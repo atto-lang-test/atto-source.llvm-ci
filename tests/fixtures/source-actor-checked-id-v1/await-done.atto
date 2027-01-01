@@ -1,5 +1,5 @@
 // Terminal source await keeps the checked incarnation ID until physical join.
-define actor Worker as {
+define serial actor Worker as {
   let total: int = 0;
   pub fnc on_message(int n): int {
     total = total + n;
@@ -8,7 +8,7 @@ define actor Worker as {
 }
 pub fnc main(): int {
   const worker: ActorRef<Worker> = spawn Worker();
-  stop worker;
+  stop! worker;
   await worker.get_done();
   return 43;
 }

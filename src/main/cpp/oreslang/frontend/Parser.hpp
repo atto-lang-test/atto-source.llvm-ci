@@ -303,6 +303,7 @@ struct LocalBinding {
     bool record_view = false; // class-valued initializer: leaf view or uniquely owned array-containing call result
     std::string class_name; // only stack-constructed, bounded multi-field i64 class
     bool new_class = false;
+    bool constructor_filled = false; // the constructor's own `$fill` call follows
     // Pure scalar constructor arguments, evaluated once at call site.
     std::vector<std::unique_ptr<Expression>> constructor_arguments;
     // Restricted local stack-only explicit class move.
@@ -363,6 +364,9 @@ struct ClassDecl {
     std::vector<ClassField> fields;
     bool explicit_constructor = false;
     bool constructor_exported = false;
+    // A constructor with a statement body; see ConstructorBodies.hpp.
+    std::string constructor_check; // function run before the object exists, or empty
+    bool constructor_fill = false; // method `$fill` runs on the built object
     std::vector<std::string> constructor_parameters;
     std::vector<ScalarType> constructor_parameter_types;
 };
@@ -503,7 +507,7 @@ struct ActorFieldWrite {
 };
 
 struct Statement {
-    enum class Kind { Call, FieldWrite, ScalarWrite, Defer, Conditional, ScopedLocal, ArrayCommitFilled, ForEach, ForIndex, Loop, Break, Continue, Return, UsingTelemetrySpan, TelemetryLogInfo };
+    enum class Kind { Call, FieldWrite, ScalarWrite, Defer, Conditional, ScopedLocal, ArrayCommitFilled, ForEach, ForIndex, Loop, Break, Continue, Return, Throw, UsingTelemetrySpan, TelemetryLogInfo };
     Kind kind;
     // Scoped scalar or readonly leaf record. ForEach uses an implicit element
     // binding (no initializer); expression is its named array source and
@@ -516,6 +520,8 @@ struct Statement {
     // alias is compile-time-only;
     // no guest-visible pointer, dynamic handle or actor message transfer.
     std::string telemetry_operation;
+    // Throw: the literal message of `throw! new Error("...")`.
+    std::string throw_message;
     // ForIndex: branch_local initializer, condition and checked next value.
     std::unique_ptr<Expression> loop_step;
     // Dedicated compiler intrinsic, never lowered as a guest-callable
@@ -784,7 +790,8 @@ struct ActorDecl {
     bool canonical_receive() const { return sealed_receive || ingress != ActorIngress::LegacyI64; }
     // `define serial actor`. Every native handler already runs to completion
     // before the next message and the mailbox is the only way in, so this
-    // changes only what the source may write: direct `self.f`.
+    // changes neither the emitted code nor how state is reached: a serial
+    // actor uses handle_state like any other.
     bool serial = false;
     std::vector<LocalBinding> fields; // bounded, actor-confined integer slots
     Function on_message; // exactly one synchronous pub on_message(int): int

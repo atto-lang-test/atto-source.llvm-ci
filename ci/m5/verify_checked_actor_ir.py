@@ -12,8 +12,8 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-SOURCE = ROOT / "fixtures/m4/shared_actor_counter.atto"
-EXPECTED_BLOB = "0f9aca24deb195d7f604a1bfb944e237629803f4"
+SOURCE = ROOT / "fixtures/m4/shared_actor_counter_v2.atto"
+EXPECTED_BLOB = "3606636154f054faaece0d4c82373faa972686f9"
 
 def blob(data):
     return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
@@ -61,10 +61,11 @@ def main():
     with tempfile.TemporaryDirectory(prefix="m5-canonical-") as work:
         directory = Path(work)
         probes = [
-            ("use_after_stop", "stop first;", "stop first;\n  first.send(2);"),
+            ("stop_without_bang", "stop! first;", "stop first;"),
+            ("use_after_stop", "stop! first;", "stop! first;\n  first.send(2);"),
             ("direct_actor_state", "first.send(7);", "first.total = 7;"),
             ("unsupported_dynamic", "first.send(7);", "rt take first; first.send(7);"),
-            ("missing_actor_teardown", "stop second;", ""),
+            ("missing_actor_teardown", "stop! second;", ""),
             ("unsupported_await", "first.send(7);", "await first.send(7);"),
             ("unsupported_handler", "total = total + increment;",
              "total = total * increment;"),
@@ -74,7 +75,7 @@ def main():
             # Pony capabilities are a *semantic inspiration*, not AttoLang
             # aliases or a second grammar. The checked LLVM source path must
             # refuse them rather than erasing capability annotations.
-            ("pony_iso_keyword", "define actor Counter as", "define actor Counter iso as"),
+            ("pony_iso_keyword", "define serial actor Counter as", "define serial actor Counter iso as"),
             ("pony_trn_keyword", "let total: int = 0;", "let total: int trn = 0;"),
             ("pony_ref_keyword", "let total: int = 0;", "let total: int ref = 0;"),
             ("pony_val_keyword", "let total: int = 0;", "let total: int val = 0;"),
