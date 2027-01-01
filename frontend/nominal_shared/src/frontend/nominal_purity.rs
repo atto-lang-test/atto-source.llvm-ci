@@ -260,6 +260,12 @@ impl<'a> Effects<'a> {
                 self.calls.insert(*function);
                 self.values(args);
             }
+            Value::HeldAwait(future, _, calls) => {
+                self.mark("await");
+                self.calls
+                    .extend(calls.iter().map(|(_, function, _)| *function));
+                self.value(future);
+            }
             Value::Await(_, future) | Value::TrapAwait(_, future) => {
                 self.mark("await");
                 self.value(future);
