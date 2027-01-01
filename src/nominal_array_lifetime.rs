@@ -626,6 +626,14 @@ impl ArrayLifetimes {
         let round = Region::new(program, self, function, Some((condition, step, body)));
         round.makes_arrays() && round.stores() == Stores::default()
     }
+    /// The tables that some loop of the program empties.
+    pub(super) fn tables(&self, program: &Program) -> u8 {
+        let tasks = program.tasks.iter().map(|task| &task.function);
+        let functions = program.functions.iter().chain(tasks);
+        functions
+            .flat_map(|function| self.rounds(program, function))
+            .fold(0, |tables, (_, frees)| tables | frees.tables)
+    }
     /// The loops of a function whose rounds free what they made.
     pub(super) fn rounds<'a>(
         &self,

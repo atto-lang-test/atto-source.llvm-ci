@@ -292,8 +292,16 @@
                  Some(Change::LeavesArrays) => self.leaves_arrays[index] = true,
 +                Some(Change::Makes(makes)) => self.makes[index] = makes,
                  None => {}
-@@ -470,2 +628,44 @@
+@@ -470,2 +628,52 @@
      }
++    /// The tables that some loop of the program empties.
++    pub(super) fn tables(&self, program: &Program) -> u8 {
++        let tasks = program.tasks.iter().map(|task| &task.function);
++        let functions = program.functions.iter().chain(tasks);
++        functions
++            .flat_map(|function| self.rounds(program, function))
++            .fold(0, |tables, (_, frees)| tables | frees.tables)
++    }
 +    /// The loops of a function whose rounds free what they made.
 +    pub(super) fn rounds<'a>(
 +        &self,
@@ -337,7 +345,7 @@
 +        }
 +    }
  }
-@@ -475,2 +675,3 @@
+@@ -475,2 +683,3 @@
      LeavesArrays,
 -}
 +    Makes(u8),
