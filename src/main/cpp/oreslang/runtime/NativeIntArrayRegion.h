@@ -201,6 +201,19 @@ uint64_t oreslang_int_array_capacity(
 uint64_t oreslang_int_array_buffer_admissions(OresNativeIntArrayRegion* region);
 uint64_t oreslang_int_array_growth_events(OresNativeIntArrayRegion* region);
 uint64_t oreslang_int_array_peak_reserved_elements(OresNativeIntArrayRegion* region);
+/* Where generated code finds the elements of one array without a call for each.
+ * The address holds for as long as the array does: growth, a transfer and an
+ * exchange change what is stored there and never move it, so read `values` and
+ * `length` again after anything that can change the array. An element address
+ * is valid only for an index below the length read with it. Scalar elements
+ * only: writing through a view does not retire an owned element. A dropped
+ * array has the length 0. */
+typedef struct {
+    int64_t* values;
+    uint64_t capacity;
+    uint64_t length;
+} AttoIntArrayView;
+const AttoIntArrayView* atto_int_array_view(OresNativeIntArrayRegion* region, OresNativeIntArrayHandle handle);
 void oreslang_int_array_drop(OresNativeIntArrayRegion* region, OresNativeIntArrayHandle handle);
 void oreslang_int_array_region_close(OresNativeIntArrayRegion* region);
 
