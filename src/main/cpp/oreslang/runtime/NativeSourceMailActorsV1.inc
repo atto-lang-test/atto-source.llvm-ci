@@ -969,7 +969,7 @@ void mail_unwind(OresSourceRootContextV1 &context, LocalActor &actor) {
             continue;
         }
         if (task.ticket.slot_generation)
-            (void)ores_native_actor_scheduler_publish_wake(context.scheduler, task.ticket, ORES_NATIVE_WAKE_CANCELLED);
+            (void)publish_wake(context, task.ticket, ORES_NATIVE_WAKE_CANCELLED);
         task.ticket = {};
         const auto pc = task.pending.pc;
         {
