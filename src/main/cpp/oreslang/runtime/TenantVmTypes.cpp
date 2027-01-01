@@ -246,7 +246,6 @@ struct Type {
     std::vector<Part> parts;
 
     bool has_fields() const; // an enum with at least one field in one of its cases
-    bool can_be_null() const { return kind == Nothing || kind == Option; }
 };
 struct Type::Part {
     std::string name;
@@ -582,7 +581,8 @@ void write(FrameWriter& out, const Type& type, const Json& value) {
         return value.kind == Json::Object && value.members.size() == 1 && value.members[0].first == name ? &value.members[0].second : nullptr;
     };
     switch (type.kind) {
-    case Type::Int: case Type::Ref: need(Json::Int, "an integer"); return out.integer(value.number);
+    case Type::Int: need(Json::Int, "an integer"); return out.integer(value.number);
+    case Type::Ref: refuse("an ActorRef has no JSON, because it lets its holder send");
     case Type::Bool: need(Json::Bool, "true or false"); return out.boolean(value.number != 0);
     case Type::Text: need(Json::Text, "a string"); return out.text(value.text);
     case Type::Nothing: need(Json::Null, "null"); return out.nothing();
@@ -592,12 +592,11 @@ void write(FrameWriter& out, const Type& type, const Json& value) {
         for (std::size_t i = 0; i < value.items.size(); ++i) at_index(i, [&] { write(out, type.parts[0].type, value.items[i]); });
         return;
     case Type::Option: {
-        if (value.kind == Json::Null) return out.list(0);
-        const Type& inner = type.parts[0].type;
-        const Json* const some = inner.can_be_null() ? only("Some") : &value;
-        if (!some) refuse("needs null or {\"Some\": value}");
+        if (value.kind == Json::Text && value.text == "None") return out.list(0);
+        const Json* const some = only("Some");
+        if (!some) refuse("needs \"None\" or {\"Some\": value}");
         out.list(1);
-        return write(out, inner, *some);
+        return within(".", "Some", [&] { write(out, type.parts[0].type, *some); });
     }
     case Type::Result: {
         const Json *const ok = only("Ok"), *const err = only("Err");
@@ -642,7 +641,11 @@ void read(JsonWriter& out, const Type& type, FrameReader& in) {
         out.raw("}");
     };
     switch (type.kind) {
-    case Type::Int: case Type::Ref: return out.raw(std::to_string(in.integer()));
+    case Type::Int: return out.raw(std::to_string(in.integer()));
+    case Type::Ref:
+        in.integer();
+        if (!out.hidden) refuse("an ActorRef has no JSON, because it lets its holder send");
+        return;
     case Type::Bool: return out.raw(in.boolean() ? "true" : "false");
     case Type::Text: return out.string(in.text());
     case Type::Nothing: in.nothing(); return out.raw("null");
@@ -658,9 +661,7 @@ void read(JsonWriter& out, const Type& type, FrameReader& in) {
     case Type::Option: {
         const std::size_t count = in.list();
         if (count > 1) refuse("not a value of its type");
-        if (!count) return out.raw("null");
-        const Type& inner = type.parts[0].type;
-        return inner.can_be_null() ? wrapped("Some", inner) : read(out, inner, in);
+        return count ? wrapped("Some", type.parts[0].type) : out.string("None");
     }
     case Type::Result: {
         in.list_of(2);

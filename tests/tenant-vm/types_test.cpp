@@ -200,7 +200,16 @@ void values_that_do_not_fit() {
     enum_refused("{\"Line\":{\"length\":null}}", "Shape.Line.length: needs an integer");
 
     const Types o = echo({"Option<Option<int>>", "O[O[I]]"});
-    same(o.to_frame("5").out, "Option<Option<int>>: needs null or {\"Some\": value}", "5");
+    for (const char* json : {"5", "null", "\"Some\"", "\"none\"", "{\"None\":null}", "{\"Some\":1,\"None\":1}"})
+        same(o.to_frame(json).out, "Option<Option<int>>: needs \"None\" or {\"Some\": value}", json);
+    same(o.to_frame("{\"Some\":5}").out, "Option<Option<int>>.Some: needs \"None\" or {\"Some\": value}", "the inner one");
+    const std::string why = ": an ActorRef has no JSON, because it lets its holder send";
+    const Types actors = echo({"[ActorRef<A>]", "A[I]"});
+    same(actors.to_frame("[7]").out, "[ActorRef<A>][0]" + why, "an ActorRef in a message");
+    std::string reply = actors.to_frame("[]").out;
+    same(actors.from_frame(reply).out, "[]", "no ActorRef");
+    reply.back() = '\x91';
+    same(actors.from_frame(reply + '\x07').out, "[ActorRef<A>]" + why, "an ActorRef in a reply");
     const Types r = echo({"Result<[int],String>", "R[A[I],S]"});
     same(r.to_frame("[1]").out, "Result<[int],String>: needs {\"Ok\": value} or {\"Err\": value}", "[1]");
     same(r.to_frame("{\"Ok\":[1,2,\"3\"]}").out, "Result<[int],String>.Ok[2]: needs an integer", "where");
@@ -208,7 +217,7 @@ void values_that_do_not_fit() {
 
 void one_actor_with_several_types() {
     const Typed job{"enum Job{Forget{}}", "I"}, first{"class First{val n:int;}", "T[I]"}, second{"class Second{val n:int;}", "T[I]"};
-    const Typed init{"init Clerk(ActorRef<Printer>,String)", "T[I,S]"}, number{"int", "I"};
+    const Typed init{"init Clerk(int,String)", "T[I,S]"}, number{"int", "I"};
     const Types t(file({{wire(init), {{number, wire(job)}, {{"String", "S"}, "null"}, {first, wire(first)}, {second, "null"}}}}, wire(number)));
     CHECK(t.opened.ok());
     const Types only_int = echo(number), only_second = echo(second), only_first = echo(first);
@@ -331,7 +340,7 @@ void replies_in_a_form_that_no_actor_writes() {
     for (const Bytes& s : {Bytes{0xA2, 0xC1, 0xBF}, {0xA3, 0xE0, 0x9F, 0xBF}, {0xA4, 0xF0, 0x8F, 0xBF, 0xBF}, {0xA4, 0xF4, 0x90, 0x80, 0x80}, {0xA3, 0xED, 0xA0, 0x80},
                            {0xA1, 0x80}, {0xA2, 0xE2, 0x82}})
         refused({"String", "S"}, "\"\"", s, "a text that is not UTF-8");
-    refused({"Option<int>", "O[I]"}, "null", {0x92, 1, 2}, no);
+    refused({"Option<int>", "O[I]"}, "\"None\"", {0x92, 1, 2}, no);
     refused({"enum E{A{},B{}}", "I"}, "\"A\"", {2}, "a case that the enum does not have");
     refused({"enum E{A{},B{}}", "I"}, "\"A\"", {0xFF}, "a case that the enum does not have");
 }
@@ -350,7 +359,6 @@ struct Random {
 };
 struct Made {
     Typed typed;
-    bool nullable = false;
     std::function<std::string(Random&)> value; // as the core writes it
 };
 std::string joined(const std::vector<std::string>& parts) {
@@ -360,19 +368,19 @@ std::string joined(const std::vector<std::string>& parts) {
 }
 Made make(Random& r, int depth) {
     switch (r.below(depth > 0 ? 11 : 5)) {
-    case 0: case 1: return {{"int", "I"}, false, [](Random& v) { return std::to_string(static_cast<std::int64_t>(v.next()) >> v.below(64)); }};
-    case 2: return {{"bool", "B"}, false, [](Random& v) { return v.below(2) ? "true" : "false"; }};
-    case 3: return {{"String", "S"}, false, [](Random& v) {
+    case 0: case 1: return {{"int", "I"}, [](Random& v) { return std::to_string(static_cast<std::int64_t>(v.next()) >> v.below(64)); }};
+    case 2: return {{"bool", "B"}, [](Random& v) { return v.below(2) ? "true" : "false"; }};
+    case 3: return {{"String", "S"}, [](Random& v) {
         static const char* const pieces[] = {"a", "\xC3\xBC", "\xF0\x9F\x98\x80", "\\n", "\\\"", " ", "\\u0001", "{"};
         std::string out = "\"";
         for (int n = v.below(v.below(8) ? 6 : 300); n > 0; --n) out += pieces[v.below(8)];
         return out + "\"";
     }};
-    case 4: return r.below(2) ? Made{{"void", "N"}, true, [](Random&) { return "null"; }}
-                              : Made{{"ActorRef<A>", "I"}, false, [](Random& v) { return std::to_string(v.below(1000)); }};
+    case 4: return r.below(2) ? Made{{"void", "N"}, [](Random&) { return "null"; }}
+                              : Made{{"[ActorRef<A>]", "A[I]"}, [](Random&) { return "[]"; }};
     case 5: {
         const Made of = make(r, depth - 1);
-        return {{"[" + of.typed.type + "]", "A[" + of.typed.shape + "]"}, false, [of](Random& v) {
+        return {{"[" + of.typed.type + "]", "A[" + of.typed.shape + "]"}, [of](Random& v) {
             std::vector<std::string> parts;
             for (int n = v.below(v.below(6) ? 4 : 20); n > 0; --n) parts.push_back(of.value(v));
             return "[" + joined(parts) + "]";
@@ -380,14 +388,13 @@ Made make(Random& r, int depth) {
     }
     case 6: {
         const Made of = make(r, depth - 1);
-        return {{"Option<" + of.typed.type + ">", "O[" + of.typed.shape + "]"}, true, [of](Random& v) {
-            if (v.below(2)) return std::string("null");
-            return of.nullable ? "{\"Some\":" + of.value(v) + "}" : of.value(v);
+        return {{"Option<" + of.typed.type + ">", "O[" + of.typed.shape + "]"}, [of](Random& v) {
+            return v.below(2) ? "\"None\"" : "{\"Some\":" + of.value(v) + "}";
         }};
     }
     case 7: {
         const Made yes = make(r, depth - 1), no = make(r, depth - 1);
-        return {{"Result<" + yes.typed.type + "," + no.typed.type + ">", "R[" + yes.typed.shape + "," + no.typed.shape + "]"}, false,
+        return {{"Result<" + yes.typed.type + "," + no.typed.type + ">", "R[" + yes.typed.shape + "," + no.typed.shape + "]"},
                 [yes, no](Random& v) { return v.below(2) ? "{\"Ok\":" + yes.value(v) + "}" : "{\"Err\":" + no.value(v) + "}"; }};
     }
     default: break;
@@ -411,8 +418,8 @@ Made make(Random& r, int depth) {
         for (std::size_t k = 0; k < of.size(); ++k) parts.push_back("\"f" + std::to_string(k) + "\":" + of[k].value(v));
         return "{" + joined(parts) + "}";
     };
-    if (is_class) return {{"class K{" + type + "}", "T[" + shape + "]"}, false, [=](Random& v) { return fields(cases[0], v); }};
-    return {{"enum E{" + type + "}", shape.empty() ? "I" : "T[I," + shape + "]"}, false, [=](Random& v) {
+    if (is_class) return {{"class K{" + type + "}", "T[" + shape + "]"}, [=](Random& v) { return fields(cases[0], v); }};
+    return {{"enum E{" + type + "}", shape.empty() ? "I" : "T[I," + shape + "]"}, [=](Random& v) {
         const auto i = static_cast<std::size_t>(v.below(static_cast<int>(cases.size())));
         const std::string name = "\"C" + std::to_string(i) + "\"";
         return cases[i].empty() ? name : "{" + name + ":" + fields(cases[i], v) + "}";

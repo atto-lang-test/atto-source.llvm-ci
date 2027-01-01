@@ -19,10 +19,10 @@ struct ValueRefused : std::runtime_error {
 
 // The types of a guest's messages, from the actors.json that lower-guest writes next to the library.
 //
-// An int and an ActorRef are a number, a String, a bool and void are a string, true or false, and null. An array is
-// an array, and a class an object with all its fields. An enum is "Case" or {"Case": {its fields}}, a Result {"Ok": value} or
-// {"Err": value}, and an Option null or the value. If that value could be null too, it is {"Some": value}.
-// The arguments of `init` are an array.
+// An int is a number, a String, a bool and void are a string, true or false, and null. An array is an array, and a class an
+// object with all its fields, in their order. An enum is "Case" or {"Case": {its fields}}, a Result {"Ok": value} or
+// {"Err": value}, and an Option "None" or {"Some": value}. The arguments of `init` are an array. An ActorRef has no JSON:
+// whoever holds one may send to that actor, and JSON can come from anyone.
 class ActorTypes {
 public:
     static constexpr std::size_t kMaxJsonBytes = std::size_t{16} << 20;
