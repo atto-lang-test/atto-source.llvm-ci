@@ -561,7 +561,7 @@ llvm::Value* lower(const Expression& expr,
         case Expression::Kind::String: {
             auto* module = builder.GetInsertBlock()->getModule();
             auto* bytes = native_global_string_ptr(builder, expr.name, "string.literal");
-            auto runtime = module->getOrInsertFunction("ores_string_literal",
+            auto runtime = module->getOrInsertFunction("ores_string_static_literal",
                 llvm::FunctionType::get(i64, {bytes->getType(), i64}, false));
             return builder.CreateCall(runtime, {bytes, llvm::ConstantInt::get(i64, expr.name.size())}, "string.handle");
         }
@@ -589,35 +589,30 @@ llvm::Value* lower(const Expression& expr,
                 for (const auto& arg : expr.arguments)
                     values.push_back(lower(*arg, builder, i64, storage, field_storage, functions, moves));
                 auto* slots = entry_alloca(builder, i64,
-                    llvm::ConstantInt::get(i64, values.size()), "console.record.handles");
+                    llvm::ConstantInt::get(i64, values.size()), "console.record.values");
+                // Two bits per value; the runtime renders ints and bools itself.
+                std::uint64_t kinds = 0;
                 for (std::size_t i = 0; i < values.size(); ++i) {
-                    auto* rendered = values[i];
                     const auto type = i == 0 ? expr.resolved_type : expr.console_argument_types[i - 1];
                     if (type != ScalarType::String) {
                         if (type != ScalarType::I64 && type != ScalarType::Bool)
                             throw std::runtime_error("unsupported native console scalar type");
-                        auto format = module->getOrInsertFunction(
-                            type == ScalarType::I64 ? "ores_string_from_i64" : "ores_string_from_bool",
-                            llvm::FunctionType::get(i64, {i64}, false));
-                        rendered = builder.CreateCall(format, {rendered}, "console.scalar.text");
+                        kinds |= (type == ScalarType::I64 ? UINT64_C(1) : UINT64_C(2)) << (2 * i);
                     }
-                    builder.CreateStore(rendered, builder.CreateGEP(i64, slots, llvm::ConstantInt::get(i64, i)));
+                    builder.CreateStore(values[i], builder.CreateGEP(i64, slots, llvm::ConstantInt::get(i64, i)));
                 }
-                auto record = module->getOrInsertFunction("ores_string_print_record",
-                    llvm::FunctionType::get(i64, {slots->getType(), i64, i64, i64}, false));
-                return builder.CreateCall(record, {slots, llvm::ConstantInt::get(i64, values.size()),
+                auto record = module->getOrInsertFunction("ores_string_print_values",
+                    llvm::FunctionType::get(i64, {slots->getType(), i64, i64, i64, i64}, false));
+                return builder.CreateCall(record, {slots, llvm::ConstantInt::get(i64, kinds),
+                    llvm::ConstantInt::get(i64, values.size()),
                     llvm::ConstantInt::get(i64, expr.name == "log"),
                     llvm::ConstantInt::get(i64, expr.name != "print")}, "console.record.status");
             }
-            if (expr.resolved_type == ScalarType::I64) {
-                // Decimal text, matching Java's rendering of an int.
-                auto format = module->getOrInsertFunction("ores_string_from_i64", llvm::FunctionType::get(i64, {i64}, false));
-                value = builder.CreateCall(format, {value}, "console.int.text");
-            } else if (expr.resolved_type == ScalarType::Bool) {
-                auto format = module->getOrInsertFunction("ores_string_from_bool", llvm::FunctionType::get(i64, {i64}, false));
-                value = builder.CreateCall(format, {value}, "console.bool.text");
-            }
-            auto runtime = builder.GetInsertBlock()->getModule()->getOrInsertFunction("ores_string_print",
+            // The runtime renders an int or bool straight into its output queue,
+            // so printing one does not create a guest string.
+            auto runtime = module->getOrInsertFunction(
+                expr.resolved_type == ScalarType::I64 ? "ores_string_print_i64"
+                    : expr.resolved_type == ScalarType::Bool ? "ores_string_print_bool" : "ores_string_print",
                 llvm::FunctionType::get(i64, {i64, i64}, false));
             return builder.CreateCall(runtime, {value, llvm::ConstantInt::get(i64, expr.name == "println")}, "console.status");
         }

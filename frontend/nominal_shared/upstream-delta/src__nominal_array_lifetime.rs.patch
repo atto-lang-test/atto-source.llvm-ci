@@ -50,7 +50,7 @@
 +    /// The tables of text and objects that a call adds to.
 +    makes: Vec<u8>,
  }
-@@ -134,7 +164,15 @@
+@@ -136,7 +166,15 @@
          }
 +        // For arrays the visitor gives up at these, for handles at most of them.
 +        Guest::StateGuard(code, value) | Guest::ActorInline(code, value) => {
@@ -70,7 +70,7 @@
 -        | Guest::Cli(..)
 +        Guest::Http(..)
          | Guest::CliStaticSelect(..)
-@@ -145,12 +183,20 @@
+@@ -147,12 +185,20 @@
          | Guest::ChannelNew(..)
 -        | Guest::SuspCall(..)
          | Guest::HeldAwait(..)
@@ -98,7 +98,7 @@
 +        }
 +    }
      matches!(
-@@ -177,2 +223,23 @@
+@@ -179,2 +225,23 @@
  
 +/// The runtime keeps no handle that it is given: it copies text and messages.
 +fn copies_its_values(op: CliOp) -> bool {
@@ -122,7 +122,7 @@
 +}
 +
  /// The code whose arrays are in question: a whole function, or one loop round.
-@@ -257,4 +324,13 @@
+@@ -259,4 +326,13 @@
      }
 -    /// The value is no array and leads to none.
 -    fn array_free(&self, value: &Guest) -> bool {
@@ -138,7 +138,7 @@
 +            return self.number(value);
 +        }
          let types = &self.program.array_free;
-@@ -287,8 +363,30 @@
+@@ -289,8 +365,30 @@
              Guest::Field(class, field, _) => types.field(*class, *field),
 -            Guest::Choose(_, yes, no) => self.array_free(yes) && self.array_free(no),
 -            Guest::SumUnwrapOr(_, _, fallback) => self.array_free(fallback),
@@ -175,12 +175,12 @@
 +            Guest::Choose(_, yes, no) => self.number(yes) && self.number(no),
 +            Guest::Block(_, value) => self.number(value),
              _ => false,
-@@ -322,3 +420,3 @@
+@@ -324,3 +422,3 @@
                  Node::Code(Instruction::SetField(_, _, ty, target, value, _)) => {
 -                    if !self.program.array_free.ty(*ty) && !self.array_free(value) {
 +                    if !self.free_type(*ty) && !self.free(value) {
                          self.store_into(target, &mut stores);
-@@ -329,4 +427,9 @@
+@@ -331,4 +429,9 @@
                      let outlives = !self.whole && !self.declared.contains(local);
 -                    if (rebinds_parameter || outlives) && !self.array_free(value) {
 -                        stores.anywhere = true;
@@ -192,17 +192,17 @@
 +                            stores.anywhere = true;
 +                        }
                      }
-@@ -335,3 +438,3 @@
+@@ -337,3 +440,3 @@
                  Node::Value(Guest::ArrayAdd(array, value, scalar)) => {
 -                    if !scalar && !self.array_free(value) {
 +                    if !scalar && !self.free(value) {
                          self.store_into(array, &mut stores);
-@@ -340,3 +443,3 @@
+@@ -342,3 +445,3 @@
                  Node::Value(Guest::ArraySet(array, _, value, ty)) => {
 -                    if !self.program.array_free.ty(*ty) && !self.array_free(value) {
 +                    if !self.free_type(*ty) && !self.free(value) {
                          self.store_into(array, &mut stores);
-@@ -344,3 +447,13 @@
+@@ -346,3 +449,13 @@
                  }
 -                Node::Value(Guest::Call(function, arguments)) => {
 +                Node::Value(
@@ -217,12 +217,12 @@
 +                    Guest::Call(function, arguments) | Guest::SuspCall(function, arguments),
 +                ) => {
                      let arguments = arguments.iter().enumerate().collect::<Vec<_>>();
-@@ -361,3 +474,3 @@
+@@ -363,3 +476,3 @@
                  }
 -                Node::Value(value) => stores.anywhere |= not_followed(value),
 +                Node::Value(value) => stores.anywhere |= not_followed(self.lifetimes.kind, value),
              }
-@@ -377,3 +490,38 @@
+@@ -379,3 +492,38 @@
                  .any(|(_, function)| self.lifetimes.leaves_arrays[*function]),
 -            Node::Value(value) => not_followed(value),
 +            Node::Value(value) => not_followed(Kind::Arrays, value),
@@ -262,23 +262,23 @@
 +                },
 +            }
          })
-@@ -396,3 +544,3 @@
+@@ -398,3 +546,3 @@
  impl ArrayLifetimes {
 -    pub(super) fn new(program: &Program) -> Self {
 +    pub(super) fn new(program: &Program, kind: Kind) -> Self {
          let functions = &program.functions;
-@@ -400,2 +548,3 @@
+@@ -402,2 +550,3 @@
          let mut lifetimes = Self {
 +            kind,
              fresh_result: vec![false; count],
-@@ -403,4 +552,5 @@
+@@ -405,4 +554,5 @@
              leaves_arrays: vec![false; count],
 +            makes: vec![0; count],
          };
 -        if !program.uses_arrays {
 +        if kind == Kind::Arrays && !program.uses_arrays {
              return lifetimes;
-@@ -416,2 +566,9 @@
+@@ -418,2 +568,9 @@
          }) {}
 +        if kind == Kind::Handles {
 +            while lifetimes.pass(program, |region, lifetimes, index| {
@@ -288,11 +288,11 @@
 +            return lifetimes;
 +        }
          while lifetimes.pass(program, |region, lifetimes, index| {
-@@ -437,2 +594,3 @@
+@@ -439,2 +596,3 @@
                  Some(Change::LeavesArrays) => self.leaves_arrays[index] = true,
 +                Some(Change::Makes(makes)) => self.makes[index] = makes,
                  None => {}
-@@ -470,2 +628,52 @@
+@@ -472,2 +630,52 @@
      }
 +    /// The tables that some loop of the program empties.
 +    pub(super) fn tables(&self, program: &Program) -> u8 {
@@ -345,7 +345,7 @@
 +        }
 +    }
  }
-@@ -475,2 +683,3 @@
+@@ -477,2 +685,3 @@
      LeavesArrays,
 -}
 +    Makes(u8),

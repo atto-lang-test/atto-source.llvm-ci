@@ -8,6 +8,8 @@ struct Effects<'a> {
     effect: Option<&'static str>,
     /// First operation that only the program root or its tasks may run.
     rooted: Option<&'static str>,
+    /// First operation that needs the scheduler, which a native thread has not.
+    scheduled: Option<&'static str>,
     calls: BTreeSet<usize>,
     dispatched: BTreeSet<usize>,
     conditionals: Vec<&'a Value>,
@@ -51,6 +53,7 @@ impl<'a> Effects<'a> {
     }
     fn root_only(&mut self, operation: &'static str) {
         self.rooted.get_or_insert(operation);
+        self.scheduled.get_or_insert(operation);
         self.mark(operation);
     }
     fn values(&mut self, values: &'a [Value]) {
@@ -121,7 +124,7 @@ impl<'a> Effects<'a> {
     }
     fn value(&mut self, value: &'a Value) {
         match value {
-            Value::Int(_) | Value::Text(_) | Value::Local(_) => {}
+            Value::Int(_) | Value::Text(_) | Value::Local(_) | Value::Viewed(_) => {}
             Value::Unary(_, operand)
             | Value::Field(_, _, operand)
             | Value::TextField(_, _, operand)
@@ -129,6 +132,7 @@ impl<'a> Effects<'a> {
             | Value::TextCodepoints(operand)
             | Value::TextFromCodepoints(_, operand)
             | Value::ArraySize(operand)
+            | Value::ArrayView(operand)
             | Value::SumTest(_, _, operand)
             | Value::SumUnwrap(_, _, operand)
             | Value::InterfaceCast(operand)
@@ -201,10 +205,12 @@ impl<'a> Effects<'a> {
             }
             Value::Print(_, _, _, operand) => {
                 self.mark("stdio output");
+                self.scheduled.get_or_insert("stdio output");
                 self.value(operand);
             }
             Value::Process(_) => self.mark("ambient process operation"),
             Value::Http(op, args) => {
+                self.scheduled.get_or_insert("an HTTP operation");
                 if !pure_http(*op) {
                     self.mark("HTTP capability effect");
                 }
@@ -214,6 +220,10 @@ impl<'a> Effects<'a> {
                 if !actor_cli(*op) {
                     self.rooted
                         .get_or_insert("a file, database, channel, network or request operation");
+                }
+                if !thread_cli(*op) {
+                    self.scheduled
+                        .get_or_insert("an operation of the scheduler");
                 }
                 if !pure_cli(*op) {
                     self.mark("hosted capability effect");
@@ -326,6 +336,11 @@ fn pure_http(op: HttpOp) -> bool {
             | HttpOp::ClientHeaderValues
             | HttpOp::ClientHeaderValueAt
     )
+}
+/// Operations on values alone, which also work on a native thread.
+fn thread_cli(op: CliOp) -> bool {
+    pure_cli(op) && !matches!(op, CliOp::ArgsCount | CliOp::Arg)
+        || matches!(op, CliOp::Bytes(..) | CliOp::ByteOptionSet(_))
 }
 /// Operations the runtime admits on a general actor's own lane.
 fn actor_cli(op: CliOp) -> bool {
@@ -472,6 +487,23 @@ pub(super) fn check(
                 &summaries,
                 declarations,
             )?;
+        }
+    }
+    for thread in declarations.thread_entries.borrow().iter() {
+        let mut visited = BTreeSet::new();
+        let mut pending = vec![thread.function];
+        while let Some(index) = pending.pop() {
+            if !visited.insert(index) {
+                continue;
+            }
+            if let Some(operation) = summaries[index].scheduled {
+                return Err(error(format!(
+                    "E_THREAD: {} runs on a thread and reaches {operation} in {}, which needs the scheduler",
+                    declarations.callable_name(thread.function),
+                    declarations.callable_name(index)
+                )));
+            }
+            pending.extend(&summaries[index].calls);
         }
     }
     for task in tasks {

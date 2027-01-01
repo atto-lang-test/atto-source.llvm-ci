@@ -163,7 +163,7 @@ impl Declarations {
             ),
             _ => return Err(error("actor name path")),
         };
-        if owner != unit
+        if !self.reaches(owner, name, unit)
             && !self.units[owner]
                 .actors
                 .iter()
@@ -404,7 +404,7 @@ impl Checker<'_> {
             all_return &= returned;
             if !returned {
                 if let Some(previous) = &continuing {
-                    Self::check_request_join(scope, previous, &arm_scope)?;
+                    self.check_request_join(scope, previous, &arm_scope)?;
                 }
                 Self::merge_moves(&mut moved, &arm_scope);
                 continuing_reply |= self.claimed_http;

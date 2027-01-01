@@ -179,6 +179,9 @@ pub(super) fn declare_layouts(
         shapes.extend(task.layout.iter().cloned());
     }
     shapes.extend(program.channels.iter().cloned());
+    for thread in &program.threads {
+        shapes.extend([thread.argument.clone(), thread.result.clone()]);
+    }
     for actor in &program.mail_actors {
         shapes.extend(actor.messages.iter().chain(&actor.init).cloned());
     }
@@ -289,7 +292,7 @@ impl AccessIds<FuncId> {
                 serve_callbacks: BTreeMap::new(),
                 task_callbacks: BTreeMap::new(),
                 task_v2_prepare: BTreeMap::new(),
-                value_layouts: BTreeMap::new(),
+                value_layouts: ValueLayouts::default(),
                 array_access: None,
                 texts: BTreeMap::new(),
                 locals: LocalStorage::Ssa(vec![]),
@@ -536,6 +539,7 @@ impl Lower<'_, '_> {
     pub(super) fn layout_pointer(&mut self, layout: &ActorValueLayout) -> Result<Value, String> {
         let global = *self
             .value_layouts
+            .layouts
             .get(layout)
             .ok_or("E_V2_TRANSFER_LAYOUT")?;
         Ok(self.builder.ins().symbol_value(I64, global))
@@ -870,6 +874,7 @@ fn callback(
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
     let task_callbacks = task_refs(module, &mut ctx, graph);
     let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
+    let counters = graph.counters(module, &mut ctx);
     let mut fbctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
     let entry = b.create_block();
@@ -911,7 +916,7 @@ fn callback(
         array_context: Some(arrays),
         array_frame: None,
         actor_heap: None,
-        counters: Counters::Refused,
+        counters,
         depth,
         breaks: vec![],
         continues: vec![],
