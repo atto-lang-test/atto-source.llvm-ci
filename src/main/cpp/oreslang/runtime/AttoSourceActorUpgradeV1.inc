@@ -226,10 +226,12 @@ int upgrade_unload(OresSourceRootContextV1 &context, uint64_t id) {
     context.mail_images.erase(found);
     return dlclose(library) ? ATTO_UPGRADE_INVALID_ARTIFACT : ATTO_UPGRADE_OK;
 }
+#include "AttoSourceActorCanaryV1.inc"
 class ActorControl {
     static constexpr size_t most_request = 8192, most_backlog = 4 * 1024 * 1024;
     int fd_ = -1;
     std::string input_, output_;
+    ActorCanaries canaries_;
 
     static const char *status_name(int status) {
         switch (status) {
@@ -312,10 +314,30 @@ class ActorControl {
         const auto [end, code] = std::from_chars(text.data(), text.data() + text.size(), out);
         return code == std::errc{} && end == text.data() + text.size();
     }
+    // Shares separated by commas, then samples, milliseconds and failures.
+    static bool policy(std::string_view &rest, CanaryPolicy &out) {
+        constexpr uint64_t most_milliseconds = uint64_t{366} * 24 * 3600 * 1000;
+        auto shares = word(rest);
+        while (!shares.empty() && out.steps.size() <= 16) {
+            const auto end = std::min(shares.find(','), shares.size());
+            auto text = shares.substr(0, end);
+            uint64_t share = 0;
+            if (end + 1 == shares.size() || !number(text, share))
+                return false;
+            out.steps.push_back(share);
+            shares.remove_prefix(std::min(end + 1, shares.size()));
+        }
+        uint64_t milliseconds = 0;
+        if (!number(rest, out.samples) || !number(rest, milliseconds) || !number(rest, out.failures) || milliseconds > most_milliseconds)
+            return false;
+        out.step_ns = milliseconds * 1000000;
+        return true;
+    }
     void request(OresSourceRootContextV1 &context, std::string_view rest) {
         const auto name = word(rest);
         int64_t actor = 0;
         uint64_t image = 0, generation = 0, candidate = 0, share = 0, salt = 0;
+        CanaryPolicy steps;
         if (name == "actors" && rest.empty())
             list_actors(context);
         else if (name == "images" && rest.empty())
@@ -328,6 +350,16 @@ class ActorControl {
                  number(rest, salt) && number(rest, generation) && !rest.empty()) {
             const auto status = upgrade_rollout(context, image, candidate, share, salt, generation, std::string(rest));
             answer(status, " generation=" + std::to_string(generation));
+        } else if (name == "canary" && number(rest, image) && number(rest, candidate) && policy(rest, steps) &&
+                   number(rest, salt) && number(rest, generation) && !rest.empty()) {
+            const auto status = canaries_.start(context, image, candidate, std::move(steps), salt, generation, std::string(rest));
+            answer(status, " generation=" + std::to_string(generation));
+        } else if (name == "canary-cancel" && !rest.empty()) {
+            const auto status = canaries_.cancel(context, generation, std::string(rest));
+            answer(status, " generation=" + std::to_string(generation));
+        } else if (name == "canaries" && rest.empty()) {
+            output_ += canaries_.list();
+            answer(ATTO_UPGRADE_OK);
         } else if (name == "load") {
             const std::string sha256(word(rest)), path(rest);
             const bool usable = !path.empty() && path[0] == '/' && path.find('\0') == std::string::npos;
@@ -386,6 +418,7 @@ class ActorControl {
     }
     // One request is answered in full before the next is read.
     void poll(OresSourceRootContextV1 &context) {
+        canaries_.tick(context);
         while (fd_ >= 0 && flush()) {
             if (const auto end = input_.find('\n'); end != std::string::npos) {
                 const auto line = input_.substr(0, end);
