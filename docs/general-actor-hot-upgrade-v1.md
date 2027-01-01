@@ -47,7 +47,8 @@ queued message, the actor stays on the old code up to and including the last
 such message. Then it switches, and the messages behind it run on the new code.
 This takes its time from the same `--actor-drain-ms` as the drain below. If the
 time runs out, the actor keeps its old code and all its mail, and `actors` shows
-`failed=GENERATION`.
+`failed=GENERATION`. With [another policy](#when-the-time-runs-out) it loses that
+mail and changes.
 
 A send is checked when it is made:
 
@@ -104,6 +105,30 @@ its old state. The same happens if the suspended receives take longer than
 `failed=GENERATION` for it and the program writes a line to standard error. The
 operator can publish again. A failed actor still uses its old image, so that
 image cannot be unloaded.
+
+## When the time runs out
+
+Whoever starts the program chooses what happens then (atto-spec chapter 27, rule 12):
+
+| `--actor-drain-policy` | After `--actor-drain-ms` |
+| --- | --- |
+| `roll-back`, if not given | The actor keeps its old code, its receives and its mail. |
+| `cancel` | The actor gives up what holds it back, and then changes. |
+
+`cancel` does this:
+
+- **Receives** are cancelled only if the state fields differ, because only then does
+  the change wait for them. Each runs its `defer` and `finally` blocks on the old
+  code, and its tasks end with it. What a cleanup writes to the state moves along.
+- **Old mail** that only the old code can read is lost, although its `send` returned
+  `Ok`. Mail that the new code can read stays, in order.
+- The program writes one line to standard error:
+  `actor Store changes its code late: receives cancelled=1 messages lost=0`.
+
+The cleanup gets `--actor-drain-ms` once more. If it takes longer, the actor keeps
+its old code after all, and `actors` shows `failed=GENERATION`. What was cancelled
+or lost by then does not come back. An actor whose start hook still runs is not
+cancelled.
 
 ## Using it
 

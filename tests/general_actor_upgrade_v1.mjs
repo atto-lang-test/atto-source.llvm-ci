@@ -69,6 +69,24 @@ const storeGrows = change(storeV1, ['set s.title <- text;', 'set s.title <- s.ti
 // Two copies of such a title, while they are made and stored, need more than an
 // actor's heap of 64 MiB.
 const storeTwice = change(storeV2, ['s.label = old.title + "+";', 's.label = old.title + "+";\n    s.note = old.title + "-";']);
+// A store whose slow receive has a cleanup and a task with one. The cleanup
+// changes the state, and waits if the receive was to take very long.
+const careful = change(storeV1, [`        stdio.println("v1 waits");
+        await process.sleep_async(ms);`, `        susp defer {
+          stdio.println("v1 closing");
+          self.handle_state(critical-write |s| -> { set s.count <- s.count + 1000; });
+          if ms > 5000 do await process.sleep_async(700); fi
+          stdio.println("v1 closed");
+        };
+        val helper = task<int> {
+          defer stdio.println("v1 helper closed");
+          await process.sleep_async(ms);
+          return 1;
+        };
+        stdio.println("v1 waits");
+        await process.sleep_async(ms);
+        val helped = await helper;`], ['    elif text eq "fail"', '    elif text eq "longer" do store.send(Step.Slow { ms: 6000 });\n    elif text eq "fail"']);
+const ownPool = (source) => change(source, ['define actor Store', 'define isolated actor Store']);
 // Other state fields that need no block: they are the same, in another order,
 // or start from a literal.
 const adapted = {
@@ -137,9 +155,16 @@ const fleets = new Set(['a type is rolled out by share', 'a rollout migrates sta
   'the operator overrules a canary']);
 const stores = new Set(['state moves by a block and back', 'a failed block keeps code and state', 'a block that fills the heap keeps code and state', 'an upgrade past the limit of the process keeps code and state', 'a migration waits for suspended receives',
   'a drain that takes too long is given up', 'a restart keeps migrated state', 'migrations under load']);
-const desks = new Set(['queued variants keep their meaning', 'a changed variant ends on the old code', 'a changed nested type ends on the old code',
+const carefuls = new Set(['a late receive is cancelled', 'a cleanup that takes too long keeps the old code', 'cancelled receives under load']);
+const desks = new Set(['late old mail is given up', 'queued variants keep their meaning', 'a changed variant ends on the old code', 'a changed nested type ends on the old code',
   'old mail that takes too long keeps the old code', 'a rollback takes the way of an upgrade', 'other messages under load', 'sends of a running turn under load', 'a send of a running turn counts as old mail']);
+const cancel = (ms) => ['--actor-drain-policy', 'cancel', '--actor-drain-ms', String(ms)];
 const launch = {
+  'a late receive is cancelled': cancel(200),
+  'a cleanup that takes too long keeps the old code': cancel(200),
+  'cancelled receives under load': cancel(15),
+  'cancelled receives under load, in a pool of its own': cancel(15),
+  'late old mail is given up': cancel(200),
   'a drain that takes too long is given up': ['--actor-drain-ms', '200'],
   'old mail that takes too long keeps the old code': ['--actor-drain-ms', '200'],
   'a thread that nobody waits for keeps its code': ['--threads', '4'],
@@ -153,6 +178,31 @@ const shelfRuns = new Set(['arrays stay with the actor', 'a suspended receive re
 async function hire(app, count) {
   for (let i = 0; i < count; ++i) app.send('new');
   for (let i = 0; i < count; ++i) await app.line(`v1 worker ${i} job 1`);
+}
+// Every receive of v1 that began ran its cleanup once, and no message was lost.
+async function cancelUnderLoad(app, next) {
+  const id = await app.load(next), { id: store } = await app.actor('Store');
+  const count = (pattern) => app.lines.filter((line) => pattern.test(line)).length;
+  let adds = 0;
+  for (let round = 0; round < 24; ++round) {
+    for (const line of ['slow', 'add', 'slow', 'add', 'add']) { app.send(line); adds += line === 'add'; }
+    await new Promise((resolve) => setTimeout(resolve, round % 4 * 6));
+    await app.done(`publish ${store} ${round % 2 ? 1 : id} ${round + 1}`, `ok generation=${round + 2}`);
+    if (round % 3) assert.equal((await app.adopted('Store', round + 2)).failed, undefined);
+  }
+  await app.adopted('Store', 25);
+  app.send('end');
+  assert.equal(await app.exit, 0, app.errors);
+  const reports = [...app.errors.matchAll(/^actor Store changes its code late: receives cancelled=(\d+) messages lost=(\d+)$/gm)];
+  const cancelled = reports.reduce((sum, [, receives]) => sum + Number(receives), 0);
+  assert(cancelled > 0);
+  assert(reports.every(([, , lost]) => lost === '0'), app.errors);
+  assert.equal(app.errors.split('\n').length - 1, reports.length, app.errors);
+  const began = count(/^v1 waits$/);
+  assert(began > 0);
+  assert.deepEqual([count(/^v1 closing$/), count(/^v1 closed$/)], [began, began]);
+  const handled = count(/^v[12] none/);
+  assert.equal(handled, adds + 2 * 24 - cancelled, `${adds} adds, ${cancelled} cancelled`);
 }
 const scenarios = {
   // Idle upgrade, new code on kept state, rollback, unload.
@@ -512,6 +562,43 @@ const scenarios = {
     app.send('show'); await app.line('v2 none+ 1010 shut loud1 added1 new 40');
     await app.finish();
   },
+  async 'a late receive is cancelled'(app, images) {
+    const id = await app.load(images.store2), { id: store } = await app.actor('Store');
+    app.send('long'); await app.line('v1 waits');
+    await app.done(`publish ${store} ${id} 1`, 'ok generation=2');
+    app.send('add');
+    const after = await app.adopted('Store', 2);
+    assert.deepEqual([after.image, after.failed], [id, undefined]);
+    // What the cleanup wrote moves along, and the message that waited comes after it.
+    await app.line('v2 none+ 10001 open calm low new 41');
+    for (const line of ['v1 closing', 'v1 closed', 'v1 helper closed']) assert.equal(app.lines.filter((each) => each === line).length, 1, line);
+    assert(!app.lines.includes('v1 wakes'));
+    assert.match(app.errors, /^actor Store changes its code late: receives cancelled=1 messages lost=0\n$/);
+    // In time, nothing is cancelled.
+    await app.done(`rollback ${store} 2`, 'ok generation=3');
+    await app.adopted('Store', 3);
+    app.send('show'); await app.line('v1 none+ 1000 open low');
+    await app.finish();
+    assert.equal(app.errors.split('\n').length, 2, app.errors);
+  },
+  async 'a cleanup that takes too long keeps the old code'(app, images) {
+    const id = await app.load(images.store2), { id: store } = await app.actor('Store');
+    app.send('longer'); await app.line('v1 waits');
+    await app.done(`publish ${store} ${id} 1`, 'ok generation=2');
+    const kept = await app.adopted('Store', 2);
+    assert.deepEqual([kept.image, kept.failed], [1, 2]);
+    assert(app.lines.includes('v1 closing') && !app.lines.includes('v1 closed'));
+    app.send('add'); await app.line('v1 none 1001 shut added1');
+    await app.line('v1 closed');
+    await app.done(`publish ${store} ${id} 2`, 'ok generation=3');
+    assert.equal((await app.adopted('Store', 3)).failed, undefined);
+    app.send('show'); await app.line('v2 none+ 10010 shut loud1 added1 new 40');
+    assert(!app.lines.includes('v1 wakes'));
+    await app.finish();
+    assert.equal(app.errors, 'actor Store changes its code late: receives cancelled=1 messages lost=0\nactor Store did not finish its receives in time and keeps its old code\n');
+  },
+  async 'cancelled receives under load'(app, images) { await cancelUnderLoad(app, images.store2); },
+  async 'cancelled receives under load, in a pool of its own'(app, images) { await cancelUnderLoad(app, images.store2Own); },
   async 'a restart keeps migrated state'(app, images) {
     app.send('add'); await app.line('v1 none 1 shut added1');
     const id = await app.load(images.store2), { id: store } = await app.actor('Store');
@@ -676,6 +763,20 @@ const scenarios = {
     assert.equal((await app.adopted('Desk', 3)).failed, undefined);
     app.send('add'); await app.line('desk2 add 7!');
     await app.finish();
+  },
+  async 'late old mail is given up'(app, images) {
+    const id = await app.load(images.deskVariants), { id: desk } = await app.actor('Desk');
+    for (const line of ['long', 'gone', 'add', 'gone too']) app.send(line);
+    while ((await app.actor('Desk')).queued < 3) await new Promise((next) => setTimeout(next, 5));
+    await app.done(`publish ${desk} ${id} 1`, 'ok generation=2');
+    const after = await app.adopted('Desk', 2);
+    assert.deepEqual([after.image, after.failed, after.queued], [id, undefined, 1]);
+    // The state has the same form, so the receive that runs need not end for it.
+    assert(!app.lines.includes('desk1 wakes'));
+    await app.line('desk2 add 7!');
+    assert.deepEqual(app.lines.filter((line) => line.startsWith('desk')), ['desk1 waits', 'desk1 wakes', 'desk2 add 7!']);
+    await app.finish();
+    assert.equal(app.errors, 'actor Desk changes its code late: receives cancelled=0 messages lost=2\n');
   },
   async 'a rollback takes the way of an upgrade'(app, images) {
     const id = await app.load(images.deskVariants), { id: desk } = await app.actor('Desk');
@@ -882,10 +983,11 @@ const scenarios = {
 
 try {
   const binary = await program('v1', v1); // also compiles the runtime that the others share
+  const [carefulBinary, ownBinary] = await Promise.all([program('careful', careful), program('own', ownPool(careful))]);
   const [fleetBinary, storeBinary, shelfBinary, deskBinary, threadBinary, meshBinary] = await Promise.all([program('fleet', fleet), program('store', storeV1), program('shelf', shelf), program('desk', desk), program('threads', threads), program('mesh', mesh)]);
   const images = {};
   await Promise.all(Object.entries({
-    v2, ...refused, ...mailVersions, ...adapted, ...shelves, ...meshVersions, store1: storeV1, store2: storeV2, storeGrows, storeTwice,
+    v2, ...refused, ...mailVersions, ...adapted, ...shelves, ...meshVersions, store1: storeV1, store2: storeV2, store2Own: ownPool(storeV2), storeGrows, storeTwice,
     fleetBoth: migrating('upgrade from (int jobs) as |old, s| -> { s.done = old.jobs; }\n  downgrade to (int jobs) as |cur, s| -> { s.jobs = cur.done; }'),
     fleetOneWay: migrating('upgrade from (int jobs) as |old, s| -> { s.done = old.jobs; }'),
     fleetFails: migrating('upgrade from (int jobs) as |old, s| -> { s.done = Integer.div_trunc(1, old.jobs - 1); }'),
@@ -906,7 +1008,7 @@ try {
   const total = cases.length;
   await Promise.all(Array.from({ length: 4 }, async () => {
     for (let next; (next = cases.shift());) {
-      const [name, count] = next, app = new Running(fleets.has(name) ? fleetBinary : stores.has(name) ? storeBinary : shelfRuns.has(name) ? shelfBinary : desks.has(name) ? deskBinary : threadRuns.has(name) ? threadBinary : meshRuns.has(name) ? meshBinary : binary,
+      const [name, count] = next, app = new Running(name.endsWith('a pool of its own') ? ownBinary : carefuls.has(name) ? carefulBinary : fleets.has(name) ? fleetBinary : stores.has(name) ? storeBinary : shelfRuns.has(name) ? shelfBinary : desks.has(name) ? deskBinary : threadRuns.has(name) ? threadBinary : meshRuns.has(name) ? meshBinary : binary,
         count, launch[name]);
       try {
         await app.line('ready');
