@@ -207,6 +207,7 @@ struct Actor {
     const OresVmGuestKind* kind = nullptr;
     std::uint32_t kind_index = 0; // the same in every version of the module
     bool left_behind = false;     // it still runs the code of a version before the VM's. Under Vm::mutex.
+    std::uint32_t left_kinds = 0; // if so, how many kinds that version has
     // The code was switched, so the region and the instance are still as the old code left them. Clearing them is left to
     // the next turn: a VM can have many actors with much memory, and most of them are idle. Written under Vm::mutex while no
     // turn runs, and by the only turn that runs.
@@ -1262,14 +1263,21 @@ struct TenantVmHost::Core {
         if (regions.size() + vm.actors.size() > regions.capacity()) regions.reserve(regions.size() + 2 * vm.actors.size());
     }
 
-    // The kind numbers are in the actors' references and in the host's services.
+    // The kind numbers are in the actors' references and in the host's services. The last kinds may be gone: see needs_gone_kind.
     static bool same_interface(const AttoVmGuestContract& had, const OresVmGuestModule& old, const AttoVmGuestContract& has,
                                const OresVmGuestModule& next, std::uint32_t& kind) {
-        for (kind = 0; kind < had.kind_count; ++kind)
-            if (kind >= has.kind_count || std::memcmp(had.kinds[kind].interface_digest, has.kinds[kind].interface_digest, sizeof has.kinds[kind].interface_digest) != 0 ||
+        for (kind = 0; kind < had.kind_count && kind < has.kind_count; ++kind)
+            if (std::memcmp(had.kinds[kind].interface_digest, has.kinds[kind].interface_digest, sizeof has.kinds[kind].interface_digest) != 0 ||
                 next.kinds[kind].scratch_bytes < old.kinds[kind].scratch_bytes) // mail that is waiting fits into the old size
                 return false;
         return true;
+    }
+    // Whether the actor is of a kind that is gone, or stays on code that can start one.
+    static bool needs_gone_kind(const Vm& vm, const Actor& actor, std::uint32_t kind_count) {
+        if (actor.kind_index >= kind_count) return true;
+        if (actor.service) return false;
+        if (actor.left_behind) return actor.left_kinds > kind_count;
+        return !keeps_state(vm.spec.contract->kinds[actor.kind_index]) && vm.spec.module->kind_count > kind_count;
     }
     static bool same_state(const AttoVmGuestContract& had, std::uint32_t old_stored_bytes, const AttoVmGuestContract& has,
                            const OresVmGuestModule& next, std::uint32_t kind) {
@@ -1284,6 +1292,9 @@ struct TenantVmHost::Core {
         const AttoVmGuestContract& has = *next.contract;
         std::uint32_t changed = 0;
         if (!same_interface(had, *vm.spec.module, has, *next.module, changed)) return refuse(Status::InterfaceChanged, changed);
+        for (const auto& actor : vm.actors)
+            if (actor->live && needs_gone_kind(vm, *actor, has.kind_count))
+                return refuse(Status::InterfaceChanged, std::max(actor->kind_index, has.kind_count));
 
         std::vector<Move> moves;
         moves.reserve(vm.live_actors);
@@ -1363,7 +1374,10 @@ struct TenantVmHost::Core {
         for (auto& actor : vm.actors) {
             if (!actor->live) continue;
             if (actor->service) actor->service->kind.scratch_bytes = next.module->kinds[actor->kind_index].scratch_bytes;
-            else if (!keeps_state(had.kinds[actor->kind_index])) actor->left_behind = true;
+            else if (!actor->left_behind && !keeps_state(had.kinds[actor->kind_index])) {
+                actor->left_behind = true;
+                actor->left_kinds = had.kind_count;
+            }
         }
         vm.instance_bytes = instance_bytes;
         if (newly_left) vm.old_code.push_back(vm.spec.module_owner);
@@ -2239,7 +2253,7 @@ VmUpgradeResult check_upgrade(const GuestVersion& from, const GuestVersion& to) 
     out.status = Status::InterfaceChanged;
     if (!Core::same_interface(*from.contract, *from.module, *to.contract, *to.module, out.kind)) return out;
     out.status = Status::StateChanged;
-    for (out.kind = 0; out.kind < from.contract->kind_count; ++out.kind)
+    for (out.kind = 0; out.kind < std::min(from.contract->kind_count, to.contract->kind_count); ++out.kind)
         if (Core::keeps_state(from.contract->kinds[out.kind]) &&
             !Core::same_state(*from.contract, from.module->kinds[out.kind].stored_bytes, *to.contract, *to.module, out.kind))
             return out;

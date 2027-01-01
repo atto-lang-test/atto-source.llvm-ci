@@ -250,8 +250,6 @@ void refusals() {
     CHECK(got["status"] == "INVALID_ARGUMENT" && got["reason"].find("by their name") != std::string::npos);
     got = process.stage(OTHER_STATE);
     CHECK(got["status"] == "INCOMPATIBLE" && got["reason"] == "the actor with the number 0 keeps its state in another form");
-    got = process.stage(NEW_ACTOR);
-    CHECK(got["status"] == "INCOMPATIBLE" && got["reason"].find("the actor with the number 3 is new") == 0);
     // A stale epoch, which the endpoint refuses itself: not the reason of the one before.
     std::string id = process.ask("issue\tshop")["operation"];
     id[id.find(':')] = '\t';
@@ -339,6 +337,41 @@ void no_memory() {
         while (process.inspect()["images"] != "0") std::this_thread::sleep_for(std::chrono::milliseconds(20));
         CHECK(process.inspect()["members"] == "4" && process.on(GOOD) == 4);
     }
+}
+
+// A version with one more kind of actor. A tenant cannot do without that kind while it has such an actor.
+void an_added_actor() {
+    Process process("added");
+    process.open_many(5);
+    Tenant& one = *process.tenants[2];
+    std::int32_t status = -1;
+    CHECK(!ores_vm_c_spawn(process.host, one.vm, KIND_MAIN + 1, &status));
+    CHECK(process.stage(NEW_ACTOR)["status"] == "OK" && process.change("traffic", "\t10000")["on_candidate"] == "5");
+    OresVmCActor* added = ores_vm_c_spawn(process.host, one.vm, KIND_MAIN + 1, &status);
+    CHECK(added);
+    // Back: all others go at once, and this one when the actor has ended.
+    CHECK(process.change("traffic", "\t0")["on_candidate"] == "1" && process.change("abort")["status"] == "OK");
+    Fields got = process.inspect();
+    CHECK(got["candidate"] == "none" && got["stable_unhealthy"] == "1" && got["images"] == "1");
+    CHECK(process.on(GOOD) == 4 && process.on(NEW_ACTOR) == 1);
+    process.add_to_all();
+    CHECK(ores_vm_c_stop_actor(process.host, added) == ORES_VM_C_OK);
+    ores_vm_c_actor_free(added);
+    while (process.inspect()["images"] != "0") std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(process.on(GOOD) == 5 && process.inspect()["stable_unhealthy"] == "0");
+
+    // Promoted, and later a version without the kind.
+    CHECK(process.stage(NEW_ACTOR)["status"] == "OK" && process.change("traffic", "\t10000")["on_candidate"] == "5");
+    CHECK(process.change("promote")["status"] == "OK");
+    added = ores_vm_c_spawn(process.host, one.vm, KIND_MAIN + 1, &status);
+    CHECK(added && process.stage(BETTER)["status"] == "OK" && process.change("traffic", "\t10000")["on_candidate"] == "4");
+    got = process.change("promote");
+    CHECK(got["status"] == "BUSY" && got["reason"].find("an actor that the version does not have") != std::string::npos);
+    CHECK(ores_vm_c_stop_actor(process.host, added) == ORES_VM_C_OK);
+    ores_vm_c_actor_free(added);
+    while (process.inspect()["on_candidate"] != "5") std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(process.change("promote")["status"] == "OK" && process.on(BETTER) == 5);
+    process.add_to_all();
 }
 
 void canaries() {
@@ -444,7 +477,7 @@ int main(int argc, char** argv) {
     CHECK(mkdtemp(name));
     directory = name;
     const std::pair<const char*, void (*)()> cases[] = {{"by_hand", by_hand}, {"refusals", refusals}, {"a_late_tenant", a_late_tenant},
-                                                        {"no_memory", no_memory}, {"canaries", canaries},
+                                                        {"no_memory", no_memory}, {"an_added_actor", an_added_actor}, {"canaries", canaries},
                                                         {"during_a_poll", during_a_poll}, {"after_a_restart", after_a_restart}};
     for (const auto& [title, work] : cases) {
         if (argc > 7 && std::strcmp(argv[7], title) != 0) continue;
