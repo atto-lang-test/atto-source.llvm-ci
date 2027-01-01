@@ -259,6 +259,7 @@ struct Vm {
     std::uint64_t queued_bytes = 0;
     std::uint64_t instance_bytes = 0;
     std::atomic<std::uint64_t> vtime_ns{0}; // the CPU this VM has been charged, for fair scheduling
+    std::uint64_t good_turns = 0;
     std::uint64_t actor_restarts = 0;
     std::uint64_t mail_lost = 0;
     std::uint64_t actors_terminated = 0;
@@ -747,6 +748,7 @@ struct TenantVmHost::Core {
                 if (mail.listener) actor->failed_turns.push_back(std::move(mail.listener));
                 else ++vm->mail_lost;
             }
+            if (!trapped && result.status == Status::Ok) ++vm->good_turns;
             if (!escalate) {
                 drop_held_locked(vm, c->held);
                 finish_turn_locked(vm, *actor, slot, lane, over_budget, settled);
@@ -1255,16 +1257,28 @@ struct TenantVmHost::Core {
         if (regions.size() + vm.actors.size() > regions.capacity()) regions.reserve(regions.size() + 2 * vm.actors.size());
     }
 
+    // The kind numbers are in the actors' references and in the host's services.
+    static bool same_interface(const AttoVmGuestContract& had, const OresVmGuestModule& old, const AttoVmGuestContract& has,
+                               const OresVmGuestModule& next, std::uint32_t& kind) {
+        for (kind = 0; kind < had.kind_count; ++kind)
+            if (kind >= has.kind_count || std::memcmp(had.kinds[kind].interface_digest, has.kinds[kind].interface_digest, sizeof has.kinds[kind].interface_digest) != 0 ||
+                next.kinds[kind].scratch_bytes < old.kinds[kind].scratch_bytes) // mail that is waiting fits into the old size
+                return false;
+        return true;
+    }
+    static bool same_state(const AttoVmGuestContract& had, std::uint32_t old_stored_bytes, const AttoVmGuestContract& has,
+                           const OresVmGuestModule& next, std::uint32_t kind) {
+        return std::memcmp(had.kinds[kind].state_digest, has.kinds[kind].state_digest, sizeof has.kinds[kind].state_digest) == 0 &&
+               next.kinds[kind].stored_bytes == old_stored_bytes;
+    }
+
     // No turn of this VM runs. Either all of its actors move, or nothing has changed.
     void switch_code_locked(Vm& vm, GuestVersion& next, VmUpgradeResult& out) {
         const auto refuse = [&](Status status, std::uint32_t kind) { out.status = status; out.kind = kind; };
         const AttoVmGuestContract& had = *vm.spec.contract;
         const AttoVmGuestContract& has = *next.contract;
-        // The kind numbers are in the actors' references and in the host's services.
-        for (std::uint32_t i = 0; i < had.kind_count; ++i)
-            if (i >= has.kind_count || std::memcmp(had.kinds[i].interface_digest, has.kinds[i].interface_digest, sizeof has.kinds[i].interface_digest) != 0 ||
-                next.module->kinds[i].scratch_bytes < vm.spec.module->kinds[i].scratch_bytes) // mail that is waiting fits into the old size
-                return refuse(Status::InterfaceChanged, i);
+        std::uint32_t changed = 0;
+        if (!same_interface(had, *vm.spec.module, has, *next.module, changed)) return refuse(Status::InterfaceChanged, changed);
 
         std::vector<Move> moves;
         moves.reserve(vm.live_actors);
@@ -1294,9 +1308,7 @@ struct TenantVmHost::Core {
                 continue;
             }
             const OresVmGuestKind& to = next.module->kinds[index];
-            if (std::memcmp(had.kinds[index].state_digest, has.kinds[index].state_digest, sizeof has.kinds[index].state_digest) != 0 ||
-                to.stored_bytes != actor.kind->stored_bytes)
-                return refuse(Status::StateChanged, index);
+            if (!same_state(had, actor.kind->stored_bytes, has, *next.module, index)) return refuse(Status::StateChanged, index);
             moves.emplace_back();
             Move& move = moves.back();
             move.slot = slot;
@@ -1359,6 +1371,8 @@ struct TenantVmHost::Core {
         out.switched = moves.size();
         out.left = left;
         out.code_generation = ++vm.code_generation;
+        out.good_turns = vm.good_turns;
+        out.failures = vm.actor_restarts + vm.actors_terminated;
     }
 
     // ------------------------------------------------------ what a turn holds until it commits
@@ -1747,6 +1761,7 @@ struct TenantVmHost::Core {
             terminal.actors_terminated = vm->actors_terminated;
             terminal.mail_abandoned = vm->mail_abandoned;
             terminal.turns = vm->turns;
+            terminal.good_turns = vm->good_turns;
             terminal.cpu_ns = vm->cpu_ns.load(std::memory_order_relaxed);
         }
         {
@@ -2203,6 +2218,25 @@ Status TenantVmHost::stop_actor(const VmActor& ref) {
     return Status::Ok;
 }
 
+VmUpgradeResult check_upgrade(const GuestVersion& from, const GuestVersion& to) {
+    using Core = TenantVmHost::Core;
+    VmUpgradeResult out;
+    out.status = Status::NoContract;
+    if (!valid_module(from.module) || !valid_module(to.module) || !Core::valid_contract(from.contract, *from.module) ||
+        !Core::valid_contract(to.contract, *to.module))
+        return out;
+    out.status = Status::InterfaceChanged;
+    if (!Core::same_interface(*from.contract, *from.module, *to.contract, *to.module, out.kind)) return out;
+    out.status = Status::StateChanged;
+    for (out.kind = 0; out.kind < from.contract->kind_count; ++out.kind)
+        if (Core::keeps_state(from.contract->kinds[out.kind]) &&
+            !Core::same_state(*from.contract, from.module->kinds[out.kind].stored_bytes, *to.contract, *to.module, out.kind))
+            return out;
+    out.status = Status::Ok;
+    out.kind = 0;
+    return out;
+}
+
 VmUpgradeResult TenantVmHost::upgrade(const VmHandle& handle, GuestVersion next, std::chrono::milliseconds patience) {
     VmUpgradeResult out;
     if (t_carrier || !valid_module(next.module)) { // a carrier would wait for its own turn
@@ -2292,6 +2326,7 @@ VmSnapshot TenantVmHost::snapshot(const VmHandle& handle) const {
     out.committed_bytes = vm->committed;
     out.used_bytes = vm->used;
     out.turns = vm->turns;
+    out.good_turns = vm->good_turns;
     out.cpu_ns = vm->cpu_ns.load(std::memory_order_relaxed);
     out.live_actors = vm->live_actors;
     out.inflight = vm->inflight;
