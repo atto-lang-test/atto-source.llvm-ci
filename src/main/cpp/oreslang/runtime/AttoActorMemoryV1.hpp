@@ -121,6 +121,8 @@ class ActorMemory {
     int64_t number(size_t field) const { return static_cast<int64_t>(live_[field]); }
     void set_number(size_t field, int64_t value) { live_[field] = static_cast<Cell>(value); }
     std::string_view text(size_t field) const { return view(live_[field]); }
+    int64_t committed_number(size_t field) const { return static_cast<int64_t>(committed_[field]); }
+    std::string_view committed_text(size_t field) const { return view(committed_[field]); }
     // False, with the field unchanged, when the heap is full.
     bool set_text(size_t field, std::string_view text) {
         Cell next;

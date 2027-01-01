@@ -606,6 +606,20 @@ void oreslang_int_array_set(OresNativeIntArrayRegion* region,
     slot->values[index] = value;
 }
 
+/* Compiled code has these offsets built in. */
+_Static_assert(offsetof(IntArraySlot, values) == offsetof(AttoIntArrayView, values) &&
+                   offsetof(IntArraySlot, capacity) == offsetof(AttoIntArrayView, capacity) &&
+                   offsetof(IntArraySlot, length) == offsetof(AttoIntArrayView, length) &&
+                   offsetof(AttoIntArrayView, values) == 0 &&
+                   offsetof(AttoIntArrayView, length) == 16,
+               "array view layout");
+const AttoIntArrayView* atto_int_array_view(OresNativeIntArrayRegion* region,
+                                            OresNativeIntArrayHandle handle) {
+    const IntArraySlot* slot = require_slot(region, handle);
+    if (slot->direct_children) fail_closed();
+    return (const AttoIntArrayView*)slot;
+}
+
 static void drop_owned_tree(OresNativeIntArrayRegion* region, IntArraySlot* slot) {
     if (slot->direct_children) {
         for (size_t i = 0; i < region->span; ++i) {
