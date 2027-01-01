@@ -336,6 +336,12 @@ void check_call(const Expression& expr, Locals& locals, const Functions& functio
         // parameter's ownership mode. A later argument must observe earlier
         // mutable/shared loans even if its formal slot is numerically lower.
         const Parameter& parameter = parameters[formal];
+        // borrow! at a call lends what the parameter declares: a write loan for a
+        // mut parameter. The loan checks below still decide whether the caller may
+        // lend the value for writing.
+        if ((!parameter.class_name.empty() || parameter.int_array) &&
+                parameter.mode == Mode::BorrowMut && argument.kind == Expression::Kind::Borrow)
+            argument.kind = Expression::Kind::BorrowMut;
         if (parameter.int_array) {
             const bool exclusive = parameter.mode == Mode::BorrowMut;
             if (parameter.mode == Mode::Value)
@@ -467,12 +473,6 @@ void check_call(const Expression& expr, Locals& locals, const Functions& functio
                     argument = std::move(normalized);
                 }
             }
-            // borrow! at a call lends what the parameter declares: a write loan for
-            // a mut parameter. The loan checks below still decide whether the
-            // caller may lend the value for writing.
-            if ((!parameter.class_name.empty() || parameter.int_array) &&
-                    parameter.mode == Mode::BorrowMut && argument.kind == Expression::Kind::Borrow)
-                argument.kind = Expression::Kind::BorrowMut;
             // Identical lifetime, alias, type and moved-state checks for both
             // spellings. The normalized node also drives ordinary LLVM lowering.
             Loan loan;
