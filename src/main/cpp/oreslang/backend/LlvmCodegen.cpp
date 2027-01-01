@@ -46,6 +46,7 @@
 #include "oreslang/backend/AttoActorCodeImageV1.hpp"
 #include "oreslang/backend/NativeActorPanicContainmentV1.hpp"
 #include "oreslang/backend/NativePendingCleanupV1.hpp"
+#include "oreslang/backend/NativeRecordRoundsV1.hpp"
 #include "oreslang/backend/CoverageProbesV1.hpp"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/LLVMContext.h"
@@ -147,6 +148,7 @@ struct RegionMoveLowering {
         std::vector<llvm::Value*> array_shadows;
     };
     std::function<TemporaryClassLoan(const Expression&)> borrow_temporary_class;
+    native_record_rounds_v1::Facts* record_facts = nullptr;
     // Present only for the qualified scalar-recursive module. No owned
     // resources, critical regions, suspension, FFI or actor effects occur
     // on this fast failure path until a cleanup-safe frame ABI exists.
@@ -870,9 +872,12 @@ llvm::Value* lower(const Expression& expr,
             std::vector<llvm::Value*> args;
             for (const auto& arg : expr.arguments)
                 args.push_back(lower(*arg, builder, i64, storage, field_storage, functions, moves));
-            if (expr.name == "get" && args.size() == 1)
-                return builder.CreateCall(moves->array_get,
+            if (expr.name == "get" && args.size() == 1) {
+                auto* element = builder.CreateCall(moves->array_get,
                     {selected_region, handle, args[0]}, "array.get");
+                if (!expr.resolved_class.empty()) moves->record_facts->handles.insert(element);
+                return element;
+            }
             if (expr.name == "get_copy" && args.size() == 1) {
                 // Native scalar copy is checked before pointer arithmetic.
                 // The C ABI validates region/handle authority even on None,
@@ -3273,6 +3278,12 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
     }
 
     for (const auto& type : source.sum_types) record_schemas.emplace(type.name, record_schemas.size() + 1);
+    native_record_rounds_v1::Facts record_facts;
+    for (const auto& [name, cls] : flat_classes)
+        for (std::size_t i = 0; i < cls.fields.size(); ++i)
+            if (!cls.fields[i].sum_type.empty()) record_facts.handle_fields.emplace(record_schemas.at(name), i);
+    for (const auto& type : source.sum_types)
+        if (!type.value_class.empty()) record_facts.handle_fields.emplace(record_schemas.at(type.name), 1);
 
     // Exact by-value i64 / borrowed-i64-pointer argument types for all
     // same-module functions; no unsound conversion to i64 is permitted.
@@ -3466,6 +3477,8 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             if (index == fn.parameters.size()) break;
             const Parameter& param = fn.parameters[index++];
             arg.setName(param.name);
+            if (!param.sum_type.empty())
+                (param.mode == Parameter::Mode::Value ? record_facts.handles : record_facts.handle_pointers).insert(&arg);
             if (!param.class_name.empty()) {
                 storage.emplace(param.name, &arg);
                 for (const auto& [field, field_index] : field_indices.at(param.class_name)) {
@@ -3886,6 +3899,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         region_moves.guest_frame_exhausted = guest_frame_exhausted;
         region_moves.guest_frame_failed_return = frame_failed;
 
+        region_moves.record_facts = &record_facts;
         region_moves.borrow_temporary_class = [&](const Expression& fresh) -> RegionMoveLowering::TemporaryClassLoan {
             if (fresh.resolved_class.empty())
                 throw std::runtime_error("temporary class loan lacks typed nominal result");
@@ -5275,6 +5289,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 builder.CreateCondBr(builder.CreateICmpULT(index, length), body, exit);
                 builder.SetInsertPoint(body);
                 auto* element = builder.CreateCall(arrayGet, {selected, handle, index});
+                if (!stmt.branch_local->class_name.empty()) record_facts.handles.insert(element);
                 // The element belongs to the iteration, so break/continue end it too.
                 const auto outer_scopes = active_scopes.size();
                 auto scope = scoped_value(*stmt.branch_local, element, selected); active_scopes.push_back(scope);
@@ -7148,7 +7163,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             builder.SetInsertPoint(ready);
         }
         if (record_runtime) {
-            auto begin = module.getOrInsertFunction("ores_record_region_begin", llvm::FunctionType::get(i64, {}, false));
+            auto begin = module.getOrInsertFunction("ores_record_region_begin_guest", llvm::FunctionType::get(i64, {}, false));
             record_end = module.getOrInsertFunction("ores_record_region_end", llvm::FunctionType::get(i64, {}, false));
             auto* status = builder.CreateCall(begin);
             auto* ready = llvm::BasicBlock::Create(context, "record.region.ready", host_main);
@@ -7357,6 +7372,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         }
     }
     pending_cleanup_v1::report(module, !wasm32_target && !cortex_m_target);
+    if (native_main && record_runtime) native_record_rounds_v1::release(module, record_facts);
     // A zero mask starts no writer, so such programs gain no runtime import.
     if (native_main && console_mask) drain_console_before_exits(module);
 

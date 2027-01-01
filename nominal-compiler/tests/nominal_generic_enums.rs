@@ -319,24 +319,24 @@ fn wrong_declarations_are_rejected() {
     }
 }
 
-/// The bytes of LLVM IR, where a constant spells each byte as `\69`.
-fn without_escapes(ir: &[u8]) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    let mut at = 0;
-    while at < ir.len() {
-        let escaped = (ir[at] == b'\\')
-            .then(|| std::str::from_utf8(ir.get(at + 1..at + 3)?).ok())
-            .flatten()
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
-        bytes.push(escaped.unwrap_or(ir[at]));
-        at += if escaped.is_some() { 3 } else { 1 };
-    }
-    bytes
-}
-
-/// The printable texts in a compiled program that describe an enum.
+/// The printable texts in LLVM IR that describe an enum. The IR writes every
+/// byte of a constant as `\XX`.
 fn enum_texts(ir: &[u8]) -> Vec<String> {
-    let bytes = without_escapes(ir);
+    let mut bytes = Vec::new();
+    let mut rest = ir;
+    while let Some((&first, after)) = rest.split_first() {
+        let digits = after.get(..2).and_then(|two| std::str::from_utf8(two).ok());
+        match digits.and_then(|two| u8::from_str_radix(two, 16).ok()) {
+            Some(byte) if first == b'\\' => {
+                bytes.push(byte);
+                rest = &after[2..];
+            }
+            _ => {
+                bytes.push(first);
+                rest = after;
+            }
+        }
+    }
     let texts = bytes.split(|byte| !(b' '..=b'~').contains(byte));
     let mut texts: Vec<_> = texts
         .map(|text| String::from_utf8(text.to_vec()).unwrap())

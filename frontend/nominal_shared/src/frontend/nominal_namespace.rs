@@ -85,7 +85,7 @@ pub(super) fn import_one(
 
 impl RawUnit {
     /// The keyword that declares the type `name`, and whether it is public.
-    fn type_keyword(&self, name: &str) -> Option<(&'static str, Visibility)> {
+    pub(super) fn type_keyword(&self, name: &str) -> Option<(&'static str, Visibility)> {
         let class = self.classes.iter().find(|class| class.name == name);
         let interface = self.interfaces.iter().find(|other| other.name == name);
         let actor = self.actors.iter().find(|actor| actor.name == name);

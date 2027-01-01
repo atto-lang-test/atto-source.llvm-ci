@@ -63,6 +63,9 @@ impl RawError {
     pub(super) fn public(&self) -> Visibility {
         self.public
     }
+    pub(super) fn public_mut(&mut self) -> &mut Visibility {
+        &mut self.public
+    }
     pub(super) fn walk(&mut self, visit: &mut generics::Visit<'_>) -> Result<(), String> {
         if let Some(parent) = &mut self.parent {
             visit(generics::Node::Type(parent))?;
