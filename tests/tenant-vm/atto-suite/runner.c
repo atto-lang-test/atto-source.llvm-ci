@@ -122,6 +122,19 @@ static void run_case(const Case* c, int number, OresVmCQueue* queue) {
         fprintf(stderr, "  FAIL %s: ended by %s, want %s\n", c->name, end, c->end);
         atomic_fetch_add(&failures, 1);
     }
+    uint64_t restarted = 0, terminated = 0; /* at least, because an actor that no case asks about can restart too */
+    for (int i = 0; i < c->count; ++i) {
+        restarted += strcmp(c->answers[i], "ActorRestarted") == 0;
+        if (strcmp(c->answers[i], "ActorTerminated") == 0) terminated = 1;
+    }
+    OresVmCUsage usage;
+    if (ores_vm_c_usage(host, vm, &usage) != ORES_VM_C_OK || usage.actor_restarts < restarted ||
+        usage.actors_terminated != terminated || usage.live_actors != 0) {
+        fprintf(stderr, "  FAIL %s: the usage has %llu restarts, %llu terminated, %llu alive\n", c->name,
+                (unsigned long long)usage.actor_restarts, (unsigned long long)usage.actors_terminated,
+                (unsigned long long)usage.live_actors);
+        atomic_fetch_add(&failures, 1);
+    }
     ores_vm_c_actor_free(actor);
     ores_vm_c_vm_free(vm);
 }
