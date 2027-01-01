@@ -108,6 +108,15 @@ struct VmSpec {
     bool require_confidential_compute = false;
 };
 
+// Whether another hardware thread of the same core can run something while a guest runs. TenantVmCoreScheduling.hpp explains.
+enum class CoreScheduling : std::int32_t {
+    Off = 0,         // not asked for
+    Active = 1,      // nothing runs beside a guest
+    NotNeeded = 2,   // this machine shows no core with two hardware threads
+    Unavailable = 3, // it can happen, and the system cannot prevent it
+};
+enum class CoreSchedulingMode : std::int32_t { Off = 0, IfPossible = 1, Required = 2 };
+
 struct HostLimits {
     std::uint32_t max_vms = 1000;
     std::uint32_t carriers = 8;
@@ -117,6 +126,8 @@ struct HostLimits {
     // A fault outside any cage means the boundary itself failed: lowered code broke the
     // addressing rule, so memory safety of every tenant is in doubt. Stop rather than continue.
     bool abort_on_wild_access = false;
+    // With Required there is no host if the result would be Unavailable.
+    CoreSchedulingMode core_scheduling = CoreSchedulingMode::Off;
 };
 
 // Published only after the cage is unmapped and no carrier can be inside this VM.
@@ -310,6 +321,8 @@ public:
     ~TenantVmHost();
     TenantVmHost(const TenantVmHost&) = delete;
     TenantVmHost& operator=(const TenantVmHost&) = delete;
+
+    CoreScheduling core_scheduling() const noexcept; // as it was when the carriers started
 
     VmOpenResult open(VmSpec spec);
     VmSpawnResult spawn_actor(const VmHandle& vm, std::uint32_t kind);

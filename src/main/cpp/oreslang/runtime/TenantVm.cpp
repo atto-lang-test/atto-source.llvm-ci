@@ -1,4 +1,5 @@
 #include "oreslang/runtime/TenantVm.hpp"
+#include "oreslang/runtime/TenantVmCoreScheduling.hpp"
 #include "oreslang/runtime/TenantVmCpuAccounting.hpp"
 #include "oreslang/runtime/TenantVmRestartBackoff.hpp"
 #include "oreslang/runtime/ActorSlabHeap32.hpp"
@@ -286,6 +287,7 @@ struct Vm {
 struct Carrier {
     pthread_t thread{};
     bool started = false;
+    std::promise<CoreScheduling> alone; // set before this carrier looks for work
     void* stack = nullptr;
     std::uint8_t* stack_guard_low = nullptr;
     void* signal_stack = nullptr;
@@ -568,6 +570,7 @@ struct TenantVmHost::Core {
     explicit Core(HostLimits value) : limits(value) {}
 
     const HostLimits limits;
+    CoreScheduling core_scheduling = CoreScheduling::Off; // does not change once the host is built
     const std::shared_ptr<const void> root = std::make_shared<int>(0);
 
     // Order: Vm::mutex, then ready_mutex. registry_mutex is never held with either.
@@ -660,6 +663,8 @@ struct TenantVmHost::Core {
 
     void carrier_main(Carrier* c) {
         t_carrier = c;
+        c->alone.set_value(limits.core_scheduling == CoreSchedulingMode::Off ? CoreScheduling::Off
+                                                                             : internal::schedule_this_thread_alone());
         stack_t alt{};
         alt.ss_sp = c->signal_stack;
         alt.ss_size = kSignalStackBytes;
@@ -1920,6 +1925,10 @@ TenantVmHost::TenantVmHost(HostLimits limits) : core_(std::make_shared<Core>(lim
         }
         carrier->started = true;
     }
+    for (auto& carrier : core->carriers) // the worst that any of them got
+        core->core_scheduling = std::max(core->core_scheduling, carrier->alone.get_future().get());
+    if (limits.core_scheduling == CoreSchedulingMode::Required && core->core_scheduling == CoreScheduling::Unavailable)
+        give_up("TenantVmHost: core scheduling is unavailable");
     core->watchdog = std::thread([core] { core->watchdog_main(); });
 }
 
@@ -1937,6 +1946,8 @@ TenantVmHost::~TenantVmHost() {
     core_->watchdog.join();
     core_->stop_carriers();
 }
+
+CoreScheduling TenantVmHost::core_scheduling() const noexcept { return core_->core_scheduling; }
 
 VmOpenResult TenantVmHost::open(VmSpec spec) {
     VmOpenResult out;

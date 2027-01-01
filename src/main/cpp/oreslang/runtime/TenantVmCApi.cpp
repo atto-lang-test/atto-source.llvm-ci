@@ -227,6 +227,20 @@ OresVmCHost* ores_vm_c_host_new(uint32_t carriers, uint32_t max_vms) {
 }
 void ores_vm_c_host_free(OresVmCHost* h) { delete h; }
 
+OresVmCHost* atto_vm_c_host_new(const AttoVmCHostOptions* options) {
+    if (!options || options->core_scheduling > ATTO_VM_C_CORE_SCHEDULING_REQUIRED) return nullptr;
+    for (const uint32_t unknown : options->reserved)
+        if (unknown != 0) return nullptr;
+    HostLimits limits;
+    limits.carriers = options->carriers;
+    limits.max_vms = options->max_vms;
+    limits.core_scheduling = static_cast<CoreSchedulingMode>(options->core_scheduling);
+    try { return new OresVmCHost(limits); } catch (...) { return nullptr; }
+}
+int32_t atto_vm_c_core_scheduling(const OresVmCHost* h) {
+    return h ? static_cast<int32_t>(h->host.core_scheduling()) : ATTO_VM_C_BESIDE_OFF;
+}
+
 OresVmCVm* ores_vm_c_open(OresVmCHost* h, const char* tenant_id, const OresVmGuestModule* module,
                           uint32_t turn_deadline_ms, int32_t* status) {
     report(status, Status::InvalidArgument);
