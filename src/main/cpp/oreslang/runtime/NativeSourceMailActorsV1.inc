@@ -416,6 +416,28 @@ void mail_event([[maybe_unused]] OresSourceRootContextV1 &context, [[maybe_unuse
     (own ? actor->mail->events : context.mail_events).add(context.mail_event_sequence, image ? image->id : 0, kind, peer, value, site);
 #endif
 }
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+// A statement of `image` as MailEvent::site. mailbox_mutex is held.
+uint64_t mail_named_site_locked(const MailImage &image, const uint8_t *sites, uint64_t row) {
+    if (!image.sites)
+        std::memcpy(image.sites.emplace().data(), sites, sizeof(MailSitesId));
+    return row + 1;
+}
+#endif
+// Records that a turn or a hook of `actor` failed, with what its guest said.
+void mail_failure_event([[maybe_unused]] OresSourceRootContextV1 &context, [[maybe_unused]] LocalActor &actor,
+                        [[maybe_unused]] const MailImage &image, [[maybe_unused]] const MailFault &fault) {
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+    if (context.config.actor_events < 0)
+        return;
+    uint64_t site = 0;
+    if (fault.reason) {
+        std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+        site = mail_named_site_locked(image, fault.sites, fault.row);
+    }
+    actor.mail->events.add(context.mail_event_sequence, image.id, MailEventKind::panic_notice, 0, 0, site, static_cast<uint8_t>(fault.reason));
+#endif
+}
 void mail_kick_locked(OresSourceRootContextV1 &context, LocalActor &actor) {
     auto &mail = *actor.mail;
     if (mail.kicked || actor.stopped)
@@ -883,6 +905,7 @@ void mail_finish(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id
     if (mail_unheard(mail, id))
         status = ORES_SOURCE_ROOT_FAILED;
     const auto ran = std::move(frame.image); // keeps the image loaded until its result is counted
+    const auto fault = frame.task->fault;
     const bool cancelled = frame.task->cancelled; // with its actor, which ends after its last frame, or to let it change its code
     mail_forget_frame(mail, id);
     if (cancelled) {
@@ -894,7 +917,7 @@ void mail_finish(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id
         return;
     }
     if (status != ORES_SOURCE_ROOT_COMPLETED) {
-        mail_event(context, &actor, ran.get(), MailEventKind::panic_notice);
+        mail_failure_event(context, actor, *ran.get(), fault);
         {
             std::lock_guard<std::mutex> guard(context.mailbox_mutex);
             ++mail_evidence_locked(*ran.get(), mail.type).failed;
@@ -990,7 +1013,7 @@ void mail_resume(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id
         const auto role = found->second.role;
         const bool ending = task.unwinding.active;
         if (!ending)
-            mail_event(context, &actor, found->second.image.get(), MailEventKind::panic_notice);
+            mail_failure_event(context, actor, *found->second.image.get(), task.fault);
         if (ending) {
             mail_release_frame(context, task);
             mail_returned(context, actor, id, ORES_SOURCE_ROOT_FAILED);
