@@ -17,8 +17,6 @@ A program from one compiler can load an actor image from the other.
 - A receive that is suspended finishes on the code it began with. If the state
   fields are the same, new messages meanwhile run on the new code and both see
   the same state. If not, new messages wait.
-- `init` and `on_start` do not run again. A later restart after a failure runs
-  them from the current code, and the stored state still wins as usual.
 - `tear_down` runs from the current code.
 
 ## What is refused
