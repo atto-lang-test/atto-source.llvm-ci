@@ -148,11 +148,17 @@ def main():
     linkage=linkage.replace("let source = load_bounded(&path, self.module_bytes)?;",
                             "let source = load_bounded(&path, self.module_bytes)?;\n"
                             "            crate::frontend::reject_source_unicode_controls(&source)?;")
-    linkage=linkage.replace("crate::nominal_frontend::shared_names", "crate::frontend::nominal::shared_names")
+    for name in ("shared_names", "published_names"):
+        linkage=linkage.replace("crate::nominal_frontend::" + name, "crate::frontend::nominal::" + name)
     linkage=linkage.replace('include_str!("../stdlib/', 'include_str!("../../../stdlib/')
     write("src/module_link.rs", linkage)
 
     write("src/module_names.rs", read("src/module_names.rs"))
+    if "SHARED_UNITS" in linkage:
+        # Programs can import every file of this repository's own shared lock.
+        write("src/shared_unit_table.rs", read("src/shared_unit_table.rs"))
+        write("build.rs", '#[path = "src/shared_unit_table.rs"]\nmod shared_unit_table;\n\n'
+              'fn main() {\n    shared_unit_table::write(std::path::Path::new("../.."));\n}\n')
     if "mod import_statement;" in linkage:
         write("src/import_statement.rs", read("src/import_statement.rs"))
 

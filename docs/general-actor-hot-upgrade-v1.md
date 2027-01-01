@@ -312,6 +312,8 @@ protocol, who may connect and the rules of the store are in
 - **A start counts as good** once the program has run for `--actor-confirm-ms`
   (10000 if not given) or has returned 0. After three starts that were not good,
   the program's own version runs.
+- **Only signed versions** are taken with `--actor-control-trust FILE`: see
+  [Signed images](ATTO_DEPLOY_CONTROL_V1.md#signed-images).
 - A program takes one of `--actor-control-service`, `--actor-control-socket` and
   `--actor-control-fd`.
 - At most 64 types can be deployed to. Others are named on standard error.
