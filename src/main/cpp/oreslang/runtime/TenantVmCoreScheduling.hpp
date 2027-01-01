@@ -6,7 +6,8 @@
 // same cookie. Each carrier gets a cookie of its own. So nothing runs beside a guest: no other tenant, no thread of the
 // embedding program and no other process. The price is that the other hardware thread idles meanwhile.
 //
-// It does nothing about tenants that run after one another on one carrier.
+// It does nothing about tenants that run after one another on one carrier. And in a virtual machine the kernel only knows the
+// processors that it was given. What else runs on the real core is up to the hypervisor.
 #include "oreslang/runtime/TenantVm.hpp"
 
 #include <cerrno>
