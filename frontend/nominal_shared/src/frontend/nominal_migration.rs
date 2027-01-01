@@ -110,8 +110,7 @@ impl Parser {
         let title = block.title();
         self.need("(")?;
         while !self.eat(")") {
-            let ty = self.ty(0)?;
-            let name = self.name()?;
+            let (ty, name) = self.typed_name(false)?;
             if block.header.iter().any(|field| field.name == name) {
                 return Err(error(format!("{title}: duplicate field '{name}'")));
             }
@@ -206,10 +205,12 @@ pub(super) fn start_may_assign(
 pub(super) fn literal(value: &Expr) -> Option<MailDefault> {
     match value {
         Expr::Int(value) => Some(MailDefault::Word(*value)),
+        Expr::Double(bits) => Some(MailDefault::Word(*bits)),
         Expr::Bool(value) => Some(MailDefault::Word(i64::from(*value))),
         Expr::Text(value) => Some(MailDefault::Text(value.clone())),
         Expr::Prefix(op, value) if op == "-" => match value.as_ref() {
             Expr::Int(value) => value.checked_neg().map(MailDefault::Word),
+            Expr::Double(bits) => Some(MailDefault::Word(*bits ^ i64::MIN)),
             _ => None,
         },
         _ => None,

@@ -1,6 +1,7 @@
-/* Reference runner for the compiled .atto suite. README.md has the rules. Plain C, on the C API only. */
+/* Reference runner for both tables of compiled .atto actors. README.md has the rules. Plain C, on the C API only. */
 #include "oreslang/runtime/TenantVmCApi.h"
 
+#include <ctype.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -15,6 +16,7 @@ typedef struct {
 typedef struct {
     char name[64], end[32];
     OresVmCGuest* guest;
+    OresVmCTypes* types; /* NULL if its actors take plain integers */
     uint32_t kind, deadline_ms;
     int count;
     Message messages[MAX_MESSAGES];
@@ -38,7 +40,19 @@ static int64_t integer(const char* text) {
     if (!*text || *end) bad("bad number in cases", text);
     return value;
 }
-static Message message(const char* text) {
+static Message typed_message(const Case* c, const char* text) {
+    Message m = {{0}, 0};
+    const int init = strncmp(text, "init:", 5) == 0;
+    const char* json = init ? text + 5 : text;
+    uint64_t length;
+    if (ores_vm_c_to_frame(c->types, c->kind, init ? "init" : NULL, json, strlen(json), m.bytes, sizeof m.bytes, &length) != ORES_VM_C_VALUE_OK) {
+        fprintf(stderr, "%.*s\n", length < sizeof m.bytes ? (int)length : 0, (const char*)m.bytes);
+        bad("bad message in cases", text);
+    }
+    m.length = (uint32_t)length;
+    return m;
+}
+static Message message(const Case* c, const char* text) {
     Message m = {{0}, 0};
     if (strncmp(text, "hex:", 4) == 0) {
         unsigned byte;
@@ -50,14 +64,18 @@ static Message message(const char* text) {
         const int64_t length = integer(text + 6);
         if (length < 0 || length > (int64_t)sizeof m.bytes) bad("bad length in cases", text);
         m.length = (uint32_t)length;
-    } else if (strcmp(text, "empty") != 0) {
+    } else if (strcmp(text, "empty") == 0) {
+        return m;
+    } else if (c->types) {
+        return typed_message(c, text);
+    } else {
         const int64_t value = integer(text);
         memcpy(m.bytes, &value, m.length = sizeof value);
     }
     return m;
 }
 
-static OresVmCGuest* load(const char* folder, const char* name) {
+static void load(Case* c, const char* folder, const char* name) {
 #if defined(__APPLE__)
     const char* library = "guest.dylib";
 #else
@@ -72,9 +90,18 @@ static OresVmCGuest* load(const char* folder, const char* name) {
     const char* at = strstr(manifest, "\"sha256\": \"");
     if (!at || sscanf(at + 11, "%64[0-9a-f]", digest) != 1) bad("no digest in", path);
     snprintf(path, sizeof path, "%s/atto_%s/%s", folder, name, library);
-    OresVmCGuest* guest = ores_vm_c_guest_load(path, digest);
-    if (!guest) bad("cannot load", path);
-    return guest;
+    c->guest = ores_vm_c_guest_load(path, digest);
+    if (!c->guest) bad("cannot load", path);
+    snprintf(path, sizeof path, "%s/atto_%s/actors.json", folder, name);
+    if (!(file = fopen(path, "r"))) return;
+    static char actors[65536], why[1024];
+    const size_t size = fread(actors, 1, sizeof actors, file);
+    fclose(file);
+    uint64_t length;
+    if (ores_vm_c_types_read(actors, size, digest, &c->types, why, sizeof why, &length) != ORES_VM_C_VALUE_OK) {
+        fprintf(stderr, "%.*s\n", length < sizeof why ? (int)length : 0, why);
+        bad("cannot read", path);
+    }
 }
 
 static void check(const Case* c, int turn, int32_t status, const uint8_t* reply, uint32_t length) {
@@ -83,6 +110,12 @@ static void check(const Case* c, int turn, int32_t status, const uint8_t* reply,
     if (status == ORES_VM_C_OK && strncmp(c->answers[turn], "hex:", 4) == 0) {
         int at = snprintf(got, sizeof got, "hex:");
         for (uint32_t i = 0; i < length; ++i) at += snprintf(got + at, sizeof got - (size_t)at, "%02x", reply[i]);
+    } else if (status == ORES_VM_C_OK && c->types && length == 0) {
+        snprintf(got, sizeof got, "empty");
+    } else if (status == ORES_VM_C_OK && c->types) {
+        uint64_t size;
+        const int32_t result = ores_vm_c_from_frame(c->types, c->kind, reply, length, got, sizeof got - 1, &size);
+        got[result == ORES_VM_C_VALUE_TOO_LONG ? 0 : size] = 0; /* or why it is no reply, which is no answer in a table */
     } else if (status == ORES_VM_C_OK && length == sizeof value) {
         memcpy(&value, reply, sizeof value);
         snprintf(got, sizeof got, "%lld", (long long)value);
@@ -149,7 +182,7 @@ static void run_case(const Case* c, int number, OresVmCQueue* queue) {
 }
 static int only_replies(const Case* c) {
     for (int i = 0; i < c->count; ++i)
-        if (!strchr("-0123456789h", c->answers[i][0])) return 0;
+        if (isupper((unsigned char)c->answers[i][0])) return 0; /* a status */
     return 1;
 }
 static void* run_job(void* raw) {
@@ -178,12 +211,12 @@ static int read_cases(const char* folder, const char* path, Case* cases) {
         if (n != COLUMNS || count == MAX_CASES) bad("bad case", line);
         Case* c = &cases[count++];
         snprintf(c->name, sizeof c->name, "%s", column[0]);
-        c->guest = load(folder, column[1]);
+        load(c, folder, column[1]);
         c->kind = (uint32_t)integer(column[2]);
         c->deadline_ms = (uint32_t)integer(column[3]);
         for (; (word = strsep(&column[4], " ")); ++c->count) {
             if (c->count == MAX_MESSAGES) bad("too many messages", c->name);
-            c->messages[c->count] = message(word);
+            c->messages[c->count] = message(c, word);
         }
         int answers = 0;
         for (; (word = strsep(&column[5], " ")); ++answers)
@@ -198,7 +231,7 @@ static int read_cases(const char* folder, const char* path, Case* cases) {
 
 int main(int argc, char** argv) {
     if (argc != 3) { fprintf(stderr, "usage: %s GUESTS_FOLDER CASES_TSV\n", argv[0]); return 2; }
-    if (ores_vm_c_api_version() < 2) { fprintf(stderr, "libtenantvm is too old\n"); return 2; }
+    if (ores_vm_c_api_version() < 4) { fprintf(stderr, "libtenantvm is too old\n"); return 2; }
     static Case cases[MAX_CASES];
     const int count = read_cases(argv[1], argv[2], cases);
     host = ores_vm_c_host_new(8, 1000);
@@ -216,7 +249,10 @@ int main(int argc, char** argv) {
     }
     for (int i = 0; i < count * TENANTS; ++i) pthread_join(threads[i], NULL);
     ores_vm_c_host_free(host);
-    for (int i = 0; i < count; ++i) ores_vm_c_guest_free(cases[i].guest);
+    for (int i = 0; i < count; ++i) {
+        ores_vm_c_types_free(cases[i].types);
+        ores_vm_c_guest_free(cases[i].guest);
+    }
     if (atomic_load(&failures)) { printf("ATTO_SUITE_FAIL: %d\n", atomic_load(&failures)); return 1; }
     printf("ATTO_SUITE_PASS: %d cases, then %d tenants at once\n", count, count * TENANTS);
     return 0;

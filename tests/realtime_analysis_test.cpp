@@ -134,7 +134,7 @@ int main() {
                 "unclassified expression must never certify an artifact");
     }
 
-    // Strict RT must not silently certify rt copy or rt share before typed
+    // Strict RT must not silently certify rt copy or share! before typed
     // MIR establishes the copy/share byte and lifetime effects. The accepted
     // scalar-shaped AST is deliberately also rejected: its lowering proof is
     // not yet attached to the compiler's realtime admission certificate.

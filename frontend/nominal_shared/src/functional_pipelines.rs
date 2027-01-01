@@ -14,6 +14,9 @@ pub enum LinkedImportKind {
     Module,
     /// The public declarations of a file that declares no module.
     Namespace,
+    /// One type of a file, with the keyword that declares it.
+    #[allow(dead_code)] // Constructed by the CLI, like `Function`.
+    Type(&'static str),
 }
 
 pub struct LinkedUnit {

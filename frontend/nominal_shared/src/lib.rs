@@ -6,7 +6,7 @@ mod module_link;
 mod module_names;
 
 pub use frontend::nominal::{
-    ERROR_SCHEMA, ERROR_HAS_FIELDS, IO_ERROR_SCHEMA, DB_ERROR_SCHEMA, SELECT_RESULT_SCHEMA, CliOp, SupervisorSelection, ActorProtocol, ActorValueLayout, ActorValueShape, GenericActorSignature, MAIL_SCHEMA, PIPE_ERROR_SCHEMA, PipeActorSignature, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA, ActorSignature, ActorStateField, Binary, Function, MailDefault, MailField, MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA, FlatShape, HttpOp, BytesOp, NioOp, NIO_PAIR_SCHEMA, Instruction, StreamStage, TrapLayers, LoopScratch, ProcessOp,
+    ERROR_SCHEMA, ERROR_HAS_FIELDS, IO_ERROR_SCHEMA, DB_ERROR_SCHEMA, SELECT_RESULT_SCHEMA, CliOp, SupervisorSelection, ActorProtocol, ActorValueLayout, ActorValueShape, GenericActorSignature, MAIL_SCHEMA, PIPE_ERROR_SCHEMA, PipeActorSignature, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA, ActorSignature, ActorStateField, Binary, DoubleOp, Function, MailDefault, MailField, MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA, FlatShape, HttpOp, BytesOp, NioOp, NIO_PAIR_SCHEMA, Instruction, StreamStage, TrapLayers, LoopScratch, ProcessOp,
     Program, TaskSignature, Ty, Unary, Value, loop_can_exit, check, parse,
 };
 pub use functional_pipelines::{LinkedImportKind, LinkedUnit};
@@ -17,11 +17,38 @@ use std::path::Path;
 /// Parse the actual declared .atto package graph. The entry and every linked
 /// module are bounded, no-follow admitted and checked by the typed source reader.
 pub fn parse_file(path: &Path) -> Result<Program, String> {
-    let (body, imports) = read_graph(path)?;
-    parse(&body, &imports)
+    compile_graph(path, parse)
 }
 
-fn read_graph(path: &Path) -> Result<(String, Vec<LinkedUnit>), String> {
+/// A refused program is compiled again with the files of its namespaces that
+/// declare the names it uses without an import, if there are any.
+fn compile_graph<T>(
+    path: &Path,
+    compile: impl Fn(&str, &[LinkedUnit]) -> Result<T, String>,
+) -> Result<T, String> {
+    let (source, body, imports) = read_graph(path)?;
+    let error = match compile(&body, &imports) {
+        Ok(program) => return Ok(program),
+        Err(error) => error,
+    };
+    match module_link::load_with_namespaces(path, &source) {
+        Ok(None) => Err(error),
+        Ok(Some(program)) => compile(&program.body, &program.units).map_err(|error| {
+            let files: Vec<_> = program
+                .siblings
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect();
+            format!("{error}\nalso read for the namespace: {}", files.join(", "))
+        }),
+        Err(other) => Err(format!(
+            "{error}\nlooking for other files of the namespace: {other}"
+        )),
+    }
+}
+
+/// The source of the entry, and its body and units.
+fn read_graph(path: &Path) -> Result<(String, String, Vec<LinkedUnit>), String> {
     if path.extension().and_then(|extension| extension.to_str()) != Some("atto") {
         return Err("E_NOMINAL_SOURCE: canonical .atto source required".into());
     }
@@ -40,14 +67,13 @@ fn read_graph(path: &Path) -> Result<(String, Vec<LinkedUnit>), String> {
     } else {
         (source.to_owned(), Vec::new())
     };
-    Ok((body, imports))
+    Ok((source.to_owned(), body, imports))
 }
 
 /// Validate a declaration-only unit through the same package graph and
 /// complete source ownership/type checker, without fabricating an entry.
 pub fn check_file(path: &Path) -> Result<(), String> {
-    let (body, imports) = read_graph(path)?;
-    check(&body, &imports)
+    compile_graph(path, check)
 }
 
 /// Report the same checked single-file ownership graph over authenticated source bytes.
