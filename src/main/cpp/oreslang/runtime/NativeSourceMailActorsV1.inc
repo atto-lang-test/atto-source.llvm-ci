@@ -25,6 +25,7 @@ struct MailImage {
     std::string sha256;
     std::vector<const OresSourceMailActorDescriptorV1 *> descriptors;
     const AttoSourceMailContractV1 *contracts = nullptr; // only in a program that takes upgrades
+    const AttoSourceMailSchemaV1 *schemas = nullptr;     // missing from an image built before migrations existed
     std::vector<size_t> types; // the process-wide number of each descriptor's actor name
     std::vector<const OresSourceMailActorDescriptorV1 *> by_type;
     mutable std::atomic<size_t> leases{0};
@@ -67,11 +68,26 @@ struct MailRollout {
     uint64_t salt = 0, generation = 0;
     uint32_t share = 0; // of 10000
 };
-enum class MailRole { start, receive, tear_down };
+enum class MailRole { start, receive, tear_down, migrate };
 struct MailFrame {
     MailLease image; // first, so that it is released last
     std::unique_ptr<OresSourceTaskContextV1> task;
     MailRole role = MailRole::receive;
+};
+// How one version's state cells become another's.
+struct MailPlan {
+    bool same = false;                              // nothing to do
+    const OresSourceMailCallbacksV1 *hook = nullptr; // a migration block; otherwise cells are copied
+    const MailImage *owner = nullptr;               // the image that the block belongs to
+    std::vector<size_t> read, write;                // field i of the block, or of the copy, is this cell
+    std::vector<std::pair<size_t, const AttoSourceMailFieldV1 *>> defaults;
+};
+// A migration that is running. The actor's `memory` is already the new heap.
+struct MailMove {
+    MailCode to;
+    uint64_t generation = 0;
+    MailPlan plan;
+    std::unique_ptr<atto::runtime::ActorMemory> old;
 };
 constexpr size_t mail_capacity = 512, mail_live_receives = 64, mail_restarts = 3;
 constexpr uint64_t mail_restart_window_ns = 10000000000ull;
@@ -82,6 +98,10 @@ struct MailActor {
     MailCode route; // the code its next turn starts with
     uint64_t generation = 1, adopted = 1; // changes of route, and the last one the lane took up
     uint64_t previous = 0;                // the image a rollback returns to
+    uint64_t failed = 0;                  // the last generation whose migration failed
+    uint64_t drain_deadline = 0;
+    bool moving = false;            // the route has other state fields than the code: no new receive starts
+    std::unique_ptr<MailMove> move; // set and cleared by the lane, which alone uses what is in it
     std::deque<MailMessage> inbox;
     std::vector<OresNativeWakeTicket> waiters;
     uint64_t next_sequence = 0;
@@ -145,9 +165,9 @@ void mail_notify_locked(OresSourceRootContextV1 &context, MailActor &mail) {
 void *mail_storage(LocalActor &actor, size_t bytes, size_t alignment, uint32_t &block) {
     return actor.mail->memory->allocate_frame(bytes, alignment, block);
 }
-// Every image an actor may run describes its state in the same way.
+// Which cells of the actor's current heap are text.
 auto mail_is_text(const MailActor &mail) {
-    return [kinds = mail.code.descriptor->state_kinds](size_t field) { return kinds[field] == ORES_SOURCE_MAIL_STATE_TEXT; };
+    return [kinds = (mail.move ? mail.move->to : mail.code).descriptor->state_kinds](size_t field) { return kinds[field] == ORES_SOURCE_MAIL_STATE_TEXT; };
 }
 // After main returns: first every accepted message finishes, then actors stop
 // one at a time, newest first, so a child always ends before its creator.
@@ -316,6 +336,7 @@ void mail_end(OresSourceRootContextV1 &context, LocalActor &actor, bool failed) 
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
     mail.ended = mail.stopping = true;
     mail.route = mail.code = {};
+    mail.moving = false;
     for (auto &message : mail.inbox)
         wipe(message.payload);
     mail.inbox.clear();
@@ -374,6 +395,7 @@ void mail_failed(OresSourceRootContextV1 &context, LocalActor &actor) {
     mail.outstanding -= abandoned;
     mail_settle_locked(context, abandoned);
 }
+#include "AttoSourceActorMigrationV1.inc"
 void mail_arm(OresSourceRootContextV1 &context, LocalActor &actor, OresSourceTaskContextV1 &task) {
     require(task.generation != UINT64_MAX);
     OresNativeWakeTicket ticket{};
@@ -421,6 +443,15 @@ void mail_run(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, b
         }
     }
     active_task = nullptr;
+    if (role == MailRole::migrate) {
+        // A block has nothing to wait for; one that does is not from this compiler.
+        if (parked)
+            mail_abandon_frame(context, mail, id);
+        else
+            mail_forget_frame(mail, id);
+        mail_moved(context, actor, !parked && status == ORES_SOURCE_ROOT_COMPLETED);
+        return;
+    }
     if (parked) {
         // Implicit output is not a suspension the source wrote: it keeps the
         // turn, so no other message interleaves and nothing is committed.
@@ -456,19 +487,21 @@ void mail_run(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, b
 void mail_begin(OresSourceRootContextV1 &context, LocalActor &actor, MailRole role, MailMessage message = {}) {
     auto &mail = *actor.mail;
     const auto &descriptor = *mail.code.descriptor;
-    const auto &callbacks = role == MailRole::start ? descriptor.start
+    const bool migrate = role == MailRole::migrate;
+    const auto &callbacks = migrate ? *mail.move->plan.hook : role == MailRole::start ? descriptor.start
         : role == MailRole::receive ? descriptor.receive : descriptor.tear_down;
+    const MailLease image = migrate ? MailLease(*mail.move->plan.owner) : mail.code.image;
     auto task = std::make_unique<OresSourceTaskContextV1>();
     task->owner = &context;
     task->home = &actor;
-    task->image = mail.code.image.get();
+    task->image = image.get();
     task->id = context.new_handle();
     task->prepare_v2 = callbacks.prepare;
     task->init = callbacks.init;
     task->resume = callbacks.resume;
     task->retire = callbacks.retire;
     const auto id = task->id;
-    mail.frames.emplace(id, MailFrame{mail.code.image, std::move(task), role});
+    mail.frames.emplace(id, MailFrame{image, std::move(task), role});
     if (role == MailRole::receive)
         ++mail.receives;
     else
@@ -496,12 +529,16 @@ void mail_resume(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id
         mail_arm(context, actor, task);
 }
 // Between turns the state is committed and no hook is running, so new frames
-// may start on other code. Frames that are suspended keep theirs.
-void mail_adopt_locked(MailActor &mail) {
+// may start on other code. Frames that are suspended keep theirs. True when the
+// state has to migrate first and nothing of the old code is left running.
+bool mail_adopt_locked(MailActor &mail) {
     if (mail.adopted == mail.generation || mail.exclusive || mail.holder)
-        return;
+        return false;
+    if (mail.moving)
+        return mail.started && mail.frames.empty();
     mail.code = mail.route;
     mail.adopted = mail.generation;
+    return false;
 }
 // Ends every lane callback: keep going while there is runnable work, and
 // retire the physical actor once no wake can still name it.
@@ -521,27 +558,32 @@ void mail_next(OresSourceRootContextV1 &context, LocalActor &actor) {
     }
     if (!mail.spawned && !mail.forced)
         return;
-    mail_adopt_locked(mail);
+    const bool move = mail_adopt_locked(mail);
     const auto maximum = mail.code.descriptor->serial ? 1 : mail_live_receives;
     const bool idle = !mail.exclusive && !mail.holder;
-    if (mail.forced || (!mail.holder && !mail.held.empty()) || (idle && !mail.started) ||
-        (idle && !mail.inbox.empty() && mail.receives < maximum) || (idle && mail.stopping && !mail.outstanding))
+    if (mail.forced || move || (!mail.holder && !mail.held.empty()) || (idle && !mail.started) ||
+        (idle && !mail.moving && !mail.inbox.empty() && mail.receives < maximum) ||
+        (idle && mail.stopping && !mail.outstanding))
         mail_kick_locked(context, actor);
 }
 void mail_turn(OresSourceRootContextV1 &context, LocalActor &actor) {
     auto &mail = *actor.mail;
     MailMessage message;
-    bool forced = false, receive = false, finish = false;
+    bool forced = false, move = false, receive = false, finish = false;
     {
         std::lock_guard<std::mutex> guard(context.mailbox_mutex);
         mail.kicked = false;
         if (mail.ended || (!mail.spawned && !mail.forced))
             return;
         forced = mail.forced;
-        if (!forced)
-            mail_adopt_locked(mail);
-        const bool idle = !forced && mail.started && !mail.exclusive && !mail.holder && mail.held.empty();
-        if (idle && !mail.inbox.empty() && mail.receives < (mail.code.descriptor->serial ? 1 : mail_live_receives)) {
+        if (!forced && mail_adopt_locked(mail)) {
+            move = true;
+            mail.move = std::make_unique<MailMove>();
+            mail.move->to = mail.route;
+            mail.move->generation = mail.generation;
+        }
+        const bool idle = !forced && !move && mail.started && !mail.exclusive && !mail.holder && mail.held.empty();
+        if (idle && !mail.moving && !mail.inbox.empty() && mail.receives < (mail.code.descriptor->serial ? 1 : mail_live_receives)) {
             message = std::move(mail.inbox.front());
             mail.inbox.pop_front();
             receive = true;
@@ -550,6 +592,8 @@ void mail_turn(OresSourceRootContextV1 &context, LocalActor &actor) {
     }
     if (forced)
         mail_end(context, actor, false);
+    else if (move)
+        mail_move(context, actor);
     else if (receive)
         mail_begin(context, actor, MailRole::receive, std::move(message));
     else if (finish && mail.code.descriptor->tear_down.init)
@@ -634,6 +678,7 @@ bool load_mail_descriptors(OresSourceRootContextV1 &context) {
     program->id = 1;
 #if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
     program->contracts = atto_source_mail_contract_table_v1;
+    program->schemas = atto_source_mail_schema_table_v1;
 #endif
     if (!mail_admit_table(context, *program, oreslang_source_mail_actor_table_v1, oreslang_source_mail_actor_count_v1))
         return false;

@@ -3,6 +3,7 @@
 //
 //   node tests/general_actor_upgrade_v1.mjs --compiler PATH [--sanitize 1] [--carriers 2,8] [--rounds 2]
 //   --emit emit-hosted-nominal-object-v1    for a compiler that writes objects itself
+//   --only TEXT                             only the scenarios with TEXT in their name
 //   --image-compiler PATH, --image-emit     build the images with another compiler
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
@@ -27,6 +28,8 @@ const work = mkdtempSync(join(realpathSync(tmpdir()), 'atto-actor-upgrade-'));
 const v1 = readFileSync(join(programs, 'v1.atto'), 'utf8');
 const v2 = readFileSync(join(programs, 'v2.atto'), 'utf8');
 const fleet = readFileSync(join(programs, 'fleet.atto'), 'utf8');
+const storeV1 = readFileSync(join(programs, 'store-v1.atto'), 'utf8');
+const storeV2 = readFileSync(join(programs, 'store-v2.atto'), 'utf8');
 
 // deploy_route in atto-common-source, checked against its shared vectors.
 const bucket = (salt, key) => {
@@ -48,10 +51,13 @@ const change = (text, ...pairs) => {
 };
 // Each of these differs from v1 in one thing that a live actor cannot take.
 const refused = {
-  'mutable-field': change(v1, ['val ActorRef<Log> log;', 'let ActorRef<Log> log;']),
   'renamed-field': change(v1, ['int total = 0', 'int sum = 0'], ['s.total', 's.sum']),
-  'new-field': change(v1, ['let int total = 0;', 'let int total = 0;\n  let int extra = 0;']),
-  'field-order': change(v1, ['let int total = 0;\n  let String label = "none";', 'let String label = "none";\n  let int total = 0;']),
+  // An upgrade does not run on_start, which gives this field its value.
+  'new-field-from-hook': change(v1, ['let int total = 0;', 'let int total = 0;\n  let int extra = 0;'],
+    ['on_start(): void {', 'on_start(): void using state.write { self.handle_state(critical-write |s| -> { set s.extra <- 5; });']),
+  'lost-field': change(v1, ['  let String label = "none";\n', ''], ['set s.label <- text;', ''], ['self.handle_state(critical-read |s| -> s.label)', '"none"']),
+  'other-type': change(v1, ['let String label = "none";', 'let bool label = false;'], ['set s.label <- text;', 'set s.label <- true;'],
+    ['val label = self.handle_state(critical-read |s| -> s.label);', 'val named = self.handle_state(critical-read |s| -> s.label);\n    val label = named ? "yes" : "no";']),
   'init-argument': change(v1, ['init(ActorRef<Log> log)', 'init(ActorRef<Log> log, int first)'], ['spawn Counter(log)', 'spawn Counter(log, 1)']),
   'one-at-a-time': change(v1, ['define actor Counter', 'define serial actor Counter']),
   // Every field keeps its name and type name; only a type inside it differs (atto-cbc21 HU17).
@@ -60,6 +66,17 @@ const refused = {
   'state-nested-variant': change(v1, ['{ Cents { scale: int }, Whole }', '{ Cents { scale: int }, Whole, Tenths }']),
   'no-counter': change(v1, ['define actor Counter', 'define actor Meter'], ['spawn Counter', 'spawn Meter']),
 };
+// Other state fields that need no block: they are the same, in another order,
+// or start from a literal.
+const adapted = {
+  'mutable-field': change(v1, ['val ActorRef<Log> log;', 'let ActorRef<Log> log;'], ['"v1 "', '"v3 "']),
+  'more-fields': change(v1,
+    ['let int total = 0;\n  let String label = "none";', 'let String motto = "hé";\n  let String label = "none";\n  let int spare = -3;\n  let bool open = true;\n  let int total = 0;'],
+    ['"v1 " + label', '"v3 " + self.handle_state(critical-read |s| -> s.motto) + to_string(self.handle_state(critical-read |s| -> s.spare)) + (open ? "+" : "-") + label'],
+    ['val label = self', 'val open = self.handle_state(critical-read |s| -> s.open);\n    val label = self']),
+};
+const jobs = ['let int jobs = 0;', 'let int done = 0;'];
+const migrating = (blocks) => change(fleet, ['"v1 worker', '"v2 worker'], jobs, ['s.jobs', 's.done'], ['let int done = 0;', `let int done = 0;\n  ${blocks}`]);
 // These change a mail type, so they cannot even be loaded beside v1.
 const unloadable = {
   'variant-order': change(v1, ['  Fail,\n  Label { text: String },', '  Label { text: String },\n  Fail,']),
@@ -92,14 +109,14 @@ async function image(name, source) {
 }
 async function program(name, source) {
   await run('bash', [join(root, 'scripts/build-native-source-cli.sh'), await compile(name, source, forProgram), join(work, name)],
-    { env: { ...process.env, ATTO_ACTOR_UPGRADE: '1', SANITIZE: sanitize } });
+    { env: { ...process.env, ATTO_ACTOR_UPGRADE: '1', SANITIZE: sanitize, ATTO_RUNTIME_OBJECTS: process.env.ATTO_RUNTIME_OBJECTS ?? join(work, 'runtime') } });
   return join(work, name, 'native-cli');
 }
 
 // The running program: its lines, and the operator's end of the socket.
 class Running {
-  constructor(binary, carriers) {
-    this.child = spawn(binary, ['--carriers', carriers, '--actor-control-fd', '3', '--'], { stdio: ['pipe', 'pipe', 'pipe', 'pipe'] });
+  constructor(binary, carriers, options = []) {
+    this.child = spawn(binary, ['--carriers', carriers, ...options, '--actor-control-fd', '3', '--'], { stdio: ['pipe', 'pipe', 'pipe', 'pipe'] });
     this.lines = []; this.answers = []; this.errors = ''; this.waiting = [];
     const split = (stream, into) => {
       let rest = '';
@@ -163,7 +180,10 @@ class Running {
 }
 
 // These scenarios run the fleet program; the others run v1.
-const fleets = new Set(['a type is rolled out by share']);
+const fleets = new Set(['a type is rolled out by share', 'a rollout migrates state', 'a rollout reports failed migrations']);
+const stores = new Set(['state moves by a block and back', 'a failed block keeps code and state', 'a migration waits for suspended receives',
+  'a drain that takes too long is given up', 'a restart keeps migrated state', 'migrations under load']);
+const drains = { 'a drain that takes too long is given up': '200' };
 const scenarios = {
   // Idle upgrade, new code on kept state, rollback, unload.
   async 'upgrade and roll back'(app, images) {
@@ -299,7 +319,8 @@ const scenarios = {
     };
     await spawn(0, 100);
     const id = await app.load(images.fleet2), other = await app.load(images.fleetState);
-    await app.done(`rollout 1 ${other} 100 7 0 Worker`, 'error 2 INCOMPATIBLE');
+    // The new field would be lost on the way back, so only everyone can go.
+    await app.done(`rollout 1 ${other} 100 7 0 Worker`, 'error 9 ROLLBACK_UNAVAILABLE');
     await app.done(`rollout 1 ${id} 100 7 1 Worker`, 'error 3 STALE_GENERATION');
     await app.done(`rollout 1 ${id} 10001 7 0 Worker`, 'error 7 INVALID_ARGUMENT');
     await app.done(`rollout 1 ${id} 100 7 0 Nobody`, 'error 7 INVALID_ARGUMENT');
@@ -331,6 +352,179 @@ const scenarios = {
     assert(app.lines.slice(before).every((line) => line.startsWith('v2 worker ')));
     await app.finish();
   },
+  async 'other fields without a block'(app, images) {
+    app.send('first'); await app.line('log1 v1 first 0');
+    app.send('add'); await app.line('log1 v1 first 1');
+    const { id: counter } = await app.actor('Counter');
+    const same = await app.load(images['mutable-field']);
+    await app.done(`publish ${counter} ${same} 1`, 'ok generation=2');
+    await app.adopted('Counter', 2);
+    app.send('add'); await app.line('log1 v3 first 2');
+    const more = await app.load(images['more-fields']);
+    await app.done(`publish ${counter} ${more} 2`, 'ok generation=3');
+    assert.equal((await app.adopted('Counter', 3)).failed, undefined);
+    app.send('add'); await app.line('log1 v3 hé-3+first 3');
+    await app.done(`rollback ${counter} 3`, 'error 9 ROLLBACK_UNAVAILABLE');
+    await app.finish();
+  },
+  async 'state moves by a block and back'(app, images) {
+    app.send('abc'); app.send('add'); await app.line('v1 abc 1 shut added1');
+    const id = await app.load(images.store2), { id: store } = await app.actor('Store');
+    await app.done(`publish ${store} ${id} 1`, 'ok generation=2');
+    await app.adopted('Store', 2);
+    app.send('show'); await app.line('v2 abc+ 10 shut loud1 added1 new 40');
+    app.send('add'); await app.line('v2 abc+ 11 shut loud1 added1 new 41');
+    await app.done(`rollback ${store} 2`, 'ok generation=3');
+    await app.adopted('Store', 3);
+    app.send('show'); await app.line('v1 abc+ 1 shut added1');
+    assert.equal(await app.leases(id), 0, 'nothing of the new version is left');
+    await app.done(`unload ${id}`, 'ok');
+    app.send('add'); await app.line('v1 abc+ 2 open added1');
+    await app.finish();
+    assert(!app.lines.includes('on_start v2') && !app.lines.includes('tear_down v2'));
+  },
+  // The operator may unload neither the code that a failed actor stays on nor
+  // lose the state it has.
+  async 'a failed block keeps code and state'(app, images) {
+    app.send('add13'); await app.line('v1 none 13 shut added13');
+    const { id: store } = await app.actor('Store');
+    const old = await app.load(images.store1), id = await app.load(images.store2);
+    await app.done(`publish ${store} ${old} 1`, 'ok generation=2');
+    await app.adopted('Store', 2);
+    await app.done(`rollout ${old} ${id} 10000 7 0 Store`, 'ok generation=1');
+    const stays = { id: store, image: old, generation: 3, adopted: 3, previous: 0, queued: 0, failed: 3 };
+    assert.deepEqual(await app.adopted('Store', 3), stays);
+    await app.done('progress Store', 'ok generation=1 moved=0 waiting=0 failed=1 other=0');
+    app.send('show'); await app.line('v1 none 13 shut added13');
+    await app.done(`rollout ${id} ${id} 0 7 1 Store`, 'ok generation=2');
+    assert.equal((await app.adopted('Store', 4)).failed, 4);
+    await app.done(`unload ${old}`, 'error 4 BUSY');
+    await app.done(`rollback ${store} 4`, 'error 9 ROLLBACK_UNAVAILABLE');
+    app.send('add'); await app.line('v1 none 14 open added1');
+    await app.done(`publish ${store} ${id} 4`, 'ok generation=5');
+    assert.equal((await app.adopted('Store', 5)).failed, undefined);
+    await app.done('progress Store', 'ok generation=2 moved=1 waiting=0 failed=0 other=0');
+    app.send('show'); await app.line('v2 none+ 140 open loud1 added1 new 40');
+    // The way back fails for a total of 77.
+    await app.done(`publish ${store} ${old} 5`, 'ok generation=6');
+    await app.adopted('Store', 6);
+    for (let i = 0; i < 7; ++i) app.send('add');
+    await app.line('v1 none+ 21 shut added1');
+    await app.finish();
+    assert(app.errors.includes('actor Store could not migrate its state and keeps its old code'), app.errors);
+  },
+  async 'a migration waits for suspended receives'(app, images) {
+    const id = await app.load(images.store2), { id: store } = await app.actor('Store');
+    app.send('slow'); await app.line('v1 waits');
+    await app.done(`publish ${store} ${id} 1`, 'ok generation=2');
+    app.send('add');
+    assert.equal((await app.actor('Store')).adopted, 1);
+    // A rollback before the receive ends means that nothing moves.
+    await app.done(`rollback ${store} 2`, 'ok generation=3');
+    await app.line('v1 none 1 shut added1');
+    assert(!app.lines.includes('v1 wakes'), 'the message waited although nothing moves');
+    await app.done(`publish ${store} ${id} 3`, 'ok generation=4');
+    app.send('add');
+    await app.adopted('Store', 4);
+    await app.line('v2 none+ 1011 shut loud1 added1 new 41');
+    const order = app.lines.filter((line) => /^v\d/.test(line));
+    assert.deepEqual(order, ['v1 waits', 'v1 none 1 shut added1', 'v1 wakes', 'v1 none 101 shut added1', 'v2 none+ 1011 shut loud1 added1 new 41']);
+    await app.finish();
+  },
+  async 'a drain that takes too long is given up'(app, images) {
+    const id = await app.load(images.store2), { id: store } = await app.actor('Store');
+    app.send('long'); await app.line('v1 waits');
+    await app.done(`publish ${store} ${id} 1`, 'ok generation=2');
+    app.send('add');
+    assert.equal((await app.adopted('Store', 2)).failed, 2);
+    await app.line('v1 none 1 shut added1');
+    assert(!app.lines.includes('v1 wakes'));
+    assert.equal(await app.leases(id), 0);
+    await app.line('v1 wakes');
+    await app.done(`publish ${store} ${id} 2`, 'ok generation=3');
+    assert.equal((await app.adopted('Store', 3)).failed, undefined);
+    app.send('show'); await app.line('v2 none+ 1010 shut loud1 added1 new 40');
+    await app.finish();
+  },
+  async 'a restart keeps migrated state'(app, images) {
+    app.send('add'); await app.line('v1 none 1 shut added1');
+    const id = await app.load(images.store2), { id: store } = await app.actor('Store');
+    await app.done(`publish ${store} ${id} 1`, 'ok generation=2');
+    app.send('fail'); await app.line('on_start v2');
+    app.send('add'); await app.line('v2 none+ 11 shut loud1 added1 new 41');
+    await app.done(`rollback ${store} 2`, 'ok generation=3');
+    app.send('fail'); await app.until('no second v1 start', () => app.lines.filter((line) => line === 'on_start v1').length === 2);
+    app.send('show'); await app.line('v1 none+ 1 shut added1');
+    await app.finish();
+  },
+  // Every message is counted once, by whichever version has the actor.
+  async 'migrations under load'(app, images) {
+    for (let i = 0; i < 8; ++i) app.send('add13');
+    await app.line('v1 none 104 open added13');
+    const id = await app.load(images.store2), { id: store } = await app.actor('Store');
+    let sent = 0;
+    for (let round = 0; round < 30; ++round) {
+      for (let i = 0; i < 10; ++i, ++sent) app.send('add');
+      await app.done(`publish ${store} ${round % 2 ? 1 : id} ${round + 1}`, `ok generation=${round + 2}`);
+      if (round % 3 === 0) assert.equal((await app.adopted('Store', round + 2)).failed, undefined);
+    }
+    const seen = () => app.lines.filter((line) => /^v[12] none/.test(line)).slice(8);
+    await app.until('messages were lost', () => seen().length >= sent);
+    const other = ([version, n]) => version === 'v1' ? ['v2', n * 10] : ['v1', Math.trunc(n / 10)];
+    let state = ['v1', 104];
+    for (const line of seen()) {
+      const [version, , now] = line.split(' ');
+      const reached = [state];
+      while (reached.length < 6) reached.push(other(reached.at(-1)));
+      state = reached.map(([v, n]) => [v, n + 1]).find(([v, n]) => v === version && n === Number(now));
+      assert(state, line);
+    }
+    await app.finish();
+    assert.equal(seen().length, sent);
+  },
+  async 'a rollout migrates state'(app, images) {
+    const settled = async (count) => {
+      for (;;) {
+        const [answer] = await app.ask('progress Worker');
+        if (answer.includes(` moved=${count} waiting=0 failed=0 other=0`)) return;
+        assert.match(answer, /^ok .* failed=0 other=0$/);
+      }
+    };
+    const spawn = async (from, to) => {
+      for (let i = from; i < to; ++i) app.send('new');
+      await app.until('workers are missing', () => app.lines.filter((line) => line.includes(' worker ')).length >= to);
+    };
+    await spawn(0, 100);
+    const id = await app.load(images.fleetBoth), oneWay = await app.load(images.fleetOneWay);
+    await app.done('progress Worker', 'error 7 INVALID_ARGUMENT');
+    await app.done(`rollout 1 ${oneWay} 3000 7 0 Worker`, 'error 9 ROLLBACK_UNAVAILABLE');
+    await app.done(`rollout 1 ${id} 3000 7 0 Worker`, 'ok generation=1'); await settled(100);
+    // New workers start on the version they are given, with its own state.
+    await spawn(100, 200); await settled(200);
+    const moved = app.lines.filter((line) => line.startsWith('v2 worker ')).length;
+    assert(moved > 10 && moved < 60, `${moved} of 100 new workers`);
+    await app.done(`rollout 1 ${id} 0 7 1 Worker`, 'ok generation=2'); await settled(200);
+    await app.done(`rollout 1 ${id} 10000 7 2 Worker`, 'ok generation=3'); await settled(200);
+    await app.done(`rollout ${id} ${id} 0 7 3 Worker`, 'ok generation=4'); await settled(200);
+    // The one-way version has the same state as this one, but knows no way to the first.
+    await app.done(`rollout ${id} ${oneWay} 10000 7 4 Worker`, 'ok generation=5'); await settled(200);
+    await app.done(`rollout ${oneWay} 1 10000 7 5 Worker`, 'error 2 INCOMPATIBLE');
+    await app.finish();
+  },
+  async 'a rollout reports failed migrations'(app, images) {
+    for (let i = 0; i < 50; ++i) app.send('new');
+    await app.line('v1 worker 49 job 1');
+    const id = await app.load(images.fleetFails);
+    await app.done(`rollout 1 ${id} 10000 7 0 Worker`, 'ok generation=1');
+    for (;;) {
+      const [answer] = await app.ask('progress Worker');
+      if (answer === 'ok generation=1 moved=0 waiting=0 failed=50 other=0') break;
+      assert.match(answer, /^ok generation=1 moved=0 .* other=0$/);
+    }
+    app.send('new'); await app.line('v2 worker 50 job 1');
+    await app.done('progress Worker', 'ok generation=1 moved=1 waiting=0 failed=50 other=0');
+    await app.finish();
+  },
   // The operator goes away; the program does not notice.
   async 'operator disconnects'(app) {
     app.child.stdio[3].end();
@@ -340,10 +534,14 @@ const scenarios = {
 };
 
 try {
-  const binary = await program('v1', v1), fleetBinary = await program('fleet', fleet);
+  const binary = await program('v1', v1); // also compiles the runtime that the others share
+  const [fleetBinary, storeBinary] = await Promise.all([program('fleet', fleet), program('store', storeV1)]);
   const images = {};
   await Promise.all(Object.entries({
-    v2, ...refused, ...unloadable,
+    v2, ...refused, ...unloadable, ...adapted, store1: storeV1, store2: storeV2,
+    fleetBoth: migrating('upgrade from (int jobs) as |old, s| -> { s.done = old.jobs; }\n  downgrade to (int jobs) as |cur, s| -> { s.jobs = cur.done; }'),
+    fleetOneWay: migrating('upgrade from (int jobs) as |old, s| -> { s.done = old.jobs; }'),
+    fleetFails: migrating('upgrade from (int jobs) as |old, s| -> { s.done = Integer.div_trunc(1, old.jobs - 1); }'),
     fleet2: change(fleet, ['"v1 worker', '"v2 worker']),
     fleetState: change(fleet, ['let int jobs = 0;', 'let int jobs = 0;\n  let bool busy = false;']),
   }).map(async ([name, source]) => { images[name] = await image(name, source); }));
@@ -351,11 +549,13 @@ try {
   writeFileSync(text, 'not a shared object');
   images.text = { path: text, sha256: createHash('sha256').update('not a shared object').digest('hex') };
   const carriers = option('carriers', '1,2,8').split(','), rounds = Number(option('rounds', '2'));
-  const cases = carriers.flatMap((count) => Array.from({ length: rounds }, () => Object.keys(scenarios).map((name) => [name, count])).flat());
+  const only = option('only', '');
+  const cases = carriers.flatMap((count) => Array.from({ length: rounds }, () => Object.keys(scenarios).filter((name) => name.includes(only)).map((name) => [name, count])).flat());
   const total = cases.length;
   await Promise.all(Array.from({ length: 4 }, async () => {
     for (let next; (next = cases.shift());) {
-      const [name, count] = next, app = new Running(fleets.has(name) ? fleetBinary : binary, count);
+      const [name, count] = next, app = new Running(fleets.has(name) ? fleetBinary : stores.has(name) ? storeBinary : binary, count,
+        drains[name] ? ['--actor-drain-ms', drains[name]] : []);
       try {
         await app.line('ready');
         await scenarios[name](app, images);

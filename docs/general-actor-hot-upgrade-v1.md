@@ -15,17 +15,22 @@ A program from one compiler can load an actor image from the other.
   both versions can be active, and both see the same state.
 - `init` and `on_start` do not run again. A later restart after a failure
   keeps the stored state, skips `init` and runs `on_start` from the current code.
+- A receive that is suspended finishes on the code it began with. If the state
+  fields are the same, new messages meanwhile run on the new code and both see
+  the same state. If not, new messages wait.
+- `init` and `on_start` do not run again. A later restart after a failure runs
+  them from the current code, and the stored state still wins as usual.
 - `tear_down` runs from the current code.
 
 ## What is refused
 
-The compiler writes the message, `init` and state types of each actor, by name
-and in order, into `atto_source_mail_contract_table_v1`. An upgrade needs:
+The compiler writes the message and `init` types of each actor, by name and in
+order, into `atto_source_mail_contract_table_v1`. An upgrade needs:
 
-- the same state fields: name, type, order, and `val` or `let`;
-- the same `init` parameters, because a restart uses the first arguments again;
 - the same message types, down to field and enum variant names;
-- the same choice of `serial`.
+- the same `init` parameters, because a restart uses the first arguments again;
+- the same choice of `serial`;
+- a way from the old state fields to the new ones, as described below.
 
 A type is the same only if its definition is, however deeply it is nested. If
 `Money` gains or renames a field, every message or state type that contains it
@@ -33,9 +38,53 @@ has changed too, although no type or field name of the actor did.
 
 An image that gives an actor name other message types than a loaded image has
 cannot be loaded at all, since references to that actor may pass between them.
-A changed state layout needs a migration, which this version does not have.
 
 Every refusal leaves the actor as it was.
+
+## Other state fields
+
+Fields are compared by name and type. Their order, and `val` or `let`, do not
+matter. When the fields differ, the runtime uses the first of these that fits:
+
+1. an `upgrade from (...)` block of the new version that lists the old fields;
+2. a `downgrade to (...)` block of the old version that lists the new fields;
+3. nothing, if every old field still exists and every new one has a literal
+   that no start hook replaces.
+
+```atto
+define actor Store as
+  let String label = "";
+  let int total = 0;
+
+  upgrade from (String title, int count) as |old, s| -> {
+    s.label = old.title;
+    s.total = old.count * 10;
+  }
+  downgrade to (String title, int count) as |cur, s| -> {
+    s.title = cur.label;
+    s.count = Integer.div_trunc(cur.total, 10);
+  }
+```
+
+The compiler refuses a block that loses an old field without `drop!`, leaves a
+new one without a value, or calls anything. The rules are in atto-spec,
+`proposals/actor-upgrade-from-syntax-v1.md`. An enum whose cases changed is
+another type, so a field of that type cannot be carried or read by a block.
+
+The actor changes in this order (atto-spec chapter 27, section 3):
+
+1. **Drain.** It starts no new receive. Suspended ones finish on the old code,
+   and messages wait in the mailbox.
+2. **Copy.** The block builds the new state in a second heap. The old state
+   does not change.
+3. **Switch.** Code and state change together, and messages continue.
+
+If a block fails, for example on an overflow, that actor keeps its old code and
+its old state. The same happens if the suspended receives take longer than
+`--actor-drain-ms N` (30000 if not given). `actors` then shows
+`failed=GENERATION` for it and the program writes a line to standard error. The
+operator can publish again. A failed actor still uses its old image, so that
+image cannot be unloaded.
 
 ## Using it
 
@@ -51,7 +100,7 @@ no path or port to connect to, and guest code cannot reach the socket.
 
 | Request | Answer |
 | --- | --- |
-| `actors` | `actor ID NAME image=N generation=N adopted=N previous=N queued=N` for each, then `ok` |
+| `actors` | `actor ID NAME image=N generation=N adopted=N previous=N queued=N` for each, then `ok`; `failed=N` and `stopping` follow where they apply |
 | `images` | `image ID SHA256 leases=N` for each, then `ok` |
 | `load SHA256 PATH` | `ok image=N` |
 | `publish ACTOR IMAGE GENERATION` | `ok generation=N` |
@@ -59,6 +108,7 @@ no path or port to connect to, and guest code cannot reach the socket.
 | `unload IMAGE` | `ok` |
 | `rollout STABLE CANDIDATE SHARE SALT GENERATION TYPE` | `ok generation=N` |
 | `rollouts` | `rollout stable=N candidate=N share=N salt=N generation=N TYPE` for each, then `ok` |
+| `progress TYPE` | `ok generation=N moved=N waiting=N failed=N other=N` |
 
 `GENERATION` is the value the operator last saw. If the actor has changed since,
 the request is refused with `STALE_GENERATION`. `ok` means that the change is
@@ -93,6 +143,17 @@ and starts at 0. Either every live actor of the type can take the images, or
 nothing changes. A rollout keeps its images loaded until the next one names
 others.
 
+A candidate with other state fields also needs the way back for any share from
+1 to 9999. Without it the answer is `ROLLBACK_UNAVAILABLE`; only a rollout to
+all 10000 can go one way. Actors created during a rollout start on their image
+with its own state, so no block runs for them.
+
+A block can still fail on the data of one actor. The others are not affected, so
+`ok` does not mean that every actor has moved. `progress` counts the live actors
+of the type in its current rollout: `moved` are on the image that the rollout
+gives them, `waiting` have not switched yet, `failed` stayed on their old code,
+and `other` were moved elsewhere by a `publish` or `rollback` of their own.
+
 Requests are handled by the thread that waits for the program to end. An
 upgrade adds no thread and does not block a carrier.
 
@@ -101,7 +162,7 @@ upgrade adds no thread and does not block a carrier.
 - Without a rollout, a new actor starts on the code of whoever spawns it.
 - Buckets use the actor's address, not a business key such as a tenant.
 - Receipts and the canary controller exist only for the older actor profile.
-- State migration.
+- Mail cannot be migrated: the message types must stay the same.
 
 ## Tests
 

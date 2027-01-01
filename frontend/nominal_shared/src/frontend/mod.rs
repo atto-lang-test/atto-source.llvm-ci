@@ -2,6 +2,8 @@
 pub(crate) mod quoted_source;
 pub(crate) mod nominal;
 
+pub(crate) const DEFAULT_NAMESPACE: &str = "default";
+
 pub(crate) fn line_break_width(bytes: &[u8], at: usize) -> usize {
     match bytes.get(at).copied() {
         Some(b'\r' | b'\n') => 1,

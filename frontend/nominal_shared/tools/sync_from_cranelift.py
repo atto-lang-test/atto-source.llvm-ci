@@ -110,6 +110,8 @@ def main():
         excerpt(lexer, "pub(crate) fn skip_block_comment(", "\ntype LexicalFailure"),
         excerpt(lexer, "pub(crate) fn reject_source_unicode_controls(", "\n/// Token-aware resource-class"),
     ]
+    if "const DEFAULT_NAMESPACE" in lexer:
+        helpers.insert(0, "".join(line + "\n" for line in lexer.splitlines() if "const DEFAULT_NAMESPACE" in line))
     write("src/frontend/mod.rs",
           "//! Pinned source lexer helpers needed by the nominal frontend and module linker.\n"
           "pub(crate) mod quoted_source;\npub(crate) mod nominal;\n\n" + "\n".join(helpers))
@@ -245,6 +247,8 @@ pub fn borrow_report_file(path: &Path, compiler_git_sha: &str, digest: impl Fn(&
         lib = lib.replace("ERROR_SCHEMA,", "ERROR_SCHEMA, ERROR_HAS_FIELDS,", 1)
     if "TrapLayers" in nominal:
         lib = lib.replace("Instruction,", "Instruction, TrapLayers,", 1)
+    if "pub(crate) use coverage::{CoverSite, entry_sites, parse_covered}" in nominal:
+        lib = lib.replace("check, parse,", "check, entry_sites, parse, parse_covered, CoverSite,", 1)
     if "pub(crate) use migration::{MailDefault, MailField}" in nominal:
         lib = lib.replace("Function,", "Function, MailDefault, MailField,", 1)
     if "pub(crate) fn loop_can_exit" in nominal:

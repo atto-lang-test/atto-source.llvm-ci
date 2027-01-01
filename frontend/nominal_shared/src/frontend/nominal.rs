@@ -2432,8 +2432,13 @@ impl Parser {
     }
     fn unit_body(&mut self, module: bool, allow_library: bool) -> Result<RawUnit, String> {
         let namespace_header = if self.eat("use") {
+            // These headers have no name; the linker works it out from the path.
+            let unnamed = self.eat("default") || self.eat("folder") || self.eat("file");
             self.need("namespace")?;
-            true
+            if unnamed {
+                self.need(";")?;
+            }
+            !unnamed
         } else {
             self.eat("namespace")
         };
@@ -2719,11 +2724,10 @@ impl ModuleGraph {
         {
             return Err(error("module is missing or private"));
         }
-        if unit
-            .expected_namespace
-            .as_ref()
-            .is_some_and(|expected| parsed.namespace.as_ref() != Some(expected))
-        {
+        if unit.expected_namespace.as_deref().is_some_and(|expected| {
+            let expected = (expected != crate::frontend::DEFAULT_NAMESPACE).then_some(expected);
+            parsed.namespace.as_deref() != expected
+        }) {
             return Err(error("package namespace mismatch"));
         }
         Ok(())
@@ -5976,7 +5980,14 @@ impl<'d> Checker<'d> {
                 subject.clone(),
                 arms.iter()
                     .map(|(pattern, arm)| {
-                        let arm = Expr::Prefix("return".into(), Box::new(arm.clone()));
+                        let returned = |value: &Expr| {
+                            Box::new(Expr::Prefix("return".into(), Box::new(value.clone())))
+                        };
+                        // The counter of an arm stays outermost.
+                        let arm = match arm {
+                            Expr::Cover(site, value) => Expr::Cover(*site, returned(value)),
+                            value => *returned(value),
+                        };
                         (pattern.clone(), arm)
                     })
                     .collect(),
