@@ -1,6 +1,7 @@
 #include "oreslang/runtime/TenantVmCApi.h"
 #include "oreslang/runtime/TenantVm.hpp"
 #include "oreslang/runtime/TenantVmGuestLoader.hpp"
+#include "oreslang/runtime/TenantVmTypes.hpp"
 
 #include <condition_variable>
 #include <cstring>
@@ -15,6 +16,7 @@ struct OresVmCHost { TenantVmHost host; explicit OresVmCHost(HostLimits l) : hos
 struct OresVmCVm { VmHandle handle; };
 struct OresVmCActor { VmActor actor; };
 struct OresVmCGuest { LoadedGuest guest; };
+struct OresVmCTypes { ActorTypes types; };
 
 namespace {
 struct TurnEnd {
@@ -146,6 +148,28 @@ VmLimits from_c(const OresVmCLimits& in) {
     each_limit(in, out, [](const auto& from, auto& to) { to = from; });
     return out;
 }
+
+// Runs `make`, which returns text or bytes, and copies what it returned, or why it refused.
+template <class F>
+std::int32_t give(void* output, std::uint64_t capacity, std::uint64_t* length, F make) {
+    if (length) *length = 0;
+    if (!length || (!output && capacity)) return ORES_VM_C_VALUE_REFUSED;
+    const auto copy = [&](const auto& from, std::int32_t result) {
+        *length = from.size();
+        if (from.size() > capacity) return static_cast<std::int32_t>(ORES_VM_C_VALUE_TOO_LONG);
+        if (!from.empty()) std::memcpy(output, from.data(), from.size());
+        return result;
+    };
+    try {
+        return copy(make(), ORES_VM_C_VALUE_OK);
+    } catch (const ValueRefused& refused) {
+        try { return copy(std::string(refused.what()), ORES_VM_C_VALUE_REFUSED); } catch (...) {}
+    } catch (...) { // out of memory, and then there is none for a reason either
+    }
+    *length = 0;
+    return ORES_VM_C_VALUE_REFUSED;
+}
+std::string text(const char* from, std::uint64_t length) { return length ? std::string(from, length) : std::string(); }
 } // namespace
 
 // No C++ exception may cross into a caller in another language.
@@ -385,6 +409,34 @@ int32_t ores_vm_c_usage(OresVmCHost* h, OresVmCVm* v, OresVmCUsage* out) {
     } catch (...) {
         return ORES_VM_C_BUSY;
     }
+}
+
+int32_t ores_vm_c_types_read(const char* actors_json, uint64_t actors_json_length, const char* sha256, OresVmCTypes** types,
+                             char* output, uint64_t capacity, uint64_t* length) {
+    if (types) *types = nullptr;
+    return give(output, capacity, length, [&] {
+        if (!types || !sha256 || !actors_json) throw ValueRefused("an argument is NULL");
+        // The digest was checked when the library was loaded, so this only tells an old file from a new one.
+        *types = new OresVmCTypes{ActorTypes(text(actors_json, actors_json_length), sha256)};
+        return std::string();
+    });
+}
+void ores_vm_c_types_free(OresVmCTypes* t) { delete t; }
+
+int32_t ores_vm_c_to_frame(const OresVmCTypes* t, uint32_t kind, const char* type, const char* json, uint64_t json_length,
+                           uint8_t* output, uint64_t capacity, uint64_t* length) {
+    return give(output, capacity, length, [&] {
+        if (!t || !json) throw ValueRefused("an argument is NULL");
+        return t->types.to_frame(kind, type ? type : "", text(json, json_length));
+    });
+}
+
+int32_t ores_vm_c_from_frame(const OresVmCTypes* t, uint32_t kind, const uint8_t* frame, uint64_t frame_length, char* output,
+                             uint64_t capacity, uint64_t* length) {
+    return give(output, capacity, length, [&] {
+        if (!t || (!frame && frame_length)) throw ValueRefused("an argument is NULL");
+        return t->types.from_frame(kind, frame, frame_length);
+    });
 }
 
 } // extern "C"
