@@ -55,9 +55,37 @@ namespace oreslang {
 namespace {
 
 enum class Kind { Identifier, Integer, String, Template, PipeString, Symbol, End };
+// The spelling of a token. A string or template literal is stored without its
+// quotes, so its text may look like a keyword or symbol, as in println(")").
+// Such a literal never equals one. Read its contents through a string_view.
+class TokenText : public std::string_view {
+public:
+    constexpr TokenText() = default;
+    constexpr TokenText(std::string_view text) : std::string_view(text) {}
+    constexpr TokenText(const char* text) : std::string_view(text) {}
+    static constexpr TokenText literal(std::string_view text) {
+        TokenText result(text);
+        result.literal_ = true;
+        return result;
+    }
+    friend constexpr bool operator==(TokenText a, TokenText b) {
+        return a.literal_ == b.literal_ && a.compare(b) == 0;
+    }
+    friend constexpr bool operator==(TokenText a, std::string_view b) { return a == TokenText(b); }
+    friend constexpr bool operator==(std::string_view a, TokenText b) { return TokenText(a) == b; }
+    friend constexpr bool operator==(TokenText a, const char* b) { return a == TokenText(b); }
+    friend constexpr bool operator==(const char* a, TokenText b) { return TokenText(a) == b; }
+    friend constexpr bool operator!=(TokenText a, TokenText b) { return !(a == b); }
+    friend constexpr bool operator!=(TokenText a, std::string_view b) { return !(a == b); }
+    friend constexpr bool operator!=(std::string_view a, TokenText b) { return !(a == b); }
+    friend constexpr bool operator!=(TokenText a, const char* b) { return !(a == b); }
+    friend constexpr bool operator!=(const char* a, TokenText b) { return !(a == b); }
+private:
+    bool literal_ = false;
+};
 struct Token {
     Kind kind;
-    std::string_view text;
+    TokenText text;
     std::size_t offset;
 };
 
@@ -332,7 +360,7 @@ public:
 private:
     // Quoted text never counts as a keyword or a dot.
     static std::string_view spelling(const Token& token) {
-        return token.kind == Kind::Identifier || token.kind == Kind::Symbol ? token.text : std::string_view{};
+        return token.kind == Kind::Identifier || token.kind == Kind::Symbol ? std::string_view(token.text) : std::string_view{};
     }
     // Longest known path that starts at `first`. Outside a header, a path only
     // counts when it qualifies a member, so `foo.bar` in `foo.bar.f()` wins
@@ -539,13 +567,13 @@ private:
             if (at_ == source_.size()) throw std::runtime_error("unterminated native string at byte " + std::to_string(start));
             const auto text = source_.substr(content, at_ - content);
             ++at_;
-            return {Kind::String, text, start};
+            return {Kind::String, TokenText::literal(text), start};
         }
         if (static_cast<unsigned char>(ch) == 0x60) {
             const auto close = template_close(source_, at_ + 1, 0, start);
             const auto text = source_.substr(at_ + 1, close - at_ - 1);
             at_ = close + 1;
-            return {Kind::Template, text, start};
+            return {Kind::Template, TokenText::literal(text), start};
         }
         if (digit(ch)) {
             ++at_;
@@ -7619,7 +7647,7 @@ private:
             else if (row.wrapper == "Record" && quoted) {
                 // Bounded plain double-quoted identifier subset; no escape
                 // decoding or dynamic/computed names in this scalar profile.
-                const auto label = token_.text;
+                const std::string_view label = token_.text;
                 if (token_.offset >= source_.size() || source_[token_.offset] != '"' ||
                     label.empty() || label.size() > 128 ||
                     !(frontend::portable_name_start(static_cast<unsigned char>(label.front()))) ||
@@ -13049,8 +13077,8 @@ private:
             advance();
             auto right = quantity_atom(depth);
             const bool divide = op.text == "/";
-            if (!strict_i64_ && divide && !left.i32 && !right.i32 && left.unit.scalar() && right.unit.scalar())
-                fail("E_UNIT_SCALAR_DIVISION: two plain int operands use ordinary division");
+            if (divide && !left.i32 && !right.i32 && left.unit.scalar() && right.unit.scalar())
+                fail(kIntDivision);
             auto unit = left.unit.combine(right.unit, divide);
             left = quantity_binary(divide ? Expression::Kind::DivideQuantity : Expression::Kind::Multiply,
                 op.offset, std::move(left), std::move(right), std::move(unit));
@@ -13149,9 +13177,31 @@ private:
                 {std::move(zero), unit, 0, VerifiedI64Range(0, 0), {}},
                 std::move(term), unit);
         }
+        if (start.kind == Kind::Identifier && start.text == "Integer" && peek_next().text == ".")
+            return quantity_div_trunc(depth);
         if (verified_callable_ && start.kind == Kind::Identifier) return verified_reference(depth);
         if (start.kind != Kind::Integer) fail("E_UNIT_EXPRESSION: expected an integer quantity expression");
         return quantity_literal(start, integer_literal());
+    }
+
+    // Integer.div_trunc(a, b) on two plain ints, with the same range proof and
+    // runtime checks that division of quantities has.
+    QuantityTerm quantity_div_trunc(std::size_t depth) {
+        const auto offset = token_.offset;
+        advance();
+        require(".");
+        const std::string operation = identifier();
+        if (operation != "div_trunc")
+            fail("E_UNIT_EXPRESSION: Integer." + operation + " is unsupported here; use Integer.div_trunc");
+        require("(");
+        auto left = verified_expression(depth + 1);
+        require(",");
+        auto right = verified_expression(depth + 1);
+        require(")");
+        if (!left.unit.scalar() || !right.unit.scalar())
+            fail("E_UNIT_EXPRESSION: Integer.div_trunc takes two plain ints; use '/' for values with units");
+        return quantity_binary(Expression::Kind::DivideQuantity, offset,
+            std::move(left), std::move(right), QuantityUnit());
     }
 
     std::unique_ptr<Expression> return_expression() {
@@ -13634,8 +13684,23 @@ private:
         return left;
     }
 
-    // Truncating int division, shared by `/` and Integer.div_trunc. Literal
-    // faults are compile errors; dynamic division keeps a checked fault edge.
+    // `/` on two ints gives a double, which this front end does not have, so
+    // it is an error and never a truncated int.
+    static constexpr const char* kIntDivision =
+        "E_INT_DIVISION: '/' on two ints gives a double, which this compiler does not "
+        "support yet; whole-number division is Integer.div_trunc(a, b)";
+
+    [[noreturn]] void refuse_int_division(const Expression& left, const Expression& right) {
+        const auto not_int = [](const Expression& value) {
+            return value.kind == Expression::Kind::Boolean || value.kind == Expression::Kind::String;
+        };
+        if (not_int(left) || not_int(right))
+            fail("E_DIVISION_PROFILE_UNSUPPORTED: division requires number operands");
+        fail(kIntDivision);
+    }
+
+    // Integer.div_trunc. Literal faults are compile errors; dynamic division
+    // keeps a checked fault edge.
     std::unique_ptr<Expression> integer_division(std::unique_ptr<Expression> left,
             std::unique_ptr<Expression> right, std::size_t offset) {
         const auto signed_literal = [](const Expression& value)
@@ -13671,8 +13736,6 @@ private:
     std::unique_ptr<Expression> product() {
         auto left = unary();
         while (token_.text == "*" || token_.text == "/" || token_.text == "%") {
-            // Signed int/int truncates toward zero. Preserve literal diagnostics;
-            // ordinary dynamic scalar division has a checked terminal fault edge.
             if (token_.text == "%")
                 fail("'%' is reserved and is not AttoLang source syntax; "
                      "use Integer.rem(a, b) or Integer.mod(a, b)");
@@ -13680,10 +13743,7 @@ private:
             const auto offset = token_.offset;
             advance();
             auto right = unary();
-            if (division) {
-                left = integer_division(std::move(left), std::move(right), offset);
-                continue;
-            }
+            if (division) refuse_int_division(*left, *right);
             auto expr = make_expression(Expression::Kind::Multiply, offset);
             expr->left = std::move(left);
             expr->right = std::move(right);

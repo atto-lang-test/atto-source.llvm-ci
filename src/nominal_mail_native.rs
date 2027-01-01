@@ -155,7 +155,7 @@ impl Lower<'_, '_> {
                 );
                 Ok(self.http_out(runtime.spawn, vec![ordinal, ptr, count, access, workers]))
             }
-            CliOp::MailSend(ordinal, schema) => {
+            CliOp::MailSend(_, ordinal, schema) => {
                 let [actor, payload] = args.as_slice() else {
                     return Err("E_MAIL_SEND_ARITY".into());
                 };

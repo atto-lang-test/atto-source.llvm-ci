@@ -452,6 +452,7 @@ impl Emit<'_> {
                         BinOp::Le => 0x65,
                         BinOp::Ge => 0x66,
                         BinOp::And | BinOp::Or => unreachable!("conditions are bool"),
+                        BinOp::DivTrunc => unreachable!("Integer.div_trunc is always an int"),
                     });
                     return;
                 }
@@ -467,7 +468,8 @@ impl Emit<'_> {
                     BinOp::Ge => self.op(0x59),
                     BinOp::Eq => self.op(if int { 0x51 } else { 0x46 }),
                     BinOp::Ne => self.op(if int { 0x52 } else { 0x47 }),
-                    BinOp::Div => self.op(0x7f), // i64.div_s: statically safe divisor
+                    BinOp::Div => unreachable!("/ is always a float"),
+                    BinOp::DivTrunc => self.op(0x7f), // i64.div_s: statically safe divisor
                 }
             }
             TExpr::InlineTask { body, value } => {

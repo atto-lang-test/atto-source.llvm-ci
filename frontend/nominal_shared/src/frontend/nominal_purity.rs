@@ -13,11 +13,34 @@ struct Effects<'a> {
     conditionals: Vec<&'a Value>,
     /// The counter in front of the current instruction.
     site: Option<u32>,
+    /// Every counter in the code.
+    covers: Vec<u32>,
     /// Every call in the code, with its site and what it can reach.
-    placed: Vec<(Option<u32>, Vec<usize>)>,
+    placed: Vec<(Option<u32>, Reach)>,
+}
+pub(super) enum Reach {
+    /// The function, or each implementation of an interface method.
+    Functions(Vec<usize>),
+    /// An actor member, which has no function of its own: its entry site.
+    Member(u32),
+    /// A general actor, as an index of `Program::mail_actors`.
+    Spawn(usize),
+    Send(usize),
+}
+fn cover(instruction: &Instruction) -> Option<u32> {
+    match instruction {
+        Instruction::Cover(site) => Some(*site),
+        _ => None,
+    }
+}
+/// The sites with a counter in one checked body.
+pub(super) fn covers(body: &[Instruction]) -> Vec<u32> {
+    let mut effects = Effects::default();
+    effects.statements(body);
+    effects.covers
 }
 /// The calls of one checked body, each with the coverage site it is under.
-pub(super) fn calls(body: &[Instruction]) -> Vec<(Option<u32>, Vec<usize>)> {
+pub(super) fn calls(body: &[Instruction]) -> Vec<(Option<u32>, Reach)> {
     let mut effects = Effects::default();
     effects.statements(body);
     effects.placed
@@ -39,7 +62,10 @@ impl<'a> Effects<'a> {
         let enclosing = self.site;
         for statement in code {
             match statement {
-                Instruction::Cover(site) => self.site = Some(*site),
+                Instruction::Cover(site) => {
+                    self.site = Some(*site);
+                    self.covers.push(*site);
+                }
                 Instruction::Let(_, value) | Instruction::Eval(value) => self.value(value),
                 Instruction::Set(_, value) => {
                     self.mark("local assignment");
@@ -84,6 +110,15 @@ impl<'a> Effects<'a> {
         }
         self.site = enclosing;
     }
+    /// The result is part of the last statement.
+    fn block(&mut self, body: &'a [Instruction], result: &'a Value) {
+        let enclosing = self.site;
+        self.statements(body);
+        let last = body.iter().rev().find_map(cover);
+        self.site = last.or(enclosing);
+        self.value(result);
+        self.site = enclosing;
+    }
     fn value(&mut self, value: &'a Value) {
         match value {
             Value::Int(_) | Value::Text(_) | Value::Local(_) => {}
@@ -126,16 +161,17 @@ impl<'a> Effects<'a> {
             }
             Value::Call(function, args) | Value::CallOrdered(function, args, _) => {
                 self.calls.insert(*function);
-                self.placed.push((self.site, vec![*function]));
+                let reached = Reach::Functions(vec![*function]);
+                self.placed.push((self.site, reached));
                 self.values(args);
             }
             Value::InterfaceCall(targets, receiver, args) => {
-                for (_, function) in targets {
-                    self.calls.insert(*function);
-                    self.dispatched.insert(*function);
-                }
-                let reached = targets.iter().map(|(_, function)| *function);
-                self.placed.push((self.site, reached.collect()));
+                let targets = targets.list();
+                let reached: Vec<usize> = targets.iter().map(|(_, function)| *function).collect();
+                self.calls.extend(&reached);
+                self.dispatched.extend(&reached);
+                let reached = Reach::Functions(reached);
+                self.placed.push((self.site, reached));
                 if targets.is_empty() {
                     self.mark("unresolved interface dispatch");
                 }
@@ -181,6 +217,15 @@ impl<'a> Effects<'a> {
                 }
                 if !pure_cli(*op) {
                     self.mark("hosted capability effect");
+                }
+                match op {
+                    CliOp::MailSpawn(actor, _) => {
+                        self.placed.push((self.site, Reach::Spawn(*actor)));
+                    }
+                    CliOp::MailSend(actor, _, _) => {
+                        self.placed.push((self.site, Reach::Send(*actor)));
+                    }
+                    _ => {}
                 }
                 self.values(args);
             }
@@ -239,13 +284,15 @@ impl<'a> Effects<'a> {
             }
             Value::StateGuard(body, result) => {
                 self.mark("ambient actor state access");
-                self.statements(body);
-                self.value(result);
+                self.block(body, result);
             }
-            Value::ActorInline(body, result) | Value::Block(body, result) => {
-                self.statements(body);
-                self.value(result);
+            Value::ActorInline(body, result) => {
+                if let Some(entry) = body.iter().find_map(cover) {
+                    self.placed.push((self.site, Reach::Member(entry)));
+                }
+                self.block(body, result);
             }
+            Value::Block(body, result) => self.block(body, result),
         }
     }
 }
@@ -341,7 +388,7 @@ fn verify_choice(
                 declarations
                     .functions
                     .get(*index)
-                    .map_or("unresolved callable", |function| function.name.as_str())
+                    .map_or("a function value", |function| function.name.as_str())
             })
             .collect::<Vec<_>>();
         if names.is_empty() {
@@ -415,7 +462,7 @@ pub(super) fn check(
         for choice in &summary.conditionals {
             verify_choice(
                 choice,
-                &declarations.callable(index).name,
+                declarations.callable_name(index),
                 &summaries,
                 declarations,
             )?;
