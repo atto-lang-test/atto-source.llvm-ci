@@ -271,7 +271,23 @@ struct MailActor {
     int64_t exclusive = 0; // the start or tear_down hook runs alone
     int64_t holder = 0;    // waits for output the source did not await
     bool started = false, restarted = false;
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+    MailEvents events;
+#endif
 };
+// Records what `actor` did, or with null what code outside general actors did.
+// The caller is on the actor's lane, or holds mailbox_mutex for null.
+void mail_event([[maybe_unused]] OresSourceRootContextV1 &context, [[maybe_unused]] LocalActor *actor,
+                [[maybe_unused]] MailEventKind kind, [[maybe_unused]] int64_t peer = 0,
+                [[maybe_unused]] uint64_t value = 0) noexcept {
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+    if (context.config.actor_events < 0)
+        return;
+    const bool own = actor && actor->mail;
+    const auto *image = own ? actor->mail->code.image.get() : context.mail_program;
+    (own ? actor->mail->events : context.mail_events).add(context.mail_event_sequence, image ? image->id : 0, kind, peer, value);
+#endif
+}
 void mail_kick_locked(OresSourceRootContextV1 &context, LocalActor &actor) {
     auto &mail = *actor.mail;
     if (mail.kicked || actor.stopped)
@@ -364,6 +380,7 @@ void mail_publish(OresSourceRootContextV1 &context, LocalActor &sender) {
         }
         --target->mail->reserved;
         ATTO_SCHEDULE_RECORD("P %lld %llu", (long long)target->id, (unsigned long long)message.sequence);
+        mail_event(context, &sender, MailEventKind::send, target->id, message.sequence);
         target->mail->inbox.push_back(std::move(message));
         mail_kick_locked(context, *target);
     }
@@ -518,6 +535,8 @@ void mail_end(OresSourceRootContextV1 &context, LocalActor &actor, bool failed) 
     mail.arrays.reset();
     mail.memory.reset();
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+    if (!mail.dropped) // a slot that was never spawned did nothing
+        mail_event(context, &actor, mail.forced && !failed ? MailEventKind::cancel : MailEventKind::stop);
     mail.ended = mail.stopping = true;
     mail.route = mail.code = {};
     mail.moving = false;
@@ -581,6 +600,10 @@ void mail_failed(OresSourceRootContextV1 &context, LocalActor &actor) {
     mail.memory = std::move(memory);
     mail.started = false;
     mail.restarted = true;
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+    ++mail.events.incarnation;
+#endif
+    mail_event(context, &actor, MailEventKind::restart);
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
     mail.start_counted = true;
     ++context.mail_outstanding;
@@ -665,6 +688,7 @@ void mail_run(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, b
     const auto ran = std::move(frame.image); // keeps the image loaded until its result is counted
     mail_forget_frame(mail, id);
     if (status != ORES_SOURCE_ROOT_COMPLETED) {
+        mail_event(context, &actor, MailEventKind::panic_notice);
         {
             std::lock_guard<std::mutex> guard(context.mailbox_mutex);
             ++mail_evidence_locked(*ran.get(), mail.type).failed;
@@ -709,9 +733,10 @@ void mail_begin(OresSourceRootContextV1 &context, LocalActor &actor, MailRole ro
     task->retire = callbacks.retire;
     const auto id = task->id;
     mail.frames.emplace(id, MailFrame{image, std::move(task), role});
-    if (role == MailRole::receive)
+    if (role == MailRole::receive) {
         ++mail.receives;
-    else
+        mail_event(context, &actor, MailEventKind::receive, 0, message.sequence);
+    } else
         mail.exclusive = id;
     ATTO_SCHEDULE_RECORD("B %lld %lld %d %llu %llu", (long long)id, (long long)actor.id, static_cast<int>(role),
                          (unsigned long long)message.sequence, (unsigned long long)message.ordinal);
@@ -727,6 +752,7 @@ void mail_resume(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id
     if (outcome != ORES_NATIVE_WAKE_READY &&
         (outcome == ORES_NATIVE_WAKE_CANCELLED || !mark_readiness_failure(context, task.pending))) {
         const auto role = found->second.role;
+        mail_event(context, &actor, MailEventKind::panic_notice);
         mail_abandon_frame(context, mail, id);
         if (role == MailRole::receive)
             mail_failed(context, actor);

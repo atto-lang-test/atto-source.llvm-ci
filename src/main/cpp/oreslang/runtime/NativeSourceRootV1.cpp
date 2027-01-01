@@ -342,6 +342,9 @@ struct ProcessOptions {
     uint64_t actor_drain_ns = 30000000000ull; // how long suspended receives may hold up a migration
     std::string actor_deploy_socket, actor_store; // the endpoint of `atto deploy`
     uint64_t actor_confirm_ns = 10000000000ull;   // when a start on stored versions counts as a good one
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+    int actor_events = -1; // the file for what actors did
+#endif
 };
 ProcessOptions options(int argc, char **argv) {
     ProcessOptions result;
@@ -400,6 +403,13 @@ ProcessOptions options(int argc, char **argv) {
             if (end != raw.size() || !n || n > 64)
                 throw std::runtime_error("invalid carrier count");
             result.carriers = n;
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+        } else if (arg == "--actor-events" && i + 1 < argc && result.actor_events < 0) {
+            // Opened before the guest runs, so that a wrong path cannot fail a finished program.
+            result.actor_events = ::open(argv[++i], O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+            if (result.actor_events < 0)
+                throw std::runtime_error("--actor-events needs the path of a new file");
+#endif
 #if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
         } else if (arg == "--actor-control-fd" && i + 1 < argc) {
             const std::string_view raw(argv[++i]);
@@ -470,6 +480,7 @@ struct Request {
     bool started = false, completed = false, abandoned = false, pipe = false;
     OresNativeWakeTicket waiter{};
 };
+#include "AttoSourceActorEventsV1.inc"
 struct MailActor;
 struct MailImage;
 struct MailRollout;
@@ -630,6 +641,10 @@ struct OresSourceRootContextV1 {
     std::map<size_t, std::shared_ptr<MailRollout>> mail_rollouts; // by actor type; guarded by mailbox_mutex
     std::map<int64_t, LocalActor> actors;
     size_t mail_unspawned = 0; // reserved slots without a start
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+    std::atomic<uint64_t> mail_event_sequence{0};
+    MailEvents mail_events; // guarded by mailbox_mutex
+#endif
     std::vector<LocalActor *> mail_slots;
     size_t mail_outstanding = 0; // accepted messages and start hooks not settled
     bool mail_failed = false;
@@ -2768,6 +2783,21 @@ void detach(OresSourceRootContextV1 &context) {
     require(context.strings != nullptr);
 }
 #include "NativeSourceMailActorsV1.inc"
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+// No lane runs any more.
+void write_actor_events(const OresSourceRootContextV1 &context) {
+    if (context.config.actor_events < 0)
+        return;
+    MailEventFile file;
+    file.add(0, "main", context.mail_events);
+    for (const auto &[id, actor] : context.actors)
+        if (actor.mail)
+            file.add(id, actor.mail->name, actor.mail->events);
+    const bool written = file.write(context.config.actor_events);
+    if (::close(context.config.actor_events) || !written)
+        throw std::runtime_error("cannot write the actor events");
+}
+#endif
 #if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
 #include "AttoSourceActorUpgradeV1.inc"
 #endif
@@ -3182,6 +3212,9 @@ int run(OresSourceRootContextV1 &context) {
     require(ores_native_vm_close(context.vm));
     context.vm = nullptr;
     write_workers_receipt(context);
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+    write_actor_events(context);
+#endif
 #if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
     if (!context.exit_code && !context.cancellation.load(std::memory_order_acquire))
         deploy.started();
@@ -5334,10 +5367,18 @@ static bool mail_init_values(const OresSourceMailActorDescriptorV1 &descriptor, 
             return false;
     return true;
 }
+// Records what the calling actor did, or main and its tasks. mailbox_mutex is held.
+static void mail_sender_event([[maybe_unused]] OresSourceRootContextV1 &context, [[maybe_unused]] MailEventKind kind,
+                              [[maybe_unused]] int64_t peer) {
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+    mail_event(context, current_mail() ? active_task->home : active_actor ? active_actor->actor : nullptr, kind, peer);
+#endif
+}
 static void mail_start(OresSourceRootContextV1 &context, LocalActor &actor, std::vector<ores::source_transfer::FrozenValue> values) {
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
     actor.mail->spawned = true;
     --context.mail_unspawned;
+    mail_sender_event(context, MailEventKind::spawn, actor.id);
     if (actor.mail->ended || actor.mail->forced)
         return;
     actor.init_values = std::move(values);
@@ -5423,9 +5464,10 @@ static bool mail_admit(OresSourceRootContextV1 &context, LocalActor &actor, uint
             refused = {ORES_SOURCE_SEND_TERMINATED, "TERMINATED: actor " + mail.name + " has ended"};
         else if (mail.stopping)
             refused = {ORES_SOURCE_SEND_CLOSED, "CLOSED: actor " + mail.name + " is stopping"};
-        else if (mail.inbox.size() + mail.reserved >= mail_capacity)
+        else if (mail.inbox.size() + mail.reserved >= mail_capacity) {
             refused = {ORES_SOURCE_SEND_FULL, "FULL: mailbox of actor " + mail.name + " is full"};
-        else {
+            mail_sender_event(context, MailEventKind::mailbox_pressure, actor.id);
+        } else {
             message.sequence = mail.next_sequence++;
             sequence = static_cast<int64_t>(message.sequence);
             ATTO_SCHEDULE_RECORD("S %lld %lld %lld %llu 0", (long long)(active_task ? active_task->id : 0),
@@ -5437,6 +5479,7 @@ static bool mail_admit(OresSourceRootContextV1 &context, LocalActor &actor, uint
                 sender->outbox.push_back({&actor, std::move(message)});
             } else {
                 ATTO_SCHEDULE_RECORD("P %lld %lld", (long long)actor.id, (long long)sequence);
+                mail_event(context, nullptr, MailEventKind::send, actor.id, message.sequence);
                 mail.inbox.push_back(std::move(message));
                 mail_kick_locked(context, actor);
             }
