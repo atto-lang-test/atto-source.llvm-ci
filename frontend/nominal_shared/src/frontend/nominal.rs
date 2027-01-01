@@ -77,7 +77,9 @@ fn lex(source: &str) -> Result<Vec<String>, String> {
 }
 /// The tokens and the byte each one starts at.
 fn lex_at(source: &str) -> Result<(Vec<String>, Vec<usize>), String> {
-    use crate::frontend::{line_break_width, quoted_source, skip_block_comment};
+    use crate::frontend::{
+        line_break_width, primitive_spelling::canonical_after, quoted_source, skip_block_comment,
+    };
     if source.len() > MAX_SOURCE {
         return Err(error("source limit"));
     }
@@ -173,6 +175,7 @@ fn lex_at(source: &str) -> Result<(Vec<String>, Vec<usize>), String> {
             tokens.push("else do".into());
             continue;
         }
+        let word = canonical_after(tokens.last().map(String::as_str), word);
         tokens.push(word.to_owned());
     }
     tokens.push("<eof>".into());

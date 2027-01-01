@@ -120,7 +120,9 @@ def main():
     ]
     write("src/frontend/mod.rs",
           "//! Pinned source lexer helpers needed by the nominal frontend and module linker.\n"
-          "pub(crate) mod quoted_source;\npub(crate) mod nominal;\n\n" + "\n".join(helpers))
+          "pub(crate) mod quoted_source;\npub(crate) mod nominal;\n"
+          "#[allow(dead_code)]\n#[path = \"../../../src/primitive_spelling.rs\"]\n"
+          "pub(crate) mod primitive_spelling;\n\n" + "\n".join(helpers))
     write("src/frontend/quoted_source.rs", read("src/quoted_source.rs"))
 
     scalar = read("src/functional_pipelines_core.rs")

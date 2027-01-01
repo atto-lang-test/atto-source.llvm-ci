@@ -7,6 +7,7 @@
 //! they can be rejected with a precise diagnostic instead of a generic error.
 
 use crate::diag::{Diagnostic, Pos};
+use crate::primitive_spelling::canonical_after;
 
 // Generated subset of atto-common-source diagnostics.rs
 const E_BANG_KEYWORD_WHITESPACE: &str = "E_BANG_KEYWORD_WHITESPACE";
@@ -228,7 +229,12 @@ fn lex_profile(source: &str, regex_guest: bool) -> Result<Vec<Token>, Diagnostic
                 bump!();
                 Tok::YieldStar
             } else {
-                Tok::Ident(if s == "susp" { "suspends".to_owned() } else { s })
+                let member = matches!(out.last(), Some(Token { tok: Tok::Dot, .. }));
+                Tok::Ident(if s == "susp" {
+                    "suspends".to_owned()
+                } else {
+                    canonical_after(member.then_some("."), &s).to_owned()
+                })
             };
             out.push(Token { tok, pos });
             continue;

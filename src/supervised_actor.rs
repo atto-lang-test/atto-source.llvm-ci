@@ -1,4 +1,5 @@
 //! Closed actor lifecycle profile. No fallback for unrecognized tokens.
+use atto_compiler::primitive_spelling::canonical_after;
 use std::collections::VecDeque;
 
 type Result<T> = std::result::Result<T, &'static str>;
@@ -40,7 +41,7 @@ impl<'a> Tokens<'a> {
                     .take_while(|c| c.is_ascii_alphanumeric() || *c == b'_')
                     .count()
                     .max(1);
-                tokens.push_back(&s[..n]);
+                tokens.push_back(canonical_after(tokens.back().copied(), &s[..n]));
                 s = &s[n..];
             }
         }

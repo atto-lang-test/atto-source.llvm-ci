@@ -1,4 +1,5 @@
 #pragma once
+#include "PrimitiveSpelling.hpp"
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
@@ -84,7 +85,10 @@ inline std::string lower_nominal_enum_v1(std::string_view source) {
             std::to_string(at));
         if (tokens.size() >= 10000)
             throw std::runtime_error("ADT v1 token count exceeds limit");
-        tokens.push_back({std::string(source.substr(at, i - at)), at, is_ident});
+        const auto word = oreslang::frontend::canonical_primitive_after(
+            tokens.empty() ? std::string_view{} : std::string_view(tokens.back().value),
+            source.substr(at, i - at));
+        tokens.push_back({std::string(word), at, is_ident});
     }
     tokens.push_back({"", source.size(), false});
     struct Reader {

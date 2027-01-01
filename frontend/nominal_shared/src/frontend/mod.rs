@@ -1,6 +1,9 @@
 //! Pinned source lexer helpers needed by the nominal frontend and module linker.
 pub(crate) mod quoted_source;
 pub(crate) mod nominal;
+#[allow(dead_code)]
+#[path = "../../../src/primitive_spelling.rs"]
+pub(crate) mod primitive_spelling;
 
 pub(crate) const DEFAULT_NAMESPACE: &str = "default";
 

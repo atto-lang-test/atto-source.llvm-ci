@@ -22,6 +22,7 @@ pub mod directed_pipe;
 pub mod generator_cfg;
 pub mod generator_frame;
 pub mod lexer;
+pub mod primitive_spelling;
 pub mod regex_pattern_v1;
 pub mod reactive_plan;
 /// Declaration-only architecture metadata preview; not executable admission.
