@@ -71,7 +71,7 @@ mod mail;
 mod migration;
 #[path = "nominal_namespace.rs"]
 mod namespace;
-pub use namespace::shared_names;
+pub use namespace::{published_names, shared_names};
 #[path = "nominal_stream.rs"]
 mod stream;
 #[path = "nominal_targets.rs"]
@@ -607,6 +607,11 @@ struct RawUnit {
     named: namespace::Named,
     /// What the file publishes from other files.
     reexports: Vec<export::Reexport>,
+    /// An imported namespace, which holds only names that its importer may use:
+    /// declarations of files in `named`, and no own ones.
+    facade: bool,
+    /// The words of the source, until its imports are bound.
+    words: HashSet<String>,
     provider: Option<cli::Provider>,
     uses_http: bool,
 }
@@ -629,6 +634,7 @@ fn binary_rank(op: &str) -> Option<u8> {
     })
 }
 struct Parser {
+    words: HashSet<String>,
     tokens: Vec<String>,
     at: usize,
     /// Names that the bodies parsed so far return or take.
@@ -677,6 +683,7 @@ impl Parser {
         imports: &'a [LinkedUnit],
         shared: impl Iterator<Item = &'a str>,
     ) -> Result<Self, String> {
+        let members = namespace::members(imports);
         let modules = imports
             .iter()
             .filter(|unit| {
@@ -686,9 +693,24 @@ impl Parser {
                 )
             })
             .map(|unit| unit.local_name.as_str())
-            .chain(shared);
+            .chain(shared)
+            .map(str::to_owned)
+            .chain(members);
+        let modules: Vec<String> = modules.collect();
+        let modules = modules.iter().map(String::as_str);
+        let tokens = lex(source)?;
+        // Only a namespace import asks which of its names the file uses.
+        let namespaces = imports
+            .iter()
+            .any(|unit| unit.kind == LinkedImportKind::Namespace);
+        let words = if namespaces {
+            namespace::words(&tokens)
+        } else {
+            HashSet::new()
+        };
         Ok(Self {
-            tokens: crate::module_names::normalize(lex(source)?, modules).map_err(error)?,
+            words,
+            tokens: crate::module_names::normalize(tokens, modules).map_err(error)?,
             at: 0,
             guard_binding: None,
             targets: Vec::new(),
@@ -2960,6 +2982,8 @@ impl Parser {
             imports: HashMap::new(),
             named: namespace::Named::default(),
             reexports,
+            facade: false,
+            words: std::mem::take(&mut self.words),
             provider: None,
         };
         unit.apply(&exports)?;
@@ -2977,6 +3001,7 @@ impl Parser {
         {
             let mut library = unit.file_modules.remove(0);
             library.namespace = unit.namespace;
+            library.words = unit.words;
             return Ok(library);
         }
         Ok(unit)
@@ -3204,11 +3229,6 @@ impl ModuleGraph {
             return Ok(());
         }
         if unit.kind != LinkedImportKind::Module {
-            if unit.kind == LinkedImportKind::Namespace && modules {
-                return Err(error(
-                    "a file that declares modules cannot be imported as a namespace yet",
-                ));
-            }
             if unit.kind != LinkedImportKind::Namespace {
                 return match unit.expected_namespace.as_deref() {
                     Some(expected) => Self::check_namespace(parsed, expected),
@@ -3254,7 +3274,14 @@ impl ModuleGraph {
     }
     /// Loads the files that `user` imports and binds the local names.
     fn bind_imports(&mut self, user: &mut RawUnit, imports: &[LinkedUnit]) -> Result<(), String> {
+        let words = std::mem::take(&mut user.words);
         for unit in imports {
+            if unit.kind == LinkedImportKind::Namespace && unit.package_namespace() {
+                let files = unit.imports.iter().map(|file| self.imported(file));
+                let files = files.collect::<Result<Vec<_>, _>>()?;
+                self.bind_namespace(user, unit, &files, &words)?;
+                continue;
+            }
             let index = self.imported(unit)?;
             let local = unit.local_name.clone();
             if let Some(line) = local.strip_prefix("$export") {
@@ -3275,6 +3302,10 @@ impl ModuleGraph {
             // No import can spell the name of a file loaded for its namespace.
             if !local.starts_with('$') {
                 self.bound.insert(index);
+                if unit.kind == LinkedImportKind::Namespace && self.needs_facade(index) {
+                    self.bind_namespace(user, unit, &[index], &words)?;
+                    continue;
+                }
             }
             if user.imports.insert(local, index).is_some() {
                 return Err(error("duplicate module binding"));
@@ -3370,6 +3401,9 @@ pub enum Ty {
     Enum(usize),
     /// An enum with fields: an immutable record.
     Data(usize),
+    /// An enum with a field that has an owner, such as an object, an array or the
+    /// enum itself. It owns its fields, so it has one owner too.
+    Owning(usize),
     /// The `as r` view of one matched variant.
     EnumCase(usize, usize),
     /// A reserved actor that has not been spawned.
@@ -3432,6 +3466,7 @@ impl Ty {
                 | Self::Array(_)
                 | Self::Option(_)
                 | Self::Result(_)
+                | Self::Owning(_)
                 | Self::Slot(_)
                 | Self::Future(_)
                 | Self::HttpExchange
@@ -3690,6 +3725,7 @@ pub struct ArrayFreeTypes {
     classes: Vec<Vec<bool>>,
     options: Vec<bool>,
     results: Vec<bool>,
+    enums: Vec<bool>,
 }
 impl ArrayFreeTypes {
     pub fn ty(&self, ty: Ty) -> bool {
@@ -3700,6 +3736,7 @@ impl ArrayFreeTypes {
             Ty::Class(class) => self.class(class),
             Ty::Option(index) => self.options.get(index).is_some_and(|free| *free),
             Ty::Result(index) => self.results.get(index).is_some_and(|free| *free),
+            Ty::Data(id) | Ty::Owning(id) => self.enums.get(id).is_some_and(|free| *free),
             _ => false,
         }
     }
@@ -4091,6 +4128,7 @@ impl Declarations {
                 .collect(),
             options: vec![true; options.len()],
             results: vec![true; results.len()],
+            enums: vec![true; self.enums.len()],
         };
         loop {
             let next = ArrayFreeTypes {
@@ -4103,6 +4141,9 @@ impl Declarations {
                 results: results
                     .iter()
                     .map(|(ok, failure)| free.ty(*ok) && free.ty(*failure))
+                    .collect(),
+                enums: (0..self.enums.len())
+                    .map(|id| self.enum_fields(id).all(|field| free.ty(field)))
                     .collect(),
             };
             if next == free {
@@ -4503,6 +4544,7 @@ impl Declarations {
                         | Ty::Array(_)
                         | Ty::Option(_)
                         | Ty::Result(_)
+                        | Ty::Owning(_)
                         | Ty::Interface(_)
                         | Ty::Function(_)
                         | Ty::Future(_)
@@ -6788,10 +6830,11 @@ impl<'d> Checker<'d> {
         self.protect(scope, body, &cleanup, Some(handle), result)
     }
     /// `return p` of a local that owns its value means `return take! p`, also
-    /// inside `Some`, `Ok` or `Err` and in the arms of a conditional or `match`. The
+    /// inside `Some`, `Ok`, `Err` or the variant of an enum, and in the arms of a
+    /// conditional or `match`. The
     /// local ends here, so the caller can only receive ownership. A borrowed
     /// name stays as it is and is rejected by the owned result.
-    fn returned(scope: &Scope, value: &Expr) -> Expr {
+    fn returned(&self, scope: &Scope, value: &Expr) -> Expr {
         match value {
             Expr::Name(name)
                 if scope
@@ -6803,13 +6846,24 @@ impl<'d> Checker<'d> {
             Expr::Call(callee, args) if matches!(callee.as_ref(), Expr::Name(name) if matches!(name.as_str(), "Some" | "Ok" | "Err")) => {
                 Expr::Call(
                     callee.clone(),
-                    args.iter().map(|arg| Self::returned(scope, arg)).collect(),
+                    args.iter().map(|arg| self.returned(scope, arg)).collect(),
                 )
             }
+            Expr::Variant(callee, fields) if self.names_variant(scope, callee) => Expr::Variant(
+                callee.clone(),
+                fields
+                    .iter()
+                    .map(|(name, value)| (name.clone(), self.returned(scope, value)))
+                    .collect(),
+            ),
+            Expr::Call(callee, args) if self.names_variant(scope, callee) => Expr::Call(
+                callee.clone(),
+                args.iter().map(|arg| self.returned(scope, arg)).collect(),
+            ),
             Expr::Choose(condition, yes, no) => Expr::Choose(
                 condition.clone(),
-                Box::new(Self::returned(scope, yes)),
-                Box::new(Self::returned(scope, no)),
+                Box::new(self.returned(scope, yes)),
+                Box::new(self.returned(scope, no)),
             ),
             // An arm binds names of its own, so its scope decides.
             Expr::Match(result, subject, arms) => Expr::Match(
@@ -6832,6 +6886,11 @@ impl<'d> Checker<'d> {
             _ => value.clone(),
         }
     }
+    /// `Tree.Node` where `Tree` is an enum.
+    fn names_variant(&self, scope: &Scope, callee: &Expr) -> bool {
+        matches!(callee, Expr::Member(owner, _)
+            if matches!(self.enum_of(scope, owner), Ok(Some(_))))
+    }
     fn consume(&mut self, scope: &mut Scope, name: &str) -> Result<TypedValue, String> {
         if let Some(list) = self.take_targets(scope, name)? {
             return Ok(list);
@@ -6847,7 +6906,7 @@ impl<'d> Checker<'d> {
             && (self.signature.copy
                 || matches!(
                     binding.ty,
-                    Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::Enum(_)
+                    Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::Enum(_) | Ty::Data(_)
                 ))
         {
             if self
@@ -6952,7 +7011,8 @@ impl<'d> Checker<'d> {
             | Ty::Text
             | Ty::Enum(_)
             | Ty::Class(_)
-            | Ty::Shared(_) => true,
+            | Ty::Shared(_)
+            | Ty::Owning(_) => true,
             Ty::Array(kind) => self.exchangeable(self.declarations.array_element(kind)),
             Ty::Option(_) => self
                 .declarations
@@ -7029,7 +7089,7 @@ impl<'d> Checker<'d> {
         if let Expr::Prefix(marker, value) = expr
             && marker == "return"
         {
-            let value = Self::returned(scope, value);
+            let value = self.returned(scope, value);
             return self.expression_expected(scope, &value, expected);
         }
         if let Some(value) = self.open_variant(scope, expr, expected)? {
@@ -7279,6 +7339,18 @@ impl<'d> Checker<'d> {
         })
     }
 
+    /// Whether an expression gives a loan, also as an arm of a conditional or a match.
+    /// A guard gives out copies only, even of a type for which a loan would be a copy.
+    fn writes_loan(expr: &Expr) -> bool {
+        match expr {
+            Expr::Prefix(op, _) => matches!(op.as_str(), "borrow!" | "borrow! mut"),
+            Expr::Choose(_, yes, no) => Self::writes_loan(yes) || Self::writes_loan(no),
+            Expr::Match(_, _, arms) => arms.iter().any(|(_, arm)| Self::writes_loan(arm)),
+            Expr::Cover(_, value) => Self::writes_loan(value),
+            _ => false,
+        }
+    }
+
     fn lower_state_guard(
         &mut self,
         scope: &mut Scope,
@@ -7302,6 +7374,9 @@ impl<'d> Checker<'d> {
         }
         if self.signature.actor.is_none() {
             return Err(error("state guard outside actor"));
+        }
+        if result.is_some_and(Self::writes_loan) {
+            return Err(error("critical state arm cannot leak borrowed state"));
         }
         let effects = self.state_effects();
         if (write && !effects.1) || (!write && !effects.0) {
@@ -7725,7 +7800,11 @@ impl<'d> Checker<'d> {
                     && let Ok(binding) = Self::local(scope, local)
                     && let Ty::EnumCase(id, ordinal) = binding.ty
                 {
-                    return self.enum_case_member(id, ordinal, binding.index, name);
+                    let binding = binding.clone();
+                    if let Some(root) = binding.loan_root {
+                        self.temporary_loans.insert(root);
+                    }
+                    return self.enum_case_member(id, ordinal, &binding, name);
                 }
                 if let Some(value) = self.pipe_mail_member(scope, receiver, name, false)? {
                     return Ok(value);
@@ -8321,6 +8400,11 @@ impl<'d> Checker<'d> {
                     }
                     return Err(error("binary operand type mismatch"));
                 }
+                if matches!(lhs.ty, Ty::Owning(_)) {
+                    return Err(error(
+                        "E_EQUALITY: an enum that holds an object, an array or itself cannot be compared yet; use match",
+                    ));
+                }
                 if let ("==" | "eq" | "!=" | "neq", Ty::Data(id)) = (op.as_str(), lhs.ty) {
                     let equal = matches!(op.as_str(), "==" | "eq");
                     return self.enum_equality(id, equal, lhs.value, rhs.value);
@@ -8538,7 +8622,7 @@ impl<'d> Checker<'d> {
                 _ => None,
             });
             self.site = last.or(self.site);
-            let result = result.map(|value| Self::returned(&member_scope, &value));
+            let result = result.map(|value| self.returned(&member_scope, &value));
             let value = match result {
                 Some(value) => self
                     .expression_expected(&mut member_scope, &value, Some(result_ty))?
@@ -9463,7 +9547,7 @@ impl<'d> Checker<'d> {
                     || (!field.mutable && (matches!(field.ty, Ty::Channel(_)) || matches!(field.ty, Ty::Array(array) if self.declarations.array_element(array).persistent_array_element())))
             }),
             Ty::Option(_) => self.declarations.byte_option_schema(ty).is_some(),
-            Ty::Interface(_) | Ty::Function(_) | Ty::Shared(_) | Ty::Result(_) => false,
+            Ty::Interface(_) | Ty::Function(_) | Ty::Shared(_) | Ty::Result(_) | Ty::Owning(_) => false,
             _ => true,
         }
         };
@@ -9705,6 +9789,23 @@ impl<'d> Checker<'d> {
             Expr::Choose(condition, yes, no) => [condition, yes, no]
                 .iter()
                 .any(|part| Self::expression_may_use(part, name)),
+            Expr::Type(_) => false,
+            Expr::Cover(_, value) => Self::expression_may_use(value, name),
+            Expr::Variant(callee, fields) => {
+                Self::expression_may_use(callee, name)
+                    || fields
+                        .iter()
+                        .any(|(_, value)| Self::expression_may_use(value, name))
+            }
+            Expr::Match(_, subject, arms) => {
+                Self::expression_may_use(subject, name)
+                    || arms.iter().any(|(pattern, arm)| {
+                        Self::expression_may_use(arm, name)
+                            || pattern
+                                .guard()
+                                .is_some_and(|guard| Self::expression_may_use(guard, name))
+                    })
+            }
             _ => true,
         }
     }
@@ -10512,7 +10613,7 @@ impl<'d> Checker<'d> {
                         Some(value) => {
                             let value = self.expression_expected(
                                 scope,
-                                &Self::returned(scope, value),
+                                &self.returned(scope, value),
                                 Some(self.signature.result),
                             )?;
                             Some(
