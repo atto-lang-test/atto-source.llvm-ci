@@ -15,11 +15,11 @@ fixtures="$repo_root/tests/mtd-receiver-v1"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-# Compile four guest programs: three local classes with receiver mtd and
+# Compile five guest programs: four local classes with receiver mtd and
 # two separate actor identities with their own native on_message handlers.
 # The native actor subset is not yet equivalent to Java's arbitrary actor mtd.
 for guest in positive-local-class.atto positive-receiver-spellings.atto \
-    positive-owner-only-const-read.atto positive-two-actors-forward.atto; do
+    positive-owner-only-const-read.atto positive-impl-block-write.atto positive-two-actors-forward.atto; do
   "$compiler" "$fixtures/$guest" > "$tmp/main.ll" 2> "$tmp/compile.err"
   if [[ ! -s "$tmp/main.ll" ]]; then
     echo "native receiver/actor fixture $guest generated no LLVM IR" >&2
@@ -90,4 +90,4 @@ check_negative negative-readonly-indirect-write.atto 'cannot mutably reborrow sh
 check_negative negative-duplicate-before-class.atto NATIVE_MTD_DUPLICATE_SLOT
 check_negative negative-actor-after-method.atto NATIVE_MTD_LOCAL_CLASS_REQUIRED
 check_negative negative-const-lent-for-writing.atto 'cannot mutably borrow immutable owner'
-echo "PASS: four native guest fixtures (O0/O2) and twenty-one fail-closed cases; sanitized=$sanitized"
+echo "PASS: five native guest fixtures (O0/O2) and twenty-one fail-closed cases; sanitized=$sanitized"
