@@ -5,9 +5,12 @@
 +//! Which functions and loop rounds may free the arrays they made, and which loop
 +//! rounds may free their text and objects.
  //!
-@@ -7,4 +8,19 @@
+@@ -7,5 +8,21 @@
  //! does not follow. Anything unclear keeps the arrays until the caller returns.
+-//! A thrown or raised error is no way out: its fields cannot hold an array.
 -use super::{Function, Guest, Instruction, Program};
++//! A thrown or raised error is no way out: its fields cannot hold an array, and
++//! one that leaves a loop also skips the end of the round.
 +//!
 +//! Text and objects have a bounded table too, in the region of the invocation.
 +//! The same analysis finds the rounds after which none of theirs is reachable.
@@ -26,7 +29,7 @@
 +pub(super) const TEXT: u8 = 1;
 +pub(super) const RECORDS: u8 = 2;
  
-@@ -16,5 +32,17 @@
+@@ -17,5 +34,17 @@
      parameters: BTreeSet<usize>,
 -}
 +    /// Text into a variable from before the round, which can keep it.
@@ -45,12 +48,12 @@
  pub(super) struct ArrayLifetimes {
 +    kind: Kind,
      /// Every returned value is an object or array made during the call.
-@@ -24,2 +52,4 @@
+@@ -25,2 +54,4 @@
      leaves_arrays: Vec<bool>,
 +    /// The tables of text and objects that a call adds to.
 +    makes: Vec<u8>,
  }
-@@ -136,7 +166,15 @@
+@@ -144,7 +175,15 @@
          }
 +        // For arrays the visitor gives up at these, for handles at most of them.
 +        Guest::StateGuard(code, value) | Guest::ActorInline(code, value) => {
@@ -70,7 +73,7 @@
 -        | Guest::Cli(..)
 +        Guest::Http(..)
          | Guest::CliStaticSelect(..)
-@@ -147,12 +185,20 @@
+@@ -155,12 +194,20 @@
          | Guest::ChannelNew(..)
 -        | Guest::SuspCall(..)
          | Guest::HeldAwait(..)
@@ -98,7 +101,7 @@
 +        }
 +    }
      matches!(
-@@ -179,2 +225,23 @@
+@@ -187,2 +234,23 @@
  
 +/// The runtime keeps no handle that it is given: it copies text and messages.
 +fn copies_its_values(op: CliOp) -> bool {
@@ -107,7 +110,7 @@
 +        CliOp::Nio(NioOp::Sleep)
 +            | CliOp::Write(..)
 +            | CliOp::MailSend(..)
-+            | CliOp::MailRestarted(_)
++            | CliOp::MailRestarted
 +            | CliOp::MailStateGet(_)
 +            | CliOp::MailStateSet(_)
 +            | CliOp::MailStateArray(..)
@@ -122,7 +125,7 @@
 +}
 +
  /// The code whose arrays are in question: a whole function, or one loop round.
-@@ -259,4 +326,13 @@
+@@ -273,4 +341,13 @@
      }
 -    /// The value is no array and leads to none.
 -    fn array_free(&self, value: &Guest) -> bool {
@@ -138,7 +141,7 @@
 +            return self.number(value);
 +        }
          let types = &self.program.array_free;
-@@ -289,8 +365,30 @@
+@@ -303,8 +380,30 @@
              Guest::Field(class, field, _) => types.field(*class, *field),
 -            Guest::Choose(_, yes, no) => self.array_free(yes) && self.array_free(no),
 -            Guest::SumUnwrapOr(_, _, fallback) => self.array_free(fallback),
@@ -175,12 +178,12 @@
 +            Guest::Choose(_, yes, no) => self.number(yes) && self.number(no),
 +            Guest::Block(_, value) => self.number(value),
              _ => false,
-@@ -324,3 +422,3 @@
+@@ -338,3 +437,3 @@
                  Node::Code(Instruction::SetField(_, _, ty, target, value, _)) => {
 -                    if !self.program.array_free.ty(*ty) && !self.array_free(value) {
 +                    if !self.free_type(*ty) && !self.free(value) {
                          self.store_into(target, &mut stores);
-@@ -331,4 +429,9 @@
+@@ -345,4 +444,9 @@
                      let outlives = !self.whole && !self.declared.contains(local);
 -                    if (rebinds_parameter || outlives) && !self.array_free(value) {
 -                        stores.anywhere = true;
@@ -192,17 +195,17 @@
 +                            stores.anywhere = true;
 +                        }
                      }
-@@ -337,3 +440,3 @@
+@@ -351,3 +455,3 @@
                  Node::Value(Guest::ArrayAdd(array, value, scalar)) => {
 -                    if !scalar && !self.array_free(value) {
 +                    if !scalar && !self.free(value) {
                          self.store_into(array, &mut stores);
-@@ -342,3 +445,3 @@
+@@ -356,3 +460,3 @@
                  Node::Value(Guest::ArraySet(array, _, value, ty)) => {
 -                    if !self.program.array_free.ty(*ty) && !self.array_free(value) {
 +                    if !self.free_type(*ty) && !self.free(value) {
                          self.store_into(array, &mut stores);
-@@ -346,3 +449,13 @@
+@@ -360,3 +464,13 @@
                  }
 -                Node::Value(Guest::Call(function, arguments)) => {
 +                Node::Value(
@@ -217,12 +220,12 @@
 +                    Guest::Call(function, arguments) | Guest::SuspCall(function, arguments),
 +                ) => {
                      let arguments = arguments.iter().enumerate().collect::<Vec<_>>();
-@@ -363,3 +476,3 @@
+@@ -377,3 +491,3 @@
                  }
 -                Node::Value(value) => stores.anywhere |= not_followed(value),
 +                Node::Value(value) => stores.anywhere |= not_followed(self.lifetimes.kind, value),
              }
-@@ -379,3 +492,38 @@
+@@ -393,3 +507,40 @@
                  .any(|(_, function)| self.lifetimes.leaves_arrays[*function]),
 -            Node::Value(value) => not_followed(value),
 +            Node::Value(value) => not_followed(Kind::Arrays, value),
@@ -246,10 +249,12 @@
 +                    | Guest::Sum(..)
 +                    | Guest::ArrayGetCopy(..)
 +                    | Guest::ArrayPop(..)
++                    | Guest::TrapFlat(..)
 +                    | Guest::InterfaceCast(_) => RECORDS,
 +                    Guest::TextFromCodepoints(..)
 +                    | Guest::Cli(..)
 +                    | Guest::Await(..)
++                    | Guest::TrapCall(..)
 +                    | Guest::TrapAwait(..) => TEXT | RECORDS,
 +                    Guest::Call(function, _)
 +                    | Guest::CallOrdered(function, ..)
@@ -262,23 +267,23 @@
 +                },
 +            }
          })
-@@ -398,3 +546,3 @@
+@@ -412,3 +563,3 @@
  impl ArrayLifetimes {
 -    pub(super) fn new(program: &Program) -> Self {
 +    pub(super) fn new(program: &Program, kind: Kind) -> Self {
          let functions = &program.functions;
-@@ -402,2 +550,3 @@
+@@ -416,2 +567,3 @@
          let mut lifetimes = Self {
 +            kind,
              fresh_result: vec![false; count],
-@@ -405,4 +554,5 @@
+@@ -419,4 +571,5 @@
              leaves_arrays: vec![false; count],
 +            makes: vec![0; count],
          };
 -        if !program.uses_arrays {
 +        if kind == Kind::Arrays && !program.uses_arrays {
              return lifetimes;
-@@ -418,2 +568,9 @@
+@@ -432,2 +585,9 @@
          }) {}
 +        if kind == Kind::Handles {
 +            while lifetimes.pass(program, |region, lifetimes, index| {
@@ -288,11 +293,11 @@
 +            return lifetimes;
 +        }
          while lifetimes.pass(program, |region, lifetimes, index| {
-@@ -439,2 +596,3 @@
+@@ -453,2 +613,3 @@
                  Some(Change::LeavesArrays) => self.leaves_arrays[index] = true,
 +                Some(Change::Makes(makes)) => self.makes[index] = makes,
                  None => {}
-@@ -472,2 +630,52 @@
+@@ -486,2 +647,52 @@
      }
 +    /// The tables that some loop of the program empties.
 +    pub(super) fn tables(&self, program: &Program) -> u8 {
@@ -345,7 +350,7 @@
 +        }
 +    }
  }
-@@ -477,2 +685,3 @@
+@@ -491,2 +702,3 @@
      LeavesArrays,
 -}
 +    Makes(u8),

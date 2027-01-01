@@ -11,6 +11,7 @@ const expected = {
   frees: ['sent 150000', 'total 150000', 'find f150000 after f149999', 'swapped ba',
     'work r200000.2 r3 r0.2,r50000.2,r100000.2,r150000.2,r200000.2,'],
   keeps: ['kept7 item0 item500 item999', 'zyx'],
+  control: ['thrown 100000 h99999', 'climbed 210000', 'caught 75000 last even 149998'],
 };
 let passed = 0;
 await Promise.all(Object.entries(expected).map(async ([name, lines]) => {

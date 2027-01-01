@@ -14,7 +14,8 @@ it can show that nothing older still uses them:
   everything, as before. So does one with an operation the analysis does not
   know, such as file, network, channel or `Bytes` operations.
 
-This also covers loops that suspend, and calls to other functions in a loop.
+This also covers loops that suspend, calls to other functions in a loop, functions
+that call themselves from a loop, and errors that are caught in the round.
 
 Not covered: text in a program without actors or other suspending code, if it
 prints. The thread that writes the output may still read that text.

@@ -2,7 +2,7 @@
 +++ b/src/nominal_native.rs
 @@ -1,2 +1,2 @@
 -//! Independent native code generation for the synchronous nominal graph.
-+//! Nominal graph SSA planning pinned from atto-source.cranelift a9ce2402be26.
++//! Nominal graph SSA planning pinned from atto-source.cranelift 3635eb0b2137.
  //! Checked record/String ABI operations are shared with native runtimes; the
 @@ -4,13 +4,12 @@
  use crate::nominal_frontend::{
@@ -24,12 +24,12 @@
 -use cranelift_object::{ObjectBuilder, ObjectModule};
 +use cranelift_module::{DataDescription, FuncId, Linkage};
  use std::collections::{BTreeMap, BTreeSet};
-@@ -80,3 +79,3 @@
+@@ -83,3 +82,3 @@
  fn declare(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      name: &str,
-@@ -146,2 +145,9 @@
+@@ -149,2 +148,9 @@
      replace: T,
 +    rounds: Option<RoundImports<T>>,
 +}
@@ -39,11 +39,11 @@
 +    mark: T,
 +    release: T,
  }
-@@ -188,2 +194,3 @@
+@@ -191,2 +197,3 @@
      end: T,
 +    rounds: Option<RoundImports<T>>,
      new: T,
-@@ -212,5 +219,6 @@
+@@ -215,5 +222,6 @@
      fn declare(
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
@@ -51,7 +51,7 @@
          http_ops: Option<&BTreeSet<HttpOp>>,
 +        rounds: u8,
      ) -> Result<Self, String> {
-@@ -324,2 +332,10 @@
+@@ -327,2 +335,10 @@
                  replace: import("ores_string_replace_literal", 3, I64)?,
 +                rounds: if rounds & array_lifetime::TEXT != 0 {
 +                    Some(RoundImports {
@@ -62,7 +62,7 @@
 +                    None
 +                },
              })
-@@ -395,2 +411,10 @@
+@@ -398,2 +414,10 @@
              end: import("ores_record_region_end", 0, I64)?,
 +            rounds: if rounds & array_lifetime::RECORDS != 0 {
 +                Some(RoundImports {
@@ -73,54 +73,54 @@
 +                None
 +            },
              new: import("ores_record_new", 3, I64)?,
-@@ -421,3 +445,3 @@
+@@ -424,3 +448,3 @@
          &self,
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          ctx: &mut cranelift_codegen::Context,
-@@ -451,2 +475,6 @@
+@@ -454,2 +478,6 @@
              end: reference(self.end),
 +            rounds: self.rounds.map(|rounds| RoundImports {
 +                mark: reference(rounds.mark),
 +                release: reference(rounds.release),
 +            }),
              new: reference(self.new),
-@@ -497,2 +525,6 @@
+@@ -500,2 +528,6 @@
                  replace: reference(text.replace),
 +                rounds: text.rounds.map(|rounds| RoundImports {
 +                    mark: reference(rounds.mark),
 +                    release: reference(rounds.release),
 +                }),
              }),
-@@ -542,2 +574,3 @@
+@@ -545,2 +577,3 @@
      lifetimes: &'a array_lifetime::ArrayLifetimes,
 +    handles: &'a array_lifetime::ArrayLifetimes,
      ids: &'a [Option<FuncId>],
-@@ -557,3 +590,3 @@
+@@ -562,3 +595,3 @@
          &self,
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          ctx: &mut cranelift_codegen::Context,
-@@ -571,3 +604,3 @@
+@@ -576,3 +609,3 @@
  fn serve_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -591,3 +624,3 @@
+@@ -596,3 +629,3 @@
  fn task_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -622,3 +655,3 @@
+@@ -627,3 +660,3 @@
  fn v2_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -654,2 +687,3 @@
+@@ -659,2 +692,3 @@
      lifetimes: &'a array_lifetime::ArrayLifetimes,
 +    handles: &'a array_lifetime::ArrayLifetimes,
      function: usize,
-@@ -658,3 +692,17 @@
+@@ -663,3 +697,17 @@
  }
 +/// What was in use before a loop, for each table that its rounds can empty again.
 +#[derive(Clone, Default)]
@@ -138,17 +138,17 @@
  /// What a function does with `Instruction::Cover`.
 +#[allow(dead_code)] // this backend only refuses them
  #[derive(Clone, Copy)]
-@@ -684,3 +732,3 @@
+@@ -689,3 +737,3 @@
              let counter = row * 3 + event as u32;
 -            crate::linked_native::count_to(builder, base, counter, CALLS_MAX);
 +            unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter} {CALLS_MAX}");
          }
-@@ -1850,3 +1898,3 @@
+@@ -1860,3 +1908,3 @@
      }
 -    /// Marks the arrays in use before a loop whose rounds can free their own.
 +    /// Marks what is in use before a loop whose rounds can free their own.
      fn round_mark(
-@@ -1856,12 +1904,24 @@
+@@ -1866,12 +1914,24 @@
          body: &[Instruction],
 -    ) -> Option<Value> {
 -        let frame = self.array_frame?;
@@ -183,7 +183,7 @@
 +    fn end_round(&mut self, round: Round) -> Result<(), String> {
 +        if let Some(mark) = round.arrays {
              let context = self.array_context.ok_or("E_NOMINAL_ARRAY_CONTEXT")?;
-@@ -1869,2 +1929,46 @@
+@@ -1879,2 +1939,46 @@
              release_arrays_to(self.builder, arrays, context, mark);
 +        }
 +        self.release_handles(round.handles, &round.kept)
@@ -230,36 +230,36 @@
 +        if let (Some(mark), Some(rounds)) = (records, self.imports.rounds) {
 +            call(self.builder, rounds.release, &[mark]);
          }
-@@ -1881,3 +1985,3 @@
+@@ -1891,3 +1995,3 @@
                          let counter = order[*site as usize];
 -                        crate::linked_native::count_hit(self.builder, base, counter);
 +                        unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter}");
                      }
-@@ -1894,3 +1998,3 @@
+@@ -1904,3 +2008,3 @@
                      } else {
 -                        None
 +                        Round::default()
                      };
-@@ -1987,3 +2091,3 @@
+@@ -1997,3 +2101,3 @@
                      let exit = self.builder.create_block();
 -                    let round_end = mark.map(|_| self.builder.create_block());
 +                    let round_end = mark.frees().then(|| self.builder.create_block());
                      self.builder.ins().jump(header, &[]);
-@@ -2359,3 +2463,3 @@
+@@ -2394,3 +2498,3 @@
  fn emit_function(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2458,2 +2562,3 @@
+@@ -2493,2 +2597,3 @@
              lifetimes: graph.lifetimes,
 +            handles: graph.handles,
              function: index,
-@@ -2685,3 +2790,3 @@
+@@ -2731,3 +2836,3 @@
  fn emit_wrapper(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2782,44 +2887,11 @@
+@@ -2828,44 +2933,11 @@
  
 -fn object_module() -> Result<ObjectModule, String> {
 -    let mut flags = settings::builder();
@@ -311,7 +311,7 @@
 +) -> Result<String, String> {
 +    emit_with(program, sanitize_address, |_| Ok(Counters::Refused))
  }
-@@ -2828,5 +2900,6 @@
+@@ -2874,5 +2946,6 @@
      program: &Program,
 -    counters: impl FnOnce(&mut ObjectModule) -> Result<Counters<'a, cranelift_module::DataId>, String>,
 -) -> Result<Vec<u8>, String> {
@@ -321,23 +321,23 @@
 +) -> Result<String, String> {
 +    let mut module = IrModule::new();
      if module.target_config().pointer_type() != I64 {
-@@ -2945,3 +3018,5 @@
+@@ -2995,3 +3068,5 @@
          (hosted && !program.uses_cli).then(|| http_program::operations(program, &reachable));
 -    let imports = Imports::declare(&mut module, program, operations.as_ref())?;
 +    let handles = array_lifetime::ArrayLifetimes::new(program, array_lifetime::Kind::Handles);
 +    let rounds = handles.tables(program);
 +    let imports = Imports::declare(&mut module, program, operations.as_ref(), rounds)?;
      let mut texts = BTreeMap::new();
-@@ -3058,3 +3133,3 @@
-     };
+@@ -3109,3 +3184,3 @@
+     let recursive = recursive_functions(&edges);
 -    let lifetimes = array_lifetime::ArrayLifetimes::new(program);
 +    let lifetimes = array_lifetime::ArrayLifetimes::new(program, array_lifetime::Kind::Arrays);
      let graph = FunctionGraph {
-@@ -3062,2 +3137,3 @@
+@@ -3113,2 +3188,3 @@
          lifetimes: &lifetimes,
 +        handles: &handles,
          ids: &ids,
-@@ -3092,3 +3168,3 @@
+@@ -3144,3 +3220,3 @@
      }
 -    module.finish().emit().map_err(|e| e.to_string())
 -}
