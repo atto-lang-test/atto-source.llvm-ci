@@ -48,6 +48,8 @@ mod generic_actor;
 mod generics;
 #[path = "nominal_held.rs"]
 mod held;
+#[path = "nominal_inference.rs"]
+mod inference;
 #[path = "nominal_inverted.rs"]
 mod inverted;
 #[path = "nominal_mail.rs"]
@@ -87,7 +89,9 @@ fn lex(source: &str) -> Result<Vec<String>, String> {
 }
 /// The tokens and the byte each one starts at.
 fn lex_at(source: &str) -> Result<(Vec<String>, Vec<usize>), String> {
-    use crate::frontend::{line_break_width, quoted_source, skip_block_comment};
+    use crate::frontend::{
+        line_break_width, primitive_spelling::canonical_after, quoted_source, skip_block_comment,
+    };
     if source.len() > MAX_SOURCE {
         return Err(error("source limit"));
     }
@@ -199,6 +203,7 @@ fn lex_at(source: &str) -> Result<(Vec<String>, Vec<usize>), String> {
             tokens.push("else do".into());
             continue;
         }
+        let word = canonical_after(tokens.last().map(String::as_str), word);
         tokens.push(word.to_owned());
     }
     tokens.push("<eof>".into());
@@ -282,7 +287,7 @@ struct RawField {
 struct RawClass {
     name: String,
     /// Not empty only for a generic class; `generics::expand` removes those.
-    type_parameters: Vec<String>,
+    type_parameters: Vec<generics::TypeParameter>,
     /// A concrete copy of a generic class.
     copy: bool,
     public: bool,
@@ -300,7 +305,7 @@ struct RawClass {
 struct RawInterface {
     name: String,
     /// Not empty only for a generic interface, like `RawClass::type_parameters`.
-    type_parameters: Vec<String>,
+    type_parameters: Vec<generics::TypeParameter>,
     public: bool,
     parents: Vec<TypeSyntax>,
     methods: Vec<RawInterfaceMethod>,
@@ -324,7 +329,7 @@ struct RawConstructor {
 struct RawFunction {
     name: String,
     /// Not empty only for a generic function, like `RawClass::type_parameters`.
-    type_parameters: Vec<String>,
+    type_parameters: Vec<generics::TypeParameter>,
     /// A concrete copy of a generic function, or a method of a copied class.
     copy: bool,
     type_parameter: Option<String>,
@@ -527,6 +532,7 @@ impl Reach {
     }
 }
 
+#[derive(Clone)]
 struct RawUnit {
     reach: Reach,
     namespace: Option<String>,
@@ -680,6 +686,14 @@ impl Parser {
         let result = value.to_owned();
         self.at += 1;
         Ok(result)
+    }
+    /// `true` and `false` can name the functions of a module, as in
+    /// `assert.true(x)` (atto-spec standard-assert-module-v1).
+    fn boolean_name(&mut self) -> Option<String> {
+        let name = self.peek();
+        let name = matches!(name, "true" | "false").then(|| name.to_owned())?;
+        self.at += 1;
+        Some(name)
     }
     fn path(&mut self) -> Result<Vec<String>, String> {
         let mut name = vec![self.name()?];
@@ -1269,6 +1283,8 @@ impl Parser {
                 root = self.at - 1;
                 let member = if self.eat("end") {
                     "end".into()
+                } else if let Some(name) = self.boolean_name() {
+                    name
                 } else {
                     self.name()?
                 };
@@ -2692,7 +2708,15 @@ impl Parser {
                 if routine && suspends {
                     return Err(error("routine cannot suspend"));
                 }
-                let name = self.name()?;
+                let reserved = if module.is_some() {
+                    self.boolean_name()
+                } else {
+                    None
+                };
+                let name = match reserved {
+                    Some(name) => name,
+                    None => self.name()?,
+                };
                 let mut function = self.function(name, public, false, routine)?;
                 function.suspends = suspends;
                 functions.push(function);
@@ -3704,6 +3728,9 @@ struct Declarations {
     error_names: HashMap<(usize, String), usize>,
     targets: targets::TargetTypes,
     variants: inverted::Variants,
+    templates: inference::Templates,
+    /// Type arguments found in this pass for calls that leave them out.
+    found: Rc<RefCell<inference::Answers>>,
 }
 impl Declarations {
     /// Every place that resolves a method to run must report it here.
@@ -4761,9 +4788,13 @@ impl Declarations {
         Ok(())
     }
 
-    fn build(mut units: Vec<RawUnit>) -> Result<Self, String> {
+    fn build(
+        mut units: Vec<RawUnit>,
+        answers: &inference::Answers,
+        found: Rc<RefCell<inference::Answers>>,
+    ) -> Result<Self, String> {
         alias::expand(&mut units)?;
-        generics::expand(&mut units)?;
+        let templates = generics::expand(&mut units, answers)?;
         targets::add_builder_classes(&mut units);
         inverted::add_store_classes(&mut units);
         let mut result = Self {
@@ -4800,6 +4831,8 @@ impl Declarations {
             error_names: HashMap::new(),
             targets: targets::TargetTypes::default(),
             variants: inverted::Variants::default(),
+            templates,
+            found,
         };
         for (unit, module) in result.units.iter().enumerate() {
             for class in &module.classes {
@@ -4858,6 +4891,7 @@ impl Declarations {
         }
         result.register_errors()?;
         result.register_enums()?;
+        result.check_equalities()?;
         result.register_targets()?;
         for unit in 0..result.units.len() {
             for interface in result.units[unit].interfaces.clone() {
@@ -7137,6 +7171,11 @@ impl<'d> Checker<'d> {
             {
                 audit.unsupported("call outside bounded ownership observation");
             }
+        }
+        if let Expr::Call(callee, args) = expr
+            && let Some((callee, site)) = inference::open_site(callee)
+        {
+            return self.open_call(scope, callee, site, args);
         }
         if let Some(value) = self.struct_literal(scope, expr)? {
             return Ok(value);
@@ -10420,7 +10459,53 @@ fn checked_root(
     let root_id = graph.add_root(root);
     graph.check_whole_namespaces(root_id)?;
     graph.check_shared_names()?;
-    let declarations = Declarations::build(graph.units)?;
+    let mut pass = |units, answers: &_, found| {
+        checked_units(
+            units,
+            (root_id, library_module, require_entry),
+            report.as_deref_mut(),
+            answers,
+            found,
+        )
+    };
+    let mut answers = inference::Answers::default();
+    let generic = |unit: &RawUnit| {
+        let mut functions = unit.functions.iter();
+        functions.any(|function| !function.type_parameters.is_empty())
+    };
+    if !graph.units.iter().any(generic) {
+        return pass(graph.units, &answers, Rc::default());
+    }
+    // Each pass answers calls that the one before could not reach.
+    for _ in 0..inference::MAX_PASSES {
+        let found = Rc::new(RefCell::new(inference::Answers::default()));
+        let result = pass(graph.units.clone(), &answers, found.clone());
+        let found = found.take();
+        if found.is_empty() {
+            return result;
+        }
+        answers.extend(found);
+    }
+    Err(error(
+        "E_GENERIC_LIMIT: too many calls wait for each other's type arguments; write some of them",
+    ))
+}
+
+/// Checks the whole program once. What it learns about calls without type
+/// arguments is left in `found`; the result counts only when that is empty.
+fn checked_units(
+    units: Vec<RawUnit>,
+    (root_id, library_module, require_entry): (usize, bool, bool),
+    mut report: Option<&mut BorrowReport<'_>>,
+    answers: &inference::Answers,
+    found: Rc<RefCell<inference::Answers>>,
+) -> Result<Option<Program>, String> {
+    if let Some(report) = &mut report {
+        report.rows.clear();
+    }
+    let declarations = Declarations::build(units, answers, found)?;
+    // Reading bodies for their loans also reads methods that nothing calls.
+    declarations.found.borrow_mut().clear();
     let entry = if library_module {
         None
     } else {
@@ -10594,12 +10679,19 @@ fn checked_root(
     {
         uses_arrays = true;
     }
+    // A thread starts its function with the one argument it was given.
+    let threads: Vec<usize> = declarations
+        .thread_entries
+        .borrow()
+        .iter()
+        .map(|thread| thread.function)
+        .collect();
     let uses_array_view = columns::load_once(
         &declarations,
         &mut functions,
         &mut tasks,
         &mail_tasks.values().copied().collect(),
-        serve_callbacks.iter().copied().chain(entry),
+        serve_callbacks.iter().copied().chain(entry).chain(threads),
     );
     let channels = declarations
         .channel_types
