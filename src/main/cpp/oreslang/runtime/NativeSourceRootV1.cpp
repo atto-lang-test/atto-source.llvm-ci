@@ -436,6 +436,8 @@ struct ProcessOptions {
     std::string actor_deploy_socket, actor_deploy_service, actor_store; // the endpoint of `atto deploy`
     size_t actor_heap_bytes = atto::runtime::ActorMemory::limit, actor_heaps_total_bytes = 0; // 0: no limit
     size_t actor_mailbox_bytes = 0; // 0: no limit
+    // How long, and for how many receives, new code has to run before an actor gives up its state from before the upgrade. Both 0: it is not kept.
+    uint64_t actor_trial_ns = 60000000000ull, actor_trial_receives = 100;
     uint64_t actor_confirm_ns = 10000000000ull;   // when a start on stored versions counts as a good one
 #if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
     int actor_events = -1; // the file for what actors did
@@ -547,6 +549,16 @@ ProcessOptions options(int argc, char **argv) {
             if (raw != "cancel" && raw != "roll-back")
                 throw std::runtime_error("--actor-drain-policy is cancel or roll-back");
             result.actor_drain_cancel = raw == "cancel";
+        } else if ((arg == "--actor-trial-ms" || arg == "--actor-trial-receives") && i + 1 < argc) {
+            const std::string_view raw(argv[++i]);
+            uint64_t value = 0;
+            const auto [end, code] = std::from_chars(raw.data(), raw.data() + raw.size(), value);
+            if (code != std::errc{} || end != raw.data() + raw.size() || value > 86400000)
+                throw std::runtime_error("invalid " + std::string(arg));
+            if (arg == "--actor-trial-ms")
+                result.actor_trial_ns = value * 1000000;
+            else
+                result.actor_trial_receives = value;
         } else if (arg == "--actor-control-socket" && i + 1 < argc && argv[i + 1][0]) {
             result.actor_deploy_socket = argv[++i];
         } else if (arg == "--actor-control-service" && i + 1 < argc && argv[i + 1][0]) {
@@ -814,6 +826,7 @@ struct OresSourceRootContextV1 {
     // outlive the images they came from.
     std::map<std::string, std::shared_ptr<const MailType>> mail_message_types;
     uint64_t mail_image_ids = 1;
+    uint64_t mail_scarce_check = 0; // when to look again for states to give up; only for the host thread
     uint64_t mail_drain_check = UINT64_MAX; // no migration has to be given up before; guarded by mailbox_mutex
     std::map<size_t, std::shared_ptr<MailRollout>> mail_rollouts; // by actor type; guarded by mailbox_mutex
     std::map<int64_t, LocalActor> actors;

@@ -245,6 +245,40 @@ static void process_limit() {
     REQUIRE(ActorMemory::total_bytes() == 0 && refused > 0);
     REQUIRE(ActorMemory::set_limits(ActorMemory::limit, 0));
 }
+// What an actor keeps while an upgrade is on trial.
+void copies_of_committed_values() {
+    auto memory = ActorMemory::create(3);
+    REQUIRE(memory && !memory->commit(is_text));
+    memory->set_number(0, 7);
+    REQUIRE(memory->set_text(1, "seven") && memory->commit(is_text) && !memory->commit(is_text));
+    memory->set_number(0, 8);
+    REQUIRE(memory->set_text(1, "eight"));
+    {
+        ActorMemory::Saved saved;
+        REQUIRE(memory->copy(is_text, saved) && saved.bytes() == 5);
+        REQUIRE(memory->number(0) == 8 && memory->text(1) == "eight" && memory->commit(is_text));
+        memory.reset(); // the copy does not need the heap
+        memory = ActorMemory::create(saved);
+        REQUIRE(memory && memory->number(0) == 7 && memory->text(1) == "seven" && memory->text(2).empty());
+    }
+    // Copies count against the limit of the process, and a refused one is given back.
+    const size_t total = 1 << 20;
+    memory.reset();
+    REQUIRE(ActorMemory::set_limits(ActorMemory::limit, total));
+    memory = ActorMemory::create(3);
+    REQUIRE(memory && memory->set_text(1, std::string(total * 2 / 5, 'k')) && memory->commit(is_text) && !ActorMemory::scarce());
+    const auto before = ActorMemory::total_bytes();
+    {
+        ActorMemory::Saved first, second;
+        REQUIRE(memory->copy(is_text, first) && first.charge.bytes() == total * 2 / 5 && ActorMemory::total_bytes() == before + total * 2 / 5);
+        REQUIRE(!memory->copy(is_text, second) && second.charge.bytes() == 0 && ActorMemory::total_bytes() == before + total * 2 / 5);
+        const size_t rest = total - ActorMemory::total_bytes();
+        REQUIRE(first.charge.add(rest - total / 16) && ActorMemory::scarce() && !first.charge.add(total));
+    }
+    REQUIRE(ActorMemory::total_bytes() == before);
+    memory.reset();
+    REQUIRE(ActorMemory::total_bytes() == 0 && ActorMemory::set_limits(ActorMemory::limit, 0));
+}
 int main() {
     state_lives_in_the_heap();
     commit_and_rollback();
@@ -255,5 +289,6 @@ int main() {
     refusal_changes_nothing();
     one_actor_limit();
     process_limit();
+    copies_of_committed_values();
     std::printf("ATTO_ACTOR_MEMORY_V1_PASS checks=%d\n", checks.load());
 }

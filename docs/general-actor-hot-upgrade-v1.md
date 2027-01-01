@@ -13,7 +13,8 @@ A program from one compiler can load an actor image from the other.
   run on the new code, unless it cannot read them (see "Other messages").
 - `init` and `on_start` do not run again. A later restart after a failure
   keeps the stored state, skips `init` and runs `on_start` from the current code.
-- Arrays and column stores in the state stay where they are; nothing is copied.
+- Arrays and column stores in the state stay where they are. A copy is kept until [the
+  new code has proven itself](#until-the-new-code-has-proven-itself).
 - A receive that is suspended finishes on the code it began with. The switch waits
   for it and for its tasks, and so do new messages: old and new code never take turns
   on one actor (atto-spec chapter 27, rule 13). A slow receive can therefore hold up
@@ -123,6 +124,54 @@ its old state. The same happens if the suspended receives take longer than
 operator can publish again. A failed actor still uses its old image, so that
 image cannot be unloaded.
 
+## Until the new code has proven itself
+
+The program checks that a block runs, not that it computes the right state. So when
+an actor changes its code, it keeps the state that it had until then, as a copy
+outside its heap. The upgrade is *on trial*, and the actor can go back to exactly
+that state and that code (atto-spec chapter 27, section 3.5).
+
+| What happens during the trial | What the actor gets |
+| --- | --- |
+| It goes back before its state has changed | Its old code and its old state, exactly. No block runs. |
+| It goes back later | Its old code. The present state is carried back by a block or by field names, so the work since the upgrade is not lost. |
+| That fails, after `rollback`, `publish` or `rollout` | It keeps the newer code and shows `failed=GENERATION`. `restore` goes back anyway. |
+| That fails, in a canary with more failures than allowed | Its old code and its old state. What is lost is reported. |
+| The new code fails for the fourth time in ten seconds, or its `on_start` fails | It goes back by itself instead of ending, in the same two steps. |
+
+A line on standard error says that an actor went back because its code failed, or that
+changes of its state are lost by going back:
+
+```text
+actor Store went back to its code and state from before the upgrade, and 7 later changes of its state are lost
+```
+
+A change is a turn that left another state behind: a receive, or its part up to a
+suspension. Messages that were sent in the meantime are not called back.
+
+`actors` shows `kept=IMAGE changes=N` while a state is kept. The trial ends, and the
+state is released, when one of these is true:
+
+- The code has completed `--actor-trial-receives N` receives (100 if not given) since it
+  last failed, and `--actor-trial-ms N` (60000) have passed. An actor without mail stays
+  on trial. With 0 for both, nothing is kept.
+- The operator sends `accept`, or promotes the image with `rollout`.
+- All actors together have used more than 7/8 of `--actor-heaps-total-bytes`.
+- There was no room for the copy in the first place. The upgrade goes on without it.
+
+The last two are reported on standard error. A second upgrade during a trial does not
+replace what is kept: that stays the state of the last code that had proven itself. An
+actor whose changes were carried back also keeps it until the old code has proven itself
+again, because a block can carry a wrong state back as well.
+
+The kept state counts against `--actor-heaps-total-bytes`, and its image stays loaded.
+An actor that goes back by itself loses the mail that its old code cannot read. That
+is reported too. If the old code then fails for good as well, the actor ends.
+
+Arrays are kept like other fields. A wrong state that never makes an actor fail is not
+noticed by the program; only someone who looks at the results can send `rollback` or
+`restore`.
+
 ## When the time runs out
 
 Whoever upgrades chooses what happens then (atto-spec chapter 27, rule 12): for one
@@ -166,11 +215,13 @@ no path or port to connect to, and guest code cannot reach the socket.
 
 | Request | Answer |
 | --- | --- |
-| `actors` | `actor ID NAME image=N generation=N adopted=N previous=N queued=N` for each, then `ok`; `failed=N` and `stopping` follow where they apply |
+| `actors` | `actor ID NAME image=N generation=N adopted=N previous=N queued=N` for each, then `ok`; `failed=N`, `kept=IMAGE changes=N` and `stopping` follow where they apply |
 | `images` | `image ID SHA256 leases=N` for each, then `ok` |
 | `load SHA256 PATH` | `ok image=N` |
 | `publish ACTOR IMAGE GENERATION` | `ok generation=N` |
 | `rollback ACTOR GENERATION` | `ok generation=N` |
+| `restore ACTOR GENERATION CHANGES` | `ok generation=N`: back to the kept code and state, at the cost of at most `CHANGES` changes |
+| `accept ACTOR GENERATION` | `ok`: ends the trial |
 | `unload IMAGE` | `ok` |
 | `rollout STABLE CANDIDATE SHARE SALT GENERATION TYPE` | `ok generation=N` |
 | `rollouts` | `rollout stable=N candidate=N share=N salt=N generation=N TYPE` for each, then `ok` |
@@ -371,6 +422,9 @@ The keys are defined in atto-common-source `contracts/v1/hot-deploy`. The
 
 `node tests/general_actor_upgrade_v1.mjs --compiler PATH` builds the programs
 in `tests/fixtures/general-actor-upgrade-v1` and runs every rule above.
+
+`node tests/general_actor_upgrade_trial_v1.mjs --compiler PATH` takes upgrades back in
+every way described under "Until the new code has proven itself".
 
 `node tests/general_actor_upgrade_rules_v1.mjs --compiler PATH --common PATH` compares
 what a waiting actor does with the shared rules `upgrade_wait` and `upgrade_send` of
