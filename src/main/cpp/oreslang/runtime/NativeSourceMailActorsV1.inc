@@ -465,11 +465,12 @@ void mail_failure_event([[maybe_unused]] OresSourceRootContextV1 &context, [[may
     actor.mail->events.add(context.mail_event_sequence, image.id, MailEventKind::panic_notice, 0, 0, site, static_cast<uint8_t>(fault.reason));
 #endif
 }
-// Records that main failed, before its actors are ended for it. mailbox_mutex is held.
-void mail_main_failure_event_locked([[maybe_unused]] OresSourceRootContextV1 &context) {
+// Records that main failed, before its actors are ended for it. A signal to the
+// process is no failure of main. mailbox_mutex is held.
+void mail_main_end_locked([[maybe_unused]] OresSourceRootContextV1 &context, [[maybe_unused]] bool success) {
 #if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
     const auto *image = context.mail_program;
-    if (context.config.actor_events < 0 || !image)
+    if (success || context.config.actor_events < 0 || !image || context.cancellation.load(std::memory_order_acquire))
         return;
     const auto &fault = context.mail_fault;
     const auto site = fault.reason ? mail_named_site_locked(*image, fault.sites, fault.row) : 0;

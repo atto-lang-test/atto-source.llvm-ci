@@ -3283,8 +3283,7 @@ void retire(OresSourceRootContextV1 &context, bool success) {
         std::lock_guard<std::mutex> guard(context.mailbox_mutex);
         context.retiring = true;
         context.drain_waiter = {};
-        if (!success && !context.cancellation.load(std::memory_order_acquire))
-            mail_main_failure_event_locked(context);
+        mail_main_end_locked(context, success);
         mail_failed = context.mail_failed;
         for (auto it = context.actors.rbegin(); it != context.actors.rend(); ++it) {
             auto &actor = it->second;
