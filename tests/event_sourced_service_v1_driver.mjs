@@ -39,7 +39,8 @@ export class Accounts {
   constructor(host, file, count) { Object.assign(this, {host, file, count}); }
 
   /// Starts a new owner, checks what it recovered and each reply, and calls
-  /// interrupt(child) at a random moment. That must end the process.
+  /// interrupt(child) at a random moment. That must end the process. The process has
+  /// ended when this returns, also after a failed check.
   async round(interrupt) {
     const child = spawn(this.host, ['run', this.file, String(++this.epoch), String(this.count)], {stdio: ['ignore', 'pipe', 'inherit']});
     const exited = new Promise(done => child.on('exit', (code, signal) => done(signal ?? code)));
@@ -51,32 +52,38 @@ export class Accounts {
       await interrupt(child);
     };
     this.interrupting = false;
-    for await (const line of createInterface({input: child.stdout})) {
-      const [, kind, name, version, balance] = /^(open|ack|lost) (\S+) (\d+) (\d+)$/.exec(line) ?? [];
-      if (!kind) continue; // A kill can cut off the last line.
-      const now = Number(version), last = this.known.get(name) ?? 0;
-      if (kind === 'lost') {
-        assert(this.interrupting, `${line} without a reason`);
-        continue;
+    try {
+      for await (const line of createInterface({input: child.stdout})) {
+        const [, kind, name, version, balance] = /^(open|ack|lost) (\S+) (\d+) (\d+)$/.exec(line) ?? [];
+        if (!kind) continue; // A kill can cut off the last line.
+        const now = Number(version), last = this.known.get(name) ?? 0;
+        if (kind === 'lost') {
+          assert(this.interrupting, `${line} without a reason`);
+          continue;
+        }
+        if (kind === 'open') {
+          // A command whose reply nobody saw is stored completely or not at all.
+          assert(now === last || now === last + 1, `${name} came back at ${now} after ${last}`);
+          if (now > last) this.stored_only++;
+          opened.add(name);
+        } else {
+          assert.equal(now, last + 1, name);
+          this.acknowledged++;
+        }
+        // Command n deposits n. The first one opens the account.
+        assert.equal(Number(balance), now === 0 ? 0 : now * (now + 1) / 2 - 1, `${name} at ${now}`);
+        this.known.set(name, now);
+        if (++seen === wanted) interrupted = stop();
       }
-      if (kind === 'open') {
-        // A command whose reply nobody saw is stored completely or not at all.
-        assert(now === last || now === last + 1, `${name} came back at ${now} after ${last}`);
-        if (now > last) this.stored_only++;
-        opened.add(name);
-      } else {
-        assert.equal(now, last + 1, name);
-        this.acknowledged++;
-      }
-      // Command n deposits n. The first one opens the account.
-      assert.equal(Number(balance), now === 0 ? 0 : now * (now + 1) / 2 - 1, `${name} at ${now}`);
-      this.known.set(name, now);
-      if (++seen === wanted) interrupted = stop();
+      assert(interrupted, `the host stopped by itself: ${await exited}`);
+      await interrupted;
+      assert.equal(await exited, 'SIGKILL');
+      assert.equal(opened.size, this.count);
+    } finally {
+      await Promise.allSettled([interrupted]);
+      child.kill('SIGKILL');
+      await exited;
     }
-    assert(interrupted, `the host stopped by itself: ${await exited}`);
-    await interrupted;
-    assert.equal(await exited, 'SIGKILL');
-    assert.equal(opened.size, this.count);
   }
 
   /// Each command is in the file once.

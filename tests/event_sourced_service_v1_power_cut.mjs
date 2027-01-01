@@ -51,6 +51,9 @@ try {
     if (cut % 4 === 3) accounts.check_file();
   }
   console.log(`${cuts} power cuts, ${acknowledged} acknowledged commands, ${stored_only} stored without a reply: nothing lost or repeated`);
+} catch (error) {
+  console.error(error); // Before the cleanup, which can fail too.
+  process.exitCode = 1;
 } finally {
   attempt('umount', mount);
   attempt('dmsetup', 'remove', '--retry', name);
