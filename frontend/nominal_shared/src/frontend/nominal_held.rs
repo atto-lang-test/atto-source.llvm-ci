@@ -142,9 +142,10 @@ fn walk(code: &mut [Instruction], visit: &mut Visit) -> Result<(), String> {
             Instruction::Let(local, value) | Instruction::Set(local, value) => {
                 walk_value(Place::Local(*local), value, visit)?;
             }
-            Instruction::Eval(value) | Instruction::Panic(value) | Instruction::Throw(value) => {
-                walk_value(Place::Elsewhere, value, visit)?
-            }
+            Instruction::Eval(value)
+            | Instruction::DropArray(value)
+            | Instruction::Panic(value)
+            | Instruction::Throw(value) => walk_value(Place::Elsewhere, value, visit)?,
             Instruction::Return(Some(value)) => walk_value(Place::Result, value, visit)?,
             Instruction::SetField(_, _, _, receiver, value, _) => {
                 walk_value(Place::Elsewhere, receiver, visit)?;

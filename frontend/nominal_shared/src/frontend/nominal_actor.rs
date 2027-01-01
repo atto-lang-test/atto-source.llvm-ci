@@ -750,7 +750,7 @@ impl Checker<'_> {
                 } else {
                     BindingFlavor::Read
                 };
-                binding.loan_root = None;
+                binding.end_loans();
                 (name.clone(), binding)
             })
             .collect::<Scope>();

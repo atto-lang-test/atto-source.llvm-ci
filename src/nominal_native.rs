@@ -771,6 +771,20 @@ impl Lower<'_, '_> {
         one_guard(self.builder, token, self.fail);
         Ok((region, token))
     }
+    /// Frees an array and empties its slot, so that the call's end skips it.
+    fn drop_array(&mut self, array: Value, region: Value, token: Value) -> Result<(), String> {
+        let arrays = self.imports.arrays.as_ref().ok_or("E_NOMINAL_ARRAY_ABI")?;
+        self.builder.ins().call(arrays.drop, &[region, token]);
+        let context = self.array_context.ok_or("E_NOMINAL_ARRAY_CONTEXT")?;
+        let slot = self.builder.ins().band_imm_s(array, ARRAY_SLOT_MASK);
+        let slot = self.builder.ins().iadd_imm_s(slot, -1);
+        let address = indexed_address(self.builder, context, ARRAY_TOKENS, slot);
+        let zero = constant(self.builder, 0);
+        self.builder
+            .ins()
+            .store(MemFlagsData::new(), zero, address, 0);
+        Ok(())
+    }
     /// Removes the last element: whether there was one, and its bits.
     fn pop_element(&mut self, array: &Guest) -> Result<[Value; 2], String> {
         let array = self.expression(array)?;
@@ -2059,22 +2073,13 @@ impl Lower<'_, '_> {
                     let status = call(self.builder, setter, &[receiver, schema, field, value]);
                     zero_guard(self.builder, status, self.fail);
                     if let Some((old, region, token)) = old {
-                        let drop = self
-                            .imports
-                            .arrays
-                            .as_ref()
-                            .ok_or("E_NOMINAL_ARRAY_ABI")?
-                            .drop;
-                        self.builder.ins().call(drop, &[region, token]);
-                        let context = self.array_context.ok_or("E_NOMINAL_ARRAY_CONTEXT")?;
-                        let slot = self.builder.ins().band_imm_s(old, ARRAY_SLOT_MASK);
-                        let slot = self.builder.ins().iadd_imm_s(slot, -1);
-                        let address = indexed_address(self.builder, context, ARRAY_TOKENS, slot);
-                        let zero = constant(self.builder, 0);
-                        self.builder
-                            .ins()
-                            .store(MemFlagsData::new(), zero, address, 0);
+                        self.drop_array(old, region, token)?;
                     }
+                }
+                Instruction::DropArray(old) => {
+                    let old = self.expression(old)?;
+                    let (region, token) = self.writable_array(old)?;
+                    self.drop_array(old, region, token)?;
                 }
                 // An unused popped element needs no Option record.
                 Instruction::Eval(Guest::ArrayPop(_, array)) => {
@@ -2288,6 +2293,7 @@ fn collect_code(code: &[Instruction], texts: &mut BTreeMap<String, ()>, calls: &
             Instruction::Let(_, expr)
             | Instruction::Set(_, expr)
             | Instruction::Eval(expr)
+            | Instruction::DropArray(expr)
             | Instruction::Return(Some(expr))
             | Instruction::Panic(expr)
             | Instruction::Throw(expr) => collect_expr(expr, texts, calls),

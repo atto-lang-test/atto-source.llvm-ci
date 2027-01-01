@@ -66,7 +66,9 @@ impl<'a> Effects<'a> {
                     self.site = Some(*site);
                     self.covers.push(*site);
                 }
-                Instruction::Let(_, value) | Instruction::Eval(value) => self.value(value),
+                Instruction::Let(_, value)
+                | Instruction::Eval(value)
+                | Instruction::DropArray(value) => self.value(value),
                 Instruction::Set(_, value) => {
                     self.mark("local assignment");
                     self.value(value);

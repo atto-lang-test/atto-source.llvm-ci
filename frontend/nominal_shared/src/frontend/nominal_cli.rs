@@ -684,8 +684,8 @@ impl Checker<'_> {
 }
 
 // Each admitted snapshot row starts a fresh ephemeral generation. Reject a
-// direct String escape through a loop-carried local; owned record/array
-// publication must use its typed retained-storage path.
+// String or an object that escapes through a loop-carried local or a field;
+// owned record/array publication must use its typed retained-storage path.
 pub(super) fn rebinds_outer_text(
     code: &[Instruction],
     local_start: usize,
@@ -693,8 +693,12 @@ pub(super) fn rebinds_outer_text(
 ) -> bool {
     code.iter().any(|instruction| match instruction {
         Instruction::Set(index, _) => {
-            *index < local_start && matches!(local_types[*index], Ty::Text | Ty::Data(_))
+            let ty = local_types[*index];
+            *index < local_start
+                && (matches!(ty, Ty::Text | Ty::Data(_)) || (ty.owner() && ty != Ty::Bytes))
         }
+        // An exchange (`true`) stores an object that it already had.
+        Instruction::SetField(_, _, ty, _, _, false) => ty.owner() && !matches!(ty, Ty::Array(_)),
         Instruction::If(_, yes, no) | Instruction::Try(yes, _, no) => {
             rebinds_outer_text(yes, local_start, local_types)
                 || rebinds_outer_text(no, local_start, local_types)

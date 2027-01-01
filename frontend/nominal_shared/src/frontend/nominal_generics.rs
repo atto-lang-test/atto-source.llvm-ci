@@ -108,6 +108,8 @@ pub(super) enum Node<'a> {
     Expr(&'a mut Expr),
     /// The target of an assignment, before its parts.
     Place(&'a mut Expr),
+    /// An assignment, before its target.
+    Store(&'a Expr, &'a Expr),
 }
 pub(super) type Visit<'a> = dyn FnMut(Node<'_>) -> Result<(), String> + 'a;
 
@@ -133,7 +135,7 @@ fn walk_fields(fields: &mut [RawField], visit: &mut Visit<'_>) -> Result<(), Str
     }
     Ok(())
 }
-fn walk_class(class: &mut RawClass, visit: &mut Visit<'_>) -> Result<(), String> {
+pub(super) fn walk_class(class: &mut RawClass, visit: &mut Visit<'_>) -> Result<(), String> {
     walk_fields(&mut class.fields, visit)?;
     for method in &mut class.methods {
         walk_function(method, visit)?;
@@ -216,6 +218,7 @@ fn walk_statement(statement: &mut Stmt, visit: &mut Visit<'_>) -> Result<(), Str
         | Stmt::Throw(value)
         | Stmt::Eval(value) => walk_expr(value, visit),
         Stmt::Set(place, value) => {
+            visit(Node::Store(place, value))?;
             visit(Node::Place(place))?;
             walk_expr(place, visit)?;
             walk_expr(value, visit)
@@ -469,6 +472,8 @@ impl Expander {
                 return Err(error(format!("E_DUPLICATE: generic class {}", class.name)));
             }
             parameters.extend(class.type_parameters.iter().cloned());
+            let mut class = class;
+            arrow::check_generic_stores(&mut class)?;
             self.classes.insert(key, class);
         }
         for interface in generic_interfaces {
@@ -524,7 +529,7 @@ impl Expander {
         match node {
             Node::Type(ty) => self.ty(unit, ty),
             Node::Expr(Expr::Call(callee, arguments)) => self.callee(unit, callee, arguments.len()),
-            Node::Expr(_) | Node::Place(_) => Ok(()),
+            Node::Expr(_) | Node::Place(_) | Node::Store(..) => Ok(()),
         }
     }
     /// The unit and name of `name` or `import.name`, as written in `unit`.

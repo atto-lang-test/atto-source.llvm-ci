@@ -35,6 +35,7 @@ fn walk_code<'a>(code: &'a [Instruction], visit: &mut dyn FnMut(Node<'a>)) {
             Instruction::Let(_, value)
             | Instruction::Set(_, value)
             | Instruction::Eval(value)
+            | Instruction::DropArray(value)
             | Instruction::Panic(value)
             | Instruction::Throw(value)
             | Instruction::Return(Some(value)) => walk_value(value, visit),
