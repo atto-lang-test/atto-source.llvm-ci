@@ -48,6 +48,8 @@ typedef struct {
     _Atomic int reason[IDS];
     _Atomic uint64_t fired_at[IDS];
     _Atomic int busy_turns;
+    _Atomic int gated_turn_entered;
+    _Atomic int gated_turn_release;
     _Atomic uint64_t expected_dispatch[2];
     /* Accessed only by serialized DATA callbacks on the same lane. */
     OresNativeWakeTicket deferred_ticket;
@@ -83,6 +85,10 @@ static void on_data(void* raw, size_t actor, uint64_t payload) {
         const uint64_t until = now_ns() + 3 * MS;
         while (now_ns() < until) { }
         atomic_fetch_add(&f->busy_turns, 1);
+    } else if (payload == 7) {
+        atomic_store(&f->gated_turn_entered, 1);
+        for (long i = 0; i < 2000 && !atomic_load(&f->gated_turn_release); ++i) sleep_ms(1);
+        CHECK(atomic_load(&f->gated_turn_release));
     } else if (payload == 3 || payload == 4) {
         OresNativeWakeTicket t;
         uint64_t id = payload == 3 ? 50 : 51;
@@ -177,7 +183,7 @@ static void await_wake(Fixture* f, uint64_t id, long limit_ms) {
     CHECK(atomic_load(&f->wakes[id]) == 1);
 }
 
-static Fixture* open_fixture_with_capacity(size_t workers, uint32_t timers) {
+static Fixture* open_fixture_with_modes(size_t workers, uint32_t timers, int io_enabled) {
     Fixture* f = calloc(1, sizeof(*f));
     CHECK(f);
     OresNativeActorSchedulerOptions options = {
@@ -189,14 +195,19 @@ static Fixture* open_fixture_with_capacity(size_t workers, uint32_t timers) {
     f->s = ores_native_actor_scheduler_open_with_options(&options);
     CHECK(f->s);
     CHECK(!ores_native_actor_scheduler_arm_wake_io(f->s, (OresNativeWakeTicket){0}, 0, ORES_NATIVE_IO_READABLE));
-    CHECK(ores_native_actor_scheduler_configure_io(f->s, 1024));
-    CHECK(!ores_native_actor_scheduler_configure_io(f->s, 1024)); /* once */
+    if (io_enabled) {
+        CHECK(ores_native_actor_scheduler_configure_io(f->s, 1024));
+        CHECK(!ores_native_actor_scheduler_configure_io(f->s, 1024)); /* once */
+    }
     if (timers) CHECK(ores_native_actor_scheduler_configure_timers(f->s, timers));
     for (size_t a = 0; a < ACTORS; ++a) {
         f->actors[a] = ores_native_actor_scheduler_spawn(f->s, a);
         CHECK(f->actors[a].scheduler_domain);
     }
     return f;
+}
+static Fixture* open_fixture_with_capacity(size_t workers, uint32_t timers) {
+    return open_fixture_with_modes(workers, timers, 1);
 }
 static Fixture* open_fixture(size_t workers, int timers) {
     return open_fixture_with_capacity(workers, timers ? 1024 : 0);
@@ -482,6 +493,89 @@ static void test_busy_poll_keeps_keeper_signal(void) {
     }
     CHECK(write(sv[1], "k", 1) == 1);
     await_wake(f, 10, 2000);
+    CHECK(ores_native_actor_scheduler_drain(f->s));
+    close(sv[0]); close(sv[1]);
+    close_fixture(f);
+}
+
+/* Once one carrier has parked in the reactor, a returning guest carrier
+ * must not enter a competing nonblocking poll. No extra work publication is
+ * needed to release the gated DATA callback, so the keeper remains parked
+ * until the socket becomes readable. */
+static void test_parked_keeper_owns_poll_lease(void) {
+    Fixture* f = open_fixture(2, 0);
+    CHECK(ores_native_actor_scheduler_enable_carrier_observation(f->s));
+    CHECK(ores_native_actor_scheduler_prestart_carriers(f->s));
+    CHECK(ores_native_actor_scheduler_send(f->s, f->actors[0], 7));
+    for (long i = 0; i < 2000 && !atomic_load(&f->gated_turn_entered); ++i) sleep_ms(1);
+    CHECK(atomic_load(&f->gated_turn_entered));
+
+    int sv[2]; pair(sv);
+    OresNativeWakeTicket t = ticket(f, 1, 0);
+    CHECK(ores_native_actor_scheduler_arm_wake_io(f->s, t, sv[0], ORES_NATIVE_IO_READABLE));
+    OresNativeCarrierObservation before[2] = {0}, after[2] = {0};
+    size_t peak_running = 0;
+    for (long i = 0; i < 2000; ++i) {
+        CHECK(ores_native_actor_scheduler_observe_carriers(f->s, before, 2, &peak_running));
+        if (before[0].io_parks + before[1].io_parks) break;
+        sleep_ms(1);
+    }
+    CHECK(before[0].io_parks + before[1].io_parks == 1);
+    /* Elapse the busy polling rate limit while the keeper has no ready fd. */
+    sleep_ms(5);
+    atomic_store(&f->gated_turn_release, 1);
+    for (long i = 0; i < 2000 && !ores_native_actor_scheduler_completed(f->s); ++i) sleep_ms(1);
+    CHECK(ores_native_actor_scheduler_completed(f->s) == 1);
+    CHECK(ores_native_actor_scheduler_observe_carriers(f->s, after, 2, &peak_running));
+    CHECK(ores_native_actor_scheduler_pending_io_watches(f->s) == 1);
+    CHECK(after[0].io_parks + after[1].io_parks == 1);
+    CHECK(after[0].io_polls == before[0].io_polls);
+    CHECK(after[1].io_polls == before[1].io_polls);
+    CHECK(atomic_load(&f->wakes[0]) == 0);
+
+    CHECK(write(sv[1], "l", 1) == 1);
+    await_wake(f, 0, 2000);
+    CHECK(atomic_load(&f->outcome[0]) == ORES_NATIVE_WAKE_READY);
+    CHECK(atomic_load(&f->io_events[0]) & ORES_NATIVE_IO_READABLE);
+    CHECK(ores_native_actor_scheduler_pending_io_watches(f->s) == 0);
+    CHECK(ores_native_actor_scheduler_drain(f->s));
+    char c; CHECK(read(sv[0], &c, 1) == 1 && c == 'l');
+    close(sv[0]); close(sv[1]);
+    close_fixture(f);
+}
+
+/* Enabling I/O on an already-started timer scheduler must release the
+ * condition-variable keeper to acquire the newly created kernel poller. */
+static void test_late_io_configuration_moves_keeper(void) {
+    Fixture* f = open_fixture_with_modes(1, 4, 0);
+    CHECK(ores_native_actor_scheduler_enable_carrier_observation(f->s));
+    CHECK(ores_native_actor_scheduler_prestart_carriers(f->s));
+    OresNativeWakeTicket timer = ticket(f, 0, 0);
+    CHECK(ores_native_actor_scheduler_arm_wake_timer(f->s, timer, 3600ull * 1000 * MS));
+    OresNativeCarrierObservation observed = {0};
+    size_t peak_running = 0;
+    for (long i = 0; i < 2000; ++i) {
+        CHECK(ores_native_actor_scheduler_observe_carriers(f->s, &observed, 1, &peak_running));
+        if (observed.timer_polls) break;
+        sleep_ms(1);
+    }
+    CHECK(observed.timer_polls > 0);
+    CHECK(observed.io_parks == 0);
+    CHECK(!atomic_load(&f->wakes[0]));
+
+    CHECK(ores_native_actor_scheduler_configure_io(f->s, 4));
+    int sv[2]; pair(sv);
+    OresNativeWakeTicket io = ticket(f, 1, 1);
+    CHECK(ores_native_actor_scheduler_arm_wake_io(f->s, io, sv[0], ORES_NATIVE_IO_READABLE));
+    CHECK(write(sv[1], "t", 1) == 1);
+    await_wake(f, 1, 2000);
+    CHECK(atomic_load(&f->outcome[1]) == ORES_NATIVE_WAKE_READY);
+    CHECK(atomic_load(&f->io_events[1]) & ORES_NATIVE_IO_READABLE);
+    CHECK(!atomic_load(&f->wakes[0]));
+    CHECK(ores_native_actor_scheduler_pending_timers(f->s) == 1);
+    CHECK(ores_native_actor_scheduler_abort_transferred_wake(f->s, timer));
+    CHECK(ores_native_actor_scheduler_pending_timers(f->s) == 0);
+    CHECK(ores_native_actor_scheduler_pending_io_watches(f->s) == 0);
     CHECK(ores_native_actor_scheduler_drain(f->s));
     close(sv[0]); close(sv[1]);
     close_fixture(f);
@@ -861,6 +955,8 @@ int main(void) {
     test_cancel_arbitration();
     test_publish_cancel_race();
     test_stop_releases_watch();
+    test_late_io_configuration_moves_keeper();
+    test_parked_keeper_owns_poll_lease();
     test_busy_carrier_delivers_readiness();
     test_busy_poll_keeps_keeper_signal();
     test_many_watches();
