@@ -65,6 +65,11 @@ typedef struct AttoDeployTargetV1 {
     AttoDeployStatusV1 (*submit)(void* target, AttoDeployOperationIdV1 operation,
                                  const AttoDeployRequestV1* request, AttoDeployOperationReceiptV1* out);
     AttoDeployStatusV1 (*status)(void* target, AttoDeployOperationIdV1 operation, AttoDeployOperationReceiptV1* out);
+    /* What the constructor of the stable version takes, for an operator who
+     * chooses actors by an argument: "customer:String,number:int" in order, with
+     * the type `int`, `String` or `other`, or "none". Empty: not known. Valid until
+     * the next call. The entry itself may be NULL. */
+    const char* (*arguments)(void* target);
 } AttoDeployTargetV1;
 
 /* Like add_cohort_v1. An actor type may also contain dots here. The target must
