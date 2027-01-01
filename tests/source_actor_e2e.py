@@ -46,6 +46,9 @@ def expected_prefix_last(name, actor_index, processed):
     if name == "source-actor-counter-four-mailbox.ores":
         sequences = ([1, 2, 3, 4], [7, 8])
         return sum(sequences[actor_index][:processed])
+    if name == "source-actor-checked-id-v1/stateless.atto":
+        # No state: the last result is the last processed message plus one.
+        return [1, 2][processed - 1] + 1
     return sum([1, 2][:processed])
 
 def parse_native_decimal(value, *, signed=False):
