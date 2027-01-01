@@ -8,6 +8,7 @@ on:
       - 'tests/atto_deploy_control_v1_test.c'
       - 'scripts/test-atto-deploy-control-v1.sh'
       - 'src/main/cpp/oreslang/runtime/AttoImageIdentityV1.h'
+      - 'src/main/cpp/oreslang/runtime/AttoElfWholeV1.h'
       - 'tests/atto_image_identity_v1_test.c'
       - 'src/main/cpp/oreslang/runtime/SourceActorBootstrap.*'
       - 'src/main/cpp/oreslang/backend/AttoActorCodeImageV1.hpp'
