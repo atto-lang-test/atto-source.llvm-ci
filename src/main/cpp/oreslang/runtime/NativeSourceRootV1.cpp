@@ -630,6 +630,9 @@ struct OresSourceTaskContextV1 {
 };
 enum class ThreadState { created, running, finished, ended };
 struct AttoSourceThreadV1 {
+    // Keeps an actor image loaded while its code runs here. First, so that it
+    // is released after the values that point into the image.
+    std::shared_ptr<void> lease;
     OresSourceRootContextV1 *owner = nullptr;
     int64_t owner_task = 0;
     AttoSourceThreadDescriptorV1 code{};
