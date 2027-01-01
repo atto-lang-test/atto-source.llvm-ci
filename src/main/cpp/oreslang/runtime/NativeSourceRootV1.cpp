@@ -333,6 +333,7 @@ struct ProcessOptions {
     int actor_control = -1; // the operator's end of actor hot upgrade
     uint64_t actor_drain_ns = 30000000000ull; // how long suspended receives may hold up a migration
     std::string actor_deploy_socket, actor_store; // the endpoint of `atto deploy`
+    size_t actor_heap_bytes = atto::runtime::ActorMemory::limit, actor_heaps_total_bytes = 0; // 0: no limit
     uint64_t actor_confirm_ns = 10000000000ull;   // when a start on stored versions counts as a good one
 };
 ProcessOptions options(int argc, char **argv) {
@@ -386,6 +387,13 @@ ProcessOptions options(int argc, char **argv) {
             if (end != raw.size() || !n || n > 64)
                 throw std::runtime_error("invalid carrier count");
             result.carriers = n;
+        } else if ((arg == "--actor-heap-bytes" || arg == "--actor-heaps-total-bytes") && i + 1 < argc) {
+            const std::string_view raw(argv[++i]);
+            size_t bytes = 0;
+            const auto [end, code] = std::from_chars(raw.data(), raw.data() + raw.size(), bytes);
+            if (code != std::errc{} || end != raw.data() + raw.size() || !bytes)
+                throw std::runtime_error("invalid " + std::string(arg));
+            (arg == "--actor-heap-bytes" ? result.actor_heap_bytes : result.actor_heaps_total_bytes) = bytes;
 #if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
         } else if (arg == "--actor-control-fd" && i + 1 < argc) {
             const std::string_view raw(argv[++i]);
@@ -426,6 +434,10 @@ ProcessOptions options(int argc, char **argv) {
         throw std::runtime_error("use either --actor-control-fd or --actor-control-socket");
     if (!result.actor_store.empty() && result.actor_deploy_socket.empty())
         throw std::runtime_error("--actor-store needs --actor-control-socket");
+    if (!atto::runtime::ActorMemory::set_limits(result.actor_heap_bytes, result.actor_heaps_total_bytes))
+        throw std::runtime_error("--actor-heap-bytes takes " + std::to_string(atto::runtime::ActorMemory::least) + " to " +
+                                 std::to_string(atto::runtime::ActorMemory::limit) +
+                                 ", and --actor-heaps-total-bytes at least the smaller of these");
     return result;
 }
 } // namespace
