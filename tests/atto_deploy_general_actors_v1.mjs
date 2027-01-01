@@ -565,7 +565,7 @@ const restarts = {
       [['--actor-control-socket', 'relative'], /--actor-control-socket needs/],
       [['--actor-control-socket', join(directory, 'other'), '--actor-store', join(directory, 'missing')], /--actor-store needs an absolute directory/],
       [['--actor-store', store], /--actor-store needs --actor-control-socket/],
-      [['--actor-control-socket', join(directory, 'other'), '--actor-control-fd', '3'], /use either/],
+      [['--actor-control-socket', join(directory, 'other'), '--actor-control-fd', '3'], /use one of/],
       [['--actor-control-socket', join(directory, 'other'), '--actor-confirm-ms', '0'], /invalid --actor-confirm-ms/],
     ]) {
       const other = new Running(binaries.crew, '1', [], args);
