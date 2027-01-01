@@ -17,9 +17,9 @@ concurrency:
 
 jobs:
   shared-source:
-    uses: atto-lang/atto-common-source/.github/workflows/shared-stdlib-admission.yml@3b237f16d97e8b1c50db8bc9112689a3b8f62c6f
+    uses: atto-lang/atto-common-source/.github/workflows/shared-stdlib-admission.yml@5b5909ab0955736c348103ab1a5cee9745ccd758
     with:
-      tool_revision: '3b237f16d97e8b1c50db8bc9112689a3b8f62c6f'
+      tool_revision: '5b5909ab0955736c348103ab1a5cee9745ccd758'
       require_lock: true
       profile_backend: 'llvm'
   nominal-compiler:
@@ -43,7 +43,7 @@ jobs:
       - name: Build and test the nominal compiler
         run: |
           cargo +1.97.0 build --locked --manifest-path nominal-compiler/Cargo.toml --bins
-          cargo +1.97.0 test --locked --manifest-path nominal-compiler/Cargo.toml --bin atto-llvm --test nominal_inverted --test nominal_function_values --test nominal_held_calls --test nominal_arrow_borrows
+          cargo +1.97.0 test --locked --manifest-path nominal-compiler/Cargo.toml --bin atto-llvm --test nominal_inverted --test nominal_function_values --test nominal_held_calls --test nominal_arrow_borrows --test nominal_actor_sites
       - name: Run compiled HTTP guests against resetting and stalled clients
         run: python3 tests/native_http_client_faults.py nominal-compiler/target/debug/atto-llvm
   llvm-smoke:
