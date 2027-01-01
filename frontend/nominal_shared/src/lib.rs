@@ -6,8 +6,8 @@ mod module_link;
 mod module_names;
 
 pub use frontend::nominal::{
-    ERROR_SCHEMA, ERROR_HAS_FIELDS, IO_ERROR_SCHEMA, DB_ERROR_SCHEMA, SELECT_RESULT_SCHEMA, CliOp, SupervisorSelection, ActorProtocol, ActorValueLayout, ActorValueShape, GenericActorSignature, MAIL_SCHEMA, PIPE_ERROR_SCHEMA, PipeActorSignature, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA, ActorSignature, ActorStateField, Binary, DoubleOp, Function, MailDefault, MailField, MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA, FlatShape, HttpOp, BytesOp, NioOp, NIO_PAIR_SCHEMA, Instruction, StreamStage, TrapLayers, LoopScratch, ProcessOp,
-    Program, TaskSignature, Ty, Unary, Value, loop_can_exit, check, parse,
+    ERROR_SCHEMA, ERROR_HAS_FIELDS, IO_ERROR_SCHEMA, DB_ERROR_SCHEMA, SELECT_RESULT_SCHEMA, CliOp, SupervisorSelection, ActorProtocol, ActorValueLayout, ActorValueShape, GenericActorSignature, MAIL_SCHEMA, PIPE_ERROR_SCHEMA, PipeActorSignature, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA, ActorSignature, ActorStateField, Binary, CoverSite, DoubleOp, Function, MailDefault, MailField, MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA, FlatShape, HttpOp, BytesOp, NioOp, NIO_PAIR_SCHEMA, Instruction, StreamStage, TrapLayers, LoopScratch, ProcessOp,
+    Program, TaskSignature, Ty, Unary, Value, actor_sites, loop_can_exit, check, parse, parse_covered,
 };
 pub use functional_pipelines::{LinkedImportKind, LinkedUnit};
 
@@ -21,7 +21,16 @@ pub fn parse_file(path: &Path) -> Result<Program, String> {
     parse(&body, &imports)
 }
 
-fn read_graph(path: &Path) -> Result<(String, Vec<LinkedUnit>), String> {
+/// A program of one file, for tools that do not follow imports.
+pub fn read_single_file(path: &Path) -> Result<String, String> {
+    let source = read_source(path)?;
+    if module_link::source_with_import_header(&source)?.is_some() {
+        return Err("E_COVERAGE_UNSUPPORTED: imported modules are not instrumented".into());
+    }
+    Ok(source)
+}
+
+fn read_source(path: &Path) -> Result<String, String> {
     if path.extension().and_then(|extension| extension.to_str()) != Some("atto") {
         return Err("E_NOMINAL_SOURCE: canonical .atto source required".into());
     }
@@ -35,10 +44,15 @@ fn read_graph(path: &Path) -> Result<(String, Vec<LinkedUnit>), String> {
     }
     let source = std::str::from_utf8(&bytes).map_err(|_| "source is not valid UTF-8")?;
     frontend::reject_source_unicode_controls(source)?;
-    let (body, imports) = if let Some(header) = module_link::source_with_import_header(source)? {
+    Ok(source.to_owned())
+}
+
+fn read_graph(path: &Path) -> Result<(String, Vec<LinkedUnit>), String> {
+    let source = read_source(path)?;
+    let (body, imports) = if let Some(header) = module_link::source_with_import_header(&source)? {
         module_link::load_nominal_linked_units(path, header)?
     } else {
-        (source.to_owned(), Vec::new())
+        (source, Vec::new())
     };
     Ok((body, imports))
 }
