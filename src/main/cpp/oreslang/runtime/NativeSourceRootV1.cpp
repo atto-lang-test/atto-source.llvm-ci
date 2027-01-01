@@ -502,7 +502,8 @@ struct MailMessage {
     uint64_t sequence = 0, ordinal = 0;
     ores::source_transfer::FrozenValue payload;
 #if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
-    uint64_t site = 0; // as MailEvent::site
+    const MailImage *image = nullptr; // the sender's code, which lives until the message is published
+    uint64_t site = 0;                // as MailEvent::site
 #endif
 };
 // A send of the running turn. The target already counts it, so its room is
@@ -5452,7 +5453,8 @@ static uint64_t mail_calling_site(OresSourceRootContextV1 &context) {
 static void mail_sender_event([[maybe_unused]] OresSourceRootContextV1 &context, [[maybe_unused]] MailEventKind kind,
                               [[maybe_unused]] int64_t peer) {
 #if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
-    mail_event(context, current_mail() ? active_task->home : active_actor ? active_actor->actor : nullptr, kind, peer, 0,
+    mail_event(context, current_mail() ? active_task->home : active_actor ? active_actor->actor : nullptr,
+               mail_caller(context), kind, peer, 0,
                mail_calling_site(context));
 #endif
 }
@@ -5560,6 +5562,7 @@ static bool mail_admit(OresSourceRootContextV1 &context, LocalActor &actor, uint
         } else {
             message.sequence = mail.next_sequence++;
 #if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+            message.image = mail_caller(context);
             message.site = mail_calling_site(context);
 #endif
             sequence = static_cast<int64_t>(message.sequence);
@@ -5572,7 +5575,7 @@ static bool mail_admit(OresSourceRootContextV1 &context, LocalActor &actor, uint
                 sender->outbox.push_back({&actor, std::move(message)});
             } else {
                 ATTO_SCHEDULE_RECORD("P %lld %lld", (long long)actor.id, (long long)sequence);
-                mail_event(context, nullptr, MailEventKind::send, actor.id, message.sequence, mail_site_of(message));
+                mail_event(context, nullptr, mail_image_of(message), MailEventKind::send, actor.id, message.sequence, mail_site_of(message));
                 mail.inbox.push_back(std::move(message));
                 mail_kick_locked(context, actor);
             }

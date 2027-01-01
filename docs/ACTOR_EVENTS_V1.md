@@ -56,7 +56,9 @@ end  EVENTS
 - `SEQUENCE` counts all events of the program from 0. A cause has a lower number
   than its effect: a `send` comes before the `receive` of the same message.
 - `INCARNATION` starts at 1 and grows by one with each `restart`.
-- `IMAGE` is the code that the actor ran, as in `atto deploy`; 1 is the program.
+- `IMAGE` is the code that did it, as in `atto deploy`; 1 is the program. A receive
+  that was waiting during an upgrade ends on its old code, so an older image can
+  follow a newer one.
 - `PEER` is the spawned actor or the receiver. `MAIL` is the number of the
   message in the receiver's mailbox. `-` means none.
 - `SITE` is the statement that spawned or sent, as a row of the compiler's list.
