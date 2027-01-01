@@ -295,6 +295,8 @@ typedef struct AttoCanaryPolicyV1 {
     AttoDeployHealthV1 healthy; /* optional; called with the cohort locked, so it
                                  * must be quick and must not call the cohort */
     void* context;
+    int held;                   /* wait for canary_continue after each passed step, so that one
+                                 * controller can move several processes together */
 } AttoCanaryPolicyV1;
 
 typedef struct AttoCanaryReportV1 {
@@ -306,6 +308,7 @@ typedef struct AttoCanaryReportV1 {
     uint64_t failures;          /* whole rollout */
     int fenced;
     uint64_t routing_epoch;
+    int waiting;                /* held: the step has passed and can be released */
 } AttoCanaryReportV1;
 
 /* Requires a staged candidate with no traffic. A schema-changing candidate
@@ -315,6 +318,11 @@ AttoDeployStatusV1 atto_actor_cohort_canary_start_v1(
     uint64_t expected_epoch, AttoCanaryReportV1* out);
 AttoDeployStatusV1 atto_actor_cohort_canary_tick_v1(
     AttoActorCohortV1* cohort, uint64_t now, AttoCanaryReportV1* out);
+/* Release a held canary that waits at the step with this routing epoch. The next
+ * tick advances it, unless a failure came in between. NO_CANDIDATE: no canary
+ * runs. STALE_EPOCH: another step. BUSY: it does not wait. */
+AttoDeployStatusV1 atto_actor_cohort_canary_continue_v1(
+    AttoActorCohortV1* cohort, uint64_t expected_epoch, AttoCanaryReportV1* out);
 /* Operator stop: roll back now. */
 AttoDeployStatusV1 atto_actor_cohort_canary_cancel_v1(
     AttoActorCohortV1* cohort, AttoCanaryReportV1* out);
@@ -350,7 +358,8 @@ typedef enum AttoDeployOperationKindV1 {
     ATTO_DEPLOY_OP_PROMOTE = 3,
     ATTO_DEPLOY_OP_ABORT = 4,
     ATTO_DEPLOY_OP_CANARY_START = 5,
-    ATTO_DEPLOY_OP_CANARY_CANCEL = 6
+    ATTO_DEPLOY_OP_CANARY_CANCEL = 6,
+    ATTO_DEPLOY_OP_CANARY_CONTINUE = 7
 } AttoDeployOperationKindV1;
 
 /* Set the fields the kind uses; the others are ignored. */

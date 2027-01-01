@@ -1131,7 +1131,7 @@ impl Parser {
                     let l = scalar(l, fields, params, initialized)?;
                     let r = scalar(r, fields, params, initialized)?;
                     match (op, l, r) {
-                        (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, Type::Int, Type::Int) => Ok(Type::Int),
+                        (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::DivTrunc, Type::Int, Type::Int) => Ok(Type::Int),
                         (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, Type::Int, Type::Int) => Ok(Type::Bool),
                         (BinOp::Eq | BinOp::Ne, Type::Int, Type::Int) |
                         (BinOp::Eq | BinOp::Ne | BinOp::And | BinOp::Or, Type::Bool, Type::Bool) => Ok(Type::Bool),
@@ -4164,7 +4164,7 @@ impl Parser {
                 ExprKind::Var(n) if n == param => Ok(()),
                 ExprKind::Unary(UnOp::Neg | UnOp::Plus, inner) =>
                     closed(inner, param, name, hidden, depth + 1),
-                ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, left, right) => {
+                ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::DivTrunc, left, right) => {
                     closed(left, param, name, hidden, depth + 1)?;
                     closed(right, param, name, hidden, depth + 1)
                 }
@@ -4714,6 +4714,20 @@ impl Parser {
                                 continue;
                             }
                         }
+                    }
+                    if matches!(&e.kind, ExprKind::Var(b) if b == "Integer") && *self.peek_at(2) == Tok::LParen {
+                        if self.word_at(1) != Some("div_trunc") {
+                            return Err(unsupported(dot, "Integer operations other than Integer.div_trunc"));
+                        }
+                        self.advance();
+                        self.advance();
+                        let args: [Expr; 2] = self.parse_args()?.try_into().map_err(|args: Vec<Expr>| Diagnostic::new(
+                            pos, "E_ARITY", format!("Integer.div_trunc takes 2 arguments, found {}", args.len())))?;
+                        let [a, b] = args.map(Box::new);
+                        self.grow(1)?;
+                        *chain += 1;
+                        e = Expr { kind: ExprKind::Binary(BinOp::DivTrunc, a, b), pos };
+                        continue;
                     }
                     if matches!(&e.kind, ExprKind::Var(b) if b == "stdio") {
                         return Err(unsupported(dot, "stdio members other than print and println"));
