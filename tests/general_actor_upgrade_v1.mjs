@@ -982,7 +982,7 @@ const scenarios = {
     await app.finish();
   },
   // A receive and its tasks end on the code they started on, and so does the
-  // cleanup of a task that the end of its receive cancels.
+  // cleanup of a task that the end of its receive cancels. New code waits for it.
   async 'the tasks of a receive keep its code'(app, images) {
     const id = await app.load(images.threads2), { id: worker } = await app.actor('Worker');
     await app.done(`publish ${worker} ${id} 1`, 'ok generation=2');
@@ -994,7 +994,7 @@ const scenarios = {
     await app.done(`unload ${id}`, 'error 4 BUSY');
     await app.adopted('Worker', 3);
     await app.line('v1 kept 7');
-    assert.deepEqual(app.lines.slice(app.lines.indexOf('v2 task waits')), ['v2 task waits', 'v2 task wakes', 'v2 tasks gave 5', 'v2 cleanup', 'v1 kept 7']);
+    assert.deepEqual(app.lines.slice(app.lines.indexOf('v2 task waits')), ['v2 task waits', 'v2 task wakes', 'v2 tasks gave 5', 'v2 cleanup', 'v2 cleaned', 'v1 kept 7']);
     while (await app.leases(id)) await new Promise((next) => setTimeout(next, 5));
     await app.done(`unload ${id}`, 'ok');
     app.send('tasks'); await app.line('v1 cleanup');
