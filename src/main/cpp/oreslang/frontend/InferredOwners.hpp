@@ -314,8 +314,9 @@ private:
         out.made = true;
         return true;
     }
+    // A parameter that can receive an owner gets the new object itself.
     static bool lent(const Expression& argument, const Parameter& parameter) {
-        return parameter.mode == Parameter::Mode::Borrow && (parameter.int_array || !parameter.class_name.empty()) &&
+        return parameter.mode == Parameter::Mode::Borrow && !parameter.receives_owner && (parameter.int_array || !parameter.class_name.empty()) &&
             argument.kind != K::BorrowMut;
     }
     static Expr copy(const Expression& expr) {
