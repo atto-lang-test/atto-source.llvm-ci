@@ -70,8 +70,8 @@ bool mail_read_types(OresSourceRootContextV1 &context, MailImage &image) {
 #endif
 // Whether an actor can start on, or move to, `to` in place of `from`: the same
 // arguments for the start hook and the same discipline. Its messages may differ:
-// the old code handles what the new one cannot read. init runs
-// again after a restart with the arguments of the first start.
+// the old code handles what the new one cannot read. The hook runs again after
+// a restart with the arguments of the first start.
 bool same_start(const MailImage &from, const MailImage &to, size_t type) {
     const auto a = mail_position(from, type), b = mail_position(to, type);
     if (a >= from.types.size() || b >= to.types.size() || !from.contracts || !to.contracts)
