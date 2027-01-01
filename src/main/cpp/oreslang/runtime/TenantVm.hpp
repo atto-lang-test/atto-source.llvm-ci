@@ -95,6 +95,10 @@ struct VmLimits {
     std::uint32_t restart_budget = 3;
     std::uint32_t restart_window_ms = 10000;
     std::uint32_t restart_backoff_ms = 10; // before the next turn, doubling with each failure in the window
+    // Stack of one turn, host calls included, which reserve 256 KiB of it. A turn that needs more ends with StackOverflow, at
+    // the same depth on every carrier and every host. At least 320 KiB, and somewhat less than carrier_stack_bytes. With 0 a
+    // turn gets what its carrier has.
+    std::uint32_t actor_stack_bytes = 0;
 };
 
 struct VmSpec {

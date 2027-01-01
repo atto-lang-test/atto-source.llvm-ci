@@ -12,7 +12,7 @@ fn check(source: &str, expected: i64) {
 #[test]
 fn elements_are_read_where_they_are_after_a_push() {
     check(
-        "fnc grow(borrow! mut Array<int> xs, int by): int {
+        "fnc grow(mut Array<int> xs, int by): int {
            let int before = xs[0];
            for (let int i = 0; i < by; i++) { val last = xs[xs.size - 1]; xs.add(last + xs[0]); }
            return before * 100 + xs[xs.size - 1];
@@ -61,11 +61,11 @@ fn a_local_of_a_loop_reads_the_array_of_its_round() {
 #[test]
 fn two_names_and_two_arrays_are_kept_apart() {
     check(
-        "fnc copy(Array<int> from, borrow! mut Array<int> to): void {
+        "fnc copy(Array<int> from, mut Array<int> to): void {
            for (let int i = 0; i < from.size; i++) { to.set(i, from[i] * 2); }
            return;
          }
-         fnc later(borrow! mut Array<int> to, Array<int> from): int { copy(to: borrow! mut to, from: from); return to[1]; }
+         fnc later(mut Array<int> to, Array<int> from): int { copy(to: borrow! mut to, from: from); return to[1]; }
          pub fnc main(): int {
            const mut a = new Array<int>(); const mut b = new Array<int>();
            for (let int i = 0; i < 4; i++) { a.add(i + 1); b.add(0); }
@@ -121,7 +121,7 @@ fn temporaries_and_recursion_pass_their_arrays() {
 fn a_missing_element_fails_or_is_none() {
     let source = |read: &str| {
         format!(
-            "fnc read(borrow! mut Array<int> xs, int at): int {{ {read} }}
+            "fnc read(mut Array<int> xs, int at): int {{ {read} }}
              pub fnc main(): int {{ const mut xs = new Array<int>(); xs.add(5); return read(borrow! mut xs, AT); }}"
         )
     };
@@ -157,7 +157,7 @@ fn objects_keep_their_arrays_in_fields() {
     check(
         &format!(
             "{GRID}
-             fnc double(borrow! mut Grid grid): void {{
+             fnc double(mut Grid grid): void {{
                for (let int y = 0; y < 4; y++) {{ for (let int x = 0; x < 5; x++) {{ val old = grid.at(x, y); grid.put(x, y, old * 2); }} }}
                return;
              }}
