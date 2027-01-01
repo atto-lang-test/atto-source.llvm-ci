@@ -6,11 +6,13 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 // Compiler-only native ownership metadata. No source-level pointer syntax,
 // runtime borrowing or allocation authority is introduced by this header.
-// A CFG join is safe only if BOTH the affine state and every static
-// place/capability classification agree at all incoming predecessors.
+// A CFG join is safe only if every static place/capability classification
+// agrees at all incoming predecessors. A move may differ between them only for
+// a value whose release does nothing; it then counts as moved after the join.
 namespace oreslang::native_ownership {
 
 using Mode = Parameter::Mode;
@@ -51,6 +53,68 @@ struct LocalOwnership {
     std::unordered_set<std::string> moved_fields;
 };
 using Locals = std::unordered_map<std::string, LocalOwnership>;
+
+inline bool same_affine_state(const Locals& left, const Locals& right);
+
+/** A stack value whose release does nothing, so no path needs a drop flag. */
+inline bool releases_nothing(const LocalOwnership& owner) {
+    return !owner.heap_owned && !owner.native_box_i64 && !owner.int_array &&
+        !owner.nominal_sum_owner && owner.class_array_fields.empty();
+}
+
+/**
+ * Join two control-flow predecessors into `left`. A value moved on either path
+ * is moved after the join, so a later use is rejected as a use after move.
+ * False when the paths differ in any other way (loans, or an owner that has to
+ * be released on only one of them).
+ */
+inline bool join_affine_state(Locals& left, Locals right) {
+    for (auto& item : left) {
+        const auto found = right.find(item.first);
+        if (found == right.end()) return false;
+        LocalOwnership& a = item.second;
+        LocalOwnership& b = found->second;
+        if (!releases_nothing(a) || !releases_nothing(b)) continue;
+        a.moved = b.moved = a.moved || b.moved;
+        a.moved_fields.insert(b.moved_fields.begin(), b.moved_fields.end());
+        b.moved_fields = a.moved_fields;
+    }
+    return same_affine_state(left, right);
+}
+
+/** Names an owner of `before` that `after` moved, for a diagnostic. */
+inline std::string moved_since(const Locals& before, const Locals& after) {
+    std::string first; // deterministic: the hash map has no useful order
+    for (const auto& item : before) {
+        const auto now = after.find(item.first);
+        if (now == after.end() || item.second.moved) continue;
+        const bool field = now->second.moved_fields != item.second.moved_fields;
+        if ((now->second.moved || field) && (first.empty() || item.first < first)) first = item.first;
+    }
+    return first.empty() ? first : ": '" + first + "' was moved in the loop body";
+}
+
+/** Whether control can reach the statement after this one. Loops count as reachable. */
+inline bool falls_through(const Statement& statement);
+inline bool falls_through(const std::vector<Statement>& body) {
+    for (const auto& statement : body)
+        if (!falls_through(statement)) return false;
+    return true;
+}
+inline bool falls_through(const Statement& statement) {
+    switch (statement.kind) {
+        case Statement::Kind::Return:
+        case Statement::Kind::Break:
+        case Statement::Kind::Continue:
+            return false;
+        case Statement::Kind::Conditional:
+            return falls_through(statement.then_statements) || falls_through(statement.else_statements);
+        case Statement::Kind::UsingTelemetrySpan:
+            return falls_through(statement.then_statements);
+        default:
+            return true;
+    }
+}
 
 inline bool same_affine_state(const Locals& left, const Locals& right) {
     if (left.size() != right.size()) return false;

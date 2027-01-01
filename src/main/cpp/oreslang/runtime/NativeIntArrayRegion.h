@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include "AttoRegionMemoryV1.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -20,6 +21,10 @@ extern "C" {
  */
 typedef struct OresNativeIntArrayRegion OresNativeIntArrayRegion;
 typedef uint64_t OresNativeIntArrayHandle;
+/* Compiled code opens array regions itself, so the runtime names the memory of
+ * the turn that this thread is running. A region keeps the one it was opened
+ * with, which must outlive it. NULL, the default, means malloc. */
+void atto_int_array_region_memory(const AttoRegionMemoryV1 *memory);
 
 /* Success=0; quota/size exhaustion and out-of-memory are recoverable.
  * Invalid, stale or cross-region handles remain fatal ownership violations.

@@ -23,6 +23,8 @@
 #include "oreslang/frontend/GpuKernelSourceLink.hpp"
 #include "oreslang/frontend/GpuKernelBodyHir.hpp"
 #include "oreslang/frontend/GpuKernelOpenClSource.hpp"
+#include "oreslang/frontend/ArraySignatures.hpp"
+#include "oreslang/frontend/InferredOwners.hpp"
 #include "oreslang/frontend/ConstructorBodies.hpp"
 #include "oreslang/frontend/MethodResolver.hpp"
 #include "oreslang/types/NativeScalarTypes.hpp"
@@ -230,6 +232,32 @@ struct LexicalDiagnostic final : std::runtime_error {
           code(id), start_byte(begin), end_byte(end) {}
 };
 
+// `~map(...)`, `~record(...)` and `~(name: ...)` build or match aggregates.
+// `text` is what follows the tilde.
+bool tilde_aggregate(std::string_view text) {
+    const auto word = [&] {
+        const auto end = std::find_if_not(text.begin(), text.end(), [](unsigned char c) {
+            return std::isalnum(c) || c == '_'; });
+        const auto size = static_cast<std::size_t>(end - text.begin());
+        const auto out = text.substr(0, size);
+        text.remove_prefix(size);
+        return out;
+    };
+    const auto space = [&] {
+        while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front()))) text.remove_prefix(1);
+    };
+    const auto name = word();
+    space();
+    if (name == "map" || name == "record") return true;
+    if (!name.empty()) return !text.empty() && text.front() == '{';
+    if (text.empty() || text.front() != '(') return text.empty() || text.front() == '{' || text.front() == '[';
+    text.remove_prefix(1);
+    space();
+    if (!text.empty() && text.front() == ')') return true;
+    if (word().empty()) return false;
+    space();
+    return !text.empty() && text.front() == ':';
+}
 // Dotted module names of one source file (atto-spec import-selectors-v1).
 // `foo.bar.baz` is one flat logical name: it is not nested in `foo.bar`, and
 // no prefix has to exist. The lexer returns each such path as one identifier.
@@ -636,13 +664,12 @@ private:
         // The `~map(...)` / `~record(...)` / `~(...)` aggregate
         // proposals require typed product/Map layout, lifetime and
         // transactional admission. Reject them before accidental scalar
-        // codegen or pseudo-object fallback. Ordinary unary '~' is likewise
-        // unavailable in this restricted native scalar frontend.
+        // codegen or pseudo-object fallback. Before anything else, '~' is the
+        // bitwise complement of an int.
         if (ch == '~') {
             // Only a tilde directly following the source keyword
-            // 'structural' is lexically admitted. Every other tilde spelling
-            // retains the original lexical fail-closed gate (including Map
-            // constructors, unary '~', and bare record patterns).
+            // 'structural' opens an aggregate. Map constructors and bare
+            // record patterns are refused here.
             constexpr std::string_view marker = "structural";
             std::size_t before = start;
             while (before > 0 &&
@@ -654,6 +681,10 @@ private:
                      !identifier_before(source_, before - marker.size()))) {
                 ++at_;
                 return {Kind::Symbol, source_.substr(start, 1), start};
+            }
+            if (!tilde_aggregate(source_.substr(at_ + 1))) {
+                ++at_;
+                return {Kind::Symbol, source_.substr(start, 1), start}; // bitwise complement
             }
             throw std::runtime_error(
                 "native tilde map/record literal unsupported until typed aggregate "
@@ -780,7 +811,9 @@ bool native_pure_scalar_tree(const Expression& expr, std::size_t depth = 1,
     require_expression_depth(depth, expr);
     if (nonthrowing_protected_read(expr)) return true;
     if (explicit_update && (expr.kind == Expression::Kind::Call ||
+                            expr.kind == Expression::Kind::String ||
                             expr.kind == Expression::Kind::ArrayCall ||
+                            expr.kind == Expression::Kind::SumAccess ||
                             expr.kind == Expression::Kind::Field)) return true;
     if (expr.kind == Expression::Kind::Negate ||
             expr.kind == Expression::Kind::Abs ||
@@ -8321,7 +8354,8 @@ private:
         }
         reject_unlowered_result_type();
         for (const auto& parameter : value.parameters)
-            if (!parameter.class_name.empty()) class_receivers_.insert(parameter.name);
+            if (!parameter.class_name.empty())
+                class_receivers_.insert(parameter.name);
         if (constructing_body) value.returns_void = prefix_result = true;
         const bool arrow_return_type = !prefix_result && !accept(":");
         if (prefix_result && (token_.text == ":" || token_.text == "->"))
@@ -8334,7 +8368,10 @@ private:
         if (!prefix_result) {
         value.returns_void = accept("void");
         if (!value.returns_void) {
-            if (accept("int")) {
+            if (accept_int_array_type()) {
+                value.return_class = array_signatures::kClass;
+                value.return_type = ScalarType::I64;
+            } else if (accept("int")) {
                 value.return_type = ScalarType::I64;
                 scalar_result = true;
             } else if (accept_boolean_type()) {
@@ -9088,6 +9125,8 @@ private:
                 advance(); require("Array"); require("<");
                 array_element(binding);
                 require(">"); binding.name = identifier(); require("=");
+                binding.owner_mutable = true;
+                if (!int_array_result(binding)) {
                 require("new"); require("Array"); require("<");
                 if (!binding.array_record_class.empty()) {
                     if (type_identifier() != binding.array_record_class) fail("array constructor element type mismatch");
@@ -9095,7 +9134,8 @@ private:
                     if (!accept("String")) require("string");
                 } else require("int");
                 require(">"); require("("); require(")");
-                binding.int_array = binding.owner_mutable = true;
+                binding.int_array = true;
+                }
             } else if (token_.text == "val" &&
                     (peek_next().text == "Option" || peek_next().text == "Result")) {
                 advance();
@@ -9183,11 +9223,16 @@ private:
                     binding.class_name = type;
                     if (!accept("new")) {
                         binding.initializer = expression();
-                        if (binding.initializer->kind != Expression::Kind::Call &&
+                        if (binding.initializer->kind == Expression::Kind::Take &&
+                                binding.initializer->left->kind == Expression::Kind::Variable) {
+                            binding.move_source = binding.initializer->left->name;
+                            binding.move_class = true;
+                            binding.initializer.reset();
+                        } else if (binding.initializer->kind != Expression::Kind::Call &&
                                 binding.initializer->kind != Expression::Kind::Conditional &&
                                 binding.initializer->kind != Expression::Kind::ArrayCall)
                             fail("native class initializer requires new or immutable record value");
-                        binding.record_view = true;
+                        else binding.record_view = true;
                     } else {
                     if (type_identifier() != type) fail("class constructor type mismatch");
                     require("(");
@@ -9206,14 +9251,15 @@ private:
                 }()) {
                 require("let"); require("mut");
                 binding.name = identifier(); require("=");
-                binding.assignable = true; binding.owner_mutable = true;
+                binding.assignable = binding.owner_mutable = binding.declared_mut = true;
                 binding.inferred_scalar = true;
                 binding.initializer = expression();
             } else if (token_.text == "let" &&
                     // `let name = expr` / `let name: T = expr` is a mutable scalar
                     // binding (Java accepts inferred let); the scalar path below
                     // infers it from the initializer. Typed forms stay here.
-                    ![&] { Lexer look = lexer_; const auto name = look.next();
+                    ![&] { Lexer look = lexer_; auto name = look.next();
+                        if (name.text == "mut") name = look.next();
                         const auto after = look.next();
                         return name.kind == Kind::Identifier && name.text != "mut" &&
                             (after.text == "=" || after.text == ":"); }() &&
@@ -9232,14 +9278,15 @@ private:
                     // Native slice #265: only a lexical, exclusively owned Array<int>.
                     // No implicit copies, fields, captures, cross-call transfers, or
                     // suspension can enter the current synchronous array ABI.
-                    if (!binding.owner_mutable)
-                        fail("native Array<int> requires let mut owner");
                     require("Array");
                     require("<");
                     array_element(binding);
                     require(">");
                     binding.name = identifier();
                     require("=");
+                    if (!int_array_result(binding)) {
+                    if (!binding.owner_mutable)
+                        fail("native Array<int> requires let mut owner");
                     require("new");
                     require("Array");
                     require("<");
@@ -9252,6 +9299,7 @@ private:
                     require("(");
                     require(")");
                     binding.int_array = true;
+                    }
                 } else {
                 binding.class_name = type_identifier();
                 binding.name = identifier();
@@ -9322,6 +9370,7 @@ private:
                 binding.assignable = token_.text == "let";
                 binding.owner_mutable = binding.owner_mutable || binding.assignable;
                 advance();
+                binding.declared_mut = binding.assignable && accept("mut");
                 reject_unlowered_result_type();
                 binding.name = identifier();
                 // Distinguish actor capabilities from scalar data before IR.
@@ -9449,7 +9498,7 @@ private:
                 binding.initializer = expression();
             }
             require(";");
-            if (!binding.class_name.empty()) class_receivers_.insert(binding.name);
+            if (!binding.class_name.empty() || constructs_class(binding)) class_receivers_.insert(binding.name);
             // Only a function-local, stack-constructed const record is
             // currently eligible for pattern field projection. Parameters,
             // borrowed aliases, mutable owners and nested scopes are not.
@@ -9486,6 +9535,40 @@ private:
             std::size_t& depth;
             explicit LoopDepth(std::size_t& enclosing) : depth(++enclosing) {}
             ~LoopDepth() { --depth; }
+        };
+        // The value of a class local declared in a nested scope or after an
+        // effect: a constructor, a record or owned factory result, or a move
+        // of a named owner (returned as Take of that variable).
+        auto class_owner_initializer = [&](bool mutable_owner, bool& factory_take) {
+            // `move!` is the historical alias of `take!`.
+            const bool alias = token_.text == "move";
+            if (alias || (token_.text == "take" && peek_next().text == "!")) {
+                Lexer probe = lexer_;
+                const Token bang = probe.next();
+                if (bang.text == "!" && bang.offset != token_.offset + token_.text.size())
+                    fail("E_BANG_KEYWORD_WHITESPACE: take! and move! require an adjacent bang");
+            }
+            std::unique_ptr<Expression> source;
+            if (alias && peek_next().text == "!") {
+                source = make_expression(Expression::Kind::Take, token_.offset);
+                advance(); require("!");
+                source->left = unary();
+            } else source = expression();
+            if (source->kind == Expression::Kind::Take) {
+                if (source->left->kind == Expression::Kind::Variable) return source;
+                if (source->left->kind != Expression::Kind::Call)
+                    fail("native class take requires a local owner or direct owned factory result");
+                // Taking a fresh result reports a failed allocation to the caller.
+                factory_take = true;
+                return std::move(source->left);
+            }
+            if (mutable_owner && source->kind == Expression::Kind::Variable)
+                fail("native class move requires explicit take! or rt take (move! is an alias)");
+            if (mutable_owner && source->kind != Expression::Kind::Call &&
+                    source->kind != Expression::Kind::ArrayCall &&
+                    source->kind != Expression::Kind::RecordConstruct)
+                fail("a class owner inside a block requires new, take! or a direct function result");
+            return source;
         };
         auto scoped_local = [&]() {
             Statement statement; statement.kind = Statement::Kind::ScopedLocal;
@@ -9529,14 +9612,18 @@ private:
                     local->owner_mutable = false;
                 }
                 require(";");
+                if (constructs_class(*local)) class_receivers_.insert(local->name);
                 statement.branch_local = std::move(local);
                 return statement;
             }
             if (accept("Array")) {
                 local->owner_mutable = mutable_slot ? explicit_mutable : mutable_referent;
                 require("<"); array_element(*local); require(">");
-                local->int_array = true;
                 local->name = identifier(); require("=");
+                if (int_array_result(*local)) {
+                    require(";"); statement.branch_local = std::move(local); return statement;
+                }
+                local->int_array = true;
                 require("new"); require("Array"); require("<");
                 LocalBinding constructed; array_element(constructed); require(">");
                 if (constructed.array_element_type != local->array_element_type ||
@@ -9559,7 +9646,9 @@ private:
                 // resolved against the predecessor's checked type environment.
                 local->name = identifier();
                 local->inferred_scalar = true;
+                local->declared_mut = explicit_mutable;
                 require("="); local->initializer = expression(); require(";");
+                if (constructs_class(*local)) class_receivers_.insert(local->name);
                 statement.branch_local = std::move(local); return statement;
             }
             const std::string first = type_name(); std::string type;
@@ -9583,32 +9672,27 @@ private:
                 // ConstructorBodies.hpp decides, once every class is known,
                 // whether this binding owns its object or views a record.
                 local->class_name = type; local->record_view = true;
+                // A class slot is never reassigned; `let mut` only grants
+                // mutation of its referent, exactly like `val`.
                 if (mutable_slot) {
                     local->owner_mutable = explicit_mutable;
                     local->assignable = false;
-                    require("=");
-                    // Taking a fresh result reports a failed allocation to the caller.
-                    if (accept("rt")) { require("take"); local->explicit_factory_take = true; }
-                    else if (token_.text == "take" || token_.text == "move") {
-                        Lexer probe = lexer_;
-                        const Token bang = probe.next();
-                        if (bang.text != "!" || bang.offset != token_.offset + token_.text.size())
-                            fail("E_BANG_KEYWORD_WHITESPACE: take! and move! require an adjacent bang");
-                        advance(); require("!");
-                        local->explicit_factory_take = true;
-                    }
-                    local->initializer = expression();
-                    if (local->initializer->kind != Expression::Kind::Call &&
-                            local->initializer->kind != Expression::Kind::ArrayCall &&
-                            local->initializer->kind != Expression::Kind::RecordConstruct)
-                        fail("a class owner inside a block requires new or a direct function result");
-                    require(";");
-                    class_receivers_.insert(local->name);
-                    statement.branch_local = std::move(local); return statement;
                 }
+                require("=");
+                local->initializer = class_owner_initializer(mutable_slot && explicit_mutable,
+                    local->explicit_factory_take);
+                require(";");
+                if (local->initializer->kind == Expression::Kind::Take) {
+                    // The slot takes over the named owner's storage.
+                    local->move_source = local->initializer->left->name;
+                    local->move_class = true;
+                    local->record_view = false;
+                    local->initializer.reset();
+                }
+                class_receivers_.insert(local->name);
+                statement.branch_local = std::move(local); return statement;
             }
             require("="); local->initializer = expression(); require(";");
-            if (!local->class_name.empty()) class_receivers_.insert(local->name);
             statement.branch_local = std::move(local); return statement;
         };
         std::size_t statement_depth = 0;
@@ -9616,9 +9700,10 @@ private:
         foreach_statement = [&]() {
             Lexer look = lexer_;
             const auto open = look.next(), mode = look.next(), name = look.next(), of = look.next();
-            if (open.text == "(" && mode.text == "let" && name.text == "int") {
+            if (open.text == "(" && mode.text == "let" && name.kind == Kind::Identifier &&
+                    (name.text == "int" || name.text == "mut" || of.text == "=")) {
                 Statement loop; loop.kind = Statement::Kind::ForIndex; loop.offset = token_.offset;
-                require("for"); require("("); require("let"); require("int");
+                require("for"); require("("); require("let"); accept("mut"); accept("int");
                 loop.branch_local = std::make_unique<LocalBinding>();
                 loop.branch_local->name = identifier(); loop.branch_local->offset = loop.offset;
                 loop.branch_local->owner_mutable = true; loop.branch_local->assignable = true;
@@ -9626,16 +9711,17 @@ private:
                 loop.condition = expression(); require(";");
                 const bool explicit_update = accept("set");
                 // Prefix/postfix +/- are equivalent when the result is discarded.
-                auto update_operator = [&]() -> std::optional<Expression::Kind> {
-                    if (!explicit_update || (token_.text != "+" && token_.text != "-")) return std::nullopt;
+                // Plain `i++` and `i--` need no `set` here (spec 16).
+                auto update_operator = [&](bool allowed) -> std::optional<Expression::Kind> {
+                    if (!allowed || (token_.text != "+" && token_.text != "-")) return std::nullopt;
                     const auto second = peek_next();
                     if (second.text != token_.text || second.offset != token_.offset + 1) return std::nullopt;
                     const auto kind = token_.text == "+" ? Expression::Kind::Add : Expression::Kind::Subtract;
                     advance(); advance(); return kind;
                 };
-                auto increment = update_operator();
+                auto increment = update_operator(explicit_update);
                 if (identifier() != loop.branch_local->name) fail("native index loop must update its own counter");
-                if (!increment) increment = update_operator();
+                if (!increment) increment = update_operator(true);
                 if (increment) {
                     loop.loop_step = make_expression(*increment, loop.offset);
                     loop.loop_step->left = make_expression(Expression::Kind::Variable, loop.offset);
@@ -10535,6 +10621,7 @@ private:
                         || references(references, stmt.array_commit_length.get())
                         || (stmt.branch_local
                             && (stmt.branch_local->name == scope.receiver
+                                || stmt.branch_local->move_source == scope.receiver
                                 || references(references, stmt.branch_local->initializer.get()))))
                     return true;
                 for (const auto& arg : stmt.array_commit_values)
@@ -13867,6 +13954,15 @@ private:
             expr->left = unary();
             return expr;
         }
+        if (token_.kind == Kind::Symbol && token_.text == "~") {
+            // ~x is x ^ -1.
+            auto expr = make_expression(Expression::Kind::BitXor, token_.offset);
+            advance();
+            expr->left = unary();
+            expr->right = make_expression(Expression::Kind::Integer, expr->offset);
+            expr->right->integer = -1;
+            return expr;
+        }
         if (token_.text == "!" || token_.text == "\xc2\xac") {
             const auto offset = token_.offset;
             advance();
@@ -15540,6 +15636,22 @@ private:
             require(")");
             return call;
         }
+        if (token_.text == "[") {
+            // `[a, b]` is a call that makes an Array<int>; see ArraySignatures.hpp.
+            advance();
+            auto made = make_expression(Expression::Kind::Call, offset);
+            if (!accept("]")) {
+                do {
+                    if (made->arguments.size() == 64)
+                        fail("native array literal supports at most 64 elements");
+                    made->arguments.push_back(expression());
+                    made->argument_names.emplace_back();
+                } while (accept(",") && token_.text != "]");
+                require("]");
+            }
+            made->name = array_signatures::kLiteral + std::to_string(made->arguments.size());
+            return made;
+        }
         const bool extension_self = extension_header_active_ && token_.text == "self";
         if (token_.kind != Kind::Identifier || (reserved(token_.text) && token_.text != "pattern" &&
                 !sum_variant(token_.text) && !callable_word_ahead() &&
@@ -15711,6 +15823,15 @@ private:
                     } while (accept(","));
                     require(")");
                 }
+            }
+            if (field->kind == Expression::Kind::ArrayCall && field->name == "codepoints" &&
+                    field->arguments.empty() && field->left->kind == Expression::Kind::String) {
+                // A literal has no methods of its own; see ArraySignatures.hpp.
+                extension_only_members_.erase(field->member_offset);
+                field->kind = Expression::Kind::Call;
+                field->name = array_signatures::kCodepoints;
+                field->arguments.push_back(std::move(field->left));
+                field->argument_names.emplace_back();
             }
             expr = std::move(field);
             if (token_.text == "!") {
@@ -16017,6 +16138,37 @@ private:
     // arrow_return_type handling for named functions).
     void require_return_separator() {
         if (!accept(":")) require("->");
+    }
+
+    // `Array<int>` in a signature; see ArraySignatures.hpp.
+    bool accept_int_array_type() {
+        if (token_.text != "Array") return false;
+        Lexer look = lexer_;
+        if (look.next().text != "<") return false;
+        if (look.next().text != "int")
+            fail("native function signatures support only Array<int> arrays");
+        advance(); require("<"); require("int"); require(">");
+        return true;
+    }
+
+    static bool constructs_class(const LocalBinding& binding) {
+        return binding.inferred_scalar && binding.initializer &&
+            binding.initializer->kind == Expression::Kind::RecordConstruct;
+    }
+
+    // `Array<int> xs = make();` binds the array a function returned.
+    bool int_array_result(LocalBinding& binding) {
+        if (binding.array_element_type != ScalarType::I64 || !binding.array_record_class.empty() ||
+                token_.text == "new") return false;
+        if (token_.text == "take" && peek_next().text == "!") { advance(); advance(); }
+        binding.initializer = expression();
+        if (binding.initializer->kind != Expression::Kind::Call &&
+                binding.initializer->kind != Expression::Kind::ArrayCall)
+            fail("native Array<int> initializer requires new Array<int>() or a direct function result");
+        binding.class_name = array_signatures::kClass;
+        binding.record_view = true;
+        binding.assignable = false;
+        return true;
     }
 
     void array_element(LocalBinding& binding) {
@@ -16877,9 +17029,10 @@ private:
                 if (expr.left) receiver = native_place_key(*expr.left);
                 const auto element_slot = variables.find(receiver + ".$element");
                 const ScalarType element = element_slot == variables.end() ? ScalarType::I64 : element_slot->second;
+                const bool codepoints = expr.name == array_signatures::kAddCodepoints;
                 const std::size_t expected = expr.name == "get" ||
                     expr.name == "get_copy" || expr.name == "add" ||
-                    expr.name == "reserve"
+                    expr.name == "reserve" || codepoints
                     ? 1 : expr.name == "set" ? 2 : 0;
                 // clear() is a capacity-preserving length reset: a nullary
                 // effect, never an allocating scalar expression.
@@ -16898,7 +17051,8 @@ private:
                     // reserve(capacity) takes a scalar count, not an element;
                     // for Array<String> the count is still an int.
                     const bool count = expr.name == "reserve" && i == 0;
-                    if (actual != (index || count ? ScalarType::I64 : element))
+                    if (codepoints && actual == ScalarType::String) continue;
+                    if (codepoints || actual != (index || count ? ScalarType::I64 : element))
                         throw std::runtime_error(std::string(element == ScalarType::I64
                             ? "native Array<int> arguments require int, got "
                             : "native Array<String> argument type mismatch, got ") +
@@ -18082,6 +18236,8 @@ private:
                 if (stmt.kind == Statement::Kind::ScopedLocal) {
                     const LocalBinding& local = *stmt.branch_local;
                     if (local.initializer) validate_expression(*local.initializer, names, functions);
+                    if (local.move_class && !names.count(local.move_source))
+                        throw std::runtime_error("unknown class move source '" + local.move_source + "'");
                     if (!names.insert(local.name).second)
                         throw std::runtime_error("duplicate branch-local name '" +
                             local.name + "' at byte " + std::to_string(local.offset));
@@ -18379,9 +18535,9 @@ private:
             auto require_intrinsic_binding = [&](const std::string& name, const TypeMap& env,
                                                   const ScopedNominals& nominals) {
                 const auto found = env.find(name);
-                if (found == env.end() || found->second == ScalarType::String ||
+                if (found == env.end() ||
                         nonintrinsic_bindings.count(name) || nominals.count(name))
-                    throw std::runtime_error("E_OWNERSHIP: native update arrow requires intrinsic int/bool binding '" + name + "'");
+                    throw std::runtime_error("E_OWNERSHIP: native update arrow requires an int, bool or String binding '" + name + "'");
             };
             auto check_update_rhs = [&](const Expression& rhs, const TypeMap& env,
                                         const ScopedNominals& nominals) {
@@ -18398,6 +18554,7 @@ private:
                     // Receivers and arguments follow their own signatures.
                     if (expression.kind == Expression::Kind::Call ||
                             expression.kind == Expression::Kind::ArrayCall ||
+                            expression.kind == Expression::Kind::SumAccess ||
                             expression.kind == Expression::Kind::Field) continue;
                     scalar_children(expression, [&](const Expression& child) { pending.push_back(&child); });
                 }
@@ -19571,6 +19728,9 @@ void resolve_and_validate_program(Program& program) {
         if (!http_actor_names.insert(actor.qualified_http_name).second)
             throw std::runtime_error("duplicate source-qualified HTTP actor name '" + actor.qualified_http_name + "'");
     }
+    array_signatures::generate(program);
+    inferred_owners::lower(program);
+    array_signatures::lower(program);
     constructor_bodies::lower(program);
     resolve_native_methods(program);
     resolve_native_sums(program);

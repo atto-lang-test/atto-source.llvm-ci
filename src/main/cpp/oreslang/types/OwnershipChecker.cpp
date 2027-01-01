@@ -4,6 +4,7 @@
 #include "oreslang/types/NativeOwnershipJoin.hpp"
 #include "oreslang/types/PointerIntOwnership.hpp"
 #include "oreslang/types/NativeClassLayout.hpp"
+#include "oreslang/frontend/ArraySignatures.hpp"
 #include "oreslang/types/NativeSumTypes.hpp"
 #include "oreslang/frontend/CallableSelector.hpp"
 #include "oreslang/types/OwnershipCfg.hpp"
@@ -28,6 +29,9 @@ using Functions = std::unordered_map<std::string, const Function*>;
 
 using LocalOwnership = native_ownership::LocalOwnership;
 using Locals = native_ownership::Locals;
+using native_ownership::falls_through;
+using native_ownership::join_affine_state;
+using native_ownership::moved_since;
 using native_ownership::same_affine_state;
 
 [[noreturn]] void reject(const Expression& expr, const std::string& reason) {
@@ -1012,6 +1016,33 @@ void validate_i64_ownership(Program& program) {
         if (method.result) pure(*method.result);
     }
 
+    // Transfer the whole class's unique places, not individual fields. A source
+    // with moved fields or live borrows is rejected before any IR exists.
+    auto take_class = [&](const LocalBinding& binding, Locals& locals, LocalOwnership& entry) {
+        const auto found = locals.find(binding.move_source);
+        if (found == locals.end() || found->second.class_name != binding.class_name)
+            throw std::runtime_error("ownership violation: class move type mismatch at byte " +
+                std::to_string(binding.offset));
+        auto& source = found->second;
+        // A class with only final fields, constructed in a nested scope, is
+        // held as a shared immutable record instead of an owned slot.
+        if (source.record_view)
+            throw std::runtime_error("moving immutable record '" + binding.move_source +
+                "' requires owned class lowering at byte " + std::to_string(binding.offset));
+        if (source.mode != Mode::Value || source.moved ||
+                source.exclusive_loan || source.shared_loans != 0 ||
+                !source.moved_fields.empty())
+            throw std::runtime_error("ownership violation: class move requires live unborrowed owner at byte " +
+                std::to_string(binding.offset));
+        entry.mutable_paths = source.mutable_paths;
+        entry.subobjects = source.subobjects;
+        entry.class_fields = source.class_fields;
+        entry.class_array_fields = source.class_array_fields;
+        entry.final_fields = source.final_fields;
+        entry.public_fields = source.public_fields;
+        source.moved = true;
+    };
+
     for (const auto& function : program.functions) {
         if (check_order_observer) check_order_observer->functions.push_back(function.name);
         Locals locals;
@@ -1115,7 +1146,8 @@ void validate_i64_ownership(Program& program) {
                 if (!call.arguments.empty()) reject(call, "native array clear() takes no arguments");
                 return;
             }
-            const std::size_t arity = call.name == "add" || call.name == "reserve" ? 1 : call.name == "set" ? 2 : 0;
+            const std::size_t arity = call.name == "add" || call.name == "reserve" ||
+                    call.name == array_signatures::kAddCodepoints ? 1 : call.name == "set" ? 2 : 0;
             if (!arity || call.arguments.size() != arity)
                 reject(call, "native array effect requires add(value), set(index,value), clear() or reserve(capacity)");
             const auto& argument = *call.arguments.back();
@@ -1346,26 +1378,7 @@ void validate_i64_ownership(Program& program) {
                 entry.final_fields = class_finals.at(binding.class_name);
                 entry.public_fields = layouts.accessible(binding.class_name, function.method_owner);
             } else if (binding.move_class) {
-                // Transfer the whole class's unique array-owned places, not
-                // individual fields. A source with moved fields or live
-                // borrows is rejected below before any IR is generated.
-                const auto found = locals.find(binding.move_source);
-                if (found == locals.end() || found->second.class_name != binding.class_name)
-                    throw std::runtime_error("ownership violation: class move type mismatch at byte " +
-                        std::to_string(binding.offset));
-                auto& source = found->second;
-                if (source.mode != Mode::Value || source.moved ||
-                        source.exclusive_loan || source.shared_loans != 0 ||
-                        !source.moved_fields.empty())
-                    throw std::runtime_error("ownership violation: class move requires live unborrowed owner at byte " +
-                        std::to_string(binding.offset));
-                entry.mutable_paths = source.mutable_paths;
-                entry.subobjects = source.subobjects;
-                entry.class_fields = source.class_fields;
-                entry.class_array_fields = source.class_array_fields;
-                entry.final_fields = source.final_fields;
-                entry.public_fields = source.public_fields;
-                source.moved = true;
+                take_class(binding, locals, entry);
             } else {
                 check_value(*binding.initializer, locals, functions);
             }
@@ -1387,7 +1400,8 @@ void validate_i64_ownership(Program& program) {
         check_return = [&](const Expression& expr, Locals& state) {
             if (!function.return_class.empty() && expr.kind == Expression::Kind::Variable) {
                 auto& owner = local(expr, state);
-                if (owner.class_name != function.return_class || owner.moved || owner.exclusive_loan ||
+                if (owner.moved) reject(expr, "ownership violation: return of moved class '" + expr.name + "'");
+                if (owner.class_name != function.return_class || owner.exclusive_loan ||
                         (owner.mode != Mode::Value && (!owner.record_view || owning_return)) || owner.shared_loans ||
                         !owner.moved_fields.empty() || (!owning_return && (!owner.class_array_fields.empty() ||
                         owner.final_fields.size() != owner.class_fields.size())))
@@ -1416,6 +1430,18 @@ void validate_i64_ownership(Program& program) {
         std::unordered_map<std::string, unsigned> iteration_loans;
         std::function<void(const Statement&, Locals&)> check_effect;
         std::size_t scalar_loop_depth = 0;
+        // Only an arm that reaches the code after the conditional takes part in
+        // the join: a return, break or continue was checked on its own edge.
+        auto join_arms = [](const Statement& stmt, Locals yes, Locals no, Locals& state) {
+            const bool yes_live = falls_through(stmt.then_statements);
+            const bool no_live = falls_through(stmt.else_statements);
+            if (yes_live && no_live && !join_affine_state(yes, no))
+                throw std::runtime_error(
+                    "ownership violation: conditional CFG predecessor ownership mismatch at byte " +
+                    std::to_string(stmt.offset));
+            if (yes_live) state = std::move(yes);
+            else if (no_live) state = std::move(no);
+        };
         auto scoped_entry = [&](const LocalBinding& binding) {
             LocalOwnership entry;
             entry.int_array = binding.int_array;
@@ -1423,7 +1449,7 @@ void validate_i64_ownership(Program& program) {
             entry.mutable_owner = binding.owner_mutable;
             entry.assignable = binding.assignable;
             entry.class_name = binding.class_name;
-            if (!binding.class_name.empty()) {
+            if (!binding.class_name.empty() && !binding.move_class) {
                 if (!class_fields.count(binding.class_name))
                     throw std::runtime_error("native scoped value has unknown class");
                 const bool owning = layouts.requires_owned_result(binding.class_name);
@@ -1497,7 +1523,8 @@ void validate_i64_ownership(Program& program) {
                 }
                 if (!same_affine_state(loop_entries.back(), leaving))
                     throw std::runtime_error(
-                        "ownership violation: break/continue must preserve outer owners and loans");
+                        "ownership violation: break/continue must preserve outer owners and loans" +
+                        moved_since(loop_entries.back(), leaving));
                 return;
             }
             if (stmt.kind == Statement::Kind::Throw) return; // the process ends here
@@ -1510,9 +1537,10 @@ void validate_i64_ownership(Program& program) {
                 } scoped_depth{scalar_loop_depth};
                 Locals body = state;
                 loop_effects(stmt.then_statements, state, body);
-                if (!same_affine_state(state, body))
+                if (falls_through(stmt.then_statements) && !same_affine_state(state, body))
                     throw std::runtime_error(
-                        "ownership violation: scalar loop backedge changes affine ownership/loans");
+                        "ownership violation: scalar loop backedge changes affine ownership/loans" +
+                        moved_since(state, body));
                 return;
             }
             if (stmt.kind == Statement::Kind::ScalarWrite) {
@@ -1555,9 +1583,8 @@ void validate_i64_ownership(Program& program) {
                 else { check_pure_guard(*stmt.condition_lhs, state, functions); check_pure_guard(*stmt.condition_rhs, state, functions); }
                 Locals yes = state, no = state;
                 scoped_effects(stmt.then_statements, yes); scoped_effects(stmt.else_statements, no);
-                if (!same_affine_state(yes, no))
-                    throw std::runtime_error("ownership violation: conditional CFG predecessor ownership mismatch");
-                state = std::move(yes); return;
+                join_arms(stmt, std::move(yes), std::move(no), state);
+                return;
             }
             if (stmt.kind == Statement::Kind::Return) {
                 Locals taken = state;
@@ -1569,7 +1596,10 @@ void validate_i64_ownership(Program& program) {
                         check_return(*stmt.expression, taken);
                     } else {
                         check_value(*stmt.expression, taken, functions);
-                        if (!same_affine_state(state, taken))
+                        // Only this edge leaves with the moves; an owner that
+                        // the shared cleanup would release cannot join them.
+                        Locals kept = state;
+                        if (!join_affine_state(kept, taken))
                             throw std::runtime_error("structured return ownership transfer requires terminal-edge analysis");
                     }
                 }
@@ -1595,9 +1625,13 @@ void validate_i64_ownership(Program& program) {
                 check_value(*stmt.condition, body, functions);
                 if (!same_affine_state(entrance, body)) throw std::runtime_error("index condition must preserve ownership");
                 loop_effects(stmt.then_statements, entrance, body);
+                // Without a fall-through only `continue` reaches the step, and
+                // it was checked to carry the entry state.
+                if (!falls_through(stmt.then_statements)) body = entrance;
                 check_value(*stmt.loop_step, body, functions);
                 if (!same_affine_state(entrance, body))
-                    throw std::runtime_error("ownership violation: index back-edge must preserve outer owners and loans");
+                    throw std::runtime_error("ownership violation: index back-edge must preserve outer owners and loans" +
+                        moved_since(entrance, body));
                 return;
             }
             if (stmt.kind == Statement::Kind::ForEach) {
@@ -1613,8 +1647,9 @@ void validate_i64_ownership(Program& program) {
                     throw std::runtime_error("native for-of element shadows live owner");
                 loop_effects(stmt.then_statements, entrance, body);
                 body.erase(iterator.name);
-                if (!same_affine_state(entrance, body))
-                    throw std::runtime_error("ownership violation: for-of back-edge must preserve outer owners and loans");
+                if (falls_through(stmt.then_statements) && !same_affine_state(entrance, body))
+                    throw std::runtime_error("ownership violation: for-of back-edge must preserve outer owners and loans" +
+                        moved_since(entrance, body));
                 // No mutation/move can retire this owner while the read loan is
                 // active. Repeated iterations start in the same affine state.
                 --owner.shared_loans;
@@ -1626,6 +1661,15 @@ void validate_i64_ownership(Program& program) {
                 if (state.count(local.name))
                     throw std::runtime_error("ownership violation: branch local shadows live owner at byte " +
                         std::to_string(local.offset));
+                if (local.move_class) {
+                    auto entry = scoped_entry(local);
+                    take_class(local, state, entry);
+                    if (!entry.class_array_fields.empty())
+                        throw std::runtime_error("moving a class that owns arrays into a nested scope requires "
+                            "scoped region/drop lowering at byte " + std::to_string(local.offset));
+                    state.emplace(local.name, std::move(entry));
+                    return;
+                }
                 if (local.projected_array_loan) {
                     if (!local.initializer || !local.initializer->left ||
                             !local.initializer->left->indexed_projection ||
@@ -1710,17 +1754,23 @@ void validate_i64_ownership(Program& program) {
                     throw std::runtime_error("ownership violation: cannot reassign final class field");
                 if (recv.class_array_fields.count(stmt.field)) {
                     const Expression& move = *stmt.expression;
+                    // A local array, or one stored in the compiler's array
+                    // class because it is also passed to calls.
+                    const bool held = move.left && move.left->kind == Expression::Kind::Field &&
+                        move.left->left && move.left->left->kind == Expression::Kind::Variable &&
+                        move.left->resolved_class.empty() && state.count(move.left->left->name) &&
+                        state.at(move.left->left->name).class_name == array_signatures::kClass;
                     if (move.kind != Expression::Kind::Take || !move.left ||
-                            move.left->kind != Expression::Kind::Variable)
+                            (move.left->kind != Expression::Kind::Variable && !held))
                         reject(move, "ownership violation: Array<int> field requires direct rt take of lexical owner");
-                    if (conditional_effects)
-                        reject(move, "native Array<int> field move requires straight-line ownership CFG");
-                    if (recv.mode != Mode::Value || !recv.mutable_owner ||
+                    if (recv.mode == Mode::Borrow || (recv.mode == Mode::Value && !recv.mutable_owner) ||
                             recv.exclusive_loan || recv.shared_loans != 0)
                         reject(move, "ownership violation: Array<int> destination requires exclusive let mut class");
-                    LocalOwnership& src = local(*move.left, state);
-                    if (!src.int_array || src.mode != Mode::Value ||
-                            !src.mutable_owner || src.moved ||
+                    // Both sides of a branch must leave the source in the same
+                    // state, which the join after the branch checks.
+                    LocalOwnership& src = local(held ? *move.left->left : *move.left, state);
+                    if ((!held && !src.int_array) || src.mode != Mode::Value ||
+                            (!held && !src.mutable_owner) || src.moved ||
                             src.exclusive_loan || src.shared_loans != 0)
                         reject(move, "ownership violation: Array<int> field transfer requires live unique lexical source");
                     // The old field is released only during the verified
@@ -1821,11 +1871,7 @@ void validate_i64_ownership(Program& program) {
                 for (const auto& arm : stmt.else_statements)
                     if (arm.kind == Statement::Kind::ScopedLocal)
                         else_state.erase(arm.branch_local->name);
-                if (!same_affine_state(then_state, else_state))
-                    throw std::runtime_error(
-                        "ownership violation: conditional CFG predecessor ownership mismatch at byte " +
-                        std::to_string(stmt.offset));
-                locals = std::move(then_state);
+                join_arms(stmt, std::move(then_state), std::move(else_state), locals);
                 continue;
             }
             check_effect(stmt, locals);

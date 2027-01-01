@@ -289,6 +289,11 @@ startup, and the refused new field.
 -O0 and -O2, ASan + UBSan. On macOS use Apple clang as `CC`: Homebrew
 LLVM 21's ASan runtime deadlocks in its own initialization on macOS 26.
 
+`.github/workflows/atto-actor-image-cross-compiler-v1.yml` swaps int actors
+between this compiler and atto-source.cranelift, in this host and in the
+atto-polyglot-actors host. It pins both repositories. To try newer commits, start
+it by hand with `cranelift_ref` or `polyglot_ref`.
+
 ## Qualification and open safety boundaries
 
 Hosted run 48879009430 failed strict Linux C compilation on missing `pid_t` declaration. The test now explicitly imports POSIX types and adds actual 100-bps actor execution. Fresh qualification required. The loader is trusted-only: `dlopen` can run constructors or dependency initializers before descriptor checks, path hashing and loading are not bound to the same immutable file, and the 64-bit ABI hashes are compatibility identifiers, not authentication. Cohort updates publish per-member sequentially; failed compensation can leave some routes changed, and independent turns can observe transient routes. Do not claim atomic cohort publication or production artifact admission until these boundaries are fixed and tested. Keep draft.

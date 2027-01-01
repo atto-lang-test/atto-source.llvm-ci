@@ -83,9 +83,9 @@ pub fnc main(): int {
   let mut Pair p = new Pair();
   if (p.first eq 1) { p.first = rt take p.second; }
   else { p.first = 41; } fi
-  return p.first;
+  return p.second;
 }
-""", "ownership violation: conditional CFG predecessor ownership mismatch"),
+""", "ownership violation: use-after-move class field"),
     "divergent-ownership": ("""
 fnc consume(int n): void { return; }
 pub fnc main(): int {
@@ -94,7 +94,14 @@ pub fnc main(): int {
   else { consume(n); } fi
   return n;
 }
-""", "ownership violation: conditional CFG predecessor ownership mismatch"),
+""", "use of explicitly moved int"),
+    "branch-local-alias": (PAIR + """
+pub fnc main(): int {
+  let mut Pair p = new Pair();
+  if (1 eq 1) { let mut Pair q = p; } else { } fi
+  return 42;
+}
+""", "native class move requires explicit take!"),
     "branch-local-defer": ("""
 fnc update(): void { return; }
 pub fnc main(): int {

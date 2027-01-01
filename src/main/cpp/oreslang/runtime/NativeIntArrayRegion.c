@@ -18,6 +18,7 @@ typedef struct {
 } IntArraySlot;
 
 struct OresNativeIntArrayRegion {
+    const AttoRegionMemoryV1 *memory; /* this region and its elements; NULL: malloc */
     uint64_t live_count;
     uint64_t reserved_elements;
     uint64_t slot_limit;
@@ -35,6 +36,8 @@ struct OresNativeIntArrayRegion {
     IntArraySlot arrays[];
 };
 
+static _Thread_local const AttoRegionMemoryV1 *turn_memory;
+void atto_int_array_region_memory(const AttoRegionMemoryV1 *memory) { turn_memory = memory; }
 static _Atomic uint64_t next_array_token = 1;
 static void fail_closed(void) { abort(); }
 static uint64_t array_limit(const OresNativeIntArrayRegion* region) {
@@ -351,8 +354,9 @@ OresNativeIntArrayStatus oreslang_int_array_try_region_open_with_limit(
     if (!slot_limit || slot_limit > MAX_ARRAY_SLOTS) return ORES_NATIVE_ARRAY_LIMIT;
     if (test_injected_allocation_failure()) return ORES_NATIVE_ARRAY_NO_MEMORY;
     const size_t bytes = sizeof(OresNativeIntArrayRegion) + (size_t)slot_limit * sizeof(IntArraySlot);
-    OresNativeIntArrayRegion* region = (OresNativeIntArrayRegion*)calloc(1, bytes);
+    OresNativeIntArrayRegion* region = (OresNativeIntArrayRegion*)atto_region_take_zeroed(turn_memory, bytes);
     if (!region) return ORES_NATIVE_ARRAY_NO_MEMORY;
+    region->memory = turn_memory;
     region->slot_limit = slot_limit;
     *out_region = region;
     return ORES_NATIVE_ARRAY_OK;
@@ -430,13 +434,13 @@ OresNativeIntArrayStatus oreslang_int_array_try_reserve(
      * unused slots zeroed, and failure leaves the old owner untouched.
      */
     const uint64_t previous_capacity = slot->capacity;
-    int64_t* grown = (int64_t*)calloc((size_t)capacity, sizeof(int64_t));
+    int64_t* grown = (int64_t*)atto_region_take_zeroed(region->memory, (size_t)capacity * sizeof(int64_t));
     if (!grown) return ORES_NATIVE_ARRAY_NO_MEMORY;
     for (uint64_t i = 0; i < slot->length; ++i)
         grown[i] = slot->values[i];
     if (slot->values) {
-        erase_backing_storage(slot->values, slot->capacity);
-        free(slot->values);
+        if (!region->memory) erase_backing_storage(slot->values, slot->capacity);
+        atto_region_give(region->memory, slot->values);
     }
     region->reserved_elements += additional;
     slot->capacity = capacity;
@@ -669,8 +673,8 @@ static void drop_owned_tree(OresNativeIntArrayRegion* region, IntArraySlot* slot
     if (!region->live_count || slot->capacity > region->reserved_elements)
         fail_closed();
     if (slot->values) {
-        erase_backing_storage(slot->values, slot->capacity);
-        free(slot->values);
+        if (!region->memory) erase_backing_storage(slot->values, slot->capacity);
+        atto_region_give(region->memory, slot->values);
     }
     region->reserved_elements -= slot->capacity;
     --region->live_count;
@@ -921,6 +925,7 @@ void oreslang_int_array_region_close(OresNativeIntArrayRegion* region) {
     if (region->live_count || region->reserved_elements)
         fail_closed();
     const size_t bytes = sizeof(*region) + (size_t)region->slot_limit * sizeof(IntArraySlot);
-    erase_bytes(region, bytes);
-    free(region);
+    const AttoRegionMemoryV1 *memory = region->memory;
+    if (!memory) erase_bytes(region, bytes);
+    atto_region_give(memory, region);
 }
