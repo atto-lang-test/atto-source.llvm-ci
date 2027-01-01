@@ -2,6 +2,7 @@
 #include "oreslang/runtime/TenantVmCApi.h"
 
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,7 +23,19 @@ static OresVmCActor* neighbour;
 static int64_t neighbour_state, peer;
 static atomic_int failures, running;
 
-#define FAIL(...) (fprintf(stderr, "  FAIL " __VA_ARGS__), fputc('\n', stderr), atomic_fetch_add(&failures, 1), 0)
+/* Returns 0, so that a check can fail and return in one statement. */
+__attribute__((format(printf, 1, 2))) static int fail(const char* format, ...) {
+    va_list arguments;
+    va_start(arguments, format);
+    flockfile(stderr);
+    fputs("  FAIL ", stderr);
+    vfprintf(stderr, format, arguments);
+    fputc('\n', stderr);
+    funlockfile(stderr);
+    va_end(arguments);
+    atomic_fetch_add(&failures, 1);
+    return 0;
+}
 
 static int64_t number(const char* text) {
     if (strcmp(text, "@peer") == 0) return peer;
@@ -49,35 +62,35 @@ static void neighbour_unharmed(const char* after) {
     const int32_t status = turn(neighbour, 0, 1, 0, &reply);
     ++neighbour_state;
     if (status != ORES_VM_C_OK || reply != neighbour_state)
-        FAIL("%s: the neighbour got %s, state %lld, want %lld", after, ores_vm_c_status_name(status),
+        fail("%s: the neighbour got %s, state %lld, want %lld", after, ores_vm_c_status_name(status),
              (long long)reply, (long long)neighbour_state);
 }
 
 static int run_case(const Case* c, const char* tenant) {
     int32_t status;
     OresVmCVm* vm = ores_vm_c_open_guest(host, tenant, guest, c->deadline_ms, &status);
-    if (!vm) return FAIL("%s: open: %s", c->name, ores_vm_c_status_name(status));
+    if (!vm) return fail("%s: open: %s", c->name, ores_vm_c_status_name(status));
     OresVmCActor* actor = ores_vm_c_spawn(host, vm, 0, &status);
-    if (!actor) return FAIL("%s: spawn: %s", c->name, ores_vm_c_status_name(status));
+    if (!actor) return fail("%s: spawn: %s", c->name, ores_vm_c_status_name(status));
     int64_t reply;
     status = turn(actor, c->op, c->a, c->b, &reply);
     int ok = 1;
     if (!allowed(c->status, ores_vm_c_status_name(status)))
-        ok = FAIL("%s: status %s, want %s", c->name, ores_vm_c_status_name(status), c->status);
+        ok = fail("%s: status %s, want %s", c->name, ores_vm_c_status_name(status), c->status);
     if (strcmp(c->reply, "nonzero") == 0) {
-        if (!reply) ok = FAIL("%s: reply 0", c->name);
+        if (!reply) ok = fail("%s: reply 0", c->name);
     } else if (strcmp(c->reply, "*") != 0 && strcmp(c->reply, "-") != 0 && reply != number(c->reply)) {
-        ok = FAIL("%s: reply %lld, want %s", c->name, (long long)reply, c->reply);
+        ok = fail("%s: reply %lld, want %s", c->name, (long long)reply, c->reply);
     }
     if (strcmp(c->reason, "-") == 0) {
         if ((status = turn(actor, 0, 0, 0, &reply)) != ORES_VM_C_OK)
-            ok = FAIL("%s: the tenant should live on, got %s", c->name, ores_vm_c_status_name(status));
+            ok = fail("%s: the tenant should live on, got %s", c->name, ores_vm_c_status_name(status));
         ores_vm_c_kill(host, vm);
         ores_vm_c_wait_closed(host, vm);
     } else {
         if (status == ORES_VM_C_OK) ores_vm_c_kill(host, vm); /* already a failure; do not wait forever */
         const char* reason = ores_vm_c_reason_name(ores_vm_c_wait_closed(host, vm));
-        if (!allowed(c->reason, reason)) ok = FAIL("%s: ended by %s, want %s", c->name, reason, c->reason);
+        if (!allowed(c->reason, reason)) ok = fail("%s: ended by %s, want %s", c->name, reason, c->reason);
     }
     ores_vm_c_actor_free(actor);
     ores_vm_c_vm_free(vm);
@@ -97,7 +110,7 @@ static void* run_beside_others(void* raw) {
 static void* spin(void* actor) {
     int64_t reply;
     const int32_t status = turn(actor, 6, 0, 0, &reply);
-    if (status != ORES_VM_C_TENANT_FAILED) FAIL("killed turn returned %s", ores_vm_c_status_name(status));
+    if (status != ORES_VM_C_TENANT_FAILED) fail("killed turn returned %s", ores_vm_c_status_name(status));
     return NULL;
 }
 
@@ -141,7 +154,7 @@ int main(int argc, char** argv) {
     char wrong[65];
     memset(wrong, '0', 64);
     wrong[64] = 0;
-    if (ores_vm_c_guest_load(argv[1], wrong)) FAIL("a wrong digest was accepted");
+    if (ores_vm_c_guest_load(argv[1], wrong)) fail("a wrong digest was accepted");
     guest = ores_vm_c_guest_load(argv[1], argv[2]);
     host = ores_vm_c_host_new(8, 1000);
     if (!guest || !host) { fprintf(stderr, "no guest or no host\n"); return 2; }
@@ -150,8 +163,8 @@ int main(int argc, char** argv) {
     neighbour = vm ? ores_vm_c_spawn(host, vm, 0, &status) : NULL;
     if (!neighbour) { fprintf(stderr, "neighbour: %s\n", ores_vm_c_status_name(status)); return 2; }
     neighbour_state = 0x5ec4e7;
-    if (turn(neighbour, 0, neighbour_state, 0, &reply) != ORES_VM_C_OK || reply != neighbour_state) FAIL("neighbour's first turn");
-    if (turn(neighbour, 9, 0, 0, &peer) != ORES_VM_C_OK || !peer) FAIL("neighbour's spawn");
+    if (turn(neighbour, 0, neighbour_state, 0, &reply) != ORES_VM_C_OK || reply != neighbour_state) fail("neighbour's first turn");
+    if (turn(neighbour, 9, 0, 0, &peer) != ORES_VM_C_OK || !peer) fail("neighbour's spawn");
 
     static Case cases[MAX_CASES];
     const int count = read_cases(argv[3], cases);
@@ -173,10 +186,10 @@ int main(int argc, char** argv) {
     static uint8_t large[1 << 20];
     uint32_t length;
     if ((status = ores_vm_c_call(host, neighbour, large, sizeof large, NULL, 0, &length)) != ORES_VM_C_PAYLOAD_TOO_LARGE)
-        FAIL("large payload: %s", ores_vm_c_status_name(status));
-    if (ores_vm_c_spawn(host, vm, 1, &status) || status != ORES_VM_C_BAD_KIND) FAIL("bad kind: %s", ores_vm_c_status_name(status));
+        fail("large payload: %s", ores_vm_c_status_name(status));
+    if (ores_vm_c_spawn(host, vm, 1, &status) || status != ORES_VM_C_BAD_KIND) fail("bad kind: %s", ores_vm_c_status_name(status));
     if (ores_vm_c_open_guest(host, "neighbour", guest, 2000, &status) || status != ORES_VM_C_DUPLICATE_TENANT)
-        FAIL("duplicate tenant: %s", ores_vm_c_status_name(status));
+        fail("duplicate tenant: %s", ores_vm_c_status_name(status));
 
     OresVmCVm* spinning = ores_vm_c_open_guest(host, "spinning", guest, 60000, &status);
     OresVmCActor* spinner = spinning ? ores_vm_c_spawn(host, spinning, 0, &status) : NULL;
@@ -185,7 +198,7 @@ int main(int argc, char** argv) {
     if (pthread_create(&caller, NULL, spin, spinner) != 0) { perror("thread"); return 2; }
     usleep(50000);
     ores_vm_c_kill(host, spinning);
-    if ((status = ores_vm_c_wait_closed(host, spinning)) != ORES_VM_C_REASON_HOST_KILL) FAIL("kill: %s", ores_vm_c_reason_name(status));
+    if ((status = ores_vm_c_wait_closed(host, spinning)) != ORES_VM_C_REASON_HOST_KILL) fail("kill: %s", ores_vm_c_reason_name(status));
     pthread_join(caller, NULL);
     neighbour_unharmed("kill");
 
