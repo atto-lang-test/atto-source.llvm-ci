@@ -15,6 +15,11 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_compile_options(-Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+# TSan delivers a signal only at the next intercepted call. TenantVm.cpp gets around that on Linux.
+if(TENANT_VM_TSAN AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    set(TENANT_VM_INTERRUPTS_DEFERRED ON)
+    add_compile_definitions(TENANT_VM_INTERRUPTS_DEFERRED)
+endif()
 include_directories("${ROOT}/src/main/cpp" "${CMAKE_CURRENT_LIST_DIR}")
 
 # Guests stay unsanitized and unprotected: sanitizers would add the libc calls and host
@@ -33,7 +38,6 @@ if(TENANT_VM_SANITIZE)
     target_link_options(tenant_vm_test PRIVATE -fsanitize=address,undefined)
 endif()
 if(TENANT_VM_TSAN)
-    target_compile_definitions(tenant_vm_test PRIVATE TENANT_VM_TSAN_BUILD)
     target_compile_options(tenant_vm_test PRIVATE -fsanitize=thread -fno-omit-frame-pointer)
     target_link_options(tenant_vm_test PRIVATE -fsanitize=thread)
 endif()
@@ -69,6 +73,21 @@ if(NOT TENANT_VM_SANITIZE AND NOT TENANT_VM_TSAN) # sanitizers own SIGSEGV
     add_test(NAME tenant_vm_signal_chaining_test COMMAND tenant_vm_signal_chaining_test)
     set_tests_properties(tenant_vm_signal_chaining_test PROPERTIES TIMEOUT 30)
 endif()
+add_executable(tenant_vm_async_calls_test async_calls_test.cpp
+    "${ROOT}/src/main/cpp/oreslang/runtime/TenantVm.cpp"
+    "${ROOT}/src/main/cpp/oreslang/runtime/TenantVmGuestLoader.cpp"
+    "${ROOT}/src/main/cpp/oreslang/runtime/TenantVmCApi.cpp")
+target_link_libraries(tenant_vm_async_calls_test PRIVATE tenant_vm_guests Threads::Threads ${CMAKE_DL_LIBS})
+if(TENANT_VM_SANITIZE)
+    target_compile_options(tenant_vm_async_calls_test PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(tenant_vm_async_calls_test PRIVATE -fsanitize=address,undefined)
+endif()
+if(TENANT_VM_TSAN)
+    target_compile_options(tenant_vm_async_calls_test PRIVATE -fsanitize=thread -fno-omit-frame-pointer)
+    target_link_options(tenant_vm_async_calls_test PRIVATE -fsanitize=thread)
+endif()
+add_test(NAME tenant_vm_async_calls_test COMMAND tenant_vm_async_calls_test)
+set_tests_properties(tenant_vm_async_calls_test PROPERTIES TIMEOUT 60)
 add_executable(tenant_vm_restart_backoff_test restart_backoff_test.cpp)
 add_test(NAME tenant_vm_restart_backoff_test COMMAND tenant_vm_restart_backoff_test)
 set_tests_properties(tenant_vm_restart_backoff_test PROPERTIES TIMEOUT 30)
@@ -252,12 +271,16 @@ if(WAT2WASM AND WASM2C AND WASM_RT_INCLUDE AND LOWER_CLANG AND Python3_FOUND)
         target_compile_options(tenant_vm_lowered_test PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
         target_link_options(tenant_vm_lowered_test PRIVATE -fsanitize=address,undefined)
     endif()
-    if(TENANT_VM_TSAN) # run named cases by hand: TSan defers the signals that kill a pure spin
+    if(TENANT_VM_TSAN)
         target_compile_options(tenant_vm_lowered_test PRIVATE -fsanitize=thread -fno-omit-frame-pointer)
         target_link_options(tenant_vm_lowered_test PRIVATE -fsanitize=thread)
     endif()
-    add_test(NAME tenant_vm_lowered_test COMMAND tenant_vm_lowered_test "${GEN}")
-    set_tests_properties(tenant_vm_lowered_test PROPERTIES TIMEOUT 300)
+    if(TENANT_VM_INTERRUPTS_DEFERRED)
+        message(STATUS "tenant_vm_lowered_test and tenant_vm_admission_test NOT_EXECUTED: TSan would never end their spinning guests here")
+    else()
+        add_test(NAME tenant_vm_lowered_test COMMAND tenant_vm_lowered_test "${GEN}")
+        set_tests_properties(tenant_vm_lowered_test PROPERTIES TIMEOUT 300)
+    endif()
     find_program(TENANT_VM_OBJDUMP NAMES objdump llvm-objdump)
     add_executable(tenant_vm_speculation_test lowered/speculation_test.cpp
         "${ROOT}/src/main/cpp/oreslang/runtime/TenantVm.cpp"
@@ -270,10 +293,12 @@ if(WAT2WASM AND WASM2C AND WASM_RT_INCLUDE AND LOWER_CLANG AND Python3_FOUND)
     endif()
     add_test(NAME tenant_vm_speculation_test COMMAND tenant_vm_speculation_test "${GEN}" "${TENANT_VM_OBJDUMP}")
     set_tests_properties(tenant_vm_speculation_test PROPERTIES TIMEOUT 60)
-    add_test(NAME tenant_vm_admission_test COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/lowered/admission_test.py"
-        "${LOWER}" --wat2wasm "${WAT2WASM}" --runner "$<TARGET_FILE:tenant_vm_lowered_test>" --hostile "${HOSTILE}"
-        --lowered-root "${GEN}" ${LOWER_ARGS})
-    set_tests_properties(tenant_vm_admission_test PROPERTIES TIMEOUT 900)
+    if(NOT TENANT_VM_INTERRUPTS_DEFERRED)
+        add_test(NAME tenant_vm_admission_test COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/lowered/admission_test.py"
+            "${LOWER}" --wat2wasm "${WAT2WASM}" --runner "$<TARGET_FILE:tenant_vm_lowered_test>" --hostile "${HOSTILE}"
+            --lowered-root "${GEN}" ${LOWER_ARGS})
+        set_tests_properties(tenant_vm_admission_test PROPERTIES TIMEOUT 900)
+    endif()
     # What an embedding host in any language has to pass, here in plain C on the shared library.
     if(NOT TENANT_VM_SANITIZE AND NOT TENANT_VM_TSAN)
         add_subdirectory("${ROOT}/tools/tenant-vm" libtenantvm)

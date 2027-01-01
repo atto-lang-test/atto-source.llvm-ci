@@ -58,7 +58,10 @@ def main():
         return text[first:text.index(stop, first)].rstrip() + "\n"
 
     nominal = read("src/frontend/nominal.rs")
-    write("src/frontend/nominal.rs", nominal.replace("pub(crate)", "pub"))
+    # Coverage sites are part of the shared parser, and only Cranelift counts them.
+    write("src/frontend/nominal.rs", nominal.replace("pub(crate)", "pub")
+          .replace("mod coverage;\npub use", "#[allow(dead_code)]\nmod coverage;\n#[allow(unused_imports)]\npub use")
+          .replace("mod purity;", "#[allow(dead_code)]\nmod purity;"))
     if "mod borrow_audit;" in nominal:
         audit = read("src/frontend/nominal_borrow_audit.rs")
         write("src/frontend/nominal_borrow_audit.rs", audit)
@@ -92,13 +95,24 @@ def main():
     if "mod stream;" in nominal:
         stream = read("src/frontend/nominal_stream.rs")
         write("src/frontend/nominal_stream.rs", stream.replace("pub(crate)", "pub"))
+    if "mod coverage;" in nominal:
+        coverage = read("src/frontend/nominal_coverage.rs")
+        write("src/frontend/nominal_coverage.rs", coverage.replace("pub(crate)", "pub"))
+    for module in ("inverted", "columns"):
+        if f"mod {module};" in nominal:
+            path = f"src/frontend/nominal_{module}.rs"
+            write(path, read(path).replace("pub(crate)", "pub"))
     if "mod purity;" in nominal:
         purity = read("src/frontend/nominal_purity.rs")
         write("src/frontend/nominal_purity.rs", purity.replace("pub(crate)", "pub")
               .replace("crate::nominal_frontend::check", "crate::check"))
 
     lexer = read("src/frontend.rs")
-    helpers = [
+    helpers = [line + "\n" for line in lexer.splitlines()
+               if line.startswith(("pub(crate) const DEFAULT_NAMESPACE:", "pub(crate) const INT_DIVISION:"))]
+    if len(helpers) != 2:
+        raise SystemExit("upstream frontend constants changed")
+    helpers += [
         excerpt(lexer, "pub(crate) fn line_break_width(", "\nfn whitespace_width("),
         excerpt(lexer, "pub(crate) fn integer_digits(", "\n#[derive"),
         excerpt(lexer, "pub(crate) fn skip_block_comment(", "\ntype LexicalFailure"),

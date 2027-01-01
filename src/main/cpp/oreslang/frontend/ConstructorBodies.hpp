@@ -233,12 +233,25 @@ private:
             if (found != classes_.end() && (has_body(*found->second) || creates_arrays(*found->second)))
                 call_factory(*expr, *found->second);
         }
+        if (expr->kind == Expression::Kind::Call || expr->kind == Expression::Kind::ArrayCall)
+            for (auto& argument : expr->arguments)
+                lent(argument && argument->kind == Expression::Kind::Borrow ? argument->left.get() : argument.get());
         for (auto* child : {expr->left.get(), expr->right.get(), expr->condition.get(),
                 expr->condition_lhs.get(), expr->condition_rhs.get(), expr->when_true.get(), expr->when_false.get()})
             expression(child);
         for (auto* group : {&expr->arguments, &expr->recur_initializers, &expr->recur_predicates,
                 &expr->recur_results, &expr->recur_updates})
             for (auto& item : *group) expression(item.get());
+    }
+    // A call borrows `new C(1)` from storage that a factory fills.
+    void lent(Expression* made) {
+        if (!made || made->kind != Expression::Kind::RecordConstruct) return;
+        const auto found = classes_.find(made->name);
+        if (found == classes_.end() || !owned_result(*found->second)) return;
+        const auto& fields = found->second->fields;
+        const bool scalars = std::none_of(fields.begin(), fields.end(), [](const ClassField& field) {
+            return field.constructor_argument && (field.int_array || !field.class_name.empty()); });
+        if (scalars) call_factory(*made, *found->second);
     }
     void call_factory(Expression& expr, const ClassDecl& cls) {
         require_arity(cls, expr.arguments.size());

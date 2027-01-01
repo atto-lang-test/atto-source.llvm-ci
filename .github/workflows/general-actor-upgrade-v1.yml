@@ -11,6 +11,8 @@ on:
       - tests/fixtures/general-actor-upgrade-v1/**
       - tests/schedule_control_v1.mjs
       - tests/fixtures/schedule-control-v1/**
+      - tests/general_actor_heap_v1.mjs
+      - tests/fixtures/general-actor-heap-v1/**
       - .github/workflows/general-actor-upgrade-v1.yml
 permissions:
   contents: read
@@ -44,3 +46,7 @@ jobs:
         run: |
           ATTO_RUNTIME_OBJECTS="$RUNNER_TEMP/runtime" node tests/schedule_control_v1.mjs \
             --compiler nominal-compiler/target/release/atto-llvm
+      - name: Keep what a receive creates in its actor's heap
+        run: |
+          node tests/general_actor_heap_v1.mjs \
+            --compiler nominal-compiler/target/release/atto-llvm --sanitize ${{ matrix.sanitize }}

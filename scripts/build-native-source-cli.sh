@@ -86,7 +86,9 @@ for name in NativeSourceRootV1 NativeSourceTransferV2 NativeSourceBytesV1 Native
     unit "$name" "$cxx" "${flags[@]}" "$actor_flag" "$pipe_flag" "$network_flag" "$mail_flag" "$upgrade_flag" "$schedule_flag" -std=c++17 -Wall -Wextra -Wpedantic -Werror -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.cpp"
 done
 if [[ "$upgrade_flag" == *=1 ]]; then
-    unit AttoImageFileV1 "$clang" "${flags[@]}" -std=c11 -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/AttoImageFileV1.c"
+    for name in AttoActorDeployV1 AttoDeployControlV1 AttoDeployStoreV1; do
+        unit "$name" "$clang" "${flags[@]}" -std=c11 -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.c"
+    done
 fi
 "$cxx" "${flags[@]}" -pthread "$object" "${runtime[@]}" ${link[@]+"${link[@]}"} -lsqlite3 -o "$output/native-cli"
 python3 - "$root" "$output" "$object" "$clang" "$cxx" "${SANITIZE:-0}" <<'PY_RECEIPT'

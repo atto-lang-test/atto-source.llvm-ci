@@ -13,7 +13,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "fixtures/m4/shared_actor_counter_v2.atto"
-EXPECTED_BLOB = "3606636154f054faaece0d4c82373faa972686f9"
+EXPECTED_BLOB = "78b820bd20f43b91404b94541383c59ecb9ea7f8"
 
 def blob(data):
     return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
@@ -64,11 +64,12 @@ def main():
             ("stop_without_bang", "stop! first;", "stop first;"),
             ("use_after_stop", "stop! first;", "stop! first;\n  first.send(2);"),
             ("direct_actor_state", "first.send(7);", "first.total = 7;"),
+            ("unguarded_actor_state", "self.handle_state(critical-read |s| -> s.total)", "total"),
             ("unsupported_dynamic", "first.send(7);", "rt take first; first.send(7);"),
             ("missing_actor_teardown", "stop! second;", ""),
             ("unsupported_await", "first.send(7);", "await first.send(7);"),
-            ("unsupported_handler", "total = total + increment;",
-             "total = total * increment;"),
+            ("unsupported_handler", "s.total = s.total + increment;",
+             "s.total = s.total * increment;"),
             ("malformed_literal", "first.send(7);", "first.send(9223372036854775808);"),
             ("unknown_actor", "spawn Counter();", "spawn Missing();"),
             ("moved_return", "return 43;", "return first;"),

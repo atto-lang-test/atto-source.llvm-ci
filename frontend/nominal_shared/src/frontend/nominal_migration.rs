@@ -119,6 +119,7 @@ impl Parser {
                 name,
                 ty,
                 loan: Loan::Default,
+                rebind: false,
             });
             if block.header.len() > MAX_FIELDS {
                 return Err(error(format!("{title}: too many fields")));
@@ -232,6 +233,17 @@ impl Declarations {
                         .any(|other| other.name == field.name && other.ty == field.ty)
                 })
         };
+        if !blocks.is_empty() {
+            for field in own {
+                if self.state_arrays(field.ty)? != 0 {
+                    return Err(error(format!(
+                        "E_STATE: {}: an actor with an array in its state cannot have one yet, and '{}' is an array",
+                        blocks[0].title(),
+                        field.name
+                    )));
+                }
+            }
+        }
         let mut migrations: Vec<Migration> = Vec::new();
         for raw in blocks {
             let title = raw.title();
@@ -299,7 +311,10 @@ impl Declarations {
     pub(super) fn mail_field(&self, slot: &StateSlot, default: Option<MailDefault>) -> MailField {
         MailField {
             text: format!("{}:{}", slot.name, self.contract_type(slot.ty)),
-            cells: self.enum_cells(slot.ty).map_or(1, <[Ty]>::len),
+            cells: match self.state_arrays(slot.ty) {
+                Ok(arrays @ 1..) => arrays,
+                _ => self.enum_cells(slot.ty).map_or(1, <[Ty]>::len),
+            },
             default,
         }
     }
@@ -513,11 +528,10 @@ impl Checker<'_> {
         Ok(self.enum_of(&Scope::new(), owner)?.is_some())
     }
 }
+/// A migration block with its actor's state slots and their literal defaults.
+type MigrationOf<'a> = (&'a Migration, &'a [StateSlot], &'a [Option<MailDefault>]);
 impl Declarations {
-    fn migration_of(
-        &self,
-        signature: &Signature,
-    ) -> Option<(&Migration, &[StateSlot], &[Option<MailDefault>])> {
+    fn migration_of(&self, signature: &Signature) -> Option<MigrationOf<'_>> {
         if !signature.name.starts_with("$actor_migrate_") {
             return None;
         }

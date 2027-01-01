@@ -31,6 +31,8 @@ What it does not reach:
 
 - Orders inside one turn. Two sends of main that have no `await` between them
   always arrive next to each other.
+- Reads of arrays in actor state. Compiled code reads those in place; the trace
+  has their writes, and their contents when the actor ends, as digests.
 - Actors of the older kinds (pipe, unary). Their turns appear as `M` records
   without details.
 - Memory races between carrier threads of the runtime itself. There is one

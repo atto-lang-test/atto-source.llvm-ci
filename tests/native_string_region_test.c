@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 void ores_string_test_set_scratch_generation(uint64_t next);
@@ -146,6 +147,103 @@ static void check_wide_generations(void) {
     ores_string_test_set_scratch_generation(1);
 }
 
+enum { MANY = 20000 };
+
+static double seconds(void) {
+    struct timespec now;
+    assert(clock_gettime(CLOCK_MONOTONIC, &now) == 0);
+    return (double)now.tv_sec + (double)now.tv_nsec / 1e9;
+}
+
+/* Reads slowly at first, so the producer must meet a full queue. */
+static void* slow_reader(void* raw) {
+    const int fd = *(int*)raw;
+    char bytes[4096];
+    size_t* received = calloc(1, sizeof *received);
+    assert(received);
+    ssize_t count;
+    for (int i = 0; (count = read(fd, bytes, i < 20 ? 16 : sizeof bytes)) > 0; ++i) {
+        for (ssize_t at = 0; at != count; ++at)
+            assert(bytes[at] == "0123456\n"[(*received + (size_t)at) % 8]);
+        *received += (size_t)count;
+        if (i < 20) assert(nanosleep(&(struct timespec){0, 10 * 1000 * 1000}, NULL) == 0);
+    }
+    assert(count == 0);
+    return received;
+}
+
+/* Far more records than the queue holds. None may be refused or lost. */
+static void print_many(int fd) {
+    const int64_t mask = fd == STDOUT_FILENO ? 1 : 2;
+    assert(ores_string_region_begin_outputs(mask) == 0);
+    const int64_t line = ores_string_literal("0123456", 7);
+    for (int i = 0; i != MANY; ++i)
+        assert((mask == 1 ? ores_string_print(line, 1) : ores_string_print_error(line, 1)) == 0);
+    assert(ores_string_region_end() == 0);
+}
+
+static void check_full_queue_waits(void) {
+    for (int fd = STDOUT_FILENO; fd <= STDERR_FILENO; ++fd) {
+        const int saved = dup(fd);
+        int output[2];
+        pthread_t reader;
+        void* received;
+        assert(saved >= 0 && pipe(output) == 0);
+        assert(dup2(output[1], fd) == fd);
+        close(output[1]);
+        assert(pthread_create(&reader, NULL, slow_reader, &output[0]) == 0);
+        print_many(fd);
+        assert(dup2(saved, fd) == fd); /* the reader now sees end of file */
+        assert(pthread_join(reader, &received) == 0);
+        assert(*(size_t*)received == (size_t)MANY * 8);
+        free(received);
+        close(output[0]);
+
+        char path[] = "native-string-many-output.XXXXXX";
+        const int file = mkstemp(path);
+        assert(file >= 0 && unlink(path) == 0 && dup2(file, fd) == fd);
+        print_many(fd);
+        assert(lseek(file, 0, SEEK_END) == (off_t)MANY * 8);
+        close(file);
+
+        const int null = open("/dev/null", O_WRONLY);
+        assert(null >= 0 && dup2(null, fd) == fd);
+        close(null);
+        print_many(fd);
+        assert(dup2(saved, fd) == fd);
+        close(saved);
+    }
+}
+
+/* A reader that keeps the pipe open but never reads cannot park main forever:
+ * the writer's five-second stall limit fails the run and ends the wait. */
+static void check_stuck_reader_times_out(void) {
+    enum { SIZE = 65536 };
+    const int saved = dup(STDOUT_FILENO);
+    int output[2];
+    assert(saved >= 0 && pipe(output) == 0);
+    assert(dup2(output[1], STDOUT_FILENO) == STDOUT_FILENO);
+    close(output[1]);
+    char* payload = malloc(SIZE);
+    assert(payload);
+    memset(payload, 'q', SIZE);
+    assert(ores_string_region_begin(1) == 0);
+    const int64_t flood = ores_string_literal(payload, SIZE);
+    const double start = seconds();
+    int accepted = 0;
+    while (accepted != 4096 && ores_string_print(flood, 0) == 0) ++accepted;
+    const double waited = seconds() - start;
+    assert(accepted >= 1024 && accepted != 4096);
+    assert(waited > 4 && waited < 15);
+    assert(ores_string_print(flood, 0) == 1); /* later prints do not wait again */
+    assert(ores_string_region_end() == 1);
+    assert(seconds() - start < waited + 4);
+    close(output[0]);
+    free(payload);
+    assert(dup2(saved, STDOUT_FILENO) == STDOUT_FILENO);
+    close(saved);
+}
+
 int main(void) {
     check_wide_generations();
     check_detached_region();
@@ -280,30 +378,8 @@ int main(void) {
     assert(ores_string_region_end() == 1);
     assert(dup2(saved, STDOUT_FILENO) == STDOUT_FILENO);
 
-    /* Backpressure is bounded and nonblocking on the guest publication path.
-     * A large record fills the undrained pipe quickly; once the 1024-slot
-     * publication ring is full, ores_string_print must reject rather than wait. */
-    assert(pipe(output) == 0);
-    assert(dup2(output[1], STDOUT_FILENO) == STDOUT_FILENO);
-    close(output[1]);
-    assert(ores_string_region_begin(1) == 0);
-    char *payload = malloc(65536);
-    assert(payload != NULL);
-    memset(payload, 'q', 65536);
-    int64_t flood = ores_string_literal(payload, 65536);
-    assert(flood > 0);
-    int bounded_rejection = 0;
-    for (unsigned i = 0; i != 4096; ++i) {
-        if (ores_string_print(flood, 0) != 0) {
-            bounded_rejection = 1;
-            break;
-        }
-    }
-    assert(bounded_rejection);
-    close(output[0]);
-    assert(ores_string_region_end() == 1);
-    free(payload);
-    assert(dup2(saved, STDOUT_FILENO) == STDOUT_FILENO);
+    check_full_queue_waits();
+    check_stuck_reader_times_out();
 
     char path[] = "native-string-regular-output.XXXXXX";
     int file = mkstemp(path);
@@ -311,7 +387,27 @@ int main(void) {
     assert(unlink(path) == 0);
     assert(dup2(file, STDOUT_FILENO) == STDOUT_FILENO);
     close(file);
-    assert(ores_string_region_begin(1) == 1); /* strict NIO: no regular-file fallback */
+    for (int i = 0; i != 2; ++i) { /* a second root appends after the first */
+        assert(ores_string_region_begin(1) == 0);
+        assert(ores_string_print(ores_string_literal("file", 4), 1) == 0);
+        assert(ores_string_region_end() == 0);
+    }
+    assert(!(fcntl(STDOUT_FILENO, F_GETFL) & O_NONBLOCK));
+    assert(pread(STDOUT_FILENO, bytes, sizeof bytes, 0) == 10);
+    assert(memcmp(bytes, "file\nfile\n", 10) == 0);
+
+    int null = open("/dev/null", O_WRONLY);
+    assert(null >= 0 && dup2(null, STDOUT_FILENO) == STDOUT_FILENO);
+    close(null);
+    assert(ores_string_region_begin(1) == 0);
+    assert(ores_string_print(ores_string_literal("null", 4), 1) == 0);
+    assert(ores_string_region_end() == 0);
+
+    /* A descriptor that cannot be written is still refused before guest code. */
+    null = open("/dev/null", O_RDONLY);
+    assert(null >= 0 && dup2(null, STDOUT_FILENO) == STDOUT_FILENO);
+    close(null);
+    assert(ores_string_region_begin(1) == 1);
     assert(dup2(saved, STDOUT_FILENO) == STDOUT_FILENO);
     close(saved);
     return 0;

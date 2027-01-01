@@ -1,6 +1,12 @@
 #include "NativeSourceRootV1.h"
+#include "NativeIntArrayRegion.h"
 #if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
+#include "AttoDeployControlV1.h"
+#include "AttoDeployStoreV1.h"
 #include "AttoImageFileV1.h"
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 #include <dlfcn.h>
 #include <sys/socket.h>
 #endif
@@ -19,6 +25,7 @@
 #include "NativeSourceTransferV2.hpp"
 #include "NativeStringRegion.h"
 #include "NativeStringRegionInternal.h"
+#include "NativeIntArrayRegion.h"
 #include "SourceActorStringIngress.h"
 #include <algorithm>
 #include <array>
@@ -333,6 +340,8 @@ struct ProcessOptions {
     const char *schedule_plan = nullptr, *schedule_trace = nullptr;
 #endif
     uint64_t actor_drain_ns = 30000000000ull; // how long suspended receives may hold up a migration
+    std::string actor_deploy_socket, actor_store; // the endpoint of `atto deploy`
+    uint64_t actor_confirm_ns = 10000000000ull;   // when a start on stored versions counts as a good one
 };
 ProcessOptions options(int argc, char **argv) {
     ProcessOptions result;
@@ -404,6 +413,17 @@ ProcessOptions options(int argc, char **argv) {
             if (code != std::errc{} || end != raw.data() + raw.size() || !ms || ms > 3600000)
                 throw std::runtime_error("invalid --actor-drain-ms");
             result.actor_drain_ns = ms * 1000000;
+        } else if (arg == "--actor-control-socket" && i + 1 < argc && argv[i + 1][0]) {
+            result.actor_deploy_socket = argv[++i];
+        } else if (arg == "--actor-store" && i + 1 < argc && argv[i + 1][0]) {
+            result.actor_store = argv[++i];
+        } else if (arg == "--actor-confirm-ms" && i + 1 < argc) {
+            const std::string_view raw(argv[++i]);
+            uint64_t ms = 0;
+            const auto [end, code] = std::from_chars(raw.data(), raw.data() + raw.size(), ms);
+            if (code != std::errc{} || end != raw.data() + raw.size() || !ms || ms > 86400000)
+                throw std::runtime_error("invalid --actor-confirm-ms");
+            result.actor_confirm_ns = ms * 1000000;
 #endif
         } else
             throw std::runtime_error(
@@ -415,6 +435,11 @@ ProcessOptions options(int argc, char **argv) {
             throw std::runtime_error("invalid guest argument");
         result.arguments.emplace_back(text);
     }
+    // Two operators would undo each other's rollouts.
+    if (result.actor_control >= 0 && !result.actor_deploy_socket.empty())
+        throw std::runtime_error("use either --actor-control-fd or --actor-control-socket");
+    if (!result.actor_store.empty() && result.actor_deploy_socket.empty())
+        throw std::runtime_error("--actor-store needs --actor-control-socket");
 #if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
     if (result.schedule_plan || result.schedule_trace) {
         if (!atto_schedule_open(result.schedule_plan, result.schedule_trace))
@@ -2400,15 +2425,20 @@ OresSourceRootContextV1 *request_caller(int64_t &task_id, Pending *&pending, boo
     }
     return nullptr;
 }
+// What a general actor's frame creates goes in the actor's own heap.
+const AttoRegionMemoryV1 *task_memory(const OresSourceTaskContextV1 &task);
 void task_attach(OresSourceTaskContextV1 &task, bool first) {
+    const auto *memory = task_memory(task);
+    atto_int_array_region_memory(memory);
     if (first) {
-        require(ores_string_region_begin(0) == 0);
-        require(ores_record_region_root_create(&task.records));
+        require(ores_string_region_begin_in(memory) == 0);
+        require(ores_record_region_root_create_in(&task.records, memory));
     } else
         require(ores_string_region_attach(&task.strings));
     require(ores_record_region_root_attach(task.records));
 }
 void task_detach(OresSourceTaskContextV1 &task) {
+    atto_int_array_region_memory(nullptr);
     require(ores_record_region_root_detach(task.records));
     task.strings = ores_string_region_detach(string_bytes, string_handles);
     require(task.strings != nullptr);
@@ -3025,6 +3055,9 @@ int run(OresSourceRootContextV1 &context) {
     OresNativeVMWakeConfig wakes{};
     OresNativeVMTaskConfig tasks{};
     require(load_descriptors(context) && load_pipe_descriptors(context) && load_mail_descriptors(context));
+#if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
+    ActorDeploy deploy(context);
+#endif
     for (auto &domain : config.domains) {
         domain.actor_slots = 1;
         domain.mailbox_capacity = 1;
@@ -3081,6 +3114,7 @@ int run(OresSourceRootContextV1 &context) {
         publish_worker_notices(context);
 #if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
         control.poll(context);
+        deploy.poll();
         mail_expire_drains(context);
 #endif
         lock.lock();
@@ -3148,6 +3182,10 @@ int run(OresSourceRootContextV1 &context) {
     require(ores_native_vm_close(context.vm));
     context.vm = nullptr;
     write_workers_receipt(context);
+#if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
+    if (!context.exit_code && !context.cancellation.load(std::memory_order_acquire))
+        deploy.started();
+#endif
     return context.exit_code;
 }
 } // namespace
@@ -5262,8 +5300,13 @@ static int32_t mail_reserve(OresSourceRootContextV1 &context, int64_t caller, ui
 #if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
     mail_start_code_locked(context, entry.id, *entry.mail);
 #endif
-    entry.mail->memory = atto::runtime::ActorMemory::create(entry.mail->code.descriptor->state_count);
-    if (!entry.mail->memory) {
+    const auto &state = *entry.mail->code.descriptor;
+    const auto arrays = std::count(state.state_kinds, state.state_kinds + state.state_count, uint64_t{ORES_SOURCE_MAIL_STATE_ARRAY});
+    entry.mail->memory = atto::runtime::ActorMemory::create(state.state_count);
+    // Not in the heap of the actor whose turn this is.
+    if (arrays && entry.mail->memory)
+        entry.mail->arrays = MailArrays::open(static_cast<size_t>(arrays), entry.mail->memory->regions());
+    if (!entry.mail->memory || (arrays && !entry.mail->arrays)) {
         (caller ? active_task->operation_failure : context.terminal_failure) =
             io_failure(ENOMEM, "E_SPAWN_QUOTA: no memory for another actor heap");
         return ORES_SOURCE_OP_DENIED;
@@ -5507,8 +5550,11 @@ extern "C" int32_t ores_source_mail_restarted(uint64_t keep_writes, int64_t *out
     auto *mail = current_mail();
     if (!mail || !out || mail->started)
         return ORES_SOURCE_OP_DENIED;
-    if (keep_writes)
+    if (keep_writes) {
         mail->memory->drop_stored(mail_is_text(*mail));
+        if (mail->arrays)
+            mail->arrays->keep_writes();
+    }
     *out = mail->restarted;
     return ORES_SOURCE_OP_OK;
 }
@@ -5524,7 +5570,7 @@ extern "C" int32_t ores_source_mail_state_get(uint64_t field, int64_t *out) {
         field = move->plan.read[field];
     }
     const auto &memory = move ? *move->old : *mail->memory;
-    if (field >= memory.fields())
+    if (field >= memory.fields() || mail->code.descriptor->state_kinds[field] == ORES_SOURCE_MAIL_STATE_ARRAY)
         return ORES_SOURCE_OP_DENIED;
     const bool text = mail->code.descriptor->state_kinds[field] == ORES_SOURCE_MAIL_STATE_TEXT;
     if (!move)
@@ -5536,6 +5582,29 @@ extern "C" int32_t ores_source_mail_state_get(uint64_t field, int64_t *out) {
     }
     *out = publish_string(memory.text(field));
     return *out ? ORES_SOURCE_OP_OK : ORES_SOURCE_OP_DENIED;
+}
+extern "C" int32_t ores_source_mail_state_arrays(uint64_t count, int64_t *out_region, int64_t *out_tokens) {
+    const auto *mail = current_mail();
+    if (!mail || !mail->arrays || mail->arrays->size() != count || !out_region || !out_tokens)
+        return ORES_SOURCE_OP_DENIED;
+    mail->arrays->attach(out_region, out_tokens);
+    return ORES_SOURCE_OP_OK;
+}
+extern "C" int32_t ores_source_mail_state_touch(uint64_t first, uint64_t count) {
+    auto *mail = current_mail();
+    if (!mail || !mail->arrays || first > mail->arrays->size() || count > mail->arrays->size() - first)
+        return ORES_SOURCE_OP_DENIED;
+    for (uint64_t i = first; i < first + count; ++i)
+        if (!mail->arrays->touch(i))
+            return ORES_SOURCE_OP_DENIED;
+    return ORES_SOURCE_OP_OK;
+}
+extern "C" int32_t ores_source_mail_state_assign(uint64_t array, int64_t region, int64_t token) {
+    auto *mail = current_mail();
+    if (!mail || !mail->arrays || array >= mail->arrays->size() || !region || !token)
+        return ORES_SOURCE_OP_DENIED;
+    auto *source = reinterpret_cast<OresNativeIntArrayRegion *>(static_cast<uintptr_t>(region));
+    return mail->arrays->assign(array, source, static_cast<uint64_t>(token)) ? ORES_SOURCE_OP_OK : ORES_SOURCE_OP_DENIED;
 }
 extern "C" int32_t ores_source_mail_state_set(uint64_t field, int64_t value) {
     auto *mail = current_mail();
@@ -5550,6 +5619,8 @@ extern "C" int32_t ores_source_mail_state_set(uint64_t field, int64_t value) {
     if (field >= mail->memory->fields())
         return ORES_SOURCE_OP_DENIED;
     const auto kind = (mail->move ? mail->move->to : mail->code).descriptor->state_kinds[field];
+    if (kind == ORES_SOURCE_MAIL_STATE_ARRAY)
+        return ORES_SOURCE_OP_DENIED;
     if (kind != ORES_SOURCE_MAIL_STATE_TEXT) {
         if (kind == ORES_SOURCE_MAIL_STATE_BOOL && value != 0 && value != 1)
             return ORES_SOURCE_OP_DENIED;
