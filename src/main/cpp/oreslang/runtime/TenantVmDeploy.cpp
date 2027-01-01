@@ -546,7 +546,13 @@ const AttoDeployTargetV1 Program::operations{load_entry,   retire_entry, epoch_e
 struct TenantDeploy::Impl {
     explicit Impl(TenantVmHost& vm_host) : host(vm_host) {}
     TenantVmHost& host;
-    std::mutex polling; // one thread at a time at the endpoint
+    // One thread at a time at the endpoint. A poll lets go of it again and again, but takes it back at once. So whoever
+    // wants it holds `next` while it waits, and then the poll comes after it.
+    std::mutex next, polling;
+    std::unique_lock<std::mutex> endpoint() {
+        std::lock_guard<std::mutex> turn(next);
+        return std::unique_lock<std::mutex>(polling);
+    }
     AttoDeployControlV1* control = nullptr;
     bool store = false;
     std::mutex mutex; // the list itself
@@ -567,7 +573,7 @@ TenantDeploy::~TenantDeploy() {
 }
 
 Status TenantDeploy::listen(const DeployOptions& options, std::string& why) {
-    std::lock_guard<std::mutex> polling(impl_->polling);
+    const auto polling = impl_->endpoint();
     why.clear();
     if (impl_->control || options.socket.empty() == options.service.empty()) {
         why = "give a socket or a service, and once";
@@ -598,7 +604,7 @@ Status TenantDeploy::listen(const DeployOptions& options, std::string& why) {
 }
 
 Status TenantDeploy::offer(const std::string& name, LoadedGuest built_in, std::string& why) {
-    std::lock_guard<std::mutex> polling(impl_->polling);
+    const auto polling = impl_->endpoint();
     why.clear();
     if (!impl_->control || !built_in.module || impl_->find(name)) {
         why = impl_->control ? "the program has no library, or its name is taken" : "listen first";
@@ -656,10 +662,10 @@ VmOpenResult TenantDeploy::open(const std::string& name, VmSpec spec) {
 }
 
 int TenantDeploy::poll(int timeout_ms) {
-    std::lock_guard<std::mutex> polling(impl_->polling);
-    if (!impl_->control || timeout_ms < 0) return -1;
     const auto end = Clock::now() + milliseconds(timeout_ms);
     for (;;) {
+        const auto polling = impl_->endpoint();
+        if (!impl_->control || timeout_ms < 0) return -1;
         const bool look = Clock::now() >= impl_->next_look;
         if (look) impl_->next_look = Clock::now() + std::chrono::seconds(1);
         bool late = false;
@@ -674,14 +680,15 @@ int TenantDeploy::poll(int timeout_ms) {
             if (!program->canary_runs()) late = program->settle(milliseconds(100)) || late;
         }
         const auto left = std::max(milliseconds(0), std::chrono::ceil<milliseconds>(end - Clock::now()));
-        // Late tenants are due every 20 ms at most, and a new one can be late without a request.
-        const int result = atto_deploy_control_poll_v1(impl_->control, static_cast<int>(std::min(left, milliseconds(late ? 20 : 1000)).count()));
+        // Late tenants are due every 20 ms at most, and a new one can be late without a request. Another thread that
+        // offers a program waits for this.
+        const int result = atto_deploy_control_poll_v1(impl_->control, static_cast<int>(std::min(left, milliseconds(late ? 20 : 100)).count()));
         if (result != 0 || Clock::now() >= end) return result;
     }
 }
 
 bool TenantDeploy::started() {
-    std::lock_guard<std::mutex> polling(impl_->polling);
+    const auto polling = impl_->endpoint();
     return impl_->control && atto_deploy_control_started_v1(impl_->control) == ATTO_DEPLOY_OK;
 }
 

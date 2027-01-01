@@ -629,8 +629,7 @@ static void inspect(AttoDeployControlV1* c, Reply* r) {
     }
 }
 
-/* A receipt means the operation ran (perhaps earlier). No receipt lines mean
- * that nothing ran for this request. */
+/* The reason stays with its receipt, for a client that asks again. */
 static const char* reason_for(Cohort* e, AttoDeployStatusV1 st, const AttoDeployOperationReceiptV1* got) {
     ReasonRecord* const kept = &e->reasons[got->operation.sequence % ATTO_DEPLOY_RECEIPT_CAPACITY];
     if (got->replayed) return kept->sequence == got->operation.sequence && kept->text ? kept->text : "";
@@ -642,6 +641,8 @@ static const char* reason_for(Cohort* e, AttoDeployStatusV1 st, const AttoDeploy
     return now;
 }
 
+/* A receipt means the operation ran (perhaps earlier). No receipt lines mean
+ * that nothing ran for this request. */
 static void put_receipt(Reply* r, Cohort* e, AttoDeployStatusV1 st, const AttoDeployOperationReceiptV1* got) {
     static const char* const kinds[] = {"none", "stage", "traffic", "promote", "abort", "canary-start", "canary-cancel", "canary-continue"};
     head(r, st);

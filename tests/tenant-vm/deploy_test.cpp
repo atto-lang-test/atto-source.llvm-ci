@@ -85,6 +85,7 @@ struct Process {
     std::string socket, warning;
     std::vector<std::unique_ptr<Tenant>> tenants;
     std::atomic<bool> stop{false};
+    std::atomic<std::uint32_t> patience_ms{50}; // of each poll
     std::thread poller;
 
     explicit Process(const char* name, int version = GOOD, const char* store = nullptr, const char* build = nullptr) : socket(directory + "/" + name) {
@@ -99,7 +100,7 @@ struct Process {
         CHECK(atto_vm_c_deploy_offer(deploy, "shop", guest, why, sizeof why) == ORES_VM_C_INVALID_ARGUMENT && *why);
         CHECK(atto_vm_c_deploy_offer(deploy, "no spaces", guest, why, sizeof why) == ORES_VM_C_INVALID_ARGUMENT && *why);
         ores_vm_c_guest_free(guest);
-        poller = std::thread([this] { while (!stop) CHECK(atto_vm_c_deploy_poll(deploy, 50) >= 0); });
+        poller = std::thread([this] { while (!stop) CHECK(atto_vm_c_deploy_poll(deploy, patience_ms) >= 0); });
     }
     ~Process() {
         stop = true;
@@ -390,6 +391,25 @@ void canaries() {
     CHECK(process.follow([] {})["canary"] == "rolled-back");
 }
 
+// A thread is always in a poll that has nothing to do for a minute. The others do not wait for that.
+void during_a_poll() {
+    Process process("poll");
+    process.patience_ms = 60000;
+    (void)process.inspect(); // ends the poll before, or the next one
+    (void)process.inspect();
+    const auto begin = std::chrono::steady_clock::now();
+    OresVmCGuest* guest = load(GOOD);
+    char why[200];
+    for (const char* name : {"a", "b", "c", "d", "e"}) CHECK(atto_vm_c_deploy_offer(process.deploy, name, guest, why, sizeof why) == ORES_VM_C_OK);
+    ores_vm_c_guest_free(guest);
+    (void)atto_vm_c_deploy_started(process.deploy);
+    process.open_many(1);
+    CHECK(std::chrono::steady_clock::now() - begin < std::chrono::seconds(20));
+    process.patience_ms = 50;
+    process.stop = true;
+    (void)process.inspect();
+}
+
 void after_a_restart() {
     const std::string store = directory + "/store";
     const auto run = [&](const char* build, int version, const std::function<void(Process&)>& work) {
@@ -424,7 +444,8 @@ int main(int argc, char** argv) {
     CHECK(mkdtemp(name));
     directory = name;
     const std::pair<const char*, void (*)()> cases[] = {{"by_hand", by_hand}, {"refusals", refusals}, {"a_late_tenant", a_late_tenant},
-                                                        {"no_memory", no_memory}, {"canaries", canaries}, {"after_a_restart", after_a_restart}};
+                                                        {"no_memory", no_memory}, {"canaries", canaries},
+                                                        {"during_a_poll", during_a_poll}, {"after_a_restart", after_a_restart}};
     for (const auto& [title, work] : cases) {
         if (argc > 7 && std::strcmp(argv[7], title) != 0) continue;
         work();
