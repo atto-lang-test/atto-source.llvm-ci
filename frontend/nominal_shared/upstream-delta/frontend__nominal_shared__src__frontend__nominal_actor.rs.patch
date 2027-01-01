@@ -95,3 +95,20 @@
 +    pub init_layouts: Vec<ActorValueLayout>,
 +    pub init_actor_mask: u64,
  }
+@@ -590,2 +590,7 @@
+                     .ok_or_else(|| error("task control requires owned handle"))?;
++                if scope[&name_of_owner].task_as_future {
++                    return Err(error(format!(
++                        "a Future has no {name}; declare {name_of_owner} without a type, or as a TaskFuture"
++                    )));
++                }
+                 if !args.is_empty() {
+@@ -716,3 +721,3 @@
+         scope: &mut Scope,
+-        ty: &TypeSyntax,
++        result: Ty,
+         body: &[Stmt],
+@@ -722,3 +727,2 @@
+         }
+-        let result = self.declarations.resolve_type(self.signature.unit, ty)?;
+         let shape = self.declarations.actor_value_shape(result).ok();

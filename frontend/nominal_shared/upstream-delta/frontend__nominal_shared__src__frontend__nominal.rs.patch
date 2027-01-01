@@ -58,17 +58,129 @@
 +pub use migration::{MailDefault, MailField};
 +pub use stream::StreamStage;
  
-@@ -440,3 +443,3 @@
+@@ -412,3 +415,4 @@
+     PipeBuffer(TypeSyntax, Box<Expr>),
+-    Task(TypeSyntax, Vec<Stmt>),
++    /// Without a type, the result comes from where the task is used.
++    Task(Option<TypeSyntax>, Vec<Stmt>),
+     List(Vec<Expr>),
+@@ -440,3 +444,3 @@
  #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 -pub(crate) enum SupervisorSelection {
 +pub enum SupervisorSelection {
      InheritedLegacy,
-@@ -3467,3 +3470,3 @@
+@@ -524,2 +528,30 @@
+     }
++}
++const TASK_OWNER: &str = "E_TASK_OWNER: a task stays with the function that started it, so it cannot become this Future; await it there";
++fn task_as_future(found: Ty, expected: Ty) -> bool {
++    matches!((found, expected), (Ty::TaskFuture(at), Ty::Future(wanted)) if at == wanted)
++}
++/// Whether a task that starts here is given to a `Future` of its result.
++fn fresh_task_as_future(value: &TypedValue, expected: Ty) -> bool {
++    task_as_future(value.ty, expected)
++        && matches!(
++            value.value,
++            Value::TaskSpawn(..) | Value::TaskSpawnV2(..) | Value::TaskSpawnV3(..)
++        )
++}
++/// Whether a block returns a value. Tasks and lambdas inside it return their own.
++fn returns_value(body: &[Stmt]) -> bool {
++    body.iter().any(|statement| match statement {
++        Stmt::Return(value) => value.is_some(),
++        Stmt::If(_, yes, no) | Stmt::Try(yes, _, no) => returns_value(yes) || returns_value(no),
++        Stmt::For(_, _, _, body)
++        | Stmt::ForEach(_, _, _, body)
++        | Stmt::Loop(body)
++        | Stmt::Protect(body, _)
++        | Stmt::TaskScope(body) => returns_value(body),
++        Stmt::ActorMatch(_, arms) => arms.iter().any(|arm| returns_value(&arm.2)),
++        Stmt::TryWriteMatch(_, arms) => arms.iter().any(|arm| returns_value(&arm.2)),
++        Stmt::EnumMatch(_, arms) => arms.iter().any(|arm| returns_value(&arm.1)),
++        _ => false,
++    })
+ }
+@@ -1016,2 +1048,15 @@
+     }
++    /// The capacity of a new channel, after any spelling of its type.
++    fn channel_of(
++        &mut self,
++        channel: TypeSyntax,
++        written: &str,
++        depth: usize,
++    ) -> Result<Expr, String> {
++        let mut args = self.arguments(depth + 1)?;
++        match (args.pop(), args.is_empty()) {
++            (Some(capacity), true) => Ok(Expr::ChannelNew(channel, Box::new(capacity))),
++            _ => Err(error(format!("{written} takes one argument, its capacity"))),
++        }
++    }
+     fn arguments(&mut self, depth: usize) -> Result<Vec<Expr>, String> {
+@@ -1241,7 +1286,25 @@
+             self.need("bounded")?;
+-            let mut args = self.arguments(depth + 1)?;
+-            if args.len() != 1 {
+-                return Err(error("Channel.bounded arity"));
+-            }
+-            Expr::ChannelNew(channel, Box::new(args.pop().unwrap()))
++            self.channel_of(channel, "Channel.bounded", depth)?
++        } else if self.peek() == "Channel"
++            && self
++                .tokens
++                .get(self.at + 1)
++                .is_some_and(|token| token == ".")
++            && self
++                .tokens
++                .get(self.at + 2)
++                .is_some_and(|token| token == "new")
++        {
++            // `Channel.new<T>(n)` is `Channel<T>.bounded(n)`.
++            self.at += 3;
++            self.need("<")
++                .map_err(|_| error("Channel.new needs its element type: Channel.new<T>(n)"))?;
++            let element = self.ty(1)?;
++            self.need(">")?;
++            let channel = TypeSyntax {
++                name: vec!["Channel".into()],
++                args: vec![element],
++                lifetime: None,
++            };
++            self.channel_of(channel, "Channel.new", depth)?
+         } else if self.target_type_name() || self.store_type_name() {
+@@ -1249,5 +1312,9 @@
+         } else if self.eat("task") {
+-            self.need("<")?;
+-            let result = self.ty(0)?;
+-            self.need(">")?;
++            let result = if self.eat("<") {
++                let result = self.ty(0)?;
++                self.need(">")?;
++                Some(result)
++            } else {
++                None
++            };
+             self.need("{")?;
+@@ -1373,6 +1440,10 @@
+             let ty = self.ty(0)?;
+-            let args = self.arguments(depth + 1)?;
+-            let written = format!("{}.constructor/{}", ty.name.join("."), args.len());
+-            self.cover_call(token, written, args.len());
+-            Expr::New(ty, args)
++            if ty.name.as_slice() == ["Channel"] {
++                self.channel_of(ty, "new Channel", depth)?
++            } else {
++                let args = self.arguments(depth + 1)?;
++                let written = format!("{}.constructor/{}", ty.name.join("."), args.len());
++                self.cover_call(token, written, args.len());
++                Expr::New(ty, args)
++            }
+         } else if self.peek() == "-"
+@@ -3467,3 +3538,3 @@
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 -pub(crate) enum Ty {
 +pub enum Ty {
      Int,
-@@ -3587,6 +3590,6 @@
+@@ -3587,6 +3658,6 @@
  }
 -pub(crate) const ERROR_SCHEMA: i64 = 1 << 25;
 +pub const ERROR_SCHEMA: i64 = 1 << 25;
@@ -77,22 +189,22 @@
 -    pub(crate) fn persistent_array_element(self) -> bool {
 +    pub fn persistent_array_element(self) -> bool {
          matches!(
-@@ -3667,3 +3670,3 @@
+@@ -3667,3 +3738,3 @@
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 -pub(crate) enum Unary {
 +pub enum Unary {
      Not,
-@@ -3675,3 +3678,3 @@
+@@ -3675,3 +3746,3 @@
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 -pub(crate) enum Binary {
 +pub enum Binary {
      Add,
-@@ -3704,3 +3707,3 @@
+@@ -3704,3 +3775,3 @@
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 -pub(crate) enum ProcessOp {
 +pub enum ProcessOp {
      UniqueId,
-@@ -3710,9 +3713,9 @@
+@@ -3710,9 +3781,9 @@
  #[derive(Clone, Copy)]
 -pub(crate) struct FlatShape {
 -    pub(crate) schema: i64,
@@ -107,7 +219,7 @@
 -pub(crate) enum Value {
 +pub enum Value {
      Int(i64),
-@@ -3796,10 +3799,10 @@
+@@ -3796,10 +3867,10 @@
  #[derive(Clone, Copy, PartialEq, Eq)]
 -pub(crate) struct TrapLayers {
 -    pub(crate) target: i64,
@@ -124,17 +236,17 @@
 -pub(crate) enum LoopScratch {
 +pub enum LoopScratch {
      None,
-@@ -3809,3 +3812,3 @@
+@@ -3809,3 +3880,3 @@
  #[derive(Clone)]
 -pub(crate) enum Instruction {
 +pub enum Instruction {
      Let(usize, Value),
-@@ -3842,3 +3845,3 @@
+@@ -3842,3 +3913,3 @@
  }
 -pub(crate) fn loop_can_exit(body: &[Instruction]) -> bool {
 +pub fn loop_can_exit(body: &[Instruction]) -> bool {
      body.iter().any(|instruction| match instruction {
-@@ -3852,17 +3855,17 @@
+@@ -3852,17 +3923,17 @@
  }
 -pub(crate) struct Function {
 -    pub(crate) routine: bool,
@@ -166,27 +278,27 @@
 +    pub captures: Vec<(usize, Ty)>,
 +    pub layout: Option<ActorValueLayout>,
  }
-@@ -3871,3 +3874,3 @@
+@@ -3871,3 +3942,3 @@
  #[derive(Default, PartialEq)]
 -pub(crate) struct ArrayFreeTypes {
 +pub struct ArrayFreeTypes {
      /// Per class, whether each field is free of arrays.
-@@ -3879,3 +3882,3 @@
+@@ -3879,3 +3950,3 @@
  impl ArrayFreeTypes {
 -    pub(crate) fn ty(&self, ty: Ty) -> bool {
 +    pub fn ty(&self, ty: Ty) -> bool {
          match ty {
-@@ -3891,3 +3894,3 @@
+@@ -3891,3 +3962,3 @@
      }
 -    pub(crate) fn class(&self, class: usize) -> bool {
 +    pub fn class(&self, class: usize) -> bool {
          self.classes
-@@ -3896,3 +3899,3 @@
+@@ -3896,3 +3967,3 @@
      }
 -    pub(crate) fn field(&self, class: usize, field: usize) -> bool {
 +    pub fn field(&self, class: usize, field: usize) -> bool {
          self.classes
-@@ -3903,35 +3906,35 @@
+@@ -3903,35 +3974,35 @@
  }
 -pub(crate) struct Program {
 -    pub(crate) functions: Vec<Function>,
@@ -251,7 +363,13 @@
 -    pub(crate) errors: Vec<(i64, String)>,
 +    pub errors: Vec<(i64, String)>,
  }
-@@ -4135,21 +4138,21 @@
+@@ -3997,2 +4068,5 @@
+                 return Err(error(double::NO_INT));
++            }
++            if task_as_future(self.ty, expected) {
++                return Err(error(TASK_OWNER));
+             }
+@@ -4135,21 +4209,21 @@
  }
 -pub(crate) struct ActorStateField {
 -    pub(crate) name: String,
@@ -291,17 +409,93 @@
 +    pub init: Option<usize>,
 +    pub retire: Option<usize>,
      retire_effects: (bool, bool),
-@@ -11289,3 +11292,3 @@
+@@ -6145,2 +6219,4 @@
+     lender_gone: bool,
++    /// A task that was declared as a `Future`, so it has no task controls.
++    task_as_future: bool,
+     returned_read_loan: bool,
+@@ -6386,2 +6462,5 @@
+         }
++        if task_as_future(value.ty, expected) {
++            return Err(error(TASK_OWNER));
++        }
+         if matches!(value.ty, Ty::Row(_)) {
+@@ -6709,2 +6788,3 @@
+                 lender_gone: false,
++                task_as_future: false,
+                 returned_read_loan: false,
+@@ -7333,2 +7413,8 @@
+         }
++        if let (Expr::Task(None, body), Some(Ty::Future(at) | Ty::TaskFuture(at))) =
++            (expr, expected)
++        {
++            let result = self.declarations.future_types.borrow()[at];
++            return self.generic_task(scope, result, body);
++        }
+         if matches!(expr, Expr::Name(name) if name == "None") {
+@@ -7985,3 +8071,14 @@
+             }
+-            Expr::Task(ty, body) => return self.generic_task(scope, ty, body),
++            Expr::Task(Some(ty), body) => {
++                let result = self.declarations.resolve_type(self.signature.unit, ty)?;
++                return self.generic_task(scope, result, body);
++            }
++            Expr::Task(None, body) => {
++                if returns_value(body) {
++                    return Err(error(
++                        "E_TASK_RETURN_TYPE: write the result type of this task, as in task<int> { … }, or give it to a Future<T>",
++                    ));
++                }
++                return self.generic_task(scope, Ty::Void, body);
++            }
+             Expr::ChannelNew(ty, capacity) => return self.cli_channel_new(scope, ty, capacity),
+@@ -10359,4 +10456,8 @@
+                     let value = self.expression_expected(scope, expression, annotation)?;
++                    // The name keeps the task, and with it every rule about where
++                    // a task may go. It only loses the controls.
++                    let as_future = annotation.is_some_and(|ty| fresh_task_as_future(&value, ty));
+                     let ty = match (value.ty, annotation) {
+                         (Ty::Row(row), Some(Ty::Class(class))) if row == class => value.ty,
++                        _ if as_future => value.ty,
+                         (found, annotation) => annotation.unwrap_or(found),
+@@ -10440,2 +10541,3 @@
+                     scope.get_mut(name).expect("checked binding").named_loan = root.is_some();
++                    scope.get_mut(name).expect("checked binding").task_as_future = as_future;
+                     if returned_read_loan {
+@@ -10901,8 +11003,18 @@
+                 }
++                // Outside an actor's own turn, a sleep of zero does the same: it ends
++                // the turn and lets the other tasks run.
++                Stmt::Cooperate if self.signature.actor.is_none() => {
++                    if !self.can_suspend() || self.state_guard.is_some() {
++                        return Err(error("rt cooperate requires a function that can suspend"));
++                    }
++                    let sleep =
++                        Expr::Member(Box::new(Expr::Name("process".into())), "sleep_async".into());
++                    let sleep = Expr::Call(Box::new(sleep), vec![Expr::Int(0)]);
++                    let pause = Stmt::Eval(Expr::Prefix("await".into(), Box::new(sleep)));
++                    let (mut code, _) = self.statements(scope, &[pause])?;
++                    result.append(&mut code);
++                }
+                 Stmt::Cooperate => {
+                     self.require_suspendable_cleanup()?;
+-                    if self.signature.actor.is_none()
+-                        || !self.can_suspend()
+-                        || self.state_guard.is_some()
+-                    {
++                    if !self.can_suspend() || self.state_guard.is_some() {
+                         return Err(error("rt cooperate requires a suspendable actor frame"));
+@@ -11289,3 +11401,3 @@
  
 -pub(crate) fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
 +pub fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
      checked(source, imports, true, None)?.ok_or_else(|| error("main is missing"))
-@@ -11296,3 +11299,3 @@
+@@ -11296,3 +11408,3 @@
  /// an actual declared entry, nor silently accept an invalid main.
 -pub(crate) fn check(source: &str, imports: &[LinkedUnit]) -> Result<(), String> {
 +pub fn check(source: &str, imports: &[LinkedUnit]) -> Result<(), String> {
      checked(source, imports, false, None).map(|_| ())
-@@ -11311,3 +11314,3 @@
+@@ -11311,3 +11423,3 @@
  /// publishes guest code. Pre-ownership failures do not invent an MIR.
 -pub(crate) fn borrow_report(
 +pub fn borrow_report(
