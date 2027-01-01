@@ -1225,7 +1225,7 @@ fn main() {
         ("constructor-array-element-mismatch", "define class ArrayOwnerFixture as val Array<String> values;end pub fnc main():int{val Array<int> a=new Array<int>();val ArrayOwnerFixture b=new ArrayOwnerFixture(a);return 0;}".to_owned(), foo.to_owned()),
         ("shared-class-array-mutation", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc bad(borrow ArrayOwnerFixture owner):void{owner.values.add(1);return;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("constructor-array-borrowed-field", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc bad(borrow ArrayOwnerFixture owner):int{val ArrayOwnerFixture other=new ArrayOwnerFixture(owner.values);return 0;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
-        ("class-array-by-value-escape", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc bad(ArrayOwnerFixture owner):int{return owner.values.size;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
+        ("class-array-by-value-escape", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc bad(ArrayOwnerFixture owner):ArrayOwnerFixture{return owner;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("mutable-record-array-implicit-owner-alias", "define class Item as pub let int value=1;end pub fnc main():int{val Array<Item> a=new Array<Item>();val Item item=new Item();a.add(item);return 0;}".to_owned(), foo.to_owned()),
         ("record-array-integer-forgery", "define class Item as pub val int value; end pub fnc main():int{val Array<Item> a=new Array<Item>();a.add(1);return 0;}".to_owned(), foo.to_owned()),
         ("record-array-wrong-nominal-type", "define class A as pub val int value; end define class B as pub val int value; end pub fnc main():int{val Array<A> a=new Array<A>();a.add(new B(1));return 0;}".to_owned(), foo.to_owned()),
@@ -1436,6 +1436,7 @@ fn main() {
             "owning-return-borrowed-field" => Some("named lexical array"),
             "owning-return-deferred-source-reuse" => Some("borrow of moved class"),
             "owning-result-use-after-class-move" => Some("use-after-move"),
+            "class-array-by-value-escape" |
             "owning-result-plain-parameter-transfer" => Some("record return requires a live transferable owner"),
             "record-return-integer-forgery" | "record-return-wrong-nominal" |
             "record-return-handle-as-int" => Some("return type"),
