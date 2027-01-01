@@ -12,6 +12,7 @@
 #include "NativeStringRegion.h"
 #include "NativeStringRegionInternal.h"
 #include "NativeRegionHandle.h"
+#include "AttoDoubleTextV1.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -28,13 +29,20 @@
 enum { STRING_LIMIT = 65536, BYTE_LIMIT = 64 * 1024 * 1024, OUTPUT_SLOTS = 1024 };
 _Static_assert(STRING_LIMIT <= ORES_REGION_SLOT_MASK, "string slots must fit the handle");
 typedef struct { const char *data; size_t size; char *owned; } String;
-typedef struct { String value; int newline; } Output;
+enum { I64_TEXT = 20 };
+/* One queued record. value.owned, when set, belongs to the queue, which frees
+ * it once written. Printed ints are stored in text, so they need no buffer. */
+typedef struct { String value; int newline; char text[I64_TEXT]; } Output;
 typedef struct {
     int active, fd, original_flags, wake[2];
     pthread_t writer;
     Output output[OUTPUT_SLOTS];
     _Atomic size_t head, tail;
     _Atomic int failed, done;
+    /* Backpressure: the producer waits here while its queue is full. */
+    _Atomic int producer_waiting;
+    pthread_mutex_t space_lock;
+    pthread_cond_t space;
 } OutputLane;
 typedef struct {
     const AttoRegionMemoryV1 *memory; /* NULL: malloc */
@@ -45,6 +53,9 @@ typedef struct {
     uint64_t scratch_generation;
     int scratch_active;
     uint64_t identity;
+    /* Hash table of the slots that hold static literals; 0 is empty. */
+    uint32_t *literals;
+    size_t literal_count, literal_capacity;
     int active, mask, diagnostic_lane;
     OutputLane lanes[2];
     _Atomic int failed;
@@ -84,36 +95,67 @@ static int write_ready(OutputLane *r, const char *data, size_t size) {
     }
     return 1;
 }
-static void *output_reactor(void *argument) {
-    OutputLane *r = argument;
+/* The producer publishes producer_waiting before it rechecks tail and failed;
+ * the writer publishes tail or failed before it reads producer_waiting. All
+ * four are sequentially consistent, so one side always sees the other. */
+static void wake_producer(OutputLane *r) {
+    if (!atomic_load(&r->producer_waiting)) return;
+    if (pthread_mutex_lock(&r->space_lock) || pthread_cond_signal(&r->space) ||
+            pthread_mutex_unlock(&r->space_lock)) abort();
+}
+static size_t queued(OutputLane *r) {
+    return atomic_load_explicit(&r->head, memory_order_relaxed) - atomic_load(&r->tail);
+}
+/* Park the synchronous host main until its queue is half empty, or the writer
+ * gives up. The writer owns the time limit: every record it cannot write fails
+ * the lane after the stall limit, which ends this wait. Actors and tasks never
+ * get here, because detachable regions have no output lanes. */
+static int wait_for_space(OutputLane *r) {
+    if (pthread_mutex_lock(&r->space_lock)) abort();
+    atomic_store(&r->producer_waiting, 1);
+    while (queued(r) > OUTPUT_SLOTS / 2 && !atomic_load(&r->failed))
+        if (pthread_cond_wait(&r->space, &r->space_lock)) abort();
+    atomic_store(&r->producer_waiting, 0);
+    if (pthread_mutex_unlock(&r->space_lock)) abort();
+    return !atomic_load(&r->failed);
+}
+static void write_queued(OutputLane *r) {
     sigset_t blocked;
     sigemptyset(&blocked); sigaddset(&blocked, SIGPIPE);
-    if (pthread_sigmask(SIG_BLOCK, &blocked, NULL)) { atomic_store(&r->failed, 1); return NULL; }
+    if (pthread_sigmask(SIG_BLOCK, &blocked, NULL)) { atomic_store(&r->failed, 1); return; }
     for (;;) {
         size_t tail = atomic_load_explicit(&r->tail, memory_order_relaxed);
         size_t head = atomic_load_explicit(&r->head, memory_order_acquire);
         if (tail != head) {
-            Output item = r->output[tail % OUTPUT_SLOTS];
-            if (!write_ready(r, item.value.data, item.value.size) ||
-                    (item.newline && !write_ready(r, "\n", 1))) {
-                atomic_store(&r->failed, 1); return NULL;
+            Output *item = &r->output[tail % OUTPUT_SLOTS];
+            if (!write_ready(r, item->value.data, item->value.size) ||
+                    (item->newline && !write_ready(r, "\n", 1))) {
+                atomic_store(&r->failed, 1); return;
             }
-            atomic_store_explicit(&r->tail, tail + 1, memory_order_release);
+            free(item->value.owned);
+            atomic_store(&r->tail, tail + 1);
+            if (queued(r) <= OUTPUT_SLOTS / 2) wake_producer(r);
         } else {
             if (atomic_load_explicit(&r->done, memory_order_acquire)) {
                 /* Acquire done before the final head read: an earlier empty
                  * snapshot must not discard the producer's final record. */
-                if (tail == atomic_load_explicit(&r->head, memory_order_acquire)) return NULL;
+                if (tail == atomic_load_explicit(&r->head, memory_order_acquire)) return;
                 continue;
             }
             struct pollfd descriptor = {r->wake[0], POLLIN, 0};
             if (poll(&descriptor, 1, 100) < 0 && errno != EINTR) {
-                atomic_store(&r->failed, 1); return NULL;
+                atomic_store(&r->failed, 1); return;
             }
             char bytes[64];
             while (read(r->wake[0], bytes, sizeof bytes) > 0) {}
         }
     }
+}
+static void *output_reactor(void *argument) {
+    OutputLane *r = argument;
+    write_queued(r);
+    wake_producer(r); /* a failed writer must not leave the producer parked */
+    return NULL;
 }
 static void wake_writer(OutputLane *r) {
     /* Full wake pipe already represents readiness; the queue is authoritative. */
@@ -135,6 +177,7 @@ static int descriptor_supported(int fd, struct stat *status) {
 static void init_lane(OutputLane *lane) {
     atomic_init(&lane->head, 0); atomic_init(&lane->tail, 0);
     atomic_init(&lane->failed, 0); atomic_init(&lane->done, 0);
+    atomic_init(&lane->producer_waiting, 0);
     lane->fd = lane->wake[0] = lane->wake[1] = -1;
 }
 static int start_lane(OutputLane *r, int fd) {
@@ -156,7 +199,11 @@ static int start_lane(OutputLane *r, int fd) {
 #ifdef F_SETNOSIGPIPE
     if (fcntl(r->wake[1], F_SETNOSIGPIPE, 1)) goto fail;
 #endif
-    if (pthread_create(&r->writer, NULL, output_reactor, r)) goto fail;
+    if (pthread_mutex_init(&r->space_lock, NULL)) goto fail;
+    if (pthread_cond_init(&r->space, NULL)) { pthread_mutex_destroy(&r->space_lock); goto fail; }
+    if (pthread_create(&r->writer, NULL, output_reactor, r)) {
+        pthread_cond_destroy(&r->space); pthread_mutex_destroy(&r->space_lock); goto fail;
+    }
     r->active = 1;
     return 1;
 fail:
@@ -174,6 +221,10 @@ static void finish_lanes(Region *r) {
     for (int i = 0; i != 2; ++i) if (r->lanes[i].active) {
         OutputLane *lane = &r->lanes[i];
         if (pthread_join(lane->writer, NULL)) abort();
+        /* A failed writer leaves records behind. */
+        for (size_t at = atomic_load(&lane->tail); at != atomic_load(&lane->head); ++at)
+            free(lane->output[at % OUTPUT_SLOTS].value.owned);
+        pthread_cond_destroy(&lane->space); pthread_mutex_destroy(&lane->space_lock);
         if (fcntl(lane->fd, F_SETFL, lane->original_flags)) atomic_store(&lane->failed, 1);
         close(lane->fd); close(lane->wake[0]); close(lane->wake[1]); lane->active = 0;
     }
@@ -258,6 +309,47 @@ int64_t ores_string_literal(const char *data, int64_t size) {
     if (size < 0 || (size && !data)) { atomic_store(&region.failed, 1); return 0; }
     return publish((String){data, (size_t)size, NULL});
 }
+static size_t literal_bucket(const Region *r, const char *data, size_t size) {
+    const uint64_t key = (uint64_t)(uintptr_t)data ^ (uint64_t)size << 48;
+    return (size_t)(key * UINT64_C(0x9e3779b97f4a7c15) >> 32) & (r->literal_capacity - 1);
+}
+static uint32_t *find_literal(const Region *r, const char *data, size_t size) {
+    size_t at = literal_bucket(r, data, size);
+    for (;; at = (at + 1) & (r->literal_capacity - 1)) {
+        const uint32_t slot = r->literals[at];
+        if (!slot || (r->strings[slot - 1].data == data && r->strings[slot - 1].size == size))
+            return &r->literals[at];
+    }
+}
+static int grow_literals(Region *r) {
+    uint32_t *old = r->literals;
+    const size_t old_capacity = r->literal_capacity;
+    const size_t capacity = old_capacity ? old_capacity * 2 : 64;
+    uint32_t *larger = calloc(capacity, sizeof *larger);
+    if (!larger) return 0;
+    r->literals = larger; r->literal_capacity = capacity;
+    for (size_t i = 0; i != old_capacity; ++i) if (old[i])
+        *find_literal(r, r->strings[old[i] - 1].data, r->strings[old[i] - 1].size) = old[i];
+    free(old);
+    return 1;
+}
+/* A literal in compiled code: its bytes never move or change, so every
+ * evaluation can share one slot. Only regions with output lanes do this. They
+ * cannot be detached or enter scratch, so the slot and its bytes last until
+ * the region ends. Other regions keep one slot per evaluation. */
+int64_t ores_string_static_literal(const char *data, int64_t size) {
+    Region *r = &region;
+    if (!r->active || !r->mask || atomic_load(&r->failed) || size < 0 || !data)
+        return ores_string_literal(data, size);
+    if (r->literal_count >= r->literal_capacity / 2 && !grow_literals(r)) {
+        atomic_store(&r->failed, 1); return 0;
+    }
+    uint32_t *entry = find_literal(r, data, (size_t)size);
+    if (*entry) return current_handle(r, *entry);
+    const int64_t handle = ores_string_literal(data, size);
+    if (handle) { *entry = ores_region_handle_slot(handle); ++r->literal_count; }
+    return handle;
+}
 int64_t ores_string_scalar_length(int64_t handle) {
     const String value = lookup(handle);
     if (atomic_load(&region.failed)) return 0;
@@ -313,21 +405,34 @@ int64_t ores_string_concat(int64_t left, int64_t right) {
 }
 /* Decimal rendering of a signed 64-bit int, as Java prints a long. No libc
  * formatting so INT64_MIN and locale cannot change the bytes. */
-int64_t ores_string_from_i64(int64_t value) {
-    char digits[20];
-    size_t count = 0;
+static size_t format_i64(char text[I64_TEXT], int64_t value) {
+    char digits[I64_TEXT];
+    size_t count = 0, at = 0;
     uint64_t magnitude = value < 0 ? (uint64_t)0 - (uint64_t)value : (uint64_t)value;
     do { digits[count++] = (char)('0' + (int)(magnitude % 10u)); magnitude /= 10u; } while (magnitude);
-    size_t size = count + (value < 0);
+    if (value < 0) text[at++] = '-';
+    while (count) text[at++] = digits[--count];
+    return at;
+}
+static String bool_text(int64_t value) {
+    return value ? (String){"true", 4, NULL} : (String){"false", 5, NULL};
+}
+int64_t ores_string_from_i64(int64_t value) {
+    char text[I64_TEXT];
+    const size_t size = format_i64(text, value);
+    return ores_string_region_owned_copy(text, size);
+}
+int64_t atto_string_from_double(int64_t bits) {
+    char text[ATTO_DOUBLE_TEXT_MAX];
+    const size_t size = atto_double_text((uint64_t)bits, text);
     char *bytes = atto_region_take(region.memory, size);
     if (!bytes) { atomic_store(&region.failed, 1); return 0; }
-    size_t at = 0;
-    if (value < 0) bytes[at++] = '-';
-    while (count) bytes[at++] = digits[--count];
+    memcpy(bytes, text, size);
     return publish((String){bytes, size, bytes});
 }
 int64_t ores_string_from_bool(int64_t value) {
-    return value ? ores_string_literal("true", 4) : ores_string_literal("false", 5);
+    const String text = bool_text(value);
+    return ores_string_static_literal(text.data, (int64_t)text.size);
 }
 int64_t ores_string_equal(int64_t left, int64_t right) {
     String a = lookup(left), b = lookup(right);
@@ -476,28 +581,52 @@ OresStringViewsStatus ores_string_region_publish_views(
     return ORES_STRING_VIEWS_OK;
 }
 
-static int64_t print_to(int64_t handle, int64_t newline, int diagnostic) {
+/* The lane a print goes to, or NULL when the print must report failure. */
+static OutputLane *output_lane(int diagnostic) {
     Region *r = &region;
-    const int required = diagnostic ? 2 : 1;
-    if (!r->active || !(r->mask & required) || atomic_load(&r->failed)) {
-        atomic_store(&r->failed, 1); return 1;
+    if (!r->active || !(r->mask & (diagnostic ? 2 : 1)) || atomic_load(&r->failed)) {
+        atomic_store(&r->failed, 1); return NULL;
     }
     OutputLane *lane = &r->lanes[diagnostic ? r->diagnostic_lane : 0];
-    if (!lane->active || atomic_load(&lane->failed)) return 1;
-    String value = lookup(handle);
-    if (atomic_load(&r->failed)) return 1;
-    if (diagnostic && ((newline != 0 && newline != 1) ||
-            value.size > 65536u - (size_t)newline)) {
-        atomic_store(&r->failed, 1); return 1;
-    }
+    return lane->active && !atomic_load(&lane->failed) ? lane : NULL;
+}
+/* Takes ownership of value.owned, also on failure. text, when given, holds the
+ * value's bytes and is copied into the queue slot. */
+static int64_t enqueue(OutputLane *lane, String value, int newline, const char *text) {
     size_t head = atomic_load_explicit(&lane->head, memory_order_relaxed);
-    if (head - atomic_load_explicit(&lane->tail, memory_order_acquire) == OUTPUT_SLOTS) {
-        atomic_store(&lane->failed, 1); return 1;
-    }
-    lane->output[head % OUTPUT_SLOTS] = (Output){value, newline != 0};
+    if (head - atomic_load_explicit(&lane->tail, memory_order_acquire) == OUTPUT_SLOTS &&
+            !wait_for_space(lane)) { free(value.owned); return 1; }
+    Output *item = &lane->output[head % OUTPUT_SLOTS];
+    item->value = value; item->newline = newline;
+    if (text) { memcpy(item->text, text, value.size); item->value.data = item->text; }
     atomic_store_explicit(&lane->head, head + 1, memory_order_release);
     wake_writer(lane);
     return 0;
+}
+static int64_t print_to(int64_t handle, int64_t newline, int diagnostic) {
+    OutputLane *lane = output_lane(diagnostic);
+    if (!lane) return 1;
+    String value = lookup(handle);
+    if (atomic_load(&region.failed)) return 1;
+    if (diagnostic && ((newline != 0 && newline != 1) ||
+            value.size > 65536u - (size_t)newline)) {
+        atomic_store(&region.failed, 1); return 1;
+    }
+    value.owned = NULL; /* the region keeps it until every lane is drained */
+    return enqueue(lane, value, newline != 0, NULL);
+}
+/* Text made only to be printed never becomes a guest value, so it takes no
+ * string slot and none of the region's byte budget. */
+int64_t ores_string_print_i64(int64_t value, int64_t newline) {
+    OutputLane *lane = output_lane(0);
+    if (!lane) return 1;
+    char text[I64_TEXT];
+    const size_t size = format_i64(text, value);
+    return enqueue(lane, (String){NULL, size, NULL}, newline != 0, text);
+}
+int64_t ores_string_print_bool(int64_t value, int64_t newline) {
+    OutputLane *lane = output_lane(0);
+    return lane ? enqueue(lane, bool_text(value), newline != 0, NULL) : 1;
 }
 int64_t ores_string_print(int64_t handle, int64_t newline) {
     return print_to(handle, newline, 0);
@@ -509,27 +638,33 @@ int64_t ores_string_print_metadata(int64_t handle, int64_t newline) {
     return print_to(handle, newline, 1);
 }
 /* Render a complete variadic display record before publishing any output.
- * All source operands have already been evaluated by the compiler. Handles
- * are immutable spans retained by this invocation's existing string region. */
-int64_t ores_string_print_record(const int64_t *handles, int64_t count, int64_t spaced, int64_t newline) {
+ * All source operands have already been evaluated by the compiler. kinds holds
+ * two bits per operand: 0 string handle, 1 int, 2 bool. The queue owns the
+ * record, so at most OUTPUT_SLOTS records of RECORD_LIMIT bytes are live. It is
+ * malloc storage, never r->memory: the writer thread frees it. */
+int64_t ores_string_print_values(const int64_t *values, int64_t kinds, int64_t count,
+                                 int64_t spaced, int64_t newline) {
     enum { RECORD_LIMIT = 65536, ARG_LIMIT = 32 };
-    Region *r = &region;
-    if (atomic_load(&r->lanes[0].failed)) return 1;
-    if (!r->active || !(r->mask & 1) || !r->lanes[0].active || atomic_load(&r->failed) ||
-            count < 0 || count > ARG_LIMIT || (count && !handles) ||
+    OutputLane *lane = output_lane(0);
+    if (!lane) return 1;
+    if (count < 0 || count > ARG_LIMIT || (count && !values) ||
             (spaced != 0 && spaced != 1) || (newline != 0 && newline != 1))
         goto fail;
     String parts[ARG_LIMIT];
+    char numbers[ARG_LIMIT][I64_TEXT];
     size_t size = (size_t)newline + (spaced && count > 0 ? (size_t)(count - 1) : 0);
     for (int64_t i = 0; i < count; ++i) {
-        parts[i] = lookup(handles[i]);
-        if (atomic_load(&r->failed) || parts[i].size > RECORD_LIMIT - size)
+        const unsigned kind = (unsigned)((uint64_t)kinds >> (2 * i)) & 3u;
+        if (kind == 0) parts[i] = lookup(values[i]);
+        else if (kind == 1) parts[i] = (String){numbers[i], format_i64(numbers[i], values[i]), NULL};
+        else if (kind == 2) parts[i] = bool_text(values[i]);
+        else goto fail;
+        if (atomic_load(&region.failed) || parts[i].size > RECORD_LIMIT - size)
             goto fail;
         size += parts[i].size;
     }
     if (size == 0) return 0;
-    if (size > BYTE_LIMIT - r->bytes || r->count == STRING_LIMIT) goto fail;
-    char *bytes = atto_region_take(region.memory, size);
+    char *bytes = malloc(size);
     if (!bytes) goto fail;
     size_t at = 0;
     for (int64_t i = 0; i < count; ++i) {
@@ -540,13 +675,15 @@ int64_t ores_string_print_record(const int64_t *handles, int64_t count, int64_t 
         }
     }
     if (newline) bytes[at++] = '\n';
-    if (at != size) { atto_region_give(r->memory, bytes); goto fail; }
-    const int64_t record = publish((String){bytes, size, bytes});
-    if (!record) return 1;
-    return ores_string_print(record, 0);
+    if (at != size) { free(bytes); goto fail; }
+    return enqueue(lane, (String){bytes, size, bytes}, 0, NULL);
 fail:
-    atomic_store(&r->failed, 1);
+    atomic_store(&region.failed, 1);
     return 1;
+}
+/* Keep the handles-only ABI for older generated guests. */
+int64_t ores_string_print_record(const int64_t *handles, int64_t count, int64_t spaced, int64_t newline) {
+    return ores_string_print_values(handles, 0, count, spaced, newline);
 }
 /* A failed unwrap/expect aborts without reaching region_end, which would
  * otherwise drop output still queued for the writer thread. Drain it first so
@@ -573,7 +710,9 @@ static int own_spans(Region* r, size_t from) {
     return 1;
 }
 int ores_string_region_own_spans(void) {
-    return region.active && !atomic_load(&region.failed) && own_spans(&region, 0);
+    /* Shared literals are found by their static address, so a region with
+     * output lanes must keep its borrowed spans. It never moves either. */
+    return region.active && !region.mask && !atomic_load(&region.failed) && own_spans(&region, 0);
 }
 OresDetachedStringRegion* ores_string_region_detach(size_t max_bytes, size_t max_handles) {
     Region* r = &region;
@@ -647,12 +786,61 @@ int ores_string_region_scratch_end(void) {
     return !atomic_load(&r->failed);
 }
 
+/* One round of a loop: what it publishes after the mark goes when it ends. */
+int64_t ores_string_region_mark(void) {
+    const Region* r = &region;
+    return r->active ? current_handle(r, r->count) : -1;
+}
+/* The caller proves that no string from after the mark is used again, except the
+ * `count` ones in `kept`. Those move down to the mark and get new handles there.
+ * A mark of another scratch turn, or text that a writer thread may still read,
+ * frees nothing. */
+int32_t ores_string_region_release(int64_t mark, int64_t *kept, int64_t count) {
+    Region* r = &region;
+    const size_t base = ores_region_handle_slot(mark);
+    if (mark < 0 || !r->active || r->mask || atomic_load(&r->failed) || base >= r->count ||
+            (r->scratch_active && base < r->scratch_start) || mark != current_handle(r, base)) return 0;
+    size_t top = base;
+    for (size_t from = base;;) {
+        /* The lowest kept string that is still to move. */
+        int64_t next = 0;
+        for (int64_t i = 0; i < count; ++i) {
+            const size_t slot = ores_region_handle_slot(kept[i]);
+            if (slot > from && kept[i] == current_handle(r, slot) && (!next || kept[i] < next)) next = kept[i];
+        }
+        if (!next) break;
+        from = ores_region_handle_slot(next);
+        String value = lookup(next);
+        if (atomic_load(&r->failed)) return 0;
+        if (!value.owned && value.size) {
+            /* It may be a span of a string that goes now. */
+            value.owned = atto_region_take(r->memory, value.size);
+            if (!value.owned) { atomic_store(&r->failed, 1); return 0; }
+            memcpy(value.owned, value.data, value.size);
+            value.data = value.owned;
+        }
+        r->strings[from - 1] = r->strings[top];
+        r->strings[top++] = value;
+        for (int64_t i = 0; i < count; ++i) if (kept[i] == next) kept[i] = -(int64_t)top;
+    }
+    for (int64_t i = 0; i < count; ++i) if (kept[i] < 0) kept[i] = current_handle(r, (size_t)-kept[i]);
+    while (r->count > top) {
+        String* value = &r->strings[--r->count];
+        r->bytes -= value->size;
+        atto_region_give(r->memory, value->owned);
+        *value = (String){0};
+    }
+    if (r->owned_count > base) r->owned_count = base;
+    return 1;
+}
+
 int64_t ores_string_region_end(void) {
     Region *r = &region;
     if (!r->active) return 1;
     finish_lanes(r);
     for (size_t i = 0; i != r->count; ++i) atto_region_give(r->memory, r->strings[i].owned);
     atto_region_give(r->memory, r->strings); r->strings = NULL; r->active = 0;
+    free(r->literals); r->literals = NULL;
     return atomic_load(&r->failed) || atomic_load(&r->lanes[0].failed) ||
         atomic_load(&r->lanes[1].failed) ? 1 : 0;
 }

@@ -14,6 +14,7 @@ namespace oreslang::runtime::vm {
 
 struct LoadedGuest {
     const OresVmGuestModule* module = nullptr;
+    const AttoVmGuestContract* contract = nullptr; // null if the library has none, so it cannot take part in an upgrade
     // Put this in VmSpec::module_owner. The library stays mapped until the last VM using it retires.
     std::shared_ptr<const void> owner;
     std::string error; // empty on success

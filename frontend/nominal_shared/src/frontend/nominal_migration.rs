@@ -110,8 +110,7 @@ impl Parser {
         let title = block.title();
         self.need("(")?;
         while !self.eat(")") {
-            let ty = self.ty(0)?;
-            let name = self.name()?;
+            let (ty, name) = self.typed_name()?;
             if block.header.iter().any(|field| field.name == name) {
                 return Err(error(format!("{title}: duplicate field '{name}'")));
             }
@@ -206,10 +205,12 @@ pub(super) fn start_may_assign(
 pub(super) fn literal(value: &Expr) -> Option<MailDefault> {
     match value {
         Expr::Int(value) => Some(MailDefault::Word(*value)),
+        Expr::Double(bits) => Some(MailDefault::Word(*bits)),
         Expr::Bool(value) => Some(MailDefault::Word(i64::from(*value))),
         Expr::Text(value) => Some(MailDefault::Text(value.clone())),
         Expr::Prefix(op, value) if op == "-" => match value.as_ref() {
             Expr::Int(value) => value.checked_neg().map(MailDefault::Word),
+            Expr::Double(bits) => Some(MailDefault::Word(*bits ^ i64::MIN)),
             _ => None,
         },
         _ => None,
@@ -233,6 +234,17 @@ impl Declarations {
                         .any(|other| other.name == field.name && other.ty == field.ty)
                 })
         };
+        if !blocks.is_empty() {
+            for field in own {
+                if self.state_arrays(field.ty)? != 0 {
+                    return Err(error(format!(
+                        "E_STATE: {}: an actor with an array in its state cannot have one yet, and '{}' is an array",
+                        blocks[0].title(),
+                        field.name
+                    )));
+                }
+            }
+        }
         let mut migrations: Vec<Migration> = Vec::new();
         for raw in blocks {
             let title = raw.title();
@@ -300,7 +312,10 @@ impl Declarations {
     pub(super) fn mail_field(&self, slot: &StateSlot, default: Option<MailDefault>) -> MailField {
         MailField {
             text: format!("{}:{}", slot.name, self.contract_type(slot.ty)),
-            cells: self.enum_cells(slot.ty).map_or(1, <[Ty]>::len),
+            cells: match self.state_arrays(slot.ty) {
+                Ok(arrays @ 1..) => arrays,
+                _ => self.enum_cells(slot.ty).map_or(1, <[Ty]>::len),
+            },
             default,
         }
     }
@@ -511,6 +526,11 @@ impl Checker<'_> {
         Ok(reads)
     }
     fn names_enum(&self, owner: &Expr) -> Result<bool, String> {
+        // `Poll.Ready` of a generic enum, before its type arguments are known. An
+        // open call is never the owner of a member.
+        if inference::open_site(owner).is_some() {
+            return Ok(true);
+        }
         Ok(self.enum_of(&Scope::new(), owner)?.is_some())
     }
 }

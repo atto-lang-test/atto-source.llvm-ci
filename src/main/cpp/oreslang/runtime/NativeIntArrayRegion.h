@@ -54,6 +54,9 @@ OresNativeIntArrayStatus oreslang_int_array_try_region_open(
 /* Hosted CLI text/JSON profile admits one Mi scalar elements per owner. */
 OresNativeIntArrayStatus oreslang_int_array_try_region_open_cli(
     OresNativeIntArrayRegion** out_region);
+/* The same in the given memory, whichever turn this thread is running. */
+OresNativeIntArrayStatus oreslang_int_array_try_region_open_cli_in(
+    OresNativeIntArrayRegion** out_region, const AttoRegionMemoryV1* memory);
 /* Hosted typed nested-collection regions may select a checked larger slot
  * bound (1..1024). The legacy opener retains 64 slots and the same element
  * budget. Invalid/quota or allocation failure leaves out_region unchanged. */
@@ -142,6 +145,20 @@ OresNativeIntArrayStatus oreslang_int_array_try_transfer_many(
     OresNativeIntArrayHandle* const destinations[],
     OresNativeIntArrayHandle* const sources[]);
 
+/* Trades the elements of two unowned scalar arrays in different regions. Both
+ * handles stay valid and neither array may hold or be a child. Both regions
+ * must use the same memory. LIMIT leaves both unchanged. Nothing is allocated
+ * or copied. */
+OresNativeIntArrayStatus oreslang_int_array_try_exchange(
+    OresNativeIntArrayRegion* first_region, OresNativeIntArrayHandle first,
+    OresNativeIntArrayRegion* second_region, OresNativeIntArrayHandle second);
+/* Replaces the elements of an unowned scalar array with those of another one
+ * in a different region, reusing its storage when that is large enough. On
+ * failure the destination is unchanged. */
+OresNativeIntArrayStatus oreslang_int_array_try_copy_from(
+    OresNativeIntArrayRegion* source_region, OresNativeIntArrayHandle source,
+    OresNativeIntArrayRegion* destination_region, OresNativeIntArrayHandle destination);
+
 OresNativeIntArrayRegion* oreslang_int_array_region_open(void);
 OresNativeIntArrayHandle oreslang_int_array_new(OresNativeIntArrayRegion* region);
 void oreslang_int_array_reserve(OresNativeIntArrayRegion* region, OresNativeIntArrayHandle handle, uint64_t capacity);
@@ -158,6 +175,45 @@ int64_t oreslang_int_array_get(OresNativeIntArrayRegion* region, OresNativeIntAr
 int oreslang_int_array_try_get_copy(OresNativeIntArrayRegion* region,
     OresNativeIntArrayHandle handle, int64_t index, int64_t* out_value);
 void oreslang_int_array_set(OresNativeIntArrayRegion* region, OresNativeIntArrayHandle handle, uint64_t index, int64_t value);
+
+/* Discard every live element while retaining the backing buffer. Capacity,
+ * reserved-element accounting and the storage-admission counters are
+ * unchanged, so a later append into the retained capacity performs no
+ * allocation. Never calloc/free here: clear() is not a growth event.
+ */
+OresNativeIntArrayStatus oreslang_int_array_try_clear(
+    OresNativeIntArrayRegion* region, OresNativeIntArrayHandle handle);
+void oreslang_int_array_clear(
+    OresNativeIntArrayRegion* region, OresNativeIntArrayHandle handle);
+
+/* Capacity of one live owner. Distinct from length, and required to state
+ * the clear()-retains-capacity contract executably.
+ */
+uint64_t oreslang_int_array_capacity(
+    OresNativeIntArrayRegion* region, OresNativeIntArrayHandle handle);
+
+/* Monotonic region storage diagnostics. `buffer_admissions` counts
+ * successful element-buffer allocations (a logical handle is NOT an
+ * admission); `growth_events` counts admissions replacing a live buffer.
+ * Empty vector == (0, 0). These are host-visible evidence counters only:
+ * guest programs may not observe them, and they never affect quota.
+ */
+uint64_t oreslang_int_array_buffer_admissions(OresNativeIntArrayRegion* region);
+uint64_t oreslang_int_array_growth_events(OresNativeIntArrayRegion* region);
+uint64_t oreslang_int_array_peak_reserved_elements(OresNativeIntArrayRegion* region);
+/* Where generated code finds the elements of one array without a call for each.
+ * The address holds for as long as the array does: growth, a transfer and an
+ * exchange change what is stored there and never move it, so read `values` and
+ * `length` again after anything that can change the array. An element address
+ * is valid only for an index below the length read with it. Scalar elements
+ * only: writing through a view does not retire an owned element. A dropped
+ * array has the length 0. */
+typedef struct {
+    int64_t* values;
+    uint64_t capacity;
+    uint64_t length;
+} AttoIntArrayView;
+const AttoIntArrayView* atto_int_array_view(OresNativeIntArrayRegion* region, OresNativeIntArrayHandle handle);
 void oreslang_int_array_drop(OresNativeIntArrayRegion* region, OresNativeIntArrayHandle handle);
 void oreslang_int_array_region_close(OresNativeIntArrayRegion* region);
 

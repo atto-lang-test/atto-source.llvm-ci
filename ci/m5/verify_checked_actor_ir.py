@@ -91,7 +91,7 @@ def main():
             ("at_to_borrow_mut_not_erased", "first.send(7);",
              "rt borrow mut first; first.send(7);"),
             ("at_to_share_not_erased", "first.send(7);",
-             "rt share first; first.send(7);"),
+             "share! first; first.send(7);"),
         ]
         text = src.decode("utf-8")
         for name, needle, replacement in probes:

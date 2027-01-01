@@ -258,6 +258,54 @@ compile-time verdict with the real `atto_actor_cohort_stage_v1` on every
 ordered pair of 312 generated schemas, including the retyped fields that have
 no `.atto` fixture.
 
+## Generated interface files
+
+```sh
+oreslang-llvmc --target=host --actor-abi=counter.attoabi \
+  --actor-interface=counter.attoi counter.atto > counter.ll
+```
+
+| File | For | Contents |
+| --- | --- | --- |
+| `.attoabi`, profile `atto-actor-image-int-v1` | a host that loads the image | exported symbols, message and result type, the three compatibility IDs, state slots in heap order (field `i` is at byte `8 * i`), and migration headers in the order the code reads them |
+| `.attoi`, format `atto-actor-interface-int-v1` | a sender, or someone planning an upgrade | what the actor receives and replies, its state by name, and the versions it upgrades from and downgrades to |
+
+- `upgrade_value` is what a derived upgrade gives the field when it is new.
+  `null` means there is none, because `on_start` or a computed initializer
+  sets it.
+- An empty `replies` means the source has no `self.send`. The image then
+  returns a filler 0, which is not a reply. The state manifest does not record
+  this.
+- `messages_sha256` covers the first line of `.attoi`, `state_sha256` the lines
+  from `"state"` to `"downgrades_to"`. Each is the SHA-256 of the format name,
+  `:messages` or `:state`, a zero byte, and those lines with their newlines. A
+  change inside a handler moves neither.
+- `not_covered` lists what the file does not say. Its absence is not a promise.
+- Like the manifest, both files are descriptions. Nothing in them proves which
+  image is running.
+
+The options need a program with exactly one actor, `receive(ActorMail<int>)`
+and int fields. Anything else is refused with `E_ACTOR_INTERFACE_UNSUPPORTED`
+and leaves no file. atto-source.cranelift writes the same bytes from its own
+parser, and both repositories test against the same reviewed files.
+
+Gate: `scripts/test-atto-actor-interface-v1.sh`. A C host that knows the actor
+only from its `.attoabi` checks every value against the compiled image.
+
+## Shared upgrade rules
+
+atto-common-source `stdlib/core/deploy_upgrade.atto` states the rules above once
+for every backend. This runtime keeps its own C code, and a gate compares the
+two: it compiles the shared file with this backend, then checks descriptors,
+staging, traffic, the state of live actors, and what an actor accepts after a
+failed migration. If either side changes alone, the gate fails.
+
+`upgrade_mail` is checked against the shared vectors only. This runtime refuses a
+candidate with another DATA protocol, so it never holds mail that the new code
+cannot read.
+
+Gate: `scripts/test-atto-stdlib-deploy-upgrade-v1.sh`.
+
 ## Scope limits (fail closed)
 
 Synchronous scalar receivers only (the suspending Task profile is refused).

@@ -79,8 +79,8 @@ for opt in $opts; do
   ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
     "$work/hot-deploy-O$opt" "$work/counter-v2-O$opt.$so_ext" "$work/counter-v3-unhealthy-O$opt.$so_ext" \
     "$work/counter-v4-schema-O$opt.$so_ext" "$work/counter-v5-renamed-O$opt.$so_ext" \
-    "$work/counter-v7-nonconstant-O$opt.$so_ext" "$fx/bucket-vectors-v1.txt" | tee "$work/out-O$opt"
-  for marker in ATTO_DEPLOY_BUCKET_VECTORS_PASS ATTO_DEPLOY_SCHEMA_GATE_PASS ATTO_DEPLOY_CANARY_PASS \
+    "$work/counter-v7-nonconstant-O$opt.$so_ext" "$fx/bucket-vectors-v1.txt" "$fx/key-vectors-v1.txt" | tee "$work/out-O$opt"
+  for marker in ATTO_DEPLOY_BUCKET_VECTORS_PASS ATTO_DEPLOY_KEY_VECTORS_PASS ATTO_DEPLOY_SCHEMA_GATE_PASS ATTO_DEPLOY_CANARY_PASS \
                 ATTO_DEPLOY_CANARY_PANIC_PASS \
                 ATTO_DEPLOY_PROMOTE_PASS ATTO_DEPLOY_SUPERVISOR_RESTART_PASS ATTO_DEPLOY_ROLLBACK_PASS \
                 ATTO_DEPLOY_SCHEMA_MIGRATION_PASS ATTO_DEPLOY_MIGRATION_FAILURE_PASS ATTO_DEPLOY_MIGRATION_BUDGET_PASS \
@@ -92,7 +92,9 @@ for opt in $opts; do
   canary_guest=()
   shared_canary="${ATTO_COMMON_SOURCE:-}/stdlib/core/canary_control.atto"
   if [ -n "${ATTO_COMMON_SOURCE:-}" ] && [ -f "$shared_canary" ]; then
-    cmp "$ATTO_COMMON_SOURCE/contracts/v1/hot-deploy/canary-vectors-v1.txt" "$fx/canary-vectors-v1.txt"
+    for vectors in canary-vectors-v1 canary-held-vectors-v1; do
+      cmp "$ATTO_COMMON_SOURCE/contracts/v1/hot-deploy/$vectors.txt" "$fx/$vectors.txt"
+    done
     "$llvmc" --target=host "$shared_canary" >"$work/canary_control.ll"
     "$clang" -O"$opt" -fPIC -Wno-override-module -c -x ir "$work/canary_control.ll" -o "$work/canary_control-O$opt.o"
     canary_guest=(-DATTO_CANARY_GUEST "$work/canary_control-O$opt.o")
@@ -102,7 +104,7 @@ for opt in $opts; do
     ${canary_guest[@]+"${canary_guest[@]}"} ${host_flags[@]+"${host_flags[@]}"} -o "$work/canary-O$opt"
   ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 \
     "$work/canary-O$opt" "$work/counter-v2-O$opt.$so_ext" "$work/counter-v3-unhealthy-O$opt.$so_ext" \
-    "$work/counter-v4-schema-O$opt.$so_ext" "$fx/canary-vectors-v1.txt" 2>"$work/canary-err" | tee "$work/out-canary-O$opt" \
+    "$work/counter-v4-schema-O$opt.$so_ext" "$fx/canary-vectors-v1.txt" "$fx/canary-held-vectors-v1.txt" 2>"$work/canary-err" | tee "$work/out-canary-O$opt" \
     || { tail -40 "$work/canary-err" >&2; exit 1; }
   grep -q "^ATTO_CANARY_CONTROLLER_V1_PASS " "$work/out-canary-O$opt"
   # Operation receipts, with the shared stdlib rules when available.
@@ -164,6 +166,7 @@ if [ -n "${ATTO_COMMON_SOURCE:-}" ]; then
   shared="$ATTO_COMMON_SOURCE/stdlib/core/deploy_route.atto"
   shared_vectors="$ATTO_COMMON_SOURCE/contracts/v1/hot-deploy/bucket-vectors-v1.txt"
   cmp "$shared_vectors" "$fx/bucket-vectors-v1.txt"
+  cmp "$ATTO_COMMON_SOURCE/contracts/v1/hot-deploy/key-vectors-v1.txt" "$fx/key-vectors-v1.txt"
   "$llvmc" --target=host "$shared" >"$work/deploy_route.ll"
   "$clang" -O2 -Wno-override-module -c -x ir "$work/deploy_route.ll" -o "$work/deploy_route.o"
   "$cc" -O1 -g "${san[@]}" -std=c11 -pthread -I "$root/src/main/cpp" \

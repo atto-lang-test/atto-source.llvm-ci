@@ -90,7 +90,7 @@ endif()
 # with the missing ownership marker rejected above.
 set(explicit_owner_negative "${CMAKE_CURRENT_BINARY_DIR}/actor-region-v1-explicit-owner-parameter.atto")
 file(WRITE "${explicit_owner_negative}"
-"define class Point as\n  pub final int x: 20;\nend\nfnc read(take! Point value): int { return value.x; }\npub fnc main(): int {\n  let Point point = new Point();\n  return read(take! point);\n}\n")
+"define class Point as\n  pub final int x: 20;\nend\nfnc read(rebind Point value): int { return value.x; }\npub fnc main(): int {\n  let Point point = new Point();\n  return read(take! point);\n}\n")
 execute_process(
   COMMAND "${COMPILER}" --aot-profile=actor-region-v1 "${explicit_owner_negative}"
   RESULT_VARIABLE explicit_owner_status OUTPUT_VARIABLE explicit_owner_ir

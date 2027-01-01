@@ -316,7 +316,90 @@ static void corrupt_owner(unsigned which) {
     _Exit(0);
 }
 
+/* Actor state keeps its handles while contents move between two regions. */
+static void exchange_and_copy(void) {
+    OresNativeIntArrayRegion *s = oreslang_int_array_region_open(), *d = oreslang_int_array_region_open();
+    const uint64_t a = oreslang_int_array_new(s), b = oreslang_int_array_new(d);
+    for (int i = 0; i < 5; ++i) oreslang_int_array_add(s, a, i);
+    oreslang_int_array_add(d, b, 70); oreslang_int_array_add(d, b, 71);
+    oreslang_int_array_test_fail_after(0); // an exchange allocates nothing
+    CHECK(oreslang_int_array_try_exchange(s, a, d, b) == ORES_NATIVE_ARRAY_OK);
+    CHECK(oreslang_int_array_length(s, a) == 2 && oreslang_int_array_get(s, a, 1) == 71);
+    CHECK(oreslang_int_array_length(d, b) == 5 && oreslang_int_array_get(d, b, 4) == 4);
+    // A copy that must grow fails without a change; one that fits allocates nothing.
+    CHECK(oreslang_int_array_try_copy_from(s, a, d, b) == ORES_NATIVE_ARRAY_OK);
+    CHECK(oreslang_int_array_length(d, b) == 2 && oreslang_int_array_get(d, b, 0) == 70);
+    oreslang_int_array_test_fail_after(-1);
+    const uint64_t c = oreslang_int_array_new(d);
+    oreslang_int_array_test_fail_after(0);
+    CHECK(oreslang_int_array_try_copy_from(s, a, d, c) == ORES_NATIVE_ARRAY_NO_MEMORY);
+    CHECK(oreslang_int_array_length(d, c) == 0);
+    oreslang_int_array_test_fail_after(-1);
+    // Storage counts against the region that receives it.
+    uint64_t full[4];
+    for (int i = 0; i < 3; ++i) { full[i] = oreslang_int_array_new(d); oreslang_int_array_reserve(d, full[i], 65536); }
+    oreslang_int_array_reserve(s, a, 65536);
+    CHECK(oreslang_int_array_try_exchange(s, a, d, c) == ORES_NATIVE_ARRAY_LIMIT);
+    CHECK(oreslang_int_array_length(s, a) == 2 && oreslang_int_array_length(d, c) == 0);
+    oreslang_int_array_drop(d, full[2]);
+    CHECK(oreslang_int_array_try_exchange(s, a, d, c) == ORES_NATIVE_ARRAY_OK);
+    CHECK(oreslang_int_array_length(s, a) == 0 && oreslang_int_array_get(d, c, 0) == 70);
+    oreslang_int_array_drop(d, full[0]); oreslang_int_array_drop(d, full[1]);
+    oreslang_int_array_drop(d, b); oreslang_int_array_drop(d, c); oreslang_int_array_drop(s, a);
+    oreslang_int_array_region_close(s); oreslang_int_array_region_close(d);
+}
+/* A view stays where it is while the array grows, loses and trades elements. */
+static void views(void) {
+    OresNativeIntArrayRegion *s = oreslang_int_array_region_open(), *d = oreslang_int_array_region_open();
+    const uint64_t a = oreslang_int_array_new(s), b = oreslang_int_array_new(d);
+    const AttoIntArrayView *const first = atto_int_array_view(s, a), *const second = atto_int_array_view(d, b);
+    CHECK(first->length == 0);
+    for (int i = 0; i < 1000; ++i) oreslang_int_array_add(s, a, i);
+    CHECK(atto_int_array_view(s, a) == first && first->length == 1000 && first->values[999] == 999);
+    first->values[3] = 42;
+    CHECK(oreslang_int_array_get(s, a, 3) == 42);
+    oreslang_int_array_add(d, b, 7);
+    CHECK(oreslang_int_array_try_exchange(s, a, d, b) == ORES_NATIVE_ARRAY_OK);
+    CHECK(first->length == 1 && first->values[0] == 7 && second->length == 1000 && second->values[3] == 42);
+    oreslang_int_array_drop(s, a); oreslang_int_array_drop(d, b);
+    CHECK(first->length == 0 && first->values == NULL);
+    oreslang_int_array_region_close(s); oreslang_int_array_region_close(d);
+}
+static void *take_block(void *context, size_t bytes) { (void)context; return calloc(1, bytes); }
+static void give_block(void *context, void *data) { (void)context; free(data); }
+static void invalid_exchange(int mode) {
+    signal(SIGABRT, SIG_DFL);
+    OresNativeIntArrayRegion *s = oreslang_int_array_region_open(), *d = oreslang_int_array_region_open();
+    const uint64_t a = oreslang_int_array_new(s), b = oreslang_int_array_new(s), x = oreslang_int_array_new(d);
+    if (mode == 0) (void)oreslang_int_array_try_exchange(s, a, s, b);
+    if (mode == 1) (void)oreslang_int_array_try_exchange(s, x, d, a);
+    if (mode == 2) (void)oreslang_int_array_try_copy_from(s, a, s, b);
+    if (mode == 3) { oreslang_int_array_drop(s, a); (void)oreslang_int_array_try_copy_from(s, a, d, x); }
+    if (mode == 4) {
+        const AttoRegionMemoryV1 memory = {NULL, take_block, give_block};
+        OresNativeIntArrayRegion *own = NULL;
+        CHECK(oreslang_int_array_try_region_open_cli_in(&own, &memory) == ORES_NATIVE_ARRAY_OK);
+        (void)oreslang_int_array_try_exchange(s, a, own, oreslang_int_array_new(own));
+    }
+    if (mode == 5) { oreslang_int_array_drop(s, a); (void)atto_int_array_view(s, a); }
+    if (mode == 6) (void)atto_int_array_view(d, a); // another region's array
+    if (mode == 7) { // an array that owns others has no view
+        uint64_t child = oreslang_int_array_new(s), *places[] = {&child};
+        CHECK(oreslang_int_array_try_add_owned(s, a, 1, 1, places) == ORES_NATIVE_ARRAY_OK);
+        (void)atto_int_array_view(s, a);
+    }
+    _exit(0);
+}
+
 int main(void) {
+    exchange_and_copy();
+    views();
+    for (int i = 0; i != 8; ++i) {
+        pid_t child = fork(); CHECK(child >= 0);
+        if (!child) invalid_exchange(i);
+        int status = 0; CHECK(waitpid(child, &status, 0) == child);
+        CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT);
+    }
     owned_validation_is_linear();
     for (unsigned i = 0; i != OWNER_CORRUPTIONS; ++i) {
         pid_t child = fork(); CHECK(child >= 0);

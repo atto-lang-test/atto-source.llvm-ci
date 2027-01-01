@@ -10,20 +10,36 @@ A program from one compiler can load an actor image from the other.
 
 - It keeps its address, mailbox, message sequence, state and supervisor.
 - The switch happens between two messages. Messages that were already queued
-  run on the new code.
+  run on the new code, unless it cannot read them (see "Other messages").
+- `init` and `on_start` do not run again. A later restart after a failure
+  keeps the stored state, skips `init` and runs `on_start` from the current code.
+- Arrays and column stores in the state stay where they are; nothing is copied.
 - A receive that is suspended finishes on the code it began with. If the state
   fields are the same, new messages meanwhile run on the new code and both see
   the same state. If not, new messages wait.
-- `init` and `on_start` do not run again. A later restart after a failure runs
-  them from the current code, and the stored state still wins as usual.
 - `tear_down` runs from the current code.
+
+### How long a message waits
+
+`tests/general_actor_upgrade_pause_v1.mjs` sends messages to a live actor one at a time while it is upgraded again and
+again. This is how much longer the first message of the new code took than an ordinary one, at the median of 300 upgrades on an
+Apple M4 Max that was busy with other work. Programs from atto-source.llvm and atto-source.cranelift use the same runtime.
+
+| Upgrade | LLVM | Cranelift |
+|---|---|---|
+| New code, same state | 0.05 ms | 0.05 ms |
+| Migration, 4 bytes of text | 0.05 ms | 0.05 ms |
+| Migration that copies 1 MiB of text | 0.08 ms | 0.09 ms |
+| Migration that copies 8 MiB of text | 1.4 to 2 ms | 2.9 ms |
+
+An ordinary message took about 0.25 ms, most of it in the pipes between the two programs. A pause that is much shorter
+than that cannot be seen here.
 
 ## What is refused
 
 The compiler writes the message and `init` types of each actor, by name and in
 order, into `atto_source_mail_contract_table_v1`. An upgrade needs:
 
-- the same message types, down to field and enum variant names;
 - the same `init` parameters, because a restart uses the first arguments again;
 - the same choice of `serial`;
 - a way from the old state fields to the new ones, as described below.
@@ -32,10 +48,34 @@ A type is the same only if its definition is, however deeply it is nested. If
 `Money` gains or renames a field, every message or state type that contains it
 has changed too, although no type or field name of the actor did.
 
-An image that gives an actor name other message types than a loaded image has
-cannot be loaded at all, since references to that actor may pass between them.
-
 Every refusal leaves the actor as it was.
+
+## Other messages
+
+Both versions can read a message if its type is the same. For an enum message,
+only the variant that was sent counts: if the other version has a variant with
+the same name and payload, in an enum of the same name, it is the same message.
+Its position in the enum does not matter. So variants can be added, removed and
+moved.
+
+Every accepted message is handled, in order. If the new version cannot read a
+queued message, the actor stays on the old code up to and including the last
+such message. Then it switches, and the messages behind it run on the new code.
+This takes its time from the same `--actor-drain-ms` as the drain below. If the
+time runs out, the actor keeps its old code and all its mail, and `actors` shows
+`failed=GENERATION`. With [another policy](#when-the-time-runs-out) it loses that
+mail and changes.
+
+A send is checked when it is made:
+
+| The message can be read by | `send` returns |
+| --- | --- |
+| the code it runs and the code it is switching to | `Ok` |
+| not the code it is switching to | `Err`, `Closed` |
+| only the code it is switching to | `Err`, `Full`: try again after the switch |
+
+An actor's messages and the code that sends them can change in different images.
+Until both are upgraded, some sends are refused this way.
 
 ## Other state fields
 
@@ -81,6 +121,37 @@ its old state. The same happens if the suspended receives take longer than
 `failed=GENERATION` for it and the program writes a line to standard error. The
 operator can publish again. A failed actor still uses its old image, so that
 image cannot be unloaded.
+
+## When the time runs out
+
+Whoever upgrades chooses what happens then (atto-spec chapter 27, rule 12): for one
+deploy with `atto-deploy stage --drain-policy`, and for everything else with the program's
+`--actor-drain-policy`:
+
+| Policy | After `--actor-drain-ms` |
+| --- | --- |
+| `roll-back`, if neither is given | The actor keeps its old code, its receives and its mail. |
+| `cancel` | The actor gives up what holds it back, and then changes. |
+
+`cancel` does this:
+
+- **Receives** are cancelled only if the state fields differ, because only then does
+  the change wait for them. Each runs its `defer` and `finally` blocks on the old
+  code, and its tasks end with it. What a cleanup writes to the state moves along.
+- **Old mail** that only the old code can read is lost, although its `send` returned
+  `Ok`. Mail that the new code can read stays, in order.
+- The program writes one line to standard error:
+  `actor Store changes its code late: receives cancelled=1 messages lost=0`.
+  `atto-deploy inspect` adds these up for a deploy: `receives_cancelled` and `messages_lost`.
+
+The cleanup gets `--actor-drain-ms` once more. If it takes longer, the actor keeps
+its old code after all, and `actors` shows `failed=GENERATION`. What was cancelled
+or lost by then does not come back. An actor whose start hook still runs is not
+cancelled.
+
+The policy of a deploy holds from `stage` until the version is promoted or dropped, for
+every actor that it moves: to the new version and also back. An actor that still waits
+when the version is promoted keeps the policy it was moved with.
 
 ## Using it
 
@@ -206,13 +277,30 @@ atto-deploy canary  --cohort Counter --steps 1,10,50,100 --samples 500 --step-ti
 atto-deploy inspect
 ```
 
+With `--actor-control-service shop` instead of `--actor-control-socket`, nobody has
+to know the path. `atto-deploy inspect --service shop` finds all running processes
+of the service, also on [other machines](ATTO_DEPLOY_CONTROL_V1.md#found-by-service-name).
+
+The command can also build the image. It needs the compiler and a clang that
+links the image:
+
+```sh
+export ATTO_LLVM=/opt/atto/bin/atto-llvm CLANG=clang-22
+atto-deploy stage --cohort Counter --source v2.atto --compiler atto-llvm
+```
+
+With `--compiler atto-cranelift` it runs `$ATTO_CRANELIFT`. Either compiler will
+do, also for a program that the other one compiled. `canary` takes the same
+options, and then builds, stages and tries the version in one command.
+
 Every actor type of the program is one cohort, named like the type. It consists
 of the live actors and of those that are created later. The commands, the
 protocol, who may connect and the rules of the store are in
 [ATTO_DEPLOY_CONTROL_V1.md](ATTO_DEPLOY_CONTROL_V1.md). For general actors:
 
 - **Who tries a version first** follows from the version's digest and the
-  actor's address. Another version is tried by other actors.
+  actor's address. Another version is tried by other actors. To move all actors
+  of a customer together, see [below](#rollout-by-customer).
 - **Unhealthy** actors in `inspect` are those with a failed receive since they
   last changed code, and those that stayed on other code than they should run.
   `promote` tries the latter once more.
@@ -224,20 +312,71 @@ protocol, who may connect and the rules of the store are in
 - **A start counts as good** once the program has run for `--actor-confirm-ms`
   (10000 if not given) or has returned 0. After three starts that were not good,
   the program's own version runs.
-- A program takes either `--actor-control-socket` or `--actor-control-fd`.
+- A program takes one of `--actor-control-service`, `--actor-control-socket` and
+  `--actor-control-fd`.
 - At most 64 types can be deployed to. Others are named on standard error.
+
+### Rollout by customer
+
+If the constructor of an actor takes what it belongs to, a version can be tried
+by customers instead of by single actors:
+
+```atto
+define actor Cart as
+  init(String customer, int number): void using state.write { ... }
+```
+
+```sh
+atto-deploy stage   --cohort Cart --image v2.image --sha256 "$DIGEST" --key-argument customer
+atto-deploy traffic --cohort Cart --percent 5
+```
+
+Now 5 percent of the customers have the new version, each with all of their
+carts. `customer` is an argument of the constructor. The choice
+holds until the version is promoted or dropped, also for a canary.
+
+- **Same customers everywhere.** Every process chooses the same customers. So do
+  other actor types that are deployed from the same image with the same
+  percentage and a key of the same type.
+- **The name** is the one in the version that runs now. `inspect` lists them:
+  `arguments customer:String,number:int`. A new version may rename an argument;
+  it still fits. The position works as well: `--key-argument 1`. A program from an
+  older compiler does not contain the names and shows no such line.
+- **The argument** is an `int` or a `String`. Any other type, or a position that
+  the constructor does not have, gives `INVALID_ARGUMENT`. The program needs no
+  change and no new build.
+- **The value is the one that the actor was first started with.** What the actor
+  later writes to its state does not move it. Restarts and upgrades keep it.
+- **A reserved actor** (`ActorSlot`) belongs to nobody until it is spawned. Until
+  then it has the old version, except at 100 percent.
+  Mail that it got before and that its new version cannot read is handled first.
+- **The move** is decided for all actors of a customer at once, but each of them
+  changes code before its next message. For a moment one may still finish a
+  message on the old version while another already runs the new one.
+- A percentage is of customers. One with very many actors moves all at once.
+
+The keys are defined in atto-common-source `contracts/v1/hot-deploy`. The
+`--actor-control-fd` protocol always chooses by address.
 
 ## Not in this version
 
 - Without a rollout, a new actor starts on the code of whoever spawns it.
-- Buckets use the actor's address, not a business key such as a tenant.
+- A rollout key is one constructor argument, named by its position and not by its
+  name. Two arguments cannot be combined.
 - Operation receipts exist only with `atto deploy`.
-- `atto-deploy --source` builds images for the older actor profile. Build those
-  of general actors with `scripts/build-actor-image.sh`.
-- A canary judges one process, and does not survive a restart of it.
-- Mail cannot be migrated: the message types must stay the same.
+- A canary does not survive a restart of its process.
+- Mail has no migration blocks. What the new version cannot read is handled by the
+  old one first.
 
 ## Tests
 
 `node tests/general_actor_upgrade_v1.mjs --compiler PATH` builds the programs
 in `tests/fixtures/general-actor-upgrade-v1` and runs every rule above.
+
+`node tests/general_actor_upgrade_rules_v1.mjs --compiler PATH --common PATH` compares
+what a waiting actor does with the shared rules `upgrade_wait` and `upgrade_send` of
+atto-common-source. `--common` is a checkout of that repository. One difference is known:
+if the state fields are the same, this runtime does not wait for suspended receives,
+so old and new code can take turns on one actor. Rule 13 of atto-spec chapter 27 does
+not allow that. The test lists the difference and fails if it goes away or if there is
+another one.

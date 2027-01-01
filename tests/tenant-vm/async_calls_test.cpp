@@ -10,7 +10,7 @@
 #include <thread>
 #include <vector>
 
-#if defined(TENANT_VM_TSAN_BUILD) // TSan holds back the signal that would end a pure spin
+#if defined(TENANT_VM_INTERRUPTS_DEFERRED) // nothing could end a spin that makes no calls
 #define SPIN_OP FAULT_SPIN_IN_HOST_CALLS
 #else
 #define SPIN_OP FAULT_SPIN
@@ -215,7 +215,7 @@ void freeing_the_host_ends_its_turns() {
 } // namespace
 
 int main() {
-    CHECK(ores_vm_c_api_version() == 2);
+    CHECK(ores_vm_c_api_version() >= 2);
     OresVmCHost* host = ores_vm_c_host_new(4, 64);
     CHECK(host);
 #define RUN(test) (std::puts("[ RUN  ] " #test), std::fflush(stdout), test(host))

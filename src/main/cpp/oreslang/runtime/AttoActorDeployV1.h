@@ -147,6 +147,10 @@ AttoDeployStatusV1 atto_actor_image_retire_v1(AttoActorImageV1* image);
  * Shared vectors: tests/fixtures/atto-hot-deploy/bucket-vectors-v1.txt. */
 uint32_t atto_deploy_bucket_v1(uint64_t salt, uint64_t affinity_key);
 
+/* The key of a text, such as a customer's name: the first 8 bytes of the
+ * SHA-256 of its UTF-8 bytes, most significant first. An integer is its own key. */
+uint64_t atto_deploy_text_key_v1(const char* text, size_t bytes);
+
 /* --- cohorts ------------------------------------------------------------ */
 
 AttoDeployStatusV1 atto_actor_cohort_open_v1(
@@ -295,6 +299,8 @@ typedef struct AttoCanaryPolicyV1 {
     AttoDeployHealthV1 healthy; /* optional; called with the cohort locked, so it
                                  * must be quick and must not call the cohort */
     void* context;
+    int held;                   /* wait for canary_continue after each passed step, so that one
+                                 * controller can move several processes together */
 } AttoCanaryPolicyV1;
 
 typedef struct AttoCanaryReportV1 {
@@ -306,6 +312,7 @@ typedef struct AttoCanaryReportV1 {
     uint64_t failures;          /* whole rollout */
     int fenced;
     uint64_t routing_epoch;
+    int waiting;                /* held: the step has passed and can be released */
 } AttoCanaryReportV1;
 
 /* Requires a staged candidate with no traffic. A schema-changing candidate
@@ -315,6 +322,11 @@ AttoDeployStatusV1 atto_actor_cohort_canary_start_v1(
     uint64_t expected_epoch, AttoCanaryReportV1* out);
 AttoDeployStatusV1 atto_actor_cohort_canary_tick_v1(
     AttoActorCohortV1* cohort, uint64_t now, AttoCanaryReportV1* out);
+/* Release a held canary that waits at the step with this routing epoch. The next
+ * tick advances it, unless a failure came in between. NO_CANDIDATE: no canary
+ * runs. STALE_EPOCH: another step. BUSY: it does not wait. */
+AttoDeployStatusV1 atto_actor_cohort_canary_continue_v1(
+    AttoActorCohortV1* cohort, uint64_t expected_epoch, AttoCanaryReportV1* out);
 /* Operator stop: roll back now. */
 AttoDeployStatusV1 atto_actor_cohort_canary_cancel_v1(
     AttoActorCohortV1* cohort, AttoCanaryReportV1* out);
@@ -350,8 +362,16 @@ typedef enum AttoDeployOperationKindV1 {
     ATTO_DEPLOY_OP_PROMOTE = 3,
     ATTO_DEPLOY_OP_ABORT = 4,
     ATTO_DEPLOY_OP_CANARY_START = 5,
-    ATTO_DEPLOY_OP_CANARY_CANCEL = 6
+    ATTO_DEPLOY_OP_CANARY_CANCEL = 6,
+    ATTO_DEPLOY_OP_CANARY_CONTINUE = 7
 } AttoDeployOperationKindV1;
+
+/* What happens to an actor whose old receives or old mail do not end in time. */
+typedef enum AttoDeployDrainPolicyV1 {
+    ATTO_DEPLOY_DRAIN_DEFAULT = 0,   /* as the process was started */
+    ATTO_DEPLOY_DRAIN_ROLL_BACK = 1, /* it keeps its old code */
+    ATTO_DEPLOY_DRAIN_CANCEL = 2     /* it gives them up, and then changes */
+} AttoDeployDrainPolicyV1;
 
 /* Set the fields the kind uses; the others are ignored. */
 typedef struct AttoDeployRequestV1 {
@@ -359,6 +379,10 @@ typedef struct AttoDeployRequestV1 {
     uint64_t expected_epoch;     /* all kinds except CANARY_CANCEL, which always applies */
     AttoActorImageV1* candidate; /* STAGE; not read when a receipt is replayed */
     uint64_t candidate_id;       /* STAGE: atto_actor_image_id_v1(candidate) */
+    uint64_t key_argument;       /* STAGE: 0, or which constructor argument chooses the actors that run
+                                  * the candidate, counted from 1. Cohorts refuse it: their host gives the keys */
+    AttoDeployDrainPolicyV1 drain_policy; /* STAGE: for every move of this deploy, also back. Cohorts refuse
+                                           * all but the default: they have no such drain */
     uint32_t candidate_bps;      /* SET_TRAFFIC */
     AttoCanaryPolicyV1 policy;   /* CANARY_START */
     uint64_t now;                /* CANARY_START */

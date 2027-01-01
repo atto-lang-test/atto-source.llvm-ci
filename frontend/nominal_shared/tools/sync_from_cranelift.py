@@ -89,6 +89,9 @@ def main():
     if "mod enums;" in nominal:
         enums = read("src/frontend/nominal_enum.rs")
         write("src/frontend/nominal_enum.rs", enums.replace("pub(crate)", "pub"))
+    if "mod errors;" in nominal:
+        errors = read("src/frontend/nominal_error.rs")
+        write("src/frontend/nominal_error.rs", errors.replace("pub(crate)", "pub"))
     if "mod targets;" in nominal:
         targets = read("src/frontend/nominal_targets.rs")
         write("src/frontend/nominal_targets.rs", targets.replace("pub(crate)", "pub"))
@@ -98,6 +101,10 @@ def main():
     if "mod coverage;" in nominal:
         coverage = read("src/frontend/nominal_coverage.rs")
         write("src/frontend/nominal_coverage.rs", coverage.replace("pub(crate)", "pub"))
+    for module in ("inverted", "columns", "function", "held", "alias", "arrow", "double", "thread", "inference", "namespace", "export", "interface"):
+        if f"mod {module};" in nominal:
+            path = f"src/frontend/nominal_{module}.rs"
+            write(path, read(path).replace("pub(crate)", "pub"))
     if "mod purity;" in nominal:
         purity = read("src/frontend/nominal_purity.rs")
         write("src/frontend/nominal_purity.rs", purity.replace("pub(crate)", "pub")
@@ -105,8 +112,8 @@ def main():
 
     lexer = read("src/frontend.rs")
     helpers = [line + "\n" for line in lexer.splitlines()
-               if line.startswith(("pub(crate) const DEFAULT_NAMESPACE:", "pub(crate) const INT_DIVISION:"))]
-    if len(helpers) != 2:
+               if line.startswith("pub(crate) const DEFAULT_NAMESPACE:")]
+    if len(helpers) != 1:
         raise SystemExit("upstream frontend constants changed")
     helpers += [
         excerpt(lexer, "pub(crate) fn line_break_width(", "\nfn whitespace_width("),
@@ -116,7 +123,9 @@ def main():
     ]
     write("src/frontend/mod.rs",
           "//! Pinned source lexer helpers needed by the nominal frontend and module linker.\n"
-          "pub(crate) mod quoted_source;\npub(crate) mod nominal;\n\n" + "\n".join(helpers))
+          "pub(crate) mod quoted_source;\npub(crate) mod nominal;\n"
+          "#[allow(dead_code)]\n#[path = \"../../../src/primitive_spelling.rs\"]\n"
+          "pub(crate) mod primitive_spelling;\n\n" + "\n".join(helpers))
     write("src/frontend/quoted_source.rs", read("src/quoted_source.rs"))
 
     scalar = read("src/functional_pipelines_core.rs")
@@ -139,10 +148,13 @@ def main():
     linkage=linkage.replace("let source = load_bounded(&path, self.module_bytes)?;",
                             "let source = load_bounded(&path, self.module_bytes)?;\n"
                             "            crate::frontend::reject_source_unicode_controls(&source)?;")
+    linkage=linkage.replace("crate::nominal_frontend::shared_names", "crate::frontend::nominal::shared_names")
     linkage=linkage.replace('include_str!("../stdlib/', 'include_str!("../../../stdlib/')
     write("src/module_link.rs", linkage)
 
     write("src/module_names.rs", read("src/module_names.rs"))
+    if "mod import_statement;" in linkage:
+        write("src/import_statement.rs", read("src/import_statement.rs"))
 
     cli = read("src/main.rs")
     source_open = excerpt(cli, "// Resolve source paths through openat directory descriptors",
@@ -156,7 +168,7 @@ mod module_link;
 mod module_names;
 
 pub use frontend::nominal::{
-    ActorSignature, ActorStateField, Binary, Function, HttpOp, Instruction, ProcessOp,
+    ActorSignature, ActorStateField, Binary, DoubleOp, Function, HttpOp, Instruction, ProcessOp,
     Program, Ty, Unary, Value, parse,
 };
 pub use functional_pipelines::{LinkedImportKind, LinkedUnit};
@@ -167,11 +179,47 @@ use std::path::Path;
 /// Parse the actual declared .atto package graph. The entry and every linked
 /// module are bounded, no-follow admitted and checked by the typed source reader.
 pub fn parse_file(path: &Path) -> Result<Program, String> {
-    let (body, imports) = read_graph(path)?;
-    parse(&body, &imports)
+    compile_graph(path, parse)
 }
 
-fn read_graph(path: &Path) -> Result<(String, Vec<LinkedUnit>), String> {
+/// A program of one file, for tools that do not follow imports.
+pub fn read_single_file(path: &Path) -> Result<String, String> {
+    let (source, body, _) = read_graph(path)?;
+    if body != source {
+        return Err("E_COVERAGE_UNSUPPORTED: imported modules are not instrumented".into());
+    }
+    Ok(source)
+}
+
+/// A refused program is compiled again with the files of its namespaces that
+/// declare the names it uses without an import, if there are any.
+fn compile_graph<T>(
+    path: &Path,
+    compile: impl Fn(&str, &[LinkedUnit]) -> Result<T, String>,
+) -> Result<T, String> {
+    let (source, body, imports) = read_graph(path)?;
+    let error = match compile(&body, &imports) {
+        Ok(program) => return Ok(program),
+        Err(error) => error,
+    };
+    match module_link::load_with_namespaces(path, &source) {
+        Ok(None) => Err(error),
+        Ok(Some(program)) => compile(&program.body, &program.units).map_err(|error| {
+            let files: Vec<_> = program
+                .siblings
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect();
+            format!("{error}\\nalso read for the namespace: {}", files.join(", "))
+        }),
+        Err(other) => Err(format!(
+            "{error}\\nlooking for other files of the namespace: {other}"
+        )),
+    }
+}
+
+/// The source of the entry, and its body and units.
+fn read_graph(path: &Path) -> Result<(String, String, Vec<LinkedUnit>), String> {
     if path.extension().and_then(|extension| extension.to_str()) != Some("atto") {
         return Err("E_NOMINAL_SOURCE: canonical .atto source required".into());
     }
@@ -190,7 +238,7 @@ fn read_graph(path: &Path) -> Result<(String, Vec<LinkedUnit>), String> {
     } else {
         (source.to_owned(), Vec::new())
     };
-    Ok((body, imports))
+    Ok((source.to_owned(), body, imports))
 }
 
 """
@@ -199,8 +247,7 @@ fn read_graph(path: &Path) -> Result<(String, Vec<LinkedUnit>), String> {
         lib += """/// Validate a declaration-only unit through the same package graph and
 /// complete source ownership/type checker, without fabricating an entry.
 pub fn check_file(path: &Path) -> Result<(), String> {
-    let (body, imports) = read_graph(path)?;
-    check(&body, &imports)
+    compile_graph(path, check)
 }
 
 """
@@ -245,6 +292,10 @@ pub fn borrow_report_file(path: &Path, compiler_git_sha: &str, digest: impl Fn(&
             lib = lib.replace("MAIL_SCHEMA,", "MAIL_SCHEMA, PIPE_ERROR_SCHEMA, PipeActorSignature,", 1)
     if "pub(crate) use mail::{MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA}" in nominal:
         lib = lib.replace("Function,", "Function, MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA,", 1)
+    if "ERROR_HAS_FIELDS" in nominal:
+        lib = lib.replace("ERROR_SCHEMA,", "ERROR_SCHEMA, ERROR_HAS_FIELDS,", 1)
+    if "TrapLayers" in nominal:
+        lib = lib.replace("Instruction,", "Instruction, TrapLayers,", 1)
     if "pub(crate) use migration::{MailDefault, MailField}" in nominal:
         lib = lib.replace("Function,", "Function, MailDefault, MailField,", 1)
     if "pub(crate) fn loop_can_exit" in nominal:
@@ -253,6 +304,12 @@ pub fn borrow_report_file(path: &Path, compiler_git_sha: &str, digest: impl Fn(&
         lib = lib.replace("Instruction,", "Instruction, StreamStage,", 1)
     if "pub(crate) struct TaskSignature" in nominal:
         lib = lib.replace("Program, Ty,", "Program, TaskSignature, Ty,")
+    if "CoverSite" in nominal and "actor_sites" in nominal:
+        lib = lib.replace("Binary,", "Binary, CoverSite,", 1)
+        lib = lib.replace("Unary, Value,", "Unary, Value, actor_sites,", 1).replace(" parse,\n", " parse, parse_covered,\n", 1)
+    # The WebAssembly compiler in atto-source.rs uses a copy of this crate and needs these.
+    if "pub(crate) use interface::{ActorInterface, ActorKind, ActorType}" in nominal:
+        lib = lib.replace("ActorSignature, ActorStateField,", "ActorInterface, ActorKind, ActorSignature, ActorStateField, ActorType,", 1)
     write("src/lib.rs", lib + source_open)
 
     tracked_sources.extend(library_paths)

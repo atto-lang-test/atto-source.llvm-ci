@@ -6,8 +6,10 @@ on:
       - frontend/src/lexer.rs
       - src/event_sourced_native.rs
       - src/main.rs
-      - src/main/cpp/oreslang/runtime/EventSourced*.hpp
-      - tests/event_sourced_actor_v1*
+      - src/main/cpp/oreslang/runtime/EventSourced*
+      - src/main/cpp/oreslang/runtime/NativeActorScheduler.*
+      - src/main/cpp/oreslang/runtime/NativeOresVM.*
+      - tests/event_sourced_*
       - tests/fixtures/event-sourced-actor-v1/**
       - .github/workflows/event-sourced-actor-v1.yml
 permissions:
@@ -24,7 +26,13 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        sanitize: ["address,undefined", ""]
+        include:
+          - {sanitize: "address,undefined", tests: tests/event_sourced_actor_v1.test.mjs}
+          - {sanitize: "address,undefined", tests: "tests/event_sourced_actor_v1_syntax.test.mjs tests/event_sourced_service_v1.test.mjs"}
+          - {sanitize: "address,undefined", host: c, tests: tests/event_sourced_actor_v1.test.mjs}
+          - {sanitize: thread, tests: tests/event_sourced_service_v1.test.mjs}
+          - {sanitize: thread, host: c, tests: tests/event_sourced_actor_v1.test.mjs}
+          - {sanitize: "", tests: "tests/event_sourced_actor_v1.test.mjs tests/event_sourced_service_v1.test.mjs", power_cuts: 40}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -36,10 +44,14 @@ jobs:
       - name: Compile and run the actors
         env:
           ES_SANITIZE: ${{ matrix.sanitize }}
+          ES_HOST: ${{ matrix.host || 'cpp' }}
         run: |
           set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y clang libsqlite3-dev
           cargo build --release --locked --manifest-path nominal-compiler/Cargo.toml --bin atto-llvm
           export ATTO_LLVM="$PWD/nominal-compiler/target/release/atto-llvm"
-          node --test tests/event_sourced_actor_v1.test.mjs tests/event_sourced_actor_v1_syntax.test.mjs
+          node --test ${{ matrix.tests }}
+          if [ -n "${{ matrix.power_cuts }}" ]; then
+            sudo --preserve-env=ATTO_LLVM "$(command -v node)" tests/event_sourced_service_v1_power_cut.mjs ${{ matrix.power_cuts }}
+          fi

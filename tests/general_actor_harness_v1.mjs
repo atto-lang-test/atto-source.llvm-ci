@@ -16,8 +16,8 @@ export const option = (name, value) => {
 };
 export const root = resolve(import.meta.dirname, '..');
 const forProgram = { compiler: resolve(option('compiler')), emit: option('emit') };
-const forImages = option('image-compiler') ? { compiler: resolve(option('image-compiler')), emit: option('image-emit') } : forProgram;
-const clang = option('cc', 'clang');
+export const forImages = option('image-compiler') ? { compiler: resolve(option('image-compiler')), emit: option('image-emit') } : forProgram;
+export const clang = option('cc', 'clang');
 export const sanitize = option('sanitize', '0');
 export const run = promisify(execFile);
 export const work = mkdtempSync(join(realpathSync(tmpdir()), 'atto-actor-upgrade-'));
@@ -29,7 +29,8 @@ export const change = (text, ...pairs) => {
   }
   return text;
 };
-async function compile(name, source, { compiler, emit }) {
+// `edit` may change the LLVM IR of a program or image before it is compiled.
+async function compile(name, source, { compiler, emit }, edit) {
   const guest = join(work, `${name}.atto`), object = join(work, `${name}.o`);
   writeFileSync(guest, source);
   if (emit) {
@@ -37,17 +38,18 @@ async function compile(name, source, { compiler, emit }) {
     writeFileSync(object, stdout);
   } else {
     await run(compiler, ['--emit-nominal-llvm-v1', guest, '-o', join(work, `${name}.ll`)]);
+    if (edit) writeFileSync(join(work, `${name}.ll`), edit(readFileSync(join(work, `${name}.ll`), 'utf8')));
     await run(clang, ['-Wno-override-module', '-O2', '-fPIC', '-c', join(work, `${name}.ll`), '-o', object]);
   }
   return object;
 }
-export async function image(name, source) {
+export async function image(name, source, edit) {
   const path = join(work, `${name}.image`);
-  await run('bash', [join(root, 'scripts/build-actor-image.sh'), await compile(name, source, forImages), path]);
+  await run('bash', [join(root, 'scripts/build-actor-image.sh'), await compile(name, source, forImages, edit), path]);
   return { path, sha256: createHash('sha256').update(readFileSync(path)).digest('hex') };
 }
-export async function program(name, source) {
-  await run('bash', [join(root, 'scripts/build-native-source-cli.sh'), await compile(name, source, forProgram), join(work, name)],
+export async function program(name, source, edit) {
+  await run('bash', [join(root, 'scripts/build-native-source-cli.sh'), await compile(name, source, forProgram, edit), join(work, name)],
     { env: { ...process.env, ATTO_ACTOR_UPGRADE: '1', SANITIZE: sanitize, ATTO_RUNTIME_OBJECTS: process.env.ATTO_RUNTIME_OBJECTS ?? join(work, 'runtime') } });
   return join(work, name, 'native-cli');
 }

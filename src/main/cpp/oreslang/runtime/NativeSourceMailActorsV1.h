@@ -11,7 +11,8 @@ extern "C" {
  * Captures: a receive gets payload, sequence, message ordinal; a start hook
  * gets its init arguments; tear_down gets none. */
 enum { ORES_SOURCE_MAIL_ACTOR_ABI_V1 = 1 };
-enum { ORES_SOURCE_MAIL_STATE_INT = 1, ORES_SOURCE_MAIL_STATE_BOOL = 2, ORES_SOURCE_MAIL_STATE_TEXT = 3 };
+enum { ORES_SOURCE_MAIL_STATE_INT = 1, ORES_SOURCE_MAIL_STATE_BOOL = 2, ORES_SOURCE_MAIL_STATE_TEXT = 3,
+       ORES_SOURCE_MAIL_STATE_ARRAY = 4 };
 enum { ORES_SOURCE_SEND_FULL = 1, ORES_SOURCE_SEND_CLOSED = 2, ORES_SOURCE_SEND_TERMINATED = 3 };
 typedef struct {
     OresSourceTaskPrepareV2 prepare;
@@ -19,6 +20,9 @@ typedef struct {
     OresSourceTaskResumeV1 resume;
     OresSourceTaskRetireV1 retire;
 } OresSourceMailCallbacksV1;
+/* How an actor takes its turns: the `serial` word of its descriptor. A runtime
+ * that does not know a bit refuses the program. */
+enum { ORES_SOURCE_MAIL_ACTOR_SERIAL = 1, ORES_SOURCE_MAIL_ACTOR_ISOLATED = 2 };
 typedef struct {
     uint32_t abi_version, struct_size;
     const char *name_utf8;
@@ -42,9 +46,22 @@ int32_t ores_source_mail_spawn(uint64_t descriptor, const int64_t *args, uint64_
 int32_t ores_source_mail_send(int64_t actor, uint64_t message, int64_t payload, const OresSourceValueAccessV2 *access,
                               int64_t *out_sequence, OresSourceErrorV1 *error);
 /* 1 while a start hook runs for an incarnation after the first, which sees
- * the stored state. What the hook writes then is kept only if it says so;
- * otherwise the hook is the actor's initializer and the stored state wins. */
-int32_t ores_source_mail_restarted(uint64_t keep_writes, int64_t *out);
+ * the stored state. The hook then writes no field its first value. */
+int32_t ores_source_mail_restarted(int64_t *out);
+/* Ends the running receive's step at an await that did not park, and returns
+ * the await status it was given. Outside a general actor it does nothing. */
+int32_t ores_source_mail_commit(int64_t status);
+/* Only in a runtime that records actor events, and only called by a guest that
+ * was compiled for debugging: the next spawn, start, send or broadcast of this
+ * thread comes from statement `row` of the list that the 32 bytes at `sites`
+ * name. It changes nothing that the guest can observe. */
+void atto_source_mail_site_v1(const uint8_t *sites, uint64_t row);
+/* As above, right before the running code fails in statement `row`, or passes
+ * on the failure of a callee. The first call of a turn or hook counts. Reasons:
+ * 1 throw, 2 raise, 3 panic, 4 overflow, 5 division by zero, 6 shift count,
+ * 7 out of bounds, 8 anything else. A guest that can catch a failure must not
+ * call this: the turn would keep the reason of a failure it has handled. */
+void atto_source_mail_fault_v1(const uint8_t *sites, uint64_t row, uint64_t reason);
 /* ActorSlot: reserve opens the mailbox, start runs the actor once, and drop
  * ends a slot that was never started. */
 int32_t ores_source_mail_reserve(uint64_t descriptor, int64_t *out_actor);
@@ -60,6 +77,15 @@ int32_t ores_source_mail_broadcast(int64_t entries, int64_t payload, const OresS
 int32_t ores_source_mail_report(int64_t report, uint64_t what, int64_t index, int64_t *out);
 int32_t ores_source_mail_state_get(uint64_t field, int64_t *out);
 int32_t ores_source_mail_state_set(uint64_t field, int64_t value);
+/* Arrays in state, counted in state_kinds order. An actor owns one region with
+ * one array for each. Their tokens last as long as the incarnation, so every
+ * hook works on them in place.
+ * state_arrays names the region and its tokens for a new hook. state_touch
+ * announces writes: the first in a turn keeps the committed elements for a
+ * rollback. state_assign takes the elements of an array of the hook. */
+int32_t ores_source_mail_state_arrays(uint64_t count, int64_t *out_region, int64_t *out_tokens);
+int32_t ores_source_mail_state_touch(uint64_t first, uint64_t count);
+int32_t ores_source_mail_state_assign(uint64_t array, int64_t region, int64_t token);
 /* actor_await_spawn_v2, actor_spawn_result_v2, actor_stop, actor_await_done
  * and actor_done_result also accept a general actor. */
 #ifdef __cplusplus

@@ -6,6 +6,7 @@ fn program(state: &str, blocks: &str) -> String {
         r#"
         define enum Mode {{ Idle, Busy }}
         define enum Shape {{ Dot, Named {{ name: String, size: int }} }}
+        define enum Link {{ Nobody, To {{ sink: ActorRef<Sink>, tries: int }} }}
         define actor Sink as
           receive(ActorMail<int> mail): void {{ return; }}
         end
@@ -14,6 +15,8 @@ fn program(state: &str, blocks: &str) -> String {
           {blocks}
           receive(ActorMail<String> mail): void using state.read, state.write {{ return; }}
         end
+        susp fnc later(int value): int {{ await process.sleep_async(1); return value; }}
+        susp fnc ready(): bool {{ return true; }}
         pub fnc main(): int {{ return 0; }}
         "#
     )
@@ -116,6 +119,28 @@ fn enum_state_moves_with_all_its_cells() {
     assert_eq!(program.mail_actors[1].migrations.len(), 2);
 }
 
+/// The enum is a tag, an actor number and a count.
+#[test]
+fn an_actor_ref_moves_into_an_enum_and_between_enums() {
+    let program = accepted(
+        "let Link link = Link.Nobody;",
+        r#"upgrade from (ActorRef<Sink> sink, int tries) as |old, s| -> {
+             s.link = Link.To { sink: old.sink, tries: old.tries };
+           }"#,
+    );
+    let written: Vec<_> = cells(&program).iter().map(|cell| cell.0).collect();
+    assert_eq!(written, [0, 1, 2]);
+    let program = accepted(
+        "let Link link = Link.Nobody; let int tries = 0;",
+        r#"upgrade from (Link link) as |old, s| -> {
+             s.tries = match old.link over on Link.Nobody -> 0, on Link.To { sink, tries } -> tries end;
+           }"#,
+    );
+    // The tag, the actor and the count are carried as they are.
+    let carried = [(0, Some(0)), (1, Some(1)), (2, Some(2))];
+    assert_eq!(cells(&program), [&[(3, None)], carried.as_slice()].concat());
+}
+
 #[test]
 fn a_literal_counts_only_while_no_start_hook_replaces_it() {
     let started = |body: &str| {
@@ -191,6 +216,27 @@ fn blocks_that_lose_invent_or_reuse_state_are_refused() {
         ),
         (full, "s.total = self.total;", "E_UPGRADE_MIGRATE_IMPURE"),
         (full, "s.total = old;", "E_UPGRADE_MIGRATE_IMPURE"),
+        // A block runs between two turns, so nothing in it may wait.
+        (
+            full,
+            "s.total = await later(old.count);",
+            "E_UPGRADE_MIGRATE_IMPURE",
+        ),
+        (
+            full,
+            "s.total = if await ready() then old.count else 0 fi;",
+            "E_UPGRADE_MIGRATE_IMPURE",
+        ),
+        (
+            full,
+            "await process.sleep_async(1);",
+            "E_UPGRADE_MIGRATE_IMPURE",
+        ),
+        (
+            full,
+            "drop! old.count; await process.sleep_async(1);",
+            "E_UPGRADE_MIGRATE_IMPURE",
+        ),
         (
             full,
             "process.stdout.write(\"x\");",
@@ -282,4 +328,31 @@ fn a_conditional_value_takes_every_head_and_needs_an_else() {
     ] {
         assert!(check(&main(body), &[]).is_err(), "{body}");
     }
+}
+
+/// The runtime refuses an image whose fields do not add up to its cells.
+#[test]
+fn arrays_have_one_cell_per_column_and_no_blocks_yet() {
+    let state = "let int total = 0;
+        let Array<bool> open = new Array<bool>();
+        let InvertedArray<Item> items = new InvertedArray<Item>();";
+    let item = "define inverted class Item as
+        pub let int n; pub let bool sold; pub let int price;
+        pub constructor(int n) { self.n = n; self.sold = false; self.price = 0; }
+        end\n";
+    let source = item.to_string() + &program(state, "");
+    let actor = &parse(&source, &[]).unwrap().mail_actors[1];
+    let cells: Vec<_> = actor.fields.iter().map(|field| field.cells).collect();
+    assert_eq!(cells, [1, 1, 3]);
+    assert_eq!(actor.state_kinds, [1, 4, 4, 4, 4]);
+    assert!(
+        actor
+            .fields
+            .iter()
+            .skip(1)
+            .all(|field| field.default.is_none())
+    );
+    let block = "upgrade from (int count) as |old, s| -> { s.total = old.count; }";
+    let failure = check(&(item.to_string() + &program(state, block)), &[]).unwrap_err();
+    assert!(failure.contains("'open' is an array"), "{failure}");
 }
