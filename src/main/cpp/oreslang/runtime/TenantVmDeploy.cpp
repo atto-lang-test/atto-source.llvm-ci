@@ -240,7 +240,7 @@ private:
         return out;
     }
     std::string late_reason(std::size_t count) const {
-        return std::to_string(count) + (count == 1 ? " tenant has" : " tenants have") + " not switched yet, because of a turn that runs or a lack of memory";
+        return std::to_string(count) + (count == 1 ? " tenant has" : " tenants have") + " not switched yet, because of a turn that runs, a lack of memory, or an actor that the version does not have";
     }
 
     void route(std::uint32_t share) {
@@ -283,17 +283,14 @@ private:
     static bool fits(const Version& from, const Version& to, std::string& why) {
         // Both ways, because going back is an upgrade as well.
         VmUpgradeResult result = check_upgrade(from.code(), to.code());
-        const bool back = result.status == Status::Ok;
-        if (back) result = check_upgrade(to.code(), from.code());
+        if (result.status == Status::Ok) result = check_upgrade(to.code(), from.code());
         const std::string actor = "the actor with the number " + std::to_string(result.kind);
         switch (result.status) {
             case Status::Ok: return true;
             case Status::NoContract: why = "the library does not say what its actors take and keep; build it with a newer lowering tool"; break;
             case Status::StateChanged: why = actor + " keeps its state in another form"; break;
             default:
-                why = back && result.kind >= from.guest.module->kind_count
-                          ? actor + " is new, and tenants could not go back to a version without it"
-                          : actor + " takes or answers something else, or is gone";
+                why = actor + " takes or answers something else";
         }
         return false;
     }

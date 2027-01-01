@@ -58,7 +58,7 @@ enum class Status {
     ConfidentialComputeUnavailable, // no verified hardware-TEE attestation provider; never downgrade
     // Reasons to refuse an upgrade. Nothing has changed then.
     NoContract,       // one of the two versions does not say what its actors take and keep
-    InterfaceChanged, // a kind takes or answers something else, is gone, or has another number
+    InterfaceChanged, // a kind takes or answers something else, has another number, or is gone while an actor needs it
     StateChanged      // a live actor keeps its state in another form than the new version reads
 };
 const char* to_string(Status status) noexcept;
@@ -183,7 +183,8 @@ struct VmUpgradeResult {
     std::uint64_t good_turns = 0;
     std::uint64_t failures = 0; // actor_restarts and actors_terminated
 };
-// Whether any tenant on `from` could go on with `to`, whatever actors it has. Sets status and kind.
+// Whether a tenant on `from` can go on with `to`. Sets status and kind. If `to` lacks the last kinds of `from`, a tenant
+// has to wait until it has no actor of those kinds, and none without state that runs code which can start one.
 VmUpgradeResult check_upgrade(const GuestVersion& from, const GuestVersion& to);
 
 struct TurnResult {
