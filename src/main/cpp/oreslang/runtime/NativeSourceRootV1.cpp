@@ -819,6 +819,7 @@ struct OresSourceRootContextV1 {
     std::map<std::string, std::shared_ptr<const MailType>> mail_message_types;
     uint64_t mail_image_ids = 1;
     uint64_t mail_drain_check = UINT64_MAX; // no migration has to be given up before; guarded by mailbox_mutex
+    uint64_t mail_cleanup_check = UINT64_MAX; // no cleanup before a restart has to end before; the same
     std::map<size_t, std::shared_ptr<MailRollout>> mail_rollouts; // by actor type; guarded by mailbox_mutex
     std::map<size_t, MailLosses> mail_losses;                     // the same
     std::map<int64_t, LocalActor> actors;
@@ -3588,6 +3589,7 @@ int run(OresSourceRootContextV1 &context) {
                 (void)publish_wake(context, context.ticket, ORES_NATIVE_WAKE_CANCELLED);
         }
         limit_cleanup(context, signals, false, cleanup_deadline);
+        mail_expire_cleanups(context);
     }
     lock.unlock();
     // A root guest can retire before cancelled descendants finish their
@@ -3621,6 +3623,7 @@ int run(OresSourceRootContextV1 &context) {
         if (settled)
             break;
         limit_cleanup(context, signals, true, cleanup_deadline);
+        mail_expire_cleanups(context);
         std::unique_lock<std::mutex> retirement_lock(context.finish_mutex);
         context.finished.wait_for(retirement_lock, host_poll);
     }

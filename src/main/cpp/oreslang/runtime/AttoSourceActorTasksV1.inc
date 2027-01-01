@@ -284,11 +284,14 @@ OresSourceTaskContextV1 *mail_unheard(MailActor &mail, int64_t parent) {
     return nullptr;
 }
 void mail_finish(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, int64_t status);
+void mail_recover(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id);
 // The turn of a frame that returned is over. Its regions are gone.
 void mail_returned(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, int64_t status) {
     auto &mail = *actor.mail;
     auto &frame = mail.frames.at(id);
     const bool completed = status == ORES_SOURCE_ROOT_COMPLETED;
+    if (mail.after != MailAfter::nothing && frame.task->unwinding.failed)
+        mail.cleanup_over.store(true, std::memory_order_release); // a panic: no other cleanup runs
     if (frame.role == MailRole::task) {
         if (status == ORES_SOURCE_ROOT_FAILED && !frame.task->cancelled)
             mail_discard(context, actor);
@@ -371,6 +374,7 @@ void mail_interrupt(OresSourceRootContextV1 &context, LocalActor &actor, int64_t
         mail_run(context, actor, id, true, nullptr);
         return;
     }
+    mail_cut_short(mail, id);
     if (task.started)
         mail_release_frame(context, task);
     mail_returned(context, actor, id, ORES_SOURCE_ROOT_FAILED);
