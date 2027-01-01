@@ -348,7 +348,7 @@ struct ProcessOptions {
     const char *schedule_plan = nullptr, *schedule_trace = nullptr;
 #endif
     uint64_t actor_drain_ns = 30000000000ull; // how long suspended receives may hold up a migration
-    std::string actor_deploy_socket, actor_store; // the endpoint of `atto deploy`
+    std::string actor_deploy_socket, actor_deploy_service, actor_store; // the endpoint of `atto deploy`
     uint64_t actor_confirm_ns = 10000000000ull;   // when a start on stored versions counts as a good one
 #if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
     int actor_events = -1; // the file for what actors did
@@ -438,6 +438,8 @@ ProcessOptions options(int argc, char **argv) {
             result.actor_drain_ns = ms * 1000000;
         } else if (arg == "--actor-control-socket" && i + 1 < argc && argv[i + 1][0]) {
             result.actor_deploy_socket = argv[++i];
+        } else if (arg == "--actor-control-service" && i + 1 < argc && argv[i + 1][0]) {
+            result.actor_deploy_service = argv[++i];
         } else if (arg == "--actor-store" && i + 1 < argc && argv[i + 1][0]) {
             result.actor_store = argv[++i];
         } else if (arg == "--actor-confirm-ms" && i + 1 < argc) {
@@ -459,10 +461,11 @@ ProcessOptions options(int argc, char **argv) {
         result.arguments.emplace_back(text);
     }
     // Two operators would undo each other's rollouts.
-    if (result.actor_control >= 0 && !result.actor_deploy_socket.empty())
-        throw std::runtime_error("use either --actor-control-fd or --actor-control-socket");
-    if (!result.actor_store.empty() && result.actor_deploy_socket.empty())
-        throw std::runtime_error("--actor-store needs --actor-control-socket");
+    const int operators = (result.actor_control >= 0) + !result.actor_deploy_socket.empty() + !result.actor_deploy_service.empty();
+    if (operators > 1)
+        throw std::runtime_error("use one of --actor-control-fd, --actor-control-socket and --actor-control-service");
+    if (!result.actor_store.empty() && (!operators || result.actor_control >= 0))
+        throw std::runtime_error("--actor-store needs --actor-control-socket or --actor-control-service");
 #if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
     if (result.schedule_plan || result.schedule_trace) {
         if (!atto_schedule_open(result.schedule_plan, result.schedule_trace))
