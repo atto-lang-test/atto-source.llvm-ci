@@ -110,8 +110,12 @@ def main():
         excerpt(lexer, "pub(crate) fn skip_block_comment(", "\ntype LexicalFailure"),
         excerpt(lexer, "pub(crate) fn reject_source_unicode_controls(", "\n/// Token-aware resource-class"),
     ]
-    if "const DEFAULT_NAMESPACE" in lexer:
-        helpers.insert(0, "".join(line + "\n" for line in lexer.splitlines() if "const DEFAULT_NAMESPACE" in line))
+    # Constants the copied files read from the lexer module.
+    users = nominal + git("show", commit + ":src/module_link.rs")
+    constants = [line + "\n" for line in lexer.splitlines()
+                 if line.startswith("pub(crate) const ") and line.split()[2].rstrip(":") in users]
+    if constants:
+        helpers.insert(0, "".join(constants))
     write("src/frontend/mod.rs",
           "//! Pinned source lexer helpers needed by the nominal frontend and module linker.\n"
           "pub(crate) mod quoted_source;\npub(crate) mod nominal;\n\n" + "\n".join(helpers))
