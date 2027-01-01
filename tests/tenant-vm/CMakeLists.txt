@@ -73,21 +73,26 @@ if(NOT TENANT_VM_SANITIZE AND NOT TENANT_VM_TSAN) # sanitizers own SIGSEGV
     add_test(NAME tenant_vm_signal_chaining_test COMMAND tenant_vm_signal_chaining_test)
     set_tests_properties(tenant_vm_signal_chaining_test PROPERTIES TIMEOUT 30)
 endif()
-add_executable(tenant_vm_async_calls_test async_calls_test.cpp
-    "${ROOT}/src/main/cpp/oreslang/runtime/TenantVm.cpp"
-    "${ROOT}/src/main/cpp/oreslang/runtime/TenantVmGuestLoader.cpp"
-    "${ROOT}/src/main/cpp/oreslang/runtime/TenantVmCApi.cpp")
-target_link_libraries(tenant_vm_async_calls_test PRIVATE tenant_vm_guests Threads::Threads ${CMAKE_DL_LIBS})
-if(TENANT_VM_SANITIZE)
-    target_compile_options(tenant_vm_async_calls_test PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
-    target_link_options(tenant_vm_async_calls_test PRIVATE -fsanitize=address,undefined)
-endif()
-if(TENANT_VM_TSAN)
-    target_compile_options(tenant_vm_async_calls_test PRIVATE -fsanitize=thread -fno-omit-frame-pointer)
-    target_link_options(tenant_vm_async_calls_test PRIVATE -fsanitize=thread)
-endif()
-add_test(NAME tenant_vm_async_calls_test COMMAND tenant_vm_async_calls_test)
-set_tests_properties(tenant_vm_async_calls_test PROPERTIES TIMEOUT 60)
+# The C API, as hosts in other languages use it.
+foreach(name async_calls limits)
+    set(name tenant_vm_${name}_test)
+    string(REGEX REPLACE "^tenant_vm_" "" source ${name})
+    add_executable(${name} ${source}.cpp
+        "${ROOT}/src/main/cpp/oreslang/runtime/TenantVm.cpp"
+        "${ROOT}/src/main/cpp/oreslang/runtime/TenantVmGuestLoader.cpp"
+        "${ROOT}/src/main/cpp/oreslang/runtime/TenantVmCApi.cpp")
+    target_link_libraries(${name} PRIVATE tenant_vm_guests Threads::Threads ${CMAKE_DL_LIBS})
+    if(TENANT_VM_SANITIZE)
+        target_compile_options(${name} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(${name} PRIVATE -fsanitize=address,undefined)
+    endif()
+    if(TENANT_VM_TSAN)
+        target_compile_options(${name} PRIVATE -fsanitize=thread -fno-omit-frame-pointer)
+        target_link_options(${name} PRIVATE -fsanitize=thread)
+    endif()
+    add_test(NAME ${name} COMMAND ${name})
+    set_tests_properties(${name} PROPERTIES TIMEOUT 60)
+endforeach()
 add_executable(tenant_vm_restart_backoff_test restart_backoff_test.cpp)
 add_test(NAME tenant_vm_restart_backoff_test COMMAND tenant_vm_restart_backoff_test)
 set_tests_properties(tenant_vm_restart_backoff_test PROPERTIES TIMEOUT 30)
