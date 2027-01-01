@@ -1,11 +1,11 @@
 --- a/frontend/nominal_shared/src/module_link.rs
 +++ b/frontend/nominal_shared/src/module_link.rs
-@@ -5,3 +5,3 @@
+@@ -7,3 +7,3 @@
  use crate::functional_pipelines;
 -use crate::functional_pipelines::{Fn as ScalarFn, LinkedImportKind, LinkedUnit};
 +use crate::functional_pipelines::{LinkedImportKind, LinkedUnit};
  use crate::open_source_file;
-@@ -39,8 +39,8 @@
+@@ -41,8 +41,8 @@
          "core/budget_growth_v2" | "alloc/budget_growth_v2" => {
 -            Some(include_str!("../stdlib/core/budget_growth_v2.atto"))
 +            Some(include_str!("../../../stdlib/core/budget_growth_v2.atto"))
@@ -18,19 +18,19 @@
 +        }
 +        "core/utf8_width_v1" => Some(include_str!("../../../stdlib/core/utf8_width_v1.atto")),
          // These compiler-owned namespace interfaces carry only a trusted
-@@ -53,4 +53,4 @@
+@@ -55,4 +55,4 @@
          "std/db/sqlite" => Some("define pub module sqlite as end"),
 -        "std/json_text_object" => Some(include_str!("../stdlib/std/json_text_object.atto")),
 -        "alloc/string" => Some(include_str!("../stdlib/alloc/string.atto")),
 +        "std/json_text_object" => Some(include_str!("../../../stdlib/std/json_text_object.atto")),
 +        "alloc/string" => Some(include_str!("../../../stdlib/alloc/string.atto")),
          _ => None,
-@@ -126,3 +126,3 @@
+@@ -128,3 +128,3 @@
      {
 -        return Err("E_PIPE_TAGGED_SUM_UNSUPPORTED: typed Option/Result/trap is unsupported by the Cranelift scalar backend".into());
 +        return Err("E_PIPE_TAGGED_SUM_UNSUPPORTED: typed sum constructors are reserved import identifiers".into());
      }
-@@ -848,19 +848,3 @@
+@@ -1024,19 +1024,3 @@
  
 -/// Link explicitly named public scalar helpers and modules in a manifest-backed
 -/// single-package source graph. The resulting validated graph is lowered
@@ -51,7 +51,7 @@
 -
 +/// Resolve the named nominal source graph.
  pub(crate) fn load_nominal_linked_units(
-@@ -988,2 +972,3 @@
+@@ -1218,2 +1202,3 @@
              let source = load_bounded(&path, self.module_bytes)?;
 +            crate::frontend::reject_source_unicode_controls(&source)?;
-             let (source, imports) = match source_with_import_header(&source)? {
+             self.admit_module_names(owner, &path, &source)?;
