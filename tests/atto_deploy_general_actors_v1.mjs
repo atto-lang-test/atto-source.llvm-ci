@@ -455,14 +455,25 @@ const orders = {
   async 'a customer with old mail finishes it and then changes'(app) {
     const { ordersV2: version } = images;
     await app.deploy(0, 'stage', '--cohort', 'Cart', '--image', version.path, '--sha256', version.sha256, '--key-argument', '1');
+    // Up to 200 messages are always on their way, until the cart has changed and refuses them.
     const from = app.lines.length;
-    for (let i = 0; i < 20; ++i) app.send('old');
-    await app.deploy(0, 'traffic', '--cohort', 'Cart', '--percent', '100');
-    await app.until_('a cart does not change', async () => (await app.inspect('Cart')).on_candidate === '14' && app.lines.slice(from).length + app.refused() >= 20);
-    // Every message was handled by the version that knows it, or its sender was told.
+    let sent = 0;
+    const more = () => { for (; sent < app.lines.length - from + 200; ++sent) app.send('old'); };
+    more();
+    const ended = app.deploy(0, 'traffic', '--cohort', 'Cart', '--percent', '100');
+    ended.catch(() => {});
+    for (const limit = Date.now() + 60000; !app.refused(); await pause(0)) {
+      assert(Date.now() < limit, `the cart does not change\n${app.errors}`);
+      more();
+    }
+    await ended;
+    await app.until_('a message is lost', () => app.lines.length - from >= sent);
+    // The version that knows a message handled it, or its sender was told.
     const handled = app.lines.slice(from).filter((line) => line.startsWith('v'));
+    assert(handled.length > 0);
     assert.deepEqual(handled, handled.map((_, i) => `v1 cart ann ${i + 1}`));
-    assert.equal(handled.length + app.refused(), 20);
+    assert.equal(handled.length + app.refused(), sent);
+    await app.until_('a cart does not change', async () => (await app.inspect('Cart')).on_candidate === '14');
     assert.deepEqual((await customers(app)).cart, split(version, 10000, names));
     await app.deploy(0, 'promote', '--cohort', 'Cart');
     await app.finish();
