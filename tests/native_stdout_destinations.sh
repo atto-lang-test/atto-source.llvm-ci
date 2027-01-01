@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # A compiled program prints the same bytes and exits 0 whether its output goes
-# to a pipe, a regular file or /dev/null. LINES_PRINTED stays below the
-# runtime's 1024-record queue so a slow writer cannot overflow it.
+# to a pipe, a regular file or /dev/null. native_stdout_backpressure.sh covers
+# more lines than the runtime's queue holds.
 set -euo pipefail
 export LC_ALL=C
 if [[ $# -ne 2 ]]; then
