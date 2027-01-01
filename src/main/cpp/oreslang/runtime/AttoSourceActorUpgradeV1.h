@@ -1,5 +1,6 @@
 #ifndef ATTO_SOURCE_ACTOR_UPGRADE_V1_H
 #define ATTO_SOURCE_ACTOR_UPGRADE_V1_H
+#include "AttoCanaryDecideV1.h"
 #include "NativeSourceMailActorsV1.h"
 #ifdef __cplusplus
 extern "C" {
@@ -99,6 +100,19 @@ extern const AttoSourceMailSchemaV1 atto_source_mail_schema_table_v1[];
  *   rollouts                            one "rollout ..." line each, then ok
  *   progress TYPE                       ok generation=N moved=N waiting=N
  *                                       failed=N other=N
+ *   canary STABLE CANDIDATE SHARES SAMPLES MILLISECONDS FAILURES SALT
+ *          GENERATION TYPE            ok generation=N
+ *   canary-cancel TYPE                  ok generation=N
+ *   canaries                            one "canary ..." line each, then ok
+ * A canary is a rollout that raises its own share. SHARES are rising steps
+ * separated by commas, the last 10000. A step passes once the candidate has
+ * completed SAMPLES receives in it, or if it has no actor. The candidate is
+ * taken back from everyone after more than FAILURES failures in all, or when a
+ * step has not passed after MILLISECONDS. Failures are failed receives, start
+ * and tear_down hooks, and migrations that left an actor on its old code. The
+ * canary goes on if the operator goes away. It needs the way back for its
+ * whole length, also when the only step is 10000. A rollout of the same type
+ * by the operator ends the canary, and "canaries" then shows it as superseded.
  * A rollout decides the code of every actor of one type, those that exist and
  * those that are created later: CANDIDATE for SHARE of 10000 actors, chosen by
  * the shared deploy_route bucket of the actor's address, and STABLE for the
