@@ -1,4 +1,5 @@
 #include "oreslang/frontend/MethodResolver.hpp"
+#include "oreslang/frontend/ArraySignatures.hpp"
 #include "oreslang/frontend/AstNames.hpp"
 #include "oreslang/frontend/CallableSelector.hpp"
 #include "oreslang/types/NativeClassLayout.hpp"
@@ -9,7 +10,78 @@
 #include <unordered_set>
 
 namespace oreslang {
+namespace {
+
+bool is_self(const std::unique_ptr<Expression>& e) {
+    return e && e->kind == Expression::Kind::Variable && e->name == "self";
+}
+
+bool writes_self(const std::vector<Statement>& body) {
+    return std::any_of(body.begin(), body.end(), [](const Statement& s) {
+        return s.receiver == "self" || writes_self(s.then_statements) || writes_self(s.else_statements);
+    });
+}
+
+/**
+ * Gives every method that does not spell its receiver a writable one when its
+ * body writes to the object, directly or through another method of the class.
+ * This only adds a duty for the caller. A receiver written `self` stays
+ * read-only, and the ownership pass still checks every write.
+ */
+void infer_writing_receivers(Program& program) {
+    std::unordered_map<std::string, std::vector<Function*>> callers; // by called slot
+    std::vector<std::string> work;
+    const auto slot = [](const Function& fn) {
+        return native_function_slot(fn.name, fn.parameters.size() - 1);
+    };
+    std::unordered_map<std::string, ClassDecl*> classes;
+    for (auto& cls : program.classes) classes.emplace(cls.name, &cls);
+    const auto promote = [&](Function& fn) {
+        fn.parameters.front().mode = Parameter::Mode::BorrowMut;
+        work.push_back(slot(fn));
+        const auto owner = classes.find(fn.method_owner);
+        if (owner == classes.end()) return; // the resolver reports it
+        for (auto& method : owner->second->methods)
+            if (!method.static_member && method.arity + 1 == fn.parameters.size() &&
+                    fn.name == fn.method_owner + "." + method.name)
+                method.mutable_receiver = true;
+    };
+    for (auto& fn : program.functions) {
+        if (fn.method_owner.empty() || fn.static_member || fn.parameters.empty()) continue;
+        auto& receiver = fn.parameters.front();
+        if (receiver.mode == Parameter::Mode::BorrowMut) {
+            work.push_back(slot(fn));
+            continue;
+        }
+        if (!receiver.implicit_receiver) continue;
+        bool writes = writes_self(fn.statements) || writes_self(fn.caught_throw_defers);
+        auto seen = [&](const Expression& e) {
+            if (e.kind == Expression::Kind::BorrowMut && is_self(e.left)) writes = true;
+            const bool member = e.kind == Expression::Kind::ArrayCall;
+            // Array.add, set and add_codepoints on a field of this object.
+            if (member && e.left && e.left->kind == Expression::Kind::Field && is_self(e.left->left) &&
+                    (e.name == "add" || e.name == "set" || e.name == array_signatures::kAddCodepoints))
+                writes = true;
+            // self.name(...), or name(...) for a method of the same class.
+            if (member ? is_self(e.left) : e.kind == Expression::Kind::Call)
+                callers[native_function_slot(fn.method_owner + "." + e.name, e.arguments.size())].push_back(&fn);
+        };
+        ast_names::visit(fn, seen);
+        if (writes) promote(fn);
+    }
+    while (!work.empty()) {
+        const auto found = callers.find(work.back());
+        work.pop_back();
+        if (found == callers.end()) continue;
+        for (auto* caller : found->second)
+            if (caller->parameters.front().mode != Parameter::Mode::BorrowMut) promote(*caller);
+    }
+}
+
+} // namespace
+
 void resolve_native_methods(Program& program) {
+    infer_writing_receivers(program);
     std::unordered_map<std::string, const ClassDecl*> classes;
     const NativeClassLayouts layouts(program);
     for (const auto& cls : program.classes) {
