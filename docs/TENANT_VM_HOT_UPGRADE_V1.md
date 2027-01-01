@@ -1,8 +1,8 @@
 # Hot upgrade of a tenant's actors
 
 `TenantVmHost::upgrade`, or `atto_vm_c_upgrade` in the C API, gives the actors of a running tenant another version of their
-code, inside the same process and
-the same tenant VM. They keep their references, their queued mail and the state of their last committed turn.
+code, inside the same process and the same tenant VM. They keep their references, their queued mail and the state of their
+last committed turn.
 
 ## What happens
 
@@ -15,6 +15,11 @@ the same tenant VM. They keep their references, their queued mail and the state 
    does not run again. It does after a later restart.
 
 Going back to an earlier version is another upgrade.
+
+An operator can do this for all tenants of a program, step by step, with [`atto deploy`](ATTO_DEPLOY_CONTROL_V1.md#tenants).
+
+The host libraries of the other backends offer it too: `TenantVm::upgrade` in atto-source.cranelift, `TenantVM.Upgrade` in
+atto-source.net and `TenantVm.upgrade` in atto-source.java. They need version 8 of the C API.
 
 ## What has to fit
 
@@ -43,7 +48,6 @@ until the tenant ends. Otherwise it is unloaded when `upgrade` returns.
 ## Not there yet
 
 - Actors that take one `int`, compiled by `oreslang-llvmc`, have no contract.
-- The hosts in other languages have to call `atto_vm_c_upgrade` of the C API, version 8. None does yet.
 - State whose form changed is refused. There are no `upgrade from` blocks here.
 - Mail must have the same types in both versions. Chapter 27 lets old mail finish on the old code.
 - This does not change which tenants may run untrusted code. The same admission applies to every version.

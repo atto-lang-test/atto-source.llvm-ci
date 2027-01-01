@@ -1,4 +1,5 @@
-/* One version of a small program, for upgrade_test.cpp. VERSION tells them apart, and PADDING makes its memory larger. */
+/* One version of a small program, for upgrade_test.cpp and deploy_test.cpp. VERSION tells them apart, and PADDING makes its
+ * memory larger. Version 4 fails at every addition, 5 keeps its state in another form, and 6 has one more kind of actor. */
 #include "oreslang/runtime/TenantVmGuestAbi.h"
 #include "upgrade_guest.h"
 
@@ -38,6 +39,7 @@ static int64_t tally(const OresVmHostApi* h, void* inst, uint8_t* cage, uint64_t
     switch (message[0]) {
         case TALLY_ADD:
             now->total += a;
+            if (VERSION == 4) h->trap();
             now->by_new += VERSION >= 2;
             now->from_newer += b > VERSION;
             break;
@@ -91,11 +93,17 @@ static const OresVmGuestKind kinds[] = {
     [KIND_TALLY] = {tally, 512 + PADDING, 4096, 512, sizeof(Instance), sizeof(Stored), ORES_VM_KIND_COMMITS | ORES_VM_KIND_RESTARTABLE},
     [KIND_TOGETHER] = {together, 64, 0, 512, sizeof(Instance), 8, ORES_VM_KIND_CONCURRENT | ORES_VM_KIND_RESTARTABLE},
     [KIND_MAIN] = {run_main, 16, 0, 512, 0, 0, 0},
+#if VERSION == 6
+    [KIND_MAIN + 1] = {run_main, 16, 0, 512, 0, 0, 0},
+#endif
 };
 static const AttoVmKindContract contracts[] = {
-    [KIND_TALLY] = {{1}, {1}, offsetof(Instance, taken_over)},
+    [KIND_TALLY] = {{1}, {VERSION == 5 ? 9 : 1}, offsetof(Instance, taken_over)},
     [KIND_TOGETHER] = {{2}, {2}, offsetof(Instance, taken_over)},
     [KIND_MAIN] = {{3}, {0}, 0},
+#if VERSION == 6
+    [KIND_MAIN + 1] = {{4}, {0}, 0},
+#endif
 };
-__attribute__((visibility("default"))) const OresVmGuestModule ores_vm_guest_module = {ORES_VM_GUEST_ABI_VERSION, 3, kinds};
-__attribute__((visibility("default"))) const AttoVmGuestContract atto_vm_guest_contract = {ATTO_VM_CONTRACT_VERSION, 3, contracts};
+__attribute__((visibility("default"))) const OresVmGuestModule ores_vm_guest_module = {ORES_VM_GUEST_ABI_VERSION, sizeof kinds / sizeof *kinds, kinds};
+__attribute__((visibility("default"))) const AttoVmGuestContract atto_vm_guest_contract = {ATTO_VM_CONTRACT_VERSION, sizeof contracts / sizeof *contracts, contracts};
