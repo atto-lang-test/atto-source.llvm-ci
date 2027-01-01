@@ -87,8 +87,9 @@ void *thread_main(void *raw) {
     if (status != ATTO_SOURCE_THREAD_RETURNED || !thread.result) {
         thread.result.reset();
         if (!thread.error)
-            thread.error = Failure{ECANCELED, status == ATTO_SOURCE_THREAD_THREW ? "the thread's function threw"
-                                                                                  : "the thread's function panicked"};
+            thread.error = Failure{ECANCELED, status == ATTO_SOURCE_THREAD_THREW    ? "the thread's function threw"
+                                              : status == ATTO_SOURCE_THREAD_RAISED ? "the thread's function raised"
+                                                                                    : "the thread's function panicked"};
     }
     if (thread.discarded) { // nobody takes the result, and its code is done
         thread.result.reset();

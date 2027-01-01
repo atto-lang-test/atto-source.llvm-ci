@@ -13,6 +13,8 @@ A program from one compiler can load an actor image from the other.
   run on the new code.
 - A receive that is suspended finishes on the code it began with. Until then
   both versions can be active, and both see the same state.
+- `init` and `on_start` do not run again. A later restart after a failure
+  keeps the stored state, skips `init` and runs `on_start` from the current code.
 - Arrays and column stores in the state stay where they are; nothing is copied.
 - A receive that is suspended finishes on the code it began with. If the state
   fields are the same, new messages meanwhile run on the new code and both see

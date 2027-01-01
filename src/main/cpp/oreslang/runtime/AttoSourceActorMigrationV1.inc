@@ -52,8 +52,8 @@ std::vector<size_t> own_cells(size_t count) {
     return cells;
 }
 // Whether an actor can start on, or move to, `to` in place of `from`: the same
-// mail, the same arguments for the start hook, the same discipline. init runs
-// again after a restart with the arguments of the first start.
+// mail, the same arguments for the start hook, the same discipline. The hook
+// runs again after a restart with the arguments of the first start.
 bool same_start(const MailImage &from, const MailImage &to, size_t type) {
     const auto a = mail_position(from, type), b = mail_position(to, type);
     if (a >= from.types.size() || b >= to.types.size() || !from.contracts || !to.contracts)
