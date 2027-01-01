@@ -13,7 +13,7 @@ function asJavaScript(source) {
   const result=unannotated
     .replace(/\bdefine module UdpStream as\b/g,'const UdpStream = (() => {')
     .replace(/\bdefine pub class Budget as\b/g,'class Budget {')
-    .replace(/\bmut int (\w+) =/g,'$1 =')
+    .replace(/^    let int (\w+) =/gm,'    $1 =')
     .replace(/\bconstructor\(([^)]*)\)/g,(_,s)=>'constructor('+argumentsOf(s)+')')
     .replace(/\bpub fnc budget\(([^)]*)\): Budget \{/g,(_,s)=>'function budget('+argumentsOf(s)+') {')
     .replace(/\bpub fnc main\(\): int \{/g,'function main() {')
@@ -24,7 +24,7 @@ function asJavaScript(source) {
     .replace(/^\s*end\b/gm,'}')
     .replace(/\bself\b/g,'this')
     .replace(/(?<![A-Za-z_])([0-9]+)(?![A-Za-z_])/g,'$1n');
-  if (/\b(?:define|fnc|fi|then|self|mut int)\b/.test(result))
+  if (/\b(?:define|fnc|fi|then|self|(?:mut|let) int)\b/.test(result))
     throw new Error('unsupported Atto syntax in stateful model');
   return result;
 }

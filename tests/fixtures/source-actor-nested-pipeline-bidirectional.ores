@@ -71,8 +71,8 @@ pub fnc main(): int {
     pipeline(source, transform, sink);
     source.send(Signal.Data(Bar.Start()));
     expect_pipeline(source, 19);
-    stop sink;
-    stop transform;
-    stop source;
+    stop! sink;
+    stop! transform;
+    stop! source;
     return 43;
 }

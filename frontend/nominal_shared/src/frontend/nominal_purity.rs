@@ -82,7 +82,7 @@ impl<'a> Effects<'a> {
             | Value::ArraySize(operand)
             | Value::SumTest(_, _, operand)
             | Value::SumUnwrap(_, _, operand)
-            | Value::InterfaceCast(_, _, operand)
+            | Value::InterfaceCast(operand)
             | Value::ToText(_, operand) => self.value(operand),
             Value::Binary(_, left, right)
             | Value::StartsWith(left, right)
@@ -113,7 +113,7 @@ impl<'a> Effects<'a> {
                 self.calls.insert(*function);
                 self.values(args);
             }
-            Value::InterfaceCall(_, targets, receiver, args) => {
+            Value::InterfaceCall(targets, receiver, args) => {
                 for (_, function) in targets {
                     self.calls.insert(*function);
                 }

@@ -45,8 +45,8 @@ esac
 upgrade_flag=-DATTO_SOURCE_ACTOR_UPGRADE=0
 link=()
 if [[ "${ATTO_ACTOR_UPGRADE:-0}" == 1 ]]; then
-    nm -g "$object" | awk '$2 != "U" && $3 ~ /^_?atto_source_mail_contract_table_v1$/ {found=1} END {exit !found}' ||
-        { printf 'ATTO_ACTOR_UPGRADE needs a program with general actors\n' >&2; exit 2; }
+    nm -g "$object" | awk '$2 != "U" && $3 ~ /^_?atto_source_mail_(contract|schema)_table_v1$/ {found++} END {exit found != 2}' ||
+        { printf 'ATTO_ACTOR_UPGRADE needs a program with general actors, from a compiler that writes their state schema\n' >&2; exit 2; }
     upgrade_flag=-DATTO_SOURCE_ACTOR_UPGRADE=1
     if [[ "$(uname -s)" != Darwin ]]; then link=(-rdynamic -ldl); fi
 fi

@@ -4,6 +4,7 @@
 #include <dlfcn.h>
 #include <sys/socket.h>
 #endif
+#include "AttoActorMemoryV1.hpp"
 #include "AttoScheduleControlV1.h"
 #include "AttoSourceActorUpgradeV1.h"
 #include "NativeOresVM.h"
@@ -331,6 +332,7 @@ struct ProcessOptions {
 #if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
     const char *schedule_plan = nullptr, *schedule_trace = nullptr;
 #endif
+    uint64_t actor_drain_ns = 30000000000ull; // how long suspended receives may hold up a migration
 };
 ProcessOptions options(int argc, char **argv) {
     ProcessOptions result;
@@ -395,6 +397,13 @@ ProcessOptions options(int argc, char **argv) {
             const auto [end, code] = std::from_chars(raw.data(), raw.data() + raw.size(), result.actor_control);
             if (code != std::errc{} || end != raw.data() + raw.size() || result.actor_control < 3)
                 throw std::runtime_error("invalid --actor-control-fd");
+        } else if (arg == "--actor-drain-ms" && i + 1 < argc) {
+            const std::string_view raw(argv[++i]);
+            uint64_t ms = 0;
+            const auto [end, code] = std::from_chars(raw.data(), raw.data() + raw.size(), ms);
+            if (code != std::errc{} || end != raw.data() + raw.size() || !ms || ms > 3600000)
+                throw std::runtime_error("invalid --actor-drain-ms");
+            result.actor_drain_ns = ms * 1000000;
 #endif
         } else
             throw std::runtime_error(
@@ -542,6 +551,7 @@ struct OresSourceTaskContextV1 {
     OresRecordRegionRootHolder *records = nullptr;
     void *storage = nullptr;
     uint64_t storage_size = 0, storage_alignment = 0, generation = 0;
+    uint32_t storage_block = 0; // where an actor's frame is in its own heap
     Pending pending;
     bool started = false, completed = false, scratch = false, cancelled = false, guest_prepared = false;
     bool result_discarded = false;
@@ -590,6 +600,7 @@ struct OresSourceRootContextV1 {
     const MailImage *mail_program = nullptr;
     std::map<std::string, size_t> mail_types;
     uint64_t mail_image_ids = 1;
+    uint64_t mail_drain_check = UINT64_MAX; // no migration has to be given up before; guarded by mailbox_mutex
     std::map<size_t, std::shared_ptr<MailRollout>> mail_rollouts; // by actor type; guarded by mailbox_mutex
     std::map<int64_t, LocalActor> actors;
     size_t mail_unspawned = 0; // reserved slots without a start
@@ -3065,6 +3076,7 @@ int run(OresSourceRootContextV1 &context) {
         publish_worker_notices(context);
 #if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
         control.poll(context);
+        mail_expire_drains(context);
 #endif
         lock.lock();
         sigset_t pending;
@@ -4156,12 +4168,13 @@ extern "C" int32_t ores_source_cli_task_storage(OresSourceTaskContextV1 *task, u
         return ORES_SOURCE_OP_DENIED;
     if (!task->storage) {
         if (task->home)
-            task->storage = mail_storage(*task->home, bytes, alignment);
+            task->storage = mail_storage(*task->home, bytes, alignment, task->storage_block);
         else if (posix_memalign(&task->storage, alignment, bytes))
             return ORES_SOURCE_OP_DENIED;
+        else
+            std::memset(task->storage, 0, bytes);
         if (!task->storage)
             return ORES_SOURCE_OP_DENIED;
-        std::memset(task->storage, 0, bytes);
         task->storage_size = bytes;
         task->storage_alignment = alignment;
     }
@@ -5229,8 +5242,6 @@ static int32_t mail_reserve(OresSourceRootContextV1 &context, int64_t caller, ui
     entry.mail->route = {MailLease(image), &descriptor};
     entry.mail->code = entry.mail->route;
     entry.mail->name.assign(descriptor.name_utf8, descriptor.name_bytes);
-    entry.mail->live.resize(descriptor.state_count);
-    entry.mail->committed.resize(descriptor.state_count);
     // An actor's own spawn inherits the supervisor that authorized the actor.
     const bool under_workers = workers || (active_task && active_task->home && active_task->home->under_workers);
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
@@ -5244,15 +5255,21 @@ static int32_t mail_reserve(OresSourceRootContextV1 &context, int64_t caller, ui
         return ORES_SOURCE_OP_DENIED;
     }
     entry.id = context.new_handle();
+#if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
+    mail_start_code_locked(context, entry.id, *entry.mail);
+#endif
+    entry.mail->memory = atto::runtime::ActorMemory::create(entry.mail->code.descriptor->state_count);
+    if (!entry.mail->memory) {
+        (caller ? active_task->operation_failure : context.terminal_failure) =
+            io_failure(ENOMEM, "E_SPAWN_QUOTA: no memory for another actor heap");
+        return ORES_SOURCE_OP_DENIED;
+    }
     entry.owner_task = caller;
     entry.under_workers = under_workers;
     entry.ref = spawn_registered_actor_locked(context, parent, entry.under_workers);
     if (!entry.ref.scheduler_domain)
         return ORES_SOURCE_OP_DENIED;
     const auto id = entry.id;
-#if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
-    mail_start_code_locked(context, id, *entry.mail);
-#endif
     out = &context.actors.emplace(id, std::move(entry)).first->second;
     context.mail_slots[out->ref.actor_slot] = out;
     ATTO_SCHEDULE_RECORD("A %lld %llu %lld %zu %llu", (long long)id, (unsigned long long)out->ref.actor_slot,
@@ -5487,34 +5504,52 @@ extern "C" int32_t ores_source_mail_restarted(uint64_t keep_writes, int64_t *out
     if (!mail || !out || mail->started)
         return ORES_SOURCE_OP_DENIED;
     if (keep_writes)
-        mail->stored.reset();
+        mail->memory->drop_stored(mail_is_text(*mail));
     *out = mail->restarted;
     return ORES_SOURCE_OP_OK;
 }
 extern "C" int32_t ores_source_mail_state_get(uint64_t field, int64_t *out) {
     auto *mail = current_mail();
-    if (!mail || !out || field >= mail->live.size())
+    if (!mail || !out)
         return ORES_SOURCE_OP_DENIED;
-    const auto &slot = mail->live[field];
-    ATTO_SCHEDULE_RECORD("R %lld %llu %lld", (long long)active_task->id, (unsigned long long)field,
-                         (long long)mail_digest(slot));
-    if (mail->code.descriptor->state_kinds[field] != ORES_SOURCE_MAIL_STATE_TEXT) {
-        *out = slot.value;
+    // Inside a migration block this reads the old version's state.
+    const auto *move = mail->move.get();
+    if (move) {
+        if (field >= move->plan.read.size())
+            return ORES_SOURCE_OP_DENIED;
+        field = move->plan.read[field];
+    }
+    const auto &memory = move ? *move->old : *mail->memory;
+    if (field >= memory.fields())
+        return ORES_SOURCE_OP_DENIED;
+    const bool text = mail->code.descriptor->state_kinds[field] == ORES_SOURCE_MAIL_STATE_TEXT;
+    if (!move)
+        ATTO_SCHEDULE_RECORD("R %lld %llu %lld", (long long)active_task->id, (unsigned long long)field,
+                             (long long)mail_digest(text, memory.number(field), text ? memory.text(field) : std::string_view{}));
+    if (!text) {
+        *out = memory.number(field);
         return ORES_SOURCE_OP_OK;
     }
-    *out = publish_string({slot.text ? slot.text : "", slot.bytes});
+    *out = publish_string(memory.text(field));
     return *out ? ORES_SOURCE_OP_OK : ORES_SOURCE_OP_DENIED;
 }
 extern "C" int32_t ores_source_mail_state_set(uint64_t field, int64_t value) {
     auto *mail = current_mail();
-    if (!mail || field >= mail->live.size())
+    if (!mail)
         return ORES_SOURCE_OP_DENIED;
-    auto &slot = mail->live[field];
-    const auto kind = mail->code.descriptor->state_kinds[field];
+    // ... and this writes the new version's.
+    if (const auto *move = mail->move.get()) {
+        if (field >= move->plan.write.size())
+            return ORES_SOURCE_OP_DENIED;
+        field = move->plan.write[field];
+    }
+    if (field >= mail->memory->fields())
+        return ORES_SOURCE_OP_DENIED;
+    const auto kind = (mail->move ? mail->move->to : mail->code).descriptor->state_kinds[field];
     if (kind != ORES_SOURCE_MAIL_STATE_TEXT) {
         if (kind == ORES_SOURCE_MAIL_STATE_BOOL && value != 0 && value != 1)
             return ORES_SOURCE_OP_DENIED;
-        slot.value = value;
+        mail->memory->set_number(field, value);
         ATTO_SCHEDULE_RECORD("W %lld %llu %lld", (long long)active_task->id, (unsigned long long)field, (long long)value);
         return ORES_SOURCE_OP_OK;
     }
@@ -5522,17 +5557,9 @@ extern "C" int32_t ores_source_mail_state_set(uint64_t field, int64_t value) {
     size_t bytes = 0;
     if (!ores_string_region_view(value, &data, &bytes))
         return ORES_SOURCE_OP_DENIED;
-    MailSlot next;
-    if (bytes) {
-        next.text = static_cast<char *>(mail->heap->allocate(bytes));
-        if (!next.text)
-            return ORES_SOURCE_OP_DENIED;
-        std::memcpy(next.text, data, bytes);
-        next.bytes = bytes;
-    }
-    if (slot.text && slot.text != mail->committed[field].text)
-        mail->heap->release(slot.text);
-    slot = next;
-    ATTO_SCHEDULE_RECORD("W %lld %llu %lld", (long long)active_task->id, (unsigned long long)field, (long long)mail_digest(slot));
+    if (!mail->memory->set_text(field, {data, bytes}))
+        return ORES_SOURCE_OP_DENIED;
+    ATTO_SCHEDULE_RECORD("W %lld %llu %lld", (long long)active_task->id, (unsigned long long)field,
+                         (long long)mail_digest(true, 0, mail->memory->text(field)));
     return ORES_SOURCE_OP_OK;
 }
