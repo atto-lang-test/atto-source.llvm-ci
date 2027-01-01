@@ -198,7 +198,7 @@ pub fnc main():int{let ValueCell v=new ValueCell(42);return v.read();}
         ('private-method', '''define class ValueCell as let int value=42;hidden():int{return self.value;}end
           pub fnc main():int{let ValueCell b=new ValueCell();return b.hidden();}''',{},'private instance method'),
         ('readonly-write', '''define class ValueCell as let int value=42;
-          pub write():void{self.value=2;return;}end pub fnc main():int{return 0;}''',{},'shared class borrow'),
+          pub write(self):void{self.value=2;return;}end pub fnc main():int{return 0;}''',{},'shared class borrow'),
         ('immutable-owner-mut-method', COUNTER+'pub fnc main():int{let Counter c=new Counter();c.add(2);return c.read();}',{},'immut'),
         ('shared-receiver-escalation', COUNTER+'''fnc bad(borrow Counter c):int{c.add(2);return 0;}
           pub fnc main():int{return 0;}''',{},'mutably reborrow shared'),
@@ -315,8 +315,8 @@ end
 pub fnc main():int{let ValueCell v=new ValueCell(42);return v.read();}
 ''', {},
          'native scalar constructor must be the last class member'),
-        ('implicit-shared-cannot-mutate',
-         (implicit_self / 'mut-receiver.atto').read_text().replace('answer(mut self)()', 'answer()'), {},
+        ('implicit-readonly-self-cannot-mutate',
+         (implicit_self / 'mut-receiver.atto').read_text().replace('answer(mut self)()', 'answer(self)'), {},
          "cannot mutably reborrow shared parameter 'self'"),
         ('implicit-wrong-arity-no-free-fallback',
          (implicit_self / 'wrong-arity-no-free-fallback.atto').read_text(), {},
