@@ -185,6 +185,12 @@ run_case(constructor_bodies "${fixtures}/constructor_bodies.atto" 42)
 run_case(class_owners "${fixtures}/class_owners.atto" 42)
 run_case(class_owner_returns "${fixtures}/class_owner_returns.atto" 42)
 run_case(class_owner_bindings "${fixtures}/class_owner_bindings.atto" 42)
+run_case(array_parameters "${fixtures}/array_parameters.atto" 42)
+run_case(array_field_replace "${fixtures}/array_field_replace.atto" 42)
+run_case(array_literals "${fixtures}/array_literals.atto" 42)
+run_case(inferred_class_locals "${fixtures}/inferred_class_locals.atto" 42)
+run_case(string_codepoints "${fixtures}/string_codepoints.atto" 42)
+run_case(unnamed_class_values "${fixtures}/unnamed_class_values.atto" 42)
 run_case(module_class_types "${fixtures}/module_class_types.atto" 42)
 run_case(inline_modules "${fixtures}/inline_modules.atto" 42)
 run_case(quoted_symbols "${fixtures}/quoted_symbols.atto" 0)
@@ -199,6 +205,57 @@ run_case(comma_body_named_pipe "${fixtures}/comma_body_named_pipe.atto" 42)
 
 # Constructor bodies: a field must hold a value before statements that could
 # read it, and a final field is written once.
+reject_case(array_result_write_through_let
+  "fnc make(): Array<int> { let mut Array<int> a = new Array<int>(); return a; }\npub fnc main(): int { let a = make(); a.add(1); return a.size; }\n"
+  "Array<int> mutation requires live let mut owner")
+reject_case(inferred_let_class_write
+  "define class C as\n  let mut int n;\n  constructor(int v) { self.n = v; }\n  pub add(mut self, int k): void { set self.n <- self.n + k; }\nend\nfnc make(int v): C { return new C(v); }\npub fnc main(): int { let c = make(3); c.add(2); return 0; }\n"
+  "cannot mutably borrow immutable owner 'c'")
+reject_case(inferred_const_class_write
+  "define class C as\n  let mut int n;\n  constructor(int v) { self.n = v; }\n  pub add(mut self, int k): void { set self.n <- self.n + k; }\nend\nfnc make(int v): C { return new C(v); }\npub fnc main(): int { const c = new C(3); c.add(2); return 0; }\n"
+  "cannot mutably borrow immutable owner 'c'")
+reject_case(array_literal_write_through_let
+  "pub fnc main(): int { let xs = [1, 2]; xs.add(3); return 0; }\n"
+  "Array<int> mutation requires live let mut owner")
+reject_case(array_literal_bool_element
+  "pub fnc main(): int { let mut Array<int> xs = [1, true]; return 0; }\n"
+  "requires int, got bool")
+reject_case(array_field_replace_shared_self
+  "define class W as\n  let mut Array<int> xs = new Array<int>();\n  pub swap(self): void { let mut Array<int> next = new Array<int>(); set self.xs <- take! next; }\nend\npub fnc main(): int { return 0; }\n"
+  "Array<int> destination requires exclusive let mut class")
+reject_case(plain_class_parameter_write
+  "define class C as\n  let mut int n;\n  constructor(int v) { self.n = v; }\n  pub add(mut self, int k): int { set self.n <- self.n + k; return self.n; }\nend\nfnc make(int v): C { return new C(v); }\nfnc bad(C c): int { return c.add(1); }\npub fnc main(): int { let mut c = make(3); return bad(c); }\n"
+  "cannot mutably reborrow shared parameter 'c'")
+reject_case(complement_of_bool
+  "pub fnc main(): int { let bool b = true; return ~b; }\n"
+  "bool operands are not allowed")
+reject_case(loop_step_other_counter
+  "pub fnc main(): int { let int s = 0; for (let i = 0; i < 3; s++) do set s <- s + i; done return s; }\n"
+  "native index loop must update its own counter")
+reject_case(codepoints_of_int
+  "pub fnc main(): int { let int x = 3; let p = x.codepoints(); return p.size; }\n"
+  "requires string, got int")
+reject_case(array_parameter_alias
+  "fnc both(borrow! Array<int> a, borrow! mut Array<int> b): void { b.add(a.size); }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); both(borrow! a, borrow! mut a); return 0; }\n"
+  "Array<int> conflicts with active class loan")
+reject_case(array_parameter_write_shared
+  "fnc put(borrow! Array<int> a): void { a.add(1); }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); put(borrow! a); return 0; }\n"
+  "Array<int> cannot be accessed through a borrowed class")
+reject_case(array_parameter_implicit_mut
+  "fnc put(borrow! mut Array<int> a): void { a.add(1); }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); put(a); return 0; }\n"
+  "array call requires a named owner or explicit mutable loan")
+reject_case(array_parameter_return_loan
+  "fnc same(borrow! Array<int> a): Array<int> { return a; }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); let b = same(a); return b.size; }\n"
+  "record return requires a live transferable owner")
+reject_case(array_parameter_shared_self
+  "fnc put(borrow! mut Array<int> a): void { a.add(1); }\ndefine class Held as\n  let mut Array<int> items = new Array<int>();\n  pub grow(): void { put(borrow! mut self.items); }\nend\npub fnc main(): int { let mut Held h = new Held(); h.grow(); return 0; }\n"
+  "Array<int> cannot be accessed through a borrowed class")
+reject_case(array_parameter_private_field
+  "fnc count(borrow! Array<int> a): int { return a.size; }\ndefine class Held as\n  let mut Array<int> items = new Array<int>();\nend\npub fnc main(): int { let mut Held h = new Held(); return count(borrow! h.items); }\n"
+  "private class field is not accessible")
+reject_case(array_parameter_string_field
+  "fnc count(borrow! Array<int> a): int { return a.size; }\ndefine class Held as\n  pub let mut Array<String> items = new Array<String>();\nend\npub fnc main(): int { let mut Held h = new Held(); return count(borrow! h.items); }\n"
+  "type differs from parameter")
 reject_case(class_owner_use_after_move
   "define pub class Bag as\n let mut Array<int> data = new Array<int>();\n pub push(mut self)(int v): void { self.data.add(v); return; }\n pub size(): int { return self.data.size; }\nend\nfnc bag(): Bag { return new Bag(); }\npub fnc main(): int { let mut Bag a = bag(); let mut Bag b = take! a; return a.size(); }\n"
   "ownership violation: borrow of moved class 'a'")
