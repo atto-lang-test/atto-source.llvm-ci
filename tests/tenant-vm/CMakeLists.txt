@@ -291,6 +291,13 @@ if(WAT2WASM AND WASM2C AND WASM_RT_INCLUDE AND LOWER_CLANG AND CARGO)
         add_test(NAME tenant_vm_lowered_test COMMAND tenant_vm_lowered_test "${GEN}")
         set_tests_properties(tenant_vm_lowered_test PROPERTIES TIMEOUT 300)
     endif()
+    find_program(TJSV tjsv)
+    if(TJSV)
+        add_test(NAME tenant_vm_guest_manifest_contract COMMAND "${ROOT}/contracts/tenant-vm-guest-v1/check.sh" "${TJSV}" "${GEN}")
+        set_tests_properties(tenant_vm_guest_manifest_contract PROPERTIES TIMEOUT 120)
+    else()
+        message(STATUS "tenant_vm_guest_manifest_contract NOT_EXECUTED: no tjsv")
+    endif()
     find_program(TENANT_VM_OBJDUMP NAMES objdump llvm-objdump)
     add_executable(tenant_vm_speculation_test lowered/speculation_test.cpp
         "${ROOT}/src/main/cpp/oreslang/runtime/TenantVm.cpp"
