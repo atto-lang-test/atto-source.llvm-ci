@@ -17,6 +17,12 @@ extern "C" {
  * and a start or tear_down hook is never split between two images. on_start
  * does not run again. A later restart uses the code that is current then.
  *
+ * A version may have other messages. The actor then stays on its code until it
+ * has handled the last accepted message that the new code cannot read. A new
+ * message that the new code cannot read is refused as CLOSED, and one that only
+ * the new code can read is refused as FULL until the switch.
+ * AttoSourceMailTypesV1.inc says when two messages are the same.
+ *
  * A version may have other state fields. Its image then carries the way from the
  * old state to the new one: the blocks written `upgrade from` in the new
  * version or `downgrade to` in the old one, or nothing when every old field
@@ -33,7 +39,7 @@ extern "C" {
  *
  * Class and enum numbers belong to one compiled module. Every value that
  * crosses between actors is therefore written with the sender's layouts and
- * read with the receiver's; the contract says that both mean the same type. */
+ * read with the receiver's; the contract says which types are the same. */
 enum { ATTO_SOURCE_MAIL_CONTRACT_V1 = 1 };
 typedef struct {
     uint32_t abi_version, struct_size;

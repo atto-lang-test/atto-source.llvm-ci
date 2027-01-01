@@ -136,6 +136,100 @@ fn a_missing_element_fails_or_is_none() {
     }
 }
 
+const GRID: &str = "define class Grid as
+  val int width;
+  val mut Array<int> cells;
+  let mut Array<int> spare;
+  pub constructor(int width, int height) {
+    self.width = width; self.cells = new Array<int>(); self.spare = new Array<int>();
+    for (let int i = 0; i < width * height; i++) { self.cells.add(i); self.spare.add(0); }
+  }
+  pub at(int x, int y): int { return self.cells[y * self.width + x]; }
+  pub put(mut self)(int x, int y, int to): void { self.cells.set(y * self.width + x, to); return; }
+  pub grow(mut self)(): void { self.cells.add(self.cells[self.cells.size - 1] + 1); return; }
+  pub sum(): int { let int sum = 0; for (const cell of self.cells) { sum = sum + cell; } return sum; }
+  pub spares(): int { return self.spare.size; }
+end
+";
+
+#[test]
+fn objects_keep_their_arrays_in_fields() {
+    check(
+        &format!(
+            "{GRID}
+             fnc double(borrow! mut Grid grid): void {{
+               for (let int y = 0; y < 4; y++) {{ for (let int x = 0; x < 5; x++) {{ val old = grid.at(x, y); grid.put(x, y, old * 2); }} }}
+               return;
+             }}
+             pub fnc main(): int {{
+               const mut a = new Grid(5, 4); const mut b = new Grid(2, 2);
+               double(borrow! mut a);
+               for (let int i = 0; i < 9; i++) {{ a.grow(); b.put(i & 1, 1, i); }}
+               return a.sum() * 1000 + b.sum() * 10 + a.at(4, 4) + b.spares();
+             }}"
+        ),
+        // 2 * 190 + (39 + .. + 47); 0 + 1 + 8 + 7
+        (380 + 387) * 1000 + 160 + 43 + 4,
+    );
+}
+
+#[test]
+fn an_array_that_an_object_replaces_is_read_anew() {
+    check(
+        "define class Buffers as
+           pub let mut Array<int> front;
+           pub let mut Array<int> back;
+           pub constructor() { self.front = new Array<int>(); self.back = new Array<int>(); self.front.add(1); self.back.add(50); }
+           pub swap(mut self)(): void {
+             let Array<int> old = take! self.front;
+             self.front = new Array<int>();
+             self.front.add(old[0] + 1);
+             return;
+           }
+           pub first(): int { return self.front[0]; }
+         end
+         pub fnc main(): int {
+           const mut b = new Buffers();
+           let int sum = 0;
+           for (let int i = 0; i < 5; i++) { sum = sum * 10 + b.first() + b.front[0]; b.swap(); }
+           return sum + b.back[0];
+         }",
+        24_690 + 50,
+    );
+}
+
+#[test]
+fn objects_of_a_loop_and_stores_in_objects() {
+    check(
+        "define inverted class Ball as
+           pub let int x; pub val int v;
+           pub constructor(int x, int v) { self.x = x; self.v = v; }
+           pub move(mut self)(): void { self.x = self.x + self.v; return; }
+         end
+         define class World as
+           val int id;
+           pub val mut InvertedArray<Ball> balls;
+           pub constructor(int id, int n) {
+             self.id = id; self.balls = new InvertedArray<Ball>();
+             for (let int i = 0; i < n; i++) { self.balls.push(new Ball(i, id)); }
+           }
+           pub tick(mut self)(): void { for (borrow! mut b of self.balls) { b.move(); } return; }
+           pub far(int at): int { if (at >= self.balls.size) { return 0; } return self.balls[at].x; }
+         end
+         pub fnc main(): int {
+           let int sum = 0;
+           for (let int id = 1; id < 4; id++) {
+             const mut world = new World(id, id * 2);
+             for (let int t = 0; t < 10; t++) { world.tick(); }
+             sum = sum * 1000 + world.far(1) * 10 + world.balls.size + world.far(99);
+           }
+           return sum;
+         }",
+        // x = 1 + 10 * id
+        112_214_316,
+    );
+}
+
 #[test]
 fn a_function_value_gets_only_the_arguments_of_its_type() {
     // Code that calls a value does not know the function, so no view is passed.
