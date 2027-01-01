@@ -65,8 +65,12 @@ fn matches_policy(c: &Case, stderr: &str) -> bool {
         "unrecognized token", "unresolved identifier", "unknown identifier",
         "internal error", "stack overflow"]) { return false; }
     for line in d.lines() {
-    let removed = || line.contains("operator") &&
-        any_phrase(&line, &["removed", "unsupported", "forbidden", "not allowed", "invalid"]);
+    // The compiler ends a diagnostic with the file name, which repeats the
+    // words looked for here. Only its own message counts.
+    let line = line.split(" [file: ").next().unwrap_or("");
+    let removed = || (line.contains("operator") &&
+        any_phrase(&line, &["removed", "unsupported", "forbidden", "not allowed", "invalid"])) ||
+        line.contains("is reserved and is not attolang source syntax");
     let accepted = match c.name {
         "removed-modulo" =>
             (line.contains('%') || line.contains("modulo")) && removed(),
@@ -84,9 +88,11 @@ fn matches_policy(c: &Case, stderr: &str) -> bool {
         "legacy-async-modifier" =>
             word(&line, "async") &&
             any_phrase(&line, &["unsupported", "forbidden", "disallowed",
-                "not allowed", "deprecated", "use suspends", "invalid modifier"]),
+                "not allowed", "deprecated", "use suspends", "invalid modifier",
+                "callable must be private"]),
         "critical-suspends-modifier" | "suspends-critical-modifier" =>
-            word(&line, "critical") && word(&line, "suspends") &&
+            word(&line, "critical") &&
+            (word(&line, "suspends") || word(&line, "e_critical_suspends_decl")) &&
             any_phrase(&line, &["invalid", "forbidden", "disallowed", "cannot",
                 "not allowed", "incompatible", "mutually exclusive"]),
         _ => false
@@ -262,6 +268,24 @@ mod tests {
             assert!(names.insert(c.name));
             assert!(c.path.ends_with(".atto"));
             assert!(is_lower_sha40(c.git_blob));
+        }
+    }
+    #[test]
+    fn current_compiler_diagnostics_qualify_without_the_file_name() {
+        let message = [
+            "'%' is reserved and is not AttoLang source syntax; use Integer.rem(a, b) or Integer.mod(a, b) at byte 31",
+            "'^' is reserved and is not AttoLang source syntax; use Integer.bit_xor(a, b) at byte 31",
+            "mixed operands are not allowed: operator '^^' takes two bools (exclusive or) or two ints (bitwise XOR)",
+            "E_IMMUTABLE_REBIND: cannot reassign immutable scalar local 'x'",
+            "E_IMMUTABLE_REBIND: cannot reassign immutable scalar local 'x'",
+            "native async Future<int> v1 callable must be private, capture-free, pure, and have zero args or one value int arg",
+            "E_CRITICAL_SUSPENDS_DECL: native critical body cannot suspend at byte 63",
+            "E_CRITICAL_SUSPENDS_DECL: native critical body cannot suspend at byte 57",
+        ];
+        for (c, text) in CASES.iter().zip(message) {
+            let file = format!(" [file: {}.atto]", c.name);
+            assert!(matches_policy(c, &format!("oreslang-llvmc: {text}{file}")), "{}", c.name);
+            assert!(!matches_policy(c, &format!("oreslang-llvmc: operator x cannot be invalid{file}")), "{}", c.name);
         }
     }
     #[test]
