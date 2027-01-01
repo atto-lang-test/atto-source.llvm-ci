@@ -3675,10 +3675,10 @@ impl<'a> FnCx<'a> {
     /// callee. Do not give general value()/consume() a class field handle.
     fn exclusive_nested_arg(&mut self, arg: &Expr, want: Type) -> R<TE> {
         let ExprKind::Call(marker, inner) = &arg.kind else {
-            return Err(Diagnostic::new(arg.pos, "E_BORROW", "exclusive formal requires explicit mut argument"));
+            return Err(Diagnostic::new(arg.pos, "E_BORROW", "a mut parameter needs borrow! at the call"));
         };
         if marker != "$mut_arg" || inner.len() != 1 {
-            return Err(Diagnostic::new(arg.pos, "E_BORROW", "exclusive formal requires explicit mut argument"));
+            return Err(Diagnostic::new(arg.pos, "E_BORROW", "a mut parameter needs borrow! at the call"));
         }
         let mut path = Vec::new();
         let mut base = &inner[0];
@@ -4176,7 +4176,7 @@ impl<'a> FnCx<'a> {
     }
 
     fn call(&mut self, name: &str, args: &[Expr], pos: Pos) -> R<TE> {
-        if name == "$mut_arg" { return Err(Diagnostic::new(pos, "E_BORROW", "mut argument requires a verified exclusive formal")); }
+        if name == "$mut_arg" { return Err(Diagnostic::new(pos, "E_BORROW", "borrow! argument requires a verified exclusive formal")); }
         if matches!(name, "$copy_shallow" | "$copy_deep") {
             return self.copy_value(name, args, pos, false);
         }

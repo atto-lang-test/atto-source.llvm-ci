@@ -281,7 +281,7 @@ fn main() {
           define class Budget as pub let int remaining;end
           fnc inc(mut Budget b):void{set b.remaining <- b.remaining+1;return;}
           fnc build(bool early):Decision{if early do return new Decision(new Path(new Array<String>()),42);fi
-            val Budget budget=new Budget(40);inc(mut budget);return new Decision(new Path(new Array<String>()),budget.remaining+1);}
+            val Budget budget=new Budget(40);inc(borrow! budget);return new Decision(new Path(new Array<String>()),budget.remaining+1);}
           pub fnc main():int{val Decision a=build(true);val Decision b=build(false);a.path.segments.add("one");
             return a.status==42&&b.status==42&&b.path.segments.size==0?0:1;}"#, ""),
         ("inline-array-guarded-return", r#"define class Path as pub val mut Array<int> segments;pub final int code;end
