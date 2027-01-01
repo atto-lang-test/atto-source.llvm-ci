@@ -4,7 +4,7 @@ on:
     paths:
       - 'stdlib/policy/alloc/box.atto'
       - 'stdlib/policy/alloc/vec.atto'
-      - 'stdlib/policy/alloc/string.atto'
+      - 'stdlib/alloc/string.atto'
       - 'tests/alloc-collections-source-contract.test.mjs'
       - 'tests/fixtures/alloc-collections-source/**'
       - '.github/workflows/alloc-collections-source-only.yml'
@@ -12,7 +12,7 @@ on:
     paths:
       - 'stdlib/policy/alloc/box.atto'
       - 'stdlib/policy/alloc/vec.atto'
-      - 'stdlib/policy/alloc/string.atto'
+      - 'stdlib/alloc/string.atto'
       - 'tests/alloc-collections-source-contract.test.mjs'
       - 'tests/fixtures/alloc-collections-source/**'
       - '.github/workflows/alloc-collections-source-only.yml'
