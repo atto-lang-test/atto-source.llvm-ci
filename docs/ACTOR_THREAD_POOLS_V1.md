@@ -6,8 +6,8 @@ section 5). All pools are in the one process of the program.
 
 | What runs | Where |
 | --- | --- |
-| `main`, its tasks, shared actors | the shared pool: `--carriers N`, 4 by default |
-| an `isolated` general actor | a pool of its own with one carrier, which runs nothing else |
+| `main`, shared actors, and the tasks of both | the shared pool: `--carriers N`, 4 by default |
+| an `isolated` general actor | a pool of its own with one carrier, which runs its turns and its tasks and nothing else |
 | a native thread (`thread.create`) | a thread of its own: `--threads N`, 0 by default |
 | an `untrusted` actor | only inside a tenant VM, whose host has carriers of its own. Both compilers refuse it in an ordinary program |
 
@@ -24,6 +24,22 @@ section 5). All pools are in the one process of the program.
 - With a schedule plan (`atto test --race`) everything runs on one carrier, also
   isolated actors, so that an order can be repeated.
 
+## Tasks inside an actor
+
+A receive, a receiver, `on_start` and the other hooks can start tasks. Such a task
+belongs to its actor: it runs on the carrier of the actor, never at the same time
+as another turn of that actor, and its memory counts as memory of the actor.
+While a task waits, other messages of an ordinary actor can be handled. A `serial`
+actor still finishes one message, with its tasks, before the next one.
+
+- A turn that ends first cancels its unfinished tasks. They run their cleanup, and
+  only then is the turn over. The same holds for a function that starts tasks.
+- A task that failed without anybody awaiting it fails the turn, so the supervisor
+  hears of it. An awaited failure can be taken with `trap!`.
+- A panic in a task stops the actor and skips `defer` and `finally`, as a panic in
+  the receive does.
+- An actor may have 128 tasks at once. Starting another one fails.
+- A task cannot use the state of the actor, and actors cannot create channels yet.
 Work on a carrier is cooperative: it goes on until it waits. Every sleep ends the
 turn, also `process.sleep_async(0)`, so a loop can use that to let others run.
 
@@ -36,4 +52,4 @@ A task that failed without anybody awaiting it makes the program end with status
 1 and a message.
 
 Tests: `scripts/test-native-programs.sh` in atto-source.cranelift, with the
-suites `actor-pools-v1` and `tasks-v1`.
+suites `actor-pools-v1`, `tasks-v1` and `actor-tasks-v1`.

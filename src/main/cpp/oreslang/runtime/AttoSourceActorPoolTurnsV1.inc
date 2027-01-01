@@ -45,7 +45,7 @@ ActorPool::~ActorPool() {
 }
 // Null when the system has no room for another carrier.
 std::shared_ptr<ActorPool> open_pool(OresSourceRootContextV1 &context) {
-    constexpr size_t waits = mail_live_receives + 8;
+    constexpr size_t waits = mail_waits;
     auto pool = std::make_shared<ActorPool>();
     pool->owner = &context;
     OresNativeActorSchedulerOptions options{};
