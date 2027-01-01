@@ -286,8 +286,9 @@ const names = ['ann', 'bob', 'chloé', 'dan', '', 'fay'], numbers = [-1n, 0n, 1n
 // The share at which one of these two customers has the version, and the other not.
 const between = (version, a, b) => Math.floor((bucket(version, a) + bucket(version, b) + 1) / 2);
 const percent = (share) => (share / 100).toFixed(2);
-// Asks every actor of the shop. All carts of one customer must run one version.
-async function customers(app) {
+// Asks every actor of the shop. All carts of one customer must run one version,
+// unless a canary may be moving them between two answers.
+async function customers(app, { moving = false } = {}) {
   const from = app.lines.length;
   app.send('all');
   const answers = await app.until_('the shop does not answer', () => app.lines.length >= from + 18 && app.lines.slice(from));
@@ -295,7 +296,7 @@ async function customers(app) {
   const found = { cart: {}, account: {} };
   for (const answer of answers) {
     const [, version, kind, name] = /^(v\d) (cart|account) (.*?)(?: \d+)?$/.exec(answer);
-    assert([undefined, version].includes(found[kind][name]), `the carts of "${name}" run two versions\n${answers.join('\n')}`);
+    assert(moving || [undefined, version].includes(found[kind][name]), `the carts of "${name}" run two versions\n${answers.join('\n')}`);
     found[kind][name] = version;
   }
   return found;
@@ -333,7 +334,7 @@ const shops = {
     let over = false;
     const ended = app.deploy(0, 'canary', '--cohort', 'Cart', '--steps', `${percent(share)},100`, '--samples', '1', '--step-timeout', '60').finally(() => { over = true; });
     ended.catch(() => {});
-    while (!over) await customers(app);
+    while (!over) await customers(app, { moving: true });
     await ended;
     assert.deepEqual((await customers(app)).cart, split(version, 10000, names));
     const after = await app.inspect('Cart');

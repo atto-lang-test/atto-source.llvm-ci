@@ -275,6 +275,9 @@ holds until the version is promoted or dropped, also for a canary.
   later writes to its state does not move it. Restarts and upgrades keep it.
 - **A reserved actor** (`ActorSlot`) belongs to nobody until it is spawned. Until
   then it has the old version, except at 100 percent.
+- **The move** is decided for all actors of a customer at once, but each of them
+  changes code before its next message. For a moment one may still finish a
+  message on the old version while another already runs the new one.
 - A percentage is of customers. One with very many actors moves all at once.
 
 The keys are defined in atto-common-source `contracts/v1/hot-deploy`. The
