@@ -587,6 +587,10 @@ reject_case(dotted_module_trailing_dot
   "define module foo. as fnc main(): int { return 1; } end\n" "expected fnc")
 reject_case(dotted_module_reserved_component
   "define module foo.class as fnc main(): int { return 1; } end\n" "expected fnc")
+reject_case(dotted_module_reserved_first_component
+  "define module class.foo as fnc main(): int { return 1; } end\n" "E_RESERVED")
+reject_case(module_named_shared
+  "define module shared as fnc main(): int { return 1; } end\n" "E_RESERVED")
 reject_case(braced_module_needs_brace
   "define module foo.bar { fnc main(): int { return 1; } end\n" "expected fnc")
 reject_case(as_module_needs_end

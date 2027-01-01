@@ -8,6 +8,7 @@ on:
       - 'tests/atto_deploy_control_v1_test.c'
       - 'scripts/test-atto-deploy-control-v1.sh'
       - 'src/main/cpp/oreslang/runtime/AttoImageIdentityV1.h'
+      - 'src/main/cpp/oreslang/runtime/AttoElfWholeV1.h'
       - 'tests/atto_image_identity_v1_test.c'
       - 'src/main/cpp/oreslang/runtime/SourceActorBootstrap.*'
       - 'src/main/cpp/oreslang/backend/AttoActorCodeImageV1.hpp'
@@ -20,6 +21,8 @@ on:
       - 'tests/atto_deploy_receipts_v1_test.c'
       - 'tests/atto_image_digest_v1_test.c'
       - 'tests/atto_stdlib_deploy_route_guest.c'
+      - 'tests/atto_stdlib_deploy_upgrade_guest.c'
+      - 'scripts/test-atto-stdlib-deploy-upgrade-v1.sh'
       - 'tests/fixtures/atto-hot-deploy/**'
       - 'tests/fixtures/atto-hot-deploy-receive/**'
       - 'tests/fixtures/atto-hot-deploy-on-start/**'
@@ -91,6 +94,11 @@ jobs:
           set -euo pipefail
           ATTOLANG_LLVMC="$PWD/build/oreslang-llvmc" CC=clang CXX=clang++ \
             timeout 600 scripts/test-atto-actor-upgrade-check-v1.sh
+      - name: Shared upgrade rules
+        run: |
+          set -euo pipefail
+          ATTOLANG_LLVMC="$PWD/build/oreslang-llvmc" CLANG=clang CC=clang ATTO_COMMON_SOURCE="$PWD/_common" \
+            timeout 300 scripts/test-atto-stdlib-deploy-upgrade-v1.sh
       - name: Migration blocks
         run: |
           set -euo pipefail
