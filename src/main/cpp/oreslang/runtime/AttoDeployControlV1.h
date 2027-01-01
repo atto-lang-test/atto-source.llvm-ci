@@ -41,7 +41,8 @@ AttoDeployStatusV1 atto_deploy_control_open_v1(const char* socket_path, AttoDepl
  * of the service left behind are removed. NAME: a to z, 0 to 9, '.', '_' and '-',
  * starting with a letter or digit, at most 48 bytes. INVALID_ARGUMENT: another
  * name, or a directory that is not private to this user. BUSY: another process
- * held the directory's lock for too long. */
+ * held the directory's lock for too long. RESOURCE_LIMIT: the lock file or the
+ * socket could not be made. */
 AttoDeployStatusV1 atto_deploy_control_open_service_v1(const char* service, AttoDeployControlV1** out);
 
 /* Offer a cohort under a name ([A-Za-z0-9._-], 1 to 63 bytes). It must have no
