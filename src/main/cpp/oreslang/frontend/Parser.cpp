@@ -6330,9 +6330,12 @@ private:
             if (token_.text == ")")
                 fail("receiver 'self' must be followed by a value parameter after ','");
         }
+        const bool mut_formal = token_.text == "mut" && peek_next().text == "NioConnection" && accept("mut");
         const bool socket_formal = accept("NioConnection");
         if (socket_formal && !suspends_actor)
             fail("NATIVE_HOST_SOCKET_SUSPENDS_REQUIRED: NioConnection read needs a suspends actor");
+        if (socket_formal && !mut_formal)
+            fail("E_MUTABILITY: reading from or writing to a socket parameter requires `mut`");
         if (!socket_formal) require("int");
         Parameter param;
         param.name = identifier();
