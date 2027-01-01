@@ -1,5 +1,5 @@
 #pragma once
-// Extension methods on int and bool (atto-spec S-64, draft):
+// Extension methods on int, bool and string (atto-spec S-64, draft):
 //
 //     extension mtd (int self) is_even(): bool { ... }
 //     import extension is_odd from "./ints.atto";
@@ -33,8 +33,22 @@ inline std::string function_name(const std::string& method) {
     return std::string(function_prefix) + method;
 }
 
+// Compiler-owned names (rule D6), and to_string, which every receiver has.
 inline bool reserved_method_name(std::string_view name) {
-    return name == "call" || name == "apply" || name == "init" || name == "receive";
+    return name == "call" || name == "apply" || name == "init" || name == "receive" ||
+        name == "to_string";
+}
+
+// Members of the receiver type, including string members this compiler cannot
+// lower yet: a program must not change meaning once they are supported.
+inline bool member_name(ScalarType receiver, std::string_view name) {
+    static constexpr std::string_view string_members[] = {
+        "trim", "starts_with", "ends_with", "contains_literal", "replace_literal",
+        "split_literal", "is_identifier", "is_route_segment", "size", "utf8_bytes",
+        "codepoints", "length"};
+    return name == "to_string" || (receiver == ScalarType::String &&
+        std::find(std::begin(string_members), std::end(string_members), name) !=
+            std::end(string_members));
 }
 
 inline bool generic_or_runtime_type(std::string_view name) {
@@ -68,6 +82,14 @@ inline const Function* declaration(const Program& program, const std::string& me
 
 inline const char* type_name(ScalarType type) {
     return type == ScalarType::I64 ? "int" : type == ScalarType::Bool ? "bool" : "string";
+}
+
+// Rules D4, D6 and I4, for a declared name or an import alias; "" if allowed.
+inline std::string shadowing_error(ScalarType receiver, const std::string& name) {
+    if (!reserved_method_name(name) && !member_name(receiver, name)) return {};
+    return "E_EXTENSION_SHADOWS_MEMBER: " + (member_name(receiver, name)
+        ? type_name(receiver) + std::string(" already has a member named '") + name + "'"
+        : "'" + name + "' is a compiler-owned member name");
 }
 
 class CallLowering {
@@ -170,6 +192,7 @@ private:
     static Type slot_type(const Slot& slot) {
         if (slot.int_array)
             return {Type::Kind::Array, slot.array_element_type, slot.array_record_class};
+        if (!slot.shared_class.empty()) return {};
         if (!slot.class_name.empty()) return nominal(Type::Kind::Class, slot.class_name);
         if (!slot.sum_type.empty()) return nominal(Type::Kind::Sum, slot.sum_type);
         return scalar(slot.scalar_type);
@@ -195,11 +218,8 @@ private:
     }
 
     static Type parameter_type(const Parameter& parameter) {
-        if (!parameter.generic_type.empty()) return {};
-        if (!parameter.class_name.empty())
-            return nominal(Type::Kind::Class, parameter.class_name);
-        if (!parameter.sum_type.empty()) return nominal(Type::Kind::Sum, parameter.sum_type);
-        return scalar(parameter.scalar_type);
+        return parameter.generic_type.empty() && parameter.structural_contract.empty()
+            ? slot_type(parameter) : Type{};
     }
 
     // Unknown means "leave this call alone", never "assume int".
@@ -232,12 +252,17 @@ private:
                 if (e.name == array_signatures::kCodepoints || e.name.rfind(array_signatures::kLiteral, 0) == 0)
                     return {Type::Kind::Array, ScalarType::I64, {}};
                 const auto found = signatures_.find({e.name, e.arguments.size()});
+                if (e.name == "to_string" && found == signatures_.end())
+                    return scalar(ScalarType::String);
                 return found == signatures_.end() ? Type{} : result_type(found->second);
             }
             case K::Field: {
                 if (!e.left) return {};
                 const Type owner = type_of(*e.left, scope);
                 if (owner.kind == Type::Kind::Array && e.name == "size")
+                    return scalar(ScalarType::I64);
+                if (owner.kind == Type::Kind::Scalar && owner.scalar == ScalarType::String &&
+                        e.name == "length")
                     return scalar(ScalarType::I64);
                 const auto cls = owner.kind == Type::Kind::Class
                     ? classes_.find(owner.name) : classes_.end();
@@ -250,6 +275,13 @@ private:
             case K::ArrayCall: {
                 if (!e.left) return {};
                 const Type owner = type_of(*e.left, scope);
+                if (owner.kind == Type::Kind::Scalar) {
+                    if (e.name == "to_string") return scalar(ScalarType::String);
+                    if (owner.scalar != ScalarType::String) return {};
+                    if (e.name == "starts_with" || e.name == "contains_literal")
+                        return scalar(ScalarType::Bool);
+                    return e.name == "replace_literal" ? scalar(ScalarType::String) : Type{};
+                }
                 if (owner.kind == Type::Kind::Array)
                     return e.name == "get" ? element_type(owner) : Type{};
                 if (owner.kind == Type::Kind::Class) {
@@ -293,17 +325,22 @@ private:
         const bool extension_only = pending_.count(e.member_offset) != 0;
         const bool declared = extensions_.count(e.name) != 0;
 
-        // Members win on every type that has them. int and bool have none here.
+        // Members win on every type that has them; the ordinary passes check them.
         const Type receiver = type_of(*e.left, scope);
+        if (receiver.kind == Type::Kind::Scalar && member_name(receiver.scalar, e.name)) {
+            if (!called && e.name != "length")
+                fail("E_UNSUPPORTED: '" + e.name + "' is a method; call it with ()", e.member_offset);
+            pending_.erase(e.member_offset);
+            return;
+        }
         if (receiver.kind != Type::Kind::Scalar ||
-                (receiver.scalar == ScalarType::String && !declared) ||
                 e.name == "contains_literal" || e.name == "split_literal") {
             if (extension_only && (receiver.kind == Type::Kind::Class || receiver.kind == Type::Kind::Array)) {
                 pending_.erase(e.member_offset); // an ordinary member; see InferredOwners.hpp
                 return;
             }
             if (extension_only)
-                fail("E_TYPE: '" + e.name + "' needs a receiver whose type is known to be int or bool here",
+                fail("E_TYPE: '" + e.name + "' needs a receiver whose type is known to be int, bool or string here",
                      e.member_offset);
             return;
         }
@@ -313,10 +350,14 @@ private:
         const auto& active = extensions_.at(e.name);
         const auto match = std::find_if(active.begin(), active.end(),
             [&](const auto& extension) { return receiver_type(extension) == receiver.scalar; });
-        if (match == active.end())
-            fail("E_TYPE: extension method '" + e.name + "' is declared for " +
-                 (active.size() > 1 ? "int and bool" : type_name(receiver_type(active.front()))) +
+        if (match == active.end()) {
+            std::string declared_for;
+            for (const auto& extension : active)
+                declared_for += (declared_for.empty() ? "" : " and ") +
+                    std::string(type_name(receiver_type(extension)));
+            fail("E_TYPE: extension method '" + e.name + "' is declared for " + declared_for +
                  ", not " + type_name(receiver.scalar), e.member_offset);
+        }
         const Function& target = *match->function;
         if (!called)
             fail("E_UNSUPPORTED: '" + e.name + "' is an extension method; call it with ()",

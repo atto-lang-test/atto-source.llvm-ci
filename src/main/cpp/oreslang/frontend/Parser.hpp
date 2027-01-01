@@ -915,7 +915,7 @@ struct ModuleImport {
     bool package_selector = false;
 };
 
-// Extension methods on int and bool; see ScalarExtensionMethods.hpp.
+// Extension methods on int, bool and string; see ScalarExtensionMethods.hpp.
 struct ScalarExtensions {
     struct Declaration { std::size_t offset = 0; bool exported = false; };
     std::map<std::string, Declaration> declared; // by method name

@@ -7214,7 +7214,7 @@ private:
             }
             if (extension && scalar_extensions::reserved_method_name(imported.local_name))
                 fail("E_EXTENSION_SHADOWS_MEMBER: '" + imported.local_name +
-                     "' is a compiler-owned member name");
+                     "' is reserved on every receiver");
             selected.push_back(std::move(imported));
         };
         do {
@@ -7290,7 +7290,8 @@ private:
     }
 
     // extension mtd (T self) name(...), (self: T) or (mut self: T), where T is
-    // int, bool or a transparent alias of one. See ScalarExtensionMethods.hpp.
+    // int, bool or a transparent alias of one, or string. See
+    // ScalarExtensionMethods.hpp.
     Function scalar_extension_method() {
         const auto header = "E_SYNTAX: expected 'extension mtd (T self) name(...)', "
                             "'(self: T)' or '(mut self: T)'";
@@ -7313,6 +7314,8 @@ private:
             self.scalar_type = ScalarType::I64;
         } else if (accept_boolean_type()) {
             self.scalar_type = ScalarType::Bool;
+        } else if (accept("string") || accept("String")) {
+            self.scalar_type = ScalarType::String;
         } else {
             if (token_.kind != Kind::Identifier)
                 fail("E_EXTENSION_RECEIVER: extension receiver must be a named, non-generic type");
@@ -7325,7 +7328,7 @@ private:
                      "' is declared in this file; declare an ordinary 'mtd (" + type +
                      " self)' method");
             if (!accept_pending_scalar_alias(self.pending_type_alias))
-                fail("E_UNSUPPORTED: extension methods currently support only int and bool "
+                fail("E_UNSUPPORTED: extension methods currently support only int, bool and string "
                      "receivers, not '" + type + "'");
         }
         if (!self_first) {
@@ -7337,8 +7340,8 @@ private:
             fail("E_EXTENSION_RECEIVER: scalar receiver '" + type + "' cannot be 'mut'");
 
         const std::string name(token_.text);
-        if (scalar_extensions::reserved_method_name(name))
-            fail("E_EXTENSION_SHADOWS_MEMBER: '" + name + "' is a compiler-owned member name");
+        const auto shadowing = scalar_extensions::shadowing_error(self.scalar_type, name);
+        if (!shadowing.empty()) fail(shadowing);
         const std::string method = identifier();
         if (token_.text == "<")
             fail("E_UNSUPPORTED: generic extension methods are not supported yet");
@@ -10758,6 +10761,30 @@ private:
 
         bool return_guards_started = false;
         std::size_t branch_count = 0;
+        // Rewrite `if c { return v; }` guards into the ordered conditionals that
+        // `if c then return v; fi` already produces, so more can follow them.
+        auto order_return_guards = [&]() {
+            for (const auto& g : value.early_returns)
+                if (!g.condition || !g.result || g.return_on_false || g.lhs || g.rhs)
+                    fail("native mixed conditional requires ordinary true-arm return guards");
+            if (value.early_returns.size() > 128 - branch_count)
+                fail("native conditional CFG limit exceeded (128)");
+            for (auto& g : value.early_returns) {
+                Statement conditional;
+                conditional.kind = Statement::Kind::Conditional;
+                conditional.offset = g.offset;
+                conditional.condition = std::move(g.condition);
+                Statement terminal;
+                terminal.kind = Statement::Kind::Return;
+                terminal.offset = g.return_offset;
+                terminal.expression = std::move(g.result);
+                conditional.then_statements.push_back(std::move(terminal));
+                value.statements.push_back(std::move(conditional));
+                ++branch_count;
+            }
+            value.early_returns.clear();
+            return_guards_started = false;
+        };
         // Legacy guards are emitted after the statement list. When the next
         // conditional needs structured CFG, move the preceding guards into
         // that list in source order instead of allowing it to leapfrog them.
@@ -10789,26 +10816,7 @@ private:
                                  p.scalar_type == ScalarType::Bool);
                         }))
                 fail("native conditional statements cannot follow return guards in this context");
-            for (const auto& g : value.early_returns)
-                if (!g.condition || !g.result || g.return_on_false || g.lhs || g.rhs)
-                    fail("native mixed conditional requires ordinary true-arm return guards");
-            if (value.early_returns.size() > 128 - branch_count)
-                fail("native conditional CFG limit exceeded (128)");
-            for (auto& g : value.early_returns) {
-                Statement conditional;
-                conditional.kind = Statement::Kind::Conditional;
-                conditional.offset = g.offset;
-                conditional.condition = std::move(g.condition);
-                Statement terminal;
-                terminal.kind = Statement::Kind::Return;
-                terminal.offset = g.return_offset;
-                terminal.expression = std::move(g.result);
-                conditional.then_statements.push_back(std::move(terminal));
-                value.statements.push_back(std::move(conditional));
-                ++branch_count;
-            }
-            value.early_returns.clear();
-            return_guards_started = false;
+            order_return_guards();
         };
         while ((token_.text != "return" && token_.text != "^") || sum_match_ahead(token_.text == "return")) {
             if (const bool returning = token_.text == "return"; sum_match_ahead(returning)) {
@@ -11277,8 +11285,11 @@ private:
                 }
                 continue;
             }
-            if (return_guards_started)
-                fail("native statements cannot follow guarded returns");
+            if (return_guards_started) {
+                if (terminal_try_finally || !value.return_class.empty())
+                    fail("native statements cannot follow guarded returns");
+                order_return_guards();
+            }
             if (token_.text == "using" && peek_next().kind == Kind::Identifier) {
                 if (terminal_try_finally)
                     fail("native telemetry scope inside protected try requires unified unwind proof");

@@ -1,4 +1,4 @@
-# Extension methods on int and bool: real compile, link and run.
+# Extension methods on int, bool and string: real compile, link and run.
 # The shared cases live in atto-platform-conformance/fixtures/extension-methods-v1.
 # This file covers what is specific to this compiler. Run via CTest.
 if(NOT EXISTS "${COMPILER}" OR NOT DEFINED WORK OR NOT CLANG OR NOT DEFINED RUNTIME OR NOT DEFINED INCLUDE)
@@ -54,6 +54,10 @@ function(runs name expected declarations body)
     execute_process(COMMAND "${WORK}/${name}" RESULT_VARIABLE rc OUTPUT_VARIABLE out TIMEOUT 20)
     if(NOT rc STREQUAL "${expected}")
         message(FATAL_ERROR "${name}: exited ${rc}, expected ${expected}: ${out}")
+    endif()
+    # An optional fifth argument is the exact output.
+    if(ARGC GREATER 4 AND NOT out STREQUAL "${ARGV4}")
+        message(FATAL_ERROR "${name}: printed [${out}], expected [${ARGV4}]")
     endif()
 endfunction()
 
@@ -116,6 +120,90 @@ return check(1, a.inc() == 6)
     + check(16, inc.inc() == 3)
     + check(17, 4.inc().label() == "five");]=])
 
+# Members keep their meaning beside extensions, and both can be chained.
+runs(strings 42 [=[
+extension mtd (string self) wrap(string mark): string { return mark + self + mark; }
+extension mtd (self: string) is_yes(): bool { return self == "yes"; }
+extension mtd (string self) count(): int { return self.length; }
+extension mtd (string self) me(): string { return self; }
+extension mtd (String self) show(): void { stdio.println(self); return; }
+extension mtd (string self) pick(bool mine, string other): string { if mine { return self; } return other; }
+extension mtd (int self) starts_with(int k): bool { return self > k; }
+define class Cell as pub let string name="bob"; pub label(): string { return self.name.wrap("<"); } end
+fnc payload(Option<string> o): string { return o.unwrap().wrap("o"); }
+fnc items(Array<int> a): int { return a.get(0).inc() + a.size; }
+fnc grow(string s): string {
+    let string out = "";
+    for (let int i = 0; i < 300; i = i.inc()) { out = out.me() + s.wrap("-").me(); }
+    return out;
+}
+]=] [=[
+val n = 5;
+val c = new Cell();
+if "no".is_yes() { return 1; }
+if !"yes".is_yes() { return 2; }
+n.to_string().show();
+5.to_string().wrap("#").show();
+(1 + 2).to_string().show();
+to_string(7).wrap("/").show();
+("a" + "b").wrap("*").show();
+`x${"q".wrap("'")}y`.wrap(".").show();
+c.name.wrap("c").show();
+c.label().show();
+payload(Some("p")).show();
+"abc".replace_literal("b", "X").wrap("r").show();
+"abc".pick(other: "q", mine: false).show();
+(n.even() ? "t" : "f").wrap("?").show();
+grow("ab").count().to_string().show();
+if "hé".wrap("é").count() != 4 { return 3; }
+if !"ab".me().starts_with("a") { return 4; }
+if !9.starts_with(8) { return 5; }
+if !"ab".wrap("c").contains_literal("bc") { return 6; }
+return items([3, 4]) + 36;]=] "5
+#5#
+3
+/7/
+*ab*
+.x'q'y.
+cbobc
+<bob<
+opo
+raXcr
+q
+?f?
+1200
+")
+# Statements after a braced return guard run in source order.
+runs(after_guard 6 [=[
+fnc three(int n): bool { stdio.println(n); return n == 3; }
+]=] [=[
+if three(5) { return 1; }
+stdio.println("a");
+if three(6) { return 2; }
+let int k = 4;
+if k == 5 { return 3; }
+k = k + 1;
+stdio.println("b");
+if k == 5 { return 6; }
+return 7;]=] "5
+a
+6
+b
+")
+foreach(member trim starts_with ends_with contains_literal replace_literal split_literal is_identifier
+        is_route_segment size utf8_bytes codepoints length to_string)
+    rejects(string_member_${member} "E_EXTENSION_SHADOWS_MEMBER: string already has a member"
+        "extension mtd (string self) ${member}(int a, int b): int { return 1; }" "return 0;")
+endforeach()
+rejects(int_to_string "E_EXTENSION_SHADOWS_MEMBER: int already has" "extension mtd (int self) to_string(): int { return 1; }" "return 0;")
+rejects(bool_to_string "E_EXTENSION_SHADOWS_MEMBER: bool already has" "extension mtd (bool self) to_string(): int { return 1; }" "return 0;")
+rejects(mutable_string "E_EXTENSION_RECEIVER" "extension mtd (mut self: string) bad(): int { return 1; }" "return 0;")
+rejects(unknown_on_string "E_TYPE: unknown member 'nope' on string" "" "val s = \"a\"; return s.nope();")
+rejects(uncalled_member "E_UNSUPPORTED: 'starts_with' is a method" "" "val f = \"a\".starts_with; return 0;")
+rejects(unlowered_member "array receiver|supports only" "" "val s = \"a\"; stdio.println(s.trim()); return 0;")
+# A failed member call never falls back to an extension of another receiver.
+rejects(failed_member "requires a String needle" "extension mtd (int self) starts_with(int k): bool { return true; }"
+    "if \"a\".starts_with(1) { return 1; } return 0;")
 rejects(template_hole "E_TYPE: unknown member 'nope' on int" "" [=[stdio.println(`${5.nope()}`); return 0;]=])
 rejects(string_receiver "E_TYPE: extension method 'inc' is declared for int, not string" "" "val s = \"a\"; return s.inc();")
 rejects(option_receiver "unsupported native sum method" "fnc f(Option<int> o): int { return o.inc(); }" "return f(Some(5));")
@@ -134,7 +222,7 @@ rejects(alias_extension_second "E_DUPLICATE" "declare type Code = int;
 define mtd inc on Code(): int { return self; }" "return 0;")
 rejects(own_class "E_EXTENSION_OWNED" "extension mtd (Cell self) bad(): int { return 1; }
 define class Cell as pub let int value=42; end" "return 0;")
-rejects(string_extension "E_UNSUPPORTED" "extension mtd (string self) bad(): int { return 1; }" "return 0;")
+rejects(other_scalar "E_UNSUPPORTED" "extension mtd (double self) bad(): int { return 1; }" "return 0;")
 rejects(generic_extension "E_UNSUPPORTED" "extension mtd (int self) bad<T>(): int { return 1; }" "return 0;")
 rejects(generated_name "unsupported" "" "return $extension$inc(1);")
 
@@ -147,6 +235,11 @@ pub extension mtd (int self) plus(int a, int b): int { return self.twice() + a *
 extension mtd (int self) one(): int { return 1; }
 pub fnc double(int n): int { return n * 2; }
 fnc hidden(int n): int { return n; }
+]=])
+file(WRITE "${WORK}/words.atto" [=[
+pub extension mtd (string self) inc(): string { return self + self.mark(); }
+pub extension mtd (string self) is_yes(): bool { return self == "yes"; }
+extension mtd (string self) mark(): string { return "!"; }
 ]=])
 # An import cycle, and a private one() that differs from the one in ints.atto.
 file(WRITE "${WORK}/middle.atto" [=[
@@ -198,6 +291,13 @@ return check(1, n.inc() == 5)
     + check(8, c.value.inc() + c.next().inc() == 87)
     + check(9, Shapes.area(7).inc() == 50);]=])
 
+set(prelude "import extension inc from \"./ints.atto\";\nimport extension inc, is_yes as agrees from \"./words.atto\";\n")
+runs(imported_strings 42 "" [=[
+if "no".agrees() { return 1; }
+if !"yes".agrees() { return 2; }
+stdio.println("a".inc().inc());
+return 41.inc();]=] "a!!\n")
+
 # Rejections: file "imports", then the body of main.
 function(rejects_import name diagnostic imports body)
     set(prelude "${imports}\n")
@@ -212,6 +312,8 @@ rejects_import(alias_conflict "E_DUPLICATE" "import extension inc, plus as inc f
 rejects_import(conflicts_with_local "E_DUPLICATE" "${inc}\nextension mtd (int self) inc(): int { return 1; }" "return 0;")
 rejects_import(conflicts_with_alias_method "E_DUPLICATE" "${inc}\ndeclare type Code = int;\ndefine mtd inc on Code(): int { return self; }" "return 0;")
 rejects_import(reserved_alias "E_EXTENSION_SHADOWS_MEMBER" "import extension inc as apply from \"./ints.atto\";" "return 0;")
+rejects_import(string_member_alias "E_EXTENSION_SHADOWS_MEMBER: string already has a member named 'trim'" "import extension is_yes as trim from \"./words.atto\";" "return 0;")
+rejects_import(to_string_alias "E_EXTENSION_SHADOWS_MEMBER" "import extension inc as to_string from \"./ints.atto\";" "return 0;")
 rejects_import(function_as_extension "E_IMPORT_KIND" "import extension double from \"./ints.atto\";" "return 0;")
 rejects_import(extension_as_function "E_IMPORT_KIND" "import fnc inc from \"./ints.atto\";" "return 0;")
 rejects_import(private_extension "E_PRIVATE" "import extension one from \"./ints.atto\";" "return 0;")

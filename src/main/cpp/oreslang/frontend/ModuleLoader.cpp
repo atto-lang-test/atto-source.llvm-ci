@@ -327,6 +327,9 @@ private:
         const auto receiver = [&](std::size_t unit, const std::string& method) {
             return scalar_extensions::declaration(units[unit]->program, method)->parameters.front().scalar_type;
         };
+        // Checked again for the local name, which may be an alias.
+        const auto shadowing = scalar_extensions::shadowing_error(receiver(selected, name), imported.local_name);
+        if (!shadowing.empty()) reject(shadowing);
         for (const auto& other : current.extension_imports)
             if (other.local_name == imported.local_name &&
                     receiver(other.unit, other.method) == receiver(selected, name))
