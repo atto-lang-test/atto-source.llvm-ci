@@ -16,8 +16,8 @@ export const option = (name, value) => {
 };
 export const root = resolve(import.meta.dirname, '..');
 const forProgram = { compiler: resolve(option('compiler')), emit: option('emit') };
-const forImages = option('image-compiler') ? { compiler: resolve(option('image-compiler')), emit: option('image-emit') } : forProgram;
-const clang = option('cc', 'clang');
+export const forImages = option('image-compiler') ? { compiler: resolve(option('image-compiler')), emit: option('image-emit') } : forProgram;
+export const clang = option('cc', 'clang');
 export const sanitize = option('sanitize', '0');
 export const run = promisify(execFile);
 export const work = mkdtempSync(join(realpathSync(tmpdir()), 'atto-actor-upgrade-'));
