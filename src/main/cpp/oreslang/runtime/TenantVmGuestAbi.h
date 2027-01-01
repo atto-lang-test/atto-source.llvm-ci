@@ -120,17 +120,23 @@ typedef struct {
  * After an upgrade an actor's region and instance are cleared and its stored bytes are kept, as after a restart. They
  * differ in one thing: a starting hook does not run again. So after an upgrade the host sets the uint32_t at
  * `taken_over_at` of the instance to 1, until the next restart. An actor that had stored nothing yet still has to start. */
-#define ATTO_VM_CONTRACT_VERSION 1u
+#define ATTO_VM_CONTRACT_VERSION 2u
 typedef struct {
-    uint8_t interface_digest[32]; /* the kind's name, and what it takes and answers */
+    uint8_t interface_digest[32]; /* the kind's name, and what an actor of it is started with */
     uint8_t state_digest[32];     /* the type and the layout of its stored bytes. All zero: nothing in it can be taken over */
     uint32_t taken_over_at;       /* only for kinds that can be */
+    /* What it takes. Each entry is the start_bytes bytes that every message of one type starts with, and then a digest
+     * of the type and of its reply's. They are in ascending order of their start, and no two have the same. */
+    uint32_t message_count;
+    const uint8_t* messages;
 } AttoVmKindContract;
 typedef struct {
     uint32_t version;
     uint32_t kind_count; /* as in the module, in the same order */
     const AttoVmKindContract* kinds;
+    uint32_t start_bytes; /* not 0. Shorter input is no message */
 } AttoVmGuestContract;
+#define ATTO_VM_MESSAGE_DIGEST_BYTES 32u
 #define ATTO_VM_GUEST_CONTRACT_SYMBOL "atto_vm_guest_contract"
 
 #ifdef __cplusplus

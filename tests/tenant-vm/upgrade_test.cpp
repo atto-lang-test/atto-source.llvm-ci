@@ -3,6 +3,7 @@
 #include "oreslang/runtime/TenantVmGuestLoader.hpp"
 #include "upgrade_guest.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -53,6 +54,19 @@ struct Changed {
     std::shared_ptr<const void> library;
     OresVmGuestModule module{};
     AttoVmGuestContract contract{};
+    std::uint32_t start_bytes = sizeof(long long);
+    std::vector<std::vector<TallyMessage>> messages; // those of a kind that changed
+    void takes(std::uint32_t kind, std::vector<TallyMessage> all) {
+        messages.push_back(std::move(all)); // the lists themselves do not move
+        contracts[kind].message_count = static_cast<std::uint32_t>(messages.back().size());
+        contracts[kind].messages = reinterpret_cast<const std::uint8_t*>(messages.back().data());
+    }
+    // The kind takes only these.
+    void takes_only(std::uint32_t kind, std::initializer_list<long long> starts) {
+        std::vector<TallyMessage> all;
+        for (const long long start : starts) all.push_back({start, {1}});
+        takes(kind, std::move(all));
+    }
 };
 template <class Change>
 GuestVersion changed(std::size_t number, Change change) {
@@ -63,7 +77,7 @@ GuestVersion changed(std::size_t number, Change change) {
     all->contracts.assign(from.contract->kinds, from.contract->kinds + from.contract->kind_count);
     change(*all);
     all->module = {ORES_VM_GUEST_ABI_VERSION, static_cast<std::uint32_t>(all->kinds.size()), all->kinds.data()};
-    all->contract = {ATTO_VM_CONTRACT_VERSION, static_cast<std::uint32_t>(all->contracts.size()), all->contracts.data()};
+    all->contract = {ATTO_VM_CONTRACT_VERSION, static_cast<std::uint32_t>(all->contracts.size()), all->contracts.data(), all->start_bytes};
     return {&all->module, all, &all->contract};
 }
 
@@ -83,14 +97,14 @@ Tally told(const TurnResult& result) {
 struct Tenant {
     TenantVmHost& host;
     VmHandle vm;
-    Tenant(TenantVmHost& h, GuestVersion code, const std::string& id = "t", VmLimits limits = {}) : host(h) {
+    Tenant(TenantVmHost& h, GuestVersion code, const std::string& id = "t", VmLimits limits = {}, std::uint32_t deadline_ms = 5000) : host(h) {
         VmSpec spec;
         spec.tenant_id = id;
         spec.module = code.module;
         spec.module_owner = std::move(code.module_owner);
         spec.contract = code.contract;
         spec.limits = limits;
-        spec.limits.turn_deadline_ms = 5000;
+        spec.limits.turn_deadline_ms = deadline_ms;
         spec.limits.restart_backoff_ms = 0;
         spec.limits.mailbox_capacity = 4096;
         auto opened = host.open(std::move(spec));
@@ -260,6 +274,14 @@ void what_does_not_fit_is_refused() {
     refused(Status::NoContract, 0, changed(2, [](Changed& c) { c.contracts[KIND_MAIN].state_digest[9] = 1; })); // it stores nothing
     refused(Status::NoContract, 0, changed(2, [](Changed& c) { c.contracts[KIND_TALLY].taken_over_at = 2; }));
     refused(Status::NoContract, 0, changed(2, [](Changed& c) { c.contracts[KIND_TALLY].taken_over_at = c.kinds[KIND_TALLY].instance_bytes; }));
+    const auto with = [&](std::initializer_list<long long> starts) {
+        return changed(2, [&](Changed& c) { c.takes_only(KIND_TALLY, starts); });
+    };
+    refused(Status::NoContract, 0, with({TALLY_READ, TALLY_ADD})); // not in order
+    refused(Status::NoContract, 0, with({TALLY_READ, TALLY_READ}));
+    refused(Status::NoContract, 0, changed(2, [](Changed& c) { c.contracts[KIND_TALLY].messages = nullptr; }));
+    refused(Status::NoContract, 0, changed(2, [](Changed& c) { c.start_bytes = 0; }));
+    refused(Status::InterfaceChanged, KIND_MAIN, changed(2, [](Changed& c) { c.takes_only(KIND_MAIN, {TALLY_ADD}); })); // it stays on its code
     refused(Status::InvalidArgument, 0, {});
     refused(Status::InvalidArgument, 0, changed(2, [](Changed& c) { c.kinds[KIND_MAIN].flags = 64; }));
     refused(Status::InterfaceChanged, KIND_TOGETHER, changed(2, [](Changed& c) { c.contracts[KIND_TOGETHER].interface_digest[31] = 1; }));
@@ -355,6 +377,250 @@ void the_last_kind_can_go() {
     CHECK_STATUS(u.upgrade(two).status, Status::InterfaceChanged);
     CHECK_STATUS(host.stop_actor(main), Status::Ok);
     CHECK_STATUS(u.upgrade(two).status, Status::Ok);
+}
+
+// Chapter 27 of the specification, rules 10, 12 and 19.
+void old_mail_finishes_on_the_old_code() {
+    TenantVmHost host;
+    Tenant t(host, version(1), "t", {}, 2000);
+    // The next version has no TALLY_READ and no TALLY_SPIN, and has TALLY_LATER.
+    const GuestVersion next = changed(2, [](Changed& c) {
+        c.takes_only(KIND_TALLY, {TALLY_ADD, TALLY_SEND_ADD, TALLY_ADD_THEN_TRAP, TALLY_SPAWN, TALLY_LATER});
+        c.takes_only(KIND_TOGETHER, {TALLY_READ});
+    });
+    CHECK_STATUS(check_upgrade(version(1), next).status, Status::Ok);
+    CHECK_STATUS(check_upgrade(next, version(1)).status, Status::Ok);
+    const VmActor busy = t.spawn(), a = t.spawn(), b = t.spawn(), together = t.spawn(KIND_TOGETHER), slow = t.spawn();
+    auto spinning = host.call(busy, message(TALLY_SPIN)); // it lets mail pile up
+    t.until_running(1);
+    std::thread upgrading([&] {
+        const auto done = t.upgrade(next);
+        CHECK_STATUS(done.status, Status::Ok);
+        CHECK_EQ(done.switched, 5);
+    });
+    t.until_upgrading();
+    const auto call = [&](const VmActor& actor, std::int64_t what, std::int64_t a_ = 0, std::int64_t b_ = 0) { return host.call(actor, message(what, a_, b_)); };
+    std::vector<std::future<TurnResult>> to_a, to_b, to_together;
+    for (const int what : {TALLY_ADD, TALLY_READ, TALLY_ADD, TALLY_READ, TALLY_ADD, TALLY_ADD}) to_a.push_back(call(a, what, 1));
+    for (int i = 0; i < 3; ++i) to_b.push_back(call(b, TALLY_ADD, 1)); // none of it is old
+    for (int i = 0; i < 40; ++i) to_together.push_back(call(together, i % 3 ? TALLY_READ : TALLY_ADD, 1)); // the last old one is number 39
+    auto last = call(slow, TALLY_SPIN); // old, and it keeps the upgrade waiting
+    auto behind = call(slow, TALLY_ADD, 1);
+    CHECK_STATUS(spinning.get().status, Status::ActorRestarted);
+
+    const std::int64_t want[] = {1, 1, 1, 1, 2, 2}, total[] = {1, 1, 2, 2, 3, 4};
+    for (int i = 0; i < 4; ++i) {
+        const Tally reply = told(to_a[i].get());
+        CHECK_EQ(reply.version, want[i]);
+        CHECK_EQ(reply.total, total[i]);
+    }
+    for (int i = 0; i < 40; ++i) CHECK_EQ(told(to_together[i].get()).version, 1);
+    // Meanwhile a message has to suit both versions.
+    t.until_running(1);
+    CHECK_STATUS(call(a, TALLY_READ).get().status, Status::InterfaceChanged);
+    CHECK_STATUS(call(a, TALLY_LATER).get().status, Status::MailboxFull);
+    auto both = call(a, TALLY_ADD, 1);
+    CHECK(both.wait_for(Ms(50)) == std::future_status::timeout);
+    CHECK(to_a[4].wait_for(Ms(0)) == std::future_status::timeout);
+    CHECK(to_b[0].wait_for(Ms(0)) == std::future_status::timeout);
+    CHECK_STATUS(last.get().status, Status::ActorRestarted);
+    CHECK_EQ(told(behind.get()).version, 2);
+    for (int i = 4; i < 6; ++i) {
+        const Tally reply = told(to_a[i].get());
+        CHECK_EQ(reply.version, want[i]);
+        CHECK_EQ(reply.total, total[i]);
+    }
+    CHECK_EQ(told(both.get()).total, 5);
+    for (auto& reply : to_b) CHECK_EQ(told(reply.get()).version, 2);
+    upgrading.join();
+    // And now it has to suit the new one.
+    CHECK_STATUS(call(a, TALLY_READ).get().status, Status::InterfaceChanged);
+    CHECK_EQ(told(call(a, TALLY_LATER).get()).version, 2);
+    CHECK_STATUS(call(a, 99).get().status, Status::InterfaceChanged);
+    CHECK_STATUS(host.call(a, Bytes(3)).get().status, Status::GuestError); // no message at all, which is for the guest to say
+    CHECK_STATUS(t.upgrade(version(1)).status, Status::Ok);
+    CHECK_STATUS(call(a, TALLY_LATER).get().status, Status::InterfaceChanged);
+    CHECK_EQ(told(call(a, TALLY_READ).get()).total, 5);
+}
+
+// The actors of the tenant get the same answers as the host.
+void a_guest_sends_only_what_both_versions_take() {
+    TenantVmHost host;
+    Tenant t(host, version(1), "t", {}, 400);
+    const GuestVersion next = changed(2, [](Changed& c) { c.takes_only(KIND_TALLY, {TALLY_READ}); });
+    const VmActor busy = t.spawn(), a = t.spawn(), b = t.spawn();
+    const auto to_a = static_cast<std::int64_t>(a.guest_ref());
+    CHECK_EQ(t.ask(b, TALLY_SEND_ADD, to_a, 3).said, 3);
+    auto spinning = host.call(busy, message(TALLY_SPIN));
+    t.until_running(1);
+    std::thread upgrading([&] { CHECK_STATUS(t.upgrade(next).status, Status::Ok); });
+    t.until_upgrading();
+    auto sends = host.call(b, message(TALLY_SEND_ADD, to_a, 3)); // old, and what it sends is not taken any more
+    spinning.get();
+    CHECK_EQ(told(sends.get()).said, 0);
+    upgrading.join();
+    CHECK_EQ(t.ask(a, TALLY_READ).total, 3);
+    CHECK_EQ(t.ask(a, TALLY_READ).version, 2);
+}
+
+// Too much old mail for the time there is: the old code stays, with all of its mail.
+void old_mail_that_takes_too_long_keeps_the_old_code() {
+    TenantVmHost host;
+    Tenant t(host, version(1), "t", {}, 400);
+    const GuestVersion next = changed(2, [](Changed& c) { c.takes_only(KIND_TALLY, {TALLY_ADD}); });
+    const VmActor busy = t.spawn(), a = t.spawn(), b = t.spawn();
+    auto spinning = host.call(busy, message(TALLY_SPIN));
+    t.until_running(1);
+    std::thread upgrading([&] { CHECK_STATUS(t.upgrade(next, Ms(600)).status, Status::Busy); });
+    t.until_upgrading();
+    std::vector<std::future<TurnResult>> mail;
+    for (const int what : {TALLY_ADD, TALLY_SPIN, TALLY_READ, TALLY_ADD, TALLY_READ}) mail.push_back(host.call(a, message(what, 1)));
+    auto other = host.call(b, message(TALLY_ADD, 1));
+    upgrading.join();
+    spinning.get();
+    CHECK_EQ(host.snapshot(t.vm).code_generation, 1);
+    CHECK_EQ(t.ask(b, TALLY_READ).version, 1); // taken again at once, while the other one still spins
+    CHECK_EQ(told(other.get()).version, 1);
+    const Status want[] = {Status::Ok, Status::ActorRestarted, Status::Ok, Status::Ok, Status::Ok};
+    for (int i = 0; i < 5; ++i) {
+        const TurnResult result = mail[i].get();
+        CHECK_STATUS(result.status, want[i]);
+        if (i == 4) CHECK_EQ(told(result).total, 2);
+    }
+    CHECK_STATUS(t.upgrade(next).status, Status::Ok);
+    CHECK_EQ(t.ask(a, TALLY_ADD, 1).total, 3);
+}
+
+void an_actor_that_ends_over_its_old_mail() {
+    TenantVmHost host;
+    VmLimits limits;
+    limits.restart_budget = 2;
+    Tenant t(host, version(1), "t", limits, 400);
+    const GuestVersion next = changed(2, [](Changed& c) { c.takes_only(KIND_TALLY, {TALLY_ADD}); });
+    const VmActor busy = t.spawn(), a = t.spawn(), b = t.spawn();
+    auto spinning = host.call(busy, message(TALLY_SPIN));
+    t.until_running(1);
+    std::thread upgrading([&] {
+        const auto done = t.upgrade(next);
+        CHECK_STATUS(done.status, Status::Ok);
+        CHECK_EQ(done.switched, 2);
+    });
+    t.until_upgrading();
+    std::vector<std::future<TurnResult>> mail;
+    for (int i = 0; i < 6; ++i) mail.push_back(host.call(a, message(TALLY_ADD_THEN_TRAP, 1)));
+    auto other = host.call(b, message(TALLY_ADD, 1));
+    spinning.get();
+    for (int i = 0; i < 6; ++i) CHECK_STATUS(mail[i].get().status, i < 2 ? Status::ActorRestarted : Status::ActorTerminated);
+    CHECK_EQ(told(other.get()).version, 2);
+    upgrading.join();
+}
+
+void a_tenant_can_end_over_its_old_mail() {
+    for (const bool killed : {true, false}) {
+        TenantVmHost host;
+        Tenant t(host, version(1), "t", {}, 400);
+        const GuestVersion next = changed(2, [](Changed& c) { c.takes_only(KIND_TALLY, {TALLY_ADD}); });
+        const VmActor busy = t.spawn(), a = t.spawn();
+        auto spinning = host.call(busy, message(TALLY_SPIN));
+        t.until_running(1);
+        std::thread upgrading([&] { CHECK_STATUS(t.upgrade(next).status, Status::NotRunning); });
+        t.until_upgrading();
+        auto old = host.call(a, message(TALLY_SPIN)), behind = host.call(a, message(TALLY_READ));
+        spinning.get();
+        t.until_running(1);
+        if (killed) host.kill(t.vm);
+        else CHECK_STATUS(host.begin_shutdown(t.vm), Status::Ok);
+        upgrading.join();
+        host.wait_closed(t.vm);
+        CHECK_STATUS(old.get().status, killed ? Status::TenantFailed : Status::ActorRestarted);
+        CHECK_STATUS(behind.get().status, killed ? Status::TenantFailed : Status::Ok);
+    }
+}
+
+// Another reply makes it another message, and the host's own actors do not change with the guest.
+void a_changed_reply_and_a_service() {
+    TenantVmHost host;
+    Tenant t(host, version(1), "t", {}, 400);
+    const GuestVersion next = changed(2, [](Changed& c) { c.takes(KIND_TALLY, {{TALLY_ADD, {1}}, {TALLY_READ, {2}}, {TALLY_SPIN, {1}}}); });
+    const VmActor busy = t.spawn(), a = t.spawn();
+    ServiceQueue queue;
+    const auto service = host.spawn_service(t.vm, KIND_TALLY, queue, 1);
+    const auto refused = t.upgrade(next);
+    CHECK_STATUS(refused.status, Status::InterfaceChanged);
+    CHECK_EQ(refused.kind, KIND_TALLY);
+    host.stop_actor(service.actor);
+    auto spinning = host.call(busy, message(TALLY_SPIN));
+    t.until_running(1);
+    std::thread upgrading([&] { CHECK_STATUS(t.upgrade(next).status, Status::Ok); });
+    t.until_upgrading();
+    auto first = host.call(a, message(TALLY_SPIN)), old = host.call(a, message(TALLY_READ));
+    spinning.get();
+    t.until_running(1);
+    CHECK_STATUS(host.call(a, message(TALLY_READ)).get().status, Status::MailboxFull);
+    first.get();
+    CHECK_EQ(told(old.get()).version, 1);
+    upgrading.join();
+    CHECK_EQ(t.ask(a, TALLY_READ).version, 2);
+}
+
+// Whatever was accepted is answered, by a version that takes it.
+void changed_messages_under_load() {
+    TenantVmHost host;
+    Tenant t(host, version(1));
+    const GuestVersion one = version(1);
+    const GuestVersion two = changed(2, [](Changed& c) { c.takes_only(KIND_TALLY, {TALLY_ADD, TALLY_SEND_ADD, TALLY_LATER}); });
+    // The host does not look at messages before the first upgrade that changes them.
+    CHECK_STATUS(t.upgrade(two).status, Status::Ok);
+    CHECK_STATUS(t.upgrade(one).status, Status::Ok);
+    std::vector<VmActor> actors;
+    for (int i = 0; i < 8; ++i) actors.push_back(t.spawn());
+    std::atomic<bool> stop{false};
+    std::atomic<long long> added{0}, answered{0}, closed{0}, full{0};
+    std::vector<std::thread> drivers;
+    for (std::uint32_t n = 0; n < 4; ++n)
+        drivers.emplace_back([&, n] {
+            for (std::uint32_t round = n; !stop; ++round) {
+                std::vector<std::pair<int, std::future<TurnResult>>> sent;
+                for (std::uint32_t i = 0; i < 20; ++i) {
+                    const int what = (round + i * 7) % 4 == 0 ? TALLY_READ : (round + i * 7) % 4 == 1 ? TALLY_LATER : (i & 1) ? TALLY_ADD : TALLY_SEND_ADD;
+                    const auto target = static_cast<std::int64_t>(actors[(round * 3 + i) % 8].guest_ref());
+                    const VmActor& actor = actors[(i + round) % 8];
+                    sent.emplace_back(what, host.call(actor, what == TALLY_ADD ? message(what, 1) : message(what, target, 2)));
+                }
+                for (auto& [what, reply] : sent) {
+                    const TurnResult result = reply.get();
+                    if (result.status == Status::Ok) {
+                        const Tally now = told(result);
+                        ++answered;
+                        if (what == TALLY_ADD) ++added;
+                        if (what == TALLY_SEND_ADD) added += now.said;
+                        if (what == TALLY_READ) CHECK_EQ(now.version, 1);
+                        if (what == TALLY_LATER) CHECK_EQ(now.version, 2);
+                    } else {
+                        CHECK(what == TALLY_READ || what == TALLY_LATER);
+                        CHECK(result.status == Status::InterfaceChanged || result.status == Status::MailboxFull);
+                        ++(result.status == Status::MailboxFull ? full : closed);
+                    }
+                }
+            }
+        });
+    for (int round = 0; round < 300; ++round) {
+        CHECK_STATUS(t.upgrade(round % 2 ? one : two).status, Status::Ok);
+        std::this_thread::sleep_for(Ms(1));
+    }
+    stop = true;
+    for (auto& driver : drivers) driver.join();
+    long long total = 0;
+    for (const VmActor& actor : actors) {
+        const Tally now = t.ask(actor, TALLY_READ);
+        total += now.total;
+        CHECK_EQ(now.starts, 1);
+        CHECK_EQ(now.dirty, 0);
+    }
+    CHECK_EQ(total, added.load());
+    CHECK_EQ(host.snapshot(t.vm).mail_lost, 0);
+    CHECK(answered > 1000 && closed > 0);
+    std::printf("  %lld answered, %lld closed, %lld full\n", answered.load(), closed.load(), full.load());
 }
 
 void memory_of_another_size() {
@@ -541,7 +807,11 @@ struct Case { const char* name; void (*run)(); };
 const Case cases[] = {
     CASE(actors_go_on_with_the_new_code), CASE(a_restart_right_after_the_switch_loses_nothing),
     CASE(waiting_mail_goes_to_the_new_code_in_order), CASE(an_impatient_upgrade_changes_nothing), CASE(other_tenants_do_not_wait),
-    CASE(what_does_not_fit_is_refused), CASE(the_last_kind_can_go), CASE(memory_of_another_size), CASE(parallel_turns_switch_together),
+    CASE(what_does_not_fit_is_refused), CASE(the_last_kind_can_go),
+    CASE(old_mail_finishes_on_the_old_code), CASE(a_guest_sends_only_what_both_versions_take),
+    CASE(old_mail_that_takes_too_long_keeps_the_old_code), CASE(an_actor_that_ends_over_its_old_mail),
+    CASE(a_tenant_can_end_over_its_old_mail), CASE(a_changed_reply_and_a_service), CASE(changed_messages_under_load),
+    CASE(memory_of_another_size), CASE(parallel_turns_switch_together),
     CASE(main_stays_on_its_code_and_keeps_it_loaded), CASE(services_stay_who_they_are), CASE(a_tenant_can_end_while_an_upgrade_waits),
     CASE(a_listener_cannot_upgrade), CASE(upgrades_under_load)};
 } // namespace

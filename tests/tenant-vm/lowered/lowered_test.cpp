@@ -550,7 +550,6 @@ void atto_actor_goes_on_with_another_version() {
     CHECK_STATUS(host.call(cart.actor, types.to_frame(0, "init", "[100]")).get().status, Status::Ok);
     is(ask(cart.actor, "tea", 2).get(), R"({"kinds":2,"count":102,"last":"tea"})");
     CHECK_STATUS(upgrade(other_state), Status::StateChanged);
-    CHECK_STATUS(upgrade(message), Status::InterfaceChanged);
     is(ask(cart.actor, "", 0).get(), R"({"kinds":3,"count":102,"last":"tea"})");
     CHECK_STATUS(upgrade(next), Status::Ok);
     is(ask(cart.actor, "jam", 1).get(), R"({"kinds":4,"count":1103,"last":"teajam"})");
@@ -568,6 +567,23 @@ void atto_actor_goes_on_with_another_version() {
     CHECK(end.find("\"kinds\":56,") != std::string::npos);
     const long count = std::strtol(end.c_str() + end.find("\"count\":") + 8, nullptr, 10);
     CHECK((count - 2103) % 1000 == 50);
+
+    // A version whose Add has one more field. The old code finishes the old ones, and then only new ones are taken.
+    const ActorTypes changed(read_file(g_root + "/atto_typed_shop_message/actors.json"), digest_of("atto_typed_shop_message"));
+    const auto gift = [&] { return host.call(cart.actor, changed.to_frame(0, "Add", R"({"gift": true, "item": "", "count": 1})")); };
+    for (int round = 0; round < 20; ++round) {
+        const std::string before = text(ask(cart.actor, "", 0).get());
+        const long had = std::strtol(before.c_str() + before.find("\"count\":") + 8, nullptr, 10);
+        sent.clear();
+        for (int i = 0; i < 50; ++i) sent.push_back(ask(cart.actor, "", 1));
+        CHECK_STATUS(upgrade(message), Status::Ok);
+        for (auto& one : sent) CHECK_STATUS(one.get().status, Status::Ok);
+        CHECK_STATUS(ask(cart.actor, "", 1).get().status, Status::InterfaceChanged);
+        const std::string after = text(gift().get());
+        CHECK(std::strtol(after.c_str() + after.find("\"count\":") + 8, nullptr, 10) == had + 51);
+        CHECK_STATUS(upgrade(shop), Status::Ok);
+        CHECK_STATUS(gift().get().status, Status::InterfaceChanged);
+    }
 }
 #endif
 
