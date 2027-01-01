@@ -55,6 +55,10 @@ typedef struct {
     int (*stop)(uint64_t target);
     /* Ends this VM. Does not return. For checks in lowered code (Wasm `unreachable`). */
     void (*trap)(void);
+    /* Only for kinds with ORES_VM_KIND_COMMITS, and only there is it sure to exist. Writes `value` to the
+     * uint32_t at `stored_offset` of the stored bytes, and does everything that send, spawn and stop
+     * promised since the last commit. No kill lands between the two. */
+    void (*commit)(uint32_t stored_offset, uint32_t value);
 } OresVmHostApi;
 
 /* Returns the output length written at `output`, or a negative typed guest error.
@@ -78,6 +82,13 @@ typedef int64_t (*OresVmGuestTurn)(const OresVmHostApi* host, void* instance, ui
  * way that restarts the actor, its other turns are ended too, so a lock never outlives its holder.
  * Without this flag an actor runs one turn at a time. Older hosts refuse a module that sets it. */
 #define ORES_VM_KIND_CONCURRENT 2u
+
+/* What a turn sends, spawns and stops counts only once it calls `commit`. Until then a message has its place
+ * in the mailbox, so send can say whether it was accepted, but nobody gets it. What was not committed when the
+ * turn ends, in whatever way, is undone: messages are dropped, new actors end, and stopped ones go on.
+ * So the stored state and the messages that belong to it either both happen or neither does. Older hosts
+ * refuse a module that sets this. */
+#define ORES_VM_KIND_COMMITS 4u
 
 typedef struct {
     OresVmGuestTurn turn;

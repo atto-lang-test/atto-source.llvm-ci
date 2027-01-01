@@ -121,13 +121,14 @@ static Blob* enter(const OresVmHostApi* host, void* raw, uint8_t* cage, uint32_t
 
 /* What a restarted actor gets back: its state as of its last turn that finished. A kill can land
  * anywhere, so a turn writes the slot not in use, then flips `version` with one store. Whatever
- * happens, the slot it names is complete. Version 0 means nothing is committed yet. */
+ * happens, the slot it names is complete. Version 0 means nothing is committed yet. The host does that
+ * store, together with what the turn sent, spawned and stopped. */
 
 /* Only bounds checks show that a fault in this actor touched nothing outside it. */
 #if defined(WASM_RT_MEMCHECK_BOUNDS_CHECK) && WASM_RT_MEMCHECK_BOUNDS_CHECK
-#define ORES_VM_ACTOR_FLAGS ORES_VM_KIND_RESTARTABLE
+#define ORES_VM_ACTOR_FLAGS (ORES_VM_KIND_COMMITS | ORES_VM_KIND_RESTARTABLE)
 #else
-#define ORES_VM_ACTOR_FLAGS 0
+#define ORES_VM_ACTOR_FLAGS ORES_VM_KIND_COMMITS
 #endif
 
 /* Only in test builds, to land a fault exactly in a commit, and to show the test can tell: the unsafe
@@ -181,7 +182,7 @@ typedef struct {
             stored->slots[committed & 1][i] = (int64_t)field_get(&blob->instance, i);                                 \
             ORES_VM_COMMIT_FAULT_POINT(message, i);                                                                   \
         }                                                                                                             \
-        __atomic_store_n(&stored->version, committed, __ATOMIC_RELEASE);                                              \
+        host->commit(offsetof(Stored, version), committed);                                                           \
         memcpy(cage + output, &reply, sizeof reply);                                                                  \
         return sizeof reply;                                                                                          \
     }
@@ -233,9 +234,12 @@ static uint8_t* state_block(Blob* blob, uint32_t length) {
     ORES_VM_REQUIRE(at <= ORES_VM_MEMORY_BYTES - length);
     return blob->memory.data + ores_vm_clamp(at, (uint64_t)ORES_VM_MEMORY_BYTES - length + 1);
 }
-static void commit(Blob* blob, Stored* stored) {
+static void commit(const OresVmHostApi* host, Blob* blob, Stored* stored) {
     uint32_t length = w2c_guest_atto_state_length(&blob->instance);
-    if (!length) return; /* it still waits for its arguments */
+    if (!length) { /* it still waits for its arguments */
+        host->commit(offsetof(Stored, version), __atomic_load_n(&stored->version, __ATOMIC_RELAXED));
+        return;
+    }
     ORES_VM_REQUIRE(length <= ORES_VM_STATE_BYTES);
     length = (uint32_t)ores_vm_clamp(length, ORES_VM_STATE_BYTES + 1u);
     const uint8_t* block = state_block(blob, length);
@@ -245,7 +249,7 @@ static void commit(Blob* blob, Stored* stored) {
     ORES_VM_COMMIT_FAULT_POINT(blob->ready ? stored->turns : 0, 0); /* once, not again when it restarts */
     memcpy(stored->slots[committed & 1] + length / 2, block + length / 2, length - length / 2);
     stored->lengths[committed & 1] = length;
-    __atomic_store_n(&stored->version, committed, __ATOMIC_RELEASE);
+    host->commit(offsetof(Stored, version), committed);
 }
 /* `run` is a constant at every call, so this has no indirect call left. */
 static inline __attribute__((always_inline)) int64_t typed_turn(TypedTurn run, const OresVmHostApi* host, void* raw,
@@ -261,13 +265,13 @@ static inline __attribute__((always_inline)) int64_t typed_turn(TypedTurn run, c
         }
         /* The start hook, in a turn of its own: a message that fails does not undo it. */
         if (run(&blob->instance, input - state, 0, output - state, capacity, stored->turns)) wasm_rt_trap(WASM_RT_TRAP_OOB);
-        commit(blob, stored);
+        commit(host, blob, stored);
         blob->ready = 1;
     }
     if (!input_length) return -2; /* to the module this means a start, which is not for others to send */
     const uint64_t turns = ++stored->turns;
     const int64_t reply = (int64_t)run(&blob->instance, input - state, input_length, output - state, capacity, turns);
-    if (reply >= 0) commit(blob, stored);
+    if (reply >= 0) commit(host, blob, stored);
     return reply;
 }
 #define ORES_VM_ACTOR(index, run)                                                                                     \
