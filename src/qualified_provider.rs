@@ -32,9 +32,10 @@ fn admit(input:&str,namespace:&str,symbol:&str)->Result<String,String>{
     let header=format!("namespace {namespace};\npub fnc {symbol}(): int {{ return ");
     let expr=input.strip_prefix(&header).and_then(|s|s.strip_suffix("; }\n"))
         .ok_or_else(||deny("exact public zero-argument provider required"))?;
-    // No identifiers, comments, braces, strings, calls or injected statements.
+    // No identifiers, comments, braces, strings, calls or injected statements,
+    // except the one whole-number division call `Integer.div_trunc(a, b)`.
     // Full ordinary checked scalar compiler validates the admitted expression.
-    if expr.is_empty() || expr.len()>1024 || !expr.bytes().all(|b|b.is_ascii_digit() || b" +-*/()".contains(&b))
+    if expr.is_empty() || expr.len()>1024 || !expr.replace("Integer.div_trunc(","(").bytes().all(|b|b.is_ascii_digit() || b" +-*/(),".contains(&b))
         || expr.contains("//") || expr.contains("/*") || expr.contains("*/") {
         return Err(deny("closed integer expression required"));
     }
@@ -65,7 +66,7 @@ pub(crate) fn compile_portable(input:&str, package:&str, version:&str, namespace
         match &e.e{
             TExpr::I64(_)=>true,
             TExpr::Neg(x)=>closed(x,depth+1,budget),
-            TExpr::Bin(BinOp::Add|BinOp::Sub|BinOp::Mul|BinOp::Div,a,b)=>closed(a,depth+1,budget)&&closed(b,depth+1,budget),
+            TExpr::Bin(BinOp::Add|BinOp::Sub|BinOp::Mul|BinOp::DivTrunc,a,b)=>closed(a,depth+1,budget)&&closed(b,depth+1,budget),
             _=>false
         }
     }
@@ -83,12 +84,12 @@ mod tests{
     use super::*;
     #[test]
     fn portable_provider_checked_ir(){
-        let src="namespace billing;\npub fnc value(): int { return (42+1)/0; }\n";
+        let src="namespace billing;\npub fnc value(): int { return Integer.div_trunc(42+1,0); }\n";
         let ir=compile_portable(src,"pkg","1.0.0","billing","value").unwrap();
         assert!(ir.contains("_portable_i64a0(i64 %unused0"));
         assert!(ir.contains("ret i32 1")&&ir.contains("select i1")&&ir.contains("store i64"));
         assert!(!ir.contains("@llvm.trap")&&!ir.contains("unreachable"));
-        let tokens=atto_compiler::lexer::lex("pub fnc main(): int { return 1/0; }").unwrap();
+        let tokens=atto_compiler::lexer::lex("pub fnc main(): int { return Integer.div_trunc(1,0); }").unwrap();
         let ordinary=atto_compiler::parser::Parser::new(tokens).parse_program().unwrap();
         assert!(super::super::check::check(&ordinary).is_err());
         let tokens=atto_compiler::lexer::lex("pub fnc main(): int { return 42; } pub fnc x(): int { return 0; }").unwrap();
@@ -96,6 +97,44 @@ mod tests{
         assert!(super::super::check::check_native_portable_provider_candidate(&extra).is_err());
         assert!(compile_portable(&src.replace("pub fnc","fnc"),"pkg","1.0.0","billing","value").is_err());
         println!("LLVM_PORTABLE_PROVIDER_IR_PASS");
+    }
+    /// The fixture writes whole-number division as `a/b`; Atto spells it
+    /// `Integer.div_trunc(a,b)`. Operands are digits or a parenthesized group.
+    fn whole_number_division(expr:&str)->String{
+        let mut out=expr.to_owned();
+        while let Some(slash)=out.find('/'){
+            let bytes=out.as_bytes();
+            let group=|mut i:usize,step:isize|{
+                let mut depth=0i32;
+                loop{
+                    match bytes.get(i){
+                        Some(b'(')=>depth+=step as i32,
+                        Some(b')')=>depth-=step as i32,
+                        Some(c) if c.is_ascii_digit()||depth>0=>{}
+                        _=>break,
+                    }
+                    if depth<0{break;}
+                    let done=depth==0&&!bytes[i].is_ascii_digit();
+                    i=i.wrapping_add_signed(step);
+                    if done{break;}
+                }
+                i
+            };
+            let start=group(slash-1,-1).wrapping_add(1);
+            let end=group(slash+1,1);
+            out=format!("{}Integer.div_trunc({},{}){}",&out[..start],&out[start..slash],&out[slash+1..end],&out[end..]);
+        }
+        out
+    }
+    #[test]
+    fn fixture_division_is_rewritten_exactly(){
+        for (from,to) in [("42","42"),("1/0","Integer.div_trunc(1,0)"),
+            ("(0-7)/3","Integer.div_trunc((0-7),3)"),
+            ("(0-1)/(0-1)","Integer.div_trunc((0-1),(0-1))"),
+            ("(1/0)+(2+1)","(Integer.div_trunc(1,0))+(2+1)"),
+            ("(2+1)+(1/0)","(2+1)+(Integer.div_trunc(1,0))")]{
+            assert_eq!(whole_number_division(from),to);
+        }
     }
     // Opt-in: cargo test portable_provider_native_status -- --ignored --nocapture
     // This exercises the production compiler's emitted IR; no replacement IR.
@@ -145,7 +184,8 @@ mod tests{
             .strip_suffix("_llvm_i64ret0").unwrap().to_owned()+"_portable_i64a0";
         let mut checks=0;
         for (index,(expr,status,value)) in cases.iter().enumerate(){
-            let src=format!("namespace billing;\npub fnc value(): int {{ return {expr}; }}\n");
+            let source_expr=whole_number_division(expr);
+            let src=format!("namespace billing;\npub fnc value(): int {{ return {source_expr}; }}\n");
             let ir=compile_portable(&src,"pkg","1.0.0","billing","value").unwrap();
             let ll=dir.join("guest.ll");
             let c=dir.join("observer.c");
@@ -196,7 +236,8 @@ int main(void) {{
         assert_eq!(a,compile(src,"pkg","1.0.0","billing","value").unwrap());
         for invalid in [src.replace("pub fnc","fnc"),src.replace("billing","other"),
             src.replace("()","(int x)"),src.replace("4294967298","42; } fnc x(): int {return 0"),
-            src.replace("4294967298","1/*2*/"),src.replace("4294967298","9223372036854775808")] {
+            src.replace("4294967298","1/*2*/"),src.replace("4294967298","4/2"),
+            src.replace("4294967298","Integer.div_trunc"),src.replace("4294967298","Integer.rem(4,2)"),src.replace("4294967298","(4,2)"),src.replace("4294967298","9223372036854775808")] {
             assert!(compile(&invalid,"pkg","1.0.0","billing","value").is_err(),"{invalid}");
         }
         assert!(export_name("a/b","1","billing","value").is_err());

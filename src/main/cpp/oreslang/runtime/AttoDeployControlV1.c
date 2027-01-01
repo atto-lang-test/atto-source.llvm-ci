@@ -54,6 +54,7 @@ typedef struct {
     /* The automatic canary started here, and its latest report. */
     int canary_runs;
     uint32_t canary_steps;
+    int canary_held;
     AttoCanaryReportV1 canary;
     AttoDeployHealthV1 healthy;
     void* health_context;
@@ -496,7 +497,7 @@ static void head(Reply* r, AttoDeployStatusV1 st) { put(r, PROTOCOL "\t%d\t%s\n"
 
 static void inspect(AttoDeployControlV1* c, Reply* r) {
     head(r, ATTO_DEPLOY_OK);
-    put(r, "pid\t%ld\nimages\t%zu\n", (long)getpid(), atto_deploy_control_images_v1(c));
+    put(r, "pid\t%ld\nheld_canary\t1\nimages\t%zu\n", (long)getpid(), atto_deploy_control_images_v1(c));
     for (size_t i = 0; i < c->count; ++i) {
         const Cohort* e = &c->cohorts[i];
         AttoDeployHealthReportV1 h = {0};
@@ -514,6 +515,7 @@ static void inspect(AttoDeployControlV1* c, Reply* r) {
             static const char* const phases[] = {"idle", "running", "rolling-back", "promoted", "rolled-back", "halted"};
             put(r, "canary\t%s\ncanary_step\t%" PRIu32 "/%" PRIu32 "\ncanary_samples\t%" PRIu64 "\ncanary_failures\t%" PRIu64 "\n",
                 phases[e->canary.phase], e->canary.step + 1, e->canary_steps, e->canary.samples, e->canary.failures);
+            if (e->canary_held) put(r, "canary_waiting\t%d\n", e->canary.waiting != 0);
         }
     }
 }
@@ -521,11 +523,11 @@ static void inspect(AttoDeployControlV1* c, Reply* r) {
 /* A receipt means the operation ran (perhaps earlier). No receipt lines mean
  * that nothing ran for this request. */
 static void put_receipt(Reply* r, AttoDeployStatusV1 st, const AttoDeployOperationReceiptV1* got) {
-    static const char* const kinds[] = {"none", "stage", "traffic", "promote", "abort", "canary-start", "canary-cancel"};
+    static const char* const kinds[] = {"none", "stage", "traffic", "promote", "abort", "canary-start", "canary-cancel", "canary-continue"};
     head(r, st);
     if (!got->operation.sequence) { put(r, "ran\t0\n"); return; }
     put(r, "ran\t1\nreplayed\t%d\nkind\t%s\noperation\t%" PRIu64 ":%" PRIu64 "\nresult\t%s\n", got->replayed != 0,
-        got->kind >= 1 && got->kind <= 6 ? kinds[got->kind] : "unknown",
+        got->kind >= 1 && got->kind <= 7 ? kinds[got->kind] : "unknown",
         got->operation.namespace_id, got->operation.sequence, status_name(got->status));
     put(r, "epoch\t%" PRIu64 "\ncandidate_bps\t%" PRIu32 "\nmembers\t%zu\non_candidate\t%zu\n",
         got->routing.routing_epoch, got->routing.candidate_bps, got->routing.members, got->routing.on_candidate);
@@ -601,7 +603,8 @@ static AttoDeployStatusV1 stage(AttoDeployControlV1* c, Cohort* e, AttoDeployOpe
     return st;
 }
 
-/* "100,1000,10000" and "<samples per step>,<milliseconds per step>,<failures allowed>" */
+/* "100,1000,10000" and "<samples per step>,<milliseconds per step>,<failures allowed>",
+ * then ",held" for a canary that waits for canary-continue after each step. */
 static int parse_policy(char* steps, char* limits, AttoCanaryPolicyV1* p) {
     uint64_t v[ATTO_CANARY_MAX_STEPS] = {0};
     size_t n = 0;
@@ -612,6 +615,8 @@ static int parse_policy(char* steps, char* limits, AttoCanaryPolicyV1* p) {
         p->steps_bps[n] = (uint32_t)v[n];
     }
     p->step_count = (uint32_t)n;
+    char* const held = strstr(limits, ",held");
+    if (held && !held[5]) { *held = '\0'; p->held = 1; }
     n = 0;
     for (char *at = limits, *next; at; at = next, ++n) {
         next = strchr(at, ',');
@@ -641,6 +646,7 @@ static AttoDeployStatusV1 canary(Cohort* e, AttoDeployOperationIdV1 id, AttoDepl
         if (st == ATTO_DEPLOY_OK) {
             e->canary_runs = 1;
             e->canary_steps = q->policy.step_count;
+            e->canary_held = q->policy.held;
             e->canary = (AttoCanaryReportV1){.phase = ATTO_CANARY_RUNNING};
         }
     }
@@ -701,7 +707,8 @@ static int answer(AttoDeployControlV1* c, char* line, Reply* r) {
             if (n == 7 && strcmp(verb, "traffic") == 0 && parse_u64(f[6], &bps) && bps <= ATTO_DEPLOY_BPS_TOTAL) {
                 q.kind = ATTO_DEPLOY_OP_SET_TRAFFIC;
                 q.candidate_bps = (uint32_t)bps;
-            } else if (n == 6 && strcmp(verb, "promote") == 0) q.kind = ATTO_DEPLOY_OP_PROMOTE;
+            } else if (n == 6 && strcmp(verb, "canary-continue") == 0) q.kind = ATTO_DEPLOY_OP_CANARY_CONTINUE;
+            else if (n == 6 && strcmp(verb, "promote") == 0) q.kind = ATTO_DEPLOY_OP_PROMOTE;
             else if (n == 6 && strcmp(verb, "abort") == 0) q.kind = ATTO_DEPLOY_OP_ABORT;
             if (q.kind) {
                 const uint64_t before = epoch_of(e);
