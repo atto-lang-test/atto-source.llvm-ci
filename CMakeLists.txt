@@ -3592,6 +3592,10 @@ if(BUILD_TESTING)
           --clang "${ORE_NATIVE_ARRAY_CLANG}"
           --source-root "${CMAKE_CURRENT_SOURCE_DIR}")
     set_tests_properties(native_int_array_llvm_abi PROPERTIES TIMEOUT 120)
+    add_test(NAME native_int_array_view_layout
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_int_array_view_layout.sh"
+            "${ORE_NATIVE_ARRAY_CLANG}")
+    set_tests_properties(native_int_array_view_layout PROPERTIES TIMEOUT 60)
 
     # Actual Oreslang -> LLVM compiler-generated IR -> Clang linked with
     # the trusted region ABI. Separate from hand-authored native ABI fixture.

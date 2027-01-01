@@ -1160,6 +1160,11 @@ impl Lower<'_, '_> {
         value: Value,
     ) -> Result<Value, String> {
         if self.imports.http.is_some() {
+            // Only a failed `expect` writes to stderr from here. An HTTP
+            // program shows no text for a panic, so it goes without.
+            if stderr {
+                return Ok(constant(self.builder, 0));
+            }
             return Err("E_HTTP_STDIO_CONTINUATION_UNIMPLEMENTED".into());
         }
         let fd = if stderr { 2 } else { 1 };

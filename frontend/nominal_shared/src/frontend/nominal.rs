@@ -9023,6 +9023,12 @@ impl<'d> Checker<'d> {
                                 ),
                             ));
                         }
+                        if name == "expect" {
+                            let [message] = args else {
+                                return Err(error("expect requires one String message"));
+                            };
+                            return self.expect_success(scope, receiver, message);
+                        }
                         if !args.is_empty() {
                             return Err(error("sum inspection arity"));
                         }
