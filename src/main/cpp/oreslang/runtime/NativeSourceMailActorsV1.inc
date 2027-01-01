@@ -350,6 +350,7 @@ struct MailActor {
     uint64_t next_sequence = 0;
     size_t outstanding = 0; // accepted messages whose receive has not settled
     size_t reserved = 0;    // accepted messages of senders that have not committed
+    size_t waiting_bytes = 0; // MailMessage::bytes of the inbox and the reserved messages
     bool spawned = false, dropped = false; // a reserved slot until spawned
     bool start_counted = false, stopping = false, forced = false, ended = false, kicked = false;
     // Lane state.
@@ -367,6 +368,13 @@ struct MailActor {
     MailEvents events;
 #endif
 };
+// A message counts with its text and bytes, and with eight bytes for each value.
+size_t mail_bytes(const ores::source_transfer::FrozenValue &value) {
+    size_t bytes = sizeof(int64_t) + value.text.size() + (value.bytes ? value.bytes->bytes.size() : 0);
+    for (const auto &child : value.children)
+        bytes += mail_bytes(child);
+    return bytes;
+}
 // The code that sent a message, and its statement as MailEvent::site.
 const MailImage *mail_image_of([[maybe_unused]] const MailMessage &message) {
 #if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
@@ -515,6 +523,7 @@ void mail_discard(OresSourceRootContextV1 &context, LocalActor &sender) {
         }
         --target->mail->reserved;
         --target->mail->outstanding;
+        target->mail->waiting_bytes -= message.bytes;
         if (target->mail->unread && !mail_readable(message, target->mail->route.message_type(target->mail->type))) {
             --target->mail->unread;
             mail_kick_locked(context, *target);
@@ -678,7 +687,7 @@ void mail_end(OresSourceRootContextV1 &context, LocalActor &actor, bool failed) 
     for (auto &message : mail.inbox)
         wipe(message.payload);
     mail.inbox.clear();
-    mail.reserved = 0;
+    mail.reserved = mail.waiting_bytes = 0;
     for (auto &value : actor.init_values)
         wipe(value);
     actor.init_values.clear();
@@ -964,6 +973,7 @@ void mail_turn(OresSourceRootContextV1 &context, LocalActor &actor) {
         if (idle && (!mail.moving || mail.unread) && !mail.inbox.empty() && mail.receives < (mail.code.descriptor->serial & ORES_SOURCE_MAIL_ACTOR_SERIAL ? 1 : mail_live_receives)) {
             message = std::move(mail.inbox.front());
             mail.inbox.pop_front();
+            mail.waiting_bytes -= message.bytes;
             if (mail.unread && !mail_readable(message, mail.route.message_type(mail.type)))
                 --mail.unread;
             mail_translate(message, mail.code.message_type(mail.type));
