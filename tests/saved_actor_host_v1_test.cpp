@@ -6,6 +6,7 @@
 #include "oreslang/runtime/AttoSavedActorsV1.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -14,6 +15,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace atto::saved_actor_v1;
