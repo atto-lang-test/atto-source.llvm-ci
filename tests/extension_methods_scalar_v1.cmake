@@ -298,6 +298,35 @@ if !"yes".agrees() { return 2; }
 stdio.println("a".inc().inc());
 return 41.inc();]=] "a!!\n")
 
+# A namespace import calls extensions by qualified name and activates none.
+file(WRITE "${WORK}/plain.atto" [=[
+import namespace ints from "./ints.atto";
+pub define class Cell as pub let int value=4; pub next(): int { return ints.inc(self.value); } end
+pub extension mtd (int self) inc(): int { return self + 100; }
+pub fnc one(): int { return 1; }
+]=])
+set(prelude [=[
+use namespace app.main;
+import namespace ints from "./ints.atto";
+import namespace words as w from "./words.atto";
+import namespace plain as p, fnc one as uno from "./plain.atto";
+import [extension (inc, plus as add), fnc double] from "./ints.atto";
+extension mtd (int self) neg(): int { return 0 - self; }
+fnc trace(int n): int { stdio.println(n); return n; }
+]=])
+runs(namespace_files 42 "" [=[
+val n = 4;
+let p.Cell c = new p.Cell();
+if ints.inc(n) != n.inc() { return 1; }
+if p.inc(n) != 104 { return 2; }
+if ints.plus(trace(3), b: trace(1), a: trace(2)).inc() != 28 { return 3; }
+if c.next() + uno() + p.one() + double(1) + 1.neg() != 8 { return 4; }
+if !w.is_yes("yes") { return 5; }
+stdio.println(`<${w.inc(w.inc("a"))}>`);
+return ints.double(21);]=] "3\n1\n2\n<a!!>\n")
+set(prelude "use namespace numbers;\nextension mtd (int self) twice(): int { return self * 2; }\nfnc three(): int { return 3; }\n")
+runs(namespaced_entry 6 "" "return three().twice();")
+
 # Rejections: file "imports", then the body of main.
 function(rejects_import name diagnostic imports body)
     set(prelude "${imports}\n")
@@ -327,6 +356,25 @@ rejects_import(other_mixed_kind "E_UNSUPPORTED: 'import class'" "import extensio
 rejects_import(package_source "E_UNSUPPORTED" "import extension inc from pkg \"@a.b.c\";" "return 0;")
 rejects_import(namespaced_class "NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED" "import class Cell from \"./ns_class.atto\";" "return 0;")
 rejects_import(private_namespaced_function "private imported function 'hidden'" "import fnc hidden from \"./ints.atto\";" "return 0;")
+set(ints "import namespace ints from \"./ints.atto\";")
+rejects_import(namespace_activates_nothing "E_TYPE: unknown member 'inc'" "${ints}" "return 4.inc();")
+rejects_import(namespace_activates_nothing_local "array receiver|supports only" "${ints}" "val n = 4; return n.inc();")
+rejects_import(namespace_private_extension "E_PRIVATE" "${ints}" "return ints.one(4);")
+rejects_import(namespace_private_function "E_PRIVATE" "${ints}" "return ints.hidden(4);")
+rejects_import(namespace_unknown "E_UNBOUND" "${ints}" "return ints.nope(4);")
+rejects_import(namespace_receiver_type "requires int, got bool" "${ints}" "return ints.inc(true);")
+rejects_import(namespace_missing_receiver "call arity mismatch" "${ints}" "return ints.inc();")
+rejects_import(namespace_uncalled "unknown parameter 'ints.inc'" "${ints}" "val f = ints.inc; return 0;")
+rejects_import(namespace_shadowed "cannot be shadowed: 'ints'" "${ints}" "val ints = 1; return ints;")
+rejects_import(namespace_other_name "E_UNBOUND: imported file declares namespace 'ints', not 'nope'" "import namespace nope from \"./ints.atto\";" "return 0;")
+rejects_import(namespace_of_module "E_IMPORT_KIND: imported file declares module 'Shapes'" "import namespace Shapes from \"./shapes.atto\";" "return 0;")
+rejects_import(namespace_binding_twice "duplicate imported namespace binding" "import fnc double as ints from \"./ints.atto\";\n${ints}" "return 0;")
+rejects_import(namespace_package_in_list "E_UNSUPPORTED" "import namespace ints, fnc double from \"+/\";" "return 0;")
+rejects_import(namespace_package "NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED" "import namespace ints from \"checkout\";" "return 0;")
+rejects_import(list_without_kind "E_UNSUPPORTED: a mixed import list must name its import kinds" "import (double) from \"./ints.atto\";" "return 0;")
+rejects_import(list_mismatched_delimiter "expected '\\)'" "import (fnc double] from \"./ints.atto\";" "return 0;")
+rejects_import(namespaced_entry_class "NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED" "use namespace a;\ndefine class Cell as pub let int value=4; end\nextension mtd (int self) inc(): int { return 1; }" "return 0;")
+rejects_import(namespaced_entry_functions "NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED" "use namespace a;\nfnc one(): int { return 1; }" "return one();")
 # `extension` stays an ordinary name here, not an import kind.
 rejects_import(extension_as_name "expected 'module'" "import extension from \"./ints.atto\";" "return 0;")
 

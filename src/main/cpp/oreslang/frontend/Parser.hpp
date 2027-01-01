@@ -908,6 +908,8 @@ struct ModuleImport {
     bool selected_function = false;
     // `import extension name [as alias] from "path";` activates one extension method.
     bool selected_extension = false;
+    // `import namespace name [as alias] from "./path";` binds one file's public view.
+    bool namespace_file = false;
     std::string selected_module;
     std::string local_name;
     std::string path;
@@ -1046,6 +1048,7 @@ struct Program {
     std::vector<CooperativeScalarLoop> cooperative_loops;
     std::vector<ScalarGenerator> generators;
     std::string namespace_name;
+    std::size_t linked_units = 1; // source files combined by the module loader
     std::string module;
     bool module_exported = false;
     std::vector<ClassDecl> classes;

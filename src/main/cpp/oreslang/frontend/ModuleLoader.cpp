@@ -143,6 +143,7 @@ public:
         Program linked;
         linked.module = units.front()->program.module;
         linked.namespace_name = units.front()->program.namespace_name;
+        linked.linked_units = units.size();
         for (std::size_t index = 0; index < units.size(); ++index) {
             auto& unit = *units[index];
             // The current linker transports ordinary scalar/class/actor
@@ -720,6 +721,18 @@ private:
                 if (cls == target.class_exports.end() || !cls->second)
                     fail(current, "unknown or private imported class '" + imported.selected_module + "'");
                 current.class_imports.emplace(imported.local_name, std::make_pair(selected, imported.selected_module));
+            } else if (imported.namespace_file) {
+                // A file without a `use namespace` header takes the selected name.
+                const auto reject = [&](const std::string& reason) {
+                    fail(current, reason + " at byte " + std::to_string(imported.offset));
+                };
+                if (!target.program.module.empty())
+                    reject("E_IMPORT_KIND: imported file declares module '" + target.program.module +
+                           "', not a namespace; use 'import module " + target.program.module + "'");
+                if (!target.program.namespace_name.empty() &&
+                        target.program.namespace_name != imported.selected_module)
+                    reject("E_UNBOUND: imported file declares namespace '" + target.program.namespace_name +
+                           "', not '" + imported.selected_module + "'");
             } else if (target.program.module != imported.selected_module)
                 fail(current, "imported file does not declare selected module '" + imported.selected_module + "'");
             if (!imported.selected_class)
@@ -825,10 +838,11 @@ private:
             return;
         }
         if (function == target->functions.end() || !function->second.count(expr->arguments.size()))
-            fail(unit, "unknown function or wrong call arity '" + expr->name +
+            fail(unit, std::string(external && function == target->functions.end() ? "E_UNBOUND: " : "") +
+                "unknown function or wrong call arity '" + expr->name +
                 (function == target->functions.end() ? "': unknown function" : "': call arity mismatch"));
         if (external && !function->second.at(expr->arguments.size()))
-            fail(unit, "imported function is private: '" + expr->name + "'");
+            fail(unit, "E_PRIVATE: imported function is private: '" + expr->name + "'");
         expr->name = target->prefix + member;
     }
     std::string class_type(const Unit& unit, const std::string& name, bool constructing = false) {
