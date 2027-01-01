@@ -19,7 +19,7 @@ cases = {
         "fnc read(int x): int { return rt copy (rt borrow x); }",
         "borrowed reference may only be passed"),
     "share cannot box borrowed reference": (
-        "fnc read(int x): int { return rt share (rt borrow x); }",
+        "fnc read(int x): int { return share! (rt borrow x); }",
         "borrowed reference may only be passed"),
     "public owned qualifier": (
         "pub fnc main(): int { const value: owned int = 42; return 0; }",
