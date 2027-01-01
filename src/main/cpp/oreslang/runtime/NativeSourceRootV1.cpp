@@ -5443,6 +5443,8 @@ extern "C" int32_t ores_source_cli_try_read_line(int64_t stream, int64_t *ready,
     return ORES_SOURCE_OP_OK;
 }
 extern "C" int32_t ores_source_cli_task_scope_begin(int64_t *out) {
+    if (auto *const parent = mail_frame())
+        return mail_scope_begin(*parent, out);
     int64_t caller_id = 0;
     Pending *pending = nullptr;
     auto *context = request_caller(caller_id, pending);
@@ -5461,6 +5463,8 @@ extern "C" int32_t ores_source_cli_task_scope_begin(int64_t *out) {
     return ORES_SOURCE_OP_OK;
 }
 extern "C" int32_t ores_source_cli_task_scope_finish(int64_t scope_id, int64_t pc) {
+    if (auto *const parent = mail_frame())
+        return mail_scope_finish(*parent, scope_id, pc);
     int64_t caller_id = 0;
     Pending *pending = nullptr;
     auto *context = request_caller(caller_id, pending);
@@ -5486,6 +5490,8 @@ extern "C" int32_t ores_source_cli_task_scope_finish(int64_t scope_id, int64_t p
     return complete_local_pending_locked(*context, *pending) ? ORES_SOURCE_AWAIT_READY : ORES_SOURCE_AWAIT_PARKED;
 }
 extern "C" int32_t ores_source_cli_task_scope_result(void) {
+    if (auto *const parent = mail_frame())
+        return mail_scope_result(*parent);
     int64_t caller_id = 0;
     Pending *pending = nullptr;
     auto *context = request_caller(caller_id, pending);

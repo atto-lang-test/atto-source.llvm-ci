@@ -5,8 +5,10 @@
 // another turn of the actor, and it keeps its frame in the actor's heap. All of
 // this is lane state. No other thread sees these tasks, so none of it is locked.
 //
-// A frame that returns waits for its tasks. What a task threw, raised or
-// panicked with, and nobody awaited, is then the failure of that frame.
+// A frame that returns first cancels what its tasks have not finished and waits
+// for their end. Its own result stays. What a task had thrown, raised or panicked
+// with before that, and nobody awaited, is the failure of the frame. A function
+// that starts tasks has a scope of its own, which ends in the same way.
 
 // The running frame, if it belongs to a general actor.
 OresSourceTaskContextV1 *mail_frame() {
@@ -49,7 +51,7 @@ int32_t mail_task_await(OresSourceTaskContextV1 &parent, int64_t id, int64_t pc)
     pending.pc = pc;
     pending.completed = task->completed;
     if (!pending.completed) {
-        parent.home->mail->frames.at(parent.id).joins = id;
+        parent.home->mail->frames.at(parent.id).waits = true;
         return ORES_SOURCE_AWAIT_PARKED;
     }
     ATTO_SCHEDULE_RECORD("H %lld %d %lld", (long long)parent.id, static_cast<int>(pending.kind), (long long)id);
@@ -72,7 +74,7 @@ int32_t mail_task_discard(OresSourceTaskContextV1 &parent, int64_t id) {
     if (!task || parent.pending.kind != PendingKind::none)
         return ORES_SOURCE_OP_DENIED;
     task->result_discarded = true;
-    if (task->completed && (!task->error || task->cancelled))
+    if (task->completed && !unheard(*task))
         parent.home->mail->settled.erase(id);
     return ORES_SOURCE_OP_OK;
 }
@@ -83,11 +85,13 @@ void mail_cancel_task(OresSourceRootContextV1 &context, MailActor &mail, int64_t
     if (found == mail.frames.end() || found->second.task->cancelled)
         return;
     auto &frame = found->second;
+    if (frame.closing && frame.status != ORES_SOURCE_ROOT_COMPLETED)
+        return; // a failure that came first stays one
     frame.task->cancelled = true;
     mail_cancel_tasks(context, mail, id);
     if (frame.closing)
         frame.status = ORES_SOURCE_ROOT_FAILED;
-    else if (std::exchange(frame.joins, 0))
+    else if (std::exchange(frame.waits, false))
         mail.held.emplace_back(id, ORES_NATIVE_WAKE_CANCELLED);
     else if (frame.task->ticket.slot_generation)
         (void)publish_wake(context, frame.task->ticket, ORES_NATIVE_WAKE_CANCELLED);
@@ -97,6 +101,63 @@ void mail_cancel_tasks(OresSourceRootContextV1 &context, MailActor &mail, int64_
     for (auto &[id, frame] : mail.frames)
         if (frame.role == MailRole::task && frame.task->owner_task == parent)
             mail_cancel_task(context, mail, id);
+}
+bool mail_scope_ended(const MailActor &mail, int64_t parent, int64_t scope) {
+    return std::none_of(mail.frames.begin(), mail.frames.end(), [&](const auto &entry) {
+        return entry.second.role == MailRole::task && entry.second.task->owner_task == parent && entry.second.task->scope_id == scope;
+    });
+}
+int32_t mail_scope_begin(OresSourceTaskContextV1 &parent, int64_t *out) {
+    if (!out || parent.pending.kind != PendingKind::none || parent.scope_stack.size() >= 32)
+        return ORES_SOURCE_OP_DENIED;
+    *out = parent.owner->new_handle();
+    parent.scope_stack.push_back(*out);
+    return ORES_SOURCE_OP_OK;
+}
+int32_t mail_scope_finish(OresSourceTaskContextV1 &parent, int64_t scope, int64_t pc) {
+    auto &mail = *parent.home->mail;
+    auto &pending = parent.pending;
+    if (pc <= 0 || pending.kind != PendingKind::none || parent.scope_stack.empty() || parent.scope_stack.back() != scope)
+        return ORES_SOURCE_AWAIT_DENIED;
+    for (auto &[id, frame] : mail.frames)
+        if (frame.role == MailRole::task && frame.task->owner_task == parent.id && frame.task->scope_id == scope)
+            mail_cancel_task(*parent.owner, mail, id);
+    pending.kind = PendingKind::task_scope;
+    pending.owner_task = parent.id;
+    pending.future = scope;
+    pending.pc = pc;
+    pending.completed = mail_scope_ended(mail, parent.id, scope);
+    if (!pending.completed) {
+        mail.frames.at(parent.id).waits = true;
+        return ORES_SOURCE_AWAIT_PARKED;
+    }
+    ATTO_SCHEDULE_RECORD("H %lld %d %lld", (long long)parent.id, static_cast<int>(pending.kind), (long long)scope);
+    return ORES_SOURCE_AWAIT_READY;
+}
+int32_t mail_scope_result(OresSourceTaskContextV1 &parent) {
+    auto &settled = parent.home->mail->settled;
+    const auto scope = parent.pending.future;
+    if (parent.pending.kind != PendingKind::task_scope || !parent.pending.completed || parent.scope_stack.empty() ||
+        parent.scope_stack.back() != scope)
+        return ORES_SOURCE_OP_DENIED;
+    int32_t status = ORES_SOURCE_OP_OK;
+    for (auto i = settled.begin(); i != settled.end();) {
+        auto &task = *i->second;
+        if (task.owner_task != parent.id || task.scope_id != scope) {
+            ++i;
+            continue;
+        }
+        if (task.panicked)
+            status = ORES_SOURCE_OP_DENIED;
+        else if (unheard(task) && status == ORES_SOURCE_OP_OK) {
+            status = task.raised ? ORES_SOURCE_OP_RAISED : ORES_SOURCE_OP_ERROR;
+            parent.operation_failure = std::move(task.error); // the first one describes the failure of the scope
+        }
+        i = settled.erase(i);
+    }
+    parent.scope_stack.pop_back();
+    parent.pending = {};
+    return status;
 }
 // Takes the result out of the frame's regions, which are still attached.
 void mail_keep_result(OresSourceTaskContextV1 &task, int64_t &status, int64_t value) {
@@ -111,10 +172,9 @@ void mail_keep_result(OresSourceTaskContextV1 &task, int64_t &status, int64_t va
     if (!kept)
         status = ORES_SOURCE_ROOT_FAILED;
 }
-// A failure that nobody has seen. One of a cancelled task was asked for.
 OresSourceTaskContextV1 *mail_unheard(MailActor &mail, int64_t parent) {
     for (auto &[id, task] : mail.settled)
-        if (task->owner_task == parent && task->error && !task->cancelled)
+        if (task->owner_task == parent && unheard(*task))
             return task.get();
     return nullptr;
 }
@@ -139,8 +199,7 @@ void mail_returned(OresSourceRootContextV1 &context, LocalActor &actor, int64_t 
     frame.status = status;
     if (frame.role != MailRole::task)
         mail_commit(context, actor);
-    if (!completed)
-        mail_cancel_tasks(context, mail, id);
+    mail_cancel_tasks(context, mail, id);
 }
 void mail_task_finish(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, int64_t status) {
     auto &mail = *actor.mail;
@@ -163,15 +222,16 @@ void mail_task_finish(OresSourceRootContextV1 &context, LocalActor &actor, int64
     task->completed = true;
     ATTO_SCHEDULE_RECORD("J %lld", (long long)id);
     const auto parent_id = task->owner_task;
-    if (!task->result_discarded || (task->error && !task->cancelled))
+    if (!task->result_discarded || unheard(*task))
         mail.settled.emplace(id, std::move(task));
     mail_forget_frame(mail, id);
     auto &parent = mail.frames.at(parent_id);
     --parent.children;
-    if (parent.joins == id) {
-        parent.joins = 0;
-        parent.task->pending.completed = true;
-        ATTO_SCHEDULE_RECORD("H %lld %d %lld", (long long)parent_id, static_cast<int>(PendingKind::task_join), (long long)id);
+    auto &pending = parent.task->pending;
+    if (parent.waits && (pending.kind == PendingKind::task_join ? pending.future == id : mail_scope_ended(mail, parent_id, pending.future))) {
+        parent.waits = false;
+        pending.completed = true;
+        ATTO_SCHEDULE_RECORD("H %lld %d %lld", (long long)parent_id, static_cast<int>(pending.kind), (long long)pending.future);
         mail.held.emplace_back(parent_id, ORES_NATIVE_WAKE_READY);
     } else if (parent.closing && !parent.children)
         mail_finish(context, actor, parent_id, parent.status);

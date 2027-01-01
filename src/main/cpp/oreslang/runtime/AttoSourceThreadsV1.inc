@@ -73,13 +73,13 @@ int32_t run_thread_entry(AttoSourceThreadV1 &thread) {
 void *thread_main(void *raw) {
     auto &thread = *static_cast<AttoSourceThreadV1 *>(raw);
     auto &context = *thread.owner;
-    if (!thread.name.empty()) {
+    // Without a name of its own, Linux would show the name of the thread that started it, such as "own:Actor".
+    const char *name = thread.name.empty() ? "thread" : thread.name.c_str();
 #if defined(__APPLE__)
-        (void)pthread_setname_np(thread.name.c_str());
+    (void)pthread_setname_np(name);
 #else
-        (void)pthread_setname_np(pthread_self(), thread.name.c_str());
+    (void)pthread_setname_np(pthread_self(), name);
 #endif
-    }
     active_thread = &thread;
     const int32_t status = run_thread_entry(thread);
     active_thread = nullptr;

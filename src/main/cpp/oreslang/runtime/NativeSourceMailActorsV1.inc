@@ -223,7 +223,7 @@ struct MailFrame {
     std::unique_ptr<OresSourceTaskContextV1> task;
     MailRole role = MailRole::receive;
     size_t children = 0;     // its tasks that have not ended
-    int64_t joins = 0;       // the one it waits for
+    bool waits = false;      // for its tasks, which put it back on the lane
     bool closing = false;    // it returned `status` and waits for its tasks
     int64_t status = 0;
 };
@@ -716,7 +716,7 @@ void mail_run(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, b
                                  schedule_object(task.pending));
             task_detach(task);
         } else {
-            if (task.pending.kind != PendingKind::none)
+            if (task.pending.kind != PendingKind::none || (status == ORES_SOURCE_ROOT_COMPLETED && !task.scope_stack.empty()))
                 status = ORES_SOURCE_ROOT_FAILED;
             if (role == MailRole::task)
                 mail_keep_result(task, status, value);
@@ -742,7 +742,7 @@ void mail_run(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, b
             mail.holder = id;
         else
             mail_commit(context, actor);
-        if (!frame.joins) // a task of this actor puts its parent back on the lane itself
+        if (!frame.waits)
             mail_arm(context, actor, task);
         return;
     }
