@@ -69,25 +69,25 @@
 -    pub(crate) fn state_arrays(&self) -> usize {
 +    pub fn state_arrays(&self) -> usize {
          let kinds = self.state_kinds.iter();
-@@ -542,2 +556,4 @@
+@@ -548,2 +562,4 @@
          let init_layouts = layouts(&init_types)?;
 +        let init_names = first.0.params.iter().map(|param| param.name.clone());
 +        let init_names = init_names.collect();
          let mut open: HashMap<String, bool> = actor
-@@ -649,2 +665,3 @@
+@@ -655,2 +671,3 @@
                  init_types,
 +                init_names,
                  state_kinds,
-@@ -1420,2 +1437,3 @@
+@@ -1438,2 +1455,3 @@
                      init: mail.init_layouts.clone(),
 +                    arguments: mail.arguments(),
                      state_kinds: mail.state_kinds.clone(),
-@@ -1437,3 +1455,3 @@
+@@ -1455,3 +1473,3 @@
  }
 -pub(crate) const SEND_ERROR_SCHEMA: i64 = (1 << 25) + 9;
 +pub const SEND_ERROR_SCHEMA: i64 = (1 << 25) + 9;
  pub(super) const RESULT_OK: i64 = 11;
-@@ -1461,2 +1479,26 @@
+@@ -1479,2 +1497,26 @@
      // from reading the arrays of the old code as something else.
 +    #[test]
 +    fn arguments_are_described_apart_from_the_contract() {

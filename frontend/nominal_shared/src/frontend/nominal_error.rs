@@ -60,6 +60,9 @@ impl RawError {
     pub(super) fn name(&self) -> &str {
         &self.name
     }
+    pub(super) fn public(&self) -> bool {
+        self.public
+    }
     pub(super) fn walk(&mut self, visit: &mut generics::Visit<'_>) -> Result<(), String> {
         if let Some(parent) = &mut self.parent {
             visit(generics::Node::Type(parent))?;
@@ -225,6 +228,8 @@ impl Declarations {
                 });
             }
         }
+        // A parent can be in another file of the namespace.
+        self.share_errors();
         let mut raws = Vec::new();
         for unit in 0..self.units.len() {
             for raw in self.units[unit].errors.clone() {
@@ -345,7 +350,7 @@ impl Declarations {
         let Some(class) = self.error_names.get(&(owner, name.to_owned())).copied() else {
             return Ok(None);
         };
-        if !self.reaches(owner, name, unit) && !self.errors[class].public {
+        if !self.admits((owner, name, None), unit, self.errors[class].public) {
             return Err(error(format!("private class {name}")));
         }
         Ok(Some(Ty::ErrorClass(class)))

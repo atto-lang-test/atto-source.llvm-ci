@@ -58,7 +58,7 @@ fn of_local(local: usize) -> std::ops::Range<Column> {
 }
 /// Elements that hold no reference.
 fn scalar(ty: Ty) -> bool {
-    matches!(ty, Ty::Int | Ty::Bool | Ty::Enum(_))
+    matches!(ty, Ty::Int | Ty::Double | Ty::Bool | Ty::Enum(_))
 }
 /// The row class when `class` is a store. What a function value captures also has
 /// a class number, which is beyond the declared ones.
