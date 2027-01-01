@@ -27,14 +27,14 @@ define module num as
     fi
     if left > 0; do
       if right > 0; do
-        return left <= 9223372036854775807 / right;
+        return left <= Integer.div_trunc(9223372036854775807, right);
       fi
-      return right >= -9223372036854775808 / left;
+      return right >= Integer.div_trunc(-9223372036854775808, left);
     fi
     if right > 0; do
-      return left >= -9223372036854775808 / right;
+      return left >= Integer.div_trunc(-9223372036854775808, right);
     fi
-    return left >= 9223372036854775807 / right;
+    return left >= Integer.div_trunc(9223372036854775807, right);
   }
   pub fnc can_div(int left, int right): bool {
     if right == 0; do
@@ -64,7 +64,7 @@ define module num as
     if !can_div(left, right); do
       return Err("num: division by zero or overflow");
     fi
-    return Ok(left / right);
+    return Ok(Integer.div_trunc(left, right));
   }
   pub fnc checked_rem(int left, int right): Result<int, String> {
     if !can_div(left, right); do
@@ -154,7 +154,7 @@ define module num as
       if factor % 2 != 0; do
         product = wrapping_add(product, term);
       fi
-      factor = factor / 2;
+      factor = Integer.div_trunc(factor, 2);
       term = wrapping_add(term, term);
     }
     if negative; do

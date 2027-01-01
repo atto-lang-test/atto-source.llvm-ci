@@ -22,7 +22,7 @@ endforeach()
 set(prelude [=[
 extension mtd (int self) inc(): int { return self + 1; }
 extension mtd (int self) plus(int a, int b): int { return self + a * 10 + b; }
-extension mtd (int self) even(): bool { return self / 2 * 2 == self; }
+extension mtd (int self) even(): bool { return Integer.div_trunc(self, 2) * 2 == self; }
 extension mtd (int self) add(int k): int { return self + k; }
 extension mtd (int self) get(int k): int { return self - k; }
 extension mtd (bool self) num(): int { if self { return 1; } return 0; }
@@ -68,7 +68,7 @@ endfunction()
 runs(accepted 0 [=[
 declare type Code = int;
 extension mtd (Code self) twice(): int { return self + self; }
-define mtd half on Code(): int { return self / 2; }
+define mtd half on Code(): int { return Integer.div_trunc(self, 2); }
 extension mtd (int self) ev(): bool { if self == 0 { return true; } return (self - 1).od(); }
 extension mtd (int self) od(): bool { if self == 0 { return false; } return (self - 1).ev(); }
 extension mtd (int self) nothing(): void { return; }
