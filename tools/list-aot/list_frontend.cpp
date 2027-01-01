@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include "../../src/main/cpp/oreslang/frontend/PrimitiveSpelling.hpp"
 
 namespace {
 using std::string;
@@ -41,7 +42,9 @@ std::vector<Token> lex(const string& s) {
         } else if (string("()[]{},:;!.=<>+-*").find(c) == string::npos) {
             throw std::runtime_error("E_LIST_TOKEN at byte " + to_string(start));
         }
-        result.push_back({s.substr(start, i-start), start});
+        string word = s.substr(start, i-start);
+        word = oreslang::frontend::canonical_primitive_after(result.empty() ? "" : result.back().text, word);
+        result.push_back({word, start});
         if (result.size() > 16384) throw std::runtime_error("E_LIST_TOKENS");
     }
     result.push_back({"", s.size()});

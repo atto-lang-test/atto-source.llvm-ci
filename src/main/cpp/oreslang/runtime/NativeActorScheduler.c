@@ -249,6 +249,8 @@ struct OresNativeActorScheduler {
     ReadyQueue queues[TURN_CLASSES];
     size_t ready_counts[TURN_CLASSES];
     int prefer_cooperate; /* DATA gets the first contested turn */
+    /* Turns of a higher class that ran while new tasks or DATA were ready. */
+    unsigned passed_over[2];
     /* Carrier affinity (CONTINUATION_LOCALITY_V1 rule 5): a carrier picks a
      * lane it ran last from the first affinity_window entries of a WAKE,
      * TASK or DATA queue. head_skips bounds how often a queue head can be
@@ -704,11 +706,30 @@ static void record_ready_claim_locked(OresNativeActorScheduler* s, int k,
     slot->next_victim[k] = (home + 1) % s->worker_count;
     if (s->stolen_turns != UINT64_MAX) ++s->stolen_turns;
 }
+/* WAKE goes before new tasks, and both before DATA, but not for ever: work that
+ * wakes at once again and again would keep everything else of its pool from
+ * running. After this many turns the waiting class gets one. */
+enum { MAX_PASSED_OVER = 16 };
+static const int yielding_class[2] = { TURN_TASK, TURN_DATA };
+static void record_passed_over_locked(OresNativeActorScheduler* s, int kind) {
+    if (kind == TURN_CONTROL || kind == TURN_CLEANUP) return;
+    for (int i = 0; i < 2; ++i) {
+        const int waiting = yielding_class[i];
+        if (kind == waiting || !s->ready_counts[waiting]) s->passed_over[i] = 0;
+        else if (s->passed_over[i] < MAX_PASSED_OVER) ++s->passed_over[i];
+    }
+}
 static int find_ready(OresNativeActorScheduler* s, size_t* actor, int* kind,
         size_t recent_actor, unsigned consecutive, CarrierSlot* slot) {
     if (s->ready_counts[TURN_CONTROL]) {
         /* Supervisor CONTROL stays strict FIFO: priority, not locality. */
         *actor = s->queues[TURN_CONTROL].head; *kind = TURN_CONTROL;
+        return 1;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (s->passed_over[i] < MAX_PASSED_OVER || !s->ready_counts[yielding_class[i]]) continue;
+        *kind = yielding_class[i];
+        *actor = pick_ready_locked(s, *kind, slot);
         return 1;
     }
     if (s->ready_counts[TURN_WAKE]) {
@@ -1117,6 +1138,7 @@ static void run_carrier(CarrierSlot* slot,
             }
         }
         record_ready_claim_locked(s, kind, i, slot);
+        record_passed_over_locked(s, kind);
         if (s->ready_counts[TURN_DATA] && s->ready_counts[TURN_COOPERATE]) {
             if (kind == TURN_COOPERATE) s->prefer_cooperate = 0;
             if (kind == TURN_DATA) s->prefer_cooperate = 1;

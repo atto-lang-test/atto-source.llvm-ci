@@ -590,6 +590,8 @@ static void inspect(AttoDeployControlV1* c, Reply* r) {
         else put(r, "candidate_bps\tunknown\n");
         put(r, "members\t%zu\non_candidate\t%zu\nstable_unhealthy\t%zu\ncandidate_unhealthy\t%zu\n",
             h.stable_members + h.candidate_members, h.candidate_members, h.stable_unhealthy, h.candidate_unhealthy);
+        const char* const arguments = e->ops->arguments ? e->ops->arguments(e->target) : "";
+        if (*arguments) put(r, "arguments\t%s\n", arguments);
         put_image(r, "stable", &e->stable, epoch == e->epoch);
         put_image(r, "candidate", &e->candidate, epoch == e->epoch);
         if (epoch == e->epoch && e->candidate.known && e->key_argument) put(r, "key\targument:%" PRIu64 "\n", e->key_argument);
