@@ -233,6 +233,17 @@ impl Declarations {
                         .any(|other| other.name == field.name && other.ty == field.ty)
                 })
         };
+        if !blocks.is_empty() {
+            for field in own {
+                if self.state_arrays(field.ty)? != 0 {
+                    return Err(error(format!(
+                        "E_STATE: {}: an actor with an array in its state cannot have one yet, and '{}' is an array",
+                        blocks[0].title(),
+                        field.name
+                    )));
+                }
+            }
+        }
         let mut migrations: Vec<Migration> = Vec::new();
         for raw in blocks {
             let title = raw.title();
@@ -300,7 +311,10 @@ impl Declarations {
     pub(super) fn mail_field(&self, slot: &StateSlot, default: Option<MailDefault>) -> MailField {
         MailField {
             text: format!("{}:{}", slot.name, self.contract_type(slot.ty)),
-            cells: self.enum_cells(slot.ty).map_or(1, <[Ty]>::len),
+            cells: match self.state_arrays(slot.ty) {
+                Ok(arrays @ 1..) => arrays,
+                _ => self.enum_cells(slot.ty).map_or(1, <[Ty]>::len),
+            },
             default,
         }
     }

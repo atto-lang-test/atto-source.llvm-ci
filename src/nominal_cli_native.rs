@@ -526,6 +526,8 @@ impl Lower<'_, '_> {
                 | CliOp::MailReport
                 | CliOp::MailStateGet(_)
                 | CliOp::MailStateSet(_)
+                | CliOp::MailStateArray(..)
+                | CliOp::MailStateAssign(_)
         ) {
             return self.mail_operation(op, args);
         }
@@ -644,7 +646,9 @@ impl Lower<'_, '_> {
             | CliOp::MailBroadcast
             | CliOp::MailReport
             | CliOp::MailStateGet(_)
-            | CliOp::MailStateSet(_) => unreachable!(),
+            | CliOp::MailStateSet(_)
+            | CliOp::MailStateArray(..)
+            | CliOp::MailStateAssign(_) => unreachable!(),
             CliOp::StreamNext(..) => return Err("E_STREAM_NEXT_REQUIRES_CONTINUATION".into()),
         };
         self.cli_checked(function, args, schema, error_schema, has_out)

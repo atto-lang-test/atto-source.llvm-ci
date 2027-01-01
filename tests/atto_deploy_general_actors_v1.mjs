@@ -8,10 +8,13 @@ import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { connect } from 'node:net';
 import { join, resolve } from 'node:path';
-import { change, image, option, program, root, run, Running, sanitize, work } from './general_actor_harness_v1.mjs';
+import { change, clang, forImages, image, option, program, root, run, Running, sanitize, work } from './general_actor_harness_v1.mjs';
 
 const client = resolve(option('deploy'));
 const crew = readFileSync(join(root, 'tests/fixtures/general-actor-upgrade-v1/crew.atto'), 'utf8');
+// The command builds images with the compiler that this test uses for them.
+Object.assign(process.env, { CLANG: clang, ATTO_LLVM: forImages.compiler, ATTO_CRANELIFT: forImages.compiler });
+const fromSource = (name) => ['--source', join(work, `${name}.atto`), '--compiler', forImages.emit ? 'atto-cranelift' : 'atto-llvm'];
 const pause = (ms) => new Promise((next) => setTimeout(next, ms));
 const sockets = mkdtempSync('/tmp/atto-crew.'); // a socket path may have 103 bytes
 
@@ -108,6 +111,23 @@ const scenarios = {
     await app.worker(0, 'promote');
     assert.deepEqual(await app.work(), all('v3'));
     await app.until_('the old version stays loaded', async () => (await app.inspect()).images === '1');
+    await app.finish();
+  },
+  async 'a version is built from its source'(app) {
+    writeFileSync(join(work, 'broken.atto'), 'define module crew as\n');
+    await app.worker(2, 'stage', ...fromSource('broken'));
+    await app.worker(1, 'stage', ...fromSource('otherState'));
+    assert.deepEqual([(await app.inspect()).candidate, (await app.inspect()).images], ['none', '0']);
+    await app.worker(0, 'stage', ...fromSource('v2'));
+    await app.worker(0, 'traffic', '--percent', '100');
+    assert.deepEqual(await app.work(), all('v2'));
+    await app.worker(0, 'promote');
+    let over = false;
+    const ended = app.worker(0, 'canary', ...fromSource('v3'), '--steps', '50,100', '--samples', '4', '--step-timeout', '60').finally(() => { over = true; });
+    ended.catch(() => {});
+    while (!over) await app.work();
+    await ended;
+    assert.deepEqual(await app.work(), all('v3'));
     await app.finish();
   },
   async 'types are deployed one by one'(app) {
