@@ -181,6 +181,7 @@ struct Service {
     std::uint64_t vm_generation = 0;
     std::uint64_t ref = 0;
     std::uint64_t token = 0;
+    std::shared_ptr<void> context;
     OresVmGuestKind kind{}; // takes messages of the same size as the guest's kind, and needs no memory in the cage
     // Under the queue's mutex. Linked in place, because a guest's commit must be able to do it without allocating.
     bool waiting = false;
@@ -1038,8 +1039,8 @@ struct TenantVmHost::Core {
     // Mail is host memory that tenants choose the size of, so it is charged twice: to the VM, so
     // no tenant can hold more than its share, and to the host, so all of them together cannot
     // run the process out of memory. That would end every tenant, not just the greedy one.
-    bool charge_mail_locked(Vm& vm, std::size_t bytes) {
-        const std::uint64_t cost = bytes + kMailOverheadBytes;
+    bool charge_mail_locked(Vm& vm, std::size_t bytes) { return charge_locked(vm, bytes + kMailOverheadBytes); }
+    bool charge_locked(Vm& vm, std::uint64_t cost) {
         if (cost > vm.spec.limits.max_queued_bytes - std::min(vm.spec.limits.max_queued_bytes, vm.queued_bytes)) return false;
         std::uint64_t total = queued_bytes.load(std::memory_order_relaxed);
         do {
@@ -1048,8 +1049,8 @@ struct TenantVmHost::Core {
         vm.queued_bytes += cost;
         return true;
     }
-    void refund_mail_locked(Vm& vm, std::size_t bytes) {
-        const std::uint64_t cost = bytes + kMailOverheadBytes;
+    void refund_mail_locked(Vm& vm, std::size_t bytes) { refund_locked(vm, bytes + kMailOverheadBytes); }
+    void refund_locked(Vm& vm, std::uint64_t cost) {
         vm.queued_bytes -= cost;
         queued_bytes.fetch_sub(cost, std::memory_order_relaxed);
     }
@@ -1811,7 +1812,8 @@ VmSpawnResult TenantVmHost::spawn_actor(const VmHandle& handle, std::uint32_t ki
     return out;
 }
 
-VmSpawnResult TenantVmHost::spawn_service(const VmHandle& handle, std::uint32_t kind, const ServiceQueue& queue, std::uint64_t token) {
+VmSpawnResult TenantVmHost::spawn_service(const VmHandle& handle, std::uint32_t kind, const ServiceQueue& queue, std::uint64_t token,
+                                          std::shared_ptr<void> context) {
     VmSpawnResult out;
     Status status = Status::Ok;
     auto vm = core_->resolve(handle.root_, handle.vm_, handle.generation_, status);
@@ -1823,6 +1825,7 @@ VmSpawnResult TenantVmHost::spawn_service(const VmHandle& handle, std::uint32_t 
     service->vm = vm;
     service->vm_generation = vm->generation;
     service->token = token;
+    service->context = std::move(context);
     std::lock_guard<std::mutex> lock(vm->mutex);
     if (vm->current_phase() != Phase::Running) { out.status = Status::NotRunning; return out; }
     std::uint64_t ref = 0;
@@ -1857,6 +1860,7 @@ bool ServiceQueue::take(ServiceMail& out) {
         out.payload = std::move(mail.bytes);
         out.charged_ = out.payload.size();
         out.token = service->token;
+        out.context = service->context;
         out.service_ = service->ref;
         out.sender.root_ = service->root;
         out.sender.vm_ = vm;
@@ -1880,10 +1884,53 @@ ServiceMail& ServiceMail::operator=(ServiceMail&& other) noexcept {
     service_ = other.service_;
     charged_ = other.charged_;
     token = other.token;
+    context = std::move(other.context);
     sender = std::move(other.sender);
     sender_kind = other.sender_kind;
     payload = std::move(other.payload);
     return *this;
+}
+
+// The request's place at its service.
+template <class Core>
+static void leave(Core& core, Vm& vm, std::uint64_t service) {
+    std::uint32_t slot = 0;
+    if (Actor* actor = core.resolve_actor_locked(vm, service, &slot)) {
+        --actor->reserved;
+        core.release_if_done_locked(vm, *actor, slot);
+    }
+}
+
+Status ServiceMail::answer(std::vector<std::uint8_t> bytes) {
+    const auto core = std::static_pointer_cast<TenantVmHost::Core>(core_);
+    const auto vm = std::static_pointer_cast<Vm>(vm_);
+    if (!core || !vm) return Status::InvalidArgument;
+    std::list<Mail> mail(1);
+    {
+        std::lock_guard<std::mutex> lock(vm->mutex);
+        const Phase phase = vm->current_phase();
+        if (phase != Phase::Running && phase != Phase::Quiescing) return Status::NotRunning;
+        std::uint32_t slot = 0;
+        Actor* const actor = core->resolve_actor_locked(*vm, sender.ref_, &slot);
+        if (!actor) return core->was_terminated_locked(*vm, sender.ref_) ? Status::ActorTerminated : Status::UnknownActor;
+        if (actor->stopping) return Status::ActorStopping;
+        if (bytes.size() > TenantVmHost::Core::mail_capacity(*actor->kind, vm->spec.limits)) return Status::PayloadTooLarge;
+        if (bytes.size() > charged_) {
+            if (!core->charge_locked(*vm, bytes.size() - charged_)) return Status::Busy;
+        } else {
+            core->refund_locked(*vm, charged_ - bytes.size());
+        }
+        mail.front().bytes = std::move(bytes);
+        actor->mailbox.splice(actor->mailbox.end(), mail); // with the request's count in the tenant's mail
+        try {
+            core->make_ready_locked(vm, slot);
+        } catch (...) { // out of memory. Its next message wakes it.
+        }
+        leave(*core, *vm, service_);
+    }
+    core_.reset();
+    vm_.reset();
+    return Status::Ok;
 }
 
 void ServiceMail::finish() noexcept {
@@ -1898,11 +1945,7 @@ void ServiceMail::finish() noexcept {
         const Phase phase = vm->current_phase();
         if (phase != Phase::Running && phase != Phase::Quiescing) return; // fail() has settled the rest
         --vm->inflight;
-        std::uint32_t slot = 0;
-        if (Actor* actor = core->resolve_actor_locked(*vm, service_, &slot)) {
-            --actor->reserved;
-            core->release_if_done_locked(*vm, *actor, slot);
-        }
+        leave(*core, *vm, service_);
     }
     core->maybe_retire(vm);
 }

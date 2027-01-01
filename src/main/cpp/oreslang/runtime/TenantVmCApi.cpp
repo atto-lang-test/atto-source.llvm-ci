@@ -483,6 +483,16 @@ int32_t ores_vm_c_services_take(OresVmCServices* s, OresVmCServiceMail* out) {
     out->owner = taken.release();
     return 1;
 }
+int32_t ores_vm_c_service_answer(const OresVmCServiceMail* mail, const uint8_t* answer, uint32_t answer_length) {
+    if (!mail || !mail->owner || (!answer && answer_length)) return ORES_VM_C_INVALID_ARGUMENT;
+    try {
+        std::vector<std::uint8_t> payload;
+        if (answer_length) payload.assign(answer, answer + answer_length);
+        return code(static_cast<TakenMail*>(mail->owner)->mail.answer(std::move(payload)));
+    } catch (...) {
+        return ORES_VM_C_BUSY;
+    }
+}
 void ores_vm_c_service_mail_free(const OresVmCServiceMail* mail) {
     if (mail) delete static_cast<TakenMail*>(mail->owner);
 }

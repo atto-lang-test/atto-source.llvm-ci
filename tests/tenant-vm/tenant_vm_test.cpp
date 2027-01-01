@@ -1875,6 +1875,95 @@ void requests_count_until_they_are_finished() {
     CHECK_EQ(asked(moved), 2);
 }
 
+void an_answer_takes_its_requests_place() {
+    TenantVmHost host;
+    ServiceQueue queue;
+    Served t(host, queue, "t", 0, 2);
+    const auto add = [](std::int64_t n) { return words({STEP_ADD, n, 0, STEP_COMMIT, 0, 0}); };
+    CHECK(t.ask({1, 2}));
+    ServiceMail one, two_;
+    CHECK(queue.take(one));
+    CHECK(queue.take(two_));
+    // The sender works for a while, and its mailbox is full.
+    std::unique_ptr<TurnListener> none;
+    CHECK_STATUS(host.start(t.guest, words({STEP_BURN, 100000000, 0}), none), Status::Ok);
+    for (int i = 0; i < 20000 && host.snapshot(t.vm).inflight != 2; ++i) std::this_thread::sleep_for(Ms(1));
+    CHECK_STATUS(host.start(t.guest, add(10), none), Status::Ok);
+    CHECK_STATUS(host.start(t.guest, add(10), none), Status::Ok);
+    CHECK_STATUS(host.start(t.guest, add(10), none), Status::MailboxFull);
+    CHECK_STATUS(one.answer(Bytes(1 << 20)), Status::PayloadTooLarge); // and the request is still open
+    CHECK_EQ(asked(one), 1);
+    CHECK_STATUS(one.answer(add(100)), Status::Ok);
+    CHECK_STATUS(one.answer(add(100)), Status::InvalidArgument); // once only
+    one.finish();
+    CHECK_STATUS(two_.answer({}), Status::Ok); // shorter than the request
+    CHECK_STATUS(host.start(t.guest, add(10), none), Status::MailboxFull); // for others it is as full as before
+    for (int i = 0; i < 20000 && host.snapshot(t.vm).inflight; ++i) std::this_thread::sleep_for(Ms(1));
+    CHECK_EQ(two(host.call(t.guest, {}).get().payload)[0], 120);
+    CHECK_EQ(host.snapshot(t.vm).inflight, std::size_t{0});
+    CHECK_EQ(host.stats().queued_bytes, std::uint64_t{0});
+    CHECK(t.ask({3, 4})); // both places are free again
+
+    // A tenant that is shutting down still gets its answers.
+    CHECK(queue.take(one));
+    CHECK(queue.take(two_));
+    CHECK_STATUS(host.begin_shutdown(t.vm), Status::Ok);
+    CHECK_STATUS(host.start(t.guest, add(1), none), Status::NotRunning);
+    CHECK_STATUS(one.answer(add(1)), Status::Ok);
+    two_.finish();
+    CHECK(host.wait_closed(t.vm).phase == Phase::Stopped);
+    CHECK_EQ(host.stats().queued_bytes, std::uint64_t{0});
+
+    // Nobody is left to answer.
+    Served gone(host, queue, "gone", 0);
+    CHECK(gone.ask({1, 2}));
+    CHECK(queue.take(one));
+    CHECK(queue.take(two_));
+    CHECK_STATUS(host.stop_actor(gone.guest), Status::Ok);
+    CHECK_STATUS(one.answer(add(1)), Status::UnknownActor);
+    one.finish();
+    CHECK_STATUS(host.kill(gone.vm), Status::Ok);
+    CHECK_STATUS(two_.answer(add(1)), Status::NotRunning);
+    two_.finish();
+    CHECK_EQ(host.stats().queued_bytes, std::uint64_t{0});
+}
+
+void a_service_lets_go_of_its_context() {
+    TenantVmHost host;
+    ServiceQueue queue;
+    std::weak_ptr<int> stopped, killed;
+    const auto start = [&](const std::string& id, std::weak_ptr<int>& seen) {
+        auto vm = host.open(spec(id));
+        CHECK_STATUS(vm.status, Status::Ok);
+        auto guest = host.spawn_actor(vm.handle, KIND_COMMITS);
+        auto context = std::make_shared<int>(7);
+        seen = context;
+        auto service = host.spawn_service(vm.handle, KIND_COMMITS, queue, 0, std::move(context));
+        CHECK_STATUS(service.status, Status::Ok);
+        CHECK_STATUS(host.call(guest.actor, words({STEP_SEND_ADD, second_actor, 1, STEP_COMMIT, 0, 0})).get().status, Status::Ok);
+        return std::make_pair(vm.handle, service.actor);
+    };
+    {
+        const auto a = start("a", stopped);
+        ServiceMail mail;
+        CHECK(queue.take(mail));
+        CHECK_EQ(*std::static_pointer_cast<int>(mail.context), 7);
+        host.stop_actor(a.second);
+        CHECK(!stopped.expired());
+    }
+    CHECK(stopped.expired());
+    {
+        const auto b = start("b", killed);
+        ServiceMail mail;
+        CHECK(queue.take(mail));
+        host.kill(b.first);
+        host.wait_closed(b.first);
+        CHECK(!killed.expired());
+    }
+    for (int i = 0; i < 5000 && !killed.expired(); ++i) std::this_thread::sleep_for(Ms(1)); // a carrier can hold it a little longer
+    CHECK(killed.expired());
+}
+
 void no_tenant_holds_up_the_others_at_a_service() {
     TenantVmHost host;
     ServiceQueue queue;
@@ -1931,18 +2020,19 @@ void services_under_stress() {
             ServiceMail mail;
             while (queue->take(mail)) {
                 ++served;
-                std::unique_ptr<TurnListener> none;
-                if (host.start(mail.sender, words({STEP_ADD, 1, 0, STEP_COMMIT, 0, 0}), none) == Status::Ok) ++answered;
+                if (mail.answer(words({STEP_ADD, 1, 0, STEP_COMMIT, 0, 0})) == Status::Ok) ++answered;
             }
         });
     for (int n = 0; n < 6; ++n)
         tenants.emplace_back([&, n] {
             for (int round = 0; round < 15; ++round) {
                 Served t(host, *queue, "t" + std::to_string(n), static_cast<std::uint64_t>(n), 8);
+                const std::uint64_t before = answered;
                 for (int i = 0; i < 20; ++i) {
                     std::unique_ptr<TurnListener> none;
                     host.start(t.guest, words({STEP_SEND_ADD, second_actor, 1, STEP_SEND_ADD, second_actor, 2, STEP_COMMIT, 0, 0}), none);
                 }
+                for (int i = 0; i < 5000 && round % 4 == 0 && answered == before; ++i) std::this_thread::sleep_for(Ms(1)); // or it ends at once
                 if (round % 3 == 0) host.stop_actor(t.service);
                 if (round % 2) host.kill(t.vm);
                 else host.begin_shutdown(t.vm);
@@ -2014,6 +2104,8 @@ const Case cases[] = {
     {"a_service_hears_its_tenant_and_answers", a_service_hears_its_tenant_and_answers},
     {"a_service_belongs_to_the_host", a_service_belongs_to_the_host},
     {"requests_count_until_they_are_finished", requests_count_until_they_are_finished},
+    {"an_answer_takes_its_requests_place", an_answer_takes_its_requests_place},
+    {"a_service_lets_go_of_its_context", a_service_lets_go_of_its_context},
     {"no_tenant_holds_up_the_others_at_a_service", no_tenant_holds_up_the_others_at_a_service},
     {"a_tenant_ends_with_its_requests", a_tenant_ends_with_its_requests},
     {"services_under_stress", services_under_stress},

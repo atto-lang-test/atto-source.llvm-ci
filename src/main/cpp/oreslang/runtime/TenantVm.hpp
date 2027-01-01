@@ -177,6 +177,7 @@ public:
 class VmActor {
     friend class TenantVmHost;
     friend class ServiceQueue;
+    friend class ServiceMail;
     std::shared_ptr<const void> root_;
     std::weak_ptr<void> vm_;
     std::uint64_t generation_ = 0;
@@ -214,6 +215,7 @@ class ServiceMail {
     std::size_t charged_ = 0;
 public:
     std::uint64_t token = 0;       // the one given to spawn_service
+    std::shared_ptr<void> context; // likewise
     VmActor sender;                // which guest actor sent it. The core says so, not the guest.
     std::uint32_t sender_kind = 0;
     std::vector<std::uint8_t> payload;
@@ -222,7 +224,11 @@ public:
     ~ServiceMail() { finish(); }
     ServiceMail(ServiceMail&& other) noexcept { *this = std::move(other); }
     ServiceMail& operator=(ServiceMail&& other) noexcept;
-    void finish() noexcept; // once answered. Later calls do nothing.
+    // Sends the answer and finishes the request, if the status is Ok. The answer takes over the request's place, so the
+    // sender's full mailbox cannot refuse it, nor can a tenant that is shutting down. What can: a sender that is gone, an
+    // answer that is too large for it, or one that is larger than the request while the tenant's mail is at its limit.
+    Status answer(std::vector<std::uint8_t> bytes);
+    void finish() noexcept; // without an answer. After either of them, neither does anything.
 };
 
 struct VmOpenResult { Status status = Status::HostClosed; VmHandle handle; };
@@ -277,10 +283,13 @@ public:
 
     VmOpenResult open(VmSpec spec);
     VmSpawnResult spawn_actor(const VmHandle& vm, std::uint32_t kind);
-    // An actor of that kind to its senders, but the host does its work: none of its guest code runs, and its messages go
-    // to `queue`. A guest can do nothing outside its VM except through the services that the host starts for it and tells
-    // it about. Starting the same kind itself gives a guest an ordinary actor. Guests cannot stop a service.
-    VmSpawnResult spawn_service(const VmHandle& vm, std::uint32_t kind, const ServiceQueue& queue, std::uint64_t token);
+    // An actor of that kind to its senders, but the host does its work: none of its guest code runs, and its messages go to
+    // `queue`. A guest can do nothing outside its VM except through the services that the host starts for it and tells it
+    // about. Starting the same kind itself gives a guest an ordinary actor. Guests cannot stop a service.
+    // `context` is for the host's own use. It is let go once the service has ended and no message of it is left, perhaps on
+    // a carrier with a lock held, so its destructor must be short and must not call this host.
+    VmSpawnResult spawn_service(const VmHandle& vm, std::uint32_t kind, const ServiceQueue& queue, std::uint64_t token,
+                                std::shared_ptr<void> context = nullptr);
     // Never blocks. Exactly one terminal result is delivered per admitted call.
     std::future<TurnResult> call(const VmActor& actor, std::vector<std::uint8_t> payload);
     // The same without a future. Takes the listener only if the status is Ok. The turn may end before this returns.

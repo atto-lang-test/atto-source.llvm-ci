@@ -203,8 +203,8 @@ ORES_VM_C_API int32_t ores_vm_c_from_frame(const OresVmCTypes*, uint32_t kind, c
  *
  * A guest can do nothing outside its VM by itself. To let it, the host starts a service in that VM and tells a guest actor
  * about it with ores_vm_c_to_frame_with. To its senders it is an actor of the kind it was started as, but none of its guest
- * code runs. Threads of the host take its messages, decide, and answer the sender with ores_vm_c_tell. A guest that starts
- * the same kind itself gets an ordinary actor, which can do no more than any other. */
+ * code runs. Threads of the host take its messages, decide, and answer. A guest that starts the same kind itself gets an
+ * ordinary actor, which can do no more than any other. */
 typedef struct OresVmCServices OresVmCServices; /* the messages of any number of services and tenants */
 typedef struct OresVmCServiceMail {
     uint64_t token;          /* the one given to ores_vm_c_spawn_service */
@@ -226,7 +226,11 @@ ORES_VM_C_API OresVmCActor* ores_vm_c_spawn_service(OresVmCHost*, OresVmCVm*, ui
                                                     int32_t* status);
 /* Blocks until there is a message and returns 1, or 0 once closed. Any number of threads may take. Tenants take turns. */
 ORES_VM_C_API int32_t ores_vm_c_services_take(OresVmCServices*, OresVmCServiceMail*);
-/* Once for each message, when it has been answered. Until then it counts against its tenant's limits, and a tenant that is
+/* Sends the sender a message, as the one answer to this. It takes over the request's place, so a full mailbox cannot refuse
+ * it, nor can a tenant that is shutting down. What can, and then the request is still open: a sender that is gone, an answer
+ * that is too large for it, or one that is larger than the request while the tenant's mail is at its limit. */
+ORES_VM_C_API int32_t ores_vm_c_service_answer(const OresVmCServiceMail*, const uint8_t* answer, uint32_t answer_length);
+/* Once for each message, answered or not. Until one of the two, it counts against its tenant's limits, and a tenant that is
  * shutting down waits for it. One that is killed does not. May be called after the host is gone. */
 ORES_VM_C_API void ores_vm_c_service_mail_free(const OresVmCServiceMail*);
 /* A message whose reply nobody wants. Never blocks. */

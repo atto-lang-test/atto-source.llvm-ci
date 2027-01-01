@@ -104,7 +104,11 @@ struct Office {
         CHECK(mail.token == token);
         CHECK(mail.sender_kind == CLERK);
         const std::string out = message(PRINTER, mail.payload, mail.payload_length);
-        if (answer) tell(mail.sender, frame(mail.sender_kind, "Job", "\"Forget\"", {}));
+        if (answer) {
+            const Bytes forget = frame(mail.sender_kind, "Job", "\"Forget\"", {});
+            CHECK(ores_vm_c_service_answer(&mail, forget.data(), static_cast<std::uint32_t>(forget.size())) == ORES_VM_C_OK);
+            CHECK(ores_vm_c_service_answer(&mail, forget.data(), static_cast<std::uint32_t>(forget.size())) == ORES_VM_C_INVALID_ARGUMENT);
+        }
         ores_vm_c_service_mail_free(&mail);
         return out;
     }
@@ -173,6 +177,7 @@ void run(const std::string& folder) {
     ores_vm_c_services_close(nullptr);
     ores_vm_c_services_free(nullptr);
     ores_vm_c_service_mail_free(nullptr);
+    CHECK(ores_vm_c_service_answer(nullptr, nullptr, 0) == ORES_VM_C_INVALID_ARGUMENT);
     for (OresVmCActor* actor : {printer, clerk, boss}) ores_vm_c_actor_free(actor);
 }
 } // namespace
