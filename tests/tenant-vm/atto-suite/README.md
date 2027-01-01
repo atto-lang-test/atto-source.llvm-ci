@@ -4,7 +4,7 @@
 (`libtenantvm`). All hosts read this one table, so the same program behaves the same on all of them. `runner.c` is the
 reference runner.
 
-A runner takes a folder of guests, each in `atto_NAME` as `lower_guest.py` writes it, and `cases.tsv`. It must:
+A runner takes a folder of guests, each in `atto_NAME` as `tools/tenant-vm/lower-guest` writes it, and `cases.tsv`. It must:
 
 1. Load each guest with the SHA-256 from its `manifest.json`.
 2. For each case: open a tenant, start one actor of that kind, and send the messages one after the other. An integer is

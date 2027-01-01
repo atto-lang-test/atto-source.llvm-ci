@@ -36,12 +36,12 @@ code dependency.
 
 The graph planner and descriptor emission were adapted from the same exact
 source revision as the typed frontend, atto-source.cranelift
-`187bb31077f14af40acd6507728543f42f57e4c3` (tree
-`e3dfe2f5f4c5a5a3aefe0b5c1d3ebec8829181fb`), updated from the initial 435a83d extraction. Their original blobs are:
+`a9ce2402be26c265aba727fc563a0b372e06c5ec` (tree
+`5b0b3b31472a25b785847247952c74f1aba3fd21`), updated from the initial 435a83d extraction. Their original blobs are:
 
 | Upstream file | Git blob |
 | --- | --- |
-| `src/nominal_native.rs` | `a2aa5b7240b85745b9b1ce093b6087b4ccd59368` |
+| `src/nominal_native.rs` | `65d8fe18ba3007ec3e0653907c9701b656ff1c81` |
 | `src/nominal_http_native.rs` | `c7db62d86e7eeb7bfb5f7351b30d9530eb2b84a9` |
 | `src/nominal_http_program.rs` | `09758072488342f31d8a60cd15ea5fa381d72532` |
 | `src/nominal_cli_native.rs` | `905184cca5041a87826e28774b8ea4fb65333371` |
