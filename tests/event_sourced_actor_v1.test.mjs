@@ -63,7 +63,7 @@ async function start(source, db, {tenant = 'tenant-a', actor = 'account-42', epo
       const line = await read();
       if (line === undefined || line === 'holding') return line;
       const [, status, version, age, state, detail] = /^(\S+) (\S+) (\S+) (\S+) (.*)$/.exec(line);
-      return {status, version: Number(version), duplicate: age === 'duplicate', state, detail};
+      return {status, version: Number(version), duplicate: age === 'duplicate', state, detail: Buffer.from(detail, 'hex').toString()};
     },
     kill() { child.kill('SIGKILL'); return exited; },
     close() { child.stdin.end(); return exited; },
@@ -244,20 +244,20 @@ describe('event-sourced actors', {concurrency: 4}, () => {
       // One more command than was acknowledged can be stored.
       assert(owner.version === acknowledged || owner.version === acknowledged + 1, `${owner.version} after ${acknowledged}`);
       if (owner.version > acknowledged) resent++;
-      const timer = setTimeout(() => owner.kill(), 2 + Math.random() * 40);
+      const last = acknowledged + 2 + Math.floor(Math.random() * 4);
       for (;;) {
         const next = acknowledged + 1;
+        if (next === last + 1) setTimeout(() => owner.kill(), Math.random() * 20); // Commands continue until it dies.
         const reply = await owner.ask(`op-${next}`, next === 1 ? command('Open', {owner: 'Ada'}) : command('Deposit', {amount: next}));
         if (reply === undefined) break;
         if (next > 1) balance += next;
         assert.deepEqual([reply.status, reply.version, reply.state], ['COMMITTED', next, account('Ada', balance)]);
         acknowledged = next;
       }
-      clearTimeout(timer);
     }
     const owner = await start(bank_source, db, {epoch: ++epoch});
     console.log(`25 kills, ${acknowledged} acknowledged commands, ${resent} kills between commit and reply`);
-    assert(acknowledged > 50);
+    assert(acknowledged >= 50);
     assert(owner.version - acknowledged <= 1);
     await owner.close();
   });

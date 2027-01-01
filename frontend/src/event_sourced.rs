@@ -361,6 +361,8 @@ struct Checked {
 struct Local {
     ty: TypeId,
     constant: Option<i64>,
+    /// A record that got another name or became an event can no longer be used. Enums are copied.
+    moved: bool,
 }
 
 /// What a `return` in the current function gives back.
@@ -681,8 +683,38 @@ impl Reader {
             return Err(refuse(pos, format_args!("'{name}' hides another name")));
         }
         self.scope.insert(name, self.locals.len());
-        self.locals.push(Local { ty, constant });
+        self.locals.push(Local { ty, constant, moved: false });
         Ok(self.locals.len() - 1)
+    }
+
+    /// The value goes to a new name or into the event list.
+    fn give_away(&mut self, value: &Checked) {
+        if let (Expr::Local(from), Shape::Record(_)) = (&value.expr, &self.types[value.ty].shape) {
+            self.locals[*from].moved = true;
+        }
+    }
+
+    fn moves(&self) -> Vec<bool> {
+        self.locals.iter().map(|local| local.moved).collect()
+    }
+
+    /// Goes back to the moves before a branch. Returns the moves that the branch made,
+    /// or none if it returned, because then no later code sees them.
+    fn leave_branch(&mut self, before: &[bool], returned: bool) -> Vec<usize> {
+        let mut made = Vec::new();
+        for (i, was) in before.iter().enumerate() {
+            if self.locals[i].moved && !was && !returned {
+                made.push(i);
+            }
+            self.locals[i].moved = *was;
+        }
+        made
+    }
+
+    fn mark_moved(&mut self, moved: Vec<usize>) {
+        for i in moved {
+            self.locals[i].moved = true;
+        }
     }
 
     fn deeper(&mut self) -> Result<(), String> {
@@ -744,15 +776,18 @@ impl Reader {
                 }
             };
             self.need(Tok::Semi, "';'")?;
+            self.give_away(&value);
             let local = self.bind(pos, name, value.ty, value.constant)?;
             body.push(Stmt::Const(local, value.expr));
             return Ok(false);
         }
         if self.eat_word("if") {
             let (mut branches, mut all) = (Vec::new(), true);
+            let (before, mut moved) = (self.moves(), Vec::new());
             loop {
                 let condition = self.value(BOOL)?.expr;
                 let (then, returned) = self.block(returns)?;
+                moved.extend(self.leave_branch(&before, returned));
                 branches.push((condition, then));
                 all &= returned;
                 if self.eat_word("elif") || self.is_word(0, "else") && self.is_word(1, "if") && { self.skip(); self.skip(); true } {
@@ -762,12 +797,14 @@ impl Reader {
             }
             let otherwise = if self.eat_word("else") {
                 let (otherwise, returned) = self.block(returns)?;
+                moved.extend(self.leave_branch(&before, returned));
                 all &= returned;
                 otherwise
             } else {
                 all = false;
                 Vec::new()
             };
+            self.mark_moved(moved);
             body.push(Stmt::If(branches, otherwise));
             return Ok(all);
         }
@@ -807,7 +844,9 @@ impl Reader {
                 if events.len() == MAX_EVENTS {
                     return self.fail(format_args!("more than {MAX_EVENTS} events"));
                 }
-                events.push(self.value(event)?.expr);
+                let value = self.value(event)?;
+                self.give_away(&value);
+                events.push(value.expr);
                 if !self.eat(&Tok::Comma) {
                     break;
                 }
@@ -829,6 +868,7 @@ impl Reader {
         self.words(&["over"])?;
         let count = self.types[ty].cases().len();
         let (mut arms, mut all): (Vec<Arm>, bool) = (Vec::new(), true);
+        let (before, mut moved) = (self.moves(), Vec::new());
         while !self.eat_word("end") {
             let pos = self.pos();
             if arms.len() == count || arms.last().is_some_and(|arm| arm.case.is_none()) {
@@ -846,8 +886,10 @@ impl Reader {
                 return Err(refuse(pos, "this case is already covered"));
             }
             self.need(Tok::Arrow, "'->'")?;
+            let mut returned = true;
             if *self.peek(0) == Tok::LBrace && (!value || !matches!(self.peek(2), Tok::Colon)) {
-                let (body, returned) = self.block(returns)?;
+                let (body, always) = self.block(returns)?;
+                returned = always;
                 if value && (!returned || body[..body.len() - 1].iter().any(|stmt| !matches!(stmt, Stmt::Const(..)))) {
                     return Err(refuse(pos, "an arm of 'return match' holds consts and then one return"));
                 }
@@ -862,8 +904,10 @@ impl Reader {
                 return self.fail("expected '{'");
             }
             self.scope = outer;
+            moved.extend(self.leave_branch(&before, returned));
             arms.push(arm);
         }
+        self.mark_moved(moved);
         if arms.len() != count && arms.last().is_none_or(|arm| arm.case.is_some()) {
             return Err(refuse(pos, "match must cover every case"));
         }
@@ -1056,7 +1100,10 @@ impl Reader {
             Tok::Ident(word) => {
                 if let Some(&local) = self.scope.get(&word) {
                     self.skip();
-                    let Local { ty, constant } = self.locals[local];
+                    let Local { ty, constant, moved } = self.locals[local];
+                    if moved {
+                        return Err(refuse(pos, format_args!("E_MOVED: '{word}' was moved")));
+                    }
                     return Ok(Checked { expr: Expr::Local(local), ty, constant });
                 }
                 let Some(ty) = self.types.iter().position(|ty| ty.name == word) else {

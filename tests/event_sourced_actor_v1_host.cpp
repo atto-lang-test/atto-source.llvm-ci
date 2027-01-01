@@ -60,7 +60,7 @@ int main(int count, char** args) {
             hold = word == "hold-before" ? "before-append" : word == "hold-after" ? "after-commit" : "";
             const Reply reply = actor.submit(operation, unhex(command));
             std::cout << NAMES[static_cast<int>(reply.status)] << ' ' << reply.version << ' ' << (reply.duplicate ? "duplicate" : "new") << ' '
-                      << (reply.state ? hex(*reply.state) : "-") << ' ' << reply.detail << std::endl;
+                      << (reply.state ? hex(*reply.state) : "-") << ' ' << hex(reply.detail) << std::endl;
         }
     } catch (const Error& error) {
         std::cout << "failed " << error.what() << std::endl;
