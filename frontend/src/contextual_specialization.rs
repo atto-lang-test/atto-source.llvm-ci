@@ -635,7 +635,7 @@ mod tests {
         let nested = TE { e: TExpr::Bin(BinOp::Add,
             Box::new(integer()), Box::new(task)), ty: Type::Int };
         assert!(!contextual_expr(&nested, 2));
-        let div = TE { e: TExpr::Bin(BinOp::Div,
+        let div = TE { e: TExpr::Bin(BinOp::DivTrunc,
             Box::new(integer()), Box::new(integer())), ty: Type::Int };
         assert!(!contextual_expr(&div, 2));
         let invalid_loop = TStmt::Loop { cond: None, body: vec![TStmt::Break], update: vec![] };
