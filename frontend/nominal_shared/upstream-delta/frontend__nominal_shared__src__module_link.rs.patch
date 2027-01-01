@@ -25,17 +25,48 @@
 +        "std/json_text_object" => Some(include_str!("../../../stdlib/std/json_text_object.atto")),
 +        "alloc/string" => Some(include_str!("../../../stdlib/alloc/string.atto")),
          _ => None,
-@@ -248,3 +248,3 @@
+@@ -87,2 +87,19 @@
+     found.ok().map(|index| SHARED_UNITS[index])
++}
++
++/// The path of a library name with dots: `std.future` is `atto.std/future`
++/// (atto-spec language/static-imports-v2.md). None for any other source.
++fn library_path(name: &str) -> Option<String> {
++    let (layer, unit) = name.split_once('.')?;
++    let part = |part: &str| {
++        !part.is_empty()
++            && part
++                .bytes()
++                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
++    };
++    let library = matches!(layer, "core" | "alloc" | "std" | "actor")
++        && !matches!(unit, "atto" | "ores")
++        && unit.split('.').count() < 8
++        && unit.split('.').all(part);
++    library.then(|| format!("atto.{layer}/{}", unit.replace('.', "/")))
+ }
+@@ -248,3 +265,3 @@
      {
 -        return Err("E_PIPE_TAGGED_SUM_UNSUPPORTED: typed Option/Result/trap is unsupported by the Cranelift scalar backend".into());
 +        return Err("E_PIPE_TAGGED_SUM_UNSUPPORTED: typed sum constructors are reserved import identifiers".into());
      }
-@@ -1254,3 +1254,3 @@
+@@ -266,3 +283,3 @@
+         })
+-        .or_else(|| namespace.then_some(literal))
++        .or_else(|| (namespace || !package && library_path(literal).is_some()).then_some(literal))
+         .ok_or("E_LINK_IMPORT_SYNTAX")?;
+@@ -282,2 +299,5 @@
+         canonical = format!("atto.{layer}/{}", unit.replace('.', "/"));
++        &canonical
++    } else if let Some(path) = library_path(raw).filter(|_| !package) {
++        canonical = path;
+         &canonical
+@@ -1254,3 +1274,3 @@
      };
 -    crate::nominal_frontend::published_names(&body).ok()
 +    crate::frontend::nominal::published_names(&body).ok()
  }
-@@ -1400,20 +1400,3 @@
+@@ -1400,20 +1420,3 @@
  
 -/// Link explicitly named public scalar helpers and modules in a manifest-backed
 -/// single-package source graph. The resulting validated graph is lowered
@@ -57,12 +88,43 @@
 -
 +/// Resolve the named nominal source graph.
  pub(crate) fn load_nominal_linked_units(
-@@ -1749,3 +1732,3 @@
+@@ -1749,3 +1752,3 @@
                  // A file that does not parse is loaded, which reports why.
 -                let names = crate::nominal_frontend::shared_names(&body);
 +                let names = crate::frontend::nominal::shared_names(&body);
                  if names.is_ok_and(|names| !names.iter().any(|name| used.contains(name))) {
-@@ -2001,2 +1984,3 @@
+@@ -2001,2 +2004,3 @@
              let source = load_bounded(&path, self.module_bytes)?;
 +            crate::frontend::reject_source_unicode_controls(&source)?;
              let scope = self.admit_module_names(owner, &path, &source)?;
+@@ -2061,2 +2065,30 @@
+     #[test]
++    fn library_names_have_dots() {
++        for (spelling, specifier) in [
++            ("import module log from std.log;", "atto.std/log"),
++            ("import module log from \"std.log\";", "atto.std/log"),
++            ("import fnc max from core.num;", "atto.core/num"),
++            (
++                "import module tcp_policy from core.net.tcp_policy;",
++                "atto.core/net/tcp_policy",
++            ),
++            ("import class Deque from alloc.deque;", "atto.alloc/deque"),
++        ] {
++            let import = parse_import_line(spelling).expect(spelling);
++            assert_eq!(import.specifier, specifier);
++            assert!(import.shared_unit.is_some(), "{spelling}");
++        }
++        for refused in [
++            "import module nope from std.nope;",
++            "import module nope from \"std.nope\";",
++            "import module num from core..num;",
++            "import module num from core.num.;",
++            "import module num from core;",
++            "import module num from other.num;",
++            "import module num from ores.core.num;",
++        ] {
++            assert!(parse_import_line(refused).is_err(), "{refused}");
++        }
++    }
++    #[test]
+     fn wildcard_routes_do_not_open_comments() {
