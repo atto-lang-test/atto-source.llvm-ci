@@ -287,7 +287,15 @@ fn to_wasm(options: &Options, work: &Work, source: &[u8]) -> Result<(Vec<u8>, Op
         Some("atto") if options.typed_compiler.is_some() => {
             let compiler = options.typed_compiler.as_deref().unwrap_or_default();
             let state = options.state_bytes.to_string();
-            limits.run("compile", compiler, &["--tenant-vm", "--state-bytes", &state, input, "-o", &wasm])?;
+            // That compiler refuses a path with "..".
+            let (folder, name) = (options.input.parent(), options.input.file_name().unwrap_or_default());
+            let folder = folder.filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let input = fs::canonicalize(folder)?.join(name);
+            limits.run(
+                "compile",
+                compiler,
+                &["--tenant-vm", "--state-bytes", &state, &input.to_string_lossy(), "-o", &wasm],
+            )?;
             None
         }
         Some(extension @ ("atto" | "ores" | "ll")) => {
