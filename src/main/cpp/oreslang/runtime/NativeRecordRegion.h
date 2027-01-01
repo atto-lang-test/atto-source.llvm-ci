@@ -14,6 +14,18 @@ extern "C" {
  * root storage uses the separately authenticated holder API below. */
 int64_t ores_record_region_begin(void);
 int64_t ores_record_region_end(void);
+/* The region of a compiled main. When a record cannot be stored, the program
+ * prints why and aborts, because the generated code does not look at the result. */
+int64_t ores_record_region_begin_guest(void);
+/* Loops free what each round made. `begin` returns a mark before the loop, and
+ * `end` at the end of a round frees every record made after the mark, except
+ * the `count` handles in `kept`. Those move down and get new handles. The
+ * caller proves that nothing else from after the mark is used again, and that
+ * no kept record holds the handle of another record from after it. Returns 1
+ * if it freed or moved any, and does nothing while a record from after the mark
+ * owns a resource. */
+int64_t ores_record_round_begin(void);
+int32_t ores_record_round_end(int64_t mark, int64_t* kept, int64_t count);
 /* Frees the records of one loop round that nothing uses any more. Returns 1 if it
  * freed any. */
 int64_t ores_record_region_mark(void);
