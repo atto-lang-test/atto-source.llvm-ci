@@ -14,6 +14,7 @@
 #include "oreslang/backend/DurableScalarV1Guest.hpp"
 #include "oreslang/backend/ProtocolActorCodegen.hpp"
 #include "oreslang/backend/NativeSourceLogPathsV1.hpp"
+#include "oreslang/backend/AttoActorInterfaceV1.hpp"
 #include "oreslang/backend/AttoActorStateManifestV1.hpp"
 #include "oreslang/backend/ActorRegionV1Guest.hpp"
 #include "oreslang/backend/ActorRegionV2Guest.hpp"
@@ -1507,6 +1508,8 @@ int main(int argc, char** argv) {
     std::vector<std::string> tree_shake_roots;
     std::string actor_state_manifest_path;
     std::string upgrade_from_path;
+    std::string actor_abi_path;
+    std::string actor_interface_path;
     const char* path = nullptr;
     // Host-only severity policy: last CLI flag overrides the environment.
     const char* envLevel = std::getenv("ORES_CORE_LOG_LEVEL");
@@ -1773,6 +1776,11 @@ int main(int argc, char** argv) {
             isolate_entry_seen = true;
             isolate_entry = arg.substr(std::string("--isolate-entry=").size());
             if (isolate_entry.empty()) { std::cerr << "empty isolate entry\n"; return 2; }
+        } else if (arg.rfind("--actor-abi=", 0) == 0 || arg.rfind("--actor-interface=", 0) == 0) {
+            auto& option = arg[8] == 'a' ? actor_abi_path : actor_interface_path;
+            if (!option.empty()) { std::cerr << "duplicate actor interface option\n"; return 2; }
+            option = arg.substr(arg.find('=') + 1);
+            if (option.empty()) { std::cerr << "actor interface option needs a path\n"; return 2; }
         } else if (arg.rfind("--actor-state-manifest=", 0) == 0 ||
                    arg.rfind("--upgrade-from=", 0) == 0) {
             auto& option = arg[2] == 'a' ? actor_state_manifest_path : upgrade_from_path;
@@ -1820,16 +1828,20 @@ int main(int argc, char** argv) {
     // Only the plain native path emits the actor image these options describe.
     // Any other mode would ignore the check and look like it had passed.
     const bool actor_upgrade = !actor_state_manifest_path.empty() || !upgrade_from_path.empty();
-    if (actor_upgrade) {
+    const bool actor_interface = !actor_abi_path.empty() || !actor_interface_path.empty();
+    if (actor_upgrade || actor_interface) {
         bool plain = path != nullptr && !wasm32_target && !cortex_m_target;
         for (int i = 1; i < argc && plain; ++i) {
             const std::string_view arg(argv[i]);
             plain = arg[0] != '-' || arg.rfind("--target=", 0) == 0 ||
                     arg.rfind("--actor-state-manifest=", 0) == 0 ||
-                    arg.rfind("--upgrade-from=", 0) == 0;
+                    arg.rfind("--upgrade-from=", 0) == 0 || arg.rfind("--actor-abi=", 0) == 0 ||
+                    arg.rfind("--actor-interface=", 0) == 0;
         }
         if (!plain) {
-            std::cerr << "--actor-state-manifest and --upgrade-from require a native target "
+            std::cerr << (actor_upgrade ? "--actor-state-manifest and --upgrade-from"
+                                        : "--actor-abi and --actor-interface")
+                      << " require a native target "
                          "and no other compiler option\n";
             return 2;
         }
@@ -2261,6 +2273,13 @@ int main(int argc, char** argv) {
                 upgrade::parse(read_regular_source(upgrade_from_path.c_str(), upgrade::kMaxBytes,
                                                    "previous actor state manifest exceeds 1 MiB")),
                 actor_states);
+        std::string actor_abi_text, actor_interface_text;
+        if (actor_interface) {
+            namespace interface = atto::actor_interface_v1;
+            const auto& actor = interface::require_describable(ast.actors);
+            actor_abi_text = interface::render_abi(actor);
+            actor_interface_text = interface::render_interface(actor);
+        }
         if (ast.protocol_guest) {
             if (wasm32_target || cortex_m_target || tenant_vm_guest || freestanding ||
                 experimental_owned_int || experimental_rt_scalar_loop || static_ffi_i64_capability ||
@@ -2795,15 +2814,21 @@ int main(int argc, char** argv) {
                 checked_source_logs ? checked_source_logs->sites
                                     : std::vector<oreslang::CheckedLogSiteV1>{},
                 tenant_vm_guest, hosted_linux_triple.empty() ? nullptr : hosted_linux_triple.c_str(), atto_scalar_actor_abi);
-        if (!actor_state_manifest_path.empty()) {
-            if (paths_alias(path, actor_state_manifest_path))
-                throw std::runtime_error("actor state manifest must not overwrite source input");
-            std::ofstream output(actor_state_manifest_path, std::ios::binary | std::ios::trunc);
-            if (!output) throw std::runtime_error("cannot open actor state manifest output");
+        const auto write_actor_file = [&](const std::string& target, const std::string& what,
+                                          const std::string& text) {
+            if (target.empty()) return;
+            if (paths_alias(path, target))
+                throw std::runtime_error(what + " must not overwrite source input");
+            std::ofstream output(target, std::ios::binary | std::ios::trunc);
+            if (!output) throw std::runtime_error("cannot open " + what + " output");
             output.exceptions(std::ios::badbit | std::ios::failbit);
-            output << upgrade::render(actor_states);
+            output << text;
             output.close();
-        }
+        };
+        write_actor_file(actor_state_manifest_path, "actor state manifest",
+                         upgrade::render(actor_states));
+        write_actor_file(actor_abi_path, "actor ABI file", actor_abi_text);
+        write_actor_file(actor_interface_path, "actor interface file", actor_interface_text);
         std::cout << llvm_ir;
         std::cout.flush();
         if (coreLog) coreLog->dump(stderr);
@@ -2831,6 +2856,8 @@ int main(int argc, char** argv) {
             redact(source_log_manifest_path, "<source-log-manifest>");
         redact(upgrade_from_path, "<previous-manifest>");
         redact(actor_state_manifest_path, "<actor-state-manifest>");
+        redact(actor_abi_path, "<actor-abi>");
+        redact(actor_interface_path, "<actor-interface>");
         if (path != nullptr)
             redact(path, "<source>");
         print_safe_diagnostic(std::cerr, diagnostic, 2048);

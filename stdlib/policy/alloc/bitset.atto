@@ -8,7 +8,7 @@ define module bitset as
 
     pub constructor(int length) {
       if length < 0 || length > 1048576; do
-        rt fail("bitset: size must be between 0 and 1048576");
+        throw! new Error("bitset: size must be between 0 and 1048576");
       fi
       self.bit_length = length;
       let int count = (length + 62) / 63;

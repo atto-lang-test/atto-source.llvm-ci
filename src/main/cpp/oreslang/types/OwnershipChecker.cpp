@@ -3,6 +3,7 @@
 #include "oreslang/types/NativeOwnershipJoin.hpp"
 #include "oreslang/types/PointerIntOwnership.hpp"
 #include "oreslang/types/NativeClassLayout.hpp"
+#include "oreslang/frontend/ArraySignatures.hpp"
 #include "oreslang/types/NativeSumTypes.hpp"
 #include "oreslang/frontend/AstNames.hpp"
 #include "oreslang/frontend/CallableSelector.hpp"
@@ -1197,7 +1198,7 @@ void validate_i64_ownership(Program& program) {
             if (!call.left)
                 reject(call, "native array mutation requires a named owner");
             array_owner(*call.left, state, true);
-            const std::size_t arity = call.name == "add" ? 1 : call.name == "set" ? 2 : 0;
+            const std::size_t arity = call.name == "add" || call.name == array_signatures::kAddCodepoints ? 1 : call.name == "set" ? 2 : 0;
             if (!arity || call.arguments.size() != arity)
                 reject(call, "native array effect requires add(value) or set(index,value)");
             const auto& argument = *call.arguments.back();
@@ -1838,17 +1839,23 @@ void validate_i64_ownership(Program& program) {
                     throw std::runtime_error("ownership violation: cannot reassign final class field");
                 if (recv.class_array_fields.count(stmt.field)) {
                     const Expression& move = *stmt.expression;
+                    // A local array, or one stored in the compiler's array
+                    // class because it is also passed to calls.
+                    const bool held = move.left && move.left->kind == Expression::Kind::Field &&
+                        move.left->left && move.left->left->kind == Expression::Kind::Variable &&
+                        move.left->resolved_class.empty() && state.count(move.left->left->name) &&
+                        state.at(move.left->left->name).class_name == array_signatures::kClass;
                     if (move.kind != Expression::Kind::Take || !move.left ||
-                            move.left->kind != Expression::Kind::Variable)
+                            (move.left->kind != Expression::Kind::Variable && !held))
                         reject(move, "ownership violation: Array<int> field requires direct rt take of lexical owner");
-                    if (conditional_effects)
-                        reject(move, "native Array<int> field move requires straight-line ownership CFG");
-                    if (recv.mode != Mode::Value || !recv.mutable_owner ||
+                    if (recv.mode == Mode::Borrow || (recv.mode == Mode::Value && !recv.mutable_owner) ||
                             recv.exclusive_loan || recv.shared_loans != 0)
                         reject(move, "ownership violation: Array<int> destination requires exclusive let mut class");
-                    LocalOwnership& src = local(*move.left, state);
-                    if (!src.int_array || src.mode != Mode::Value ||
-                            !src.mutable_owner || src.moved ||
+                    // Both sides of a branch must leave the source in the same
+                    // state, which the join after the branch checks.
+                    LocalOwnership& src = local(held ? *move.left->left : *move.left, state);
+                    if ((!held && !src.int_array) || src.mode != Mode::Value ||
+                            (!held && !src.mutable_owner) || src.moved ||
                             src.exclusive_loan || src.shared_loans != 0)
                         reject(move, "ownership violation: Array<int> field transfer requires live unique lexical source");
                     // The old field is released only during the verified

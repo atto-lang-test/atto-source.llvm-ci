@@ -3325,6 +3325,11 @@ if(BUILD_TESTING)
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_trap_drains_output.sh"
             "$<TARGET_FILE:oreslang-llvmc>" "${ORE_SOURCE_I64_CLANG}")
     set_tests_properties(native_trap_drains_output PROPERTIES TIMEOUT 180)
+    # Console output must work redirected to a file and /dev/null, not only a pipe.
+    add_test(NAME native_stdout_destinations
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_stdout_destinations.sh"
+            "$<TARGET_FILE:oreslang-llvmc>" "${ORE_SOURCE_I64_CLANG}")
+    set_tests_properties(native_stdout_destinations PROPERTIES TIMEOUT 120)
     # Explicit v1/v2 Atto callable-body grammar through the production native
     # source parser, LLVM IR generator, Clang guest and negative no-IR checks.
     add_test(NAME native_atto_callable_language_versions
@@ -4772,9 +4777,6 @@ if(BUILD_TESTING)
     oreslang_contract_test(native_rt_while_loop_failclosed
         native-rt-while-reject.ores
         --diagnostic "native rt cooperate requires verified heap-owned continuation lowering")
-    oreslang_contract_test(native_rt_for_loop_failclosed
-        native-rt-for-reject.ores
-        --diagnostic "native realtime source loop requires verified LLVM continuation lowering")
     oreslang_contract_test(native_rt_unbounded_loop_failclosed
         native-rt-loop-reject.ores
         --diagnostic "native rt cooperate requires verified heap-owned continuation lowering")
@@ -4787,9 +4789,6 @@ if(BUILD_TESTING)
     oreslang_contract_test(native_rt_nested_while_failclosed
         native-rt-nested-while-reject.ores
         --diagnostic "native rt cooperate requires verified heap-owned continuation lowering")
-    oreslang_contract_test(native_rt_nested_for_failclosed
-        native-rt-nested-for-reject.ores
-        --diagnostic "native realtime source loop requires verified LLVM continuation lowering")
     oreslang_contract_test(native_rt_nested_loop_failclosed
         native-rt-nested-loop-reject.ores
         --diagnostic "native rt cooperate requires verified heap-owned continuation lowering")
@@ -5213,6 +5212,11 @@ if(BUILD_TESTING)
                     "$<TARGET_FILE:oreslang-llvmc>" "${ORE_CLANG}" --binding-arrow-only)
             set_tests_properties(native_literal_binding_arrow_runtime PROPERTIES TIMEOUT 120)
         endif()
+        # A bounded index loop does not wait, with or without the written type.
+        oreslang_contract_test(native_rt_for_loop_runtime
+            native-rt-for-run.ores --run 42 --clang "${ORE_CLANG}")
+        oreslang_contract_test(native_rt_nested_for_runtime
+            native-rt-nested-for-run.ores --run 3 --clang "${ORE_CLANG}")
         oreslang_contract_test(native_dispatch_signed_min_literal_runtime
             dispatch-signed-min-pattern-run.ores --run 42 --clang "${ORE_CLANG}")
         oreslang_contract_test(native_value_match_arm_result_runtime
