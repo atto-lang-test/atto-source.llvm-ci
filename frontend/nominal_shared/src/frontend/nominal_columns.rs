@@ -175,6 +175,8 @@ fn operands(value: &mut Value) -> Option<Vec<&mut Value>> {
         | Value::ToText(_, a)
         | Value::Await(_, a)
         | Value::TrapAwait(_, a)
+        | Value::TrapCall(_, _, a)
+        | Value::TrapFlat(_, a)
         | Value::StateGuard(_, a)
         | Value::ActorInline(_, a)
         | Value::Block(_, a) => vec![a],
@@ -228,10 +230,16 @@ fn argument(slots: Option<&[usize]>, slot: usize) -> usize {
 /// Whether control may go elsewhere than to the next instruction.
 fn leaves(code: &[Instruction], in_loop: bool) -> bool {
     code.iter().any(|instruction| match instruction {
-        Instruction::Return(_) | Instruction::Panic(_) | Instruction::Throw(_) => true,
+        Instruction::Return(_)
+        | Instruction::Panic(_)
+        | Instruction::Throw(_)
+        | Instruction::Raise(_) => true,
         Instruction::Break | Instruction::Continue => !in_loop,
         Instruction::If(_, yes, no) => leaves(yes, in_loop) || leaves(no, in_loop),
         Instruction::Try(body, _, catch) => leaves(body, in_loop) || leaves(catch, in_loop),
+        Instruction::Protect(body, _, _, cleanup) => {
+            leaves(body, in_loop) || leaves(cleanup, in_loop)
+        }
         Instruction::For(_, _, _, body, _)
         | Instruction::ForEach(_, _, _, _, body)
         | Instruction::Loop(body, _) => leaves(body, true),
@@ -374,11 +382,16 @@ impl Collector<'_> {
                 | Instruction::Return(None) => {}
                 Instruction::Panic(value)
                 | Instruction::Throw(value)
+                | Instruction::Raise(value)
                 | Instruction::Eval(value)
                 | Instruction::Return(Some(value)) => self.value(value)?,
                 Instruction::Try(body, _, catch) => {
                     self.inner(0, false, body)?;
                     self.inner(0, true, catch)?;
+                }
+                Instruction::Protect(body, _, _, cleanup) => {
+                    self.inner(0, false, body)?;
+                    self.inner(0, false, cleanup)?;
                 }
                 Instruction::If(condition, yes, no) => {
                     self.value(condition)?;
@@ -611,12 +624,20 @@ impl Rewriter<'_> {
                 | Instruction::Return(None) => {}
                 Instruction::Panic(value)
                 | Instruction::Throw(value)
+                | Instruction::Raise(value)
                 | Instruction::Eval(value)
                 | Instruction::Return(Some(value)) => self.value(value),
                 Instruction::Try(body, failure, catch) => {
                     *failure = self.moved(*failure);
                     self.code(body);
                     self.code(catch);
+                }
+                Instruction::Protect(body, kind, value, cleanup) => {
+                    for local in [kind, value] {
+                        *local = self.moved(*local);
+                    }
+                    self.code(body);
+                    self.code(cleanup);
                 }
                 Instruction::If(condition, yes, no) => {
                     self.value(condition);

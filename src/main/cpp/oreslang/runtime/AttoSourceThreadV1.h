@@ -10,7 +10,7 @@ extern "C" {
 typedef struct AttoSourceThreadV1 AttoSourceThreadV1;
 enum { ATTO_SOURCE_THREAD_NAME = 1, ATTO_SOURCE_THREAD_STACK_SIZE = 2 };
 /* What a thread's function did. */
-enum { ATTO_SOURCE_THREAD_RETURNED = 0, ATTO_SOURCE_THREAD_PANICKED = 1, ATTO_SOURCE_THREAD_THREW = 2 };
+enum { ATTO_SOURCE_THREAD_RETURNED = 0, ATTO_SOURCE_THREAD_PANICKED = 1, ATTO_SOURCE_THREAD_THREW = 2, ATTO_SOURCE_THREAD_RAISED = 3 };
 /* Compiled code for one entry function. It runs on the new thread, takes its
  * argument, calls the function and hands over the result. stack_bytes lets it
  * bound its call depth to the stack it has. */

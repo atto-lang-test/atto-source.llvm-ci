@@ -21,6 +21,14 @@ def replace_once(text, old, new):
 
 
 def adapt_native(text, commit):
+    # Cranelift writes objects through a small module of its own, which can add
+    # the hooks of a fuzzer. This backend has IrModule in that place.
+    wrapper = '#[path = "nominal_module.rs"]\nmod object;\n'
+    if wrapper in text:
+        text = replace_once(text, wrapper, "")
+        text = replace_once(text, "use cranelift_object::ObjectBuilder;\n", "")
+        text = replace_once(text, "use object::IrModule;", "use crate::nominal_llvm_ir::IrModule;")
+        text = replace_once(text, "    module.close()?;\n", "")
     text = replace_once(text, "//! Independent native code generation for the synchronous nominal graph.",
                         f"//! Nominal graph SSA planning pinned from atto-source.cranelift {commit[:12]}.")
     text = replace_once(text, "pub(crate) fn emit(program: &Program) -> Result<Vec<u8>, String> {", """pub(crate) fn emit(program: &Program) -> Result<String, String> {
@@ -95,7 +103,7 @@ def main():
         raise SystemExit("sync the matching source-only frontend before refreshing the planner")
     blobs = {}
     files = list(FILES)
-    for candidate in ("nominal_cli_native.rs", "nominal_actor_native.rs", "nominal_actor_v2_native.rs", "nominal_mail_native.rs", "nominal_mail_schema_native.rs", "nominal_task_native.rs", "nominal_nio_native.rs", "nominal_thread_native.rs", "nominal_array_lifetime.rs"):
+    for candidate in ("nominal_cli_native.rs", "nominal_actor_native.rs", "nominal_actor_v2_native.rs", "nominal_control_native.rs", "nominal_mail_native.rs", "nominal_mail_schema_native.rs", "nominal_task_native.rs", "nominal_nio_native.rs", "nominal_thread_native.rs", "nominal_array_lifetime.rs", "nominal_array_programs.rs"):
         probe = subprocess.run(["git", "-C", str(args.checkout), "cat-file", "-e", f"{commit}:src/{candidate}"],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if probe.returncode == 0:

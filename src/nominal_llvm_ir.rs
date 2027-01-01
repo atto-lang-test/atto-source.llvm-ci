@@ -12,6 +12,7 @@ use cranelift_module::{
     DataDescription, DataId, FuncId, Init, Linkage, ModuleDeclarations, ModuleRelocTarget,
 };
 use std::{
+    collections::HashMap,
     collections::{BTreeMap, BTreeSet},
     fmt::Write,
 };
@@ -358,6 +359,9 @@ fn param_types(sig: &Signature) -> Result<String, String> {
         .collect::<Result<Vec<_>, _>>()?
         .join(", "))
 }
+/// The label an edge arrives from and the arguments it passes.
+type IncomingEdge = (String, Vec<Value>);
+
 struct Emitter<'a> {
     module: &'a IrModule,
     function: &'a Function,
@@ -427,29 +431,35 @@ impl Emitter<'_> {
         ));
         Ok(result)
     }
-    fn edges(&self, block: Block) -> Result<Vec<(String, Vec<Value>)>, String> {
-        let mut incoming = Vec::new();
-        for predecessor in self.function.layout.blocks() {
-            let Some(last) = self.function.layout.last_inst(predecessor) else {
-                continue;
-            };
-            let mut add = |call: BlockCall, edge: usize| -> Result<(), String> {
-                if call.block(&self.function.dfg.value_lists) == block {
-                    let args = call
-                        .args(&self.function.dfg.value_lists)
-                        .map(|v| v.as_value().ok_or("unsupported LLVM graph edge argument"))
-                        .collect::<Result<Vec<_>, _>>()?;
-                    incoming.push((format!("edge{}_{}", predecessor.as_u32(), edge), args));
-                }
-                Ok(())
-            };
-            match self.function.dfg.insts[last] {
-                InstructionData::Jump { destination, .. } => add(destination, 0)?,
-                InstructionData::Brif { blocks, .. } => {
-                    add(blocks[0], 0)?;
-                    add(blocks[1], 1)?;
-                }
-                _ => {}
+    fn destinations(&self, block: Block) -> Vec<BlockCall> {
+        let Some(last) = self.function.layout.last_inst(block) else {
+            return vec![];
+        };
+        match self.function.dfg.insts[last] {
+            InstructionData::Jump { destination, .. } => vec![destination],
+            InstructionData::Brif { blocks, .. } => blocks.to_vec(),
+            _ => vec![],
+        }
+    }
+    /// The incoming edges of every block that `entry` reaches. A handler that
+    /// nothing jumps to is absent: its phi nodes would have no values.
+    fn edges(&self, entry: Block) -> Result<HashMap<Block, Vec<IncomingEdge>>, String> {
+        let mut incoming = HashMap::from([(entry, Vec::new())]);
+        let mut pending = vec![entry];
+        while let Some(predecessor) = pending.pop() {
+            for (edge, call) in self.destinations(predecessor).into_iter().enumerate() {
+                let args = call
+                    .args(&self.function.dfg.value_lists)
+                    .map(|v| v.as_value().ok_or("unsupported LLVM graph edge argument"))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let block = call.block(&self.function.dfg.value_lists);
+                incoming
+                    .entry(block)
+                    .or_insert_with(|| {
+                        pending.push(block);
+                        Vec::new()
+                    })
+                    .push((format!("edge{}_{}", predecessor.as_u32(), edge), args));
             }
         }
         Ok(incoming)
@@ -484,7 +494,11 @@ impl Emitter<'_> {
             result_type(&self.function.signature)?
         )
         .unwrap();
+        let edges = self.edges(entry)?;
         for block in self.function.layout.blocks() {
+            let Some(incoming) = edges.get(&block) else {
+                continue;
+            };
             writeln!(self.out, "{}:", Self::label(block)).unwrap();
             if block == entry {
                 for (slot, data) in self.function.sized_stack_slots.iter() {
@@ -496,18 +510,7 @@ impl Emitter<'_> {
                     ));
                 }
             } else {
-                let incoming = self.edges(block)?;
                 for (index, param) in self.function.dfg.block_params(block).iter().enumerate() {
-                    // Nothing jumps here, for example after a call that always
-                    // throws. A phi needs a predecessor; the value is never used.
-                    if incoming.is_empty() {
-                        self.line(format!(
-                            "{} = freeze {} poison",
-                            self.name(*param),
-                            self.vtype(*param)?
-                        ));
-                        continue;
-                    }
                     let args = incoming
                         .iter()
                         .map(|(label, args)| {
@@ -530,16 +533,7 @@ impl Emitter<'_> {
             }
             // Materialize every edge as its own LLVM predecessor. Distinct
             // argument lists to the same destination remain unambiguous.
-            let last = self
-                .function
-                .layout
-                .last_inst(block)
-                .ok_or("empty LLVM graph block")?;
-            let destinations = match self.function.dfg.insts[last] {
-                InstructionData::Jump { destination, .. } => vec![destination],
-                InstructionData::Brif { blocks, .. } => blocks.to_vec(),
-                _ => vec![],
-            };
+            let destinations = self.destinations(block);
             for (i, dest) in destinations.iter().enumerate() {
                 writeln!(self.out, "edge{}_{}:", block.as_u32(), i).unwrap();
                 self.line(format!(

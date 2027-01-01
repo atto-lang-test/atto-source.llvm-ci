@@ -29,7 +29,8 @@ pub(super) fn expand(units: &mut [RawUnit]) -> Result<(), String> {
             let declared = unit.classes.iter().any(|class| class.name == name)
                 || unit.interfaces.iter().any(|other| other.name == name)
                 || unit.enums.iter().any(|other| other.export().0 == name)
-                || unit.actors.iter().any(|actor| actor.name == name);
+                || unit.actors.iter().any(|actor| actor.name == name)
+                || unit.errors.iter().any(|other| other.name() == name);
             if declared || generics::is_type_word(&name) || aliases.contains_key(&name) {
                 return Err(error(format!("E_DUPLICATE: type {name}")));
             }

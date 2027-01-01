@@ -2,16 +2,15 @@
 +++ b/src/nominal_native.rs
 @@ -1,2 +1,2 @@
 -//! Independent native code generation for the synchronous nominal graph.
-+//! Nominal graph SSA planning pinned from atto-source.cranelift 1a891c5c3858.
++//! Nominal graph SSA planning pinned from atto-source.cranelift cbff007c5ec6.
  //! Checked record/String ABI operations are shared with native runtimes; the
-@@ -4,15 +4,13 @@
+@@ -4,15 +4,12 @@
  use crate::nominal_frontend::{
 -    Binary, DoubleOp, FlatShape, Function, HttpOp, Instruction, LoopScratch, ProcessOp, Program,
 -    Ty, Unary, Value as Guest, loop_can_exit,
 +    loop_can_exit, Binary, DoubleOp, FlatShape, Function, HttpOp, Instruction, LoopScratch,
 +    ProcessOp, Program, Ty, Unary, Value as Guest,
  };
-+use crate::nominal_llvm_ir::IrModule;
  use cranelift_codegen::ir::{
 -    AbiParam, AliasRegionData, Block, BlockArg, FuncRef, InstBuilder, MemFlagsData, StackSlotData,
 -    StackSlotKind, Value,
@@ -23,69 +22,78 @@
 -use cranelift_codegen::settings::{self, Configurable};
  use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 -use cranelift_module::{DataDescription, FuncId, Linkage, Module, default_libcall_names};
--use cranelift_object::{ObjectBuilder, ObjectModule};
+-use cranelift_object::ObjectBuilder;
 +use cranelift_module::{DataDescription, FuncId, Linkage};
  use std::collections::{BTreeMap, BTreeSet};
-@@ -83,3 +81,3 @@
+@@ -49,7 +46,5 @@
+ mod mail_schema;
+-#[path = "nominal_module.rs"]
+-mod object;
++use crate::nominal_llvm_ir::IrModule;
+ use actor_v2::{AccessIds, ChannelProbeImports, LayoutData, PipeImports, V2Imports};
+ use mail::MailImports;
+-use object::ObjectModule;
+ 
+@@ -89,3 +84,3 @@
  fn declare(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      name: &str,
-@@ -217,3 +215,3 @@
+@@ -223,3 +218,3 @@
      fn declare(
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          program: &Program,
-@@ -431,3 +429,3 @@
+@@ -437,3 +432,3 @@
          &self,
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          ctx: &mut cranelift_codegen::Context,
-@@ -568,3 +566,3 @@
+@@ -576,3 +571,3 @@
          &self,
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          ctx: &mut cranelift_codegen::Context,
-@@ -582,3 +580,3 @@
+@@ -590,3 +585,3 @@
  fn serve_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -602,3 +600,3 @@
+@@ -610,3 +605,3 @@
  fn task_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -633,3 +631,3 @@
+@@ -641,3 +636,3 @@
  fn v2_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -670,2 +668,3 @@
+@@ -678,2 +673,3 @@
  /// What a function does with `Instruction::Cover`.
 +#[allow(dead_code)] // this backend only refuses them
  #[derive(Clone, Copy)]
-@@ -695,3 +694,3 @@
+@@ -703,3 +699,3 @@
              let counter = row * 3 + event as u32;
 -            crate::linked_native::count_to(builder, base, counter, CALLS_MAX);
 +            unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter} {CALLS_MAX}");
          }
-@@ -1931,3 +1930,3 @@
+@@ -1944,3 +1940,3 @@
                          let counter = order[*site as usize];
 -                        crate::linked_native::count_hit(self.builder, base, counter);
 +                        unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter}");
                      }
-@@ -2409,3 +2408,3 @@
+@@ -2447,3 +2443,3 @@
  fn emit_function(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2735,3 +2734,3 @@
+@@ -2784,3 +2780,3 @@
  fn emit_wrapper(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2832,44 +2831,11 @@
+@@ -2881,53 +2877,11 @@
  
 -fn object_module() -> Result<ObjectModule, String> {
 -    let mut flags = settings::builder();
@@ -127,6 +135,15 @@
 -    })
 -}
 -
+-/// The same program with the hooks of a fuzzer (docs/FUZZ_OBJECT_V1.md).
+-#[allow(dead_code)] // used by the CLI, not the library build
+-pub(crate) fn emit_fuzzed(program: &Program) -> Result<Vec<u8>, String> {
+-    emit_with(program, |module| {
+-        module.cover()?;
+-        Ok(Counters::Refused)
+-    })
+-}
+-
 -/// The same object without its counters: exactly the bytes of the plain program.
 -#[allow(dead_code)] // used by the CLI, not the library build
 -pub(crate) fn emit_uncounted(program: &Program) -> Result<Vec<u8>, String> {
@@ -137,7 +154,7 @@
 +) -> Result<String, String> {
 +    emit_with(program, sanitize_address, |_| Ok(Counters::Refused))
  }
-@@ -2878,5 +2844,6 @@
+@@ -2936,5 +2890,6 @@
      program: &Program,
 -    counters: impl FnOnce(&mut ObjectModule) -> Result<Counters<'a, cranelift_module::DataId>, String>,
 -) -> Result<Vec<u8>, String> {
@@ -147,8 +164,9 @@
 +) -> Result<String, String> {
 +    let mut module = IrModule::new();
      if module.target_config().pointer_type() != I64 {
-@@ -3142,3 +3109,3 @@
+@@ -3206,4 +3161,3 @@
      }
+-    module.close()?;
 -    module.finish().emit().map_err(|e| e.to_string())
 -}
 +    module.finish_llvm(sanitize_address)
