@@ -42,6 +42,18 @@ void visit(const Statement& s, Visit& seen) {
     for (const auto& child : s.else_statements) visit(child, seen);
 }
 
+template <typename Visit>
+void visit(const Function& fn, Visit& seen) {
+    for (const auto& local : fn.locals) visit(local, seen);
+    for (const auto* body : {&fn.statements, &fn.caught_throw_defers})
+        for (const auto& s : *body) visit(s, seen);
+    for (const auto& guard : fn.early_returns)
+        for (const auto* child : {&guard.condition, &guard.lhs, &guard.rhs, &guard.result})
+            if (*child) visit(**child, seen);
+    for (const auto* child : {&fn.caught_throw_value, &fn.result})
+        if (*child) visit(**child, seen);
+}
+
 using Names = std::unordered_set<std::string>;
 
 /** Adds each name that can refer to a local. A name too many only keeps a loan longer. */
