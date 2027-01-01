@@ -752,7 +752,7 @@ private:
             return {Kind::Symbol, source_.substr(start, 1), start};
         }
         if (ch == '^')
-            throw std::runtime_error("'^' is reserved and is not AttoLang source syntax; use Integer.bitXor(a, b) at byte "
+            throw std::runtime_error("'^' is reserved and is not AttoLang source syntax; use Integer.bit_xor(a, b) at byte "
                                      + std::to_string(start));
         throw std::runtime_error("unsupported Oreslang token at byte "
                                  + std::to_string(start));
@@ -13671,7 +13671,7 @@ private:
         // not lower: keep legacy's reserved-token diagnostic.
         if (token_.kind == Kind::Symbol && token_.text == "^")
             throw std::runtime_error("'^' is reserved and is not AttoLang source syntax; "
-                                     "use Integer.bitXor(a, b) at byte "
+                                     "use Integer.bit_xor(a, b) at byte "
                                      + std::to_string(token_.offset));
         return value;
     }
@@ -16032,8 +16032,8 @@ private:
             Expression::Kind kind;
             if (operation == "rem") kind = Expression::Kind::Remainder;
             else if (operation == "mod") kind = Expression::Kind::Modulo;
-            else if (operation == "bitXor") kind = Expression::Kind::BitXor;
-            else fail("native Integer." + operation + " is unsupported; use Integer.div_trunc, Integer.rem, Integer.mod or Integer.bitXor");
+            else if (operation == "bit_xor") kind = Expression::Kind::BitXor;
+            else fail("native Integer." + operation + " is unsupported; use Integer.div_trunc, Integer.rem, Integer.mod or Integer.bit_xor");
             require("(");
             auto call = make_expression(kind, offset);
             call->left = expression();
