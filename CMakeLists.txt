@@ -5317,9 +5317,13 @@ if(BUILD_TESTING)
         dispatch-invalid-nb-switch.ores
         --diagnostic "native nb match/switch is invalid: nb applies to channel/select operations, not dispatch arms")
 
-    # Java '/' produces a float even for int/int. Until native float lowering
-    # exists, reject '/' and '%' before IR rather than silently emitting i64.
-    # Ordinary signed scalar division now checks dynamic faults before sdiv.
+    # '/' on two ints gives a double. Until this compiler has doubles it rejects
+    # '/' on ints, and '%', before IR. Integer.div_trunc is whole-number division,
+    # with its faults checked before sdiv.
+    oreslang_contract_test(native_int_division_refused int-division-refused.atto
+        --diagnostic "E_INT_DIVISION")
+    oreslang_contract_test(native_literal_int_division_refused int-division-literal-refused.atto
+        --diagnostic "E_INT_DIVISION")
     oreslang_contract_test(native_dynamic_division_terminal numeric-division-float-reject.ores
         --run 4 --clang "${ORE_CLANG}")
     oreslang_contract_test(native_literal_division_precedence numeric-division-precedence-reject.ores
