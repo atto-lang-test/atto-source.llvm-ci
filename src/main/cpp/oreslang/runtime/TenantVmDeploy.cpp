@@ -288,7 +288,7 @@ private:
         switch (result.status) {
             case Status::Ok: return true;
             case Status::NoContract: why = "the library does not say what its actors take and keep; build it with a newer lowering tool"; break;
-            case Status::StateChanged: why = actor + " keeps its state in another form"; break;
+            case Status::StateChanged: why = actor + " keeps its state in another form, and no upgrade or downgrade block leads there"; break;
             default:
                 why = actor + " takes or answers something else";
         }
@@ -300,6 +300,8 @@ private:
         if (!version || version->id != request.candidate_id) return ATTO_DEPLOY_INVALID_ARGUMENT;
         if (request.key_argument)
             return refuse(ATTO_DEPLOY_INVALID_ARGUMENT, "tenants are chosen by their name, not by an argument of an actor");
+        if (request.drain_policy != ATTO_DEPLOY_DRAIN_DEFAULT)
+            return refuse(ATTO_DEPLOY_INVALID_ARGUMENT, "a drain policy is not for tenants: their receives are not cancelled");
         if (request.expected_epoch != epoch_) return ATTO_DEPLOY_STALE_EPOCH;
         if (candidate_) return refuse(ATTO_DEPLOY_BUSY, "another version is staged");
         std::string why;
@@ -536,7 +538,7 @@ private:
 };
 
 const AttoDeployTargetV1 Program::operations{load_entry,   retire_entry, epoch_entry, health_entry, tick_entry, issue_entry,
-                                             submit_entry, status_entry, nullptr,     reason_entry, "tenant"};
+                                             submit_entry, status_entry, nullptr,     reason_entry, "tenant",   nullptr};
 
 } // namespace
 

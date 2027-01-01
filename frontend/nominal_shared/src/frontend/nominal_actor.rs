@@ -401,7 +401,7 @@ impl Checker<'_> {
                 Value::Field((MAIL_SCHEMA - 1) as usize, 1, Box::new(Value::Local(local))),
             )];
             let taken = self.state_taken.clone();
-            let (body, returned) = self.statements(&mut arm_scope, body)?;
+            let (body, returned) = self.arm(&mut arm_scope, body)?;
             if !returned && self.state_taken != taken {
                 return Err(error(
                     "critical state take must agree on every continuing branch",
@@ -513,7 +513,7 @@ impl Checker<'_> {
         // outside its supported source-root admission authority.
         if selection == SupervisorSelection::Workers
             && (self.signature.name != "main"
-                || self.signature.unit + 1 != self.declarations.units.len()
+                || self.signature.unit + 1 != self.declarations.files()
                 || self.signature.owner.is_some()
                 || self.signature.public != Visibility::Public
                 || !self.signature.params.is_empty())
@@ -757,11 +757,11 @@ impl Checker<'_> {
             })
             .map(|(name, binding)| {
                 let mut binding = binding.clone();
-                binding.flavor = if binding.ty.nio_capability() {
-                    BindingFlavor::MutableValue
-                } else {
-                    BindingFlavor::Read
-                };
+                // A task that takes a socket over gets no more rights than the
+                // name it took it from.
+                if !binding.ty.nio_capability() {
+                    binding.flavor = BindingFlavor::Read;
+                }
                 binding.end_loans();
                 (name.clone(), binding)
             })
@@ -809,6 +809,9 @@ impl Checker<'_> {
             member_suspends: None,
             loop_edges: Vec::new(),
             exceptional_ownership: Vec::new(),
+            needs: Default::default(),
+            arm_needs: Default::default(),
+            handler_needs: Default::default(),
             cleanup_suspends: true,
             uses_cleanup: false,
             uses_task_scopes: false,

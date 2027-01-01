@@ -14,6 +14,8 @@ class DeployType {
     uint64_t rollout_ = 0; // the generation of its rollout as this object left it
     uint32_t share_ = 0;   // of 10000
     uint64_t argument_ = 0; // what the candidate's actors are chosen by
+    AttoDeployDrainPolicyV1 drain_ = ATTO_DEPLOY_DRAIN_DEFAULT; // for the actors that this deploy moves
+    MailLosses before_; // what was lost before the last stage
     std::string arguments_; // the last answer of arguments()
     ActorCanaries canary_;
     AttoDeployReceiptsV1 receipts_{};
@@ -41,7 +43,7 @@ class DeployType {
         return value;
     }
     AttoDeployStatusV1 route(const MailImage &stable, const MailImage &candidate, uint32_t share, RolloutMoves *moves = nullptr) {
-        return deployed(upgrade_rollout(context_, stable.id, candidate.id, share, salt(candidate), rollout_, name_, argument_, moves));
+        return deployed(upgrade_rollout(context_, stable.id, candidate.id, share, salt(candidate), rollout_, name_, argument_, drain_, moves));
     }
     bool canary_runs() const {
         const auto phase = canary_.view(type_).phase;
@@ -62,6 +64,10 @@ class DeployType {
             (chosen ? out.candidate_unhealthy : out.stable_unhealthy) += faulty;
         }
     }
+    MailLosses losses_locked() const {
+        const auto found = context_.mail_losses.find(type_);
+        return found == context_.mail_losses.end() ? MailLosses{} : found->second;
+    }
     AttoDeployStatusV1 stage(const AttoDeployRequestV1 &request) {
         const auto image = mail_image(context_, request.candidate_id);
         if (!image || handle(image) != request.candidate)
@@ -77,7 +83,10 @@ class DeployType {
         candidate_ = image;
         keep_candidate_ = MailLease(*image);
         argument_ = request.key_argument;
+        drain_ = request.drain_policy;
         canary_ = {};
+        std::lock_guard<std::mutex> guard(context_.mailbox_mutex);
+        before_ = losses_locked();
         return ATTO_DEPLOY_OK;
     }
     AttoDeployStatusV1 traffic(const AttoDeployRequestV1 &request, AttoDeployRoutingReceiptV1 &routing) {
@@ -126,6 +135,7 @@ class DeployType {
         keep_candidate_ = {};
         share_ = 0;
         argument_ = 0;
+        drain_ = ATTO_DEPLOY_DRAIN_DEFAULT;
         ++epoch_;
         return ATTO_DEPLOY_OK;
     }
@@ -161,7 +171,7 @@ class DeployType {
         if (share_)
             return ATTO_DEPLOY_BUSY;
         auto generation = rollout_;
-        const auto status = deployed(canary_.start(context_, stable_->id, candidate_->id, std::move(policy), salt(*candidate_), generation, name_, argument_));
+        const auto status = deployed(canary_.start(context_, stable_->id, candidate_->id, std::move(policy), salt(*candidate_), generation, name_, argument_, drain_));
         return status == ATTO_DEPLOY_OK ? follow_canary() : status;
     }
     AttoDeployStatusV1 continue_canary(uint64_t expected_epoch) {
@@ -255,6 +265,18 @@ class DeployType {
         out->waiting = out->phase == ATTO_CANARY_RUNNING && view.waiting;
         return status;
     }
+    static void drain(void *target, AttoDeployDrainReportV1 *out) {
+        const auto &type = self(target);
+        std::lock_guard<std::mutex> guard(type.context_.mailbox_mutex);
+        const auto losses = type.losses_locked();
+        *out = {0, losses.receives - type.before_.receives, losses.messages - type.before_.messages};
+        for (const auto &[id, actor] : type.context_.actors) {
+            // A reserved actor that has not been spawned changes when it is.
+            if (!actor.mail || actor.mail->type != type.type_ || !actor.mail->spawned || actor.mail->ended || actor.mail->stopping || actor.mail->dropped)
+                continue;
+            out->draining += actor.mail->adopted != actor.mail->generation || actor.mail->unread;
+        }
+    }
     static const char *arguments(void *target) {
         auto &deploy = self(target);
         deploy.arguments_ = argument_list(*deploy.stable_, deploy.type_);
@@ -272,7 +294,7 @@ class DeployType {
     }
 
   public:
-    static constexpr AttoDeployTargetV1 operations{load, retire, epoch, health, tick, issue, submit, status, arguments, nullptr, nullptr};
+    static constexpr AttoDeployTargetV1 operations{load, retire, epoch, health, tick, issue, submit, status, arguments, nullptr, nullptr, drain};
 
     DeployType(OresSourceRootContextV1 &context, std::string name, size_t type)
         : context_(context), name_(std::move(name)), type_(type), stable_(context.mail_images.front()), keep_stable_(*stable_) {
@@ -336,6 +358,11 @@ class ActorDeploy {
         else if (atto_deploy_control_open_v1(config.actor_deploy_socket.c_str(), &control_) != ATTO_DEPLOY_OK)
             throw std::runtime_error("--actor-control-socket needs an unused absolute path in a directory that only this user can enter");
         try {
+            std::size_t line = 0;
+            if (!config.actor_deploy_trust.empty() &&
+                atto_deploy_control_trust_v1(control_, config.actor_deploy_trust.c_str(), &line) != ATTO_DEPLOY_OK)
+                throw std::runtime_error("--actor-control-trust needs a file that only its owner can write, with 1 to " + std::to_string(ATTO_DEPLOY_TRUSTED_KEYS_MAX) +
+                                         " lines \"p256 KEY NAME\"" + (line ? ": line " + std::to_string(line) + " is not one, or is one too many" : ""));
             const bool store = !config.actor_store.empty();
             if (store) {
                 const auto status = atto_deploy_control_use_store_v1(control_, config.actor_store.c_str(), program_digest().c_str());
@@ -353,7 +380,9 @@ class ActorDeploy {
                 if (store && (atto_deploy_control_restore_target_v1(control_, name.c_str(), name.c_str(), &DeployType::operations,
                                                                    type, &image) != ATTO_DEPLOY_OK ||
                               (image && !type->begin_with(image))))
-                    report(context, "actor " + name + " starts on the program's own version: its stored version is not usable\n");
+                    report(context, "actor " + name + " starts on the program's own version: " +
+                                        (atto_deploy_control_untrusted_v1(control_, name.c_str()) ? "no trusted key signed the stored one\n"
+                                                                                                  : "its stored version is not usable\n"));
                 if (atto_deploy_control_add_target_v1(control_, name.c_str(), name.c_str(), &DeployType::operations, type) !=
                     ATTO_DEPLOY_OK)
                     report(context, "actor " + name + " cannot be deployed to: 64 types at most, with names of up to 63 letters, digits, dots and _\n");

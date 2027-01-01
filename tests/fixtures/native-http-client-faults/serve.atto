@@ -8,8 +8,8 @@ end
 define class Dispatcher as
   val HttpServer server;
   val String large;
-  pub constructor(take! HttpServer server, String large) { self.server = take! server; self.large = large; }
-  pub susp dispatch(self, take! HttpExchange mut request): void {
+  pub constructor(rebind HttpServer server, String large) { self.server = take! server; self.large = large; }
+  pub susp dispatch(self, rebind mut HttpExchange request): void {
     if request.target == "/large" {
       await request.respond(200, "text/plain", self.large);
       return;

@@ -35,8 +35,9 @@ message contents.
 
 - A `send` is recorded when the sender's step commits: at an `await`, and at the
   end of the turn. What a failed step sent was never delivered, so it has no event.
-- `panic_notice` does not say why. The runtime cannot tell an uncaught `throw`
-  or `raise` from `panic!` or a checked failure such as an overflow.
+- `panic_notice` says why, and in which statement, if the guest was compiled for
+  debugging (below). Otherwise it does not: the runtime cannot tell an uncaught
+  `throw` or `raise` from `panic!` or a checked failure such as an overflow.
 - A receive that waits and continues has one `receive`. There are no events for
   waiting, for the end of a turn, or for hooks that succeed.
 
@@ -45,10 +46,10 @@ message contents.
 Tab-separated lines:
 
 ```
-atto-actor-events-v2
+atto-actor-events-v3
 image  ID  SHA256  SITES
 actor  ID  NAME  KEPT  DROPPED
-event  SEQUENCE  ACTOR  INCARNATION  IMAGE  KIND  PEER  MAIL  SITE
+event  SEQUENCE  ACTOR  INCARNATION  IMAGE  KIND  PEER  MAIL  SITE  REASON
 end  EVENTS
 ```
 
@@ -65,11 +66,16 @@ end  EVENTS
   was when it started, or an image that was loaded later. Images that were
   unloaded are listed too. `build-receipt.json`, next to the program, has the same
   digest as `binary_sha256`, with what the program was built from.
-- `SITE` is the statement that spawned or sent, as a row of the compiler's list.
+- `SITE` is the statement that spawned, sent or failed, as a row of the compiler's list.
   `-` means that the guest did not say. `SITES` is the digest that names the list
   of an image, or `-`.
+- `REASON` is for `panic_notice`: `throw`, `raise`, `panic`, `overflow`,
+  `division_by_zero`, `shift_count`, `out_of_bounds`, or `other` for every other
+  failure, such as calls that are nested too deeply. `-` means that the guest did
+  not say, and then `SITE` is `-` too.
 - A file without the `end` line is not complete.
-- Version 1 had no `image` lines and no `SITE`.
+- Version 2 had no `REASON`, and no `SITE` for a `panic_notice`. Version 1 had no
+  `image` lines and no `SITE`.
 
 ## Limits
 
@@ -94,6 +100,21 @@ void atto_source_mail_site_v1(const uint8_t *sites, uint64_t row);
 runtime keeps both only until that next call returns, so a call that says nothing
 never gets the statement of another one. `build-native-source-cli.sh` refuses such
 a guest without `ATTO_ACTOR_EVENTS=1`.
+
+Right before a statement fails, the guest calls
+
+```c
+void atto_source_mail_fault_v1(const uint8_t *sites, uint64_t row, uint64_t reason);
+```
+
+The first call of a turn or a hook counts, so the event names the statement where
+the failure began, also in a function that the actor called. Callers on the way
+out may call it again. The numbers of the reasons are in
+`NativeSourceMailActorsV1.h`. A turn that comes through forgets what was said. So a
+guest that can catch a failure must not use this yet; the compilers refuse `try`
+and `trap!` in such a guest. Failures in `main` have no event.
+
+atto-source.cranelift and `atto-llvm` make both calls.
 
 atto-source.cranelift compiles such guests with `emit-debug-nominal-object-v1`,
 which also writes the list, and `atto-llvm` with `--emit-debug-nominal-object-v1`:

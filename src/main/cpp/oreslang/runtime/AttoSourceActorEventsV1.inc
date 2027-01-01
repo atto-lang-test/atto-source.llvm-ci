@@ -9,7 +9,16 @@
 //
 // A guest that was compiled for debugging says which statement is about to
 // spawn or send: atto_source_mail_site_v1(SITES, ROW), right before the call.
+// And which statement failed, and why: atto_source_mail_fault_v1(SITES, ROW, REASON).
 enum class MailEventKind : uint8_t { spawn, send, receive, panic_notice, restart, stop, cancel, mailbox_pressure };
+// What a guest said about the failure of a turn or a hook. Empty in a runtime
+// that records nothing.
+struct MailFault {
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+    const uint8_t *sites = nullptr;
+    uint64_t row = 0, reason = 0; // no reason: it said nothing
+#endif
+};
 #if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
 #define ATTO_MAIL_SITE_USE() const MailSiteUse mail_site_use
 constexpr size_t mail_event_buffer = 256;
@@ -27,6 +36,8 @@ struct MailSite {
     uint64_t row = 0;
 };
 thread_local MailSite mail_site;
+// The reasons of atto_source_mail_fault_v1, by number.
+constexpr const char *mail_fault_reasons[] = {"-", "throw", "raise", "panic", "overflow", "division_by_zero", "shift_count", "out_of_bounds", "other"};
 // The statement belongs to one call, whatever comes of it.
 struct MailSiteUse {
     ~MailSiteUse() { mail_site = {}; }
@@ -36,6 +47,7 @@ struct MailEvent {
     int64_t peer = 0;
     uint64_t site = 0; // one more than the row, 0 for none
     MailEventKind kind = MailEventKind::spawn;
+    uint8_t reason = 0; // of a panic_notice, as an index of mail_fault_reasons
 };
 class MailEvents {
     std::array<MailEvent, mail_event_buffer> ring_{};
@@ -43,8 +55,8 @@ class MailEvents {
 
   public:
     uint64_t incarnation = 1;
-    void add(std::atomic<uint64_t> &sequence, uint64_t image, MailEventKind kind, int64_t peer, uint64_t value, uint64_t site) noexcept {
-        ring_[recorded_++ % ring_.size()] = {sequence.fetch_add(1, std::memory_order_relaxed), incarnation, image, value, peer, site, kind};
+    void add(std::atomic<uint64_t> &sequence, uint64_t image, MailEventKind kind, int64_t peer, uint64_t value, uint64_t site, uint8_t reason = 0) noexcept {
+        ring_[recorded_++ % ring_.size()] = {sequence.fetch_add(1, std::memory_order_relaxed), incarnation, image, value, peer, site, kind, reason};
     }
     uint64_t dropped() const { return recorded_ > ring_.size() ? recorded_ - ring_.size() : 0; }
     size_t kept() const { return static_cast<size_t>(recorded_ - dropped()); }
@@ -96,7 +108,7 @@ class MailEventFile {
     bool write(int fd) {
         static constexpr const char *names[] = {"spawn", "send", "receive", "panic_notice", "restart", "stop", "cancel", "mailbox_pressure"};
         std::sort(events_.begin(), events_.end(), [](const auto &a, const auto &b) { return a.first.sequence < b.first.sequence; });
-        std::string text = "atto-actor-events-v2\n" + images_ + actors_;
+        std::string text = "atto-actor-events-v3\n" + images_ + actors_;
         for (const auto &[event, actor] : events_) {
             text += "event";
             for (const auto value : {event.sequence, static_cast<uint64_t>(actor), event.incarnation, event.image})
@@ -104,7 +116,8 @@ class MailEventFile {
             text += std::string("\t") + names[static_cast<size_t>(event.kind)];
             const bool mail = event.kind == MailEventKind::send || event.kind == MailEventKind::receive;
             text += '\t' + (event.peer ? std::to_string(event.peer) : "-") + '\t' + (mail ? std::to_string(event.value) : "-");
-            text += '\t' + (event.site ? std::to_string(event.site - 1) : "-") + '\n';
+            text += '\t' + (event.site ? std::to_string(event.site - 1) : "-");
+            text += std::string("\t") + mail_fault_reasons[event.reason] + '\n';
         }
         // A file without this line is not complete.
         text += "end\t" + std::to_string(events_.size()) + '\n';

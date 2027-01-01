@@ -40,6 +40,14 @@ fn every_spelling_of_a_function_type_is_the_same_type() {
     }
 }
 
+/// A bar starts a lambda, and between two ints it is the bitwise or.
+#[test]
+fn a_lambda_can_use_the_bitwise_or() {
+    let source = "fnc apply(Fnc<int, (int)> f, int x): int { return f(x); }
+pub fnc main(): int { return apply(|x| -> x | 8, 2) * 100 + apply(|int x| -> { return 1 | x; }, 4 | 2); }";
+    assert_eq!(run(source), Some(1007));
+}
+
 #[test]
 fn a_capture_keeps_the_value_from_when_the_lambda_was_made() {
     main_returns(
@@ -53,7 +61,7 @@ fn a_capture_keeps_the_value_from_when_the_lambda_was_made() {
 #[test]
 fn generic_functions_and_interface_methods_take_and_return_function_values() {
     let source = "
-        fnc id<T>(take! T x): T { return take! x; }
+        fnc id<T>(rebind T x): T { return take! x; }
         fnc apply<T>(T x, (fnc(T) => T) f): T { return f(x); }
         define interface Maker as make(int x): (fnc(int) => int); end
         define class Adder implements Maker as
@@ -273,7 +281,7 @@ fn programs_outside_the_profile_are_refused() {
         ),
         (
             "a generic field",
-            "define class Box<T> as pub val T v; pub constructor(take! T v) { self.v = take! v; } end",
+            "define class Box<T> as pub val T v; pub constructor(rebind T v) { self.v = take! v; } end",
             format!("{f} {id} val b = new Box<(int) => int>(take! f); return 1;"),
             "E_FUNCTION_TYPE",
         ),
