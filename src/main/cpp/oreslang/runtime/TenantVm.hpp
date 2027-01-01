@@ -161,6 +161,7 @@ public:
 };
 
 class TenantVmHost;
+class ServiceMail;
 
 // Opaque authority for one VM incarnation, rejected by identity if stale or foreign.
 class VmHandle {
@@ -175,12 +176,52 @@ public:
 
 class VmActor {
     friend class TenantVmHost;
+    friend class ServiceQueue;
     std::shared_ptr<const void> root_;
     std::weak_ptr<void> vm_;
     std::uint64_t generation_ = 0;
     std::uint64_t ref_ = 0;
 public:
     std::uint64_t ref() const noexcept { return ref_; }
+};
+
+// What guests sent to host services, until a host thread takes it. Any number of threads may take from one queue, and
+// one queue may serve any number of services and tenants.
+class ServiceQueue {
+    friend class TenantVmHost;
+public:
+    struct Impl;
+    ServiceQueue();
+    ~ServiceQueue(); // as close()
+    ServiceQueue(const ServiceQueue&) = delete;
+    ServiceQueue& operator=(const ServiceQueue&) = delete;
+    // Blocks until there is a message. False only once the queue is closed.
+    bool take(ServiceMail& out);
+    // Wakes every thread in take(). What nobody took stays with its tenant, until that is killed.
+    void close();
+private:
+    std::shared_ptr<Impl> impl_;
+};
+
+// One message for a host service. It counts against its tenant's limits until it is finished, so a tenant cannot have more
+// requests under way than its mailbox allows, and a tenant that shuts down waits for this.
+class ServiceMail {
+    friend class ServiceQueue;
+    friend class TenantVmHost;
+    std::shared_ptr<void> core_, vm_;
+    std::uint64_t service_ = 0;
+    std::size_t charged_ = 0;
+public:
+    std::uint64_t token = 0;       // the one given to spawn_service
+    VmActor sender;                // which guest actor sent it. The core says so, not the guest.
+    std::uint32_t sender_kind = 0;
+    std::vector<std::uint8_t> payload;
+
+    ServiceMail() = default;
+    ~ServiceMail() { finish(); }
+    ServiceMail(ServiceMail&& other) noexcept { *this = std::move(other); }
+    ServiceMail& operator=(ServiceMail&& other) noexcept;
+    void finish() noexcept; // once answered. Later calls do nothing.
 };
 
 struct VmOpenResult { Status status = Status::HostClosed; VmHandle handle; };
@@ -235,6 +276,10 @@ public:
 
     VmOpenResult open(VmSpec spec);
     VmSpawnResult spawn_actor(const VmHandle& vm, std::uint32_t kind);
+    // An actor of that kind to its senders, but the host does its work: none of its guest code runs, and its messages go
+    // to `queue`. A guest can do nothing outside its VM except through the services that the host starts for it and tells
+    // it about. Starting the same kind itself gives a guest an ordinary actor. Guests cannot stop a service.
+    VmSpawnResult spawn_service(const VmHandle& vm, std::uint32_t kind, const ServiceQueue& queue, std::uint64_t token);
     // Never blocks. Exactly one terminal result is delivered per admitted call.
     std::future<TurnResult> call(const VmActor& actor, std::vector<std::uint8_t> payload);
     // The same without a future. Takes the listener only if the status is Ok. The turn may end before this returns.
@@ -255,6 +300,8 @@ public:
     HostStats stats() const;
 
 private:
+    friend class ServiceQueue;
+    friend class ServiceMail;
     struct Core;
     std::shared_ptr<Core> core_;
 };

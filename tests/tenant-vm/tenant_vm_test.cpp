@@ -1771,6 +1771,193 @@ void a_tenant_that_fails_takes_its_held_messages_along() {
     CHECK((two(host.call(second.actor, {}).get().payload) == Two{0, 0}));
 }
 
+// A tenant with one actor and one service, whose kind is that actor's too. So the service is `second_actor`.
+struct Served {
+    TenantVmHost& host;
+    VmHandle vm;
+    VmActor guest, service;
+    Served(TenantVmHost& h, const ServiceQueue& queue, const std::string& id, std::uint64_t token, std::uint32_t mailbox = 64) : host(h) {
+        VmSpec s = spec(id);
+        s.limits.mailbox_capacity = mailbox;
+        s.limits.restart_backoff_ms = 0;
+        auto opened = host.open(s);
+        CHECK_STATUS(opened.status, Status::Ok);
+        vm = opened.handle;
+        guest = host.spawn_actor(vm, KIND_COMMITS).actor;
+        auto served = host.spawn_service(vm, KIND_COMMITS, queue, token);
+        CHECK_STATUS(served.status, Status::Ok);
+        service = served.actor;
+    }
+    TurnResult run(std::initializer_list<std::int64_t> steps) { return host.call(guest, words(steps)).get(); }
+    // Asks the service once for each amount, in one turn. Whether the last was accepted.
+    bool ask(std::initializer_list<std::int64_t> amounts) {
+        Bytes all;
+        for (const std::int64_t amount : amounts) {
+            const Bytes step = words({STEP_SEND_ADD, second_actor, amount});
+            all.insert(all.end(), step.begin(), step.end());
+        }
+        const Bytes commit = words({STEP_COMMIT, 0, 0});
+        all.insert(all.end(), commit.begin(), commit.end());
+        const auto r = host.call(guest, all).get();
+        CHECK_STATUS(r.status, Status::Ok);
+        return two(r.payload)[1] == 1;
+    }
+};
+std::int64_t asked(const ServiceMail& mail) { // {STEP_ADD, amount, 0, STEP_COMMIT, 0, 0}
+    std::int64_t amount = -1;
+    if (mail.payload.size() == 48) std::memcpy(&amount, mail.payload.data() + 8, 8);
+    return amount;
+}
+
+void a_service_hears_its_tenant_and_answers() {
+    TenantVmHost host;
+    ServiceQueue queue;
+    Served t(host, queue, "t", 77);
+    CHECK(t.ask({5}));
+    ServiceMail mail;
+    CHECK(queue.take(mail));
+    CHECK_EQ(mail.token, std::uint64_t{77});
+    CHECK_EQ(asked(mail), 5);
+    CHECK_EQ(mail.sender.ref(), t.guest.ref());
+    CHECK_EQ(mail.sender_kind, std::uint32_t{KIND_COMMITS});
+    CHECK_STATUS(host.call(mail.sender, words({STEP_ADD, 42, 0, STEP_COMMIT, 0, 0})).get().status, Status::Ok);
+    mail.finish();
+    CHECK_EQ(two(host.call(t.guest, {}).get().payload)[0], 42);
+    CHECK_EQ(host.snapshot(t.vm).inflight, std::size_t{0});
+    CHECK_EQ(host.stats().queued_bytes, std::uint64_t{0});
+
+    // What a turn did not commit never reaches the host.
+    CHECK_STATUS(t.run({STEP_SEND_ADD, second_actor, 1, STEP_TRAP, 0, 0}).status, Status::ActorRestarted);
+    // Nor does what a guest sends to an actor that it started itself, although that is of the same kind.
+    CHECK_STATUS(t.run({STEP_SPAWN, KIND_COMMITS, 0, STEP_SEND_ADD_TO_SPAWNED, 2, 0, STEP_COMMIT, 0, 0}).status, Status::Ok);
+    CHECK(t.ask({3}));
+    CHECK(queue.take(mail));
+    CHECK_EQ(asked(mail), 3);
+}
+
+void a_service_belongs_to_the_host() {
+    TenantVmHost host;
+    ServiceQueue queue;
+    Served t(host, queue, "t", 0);
+    CHECK_EQ(two(t.run({STEP_STOP, second_actor, 0, STEP_COMMIT, 0, 0}).payload)[1], 0); // a guest cannot stop it
+    CHECK(t.ask({1}));
+    CHECK_STATUS(host.call(t.service, {}).get().status, Status::BadKind);
+    CHECK_STATUS(host.spawn_service(t.vm, 9999, queue, 0).status, Status::BadKind);
+    CHECK_STATUS(host.stop_actor(t.service), Status::Ok);
+    CHECK(!t.ask({2})); // no new requests
+    ServiceMail mail;
+    CHECK(queue.take(mail)); // but the one it had accepted
+    CHECK_EQ(asked(mail), 1);
+    CHECK_EQ(host.snapshot(t.vm).live_actors, std::size_t{2});
+    mail.finish();
+    mail.finish();
+    CHECK_EQ(host.snapshot(t.vm).live_actors, std::size_t{1});
+    CHECK_STATUS(host.stop_actor(t.service), Status::UnknownActor);
+}
+
+void requests_count_until_they_are_finished() {
+    TenantVmHost host;
+    ServiceQueue queue;
+    Served t(host, queue, "t", 0, 3);
+    CHECK(t.ask({1, 2, 3}));
+    CHECK(!t.ask({4}));
+    ServiceMail first, second;
+    CHECK(queue.take(first));
+    CHECK(queue.take(second));
+    CHECK(!t.ask({5})); // taken is not finished
+    CHECK_EQ(host.snapshot(t.vm).inflight, std::size_t{3});
+    CHECK(host.stats().queued_bytes > 0);
+    first.finish();
+    CHECK(t.ask({6}));
+    CHECK(!t.ask({7}));
+    ServiceMail moved = std::move(second); // the same request, so this finishes nothing
+    CHECK(!t.ask({8}));
+    CHECK_EQ(asked(moved), 2);
+}
+
+void no_tenant_holds_up_the_others_at_a_service() {
+    TenantVmHost host;
+    ServiceQueue queue;
+    Served a(host, queue, "a", 1), b(host, queue, "b", 2);
+    CHECK(a.ask({1, 2, 3, 4, 5}));
+    CHECK(b.ask({9}));
+    std::string order;
+    for (int i = 0; i < 6; ++i) {
+        ServiceMail mail;
+        CHECK(queue.take(mail));
+        order += mail.token == 1 ? 'a' : 'b';
+    }
+    CHECK_EQ(order, std::string("abaaaa"));
+}
+
+void a_tenant_ends_with_its_requests() {
+    ServiceQueue queue;
+    ServiceMail late;
+    {
+        TenantVmHost host;
+        Served stops(host, queue, "stops", 1), dies(host, queue, "dies", 2);
+        CHECK(stops.ask({1}));
+        ServiceMail mail;
+        CHECK(queue.take(mail));
+        CHECK_STATUS(host.begin_shutdown(stops.vm), Status::Ok);
+        std::this_thread::sleep_for(Ms(20));
+        CHECK_EQ(host.stats().live_vms, std::size_t{2}); // it waits for the request
+        mail.finish();
+        CHECK(host.wait_closed(stops.vm).phase == Phase::Stopped);
+
+        CHECK(dies.ask({1, 2}));
+        CHECK(queue.take(mail));
+        CHECK_STATUS(host.kill(dies.vm), Status::Ok);
+        host.wait_closed(dies.vm); // it does not wait for the host
+        const Status told = host.call(mail.sender, {}).get().status;
+        CHECK(told != Status::Ok);
+        mail.finish();
+        CHECK_EQ(host.stats().queued_bytes, std::uint64_t{0});
+        Served next(host, queue, "next", 3);
+        CHECK(next.ask({5}));
+        CHECK(queue.take(late)); // not the second request of the one that died
+        CHECK_EQ(late.token, std::uint64_t{3});
+    }
+    late.finish(); // after its host
+}
+
+void services_under_stress() {
+    TenantVmHost host;
+    auto queue = std::make_unique<ServiceQueue>();
+    std::atomic<std::uint64_t> served{0}, answered{0};
+    std::vector<std::thread> workers, tenants;
+    for (int w = 0; w < 4; ++w)
+        workers.emplace_back([&] {
+            ServiceMail mail;
+            while (queue->take(mail)) {
+                ++served;
+                std::unique_ptr<TurnListener> none;
+                if (host.start(mail.sender, words({STEP_ADD, 1, 0, STEP_COMMIT, 0, 0}), none) == Status::Ok) ++answered;
+            }
+        });
+    for (int n = 0; n < 6; ++n)
+        tenants.emplace_back([&, n] {
+            for (int round = 0; round < 15; ++round) {
+                Served t(host, *queue, "t" + std::to_string(n), static_cast<std::uint64_t>(n), 8);
+                for (int i = 0; i < 20; ++i) {
+                    std::unique_ptr<TurnListener> none;
+                    host.start(t.guest, words({STEP_SEND_ADD, second_actor, 1, STEP_SEND_ADD, second_actor, 2, STEP_COMMIT, 0, 0}), none);
+                }
+                if (round % 3 == 0) host.stop_actor(t.service);
+                if (round % 2) host.kill(t.vm);
+                else host.begin_shutdown(t.vm);
+                host.wait_closed(t.vm);
+            }
+        });
+    for (auto& t : tenants) t.join();
+    queue->close();
+    for (auto& w : workers) w.join();
+    CHECK(served > 0);
+    CHECK(answered > 0);
+    CHECK_EQ(host.stats().queued_bytes, std::uint64_t{0});
+    CHECK_EQ(host.stats().live_vms, std::size_t{0});
+}
+
 void a_commit_outside_the_stored_bytes_does_nothing() {
     Committing t;
     CHECK_STATUS(t.send({STEP_ADD, 3, 0, STEP_SEND_ADD, second_actor, 9, STEP_BAD_COMMITS, 0, 0}).status, Status::Ok);
@@ -1824,6 +2011,12 @@ const Case cases[] = {
     {"a_held_message_can_outlive_its_target", a_held_message_can_outlive_its_target},
     {"a_tenant_that_fails_takes_its_held_messages_along", a_tenant_that_fails_takes_its_held_messages_along},
     {"a_commit_outside_the_stored_bytes_does_nothing", a_commit_outside_the_stored_bytes_does_nothing},
+    {"a_service_hears_its_tenant_and_answers", a_service_hears_its_tenant_and_answers},
+    {"a_service_belongs_to_the_host", a_service_belongs_to_the_host},
+    {"requests_count_until_they_are_finished", requests_count_until_they_are_finished},
+    {"no_tenant_holds_up_the_others_at_a_service", no_tenant_holds_up_the_others_at_a_service},
+    {"a_tenant_ends_with_its_requests", a_tenant_ends_with_its_requests},
+    {"services_under_stress", services_under_stress},
     {"kills_never_part_the_state_from_its_messages", kills_never_part_the_state_from_its_messages},
     {"confidential_compute_request_never_falls_back_to_plain_vm",
      confidential_compute_request_never_falls_back_to_plain_vm},

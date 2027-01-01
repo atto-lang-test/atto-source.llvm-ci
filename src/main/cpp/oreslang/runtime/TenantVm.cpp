@@ -166,6 +166,25 @@ struct Mail {
     std::vector<std::uint8_t> bytes;
     std::unique_ptr<TurnListener> listener; // null for mail from a guest
     std::uint64_t target = 0;               // only while a turn holds it
+    std::uint64_t sender = 0;               // only for mail from a guest, and only services are told
+    std::uint32_t sender_kind = 0;
+};
+
+struct Vm;
+
+// The host's side of an actor whose work the host does.
+struct Service {
+    std::shared_ptr<ServiceQueue::Impl> queue;
+    std::weak_ptr<void> core;
+    std::shared_ptr<const void> root;
+    std::weak_ptr<Vm> vm;
+    std::uint64_t vm_generation = 0;
+    std::uint64_t ref = 0;
+    std::uint64_t token = 0;
+    OresVmGuestKind kind{}; // takes messages of the same size as the guest's kind, and needs no memory in the cage
+    // Under the queue's mutex. Linked in place, because a guest's commit must be able to do it without allocating.
+    bool waiting = false;
+    std::shared_ptr<Service> next;
 };
 
 // What a turn of a committing kind has asked for and not committed yet. Its messages are charged and count as
@@ -201,6 +220,7 @@ struct Actor {
     // A turn failed and the actor must be reset, once every other turn has left it. Written under
     // Vm::mutex. A carrier entering a turn reads it without, as it does the VM's phase.
     std::atomic<bool> failed{false};
+    std::shared_ptr<Service> service; // if set, no turn ever runs here
     bool ending = false; // the failure spent the restart budget
     FailReason failure = FailReason::None;
     std::vector<std::unique_ptr<TurnListener>> failed_turns; // told once the actor has been reset or ended
@@ -483,6 +503,49 @@ bool thread_cpu_ns(pthread_t thread, std::uint64_t& out) {
 
 } // namespace
 
+// Services with messages to take, each at most once, so a tenant that sends much does not hold up the others.
+struct ServiceQueue::Impl {
+    std::mutex mutex; // may be taken with a Vm::mutex held, and never the other way round
+    std::condition_variable arrived;
+    std::shared_ptr<Service> first;
+    Service* last = nullptr;
+    bool closed = false;
+
+    void add(const std::shared_ptr<Service>& service) noexcept {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (closed || service->waiting) return;
+        service->waiting = true;
+        (last ? last->next : first) = service;
+        last = service.get();
+        arrived.notify_one();
+    }
+    // Null once closed.
+    std::shared_ptr<Service> wait() {
+        std::unique_lock<std::mutex> lock(mutex);
+        arrived.wait(lock, [&] { return closed || first; });
+        if (closed) return nullptr;
+        return pop_locked();
+    }
+    void close() {
+        std::unique_lock<std::mutex> lock(mutex);
+        closed = true;
+        arrived.notify_all();
+        while (first) {
+            const std::shared_ptr<Service> dropped = pop_locked();
+            lock.unlock(); // it can be the last to hold something
+            lock.lock();
+        }
+    }
+private:
+    std::shared_ptr<Service> pop_locked() {
+        std::shared_ptr<Service> service = std::move(first);
+        first = std::move(service->next);
+        if (!first) last = nullptr;
+        service->waiting = false;
+        return service;
+    }
+};
+
 struct TenantVmHost::Core {
     explicit Core(HostLimits value) : limits(value) {}
 
@@ -566,6 +629,10 @@ struct TenantVmHost::Core {
 
     void make_ready_locked(const std::shared_ptr<Vm>& vm, std::uint32_t slot) {
         Actor& actor = *vm->actors[slot];
+        if (actor.service) {
+            if (!actor.mailbox.empty()) actor.service->queue->add(actor.service);
+            return;
+        }
         if (actor.queued || actor.running >= actor.lanes || actor.failed.load(std::memory_order_relaxed) ||
             actor.backoff_until_ns || actor.mailbox.empty()) return;
         actor.queued = true;
@@ -1022,15 +1089,20 @@ struct TenantVmHost::Core {
         return true;
     }
 
-    Status spawn_locked(const std::shared_ptr<Vm>& vm, std::uint32_t kind_index, std::uint64_t& out_ref) {
+    Status spawn_locked(const std::shared_ptr<Vm>& vm, std::uint32_t kind_index, std::uint64_t& out_ref,
+                        const std::shared_ptr<Service>& service = nullptr) {
         Vm& v = *vm;
         if (!ORES_VM_HOST_CHECK(kind_index < v.spec.module->kind_count)) return Status::BadKind;
         const OresVmGuestKind* kind = &v.spec.module->kinds[internal::clamp_index(kind_index, v.spec.module->kind_count)];
+        if (service) {
+            service->kind.scratch_bytes = kind->scratch_bytes;
+            kind = &service->kind;
+        }
         if (v.live_actors >= v.spec.limits.max_actors) return Status::ActorQuota;
         const std::uint32_t lanes = kind->flags & ORES_VM_KIND_CONCURRENT
             ? std::min({v.spec.limits.max_parallel_turns, limits.carriers, kMaxLanes}) : 1;
-        const std::uint64_t wanted = align_up(std::uint64_t{kind->state_bytes} + kind->heap_bytes +
-                                              std::uint64_t{lanes} * lane_bytes(*kind, lanes), kAlignment);
+        const std::uint64_t wanted = service ? 0 : align_up(std::uint64_t{kind->state_bytes} + kind->heap_bytes +
+                                                            std::uint64_t{lanes} * lane_bytes(*kind, lanes), kAlignment);
         if (wanted > kMaxActorBytes) return Status::HeapBudget;
         const auto bytes = static_cast<std::uint32_t>(wanted);
         if (std::uint64_t{kind->instance_bytes} + kind->stored_bytes > v.spec.limits.heap_bytes - std::min(v.spec.limits.heap_bytes, v.instance_bytes))
@@ -1071,10 +1143,12 @@ struct TenantVmHost::Core {
         actor.lanes_busy = 0;
         actor.failed.store(false, std::memory_order_relaxed);
         actor.ending = false;
+        actor.service = service;
         actor.live = true;
         actor.stopping = false;
         ++v.live_actors;
         out_ref = (std::uint64_t{actor.generation} << 32) | slot;
+        if (service) service->ref = out_ref;
         return Status::Ok;
     }
 
@@ -1087,6 +1161,8 @@ struct TenantVmHost::Core {
         vm.instance_bytes -= std::uint64_t{actor.kind->instance_bytes} + actor.kind->stored_bytes;
         actor.instance.reset();
         actor.heap_allocator.reset();
+        actor.kind = nullptr; // a service's is about to go
+        actor.service.reset();
         actor.live = false;
         actor.stopping = false;
         actor.reserved = 0; // the turns that hold messages for it will find it gone
@@ -1314,6 +1390,8 @@ struct TenantVmHost::Core {
         std::list<Mail> mail(1);
         mail.front().bytes.assign(vm.cage + offset, vm.cage + offset + length);
         mail.front().target = target;
+        mail.front().sender = (std::uint64_t{c.actor->generation} << 32) | c.actor_slot;
+        mail.front().sender_kind = static_cast<std::uint32_t>(c.actor->kind - vm.spec.module->kinds);
         if (!charge_mail_locked(vm, length)) return 0;
         ++vm.inflight;
         if (commits(c)) {
@@ -1367,7 +1445,7 @@ struct TenantVmHost::Core {
         if (shared->current_phase() != Phase::Running) return 0;
         std::uint32_t slot = 0;
         Actor* actor = resolve_actor_locked(*shared, target, &slot);
-        if (!actor || actor->stopping || stop_held_locked(*shared, c.held, actor)) return 0;
+        if (!actor || actor->stopping || actor->service || stop_held_locked(*shared, c.held, actor)) return 0;
         if (commits(c)) c.held.stops.push_back(target);
         else stop_locked(*shared, *actor, slot);
         return 1;
@@ -1733,6 +1811,102 @@ VmSpawnResult TenantVmHost::spawn_actor(const VmHandle& handle, std::uint32_t ki
     return out;
 }
 
+VmSpawnResult TenantVmHost::spawn_service(const VmHandle& handle, std::uint32_t kind, const ServiceQueue& queue, std::uint64_t token) {
+    VmSpawnResult out;
+    Status status = Status::Ok;
+    auto vm = core_->resolve(handle.root_, handle.vm_, handle.generation_, status);
+    if (!vm) { out.status = status; return out; }
+    auto service = std::make_shared<Service>();
+    service->queue = queue.impl_;
+    service->core = core_;
+    service->root = core_->root;
+    service->vm = vm;
+    service->vm_generation = vm->generation;
+    service->token = token;
+    std::lock_guard<std::mutex> lock(vm->mutex);
+    if (vm->current_phase() != Phase::Running) { out.status = Status::NotRunning; return out; }
+    std::uint64_t ref = 0;
+    out.status = core_->spawn_locked(vm, kind, ref, service);
+    if (out.status == Status::Ok) {
+        out.actor.root_ = handle.root_;
+        out.actor.vm_ = handle.vm_;
+        out.actor.generation_ = handle.generation_;
+        out.actor.ref_ = ref;
+    }
+    return out;
+}
+
+ServiceQueue::ServiceQueue() : impl_(std::make_shared<Impl>()) {}
+ServiceQueue::~ServiceQueue() { close(); }
+void ServiceQueue::close() { impl_->close(); }
+
+bool ServiceQueue::take(ServiceMail& out) {
+    out.finish();
+    for (;;) {
+        const std::shared_ptr<Service> service = impl_->wait();
+        if (!service) return false;
+        const auto core = std::static_pointer_cast<TenantVmHost::Core>(service->core.lock());
+        const std::shared_ptr<Vm> vm = service->vm.lock();
+        if (!core || !vm) continue;
+        std::lock_guard<std::mutex> lock(vm->mutex);
+        const Phase phase = vm->current_phase();
+        if (phase != Phase::Running && phase != Phase::Quiescing) continue;
+        Actor* actor = core->resolve_actor_locked(*vm, service->ref);
+        if (!actor || actor->mailbox.empty()) continue;
+        Mail& mail = actor->mailbox.front();
+        out.payload = std::move(mail.bytes);
+        out.charged_ = out.payload.size();
+        out.token = service->token;
+        out.service_ = service->ref;
+        out.sender.root_ = service->root;
+        out.sender.vm_ = vm;
+        out.sender.generation_ = service->vm_generation;
+        out.sender.ref_ = mail.sender;
+        out.sender_kind = mail.sender_kind;
+        out.core_ = core;
+        out.vm_ = vm;
+        actor->mailbox.pop_front();
+        ++actor->reserved; // it keeps its place, its charge and its count until finish()
+        if (!actor->mailbox.empty()) impl_->add(service); // behind the others
+        return true;
+    }
+}
+
+ServiceMail& ServiceMail::operator=(ServiceMail&& other) noexcept {
+    if (this == &other) return *this;
+    finish();
+    core_ = std::move(other.core_);
+    vm_ = std::move(other.vm_);
+    service_ = other.service_;
+    charged_ = other.charged_;
+    token = other.token;
+    sender = std::move(other.sender);
+    sender_kind = other.sender_kind;
+    payload = std::move(other.payload);
+    return *this;
+}
+
+void ServiceMail::finish() noexcept {
+    const auto core = std::static_pointer_cast<TenantVmHost::Core>(std::move(core_));
+    const auto vm = std::static_pointer_cast<Vm>(std::move(vm_));
+    core_.reset();
+    vm_.reset();
+    if (!core || !vm) return;
+    {
+        std::lock_guard<std::mutex> lock(vm->mutex);
+        core->refund_mail_locked(*vm, charged_);
+        const Phase phase = vm->current_phase();
+        if (phase != Phase::Running && phase != Phase::Quiescing) return; // fail() has settled the rest
+        --vm->inflight;
+        std::uint32_t slot = 0;
+        if (Actor* actor = core->resolve_actor_locked(*vm, service_, &slot)) {
+            --actor->reserved;
+            core->release_if_done_locked(*vm, *actor, slot);
+        }
+    }
+    core->maybe_retire(vm);
+}
+
 std::future<TurnResult> TenantVmHost::call(const VmActor& ref, std::vector<std::uint8_t> payload) {
     auto promise = std::make_unique<PromiseListener>();
     auto future = promise->promise.get_future();
@@ -1752,6 +1926,7 @@ Status TenantVmHost::start(const VmActor& ref, std::vector<std::uint8_t> payload
     Actor* actor = core_->resolve_actor_locked(*vm, ref.ref_);
     if (!actor) return core_->was_terminated_locked(*vm, ref.ref_) ? Status::ActorTerminated : Status::UnknownActor;
     if (actor->stopping) return Status::ActorStopping;
+    if (actor->service) return Status::BadKind;
     if (payload.size() > Core::mail_capacity(*actor->kind, vm->spec.limits)) return Status::PayloadTooLarge;
     if (actor->mailbox.size() + actor->reserved >= vm->spec.limits.mailbox_capacity) return Status::MailboxFull;
     if (vm->inflight >= vm->spec.limits.max_inflight) return Status::Busy;
