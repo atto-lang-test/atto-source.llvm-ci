@@ -47,10 +47,10 @@ const RECORDED = {
   'panic-retires-from-ledger': CONFORMS,
   'pinned-deadline-quarantines-then-retires': NO_PINS,
   'restart-beside-quarantined-predecessor': NO_PINS,
-  'restart-waits-for-physical-under-tight-budget': 'GAP at reaper physically retires 0.0',
+  'restart-waits-for-physical-under-tight-budget': CONFORMS,
   'queued-mail-carries-over': CONFORMS,
-  'queued-mail-abandoned-at-end': 'GAP at supervisor ends instance 0',
-  'dead-supervisor-subtree-retires': 'GAP at runtime cascade stops 0.0',
+  'queued-mail-abandoned-at-end': CONFORMS,
+  'dead-supervisor-subtree-retires': CONFORMS,
   'negative-reaper-reads-heap': 'GAP at reaper releases resource via heap walk 0.0',
   'negative-double-release': CONFORMS,
   'negative-guest-after-panic': CONFORMS,
@@ -59,7 +59,7 @@ const RECORDED = {
   'negative-notice-before-cleanup': CONFORMS,
   'negative-mail-dropped-at-retirement': CONFORMS,
   'negative-restart-ignores-retiring-charge': NO_PINS,
-  'negative-subtree-needs-supervisor': 'GAP at expected outcome',
+  'negative-subtree-needs-supervisor': CONFORMS,
 };
 
 class Gap extends Error {
@@ -102,7 +102,27 @@ const PROGRAMS = {
   budget: { code: 0, options: ['--actor-heaps-total-bytes', String(LIMIT)] },
   family: { code: 2, source: 'family', fill: ['KIND', '1'] },
   'failing-family': { code: 2, source: 'family', fill: ['KIND', '2'] },
+  task: { code: 0 },
+  subtree: { code: 0, source: 'subtree', fill: ['KIND', 'actor'] },
+  'isolated-subtree': { code: 0, source: 'subtree', fill: ['KIND', 'isolated actor'] },
 };
+// Neither are these shared scenarios. Tasks hold nothing after a failure.
+function tasksEndWithTheirHeap(log) {
+  const shown = log.lines.join('\n'), [failed, next] = [log.heaps.get(1), log.heaps.get(2)];
+  assert(log.lines.every((line) => !line.startsWith('task ')), shown);
+  assert(failed.released[0] < next.mapped && log.count('next') === 2 && log.lines.lastIndexOf('next') > next.mapped, shown);
+  assert(next.released[0] < log.at('worker done'), shown);
+}
+// A stop goes down all levels, each actor first
+// handles what it has accepted, and a restart leaves the children alone.
+function wholeSubtree(log) {
+  const shown = log.lines.join('\n'), rootDone = log.at('root done');
+  assert(log.at('actor Root restarted after a failure') < rootDone, shown);
+  assert.equal(log.count('middle refuses mail'), 0, shown);
+  for (const mail of [1, 2, 3, 4]) assert(log.at(`leaf handles ${mail}`) < log.at('leaf tear_down'), shown);
+  assert(log.at('middle tear_down') < log.at('leaf tear_down') && log.at('leaf tear_down') < log.at('leaf done'), shown);
+  assert(log.at('leaf done') < log.at('main ends'), shown);
+}
 
 // Each takes the log of its program and throws the first step that differs.
 const SCENARIOS = {
@@ -139,7 +159,7 @@ const SCENARIOS = {
   'queued-mail-abandoned-at-end': ['end', (log) => {
     const over = log.at('actor Worker ended after a failure');
     need(log.count('job') === 0, 'supervisor ends instance 0', 'an ended actor received mail');
-    need(log.lines.slice(log.heapBefore(over).mapped).some((line) => line.startsWith('actor Worker') && /\b3\b/.test(line)),
+    need(log.lines.slice(over).includes('actor Worker lost 3 messages that it had not received'),
       'supervisor ends instance 0', '3 accepted messages were dropped and nothing reports them');
   }],
   'dead-supervisor-subtree-retires': ['family', cascades('runtime cascade stops 0.0')],
@@ -184,6 +204,13 @@ function cascades(step) {
     const over = log.at('parent done');
     need(log.lines.slice(over).every((line) => !/^child \d works 2$/.test(line)) && log.count('children refuse mail') === 1,
       step, 'the children still accept mail and work after their parent has ended');
+    const done = log.at('children done');
+    for (const child of [0, 1])
+      need(log.count(`child ${child} works 1`) === 1 && log.at(`child ${child} tear_down`) < done, step,
+        'a child did not handle the mail that it had accepted, or skipped tear_down');
+    // The gate and the watcher are all that is left.
+    need([...log.heaps.values()].filter(({ released: [at] }) => at > done).length === 2, step,
+      'a child was done before its heap was released');
   };
 }
 
@@ -240,6 +267,11 @@ async function execute(name, lanes, round) {
   for (const { id, released } of log.heaps.values()) assert.equal(released.length, 1, `${name}: releases of heap ${id}\n${output}`);
   return log;
 }
+// Waits for all of them, also after a failure, so that nothing still writes files.
+const all = async (started) => {
+  const failed = (await Promise.allSettled(started)).find(({ status }) => status === 'rejected');
+  if (failed) throw failed.reason;
+};
 const result = (check, log) => {
   try {
     check(log);
@@ -252,10 +284,11 @@ const result = (check, log) => {
 
 try {
   // Nothing that a general actor can own points into its heap after its end.
-  // Files, sockets and tasks are refused in a receive, here by one example.
+  // Files, sockets, channels and requests are refused in a receive, here by one
+  // example. A task is accepted and ends with the heap: task.atto shows that.
   await compile(source('pin.none', ['statement PIN', 'statement'], ['PIN', '']), 'pin-none');
-  await assert.rejects(compile(source('pin.task', ['statement PIN', 'statement'], ['PIN', 'val t = task<int> { return 1; }; val int n = await t;']), 'pin-task'),
-    REFUSED, 'a general actor can own a task now: replay the scenarios with a pin');
+  await assert.rejects(compile(source('pin.channel', ['statement PIN', 'statement'], ['PIN', 'val c = Channel<int>.bounded(1);']), 'pin-channel'),
+    REFUSED, 'a general actor can own a channel now: replay the scenarios with a pin');
   // A thread has copies, where the compiler accepts one.
   // About a second of work; the sanitizers make each round much slower.
   const fill = ['ROUNDS', option('sanitize', '0') === '0' ? '200000000' : '10000000'];
@@ -267,11 +300,11 @@ try {
 
   const [first, ...others] = Object.keys(PROGRAMS);
   await build(first); // compiles the shared runtime objects
-  await Promise.all(others.map(build));
+  await all(others.map(build));
   const logs = Object.fromEntries(Object.keys(PROGRAMS).map((name) => [name, []]));
   for (let round = 0; round < rounds; ++round)
     for (const lanes of carriers)
-      await Promise.all(Object.keys(PROGRAMS).map(async (name) => logs[name].push(await execute(name, lanes, round))));
+      await all(Object.keys(PROGRAMS).map(async (name) => logs[name].push(await execute(name, lanes, round))));
 
   for (const log of logs.thread ?? []) {
     const done = log.at('worker done');
@@ -294,6 +327,8 @@ try {
     if (verdict !== RECORDED[id]) wrong.push(`${id}: recorded "${RECORDED[id]}", found "${verdict}"`);
   }
   assert.deepEqual(wrong, []);
+  logs.task.forEach(tasksEndWithTheirHeap);
+  [...logs.subtree, ...logs['isolated-subtree']].forEach(wholeSubtree);
   console.log(`ATTO_ACTOR_RETIREMENT_AS_RECORDED ${Object.entries(counts).map(([verdict, n]) => `${verdict.toLowerCase().replaceAll(' ', '_')}=${n}`).join(' ')} `
     + `threads=${threads ? 'copies' : 'refused'} carriers=${carriers} rounds=${rounds} sanitized=${option('sanitize', '0')}`);
 } finally {
