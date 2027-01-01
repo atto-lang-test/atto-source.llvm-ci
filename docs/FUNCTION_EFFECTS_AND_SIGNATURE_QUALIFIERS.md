@@ -35,12 +35,14 @@
 - A value conditional may call it. Undeclared functions that the compiler
   proves pure by itself are still accepted there, as before.
 
-Not supported yet, although the spec allows the last three in a `pure` body:
+Not supported yet, even where the spec allows it:
 
 - `pure` on methods, and `pure` together with `using`.
-- Calling a method.
-- `throw!`, and so also building an object whose constructor checks its
-  arguments with `throw!`.
+- Calling a method or an extension method.
+- A `pure` function that returns nothing.
+- `throw!`.
+- Building an object inside a branch, with an argument that calls a function,
+  or with a constructor that does more than fill in fields.
 - Writing to an object or array that the function itself created.
 
 Functions in the standard library are not marked `pure` yet, so a `pure`

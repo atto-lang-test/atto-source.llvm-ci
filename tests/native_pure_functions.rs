@@ -184,19 +184,19 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "E_UNSUPPORTED: pure fnc 'f'",
     ),
     (
-        // `plain_constructor` above is this program without the print.
-        "effect_in_a_constructor_body",
+        // Unsupported rather than impure: a constructor that does more than
+        // fill in fields is refused as a whole, so no effect in it can get by.
+        "constructor_with_statements",
         "define pub class P as
-           pub final int value;
-           pub constructor(int value) { self.value = value; stdio.println(value); }
+           pub int value;
+           pub constructor(int value) { self.value = value; if value > 100 { self.value = 1; } }
          end
          pure fnc f(int x): int { val P p = new P(x); return p.value; }
-         pub fnc main(): int { return f(1); }",
+         pub fnc main(): int { return f(42); }",
         "E_PURE: pure fnc 'f'",
     ),
     (
-        // Refused even when the check itself is pure: it can `throw!`, which a
-        // pure body does not support yet.
+        // The same rule.
         "constructor_with_an_argument_check",
         "define pub class P as
            pub final int value;
