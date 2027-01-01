@@ -42,13 +42,20 @@ fnc result(Result<int, String> value): Result<int, String> {
     on Err(why) -> { return Err(why); }
   end
 }
+fnc figure(Shape value): Shape {
+  do match value over
+    on Dot -> { return Shape.Dot; }
+    on Line { length, colour } -> { return Shape.Line { length: length, colour: colour }; }
+    on Label { text } -> { return Shape.Label { text: text }; }
+  end
+}
 define unary actor Echo receives Everything sends Everything as
   receive(ActorMail<Everything> mail): Everything {
     val Array<int> numbers = new Array<int>();
     for (let int i = 0; i < mail.value.numbers.size; i++) { numbers.add(mail.value.numbers[i]); }
     val Array<String> texts = new Array<String>();
     for (let int i = 0; i < mail.value.texts.size; i++) { texts.add(mail.value.texts[i]); }
-    return new Everything(mail.value.number, mail.value.flag, mail.value.text, mail.value.colour, mail.value.shape,
+    return new Everything(mail.value.number, mail.value.flag, mail.value.text, mail.value.colour, figure(mail.value.shape),
       new Point(mail.value.point.x, mail.value.point.y), number(mail.value.maybe), words(mail.value.nested), result(mail.value.outcome), take! numbers, take! texts);
   }
 end

@@ -231,6 +231,11 @@ void validate_native_scalar_types(const Program& program) {
                     fail(e.offset, "invalid internal refinement bounds");
                 require(expression(*e.left, locals), scalar(false), e.offset, "checked refinement requires int");
                 return scalar(false);
+            case E::OverflowCatch:
+                if (!e.left || !e.right) fail(e.offset, "overflow catch requires two results");
+                require(expression(*e.left, locals), scalar(false), e.offset, "overflow catch requires int");
+                require(expression(*e.right, locals), scalar(false), e.offset, "overflow catch requires int");
+                return scalar(false);
             case E::Abs:
                 if (!e.left) fail(e.offset, "abs requires an operand");
                 require(expression(*e.left, locals), scalar(false), e.offset, "abs requires int");

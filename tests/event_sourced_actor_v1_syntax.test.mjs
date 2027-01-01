@@ -56,7 +56,7 @@ test('accepts the same programs as Java, and the output is valid', async () => {
   const worker = async () => {
     for (let program; (program = queue.pop());) {
       const [atto, ir] = [join(dir, `${program.name}.atto`), join(dir, `${program.name}${suffix}`)];
-      // Java does not read the namespace yet.
+      // Most of these programs are older than the rule that the file names its namespace.
       writeFileSync(atto, program.source.startsWith('use ') ? program.source : 'use namespace demo;\n' + program.source);
       const error = await run(compiler, ['--event-sourced-actor-v1', atto, '-o', ir]).then(() => null, message);
       if ((error === null) !== (program.java && !REFUSED_ONLY_HERE.includes(program.name))) wrong.push(`${program.name}: ${error ?? 'accepted'}`);
