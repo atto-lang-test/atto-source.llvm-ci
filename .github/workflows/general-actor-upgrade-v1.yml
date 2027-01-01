@@ -9,6 +9,8 @@ on:
       - scripts/build-actor-image.sh
       - tests/general_actor_upgrade_v1.mjs
       - tests/fixtures/general-actor-upgrade-v1/**
+      - tests/general_actor_heap_v1.mjs
+      - tests/fixtures/general-actor-heap-v1/**
       - .github/workflows/general-actor-upgrade-v1.yml
 permissions:
   contents: read
@@ -36,4 +38,8 @@ jobs:
           sudo apt-get install -y clang libsqlite3-dev
           cargo build --release --locked --manifest-path nominal-compiler/Cargo.toml --bin atto-llvm
           ATTO_RUNTIME_OBJECTS="$RUNNER_TEMP/runtime" node tests/general_actor_upgrade_v1.mjs \
+            --compiler nominal-compiler/target/release/atto-llvm --sanitize ${{ matrix.sanitize }}
+      - name: Keep what a receive creates in its actor's heap
+        run: |
+          node tests/general_actor_heap_v1.mjs \
             --compiler nominal-compiler/target/release/atto-llvm --sanitize ${{ matrix.sanitize }}
