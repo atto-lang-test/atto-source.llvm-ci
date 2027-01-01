@@ -189,24 +189,26 @@ llvm::AllocaInst* entry_alloca(llvm::IRBuilder<>& builder, llvm::Type* type, llv
     return slots.CreateAlloca(type, count, name);
 }
 
-// Console output is queued for the string region's writer thread, and a trap
-// ends the process before that thread has written it. Drain the queue ahead of
-// every trap in the finished module, so no trap lowering has to know whether
+// Console output is queued for the string region's writer thread, and a trap or
+// abort ends the process before that thread has written it. Drain the queue
+// ahead of every one in the finished module, so no lowering has to know whether
 // the program prints. Only synchronous guests may use the string region, so
 // the trapping thread always owns it; the call does nothing once it is closed.
-void drain_console_before_traps(llvm::Module& module) {
-    std::vector<llvm::CallInst*> traps;
+void drain_console_before_exits(llvm::Module& module) {
+    std::vector<llvm::CallInst*> exits;
     for (auto& function : module)
         for (auto& block : function)
             for (auto& instruction : block)
                 if (auto* call = llvm::dyn_cast<llvm::CallInst>(&instruction))
                     if (const auto* target = call->getCalledFunction();
-                            target && target->getIntrinsicID() == llvm::Intrinsic::trap)
-                        traps.push_back(call);
-    if (traps.empty()) return;
+                            target && (target->getIntrinsicID() == llvm::Intrinsic::trap ||
+                                target->getName() == "abort" ||
+                                target->getName() == "oreslang_int_array_unhandled_resource_failure"))
+                        exits.push_back(call);
+    if (exits.empty()) return;
     auto flush = module.getOrInsertFunction("ores_string_panic_flush",
         llvm::FunctionType::get(llvm::Type::getVoidTy(module.getContext()), false));
-    for (auto* trap : traps) llvm::IRBuilder<>(trap).CreateCall(flush);
+    for (auto* exit : exits) llvm::IRBuilder<>(exit).CreateCall(flush);
 }
 
 // Both operands are already lowered, so exclusive or always evaluates both.
@@ -1415,12 +1417,17 @@ llvm::Value* lower(const Expression& expr,
                     temporary_classes.push_back(std::move(temporary));
                 } else if (argument.consumed_class_argument) {
                     if (!moves || argument.resolved_class.empty() ||
-                            moves->layouts->requires_owned_result(argument.resolved_class) ||
+                            moves->layouts->at(argument.resolved_class).owns_arrays ||
                             !moves->layouts->at(argument.resolved_class).subobjects.empty())
-                        throw std::runtime_error("consuming nominal call lacks proven fixed-field ownership layout");
+                        throw std::runtime_error("consuming nominal call requires a class without arrays or nested classes");
                     if (argument.kind == Expression::Kind::Take && argument.left &&
                             argument.left->kind == Expression::Kind::Variable) {
                         ordered[target] = builder.CreatePointerCast(storage.at(argument.left->name),
+                            callee->getFunctionType()->getParamType(target));
+                    } else if (argument.kind == Expression::Kind::Call ||
+                            (argument.kind == Expression::Kind::RecordConstruct &&
+                             moves->layouts->requires_owned_result(argument.resolved_class))) {
+                        ordered[target] = builder.CreatePointerCast(moves->borrow_temporary_class(argument).slot,
                             callee->getFunctionType()->getParamType(target));
                     } else if (argument.kind == Expression::Kind::RecordConstruct) {
                         const auto& cls = *moves->record_classes->at(argument.resolved_class);
@@ -3668,7 +3675,17 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                     llvm::ConstantInt::get(i64, next_array_shadow++), "temporary.class.loan.shadow");
                 result.array_shadows.push_back(shadow);
             }
-            if (owning) {
+            if (owning && fresh.kind == Expression::Kind::RecordConstruct &&
+                    !layouts.at(cls.name).owns_arrays && layouts.at(cls.name).subobjects.empty()) {
+                // A new object without arrays is built in the slot itself.
+                ConstructorValues values;
+                ConstructorOwners owners;
+                collect_constructor(fresh, cls, values, owners);
+                for (std::size_t i = 0; i < cls.fields.size(); ++i)
+                    builder.CreateStore(lower(*cls.fields[i].initializer_expression, builder, i64,
+                            values, no_fields, declarations, &region_moves),
+                        builder.CreateStructGEP(shape, slot, static_cast<unsigned>(i)));
+            } else if (owning) {
                 if (fresh.kind != Expression::Kind::Call && fresh.kind != Expression::Kind::SumAccess)
                     throw std::runtime_error("temporary owning class loan requires an owning factory result");
                 RegionMoveLowering forwarding = region_moves;
@@ -3955,6 +3972,35 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                     pipeline.name + ".future.handle"));
         }
 
+        // A named class loan is another name for the owner's slots. Nothing is
+        // copied or allocated, and nothing has to be released.
+        auto renamed = [](const std::string& key, const std::string& from, const std::string& to) {
+            return key == from ? to
+                : key.compare(0, from.size() + 1, from + ".") == 0 ? to + key.substr(from.size()) : std::string();
+        };
+        auto alias_class = [&](const LocalBinding& loan) {
+            const std::string& owner = loan.initializer->left->name;
+            for (auto* places : {&storage, &field_storage, &class_array_regions, &array_failure_places}) {
+                std::vector<std::pair<std::string, llvm::Value*>> names;
+                for (const auto& place : *places)
+                    if (auto key = renamed(place.first, owner, loan.name); !key.empty())
+                        names.emplace_back(std::move(key), place.second);
+                for (auto& name : names)
+                    if (!places->insert(std::move(name)).second)
+                        throw std::runtime_error("native class loan name is already in use");
+            }
+            std::vector<std::string> arrays;
+            for (const auto& key : array_field_keys)
+                if (auto name = renamed(key, owner, loan.name); !name.empty()) arrays.push_back(std::move(name));
+            array_field_keys.insert(arrays.begin(), arrays.end());
+        };
+        auto forget_class_alias = [&](const std::string& loan) {
+            for (auto* places : {&storage, &field_storage, &class_array_regions, &array_failure_places})
+                for (auto it = places->begin(); it != places->end();)
+                    it = renamed(it->first, loan, loan).empty() ? std::next(it) : places->erase(it);
+            for (auto it = array_field_keys.begin(); it != array_field_keys.end();)
+                it = renamed(*it, loan, loan).empty() ? std::next(it) : array_field_keys.erase(it);
+        };
         for (const auto& binding : fn.locals) {
             cover(binding.coverage_site);
             if (binding.int_array) {
@@ -4001,6 +4047,10 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 builder.CreateStore(handle, slot);
                 storage.emplace(binding.name, slot);
                 lexical_slots.push_back({binding.name, slot, false, 8, true});
+                continue;
+            }
+            if (binding.named_class_loan) {
+                alias_class(binding);
                 continue;
             }
             if (binding.projected_array_loan) {
@@ -4863,6 +4913,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         };
         lower_arm = [&](const std::vector<Statement>& arm) {
             const auto scope_start = active_scopes.size();
+            std::vector<std::string> class_loans;
             for (const auto& action : arm) {
                 if (native_block_has_terminator(builder.GetInsertBlock())) {
                     probes.unreached(arm, action);
@@ -4877,6 +4928,11 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                     continue;
                 }
                 const LocalBinding& local = *action.branch_local;
+                if (local.named_class_loan) {
+                    alias_class(local);
+                    class_loans.push_back(local.name);
+                    continue;
+                }
                 llvm::Value* init = (local.initializer && !local.int_array && !local.projected_array_loan && !class_owns_result(local.class_name))
                     ? lower(*local.initializer, builder, i64,
                         storage, field_storage, declarations, &region_moves) : nullptr;
@@ -4887,6 +4943,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 if (!native_block_has_terminator(builder.GetInsertBlock())) end_scope(scope);
                 else forget_scope(scope);
             }
+            for (const auto& loan : class_loans) forget_class_alias(loan);
         };
         lower_control = [&](const Statement& stmt) {
             if (stmt.kind == Statement::Kind::Throw) {
@@ -5069,6 +5126,10 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             cover(stmt.coverage_site);
             if (stmt.kind == Statement::Kind::ScopedLocal) {
                 const auto& local = *stmt.branch_local;
+                if (local.named_class_loan) {
+                    alias_class(local);
+                    continue;
+                }
                 auto* value = (local.initializer && !local.int_array && !local.explicit_factory_take && !local.projected_array_loan && !class_owns_result(local.class_name))
                     ? lower(*local.initializer, builder, i64, storage, field_storage, declarations, &region_moves)
                     : nullptr;
@@ -6992,7 +7053,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
     }
     pending_cleanup_v1::report(module, !wasm32_target && !cortex_m_target);
     // A zero mask starts no writer, so such programs gain no runtime import.
-    if (native_main && console_mask) drain_console_before_traps(module);
+    if (native_main && console_mask) drain_console_before_exits(module);
     std::string diagnostics;
     llvm::raw_string_ostream errors(diagnostics);
     if (llvm::verifyModule(module, &errors)) {
