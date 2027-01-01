@@ -198,7 +198,7 @@ impl Lower<'_, '_> {
         let writer = self.cli_stack(1);
         let error = self.cli_stack(2);
         let status = call(self.builder, function, &[*conn, reader, writer, error]);
-        self.http_status(status);
+        self.receipt_status(status, error)?;
         let reader = self.builder.ins().load(I64, MemFlagsData::new(), reader, 0);
         let writer = self.builder.ins().load(I64, MemFlagsData::new(), writer, 0);
         self.allocate_record(NIO_PAIR_SCHEMA, 0, &[reader, writer])

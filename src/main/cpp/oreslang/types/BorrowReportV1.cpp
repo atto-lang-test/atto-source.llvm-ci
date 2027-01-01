@@ -473,9 +473,7 @@ private:
                 effects(*s.expression, 0);
                 const auto loan = loans_.find(s.receiver);
                 if (loan != loans_.end()) {
-                    if (!loan->second.mutable_loan) throw Unsupported("field write through a shared borrow");
-                    emit("{\"op\":\"WriteThrough\",\"owner\":" + std::to_string(loan->second.owner) +
-                         ",\"loan\":" + std::to_string(loan->second.loan) + "}");
+                    write_through(loan->second);
                     return false;
                 }
                 if (!class_of_.count(s.receiver)) throw Unsupported("field write to a non-class local");
@@ -522,6 +520,12 @@ private:
         const Expression* at = &e;
         while (at->kind == K::Field && at->left) at = at->left.get();
         return at->kind == K::Variable ? at->name : std::string();
+    }
+
+    void write_through(const LoanLocal& loan) {
+        if (!loan.mutable_loan) throw Unsupported("write through a shared borrow");
+        emit("{\"op\":\"WriteThrough\",\"owner\":" + std::to_string(loan.owner) +
+             ",\"loan\":" + std::to_string(loan.loan) + "}");
     }
 
     void read_name(const std::string& name) {
@@ -612,7 +616,7 @@ private:
     /**
      * A direct call: arguments left to right. A class argument to a borrow
      * formal is a call-scoped loan (Borrow before, EndBorrow after); a borrow
-     * local passed on is a read through its loan. Scalars are reads. Only a
+     * local passed on is a read or a write through its loan. Scalars are reads. Only a
      * binding may take a class result, and it names the class it expects.
      */
     void call(const Expression& e, unsigned depth, const std::string& result_class = {}) {
@@ -645,8 +649,19 @@ private:
             const bool mutable_formal = formal.mode == Parameter::Mode::BorrowMut;
             const auto through = loans_.find(target->name);
             if (through != loans_.end()) {
-                if (mutable_formal) throw Unsupported("mutable reborrow of a borrow local");
-                read_name(target->name);
+                if (!mutable_formal) {
+                    read_name(target->name);
+                    continue;
+                }
+                // The callee writes through this loan. Nothing else can use the
+                // loan during the call, so a write here says the same.
+                for (std::size_t j = 0; j < e.arguments.size(); ++j) {
+                    ast_names::Names names;
+                    if (j != i) ast_names::add_names(*e.arguments[j], names);
+                    if (names.count(target->name))
+                        throw Unsupported("loan passed on for writing and used in the same call");
+                }
+                write_through(through->second);
                 continue;
             }
             const std::uint64_t source = owner(target->name);

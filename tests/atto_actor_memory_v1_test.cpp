@@ -74,24 +74,16 @@ static void restart_keeps_committed_values() {
     memory->commit(is_text);
     memory->set_number(0, 8);
     REQUIRE(memory->set_text(1, "lost"));
-    for (const bool keep_writes : {false, true}) {
-        auto next = memory->restart(is_text);
-        REQUIRE(next && next->number(0) == 7 && next->text(1) == "saved" && next->text(2).empty());
-        // The initializer runs again and may suspend, which commits.
-        next->set_number(0, 100);
-        REQUIRE(next->set_text(1, "initial"));
-        next->commit(is_text);
-        REQUIRE(next->set_text(2, "second"));
-        if (keep_writes) next->drop_stored(is_text);
-        next->take_stored(is_text);
-        next->commit(is_text);
-        REQUIRE(next->number(0) == (keep_writes ? 100 : 7));
-        REQUIRE(next->text(1) == (keep_writes ? "initial" : "saved"));
-        REQUIRE(next->text(2) == (keep_writes ? "second" : ""));
-        REQUIRE(next->set_text(1, "") && next->set_text(2, ""));
-        next->commit(is_text);
-        REQUIRE(next->live_bytes() == ActorMemory::create(3)->live_bytes()); // nothing was left behind
-    }
+    auto next = memory->restart(is_text);
+    REQUIRE(next && next->number(0) == 7 && next->text(1) == "saved" && next->text(2).empty());
+    // The values are committed, so a failed turn goes back to them.
+    next->set_number(0, 100);
+    REQUIRE(next->set_text(1, "written") && next->set_text(2, "second"));
+    next->rollback(is_text);
+    REQUIRE(next->number(0) == 7 && next->text(1) == "saved" && next->text(2).empty());
+    REQUIRE(next->set_text(1, ""));
+    next->commit(is_text);
+    REQUIRE(next->live_bytes() == ActorMemory::create(3)->live_bytes()); // nothing was left behind
     REQUIRE(memory->number(0) == 8 && memory->text(1) == "lost"); // the old heap is unchanged
 }
 static void frames() {

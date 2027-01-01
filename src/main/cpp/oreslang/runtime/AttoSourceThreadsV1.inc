@@ -2,9 +2,9 @@
 // NativeSourceRootV1.cpp after its task code. Everything about a thread except
 // `thread_main` is guarded by the root's mailbox_mutex.
 //
-// A thread is created, run and joined by one owner: the root or a task. When
-// the owner is gone first, the thread runs to its end and nobody gets its
-// result. No thread is ever killed.
+// A thread is created, run and joined by one owner: the root, a task or a
+// receive of a general actor. When the owner is gone first, the thread runs to
+// its end and nobody gets its result. No thread is ever killed.
 
 thread_local AttoSourceThreadV1 *active_thread = nullptr;
 
@@ -87,8 +87,13 @@ void *thread_main(void *raw) {
     if (status != ATTO_SOURCE_THREAD_RETURNED || !thread.result) {
         thread.result.reset();
         if (!thread.error)
-            thread.error = Failure{ECANCELED, status == ATTO_SOURCE_THREAD_THREW ? "the thread's function threw"
-                                                                                  : "the thread's function panicked"};
+            thread.error = Failure{ECANCELED, status == ATTO_SOURCE_THREAD_THREW    ? "the thread's function threw"
+                                              : status == ATTO_SOURCE_THREAD_RAISED ? "the thread's function raised"
+                                                                                    : "the thread's function panicked"};
+    }
+    if (thread.discarded) { // nobody takes the result, and its code is done
+        thread.result.reset();
+        thread.lease.reset();
     }
     thread.state = ThreadState::finished;
     publish_waiter(context, thread.waiter);

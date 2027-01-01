@@ -6,7 +6,8 @@ extern "C" {
 #endif
 enum {
     ORES_SOURCE_SELECT_STREAM = 1, ORES_SOURCE_SELECT_CHANNEL = 2, ORES_SOURCE_SELECT_TASK = 3,
-    ORES_SOURCE_SELECT_VALUE = 1, ORES_SOURCE_SELECT_ERROR = 2, ORES_SOURCE_SELECT_EOF = 3
+    ORES_SOURCE_SELECT_VALUE = 1, ORES_SOURCE_SELECT_ERROR = 2, ORES_SOURCE_SELECT_EOF = 3,
+    ORES_SOURCE_SELECT_RAISED = 4 /* a TASK raised its error */
 };
 typedef struct { int64_t kind, capability; } OresSourceSelectArmV2;
 /* Winner ordinal and kind identify the declared arm. STREAM value is the
