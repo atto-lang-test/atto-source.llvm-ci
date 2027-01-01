@@ -415,7 +415,7 @@ int32_t ores_vm_c_types_read(const char* actors_json, uint64_t actors_json_lengt
                              char* output, uint64_t capacity, uint64_t* length) {
     if (types) *types = nullptr;
     return give(output, capacity, length, [&] {
-        if (!types || !sha256 || !actors_json) throw ValueRefused("an argument is NULL");
+        if (!types || !sha256 || (!actors_json && actors_json_length)) throw ValueRefused("an argument is NULL");
         // The digest was checked when the library was loaded, so this only tells an old file from a new one.
         *types = new OresVmCTypes{ActorTypes(text(actors_json, actors_json_length), sha256)};
         return std::string();
@@ -426,7 +426,7 @@ void ores_vm_c_types_free(OresVmCTypes* t) { delete t; }
 int32_t ores_vm_c_to_frame(const OresVmCTypes* t, uint32_t kind, const char* type, const char* json, uint64_t json_length,
                            uint8_t* output, uint64_t capacity, uint64_t* length) {
     return give(output, capacity, length, [&] {
-        if (!t || !json) throw ValueRefused("an argument is NULL");
+        if (!t || (!json && json_length)) throw ValueRefused("an argument is NULL");
         return t->types.to_frame(kind, type ? type : "", text(json, json_length));
     });
 }

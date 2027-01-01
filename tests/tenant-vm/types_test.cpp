@@ -2,6 +2,7 @@
 #include "oreslang/runtime/TenantVmCApi.h"
 #include "oreslang/runtime/TenantVmGuestLoader.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -262,6 +263,11 @@ void files_that_are_not_right() {
     for (int i = 0; i < 100; ++i) deep = "[" + deep + "]";
     same(Types(file({{"null", {{{deep, "I"}, "null"}}}})).opened.out, "Actor0: a type that is nested too deep", "depth");
     std::uint64_t length = 0;
+    OresVmCTypes* none = nullptr;
+    const std::string digest(64, '0');
+    std::array<char, 200> why{};
+    CHECK(ores_vm_c_types_read(nullptr, 0, digest.c_str(), &none, why.data(), why.size(), &length) == ORES_VM_C_VALUE_REFUSED && !none);
+    CHECK(std::string(why.data(), length) != "an argument is NULL"); // no bytes can be at NULL, as many languages give them
     CHECK(ores_vm_c_to_frame(nullptr, 0, nullptr, "1", 1, nullptr, 0, &length) == ORES_VM_C_VALUE_TOO_LONG && length > 0);
     CHECK(ores_vm_c_to_frame(nullptr, 0, nullptr, "1", 1, nullptr, 0, nullptr) == ORES_VM_C_VALUE_REFUSED);
     CHECK(ores_vm_c_to_frame(nullptr, 0, nullptr, "1", 1, nullptr, 5, &length) == ORES_VM_C_VALUE_REFUSED);
