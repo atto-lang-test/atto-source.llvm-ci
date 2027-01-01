@@ -78,9 +78,9 @@ public:
     friend constexpr bool operator==(const char* a, TokenText b) { return TokenText(a) == b; }
     friend constexpr bool operator!=(TokenText a, TokenText b) { return !(a == b); }
     friend constexpr bool operator!=(TokenText a, std::string_view b) { return !(a == b); }
-    friend constexpr bool operator!=(std::string_view a, TokenText b) { return !(a == b); }
+    [[maybe_unused]] friend constexpr bool operator!=(std::string_view a, TokenText b) { return !(a == b); }
     friend constexpr bool operator!=(TokenText a, const char* b) { return !(a == b); }
-    friend constexpr bool operator!=(const char* a, TokenText b) { return !(a == b); }
+    [[maybe_unused]] friend constexpr bool operator!=(const char* a, TokenText b) { return !(a == b); }
 private:
     bool literal_ = false;
 };

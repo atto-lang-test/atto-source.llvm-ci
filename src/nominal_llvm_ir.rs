@@ -476,8 +476,15 @@ impl Emitter<'_> {
             } else {
                 let incoming = self.edges(block)?;
                 for (index, param) in self.function.dfg.block_params(block).iter().enumerate() {
+                    // Nothing jumps here, for example after a call that always
+                    // throws. A phi needs a predecessor; the value is never used.
                     if incoming.is_empty() {
-                        return Err("LLVM graph unreachable parameter block".into());
+                        self.line(format!(
+                            "{} = freeze {} poison",
+                            self.name(*param),
+                            self.vtype(*param)?
+                        ));
+                        continue;
                     }
                     let args = incoming
                         .iter()
