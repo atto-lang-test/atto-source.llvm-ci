@@ -456,7 +456,7 @@ impl MainLower<'_> {
             ExprKind::Binary(op, a, b) => {
                 let (a, b) = (self.scalar_type(a)?, self.scalar_type(b)?);
                 match (op, a, b) {
-                    (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, Type::Int, Type::Int) => Ok(Type::Int),
+                    (BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::DivTrunc, Type::Int, Type::Int) => Ok(Type::Int),
                     (BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge, Type::Int, Type::Int) => Ok(Type::Bool),
                     (BinOp::Eq | BinOp::Ne, Type::Int, Type::Int) |
                     (BinOp::Eq | BinOp::Ne | BinOp::And | BinOp::Or, Type::Bool, Type::Bool) => Ok(Type::Bool),
