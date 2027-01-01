@@ -14,7 +14,7 @@ define serial actor HttpWorker as
     self.handle_state(critical-write |s| -> { set s.requests <- s.requests + 1; });
     request.set_header("X-Guest-Target", request.target);
     val Future<void> response = http_status.text(
-      mut request, http_status.response_status(request.method, request.target),
+      borrow! request, http_status.response_status(request.method, request.target),
       http_status.response_body(
         request.method, http_status.response_status(request.method, request.target), body));
     await response;

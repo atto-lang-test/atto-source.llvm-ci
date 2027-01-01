@@ -9,7 +9,7 @@
 
 enum { COLUMNS = 7, MAX_CASES = 64, MAX_MESSAGES = 16, TENANTS = 20 };
 typedef struct {
-    uint8_t bytes[64];
+    uint8_t bytes[1024];
     uint32_t length;
 } Message;
 typedef struct {
@@ -18,7 +18,7 @@ typedef struct {
     uint32_t kind, deadline_ms;
     int count;
     Message messages[MAX_MESSAGES];
-    char answers[MAX_MESSAGES][32];
+    char answers[MAX_MESSAGES][2100];
 } Case;
 typedef struct {
     const Case* c;
@@ -40,7 +40,13 @@ static int64_t integer(const char* text) {
 }
 static Message message(const char* text) {
     Message m = {{0}, 0};
-    if (strncmp(text, "bytes:", 6) == 0) {
+    if (strncmp(text, "hex:", 4) == 0) {
+        unsigned byte;
+        for (text += 4; *text; text += 2) {
+            if (m.length == sizeof m.bytes || !text[1] || sscanf(text, "%2x", &byte) != 1) bad("bad bytes in cases", text);
+            m.bytes[m.length++] = (uint8_t)byte;
+        }
+    } else if (strncmp(text, "bytes:", 6) == 0) {
         const int64_t length = integer(text + 6);
         if (length < 0 || length > (int64_t)sizeof m.bytes) bad("bad length in cases", text);
         m.length = (uint32_t)length;
@@ -72,9 +78,12 @@ static OresVmCGuest* load(const char* folder, const char* name) {
 }
 
 static void check(const Case* c, int turn, int32_t status, const uint8_t* reply, uint32_t length) {
-    char got[64];
+    char got[2100];
     int64_t value;
-    if (status == ORES_VM_C_OK && length == sizeof value) {
+    if (status == ORES_VM_C_OK && strncmp(c->answers[turn], "hex:", 4) == 0) {
+        int at = snprintf(got, sizeof got, "hex:");
+        for (uint32_t i = 0; i < length; ++i) at += snprintf(got + at, sizeof got - (size_t)at, "%02x", reply[i]);
+    } else if (status == ORES_VM_C_OK && length == sizeof value) {
         memcpy(&value, reply, sizeof value);
         snprintf(got, sizeof got, "%lld", (long long)value);
     } else if (status == ORES_VM_C_OK) {
@@ -110,7 +119,7 @@ static void run_case(const Case* c, int number, OresVmCQueue* queue) {
         }
     } else {
         for (int i = 0; i < c->count; ++i) {
-            uint8_t reply[8];
+            uint8_t reply[1024];
             uint32_t length = 0;
             status = ores_vm_c_call(host, actor, c->messages[i].bytes, c->messages[i].length, reply, sizeof reply, &length);
             check(c, i, status, reply, length);
@@ -138,15 +147,15 @@ static void run_case(const Case* c, int number, OresVmCQueue* queue) {
     ores_vm_c_actor_free(actor);
     ores_vm_c_vm_free(vm);
 }
-static int only_integers(const Case* c) {
+static int only_replies(const Case* c) {
     for (int i = 0; i < c->count; ++i)
-        if (!strchr("-0123456789", c->answers[i][0])) return 0;
+        if (!strchr("-0123456789h", c->answers[i][0])) return 0;
     return 1;
 }
 static void* run_job(void* raw) {
     const Job* job = raw;
     run_case(job->c, job->number, NULL);
-    if (!only_integers(job->c)) return NULL;
+    if (!only_replies(job->c)) return NULL;
     OresVmCQueue* queue = ores_vm_c_queue_new();
     if (!queue) bad(job->c->name, "no queue");
     run_case(job->c, job->number + TENANTS, queue);
@@ -157,7 +166,7 @@ static void* run_job(void* raw) {
 static int read_cases(const char* folder, const char* path, Case* cases) {
     FILE* file = fopen(path, "r");
     if (!file) bad("cannot read", path);
-    char line[1024];
+    char line[16384];
     int count = 0;
     while (fgets(line, sizeof line, file)) {
         line[strcspn(line, "\n")] = 0;

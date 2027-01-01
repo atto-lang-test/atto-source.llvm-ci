@@ -36,6 +36,20 @@ void infer_writing_receivers(Program& program) {
     };
     std::unordered_map<std::string, ClassDecl*> classes;
     for (auto& cls : program.classes) classes.emplace(cls.name, &cls);
+    std::unordered_map<std::string, const Function*> functions; // by called slot
+    for (const auto& fn : program.functions)
+        if (fn.method_owner.empty()) functions.emplace(native_function_slot(fn.name, fn.parameters.size()), &fn);
+    const auto lends_self_for_writing = [&](const Expression& e) {
+        if (e.kind != Expression::Kind::Call || std::any_of(e.argument_names.begin(), e.argument_names.end(),
+                [](const std::string& name) { return !name.empty(); })) return false;
+        const auto found = functions.find(native_function_slot(e.name, e.arguments.size()));
+        if (found == functions.end()) return false;
+        for (std::size_t i = 0; i < e.arguments.size(); ++i)
+            if (e.arguments[i]->kind == Expression::Kind::Borrow && is_self(e.arguments[i]->left) &&
+                    found->second->parameters[i].mode == Parameter::Mode::BorrowMut)
+                return true;
+        return false;
+    };
     const auto promote = [&](Function& fn) {
         fn.parameters.front().mode = Parameter::Mode::BorrowMut;
         work.push_back(slot(fn));
@@ -57,6 +71,7 @@ void infer_writing_receivers(Program& program) {
         bool writes = writes_self(fn.statements) || writes_self(fn.caught_throw_defers);
         auto seen = [&](const Expression& e) {
             if (e.kind == Expression::Kind::BorrowMut && is_self(e.left)) writes = true;
+            if (lends_self_for_writing(e)) writes = true; // borrow! self to a mut parameter
             const bool member = e.kind == Expression::Kind::ArrayCall;
             // Array.add, set and add_codepoints on a field of this object.
             if (member && e.left && e.left->kind == Expression::Kind::Field && is_self(e.left->left) &&

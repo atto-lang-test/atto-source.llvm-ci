@@ -570,7 +570,7 @@ echo 'PASS 3-8 word aggregates: 60 native results at O0/O2'
 src=$(dirname "$0")/direct_pair_loans.atto
 "$compiler" "$src" > "$tmp/loans.ll"
 equivalent "$src" "$tmp/loans.ll"
-negative 's/pick(1, p, p)/pick(1, p, mut p)/' E_BYVAL_ORIGIN
+negative 's/pick(1, p, p)/pick(1, p, borrow! mut p)/' E_BYVAL_ORIGIN
 negative 's/pick(1, p, p)/pick(1, p, take! p)/' E_BYVAL_ORIGIN
 negative 's/pick(1, p, p)/pick(1, p, share! p)/' E_BYVAL_ORIGIN
 negative 's/pick(1, p, p)/pick(1, p, ghost)/' E_BYVAL_ORIGIN

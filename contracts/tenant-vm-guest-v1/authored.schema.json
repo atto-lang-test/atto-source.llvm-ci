@@ -85,6 +85,75 @@
         "scratch_bytes", "admission", "kinds", "tools"
       ],
       "unevaluatedProperties": false
+    },
+    "ActorWire": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$id": "ActorWire",
+      "description": "A type that crosses the boundary of an actor.",
+      "type": "object",
+      "properties": {
+        "type": { "description": "The type written out in full, so equal names mean equal types in any build.", "type": "string", "minLength": 1 },
+        "schema": { "description": "atto.type.v1. and the SHA-256 of `type`.", "type": "string", "pattern": "^atto\\.type\\.v1\\.[0-9a-f]{64}$" },
+        "shape": {
+          "description": "I int, B bool, S String, N nothing, T[..] the parts of an object in order, A[x] array, O[x] Option, R[x,y] Result.",
+          "type": "string",
+          "pattern": "^[IBSNTAOR\\[\\],]+$"
+        }
+      },
+      "required": ["type", "schema", "shape"],
+      "unevaluatedProperties": false
+    },
+    "ActorMessage": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$id": "ActorMessage",
+      "type": "object",
+      "properties": {
+        "message": { "$ref": "ActorWire" },
+        "reply": { "description": "null for an actor that answers nothing.", "anyOf": [{ "$ref": "ActorWire" }, { "type": "null" }] }
+      },
+      "required": ["message", "reply"],
+      "unevaluatedProperties": false
+    },
+    "TypedActor": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$id": "TypedActor",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "init": {
+          "description": "What has to be its first message, or null if it starts without arguments.",
+          "anyOf": [{ "$ref": "ActorWire" }, { "type": "null" }]
+        },
+        "receives": { "type": "array", "minItems": 1, "items": { "$ref": "ActorMessage" } }
+      },
+      "required": ["name", "init", "receives"],
+      "unevaluatedProperties": false
+    },
+    "TypedActors": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "$id": "TypedActors",
+      "description": "actors.json, beside the manifest of a guest whose actors take typed messages.",
+      "type": "object",
+      "properties": {
+        "schema": { "type": "string", "const": "atto-tenant-vm-actors-v1" },
+        "library_sha256": {
+          "description": "The library it is about. Another value than in the manifest means the file is left from another build.",
+          "$ref": "Sha256"
+        },
+        "state_bytes": {
+          "description": "The most that an actor can keep between two messages.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 512000
+        },
+        "actors": { "description": "In the order of their kinds, from 0.", "type": "array", "minItems": 1, "items": { "$ref": "TypedActor" } },
+        "main": {
+          "description": "What main replies. Its kind comes after the actors. null if there is none to run.",
+          "anyOf": [{ "$ref": "ActorWire" }, { "type": "null" }]
+        }
+      },
+      "required": ["schema", "library_sha256", "state_bytes", "actors", "main"],
+      "unevaluatedProperties": false
     }
   }
 }
