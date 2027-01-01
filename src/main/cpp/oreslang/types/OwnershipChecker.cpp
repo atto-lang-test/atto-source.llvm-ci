@@ -334,7 +334,7 @@ void check_call(const Expression& expr, Locals& locals, const Functions& functio
         // A new object may also go to a formal that writes it: nobody else has it.
         if (!parameter.class_name.empty() && (parameter.mode == Mode::Borrow ||
                 (parameter.mode == Mode::BorrowMut && parameter.receives_owner &&
-                 argument.kind == Expression::Kind::RecordConstruct))) {
+                 (argument.kind == Expression::Kind::RecordConstruct || argument.kind == Expression::Kind::Call)))) {
             const Expression* fresh = argument.kind == Expression::Kind::Borrow ? argument.left.get() : &argument;
             if (fresh && (fresh->kind == Expression::Kind::Call || fresh->kind == Expression::Kind::RecordConstruct ||
                           (fresh->kind == Expression::Kind::SumAccess && !fresh->nominal_sum_payload.empty()))) {
@@ -368,6 +368,8 @@ void check_call(const Expression& expr, Locals& locals, const Functions& functio
                 } else if (argument.kind == Expression::Kind::RecordConstruct &&
                         argument.name == parameter.class_name) {
                     for (const auto& arg : argument.arguments) check_value(*arg, locals, functions);
+                } else if (argument.kind == Expression::Kind::Call) {
+                    check_nominal_payload(argument, locals, functions); // the result has no other owner
                 } else {
                     reject(argument, "ownership violation: consuming nominal argument requires a fresh value or explicit take! owner");
                 }

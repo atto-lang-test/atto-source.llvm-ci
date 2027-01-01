@@ -1421,8 +1421,9 @@ llvm::Value* lower(const Expression& expr,
                             argument.left->kind == Expression::Kind::Variable) {
                         ordered[target] = builder.CreatePointerCast(storage.at(argument.left->name),
                             callee->getFunctionType()->getParamType(target));
-                    } else if (argument.kind == Expression::Kind::RecordConstruct &&
-                            moves->layouts->requires_owned_result(argument.resolved_class)) {
+                    } else if (argument.kind == Expression::Kind::Call ||
+                            (argument.kind == Expression::Kind::RecordConstruct &&
+                             moves->layouts->requires_owned_result(argument.resolved_class))) {
                         ordered[target] = builder.CreatePointerCast(moves->borrow_temporary_class(argument).slot,
                             callee->getFunctionType()->getParamType(target));
                     } else if (argument.kind == Expression::Kind::RecordConstruct) {

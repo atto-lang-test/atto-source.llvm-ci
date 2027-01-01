@@ -106,11 +106,27 @@ ok('array-take','let mut L l = new L();\nl.xs.add(7);\nreturn gulp(take! l);',1,
 ok('array-take-loop','let int k = 0;\nfor (let int i = 0; i < 50; i = i + 1) { let mut L l = make(i); k = k + gulp(take! l); }\nreturn k;',50,A+'fnc make(int i): L { let mut L l = new L(); l.xs.add(i); return l; }\n');
 no('array-owner-under','let mut L l = new L();\nval v = borrow! l;\nl.xs.add(7);\nreturn v.xs.size;','loan|borrow',A);
 const N='define class I as\n  pub final int a = 5;\nend\ndefine class O as\n  pub val I i;\n  pub final int b = 6;\nend\n';
-ok('nested-read','let mut I i = new I();\nlet mut O o = new O(take! i);\nval v = borrow! o;\nreturn v.i.a + v.b;',11,N);
+// a class field that holds another class has no layout here, with or without a loan
+no('nested-read','let mut I i = new I();\nlet mut O o = new O(take! i);\nval v = borrow! o;\nreturn v.i.a + v.b;','constructor argument',N);
 ok('eatm-fresh','return eatm(new C());',11);
 ok('look-fresh','return look(new C());',1);
 ok('keep-fresh','return keep(new C());',1,'fnc keep(rebind C c): int { let mut C d = take! c; return d.x; }\n');
 ok('keep-branch',C+'return keep(take! c, 3);',6,'fnc keep(mut C c, int n): int { if (n > 2) { let mut C d = take! c; d.x = d.x + 5; return d.x; } return c.y; }\n');
+const MAKE='fnc make(int n): C { let mut C c = new C(); c.x = n; return c; }\n', KEEP='fnc keep(rebind C c): int { let mut C d = take! c; return d.x; }\n';
+ok('eat-made','return eat(make(7));',7,MAKE);
+ok('eatm-made','return eatm(make(7));',17,MAKE);
+ok('keep-made','return keep(make(7)) + keep(make(4));',11,MAKE+KEEP);
+ok('keep-made-loop','let mut int s = 0;\nfor (let int i = 0; i < 5; i = i + 1) { s = s + keep(make(i)); }\nreturn s;',10,MAKE+KEEP);
+no('made-wrong-class','return keep(other());','.',KEEP+'define class Q as\n  pub let int x = 1;\nend\nfnc other(): Q { let mut Q q = new Q(); return q; }\n');
+const K='define class K as\n  pub let int n = 3;\n  pub eat(rebind C c): int { return c.x + self.n; }\n  pub keep(rebind C c): int { let mut C d = take! c; return d.x + d.y + self.n; }\nend\n', NK='let mut K k = new K();\n';
+ok('method-eat-fresh',NK+'return k.eat(new C());',4,K);
+ok('method-keep-fresh',NK+'return k.keep(new C());',6,K);
+ok('method-keep-take',NK+C+'return k.keep(take! c);',6,K);
+ok('method-eat-lend',NK+C+'let int a = k.eat(c);\nreturn a + c.y;',6,K);
+no('method-keep-lend',NK+C+'return k.keep(c);','explicit take!',K);
+no('method-keep-use',NK+C+'let int a = k.keep(take! c);\nreturn a + c.y;','move',K);
+ok('inferred-owner','let mut c = new C();\nval w = borrow! mut c;\nw.x = 9;\nreturn c.x;',9);
+ok('inferred-owner-take','let mut c = new C();\nreturn keep(take! c);',1,KEEP);
 no('keep-twice','return 0;','move','fnc keep(rebind C c): int { let mut C d = take! c; return d.x + c.x; }\n');
 ok('give-back',C+'let mut C d = back(take! c);\nreturn d.x + d.y;',11,'fnc back(mut C c): C { c.x = 9; return c; }\n');
 no('give-back-use',C+'let mut C d = back(take! c);\nreturn d.x + c.y;','move','fnc back(mut C c): C { c.x = 9; return c; }\n');
