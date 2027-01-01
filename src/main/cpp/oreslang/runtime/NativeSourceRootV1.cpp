@@ -1359,15 +1359,23 @@ bool children_finished(const OresSourceRootContextV1 &context, int64_t parent) {
     }
     return true;
 }
-void cancel_task_locked(OresSourceRootContextV1 &context, OresSourceTaskContextV1 &task) {
-    if (task.completed)
-        return;
-    task.cancelled = true;
+void cancel_task_locked(OresSourceRootContextV1 &context, OresSourceTaskContextV1 &task);
+// A failure of a child that nobody awaited. Cancelling a child is not one.
+bool unheard(const OresSourceTaskContextV1 &task) {
+    return task.completed && task.error && !task.cancelled;
+}
+void cancel_children_locked(OresSourceRootContextV1 &context, int64_t parent) {
     for (auto &[id, child] : context.tasks) {
         (void)id;
-        if (child->owner_task == task.id)
+        if (child->owner_task == parent)
             cancel_task_locked(context, *child);
     }
+}
+void cancel_task_locked(OresSourceRootContextV1 &context, OresSourceTaskContextV1 &task) {
+    if (task.completed || (task.deferred_completion && !task.deferred_success))
+        return; // a failure that came first stays one
+    task.cancelled = true;
+    cancel_children_locked(context, task.id);
     if (cleaning(context, task))
         return;
     if (task.pending.kind == PendingKind::actor_request) {
@@ -2787,6 +2795,17 @@ void task_finish(OresSourceTaskContextV1 &task, bool success, int64_t result) {
     task.frames = {};
     task.captures.clear();
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+    for (const auto &[id, child] : context.tasks) {
+        (void)id;
+        if (!success || child->owner_task != task.id || !unheard(*child))
+            continue;
+        recursive.reset();
+        snapshot_value.reset();
+        task.raised = child->raised;
+        if (!child->panicked)
+            task.guest_error = child->error;
+        break;
+    }
     if (recursive && healthy)
         task.result_v2 = std::move(recursive);
     else if (snapshot_value && healthy)
@@ -2918,11 +2937,7 @@ void task_turn(OresSourceTaskContextV1 &task, bool resume, bool cancelled) {
                 // Closing the task's lexical descendants is not cancellation
                 // of a successful source return. External STOP still revokes
                 // the result before it can be published.
-                for (auto &[id, child] : context.tasks) {
-                    (void)id;
-                    if (child->owner_task == task.id)
-                        cancel_task_locked(context, *child);
-                }
+                cancel_children_locked(context, task.id);
                 if (pipe_pending)
                     cancel_task_pipes_locked(context, task.id);
                 abandon_task_pending_locked(context, task);
@@ -2940,7 +2955,7 @@ void task_turn(OresSourceTaskContextV1 &task, bool resume, bool cancelled) {
     }
     active_task = nullptr;
     byte_scope.reset();
-    if (task.completed && task.result_discarded) {
+    if (task.result_discarded && task.completed && !unheard(task)) {
         std::lock_guard<std::mutex> guard(context.mailbox_mutex);
         erase_retired_task_locked(context, context.tasks.find(task.id));
     }
@@ -3061,7 +3076,7 @@ void write_actor_events(const OresSourceRootContextV1 &context) {
 #endif
 void retire(OresSourceRootContextV1 &context, bool success) {
     bool mail_failed = false;
-    std::string unheard;
+    std::string failed_task;
     {
         std::lock_guard<std::mutex> guard(context.mailbox_mutex);
         context.retiring = true;
@@ -3101,9 +3116,9 @@ void retire(OresSourceRootContextV1 &context, bool success) {
             if (!task->completed) {
                 success = false;
                 cancel_task_locked(context, *task);
-            } else if (task->error && !task->cancelled) {
+            } else if (unheard(*task)) {
                 success = false; // nobody awaited it, so it is the failure of main
-                unheard = "a task that nobody awaited failed: " + task->error->message + "\n";
+                failed_task = "a task that nobody awaited failed: " + task->error->message + "\n";
             }
         }
     }
@@ -3151,10 +3166,10 @@ void retire(OresSourceRootContextV1 &context, bool success) {
     if (signal)
         context.exit_code = 128 + signal;
     else if (!success || !healthy) {
-        if ((!context.exit_set || !unheard.empty()) && context.stdio[2] >= 0) {
+        if ((!context.exit_set || !failed_task.empty()) && context.stdio[2] >= 0) {
             const std::string message = !context.exit_set && context.terminal_failure
                 ? "source root failed: " + context.terminal_failure->message + "\n"
-                : !unheard.empty() ? unheard : "source root failed\n";
+                : !failed_task.empty() ? failed_task : "source root failed\n";
             size_t offset = 0;
             while (offset < message.size()) {
                 const auto count = ::write(context.stdio[2], message.data() + offset, message.size() - offset);
@@ -3236,8 +3251,12 @@ void guest_turn(OresSourceRootContextV1 &context, bool resume) {
             arm_pending(context);
         } else if (status == ORES_SOURCE_ROOT_COMPLETED && context.pending.kind == PendingKind::none &&
                    work_left(context)) {
-            // main returned; its tasks end and its actors finish their accepted
-            // messages first.
+            // main returned. What its tasks have not finished is cancelled, and its
+            // actors finish their accepted messages. Neither changes its result.
+            {
+                std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+                cancel_children_locked(context, 0);
+            }
             context.pending.kind = PendingKind::mail_drain;
             detach(context);
             arm_pending(context);
@@ -5030,7 +5049,7 @@ extern "C" int32_t ores_source_cli_task_discard_result(int64_t future) {
         found->second->waiter.slot_generation)
         return ORES_SOURCE_OP_DENIED;
     found->second->result_discarded = true;
-    if (found->second->completed)
+    if (found->second->completed && !unheard(*found->second))
         erase_retired_task_locked(*context, found);
     return ORES_SOURCE_OP_OK;
 }

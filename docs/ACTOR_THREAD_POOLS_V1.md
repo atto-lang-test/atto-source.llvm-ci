@@ -27,7 +27,8 @@ section 5). All pools are in the one process of the program.
 A pool keeps one kind of work from holding up another. It is not a security
 boundary: see `NativeOresVM.h` and the tenant VM documents for that.
 
-When `main` returns, the program first waits for its tasks, then for its actors.
+When `main` returns, its unfinished tasks are cancelled and end, with their
+cleanup, and then its actors finish. This does not change the result of `main`.
 A task that failed without anybody awaiting it makes the program end with status
 1 and a message.
 
