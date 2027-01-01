@@ -34,6 +34,10 @@ pub enum CliOp {
     ByteOptionTake(i64),
     ByteOptionSet(i64),
     Nio(NioOp),
+    /// The entry function, and which options are given: 1 name, 2 stack size.
+    ThreadCreate(usize, i64),
+    ThreadRun,
+    ThreadRunResult(i64),
     ArgsCount,
     Arg,
     Stdin,
@@ -197,7 +201,7 @@ impl Checker<'_> {
             if !returned {
                 continuing_reply |= self.claimed_http;
                 if let Some(previous) = &mut continuing {
-                    Self::check_request_join(scope, previous, &arm_scope)?;
+                    self.check_request_join(scope, previous, &arm_scope)?;
                     for (name, binding) in scope.iter() {
                         if matches!(binding.ty, Ty::TryWrite(_))
                             && previous[name].moved != arm_scope[name].moved
