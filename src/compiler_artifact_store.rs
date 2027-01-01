@@ -20,8 +20,10 @@ const O_DIRECTORY: c_int = 0o200000;
 const O_NOFOLLOW: c_int = 0o400000;
 const O_CLOEXEC: c_int = 0o2000000;
 const O_PATH: c_int = 0o10000000;
+const LOCK_SH: c_int = 1;
 const LOCK_EX: c_int = 2;
 const LOCK_NB: c_int = 4;
+const LOCK_UN: c_int = 8;
 const PENDING: &str = ".pending";
 extern "C" {
     fn openat(dirfd: c_int, pathname: *const c_char, flags: c_int, ...) -> c_int;
@@ -45,6 +47,26 @@ fn remove_pending(root:&File)->io::Result<()> {
     // SAFETY: pinned directory and fixed name; unlink never follows symlinks.
     if unsafe{unlinkat(root.as_raw_fd(),name.as_ptr(),0)}==0{return Ok(());}
     let e=io::Error::last_os_error();if e.kind()==io::ErrorKind::NotFound{Ok(())}else{Err(e)}
+}
+
+// An advisory lock on a pinned directory, refused at once when it is taken.
+// Each lock has its own open-file description. A process forked by another
+// thread shares that description until it calls exec, so closing the descriptor
+// here would not release the lock yet. Unlock explicitly instead.
+struct DirectoryLock(File);
+impl DirectoryLock {
+    fn take(root:&File,mode:c_int)->io::Result<Self>{
+        let file=open_child(root,".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC,0)?;
+        // SAFETY: valid owned descriptor.
+        if unsafe{flock(file.as_raw_fd(),mode|LOCK_NB)}!=0{return Err(io::Error::last_os_error());}
+        Ok(Self(file))
+    }
+}
+impl Drop for DirectoryLock {
+    fn drop(&mut self){
+        // SAFETY: the descriptor stays open until this returns.
+        unsafe{flock(self.0.as_raw_fd(),LOCK_UN);}
+    }
 }
 
 // Traverse each component without following symlinks. The host must protect
@@ -116,8 +138,7 @@ impl ArtifactStore {
         let root=self.root.directory();
         // Independent open-file description for each writer, even threads
         // sharing this store. Advisory lock serializes cooperating publishers.
-        let lock=open_child(root,".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC,0)?;
-        if unsafe{flock(lock.as_raw_fd(),LOCK_EX|LOCK_NB)}!=0{return Err(io::Error::last_os_error());}
+        let _lock=DirectoryLock::take(root,LOCK_EX)?;
         // Under the lock, stale pending from an interrupted writer is removed.
         remove_pending(root)?;
         let mut file=open_child(root,PENDING,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0o600)?;
@@ -135,7 +156,6 @@ impl ArtifactStore {
         })();
         if result.is_err(){let _=remove_pending(root);}
         result
-        // Dropping lock closes the independent FD and releases flock.
     }
 }
 #[cfg(test)]
@@ -227,12 +247,23 @@ mod tests {
         let retired=t.0.join("retired");fs::rename(&real,&retired).unwrap();
         symlink(&retired,&real).unwrap();assert!(ArtifactStore::open(&real).is_err());
         assert_eq!(store.load(&KEY,&SECRET).unwrap().unwrap(),PAYLOAD);
-        let lock=open_child(store.root.directory(),".",O_RDONLY|O_DIRECTORY|O_CLOEXEC,0).unwrap();
-        // A parallel test may fork while a prior lock FD is live, then
-        // close it at exec. Retry only transient contention during setup.
-        after_fork(||{if unsafe{flock(lock.as_raw_fd(),LOCK_EX|LOCK_NB)}==0{Ok(())}else{Err(io::Error::last_os_error())}}).unwrap();
+        let lock=DirectoryLock::take(store.root.directory(),LOCK_EX).unwrap();
         assert_eq!(store.publish(&KEY,&data,&SECRET).unwrap_err().kind(),io::ErrorKind::WouldBlock);
-        drop(lock);after_fork(||store.publish(&KEY,&data,&SECRET)).unwrap();
+        drop(lock);store.publish(&KEY,&data,&SECRET).unwrap();
+    }
+    #[test]
+    fn released_lock_ignores_a_copy_in_a_forked_child(){
+        let t=Temp::new();let root=LockedRoot::open(&t.0).unwrap();
+        for mode in [LOCK_EX,LOCK_SH]{
+            let held=DirectoryLock::take(root.directory(),mode).unwrap();
+            // Shares the open-file description, as a forked child's copy does.
+            let copy=held.0.try_clone().unwrap();
+            let busy=DirectoryLock::take(root.directory(),LOCK_EX).err().unwrap();
+            assert_eq!(busy.kind(),io::ErrorKind::WouldBlock);
+            drop(held);
+            drop(DirectoryLock::take(root.directory(),LOCK_EX).unwrap());
+            drop(copy);
+        }
     }
 
 
@@ -304,18 +335,6 @@ mod tests {
         }
     }
 
-    // Concurrent test subprocess creation can transiently retain a forked
-    // descriptor until exec closes it. Retry only WouldBlock after the
-    // intentional lease is dropped; never count contention as rejection.
-    fn after_fork<T>(mut operation:impl FnMut()->io::Result<T>)->io::Result<T>{
-        for _ in 0..100{
-            match operation(){
-                Err(e) if e.kind()==io::ErrorKind::WouldBlock=>std::thread::sleep(std::time::Duration::from_millis(10)),
-                result=>return result,
-            }
-        }
-        operation()
-    }
     #[test]
     fn protected_authority_native_guest(){
         use crate::{compiler_cache_ledger as ledger,sha256::sha256};
@@ -340,18 +359,18 @@ mod tests {
         assert!(status.success());
         assert_eq!(authority.rotate("tenant/a",&old,SECRET,2,[7;32],&new).unwrap_err().kind(),io::ErrorKind::WouldBlock);
         drop(lease);
-        assert!(after_fork(||authority.rotate("tenant/a",&old,SECRET,1,[7;32],&new)).unwrap_err().kind()==io::ErrorKind::InvalidData);
-        assert!(after_fork(||authority.rotate("tenant/a",&old,SECRET,2,[7;32],&[0;32])).unwrap_err().kind()==io::ErrorKind::InvalidData);
+        assert!(authority.rotate("tenant/a",&old,SECRET,1,[7;32],&new).unwrap_err().kind()==io::ErrorKind::InvalidData);
+        assert!(authority.rotate("tenant/a",&old,SECRET,2,[7;32],&[0;32]).unwrap_err().kind()==io::ErrorKind::InvalidData);
         assert_eq!(fs::read(host.join("active")).unwrap(),old_record);
-        after_fork(||authority.rotate("tenant/a",&old,SECRET,2,[7;32],&new)).unwrap();
-        assert!(matches!(after_fork(||authority.lease("tenant/a",&old,SECRET)),Err(e) if e.kind()==io::ErrorKind::InvalidData));
-        assert!(matches!(after_fork(||authority.lease("tenant/b",&new,[7;32])),Err(e) if e.kind()==io::ErrorKind::InvalidData));
-        let next=after_fork(||authority.lease("tenant/a",&new,[7;32])).unwrap();
+        authority.rotate("tenant/a",&old,SECRET,2,[7;32],&new).unwrap();
+        assert!(matches!(authority.lease("tenant/a",&old,SECRET),Err(e) if e.kind()==io::ErrorKind::InvalidData));
+        assert!(matches!(authority.lease("tenant/b",&new,[7;32]),Err(e) if e.kind()==io::ErrorKind::InvalidData));
+        let next=authority.lease("tenant/a",&new,[7;32]).unwrap();
         assert!(store.load(&key,&next.secret()).is_err());
         drop(next);
         // A restored old record is not current authority.
         fs::write(host.join("active"),old_record).unwrap();
-        assert!(matches!(after_fork(||authority.lease("tenant/a",&new,[7;32])),Err(e) if e.kind()==io::ErrorKind::InvalidData));
+        assert!(matches!(authority.lease("tenant/a",&new,[7;32]),Err(e) if e.kind()==io::ErrorKind::InvalidData));
         println!("NATIVE_CACHE_AUTHORITY|guest=42|lease-fences-rotation|revoked-receipt-denied|stale-record-denied");
     }
     #[test]

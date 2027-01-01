@@ -8,10 +8,9 @@ use super::*;
 use crate::{compiler_cache_key_policy::ActiveKey,compiler_cache_ledger as ledger,sha256::sha256};
 const ACTIVE:&str="active";
 const PENDING_LEDGER:&str=".ledger.pending";
-const LOCK_SH:c_int=1;
 const RECORD_MAX:usize=564;
 pub(crate) struct Authority{root:LockedRoot}
-pub(crate) struct Lease{_lock:File,key:ActiveKey}
+pub(crate) struct Lease{_lock:DirectoryLock,key:ActiveKey}
 impl Lease{pub(crate) fn secret(&self)->[u8;32]{self.key.derived()}}
 impl Authority{
     pub(crate) fn open(path:&Path)->io::Result<Self>{
@@ -25,11 +24,7 @@ impl Authority{
         if a.dev()==b.dev()&&a.ino()==b.ino(){return Err(invalid("authority must not be cache root"));}
         Ok(())
     }
-    fn lock(&self,mode:c_int)->io::Result<File>{
-        let fd=open_child(self.root.directory(),".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC,0)?;
-        if unsafe{flock(fd.as_raw_fd(),mode|LOCK_NB)}!=0{return Err(io::Error::last_os_error());}
-        Ok(fd)
-    }
+    fn lock(&self,mode:c_int)->io::Result<DirectoryLock>{DirectoryLock::take(self.root.directory(),mode)}
     fn read(&self)->io::Result<Vec<u8>>{
         let fd=open_child(self.root.directory(),ACTIVE,O_PATH|O_NOFOLLOW|O_CLOEXEC,0)?;
         let meta=fd.metadata()?;
