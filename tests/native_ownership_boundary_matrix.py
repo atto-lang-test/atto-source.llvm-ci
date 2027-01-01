@@ -90,9 +90,11 @@ cases = {
         "fnc use(borrow mut int a): int { return a; } "
         "fnc invoke(int x): int { return use(rt borrow x); }",
         "borrow mode does not match borrowed parameter"),
-    "borrow instead of value": (
+    # A plain parameter accepts a read borrow (atto-spec decision
+    # 2026-12-31-ownership-operators-call-site-only), but never an exclusive one.
+    "exclusive borrow instead of value": (
         "fnc use(int a): int { return a; } "
-        "fnc invoke(int x): int { return use(rt borrow x); }",
+        "fnc invoke(): int { let int x = 1; return use(rt mut borrow x); }",
         "borrowed reference may only be passed"),
     "value instead of borrowed": (
         "fnc use(borrow int a): int { return a; } "
