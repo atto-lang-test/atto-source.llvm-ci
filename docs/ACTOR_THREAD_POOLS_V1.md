@@ -24,6 +24,9 @@ section 5). All pools are in the one process of the program.
 - With a schedule plan (`atto test --race`) everything runs on one carrier, also
   isolated actors, so that an order can be repeated.
 
+Work on a carrier is cooperative: it goes on until it waits. Every sleep ends the
+turn, also `process.sleep_async(0)`, so a loop can use that to let others run.
+
 A pool keeps one kind of work from holding up another. It is not a security
 boundary: see `NativeOresVM.h` and the tenant VM documents for that.
 
