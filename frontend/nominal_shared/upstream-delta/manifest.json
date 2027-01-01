@@ -47,10 +47,6 @@
       "upstream": "src/frontend/nominal_migration_test.rs",
       "blob": "ba56fa8a7bbbcdacad5f8d9332a10165b0f6f1ad"
     },
-    "frontend/nominal_shared/src/frontend/nominal_coverage.rs": {
-      "upstream": "src/frontend/nominal_coverage.rs",
-      "blob": "44d54a8fde3ae5de3767527b73e4fc6036cb1c85"
-    },
     "frontend/nominal_shared/src/frontend/nominal_stream.rs": {
       "upstream": "src/frontend/nominal_stream.rs",
       "blob": "0d6b2fc6edb149fc8d31e1e268cbd619207e8596"
@@ -62,6 +58,10 @@
     "frontend/nominal_shared/src/frontend/nominal_purity.rs": {
       "upstream": "src/frontend/nominal_purity.rs",
       "blob": "e1b05458ddf85a99a12e77373744a9365cea11d3"
+    },
+    "frontend/nominal_shared/src/frontend/nominal_coverage.rs": {
+      "upstream": "src/frontend/nominal_coverage.rs",
+      "blob": "44d54a8fde3ae5de3767527b73e4fc6036cb1c85"
     },
     "src/nominal_native.rs": {
       "upstream": "src/nominal_native.rs",
@@ -91,14 +91,6 @@
       "upstream": "src/nominal_control_native.rs",
       "blob": "552fa49426e46a127a1ac89aa797064822168c89"
     },
-    "src/nominal_array_lifetime.rs": {
-      "upstream": "src/nominal_array_lifetime.rs",
-      "blob": "eaf6d7428117ae2b71e880b7940bab29132015f4"
-    },
-    "src/nominal_array_programs.rs": {
-      "upstream": "src/nominal_array_programs.rs",
-      "blob": "bd12e5e22e207aa5fde1f58c8ff1cdbcc0c6ee19"
-    },
     "src/nominal_mail_native.rs": {
       "upstream": "src/nominal_mail_native.rs",
       "blob": "c1df27a5b493cc353c221fb7897706aa5865b639"
@@ -110,6 +102,14 @@
     "src/nominal_nio_native.rs": {
       "upstream": "src/nominal_nio_native.rs",
       "blob": "4afeebcb8987aa9ce8bdd6a71acbedeb4747b418"
+    },
+    "src/nominal_array_lifetime.rs": {
+      "upstream": "src/nominal_array_lifetime.rs",
+      "blob": "eaf6d7428117ae2b71e880b7940bab29132015f4"
+    },
+    "src/nominal_array_programs.rs": {
+      "upstream": "src/nominal_array_programs.rs",
+      "blob": "bd12e5e22e207aa5fde1f58c8ff1cdbcc0c6ee19"
     },
     "frontend/nominal_shared/src/frontend/quoted_source.rs": {
       "upstream": "src/quoted_source.rs",

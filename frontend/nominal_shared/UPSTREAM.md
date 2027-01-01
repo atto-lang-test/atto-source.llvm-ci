@@ -29,11 +29,11 @@ standard library tracked in `vendor/atto-stdlib/lock.json`.
 | `src/frontend/nominal_mail.rs` | `43889f90feb5a18e87f72c176939243c19b992bf` |
 | `src/frontend/nominal_migration.rs` | `79f9464930aecfd89b7557082576db3d76e8cccc` |
 | `src/frontend/nominal_migration_test.rs` | `ba56fa8a7bbbcdacad5f8d9332a10165b0f6f1ad` |
-| `src/frontend/nominal_coverage.rs` | `44d54a8fde3ae5de3767527b73e4fc6036cb1c85` |
 | `src/frontend/nominal_enum.rs` | `b4453bd23f99ea94ae5d05c76e00e9ca8d1c6136` |
 | `src/frontend/nominal_error.rs` | `1ce5e2bed36ff0b5a7a8e842611ee2d4975c276e` |
 | `src/frontend/nominal_targets.rs` | `f53762b51dbae4b70b3406487d9c3d078a1fe870` |
 | `src/frontend/nominal_stream.rs` | `0d6b2fc6edb149fc8d31e1e268cbd619207e8596` |
+| `src/frontend/nominal_coverage.rs` | `44d54a8fde3ae5de3767527b73e4fc6036cb1c85` |
 | `src/frontend/nominal_purity.rs` | `e1b05458ddf85a99a12e77373744a9365cea11d3` |
 | `src/frontend.rs` | `2f768bcb05b620face5fe096f8a702341af5c52d` |
 | `src/quoted_source.rs` | `b98689d7cf5e4a7c55c3cb65b7fe98642640bbbe` |

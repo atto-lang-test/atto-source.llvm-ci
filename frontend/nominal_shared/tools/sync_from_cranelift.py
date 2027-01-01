@@ -58,7 +58,10 @@ def main():
         return text[first:text.index(stop, first)].rstrip() + "\n"
 
     nominal = read("src/frontend/nominal.rs")
-    write("src/frontend/nominal.rs", nominal.replace("pub(crate)", "pub"))
+    # Coverage sites are part of the shared parser, and only Cranelift counts them.
+    write("src/frontend/nominal.rs", nominal.replace("pub(crate)", "pub")
+          .replace("mod coverage;\npub use", "#[allow(dead_code)]\nmod coverage;\n#[allow(unused_imports)]\npub use")
+          .replace("mod purity;", "#[allow(dead_code)]\nmod purity;"))
     if "mod borrow_audit;" in nominal:
         audit = read("src/frontend/nominal_borrow_audit.rs")
         write("src/frontend/nominal_borrow_audit.rs", audit)
@@ -83,9 +86,6 @@ def main():
         migration = read("src/frontend/nominal_migration.rs")
         write("src/frontend/nominal_migration.rs", migration.replace("pub(crate)", "pub"))
         write("src/frontend/nominal_migration_test.rs", read("src/frontend/nominal_migration_test.rs"))
-    if "mod coverage;" in nominal:
-        coverage = read("src/frontend/nominal_coverage.rs")
-        write("src/frontend/nominal_coverage.rs", coverage.replace("pub(crate)", "pub"))
     if "mod enums;" in nominal:
         enums = read("src/frontend/nominal_enum.rs")
         write("src/frontend/nominal_enum.rs", enums.replace("pub(crate)", "pub"))
@@ -98,24 +98,25 @@ def main():
     if "mod stream;" in nominal:
         stream = read("src/frontend/nominal_stream.rs")
         write("src/frontend/nominal_stream.rs", stream.replace("pub(crate)", "pub"))
+    if "mod coverage;" in nominal:
+        coverage = read("src/frontend/nominal_coverage.rs")
+        write("src/frontend/nominal_coverage.rs", coverage.replace("pub(crate)", "pub"))
     if "mod purity;" in nominal:
         purity = read("src/frontend/nominal_purity.rs")
         write("src/frontend/nominal_purity.rs", purity.replace("pub(crate)", "pub")
               .replace("crate::nominal_frontend::check", "crate::check"))
 
     lexer = read("src/frontend.rs")
-    helpers = [
+    helpers = [line + "\n" for line in lexer.splitlines()
+               if line.startswith(("pub(crate) const DEFAULT_NAMESPACE:", "pub(crate) const INT_DIVISION:"))]
+    if len(helpers) != 2:
+        raise SystemExit("upstream frontend constants changed")
+    helpers += [
         excerpt(lexer, "pub(crate) fn line_break_width(", "\nfn whitespace_width("),
         excerpt(lexer, "pub(crate) fn integer_digits(", "\n#[derive"),
         excerpt(lexer, "pub(crate) fn skip_block_comment(", "\ntype LexicalFailure"),
         excerpt(lexer, "pub(crate) fn reject_source_unicode_controls(", "\n/// Token-aware resource-class"),
     ]
-    # Constants the copied files read from the lexer module.
-    users = nominal + git("show", commit + ":src/module_link.rs")
-    constants = [line + "\n" for line in lexer.splitlines()
-                 if line.startswith("pub(crate) const ") and line.split()[2].rstrip(":") in users]
-    if constants:
-        helpers.insert(0, "".join(constants))
     write("src/frontend/mod.rs",
           "//! Pinned source lexer helpers needed by the nominal frontend and module linker.\n"
           "pub(crate) mod quoted_source;\npub(crate) mod nominal;\n\n" + "\n".join(helpers))
@@ -251,8 +252,6 @@ pub fn borrow_report_file(path: &Path, compiler_git_sha: &str, digest: impl Fn(&
         lib = lib.replace("ERROR_SCHEMA,", "ERROR_SCHEMA, ERROR_HAS_FIELDS,", 1)
     if "TrapLayers" in nominal:
         lib = lib.replace("Instruction,", "Instruction, TrapLayers,", 1)
-    if "pub(crate) use coverage::{CoverSite, entry_sites, parse_covered}" in nominal:
-        lib = lib.replace("check, parse,", "check, entry_sites, parse, parse_covered, CoverSite,", 1)
     if "pub(crate) use migration::{MailDefault, MailField}" in nominal:
         lib = lib.replace("Function,", "Function, MailDefault, MailField,", 1)
     if "pub(crate) fn loop_can_exit" in nominal:

@@ -11,12 +11,15 @@ use borrow_audit::Audit;
 #[path = "nominal_http.rs"]
 mod http;
 #[path = "nominal_purity.rs"]
+#[allow(dead_code)]
 mod purity;
 pub use http::HttpOp;
 #[path = "nominal_cli.rs"]
 mod cli;
 #[path = "nominal_coverage.rs"]
+#[allow(dead_code)]
 mod coverage;
+#[allow(unused_imports)]
 pub use coverage::{
     CoverGuard, CoverSite, Inventory, entry_sites, parse_covered, resolved_calls,
 };

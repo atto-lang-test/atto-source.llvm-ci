@@ -31,9 +31,8 @@ the Java reference's existing rules.
 - Arity diagnostics now say which error occurred, keeping the old prefix:
   `unknown function or wrong call arity 'f': unknown function` or
   `…: call arity mismatch`.
-- Native stdout must be a pipe, socket or terminal (strict non-blocking I/O).
-  Redirecting a compiled program's stdout to a regular file still makes it
-  exit 1 without output; that is unchanged and intentional.
+- Native stdout may also be a regular file or `/dev/null`; see
+  [console transport](NATIVE_CLASS_STRING_PARITY.md#nonblocking-console-transport).
 
 ## Evidence
 

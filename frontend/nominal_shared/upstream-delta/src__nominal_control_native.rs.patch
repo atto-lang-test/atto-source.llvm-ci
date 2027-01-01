@@ -5,7 +5,3 @@
 -use crate::nominal_frontend::{ERROR_HAS_FIELDS, TrapLayers};
 +use crate::nominal_frontend::{TrapLayers, ERROR_HAS_FIELDS};
  
-@@ -534,3 +534,2 @@
-         let value = value.unwrap_or_else(|| constant(self.builder, 0));
--        self.counters.call(self.builder, CallEvent::Normal);
-         if let Some(exit) = self.array_frame.and_then(|frame| frame.exit) {

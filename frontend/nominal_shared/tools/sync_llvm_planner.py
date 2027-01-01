@@ -20,32 +20,7 @@ def replace_once(text, old, new):
     return text.replace(old, new)
 
 
-def cut(text, start, stop, new=""):
-    first = text.index(start)
-    return text[:first] + new + text[text.index(stop, first):]
-
-
-def refuse_coverage(text):
-    """The LLVM emitter has no atomic counters yet, so a coverage site is an
-    error here rather than a counter that is silently missing."""
-    text = cut(text, "/// What a function does with `Instruction::Cover`.", "struct Lower<")
-    text = replace_once(text, "    counters: Counters<'a, cranelift_codegen::ir::GlobalValue>,\n", "")
-    text = cut(text, "Instruction::Cover(site) => match self.counters {", "Instruction::Let(index, expr) | Instruction::Set",
-               'Instruction::Cover(_) => return Err("E_COVERAGE_UNSUPPORTED".into()),\n                ')
-    text = replace_once(text, "    counters: Counters<'_, cranelift_module::DataId>,\n", "")
-    text = cut(text, "    let counters = match counters {", "    let mut fbctx")
-    text = replace_once(text, "        actor_heap: None,\n        counters,\n", "        actor_heap: None,\n")
-    text = replace_once(text, "                counters,\n            )", "            )")
-    text = cut(text, "    // A call past the depth limit never enters", "    guard(&mut builder, bounded, refused);")
-    text = replace_once(text, "guard(&mut builder, bounded, refused);", "guard(&mut builder, bounded, fail);")
-    text = cut(text, "    if refused != fail {", "    let zero = constant(&mut builder, 0);")
-    text = cut(text, "    emit_with(program, |_| Ok(Counters::Refused))", "    let mut module = object_module()?;")
-    return cut(text, "    let counters = counters(&mut module)?;", "    if hosted && !program.uses_cli")
-
-
 def adapt_native(text, commit):
-    if "enum Counters" in text:
-        text = refuse_coverage(text)
     text = replace_once(text, "//! Independent native code generation for the synchronous nominal graph.",
                         f"//! Nominal graph SSA planning pinned from atto-source.cranelift {commit[:12]}.")
     text = replace_once(text, "pub(crate) fn emit(program: &Program) -> Result<Vec<u8>, String> {", """pub(crate) fn emit(program: &Program) -> Result<String, String> {
@@ -53,9 +28,22 @@ def adapt_native(text, commit):
 }
 
 pub(crate) fn emit_with_address_sanitizer(program: &Program, sanitize_address: bool) -> Result<String, String> {""")
-    start = text.index("fn object_module() ")
-    text = text[:start] + text[text.index("pub(crate) fn emit(program", start):]
-    text = replace_once(text, "object_module()?", "IrModule::new()")
+    # The host ISA and object writer belong to Cranelift alone.
+    native_start = text.index("fn object_module() -> Result<IrModule, String> {")
+    native_end = text.index("\n}\n\n", native_start) + 3
+    text = text[:native_start] + text[native_end:]
+    text = replace_once(text, "let mut module = object_module()?;", "let mut module = IrModule::new();")
+    # Coverage and call counters of nominal programs exist on Cranelift only.
+    counted = text.index("/// The object of a program from `parse_covered`.")
+    text = text[:counted] + text[text.index("fn emit_with<'a>(", counted):]
+    text = replace_once(text, "emit_with(program, |_| Ok(Counters::Refused))",
+                        "emit_with(program, sanitize_address, |_| Ok(Counters::Refused))")
+    text = replace_once(text, "fn emit_with<'a>(\n    program: &Program,\n", "fn emit_with<'a>(\n    program: &Program,\n    sanitize_address: bool,\n")
+    text = replace_once(text, "DataId>, String>,\n) -> Result<Vec<u8>, String> {", "DataId>, String>,\n) -> Result<String, String> {")
+    text = replace_once(text, "#[derive(Clone, Copy)]\nenum Counters<'a, T> {", "#[allow(dead_code)] // this backend only refuses them\n#[derive(Clone, Copy)]\nenum Counters<'a, T> {")
+    for counter in ("count_to(builder, base, counter, CALLS_MAX);", "count_hit(self.builder, base, counter);"):
+        text = replace_once(text, "crate::linked_native::" + counter,
+                            'unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter}' + (' {CALLS_MAX}' if "MAX" in counter else '') + '");')
     return replace_once(text, "module.finish().emit().map_err(|e| e.to_string())", "module.finish_llvm(sanitize_address)")
 
 
@@ -107,7 +95,7 @@ def main():
         raise SystemExit("sync the matching source-only frontend before refreshing the planner")
     blobs = {}
     files = list(FILES)
-    for candidate in ("nominal_cli_native.rs", "nominal_actor_native.rs", "nominal_actor_v2_native.rs", "nominal_control_native.rs", "nominal_array_lifetime.rs", "nominal_array_programs.rs", "nominal_mail_native.rs", "nominal_mail_schema_native.rs", "nominal_task_native.rs", "nominal_nio_native.rs"):
+    for candidate in ("nominal_cli_native.rs", "nominal_actor_native.rs", "nominal_actor_v2_native.rs", "nominal_control_native.rs", "nominal_mail_native.rs", "nominal_mail_schema_native.rs", "nominal_task_native.rs", "nominal_nio_native.rs", "nominal_array_lifetime.rs", "nominal_array_programs.rs"):
         probe = subprocess.run(["git", "-C", str(args.checkout), "cat-file", "-e", f"{commit}:src/{candidate}"],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if probe.returncode == 0:
@@ -119,8 +107,6 @@ def main():
         text = text.replace("use cranelift_codegen::settings::{self, Configurable};\n", "")
         text = text.replace("Module, default_libcall_names", "").replace("Linkage, };", "Linkage};")
         text = text.replace("use cranelift_object::{ObjectBuilder, IrModule};", "use crate::nominal_llvm_ir::IrModule;")
-        text = re.sub(r"\n *counters: Counters::Refused,", "", text)
-        text = re.sub(r"\n *(self\.)?counters\.call\([^;]*;", "", text)
         if name == "nominal_native.rs":
             text = adapt_native(text, commit)
         elif name == "nominal_http_program.rs":

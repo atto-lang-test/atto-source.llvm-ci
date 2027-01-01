@@ -72,118 +72,31 @@
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -607,33 +605,2 @@
- }
--/// What a function does with `Instruction::Cover`.
--#[derive(Clone, Copy)]
--enum Counters<'a, T> {
--    /// Fails, so that no lane can drop a counter silently.
--    Refused,
--    /// Emits nothing: used to prove that counters are the only difference.
--    Skipped,
--    /// The counter block, and the counter of each site.
--    At(T, &'a [u32]),
--    /// Three call counters for each row, and the row of each function. A
--    /// function only sees its own row.
--    Calls(T, &'a [Option<u32>]),
--}
--/// One past the largest count of a profiler row, so that it means "more".
--const CALLS_MAX: i64 = 1 << 32;
--#[derive(Clone, Copy)]
--enum CallEvent {
--    Entered,
--    Normal,
--    Exceptional,
--}
--impl Counters<'_, cranelift_codegen::ir::GlobalValue> {
--    fn call(&self, builder: &mut FunctionBuilder<'_>, event: CallEvent) {
--        if let Counters::Calls(block, [Some(row)]) = *self {
--            let base = builder.ins().symbol_value(I64, block);
--            let counter = row * 3 + event as u32;
+@@ -608,2 +606,3 @@
+ /// What a function does with `Instruction::Cover`.
++#[allow(dead_code)] // this backend only refuses them
+ #[derive(Clone, Copy)]
+@@ -633,3 +632,3 @@
+             let counter = row * 3 + event as u32;
 -            crate::linked_native::count_to(builder, base, counter, CALLS_MAX);
--        }
--    }
--}
--
- struct Lower<'a, 'b> {
-@@ -653,3 +620,2 @@
-     actor_heap: Option<[Value; 3]>,
--    counters: Counters<'a, cranelift_codegen::ir::GlobalValue>,
-     depth: Value,
-@@ -1747,11 +1713,3 @@
-             match instr {
--                Instruction::Cover(site) => match self.counters {
--                    Counters::Refused => return Err("E_COVERAGE_UNSUPPORTED".into()),
--                    Counters::Skipped | Counters::Calls(..) => {}
--                    Counters::At(block, order) => {
--                        let base = self.builder.ins().symbol_value(I64, block);
--                        let counter = order[*site as usize];
++            unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter} {CALLS_MAX}");
+         }
+@@ -1753,3 +1752,3 @@
+                         let counter = order[*site as usize];
 -                        crate::linked_native::count_hit(self.builder, base, counter);
--                    }
--                },
-+                Instruction::Cover(_) => return Err("E_COVERAGE_UNSUPPORTED".into()),
-                 Instruction::Let(index, expr) | Instruction::Set(index, expr) => {
-@@ -2246,3 +2204,3 @@
++                        unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter}");
+                     }
+@@ -2246,3 +2245,3 @@
  fn emit_function(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2252,3 +2210,2 @@
-     texts: &BTreeMap<String, cranelift_module::DataId>,
--    counters: Counters<'_, cranelift_module::DataId>,
- ) -> Result<(), String> {
-@@ -2279,13 +2236,2 @@
-     let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
--    let counters = match counters {
--        Counters::Refused => Counters::Refused,
--        Counters::Skipped => Counters::Skipped,
--        Counters::At(data, order) => {
--            Counters::At(module.declare_data_in_func(data, &mut ctx.func), order)
--        }
--        Counters::Calls(data, rows) => Counters::Calls(
--            module.declare_data_in_func(data, &mut ctx.func),
--            &rows[index..=index],
--        ),
--    };
-     let mut fbctx = FunctionBuilderContext::new();
-@@ -2313,9 +2259,3 @@
-     let bounded = Lower::bounded_depth(&mut builder, depth);
--    // A call past the depth limit never enters the function.
--    let refused = match counters {
--        Counters::Calls(..) => builder.create_block(),
--        _ => fail,
--    };
--    guard(&mut builder, bounded, refused);
--    counters.call(&mut builder, CallEvent::Entered);
-+    guard(&mut builder, bounded, fail);
-     for (position, value) in parameters.into_iter().enumerate() {
-@@ -2354,3 +2294,2 @@
-         actor_heap: None,
--        counters,
-         depth,
-@@ -2388,12 +2327,2 @@
-     builder.seal_block(fail);
--    counters.call(&mut builder, CallEvent::Exceptional);
--    if refused != fail {
--        let done = builder.create_block();
--        builder.ins().jump(done, &[]);
--        builder.switch_to_block(refused);
--        builder.seal_block(refused);
--        builder.ins().jump(done, &[]);
--        builder.switch_to_block(done);
--        builder.seal_block(done);
--    }
-     let zero = constant(&mut builder, 0);
-@@ -2407,3 +2336,2 @@
-         builder.seal_block(block);
--        counters.call(&mut builder, CallEvent::Exceptional);
-         let error = builder.block_params(block)[0];
-@@ -2586,3 +2514,3 @@
+@@ -2586,3 +2585,3 @@
  fn emit_wrapper(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2683,51 +2611,11 @@
+@@ -2683,44 +2682,11 @@
  
 -fn object_module() -> Result<ObjectModule, String> {
 -    let mut flags = settings::builder();
@@ -229,41 +142,23 @@
 -#[allow(dead_code)] // used by the CLI, not the library build
 -pub(crate) fn emit_uncounted(program: &Program) -> Result<Vec<u8>, String> {
 -    emit_with(program, |_| Ok(Counters::Skipped))
--}
--
--fn emit_with<'a>(
 +pub(crate) fn emit_with_address_sanitizer(
++    program: &Program,
++    sanitize_address: bool,
++) -> Result<String, String> {
++    emit_with(program, sanitize_address, |_| Ok(Counters::Refused))
+ }
+@@ -2729,5 +2695,6 @@
      program: &Program,
 -    counters: impl FnOnce(&mut ObjectModule) -> Result<Counters<'a, cranelift_module::DataId>, String>,
 -) -> Result<Vec<u8>, String> {
 -    let mut module = object_module()?;
 +    sanitize_address: bool,
++    counters: impl FnOnce(&mut IrModule) -> Result<Counters<'a, cranelift_module::DataId>, String>,
 +) -> Result<String, String> {
 +    let mut module = IrModule::new();
      if module.target_config().pointer_type() != I64 {
-@@ -2773,6 +2661,2 @@
-                     .any(|index| reachable[*index])));
--    let counters = counters(&mut module)?;
--    if hosted && !matches!(counters, Counters::Refused) {
--        return Err("E_COVERAGE_UNSUPPORTED: hosted programs".into());
--    }
-     if hosted && !program.uses_cli && program.actors.is_empty() {
-@@ -2978,12 +2862,4 @@
-         if ids[index].is_some() {
--            emit_function(
--                &mut module,
--                &imports,
--                &graph,
--                index,
--                function,
--                &texts,
--                counters,
--            )
--            .map_err(|error| format!("{error} in native callable {index}"))?;
-+            emit_function(&mut module, &imports, &graph, index, function, &texts)
-+                .map_err(|error| format!("{error} in native callable {index}"))?;
-         }
-@@ -3002,3 +2878,3 @@
+@@ -3002,3 +2969,3 @@
      }
 -    module.finish().emit().map_err(|e| e.to_string())
 -}
