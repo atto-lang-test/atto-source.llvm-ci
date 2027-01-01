@@ -95,7 +95,8 @@ fn walk_value<'a>(value: &'a Guest, visit: &mut dyn FnMut(Node<'a>)) {
         | Guest::ArrayGetCopy(_, a, b)
         | Guest::ArrayAdd(a, b, _)
         | Guest::FlatArrayAdd(_, a, b)
-        | Guest::SumUnwrapOr(_, a, b) => {
+        | Guest::SumUnwrapOr(_, a, b)
+        | Guest::Row(a, b) => {
             walk_value(a, visit);
             walk_value(b, visit);
         }

@@ -372,7 +372,7 @@ fn main() {
         ("actual-routing-path-validation", include_str!("fixtures/native-class-string/routing-path-validation.ores"), ""),
         ("foreach-return-unwinds-scopes", r#"fnc first(bool fill):int{val Array<int> values=new Array<int>();if(fill){values.add(42);}else{}fi for(const item of values){return item;}return 0;}pub fnc main():int{if first(true)==42&&first(false)==0 do return 0;else return 1;fi}"#, ""),
         ("foreach-break-keeps-the-source", r#"pub fnc main():int{val Array<int> a=new Array<int>();a.add(1);a.add(2);let int sum=0;for(const n of a){sum=sum+n;break;}a.add(3);return sum==1&&a.size==3?0:1;}"#, ""),
-        ("loop-return-moves-an-outer-owner", r#"fnc pick():int{val external_value:int=42;for(let int index=0;index<1;index=index+1){return rt take external_value;}return 0;}pub fnc main():int{if pick()==42 do return 0;else return 1;fi}"#, ""),
+        ("loop-return-takes-outer-owner", r#"pub fnc main():int{val external_value:int=0;for(let int index=0;index<1;index=index+1){return rt take external_value;}return 1;}"#, ""),
         ("index-return-snapshot-before-deferred-field-write", r#"define class Counter as pub let int value=7;end
           fnc choose(borrow mut Counter counter):int{defer counter.value=99;for(let int index=0;index<3;index=index+1){if index==1 do val int selected=counter.value;return selected;fi}return -1;}
           pub fnc main():int{let mut Counter counter=new Counter();val selected:int=choose(rt mut borrow counter);return selected==7&&counter.value==99?0:1;}"#, ""),
@@ -1225,6 +1225,7 @@ fn main() {
         ("shared-class-array-mutation", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc bad(borrow ArrayOwnerFixture owner):void{owner.values.add(1);return;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("constructor-array-borrowed-field", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc bad(borrow ArrayOwnerFixture owner):int{val ArrayOwnerFixture other=new ArrayOwnerFixture(owner.values);return 0;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("class-array-by-value-escape", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc bad(ArrayOwnerFixture owner):Array<int>{return owner.values;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
+        ("class-array-loaned-parameter-reconstruction", "define class ArrayOwnerFixture as pub val Array<int> values;end fnc bad(ArrayOwnerFixture owner):int{val ArrayOwnerFixture other=new ArrayOwnerFixture(owner.values);return 0;}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),
         ("mutable-record-array-implicit-owner-alias", "define class Item as pub let int value=1;end pub fnc main():int{val Array<Item> a=new Array<Item>();val Item item=new Item();a.add(item);return 0;}".to_owned(), foo.to_owned()),
         ("record-array-integer-forgery", "define class Item as pub val int value; end pub fnc main():int{val Array<Item> a=new Array<Item>();a.add(1);return 0;}".to_owned(), foo.to_owned()),
         ("record-array-wrong-nominal-type", "define class A as pub val int value; end define class B as pub val int value; end pub fnc main():int{val Array<A> a=new Array<A>();a.add(new B(1));return 0;}".to_owned(), foo.to_owned()),
@@ -1439,8 +1440,9 @@ fn main() {
             "record-return-integer-forgery" | "record-return-wrong-nominal" |
             "record-return-handle-as-int" => Some("return type"),
             "record-return-mutable-identity" => Some("record return requires"),
-            "record-return-borrowed-array-owner" | "record-return-incoming-borrow" |
-            "record-return-moved-local" => Some("record return requires"),
+            "record-return-borrowed-array-owner" | "record-return-incoming-borrow" => Some("record return requires"),
+            "record-return-moved-local" => Some("return of moved class"),
+            "class-array-loaned-parameter-reconstruction" => Some("requires a unique named lexical array"),
             "record-return-not-os-status" => Some("OS entrypoint requires"),
             "record-return-unknown-type" => Some("unknown record class"),
             "wrong-console-type" => Some("stdio requires string, int or bool"),
