@@ -253,7 +253,7 @@ void refusals() {
     got = process.stage(BETTER, "\tdrain:cancel");
     CHECK(got["status"] == "INVALID_ARGUMENT" && got["reason"].find("not for tenants") != std::string::npos);
     got = process.stage(OTHER_STATE);
-    CHECK(got["status"] == "INCOMPATIBLE" && got["reason"] == "the actor with the number 0 keeps its state in another form");
+    CHECK(got["status"] == "INCOMPATIBLE" && got["reason"] == "the actor with the number 0 keeps its state in another form, and no upgrade or downgrade block leads there");
     // A stale epoch, which the endpoint refuses itself: not the reason of the one before.
     std::string id = process.ask("issue\tshop")["operation"];
     id[id.find(':')] = '\t';
