@@ -55,9 +55,37 @@ namespace oreslang {
 namespace {
 
 enum class Kind { Identifier, Integer, String, Template, PipeString, Symbol, End };
+// The spelling of a token. A string or template literal is stored without its
+// quotes, so its text may look like a keyword or symbol, as in println(")").
+// Such a literal never equals one. Read its contents through a string_view.
+class TokenText : public std::string_view {
+public:
+    constexpr TokenText() = default;
+    constexpr TokenText(std::string_view text) : std::string_view(text) {}
+    constexpr TokenText(const char* text) : std::string_view(text) {}
+    static constexpr TokenText literal(std::string_view text) {
+        TokenText result(text);
+        result.literal_ = true;
+        return result;
+    }
+    friend constexpr bool operator==(TokenText a, TokenText b) {
+        return a.literal_ == b.literal_ && a.compare(b) == 0;
+    }
+    friend constexpr bool operator==(TokenText a, std::string_view b) { return a == TokenText(b); }
+    friend constexpr bool operator==(std::string_view a, TokenText b) { return TokenText(a) == b; }
+    friend constexpr bool operator==(TokenText a, const char* b) { return a == TokenText(b); }
+    friend constexpr bool operator==(const char* a, TokenText b) { return TokenText(a) == b; }
+    friend constexpr bool operator!=(TokenText a, TokenText b) { return !(a == b); }
+    friend constexpr bool operator!=(TokenText a, std::string_view b) { return !(a == b); }
+    friend constexpr bool operator!=(std::string_view a, TokenText b) { return !(a == b); }
+    friend constexpr bool operator!=(TokenText a, const char* b) { return !(a == b); }
+    friend constexpr bool operator!=(const char* a, TokenText b) { return !(a == b); }
+private:
+    bool literal_ = false;
+};
 struct Token {
     Kind kind;
-    std::string_view text;
+    TokenText text;
     std::size_t offset;
 };
 
@@ -332,7 +360,7 @@ public:
 private:
     // Quoted text never counts as a keyword or a dot.
     static std::string_view spelling(const Token& token) {
-        return token.kind == Kind::Identifier || token.kind == Kind::Symbol ? token.text : std::string_view{};
+        return token.kind == Kind::Identifier || token.kind == Kind::Symbol ? std::string_view(token.text) : std::string_view{};
     }
     // Longest known path that starts at `first`. Outside a header, a path only
     // counts when it qualifies a member, so `foo.bar` in `foo.bar.f()` wins
@@ -539,13 +567,13 @@ private:
             if (at_ == source_.size()) throw std::runtime_error("unterminated native string at byte " + std::to_string(start));
             const auto text = source_.substr(content, at_ - content);
             ++at_;
-            return {Kind::String, text, start};
+            return {Kind::String, TokenText::literal(text), start};
         }
         if (static_cast<unsigned char>(ch) == 0x60) {
             const auto close = template_close(source_, at_ + 1, 0, start);
             const auto text = source_.substr(at_ + 1, close - at_ - 1);
             at_ = close + 1;
-            return {Kind::Template, text, start};
+            return {Kind::Template, TokenText::literal(text), start};
         }
         if (digit(ch)) {
             ++at_;
@@ -7619,7 +7647,7 @@ private:
             else if (row.wrapper == "Record" && quoted) {
                 // Bounded plain double-quoted identifier subset; no escape
                 // decoding or dynamic/computed names in this scalar profile.
-                const auto label = token_.text;
+                const std::string_view label = token_.text;
                 if (token_.offset >= source_.size() || source_[token_.offset] != '"' ||
                     label.empty() || label.size() > 128 ||
                     !(frontend::portable_name_start(static_cast<unsigned char>(label.front()))) ||
