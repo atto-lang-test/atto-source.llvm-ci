@@ -11,6 +11,9 @@ A program from one compiler can load an actor image from the other.
 - It keeps its address, mailbox, message sequence, state and supervisor.
 - The switch happens between two messages. Messages that were already queued
   run on the new code.
+- A receive that is suspended finishes on the code it began with. Until then
+  both versions can be active, and both see the same state.
+- Arrays and column stores in the state stay where they are; nothing is copied.
 - A receive that is suspended finishes on the code it began with. If the state
   fields are the same, new messages meanwhile run on the new code and both see
   the same state. If not, new messages wait.
@@ -23,6 +26,9 @@ A program from one compiler can load an actor image from the other.
 The compiler writes the message and `init` types of each actor, by name and in
 order, into `atto_source_mail_contract_table_v1`. An upgrade needs:
 
+- the same state fields: name, type, order, and `val` or `let`. For an
+  `InvertedArray` that includes the name, type and order of each column;
+- the same `init` parameters, because a restart uses the first arguments again;
 - the same message types, down to field and enum variant names;
 - the same `init` parameters, because a restart uses the first arguments again;
 - the same choice of `serial`;
