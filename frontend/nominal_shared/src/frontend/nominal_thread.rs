@@ -399,11 +399,11 @@ susp fnc slow(int n): int { await process.sleep_async(n); return n; }
             ),
             (
                 "val queue = Channel<int>.bounded(1); let n = await thread.create(wait, queue).run().join();",
-                "only int, bool, string",
+                "only int, double, bool, string",
             ),
             (
                 "val queue = Channel<int>.bounded(1); let n = await thread.create(drain, new Sink(queue)).run().join();",
-                "only int, bool, string",
+                "only int, double, bool, string",
             ),
             (
                 "let n = await thread.create(noisy, 1).run().join();",
