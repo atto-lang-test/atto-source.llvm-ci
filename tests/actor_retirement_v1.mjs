@@ -101,6 +101,7 @@ const PROGRAMS = {
   end: { code: 2 },
   budget: { code: 0, options: ['--actor-heaps-total-bytes', String(LIMIT)] },
   family: { code: 2, source: 'family', fill: ['KIND', '1'] },
+  task: { code: 0 },
   'failing-family': { code: 2, source: 'family', fill: ['KIND', '2'] },
 };
 
@@ -187,6 +188,14 @@ function cascades(step) {
   };
 }
 
+// Not one of the shared scenarios: tasks hold nothing after a failure.
+function tasksEndWithTheirHeap(log) {
+  const shown = log.lines.join('\n'), [failed, next] = [log.heaps.get(1), log.heaps.get(2)];
+  assert(log.lines.every((line) => !line.startsWith('task ')), shown);
+  assert(failed.released[0] < log.lines.lastIndexOf('next') && log.count('next') === 2 && next.mapped < log.lines.lastIndexOf('next'), shown);
+  assert(next.released[0] < log.at('worker done'), shown);
+}
+
 const text = readFileSync(join(programs, 'actor-incarnation-retirement-v1.json'));
 assert.equal(createHash('sha256').update(text).digest('hex'), SHA256, 'the scenarios are the shared ones');
 const { vectors } = JSON.parse(text);
@@ -240,6 +249,11 @@ async function execute(name, lanes, round) {
   for (const { id, released } of log.heaps.values()) assert.equal(released.length, 1, `${name}: releases of heap ${id}\n${output}`);
   return log;
 }
+// Waits for all of them, also after a failure, so that nothing still writes files.
+const all = async (started) => {
+  const failed = (await Promise.allSettled(started)).find(({ status }) => status === 'rejected');
+  if (failed) throw failed.reason;
+};
 const result = (check, log) => {
   try {
     check(log);
@@ -252,10 +266,11 @@ const result = (check, log) => {
 
 try {
   // Nothing that a general actor can own points into its heap after its end.
-  // Files, sockets and tasks are refused in a receive, here by one example.
+  // Files, sockets, channels and requests are refused in a receive, here by one
+  // example. A task is accepted and ends with the heap: task.atto shows that.
   await compile(source('pin.none', ['statement PIN', 'statement'], ['PIN', '']), 'pin-none');
-  await assert.rejects(compile(source('pin.task', ['statement PIN', 'statement'], ['PIN', 'val t = task<int> { return 1; }; val int n = await t;']), 'pin-task'),
-    REFUSED, 'a general actor can own a task now: replay the scenarios with a pin');
+  await assert.rejects(compile(source('pin.channel', ['statement PIN', 'statement'], ['PIN', 'val c = Channel<int>.bounded(1);']), 'pin-channel'),
+    REFUSED, 'a general actor can own a channel now: replay the scenarios with a pin');
   // A thread has copies, where the compiler accepts one.
   // About a second of work; the sanitizers make each round much slower.
   const fill = ['ROUNDS', option('sanitize', '0') === '0' ? '200000000' : '10000000'];
@@ -267,17 +282,19 @@ try {
 
   const [first, ...others] = Object.keys(PROGRAMS);
   await build(first); // compiles the shared runtime objects
-  await Promise.all(others.map(build));
+  await all(others.map(build));
   const logs = Object.fromEntries(Object.keys(PROGRAMS).map((name) => [name, []]));
   for (let round = 0; round < rounds; ++round)
     for (const lanes of carriers)
-      await Promise.all(Object.keys(PROGRAMS).map(async (name) => logs[name].push(await execute(name, lanes, round))));
+      await all(Object.keys(PROGRAMS).map(async (name) => logs[name].push(await execute(name, lanes, round))));
 
   for (const log of logs.thread ?? []) {
     const done = log.at('worker done');
     assert(log.lines[done + 1].startsWith('thread limit reached'), `the thread ended too early to show anything\n${log.lines.join('\n')}`);
     assert(log.heaps.get(1).released[0] < done && log.heaps.get(2).released[0] < done, 'a thread kept the heap of its actor');
   }
+
+  logs.task.forEach(tasksEndWithTheirHeap);
 
   const counts = {}, wrong = [];
   for (const { id, kind, actions } of vectors) {
