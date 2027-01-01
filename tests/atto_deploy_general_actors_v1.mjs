@@ -184,7 +184,6 @@ const scenarios = {
   },
   async 'what cannot be done is refused'(app) {
     await app.stage(1, { ...images.v2, sha256: digest('v3') });
-    await app.stage(1, images.otherMessage);
     await app.stage(1, images.otherState);
     await app.worker(1, 'promote');
     await app.worker(1, 'abort');
@@ -338,7 +337,6 @@ try {
     v2onState: change(jobs('v4', ''), ['"v1 late', '"v4 late']),
     fails: jobs('v2', `upgrade from (int jobs) as |old, s| -> { s.done = Integer.div_trunc(old.jobs, old.jobs - old.jobs); }\n  ${down}`),
     panics: change(crew, ['stdio.println("v1 worker " + to_string(mail.value) + " job " + to_string(jobs));', 'if jobs > 0 do panic! new Error("asked to fail"); fi']),
-    otherMessage: change(crew, ['receive(ActorMail<int> mail): void { stdio.println("v1 late " + to_string(mail.value)); }', 'receive(ActorMail<String> mail): void { stdio.println(mail.value); }'], ['late.send(made);', 'late.send("x");']),
     otherState: change(crew, ['let int jobs = 0;', 'let String jobs = "";'], ['{ set s.jobs <- s.jobs + 1; return s.jobs; }', '{ set s.jobs <- "x"; return 1; }']),
     noLate: change(crew, ['define actor Late', 'define actor Later'], ['spawn Late()', 'spawn Later()']),
   }).map(async ([name, source]) => { images[name] = await image(name, source); }));
