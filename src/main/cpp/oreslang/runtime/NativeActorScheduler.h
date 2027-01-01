@@ -490,6 +490,8 @@ int ores_native_actor_scheduler_current_periodic_release(
 int ores_native_actor_scheduler_cancel_wake_timer(
     OresNativeActorScheduler* scheduler, OresNativeWakeTicket ticket);
 size_t ores_native_actor_scheduler_pending_timers(OresNativeActorScheduler* scheduler);
+/* DATA messages that one actor can hold. Fixed when the scheduler opens. */
+size_t ores_native_actor_scheduler_mailbox_capacity(const OresNativeActorScheduler* scheduler);
 /* I/O PARK of the canonical carrier loop (contracts/v1/CONTROL_LOOP_V1.md).
  * configure_io: bootstrap-only, once, on a scheduler opened with wakes;
  * creates the poller (epoll+eventfd on Linux, kqueue+EVFILT_USER on Darwin/
