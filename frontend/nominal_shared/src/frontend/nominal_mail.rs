@@ -11,6 +11,7 @@ pub const STATE_ARRAY: u64 = 4;
 pub struct MailActorSignature {
     pub messages: Vec<Ty>,
     pub init_types: Vec<Ty>,
+    init_names: Vec<String>,
     pub state_kinds: Vec<u64>,
     /// Each state field and its first runtime cell; an enum takes several, and an
     /// `InvertedArray` takes one per column.
@@ -44,6 +45,9 @@ pub struct MailActorProgram {
     pub serial: bool,
     pub messages: Vec<ActorValueLayout>,
     pub init: Vec<ActorValueLayout>,
+    /// What the constructor calls its arguments. Operators see these names;
+    /// two versions that differ only here are compatible.
+    pub init_names: Vec<String>,
     pub state_kinds: Vec<u64>,
     pub contract: MailActorContract,
     pub start: usize,
@@ -540,6 +544,8 @@ impl Declarations {
             .map(|param| self.resolve_member(unit, &param.ty))
             .collect::<Result<Vec<_>, _>>()?;
         let init_layouts = layouts(&init_types)?;
+        let init_names = first.0.params.iter().map(|param| param.name.clone());
+        let init_names = init_names.collect();
         let mut open: HashMap<String, bool> = actor
             .fields
             .iter()
@@ -647,6 +653,7 @@ impl Declarations {
             mail: Some(MailActorSignature {
                 messages,
                 init_types,
+                init_names,
                 state_kinds,
                 slots,
                 literals,
@@ -1418,6 +1425,7 @@ impl Declarations {
                     serial: actor.serial,
                     messages: mail.message_layouts.clone(),
                     init: mail.init_layouts.clone(),
+                    init_names: mail.init_names.clone(),
                     state_kinds: mail.state_kinds.clone(),
                     contract: self.mail_contract(actor, mail),
                     start: tasks[&actor.init.expect("start hook")],
@@ -1459,6 +1467,33 @@ mod tests {
 
     // A changed column must change the text: it is all that keeps an upgrade
     // from reading the arrays of the old code as something else.
+    #[test]
+    fn argument_names_are_kept_apart_from_the_contract() {
+        let named = |start: &str| {
+            let source = format!(
+                "define actor Cart as
+                   state {{ let int total = 0; }}
+                   {start}
+                   receive(ActorMail<int> mail): void using state.write {{
+                     self.handle_state(critical-write |s| -> {{ s.total = mail.value; }});
+                   }}
+                 end
+                 pub fnc main(): int {{ val c = spawn Cart(\"a\", 1); c.send(1); return 0; }}"
+            );
+            let mut program = parse(&source, &[]).unwrap();
+            let actor = program.mail_actors.remove(0);
+            (actor.init_names, actor.contract.init)
+        };
+        let types = "String,int".to_string();
+        assert_eq!(
+            named("init(String customer, int number): void using state.write { return; }"),
+            (vec!["customer".into(), "number".into()], types.clone())
+        );
+        assert_eq!(
+            named("init(String buyer, int count): void using state.write { return; }"),
+            (vec!["buyer".into(), "count".into()], types)
+        );
+    }
     #[test]
     fn the_contract_names_every_state_array() {
         let source = "define enum Colour { Red, Blue }

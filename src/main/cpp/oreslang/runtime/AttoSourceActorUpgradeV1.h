@@ -47,6 +47,15 @@ typedef struct {
 /* One contract for each descriptor, in the same order. */
 extern const AttoSourceMailContractV1 atto_source_mail_contract_table_v1[];
 
+/* `atto_source_mail_init_names_v1`, one for each descriptor in the same order: the
+ * names of the constructor's arguments, separated by commas. Only operators see
+ * them, and they may differ between versions that fit together. An object of an
+ * older compiler has no such table, so it is looked up by name. */
+typedef struct {
+    const char *text;
+    uint64_t bytes;
+} AttoSourceMailInitNamesV1;
+
 enum { ATTO_SOURCE_MAIL_SCHEMA_V1 = 1 };
 /* One state field, written `name:type` as in the contract. An enum value takes
  * several cells. The default is the literal that a new field starts from; it

@@ -67,6 +67,7 @@ int upgrade_load(OresSourceRootContextV1 &context, const std::string &path, cons
     image->contracts = static_cast<const AttoSourceMailContractV1 *>(
         dlsym(image->library, "atto_source_mail_contract_table_v1"));
     image->schemas = static_cast<const AttoSourceMailSchemaV1 *>(dlsym(image->library, "atto_source_mail_schema_table_v1"));
+    image->init_names = static_cast<const AttoSourceMailInitNamesV1 *>(dlsym(image->library, "atto_source_mail_init_names_v1"));
     if (!count || !image->contracts || !mail_admit_table(context, *image, table, *count))
         return refuse(ATTO_UPGRADE_INVALID_ARTIFACT);
     for (size_t i = 0; i < image->types.size(); ++i)
@@ -106,6 +107,26 @@ uint32_t argument_kind(const OresSourceMailActorDescriptorV1 &descriptor, uint64
         return 0;
     const auto &shape = descriptor.init_shapes[argument - 1];
     return shape.nodes[shape.root].kind;
+}
+// "customer:String,number:int" for an operator who chooses such an argument, or
+// "none". Empty if the compiler of this image did not write the names down.
+std::string argument_list(const MailImage &image, size_t type) {
+    const auto position = mail_position(image, type);
+    if (!image.init_names || position >= image.types.size())
+        return {};
+    const auto &names = image.init_names[position];
+    std::string_view rest(names.text, names.bytes);
+    std::string out;
+    for (uint64_t i = 1; i <= image.descriptors[position]->init_count; ++i) {
+        const auto end = std::min(rest.find(','), rest.size());
+        const auto kind = argument_kind(*image.descriptors[position], i);
+        if (!end)
+            return {};
+        out.append(i == 1 ? "" : ",").append(rest.substr(0, end));
+        out += kind == ORES_SOURCE_VALUE_INT ? ":int" : kind == ORES_SOURCE_VALUE_STRING ? ":String" : ":other";
+        rest.remove_prefix(std::min(end + 1, rest.size()));
+    }
+    return out.empty() ? "none" : out;
 }
 bool key_argument_valid(const MailImage &image, size_t type, uint64_t argument) {
     const auto *descriptor = image.find(type);
