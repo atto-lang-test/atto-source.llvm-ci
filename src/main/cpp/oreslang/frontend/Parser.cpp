@@ -13093,8 +13093,8 @@ private:
             advance();
             auto right = quantity_atom(depth);
             const bool divide = op.text == "/";
-            if (!strict_i64_ && divide && !left.i32 && !right.i32 && left.unit.scalar() && right.unit.scalar())
-                fail("E_UNIT_SCALAR_DIVISION: two plain int operands use ordinary division");
+            if (divide && !left.i32 && !right.i32 && left.unit.scalar() && right.unit.scalar())
+                fail(kIntDivision);
             auto unit = left.unit.combine(right.unit, divide);
             left = quantity_binary(divide ? Expression::Kind::DivideQuantity : Expression::Kind::Multiply,
                 op.offset, std::move(left), std::move(right), std::move(unit));
@@ -13193,9 +13193,31 @@ private:
                 {std::move(zero), unit, 0, VerifiedI64Range(0, 0), {}},
                 std::move(term), unit);
         }
+        if (start.kind == Kind::Identifier && start.text == "Integer" && peek_next().text == ".")
+            return quantity_div_trunc(depth);
         if (verified_callable_ && start.kind == Kind::Identifier) return verified_reference(depth);
         if (start.kind != Kind::Integer) fail("E_UNIT_EXPRESSION: expected an integer quantity expression");
         return quantity_literal(start, integer_literal());
+    }
+
+    // Integer.div_trunc(a, b) on two plain ints, with the same range proof and
+    // runtime checks that division of quantities has.
+    QuantityTerm quantity_div_trunc(std::size_t depth) {
+        const auto offset = token_.offset;
+        advance();
+        require(".");
+        const std::string operation = identifier();
+        if (operation != "div_trunc")
+            fail("E_UNIT_EXPRESSION: Integer." + operation + " is unsupported here; use Integer.div_trunc");
+        require("(");
+        auto left = verified_expression(depth + 1);
+        require(",");
+        auto right = verified_expression(depth + 1);
+        require(")");
+        if (!left.unit.scalar() || !right.unit.scalar())
+            fail("E_UNIT_EXPRESSION: Integer.div_trunc takes two plain ints; use '/' for values with units");
+        return quantity_binary(Expression::Kind::DivideQuantity, offset,
+            std::move(left), std::move(right), QuantityUnit());
     }
 
     std::unique_ptr<Expression> return_expression() {
@@ -13678,8 +13700,23 @@ private:
         return left;
     }
 
-    // Truncating int division, shared by `/` and Integer.div_trunc. Literal
-    // faults are compile errors; dynamic division keeps a checked fault edge.
+    // `/` on two ints gives a double, which this front end does not have, so
+    // it is an error and never a truncated int.
+    static constexpr const char* kIntDivision =
+        "E_INT_DIVISION: '/' on two ints gives a double, which this compiler does not "
+        "support yet; whole-number division is Integer.div_trunc(a, b)";
+
+    [[noreturn]] void refuse_int_division(const Expression& left, const Expression& right) {
+        const auto not_int = [](const Expression& value) {
+            return value.kind == Expression::Kind::Boolean || value.kind == Expression::Kind::String;
+        };
+        if (not_int(left) || not_int(right))
+            fail("E_DIVISION_PROFILE_UNSUPPORTED: division requires number operands");
+        fail(kIntDivision);
+    }
+
+    // Integer.div_trunc. Literal faults are compile errors; dynamic division
+    // keeps a checked fault edge.
     std::unique_ptr<Expression> integer_division(std::unique_ptr<Expression> left,
             std::unique_ptr<Expression> right, std::size_t offset) {
         const auto signed_literal = [](const Expression& value)
@@ -13715,8 +13752,6 @@ private:
     std::unique_ptr<Expression> product() {
         auto left = unary();
         while (token_.text == "*" || token_.text == "/" || token_.text == "%") {
-            // Signed int/int truncates toward zero. Preserve literal diagnostics;
-            // ordinary dynamic scalar division has a checked terminal fault edge.
             if (token_.text == "%")
                 fail("'%' is reserved and is not AttoLang source syntax; "
                      "use Integer.rem(a, b) or Integer.mod(a, b)");
@@ -13724,10 +13759,7 @@ private:
             const auto offset = token_.offset;
             advance();
             auto right = unary();
-            if (division) {
-                left = integer_division(std::move(left), std::move(right), offset);
-                continue;
-            }
+            if (division) refuse_int_division(*left, *right);
             auto expr = make_expression(Expression::Kind::Multiply, offset);
             expr->left = std::move(left);
             expr->right = std::move(right);
