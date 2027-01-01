@@ -8312,6 +8312,8 @@ private:
             receiver.name = "self"; receiver.class_name = owner;
             receiver.mode = external_class_receiver_mutable_ || constructing_body
                 ? Parameter::Mode::BorrowMut : Parameter::Mode::Borrow;
+            receiver.implicit_receiver = !external_class_receiver_active_ &&
+                token_.text != "self" && token_.text != "mut";
             if (external_class_receiver_active_ &&
                     (token_.text == "self" ||
                     (token_.text == "mut" && peek_next().text == "self")))

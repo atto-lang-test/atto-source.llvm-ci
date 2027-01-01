@@ -10,17 +10,13 @@ A program from one compiler can load an actor image from the other.
 
 - It keeps its address, mailbox, message sequence, state and supervisor.
 - The switch happens between two messages. Messages that were already queued
-  run on the new code.
-- A receive that is suspended finishes on the code it began with. Until then
-  both versions can be active, and both see the same state.
+  run on the new code, unless it cannot read them (see "Other messages").
 - `init` and `on_start` do not run again. A later restart after a failure
   keeps the stored state, skips `init` and runs `on_start` from the current code.
 - Arrays and column stores in the state stay where they are; nothing is copied.
 - A receive that is suspended finishes on the code it began with. If the state
   fields are the same, new messages meanwhile run on the new code and both see
   the same state. If not, new messages wait.
-- `init` and `on_start` do not run again. A later restart after a failure runs
-  them from the current code, and the stored state still wins as usual.
 - `tear_down` runs from the current code.
 
 ## What is refused
@@ -28,10 +24,6 @@ A program from one compiler can load an actor image from the other.
 The compiler writes the message and `init` types of each actor, by name and in
 order, into `atto_source_mail_contract_table_v1`. An upgrade needs:
 
-- the same state fields: name, type, order, and `val` or `let`. For an
-  `InvertedArray` that includes the name, type and order of each column;
-- the same `init` parameters, because a restart uses the first arguments again;
-- the same message types, down to field and enum variant names;
 - the same `init` parameters, because a restart uses the first arguments again;
 - the same choice of `serial`;
 - a way from the old state fields to the new ones, as described below.
@@ -40,10 +32,33 @@ A type is the same only if its definition is, however deeply it is nested. If
 `Money` gains or renames a field, every message or state type that contains it
 has changed too, although no type or field name of the actor did.
 
-An image that gives an actor name other message types than a loaded image has
-cannot be loaded at all, since references to that actor may pass between them.
-
 Every refusal leaves the actor as it was.
+
+## Other messages
+
+Both versions can read a message if its type is the same. For an enum message,
+only the variant that was sent counts: if the other version has a variant with
+the same name and payload, in an enum of the same name, it is the same message.
+Its position in the enum does not matter. So variants can be added, removed and
+moved.
+
+Every accepted message is handled, in order. If the new version cannot read a
+queued message, the actor stays on the old code up to and including the last
+such message. Then it switches, and the messages behind it run on the new code.
+This takes its time from the same `--actor-drain-ms` as the drain below. If the
+time runs out, the actor keeps its old code and all its mail, and `actors` shows
+`failed=GENERATION`.
+
+A send is checked when it is made:
+
+| The message can be read by | `send` returns |
+| --- | --- |
+| the code it runs and the code it is switching to | `Ok` |
+| not the code it is switching to | `Err`, `Closed` |
+| only the code it is switching to | `Err`, `Full`: try again after the switch |
+
+An actor's messages and the code that sends them can change in different images.
+Until both are upgraded, some sends are refused this way.
 
 ## Other state fields
 
@@ -282,6 +297,7 @@ holds until the version is promoted or dropped, also for a canary.
   later writes to its state does not move it. Restarts and upgrades keep it.
 - **A reserved actor** (`ActorSlot`) belongs to nobody until it is spawned. Until
   then it has the old version, except at 100 percent.
+  Mail that it got before and that its new version cannot read is handled first.
 - **The move** is decided for all actors of a customer at once, but each of them
   changes code before its next message. For a moment one may still finish a
   message on the old version while another already runs the new one.
@@ -297,7 +313,8 @@ The keys are defined in atto-common-source `contracts/v1/hot-deploy`. The
   name. Two arguments cannot be combined.
 - Operation receipts exist only with `atto deploy`.
 - A canary does not survive a restart of its process.
-- Mail cannot be migrated: the message types must stay the same.
+- Mail has no migration blocks. What the new version cannot read is handled by the
+  old one first.
 
 ## Tests
 

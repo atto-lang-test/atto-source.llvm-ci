@@ -16,7 +16,7 @@ extern "C" int32_t atto_source_thread_create(const AttoSourceThreadDescriptorV1 
                                              int64_t name, int64_t stack_size, int64_t *out_thread) {
     int64_t caller_id = 0;
     Pending *pending = nullptr;
-    auto *context = request_caller(caller_id, pending);
+    auto *context = request_caller(caller_id, pending, true);
     if (!context || caller_id < 0 || pending->kind != PendingKind::none || !descriptor ||
         !descriptor->entry || !out_thread || !ores::source_transfer::valid_layout(descriptor->argument) ||
         !ores::source_transfer::valid_layout(descriptor->result))
@@ -25,6 +25,10 @@ extern "C" int32_t atto_source_thread_create(const AttoSourceThreadDescriptorV1 
     thread->owner = context;
     thread->owner_task = caller_id;
     thread->code = *descriptor;
+#if defined(ORES_SOURCE_HAS_MAIL_ACTORS) && ORES_SOURCE_HAS_MAIL_ACTORS
+    if (active_task && active_task->image)
+        thread->lease = std::make_shared<MailLease>(*active_task->image);
+#endif
     // A value that cannot be used is reported by run, which can fail.
     if (!ores::source_transfer::freeze_owned(descriptor->argument, access, argument, thread->argument))
         thread->error = Failure{EOVERFLOW, "the thread's argument is too large"};
@@ -54,7 +58,7 @@ extern "C" int32_t atto_source_thread_create(const AttoSourceThreadDescriptorV1 
 extern "C" int32_t atto_source_thread_run(int64_t id, int64_t *out_handle, OresSourceErrorV1 *error) {
     int64_t caller_id = 0;
     Pending *pending = nullptr;
-    auto *context = request_caller(caller_id, pending);
+    auto *context = request_caller(caller_id, pending, true);
     if (!context || !out_handle || pending->kind != PendingKind::none)
         return ORES_SOURCE_OP_DENIED;
     std::optional<Failure> refused;
@@ -80,7 +84,7 @@ extern "C" int32_t atto_source_thread_run(int64_t id, int64_t *out_handle, OresS
 extern "C" int32_t atto_source_thread_join(int64_t handle, int64_t pc) {
     int64_t caller_id = 0;
     Pending *pending = nullptr;
-    auto *context = request_caller(caller_id, pending);
+    auto *context = request_caller(caller_id, pending, true);
     if (!context || pc <= 0 || pending->kind != PendingKind::none)
         return ORES_SOURCE_AWAIT_DENIED;
     std::lock_guard<std::mutex> guard(context->mailbox_mutex);
@@ -98,7 +102,7 @@ extern "C" int32_t atto_source_thread_join_result(const OresSourceValueAccessV2 
                                                   OresSourceErrorV1 *error) {
     int64_t caller_id = 0;
     Pending *pending = nullptr;
-    auto *context = request_caller(caller_id, pending);
+    auto *context = request_caller(caller_id, pending, true);
     if (!context || !out || pending->kind != PendingKind::thread_join || !pending->completed)
         return ORES_SOURCE_OP_DENIED;
     std::unique_ptr<AttoSourceThreadV1> thread;
