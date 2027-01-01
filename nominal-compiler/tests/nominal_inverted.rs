@@ -278,7 +278,7 @@ fn generic_classes_and_structs() {
            pub let T first;
            pub let U second;
            pub constructor(T first, U second) { self.first = first; self.second = second; }
-           pub replace(mut self)(T first): void { self.first = first; return; }
+           pub replace(mut self)(rebind T first): void { self.first = take! first; return; }
            pub unused(T a, T b): T { return a + b; }
          end
          impl Pair<T, U> as pub mtd get(): T { return self.first; } end
