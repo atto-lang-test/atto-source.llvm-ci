@@ -237,6 +237,32 @@ reject_case(loop_step_other_counter
 reject_case(codepoints_of_int
   "pub fnc main(): int { let int x = 3; let p = x.codepoints(); return p.size; }\n"
   "requires string, got int")
+# Ownership operators are written at call sites only. The message names the
+# declaration to write.
+reject_case(signature_operator_borrow
+  "define class Cell as\n  pub let int n = 1;\nend\nfnc f(borrow! Cell c): int { return 1; }\npub fnc main(): int { let mut Cell c = new Cell(); return f(c); }\n"
+  "E_SIGNATURE: borrow! belongs at the call, not on a parameter")
+reject_case(signature_operator_borrow_mut
+  "define class Cell as\n  pub let int n = 1;\nend\nfnc f(borrow! mut Cell c): int { return 1; }\npub fnc main(): int { let mut Cell c = new Cell(); return f(c); }\n"
+  "E_SIGNATURE: borrow! mut belongs at the call, not on a parameter")
+reject_case(signature_operator_take
+  "define class Cell as\n  pub let int n = 1;\nend\nfnc f(take! Cell c): int { return 1; }\npub fnc main(): int { let mut Cell c = new Cell(); return f(c); }\n"
+  "E_SIGNATURE: take! belongs at the call, not on a parameter")
+reject_case(signature_operator_take_name_first
+  "define class Cell as\n  pub let int n = 1;\nend\nfnc f(take! c: Cell): int { return 1; }\npub fnc main(): int { let mut Cell c = new Cell(); return f(c); }\n"
+  "E_SIGNATURE: take! belongs at the call, not on a parameter")
+reject_case(signature_operator_move
+  "define class Cell as\n  pub let int n = 1;\nend\nfnc f(move! Cell c): int { return 1; }\npub fnc main(): int { let mut Cell c = new Cell(); return f(c); }\n"
+  "E_SIGNATURE: move! belongs at the call, not on a parameter")
+reject_case(signature_operator_share
+  "define class Cell as\n  pub let int n = 1;\nend\nfnc f(share! Cell c): int { return 1; }\npub fnc main(): int { let mut Cell c = new Cell(); return f(c); }\n"
+  "E_SIGNATURE: share! belongs at the call, not on a parameter")
+reject_case(signature_operator_copy
+  "define class Cell as\n  pub let int n = 1;\nend\nfnc f(copy! Cell c): int { return 1; }\npub fnc main(): int { let mut Cell c = new Cell(); return f(c); }\n"
+  "E_SIGNATURE: copy! belongs at the call, not on a parameter")
+reject_case(signature_operator_borrow_scalar
+  "define class Cell as\n  pub let int n = 1;\nend\nfnc f(borrow! int c): int { return 1; }\npub fnc main(): int { let mut Cell c = new Cell(); return f(c); }\n"
+  "E_SIGNATURE: borrow! belongs at the call, not on a parameter")
 reject_case(array_parameter_alias
   "fnc both(Array<int> a, mut Array<int> b): void { b.add(a.size); }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); both(borrow! a, borrow! mut a); return 0; }\n"
   "Array<int> conflicts with active class loan")
