@@ -1,6 +1,7 @@
 # Hot upgrade of a tenant's actors
 
-`TenantVmHost::upgrade`, or `atto_vm_c_upgrade` in the C API, gives the actors of a running tenant another version of their code, inside the same process and
+`TenantVmHost::upgrade`, or `atto_vm_c_upgrade` in the C API, gives the actors of a running tenant another version of their
+code, inside the same process and
 the same tenant VM. They keep their references, their queued mail and the state of their last committed turn.
 
 ## What happens

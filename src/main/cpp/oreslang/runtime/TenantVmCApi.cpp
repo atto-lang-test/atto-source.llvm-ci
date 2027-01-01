@@ -2,6 +2,7 @@
 #include "oreslang/runtime/TenantVm.hpp"
 #include "oreslang/runtime/TenantVmFiles.hpp"
 #include "oreslang/runtime/TenantVmGuestLoader.hpp"
+#include "oreslang/runtime/TenantVmHttp.hpp"
 #include "oreslang/runtime/TenantVmTypes.hpp"
 
 #include <algorithm>
@@ -23,6 +24,7 @@ struct OresVmCServices { ServiceQueue queue; };
 struct OresVmCGuest { LoadedGuest guest; };
 struct OresVmCTypes { std::shared_ptr<const ActorTypes> types; };
 struct OresVmCFiles { TenantFiles files; };
+struct OresVmCHttp { TenantHttp http; };
 
 namespace {
 struct TurnEnd {
@@ -556,6 +558,17 @@ int32_t ores_vm_c_wait_idle(OresVmCHost* h, OresVmCVm* v, uint32_t timeout_ms) {
     }
 }
 
+} // extern "C"
+namespace {
+std::string text(const char* s) { return s ? s : ""; }
+void say(char* why, std::uint32_t capacity, const char* reason) {
+    if (!why || !capacity) return;
+    const std::size_t length = std::min<std::size_t>(std::strlen(reason), capacity - 1);
+    std::memcpy(why, reason, length);
+    why[length] = '\0';
+}
+} // namespace
+extern "C" {
 OresVmCFiles* ores_vm_c_files_new(OresVmCHost* h, uint32_t threads) {
     if (!h) return nullptr;
     try { return new OresVmCFiles{{h->host, threads}}; } catch (...) { return nullptr; }
@@ -564,13 +577,7 @@ void ores_vm_c_files_free(OresVmCFiles* f) { delete f; }
 
 OresVmCActor* ores_vm_c_files_open(OresVmCFiles* f, OresVmCVm* v, uint32_t kind, const OresVmCTypes* t, const OresVmCFileGrant* from,
                                    int32_t* status, char* why, uint32_t why_capacity) {
-    const auto say = [&](const char* reason) {
-        if (!why || !why_capacity) return;
-        const std::size_t length = std::min<std::size_t>(std::strlen(reason), why_capacity - 1);
-        std::memcpy(why, reason, length);
-        why[length] = '\0';
-    };
-    say("");
+    say(why, why_capacity, "");
     report(status, Status::InvalidArgument);
     if (!f || !v || !t || !from || !from->root) return nullptr;
     OresVmCActor* out = nullptr;
@@ -580,12 +587,43 @@ OresVmCActor* ores_vm_c_files_open(OresVmCFiles* f, OresVmCVm* v, uint32_t kind,
         grant.max_written_bytes = from->max_written_bytes;
         for (std::size_t i = 0; i < grant.ceilings.size(); ++i) {
             const OresVmCFileScopes& scopes = from->ceilings[i];
-            const auto scope = [](const char* s) { return std::string(s ? s : ""); };
-            grant.ceilings[i] = {scope(scopes.allow_read), scope(scopes.allow_write), scope(scopes.deny_read), scope(scopes.deny_write)};
+            grant.ceilings[i] = {text(scopes.allow_read), text(scopes.allow_write), text(scopes.deny_read), text(scopes.deny_write)};
         }
         out = spawn(kind, status, [&] { return f->files.open(v->handle, kind, t->types, grant); });
     } catch (const std::exception& refused) {
-        say(refused.what());
+        say(why, why_capacity, refused.what());
+    }
+    return out;
+}
+
+int32_t ores_vm_c_http_has_tls(void) { return TenantHttp::has_tls(); }
+OresVmCHttp* ores_vm_c_http_new(OresVmCHost* h, uint32_t lookups, const char* ca_file, char* why, uint32_t why_capacity) {
+    say(why, why_capacity, "");
+    if (!h) return nullptr;
+    try {
+        return new OresVmCHttp{{h->host, lookups, text(ca_file)}};
+    } catch (const std::exception& refused) {
+        say(why, why_capacity, refused.what());
+        return nullptr;
+    }
+}
+void ores_vm_c_http_free(OresVmCHttp* h) { delete h; }
+
+OresVmCActor* ores_vm_c_http_open(OresVmCHttp* h, OresVmCVm* v, uint32_t kind, const OresVmCTypes* t, const OresVmCHttpGrant* from,
+                                  int32_t* status, char* why, uint32_t why_capacity) {
+    say(why, why_capacity, "");
+    report(status, Status::InvalidArgument);
+    if (!h || !v || !t || !from) return nullptr;
+    OresVmCActor* out = nullptr;
+    try {
+        HttpGrant grant;
+        for (std::size_t i = 0; i < grant.ceilings.size(); ++i) grant.ceilings[i] = {text(from->ceilings[i].allow), text(from->ceilings[i].deny)};
+        if (from->max_open) grant.max_open = from->max_open;
+        if (from->timeout_ms) grant.timeout_ms = from->timeout_ms;
+        if (from->max_body_bytes) grant.max_body_bytes = static_cast<std::size_t>(from->max_body_bytes);
+        out = spawn(kind, status, [&] { return h->http.open(v->handle, kind, t->types, grant); });
+    } catch (const std::exception& refused) {
+        say(why, why_capacity, refused.what());
     }
     return out;
 }
