@@ -2383,7 +2383,7 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
             local_reads(value, reads);
             statement_reads(body, reads);
         }
-        Guest::Local(index) => {
+        Guest::Local(index) | Guest::Viewed(index) => {
             reads.insert(*index);
         }
         Guest::HttpServe(_, server, receiver, lanes) => {
@@ -2395,6 +2395,7 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
         | Guest::Field(_, _, value)
         | Guest::TextField(_, _, value)
         | Guest::ArraySize(value)
+        | Guest::ArrayView(value)
         | Guest::TextLength(value)
         | Guest::TextCodepoints(value)
         | Guest::TextFromCodepoints(_, value)
@@ -3841,6 +3842,7 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
         | Guest::Field(_, _, value)
         | Guest::TextField(_, _, value)
         | Guest::ArraySize(value)
+        | Guest::ArrayView(value)
         | Guest::TextLength(value)
         | Guest::TextCodepoints(value)
         | Guest::TextFromCodepoints(_, value)
@@ -3928,7 +3930,8 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
                 http_expression_ops(value, ops);
             }
         }
-        Guest::Int(_) | Guest::Text(_) | Guest::Local(_) | Guest::Process(_) => {}
+        Guest::Int(_) | Guest::Text(_) | Guest::Local(_) | Guest::Viewed(_) | Guest::Process(_) => {
+        }
     }
 }
 fn http_statement_ops(code: &[Instruction], ops: &mut BTreeSet<HttpOp>) {
@@ -4500,6 +4503,8 @@ mod tests {
             source: "define pub module http as end".into(),
             imports: vec![],
             source_identity: None,
+            scope: None,
+            importer_scope: None,
         };
         let source = r#"
             define actor Proxy as

@@ -7,17 +7,62 @@
 //! checked code and changes no result. A function with an operation outside
 //! the inventory of `operands` keeps its code and its signature. The hooks of a
 //! general actor take part as callers; a handle may stay live across a wait.
+//!
+//! An operation on one element of a scalar column needs no handle but a view:
+//! the address where the runtime keeps the elements and the length. It is as
+//! stable as the handle, so it is loaded and passed in the same way.
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// A store local and a field: one column.
-type Column = (usize, usize);
+/// A store local and a field, which are one column, and what is read of it.
+type Column = (usize, usize, Kind);
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Handle,
+    View,
+}
+/// All columns of one store local.
+fn of_store(local: usize) -> std::ops::Range<Column> {
+    (local, 0, Kind::Handle)..(local + 1, 0, Kind::Handle)
+}
+/// The row class when `class` is a store. What a function value captures also has
+/// a class number, which is beyond the declared ones.
+fn rows(declarations: &Declarations, class: usize) -> Option<usize> {
+    declarations.classes.get(class)?.rows
+}
+/// The class, field and store local when `array` is a column with elements
+/// that hold no reference.
+fn scalar_column(declarations: &Declarations, array: &Value) -> Option<(usize, usize, usize)> {
+    let Value::Field(class, field, store) = array else {
+        return None;
+    };
+    let row = rows(declarations, *class)?;
+    let scalar = matches!(
+        declarations.classes[row].fields[*field].ty,
+        Ty::Int | Ty::Bool | Ty::Enum(_)
+    );
+    match **store {
+        Value::Local(local) if scalar => Some((*class, *field, local)),
+        _ => None,
+    }
+}
+/// The array operand of an operation that a view can serve.
+fn viewable(value: &mut Value) -> Option<&mut Value> {
+    match value {
+        Value::ArrayGet(array, _) | Value::ArraySet(array, _, _, _) | Value::ArraySize(array) => {
+            Some(array)
+        }
+        _ => None,
+    }
+}
 
 /// The direct operands of `value`, or `None` outside the inventory.
 /// What `nested` returns for the value is code, which the callers visit first.
 fn operands(value: &mut Value) -> Option<Vec<&mut Value>> {
     Some(match value {
-        Value::Int(_) | Value::Text(_) | Value::Local(_) | Value::Process(_) => vec![],
+        Value::Int(_) | Value::Text(_) | Value::Local(_) | Value::Viewed(_) | Value::Process(_) => {
+            vec![]
+        }
         Value::Unary(_, a)
         | Value::Field(_, _, a)
         | Value::TextField(_, _, a)
@@ -25,6 +70,7 @@ fn operands(value: &mut Value) -> Option<Vec<&mut Value>> {
         | Value::TextCodepoints(a)
         | Value::TextFromCodepoints(_, a)
         | Value::ArraySize(a)
+        | Value::ArrayView(a)
         | Value::ArrayPop(_, a)
         | Value::SumTest(_, _, a)
         | Value::SumUnwrap(_, _, a)
@@ -160,15 +206,17 @@ impl Collector<'_> {
         if let Some(code) = nested(value) {
             self.code(code)?;
         }
-        for operand in operands(value)? {
+        let viewed = viewable(value)
+            .and_then(|array| scalar_column(self.declarations, array))
+            .map(|(_, field, local)| self.uses.columns.insert((local, field, Kind::View)))
+            .is_some();
+        for operand in operands(value)?.into_iter().skip(usize::from(viewed)) {
             self.value(operand)?;
         }
         match value {
-            Value::Field(class, field, store)
-                if self.declarations.classes[*class].rows.is_some() =>
-            {
+            Value::Field(class, field, store) if rows(self.declarations, *class).is_some() => {
                 if let Value::Local(local) = store.as_ref() {
-                    self.uses.columns.insert((*local, *field));
+                    self.uses.columns.insert((*local, *field, Kind::Handle));
                 }
             }
             Value::Call(callee, args) => {
@@ -199,7 +247,7 @@ struct Rewriter<'a> {
     stores: &'a [Vec<Option<usize>>],
     parameters: usize,
     shift: usize,
-    /// Handle locals, keyed by the shifted store local.
+    /// Handle and view locals, keyed by the shifted store local.
     handles: BTreeMap<Column, usize>,
     /// Shifted store locals whose handles are loaded where they are bound.
     local_types: Vec<Ty>,
@@ -216,10 +264,16 @@ impl Rewriter<'_> {
         self.local_types.push(ty);
         self.local_types.len() - 1
     }
-    fn column(&self, class: usize, field: usize, store: usize) -> Value {
-        match self.handles.get(&(store, field)) {
-            Some(handle) => Value::Local(*handle),
-            None => Value::Field(class, field, Box::new(Value::Local(store))),
+    fn column(&self, class: usize, field: usize, store: usize, kind: Kind) -> Value {
+        if let Some(local) = self.handles.get(&(store, field, kind)) {
+            return Value::Local(*local);
+        }
+        match kind {
+            Kind::Handle => Value::Field(class, field, Box::new(Value::Local(store))),
+            Kind::View => {
+                let handle = self.column(class, field, store, Kind::Handle);
+                Value::ArrayView(Box::new(handle))
+            }
         }
     }
     /// Loads the handles of the store just bound to `store`. When that is
@@ -228,12 +282,17 @@ impl Rewriter<'_> {
         let Ty::Class(class) = self.local_types[store] else {
             return;
         };
-        for ((_, field), handle) in self.handles.range((store, 0)..(store + 1, 0)) {
-            let read = match source {
-                Some(source) => self.column(class, *field, source),
-                None => Value::Field(class, *field, Box::new(Value::Local(store))),
+        for ((_, field, kind), local) in self.handles.range(of_store(store)) {
+            let read = match (source, kind) {
+                (Some(source), _) => self.column(class, *field, source, *kind),
+                (None, Kind::Handle) => Value::Field(class, *field, Box::new(Value::Local(store))),
+                // The handle of this column comes first, if it is used too.
+                (None, Kind::View) => {
+                    let handle = self.column(class, *field, store, Kind::Handle);
+                    Value::ArrayView(Box::new(handle))
+                }
             };
-            code.push(Instruction::Let(*handle, read));
+            code.push(Instruction::Let(*local, read));
         }
     }
     fn code(&mut self, code: &mut Vec<Instruction>) {
@@ -298,16 +357,26 @@ impl Rewriter<'_> {
         if let Some(code) = nested(value) {
             self.code(code);
         }
-        for operand in operands(value).expect("collected inventory") {
+        let declarations = self.declarations;
+        let view = viewable(value).and_then(|array| {
+            let (_, field, store) = scalar_column(declarations, array)?;
+            let view = self.handles.get(&(self.moved(store), field, Kind::View))?;
+            *array = Value::Viewed(*view);
+            Some(view)
+        });
+        let first = usize::from(view.is_some());
+        for operand in operands(value)
+            .expect("collected inventory")
+            .into_iter()
+            .skip(first)
+        {
             self.value(operand);
         }
         match value {
             Value::Local(local) => *local = self.moved(*local),
-            Value::Field(class, field, store)
-                if self.declarations.classes[*class].rows.is_some() =>
-            {
+            Value::Field(class, field, store) if rows(self.declarations, *class).is_some() => {
                 if let Value::Local(store) = **store {
-                    *value = self.column(*class, *field, store);
+                    *value = self.column(*class, *field, store, Kind::Handle);
                 }
             }
             Value::Call(callee, args) => {
@@ -327,7 +396,7 @@ impl Rewriter<'_> {
     fn passed(&mut self, callee: usize, args: &mut [Value], slots: Option<&[usize]>) -> Vec<Value> {
         let extra = self.extra;
         let mut handles = Vec::with_capacity(extra[callee].len());
-        for (slot, field) in &extra[callee] {
+        for (slot, field, kind) in &extra[callee] {
             let class = self.stores[callee][*slot].expect("store parameter");
             let arg = &mut args[argument(slots, *slot)];
             // Any other store is bound first, so it is evaluated once.
@@ -340,27 +409,28 @@ impl Rewriter<'_> {
                 );
                 local
             });
-            handles.push(self.column(class, *field, store));
+            handles.push(self.column(class, *field, store, *kind));
         }
         handles
     }
 }
 
 /// `hooks` are the tasks that run a general actor. `fixed` lists functions
-/// that are entered by other means than a call.
+/// that are entered by other means than a call. Returns whether any code uses a
+/// view.
 pub(super) fn load_once(
     declarations: &Declarations,
     functions: &mut [Function],
     tasks: &mut [TaskSignature],
     hooks: &HashSet<usize>,
     fixed: impl Iterator<Item = usize>,
-) {
+) -> bool {
     if declarations
         .classes
         .iter()
         .all(|class| class.rows.is_none())
     {
-        return;
+        return false;
     }
     let mut fixed: HashSet<usize> = fixed.collect();
     let called = functions.len();
@@ -413,14 +483,14 @@ pub(super) fn load_once(
                     && stores[*callee][*slot].is_some()
                     && let Some(callee) = &uses[*callee]
                 {
-                    let read = callee.columns.range((*slot, 0)..(*slot + 1, 0));
-                    found.extend(read.map(|(_, field)| (*local, *field)));
+                    let read = callee.columns.range(of_store(*slot));
+                    found.extend(read.map(|(_, field, kind)| (*local, *field, *kind)));
                 }
             }
             // `ps[i]` binds the store again; its columns are those of `ps`.
             for (local, source) in &own.names {
-                let read = own.columns.range((*local, 0)..(*local + 1, 0));
-                found.extend(read.map(|(_, field)| (*source, *field)));
+                let read = own.columns.range(of_store(*local));
+                found.extend(read.map(|(_, field, kind)| (*source, *field, *kind)));
             }
             let own = uses[index].as_mut().expect("known function");
             for column in found {
@@ -435,7 +505,7 @@ pub(super) fn load_once(
             Some(uses) if !fixed.contains(&index) => uses
                 .columns
                 .iter()
-                .filter(|(local, _)| stores[index].get(*local).is_some_and(Option::is_some))
+                .filter(|(local, ..)| stores[index].get(*local).is_some_and(Option::is_some))
                 .copied()
                 .collect(),
             _ => Vec::new(),
@@ -445,14 +515,15 @@ pub(super) fn load_once(
         let Some(uses) = &uses[index] else { continue };
         let parameters = function.parameters;
         let shift = extra[index].len();
-        let handle = |field: usize, store: Ty| match store {
-            Ty::Class(class) => declarations.classes[class].fields[field].ty,
+        let handle = |field: usize, store: Ty, kind: Kind| match (store, kind) {
+            (Ty::Class(class), Kind::Handle) => declarations.classes[class].fields[field].ty,
+            (Ty::Class(_), Kind::View) => Ty::Int,
             _ => unreachable!("store local"),
         };
         let mut local_types = function.local_types.clone();
         let passed: Vec<Ty> = extra[index]
             .iter()
-            .map(|(local, field)| handle(*field, local_types[*local]))
+            .map(|(local, field, kind)| handle(*field, local_types[*local], *kind))
             .collect();
         local_types.splice(parameters..parameters, passed);
         let mut rewriter = Rewriter {
@@ -468,7 +539,7 @@ pub(super) fn load_once(
             rewriter.handles.insert(*column, parameters + at);
         }
         let mut entered = BTreeSet::new();
-        for (local, field) in &uses.columns {
+        for (local, field, kind) in &uses.columns {
             let parameter = *local < parameters;
             let ty = function.local_types[*local];
             if store(&ty).is_none()
@@ -478,8 +549,8 @@ pub(super) fn load_once(
                 continue;
             }
             let local = rewriter.moved(*local);
-            let fresh = rewriter.fresh(handle(*field, ty));
-            rewriter.handles.insert((local, *field), fresh);
+            let fresh = rewriter.fresh(handle(*field, ty, *kind));
+            rewriter.handles.insert((local, *field, *kind), fresh);
             if parameter {
                 entered.insert(local);
             }
@@ -496,6 +567,9 @@ pub(super) fn load_once(
         function.locals = rewriter.local_types.len();
         function.local_types = rewriter.local_types;
     }
+    uses.iter()
+        .flatten()
+        .any(|uses| uses.columns.iter().any(|(_, _, kind)| *kind == Kind::View))
 }
 
 #[cfg(test)]
@@ -503,7 +577,7 @@ mod tests {
     use super::*;
 
     /// Field reads inside loops. The program below has no ordinary objects,
-    /// so each one loads a column handle again.
+    /// so each one loads a column handle again, as `ArrayView` does for a view.
     fn loads(code: &mut [Instruction], inside: bool) -> usize {
         let mut count = 0;
         for instruction in code {
@@ -527,7 +601,8 @@ mod tests {
         count
     }
     fn value(read: &mut Value, inside: bool) -> usize {
-        let mut count = usize::from(inside && matches!(read, Value::Field(..)));
+        let mut count =
+            usize::from(inside && matches!(read, Value::Field(..) | Value::ArrayView(_)));
         if let Some(code) = nested(read) {
             count += loads(code, inside);
         }

@@ -254,7 +254,7 @@ impl Checker<'_> {
 
 #[cfg(test)]
 mod tests {
-    use crate::nominal_frontend::check;
+    use super::super::check;
 
     const DECLARATIONS: &str = r#"
 define class Job as pub val int size; end

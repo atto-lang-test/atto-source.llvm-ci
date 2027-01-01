@@ -1,4 +1,4 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift 08eca1662415.
+//! Nominal graph SSA planning pinned from atto-source.cranelift 187bb31077f1.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
@@ -7,8 +7,8 @@ use crate::nominal_frontend::{
 };
 use crate::nominal_llvm_ir::IrModule;
 use cranelift_codegen::ir::{
-    condcodes::IntCC, types, AbiParam, Block, BlockArg, FuncRef, InstBuilder, MemFlagsData,
-    StackSlotData, StackSlotKind, Value,
+    condcodes::IntCC, types, AbiParam, AliasRegionData, Block, BlockArg, FuncRef, InstBuilder,
+    MemFlagsData, StackSlotData, StackSlotKind, Value,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{DataDescription, FuncId, Linkage};
@@ -144,6 +144,17 @@ struct TextImports<T> {
     scalar_length: T,
     replace: T,
 }
+/// Offsets in the runtime's `AttoIntArrayView`.
+const VIEW_ELEMENTS: i32 = 0;
+const VIEW_LENGTH: i32 = 16;
+/// Memory that generated code reaches in one way only, so that a write there
+/// changes nothing else it has loaded. An access without a region is taken to
+/// touch neither: use these for every access to an element or a view.
+#[derive(Clone, Copy)]
+enum Apart {
+    Elements = 1,
+    Views = 2,
+}
 #[derive(Clone, Copy)]
 struct ArrayImports<T> {
     begin: T,
@@ -153,6 +164,7 @@ struct ArrayImports<T> {
     get: T,
     pop: Option<T>,
     set: Option<T>,
+    view: Option<T>,
     decode_codepoints: Option<T>,
     split: Option<T>,
     encode_codepoints: Option<T>,
@@ -211,6 +223,7 @@ impl Imports<FuncId> {
             uses_split,
             uses_dispatch,
             uses_array_set,
+            uses_array_view,
             uses_cli,
             ..
         } = *program;
@@ -347,6 +360,9 @@ impl Imports<FuncId> {
                 size: import("oreslang_int_array_length", 2, I64)?,
                 get: import("oreslang_int_array_try_get_copy", 4, I32)?,
                 set: array_set,
+                view: uses_array_view
+                    .then(|| import("atto_int_array_view", 2, I64))
+                    .transpose()?,
                 decode_codepoints: if uses_codepoints {
                     Some(import("ores_string_region_decode_codepoints", 3, I32)?)
                 } else {
@@ -458,6 +474,7 @@ impl Imports<FuncId> {
                 get: reference(arrays.get),
                 pop: arrays.pop.map(&mut reference),
                 set: arrays.set.map(&mut reference),
+                view: arrays.view.map(&mut reference),
                 decode_codepoints: arrays.decode_codepoints.map(&mut reference),
                 split: arrays.split.map(&mut reference),
                 encode_codepoints: arrays.encode_codepoints.map(&mut reference),
@@ -926,6 +943,36 @@ impl Lower<'_, '_> {
         let (region, token) = self.array_handle(array)?;
         let arrays = self.imports.arrays.as_ref().ok_or("E_NOMINAL_ARRAY_ABI")?;
         Ok(call(self.builder, arrays.size, &[region, token]))
+    }
+    fn apart(&mut self, memory: Apart) -> MemFlagsData {
+        let region = self.builder.func.dfg.alias_regions.insert(AliasRegionData {
+            user_id: memory as u32,
+            description: match memory {
+                Apart::Elements => "array elements".into(),
+                Apart::Views => "array views".into(),
+            },
+        });
+        MemFlagsData::new().with_alias_region(Some(region))
+    }
+    fn view_size(&mut self, view: Value) -> Value {
+        let flags = self.apart(Apart::Views);
+        self.builder.ins().load(I64, flags, view, VIEW_LENGTH)
+    }
+    /// The address of one element of a viewed array; fails outside its length.
+    /// The array may have grown since the view was taken, so both the length
+    /// and the address of the elements are read here.
+    fn view_element(&mut self, view: usize, index: Value) -> Result<Value, String> {
+        let view = self.load_local(view)?;
+        let length = self.view_size(view);
+        let inside = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, index, length);
+        guard(self.builder, inside, self.fail);
+        let flags = self.apart(Apart::Views);
+        let elements = self.builder.ins().load(I64, flags, view, VIEW_ELEMENTS);
+        let offset = self.builder.ins().ishl_imm_s(index, 3);
+        Ok(self.builder.ins().iadd(elements, offset))
     }
     fn allocate_record(
         &mut self,
@@ -1408,7 +1455,19 @@ impl Lower<'_, '_> {
                 }
                 self.array_allocate(&values)?
             }
+            Guest::ArrayView(array) => {
+                let array = self.expression(array)?;
+                let (region, token) = self.array_handle(array)?;
+                let arrays = self.imports.arrays.as_ref().ok_or("E_NOMINAL_ARRAY_ABI")?;
+                let view = arrays.view.ok_or("E_NOMINAL_ARRAY_VIEW_ABI")?;
+                call(self.builder, view, &[region, token])
+            }
+            Guest::Viewed(_) => return Err("E_NOMINAL_ARRAY_VIEW_OPERAND".into()),
             Guest::ArraySize(array) => {
+                if let Guest::Viewed(view) = **array {
+                    let view = self.load_local(view)?;
+                    return Ok(self.view_size(view));
+                }
                 let token = self.expression(array)?;
                 self.array_size(token)?
             }
@@ -1441,6 +1500,12 @@ impl Lower<'_, '_> {
                 self.builder.block_params(join)[0]
             }
             Guest::ArrayGet(array, index) => {
+                if let Guest::Viewed(view) = **array {
+                    let index = self.expression(index)?;
+                    let address = self.view_element(view, index)?;
+                    let flags = self.apart(Apart::Elements);
+                    return Ok(self.builder.ins().load(I64, flags, address, 0));
+                }
                 let token = self.expression(array)?;
                 let index = self.expression(index)?;
                 self.array_read(token, index)?
@@ -1461,6 +1526,14 @@ impl Lower<'_, '_> {
                 self.flat_array_write(*shape, array, Some(index), element)?
             }
             Guest::ArraySet(array, index, element, ty) => {
+                if let Guest::Viewed(view) = **array {
+                    let index = self.expression(index)?;
+                    let element = self.expression(element)?;
+                    let address = self.view_element(view, index)?;
+                    let flags = self.apart(Apart::Elements);
+                    self.builder.ins().store(flags, element, address, 0);
+                    return Ok(constant(self.builder, 0));
+                }
                 let array = self.expression(array)?;
                 let index = self.expression(index)?;
                 let element = self.expression(element)?;
@@ -2082,6 +2155,7 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
         | Guest::Field(_, _, value)
         | Guest::TextField(_, _, value)
         | Guest::ArraySize(value)
+        | Guest::ArrayView(value)
         | Guest::TextLength(value)
         | Guest::TextCodepoints(value)
         | Guest::SumTest(_, _, value)
@@ -2204,7 +2278,7 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
                 collect_expr(payload, texts, calls);
             }
         }
-        Guest::Int(_) | Guest::Local(_) | Guest::Process(_) => {}
+        Guest::Int(_) | Guest::Local(_) | Guest::Viewed(_) | Guest::Process(_) => {}
     }
 }
 fn collect_code(code: &[Instruction], texts: &mut BTreeMap<String, ()>, calls: &mut Vec<usize>) {
