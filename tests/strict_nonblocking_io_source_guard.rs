@@ -112,11 +112,13 @@ fn main() {
     if !body("static void *output_reactor(").contains("write_queued(r);\n    wake_producer(r);") {
         fail("a retiring stdout writer must wake a waiting producer");
     }
-    // Scheduler carriers must never wait there. They run attached regions,
-    // which have no output lanes, and a region with lanes cannot be detached.
+    // Scheduler carriers must never wait there. They run attached regions and
+    // regions in actor memory, which have no output lanes, and a region with
+    // lanes cannot be detached.
     if !body("int ores_string_region_attach(").contains("ores_string_region_begin(0)")
+            || !body("int64_t ores_string_region_begin_in(").contains("ores_string_region_begin(0)")
             || !body("OresDetachedStringRegion* ores_string_region_detach(").contains("|| r->mask ||") {
-        fail("a region that moves between carriers must not have output lanes");
+        fail("a region that carriers run must not have output lanes");
     }
 
     let reactor_start = string_text.find("static void write_queued(")
