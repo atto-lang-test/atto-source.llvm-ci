@@ -56,6 +56,17 @@ pub(super) struct RawError {
     capabilities: Vec<Capability>,
     fields: Vec<RawField>,
 }
+impl RawError {
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+    pub(super) fn walk(&mut self, visit: &mut generics::Visit<'_>) -> Result<(), String> {
+        if let Some(parent) = &mut self.parent {
+            visit(generics::Node::Type(parent))?;
+        }
+        generics::walk_fields(&mut self.fields, visit)
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Parent {
     Error,
@@ -334,7 +345,7 @@ impl Declarations {
         let Some(class) = self.error_names.get(&(owner, name.to_owned())).copied() else {
             return Ok(None);
         };
-        if owner != unit && !self.errors[class].public {
+        if !self.reaches(owner, name, unit) && !self.errors[class].public {
             return Err(error(format!("private class {name}")));
         }
         Ok(Some(Ty::ErrorClass(class)))

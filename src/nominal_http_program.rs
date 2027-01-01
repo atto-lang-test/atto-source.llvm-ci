@@ -4994,6 +4994,8 @@ mod tests {
             source: "define pub module http as end".into(),
             imports: vec![],
             source_identity: None,
+            scope: None,
+            importer_scope: None,
         };
         let source = r#"
             define actor Proxy as

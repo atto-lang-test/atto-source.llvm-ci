@@ -11,6 +11,8 @@ on:
       - tests/fixtures/general-actor-upgrade-v1/**
       - tests/general_actor_heap_v1.mjs
       - tests/fixtures/general-actor-heap-v1/**
+      - tests/actor_events_v1.mjs
+      - tests/fixtures/actor-events-v1/**
       - .github/workflows/general-actor-upgrade-v1.yml
 permissions:
   contents: read
@@ -42,4 +44,8 @@ jobs:
       - name: Keep what a receive creates in its actor's heap
         run: |
           node tests/general_actor_heap_v1.mjs \
+            --compiler nominal-compiler/target/release/atto-llvm --sanitize ${{ matrix.sanitize }}
+      - name: Record what actors did
+        run: |
+          node tests/actor_events_v1.mjs \
             --compiler nominal-compiler/target/release/atto-llvm --sanitize ${{ matrix.sanitize }}
