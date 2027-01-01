@@ -248,6 +248,8 @@ void refusals() {
     process.open_many(3);
     Fields got = process.stage(BETTER, "\targument:1");
     CHECK(got["status"] == "INVALID_ARGUMENT" && got["reason"].find("by their name") != std::string::npos);
+    got = process.stage(BETTER, "\tdrain:cancel");
+    CHECK(got["status"] == "INVALID_ARGUMENT" && got["reason"].find("not for tenants") != std::string::npos);
     got = process.stage(OTHER_STATE);
     CHECK(got["status"] == "INCOMPATIBLE" && got["reason"] == "the actor with the number 0 keeps its state in another form");
     // A stale epoch, which the endpoint refuses itself: not the reason of the one before.

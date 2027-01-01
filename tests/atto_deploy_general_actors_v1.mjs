@@ -480,6 +480,112 @@ const orders = {
   },
 };
 
+// "long" gives one worker a job of four seconds. The versions store their count
+// under other names, so that worker cannot change before the job has ended.
+const slow = (source, version) => change(source,
+  ['  receive(ActorMail<int> mail): void using state.write {\n', `  susp receive(ActorMail<int> mail): void using state.write {
+    if mail.value >= 100 do
+      defer stdio.println("${version} closed");
+      stdio.println("${version} waits");
+      await process.sleep_async(4000);
+    fi
+`], ['    if order eq "new" do', '    if order eq "long" do a.send(100); fi\n    if order eq "new" do']);
+const late = {
+  async 'a deploy decides that late actors give way'(start) {
+    const app = await start(binaries.slow, ['--actor-drain-ms', '200']);
+    const stage = (version, ...more) => app.worker(0, 'stage', '--image', version.path, '--sha256', version.sha256, ...more);
+    await app.work();
+    await stage(images.slowV2, '--drain-policy', 'cancel');
+    assert.equal((await app.inspect()).drain, 'cancel');
+    app.send('long'); await app.line('v1 waits');
+    await app.worker(0, 'traffic', '--percent', '100');
+    await app.worker(0, 'promote'); // the worker keeps the policy that it was moved with
+    assert.equal((await app.inspect()).drain, undefined);
+    await app.until_('the worker does not change', () => app.errors.endsWith('\n'));
+    assert.equal(app.errors, 'actor Worker changes its code late: receives cancelled=1 messages lost=0\n');
+    assert(app.lines.includes('v1 closed'));
+    assert.deepEqual(await app.work(), all('v2'), 'the count moved along');
+    // The next deploy has not asked for it, and the program was not started so.
+    await stage(images.slowV3);
+    assert.equal((await app.inspect()).drain, undefined);
+    app.send('long'); await app.line('v2 waits');
+    await app.worker(0, 'traffic', '--percent', '100');
+    await app.until_('the worker does not give up', () => app.errors.includes('Worker did not finish its receives in time and keeps its old code'));
+    assert.equal((await app.inspect()).candidate_unhealthy, '1');
+    assert.equal(app.errors.match(/changes its code late/g).length, 1);
+    await app.finish();
+    assert(app.lines.some((line) => line.startsWith('v2 worker 100 job ')), 'the old job ended on the old code');
+  },
+  async 'late actors give way in a canary and on the way back'(start) {
+    const app = await start(binaries.slow, ['--actor-drain-ms', '200']);
+    const stage = (version) => app.worker(0, 'stage', '--image', version.path, '--sha256', version.sha256, '--drain-policy', 'cancel');
+    await stage(images.slowV2);
+    app.send('long'); await app.line('v1 waits');
+    let over = false;
+    const ended = app.worker(0, ...canary()).finally(() => { over = true; });
+    ended.catch(() => {});
+    while (!over) await app.work();
+    await ended;
+    await app.until_('the worker does not change', () => app.lines.includes('v1 closed') && app.errors.includes('receives cancelled=1'));
+    assert.deepEqual(await app.work(), all('v2'));
+    await stage(images.slowV3);
+    await app.worker(0, 'traffic', '--percent', '100');
+    assert.deepEqual(await app.work(), all('v3'));
+    app.send('long'); await app.line('v3 waits');
+    await app.worker(0, 'rollback');
+    await app.until_('the worker does not go back', () => app.lines.includes('v3 closed') && app.errors.match(/receives cancelled=1/g).length === 2);
+    assert.deepEqual(await app.work(), all('v2'));
+    await app.worker(0, 'abort');
+    await app.finish();
+    assert(!app.lines.some((line) => / worker 100 /.test(line)));
+  },
+  async 'a deploy decides that late actors keep their code'(start) {
+    const app = await start(binaries.slow, ['--actor-drain-ms', '200', '--actor-drain-policy', 'cancel']);
+    const stage = (...more) => app.worker(0, 'stage', '--image', images.slowV2.path, '--sha256', images.slowV2.sha256, ...more);
+    await stage('--drain-policy', 'roll-back');
+    assert.equal((await app.inspect()).drain, 'roll-back');
+    app.send('long'); await app.line('v1 waits');
+    await app.worker(0, 'traffic', '--percent', '100');
+    await app.until_('the worker does not give up', () => app.errors.endsWith('\n'));
+    assert.equal(app.errors, 'actor Worker did not finish its receives in time and keeps its old code\n');
+    await app.until_('the job is lost', () => app.lines.some((line) => line.startsWith('v1 worker 100 job ')));
+    await app.worker(0, 'rollback');
+    await app.worker(0, 'abort');
+    // The program was started with the other policy, and that counts again.
+    await stage();
+    const waits = app.lines.length;
+    app.send('long'); await app.until_('no second job', () => app.lines.slice(waits).includes('v1 waits'));
+    await app.worker(0, 'traffic', '--percent', '100');
+    await app.until_('the worker does not change', () => app.errors.includes('changes its code late: receives cancelled=1 messages lost=0'));
+    await app.finish();
+  },
+  async 'a drain policy that cannot be used is refused'(start) {
+    const app = await start(binaries.slow), other = await start(binaries.slow), version = images.slowV2;
+    const given = ['--image', version.path, '--sha256', version.sha256];
+    for (const policy of ['wait', 'Cancel', '']) await app.worker(2, 'stage', ...given, '--drain-policy', policy);
+    await app.worker(2, 'traffic', '--percent', '100', '--drain-policy', 'cancel');
+    await app.worker(2, ...canary('--drain-policy', 'cancel'));
+    const ask = (...fields) => app.raw(`atto-deploy-control/1\t${fields.join('\t')}\n`);
+    const issue = async () => /^operation\t(\d+):(\d+)$/m.exec(await ask('issue', 'Worker')).slice(1);
+    const stage = (id, ...more) => ask('stage', 'Worker', ...id, 1, version.sha256, version.path, ...more);
+    for (const more of [['drain:'], ['drain:wait'], ['cancel'], ['drain:cancel', 'drain:cancel'], ['drain:cancel', 'drain:roll-back'], ['drain:cancel', ''], ['argument:1', 'argument:1']])
+      assert.match(await stage(await issue(), ...more), /INVALID_ARGUMENT\nran\t0/, more.join());
+    assert.equal((await app.inspect()).candidate, 'none');
+    const id = await issue();
+    assert.match(await stage(id, 'drain:cancel'), /\tOK\nran\t1\nreplayed\t0/);
+    assert.match(await stage(id, 'drain:cancel'), /\tOK\nran\t1\nreplayed\t1/);
+    for (const more of [[], ['drain:roll-back']]) assert.match(await stage(id, ...more), /OPERATION_CONFLICT/);
+    // All processes of a deploy treat their actors the same.
+    const both = (code, ...args) => app.worker(code, 'stage', '--socket', other.socket, ...given, ...args);
+    await both(2);
+    await both(2, '--drain-policy', 'roll-back');
+    assert.equal((await other.inspect()).candidate, 'none');
+    await both(0, '--drain-policy', 'cancel');
+    assert.equal((await other.inspect()).drain, 'cancel');
+    for (const each of [app, other]) await each.finish();
+  },
+};
+
 // These run the program several times, some on one store.
 const restarts = {
   async 'a canary in several processes promotes in all of them'(start) {
@@ -673,7 +779,7 @@ try {
     ['    if order eq "new" do', '    if order eq "old" do\n      do match a1.send(Order.Old) over\n        on Ok(ack) -> { }\n        on Err(err) -> { stdio.println("main " + err.message); }\n      end\n    fi\n    if order eq "new" do']);
   const ordersV2 = change(ordersV1, ['enum Order { Old, Now }', 'enum Order { Now, Later }'], ['"v1 ', '"v2 '],
     [`on Old ${order.replace('v1', 'v2')}`, 'on Later -> { stdio.println("wrong " + line); }'], ['Order.Old', 'Order.Now']);
-  [binaries.release, binaries.shop, binaries.orders] = await Promise.all([program('release', change(crew, ['"v1 worker', '"v9 worker'])), program('shop', shop), program('orders', ordersV1)]);
+  [binaries.slow, binaries.release, binaries.shop, binaries.orders] = await Promise.all([program('slow', slow(crew, 'v1')), program('release', change(crew, ['"v1 worker', '"v9 worker'])), program('shop', shop), program('orders', ordersV1)]);
   const jobs = (version, blocks) => change(crew, ['"v1 worker', `"${version} worker`], ['let int jobs = 0;', 'let int done = 0;'], ['s.jobs', 's.done'],
     ['let int done = 0;', `let int done = 0;\n  ${blocks}`]);
   const up = 'upgrade from (int jobs) as |old, s| -> { s.done = old.jobs; }', down = 'downgrade to (int jobs) as |cur, s| -> { s.jobs = cur.done; }';
@@ -692,10 +798,14 @@ try {
     shopMail: change(shop, ['"v1 ', '"v2 '], ['receive(ActorMail<int> mail): void using state.write', 'receive(ActorMail<String> mail): void using state.write'])
       .replace(/\b([a-f][12]|cart|other|first|second)\.send\(0\)/g, '$1.send("")'),
     ordersV2,
+    slowV2: slow(jobs('v2', `${up}\n  ${down}`), 'v2'),
+    slowV3: slow(change(crew, ['"v1 worker', '"v3 worker'], ['let int jobs = 0;', `let int jobs = 0;
+  upgrade from (int done) as |old, s| -> { s.jobs = old.done; }
+  downgrade to (int done) as |cur, s| -> { s.done = cur.jobs; }`]), 'v3'),
     noLate: change(crew, ['define actor Late', 'define actor Later'], ['spawn Late()', 'spawn Later()']),
   }).map(async ([name, source]) => { images[name] = await image(name, source); }));
   const carriers = option('carriers', '1,2,8').split(','), rounds = Number(option('rounds', '2')), only = option('only', '');
-  const chosen = [scenarios, shops, orders, restarts].flatMap(Object.keys).filter((name) => name.includes(only));
+  const chosen = [scenarios, shops, orders, late, restarts].flatMap(Object.keys).filter((name) => name.includes(only));
   const cases = carriers.flatMap((each) => Array.from({ length: rounds }, () => chosen.map((name) => [name, each])).flat());
   const total = cases.length, failed = [];
   await Promise.all(Array.from({ length: 4 }, async () => {
@@ -713,6 +823,7 @@ try {
         if (scenarios[name]) await scenarios[name](await start(binaries.crew));
         else if (orders[name]) await orders[name](await start(binaries.orders));
         else if (shops[name]) await shops[name](await start(binaries.shop), start);
+        else if (late[name]) await late[name]((binary, options) => start(binary, options));
         else {
           const directory = mkdtempSync(join(sockets, 'r'));
           await restarts[name]((binary, options, service) => start(binary, options, service ? undefined : options && directory, service), directory);

@@ -155,8 +155,11 @@ bool rollout_chosen_locked(const LocalActor &actor, uint64_t salt, uint64_t argu
 const MailImage &rollout_image_locked(const MailRollout &rollout, const LocalActor &actor) {
     return rollout_chosen_locked(actor, rollout.salt, rollout.argument, rollout.share) ? *rollout.candidate : *rollout.stable;
 }
-void upgrade_route_locked(OresSourceRootContextV1 &context, LocalActor &actor, const MailImage &image, bool rollback) {
+void upgrade_route_locked(OresSourceRootContextV1 &context, LocalActor &actor, const MailImage &image, bool rollback, bool cancel) {
     auto &mail = *actor.mail;
+    mail.drain_cancel = cancel;
+    if (!cancel) // what was given up already stays so, but nothing more
+        mail.cancelling = false;
     // A second rollback would return to the code that was just rejected.
     mail.previous = rollback ? 0 : mail.route.image.get()->id;
     mail.route = {MailLease(image), image.find(mail.type)};
@@ -185,7 +188,7 @@ void mail_key_code_locked(OresSourceRootContextV1 &context, LocalActor &actor) {
         return;
     const auto &image = rollout_image_locked(*found->second, actor);
     if (&image != mail.route.image.get() && mail_plan(mail_source_locked(mail), image, mail.type))
-        upgrade_route_locked(context, actor, image, false);
+        upgrade_route_locked(context, actor, image, false, found->second->cancel);
 }
 int upgrade_publish(OresSourceRootContextV1 &context, int64_t id, uint64_t image_id, uint64_t &generation, bool rollback) {
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
@@ -205,16 +208,18 @@ int upgrade_publish(OresSourceRootContextV1 &context, int64_t id, uint64_t image
         return ATTO_UPGRADE_INVALID_ARGUMENT;
     if (!mail_plan(mail_source_locked(mail), *image, mail.type))
         return rollback ? ATTO_UPGRADE_ROLLBACK_UNAVAILABLE : ATTO_UPGRADE_INCOMPATIBLE;
-    upgrade_route_locked(context, found->second, *image, rollback);
+    upgrade_route_locked(context, found->second, *image, rollback, context.config.actor_drain_cancel);
     generation = mail.generation;
     return ATTO_UPGRADE_OK;
 }
 struct RolloutMoves {
     size_t to_candidate = 0, to_stable = 0;
 };
-// Moves every actor of the type to where the new shares put it, or none.
+// Moves every actor of the type to where the new shares put it, or none. A `drain`
+// that is not the default replaces --actor-drain-policy for these moves.
 int upgrade_rollout(OresSourceRootContextV1 &context, uint64_t stable, uint64_t candidate, uint64_t share, uint64_t salt,
-                    uint64_t &generation, const std::string &name, uint64_t argument = 0, RolloutMoves *moves = nullptr) {
+                    uint64_t &generation, const std::string &name, uint64_t argument = 0,
+                    AttoDeployDrainPolicyV1 drain = ATTO_DEPLOY_DRAIN_DEFAULT, RolloutMoves *moves = nullptr) {
     auto next = std::make_shared<MailRollout>();
     next->stable = mail_image(context, stable);
     next->candidate = mail_image(context, candidate);
@@ -235,6 +240,7 @@ int upgrade_rollout(OresSourceRootContextV1 &context, uint64_t stable, uint64_t 
     next->share = static_cast<uint32_t>(share);
     next->salt = salt;
     next->argument = argument;
+    next->cancel = drain == ATTO_DEPLOY_DRAIN_DEFAULT ? context.config.actor_drain_cancel : drain == ATTO_DEPLOY_DRAIN_CANCEL;
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
     const auto current = context.mail_rollouts.find(number);
     if (generation != (current == context.mail_rollouts.end() ? 0 : current->second->generation) || generation == UINT64_MAX)
@@ -260,14 +266,14 @@ int upgrade_rollout(OresSourceRootContextV1 &context, uint64_t stable, uint64_t 
         const auto &to = rollout_image_locked(*next, *actor);
         if (moves)
             ++(&to == next->candidate.get() ? moves->to_candidate : moves->to_stable);
-        upgrade_route_locked(context, *actor, to, false);
+        upgrade_route_locked(context, *actor, to, false, next->cancel);
     }
     generation = ++(next->generation = generation);
     context.mail_rollouts[number] = std::move(next);
     return ATTO_UPGRADE_OK;
 }
 // For actors whose suspended receives or old mail did not end in time. They keep
-// their old code. With the policy `cancel` they get the same time once more, in
+// their old code. Those with `drain_cancel` get the same time once more, in
 // which they give up both. Runs on the host thread, and looks at actors only
 // when a deadline has passed.
 void mail_expire_drains(OresSourceRootContextV1 &context) {
@@ -283,7 +289,7 @@ void mail_expire_drains(OresSourceRootContextV1 &context) {
         auto &mail = *actor.mail;
         if (!mail.spawned) // a reserved slot has nothing to drain yet
             mail.drain_deadline = now + context.config.actor_drain_ns;
-        if (!mail.move && now >= mail.drain_deadline && context.config.actor_drain_cancel && !mail.cancelling) {
+        if (!mail.move && now >= mail.drain_deadline && mail.drain_cancel && !mail.cancelling) {
             mail.cancelling = true;
             mail.drain_deadline = now + context.config.actor_drain_ns;
             mail_kick_locked(context, actor);

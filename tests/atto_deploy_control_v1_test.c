@@ -381,6 +381,13 @@ static void lifecycle(const char* v2, const char* v2_sha, const char* v3, const 
     CHECK(change(id, "stage", epoch(), wrong) == ATTO_DEPLOY_INVALID_ARTIFACT && has("ran\t0\n") && images(0));
     CHECK(change(id, "stage", epoch() + 1, good) == ATTO_DEPLOY_STALE_EPOCH && images(0));
 
+    /* Source actors have no drain that could be cancelled. */
+    char drained[1200];
+    snprintf(drained, sizeof drained, "%s\tdrain:cancel", good);
+    issue(second);
+    CHECK(change(second, "stage", epoch(), drained) == ATTO_DEPLOY_INVALID_ARGUMENT && has("ran\t1\n") && images(0));
+    CHECK(has("drain_policy\t1\n") && !has("drain\t"));
+
     /* The reply is lost. The resend reports the first run and loads nothing. */
     atto_deploy_control_drop_replies_v1(control, 1);
     CHECK(change(id, "stage", epoch(), good) == -1);

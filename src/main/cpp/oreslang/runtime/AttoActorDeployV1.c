@@ -1108,7 +1108,7 @@ static AttoDeployStatusV1 run_locked(AttoActorCohortV1* c, const AttoDeployReque
     if (canary_owns_routing(c)) return ATTO_DEPLOY_BUSY;
     switch (q->kind) {
         case ATTO_DEPLOY_OP_STAGE:
-            if (!q->candidate || q->candidate->id != q->candidate_id || q->key_argument) return ATTO_DEPLOY_INVALID_ARGUMENT;
+            if (!q->candidate || q->candidate->id != q->candidate_id || q->key_argument || q->drain_policy) return ATTO_DEPLOY_INVALID_ARGUMENT;
             return q->expected_epoch != c->epoch ? ATTO_DEPLOY_STALE_EPOCH : stage_locked(c, q->candidate);
         case ATTO_DEPLOY_OP_SET_TRAFFIC:
             return q->candidate_bps > ATTO_DEPLOY_BPS_TOTAL ? ATTO_DEPLOY_INVALID_ARGUMENT
