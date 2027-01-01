@@ -397,6 +397,27 @@ AttoReceiptAdmitV1 atto_receipt_admit_v1(int same_namespace, int64_t sequence, i
 int64_t atto_receipt_issue_v1(int64_t issued);
 int64_t atto_receipt_slot_v1(int64_t sequence, int64_t capacity);
 
+/* The receipts of one deployment target, for a runtime that has its own idea of
+ * a cohort. Not thread-safe; the cohort above keeps its own under its lock. */
+typedef struct AttoDeployReceiptsV1 {
+    uint64_t namespace_id;
+    int64_t issued, high;         /* last sequence issued; highest ever run */
+    struct {
+        AttoDeployRequestV1 request;
+        AttoDeployOperationReceiptV1 receipt; /* sequence 0 = empty slot */
+    } kept[ATTO_DEPLOY_RECEIPT_CAPACITY];
+} AttoDeployReceiptsV1;
+/* Runs a request and fills in the routing that results from it. */
+typedef AttoDeployStatusV1 (*AttoDeployRunV1)(
+    void* target, const AttoDeployRequestV1* request, AttoDeployRoutingReceiptV1* routing);
+AttoDeployStatusV1 atto_deploy_receipts_open_v1(AttoDeployReceiptsV1* receipts);
+AttoDeployStatusV1 atto_deploy_receipts_issue_v1(AttoDeployReceiptsV1* receipts, AttoDeployOperationIdV1* out);
+AttoDeployStatusV1 atto_deploy_receipts_submit_v1(
+    AttoDeployReceiptsV1* receipts, AttoDeployOperationIdV1 operation, const AttoDeployRequestV1* request,
+    AttoDeployRunV1 run, void* target, AttoDeployOperationReceiptV1* out);
+AttoDeployStatusV1 atto_deploy_receipts_status_v1(
+    const AttoDeployReceiptsV1* receipts, AttoDeployOperationIdV1 operation, AttoDeployOperationReceiptV1* out);
+
 /* Releases cohort references on its images (not the actors). */
 void atto_actor_cohort_close_v1(AttoActorCohortV1* cohort);
 
