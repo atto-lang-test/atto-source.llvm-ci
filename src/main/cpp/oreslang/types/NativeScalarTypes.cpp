@@ -564,7 +564,7 @@ void validate_native_scalar_types(const Program& program) {
                                 !binding.initializer->left->indexed_projection ||
                                 !binding.initializer->left->array_element_loan)
                             fail(binding.offset, "scoped projected loan requires a typed array element");
-                    } else if (binding.move_class) {
+                    } else if (binding.move_class || binding.named_class_loan) {
                         // The ownership pass proves the source owner and its class.
                     } else if (!binding.class_name.empty()) {
                         if (owned_result(binding.class_name)) {

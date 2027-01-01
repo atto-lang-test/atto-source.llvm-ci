@@ -87,6 +87,9 @@ struct Expression {
     mutable bool temporary_class_loan = false; // fresh typed class result under call-scoped read loan
     mutable bool native_array_loan = false; // checked lexical call array loan
     mutable bool consumed_class_argument = false; // checked explicit nominal transfer to a call
+    // take! into a mut or rebind formal that only uses the value. The callee
+    // gets the address; the caller's slot stays responsible for the release.
+    mutable bool moved_class_argument = false;
     mutable bool temporary_record_field_read = false; // scalar read of immutable record result
     mutable bool array_element_field_read = false; // checked scalar projection from element
     mutable bool array_element_loan = false; // checked call-scoped element projection
@@ -283,7 +286,11 @@ struct Parameter {
     Passing passing = Passing::Automatic;
     bool rebindable = false;
     std::string shared_class; // frozen nominal payload, opaque handle ABI
-    bool takes_owner = false; // canonical take! nominal formal
+    bool takes_owner = false; // the callee owns the value: take!, or a receiving formal whose body keeps it
+    // mut, rebind: a call may lend, or transfer with take! (atto-spec decision
+    // 2026-12-31-ownership-operators-call-site-only).
+    bool receives_owner = false;
+    bool writes_referent = false; // the formal was spelled with mut
     bool int_array = false; // checked Array<T> formal loan
     ScalarType array_element_type = ScalarType::I64;
     std::string array_record_class{};
@@ -300,6 +307,9 @@ struct LocalBinding {
     std::string array_record_class;
     bool array_iteration_loan = false; // readonly class element from an active for-of loan
     bool projected_array_loan = false; // lexical checked element projection
+    // `val v = borrow! c`: another name for the class c. It has no storage of
+    // its own and ends after its last use.
+    bool named_class_loan = false;
     bool record_view = false; // class-valued initializer: leaf view or uniquely owned array-containing call result
     std::string class_name; // only stack-constructed, bounded multi-field i64 class
     bool new_class = false;
