@@ -180,6 +180,15 @@ pub fn parse_file(path: &Path) -> Result<Program, String> {
     compile_graph(path, parse)
 }
 
+/// A program of one file, for tools that do not follow imports.
+pub fn read_single_file(path: &Path) -> Result<String, String> {
+    let (source, body, _) = read_graph(path)?;
+    if body != source {
+        return Err("E_COVERAGE_UNSUPPORTED: imported modules are not instrumented".into());
+    }
+    Ok(source)
+}
+
 /// A refused program is compiled again with the files of its namespaces that
 /// declare the names it uses without an import, if there are any.
 fn compile_graph<T>(
@@ -293,6 +302,9 @@ pub fn borrow_report_file(path: &Path, compiler_git_sha: &str, digest: impl Fn(&
         lib = lib.replace("Instruction,", "Instruction, StreamStage,", 1)
     if "pub(crate) struct TaskSignature" in nominal:
         lib = lib.replace("Program, Ty,", "Program, TaskSignature, Ty,")
+    if "CoverSite" in nominal and "actor_sites" in nominal:
+        lib = lib.replace("Binary,", "Binary, CoverSite,", 1)
+        lib = lib.replace("Unary, Value,", "Unary, Value, actor_sites,", 1).replace(" parse,\n", " parse, parse_covered,\n", 1)
     write("src/lib.rs", lib + source_open)
 
     tracked_sources.extend(library_paths)
