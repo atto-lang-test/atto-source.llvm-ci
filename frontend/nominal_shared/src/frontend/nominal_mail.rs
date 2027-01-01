@@ -147,7 +147,7 @@ impl Parser {
     /// The result type, effects and body of a method declared outside its owner.
     pub(super) fn method_tail(
         &mut self,
-        (owner, type_parameters): (String, Vec<String>),
+        (owner, type_parameters): (String, Vec<generics::TypeParameter>),
         public: bool,
         receiver: Receiver,
         name: String,
@@ -251,7 +251,7 @@ pub(super) fn add_actor_field(fields: &mut Vec<RawField>, field: RawField) -> Re
 /// `using state...` clause, which only an actor can have.
 pub(super) struct OutsideMethod {
     pub(super) owner: String,
-    type_parameters: Vec<String>,
+    type_parameters: Vec<generics::TypeParameter>,
     public: bool,
     effects: Option<(bool, bool)>,
     function: RawFunction,
@@ -270,7 +270,7 @@ impl OutsideMethod {
         if self.effects.is_some() {
             return Err(error("E_STATE: a class method has no `using state` clause"));
         }
-        if self.type_parameters != class.type_parameters {
+        if !generics::TypeParameter::repeats(&self.type_parameters, &class.type_parameters) {
             return Err(error(format!(
                 "E_GENERIC: the receiver must repeat the type parameters of class {}",
                 class.name

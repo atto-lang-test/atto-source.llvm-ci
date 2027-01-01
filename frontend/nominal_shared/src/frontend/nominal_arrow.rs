@@ -55,7 +55,8 @@ pub(super) fn check_generic_stores(class: &mut RawClass) -> Result<(), String> {
         .fields
         .iter()
         .filter(|field| {
-            matches!(field.ty.name.as_slice(), [name] if class.type_parameters.contains(name))
+            matches!(field.ty.name.as_slice(), [name]
+                if class.type_parameters.iter().any(|parameter| &parameter.name == name))
         })
         .map(|field| field.name.clone())
         .collect::<Vec<_>>();
