@@ -5785,8 +5785,8 @@ static bool mail_admit(OresSourceRootContextV1 &context, LocalActor &actor, uint
             }
             return true;
         }
-        ATTO_SCHEDULE_RECORD("S %lld %lld -1 %llu %d", (long long)(active_task ? active_task->id : 0),
-                             (long long)actor.id, (unsigned long long)ordinal, refused.code);
+        ATTO_SCHEDULE_RECORD("S %lld %lld -1 %llu %lld", (long long)(active_task ? active_task->id : 0),
+                             (long long)actor.id, (unsigned long long)ordinal, (long long)refused.code);
     }
     wipe(message.payload);
     return true;
