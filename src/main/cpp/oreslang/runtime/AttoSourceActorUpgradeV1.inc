@@ -72,14 +72,9 @@ int upgrade_load(OresSourceRootContextV1 &context, const std::string &path, cons
     for (size_t i = 0; i < image->types.size(); ++i)
         if (!valid_contract(image->contracts[i]) || (image->schemas && !valid_schema(*image->descriptors[i], image->schemas[i])))
             return refuse(ATTO_UPGRADE_INVALID_ARTIFACT);
-    // An actor name has one mail type in the whole process, because a
-    // reference made by one image can reach code of any other.
+    if (!mail_read_types(context, *image))
+        return refuse(ATTO_UPGRADE_INVALID_ARTIFACT);
     for (const auto &loaded : context.mail_images) {
-        for (size_t i = 0; i < image->types.size(); ++i) {
-            const auto other = mail_position(*loaded, image->types[i]);
-            if (other < loaded->types.size() && !same_messages(image->contracts[i], loaded->contracts[other]))
-                return refuse(ATTO_UPGRADE_INCOMPATIBLE);
-        }
         // Equal names in two modules cannot be told apart from outside.
         for (const auto *each : {loaded.get(), image.get()})
             for (const auto &[name, type] : context.mail_types)
@@ -260,7 +255,7 @@ void mail_expire_drains(OresSourceRootContextV1 &context) {
     context.mail_drain_check = UINT64_MAX;
     for (auto &[id, actor] : context.actors) {
         (void)id;
-        if (!actor.mail || !actor.mail->moving || actor.mail->ended)
+        if (!actor.mail || (!actor.mail->moving && !actor.mail->unread) || actor.mail->ended)
             continue;
         auto &mail = *actor.mail;
         if (!mail.spawned) // a reserved slot has nothing to drain yet
@@ -283,6 +278,10 @@ int upgrade_unload(OresSourceRootContextV1 &context, uint64_t id) {
     if ((*found)->leases.load(std::memory_order_acquire))
         return ATTO_UPGRADE_BUSY;
     void *library = (*found)->library;
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+    if (context.config.actor_events >= 0)
+        context.mail_unloaded_images.push_back({id, (*found)->sha256, (*found)->sites});
+#endif
     context.mail_images.erase(found);
     return dlclose(library) ? ATTO_UPGRADE_INVALID_ARTIFACT : ATTO_UPGRADE_OK;
 }
