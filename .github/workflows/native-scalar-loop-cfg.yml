@@ -5,6 +5,7 @@ on:
       - 'src/main.rs'
       - 'frontend/src/**'
       - 'tests/native_scalar_loop_cfg.sh'
+      - 'ci/test_vrtl_dsp_v2.sh'
       - 'tests/formal/scalar-loop-cfg.smt2'
       - '.github/workflows/native-scalar-loop-cfg.yml'
 permissions:

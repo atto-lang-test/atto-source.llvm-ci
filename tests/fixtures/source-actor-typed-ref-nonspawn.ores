@@ -4,6 +4,6 @@ define serial actor Worker as {
 }
 pub fnc main(): int {
   const worker: ActorRef<Worker> = 42;
-  stop worker;
+  stop! worker;
   return 42;
 }
