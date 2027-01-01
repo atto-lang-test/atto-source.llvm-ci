@@ -863,7 +863,7 @@ void mail_run(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, b
             mail.holder = id;
         else
             mail_commit(context, actor);
-        if (!frame.waits)
+        if (!mail_parked(context, mail, id))
             mail_arm(context, actor, task);
         return;
     }
@@ -946,6 +946,25 @@ void mail_resume(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id
     if (found == mail.frames.end())
         return;
     auto &task = *found->second.task;
+    if (const auto scope = task.cancelled && !cleaning(context, task) ? 0 : stop_due(context, &task)) {
+        // What its own tasks answer is ready when they have put it back on the lane.
+        const bool own = task.pending.kind == PendingKind::task_join || task.pending.kind == PendingKind::task_scope;
+        if (own ? !task.pending.completed : !ready_before_stop(context, &task, outcome)) {
+            const auto pc = task.pending.pc;
+            {
+                std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+                abandon_task_pending_locked(context, task);
+            }
+            task.pending.pc = pc;
+            stop_body(context, &task, scope);
+        }
+        mail_run(context, actor, id, true, nullptr);
+        return;
+    }
+    if (task.cancelled && found->second.role != MailRole::task && !cleaning(context, task)) {
+        mail_interrupt(context, actor, id); // its actor is ending
+        return;
+    }
     if (found->second.role == MailRole::task) {
         if ((!cleaning(context, task) && (task.cancelled || outcome == ORES_NATIVE_WAKE_CANCELLED)) ||
             (outcome != ORES_NATIVE_WAKE_READY && !mark_readiness_failure(context, task.pending))) {
@@ -1001,6 +1020,8 @@ void mail_cut(MailActor &mail) {
         (void)id;
         if (frame.role != MailRole::task)
             frame.task->cancelled = true;
+        if (!frame.closing && frame.task->unwinding.active && frame.task->unwinding.scope)
+            frame.task->cancelled = true; // taken up when that cleanup is over
         if (frame.closing || frame.task->unwinding.active)
             continue; // it waits for its tasks, or cleans up already
         frame.cut = frame.task->cancelled = true;
