@@ -667,7 +667,7 @@ impl Checker<'_> {
             code = first;
             returned = false;
         }
-        Self::require_consumed_try_writes(scope, 0)?;
+        self.require_consumed_try_writes(scope, 0)?;
         if let Some((hook, effects)) = on_start {
             if returned || contains_return(body) {
                 return Err(error("actor init before on_start cannot return early"));
@@ -679,7 +679,7 @@ impl Checker<'_> {
                 .map_err(|failure| format!("{failure} in actor on_start"))?;
             self.member_effects = None;
             code.extend(statements);
-            Self::require_consumed_try_writes(&hook_scope, 0)?;
+            self.require_consumed_try_writes(&hook_scope, 0)?;
             returned = ended;
         }
         if !returned {
@@ -877,7 +877,13 @@ impl Checker<'_> {
         for (condition, bindings, body) in arms.into_iter().rev() {
             let mut arm_scope = scope.clone();
             let mut selected = Vec::new();
+            let payload = self.locals;
             for (ty, name, value) in bindings {
+                if name == "_"
+                    && let Some(unused) = self.declarations.must_use(ty)
+                {
+                    return Err(error(unused));
+                }
                 if name == "_" || ty == Ty::Void {
                     continue;
                 }
@@ -902,8 +908,9 @@ impl Checker<'_> {
             selected.extend(body);
             all_return &= returned;
             if !returned {
+                self.require_consumed_try_writes(&arm_scope, payload)?;
                 if let Some(previous) = &continuing {
-                    Self::check_request_join(scope, previous, &arm_scope)?;
+                    self.check_request_join(scope, previous, &arm_scope)?;
                 }
                 Self::merge_moves(&mut moved, &arm_scope);
                 continuing = Some(arm_scope);

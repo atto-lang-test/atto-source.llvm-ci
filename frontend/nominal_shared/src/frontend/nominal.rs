@@ -26,8 +26,11 @@ pub use coverage::{
 };
 #[path = "nominal_nio.rs"]
 mod nio;
+#[path = "nominal_thread.rs"]
+mod thread;
 pub use cli::{CliOp, DB_ERROR_SCHEMA, IO_ERROR_SCHEMA, SELECT_RESULT_SCHEMA};
 pub use nio::{BytesOp, NIO_PAIR_SCHEMA, NioOp};
+pub use thread::ThreadEntry;
 #[path = "nominal_alias.rs"]
 mod alias;
 #[path = "nominal_columns.rs"]
@@ -1240,7 +1243,7 @@ impl Parser {
             }
             if self.peek() == "(" {
                 let open = self.at;
-                let args = self.arguments(depth + 1)?;
+                let mut args = self.arguments(depth + 1)?;
                 // A method is reported at its dot.
                 let (token, name) = match &value {
                     Expr::Name(name) => (open - 1, name.as_str()),
@@ -1249,6 +1252,7 @@ impl Parser {
                 };
                 let written = format!("{name}/{}", args.len());
                 self.cover_call(token, written, args.len());
+                self.thread_options(&value, &mut args, depth)?;
                 value = Expr::Call(Box::new(value), args);
                 continue;
             }
@@ -2821,6 +2825,9 @@ pub enum Ty {
     NioWriter,
     NioPair,
     NioFuture(NioOp),
+    /// A thread that has not been run, by its result type.
+    Thread(usize),
+    ThreadHandle(usize),
     Void,
     Class(usize),
     /// A borrowed row of an `InvertedArray`; never a stored type.
@@ -2938,6 +2945,8 @@ impl Ty {
                 | Self::NioWriter
                 | Self::NioPair
                 | Self::NioFuture(_)
+                | Self::Thread(_)
+                | Self::ThreadHandle(_)
                 | Self::Class(_)
                 | Self::Row(_)
                 | Self::Interface(_)
@@ -3222,6 +3231,7 @@ pub struct Program {
     pub actors: Vec<ActorSignature>,
     pub tasks: Vec<TaskSignature>,
     pub channels: Vec<ActorValueLayout>,
+    pub threads: Vec<ThreadEntry>,
     pub serve_callbacks: Vec<usize>,
     pub mail_actors: Vec<MailActorProgram>,
 }
@@ -3492,6 +3502,7 @@ struct Declarations {
     future_types: RefCell<Vec<Ty>>,
     union_types: RefCell<Vec<Vec<Ty>>>,
     channel_types: RefCell<Vec<Ty>>,
+    thread_entries: RefCell<Vec<ThreadEntry>>,
     actors: Vec<ActorSignature>,
     actor_names: HashMap<(usize, String), usize>,
     mail_actors: HashSet<usize>,
@@ -3963,6 +3974,8 @@ impl Declarations {
                         | Ty::NioWriter
                         | Ty::NioPair
                         | Ty::NioFuture(_)
+                        | Ty::Thread(_)
+                        | Ty::ThreadHandle(_)
                         | Ty::Array(_)
                         | Ty::Option(_)
                         | Ty::Result(_)
@@ -4579,6 +4592,7 @@ impl Declarations {
             future_types: RefCell::new(Vec::new()),
             union_types: RefCell::new(Vec::new()),
             channel_types: RefCell::new(Vec::new()),
+            thread_entries: RefCell::new(Vec::new()),
             actors: Vec::new(),
             actor_names: HashMap::new(),
             mail_actors: HashSet::new(),
@@ -5558,7 +5572,7 @@ impl<'d> Checker<'d> {
                 audit.return_scope(&scope);
             }
         }
-        Checker::require_consumed_try_writes(&scope, 0)?;
+        self.require_consumed_try_writes(&scope, 0)?;
         Ok(body)
     }
     /// Whether a parameter is written so that an owned argument moves into it.
@@ -6252,7 +6266,7 @@ impl<'d> Checker<'d> {
                 "E_INVERTED_CHOICE: choose the row index, then read that row",
             ));
         }
-        Self::check_request_join(scope, scope, &alternate)?;
+        self.check_request_join(scope, scope, &alternate)?;
         Self::merge_moves(scope, &alternate);
         Ok(TypedValue {
             ty: yes.ty,
@@ -7111,6 +7125,14 @@ impl<'d> Checker<'d> {
                 "stop!" => return self.generic_stop(scope, operand),
                 "trap!" => {
                     let value = self.expression(scope, operand)?;
+                    if let Value::Cli(CliOp::ThreadRun, args) = value.value {
+                        let ty = self.declarations.result_type(value.ty, Ty::Error);
+                        return Ok(self.cli_value(
+                            ty,
+                            CliOp::ThreadRunResult(Declarations::sum_schema(ty).unwrap()),
+                            args,
+                        ));
+                    }
                     if let Value::Cli(CliOp::ChannelTryRead(option), args) = value.value {
                         let ty = self.declarations.result_type(value.ty, Ty::Error);
                         return Ok(self.cli_value(
@@ -7637,6 +7659,9 @@ impl<'d> Checker<'d> {
         if let Some(value) = self.nio_global(scope, callee, args)? {
             return Ok(value);
         }
+        if let Some(value) = self.thread_global(scope, callee, args)? {
+            return Ok(value);
+        }
         if let Some(value) = self.cli_global(scope, callee, args)? {
             return Ok(value);
         }
@@ -7797,6 +7822,9 @@ impl<'d> Checker<'d> {
                         let value = self.expression(scope, arg)?;
                         let ty = *element.get_or_insert(value.ty);
                         function::not_inside(ty)?;
+                        if let Some(unused) = self.declarations.must_use(ty) {
+                            return Err(error(format!("{unused}, so an array cannot hold it")));
+                        }
                         if ty == Ty::Void {
                             return Err(error("Array.of cannot contain void"));
                         }
@@ -7840,15 +7868,21 @@ impl<'d> Checker<'d> {
                 } else {
                     let previous_reads = self.temporary_loans.clone();
                     let mut receiver = if let Expr::Name(local) = receiver.as_ref()
-                        && scope
-                            .get(local)
-                            .is_some_and(|binding| binding.ty.nio_receiver())
-                        && matches!(name.as_str(), "split" | "close" | "close_async" | "take")
-                    {
+                        && scope.get(local).is_some_and(|binding| {
+                            binding.ty.thread_receiver()
+                                || binding.ty.nio_receiver()
+                                    && matches!(
+                                        name.as_str(),
+                                        "split" | "close" | "close_async" | "take"
+                                    )
+                        }) {
                         self.consume(scope, local)?
                     } else {
                         self.expression(scope, receiver)?
                     };
+                    if receiver.ty.thread_receiver() {
+                        return self.thread_method(receiver, name, args);
+                    }
                     if receiver.ty.nio_receiver() {
                         return self.nio_method(scope, receiver, name, args);
                     }
@@ -8409,14 +8443,20 @@ impl<'d> Checker<'d> {
     fn record_loop_edge(&mut self, scope: &Scope, continuing: bool) -> Result<(), String> {
         let loop_edges = self
             .loop_edges
-            .last_mut()
+            .last()
             .ok_or_else(|| error("loop control outside loop"))?;
         if self.state_taken != loop_edges.state_taken {
             return Err(error(
                 "critical state take must be reinitialized in its loop",
             ));
         }
-        Self::require_consumed_try_writes(scope, loop_edges.local_start)?;
+        self.require_consumed_try_writes(scope, loop_edges.local_start)?;
+        if let Some(recorded) = &loop_edges.breaks
+            && !continuing
+        {
+            self.check_request_join(recorded, recorded, scope)?;
+        }
+        let loop_edges = self.loop_edges.last_mut().expect("checked loop");
         let edge = if continuing {
             &mut loop_edges.continues
         } else {
@@ -8476,28 +8516,32 @@ impl<'d> Checker<'d> {
     }
     // A request awaited on only one of two continuing paths would be marked
     // consumed while the other path abandons it.
-    fn check_request_join(before: &Scope, left: &Scope, right: &Scope) -> Result<(), String> {
-        if before.iter().any(|(name, binding)| {
-            matches!(binding.ty, Ty::RequestFuture(_) | Ty::RequestFutureV2(_))
-                && left[name].moved != right[name].moved
-        }) {
-            return Err(error(
-                "unawaited actor request must be awaited on every continuing branch",
-            ));
+    fn check_request_join(
+        &self,
+        before: &Scope,
+        left: &Scope,
+        right: &Scope,
+    ) -> Result<(), String> {
+        for (name, binding) in before {
+            if let Some(unused) = self.declarations.must_use(binding.ty)
+                && let (Some(left), Some(right)) = (left.get(name), right.get(name))
+                && left.moved != right.moved
+            {
+                return Err(error(format!("{unused} on every continuing branch")));
+            }
         }
         Ok(())
     }
-    fn require_consumed_try_writes(scope: &Scope, minimum: usize) -> Result<(), String> {
-        if scope.values().any(|binding| {
-            binding.index >= minimum
-                && matches!(binding.ty, Ty::RequestFuture(_) | Ty::RequestFutureV2(_))
+    fn require_consumed_try_writes(&self, scope: &Scope, minimum: usize) -> Result<(), String> {
+        for binding in scope.values() {
+            // The runtime keeps an admitted request until its result is taken.
+            if binding.index >= minimum
                 && binding.access == Access::Own
                 && !binding.moved
-        }) {
-            // The runtime keeps an admitted request until its result is taken.
-            return Err(error(
-                "unawaited actor request must be awaited or transferred",
-            ));
+                && let Some(unused) = self.declarations.must_use(binding.ty)
+            {
+                return Err(error(format!("{unused} or transferred")));
+            }
         }
         if scope.values().any(|binding| {
             binding.index >= minimum
@@ -9192,6 +9236,7 @@ impl<'d> Checker<'d> {
                     // may consume one, so its state is joined at loop exit.
                     Self::check_loop_backedge(&before, &loop_scope)?;
                     if let Some(breaking) = &edges.breaks {
+                        self.check_request_join(scope, scope, breaking)?;
                         Self::merge_moves(scope, breaking);
                     }
                     result.push(Instruction::For(
@@ -9273,6 +9318,7 @@ impl<'d> Checker<'d> {
                         Self::check_loop_backedge(scope, continuing)?;
                     }
                     if let Some(breaking) = &edges.breaks {
+                        self.check_request_join(scope, scope, breaking)?;
                         Self::merge_moves(scope, breaking);
                     }
                     self.uses_arrays = true;
@@ -9378,6 +9424,9 @@ impl<'d> Checker<'d> {
                         None,
                     )?;
                     let (catch, catch_returns) = self.statements(&mut on_failure, catch)?;
+                    if !body_returns && !catch_returns {
+                        self.check_request_join(scope, &normal, &on_failure)?;
+                    }
                     if let Some(audit) = &mut self.audit {
                         let catch_end = audit.leave_branch(&on_failure, scope);
                         audit.join(normal_end, catch_end);
@@ -9498,7 +9547,7 @@ impl<'d> Checker<'d> {
                     if let Some(audit) = &mut self.audit {
                         audit.return_scope(scope);
                     }
-                    Self::require_consumed_try_writes(scope, 0)?;
+                    self.require_consumed_try_writes(scope, 0)?;
                     returned = true;
                 }
                 Stmt::If(condition, yes, no) => {
@@ -9536,7 +9585,7 @@ impl<'d> Checker<'d> {
                     self.claimed_http =
                         (!yes_returns && yes_claimed) || (!no_returns && self.claimed_http);
                     if !yes_returns && !no_returns {
-                        Self::check_request_join(scope, &yes_scope, &no_scope)?;
+                        self.check_request_join(scope, &yes_scope, &no_scope)?;
                     }
                     for (name, binding) in scope.iter_mut() {
                         if matches!(binding.ty, Ty::TryWrite(_))
@@ -9586,10 +9635,8 @@ impl<'d> Checker<'d> {
                     if matches!(value.ty, Ty::NioFuture(_)) {
                         return Err(error("unawaited TCP operation"));
                     }
-                    if matches!(value.ty, Ty::RequestFuture(_) | Ty::RequestFutureV2(_)) {
-                        return Err(error(
-                            "unawaited actor request must be awaited or transferred",
-                        ));
+                    if let Some(unused) = self.declarations.must_use(value.ty) {
+                        return Err(error(format!("{unused} or transferred")));
                     }
                     if matches!(value.ty, Ty::TaskFuture(_)) {
                         self.uses_nio = true;
@@ -9627,7 +9674,7 @@ impl<'d> Checker<'d> {
                 audit.statement_end();
             }
         }
-        Self::require_consumed_try_writes(scope, block_local_start)?;
+        self.require_consumed_try_writes(scope, block_local_start)?;
         if !returned {
             self.drop_slots(scope, block_local_start, &mut result);
         }
@@ -10058,7 +10105,8 @@ fn checked_root(
         .collect::<Result<Vec<_>, _>>()?;
     uses_arrays |= declarations.actors.iter().any(ActorSignature::owned_state)
         || tasks.iter().any(|task| task.layout.is_some())
-        || !channels.is_empty();
+        || !channels.is_empty()
+        || !declarations.thread_entries.borrow().is_empty();
     if uses_http && !mail_tasks.is_empty() {
         return Err(error(
             "general actors are not available in an HTTP server program yet",
@@ -10066,6 +10114,7 @@ fn checked_root(
     }
     let mail_actors = declarations.mail_programs(&mail_tasks);
     let array_free = declarations.array_free_types();
+    let threads = declarations.thread_entries.take();
     Ok(entry.map(|entry| Program {
         mail_actors,
         functions,
@@ -10089,6 +10138,7 @@ fn checked_root(
         actors: declarations.actors,
         tasks,
         channels,
+        threads,
         serve_callbacks: {
             let mut callbacks: Vec<_> = serve_callbacks.into_iter().collect();
             callbacks.sort_unstable();
