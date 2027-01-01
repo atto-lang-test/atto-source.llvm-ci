@@ -372,6 +372,7 @@ fn main() {
         ("actual-routing-path-validation", include_str!("fixtures/native-class-string/routing-path-validation.ores"), ""),
         ("foreach-return-unwinds-scopes", r#"fnc first(bool fill):int{val Array<int> values=new Array<int>();if(fill){values.add(42);}else{}fi for(const item of values){return item;}return 0;}pub fnc main():int{if first(true)==42&&first(false)==0 do return 0;else return 1;fi}"#, ""),
         ("foreach-break-keeps-the-source", r#"pub fnc main():int{val Array<int> a=new Array<int>();a.add(1);a.add(2);let int sum=0;for(const n of a){sum=sum+n;break;}a.add(3);return sum==1&&a.size==3?0:1;}"#, ""),
+        ("loop-return-moves-an-outer-owner", r#"fnc pick():int{val external_value:int=42;for(let int index=0;index<1;index=index+1){return rt take external_value;}return 0;}pub fnc main():int{if pick()==42 do return 0;else return 1;fi}"#, ""),
         ("index-return-snapshot-before-deferred-field-write", r#"define class Counter as pub let int value=7;end
           fnc choose(borrow mut Counter counter):int{defer counter.value=99;for(let int index=0;index<3;index=index+1){if index==1 do val int selected=counter.value;return selected;fi}return -1;}
           pub fnc main():int{let mut Counter counter=new Counter();val selected:int=choose(rt mut borrow counter);return selected==7&&counter.value==99?0:1;}"#, ""),
@@ -1173,7 +1174,6 @@ fn main() {
         ("index-backedge-consumes-outer", r#"fnc consume(int n):void{return;}pub fnc main():int{val external_value:int=42;for(let int index=0;index<2;index=index+1){consume(rt take external_value);}return 0;}"#.to_owned(), foo.to_owned()),
         ("index-condition-consumes-counter", r#"fnc yes(int n):bool{return true;}pub fnc main():int{for(let int index=0;yes(rt take index);index=index+1){}return 0;}"#.to_owned(), foo.to_owned()),
         ("structured-return-wrong-type", r#"pub fnc main():int{for(let int index=0;index<1;index=index+1){return true;}return 0;}"#.to_owned(), foo.to_owned()),
-        ("structured-return-ownership-transfer", r#"pub fnc main():int{val external_value:int=42;for(let int index=0;index<1;index=index+1){return rt take external_value;}return 0;}"#.to_owned(), foo.to_owned()),
         ("late-defer-after-conditional-return", r#"fnc cleanup():void{return;}pub fnc main():int{for(let int index=0;index<1;index=index+1){return 0;}defer cleanup();return 0;}"#.to_owned(), foo.to_owned()),
         ("structured-borrowed-class-return", r#"define class ArrayOwnerFixture as pub val Array<int> values;end fnc bad(borrow ArrayOwnerFixture box):ArrayOwnerFixture{for(let int index=0;index<1;index=index+1){return box;}return box;}pub fnc main():int{return 0;}"#.to_owned(), foo.to_owned()),
 
