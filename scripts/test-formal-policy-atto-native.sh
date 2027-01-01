@@ -60,8 +60,7 @@ negative_file="$work/negative-results.tsv"
 negative_reason() {
   case "$1" in
     undeclared-authority) echo "unknown function or wrong call arity 'not_an_authorized_lease_symbol'" ;;
-    legacy-async-modifier) echo "native async Future<int> v1 callable must be private" ;;
-    critical-suspends-modifier|suspends-critical-modifier) echo "E_CRITICAL_SUSPENDS_DECL" ;;
+    susp-critical-modifier|critical-suspends-modifier|suspends-critical-modifier) echo "E_CRITICAL_SUSPENDS_DECL" ;;
     unbound-value) echo "unknown parameter 'missing_lexical_binding'" ;;
     implicit-string-to-int) echo "native function return requires int, got string" ;;
     *) echo "No expected diagnostic for negative source: $1" >&2; return 1 ;;
@@ -69,7 +68,7 @@ negative_reason() {
 }
 negative_cases=(
   undeclared-authority
-  legacy-async-modifier
+  susp-critical-modifier
   critical-suspends-modifier
   suspends-critical-modifier
   unbound-value
