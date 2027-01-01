@@ -1043,6 +1043,15 @@ endif()
 
 if(BUILD_TESTING)
     find_program(ATTO_CLOSED_NULLARY_CLANG NAMES clang clang-20 clang-19 clang-18 clang-17)
+    find_program(ATTO_SELECT_ARMS_NODE node)
+    if(ATTO_CLOSED_NULLARY_CLANG AND ATTO_SELECT_ARMS_NODE)
+        add_test(NAME select_arms_v1_corpus
+            COMMAND "${CMAKE_COMMAND}" -E env COMPILER=cpp
+                "ORESLANG_LLVMC=$<TARGET_FILE:oreslang-llvmc>" "CLANG=${ATTO_CLOSED_NULLARY_CLANG}"
+                "${ATTO_SELECT_ARMS_NODE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/select_arms_v1/check-corpus.mjs"
+                bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/select_arms_v1/run.sh")
+        set_tests_properties(select_arms_v1_corpus PROPERTIES TIMEOUT 600)
+    endif()
     if(ATTO_CLOSED_NULLARY_CLANG)
         add_test(NAME native_closed_nullary_callable_guest
             COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_closed_nullary_callable.sh"
