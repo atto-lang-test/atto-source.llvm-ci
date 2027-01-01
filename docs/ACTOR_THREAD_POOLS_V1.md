@@ -51,5 +51,29 @@ cleanup, and then its actors finish. This does not change the result of `main`.
 A task that failed without anybody awaiting it makes the program end with status
 1 and a message.
 
+## `task scope { }`
+
+A scope waits for the tasks that its body starts. It works in `main`, in tasks and
+in actors.
+
+- A body that ends normally, or with `return`, `break` or `continue`, waits for its
+  tasks. A body that fails cancels them first, and its own failure stays.
+- A task that fails cancels the other tasks and stops the body: in the wait it is
+  in, if that has no result yet, or else at its next one. Starting a task in a
+  failed scope stops the body too. Output that is being written is not cut short.
+- The stopped body runs its `defer` and `finally` blocks, newest first. A `catch` or
+  `trap!` inside does not see the stop. The scope then throws what the task had
+  thrown. A panic of a task stays a panic.
+- A cleanup that was already running ends before the body stops. A cleanup may open
+  scopes of its own.
+- With nested scopes, a failure stops the body of the scope it belongs to, with
+  every scope open inside. Their tasks end before the cleanup outside them runs.
+- Cancelling a task is not a failure.
+
+A function without a scope block that starts tasks cancels what is left when it
+returns, as described above. `task scope supervise` and deadlines are not supported.
+The rules are in atto-spec, decision 2027-01-01 "a failing child also stops the
+scope body". The code is in `AttoSourceTaskScopesV1.inc`.
+
 Tests: `scripts/test-native-programs.sh` in atto-source.cranelift, with the
-suites `actor-pools-v1`, `tasks-v1` and `actor-tasks-v1`.
+suites `actor-pools-v1`, `tasks-v1`, `actor-tasks-v1` and `task-scope-v1`.
