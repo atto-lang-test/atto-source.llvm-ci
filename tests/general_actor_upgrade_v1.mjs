@@ -114,6 +114,11 @@ const launch = {
   'an upgrade past the limit of the process keeps code and state': ['--actor-heaps-total-bytes', String(76 << 20)],
 };
 const shelfRuns = new Set(['arrays stay with the actor', 'a suspended receive replaces an array']);
+// Workers run on several carriers, so the last one may answer before the others.
+async function hire(app, count) {
+  for (let i = 0; i < count; ++i) app.send('new');
+  for (let i = 0; i < count; ++i) await app.line(`v1 worker ${i} job 1`);
+}
 const scenarios = {
   // Idle upgrade, new code on kept state, rollback, unload.
   async 'upgrade and roll back'(app, images) {
@@ -511,8 +516,7 @@ const scenarios = {
     await app.finish();
   },
   async 'a rollout reports failed migrations'(app, images) {
-    for (let i = 0; i < 50; ++i) app.send('new');
-    await app.line('v1 worker 49 job 1');
+    await hire(app, 50);
     const id = await app.load(images.fleetFails);
     await app.done(`rollout 1 ${id} 10000 7 0 Worker`, 'ok generation=1');
     for (;;) {
@@ -526,8 +530,7 @@ const scenarios = {
   },
   // Each step waits for receives of the new code. New workers bring them.
   async 'a healthy canary goes to everyone'(app, images) {
-    for (let i = 0; i < 100; ++i) app.send('new');
-    await app.line('v1 worker 99 job 1');
+    await hire(app, 100);
     const id = await app.load(images.fleet2);
     await app.done(`canary 1 ${id} 1000,5000,10000 5 60000 0 7 0 Worker`, 'ok generation=1');
     await app.done(`canary 1 ${id} 10000 5 60000 0 7 1 Worker`, 'error 4 BUSY');
@@ -550,8 +553,7 @@ const scenarios = {
     await app.finish();
   },
   async 'an unhealthy canary is taken back'(app, images) {
-    for (let i = 0; i < 100; ++i) app.send('new');
-    await app.line('v1 worker 99 job 1');
+    await hire(app, 100);
     const id = await app.load(images.fleetPanics);
     await app.done(`canary 1 ${id} 5000,10000 1000 60000 2 7 0 Worker`, 'ok generation=1');
     let made = 100;
@@ -578,8 +580,7 @@ const scenarios = {
     await app.done(`canary 1 ${id} 100,10000 1 60000 0 7 0 Worker`, 'ok generation=1');
     assert.equal((await canary(app)).phase, 'promoted');
     await app.done('rollout 1 1 0 7 2 Worker', 'ok generation=3');
-    for (let i = 0; i < 100; ++i) app.send('new');
-    await app.line('v1 worker 99 job 1');
+    await hire(app, 100);
     await app.done(`canary 1 ${id} 5000,10000 1 200 0 7 3 Worker`, 'ok generation=4');
     const end = await canary(app);
     assert.deepEqual(end, { phase: 'rolled-back', step: '1/2', share: 5000, samples: 0, failures: 0, stable: 1, candidate: id, generation: 5 });
@@ -587,8 +588,7 @@ const scenarios = {
     await app.finish();
   },
   async 'a failed migration ends a canary'(app, images) {
-    for (let i = 0; i < 100; ++i) app.send('new');
-    await app.line('v1 worker 99 job 1');
+    await hire(app, 100);
     const oneWay = await app.load(images.fleetOneWay), id = await app.load(images.fleetFailsBoth);
     await app.done(`canary 1 ${oneWay} 10000 1 60000 0 7 0 Worker`, 'error 9 ROLLBACK_UNAVAILABLE');
     await app.done(`canary 1 ${id} 5000,10000 1 60000 0 7 0 Worker`, 'ok generation=1');
@@ -601,8 +601,7 @@ const scenarios = {
     await app.finish();
   },
   async 'the operator overrules a canary'(app, images) {
-    for (let i = 0; i < 50; ++i) app.send('new');
-    await app.line('v1 worker 49 job 1');
+    await hire(app, 50);
     const id = await app.load(images.fleet2);
     for (const shares of ['', '10000,', '5000', '5000,5000,10000', '0,10000', '10001', 'x,10000', Array.from({ length: 17 }, (_, i) => i < 16 ? i + 1 : 10000).join(',')])
       await app.done(`canary 1 ${id} ${shares} 1 1000 0 7 0 Worker`, 'error 7 INVALID_ARGUMENT');
