@@ -3,8 +3,8 @@
 define serial actor Counter as {
   let total: int = 0;
   pub fnc on_message(int increment): int {
-    total = total + increment;
-    return total;
+    self.handle_state(critical-write |s| -> { s.total = s.total + increment; });
+    return self.handle_state(critical-read |s| -> s.total);
   }
 }
 pub fnc main(): int {
@@ -13,7 +13,7 @@ pub fnc main(): int {
   first.send(7);
   second.send(9);
   first.send(8);
-  stop first;
-  stop second;
+  stop! first;
+  stop! second;
   return 43;
 }

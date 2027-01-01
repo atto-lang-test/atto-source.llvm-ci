@@ -43,8 +43,8 @@ fn assert_source(source: &str) {
     assert!(contents.starts_with("use namespace rmq;"));
     assert!(contents.contains("define serial actor PrefaceActor as {"));
     assert!(contents.contains("pub fnc on_message(int byte): int"));
-    assert!(contents.contains("digest = digest * 17 + byte;"));
-    assert!(contents.contains("stop checker;"));
+    assert!(contents.contains("s.digest = s.digest * 17 + byte;"));
+    assert!(contents.contains("stop! checker;"));
     assert_eq!(contents.matches("checker.send(").count(), BYTES.len());
     let expected = BYTES.iter().map(|x| format!("checker.send({x});")).collect::<Vec<_>>();
     let found = contents.lines().filter(|x| x.contains("checker.send("))
