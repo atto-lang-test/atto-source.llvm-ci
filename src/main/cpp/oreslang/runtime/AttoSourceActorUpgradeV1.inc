@@ -266,8 +266,10 @@ int upgrade_rollout(OresSourceRootContextV1 &context, uint64_t stable, uint64_t 
     context.mail_rollouts[number] = std::move(next);
     return ATTO_UPGRADE_OK;
 }
-// Gives up on actors whose suspended receives did not finish in time. Runs on
-// the host thread, and looks at actors only when a deadline has passed.
+// For actors whose suspended receives or old mail did not end in time. They keep
+// their old code. With the policy `cancel` they get the same time once more, in
+// which they give up both. Runs on the host thread, and looks at actors only
+// when a deadline has passed.
 void mail_expire_drains(OresSourceRootContextV1 &context) {
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
     const auto now = now_ns();
@@ -281,6 +283,11 @@ void mail_expire_drains(OresSourceRootContextV1 &context) {
         auto &mail = *actor.mail;
         if (!mail.spawned) // a reserved slot has nothing to drain yet
             mail.drain_deadline = now + context.config.actor_drain_ns;
+        if (!mail.move && now >= mail.drain_deadline && context.config.actor_drain_cancel && !mail.cancelling) {
+            mail.cancelling = true;
+            mail.drain_deadline = now + context.config.actor_drain_ns;
+            mail_kick_locked(context, actor);
+        }
         if (!mail.move && now >= mail.drain_deadline) {
             mail_report(context, actor, "did not finish its receives in time and keeps its old code");
             mail_refuse_move_locked(context, actor, mail.generation);

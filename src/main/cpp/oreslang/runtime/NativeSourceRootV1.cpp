@@ -432,6 +432,7 @@ struct ProcessOptions {
     const char *schedule_plan = nullptr, *schedule_trace = nullptr;
 #endif
     uint64_t actor_drain_ns = 30000000000ull; // how long suspended receives may hold up a migration
+    bool actor_drain_cancel = false; // cancel them then, instead of keeping the old code
     std::string actor_deploy_socket, actor_deploy_service, actor_store; // the endpoint of `atto deploy`
     size_t actor_heap_bytes = atto::runtime::ActorMemory::limit, actor_heaps_total_bytes = 0; // 0: no limit
     size_t actor_mailbox_bytes = 0; // 0: no limit
@@ -541,6 +542,11 @@ ProcessOptions options(int argc, char **argv) {
             if (code != std::errc{} || end != raw.data() + raw.size() || !ms || ms > 3600000)
                 throw std::runtime_error("invalid --actor-drain-ms");
             result.actor_drain_ns = ms * 1000000;
+        } else if (arg == "--actor-drain-policy" && i + 1 < argc) {
+            const std::string_view raw(argv[++i]);
+            if (raw != "cancel" && raw != "roll-back")
+                throw std::runtime_error("--actor-drain-policy is cancel or roll-back");
+            result.actor_drain_cancel = raw == "cancel";
         } else if (arg == "--actor-control-socket" && i + 1 < argc && argv[i + 1][0]) {
             result.actor_deploy_socket = argv[++i];
         } else if (arg == "--actor-control-service" && i + 1 < argc && argv[i + 1][0]) {
