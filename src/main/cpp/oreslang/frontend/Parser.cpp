@@ -6187,7 +6187,10 @@ private:
                 fail("native HTTP response requires the exchange claimed by this receive");
             require(".");
             reply->forwarder = receiver + "." + identifier();
-            require("("); require("mut");
+            require("(");
+            if (token_.text == "mut")
+                fail("E_CALLSITE_MUT_REQUIRES_BORROW: use borrow! at the call site and mut on the parameter");
+            require("borrow"); require("!"); accept("mut");
             if (!accept(actor_http_exchange_binding_))
                 fail("native HTTP response helper requires the exchange claimed by this receive");
             require(",");
@@ -13986,13 +13989,8 @@ private:
                         return result;
                     }
                 }
-                // A mutable argument requests an exclusive loan. Its
-                // addressability and caller write capability are checked
-                // exactly as for the attached-bang spelling.
-                advance();
-                auto result = make_expression(Expression::Kind::BorrowMut, start);
-                result->left = unary();
-                return result;
+                // mut belongs to the parameter; a call lends with borrow!.
+                fail("E_CALLSITE_MUT_REQUIRES_BORROW: use borrow! at the call site and mut on the parameter");
             } else if (operation == "copy" || operation == "take" ||
                        operation == "borrow" || operation == "share") {
                 const Token marker = probe.next();
@@ -18536,7 +18534,9 @@ private:
                          argument.kind == Expression::Kind::ArrayConstruct))
                     return true;
                 return argument.left && ((argument.kind == Expression::Kind::Borrow && mode == Parameter::Mode::Borrow) ||
-                    (argument.kind == Expression::Kind::BorrowMut && mode == Parameter::Mode::BorrowMut));
+                    (argument.kind == Expression::Kind::BorrowMut && mode == Parameter::Mode::BorrowMut) ||
+                    (argument.kind == Expression::Kind::Borrow && mode == Parameter::Mode::BorrowMut &&
+                     (!formal.class_name.empty() || formal.int_array)));
             };
             std::function<void(const Expression&, std::size_t)> check_inferred_scalar_shape;
             check_inferred_scalar_shape = [&](const Expression& expr, std::size_t depth) {
