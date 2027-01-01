@@ -77,6 +77,57 @@ static void check_root_scratch(void) {
     assert(ores_string_region_end() == 1);
 }
 
+static int text_is(int64_t handle, const char* text) {
+    const int64_t other = ores_string_literal(text, (int64_t)strlen(text));
+    return ores_string_equal(handle, other) == 1;
+}
+/* Rounds of a loop: far more strings than a region holds at a time. */
+static void check_rounds(void) {
+    assert(ores_string_region_mark() == -1);
+    assert(!ores_string_region_release(0, NULL, 0));
+    assert(ores_string_region_begin(0) == 0);
+    const int64_t older = ores_string_from_i64(42);
+    const int64_t mark = ores_string_region_mark();
+    assert(!ores_string_region_release(mark, NULL, 0));
+    int64_t kept[] = {older, older, older, older};
+    for (int64_t i = 0; i < 200000; ++i) {
+        const int64_t number = ores_string_from_i64(i);
+        kept[0] = ores_string_concat(number, kept[1]);      /* above the older kept one */
+        kept[1] = number;
+        kept[2] = kept[0];                                  /* the same string twice */
+        assert(ores_string_region_release(mark, kept, 4));
+        assert(ores_string_region_mark() == mark + 2);      /* two strings stay */
+    }
+    assert(kept[0] == kept[2] && kept[0] != kept[1] && kept[3] == older);
+    assert(text_is(kept[0], "199999199998") && text_is(kept[1], "199999") && text_is(older, "42"));
+
+    /* A kept span owns its bytes before the string it is part of goes. */
+    const int64_t whole = ores_string_concat(kept[1], kept[1]);
+    const char* data = NULL;
+    size_t size = 0;
+    assert(ores_string_region_view(whole, &data, &size));
+    int64_t part = ores_string_literal(data + 4, 4);
+    assert(ores_string_region_release(mark, &part, 1) && text_is(part, "9919"));
+
+    /* A mark from outside a scratch turn frees nothing inside it, and back. */
+    const int64_t outside = ores_string_region_mark();
+    assert(ores_string_region_scratch_begin());
+    const int64_t inside = ores_string_region_mark();
+    const int64_t value = ores_string_from_i64(7);
+    assert(!ores_string_region_release(outside, NULL, 0) && text_is(value, "7"));
+    assert(ores_string_region_release(inside, NULL, 0));
+    assert(ores_string_region_scratch_end());
+    (void)ores_string_from_i64(8);
+    assert(!ores_string_region_release(inside, NULL, 0) && ores_string_region_release(outside, NULL, 0));
+    assert(ores_string_region_end() == 0);
+
+    /* A handle from a round that ended fails closed. */
+    assert(ores_string_region_begin(0) == 0);
+    const int64_t start = ores_string_region_mark(), gone = ores_string_from_i64(1);
+    assert(ores_string_region_release(start, NULL, 0));
+    (void)ores_string_scalar_length(gone);
+    assert(ores_string_region_end() == 1);
+}
 static void check_interleaved_scratch(void) {
     assert(ores_string_region_begin(0) == 0);
     int64_t persistent = ores_string_literal("root", 4);
@@ -377,6 +428,7 @@ int main(void) {
     check_static_literals();
     check_detached_region();
     check_root_scratch();
+    check_rounds();
     check_interleaved_scratch();
     for (unsigned iteration = 0; iteration != 1000; ++iteration) {
         assert(ores_string_region_begin(0) == 0);

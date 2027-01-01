@@ -148,6 +148,13 @@ struct TextImports<T> {
     contains: T,
     scalar_length: T,
     replace: T,
+    rounds: Option<RoundImports<T>>,
+}
+/// Takes a mark before a loop, and frees back to it after each round.
+#[derive(Clone, Copy)]
+struct RoundImports<T> {
+    mark: T,
+    release: T,
 }
 /// Offsets in the runtime's `AttoIntArrayView`.
 const VIEW_ELEMENTS: i32 = 0;
@@ -190,6 +197,7 @@ struct ProcessImports<T> {
 struct Imports<T> {
     begin: T,
     end: T,
+    rounds: Option<RoundImports<T>>,
     new: T,
     new_mutable: T,
     check: T,
@@ -219,6 +227,7 @@ impl Imports<FuncId> {
         module: &mut IrModule,
         program: &Program,
         http_ops: Option<&BTreeSet<HttpOp>>,
+        rounds: u8,
     ) -> Result<Self, String> {
         let Program {
             uses_text,
@@ -329,6 +338,14 @@ impl Imports<FuncId> {
                 contains: import("ores_string_contains_literal", 2, I64)?,
                 scalar_length: import("ores_string_scalar_length", 1, I64)?,
                 replace: import("ores_string_replace_literal", 3, I64)?,
+                rounds: if rounds & array_lifetime::TEXT != 0 {
+                    Some(RoundImports {
+                        mark: import("ores_string_region_mark", 0, I64)?,
+                        release: import("ores_string_region_release", 3, I32)?,
+                    })
+                } else {
+                    None
+                },
             })
         } else {
             None
@@ -404,6 +421,14 @@ impl Imports<FuncId> {
             from_double,
             begin: import("ores_record_region_begin", 0, I64)?,
             end: import("ores_record_region_end", 0, I64)?,
+            rounds: if rounds & array_lifetime::RECORDS != 0 {
+                Some(RoundImports {
+                    mark: import("ores_record_region_mark", 0, I64)?,
+                    release: import("ores_record_region_release", 1, I32)?,
+                })
+            } else {
+                None
+            },
             new: import("ores_record_new", 3, I64)?,
             new_mutable: import("ores_record_new_mutable", 4, I64)?,
             check: import("ores_record_check", 2, I64)?,
@@ -460,6 +485,10 @@ impl Imports<FuncId> {
             mail,
             begin: reference(self.begin),
             end: reference(self.end),
+            rounds: self.rounds.map(|rounds| RoundImports {
+                mark: reference(rounds.mark),
+                release: reference(rounds.release),
+            }),
             new: reference(self.new),
             new_mutable: reference(self.new_mutable),
             check: reference(self.check),
@@ -507,6 +536,10 @@ impl Imports<FuncId> {
                 contains: reference(text.contains),
                 scalar_length: reference(text.scalar_length),
                 replace: reference(text.replace),
+                rounds: text.rounds.map(|rounds| RoundImports {
+                    mark: reference(rounds.mark),
+                    release: reference(rounds.release),
+                }),
             }),
         }
     }
@@ -552,6 +585,7 @@ fn tail_output(function: &Function) -> Option<PreparedOutput> {
 struct FunctionGraph<'a> {
     program: &'a Program,
     lifetimes: &'a array_lifetime::ArrayLifetimes,
+    handles: &'a array_lifetime::ArrayLifetimes,
     ids: &'a [Option<FuncId>],
     prepared: &'a [Option<PreparedOutput>],
     serve: &'a BTreeMap<usize, (FuncId, FuncId)>,
@@ -669,9 +703,23 @@ fn v2_refs(
 struct ArrayFrame<'a> {
     program: &'a Program,
     lifetimes: &'a array_lifetime::ArrayLifetimes,
+    handles: &'a array_lifetime::ArrayLifetimes,
     function: usize,
     /// Where a return goes when it has arrays to free first.
     exit: Option<Block>,
+}
+/// What was in use before a loop, for each table that its rounds can empty again.
+#[derive(Clone, Default)]
+struct Round {
+    arrays: Option<Value>,
+    handles: [Option<Value>; 2],
+    /// Variables from before the loop that keep their text.
+    kept: Vec<usize>,
+}
+impl Round {
+    fn frees(&self) -> bool {
+        self.arrays.is_some() || self.handles.iter().any(Option::is_some)
+    }
 }
 /// What a function does with `Instruction::Cover`.
 #[allow(dead_code)] // this backend only refuses them
@@ -1927,25 +1975,81 @@ impl Lower<'_, '_> {
         self.builder.seal_block(join);
         Ok(self.builder.block_params(join)[0])
     }
-    /// Marks the arrays in use before a loop whose rounds can free their own.
+    /// Marks what is in use before a loop whose rounds can free their own.
     fn round_mark(
         &mut self,
         condition: &Guest,
         step: &[Instruction],
         body: &[Instruction],
-    ) -> Option<Value> {
-        let frame = self.array_frame?;
-        let context = self.array_context?;
-        frame
-            .lifetimes
-            .round_frees(frame.program, frame.function, condition, step, body)
-            .then(|| array_mark(self.builder, context))
+    ) -> Round {
+        let Some(frame) = self.array_frame else {
+            return Round::default();
+        };
+        let function = &frame.program.functions[frame.function];
+        let frees = frame
+            .handles
+            .round_handles(frame.program, function, condition, step, body);
+        let handles = self.handle_marks(frees.tables);
+        let arrays = self.array_context.filter(|_| {
+            frame
+                .lifetimes
+                .round_frees(frame.program, frame.function, condition, step, body)
+        });
+        Round {
+            arrays: arrays.map(|context| array_mark(self.builder, context)),
+            handles,
+            kept: frees.kept,
+        }
     }
-    fn end_round(&mut self, mark: Option<Value>) -> Result<(), String> {
-        if let Some(mark) = mark {
+    fn end_round(&mut self, round: Round) -> Result<(), String> {
+        if let Some(mark) = round.arrays {
             let context = self.array_context.ok_or("E_NOMINAL_ARRAY_CONTEXT")?;
             let arrays = self.imports.arrays.as_ref().ok_or("E_NOMINAL_ARRAY_ABI")?;
             release_arrays_to(self.builder, arrays, context, mark);
+        }
+        self.release_handles(round.handles, &round.kept)
+    }
+    /// Marks the text and the objects of the region, for the tables in use.
+    fn handle_marks(&mut self, tables: u8) -> [Option<Value>; 2] {
+        let text = self.imports.text.as_ref().and_then(|text| text.rounds);
+        let text = text.filter(|_| tables & array_lifetime::TEXT != 0);
+        let records = self.imports.rounds;
+        let records = records.filter(|_| tables & array_lifetime::RECORDS != 0);
+        [text, records].map(|rounds| rounds.map(|rounds| call(self.builder, rounds.mark, &[])))
+    }
+    /// The results only say whether anything was there to free.
+    fn release_handles(
+        &mut self,
+        [text, records]: [Option<Value>; 2],
+        kept: &[usize],
+    ) -> Result<(), String> {
+        let rounds = self.imports.text.as_ref().and_then(|text| text.rounds);
+        if let (Some(mark), Some(RoundImports { release, .. })) = (text, rounds) {
+            let count = constant(self.builder, kept.len() as i64);
+            if kept.is_empty() {
+                call(self.builder, release, &[mark, count, count]);
+            } else {
+                let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    kept.len() as u32 * 8,
+                    3,
+                ));
+                for (at, local) in kept.iter().enumerate() {
+                    let value = self.load_local(*local)?;
+                    self.builder
+                        .ins()
+                        .stack_store(I64, value, slot, at as i32 * 8);
+                }
+                let values = self.builder.ins().stack_addr(I64, slot, 0);
+                call(self.builder, release, &[mark, values, count]);
+                for (at, local) in kept.iter().enumerate() {
+                    let value = self.builder.ins().stack_load(I64, I64, slot, at as i32 * 8);
+                    self.store_local(*local, value)?;
+                }
+            }
+        }
+        if let (Some(mark), Some(rounds)) = (records, self.imports.rounds) {
+            call(self.builder, rounds.release, &[mark]);
         }
         Ok(())
     }
@@ -1971,7 +2075,7 @@ impl Lower<'_, '_> {
                     let mark = if *scoped_ingress == LoopScratch::None {
                         self.round_mark(condition, step, body)
                     } else {
-                        None
+                        Round::default()
                     };
                     let header = self.builder.create_block();
                     let loop_body = self.builder.create_block();
@@ -2064,7 +2168,7 @@ impl Lower<'_, '_> {
                     let mark = self.round_mark(&Guest::Int(1), &[], body);
                     let header = self.builder.create_block();
                     let exit = self.builder.create_block();
-                    let round_end = mark.map(|_| self.builder.create_block());
+                    let round_end = mark.frees().then(|| self.builder.create_block());
                     self.builder.ins().jump(header, &[]);
                     self.builder.switch_to_block(header);
                     self.breaks.push(exit);
@@ -2552,6 +2656,7 @@ fn emit_function(
         array_frame: Some(ArrayFrame {
             program: graph.program,
             lifetimes: graph.lifetimes,
+            handles: graph.handles,
             function: index,
             exit: array_exit.map(|(exit, _)| exit),
         }),
@@ -3022,7 +3127,9 @@ fn emit_with<'a>(
     }
     let operations =
         (hosted && !program.uses_cli).then(|| http_program::operations(program, &reachable));
-    let mut imports = Imports::declare(&mut module, program, operations.as_ref())?;
+    let handles = array_lifetime::ArrayLifetimes::new(program, array_lifetime::Kind::Handles);
+    let rounds = handles.tables(program);
+    let mut imports = Imports::declare(&mut module, program, operations.as_ref(), rounds)?;
     if let (Counters::Sites(..), Some(mail)) = (counters, &mut imports.mail) {
         mail.declare_sites(&mut module)?;
     }
@@ -3139,10 +3246,11 @@ fn emit_with<'a>(
         None
     };
     let recursive = recursive_functions(&edges);
-    let lifetimes = array_lifetime::ArrayLifetimes::new(program);
+    let lifetimes = array_lifetime::ArrayLifetimes::new(program, array_lifetime::Kind::Arrays);
     let graph = FunctionGraph {
         program,
         lifetimes: &lifetimes,
+        handles: &handles,
         ids: &ids,
         prepared: &prepared_outputs,
         serve: &serve_callbacks,
