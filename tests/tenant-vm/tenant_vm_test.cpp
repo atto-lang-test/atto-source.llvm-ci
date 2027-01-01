@@ -1632,8 +1632,199 @@ void confidential_compute_request_never_falls_back_to_plain_vm() {
     host.wait_closed(trusted.handle);
 }
 
+// ------------------------------------------------- turns that commit
+
+using Two = std::array<std::int64_t, 2>; // the actor's total, and what its last host call said
+Two two(const Bytes& b) {
+    Two out{-1, -1};
+    if (b.size() == sizeof out) std::memcpy(out.data(), b.data(), sizeof out);
+    return out;
+}
+// The references of the first two actors of a VM: slots and generations count up from 0.
+constexpr std::int64_t first_actor = 0, second_actor = 1;
+
+struct Committing {
+    TenantVmHost host;
+    VmHandle vm;
+    VmActor sender, target;
+    explicit Committing(std::uint32_t deadline_ms = 2000, std::size_t mailbox = 64, std::uint32_t restarts = 1000000) {
+        VmSpec s = spec("t");
+        s.limits.turn_deadline_ms = deadline_ms;
+        s.limits.mailbox_capacity = mailbox;
+        s.limits.restart_budget = restarts;
+        s.limits.restart_backoff_ms = 0;
+        auto opened = host.open(s);
+        CHECK_STATUS(opened.status, Status::Ok);
+        vm = opened.handle;
+        sender = host.spawn_actor(vm, KIND_COMMITS).actor;
+        target = host.spawn_actor(vm, KIND_COMMITS).actor;
+    }
+    TurnResult send(std::initializer_list<std::int64_t> steps) { return host.call(sender, words(steps)).get(); }
+    // Mail keeps its order, so this sees everything that was sent to the target before.
+    std::int64_t total(const VmActor& actor) { return two(host.call(actor, {}).get().payload)[0]; }
+    std::size_t waiting() { return host.snapshot(vm).inflight; }
+};
+
+void a_turn_that_does_not_commit_did_nothing() {
+    Committing t;
+    CHECK((two(t.send({STEP_ADD, 1, 0, STEP_SEND_ADD, second_actor, 10, STEP_COMMIT, 0, 0}).payload) == Two{1, 1}));
+    CHECK_EQ(t.total(t.target), 10);
+    const auto undone = [&](Status want, std::initializer_list<std::int64_t> end) {
+        Bytes all = words({STEP_ADD, 1, 0, STEP_SEND_ADD, second_actor, 100, STEP_SPAWN, KIND_COMMITS, 0, STEP_SEND_ADD_TO_SPAWNED, 5, 0,
+                           STEP_STOP, second_actor, 0});
+        const Bytes last = words(end);
+        all.insert(all.end(), last.begin(), last.end());
+        const auto r = t.host.call(t.sender, all).get();
+        CHECK_STATUS(r.status, want);
+        CHECK_EQ(t.total(t.target), 10);                       // not sent, and not stopped either
+        CHECK_EQ(t.host.snapshot(t.vm).live_actors, std::size_t{2}); // the new actor is gone
+        CHECK_EQ(t.waiting(), std::size_t{0});
+        CHECK_EQ(t.host.stats().queued_bytes, std::uint64_t{0});
+    };
+    undone(Status::ActorRestarted, {STEP_TRAP, 0, 0});
+    CHECK_EQ(t.total(t.sender), 1);
+    undone(Status::GuestError, {STEP_RETURN, -5, 0});
+    undone(Status::Ok, {});
+    undone(Status::ReplyTooLarge, {STEP_RETURN, 1 << 20, 0});
+    // What came before the last commit stays.
+    CHECK_STATUS(t.send({STEP_SEND_ADD, second_actor, 1, STEP_COMMIT, 0, 0, STEP_SEND_ADD, second_actor, 1000, STEP_TRAP, 0, 0}).status,
+                 Status::ActorRestarted);
+    CHECK_EQ(t.total(t.target), 11);
+}
+
+void a_commit_sends_spawns_and_stops_in_order() {
+    Committing t;
+    CHECK((two(t.send({STEP_SPAWN, KIND_COMMITS, 0, STEP_SEND_ADD_TO_SPAWNED, 5, 0, STEP_COMMIT, 0, 0}).payload)[1] == 1));
+    CHECK_EQ(t.host.snapshot(t.vm).live_actors, std::size_t{3});
+    // The message it sent first still arrives. After its own stop it can send no more, also before the commit.
+    CHECK((two(t.send({STEP_SEND_ADD, second_actor, 7, STEP_STOP, second_actor, 0, STEP_SEND_ADD, second_actor, 7}).payload)[1] == 0));
+    CHECK((two(t.send({STEP_STOP, second_actor, 0, STEP_STOP, second_actor, 0}).payload)[1] == 0));
+    CHECK_EQ(t.total(t.target), 0);
+    CHECK((two(t.send({STEP_SEND_ADD, second_actor, 7, STEP_STOP, second_actor, 0, STEP_COMMIT, 0, 0}).payload)[1] == 1));
+    for (int i = 0; i < 200 && t.host.snapshot(t.vm).live_actors != 2; ++i) std::this_thread::sleep_for(Ms(5));
+    CHECK_EQ(t.host.snapshot(t.vm).live_actors, std::size_t{2});
+    CHECK_STATUS(t.host.call(t.target, {}).get().status, Status::UnknownActor);
+    // It can stop itself.
+    CHECK_STATUS(t.send({STEP_STOP, first_actor, 0, STEP_COMMIT, 0, 0}).status, Status::Ok);
+    CHECK_STATUS(t.host.call(t.sender, {}).get().status, Status::UnknownActor);
+    CHECK_EQ(t.host.stats().queued_bytes, std::uint64_t{0});
+}
+
+void a_held_message_has_its_place_in_the_mailbox() {
+    Committing t(300, 2);
+    // Accepted, accepted, refused. The answer comes before the commit, so the places are taken from then on.
+    auto holding = t.host.call(t.sender, words({STEP_SEND_ADD, second_actor, 1, STEP_SEND_ADD, second_actor, 1, STEP_SPIN, 0, 0}));
+    for (int i = 0; i < 200 && t.waiting() != 2; ++i) std::this_thread::sleep_for(Ms(1));
+    CHECK_EQ(t.waiting(), std::size_t{2});
+    CHECK_STATUS(t.host.call(t.target, {}).get().status, Status::MailboxFull);
+    CHECK_STATUS(holding.get().status, Status::ActorRestarted);
+    CHECK_EQ(t.total(t.target), 0); // and given back
+    CHECK((two(t.send({STEP_SEND_ADD, second_actor, 1, STEP_SEND_ADD, second_actor, 1, STEP_SEND_ADD, second_actor, 1}).payload)[1] == 0));
+    // An actor that is stopped while a message for it is held waits for that turn to end.
+    holding = t.host.call(t.sender, words({STEP_SEND_ADD, second_actor, 1, STEP_SEND_ADD, second_actor, 1, STEP_SPIN, 0, 0}));
+    for (int i = 0; i < 200 && t.waiting() != 2; ++i) std::this_thread::sleep_for(Ms(1));
+    CHECK_STATUS(t.host.stop_actor(t.target), Status::Ok);
+    CHECK_EQ(t.host.snapshot(t.vm).live_actors, std::size_t{2});
+    CHECK_STATUS(holding.get().status, Status::ActorRestarted);
+    CHECK_EQ(t.host.snapshot(t.vm).live_actors, std::size_t{1});
+    // A VM that ends with messages held gives the host its quota back.
+    holding = t.host.call(t.sender, words({STEP_SEND_ADD, first_actor, 1, STEP_SEND_ADD, first_actor, 1, STEP_SPIN, 0, 0}));
+    for (int i = 0; i < 200 && t.waiting() != 2; ++i) std::this_thread::sleep_for(Ms(1));
+    CHECK_STATUS(t.host.kill(t.vm), Status::Ok);
+    CHECK_STATUS(holding.get().status, Status::TenantFailed);
+    t.host.wait_closed(t.vm);
+    CHECK_EQ(t.host.stats().queued_bytes, std::uint64_t{0});
+}
+
+void a_held_message_can_outlive_its_target() {
+    Committing t(20000, 64, 0);
+    auto holding = t.host.call(t.sender, words({STEP_ADD, 3, 0, STEP_SEND_ADD, second_actor, 1, STEP_SEND_ADD, second_actor, 1,
+                                                STEP_BURN, 200000000, 0, STEP_COMMIT, 0, 0}));
+    for (int i = 0; i < 20000 && t.waiting() != 2; ++i) std::this_thread::sleep_for(Ms(1)); // one could be the call itself
+    CHECK_STATUS(t.host.call(t.target, words({STEP_TRAP, 0, 0})).get().status, Status::ActorTerminated);
+    CHECK_STATUS(holding.get().status, Status::Ok);
+    CHECK_EQ(t.total(t.sender), 3);
+    CHECK_EQ(t.waiting(), std::size_t{0});
+    CHECK_EQ(t.host.snapshot(t.vm).mail_abandoned, std::uint64_t{2}); // as if they had been in the mailbox
+    CHECK_EQ(t.host.stats().queued_bytes, std::uint64_t{0});
+}
+
+// The carrier goes on to other tenants, so it must not keep anything.
+void a_tenant_that_fails_takes_its_held_messages_along() {
+    HostLimits limits;
+    limits.carriers = 1;
+    TenantVmHost host(limits);
+    auto failing = host.open(spec("failing"));
+    REQUIRE_OK(failing);
+    auto sender = host.spawn_actor(failing.handle, KIND_COMMITS_ONCE);
+    REQUIRE_OK(sender);
+    REQUIRE_OK(host.spawn_actor(failing.handle, KIND_COMMITS));
+    CHECK_STATUS(host.call(sender.actor, words({STEP_SEND_ADD, second_actor, 5, STEP_TRAP, 0, 0})).get().status, Status::TenantFailed);
+    host.wait_closed(failing.handle);
+    CHECK_EQ(host.stats().queued_bytes, std::uint64_t{0});
+    auto next = host.open(spec("next"));
+    REQUIRE_OK(next);
+    auto first = host.spawn_actor(next.handle, KIND_COMMITS), second = host.spawn_actor(next.handle, KIND_COMMITS);
+    REQUIRE_OK(first);
+    REQUIRE_OK(second);
+    CHECK((two(host.call(first.actor, words({STEP_ADD, 1, 0, STEP_COMMIT, 0, 0})).get().payload) == Two{1, 0}));
+    CHECK((two(host.call(second.actor, {}).get().payload) == Two{0, 0}));
+}
+
+void a_commit_outside_the_stored_bytes_does_nothing() {
+    Committing t;
+    CHECK_STATUS(t.send({STEP_ADD, 3, 0, STEP_SEND_ADD, second_actor, 9, STEP_BAD_COMMITS, 0, 0}).status, Status::Ok);
+    CHECK_EQ(t.total(t.target), 0);
+    CHECK_STATUS(t.send({STEP_TRAP, 0, 0}).status, Status::ActorRestarted);
+    CHECK_EQ(t.total(t.sender), 0);
+    CHECK_EQ(t.host.stats().wild_accesses, std::uint64_t{0});
+}
+
+// Each turn adds n to its own total and sends n. Kills land anywhere, also in the commit. Whatever they hit, in the
+// end the target has exactly what the sender says it sent.
+void kills_never_part_the_state_from_its_messages() {
+    Committing t(1, 1024);
+    std::uint64_t seed = 0xC0A1;
+    const auto next = [&seed] { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed; };
+    int finished = 0, killed = 0;
+    // The work before the commit grows until turns are killed and shrinks until they finish, so it stays where the two
+    // meet, on a machine of any speed.
+    std::uint64_t work = 100000;
+    const auto start = std::chrono::steady_clock::now();
+    while (ms_since(start) < 4000 || ((finished < 20 || killed < 20) && ms_since(start) < 60000)) {
+        const auto n = static_cast<std::int64_t>(next() % 100) + 1;
+        const auto before = static_cast<std::int64_t>(work - next() % (work / 8)), after = static_cast<std::int64_t>(next() % 20000);
+        const auto r = t.send({STEP_BURN, before, 0, STEP_ADD, n, 0, STEP_SEND_ADD, second_actor, n - 1, STEP_SEND_ADD, second_actor, 1,
+                               STEP_COMMIT, 0, 0, STEP_BURN, after, 0, STEP_SEND_ADD, second_actor, 1000000000});
+        if (r.status == Status::Ok) {
+            ++finished;
+            work += work / 16;
+        } else if (r.status == Status::ActorRestarted) {
+            ++killed;
+            work = std::max<std::uint64_t>(work - work / 8, 1000);
+        } else {
+            CHECK_STATUS(r.status, Status::Ok);
+        }
+    }
+    const auto sent = t.total(t.sender);
+    std::int64_t got = -1;
+    for (int i = 0; i < 100 && got < 0; ++i) got = t.total(t.target); // its own turns can be killed too, when the machine is busy
+    const auto restarts = t.host.snapshot(t.vm);
+    if (restarts.mail_lost == 0) CHECK_EQ(got, sent);
+    else std::printf("  NOT_COMPARED: the target itself lost %llu turns\n", static_cast<unsigned long long>(restarts.mail_lost));
+    CHECK(finished >= 20 && killed >= 20);
+    std::printf("  %d turns finished, %d killed, %lld sent\n", finished, killed, static_cast<long long>(sent));
+}
+
 struct Case { const char* name; void (*run)(); };
 const Case cases[] = {
+    {"a_turn_that_does_not_commit_did_nothing", a_turn_that_does_not_commit_did_nothing},
+    {"a_commit_sends_spawns_and_stops_in_order", a_commit_sends_spawns_and_stops_in_order},
+    {"a_held_message_has_its_place_in_the_mailbox", a_held_message_has_its_place_in_the_mailbox},
+    {"a_held_message_can_outlive_its_target", a_held_message_can_outlive_its_target},
+    {"a_tenant_that_fails_takes_its_held_messages_along", a_tenant_that_fails_takes_its_held_messages_along},
+    {"a_commit_outside_the_stored_bytes_does_nothing", a_commit_outside_the_stored_bytes_does_nothing},
+    {"kills_never_part_the_state_from_its_messages", kills_never_part_the_state_from_its_messages},
     {"confidential_compute_request_never_falls_back_to_plain_vm",
      confidential_compute_request_never_falls_back_to_plain_vm},
     {"equal_offsets_are_different_memory", equal_offsets_are_different_memory},

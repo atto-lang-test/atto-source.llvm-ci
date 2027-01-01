@@ -11,6 +11,7 @@ pub const STATE_ARRAY: u64 = 4;
 pub struct MailActorSignature {
     pub messages: Vec<Ty>,
     pub init_types: Vec<Ty>,
+    init_names: Vec<String>,
     pub state_kinds: Vec<u64>,
     /// Each state field and its first runtime cell; an enum takes several, and an
     /// `InvertedArray` takes one per column.
@@ -44,6 +45,10 @@ pub struct MailActorProgram {
     pub serial: bool,
     pub messages: Vec<ActorValueLayout>,
     pub init: Vec<ActorValueLayout>,
+    /// "customer:String,number:int" for an operator who chooses a rollout's
+    /// actors by an argument; any other type is `other`. Two versions that
+    /// differ only in the names are compatible.
+    pub arguments: String,
     pub state_kinds: Vec<u64>,
     pub contract: MailActorContract,
     pub start: usize,
@@ -55,6 +60,15 @@ pub struct MailActorProgram {
 }
 
 impl MailActorSignature {
+    fn arguments(&self) -> String {
+        let each = self.init_names.iter().zip(&self.init_types);
+        let each = each.map(|(name, ty)| match ty {
+            Ty::Int => format!("{name}:int"),
+            Ty::Text => format!("{name}:String"),
+            _ => format!("{name}:other"),
+        });
+        each.collect::<Vec<_>>().join(",")
+    }
     /// Position among all arrays of the actor of the one in `cell`.
     fn state_array(&self, cell: usize) -> usize {
         let before = &self.state_kinds[..cell];
@@ -147,7 +161,7 @@ impl Parser {
     /// The result type, effects and body of a method declared outside its owner.
     pub(super) fn method_tail(
         &mut self,
-        (owner, type_parameters): (String, Vec<String>),
+        (owner, type_parameters): (String, Vec<generics::TypeParameter>),
         public: bool,
         receiver: Receiver,
         name: String,
@@ -251,7 +265,7 @@ pub(super) fn add_actor_field(fields: &mut Vec<RawField>, field: RawField) -> Re
 /// `using state...` clause, which only an actor can have.
 pub(super) struct OutsideMethod {
     pub(super) owner: String,
-    type_parameters: Vec<String>,
+    type_parameters: Vec<generics::TypeParameter>,
     public: bool,
     effects: Option<(bool, bool)>,
     function: RawFunction,
@@ -270,7 +284,7 @@ impl OutsideMethod {
         if self.effects.is_some() {
             return Err(error("E_STATE: a class method has no `using state` clause"));
         }
-        if self.type_parameters != class.type_parameters {
+        if !generics::TypeParameter::repeats(&self.type_parameters, &class.type_parameters) {
             return Err(error(format!(
                 "E_GENERIC: the receiver must repeat the type parameters of class {}",
                 class.name
@@ -540,6 +554,8 @@ impl Declarations {
             .map(|param| self.resolve_member(unit, &param.ty))
             .collect::<Result<Vec<_>, _>>()?;
         let init_layouts = layouts(&init_types)?;
+        let init_names = first.0.params.iter().map(|param| param.name.clone());
+        let init_names = init_names.collect();
         let mut open: HashMap<String, bool> = actor
             .fields
             .iter()
@@ -647,6 +663,7 @@ impl Declarations {
             mail: Some(MailActorSignature {
                 messages,
                 init_types,
+                init_names,
                 state_kinds,
                 slots,
                 literals,
@@ -1418,6 +1435,7 @@ impl Declarations {
                     serial: actor.serial,
                     messages: mail.message_layouts.clone(),
                     init: mail.init_layouts.clone(),
+                    arguments: mail.arguments(),
                     state_kinds: mail.state_kinds.clone(),
                     contract: self.mail_contract(actor, mail),
                     start: tasks[&actor.init.expect("start hook")],
@@ -1459,6 +1477,30 @@ mod tests {
 
     // A changed column must change the text: it is all that keeps an upgrade
     // from reading the arrays of the old code as something else.
+    #[test]
+    fn arguments_are_described_apart_from_the_contract() {
+        let described = |start: &str| {
+            let source = format!(
+                "define enum Tier {{ Basic, Gold }}
+                 define actor Cart as
+                   state {{ let int total = 0; }}
+                   {start}: void using state.write {{ return; }}
+                   receive(ActorMail<int> mail): void using state.write {{
+                     self.handle_state(critical-write |s| -> {{ s.total = mail.value; }});
+                   }}
+                 end
+                 pub fnc main(): int {{ val c = spawn Cart(\"a\", Tier.Basic, 1); c.send(1); return 0; }}"
+            );
+            let mut program = parse(&source, &[]).unwrap();
+            let actor = program.mail_actors.remove(0);
+            (actor.arguments, actor.contract.init)
+        };
+        let (first, contract) = described("init(String customer, Tier tier, int number)");
+        assert_eq!(first, "customer:String,tier:other,number:int");
+        let (renamed, same) = described("init(String buyer, Tier tier, int count)");
+        assert_eq!(renamed, "buyer:String,tier:other,count:int");
+        assert_eq!(contract, same);
+    }
     #[test]
     fn the_contract_names_every_state_array() {
         let source = "define enum Colour { Red, Blue }

@@ -195,6 +195,33 @@ static void* migrate_resource(void* context) {
     return NULL;
 }
 
+static void drop_nothing(void* context) { (void)context; }
+/* Rounds of a loop: far more records than a region holds at a time. */
+static void round_profile(void) {
+    int64_t values[] = {1, 2};
+    int context = 0;
+    require(ores_record_region_mark() == -1 && !ores_record_region_release(0));
+    require(ores_record_region_begin() == 0);
+    const int64_t older = ores_record_new(1, 2, values), mark = ores_record_region_mark();
+    require(!ores_record_region_release(mark));
+    for (int64_t i = 0; i < 200000; ++i) {
+        values[0] = i;
+        const int64_t one = ores_record_new(2, 1, values), two = ores_record_new(3, 2, values);
+        require(ores_record_get(one, 2, 0) == i && ores_record_get(two, 3, 1) == 2);
+        require(ores_record_region_release(mark) == 1);
+    }
+    require(ores_record_get(older, 1, 0) == 1 && ores_record_get(older, 1, 1) == 2);
+    /* A record with a native resource stays until the region ends. */
+    const int64_t owner = ores_record_new(4, 1, values);
+    require(ores_record_resource_attach(owner, 4, &context, drop_nothing) == 1);
+    require(!ores_record_region_release(mark) && ores_record_get(owner, 4, 0) == 199999);
+    require(ores_record_region_end() == 0);
+    /* A mark of another region frees nothing. */
+    require(ores_record_region_begin() == 0);
+    (void)ores_record_new(1, 2, values);
+    require(!ores_record_region_release(mark));
+    require(ores_record_region_end() == 0);
+}
 static void record_resource_profile(void) {
     const int64_t data = 42;
     int order[16] = {0};
@@ -565,6 +592,7 @@ int main(void) {
     wide_generation_profile();
     root_holder_profile();
     interleaved_scratch_profile();
+    round_profile();
     record_resource_profile();
     loop_round_profile();
     loop_round_resources();

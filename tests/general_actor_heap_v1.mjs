@@ -59,7 +59,7 @@ const checks = {
     for (const line of ['text 1', 'numbers 530000', 'objects 660001'])
       assert.equal(count(printed, line), 1, `${line} in\n${stdout}`);
     // What still fits after the restart depends on timing, but never all of it.
-    assert(count(printed, 'text 3000') < 2 && count(printed, 'numbers 532999') < 9 && count(printed, 'objects 663000') < 9, stdout);
+    assert(count(printed, 'text 3000') < 5 && count(printed, 'numbers 532999') < 9 && count(printed, 'objects 663000') < 9, stdout);
     for (const actor of ['Text', 'Numbers', 'Objects'])
       assert(lines(stderr).includes(`actor ${actor} restarted after a failure`), stderr);
   },

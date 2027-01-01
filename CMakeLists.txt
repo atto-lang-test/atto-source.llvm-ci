@@ -2464,6 +2464,18 @@ if(BUILD_TESTING)
     set_tests_properties(native_mcp_m0_read_only_host_policy_not_guest
         PROPERTIES TIMEOUT 20)
 
+    # Opt-in M1 compiler metadata helper, host-only until real driver evidence.
+    add_executable(oreslang-native-mcp-m1-descriptor-test
+        tests/native_mcp_compiler_descriptor_m1_test.cpp)
+    target_include_directories(oreslang-native-mcp-m1-descriptor-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(oreslang-native-mcp-m1-descriptor-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror -UNDEBUG>)
+    add_test(NAME native_mcp_m1_metadata_helper_not_guest
+        COMMAND oreslang-native-mcp-m1-descriptor-test)
+    set_tests_properties(native_mcp_m1_metadata_helper_not_guest
+        PROPERTIES TIMEOUT 15)
+
     # Compiler-level trait projection contract: closed-world HasFuture dispatch
     # for native ActorRef readiness and its one-shot Future<void> token.
     # Independently runnable without LLVM libraries or a guest scheduler.
@@ -3077,6 +3089,17 @@ if(BUILD_TESTING)
     set_tests_properties(native_int_array_model_differential PROPERTIES TIMEOUT 90)
 
     find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    # Compiler-owned nominal Error proof policy. Host-only proof object test:
+    # native source throw/raise/panic stay refused outside the protected forms.
+    add_executable(oreslang-native-nominal-error-admission-test
+        tests/native_nominal_error_admission_test.cpp)
+    target_include_directories(oreslang-native-nominal-error-admission-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_compile_options(oreslang-native-nominal-error-admission-test PRIVATE
+        $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror -UNDEBUG>)
+    add_test(NAME native_nominal_error_admission_host_only
+        COMMAND oreslang-native-nominal-error-admission-test)
+    set_tests_properties(native_nominal_error_admission_host_only PROPERTIES TIMEOUT 15)
     # Files copied from atto-source.cranelift may differ only as recorded.
     add_test(NAME native_nominal_upstream_delta
         COMMAND "${Python3_EXECUTABLE}"
@@ -5824,9 +5847,13 @@ if(BUILD_TESTING)
     oreslang_contract_test(reject_try_effectful_body
         native-try-effectful-body-reject.ores
         --diagnostic "native terminal try supports only return guards and final return")
+    # A protected return may call a function whose only failure is integer
+    # overflow: the catch covers it. Any other callee stays refused.
+    oreslang_contract_test(native_try_overflow_capable_call_return
+        native-try-overflow-capable-call-return.ores --run 5 --clang "${ORE_CLANG}")
     oreslang_contract_test(reject_try_throw_capable_return
         native-try-throw-capable-return-reject.ores
-        --diagnostic "native protected try return requires nonthrowing scalar/field read")
+        --diagnostic "native overflow catch can call only functions that return int arithmetic")
     # `trap e` now lowers to Option<int> (pure integer operand only). Using
     # it where an int is required must still reject, as on Java: there is no
     # implicit Option flatten/erase into a result, argument or operand.
@@ -6685,6 +6712,16 @@ if(BUILD_TESTING)
         -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
     add_test(NAME native_actor_scheduler_timers_phase
         COMMAND oreslang-native-actor-scheduler-timer-test)
+    add_executable(oreslang-native-actor-scheduler-fairness-test
+        tests/native_actor_scheduler_fairness_test.c
+        src/main/cpp/oreslang/runtime/NativeActorScheduler.c)
+    target_include_directories(oreslang-native-actor-scheduler-fairness-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_link_libraries(oreslang-native-actor-scheduler-fairness-test PRIVATE Threads::Threads)
+    target_compile_options(oreslang-native-actor-scheduler-fairness-test PRIVATE
+        -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+    add_test(NAME native_actor_scheduler_fairness
+        COMMAND oreslang-native-actor-scheduler-fairness-test)
     set_tests_properties(native_actor_scheduler_timers_phase PROPERTIES TIMEOUT 60)
 
     add_executable(oreslang-native-actor-scheduler-channel-test
@@ -7625,8 +7662,8 @@ if(BUILD_TESTING)
     target_compile_options(oreslang-supervisor-failure-lane-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
     add_test(NAME native_supervisor_failure_lane COMMAND oreslang-supervisor-failure-lane-test)
     oreslang_contract_test(reject_throw_effect unsupported-throw-effect.ores --diagnostic "native exceptional-control boundary unsupported")
-    oreslang_contract_test(reject_raise_effect unsupported-raise-effect.ores --diagnostic "native exceptional-control boundary unsupported")
-    oreslang_contract_test(reject_panic_effect unsupported-panic-effect.ores --diagnostic "native exceptional-control boundary unsupported")
+    oreslang_contract_test(reject_raise_effect unsupported-raise-effect.ores --diagnostic "raise requires owned non-null canonical std/error.Error")
+    oreslang_contract_test(reject_panic_effect unsupported-panic-effect.ores --diagnostic "panic requires owned non-null canonical std/error.Error")
     oreslang_contract_test(reject_recover_effect unsupported-recover-effect.ores --diagnostic "native exceptional-control boundary unsupported")
 
     add_executable(oreslang-critical-gate-test tests/critical_gate_test.cpp)

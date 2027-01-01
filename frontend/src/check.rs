@@ -1887,8 +1887,21 @@ impl<'a> FnCx<'a> {
     }
 
     fn declare(&mut self, name: &str, ty: Type, mutable: bool, pos: Pos) -> R<u32> {
-        if self.scopes.last().unwrap().iter().any(|l| l.name == name) {
-            return Err(Diagnostic::new(pos, "E_DUPLICATE", format!("duplicate binding '{name}'")));
+        self.declare_local(name, ty, mutable, false, pos)
+    }
+
+    // Stage the lexical-shadowing change in the copied scalar subset only.
+    // Parameters, fixed locals and non-scalar lifetimes remain fail-closed.
+    fn declare_local(&mut self, name: &str, ty: Type, mutable: bool,
+                     scalar_let_shadow: bool, pos: Pos) -> R<u32> {
+        if let Some(previous) = self.scopes.last().unwrap().iter().rev().find(|l| l.name == name) {
+            let eligible = scalar_let_shadow && mutable && previous.mutable
+                && previous.mail.is_none() && previous.slot >= self.nparams
+                && matches!(previous.ty, Type::Int | Type::Bool)
+                && matches!(ty, Type::Int | Type::Bool);
+            if !eligible {
+                return Err(Diagnostic::new(pos, "E_DUPLICATE", format!("duplicate binding '{name}'")));
+            }
         }
         if name == "self" {
             return Err(Diagnostic::new(pos, "E_RESERVED", "'self' cannot be rebound"));
@@ -2081,7 +2094,8 @@ impl<'a> FnCx<'a> {
                     return Err(Diagnostic::new(*pos, "E_GENERATOR_OWNERSHIP",
                         "generator handles must be consumed by for-in until owned bindings support close"));
                 }
-                let slot = self.declare(name, v.ty, *kind == BindKind::Let, *pos)?;
+                let is_let = *kind == BindKind::Let;
+                let slot = self.declare_local(name, v.ty, is_let, is_let, *pos)?;
                 if self.owner == Owner::TopLevel && matches!(v.ty, Type::Class(_))
                     && (matches!(init.kind, ExprKind::New(..)) || matches!(&init.kind,
                         ExprKind::Call(op, _) if matches!(op.as_str(), "$copy_shallow" | "$copy_deep"))) {
@@ -2359,8 +2373,22 @@ impl<'a> FnCx<'a> {
                     format!("unreachable match arm {}: earlier arms already match every value", i + 1),
                 ));
             }
+            let (pattern, alias) = match &arm.pattern {
+                Pattern::Alias { inner, name, ty, rebind } => {
+                    if !matches!(sty, Type::Int | Type::Bool) {
+                        return Err(Diagnostic::new(arm.pos, "E_UNSUPPORTED", "match aliases require a copied scalar subject"));
+                    }
+                    if let Some(t) = *ty {
+                        let t = self.resolve(t, arm.pos)?;
+                        if t != sty { return Err(type_err(arm.pos, "match alias annotation must equal the subject type")); }
+                    }
+                    (inner.as_ref(), Some((name.as_str(), *rebind)))
+                }
+                p => (p, None),
+            };
             // (pattern test, literal key for reachability, binding name)
-            let (test, keys, bind): (Option<TE>, Option<Vec<i64>>, Option<&str>) = match &arm.pattern {
+            let (test, keys, bind): (Option<TE>, Option<Vec<i64>>, Option<&str>) = match pattern {
+                Pattern::Alias { .. } => return Err(Diagnostic::new(arm.pos, "E_SYNTAX", "nested alias")),
                 Pattern::Approval { .. } => return Err(Diagnostic::new(arm.pos, "E_MATCH", "conditional approval outside checked gate")),
                 Pattern::Wild => (None, None, None),
                 Pattern::Bind(n) => (None, None, Some(n.as_str())),
@@ -2495,6 +2523,14 @@ impl<'a> FnCx<'a> {
             self.scopes.push(Vec::new());
             let r = (|| -> R<(TE, Vec<TStmt>)> {
                 let mut body = Vec::new();
+                let mut alias_slot = None;
+                if let Some((n, rebind)) = alias {
+                    let slot = self.declare(n, sty, false, arm.pos)?;
+                    alias_slot = Some((slot, rebind));
+                    let assignment = TStmt::Set(slot, get());
+                    if arm.guard.is_some() { match_setup.push(assignment); }
+                    else { body.push(assignment); }
+                }
                 if let Some(n) = bind {
                     let slot = self.declare(n, sty, false, arm.pos)?;
                     let assignment = TStmt::Set(slot, get());
@@ -2509,6 +2545,11 @@ impl<'a> FnCx<'a> {
                     Some(g) => Some(self.cond(g, "match guard")?),
                     None => None,
                 };
+                // Guards see fixed slots; only the selected body may reassign.
+                if let Some((slot, true)) = alias_slot {
+                    let local = self.scopes.last_mut().unwrap().iter_mut().find(|l| l.slot == slot).expect("alias local exists");
+                    local.mutable = true;
+                }
                 let at_arm = self.moved.clone();
                 body.extend(self.stmts(&arm.body)?);
                 if !returns(&body) {
@@ -2657,6 +2698,7 @@ impl<'a> FnCx<'a> {
                     format!("unreachable match arm {}: prior arms cover every variant", i + 1)));
             }
             let (key, payload_name, payload_ty) = match &arm.pattern {
+                Pattern::Alias { .. } => return Err(Diagnostic::new(arm.pos, "E_UNSUPPORTED", "whole ADT aliases require checked ownership")),
                 Pattern::Wild => (None, None, None),
                 Pattern::Bind(n) => (None, Some(n.as_str()), Some(sty)),
                 Pattern::Adt(name, bind) => {
@@ -3675,10 +3717,10 @@ impl<'a> FnCx<'a> {
     /// callee. Do not give general value()/consume() a class field handle.
     fn exclusive_nested_arg(&mut self, arg: &Expr, want: Type) -> R<TE> {
         let ExprKind::Call(marker, inner) = &arg.kind else {
-            return Err(Diagnostic::new(arg.pos, "E_BORROW", "exclusive formal requires explicit mut argument"));
+            return Err(Diagnostic::new(arg.pos, "E_BORROW", "a mut parameter needs borrow! at the call"));
         };
         if marker != "$mut_arg" || inner.len() != 1 {
-            return Err(Diagnostic::new(arg.pos, "E_BORROW", "exclusive formal requires explicit mut argument"));
+            return Err(Diagnostic::new(arg.pos, "E_BORROW", "a mut parameter needs borrow! at the call"));
         }
         let mut path = Vec::new();
         let mut base = &inner[0];
@@ -4176,7 +4218,7 @@ impl<'a> FnCx<'a> {
     }
 
     fn call(&mut self, name: &str, args: &[Expr], pos: Pos) -> R<TE> {
-        if name == "$mut_arg" { return Err(Diagnostic::new(pos, "E_BORROW", "mut argument requires a verified exclusive formal")); }
+        if name == "$mut_arg" { return Err(Diagnostic::new(pos, "E_BORROW", "borrow! argument requires a verified exclusive formal")); }
         if matches!(name, "$copy_shallow" | "$copy_deep") {
             return self.copy_value(name, args, pos, false);
         }

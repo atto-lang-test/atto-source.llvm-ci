@@ -297,6 +297,8 @@ int main(int argc, char** argv) {
     for (const auto invalid : {"borrow! mut!foo", "borrow! mut!! foo",
                                "borrow! mut!/*gap*/ foo", "borrow! mut!"})
         reject_with_diagnostic(invalid, "E_BANG_KEYWORD_WHITESPACE");
+    for (const auto invalid : {"mut foo", "mut! foo", "mut foo.bar"})
+        reject_with_diagnostic(invalid, "E_CALLSITE_MUT_REQUIRES_BORROW");
     reject_with_diagnostic("borrow! mut! mut foo", "duplicate mutable borrow qualifier");
     reject_with_diagnostic("borrow! mut mut! foo", "duplicate mutable borrow qualifier");
     {

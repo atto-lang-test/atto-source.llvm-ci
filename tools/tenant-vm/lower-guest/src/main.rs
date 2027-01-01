@@ -2,6 +2,9 @@
 //!
 //! `.atto -> LLVM IR -> wasm32 -> ADMIT -> wasm2c -> clang -> guest library + manifest`
 //!
+//! With `--typed-compiler`, `atto-nominal-wasm` of atto-source.rs compiles `.atto` straight to Wasm instead. Its actors take
+//! typed messages, and `actors.json` beside the manifest says which. A `.wasm` file from that compiler works the same way.
+//!
 //! This tool, not the host, is the security boundary: it is what makes the addressing rule true of tenant code. It fails
 //! closed. Anything it cannot positively recognize is refused, and tenant input cannot reach a tool without a time and
 //! memory limit, because it would otherwise be able to stall the service or exhaust memory while being compiled.
@@ -9,10 +12,12 @@
 //! Run it on a machine or under a sandbox you are willing to lose: clang and wasm2c parse data the tenant chose. Its output
 //! is pinned by digest, and only that digest should be loaded.
 mod admit;
+mod interface;
 mod sha256;
 mod tools;
 
 use admit::{admit, Report, HOST_IMPORTS, MAX_MODULE_BYTES, PAGE};
+use interface::Interface;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -33,6 +38,7 @@ pub fn refuse<T>(why: impl Into<String>) -> Result<T, Refused> {
 // Part of this tool, so that a guest can not be built with an adapter or clamps of another version.
 const ADAPTER: &str = include_str!("../../guest_adapter.c");
 const CLAMPS: &str = include_str!("../../guest_speculation.h");
+const CLAMP: &str = include_str!("../../guest_clamp.h");
 const GUEST_ABI: &str = include_str!("../../../../src/main/cpp/oreslang/runtime/TenantVmGuestAbi.h");
 
 const MAX_MEMORY_BYTES: u64 = 256 << 20;
@@ -67,8 +73,10 @@ struct Options {
     guard: bool,
     memory_bytes: u64,
     scratch_bytes: u64,
+    state_bytes: u64,
     wasm_rt_include: String,
     compiler: String,
+    typed_compiler: Option<String>,
     clang: String,
     wasm_clang: String,
     wasm_ld: String,
@@ -83,7 +91,9 @@ struct Options {
 const USAGE: &str = "usage: atto-lower-guest INPUT --out FOLDER [options]
 
 INPUT is .atto, .ll, .wat or .wasm
-  --compiler FILE           oreslang-llvmc, for .atto
+  --compiler FILE           oreslang-llvmc, for .atto with actors that take one int
+  --typed-compiler FILE     atto-nominal-wasm, for .atto with actors that take typed messages
+  --state-bytes N           what such an actor can keep between messages (16384)
   --clang FILE              lowers generated C for this host
   --wasm-clang FILE         lowers IR to wasm32, when --clang cannot
   --wasm-ld, --wat2wasm, --wasm2c, --nm, --objdump FILE
@@ -106,8 +116,10 @@ impl Options {
             guard: false,
             memory_bytes: 2 * PAGE,
             scratch_bytes: 4096,
+            state_bytes: 16384,
             wasm_rt_include: String::new(),
             compiler: "oreslang-llvmc".into(),
+            typed_compiler: None,
             clang: "clang".into(),
             wasm_clang: String::new(),
             wasm_ld: "wasm-ld".into(),
@@ -134,6 +146,8 @@ impl Options {
                 "--out" => out = Some(PathBuf::from(value)),
                 "--wasm-rt-include" => wasm_rt_include = Some(value),
                 "--compiler" => options.compiler = value,
+                "--typed-compiler" => options.typed_compiler = Some(value),
+                "--state-bytes" => options.state_bytes = number()?,
                 "--clang" => options.clang = value,
                 "--wasm-clang" => options.wasm_clang = value,
                 "--wasm-ld" => options.wasm_ld = value,
@@ -241,10 +255,17 @@ fn source_kinds(ir: &str) -> Result<Kinds, Refused> {
     Ok(Kinds { actors: indexes.len(), main: ir.contains("define i64 @main()") })
 }
 
-fn required_exports(kinds: Option<Kinds>) -> Vec<String> {
-    let Some(kinds) = kinds else { return vec!["turn".into()] };
+fn required_exports(kinds: Kinds) -> Vec<String> {
     let actor = |i| ACTOR_EXPORTS.iter().map(move |name| format!("oreslang_vm_actor_{i}_{name}"));
     (0..kinds.actors).flat_map(actor).chain(kinds.main.then(|| "main".into())).collect()
+}
+
+/// One turn function for each actor and for main, and what a restart needs.
+fn typed_exports(kinds: Kinds) -> Vec<String> {
+    let turns = (0..kinds.actors).map(|i| format!("atto_turn_{i}"));
+    let main = kinds.main.then(|| "atto_turn_main".into());
+    let state = ["atto_state_at", "atto_state_length", "atto_restore"].map(String::from);
+    turns.chain(main).chain(state).collect()
 }
 
 /// Returns the module, and for source also its kinds.
@@ -261,6 +282,20 @@ fn to_wasm(options: &Options, work: &Work, source: &[u8]) -> Result<(Vec<u8>, Op
             let mut arguments = locked_features(options, &options.wat2wasm)?;
             arguments.extend([input.into(), "-o".into(), wasm.clone()]);
             limits.run("wat2wasm", &options.wat2wasm, &arguments)?;
+            None
+        }
+        Some("atto") if options.typed_compiler.is_some() => {
+            let compiler = options.typed_compiler.as_deref().unwrap_or_default();
+            let state = options.state_bytes.to_string();
+            // That compiler refuses a path with "..".
+            let (folder, name) = (options.input.parent(), options.input.file_name().unwrap_or_default());
+            let folder = folder.filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            let input = fs::canonicalize(folder)?.join(name);
+            limits.run(
+                "compile",
+                compiler,
+                &["--tenant-vm", "--state-bytes", &state, &input.to_string_lossy(), "-o", &wasm],
+            )?;
             None
         }
         Some(extension @ ("atto" | "ores" | "ll")) => {
@@ -285,7 +320,7 @@ fn to_wasm(options: &Options, work: &Work, source: &[u8]) -> Result<(Vec<u8>, Op
                 "--stack-first".into(),
                 format!("--allow-undefined-file={allowed}"),
             ]);
-            link.extend(required_exports(Some(kinds)).iter().map(|name| format!("--export={name}")));
+            link.extend(required_exports(kinds).iter().map(|name| format!("--export={name}")));
             link.extend([object.clone(), "-o".into(), wasm.clone()]);
             limits.run("wasm-ld", &options.wasm_ld, &link)?;
             Some(kinds)
@@ -399,11 +434,12 @@ fn check_library(options: &Options, objects: &[String], library: &str) -> Result
     Ok(())
 }
 
-fn compile(options: &Options, work: &Work, report: &Report, source: bool) -> Result<String, Refused> {
+fn compile(options: &Options, work: &Work, report: &Report, actors: &[String]) -> Result<String, Refused> {
     let file = |name: &str| work.file(name);
     fs::create_dir_all(file("oreslang/runtime"))?;
     fs::write(file("oreslang/runtime/TenantVmGuestAbi.h"), GUEST_ABI)?;
     fs::write(file("guest_adapter.c"), ADAPTER)?;
+    fs::write(file("guest_clamp.h"), CLAMP)?;
     let checks = if options.guard {
         "-DWASM_RT_MEMCHECK_GUARD_PAGES=1 -DWASM_RT_SKIP_SIGNAL_RECOVERY=1"
     } else {
@@ -431,9 +467,7 @@ fn compile(options: &Options, work: &Work, report: &Report, source: bool) -> Res
     if !MACOS {
         flags.push("-fstack-clash-protection".into()); // Apple's linker and ABI probe large frames already
     }
-    if source {
-        flags.push("-DORES_VM_SOURCE_ACTOR=1".into());
-    }
+    flags.extend(actors.iter().cloned());
     flags.extend(options.test_defines.iter().map(|define| format!("-D{define}")));
     let mut objects = Vec::new();
     for (name, from) in [("guest", "guest.c"), ("adapter", "guest_adapter.c")] {
@@ -492,8 +526,23 @@ fn lower(options: &Options) -> Result<String, Refused> {
     }
     let source = fs::read(&options.input)?;
     let work = Work::new()?;
-    let (module, kinds) = to_wasm(options, &work, &source)?;
-    let report = admit(&module, &required_exports(kinds), options.memory_bytes)?;
+    let (module, source_kinds) = to_wasm(options, &work, &source)?;
+    let report = admit(&module, options.memory_bytes)?;
+    let interface = match (&report.actors, source_kinds) {
+        (Some(_), Some(_)) => return refuse("the IR brought a section about typed actors"),
+        (Some(text), None) => Some(Interface::read(text)?),
+        (None, _) => None,
+    };
+    let typed = interface.as_ref().map(|typed| Kinds { actors: typed.actors(), main: typed.has_main() });
+    if options.typed_compiler.is_some() && typed.is_none() {
+        return refuse("the typed compiler's module does not say which actors it has");
+    }
+    report.require(&match (source_kinds, typed) {
+        (Some(kinds), _) => required_exports(kinds),
+        (_, Some(kinds)) => typed_exports(kinds),
+        _ => vec!["turn".into()],
+    })?;
+    let kinds = source_kinds.or(typed);
 
     // Validation happens here too, with every feature that `admit` does not expect turned off.
     let (wasm, generated) = (work.file("guest.wasm"), work.file("guest.c"));
@@ -508,18 +557,27 @@ fn lower(options: &Options) -> Result<String, Refused> {
         let header = fs::read_to_string(work.file("guest.h"))?;
         let mut lines = String::new();
         for i in 0..kinds.actors {
-            let names: Result<Vec<String>, Refused> = ACTOR_EXPORTS
-                .iter()
-                .map(|name| generated_name(&header, &format!("oreslang_vm_actor_{i}_{name}")))
-                .collect();
+            let exports = if typed.is_some() {
+                vec![format!("atto_turn_{i}")]
+            } else {
+                ACTOR_EXPORTS.iter().map(|name| format!("oreslang_vm_actor_{i}_{name}")).collect()
+            };
+            let names: Result<Vec<String>, Refused> =
+                exports.iter().map(|name| generated_name(&header, name)).collect();
             lines += &format!("ORES_VM_ACTOR({i}, {})\n", names?.join(", "));
         }
         if kinds.main {
-            lines += &format!("ORES_VM_MAIN({}, {})\n", kinds.actors, generated_name(&header, "main")?);
+            let name = if typed.is_some() { "atto_turn_main" } else { "main" };
+            lines += &format!("ORES_VM_MAIN({}, {})\n", kinds.actors, generated_name(&header, name)?);
         }
         fs::write(work.file("kinds.inc"), lines)?;
     }
-    let library = fs::read(compile(options, &work, &report, kinds.is_some())?)?;
+    let defines = match &interface {
+        Some(typed) => vec!["-DORES_VM_TYPED_ACTORS=1".into(), format!("-DORES_VM_STATE_BYTES={}u", typed.state_bytes)],
+        None if kinds.is_some() => vec!["-DORES_VM_SOURCE_ACTOR=1".into()],
+        None => vec![],
+    };
+    let library = fs::read(compile(options, &work, &report, &defines)?)?;
     let digest = sha256::hex(&library);
     let version = |name: &str, tool: &str| -> Result<String, Refused> {
         let text = String::from_utf8_lossy(&options.limits.run(name, tool, &["--version"])?).into_owned();
@@ -563,6 +621,13 @@ fn lower(options: &Options) -> Result<String, Refused> {
     // Only what passed every check gets here. A reader between the two sees a digest that does not match, and refuses.
     fs::create_dir_all(&options.out)?;
     replace(&options.out.join(name), &library)?;
+    // Names the library it is about, so a reader notices one that an earlier build left.
+    let about = options.out.join("actors.json");
+    match &interface {
+        Some(typed) => replace(&about, typed.json(&digest).as_bytes())?,
+        None if about.exists() => fs::remove_file(&about)?,
+        None => {}
+    }
     replace(&options.out.join("manifest.json"), manifest.as_bytes())?;
     Ok(format!(r#"{{"sha256": "{digest}", "library": "{name}", "mode": "{mode}"}}"#))
 }
@@ -600,7 +665,8 @@ mod tests {
         let actor = |i: usize| format!("define i64 @oreslang_vm_actor_{i}_on_message(i64 %0)\n");
         let kinds = source_kinds(&(actor(1) + &actor(0) + "define i64 @main() {")).unwrap();
         assert!(kinds.actors == 2 && kinds.main);
-        assert_eq!(required_exports(Some(kinds)).len(), 11);
+        assert_eq!(required_exports(kinds).len(), 11);
+        assert_eq!(typed_exports(kinds).len(), 6);
         for bad in [String::new(), actor(1), actor(0) + &actor(0), actor(0) + &actor(2)] {
             assert!(source_kinds(&bad).is_err(), "{bad}");
         }

@@ -534,6 +534,25 @@ int32_t ores_record_round_end(int64_t mark, int64_t* kept, int64_t count) {
     return 1;
 }
 
+/* One round of a loop: what it makes after the mark goes when it ends. */
+int64_t ores_record_region_mark(void) {
+    const Region* r = current_region();
+    return r->active ? ores_region_handle(r->generation, r->count) : -1;
+}
+/* The caller proves that no record from after the mark is used again. A mark of
+ * another region, or a record with a native resource, frees nothing. */
+int32_t ores_record_region_release(int64_t mark) {
+    Region* r = current_region();
+    const size_t kept = ores_region_handle_slot(mark);
+    if (mark < 0 || !r->active || r->failed || kept >= r->count ||
+            mark != ores_region_handle(r->generation, kept)) return 0;
+    for (const RecordResource* attached = r->resources; attached; attached = attached->next)
+        if (attached->slot > kept) return 0;
+    r->used = r->index[kept];
+    r->count = kept;
+    return 1;
+}
+
 static int64_t end_region(Region* r) {
     if (!r->active) return 1;
     const int64_t result = r->failed ? 1 : 0;
