@@ -764,6 +764,7 @@ impl Checker<'_> {
             uses_stdout: false,
             uses_process: false,
             uses_http: false,
+            awaits_future: false,
             uses_cli: true,
             uses_channel_probe: false,
             uses_nio: false,

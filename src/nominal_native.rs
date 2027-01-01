@@ -1481,6 +1481,7 @@ impl Lower<'_, '_> {
             }
             Guest::CliMixedSelect(..)
             | Guest::SuspCall(..)
+            | Guest::HeldAwait(..)
             | Guest::TrapAwait(..)
             | Guest::StreamSink(..) => {
                 return Err("E_CLI_V2_EXPRESSION_REQUIRES_CONTINUATION".into());
@@ -2120,6 +2121,10 @@ fn collect_expr(expr: &Guest, texts: &mut BTreeMap<String, ()>, calls: &mut Vec<
             for (_, arm) in arms {
                 collect_expr(arm, texts, calls);
             }
+        }
+        Guest::HeldAwait(future, _, targets) => {
+            calls.extend(targets.iter().map(|(_, function, _)| *function));
+            collect_expr(future, texts, calls);
         }
         Guest::SuspCall(function, args) => {
             calls.push(*function);
