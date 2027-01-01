@@ -11,6 +11,7 @@
 #include <sys/socket.h>
 #endif
 #include "AttoActorMemoryV1.hpp"
+#include "AttoScheduleControlV1.h"
 #include "AttoSourceActorUpgradeV1.h"
 #include "NativeOresVM.h"
 #include "NativeRecordRegion.h"
@@ -88,6 +89,10 @@ void require(bool condition) {
         std::abort();
 }
 uint64_t now_ns() {
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
+    if (atto_schedule_active())
+        return atto_schedule_clock_ns();
+#endif
     timespec value{};
     require(clock_gettime(CLOCK_MONOTONIC, &value) == 0);
     return uint64_t(value.tv_sec) * 1000000000ull + uint64_t(value.tv_nsec);
@@ -331,6 +336,9 @@ struct ProcessOptions {
     std::set<std::string> allowed_paths;
     std::vector<std::string> network_listen_grants;
     int actor_control = -1; // the operator's end of actor hot upgrade
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
+    const char *schedule_plan = nullptr, *schedule_trace = nullptr;
+#endif
     uint64_t actor_drain_ns = 30000000000ull; // how long suspended receives may hold up a migration
     std::string actor_deploy_socket, actor_store; // the endpoint of `atto deploy`
     uint64_t actor_confirm_ns = 10000000000ull;   // when a start on stored versions counts as a good one
@@ -382,6 +390,12 @@ ProcessOptions options(int argc, char **argv) {
             if (result.network_listen_grants.size() >= 64)
                 throw std::runtime_error("too many TCP listen grants");
             result.network_listen_grants.emplace_back(arg.substr(19));
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
+        } else if (arg == "--schedule-plan" && i + 1 < argc) {
+            result.schedule_plan = argv[++i];
+        } else if (arg == "--schedule-trace" && i + 1 < argc) {
+            result.schedule_trace = argv[++i];
+#endif
         } else if (arg == "--carriers" && i + 1 < argc) {
             const auto raw = std::string(argv[++i]);
             size_t end = 0;
@@ -436,6 +450,14 @@ ProcessOptions options(int argc, char **argv) {
         throw std::runtime_error("use either --actor-control-fd or --actor-control-socket");
     if (!result.actor_store.empty() && result.actor_deploy_socket.empty())
         throw std::runtime_error("--actor-store needs --actor-control-socket");
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
+    if (result.schedule_plan || result.schedule_trace) {
+        if (!atto_schedule_open(result.schedule_plan, result.schedule_trace))
+            throw std::runtime_error("invalid --schedule-plan or --schedule-trace");
+    }
+    if (atto_schedule_active())
+        result.carriers = 1; // also for a run that the run server started
+#endif
     return result;
 }
 } // namespace
@@ -1084,6 +1106,7 @@ bool complete_channel(OresSourceRootContextV1 &context, Pending &pending) {
             if (channel.values.size() == channel.capacity)
                 return false;
             require(pending.value.has_value());
+            ATTO_SCHEDULE_RECORD("Q %lld w %lld", (long long)pending.owner_task, (long long)pending.future);
             channel.values.push_back(std::move(*pending.value));
             pending.value.reset();
         }
@@ -1093,6 +1116,7 @@ bool complete_channel(OresSourceRootContextV1 &context, Pending &pending) {
                 return false;
             pending.write_error = channel_closed_failure();
         } else {
+            ATTO_SCHEDULE_RECORD("Q %lld r %lld", (long long)pending.owner_task, (long long)pending.future);
             pending.value = std::move(channel.values.front());
             channel.values.pop_front();
         }
@@ -1445,9 +1469,23 @@ bool pipe_children_done(const OresSourceRootContextV1 &context, int64_t owner) {
     }
     return true;
 }
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
+bool complete_local_pending_step_locked(OresSourceRootContextV1 &context, Pending &pending);
 bool complete_local_pending_locked(OresSourceRootContextV1 &context, Pending &pending) {
     if (pending.completed)
         return true;
+    if (!complete_local_pending_step_locked(context, pending))
+        return false;
+    ATTO_SCHEDULE_RECORD("H %lld %d %lld", (long long)pending.owner_task, static_cast<int>(pending.kind),
+                         (long long)pending.future);
+    return true;
+}
+bool complete_local_pending_step_locked(OresSourceRootContextV1 &context, Pending &pending) {
+#else
+bool complete_local_pending_locked(OresSourceRootContextV1 &context, Pending &pending) {
+    if (pending.completed)
+        return true;
+#endif
     switch (pending.kind) {
     case PendingKind::pipe_graph:
         return complete_pipe_graph_locked(context, pending);
@@ -1497,6 +1535,10 @@ bool complete_local_pending_locked(OresSourceRootContextV1 &context, Pending &pe
         break;
     }
     return pending.completed;
+}
+// What a wait in a schedule trace is for: an id, or a deadline.
+[[maybe_unused]] long long schedule_object(const Pending &pending) {
+    return static_cast<long long>(pending.kind == PendingKind::sleep ? static_cast<int64_t>(pending.deadline) : pending.future);
 }
 bool local_pending(PendingKind kind) {
     return kind == PendingKind::actor_spawn || kind == PendingKind::actor_request || kind == PendingKind::actor_done ||
@@ -2207,11 +2249,14 @@ bool complete_pending(OresSourceRootContextV1 &context, Pending &pending) {
     }
     if (pending.kind == PendingKind::sleep) {
         pending.completed = now_ns() >= pending.deadline;
+        if (pending.completed)
+            ATTO_SCHEDULE_RECORD("H %lld %d 0", (long long)pending.owner_task, static_cast<int>(pending.kind));
         return pending.completed;
     }
     if (pending.kind == PendingKind::net_accept || pending.kind == PendingKind::net_read ||
         pending.kind == PendingKind::net_write) {
         using namespace ores::source_tcp;
+        ATTO_SCHEDULE_RECORD("H %lld %d 0", (long long)pending.owner_task, static_cast<int>(pending.kind));
         Error error;
         Progress progress;
         if (pending.kind == PendingKind::net_accept)
@@ -2528,6 +2573,7 @@ void task_finish(OresSourceTaskContextV1 &task, bool success, int64_t result) {
     else
         task.error = io_failure(ECANCELED, "task failed or cancelled");
     task.operation_failure.reset();
+    ATTO_SCHEDULE_RECORD("J %lld", (long long)task.id);
     task.completed = true;
     abandon_task_pending_locked(context, task);
     require(children_finished(context, task.id));
@@ -2603,6 +2649,8 @@ void task_turn(OresSourceTaskContextV1 &task, bool resume, bool cancelled) {
     }
     if (status == ORES_SOURCE_ROOT_SUSPENDED && task.pending.kind != PendingKind::none &&
         !task.pending.completed) {
+        ATTO_SCHEDULE_RECORD("K %lld %d %lld", (long long)task.id, static_cast<int>(task.pending.kind),
+                             schedule_object(task.pending));
         task_detach(task);
         task_arm(task);
     } else {
@@ -2886,6 +2934,7 @@ void guest_turn(OresSourceRootContextV1 &context, bool resume) {
         }
         if (status == ORES_SOURCE_ROOT_SUSPENDED && context.pending.kind != PendingKind::none &&
             !context.pending.completed) {
+            ATTO_SCHEDULE_RECORD("K 0 %d %lld", static_cast<int>(context.pending.kind), schedule_object(context.pending));
             detach(context);
             arm_pending(context);
         } else if (status == ORES_SOURCE_ROOT_COMPLETED && context.pending.kind == PendingKind::none &&
@@ -2907,6 +2956,7 @@ void data(void *raw, size_t slot, uint64_t payload) {
         return;
     }
     if (slot) {
+        ATTO_SCHEDULE_RECORD("M %zu", slot);
         if (payload)
             actor_turn(context, slot, payload);
         else
@@ -2924,6 +2974,7 @@ void wake(void *raw, size_t slot, OresNativeWakeTicket ticket, OresNativeWakeOut
         return;
     }
     if (slot) {
+        ATTO_SCHEDULE_RECORD("M %zu", slot);
         actor_pipe_wake(context, slot, ticket, outcome);
         return;
     }
@@ -3002,7 +3053,25 @@ class Nonblocking {
                 (void)fcntl(fd, F_SETFL, saved_[fd]);
     }
 };
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
+// Nothing can run any more. If main has not finished, what is left waits for
+// something that cannot happen.
+void schedule_idle(void *raw) {
+    auto &context = *static_cast<OresSourceRootContextV1 *>(raw);
+    {
+        std::lock_guard<std::mutex> guard(context.finish_mutex);
+        if (context.done)
+            return;
+    }
+    atto_schedule_give_up("deadlock", ATTO_SCHEDULE_EXIT_DEADLOCK);
+}
+#endif
 int run(OresSourceRootContextV1 &context) {
+    auto host_poll = std::chrono::microseconds(10000);
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
+    if (atto_schedule_active())
+        host_poll = std::chrono::microseconds(100); // thousands of short runs wait here
+#endif
     Nonblocking endpoints(context.stdio);
 #if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
     ActorControl control(context.config.actor_control);
@@ -3053,6 +3122,12 @@ int run(OresSourceRootContextV1 &context) {
     require(ores_native_actor_scheduler_configure_timers(
         context.scheduler, profile_task_limit + 1 + (has_mail_actors ? 16384 : 0)));
     require(ores_native_actor_scheduler_configure_io(context.scheduler, profile_task_limit + 1));
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
+    if (atto_schedule_active()) {
+        ores_native_actor_scheduler_control_schedule(context.scheduler);
+        atto_schedule_on_idle(schedule_idle, &context);
+    }
+#endif
     context.root = ores_native_actor_scheduler_spawn(context.scheduler, 0);
     require(context.root.scheduler_domain);
     if (main.actor_slots > 1) {
@@ -3064,7 +3139,7 @@ int run(OresSourceRootContextV1 &context) {
                 ORES_NATIVE_SEND_ACCEPTED);
     std::unique_lock<std::mutex> lock(context.finish_mutex);
     while (!context.done) {
-        context.finished.wait_for(lock, std::chrono::milliseconds(10));
+        context.finished.wait_for(lock, host_poll);
         lock.unlock();
         publish_worker_notices(context);
 #if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
@@ -3117,7 +3192,7 @@ int run(OresSourceRootContextV1 &context) {
         if (settled)
             break;
         std::unique_lock<std::mutex> retirement_lock(context.finish_mutex);
-        context.finished.wait_for(retirement_lock, std::chrono::milliseconds(10));
+        context.finished.wait_for(retirement_lock, host_poll);
     }
     require(ores_native_actor_scheduler_drain(context.scheduler));
     if (context.workers.scheduler_domain) {
@@ -3911,6 +3986,18 @@ extern "C" int32_t ores_source_cli_sqlite_connection_close(int64_t connection, O
     return ORES_SOURCE_OP_OK;
 }
 int main(int argc, char **argv) {
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
+    // Each run is a fork of this process, made before it has any thread.
+    std::vector<char *> served;
+    if (argc > 2 && std::string_view(argv[1]) == "--schedule-serve") {
+        atto_schedule_serve(argv[2]);
+        served = {argv[0]};
+        served.insert(served.end(), argv + 3, argv + argc);
+        argc = static_cast<int>(served.size());
+        served.push_back(nullptr);
+        argv = served.data();
+    }
+#endif
     try {
         OresSourceRootContextV1 context(options(argc, argv));
         return run(context);
@@ -4050,6 +4137,7 @@ extern "C" int32_t ores_source_cli_actor_stop(int64_t actor) {
     std::lock_guard<std::mutex> guard(context->mailbox_mutex);
     const auto found = context->actors.find(actor);
     if (found != context->actors.end() && found->second.mail) {
+        ATTO_SCHEDULE_RECORD("O %lld %lld", (long long)caller_id, (long long)actor);
         mail_stop_locked(*context, found->second);
         return ORES_SOURCE_OP_OK;
     }
@@ -4144,6 +4232,7 @@ extern "C" int32_t ores_source_cli_task_spawn(OresSourceTaskInitV1 init, OresSou
     const auto scope = context->tasks.at(id)->scope_id;
     if (scope)
         context->scopes.at(scope).children.insert(id);
+    ATTO_SCHEDULE_RECORD("T %lld %lld", (long long)caller_id, (long long)id);
     *out_future = id;
     return ORES_SOURCE_OP_OK;
 }
@@ -4492,6 +4581,7 @@ extern "C" int32_t ores_source_cli_task_spawn_v3(OresSourceTaskPrepareV2 prepare
     const auto scope = context->tasks.at(id)->scope_id;
     if (scope)
         context->scopes.at(scope).children.insert(id);
+    ATTO_SCHEDULE_RECORD("T %lld %lld", (long long)caller_id, (long long)id);
     *out_future = id;
     return ORES_SOURCE_OP_OK;
 }
@@ -4600,6 +4690,15 @@ extern "C" int32_t ores_source_cli_channel_new_v2(uint64_t capacity, const OresS
     *out = id;
     return ORES_SOURCE_OP_OK;
 }
+// Under a chosen schedule a channel operation always ends the turn, because
+// tasks may be interleaved at every await even where this runtime goes on.
+static inline int32_t channel_await(OresSourceRootContextV1 &context, Pending &pending) {
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
+    if (atto_schedule_active())
+        return ORES_SOURCE_AWAIT_PARKED;
+#endif
+    return complete_pending(context, pending) ? ORES_SOURCE_AWAIT_READY : ORES_SOURCE_AWAIT_PARKED;
+}
 extern "C" int32_t ores_source_cli_channel_write_v2(int64_t channel, int64_t value,
                                                      const OresSourceValueAccessV2 *access, int64_t pc) {
     const auto caller = io_caller();
@@ -4622,7 +4721,7 @@ extern "C" int32_t ores_source_cli_channel_write_v2(int64_t channel, int64_t val
         pending.owner_task = caller.task;
         pending.value = std::move(snapshot_value);
     }
-    return complete_pending(context, pending) ? ORES_SOURCE_AWAIT_READY : ORES_SOURCE_AWAIT_PARKED;
+    return channel_await(context, pending);
 }
 extern "C" int32_t ores_source_cli_channel_write_result_v2(void) {
     const auto caller = io_caller();
@@ -4668,6 +4767,7 @@ extern "C" int32_t ores_source_cli_channel_try_write_v2(int64_t channel, int64_t
         owned->values.pop_back();
         return ORES_SOURCE_OP_DENIED;
     }
+    ATTO_SCHEDULE_RECORD("Q %lld w %lld", (long long)caller.task, (long long)channel);
     *outcome = ORES_SOURCE_TRY_WRITE_ACCEPTED;
     notify_local_waits(context);
     return ORES_SOURCE_OP_OK;
@@ -4691,6 +4791,7 @@ extern "C" int32_t ores_source_cli_channel_try_read_v2(int64_t channel, const Or
     auto capabilities = channel_transfer_access(caller);
     if (!ores::source_transfer::thaw(owned->layout, access, owned->values.front(), *out, &capabilities))
         return ORES_SOURCE_OP_DENIED;
+    ATTO_SCHEDULE_RECORD("Q %lld r %lld", (long long)caller.task, (long long)channel);
     owned->values.pop_front();
     *ready = 1;
     notify_local_waits(context);
@@ -4733,7 +4834,7 @@ extern "C" int32_t ores_source_cli_channel_read_v2(int64_t channel, int64_t pc) 
         pending.pc = pc;
         pending.owner_task = caller.task;
     }
-    return complete_pending(*caller.root, pending) ? ORES_SOURCE_AWAIT_READY : ORES_SOURCE_AWAIT_PARKED;
+    return channel_await(*caller.root, pending);
 }
 extern "C" int32_t ores_source_cli_channel_read_result_v2(const OresSourceValueAccessV2 *access, int64_t *out) {
     const auto caller = io_caller();
@@ -5253,6 +5354,8 @@ static int32_t mail_reserve(OresSourceRootContextV1 &context, int64_t caller, ui
     const auto id = entry.id;
     out = &context.actors.emplace(id, std::move(entry)).first->second;
     context.mail_slots[out->ref.actor_slot] = out;
+    ATTO_SCHEDULE_RECORD("A %lld %llu %lld %zu %llu", (long long)id, (unsigned long long)out->ref.actor_slot,
+                         (long long)caller, out->mail->type, (unsigned long long)descriptor.serial);
     ++context.mail_unspawned;
     return ORES_SOURCE_OP_OK;
 }
@@ -5289,6 +5392,7 @@ static void mail_start(OresSourceRootContextV1 &context, LocalActor &actor, std:
     }
     actor.mail->start_counted = true;
     ++context.mail_outstanding;
+    ATTO_SCHEDULE_RECORD("G %lld %lld", (long long)(active_task ? active_task->id : 0), (long long)actor.id);
     mail_kick_locked(context, actor);
 }
 extern "C" int32_t ores_source_mail_spawn(uint64_t index, const int64_t *args, uint64_t count,
@@ -5374,18 +5478,23 @@ static bool mail_admit(OresSourceRootContextV1 &context, LocalActor &actor, uint
         } else {
             message.sequence = mail.next_sequence++;
             sequence = static_cast<int64_t>(message.sequence);
+            ATTO_SCHEDULE_RECORD("S %lld %lld %lld %llu 0", (long long)(active_task ? active_task->id : 0),
+                                 (long long)actor.id, (long long)sequence, (unsigned long long)ordinal);
             ++mail.outstanding;
             ++context.mail_outstanding;
             if (auto *sender = current_mail() ? active_task->home : active_actor ? active_actor->actor : nullptr) {
                 ++mail.reserved;
                 sender->outbox.push_back({&actor, std::move(message)});
             } else {
+                ATTO_SCHEDULE_RECORD("P %lld %lld", (long long)actor.id, (long long)sequence);
                 mail_event(context, nullptr, MailEventKind::send, actor.id, message.sequence);
                 mail.inbox.push_back(std::move(message));
                 mail_kick_locked(context, actor);
             }
             return true;
         }
+        ATTO_SCHEDULE_RECORD("S %lld %lld -1 %llu %d", (long long)(active_task ? active_task->id : 0),
+                             (long long)actor.id, (unsigned long long)ordinal, refused.code);
     }
     wipe(message.payload);
     return true;
@@ -5514,7 +5623,11 @@ extern "C" int32_t ores_source_mail_state_get(uint64_t field, int64_t *out) {
     const auto &memory = move ? *move->old : *mail->memory;
     if (field >= memory.fields() || mail->code.descriptor->state_kinds[field] == ORES_SOURCE_MAIL_STATE_ARRAY)
         return ORES_SOURCE_OP_DENIED;
-    if (mail->code.descriptor->state_kinds[field] != ORES_SOURCE_MAIL_STATE_TEXT) {
+    const bool text = mail->code.descriptor->state_kinds[field] == ORES_SOURCE_MAIL_STATE_TEXT;
+    if (!move)
+        ATTO_SCHEDULE_RECORD("R %lld %llu %lld", (long long)active_task->id, (unsigned long long)field,
+                             (long long)mail_digest(text, memory.number(field), text ? memory.text(field) : std::string_view{}));
+    if (!text) {
         *out = memory.number(field);
         return ORES_SOURCE_OP_OK;
     }
@@ -5563,11 +5676,16 @@ extern "C" int32_t ores_source_mail_state_set(uint64_t field, int64_t value) {
         if (kind == ORES_SOURCE_MAIL_STATE_BOOL && value != 0 && value != 1)
             return ORES_SOURCE_OP_DENIED;
         mail->memory->set_number(field, value);
+        ATTO_SCHEDULE_RECORD("W %lld %llu %lld", (long long)active_task->id, (unsigned long long)field, (long long)value);
         return ORES_SOURCE_OP_OK;
     }
     const char *data = nullptr;
     size_t bytes = 0;
     if (!ores_string_region_view(value, &data, &bytes))
         return ORES_SOURCE_OP_DENIED;
-    return mail->memory->set_text(field, {data, bytes}) ? ORES_SOURCE_OP_OK : ORES_SOURCE_OP_DENIED;
+    if (!mail->memory->set_text(field, {data, bytes}))
+        return ORES_SOURCE_OP_DENIED;
+    ATTO_SCHEDULE_RECORD("W %lld %llu %lld", (long long)active_task->id, (unsigned long long)field,
+                         (long long)mail_digest(true, 0, mail->memory->text(field)));
+    return ORES_SOURCE_OP_OK;
 }

@@ -10,6 +10,7 @@
 #define _DARWIN_C_SOURCE   /* mkdtemp */
 #endif
 #include "oreslang/runtime/AttoActorDeployV1.h"
+#include "oreslang/runtime/AttoElfWholeV1.h"
 #include "oreslang/runtime/AttoImageFileV1.h"
 #include "oreslang/runtime/AttoImageIdentityV1.h"
 
@@ -128,6 +129,7 @@ static int write_all(int fd, const uint8_t* bytes, size_t size) {
  * directory only this user can enter, removed once mapped. The loader returns
  * an already loaded library when names match, so every name is unique. */
 static void* open_copy(const uint8_t* bytes, size_t size) {
+    if (atto_elf_is_cut_short_v1(bytes, size)) return NULL;
     static atomic_uint_fast64_t copies = 0;
     const char* tmp = getenv("TMPDIR");
     char directory[PATH_MAX], name[PATH_MAX];
