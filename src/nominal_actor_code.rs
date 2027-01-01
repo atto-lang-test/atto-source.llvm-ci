@@ -15,8 +15,9 @@
 use crate::sha256::sha256;
 use cranelift_codegen::ir::{
     Constant, ExternalName, FuncRef, Function, GlobalValue, GlobalValueData, Inst, InstructionData,
-    Opcode, SigRef, UserExternalNameRef, ValueDef,
+    Opcode, SigRef, Signature, UserExternalNameRef, ValueDef,
 };
+use cranelift_codegen::isa::CallConv;
 use cranelift_module::{DataDescription, DataId, FuncId, Init, Linkage, ModuleDeclarations, ModuleRelocTarget};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
@@ -72,7 +73,7 @@ enum Piece {
 /// Every function and constant of a module, as it was defined.
 #[derive(Default)]
 pub(super) struct Recorder {
-    functions: BTreeMap<u32, Vec<Piece>>,
+    functions: BTreeMap<u32, Result<Vec<Piece>, String>>,
     data: BTreeMap<u32, DataDescription>,
 }
 
@@ -82,10 +83,9 @@ impl Recorder {
         id: FuncId,
         function: &Function,
         declarations: &ModuleDeclarations,
-    ) -> Result<(), String> {
+    ) {
         self.functions
-            .insert(id.as_u32(), function_pieces(function, declarations)?);
-        Ok(())
+            .insert(id.as_u32(), function_pieces(function, declarations));
     }
 
     pub(super) fn data(&mut self, id: DataId, data: &DataDescription) {
@@ -187,10 +187,10 @@ impl Recorder {
                 Symbol::Function(id) => {
                     let declaration = declarations.get_function_decl(FuncId::from_u32(id));
                     match self.functions.get(&id) {
-                        Some(pieces) => add(pieces, &mut queue),
+                        Some(pieces) => add(pieces.as_ref()?, &mut queue),
                         None if declaration.linkage == Linkage::Import => {
                             let name = declaration.name.as_deref().unwrap_or_default();
-                            let import = format!("import {name}{}", declaration.signature);
+                            let import = format!("import {name}{}", shape(&declaration.signature));
                             add(&[Piece::Text(import)], &mut queue);
                         }
                         None => return Err("E_ACTOR_CODE: a function has no body".into()),
@@ -248,6 +248,13 @@ fn data_pieces(data: &DataDescription, range: Range<usize>) -> Result<Vec<Piece>
     Ok(pieces)
 }
 
+/// The calling convention belongs to the machine, not to the program.
+fn shape(signature: &Signature) -> String {
+    let mut signature = signature.clone();
+    signature.call_conv = CallConv::SystemV;
+    signature.to_string()
+}
+
 fn target(target: &ModuleRelocTarget) -> Result<Symbol, String> {
     match target {
         ModuleRelocTarget::User { namespace: 0, index } => Ok(Symbol::Function(*index)),
@@ -264,7 +271,7 @@ fn function_pieces(
         return Err("E_ACTOR_CODE: dynamic stack slot".into());
     }
     let mut pieces = Vec::new();
-    let mut text = format!("function{}\n", function.signature);
+    let mut text = format!("function{}\n", shape(&function.signature));
     for (slot, data) in function.sized_stack_slots.iter() {
         let _ = writeln!(text, "{slot} = {data}");
     }
@@ -324,7 +331,7 @@ fn reference(function: &Function, word: &str) -> Result<Option<Piece>, String> {
     }
     if let Some(at) = number("sig") {
         let signature = &function.dfg.signatures[SigRef::from_u32(at)];
-        return Ok(Some(Piece::Text(signature.to_string())));
+        return Ok(Some(Piece::Text(shape(signature))));
     }
     if let Some(at) = number("const") {
         let bytes = function.dfg.constants.get(Constant::from_u32(at));

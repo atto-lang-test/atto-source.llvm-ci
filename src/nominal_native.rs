@@ -3328,7 +3328,7 @@ fn build<'a>(
             mail::emit_descriptors(&mut module, &graph, program)?;
             let mut recorder = actor_code::Recorder::default();
             for (id, function) in module.functions() {
-                recorder.function(*id, function, module.declarations())?;
+                recorder.function(*id, function, module.declarations());
             }
             for (id, data) in module.data() {
                 recorder.data(*id, data);
