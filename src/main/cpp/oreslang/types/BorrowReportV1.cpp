@@ -1,5 +1,6 @@
 #include "oreslang/types/BorrowReportV1.hpp"
 
+#include "oreslang/frontend/AstNames.hpp"
 #include "oreslang/frontend/NativeOresiV1Admission.hpp"
 #include "oreslang/frontend/Parser.hpp"
 #include "oreslang/types/OwnershipChecker.hpp"
@@ -129,8 +130,8 @@ public:
                 borrowed_parameter(p.name, p.mode == Parameter::Mode::BorrowMut, p.class_name.empty());
                 continue;
             }
-            if (!p.class_name.empty()) throw Unsupported("by-value class parameter");
-            define(p.name, true);
+            define(p.name, p.class_name.empty());
+            if (!p.class_name.empty()) class_of_[p.name] = p.class_name;
         }
         // Locals and statements are kept in separate lists; restore source order.
         struct Item { std::size_t offset; const LocalBinding* local; const Statement* stmt; };
@@ -142,7 +143,20 @@ public:
         for (std::size_t i = 1; i < items.size(); ++i)
             if (items[i].offset == items[i - 1].offset)
                 throw Unsupported("locals and statements without a source order");
+        ast_names::Names live;
+        ast_names::add_tail_names(fn, live);
+        std::vector<ast_names::Names> live_items(items.size() + 1);
+        live_items[items.size()] = live;
+        for (std::size_t i = items.size(); i-- > 0;) {
+            const LocalBinding* made = items[i].local ? items[i].local : ast_names::declared(*items[i].stmt);
+            if (items[i].local || items[i].stmt->kind != Statement::Kind::Return) live_items[i] = live_items[i + 1];
+            if (made) live_items[i].erase(made->name);
+            if (items[i].local) ast_names::add_names(*items[i].local, live_items[i]);
+            else ast_names::add_names(*items[i].stmt, live_items[i]);
+        }
         for (std::size_t i = 0; i < items.size(); ++i) {
+            end_dead_loans(live_items[i]);
+            live_after_ = live_items[i + 1];
             if (items[i].local) {
                 binding(*items[i].local);
                 continue;
@@ -154,6 +168,7 @@ public:
                 return mir(git_sha, source_sha, function_id);
             }
         }
+        end_dead_loans(live);
         for (const auto& guard : fn.early_returns) {
             if (guard.condition) effects(*guard.condition, 0);
             else {
@@ -177,13 +192,20 @@ public:
     }
 
 private:
-    struct LoanLocal { std::uint64_t loan; std::uint64_t owner; bool mutable_loan; bool scalar; };
+    struct LoanLocal {
+        std::uint64_t loan;
+        std::uint64_t owner;
+        bool mutable_loan;
+        bool scalar;
+        bool named = false; // `val v = borrow! c`: ends after its last use
+    };
 
     const Program& program_;
     std::map<std::string, std::uint64_t> owners_;
     std::map<std::uint64_t, bool> copy_;
     std::map<std::string, std::string> class_of_;
-    std::map<std::string, LoanLocal> loans_; // borrow parameters, live for the whole body
+    std::map<std::string, LoanLocal> loans_; // borrow parameters and live named loans
+    ast_names::Names live_after_; // names that can be used after the current statement
     // Names bound by each open nested statement list, innermost last. The
     // function body itself is not a scope here: the canonical exit drops
     // release its owners.
@@ -191,6 +213,7 @@ private:
     /** An enclosing loop: the scopes a jump leaves and the edges it adds. */
     struct LoopFrame {
         std::size_t scope_depth;
+        std::map<std::string, LoanLocal> loans; // live at the head of the loop
         std::vector<std::size_t> breaks;
         std::vector<std::size_t> continues;
     };
@@ -230,6 +253,20 @@ private:
             if (!scopes_.empty()) scopes_.back().push_back(b.name);
             return;
         }
+        if (b.named_class_loan) {
+            const std::string from = b.initializer->left->name;
+            const bool writes = b.initializer->kind == K::BorrowMut;
+            const auto outer = loans_.find(from);
+            if (outer != loans_.end() && (writes || outer->second.mutable_loan))
+                throw Unsupported("loan of a write loan");
+            if (outer != loans_.end()) read_name(from);
+            else if (!class_of_.count(from)) throw Unsupported("loan of a name that is not a class");
+            const std::uint64_t lent = outer != loans_.end() ? outer->second.owner : owner(from);
+            const std::uint64_t loan = next_loan_++;
+            borrow(lent, loan, writes);
+            loans_[b.name] = {loan, lent, writes, false, true};
+            return;
+        }
         if (b.new_class || constructed || called) {
             if (b.class_name.empty()) throw Unsupported("constructor without a class");
             if (called) call(*b.initializer, 0, b.class_name);
@@ -256,12 +293,20 @@ private:
     bool statements(const std::vector<Statement>& list) {
         scopes_.emplace_back();
         bool ended = false;
+        const ast_names::Names after = live_after_;
+        const auto live = ast_names::live_before(list, after);
         for (std::size_t i = 0; i < list.size() && !ended; ++i) {
+            end_dead_loans(live[i]);
+            live_after_ = live[i + 1];
             ended = statement(list[i]);
             if (ended && i + 1 != list.size())
                 throw Unsupported("unreachable statements after a return or jump");
         }
-        if (!ended) drop_scope(scopes_.back());
+        live_after_ = after;
+        if (!ended) {
+            end_dead_loans(after);
+            drop_scope(scopes_.back());
+        }
         close_scope();
         return ended;
     }
@@ -290,6 +335,8 @@ private:
     /** `break` / `continue`: end the scopes left, then record the edge. */
     void jump(bool is_break) {
         if (loops_.empty()) throw Unsupported("jump outside a loop");
+        for (const auto& entry : loans_)
+            if (!loops_.back().loans.count(entry.first)) end_borrow(entry.second.loan);
         for (std::size_t i = scopes_.size(); i > loops_.back().scope_depth; --i)
             drop_scope(scopes_[i - 1]);
         (is_break ? loops_.back().breaks : loops_.back().continues).push_back(current_);
@@ -313,10 +360,11 @@ private:
             const std::size_t first = new_block(); // grows successors_
             successors_[head].push_back(first);
         }
-        loops_.push_back({scopes_.size(), {}, {}});
+        loops_.push_back({scopes_.size(), loans_, {}, {}});
         const bool ended = statements(body);
         const LoopFrame frame = std::move(loops_.back());
         loops_.pop_back();
+        loans_ = frame.loans;
         std::vector<std::size_t> backs = frame.continues;
         if (!ended) backs.push_back(current_);
         if (step && !backs.empty()) {
@@ -363,10 +411,14 @@ private:
         const std::size_t else_block = new_block();
         successors_[test] = {then_block, else_block};
         current_ = then_block;
+        const auto entry_loans = loans_;
         const bool then_returns = statements(s.then_statements);
         const std::size_t then_end = current_;
+        const auto then_loans = std::move(loans_);
+        loans_ = entry_loans;
         current_ = else_block;
         const bool else_returns = statements(s.else_statements);
+        if (else_returns) loans_ = then_loans; // an arm that goes on ends the same loans
         const std::size_t else_end = current_;
         if (then_returns && else_returns) return true;
         const std::size_t join = new_block();
@@ -378,6 +430,7 @@ private:
 
     /** One statement. True when every path through it returned or jumped. */
     bool statement(const Statement& s) {
+        if (ast_names::repeats(s)) ast_names::add_names(s, live_after_);
         switch (s.kind) {
             case Statement::Kind::Return:
                 returned(s.expression.get());
@@ -440,8 +493,7 @@ private:
         if (!result_class_.empty()) class_result(value);
         else if (value) effects(*value, 0);
         ++returns_;
-        for (const auto& entry : loans_)
-            emit("{\"op\":\"EndBorrow\",\"loan\":" + std::to_string(entry.second.loan) + "}");
+        for (const auto& entry : loans_) end_borrow(entry.second.loan);
         emit("{\"op\":\"Return\"}");
     }
 
@@ -569,10 +621,19 @@ private:
         const Function* fn = callee(e);
         if (!fn) throw Unsupported("call of an unknown function or arity mismatch");
         if (fn->return_class != result_class) throw Unsupported("call with a class result");
-        std::vector<std::uint64_t> call_loans;
+        std::vector<std::uint64_t> call_loans, received;
         for (std::size_t i = 0; i < e.arguments.size(); ++i) {
             const Expression& arg = *e.arguments[i];
             const Parameter& formal = fn->parameters[i];
+            if (!formal.class_name.empty() && (arg.kind == K::Take || arg.moved_class_argument)) {
+                // The callee receives the value and releases it before it returns.
+                if (!arg.left || arg.left->kind != K::Variable) throw Unsupported("transfer of an unnamed value");
+                const std::uint64_t from = owner(arg.left->name);
+                received.push_back(next_owner_++);
+                emit("{\"op\":\"Move\",\"from\":" + std::to_string(from) + ",\"into\":" +
+                     std::to_string(received.back()) + "}");
+                continue;
+            }
             if (formal.mode == Parameter::Mode::Value) {
                 if (!formal.class_name.empty()) throw Unsupported("by-value class argument");
                 effects(arg, depth + 1);
@@ -590,12 +651,30 @@ private:
             }
             const std::uint64_t source = owner(target->name);
             const std::uint64_t loan = next_loan_++;
-            emit("{\"op\":\"Borrow\",\"owner\":" + std::to_string(source) + ",\"loan\":" +
-                 std::to_string(loan) + ",\"kind\":\"" + (mutable_formal ? "Mutable" : "Shared") + "\"}");
+            borrow(source, loan, mutable_formal);
             call_loans.push_back(loan);
         }
-        for (auto it = call_loans.rbegin(); it != call_loans.rend(); ++it)
-            emit("{\"op\":\"EndBorrow\",\"loan\":" + std::to_string(*it) + "}");
+        for (auto it = call_loans.rbegin(); it != call_loans.rend(); ++it) end_borrow(*it);
+        for (auto it = received.rbegin(); it != received.rend(); ++it)
+            emit("{\"op\":\"Drop\",\"owner\":" + std::to_string(*it) + "}");
+    }
+
+    void borrow(std::uint64_t lent, std::uint64_t loan, bool writes) {
+        emit("{\"op\":\"Borrow\",\"owner\":" + std::to_string(lent) + ",\"loan\":" +
+             std::to_string(loan) + ",\"kind\":\"" + (writes ? "Mutable" : "Shared") + "\"}");
+    }
+
+    void end_borrow(std::uint64_t loan) {
+        emit("{\"op\":\"EndBorrow\",\"loan\":" + std::to_string(loan) + "}");
+    }
+
+    /** Ends each named loan that no later statement can use. */
+    void end_dead_loans(const ast_names::Names& live) {
+        for (auto it = loans_.begin(); it != loans_.end();) {
+            if (!it->second.named || live.count(it->first)) { ++it; continue; }
+            end_borrow(it->second.loan);
+            it = loans_.erase(it);
+        }
     }
 
     /** A formal received by borrow: a loan on caller-owned storage. */
@@ -605,8 +684,7 @@ private:
         // the drop plan never frees it in this function.
         const std::uint64_t storage = define("$caller:" + name, true);
         const std::uint64_t loan = next_loan_++;
-        emit("{\"op\":\"Borrow\",\"owner\":" + std::to_string(storage) + ",\"loan\":" +
-             std::to_string(loan) + ",\"kind\":\"" + (mutable_loan ? "Mutable" : "Shared") + "\"}");
+        borrow(storage, loan, mutable_loan);
         loans_[name] = {loan, storage, mutable_loan, scalar};
     }
 
