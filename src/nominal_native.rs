@@ -1,4 +1,4 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift 8e7a0db310bf.
+//! Nominal graph SSA planning pinned from atto-source.cranelift 089bdc7985f3.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
@@ -493,21 +493,28 @@ struct PreparedOutput {
     newline: bool,
 }
 
+/// The print that a body ends with, if only its return comes after it.
+fn last_print(body: &[Instruction]) -> Option<usize> {
+    let [before @ .., Instruction::Return(None)] = body else {
+        return None;
+    };
+    // A written return has a counter.
+    let print = before
+        .iter()
+        .rposition(|instruction| !matches!(instruction, Instruction::Cover(_)))?;
+    matches!(before[print], Instruction::Eval(Guest::Print(..))).then_some(print)
+}
 fn tail_output(function: &Function) -> Option<PreparedOutput> {
-    if function.result != Ty::Void
-        || function.body.len() < 2
-        || direct_output(&function.body[..function.body.len() - 2])
-    {
+    let print = last_print(&function.body)?;
+    if function.result != Ty::Void || direct_output(&function.body[..print]) {
         return None;
     }
-    match &function.body[function.body.len() - 2..] {
-        [Instruction::Eval(Guest::Print(ty, stderr, newline, _)), Instruction::Return(None)] => {
-            Some(PreparedOutput {
-                ty: *ty,
-                stderr: *stderr,
-                newline: *newline,
-            })
-        }
+    match &function.body[print] {
+        Instruction::Eval(Guest::Print(ty, stderr, newline, _)) => Some(PreparedOutput {
+            ty: *ty,
+            stderr: *stderr,
+            newline: *newline,
+        }),
         _ => None,
     }
 }
@@ -525,6 +532,24 @@ struct FunctionGraph<'a> {
     task_v2_prepare: &'a BTreeMap<usize, FuncId>,
     layouts: &'a BTreeMap<ActorValueLayout, LayoutData>,
     array_access: Option<AccessIds<FuncId>>,
+    counters: Counters<'a, cranelift_module::DataId>,
+}
+impl<'a> FunctionGraph<'a> {
+    /// The site counters for the body of an actor hook, a task or the root.
+    fn counters(
+        &self,
+        module: &mut IrModule,
+        ctx: &mut cranelift_codegen::Context,
+    ) -> Counters<'a, cranelift_codegen::ir::GlobalValue> {
+        match self.counters {
+            Counters::Skipped => Counters::Skipped,
+            Counters::At(data, order) => {
+                Counters::At(module.declare_data_in_func(data, &mut ctx.func), order)
+            }
+            // Calls are only counted in functions.
+            Counters::Refused | Counters::Calls(..) => Counters::Refused,
+        }
+    }
 }
 fn serve_refs(
     module: &mut IrModule,
@@ -2268,7 +2293,6 @@ fn emit_function(
     index: usize,
     function: &Function,
     texts: &BTreeMap<String, cranelift_module::DataId>,
-    counters: Counters<'_, cranelift_module::DataId>,
 ) -> Result<(), String> {
     let function_id = graph.ids[index].ok_or("E_NOMINAL_MISSING_FUNCTION")?;
     let mut ctx = module.make_context();
@@ -2295,16 +2319,12 @@ fn emit_function(
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
     let task_callbacks = task_refs(module, &mut ctx, graph);
     let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
-    let counters = match counters {
-        Counters::Refused => Counters::Refused,
-        Counters::Skipped => Counters::Skipped,
-        Counters::At(data, order) => {
-            Counters::At(module.declare_data_in_func(data, &mut ctx.func), order)
-        }
+    let counters = match graph.counters {
         Counters::Calls(data, rows) => Counters::Calls(
             module.declare_data_in_func(data, &mut ctx.func),
             &rows[index..=index],
         ),
+        _ => graph.counters(module, &mut ctx),
     };
     let mut fbctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -2380,7 +2400,7 @@ fn emit_function(
         protects: Vec::new(),
     };
     if graph.prepared[index].is_some() {
-        let split = function.body.len() - 2;
+        let split = last_print(&function.body).ok_or("E_HTTP_STDIO_PREPARE")?;
         if lower.statements(&function.body[..split])? {
             return Err("E_HTTP_STDIO_PREPARE_EARLY_RETURN".into());
         }
@@ -2388,6 +2408,8 @@ fn emit_function(
             return Err("E_HTTP_STDIO_PREPARE".into());
         };
         let prepared = lower.expression(value)?;
+        // The caller prints the value, so a counted return is counted first.
+        lower.statements(&function.body[split + 1..function.body.len() - 1])?;
         let success = lower.builder.ins().iconst(I32, 0);
         lower.builder.ins().return_(&[prepared, success]);
     } else if !lower.statements(&function.body)? {
@@ -2758,7 +2780,7 @@ fn emit_with<'a>(
                     .iter()
                     .any(|index| reachable[*index])));
     let counters = counters(&mut module)?;
-    if hosted && !matches!(counters, Counters::Refused) {
+    if hosted && matches!(counters, Counters::Calls(..)) {
         return Err("E_COVERAGE_UNSUPPORTED: hosted programs".into());
     }
     if hosted && !program.uses_cli && program.actors.is_empty() {
@@ -2959,19 +2981,12 @@ fn emit_with<'a>(
         task_v2_prepare: &task_v2_prepare,
         layouts: &layouts,
         array_access,
+        counters,
     };
     for (index, function) in program.functions.iter().enumerate() {
         if ids[index].is_some() {
-            emit_function(
-                &mut module,
-                &imports,
-                &graph,
-                index,
-                function,
-                &texts,
-                counters,
-            )
-            .map_err(|error| format!("{error} in native callable {index}"))?;
+            emit_function(&mut module, &imports, &graph, index, function, &texts)
+                .map_err(|error| format!("{error} in native callable {index}"))?;
         }
     }
     if hosted {
