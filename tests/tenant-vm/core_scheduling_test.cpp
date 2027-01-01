@@ -16,8 +16,12 @@
 #include <thread>
 #include <vector>
 #if defined(__linux__)
+#include <cstddef>
 #include <dirent.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <sched.h>
+#include <sys/syscall.h>
 #include <time.h>
 #endif
 
@@ -182,6 +186,34 @@ void every_carrier_is_alone() {
     a_tenant_runs(host);
     ores_vm_c_host_free(host);
 }
+
+// From here on the system refuses core scheduling to this thread and to those that it starts, as an old kernel or a container can.
+void take_core_scheduling_away() {
+    sock_filter steps[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, nr)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_prctl, 0, 3),
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(seccomp_data, args)), // the low half, as both processors are little-endian
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, oreslang::runtime::vm::internal::kPrSchedCore, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EPERM),
+        BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+    const sock_fprog filter{sizeof steps / sizeof *steps, steps};
+    CHECK(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0);
+    CHECK(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &filter) == 0);
+}
+
+void a_refusal_is_noticed(std::int32_t before) {
+    take_core_scheduling_away();
+    const std::int32_t want = before == ATTO_VM_C_BESIDE_NOT_NEEDED ? before : ATTO_VM_C_BESIDE_UNAVAILABLE;
+    OresVmCHost* host = host_with(ATTO_VM_C_CORE_SCHEDULING_IF_POSSIBLE);
+    CHECK(host && atto_vm_c_core_scheduling(host) == want);
+    a_tenant_runs(host);
+    ores_vm_c_host_free(host);
+    host = host_with(ATTO_VM_C_CORE_SCHEDULING_REQUIRED);
+    CHECK(!host == (want == ATTO_VM_C_BESIDE_UNAVAILABLE));
+    ores_vm_c_host_free(host);
+    std::printf("when the system refuses: %s\n", want == ATTO_VM_C_BESIDE_UNAVAILABLE ? "no host if it is required" : "still not needed");
+}
 #endif
 } // namespace
 
@@ -222,6 +254,9 @@ int main() {
 #endif
         }
     }
+#endif
+#if defined(__linux__)
+    a_refusal_is_noticed(got);
 #endif
     std::puts("CORE_SCHEDULING_PASS");
 }
