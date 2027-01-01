@@ -4,12 +4,15 @@
 mod nominal_guest;
 use nominal_guest::{compile, output, run};
 
-/// Both programs compile to the same object, which returns `value`.
+/// Both programs compile to the same LLVM IR, which returns `value`.
 fn same(type_first: &str, name_first: &str, value: i64) {
-    let object = |source: &str| compile(source).unwrap_or_else(|e| panic!("{source}\n{e}"));
+    let code = |source: &str| {
+        let path = compile(source).unwrap_or_else(|e| panic!("{source}\n{e}"));
+        std::fs::read_to_string(path).unwrap()
+    };
     assert!(
-        object(type_first) == object(name_first),
-        "different objects:\n{type_first}\n{name_first}"
+        code(type_first) == code(name_first),
+        "different LLVM IR:\n{type_first}\n{name_first}"
     );
     assert_eq!(run(name_first), Some(value), "{name_first}");
 }
