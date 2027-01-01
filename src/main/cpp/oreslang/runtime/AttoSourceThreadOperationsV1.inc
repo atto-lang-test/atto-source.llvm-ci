@@ -70,6 +70,10 @@ extern "C" int32_t atto_source_thread_run(int64_t id, int64_t *out_handle, OresS
     }
     if (refused)
         return report_thread_failure(*context, caller_id, *refused, error);
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
+    if (atto_schedule_active())
+        settle_thread(*context, id);
+#endif
     *out_handle = id;
     return ORES_SOURCE_OP_OK;
 }

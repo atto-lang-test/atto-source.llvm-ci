@@ -40,6 +40,16 @@ int main(int argc, char** argv) {
         CHECK(refused.module == nullptr);
         CHECK(refused.error == "guest library failed its admission check"); // not a later loading error
     }
+    // A library whose end is missing, each with its genuine digest. Linux would kill the process.
+    for (const std::size_t length : {std::size_t{1}, std::size_t{63}, std::size_t{64}, std::size_t{200}, std::size_t{4096}}) {
+        CHECK(length < library.size());
+        std::ofstream(path, std::ios::binary | std::ios::trunc).write(library.data(), static_cast<std::streamsize>(length));
+        const auto refused = load_guest_library(path, sha256_hex(library.data(), length));
+        CHECK(refused.module == nullptr && !refused.error.empty());
+#if defined(__linux__)
+        CHECK(length < 6 || refused.error == "guest library is cut short");
+#endif
+    }
     unlink(path);
     CHECK(load_guest_library_with_key(argv[1], std::string(64, '0'), key).module == nullptr); // the digest still counts
     CHECK(!ran());
