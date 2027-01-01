@@ -182,6 +182,8 @@ struct Service {
     std::uint64_t ref = 0;
     std::uint64_t token = 0;
     std::shared_ptr<void> context;
+    bool one_at_a_time = false;
+    bool busy = false;      // it is one of those, and a message of it is open. Under Vm::mutex.
     OresVmGuestKind kind{}; // takes messages of the same size as the guest's kind, and needs no memory in the cage
     // Under the queue's mutex. Linked in place, because a guest's commit must be able to do it without allocating.
     bool waiting = false;
@@ -631,7 +633,7 @@ struct TenantVmHost::Core {
     void make_ready_locked(const std::shared_ptr<Vm>& vm, std::uint32_t slot) {
         Actor& actor = *vm->actors[slot];
         if (actor.service) {
-            if (!actor.mailbox.empty()) actor.service->queue->add(actor.service);
+            if (!actor.mailbox.empty() && !actor.service->busy) actor.service->queue->add(actor.service);
             return;
         }
         if (actor.queued || actor.running >= actor.lanes || actor.failed.load(std::memory_order_relaxed) ||
@@ -1813,7 +1815,7 @@ VmSpawnResult TenantVmHost::spawn_actor(const VmHandle& handle, std::uint32_t ki
 }
 
 VmSpawnResult TenantVmHost::spawn_service(const VmHandle& handle, std::uint32_t kind, const ServiceQueue& queue, std::uint64_t token,
-                                          std::shared_ptr<void> context) {
+                                          std::shared_ptr<void> context, bool one_at_a_time) {
     VmSpawnResult out;
     Status status = Status::Ok;
     auto vm = core_->resolve(handle.root_, handle.vm_, handle.generation_, status);
@@ -1826,6 +1828,7 @@ VmSpawnResult TenantVmHost::spawn_service(const VmHandle& handle, std::uint32_t 
     service->vm_generation = vm->generation;
     service->token = token;
     service->context = std::move(context);
+    service->one_at_a_time = one_at_a_time;
     std::lock_guard<std::mutex> lock(vm->mutex);
     if (vm->current_phase() != Phase::Running) { out.status = Status::NotRunning; return out; }
     std::uint64_t ref = 0;
@@ -1855,7 +1858,7 @@ bool ServiceQueue::take(ServiceMail& out) {
         const Phase phase = vm->current_phase();
         if (phase != Phase::Running && phase != Phase::Quiescing) continue;
         Actor* actor = core->resolve_actor_locked(*vm, service->ref);
-        if (!actor || actor->mailbox.empty()) continue;
+        if (!actor || actor->mailbox.empty() || service->busy) continue;
         Mail& mail = actor->mailbox.front();
         out.payload = std::move(mail.bytes);
         out.charged_ = out.payload.size();
@@ -1871,7 +1874,8 @@ bool ServiceQueue::take(ServiceMail& out) {
         out.vm_ = vm;
         actor->mailbox.pop_front();
         ++actor->reserved; // it keeps its place, its charge and its count until finish()
-        if (!actor->mailbox.empty()) impl_->add(service); // behind the others
+        service->busy = service->one_at_a_time;
+        if (!actor->mailbox.empty() && !service->busy) impl_->add(service); // behind the others
         return true;
     }
 }
@@ -1897,6 +1901,10 @@ static void leave(Core& core, Vm& vm, std::uint64_t service) {
     std::uint32_t slot = 0;
     if (Actor* actor = core.resolve_actor_locked(vm, service, &slot)) {
         --actor->reserved;
+        if (actor->service->busy) {
+            actor->service->busy = false;
+            if (!actor->mailbox.empty()) actor->service->queue->add(actor->service);
+        }
         core.release_if_done_locked(vm, *actor, slot);
     }
 }

@@ -20,7 +20,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define ORES_VM_C_API_VERSION 5u
+#define ORES_VM_C_API_VERSION 6u
 /* Call this first and refuse to run if it is lower than the version you were written for. */
 ORES_VM_C_API uint32_t ores_vm_c_api_version(void);
 
@@ -224,7 +224,8 @@ ORES_VM_C_API void ores_vm_c_services_close(OresVmCServices*);
 /* The handle is for ores_vm_c_to_frame_with and ores_vm_c_stop_actor. Guests cannot stop a service. */
 ORES_VM_C_API OresVmCActor* ores_vm_c_spawn_service(OresVmCHost*, OresVmCVm*, uint32_t kind, OresVmCServices*, uint64_t token,
                                                     int32_t* status);
-/* Blocks until there is a message and returns 1, or 0 once closed. Any number of threads may take. Tenants take turns. */
+/* Blocks until there is a message and returns 1, or 0 once closed. Any number of threads may take. Tenants take turns.
+ * Several may have messages of one service at the same time. */
 ORES_VM_C_API int32_t ores_vm_c_services_take(OresVmCServices*, OresVmCServiceMail*);
 /* Sends the sender a message, as the one answer to this. It takes over the request's place, so a full mailbox cannot refuse
  * it, nor can a tenant that is shutting down. What can, and then the request is still open: a sender that is gone, an answer
@@ -245,6 +246,33 @@ ORES_VM_C_API int32_t ores_vm_c_to_frame_with(const OresVmCTypes*, uint32_t kind
 /* A message that a service of that kind got, as {"type": its class or enum, or else its type, "value": the value}. */
 ORES_VM_C_API int32_t ores_vm_c_message_from_frame(const OresVmCTypes*, uint32_t kind, const uint8_t* frame, uint64_t frame_length,
                                                    char* output, uint64_t output_capacity, uint64_t* output_length);
+
+/* ---- Added in version 6: a service that reads and writes files ----
+ *
+ * TenantVmFiles.hpp says which messages the guest's actor has to receive, and what the answers are. */
+typedef struct OresVmCFiles OresVmCFiles;
+/* NULL for nothing, "*" for everything beneath the root, or a folder or file beneath it. Deny wins over allow. */
+typedef struct OresVmCFileScopes {
+    const char* allow_read;
+    const char* allow_write;
+    const char* deny_read;
+    const char* deny_write;
+} OresVmCFileScopes;
+typedef struct OresVmCFileGrant {
+    const char* root; /* an absolute path, and no symbolic link */
+    /* Every one of these has to allow an operation, and none may deny it: what the host allows at all, what the guest was
+     * built for, what this launch asks for, what the tenant may do, what the actor may do, and what it was lent. */
+    OresVmCFileScopes ceilings[6];
+    uint64_t max_written_bytes; /* in all */
+} OresVmCFileGrant;
+/* These threads do the reading and writing, for all tenants. */
+ORES_VM_C_API OresVmCFiles* ores_vm_c_files_new(OresVmCHost*, uint32_t threads);
+/* Waits for what is being read or written. Before the host is freed. */
+ORES_VM_C_API void ores_vm_c_files_free(OresVmCFiles*);
+/* Starts a service, as ores_vm_c_spawn_service does. It ends with the VM, or with ores_vm_c_stop_actor. If it is refused,
+ * `why` gets a text for a person, cut to fit and with a NUL at its end. */
+ORES_VM_C_API OresVmCActor* ores_vm_c_files_open(OresVmCFiles*, OresVmCVm*, uint32_t kind, const OresVmCTypes*,
+                                                 const OresVmCFileGrant*, int32_t* status, char* why, uint32_t why_capacity);
 #ifdef __cplusplus
 }
 #endif
