@@ -20,7 +20,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define ORES_VM_C_API_VERSION 2u
+#define ORES_VM_C_API_VERSION 3u
 /* Call this first and refuse to run if it is lower than the version you were written for. */
 ORES_VM_C_API uint32_t ores_vm_c_api_version(void);
 
@@ -132,6 +132,48 @@ ORES_VM_C_API uint32_t ores_vm_c_queue_take(OresVmCQueue*, OresVmCTurnEnd* ends,
 ORES_VM_C_API void ores_vm_c_turn_end_free(const OresVmCTurnEnd*);
 /* Refuses new turns with ORES_VM_C_HOST_CLOSED. Those that run still get their end. */
 ORES_VM_C_API void ores_vm_c_queue_close(OresVmCQueue*);
+
+/* ---- Added in version 3: limits and usage of each tenant ---- */
+/* Start from ores_vm_c_default_limits. Zero is refused, except where it has a meaning below. The names behind the
+ * arrows are the statuses and reasons that a tenant at its limit gets. */
+typedef struct OresVmCLimits {
+    uint64_t heap_bytes;          /* memory of all its actors -> HEAP_BUDGET. Counts against the host's total from the start */
+    uint64_t max_queued_bytes;    /* host memory that its mail may hold -> BUSY */
+    uint64_t cpu_budget_ms;       /* turn time over its whole life, 0 = no limit -> it ends, REASON_CPU_BUDGET */
+    uint32_t max_actors;          /* alive at once -> ACTOR_QUOTA */
+    uint32_t mailbox_capacity;    /* messages waiting for one actor -> MAILBOX_FULL */
+    uint32_t max_inflight;        /* messages waiting in the whole tenant -> BUSY */
+    uint32_t max_parallel_turns;  /* threads it can hold at once; more turns wait */
+    uint32_t max_payload_bytes;   /* one message -> PAYLOAD_TOO_LARGE */
+    uint32_t max_reply_bytes;     /* one reply -> REPLY_TOO_LARGE */
+    uint32_t turn_deadline_ms;    /* CPU time of one turn */
+    uint32_t restart_budget;      /* restarts of one actor in the window, 0 = none -> ACTOR_TERMINATED */
+    uint32_t restart_window_ms;
+    uint32_t restart_backoff_ms;  /* before its next turn, doubling with each failure in the window. 0 = no wait */
+} OresVmCLimits;
+ORES_VM_C_API void ores_vm_c_default_limits(OresVmCLimits*);
+/* As ores_vm_c_open and ores_vm_c_open_guest. */
+ORES_VM_C_API OresVmCVm* ores_vm_c_open_limited(OresVmCHost*, const char* tenant_id, const OresVmGuestModule* module,
+                                                const OresVmCLimits*, int32_t* status);
+ORES_VM_C_API OresVmCVm* ores_vm_c_open_guest_limited(OresVmCHost*, const char* tenant_id, const OresVmCGuest*,
+                                                      const OresVmCLimits*, int32_t* status);
+
+typedef struct OresVmCUsage {
+    /* Only grow. After the tenant has ended they are final, and stay readable for as long as its handle. */
+    uint64_t turns;              /* that were started */
+    uint64_t turn_ns;            /* how long they held a thread: elapsed time, so it includes waiting for a busy CPU */
+    uint64_t actor_restarts;
+    uint64_t actors_terminated;  /* they spent their restart budget */
+    uint64_t mail_lost;          /* by restarts, where no caller could be told */
+    uint64_t mail_abandoned;     /* was waiting for an actor that was terminated */
+    /* Of this moment. Zero after the tenant has ended. */
+    uint64_t committed_bytes;    /* memory taken from the system */
+    uint64_t used_bytes;         /* of it, given to actors */
+    uint64_t live_actors;
+    uint64_t waiting_messages;
+} OresVmCUsage;
+/* Can wait for a moment while the tenant ends. */
+ORES_VM_C_API int32_t ores_vm_c_usage(OresVmCHost*, OresVmCVm*, OresVmCUsage*);
 #ifdef __cplusplus
 }
 #endif
