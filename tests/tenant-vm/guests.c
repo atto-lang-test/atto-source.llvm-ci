@@ -330,5 +330,6 @@ static const OresVmGuestKind kinds[] = {
     [KIND_CONCURRENT] = {concurrent, 16, 8192, 72, 0, 0, ORES_VM_KIND_RESTARTABLE | ORES_VM_KIND_CONCURRENT},
     [KIND_HOST_TABLE] = {host_table, 16, 0, 64, 0, 0, 0},
     [KIND_COMMITS] = {steps, 16, 4096, 1024, 16, sizeof(Total), ORES_VM_KIND_RESTARTABLE | ORES_VM_KIND_COMMITS},
+    [KIND_COMMITS_ONCE] = {steps, 16, 4096, 1024, 16, sizeof(Total), ORES_VM_KIND_COMMITS},
 };
 const OresVmGuestModule ores_vm_test_module = {ORES_VM_GUEST_ABI_VERSION, sizeof kinds / sizeof kinds[0], kinds};

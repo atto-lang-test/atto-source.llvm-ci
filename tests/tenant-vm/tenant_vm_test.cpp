@@ -1647,11 +1647,11 @@ struct Committing {
     TenantVmHost host;
     VmHandle vm;
     VmActor sender, target;
-    explicit Committing(std::uint32_t deadline_ms = 2000, std::size_t mailbox = 64) {
+    explicit Committing(std::uint32_t deadline_ms = 2000, std::size_t mailbox = 64, std::uint32_t restarts = 1000000) {
         VmSpec s = spec("t");
         s.limits.turn_deadline_ms = deadline_ms;
         s.limits.mailbox_capacity = mailbox;
-        s.limits.restart_budget = 1000000;
+        s.limits.restart_budget = restarts;
         s.limits.restart_backoff_ms = 0;
         auto opened = host.open(s);
         CHECK_STATUS(opened.status, Status::Ok);
@@ -1736,6 +1736,41 @@ void a_held_message_has_its_place_in_the_mailbox() {
     CHECK_EQ(t.host.stats().queued_bytes, std::uint64_t{0});
 }
 
+void a_held_message_can_outlive_its_target() {
+    Committing t(20000, 64, 0);
+    auto holding = t.host.call(t.sender, words({STEP_ADD, 3, 0, STEP_SEND_ADD, second_actor, 1, STEP_SEND_ADD, second_actor, 1,
+                                                STEP_BURN, 200000000, 0, STEP_COMMIT, 0, 0}));
+    for (int i = 0; i < 20000 && t.waiting() != 2; ++i) std::this_thread::sleep_for(Ms(1)); // one could be the call itself
+    CHECK_STATUS(t.host.call(t.target, words({STEP_TRAP, 0, 0})).get().status, Status::ActorTerminated);
+    CHECK_STATUS(holding.get().status, Status::Ok);
+    CHECK_EQ(t.total(t.sender), 3);
+    CHECK_EQ(t.waiting(), std::size_t{0});
+    CHECK_EQ(t.host.snapshot(t.vm).mail_abandoned, std::uint64_t{2}); // as if they had been in the mailbox
+    CHECK_EQ(t.host.stats().queued_bytes, std::uint64_t{0});
+}
+
+// The carrier goes on to other tenants, so it must not keep anything.
+void a_tenant_that_fails_takes_its_held_messages_along() {
+    HostLimits limits;
+    limits.carriers = 1;
+    TenantVmHost host(limits);
+    auto failing = host.open(spec("failing"));
+    REQUIRE_OK(failing);
+    auto sender = host.spawn_actor(failing.handle, KIND_COMMITS_ONCE);
+    REQUIRE_OK(sender);
+    REQUIRE_OK(host.spawn_actor(failing.handle, KIND_COMMITS));
+    CHECK_STATUS(host.call(sender.actor, words({STEP_SEND_ADD, second_actor, 5, STEP_TRAP, 0, 0})).get().status, Status::TenantFailed);
+    host.wait_closed(failing.handle);
+    CHECK_EQ(host.stats().queued_bytes, std::uint64_t{0});
+    auto next = host.open(spec("next"));
+    REQUIRE_OK(next);
+    auto first = host.spawn_actor(next.handle, KIND_COMMITS), second = host.spawn_actor(next.handle, KIND_COMMITS);
+    REQUIRE_OK(first);
+    REQUIRE_OK(second);
+    CHECK((two(host.call(first.actor, words({STEP_ADD, 1, 0, STEP_COMMIT, 0, 0})).get().payload) == Two{1, 0}));
+    CHECK((two(host.call(second.actor, {}).get().payload) == Two{0, 0}));
+}
+
 void a_commit_outside_the_stored_bytes_does_nothing() {
     Committing t;
     CHECK_STATUS(t.send({STEP_ADD, 3, 0, STEP_SEND_ADD, second_actor, 9, STEP_BAD_COMMITS, 0, 0}).status, Status::Ok);
@@ -1752,15 +1787,24 @@ void kills_never_part_the_state_from_its_messages() {
     std::uint64_t seed = 0xC0A1;
     const auto next = [&seed] { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; return seed; };
     int finished = 0, killed = 0;
+    // The work before the commit grows until turns are killed and shrinks until they finish, so it stays where the two
+    // meet, on a machine of any speed.
+    std::uint64_t work = 100000;
     const auto start = std::chrono::steady_clock::now();
-    for (int i = 0; i < 20000 && (ms_since(start) < 4000 || !killed || !finished); ++i) {
+    while (ms_since(start) < 4000 || ((finished < 20 || killed < 20) && ms_since(start) < 60000)) {
         const auto n = static_cast<std::int64_t>(next() % 100) + 1;
-        const auto before = static_cast<std::int64_t>(next() % 1500000), after = static_cast<std::int64_t>(next() % 20000);
+        const auto before = static_cast<std::int64_t>(work - next() % (work / 8)), after = static_cast<std::int64_t>(next() % 20000);
         const auto r = t.send({STEP_BURN, before, 0, STEP_ADD, n, 0, STEP_SEND_ADD, second_actor, n - 1, STEP_SEND_ADD, second_actor, 1,
                                STEP_COMMIT, 0, 0, STEP_BURN, after, 0, STEP_SEND_ADD, second_actor, 1000000000});
-        if (r.status == Status::Ok) ++finished;
-        else if (r.status == Status::ActorRestarted) ++killed;
-        else CHECK_STATUS(r.status, Status::Ok);
+        if (r.status == Status::Ok) {
+            ++finished;
+            work += work / 16;
+        } else if (r.status == Status::ActorRestarted) {
+            ++killed;
+            work = std::max<std::uint64_t>(work - work / 8, 1000);
+        } else {
+            CHECK_STATUS(r.status, Status::Ok);
+        }
     }
     const auto sent = t.total(t.sender);
     std::int64_t got = -1;
@@ -1768,7 +1812,7 @@ void kills_never_part_the_state_from_its_messages() {
     const auto restarts = t.host.snapshot(t.vm);
     if (restarts.mail_lost == 0) CHECK_EQ(got, sent);
     else std::printf("  NOT_COMPARED: the target itself lost %llu turns\n", static_cast<unsigned long long>(restarts.mail_lost));
-    CHECK(finished > 0 && killed > 0);
+    CHECK(finished >= 20 && killed >= 20);
     std::printf("  %d turns finished, %d killed, %lld sent\n", finished, killed, static_cast<long long>(sent));
 }
 
@@ -1777,6 +1821,8 @@ const Case cases[] = {
     {"a_turn_that_does_not_commit_did_nothing", a_turn_that_does_not_commit_did_nothing},
     {"a_commit_sends_spawns_and_stops_in_order", a_commit_sends_spawns_and_stops_in_order},
     {"a_held_message_has_its_place_in_the_mailbox", a_held_message_has_its_place_in_the_mailbox},
+    {"a_held_message_can_outlive_its_target", a_held_message_can_outlive_its_target},
+    {"a_tenant_that_fails_takes_its_held_messages_along", a_tenant_that_fails_takes_its_held_messages_along},
     {"a_commit_outside_the_stored_bytes_does_nothing", a_commit_outside_the_stored_bytes_does_nothing},
     {"kills_never_part_the_state_from_its_messages", kills_never_part_the_state_from_its_messages},
     {"confidential_compute_request_never_falls_back_to_plain_vm",
