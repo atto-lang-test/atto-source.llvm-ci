@@ -7,7 +7,8 @@ No process is started or stopped.
 
 The endpoint (`runtime/AttoDeployControlV1.{h,c}`) adds no deployment rules. It
 passes requests to the cohort API described in
-[ATTO_ACTOR_HOT_DEPLOY_V1.md](ATTO_ACTOR_HOT_DEPLOY_V1.md).
+[ATTO_ACTOR_HOT_DEPLOY_V1.md](ATTO_ACTOR_HOT_DEPLOY_V1.md), or to another runtime
+through a table of the same operations (`AttoDeployTargetV1`).
 
 ## Use
 
@@ -152,15 +153,20 @@ Receipts live in memory: after a restart, old IDs return `OUTCOME_UNKNOWN`. The
 
 - One process per socket. `atto-deploy` can change several processes with one
   command, also on other machines; the processes do not know about each other.
-- LLVM only, for cohorts of source actors (`AttoActorCohortV1`). The
-  general-actor runtime is not connected.
+- Native programs only: cohorts of source actors (`AttoActorCohortV1`), and
+  [general actors](general-actor-hot-upgrade-v1.md#with-atto-deploy) compiled by
+  atto-source.llvm or atto-source.cranelift.
 - An automatic canary covers one process. If the host runs its own through the
   cohort API, `inspect` does not show it and changes return `BUSY`.
 - Receipts and actor state do not survive a restart.
 - The store has been tested against killed processes, not power loss.
-- A client that stalls holds the endpoint for up to 2 seconds in each direction.
+- A client that stalls keeps others waiting for up to 2 seconds. `poll` itself
+  waits that long only for a client that does not read its reply.
 
 ## Test
+
+`tests/atto_deploy_general_actors_v1.mjs` covers general actors with the same
+`atto-deploy` binary.
 
 `scripts/test-atto-deploy-control-v1.sh` compiles real actors, starts a process
 with 48 of them under constant load, and deploys to it with the `atto-deploy`
