@@ -1,6 +1,6 @@
 // Array<int> as a parameter and as a result. main returns 42.
 define module numbers as
-  fnc at(borrow! Array<int> values, int index): int { return values.get(index); }
+  fnc at(Array<int> values, int index): int { return values.get(index); }
 
   // A plain parameter is a shared loan too.
   pub fnc total(Array<int> values): int {
@@ -9,13 +9,13 @@ define module numbers as
     return sum;
   }
 
-  pub fnc last(borrow! Array<int> values): int { return at(borrow! values, values.size - 1); }
+  pub fnc last(Array<int> values): int { return at(borrow! values, values.size - 1); }
 
-  pub fnc fill(borrow! mut Array<int> values, int count): void {
+  pub fnc fill(mut Array<int> values, int count): void {
     for (let int i = 0; i < count; set i <- i + 1) do values.add(i); done
   }
 
-  pub fnc copy_or(borrow! Array<int> values, int index, int other): int {
+  pub fnc copy_or(Array<int> values, int index, int other): int {
     return values.get_copy(index).unwrap_or(other);
   }
 
@@ -29,7 +29,7 @@ define module numbers as
   }
 end
 
-fnc shrink(borrow! mut Array<int> values, int left): int {
+fnc shrink(mut Array<int> values, int left): int {
   if left == 0 do return values.size; fi
   values.add(left);
   return shrink(borrow! mut values, left - 1);

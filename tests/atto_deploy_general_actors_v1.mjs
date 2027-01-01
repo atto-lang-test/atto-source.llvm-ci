@@ -480,17 +480,53 @@ const orders = {
   },
 };
 
-// "long" gives one worker a job of four seconds. The versions store their count
+// "long" gives one worker a job of four seconds, and "held" one of a minute. The versions store their count
 // under other names, so that worker cannot change before the job has ended.
 const slow = (source, version) => change(source,
   ['  receive(ActorMail<int> mail): void using state.write {\n', `  susp receive(ActorMail<int> mail): void using state.write {
     if mail.value >= 100 do
       defer stdio.println("${version} closed");
       stdio.println("${version} waits");
-      await process.sleep_async(4000);
+      await process.sleep_async(mail.value * 40);
     fi
-`], ['    if order eq "new" do', '    if order eq "long" do a.send(100); fi\n    if order eq "new" do']);
+`], ['    if order eq "new" do', '    if order eq "long" do a.send(100); fi\n    if order eq "held" do a.send(1500); fi\n    if order eq "new" do']);
+// Once every actor has changed, or has given up doing so.
+async function drained(app) {
+  return app.until_('actors still change', async () => {
+    const { draining, receives_cancelled, messages_lost } = await app.inspect();
+    return draining === '0' && { draining, receives_cancelled, messages_lost };
+  });
+}
 const late = {
+  async 'actors that finish old work are counted until they change'(start) {
+    const app = await start(binaries.slow), { path, sha256 } = images.slowV2;
+    app.send('long'); await app.line('v1 waits');
+    await app.worker(0, 'stage', '--image', path, '--sha256', sha256);
+    assert.equal((await app.inspect()).draining, '0');
+    await app.worker(0, 'traffic', '--percent', '100');
+    const { draining, on_candidate } = await app.inspect();
+    // On a slow computer the job may be over by now.
+    assert(draining === '1' || app.lines.some((line) => line.startsWith('v1 worker 100 job ')), `draining=${draining}`);
+    assert.equal(on_candidate, '8');
+    assert.deepEqual(await drained(app), { draining: '0', receives_cancelled: '0', messages_lost: '0' });
+    app.send('all'); await app.line('v2 worker 0 job 2');
+    await app.finish();
+    assert.equal(app.errors, '');
+  },
+  async 'lost messages are counted'(start) {
+    const app = await start(binaries.slow, ['--actor-drain-ms', '200', '--actor-drain-policy', 'cancel']), { path, sha256 } = images.slowMail;
+    // An actor has at most 64 receives at once, so six messages stay in its mailbox.
+    for (let i = 0; i < 70; ++i) app.send('held');
+    await app.until_('the worker does not take 64 messages', () => app.lines.filter((line) => line === 'v1 waits').length === 64);
+    app.send('new'); await app.line('v1 worker 8 job 1'); // everything before it has been sent
+    await app.worker(0, 'stage', '--image', path, '--sha256', sha256);
+    await app.worker(0, 'traffic', '--percent', '100');
+    await app.until_('the worker does not change', () => app.errors.endsWith('\n'));
+    assert.deepEqual(await drained(app), { draining: '0', receives_cancelled: '64', messages_lost: '6' });
+    await app.worker(0, 'promote');
+    assert.equal((await app.inspect()).messages_lost, '6', 'a promotion keeps the count');
+    await app.finish();
+  },
   async 'a deploy decides that late actors give way'(start) {
     const app = await start(binaries.slow, ['--actor-drain-ms', '200']);
     const stage = (version, ...more) => app.worker(0, 'stage', '--image', version.path, '--sha256', version.sha256, ...more);
@@ -504,14 +540,17 @@ const late = {
     await app.until_('the worker does not change', () => app.errors.endsWith('\n'));
     assert.equal(app.errors, 'actor Worker changes its code late: receives cancelled=1 messages lost=0\n');
     await app.line('v1 closed'); // the report comes first
+    assert.deepEqual(await drained(app), { draining: '0', receives_cancelled: '1', messages_lost: '0' });
     assert.deepEqual(await app.work(), all('v2'), 'the count moved along');
     // The next deploy has not asked for it, and the program was not started so.
     await stage(images.slowV3);
     assert.equal((await app.inspect()).drain, undefined);
+    assert.equal((await app.inspect()).receives_cancelled, '0', 'the count starts again with each deploy');
     app.send('long'); await app.line('v2 waits');
     await app.worker(0, 'traffic', '--percent', '100');
     await app.until_('the worker does not give up', () => app.errors.includes('Worker did not finish its receives in time and keeps its old code'));
     assert.equal((await app.inspect()).candidate_unhealthy, '1');
+    assert.deepEqual(await drained(app), { draining: '0', receives_cancelled: '0', messages_lost: '0' });
     assert.equal(app.errors.match(/changes its code late/g).length, 1);
     await app.finish();
     assert(app.lines.some((line) => line.startsWith('v2 worker 100 job ')), 'the old job ended on the old code');
@@ -798,6 +837,8 @@ try {
     shopMail: change(shop, ['"v1 ', '"v2 '], ['receive(ActorMail<int> mail): void using state.write', 'receive(ActorMail<String> mail): void using state.write'])
       .replace(/\b([a-f][12]|cart|other|first|second)\.send\(0\)/g, '$1.send("")'),
     ordersV2,
+    slowMail: change(jobs('v2', `${up}\n  ${down}`), ['receive(ActorMail<int> mail): void using state.write', 'receive(ActorMail<String> mail): void using state.write'],
+      ['to_string(mail.value) + " job', 'mail.value + " job'], ['worker.send(made)', 'worker.send(to_string(made))']).replace(/\b([a-h])\.send\((\d)\)/g, '$1.send("$2")'),
     slowV2: slow(jobs('v2', `${up}\n  ${down}`), 'v2'),
     slowV3: slow(change(crew, ['"v1 worker', '"v3 worker'], ['let int jobs = 0;', `let int jobs = 0;
   upgrade from (int done) as |old, s| -> { s.jobs = old.done; }
