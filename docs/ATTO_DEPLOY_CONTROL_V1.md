@@ -59,7 +59,8 @@ the directory is the list.
   starts and removes it. Until then `atto-deploy` reports a process that does not
   answer, because a busy process can look the same.
 - **Starting together.** A process holds a lock on `DIR/SERVICE/.lock` while it
-  removes dead sockets and creates its own.
+  removes dead sockets and creates its own. On macOS, opening that file with
+  `O_CREAT` can fail with ENOENT while another process makes it. Try again then.
 - **systemd.** With `PrivateTmp=yes` the operator sees another `/tmp`. Set
   `ATTO_DEPLOY_DIR` to a private directory, for the service and for the operator.
 
