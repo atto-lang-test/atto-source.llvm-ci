@@ -27,6 +27,12 @@ pub fnc main(): int {
   if table.try_insert(6, 40).unwrap().is_some() || table.get_or(6, 0) neq 40; do return 9; fi
   if table.get_or(4, 0) neq 30 || table.get_or(2, 0) neq 21; do return 10; fi
 
+  // 6, 4 and 2 are linked in that order. Take out the middle one and put it back.
+  if table.remove(4).unwrap() neq 30 || table.contains_key(4) || table.len() neq 2; do return 15; fi
+  if table.get_or(6, 0) neq 40 || table.get_or(2, 0) neq 21; do return 16; fi
+  if table.try_insert(4, 31).unwrap().is_some() || table.len() neq 3; do return 17; fi
+  if table.get_or(4, 0) neq 31 || table.get_or(6, 0) neq 40 || table.get_or(2, 0) neq 21; do return 18; fi
+
   table.clear();
   if !table.is_empty() || table.contains_key(2) || table.get(6).is_some(); do return 11; fi
   for (let int i = 0; i < 3; i = i + 1) {

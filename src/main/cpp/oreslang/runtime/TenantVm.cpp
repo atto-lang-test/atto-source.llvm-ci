@@ -119,6 +119,8 @@ constexpr std::uint64_t kCommitStepBytes = std::uint64_t{1} << 20;
 constexpr std::size_t kCarrierGuardBytes = std::size_t{1} << 20;
 constexpr std::size_t kSignalStackBytes = std::size_t{64} << 10;
 constexpr std::size_t kHostCallStackBytes = std::size_t{256} << 10; // malloc, locks, a first dynamic link
+constexpr std::size_t kMinActorStackBytes = kHostCallStackBytes + (std::size_t{64} << 10);
+constexpr std::size_t kTurnSetupStackBytes = std::size_t{32} << 10; // what carrier_main calls before a guest runs
 constexpr std::uint32_t kAlignment = 16;
 constexpr std::uint32_t kMaxActorBytes = std::uint32_t{1} << 30;
 constexpr std::uint32_t kMaxInstanceBytes = std::uint32_t{1} << 20;
@@ -427,6 +429,64 @@ void on_interrupt(int signal, siginfo_t* info, void* context) {
     }
 }
 
+// Calls function(context) with the stack pointer at `stack`, which has to be a multiple of 16 and below the current one, on
+// the same stack. In assembly because nothing else can say where a frame goes: alloca may touch every page it skips.
+extern "C" void atto_vm_call_lower(void (*function)(void*), void* context, void* stack) __attribute__((visibility("hidden")));
+#if defined(__APPLE__)
+#define ATTO_VM_ASM_NAME "_atto_vm_call_lower"
+#define ATTO_VM_ASM_HIDDEN ".private_extern "
+#else
+#define ATTO_VM_ASM_NAME "atto_vm_call_lower"
+#define ATTO_VM_ASM_HIDDEN ".hidden "
+#endif
+__asm__(
+    ".text\n"
+    ".p2align 4\n"
+    ".globl " ATTO_VM_ASM_NAME "\n"
+    ATTO_VM_ASM_HIDDEN ATTO_VM_ASM_NAME "\n"
+#if !defined(__APPLE__)
+    ".type " ATTO_VM_ASM_NAME ", %function\n"
+#endif
+    ATTO_VM_ASM_NAME ":\n"
+    ".cfi_startproc\n"
+#if defined(__x86_64__)
+    "pushq %rbp\n"
+    ".cfi_def_cfa_offset 16\n"
+    ".cfi_offset %rbp, -16\n"
+    "movq %rsp, %rbp\n"
+    ".cfi_def_cfa_register %rbp\n"
+    "movq %rdi, %rax\n"
+    "movq %rsi, %rdi\n"
+    "movq %rdx, %rsp\n"
+    "callq *%rax\n"
+    "movq %rbp, %rsp\n"
+    "popq %rbp\n"
+    ".cfi_def_cfa %rsp, 8\n"
+    "retq\n"
+#elif defined(__aarch64__)
+    "stp x29, x30, [sp, #-16]!\n"
+    ".cfi_def_cfa_offset 16\n"
+    ".cfi_offset x29, -16\n"
+    ".cfi_offset x30, -8\n"
+    "mov x29, sp\n"
+    ".cfi_def_cfa_register x29\n"
+    "mov x9, x0\n"
+    "mov x0, x1\n"
+    "mov sp, x2\n"
+    "blr x9\n"
+    "mov sp, x29\n"
+    ".cfi_def_cfa_register sp\n"
+    "ldp x29, x30, [sp], #16\n"
+    "ret\n"
+#else
+#error "TenantVm.cpp: write atto_vm_call_lower for this processor"
+#endif
+    ".cfi_endproc\n"
+#if !defined(__APPLE__)
+    ".size " ATTO_VM_ASM_NAME ", . - " ATTO_VM_ASM_NAME "\n"
+#endif
+);
+
 #if defined(ORES_VM_TSAN_INTERRUPTS)
 ORES_VM_UNINSTRUMENTED void on_interrupt_in_guest_code(int signal, siginfo_t* info, void* context) {
     if (t_carrier && t_carrier->in_guest_code) on_interrupt(signal, info, context);
@@ -582,6 +642,7 @@ struct TenantVmHost::Core {
 
     const HostLimits limits;
     CoreScheduling core_scheduling = CoreScheduling::Off; // does not change once the host is built
+    std::atomic<std::size_t> most_actor_stack_bytes{SIZE_MAX}; // the same. What a tenant may ask for
     internal::PredictorFlush predictor_flush; // nor does this
     std::atomic<std::uint64_t> predictor_flushes{0};
     const std::shared_ptr<const void> root = std::make_shared<int>(0);
@@ -679,8 +740,17 @@ struct TenantVmHost::Core {
         schedule_locked(vm);
     }
 
+    static std::uintptr_t lowest_stack(const Carrier* c) {
+        return reinterpret_cast<std::uintptr_t>(c->stack_guard_low) + kCarrierGuardBytes;
+    }
+
     void carrier_main(Carrier* c) {
         t_carrier = c;
+        // The system puts things of its own at the top of this stack, and how much differs.
+        const auto room = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)) - lowest_stack(c);
+        std::size_t most = most_actor_stack_bytes.load(std::memory_order_relaxed);
+        const std::size_t here = room > kTurnSetupStackBytes ? room - kTurnSetupStackBytes : 0;
+        while (here < most && !most_actor_stack_bytes.compare_exchange_weak(most, here, std::memory_order_relaxed)) {}
         c->alone.set_value(limits.core_scheduling == CoreSchedulingMode::Off ? CoreScheduling::Off
                                                                              : internal::schedule_this_thread_alone());
         if (predictor_flush.active()) c->stays.set_value(predictor_flush.stay(c->number));
@@ -990,11 +1060,36 @@ struct TenantVmHost::Core {
         return FailReason::WildAccess;
     }
 
+    struct GuestCall {
+        Carrier* c;
+        const OresVmGuestKind* kind;
+        const OresVmHostApi* api;
+        void* instance;
+        std::uint8_t* cage;
+        std::uint64_t self;
+        std::uint32_t state, input, input_length, output, capacity;
+        std::uintptr_t start; // of its stack, or 0 to go on where the host is
+        std::int64_t value;
+    };
+    static void call_guest(void* raw) {
+        auto* g = static_cast<GuestCall*>(raw);
+#if defined(ORES_VM_TSAN_INTERRUPTS)
+        g->value = run_guest_code(g->c, g->kind, g->api, g->instance, g->cage, g->self, g->state, g->input, g->input_length, g->output, g->capacity);
+#else
+        g->value = g->kind->turn(g->api, g->instance, g->cage, g->self, g->state, g->input, g->input_length, g->output, g->capacity);
+#endif
+    }
+
     // Trivially destructible locals only: a recovery longjmps over this frame's callee.
     static bool enter_guest(Carrier* c, const OresVmGuestKind* kind, const OresVmHostApi* api, void* instance,
                             std::uint8_t* cage, std::uint64_t self, std::uint32_t state, std::uint32_t input,
                             std::uint32_t input_length, std::uint32_t output, std::uint32_t capacity,
-                            std::int64_t* out) {
+                            std::uint32_t stack_bytes, std::int64_t* out) {
+        // The guard stays where it is, and the turn starts this far above it. So the depth is the same on every carrier, and
+        // there is nothing to change between two tenants, and nothing that could fail.
+        GuestCall guest{c, kind, api, instance, cage, self, state, input, input_length, output, capacity,
+                        stack_bytes ? lowest_stack(c) + (stack_bytes & ~std::uint32_t{15}) : 0, 0};
+        if (guest.start >= reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)) - 4096) std::abort(); // open() prevents it
         if (ORES_VM_SETJMP(c->resume) != 0) {
             c->in_guest = 0;
 #if defined(ORES_VM_TSAN_INTERRUPTS)
@@ -1011,14 +1106,11 @@ struct TenantVmHost::Core {
             c->trap_reason = FailReason::HostKill;
             return false;
         }
-#if defined(ORES_VM_TSAN_INTERRUPTS)
-        const std::int64_t value = run_guest_code(c, kind, api, instance, cage, self, state, input, input_length, output, capacity);
-#else
-        const std::int64_t value = kind->turn(api, instance, cage, self, state, input, input_length, output, capacity);
-#endif
+        if (guest.start) atto_vm_call_lower(&call_guest, &guest, reinterpret_cast<void*>(guest.start));
+        else call_guest(&guest);
         c->in_guest = 0;
         std::atomic_signal_fence(std::memory_order_seq_cst);
-        *out = value;
+        *out = guest.value;
         return true;
     }
 
@@ -1070,7 +1162,7 @@ struct TenantVmHost::Core {
         if ((vm.current_phase() == Phase::Running || vm.current_phase() == Phase::Quiescing) &&
             !actor.failed.load(std::memory_order_seq_cst)) {
             completed = enter_guest(c, kind, &api, actor.instance.get(), vm.cage, self, actor.region, scratch,
-                                    input_length, output, capacity, &value);
+                                    input_length, output, capacity, vm.spec.limits.actor_stack_bytes, &value);
         } else {
             c->trap_reason = FailReason::HostKill;
         }
@@ -1647,8 +1739,7 @@ struct TenantVmHost::Core {
             siglongjmp(c->resume, 1);
         }
         const auto sp = reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0));
-        const auto stack_low = reinterpret_cast<std::uintptr_t>(c->stack_guard_low) + kCarrierGuardBytes;
-        if (sp < stack_low + kHostCallStackBytes) {
+        if (sp < lowest_stack(c) + kHostCallStackBytes) {
             c->in_guest = 0;
             c->fault_address = 0;
             c->trap_reason = FailReason::StackOverflow;
@@ -2130,7 +2221,9 @@ VmOpenResult TenantVmHost::open(VmSpec spec) {
         l.heap_bytes > kAddressableBytes - (std::uint64_t{1} << 20) || l.max_actors == 0 ||
         l.mailbox_capacity == 0 || l.max_inflight == 0 || l.max_parallel_turns == 0 ||
         l.max_payload_bytes == 0 || l.max_reply_bytes == 0 || l.turn_deadline_ms == 0 ||
-        l.restart_window_ms == 0)
+        l.restart_window_ms == 0 ||
+        (l.actor_stack_bytes != 0 && (l.actor_stack_bytes < kMinActorStackBytes ||
+                                      l.actor_stack_bytes > core_->most_actor_stack_bytes.load(std::memory_order_relaxed))))
         return refuse(Status::InvalidArgument);
     if (!handlers_are_ours()) return refuse(Status::SignalHandlerLost);
 
