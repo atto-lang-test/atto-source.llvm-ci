@@ -30,6 +30,8 @@ pub enum NioOp {
     Write,
     Close,
     Sleep,
+    /// The result type of the joined thread.
+    ThreadJoin(usize),
 }
 impl Ty {
     pub(super) fn nio_capability(self) -> bool {
@@ -233,9 +235,7 @@ impl Checker<'_> {
         if value.access != Access::Own
             || !matches!(&value.value, Value::Cli(CliOp::Nio(actual), _) if *actual == op)
         {
-            return Err(error(
-                "TCP operation must be directly awaited in the admitted profile",
-            ));
+            return Err(error("E_AWAIT: this operation is awaited where it is made"));
         }
         if matches!(op, NioOp::Read | NioOp::Accept) {
             self.channel_reads += 1;
@@ -246,6 +246,7 @@ impl Checker<'_> {
             NioOp::Accept => Ty::NioConnection,
             NioOp::Read => Ty::Bytes,
             NioOp::Write | NioOp::Close | NioOp::Sleep => Ty::Void,
+            NioOp::ThreadJoin(payload) => self.declarations.future_types.borrow()[payload],
             NioOp::Split => return Err(error("split is synchronous")),
         };
         let value = Value::Await(ty, Box::new(value.value));

@@ -1036,23 +1036,34 @@ impl RootLower<'_, '_, '_> {
             NioOp::Write => (imports.write, imports.write_result, false),
             NioOp::Close => (imports.close, imports.close_result, false),
             NioOp::Sleep => (imports.sleep, imports.sleep_result, false),
+            NioOp::ThreadJoin(_) => (imports.thread_join, imports.thread_join_result, true),
             NioOp::Split => return Err("E_NIO_SPLIT_IS_SYNCHRONOUS".into()),
         };
         let status = call(self.lower.builder, begin, &values);
         self.await_stage(status, resume);
+        // A joined result is copied into the heap of the one that waited.
+        let mut args = Vec::new();
+        if matches!(op, NioOp::ThreadJoin(_)) {
+            args.push(self.lower.value_access()?);
+        }
         if let Some(schema) = trap_schema {
             return self.lower.cli_checked(
                 result,
-                vec![],
+                args,
                 schema,
                 crate::nominal_frontend::ERROR_SCHEMA,
                 has_out,
             );
         }
-        let error = self.lower.cli_stack(2);
+        let error = if matches!(op, NioOp::ThreadJoin(_)) {
+            constant(self.lower.builder, 0)
+        } else {
+            self.lower.cli_stack(2)
+        };
         if has_out {
             let out = self.lower.cli_stack(1);
-            let status = call(self.lower.builder, result, &[out, error]);
+            args.extend([out, error]);
+            let status = call(self.lower.builder, result, &args);
             self.lower.http_status(status);
             return Ok(self
                 .lower
@@ -1956,6 +1967,7 @@ fn emit_root(
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
     let task_callbacks = task_refs(module, &mut ctx, graph);
     let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
+    let counters = graph.counters(module, &mut ctx);
     let text = refs_for_text(module, &mut ctx, texts);
     let mut fbctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -2023,7 +2035,7 @@ fn emit_root(
         array_context,
         array_frame: None,
         actor_heap: None,
-        counters: Counters::Refused,
+        counters,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -2159,6 +2171,7 @@ fn emit_serve_lane(
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
     let task_callbacks = task_refs(module, &mut ctx, graph);
     let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
+    let counters = graph.counters(module, &mut ctx);
     let text = refs_for_text(module, &mut ctx, texts);
     let mut fbctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -2221,7 +2234,7 @@ fn emit_serve_lane(
         array_context,
         array_frame: None,
         actor_heap: None,
-        counters: Counters::Refused,
+        counters,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -3419,6 +3432,7 @@ fn emit_actor<'a>(
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
     let task_callbacks = task_refs(module, &mut ctx, graph);
     let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
+    let counters = graph.counters(module, &mut ctx);
     let actor_text_refs = refs_for_text(module, &mut ctx, texts);
     let mut fbctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -3517,7 +3531,7 @@ fn emit_actor<'a>(
         array_context,
         array_frame: None,
         actor_heap: Some([heap, domain, epoch]),
-        counters: Counters::Refused,
+        counters,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -3622,6 +3636,7 @@ fn emit_actor<'a>(
         let serve_callbacks = serve_refs(module, &mut ctx, graph);
         let task_callbacks = task_refs(module, &mut ctx, graph);
         let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
+        let counters = graph.counters(module, &mut ctx);
         let text = refs_for_text(module, &mut ctx, texts);
         let mut fbctx = FunctionBuilderContext::new();
         let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -3654,7 +3669,7 @@ fn emit_actor<'a>(
             array_context: None,
             array_frame: None,
             actor_heap: Some(heap),
-            counters: Counters::Refused,
+            counters,
             depth,
             breaks: Vec::new(),
             continues: Vec::new(),
@@ -4043,6 +4058,7 @@ fn emit_task(
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
     let task_callbacks = task_refs(module, &mut ctx, graph);
     let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
+    let counters = graph.counters(module, &mut ctx);
     let texts = refs_for_text(module, &mut ctx, texts);
     let mut fbctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -4096,7 +4112,7 @@ fn emit_task(
         array_context,
         array_frame: None,
         actor_heap: None,
-        counters: Counters::Refused,
+        counters,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -4295,6 +4311,7 @@ pub(super) fn emit_pipe_receive(
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
     let task_callbacks = task_refs(module, &mut ctx, graph);
     let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
+    let counters = graph.counters(module, &mut ctx);
     let texts = refs_for_text(module, &mut ctx, texts);
     let mut fbctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
@@ -4341,7 +4358,7 @@ pub(super) fn emit_pipe_receive(
         array_context: Some(arrays),
         array_frame: None,
         actor_heap: None,
-        counters: Counters::Refused,
+        counters,
         depth,
         breaks: vec![],
         continues: vec![],
