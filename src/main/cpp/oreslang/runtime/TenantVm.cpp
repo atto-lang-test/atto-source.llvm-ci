@@ -395,9 +395,9 @@ template <typename R, typename... A, R (*Call)(A...)> struct FromGuestCode<Call>
         }
     }
 };
-#define ORES_VM_HOST_CALL(call) (&FromGuestCode<(call)>::call)
+#define ORES_VM_HOST_CALL(function) (&FromGuestCode<(function)>::call)
 #else
-#define ORES_VM_HOST_CALL(call) (call)
+#define ORES_VM_HOST_CALL(function) (function)
 #endif
 
 void trap_from_guest() {
@@ -1456,8 +1456,13 @@ std::future<TurnResult> ready_result(Status status) {
 } // namespace
 
 const OresVmHostApi TenantVmHost::Core::api = {
-    ORES_VM_GUEST_ABI_VERSION, ORES_VM_HOST_CALL(&Core::host_alloc), ORES_VM_HOST_CALL(&Core::host_free), ORES_VM_HOST_CALL(&Core::host_send),
-    ORES_VM_HOST_CALL(&Core::host_spawn),         ORES_VM_HOST_CALL(&Core::host_stop),  ORES_VM_HOST_CALL(&trap_from_guest),
+    ORES_VM_GUEST_ABI_VERSION,
+    ORES_VM_HOST_CALL(&Core::host_alloc),
+    ORES_VM_HOST_CALL(&Core::host_free),
+    ORES_VM_HOST_CALL(&Core::host_send),
+    ORES_VM_HOST_CALL(&Core::host_spawn),
+    ORES_VM_HOST_CALL(&Core::host_stop),
+    ORES_VM_HOST_CALL(&trap_from_guest),
 };
 
 TenantVmHost::TenantVmHost(HostLimits limits) : core_(std::make_shared<Core>(limits)) {
