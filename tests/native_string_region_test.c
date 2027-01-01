@@ -311,7 +311,27 @@ int main(void) {
     assert(unlink(path) == 0);
     assert(dup2(file, STDOUT_FILENO) == STDOUT_FILENO);
     close(file);
-    assert(ores_string_region_begin(1) == 1); /* strict NIO: no regular-file fallback */
+    for (int i = 0; i != 2; ++i) { /* a second root appends after the first */
+        assert(ores_string_region_begin(1) == 0);
+        assert(ores_string_print(ores_string_literal("file", 4), 1) == 0);
+        assert(ores_string_region_end() == 0);
+    }
+    assert(!(fcntl(STDOUT_FILENO, F_GETFL) & O_NONBLOCK));
+    assert(pread(STDOUT_FILENO, bytes, sizeof bytes, 0) == 10);
+    assert(memcmp(bytes, "file\nfile\n", 10) == 0);
+
+    int null = open("/dev/null", O_WRONLY);
+    assert(null >= 0 && dup2(null, STDOUT_FILENO) == STDOUT_FILENO);
+    close(null);
+    assert(ores_string_region_begin(1) == 0);
+    assert(ores_string_print(ores_string_literal("null", 4), 1) == 0);
+    assert(ores_string_region_end() == 0);
+
+    /* A descriptor that cannot be written is still refused before guest code. */
+    null = open("/dev/null", O_RDONLY);
+    assert(null >= 0 && dup2(null, STDOUT_FILENO) == STDOUT_FILENO);
+    close(null);
+    assert(ores_string_region_begin(1) == 1);
     assert(dup2(saved, STDOUT_FILENO) == STDOUT_FILENO);
     close(saved);
     return 0;

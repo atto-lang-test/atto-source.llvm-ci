@@ -75,9 +75,13 @@ Queue exhaustion, output errors or a five-second readiness stall fail the run.
 Shutdown rechecks the queue after observing completion so a final print cannot
 be lost to a stale empty-queue observation.
 
-Regular-file stdout is rejected at startup because it cannot guarantee strict
-nonblocking writes. Use a terminal or pipe (for example `/tmp/ores-foo | cat`).
-There is no blocking file-worker fallback. The runtime restores stdout's file
+Stdout and stderr may be a pipe, socket, terminal, `/dev/null` or regular file.
+`O_NONBLOCK` has no effect on a regular file, so such a write can wait for the
+disk. It waits on the output's own writer thread, never on a reactor or
+scheduler carrier. This is the bounded I/O worker that atto-spec's
+`language/stdio-channel-endpoints-v1.md` requires for redirected regular files.
+The five-second stall limit covers readiness waits only, not a disk write
+already in progress. The runtime restores stdout's file
 status flags before returning from the root invocation. This initial transport
 assumes exclusive ownership of stdout configuration during that invocation.
 
@@ -89,7 +93,7 @@ CTest registers release and ASan/UBSan variants. Cases cover the original
 program, effect ordering, function arguments and returns, lazy expressions,
 Unicode and NULs. Negative cases require rejection before any IR is emitted.
 A C runtime test checks repeated region destruction, invalid handles, descriptor
-and byte limits, failure recovery and unsupported regular-file output.
+and byte limits, failure recovery, and regular-file and `/dev/null` output.
 
 This milestone does **not** establish full Spin parity. Strings currently require
 a synchronous host `main`; actor, suspension and exception-frame integration
