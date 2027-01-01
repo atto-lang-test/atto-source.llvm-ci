@@ -13,7 +13,7 @@ define module map as
 
     pub constructor(int capacity) {
       if capacity < 1 || capacity > 1048576; do
-        rt fail("map: capacity outside 1..1048576");
+        throw! new Error("map: capacity outside 1..1048576");
       fi
       self.bound = capacity;
       for (let int i = 0; i < capacity; i = i + 1) {
@@ -41,8 +41,7 @@ define module map as
         fi
         index = self.links.get(index);
       }
-      rt fail("map: corrupted chain");
-      return None;
+      throw! new Error("map: corrupted chain");
     }
 
     pub get_or(int key, int fallback): int {
@@ -55,8 +54,7 @@ define module map as
         fi
         index = self.links.get(index);
       }
-      rt fail("map: corrupted chain");
-      return fallback;
+      throw! new Error("map: corrupted chain");
     }
 
     pub contains_key(int key): bool {
@@ -67,8 +65,7 @@ define module map as
         if self.keys.get(index) == key; do return true; fi
         index = self.links.get(index);
       }
-      rt fail("map: corrupted chain");
-      return false;
+      throw! new Error("map: corrupted chain");
     }
 
     pub try_insert(mut self)(int key, int value): Result<Option<int>, String> {
@@ -103,8 +100,7 @@ define module map as
         fi
         index = self.links.get(index);
       }
-      rt fail("map: corrupted chain");
-      return Err("InvalidState");
+      throw! new Error("map: corrupted chain");
     }
 
     pub remove(mut self)(int key): Option<int> {
@@ -131,8 +127,7 @@ define module map as
         previous = current;
         current = next;
       }
-      rt fail("map: corrupted chain");
-      return None;
+      throw! new Error("map: corrupted chain");
     }
 
     pub clear(mut self)(): void {
