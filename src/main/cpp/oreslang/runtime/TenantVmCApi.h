@@ -20,7 +20,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define ORES_VM_C_API_VERSION 9u
+#define ORES_VM_C_API_VERSION 10u
 /* Call this first and refuse to run if it is lower than the version you were written for. */
 ORES_VM_C_API uint32_t ores_vm_c_api_version(void);
 
@@ -356,6 +356,33 @@ ORES_VM_C_API OresVmCVm* atto_vm_c_deploy_open(AttoVmCDeploy*, const char* name,
 ORES_VM_C_API int32_t atto_vm_c_deploy_poll(AttoVmCDeploy*, uint32_t timeout_ms);
 /* With a store: this process is healthy. After three starts without this, promoted versions are not started any more. */
 ORES_VM_C_API int32_t atto_vm_c_deploy_started(AttoVmCDeploy*);
+
+/* ---- Added in version 10: what runs beside a guest ----
+ *
+ * Two hardware threads of one core share its caches, so what runs on one can measure the other. On Linux 5.14 and later the
+ * kernel can keep the second one idle while a guest runs. That costs throughput, so it is off unless a host asks for it. */
+enum {
+    ATTO_VM_C_CORE_SCHEDULING_OFF = 0,
+    ATTO_VM_C_CORE_SCHEDULING_IF_POSSIBLE = 1,
+    ATTO_VM_C_CORE_SCHEDULING_REQUIRED = 2 /* no host if the result would be UNAVAILABLE */
+};
+/* What a host got. */
+enum {
+    ATTO_VM_C_BESIDE_OFF = 0,        /* not asked for */
+    ATTO_VM_C_BESIDE_NOTHING = 1,    /* nothing runs beside a guest */
+    ATTO_VM_C_BESIDE_NOT_NEEDED = 2, /* this machine shows no core with two hardware threads. A virtual one may hide them */
+    ATTO_VM_C_BESIDE_UNAVAILABLE = 3 /* it can happen, and the system cannot prevent it */
+};
+typedef struct AttoVmCHostOptions {
+    uint32_t carriers;
+    uint32_t max_vms;
+    uint32_t core_scheduling;
+    uint32_t reserved[5]; /* 0. A later version may give one a meaning, and this one then refuses to ignore it */
+} AttoVmCHostOptions;
+/* As ores_vm_c_host_new. */
+ORES_VM_C_API OresVmCHost* atto_vm_c_host_new(const AttoVmCHostOptions*);
+/* As it was when the host started. ATTO_VM_C_BESIDE_OFF for NULL. */
+ORES_VM_C_API int32_t atto_vm_c_core_scheduling(const OresVmCHost*);
 #ifdef __cplusplus
 }
 #endif

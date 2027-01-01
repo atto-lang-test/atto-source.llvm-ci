@@ -102,7 +102,7 @@ endif()
 # The C API, as hosts in other languages use it.
 include("${ROOT}/tools/tenant-vm/sources.cmake")
 set(C_API_SOURCES ${TENANT_VM_LIBRARY_SOURCES})
-foreach(name async_calls limits types)
+foreach(name async_calls limits types core_scheduling)
     set(name tenant_vm_${name}_test)
     string(REGEX REPLACE "^tenant_vm_" "" source ${name})
     add_executable(${name} ${source}.cpp ${C_API_SOURCES})
