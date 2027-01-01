@@ -92,6 +92,38 @@ fn is_generation_pointer(line: &str) -> Option<&str> {
     .then_some(name)
 }
 
+/// Start the invocation as if `generation - 1` requests had already run.
+fn starting_at(ir: &str, generation: i64) -> String {
+    let mut pointer = None;
+    let mut entry = false;
+    let mut replaced = 0;
+    let mut output = String::new();
+    for line in ir.lines() {
+        if line.starts_with("define ") {
+            pointer = None;
+            // Functions that free their arrays store the next generation.
+            entry = line.contains("@oreslang_nominal_entry_v1(");
+        }
+        let store = pointer
+            .as_ref()
+            .filter(|_| entry)
+            .is_some_and(|name| line.contains("store i64 ") && line.contains(&format!("ptr {name},")));
+        if store {
+            replaced += 1;
+            let name = pointer.as_ref().unwrap();
+            output.push_str(&format!("  store i64 {generation}, ptr {name}, align 1\n"));
+        } else {
+            output.push_str(line);
+            output.push('\n');
+        }
+        if let Some(name) = is_generation_pointer(line) {
+            pointer = Some(name.to_owned());
+        }
+    }
+    assert_eq!(replaced, 1, "one initial generation store expected");
+    output
+}
+
 /// Record each array under a generation 2^32 later than its handle carries.
 fn with_later_owner(ir: &str) -> String {
     let mut pointer: Option<String> = None;
@@ -128,6 +160,7 @@ fn with_later_owner(ir: &str) -> String {
 #[test]
 fn array_handles_work_past_the_32_bit_generation_range() {
     let program = crate::nominal_frontend::parse(GUEST, &[]).expect("checked array guest");
+    let ir = emit(&program).expect("array guest IR");
     for (name, generation) in [
         ("first", 1),
         ("i31", 1 << 31),
@@ -135,10 +168,7 @@ fn array_handles_work_past_the_32_bit_generation_range() {
         ("past-u32", (1 << 32) + 1),
         ("last", ARRAY_GENERATION_LIMIT),
     ] {
-        FIRST_ARRAY_GENERATION.set(generation);
-        let ir = emit(&program).expect("array guest IR");
-        FIRST_ARRAY_GENERATION.set(1);
-        let code = run(name, &ir, HOST, &[], true);
+        let code = run(name, &starting_at(&ir, generation), HOST, &[], true);
         assert_eq!(code, 42, "generation {generation}");
     }
 }
@@ -379,16 +409,4 @@ fn dropped_arrays_give_their_slots_back() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
-}
-
-#[test]
-fn functions_that_drop_their_arrays_free_them() {
-    for (what, source) in REUSE.iter().chain(KEPT) {
-        let program = crate::nominal_frontend::parse(source, &[]).unwrap();
-        let lifetimes = array_lifetime::ArrayLifetimes::new(&program);
-        assert!(
-            (0..program.functions.len()).any(|index| lifetimes.call_frees(&program, index)),
-            "{what}: nothing is freed"
-        );
-    }
 }

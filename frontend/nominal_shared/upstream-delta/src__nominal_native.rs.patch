@@ -74,17 +74,17 @@
      ctx: &mut cranelift_codegen::Context,
 @@ -603,2 +601,3 @@
  /// What a function does with `Instruction::Cover`.
-+#[allow(dead_code)] // no LLVM command counts yet
++#[allow(dead_code)] // this backend only refuses them
  #[derive(Clone, Copy)]
 @@ -628,3 +627,3 @@
              let counter = row * 3 + event as u32;
 -            crate::linked_native::count_to(builder, base, counter, CALLS_MAX);
-+            crate::nominal_counters::count_to(builder, base, counter, CALLS_MAX);
++            unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter} {CALLS_MAX}");
          }
 @@ -1751,3 +1750,3 @@
                          let counter = order[*site as usize];
 -                        crate::linked_native::count_hit(self.builder, base, counter);
-+                        crate::nominal_counters::count_hit(self.builder, base, counter);
++                        unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter}");
                      }
 @@ -2224,3 +2223,3 @@
  fn emit_function(

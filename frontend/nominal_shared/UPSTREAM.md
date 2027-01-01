@@ -31,10 +31,10 @@ standard library tracked in `vendor/atto-stdlib/lock.json`.
 | `src/frontend/nominal_migration_test.rs` | `0b8ceace31c63ab1f14284f1552c8b0ce9e557b1` |
 | `src/frontend/nominal_enum.rs` | `61fa3036624832c1529dee56dad98270128ef587` |
 | `src/frontend/nominal_targets.rs` | `f805e97ea53c94220f6b20fd4e35548211d45166` |
+| `src/frontend/nominal_stream.rs` | `0d6b2fc6edb149fc8d31e1e268cbd619207e8596` |
+| `src/frontend/nominal_coverage.rs` | `44d54a8fde3ae5de3767527b73e4fc6036cb1c85` |
 | `src/frontend/nominal_inverted.rs` | `58cb2ca9ae44cb44858be1c73923e11a785ba025` |
 | `src/frontend/nominal_columns.rs` | `bda327d7bfb92eefb14315009dc67a854caa1977` |
-| `src/frontend/nominal_coverage.rs` | `44d54a8fde3ae5de3767527b73e4fc6036cb1c85` |
-| `src/frontend/nominal_stream.rs` | `0d6b2fc6edb149fc8d31e1e268cbd619207e8596` |
 | `src/frontend/nominal_purity.rs` | `ca06499475aed5cfa72e3310ce7ed23cda0857d0` |
 | `src/frontend.rs` | `2f768bcb05b620face5fe096f8a702341af5c52d` |
 | `src/quoted_source.rs` | `b98689d7cf5e4a7c55c3cb65b7fe98642640bbbe` |

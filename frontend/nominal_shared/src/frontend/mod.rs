@@ -2,12 +2,8 @@
 pub(crate) mod quoted_source;
 pub(crate) mod nominal;
 
-/// The manifest key of a package's default namespace. As an expected namespace
-/// it means that the file has no name in its header; the linker checked it.
 pub(crate) const DEFAULT_NAMESPACE: &str = "default";
 
-/// atto-spec decisions/2026-12-31-int-division.md: a backend gives a `double` or
-/// refuses. It must not truncate.
 pub(crate) const INT_DIVISION: &str = "E_INT_DIVISION: int / int gives a double, which this compiler does not support yet; use Integer.div_trunc(a, b) for whole-number division";
 
 pub(crate) fn line_break_width(bytes: &[u8], at: usize) -> usize {

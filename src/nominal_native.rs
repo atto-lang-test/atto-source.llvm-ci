@@ -599,7 +599,7 @@ struct ArrayFrame<'a> {
     exit: Option<Block>,
 }
 /// What a function does with `Instruction::Cover`.
-#[allow(dead_code)] // no LLVM command counts yet
+#[allow(dead_code)] // this backend only refuses them
 #[derive(Clone, Copy)]
 enum Counters<'a, T> {
     /// Fails, so that no lane can drop a counter silently.
@@ -625,7 +625,7 @@ impl Counters<'_, cranelift_codegen::ir::GlobalValue> {
         if let Counters::Calls(block, [Some(row)]) = *self {
             let base = builder.ins().symbol_value(I64, block);
             let counter = row * 3 + event as u32;
-            crate::nominal_counters::count_to(builder, base, counter, CALLS_MAX);
+            unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter} {CALLS_MAX}");
         }
     }
 }
@@ -1748,7 +1748,7 @@ impl Lower<'_, '_> {
                     Counters::At(block, order) => {
                         let base = self.builder.ins().symbol_value(I64, block);
                         let counter = order[*site as usize];
-                        crate::nominal_counters::count_hit(self.builder, base, counter);
+                        unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter}");
                     }
                 },
                 Instruction::Let(index, expr) | Instruction::Set(index, expr) => {

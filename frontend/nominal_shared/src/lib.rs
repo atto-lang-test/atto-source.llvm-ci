@@ -9,9 +9,6 @@ pub use frontend::nominal::{
     ERROR_SCHEMA, IO_ERROR_SCHEMA, DB_ERROR_SCHEMA, SELECT_RESULT_SCHEMA, CliOp, SupervisorSelection, ActorProtocol, ActorValueLayout, ActorValueShape, GenericActorSignature, MAIL_SCHEMA, PIPE_ERROR_SCHEMA, PipeActorSignature, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA, ActorSignature, ActorStateField, Binary, Function, MailDefault, MailField, MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA, FlatShape, HttpOp, BytesOp, NioOp, NIO_PAIR_SCHEMA, Instruction, StreamStage, LoopScratch, ProcessOp,
     Program, TaskSignature, Ty, Unary, Value, loop_can_exit, check, parse,
 };
-pub use frontend::nominal::{
-    CoverGuard, CoverSite, Inventory, entry_sites, parse_covered, resolved_calls,
-};
 pub use functional_pipelines::{LinkedImportKind, LinkedUnit};
 
 use std::io::Read;

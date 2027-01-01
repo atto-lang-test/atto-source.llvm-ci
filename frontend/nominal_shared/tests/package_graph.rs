@@ -89,7 +89,7 @@ fn unlisted_dependency_and_mismatched_namespace_fail_closed() {
 
     let mismatched = package(true);
     mismatched.write("dependencies/dep/src/dep.atto", &MODULE.replace("namespace api;", "namespace other;"));
-    assert!(error(&mismatched.path("src/main.atto")).contains("dep.atto is not in the namespace api that the manifest names"));
+    assert!(error(&mismatched.path("src/main.atto")).contains("E_PACKAGE_NAMESPACE"));
 }
 
 #[test]
