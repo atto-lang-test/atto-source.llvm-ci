@@ -1,8 +1,8 @@
 {
   "version": 1,
   "upstream": {
-    "commit": "d5a672ad07dace3bb522dc571c2a9870e612a4d9",
-    "tree": "dc8f7b84e395c42e0438027c97edfa4ca23ba419"
+    "commit": "b7438dbca0c3a6efecf7b43f043858182e417fe3",
+    "tree": "68c54371a63cec807dd83d66c702e9149f870b6d"
   },
   "units": [
     {
@@ -41,6 +41,12 @@
       "output": "stdlib/policy/alloc/box.atto",
       "source_sha256": "30d87fdb3588e3e4d5c1927ddea93ea6c7de4f041ab6056a046151f1cbbfe3d1",
       "output_sha256": "30d87fdb3588e3e4d5c1927ddea93ea6c7de4f041ab6056a046151f1cbbfe3d1"
+    },
+    {
+      "source": "stdlib/alloc/contracts.atto",
+      "output": "stdlib/alloc/contracts.atto",
+      "source_sha256": "2abca4028255cc6968d9cc6b21e93239fec08a9b5ec0f1aced78073dd75b5a08",
+      "output_sha256": "2abca4028255cc6968d9cc6b21e93239fec08a9b5ec0f1aced78073dd75b5a08"
     },
     {
       "source": "stdlib/alloc/deque.atto",
