@@ -271,7 +271,7 @@ pub fnc main():int{let ValueCell v=new ValueCell(42);return v.read();}
           pub fnc main():int{let mut ValueCell c=new ValueCell();return pass(c);}''',{},'borrow mode does not match borrowed parameter'),
         ('plain-class-parameter-transfer', '''define class ValueCell as pub let int value=42;end
           fnc read(ValueCell other):int{return other.value;}
-          pub fnc main():int{let ValueCell c=new ValueCell();return read(take! c);}''',{},'borrowed argument requires explicit'),
+          pub fnc main():int{let ValueCell c=new ValueCell();return read(take! c);}''',{},'only reads its value; declare it rebind or mut'),
         ('plain-class-parameter-after-move', '''define class ValueCell as pub final int value=42;end
           fnc consume(take! ValueCell other):int{return other.value;}
           fnc read(ValueCell other):int{return other.value;}

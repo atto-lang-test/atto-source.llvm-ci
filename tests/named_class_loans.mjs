@@ -2,7 +2,7 @@
 // (`val v = borrow! c`). Every accepted program is compiled, linked and run; its
 // exit status is the expected value. Every rejected program names its error.
 //
-// node tests/named_class_loans.test.mjs <oreslang-llvmc> <clang>
+// node tests/named_class_loans.mjs <oreslang-llvmc> <clang>
 import { execFile } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,7 +10,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const [compiler, clang] = process.argv.slice(2).map(p => resolve(p));
-if (!clang) throw new Error('usage: named_class_loans.test.mjs <oreslang-llvmc> <clang>');
+if (!clang) throw new Error('usage: named_class_loans.mjs <oreslang-llvmc> <clang>');
 const sources = join(dirname(fileURLToPath(import.meta.url)), '../src/main/cpp');
 const runtime = join(sources, 'oreslang/runtime/NativeIntArrayRegion.c');
 
