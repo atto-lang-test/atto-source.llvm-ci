@@ -27,6 +27,8 @@ mod generic_actor;
 mod generics;
 #[path = "nominal_mail.rs"]
 mod mail;
+#[path = "nominal_migration.rs"]
+mod migration;
 #[path = "nominal_stream.rs"]
 mod stream;
 #[path = "nominal_targets.rs"]
@@ -36,12 +38,14 @@ pub use generic_actor::{
     PIPE_ERROR_SCHEMA, PipeActorSignature, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA,
 };
 pub use mail::{MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA};
+pub use migration::{MailDefault, MailField};
 pub use stream::StreamStage;
 
 const MAX_SOURCE: usize = 64 * 1024;
 const MAX_TOKENS: usize = 32768;
 const MAX_DEPTH: usize = 48;
 const MAX_FIELDS: usize = 16;
+const MAX_PARENTS: usize = 8;
 const MAX_ARGUMENTS: usize = 128;
 const MAX_FUNCTIONS: usize = 512;
 const MAX_CLASSES: usize = 512;
@@ -240,7 +244,10 @@ struct RawClass {
 #[derive(Clone)]
 struct RawInterface {
     name: String,
+    /// Not empty only for a generic interface, like `RawClass::type_parameters`.
+    type_parameters: Vec<String>,
     public: bool,
+    parents: Vec<TypeSyntax>,
     methods: Vec<RawInterfaceMethod>,
 }
 #[derive(Clone)]
@@ -295,6 +302,7 @@ struct RawActor {
     init_written: bool,
     retire: Option<(RawFunction, (bool, bool))>,
     members: Vec<(RawFunction, (bool, bool))>,
+    migrations: Vec<migration::RawMigration>,
 }
 
 #[derive(Clone, Debug)]
@@ -340,6 +348,9 @@ pub enum SupervisorSelection {
     Workers,
 }
 
+/// One arm of a channel write or `Result` match: tag, binding and body.
+type OutcomeArm = (i64, Option<String>, Vec<Stmt>);
+
 #[derive(Clone, Debug)]
 struct SelectArmSyntax {
     future: bool,
@@ -377,7 +388,7 @@ enum Stmt {
     Panic(Expr),
     Throw(Expr),
     ActorMatch(Expr, Vec<(TypeSyntax, String, Vec<Stmt>)>),
-    TryWriteMatch(Expr, Vec<(i64, Option<String>, Vec<Stmt>)>),
+    TryWriteMatch(Expr, Vec<OutcomeArm>),
     EnumMatch(Expr, Vec<(enums::Pattern, Vec<Stmt>)>),
     WriteChannel(Expr, Expr),
     Cooperate,
@@ -456,6 +467,13 @@ struct Parser {
     elided_borrow_result: bool,
     in_constructor: bool,
 }
+/// Whether a token is 2^63, which is an int only after a minus sign.
+fn is_minimum_magnitude(token: &str) -> bool {
+    token.starts_with(|c: char| c.is_ascii_digit())
+        && crate::frontend::integer_digits(token)
+            .is_ok_and(|digits| digits.parse() == Ok(i64::MIN.unsigned_abs()))
+}
+
 impl Parser {
     fn new(source: &str, imports: &[LinkedUnit]) -> Result<Self, String> {
         let modules = imports.iter().map(|unit| unit.local_name.as_str());
@@ -756,21 +774,30 @@ impl Parser {
         self.need(")")?;
         Ok(args)
     }
+    fn at_tokens(&self, expected: &[&str]) -> bool {
+        self.tokens
+            .get(self.at..self.at + expected.len())
+            .is_some_and(|tokens| {
+                tokens
+                    .iter()
+                    .zip(expected)
+                    .all(|(token, text)| token == text)
+            })
+    }
     fn expr(&mut self, precedence: u8, depth: usize) -> Result<Expr, String> {
         if depth > MAX_DEPTH {
             return Err(error("expression nesting limit"));
         }
-        let mut value = if self.peek() == "self"
-            && self
-                .tokens
-                .get(self.at + 1)
-                .is_some_and(|token| token == ".")
-            && self
-                .tokens
-                .get(self.at + 2)
-                .is_some_and(|token| token == "handle_state")
-        {
-            self.at += 3;
+        // `handle_state(...)` and `self.handle_state(...)` are one intrinsic.
+        let guard = if self.at_tokens(&["self", ".", "handle_state"]) {
+            3
+        } else if self.at_tokens(&["handle_state", "(", "critical", "-"]) {
+            1
+        } else {
+            0
+        };
+        let mut value = if guard != 0 {
+            self.at += guard;
             self.need("(")?;
             self.need("critical")?;
             self.need("-")?;
@@ -1051,9 +1078,20 @@ impl Parser {
             Expr::PipeBuffer(ty, Box::new(args.pop().unwrap()))
         } else if self.peek() == "match" {
             self.value_match(depth)?
+        } else if let Some(negated) = self.conditional_head() {
+            self.value_if(negated, depth)?
         } else if self.eat("new") {
             let ty = self.ty(0)?;
             Expr::New(ty, self.arguments(depth + 1)?)
+        } else if self.peek() == "-"
+            && self
+                .tokens
+                .get(self.at + 1)
+                .is_some_and(|token| is_minimum_magnitude(token))
+        {
+            // The magnitude alone does not fit in an int; with its sign it does.
+            self.at += 2;
+            Expr::Int(i64::MIN)
         } else if matches!(
             self.peek(),
             "!" | "not"
@@ -1187,6 +1225,28 @@ impl Parser {
             value = Expr::Binary(op, Box::new(value), Box::new(rhs));
         }
         Ok(value)
+    }
+    /// `if c then a elif d then b else c fi` as a value (atto-spec chapter 27).
+    fn value_if(&mut self, negated: bool, depth: usize) -> Result<Expr, String> {
+        let mut condition = self.expr(0, depth + 1)?;
+        if negated {
+            condition = Expr::Prefix("!".into(), Box::new(condition));
+        }
+        self.need("then")?;
+        let yes = self.expr(0, depth + 1)?;
+        let no = if self.eat("elif") {
+            self.value_if(false, depth + 1)?
+        } else {
+            self.need("else")?;
+            let no = self.expr(0, depth + 1)?;
+            self.need("fi")?;
+            no
+        };
+        Ok(Expr::Choose(
+            Box::new(condition),
+            Box::new(yes),
+            Box::new(no),
+        ))
     }
     /// `do`, or `; do`. A semicolon can only be followed by `do`.
     fn block_do(&mut self) -> Result<bool, String> {
@@ -1495,6 +1555,8 @@ impl Parser {
                 let failure = self.expr(0, 0)?;
                 self.need(";")?;
                 Stmt::Panic(failure)
+            } else if let Some(statement) = self.return_match_blocks(depth)? {
+                statement
             } else if self.eat("return") || self.eat("^") {
                 let void = self.eat("void");
                 let value = if void || self.peek() == ";" {
@@ -1524,10 +1586,7 @@ impl Parser {
         Ok(body)
     }
     /// The arms of a channel write outcome or a `Result`.
-    fn outcome_arms(
-        &mut self,
-        depth: usize,
-    ) -> Result<Vec<(i64, Option<String>, Vec<Stmt>)>, String> {
+    fn outcome_arms(&mut self, depth: usize) -> Result<Vec<OutcomeArm>, String> {
         let result_arms = self
             .tokens
             .get(self.at + 1)
@@ -1564,6 +1623,47 @@ impl Parser {
         }
         self.eat(";");
         Ok(arms)
+    }
+    /// `return match v over on P -> { return a; } ... end`. Every arm leaves the
+    /// function with its own `return`, so this is the statement match. The
+    /// first arm decides: `None` leaves any other statement unread.
+    fn return_match_blocks(&mut self, depth: usize) -> Result<Option<Stmt>, String> {
+        let start = self.at;
+        if !matches!(self.peek(), "return" | "^")
+            || self
+                .tokens
+                .get(start + 1)
+                .is_none_or(|token| token != "match")
+        {
+            return Ok(None);
+        }
+        self.at += 2;
+        let block = self.expr(0, 0).is_ok()
+            && self.eat("over")
+            && self.peek() == "on"
+            && self.pattern().is_ok()
+            && self.peek() == "{";
+        self.at = start;
+        if !block {
+            return Ok(None);
+        }
+        self.at += 2;
+        let statement = self.match_statement(depth)?;
+        let bodies: Vec<&Vec<Stmt>> = match &statement {
+            Stmt::TryWriteMatch(_, arms) => arms.iter().map(|arm| &arm.2).collect(),
+            Stmt::EnumMatch(_, arms) => arms.iter().map(|arm| &arm.1).collect(),
+            _ => Vec::new(),
+        };
+        if bodies.is_empty()
+            || !bodies
+                .iter()
+                .all(|body| matches!(body.last(), Some(Stmt::Return(Some(_)))))
+        {
+            return Err(error(
+                "each block arm of a returned match must end with return and a value",
+            ));
+        }
+        Ok(Some(statement))
     }
     /// A statement match, after the word `match`.
     fn match_statement(&mut self, depth: usize) -> Result<Stmt, String> {
@@ -1813,6 +1913,19 @@ impl Parser {
     }
     fn interface(&mut self, public: bool) -> Result<RawInterface, String> {
         let name = self.name()?;
+        let type_parameters = self.type_parameters()?;
+        let mut parents = Vec::new();
+        if self.eat("extends") {
+            loop {
+                parents.push(self.ty(0)?);
+                if parents.len() > MAX_PARENTS {
+                    return Err(error("interface parent limit"));
+                }
+                if !self.eat(",") {
+                    break;
+                }
+            }
+        }
         self.need("as")?;
         let mut methods = Vec::new();
         while !self.eat("end") {
@@ -1836,7 +1949,9 @@ impl Parser {
         }
         Ok(RawInterface {
             name,
+            type_parameters,
             public,
+            parents,
             methods,
         })
     }
@@ -1920,8 +2035,13 @@ impl Parser {
         self.need("as")?;
         let mut fields = Vec::new();
         let mut members = Vec::new();
+        let mut migrations = Vec::new();
         let (mut init, mut on_start, mut receive, mut retire) = (None, None, None, None);
         while !self.eat("end") {
+            if self.at_migration() {
+                migrations.push(self.migration()?);
+                continue;
+            }
             if self.peek() == "state" && self.tokens.get(self.at + 1).is_some_and(|t| t == "{") {
                 self.at += 2;
                 while !self.eat("}") {
@@ -2015,6 +2135,7 @@ impl Parser {
             init_written,
             retire,
             members,
+            migrations,
         })
     }
     fn actor_effects(&mut self) -> Result<(bool, bool), String> {
@@ -2618,8 +2739,9 @@ pub enum Value {
     SumTest(i64, i64, Box<Value>),
     SumUnwrap(i64, i64, Box<Value>),
     SumUnwrapOr(i64, Box<Value>, Box<Value>),
-    InterfaceCast(usize, usize, Box<Value>),
-    InterfaceCall(usize, Vec<(usize, usize)>, Box<Value>, Vec<Value>),
+    InterfaceCast(Box<Value>),
+    /// The class and function of each implementation, the receiver, arguments.
+    InterfaceCall(Vec<(usize, usize)>, Box<Value>, Vec<Value>),
     /// Writes a value: whether to stderr, and whether to end the line.
     Print(Ty, bool, bool, Box<Value>),
     ToText(Ty, Box<Value>),
@@ -2715,6 +2837,8 @@ pub struct Program {
     pub uses_pop: bool,
     pub uses_codepoints: bool,
     pub uses_split: bool,
+    /// An interface call has to choose between implementations.
+    pub uses_dispatch: bool,
     pub uses_array_set: bool,
     pub actors: Vec<ActorSignature>,
     pub tasks: Vec<TaskSignature>,
@@ -2798,6 +2922,8 @@ struct Field {
 }
 struct Interface {
     public: bool,
+    /// Every interface this one extends, directly or not.
+    ancestors: Vec<usize>,
     methods: HashMap<(String, usize), InterfaceMethod>,
 }
 #[derive(Clone)]
@@ -2805,6 +2931,18 @@ struct InterfaceMethod {
     receiver_mut: bool,
     params: Vec<Formal>,
     result: Ty,
+}
+impl InterfaceMethod {
+    /// Parameter names are not part of the contract.
+    fn same_contract(&self, other: &Self) -> bool {
+        self.receiver_mut == other.receiver_mut
+            && self.result == other.result
+            && self
+                .params
+                .iter()
+                .zip(&other.params)
+                .all(|(a, b)| a.ty == b.ty && a.loan == b.loan)
+    }
 }
 struct Class {
     unit: usize,
@@ -3245,6 +3383,69 @@ impl Declarations {
             return Ok(ty);
         }
         Err(error(format!("unknown class or interface {name}")))
+    }
+
+    /// Adds the methods of parent interfaces, so that a call needs one lookup.
+    fn inherit_interfaces(&mut self) -> Result<(), String> {
+        let mut parents = vec![Vec::new(); self.interfaces.len()];
+        for unit in 0..self.units.len() {
+            for interface in &self.units[unit].interfaces {
+                let index = self.interface_names[&(unit, interface.name.clone())];
+                for parent in &interface.parents {
+                    let Ty::Interface(parent) = self.resolve_type(unit, parent)? else {
+                        return Err(error("extends requires an interface"));
+                    };
+                    if parents[index].contains(&parent) {
+                        return Err(error("duplicate parent interface"));
+                    }
+                    parents[index].push(parent);
+                }
+            }
+        }
+        let mut done = vec![false; parents.len()];
+        while let Some(index) = (0..parents.len())
+            .find(|index| !done[*index] && parents[*index].iter().all(|parent| done[*parent]))
+        {
+            for parent in &parents[index] {
+                let inherited = self.interfaces[*parent].methods.clone();
+                let mut ancestors = self.interfaces[*parent].ancestors.clone();
+                ancestors.push(*parent);
+                let child = &mut self.interfaces[index];
+                for ancestor in ancestors {
+                    if !child.ancestors.contains(&ancestor) {
+                        child.ancestors.push(ancestor);
+                    }
+                }
+                for (key, method) in inherited {
+                    match child.methods.get(&key) {
+                        Some(own) if !own.same_contract(&method) => {
+                            return Err(error(format!(
+                                "interface method {} has two different signatures",
+                                key.0
+                            )));
+                        }
+                        Some(_) => {}
+                        None => {
+                            child.methods.insert(key, method);
+                        }
+                    }
+                }
+            }
+            done[index] = true;
+        }
+        if done.contains(&false) {
+            return Err(error("an interface cannot extend itself"));
+        }
+        Ok(())
+    }
+
+    /// Whether every value of `from` is also a value of `to`.
+    fn is_interface(&self, from: Ty, to: usize) -> bool {
+        match from {
+            Ty::Class(class) => self.implements.contains(&(class, to)),
+            Ty::Interface(interface) => self.interfaces[interface].ancestors.contains(&to),
+            _ => false,
+        }
     }
 
     fn frozen(&self, index: usize) -> bool {
@@ -3922,6 +4123,7 @@ impl Declarations {
                 }
                 result.interfaces.push(Interface {
                     public: interface.public,
+                    ancestors: Vec::new(),
                     methods: HashMap::new(),
                 });
             }
@@ -3975,6 +4177,7 @@ impl Declarations {
                 }
             }
         }
+        result.inherit_interfaces()?;
         for unit in 0..result.units.len() {
             for class in result.units[unit].classes.clone() {
                 let id = result.class_names[&(unit, class.name.clone())];
@@ -4125,6 +4328,11 @@ impl Declarations {
                 if result.is_mail_actor(result.actors.len()) {
                     result.register_mail_actor(unit, qualified, actor)?;
                     continue;
+                }
+                if !actor.migrations.is_empty() {
+                    return Err(error(format!(
+                        "actor {qualified}: only a general actor, whose receive takes ActorMail<T>, can migrate its state yet"
+                    )));
                 }
                 if actor.on_start.is_some() {
                     return Err(error("actor declares both init and on_start"));
@@ -4438,6 +4646,7 @@ impl Declarations {
         for unit in 0..result.units.len() {
             for class in result.units[unit].classes.clone() {
                 let id = result.class_names[&(unit, class.name)];
+                let mut named = HashSet::new();
                 for interface in class.implements {
                     if interface.name.as_slice() == ["UnaryRequest"] {
                         continue;
@@ -4445,8 +4654,13 @@ impl Declarations {
                     let Ty::Interface(interface) = result.resolve_type(unit, &interface)? else {
                         return Err(error("implements requires interface"));
                     };
-                    if !result.implements.insert((id, interface)) {
+                    if !named.insert(interface) {
                         return Err(error("duplicate implemented interface"));
+                    }
+                    // A class also implements what its interfaces extend.
+                    result.implements.insert((id, interface));
+                    for ancestor in result.interfaces[interface].ancestors.clone() {
+                        result.implements.insert((id, ancestor));
                     }
                 }
             }
@@ -4609,6 +4823,7 @@ struct Checker<'a> {
     uses_pop: bool,
     uses_codepoints: bool,
     uses_split: bool,
+    uses_dispatch: bool,
     uses_array_set: bool,
     serve_callbacks: HashSet<usize>,
     claimed_http: bool,
@@ -4619,6 +4834,8 @@ struct Checker<'a> {
     /// Inside the `init` of a general actor.
     in_init: bool,
     state_guard: Option<(String, bool)>,
+    /// Old state that a migration block has read into locals.
+    migration_source: Option<migration::OldState>,
     actor_member_stack: Vec<String>,
     member_effects: Option<(bool, bool)>,
     member_suspends: Option<bool>,
@@ -4659,6 +4876,7 @@ impl<'d> Checker<'d> {
             uses_pop: false,
             uses_codepoints: false,
             uses_split: false,
+            uses_dispatch: false,
             uses_array_set: false,
             serve_callbacks: HashSet::new(),
             claimed_http: false,
@@ -4667,6 +4885,7 @@ impl<'d> Checker<'d> {
             state_initialized: HashSet::new(),
             in_init: false,
             state_guard: None,
+            migration_source: None,
             actor_member_stack: Vec::new(),
             member_effects: None,
             member_suspends: None,
@@ -4756,18 +4975,26 @@ impl<'d> Checker<'d> {
         {
             return Ok(TypedValue::owned(expected, value.value));
         }
-        if let (Ty::Class(class), Ty::Interface(interface)) = (value.ty, expected) {
-            if !self.declarations.implements.contains(&(class, interface))
-                || value.access != Access::Own
-            {
-                return Err(error(
-                    "interface conversion requires declared owned implementation",
-                ));
+        // The interface value is the object itself, so a loan stays a loan of the
+        // same object, with the same rights.
+        if let Ty::Interface(interface) = expected {
+            if !self.declarations.is_interface(value.ty, interface) {
+                return Err(error(format!(
+                    "{:?} does not implement the interface it is used as",
+                    value.ty
+                )));
             }
-            return Ok(TypedValue::owned(
-                expected,
-                Value::InterfaceCast(interface, class, Box::new(value.value)),
-            ));
+            let access = value.access;
+            let cast = Value::InterfaceCast(Box::new(value.value));
+            return Ok(if access == Access::Own {
+                TypedValue::owned(expected, cast)
+            } else {
+                TypedValue {
+                    ty: expected,
+                    value: cast,
+                    ..value
+                }
+            });
         }
         Err(error(format!(
             "type mismatch: expected {expected:?}, found {:?}",
@@ -5380,6 +5607,18 @@ impl<'d> Checker<'d> {
             value: Value::Choose(Box::new(condition), Box::new(yes.value), Box::new(no.value)),
         })
     }
+    /// `Integer` names the built-in module, not something this unit declares.
+    fn builtin_integer(&self, receiver: &Expr) -> bool {
+        let unit = self.signature.unit;
+        matches!(receiver, Expr::Name(module) if module == "Integer")
+            && !self.declarations.units[unit]
+                .imports
+                .contains_key("Integer")
+            && !self
+                .declarations
+                .class_names
+                .contains_key(&(unit, "Integer".into()))
+    }
     fn state_member(
         &self,
         receiver: &Expr,
@@ -5875,6 +6114,9 @@ impl<'d> Checker<'d> {
                     return self.enum_case_member(id, ordinal, binding.index, name);
                 }
                 if let Some(value) = self.pipe_mail_member(scope, receiver, name, false)? {
+                    return Ok(value);
+                }
+                if let Some(value) = self.old_state(receiver, name) {
                     return Ok(value);
                 }
                 if let Some(value) = self.mail_member(scope, receiver, name)? {
@@ -6471,6 +6713,15 @@ impl<'d> Checker<'d> {
                 }
             }
             Expr::Call(callee, args) => {
+                // Inside an actor the name is the actor's own guard. A call that
+                // is not one is an error, not a function outside the actor.
+                if self.signature.actor.is_some()
+                    && matches!(callee.as_ref(), Expr::Name(name) if name == "handle_state")
+                {
+                    return Err(error(
+                        "E_ACTOR_STATE_GUARD: use handle_state(critical-read |s| -> ...) or handle_state(critical-write |s| -> { ... })",
+                    ));
+                }
                 if matches!(callee.as_ref(), Expr::Name(name) if matches!(name.as_str(), "Some" | "Ok" | "Err"))
                 {
                     return self.expression_expected(scope, expr, None);
@@ -6745,16 +6996,7 @@ impl<'d> Checker<'d> {
                 {
                     return self.http_client_global(scope, name, args);
                 }
-                if matches!(receiver.as_ref(), Expr::Name(module) if module == "Integer")
-                    && !scope.contains_key("Integer")
-                    && !self.declarations.units[unit]
-                        .imports
-                        .contains_key("Integer")
-                    && !self
-                        .declarations
-                        .class_names
-                        .contains_key(&(unit, "Integer".into()))
-                {
+                if self.builtin_integer(receiver) && !scope.contains_key("Integer") {
                     let op = match name.as_str() {
                         "div_trunc" => Binary::Div,
                         "rem" => Binary::Rem,
@@ -6916,13 +7158,10 @@ impl<'d> Checker<'d> {
                             })
                             .collect::<Vec<_>>();
                         targets.sort_unstable();
+                        self.uses_dispatch |= targets.len() > 1;
                         let ty = contract.result;
-                        let value = Value::InterfaceCall(
-                            interface,
-                            targets,
-                            Box::new(receiver.value),
-                            arguments,
-                        );
+                        let value =
+                            Value::InterfaceCall(targets, Box::new(receiver.value), arguments);
                         return Ok(if ty.owner() {
                             TypedValue::owned(ty, value)
                         } else {
@@ -8840,6 +9079,7 @@ fn checked(
     let mut uses_pop = false;
     let mut uses_codepoints = false;
     let mut uses_split = false;
+    let mut uses_dispatch = false;
     let mut uses_array_set = false;
     let mut serve_callbacks = HashSet::new();
     let mut scheduled = HashSet::new();
@@ -8906,6 +9146,7 @@ fn checked(
         uses_pop |= checker.uses_pop;
         uses_codepoints |= checker.uses_codepoints;
         uses_split |= checker.uses_split;
+        uses_dispatch |= checker.uses_dispatch;
         uses_array_set |= checker.uses_array_set;
         serve_callbacks.extend(checker.serve_callbacks);
     }
@@ -8947,6 +9188,7 @@ fn checked(
         uses_pop,
         uses_codepoints,
         uses_split,
+        uses_dispatch,
         uses_array_set,
         actors: declarations.actors,
         tasks,
@@ -9923,7 +10165,10 @@ mod library_checks {
         let canonical = "use namespace nats.core; pub fnc main(): int { return 0; }";
         let alternate = "namespace nats.core; pub fnc main(): int { return 0; }";
         for source in [canonical, alternate] {
-            let unit = Parser::new(source, &[]).unwrap().unit(false, false).unwrap();
+            let unit = Parser::new(source, &[])
+                .unwrap()
+                .unit(false, false)
+                .unwrap();
             assert_eq!(unit.namespace.as_deref(), Some("nats.core"));
             assert!(check(source, &[]).is_ok());
         }

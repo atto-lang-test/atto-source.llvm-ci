@@ -107,7 +107,6 @@ const RESERVED: &[&str] = &[
     "spawn",
     "pipe",
     "rpipe",
-    "stop",
     "rt",
     "await",
     "nb",
@@ -166,7 +165,6 @@ const UNSUPPORTED_STMT: &[&str] = &[
     "type",
     "generator",
     "critical",
-    "stop",
 ];
 
 const UNSUPPORTED_TYPES: &[&str] = &[
@@ -2491,6 +2489,11 @@ impl Parser {
                 self.terminator()?;
                 Ok(Stmt::Expr(e))
             }
+            // Only the bang spelling is the stop operation. Bare `stop` is a name.
+            Some("stop") if *self.peek_at(1) == Tok::Bang =>
+                Err(unsupported(pos, "'stop!'")),
+            Some("stop") if matches!(self.peek_at(1), Tok::Ident(_)) && *self.peek_at(2) == Tok::Semi =>
+                Err(Diagnostic::new(pos, "E_SYNTAX", "write 'stop!' to stop an actor; 'stop' is an ordinary name")),
             Some(w) if UNSUPPORTED_STMT.contains(&w) => Err(unsupported(pos, &format!("'{w}'"))),
             Some("fnc" | "routine") => Err(unsupported(pos, "nested functions")),
             _ => {
