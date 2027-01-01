@@ -53,8 +53,15 @@ OresVmCFileGrant grant(const std::string& root, OresVmCFileScopes scopes, std::u
 OresVmCFileGrant grant(std::string&&, OresVmCFileScopes, std::uint64_t = 0) = delete; // it would point into what is gone
 const OresVmCFileScopes kAll = {"*", "*", nullptr, nullptr};
 
+int open_files() {
+    int count = 0;
+    for (int fd = 0; fd < 1024; ++fd) count += fcntl(fd, F_GETFD) != -1;
+    return count;
+}
+
 struct Host : TypedHost {
     OresVmCFiles* files = ores_vm_c_files_new(host, 2);
+    const int open_before = open_files(); // without any tenant
     explicit Host(const std::string& folder) : TypedHost(folder) { CHECK(files); }
     ~Host() { ores_vm_c_files_free(files); }
 };
@@ -320,24 +327,8 @@ void grants_are_checked(Host& host, const std::string& base) {
     CHECK(!ores_vm_c_files_open(host.files, tenant.vm, FILES, host.types, &all, &status, why, sizeof why) && status != ORES_VM_C_OK);
 }
 
-int open_files() {
-    int count = 0;
-    for (int fd = 0; fd < 1024; ++fd) count += fcntl(fd, F_GETFD) != -1;
-    return count;
-}
-
 void tenants_end_while_files_are_open(Host& host, const std::string& base) {
     const std::string root = base + "/root", text(20000, 'x');
-    const auto settle = [] { // the service lets go of a root a moment after its tenant has ended
-        int count = open_files();
-        for (int same_for = 0, now; same_for < 20; count = now) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            now = open_files();
-            same_for = now == count ? same_for + 1 : 0;
-        }
-        return count;
-    };
-    const int before = settle();
     for (int round = 0; round < 40; ++round) {
         Tenant tenant(host, grant(root, kAll));
         for (int i = 0; i < 12; ++i) {
@@ -346,7 +337,11 @@ void tenants_end_while_files_are_open(Host& host, const std::string& base) {
         }
         for (int i = 0; i < round % 4; ++i) tenant.next();
     }
-    CHECK(settle() == before);
+    // The service lets go of a root a moment after its tenant has ended.
+    for (int waited = 0; open_files() != host.open_before; ++waited) {
+        CHECK(waited < 6000);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
     SAME(read_file(root + "/data/sub/round.txt"), text); // whole, whenever its tenant was killed
     DIR* const folder = opendir((root + "/data/sub").c_str());
     while (const dirent* entry = readdir(folder)) CHECK(std::strncmp(entry->d_name, ".atto-t-", 8) != 0);
