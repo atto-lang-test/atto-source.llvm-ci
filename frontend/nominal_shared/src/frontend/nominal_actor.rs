@@ -775,6 +775,7 @@ impl Checker<'_> {
             uses_pop: false,
             uses_codepoints: false,
             uses_split: false,
+            uses_dispatch: false,
             uses_array_set: false,
             serve_callbacks: HashSet::new(),
             claimed_http: false,
@@ -783,6 +784,7 @@ impl Checker<'_> {
             state_initialized: HashSet::new(),
             in_init: false,
             state_guard: None,
+            migration_source: None,
             actor_member_stack: vec![],
             member_effects: None,
             member_suspends: None,
@@ -863,6 +865,7 @@ impl Checker<'_> {
         self.uses_pop |= inner.uses_pop;
         self.uses_codepoints |= inner.uses_codepoints;
         self.uses_split |= inner.uses_split;
+        self.uses_dispatch |= inner.uses_dispatch;
         self.uses_array_set |= inner.uses_array_set;
         let spawns_tasks = !inner.tasks.is_empty();
         self.tasks.extend(inner.tasks);
