@@ -33,7 +33,7 @@ pub susp fnc main(): int {
   val w = await spawn Worker() under workers;
   w.send(1);
   w.send(2);
-  await process.sleep_async(60);
+  await process.sleep_async(400);
   w.send(3);
   stop! w;
   await w.get_done();

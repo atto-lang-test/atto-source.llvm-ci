@@ -16,6 +16,7 @@ susp fnc work(): int {
 }
 pub susp fnc main(): int {
   val w = task<int> { return await work(); };
+  await process.sleep_async(300);
   stdio.println("waits");
   val n = await w;
   return n;

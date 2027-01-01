@@ -23,7 +23,7 @@ susp fnc work(): int {
 }
 pub susp fnc main(): int {
   val w = task<int> { return await work(); };
-  await process.sleep_async(50);
+  await process.sleep_async(300);
   if 1 == 1 do throw! new Error("asked"); fi
   val n = await w;
   return n;

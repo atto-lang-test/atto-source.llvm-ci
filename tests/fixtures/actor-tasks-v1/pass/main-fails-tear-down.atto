@@ -18,6 +18,6 @@ pub susp fnc main(): int {
   val a = await spawn Old();
   val b = await spawn Young();
   a.send(1); b.send(1);
-  await process.sleep_async(20);
+  await process.sleep_async(300);
   throw! new Error("asked");
 }
