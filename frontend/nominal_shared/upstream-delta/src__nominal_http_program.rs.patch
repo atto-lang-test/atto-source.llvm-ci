@@ -64,61 +64,61 @@
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -3754,3 +3751,3 @@
+@@ -3755,3 +3752,3 @@
  fn emit_http_invocation_retire(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -3799,3 +3796,3 @@
+@@ -3800,3 +3797,3 @@
  fn emit_actor<'a>(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -3933,5 +3930,3 @@
+@@ -3934,5 +3931,3 @@
      builder.switch_to_block(start);
 -    if invocation.is_some()
 -        && let Some(context) = array_context
 -    {
 +    if let (true, Some(context)) = (invocation.is_some(), array_context) {
          init_array_context(&mut builder, context);
-@@ -4022,3 +4017,3 @@
+@@ -4023,3 +4018,3 @@
      // failure. The runtime sees the incomplete authenticated actor frame.
 -    if !persistent && let (Some(arrays), Some(context)) = (&failure_arrays, array_context) {
 +    if let (false, Some(arrays), Some(context)) = (persistent, &failure_arrays, array_context) {
          close_arrays(&mut builder, arrays, context);
-@@ -4457,3 +4452,3 @@
+@@ -4460,3 +4455,3 @@
  fn emit_task(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -4574,5 +4569,3 @@
+@@ -4577,5 +4572,3 @@
          .store(MemFlagsData::new(), one, storage, layout.initialized);
 -    if let Some(arrays) = array_context
 -        && task.layout.is_none()
 -    {
 +    if let (Some(arrays), true) = (array_context, task.layout.is_none()) {
          init_array_context(&mut b, arrays);
-@@ -4728,3 +4721,3 @@
+@@ -4731,3 +4724,3 @@
  pub(super) fn emit_entries(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -4780,3 +4773,3 @@
+@@ -4783,3 +4776,3 @@
  pub(super) fn emit_pipe_receive(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -4993,3 +4986,3 @@
+@@ -4996,3 +4989,3 @@
      fn client_capabilities_and_array_owners_survive_native_actor_continuations() {
 -        use crate::functional_pipelines::{LinkedImportKind, LinkedUnit};
 +        use crate::nominal_frontend::{LinkedImportKind, LinkedUnit};
          let imported = LinkedUnit {
-@@ -5057,3 +5050,3 @@
+@@ -5060,3 +5053,3 @@
      #[test]
 -    fn checked_state_loan_and_timer_emit_real_native_object() {
 +    fn checked_state_loan_and_timer_emit_llvm_ir() {
          let source = actor_source(
-@@ -5072,4 +5065,5 @@
+@@ -5075,4 +5068,5 @@
          let program = nominal_frontend::parse(&source, &[]).expect("typed actor source");
 -        let object = super::super::emit(&program).expect("native actor object");
 -        assert!(object.len() > 1000);

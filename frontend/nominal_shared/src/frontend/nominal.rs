@@ -3227,6 +3227,10 @@ pub enum Value {
     ArrayNew(Vec<Value>),
     Product(i64, Vec<Value>),
     ProductIndex(i64, usize, Box<Value>, Box<Value>),
+    /// Where the elements of a scalar array are: an address for `Viewed`.
+    ArrayView(Box<Value>),
+    /// An array operand named by the local that holds its view.
+    Viewed(usize),
     ArraySize(Box<Value>),
     ArrayGet(Box<Value>, Box<Value>),
     ArrayGetCopy(i64, Box<Value>, Box<Value>),
@@ -3403,6 +3407,7 @@ pub struct Program {
     /// An interface call has to choose between implementations.
     pub uses_dispatch: bool,
     pub uses_array_set: bool,
+    pub uses_array_view: bool,
     pub actors: Vec<ActorSignature>,
     pub tasks: Vec<TaskSignature>,
     pub channels: Vec<ActorValueLayout>,
@@ -10542,7 +10547,7 @@ fn checked_root(
     {
         uses_arrays = true;
     }
-    columns::load_once(
+    let uses_array_view = columns::load_once(
         &declarations,
         &mut functions,
         &mut tasks,
@@ -10586,6 +10591,7 @@ fn checked_root(
         uses_split,
         uses_dispatch,
         uses_array_set,
+        uses_array_view,
         actors: declarations.actors,
         tasks,
         channels,

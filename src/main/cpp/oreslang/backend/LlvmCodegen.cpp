@@ -1,6 +1,7 @@
 #include "oreslang/types/NativeNumericErrorAbi.hpp"
 #include "oreslang/types/ActorSendOrder.hpp"
 #include "oreslang/backend/LlvmCodegen.hpp"
+#include "oreslang/backend/CLibraryNames.hpp"
 #include "oreslang/frontend/ArraySignatures.hpp"
 #include "oreslang/backend/VerifiedScalarPromotionV1.hpp"
 #include "oreslang/backend/IndexVerifiedLlvmCfgV1.hpp"
@@ -3153,9 +3154,12 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                     throw std::runtime_error("native AOT specialized LLVM parameter ABI mismatch");
             }
         }
+        // A public function named read, close or poll would replace the C
+        // library's for the runtime that is linked into the same program.
+        const bool named_like_c_library = native_main && is_c_library_function(symbol);
         llvm::Function* declaration = llvm::Function::Create(
             signature,
-            (fn.native_internal || fn.async_source_i64 ||
+            (named_like_c_library || fn.native_internal || fn.async_source_i64 ||
              !fn.c_export_u32_symbol.empty() ||
              specialization != nullptr)
                 ? llvm::Function::InternalLinkage
