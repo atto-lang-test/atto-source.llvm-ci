@@ -1776,7 +1776,8 @@ struct Served {
     TenantVmHost& host;
     VmHandle vm;
     VmActor guest, service;
-    Served(TenantVmHost& h, const ServiceQueue& queue, const std::string& id, std::uint64_t token, std::uint32_t mailbox = 64) : host(h) {
+    Served(TenantVmHost& h, const ServiceQueue& queue, const std::string& id, std::uint64_t token, std::uint32_t mailbox = 64,
+           bool one_at_a_time = false) : host(h) {
         VmSpec s = spec(id);
         s.limits.mailbox_capacity = mailbox;
         s.limits.restart_backoff_ms = 0;
@@ -1784,7 +1785,7 @@ struct Served {
         CHECK_STATUS(opened.status, Status::Ok);
         vm = opened.handle;
         guest = host.spawn_actor(vm, KIND_COMMITS).actor;
-        auto served = host.spawn_service(vm, KIND_COMMITS, queue, token);
+        auto served = host.spawn_service(vm, KIND_COMMITS, queue, token, nullptr, one_at_a_time);
         CHECK_STATUS(served.status, Status::Ok);
         service = served.actor;
     }
@@ -1979,6 +1980,36 @@ void no_tenant_holds_up_the_others_at_a_service() {
     CHECK_EQ(order, std::string("abaaaa"));
 }
 
+void a_service_can_take_one_request_at_a_time() {
+    TenantVmHost host;
+    ServiceQueue queue;
+    Served a(host, queue, "a", 1, 64, true), b(host, queue, "b", 2);
+    CHECK(a.ask({1, 2, 3, 4}));
+    CHECK(b.ask({9, 10}));
+    ServiceMail first, other, last;
+    CHECK(queue.take(first));
+    CHECK_EQ(asked(first), 1);
+    CHECK(queue.take(other)); // and not the second of a
+    CHECK_EQ(asked(other), 9);
+    CHECK(queue.take(last));
+    CHECK_EQ(asked(last), 10);
+    CHECK_STATUS(first.answer(words({STEP_ADD, 1, 0, STEP_COMMIT, 0, 0})), Status::Ok);
+    CHECK(queue.take(last));
+    CHECK_EQ(asked(last), 2);
+    CHECK(a.ask({5})); // one more does not bring the next
+    CHECK(b.ask({11}));
+    CHECK(queue.take(other));
+    CHECK_EQ(asked(other), 11);
+    CHECK_STATUS(host.stop_actor(a.service), Status::Ok);
+    for (const int n : {3, 4, 5}) {
+        last.finish();
+        CHECK(queue.take(last));
+        CHECK_EQ(asked(last), n);
+    }
+    last.finish();
+    CHECK_EQ(host.snapshot(a.vm).live_actors, std::size_t{1});
+}
+
 void a_tenant_ends_with_its_requests() {
     ServiceQueue queue;
     ServiceMail late;
@@ -2026,7 +2057,7 @@ void services_under_stress() {
     for (int n = 0; n < 6; ++n)
         tenants.emplace_back([&, n] {
             for (int round = 0; round < 15; ++round) {
-                Served t(host, *queue, "t" + std::to_string(n), static_cast<std::uint64_t>(n), 8);
+                Served t(host, *queue, "t" + std::to_string(n), static_cast<std::uint64_t>(n), 8, n % 2 == 0);
                 const std::uint64_t before = answered;
                 for (int i = 0; i < 20; ++i) {
                     std::unique_ptr<TurnListener> none;
@@ -2107,6 +2138,7 @@ const Case cases[] = {
     {"an_answer_takes_its_requests_place", an_answer_takes_its_requests_place},
     {"a_service_lets_go_of_its_context", a_service_lets_go_of_its_context},
     {"no_tenant_holds_up_the_others_at_a_service", no_tenant_holds_up_the_others_at_a_service},
+    {"a_service_can_take_one_request_at_a_time", a_service_can_take_one_request_at_a_time},
     {"a_tenant_ends_with_its_requests", a_tenant_ends_with_its_requests},
     {"services_under_stress", services_under_stress},
     {"kills_never_part_the_state_from_its_messages", kills_never_part_the_state_from_its_messages},

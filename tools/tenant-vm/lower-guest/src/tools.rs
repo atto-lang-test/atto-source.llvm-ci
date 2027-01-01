@@ -49,16 +49,30 @@ fn collect(from: impl Read + Send + 'static) -> std::thread::JoinHandle<std::io:
     })
 }
 
+/// For work on a tenant's input that happens in this process. What it starts is limited as well.
+pub fn limit_this_process(limits: &Limits) -> Result<(), Refused> {
+    for (resource, limit) in &limits.all() {
+        // SAFETY: `limit` outlives the call.
+        if unsafe { setrlimit(*resource, limit) } != 0 {
+            return refuse(format!("cannot limit this process: {}", std::io::Error::last_os_error()));
+        }
+    }
+    Ok(())
+}
+
 impl Limits {
-    pub fn run<A: AsRef<std::ffi::OsStr>>(&self, stage: &str, tool: &str, arguments: &[A]) -> Result<Vec<u8>, Refused> {
-        let mut limits = vec![
+    fn all(&self) -> Vec<(i32, Limit)> {
+        vec![
             (RLIMIT_CPU, Limit { soft: self.seconds, hard: self.seconds + 2 }),
             (RLIMIT_CORE, Limit { soft: 0, hard: 0 }),
             (RLIMIT_FSIZE, Limit { soft: MAX_OUTPUT_BYTES, hard: MAX_OUTPUT_BYTES }),
-        ];
-        #[cfg(target_os = "linux")]
-        limits.push((RLIMIT_AS, Limit { soft: self.memory_bytes, hard: self.memory_bytes }));
-        limits.shrink_to_fit();
+            #[cfg(target_os = "linux")]
+            (RLIMIT_AS, Limit { soft: self.memory_bytes, hard: self.memory_bytes }),
+        ]
+    }
+
+    pub fn run<A: AsRef<std::ffi::OsStr>>(&self, stage: &str, tool: &str, arguments: &[A]) -> Result<Vec<u8>, Refused> {
+        let limits = self.all();
         let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
         let mut command = Command::new(tool);
         command.args(arguments).env_clear().env("PATH", path).env("LC_ALL", "C").process_group(0);

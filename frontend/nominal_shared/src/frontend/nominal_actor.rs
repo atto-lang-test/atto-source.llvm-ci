@@ -811,6 +811,7 @@ impl Checker<'_> {
             exceptional_ownership: Vec::new(),
             cleanup_suspends: true,
             uses_cleanup: false,
+            uses_task_scopes: false,
             in_cleanup: false,
             loan_control_depth: 0,
             temporary_loans: HashSet::new(),

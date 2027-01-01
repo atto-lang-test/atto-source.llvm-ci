@@ -2,12 +2,17 @@
 //! `atto-nominal-wasm --tenant-vm` writes. A tenant can write anything there, so this accepts only the exact form and
 //! hosts get what was parsed, never the section. A lie about a type harms only the tenant: the module checks every
 //! message again, and hosts only use this to write messages for it and read its replies.
-use crate::{quoted, refuse, sha256, Refused};
+use crate::library::quoted;
+use crate::{refuse, sha256, Refused};
+use std::collections::BTreeMap;
 
 pub const SECTION: &str = "atto.tenant.actors.v1";
 /// Two copies of the state and the instance have to fit into what the core gives an actor outside the cage.
 pub const MAX_STATE_BYTES: u32 = 500 << 10;
 const MAX_NAME_BYTES: usize = 4096;
+const STATE: &str = "atto.state.v1.";
+/// How the adapter stores the state outside the actor's memory. A change of `Stored` there needs another name here.
+const ADAPTER_STATE: &str = "atto.tenant.stored.v1";
 const MAX_SHAPE_BYTES: usize = 64 << 10;
 const MAX_SHAPE_DEPTH: u32 = 64;
 
@@ -21,6 +26,8 @@ struct Wire<'a> {
 #[derive(Debug, PartialEq)]
 struct Actor<'a> {
     name: &'a str,
+    /// Names the type of its state. Without it the actor cannot be taken over by another version of the module.
+    state: Option<&'a str>,
     init: Option<Wire<'a>>,
     /// Each message, with its reply if the actor answers.
     messages: Vec<(Wire<'a>, Option<Wire<'a>>)>,
@@ -86,6 +93,22 @@ impl<'a> Wire<'a> {
         Ok(Self { name, schema, shape })
     }
 
+    /// The line it came from.
+    fn line(&self, what: &str) -> String {
+        format!("{what}\t{}\t{}\t{}\n", self.name, self.schema, self.shape)
+    }
+
+    /// What every message of this type starts with: `[2, schema, digest of the shape, ..` in MessagePack. The adapter
+    /// has the number of bytes.
+    fn start(&self) -> Vec<u8> {
+        let shape = sha256::hex(format!("oreslang.actor.shape.v2/{}", self.shape).as_bytes());
+        let mut start = vec![0x94, 2, 0xd9, self.schema.len() as u8];
+        start.extend(self.schema.bytes());
+        start.extend([0xc4, 32]);
+        start.extend(bytes(&shape));
+        start
+    }
+
     fn json(&self) -> String {
         format!(
             r#"{{"type": {}, "schema": {}, "shape": {}}}"#,
@@ -100,7 +123,65 @@ fn or_null(wire: Option<&Wire>) -> String {
     wire.map_or("null".into(), Wire::json)
 }
 
+fn is_state(text: &str) -> bool {
+    text.strip_prefix(STATE)
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+fn bytes(hex: &str) -> impl Iterator<Item = u8> + '_ {
+    (0..hex.len() / 2).map(|at| u8::from_str_radix(&hex[2 * at..2 * at + 2], 16).expect("hexadecimal digits"))
+}
+
+/// A digest as the fields of a C array.
+fn digest(text: &str) -> String {
+    let bytes: Vec<String> = bytes(&sha256::hex(text.as_bytes())).map(|byte| format!("{byte:#04x}")).collect();
+    bytes.join(", ")
+}
+
+/// The messages of one kind as `AttoVmKindContract` has them: in order, each start with a digest of the lines of the message.
+/// If a type is there twice, the guest's first receiver gets it.
+fn messages(takes: impl Iterator<Item = (Vec<u8>, String)>) -> String {
+    let mut all = BTreeMap::new();
+    for (start, lines) in takes {
+        all.entry(start).or_insert(lines);
+    }
+    let mut out = format!("{}, (const uint8_t*)", all.len());
+    for (start, lines) in &all {
+        let digest = sha256::hex(format!("atto.tenant.message.v1\n{lines}").as_bytes());
+        let text: String = start.iter().copied().chain(bytes(&digest)).map(|byte| format!("\\{byte:03o}")).collect();
+        out += &format!("\n  \"{text}\"");
+    }
+    out
+}
+
 impl<'a> Interface<'a> {
+    /// What another version of this module has to agree on to take over its actors: a line for each kind, as
+    /// `guest_adapter.c` includes them. None if an actor does not say what it keeps, as older compilers' do not.
+    pub fn contract(&self) -> Option<String> {
+        let mut lines = String::new();
+        for actor in &self.actors {
+            let init = actor.init.iter().map(|init| (init.start(), init.line("init")));
+            let begins = format!("atto.tenant.interface.v2\nactor\t{}\n", actor.name);
+            let begins = begins + &init.clone().map(|(_, line)| line).collect::<String>();
+            let receives = actor.messages.iter().map(|(message, reply)| {
+                let reply = reply.as_ref().map_or(String::new(), |reply| reply.line("reply"));
+                (message.start(), message.line("message") + &reply)
+            });
+            let keeps = format!("{ADAPTER_STATE}\n{}", actor.state?);
+            let (begins, keeps) = (digest(&begins), digest(&keeps));
+            lines += &format!(
+                "{{{{{begins}}},\n {{{keeps}}}, ATTO_VM_TAKEN_OVER_AT,\n {}}},\n",
+                messages(init.chain(receives))
+            );
+        }
+        if let Some(main) = &self.main {
+            let begins = format!("atto.tenant.interface.v2\n{}", main.line("main"));
+            lines += &format!("{{{{{}}},\n {{0}}, 0, 0, 0}},\n", digest(&begins));
+            // it keeps nothing and takes nothing
+        }
+        Some(lines)
+    }
+
     pub fn read(text: &'a str) -> Result<Self, Refused> {
         let bad = |line: &str| refuse(format!("section {SECTION}: unexpected line {line:?}"));
         let Some(text) = text.strip_suffix('\n') else { return bad("without an end") };
@@ -120,7 +201,16 @@ impl<'a> Interface<'a> {
             let actor = actors.last_mut();
             match (words[0], actor) {
                 ("actor", _) if words.len() == 2 => {
-                    actors.push(Actor { name: named(words[1])?, init: None, messages: Vec::new() });
+                    actors.push(Actor { name: named(words[1])?, state: None, init: None, messages: Vec::new() });
+                }
+                ("state", Some(actor))
+                    if words.len() == 2
+                        && is_state(words[1])
+                        && actor.state.is_none()
+                        && actor.init.is_none()
+                        && actor.messages.is_empty() =>
+                {
+                    actor.state = Some(words[1]);
                 }
                 ("init", Some(actor)) if actor.init.is_none() && actor.messages.is_empty() => {
                     actor.init = Some(Wire::read(&words[1..])?);
@@ -190,8 +280,13 @@ mod tests {
         format!("{what}\t{name}\tatto.type.v1.{}\t{shape}\n", sha256::hex(name.as_bytes()))
     }
     fn whole() -> String {
-        ["state_bytes\t64\nactor\tCart\n", &wire("init", "init Cart(int)", "T[I]"), &wire("message", "Add", "T[S,I]")]
-            .concat()
+        [
+            "state_bytes\t64\nactor\tCart\n",
+            &format!("state\t{STATE}{}\n", "0f".repeat(32)),
+            &wire("init", "init Cart(int)", "T[I]"),
+            &wire("message", "Add", "T[S,I]"),
+        ]
+        .concat()
             + &[&wire("reply", "Sum", "T[I,A[O[R[B,N]]],T[]]"), "actor\tLog\n", &wire("message", "String", "S")]
                 .concat()
             + &wire("main", "int", "I")
@@ -206,6 +301,51 @@ mod tests {
         assert!(interface.actors[0].init.is_some() && interface.actors[1].messages[0].1.is_none());
         let json = interface.json("00");
         assert!(json.contains(r#""init": null"#) && json.contains(r#""reply": null"#), "{json}");
+    }
+
+    #[test]
+    fn a_contract_says_what_must_stay_the_same() {
+        let state = |digit: &str| format!("state\t{STATE}{}\n", digit.repeat(64));
+        let (message, other) = (wire("message", "M", "I"), wire("message", "M", "S"));
+        let contract = |text: &str| Interface::read(text).unwrap().contract();
+        let text = |state: &str, message: &str| format!("state_bytes\t64\nactor\tA\n{state}{message}");
+        let kinds = |contract: &str| contract.lines().map(String::from).collect::<Vec<_>>();
+
+        let first = kinds(&contract(&text(&state("a"), &message)).unwrap());
+        assert_eq!(first.len(), 4);
+        assert_eq!(first[0].matches("0x").count(), 32);
+        assert_eq!(first[1].matches("0x").count(), 32);
+        let bytes = 4 * (115 + 32);
+        let start = 4 * 115 + 3; // with the spaces and the quote before it
+        assert_eq!((first[2].as_str(), first[3].len()), (" 1, (const uint8_t*)", bytes + 6));
+        let changed_state = kinds(&contract(&text(&state("b"), &message)).unwrap());
+        assert!(changed_state[0] == first[0] && changed_state[1] != first[1] && changed_state[2..] == first[2..]);
+        let changed_message = kinds(&contract(&text(&state("a"), &other)).unwrap());
+        assert!(changed_message[..3] == first[..3] && changed_message[3][..start] != first[3][..start]);
+        let replies = kinds(&contract(&text(&state("a"), &(message.clone() + &wire("reply", "R", "I")))).unwrap());
+        assert!(replies[..3] == first[..3] && replies[3][..start] == first[3][..start] && replies[3] != first[3]);
+        // In the order of their bytes, and each once.
+        let several = [&message, &other, &wire("message", "L", "I"), &message].map(|line| line.as_str()).concat();
+        let several = kinds(&contract(&text(&state("a"), &several)).unwrap());
+        assert!(several[2].starts_with(" 3,") && several[3..6].is_sorted(), "{several:?}");
+        // What an actor is started with is among them, and is a part of what has to stay.
+        let init = kinds(&contract(&text(&state("a"), &(wire("init", "init A(int)", "T[I]") + &message))).unwrap());
+        assert!(init[2].starts_with(" 2,") && init[0] != first[0]);
+        assert_eq!(contract(&text("", &message)), None);
+        assert_eq!(contract(&(text(&state("a"), &message) + "actor\tB\n" + &message)), None); // one is not enough
+        let main = contract(&(text(&state("a"), &message) + &wire("main", "int", "I"))).unwrap();
+        assert!(main.ends_with("{0}, 0, 0, 0},\n"), "{main}");
+
+        for bad in [
+            text(&(state("a") + &state("a")), &message),
+            text(&state("A"), &message),
+            text(&state("g"), &message),
+            text("state\tatto.state.v1.ab\n", &message),
+            text(&state("a").replace("\n", "\tI\n"), &message),
+            text(&message, &state("a")),
+        ] {
+            assert!(Interface::read(&bad).is_err(), "{bad}");
+        }
     }
 
     /// Whatever it is, a changed section is refused or has another meaning. It never panics.

@@ -36,20 +36,20 @@ code dependency.
 
 The graph planner and descriptor emission were adapted from the same exact
 source revision as the typed frontend, atto-source.cranelift
-`abf9e4be5c58b61a22bcb696b99e6637d7d58345` (tree
-`03a20e71978bf8f9f422dd4ab38a05c1d0758ff4`), updated from the initial 435a83d extraction. Their original blobs are:
+`07884f4ee4c2cbb9d481552ae2f6dfd5b70f6cc6` (tree
+`722bbfdb3c763ed106329cae773505daef7cb959`), updated from the initial 435a83d extraction. Their original blobs are:
 
 | Upstream file | Git blob |
 | --- | --- |
 | `src/nominal_native.rs` | `8f6d330627b0aecf5f4ee5f42d392fb3535824c3` |
 | `src/nominal_http_native.rs` | `6faed859e5862443713156550af09d6820a73620` |
-| `src/nominal_http_program.rs` | `e49fb190a45be82205255d204f45287287432fb6` |
-| `src/nominal_cli_native.rs` | `43d2abd6ccf9ca66cee32ef01b6d44954618dff4` |
+| `src/nominal_http_program.rs` | `4eb53e926ffde51474b131c4a6fc8563c9e2e134` |
+| `src/nominal_cli_native.rs` | `d13286d129e0a44f658c75ec7a3316757aae2223` |
 | `src/nominal_actor_native.rs` | `621be41939e66f305fe0ff0d76eab9b25eacc5ad` |
-| `src/nominal_actor_v2_native.rs` | `65b517ffa505d6a2710694cbb7552a53d93f6724` |
+| `src/nominal_actor_v2_native.rs` | `5d00af89fc260f170a0d397a6ef6e9476e3692b7` |
 | `src/nominal_mail_native.rs` | `70072d8a7afce6d13ec62cd483a73b82f99456a5` |
 | `src/nominal_nio_native.rs` | `436b982f521a90835d607f17ba77dd07cdc8ee66` |
-| `src/nominal_control_native.rs` | `552fa49426e46a127a1ac89aa797064822168c89` |
+| `src/nominal_control_native.rs` | `e5f784b55d0d5a4a86c0fe79daea6834b9c859f0` |
 `606d649df8ea20cea03991806c1a23487a6425e4` (tree
 `f89c7184c4980d1b4311a116c84ba8880617858d`), updated from the initial 435a83d extraction. Their original blobs are:
 `ab993042752782fc1a1b7e30043570fdfa03fad5` (tree

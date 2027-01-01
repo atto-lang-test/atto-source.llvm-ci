@@ -307,6 +307,9 @@ pub fn borrow_report_file(path: &Path, compiler_git_sha: &str, digest: impl Fn(&
     if "CoverSite" in nominal and "actor_sites" in nominal:
         lib = lib.replace("Binary,", "Binary, CoverSite,", 1)
         lib = lib.replace("Unary, Value,", "Unary, Value, actor_sites,", 1).replace(" parse,\n", " parse, parse_covered,\n", 1)
+    # The WebAssembly compiler in atto-source.rs uses a copy of this crate and needs these.
+    if "pub(crate) use interface::{ActorInterface, ActorKind, ActorType}" in nominal:
+        lib = lib.replace("ActorSignature, ActorStateField,", "ActorInterface, ActorKind, ActorSignature, ActorStateField, ActorType,", 1)
     write("src/lib.rs", lib + source_open)
 
     tracked_sources.extend(library_paths)
