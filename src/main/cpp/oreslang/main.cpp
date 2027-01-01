@@ -38,6 +38,7 @@
 #include "oreslang/runtime/DeploymentProfile.hpp"
 #include "oreslang/types/ScalarEffectIr.hpp"
 #include "oreslang/runtime/CoreLog.hpp"
+#include "oreslang/runtime/McpCompilerDescriptorsV1.hpp"
 #include "oreslang/types/RealtimeAnalysis.hpp"
 #include "oreslang/types/NativeGuestCallGraphGate.hpp"
 
@@ -1502,6 +1503,8 @@ static int compile_command(int argc, char** argv) {
     bool verify_actor_headers_only = false;
     bool expected_source_set_seen = false;
     std::string expected_source_set_sha;
+    bool mcp_descriptors_only = false;
+    bool mcp_embed_descriptors = false;
     std::string rt_entry = "main/0";
     std::string rt_report_path;
     bool tree_shake = false;
@@ -1653,6 +1656,18 @@ static int compile_command(int argc, char** argv) {
             rt_report_seen = true;
             rt_report_path = arg.substr(std::string_view("--rt-report=").size());
             if (rt_report_path.empty()) { std::cerr << "rt-report path cannot be empty\n"; return 2; }
+        } else if (arg == "--mcp-descriptors") {
+            if (mcp_descriptors_only) {
+                std::cerr << "duplicate mcp-descriptors option\n";
+                return 2;
+            }
+            mcp_descriptors_only = true;
+        } else if (arg == "--mcp-embed-descriptors") {
+            if (mcp_embed_descriptors) {
+                std::cerr << "duplicate mcp-embed-descriptors option\n";
+                return 2;
+            }
+            mcp_embed_descriptors = true;
         } else if (arg == "--constraint-descriptors") {
             if (constraint_descriptors_only) {
                 std::cerr << "duplicate constraint-descriptors option\n";
@@ -2099,6 +2114,22 @@ static int compile_command(int argc, char** argv) {
         std::cerr << "sealed scalar AOT only supports isolated host scalar codegen\n";
         return 2;
     }
+    // The MCP modes describe the ordinary hosted build. Reject every other
+    // option, including ones added later, rather than describe another build.
+    if (mcp_descriptors_only || mcp_embed_descriptors) {
+        const bool other_mode = std::any_of(argv + 1, argv + argc, [&](const char* raw) {
+            const std::string_view option(raw);
+            return option.rfind("--", 0) == 0 && option != "--no-core-log" &&
+                option.rfind("--core-log-level=", 0) != 0 &&
+                option != (mcp_descriptors_only ? "--mcp-descriptors" : "--mcp-embed-descriptors");
+        });
+        if (other_mode) {
+            std::cerr << (mcp_descriptors_only
+                ? "mcp-descriptors is metadata-only and cannot be combined with codegen options\n"
+                : "mcp-embed-descriptors requires ordinary host LLVM codegen\n");
+            return 2;
+        }
+    }
     if (constraint_descriptors_only &&
             (tree_shake || !tree_shake_roots.empty() || native_hard_rt_profile ||
              rt_check_only || rt_entry_seen || rt_report_seen ||
@@ -2142,7 +2173,7 @@ static int compile_command(int argc, char** argv) {
     if (admittedLevel != oreslang::CoreLog::Level::Off)
         coreLog.reset(new (std::nothrow) oreslang::CoreLog(admittedLevel));
     if (path == nullptr) {
-        std::cerr << "usage: oreslang-llvmc [--jit] [--bounded-guest-recursion] [--experimental-ebpf-xdp-ir] [--emit-scalar-effect-ir] [--guest-abi=tenant-vm|atto-wasm-actor-v1] [--experimental-pointer-int-aot] [--experimental-nominal-enum-v1] [--experimental-static-ffi-i64-aot] [--ffi-grant=atto.math.i64.v1] [--release|--strict-aot|--hard-rt] [--freestanding] [--deployment-profile=ebpf-xdp|ebpf-tc|carrier-linux|fpga-hls|asic-rtl (not yet certified)] [--allocator-provider=bounded-arena] [--library-profile=core|std] [--constraint-descriptors] [--aot-profile=sealed-scalar-v1|sealed-class-fields-v1|actor-region-v1] [--tree-shake] [--tree-shake-root=name ...] [--profile=native-hard-rt] [--check|--analyze] [--rt-check] [--rt-entry=name/arity] [--rt-report=path] [--target=host|wasm32|wasm32-unknown-unknown|thumbv7m-none-eabi|x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|i686-unknown-linux-gnu|armv7-unknown-linux-gnueabihf] [--experimental-owned-int] [--experimental-rt-scalar-loop] [--isolate-entry=name --tenant-execution=trusted|untrusted] [--core-log-level=off|error|warn|info|debug|trace] [--no-core-log] <source.atto|source.ores>\n"
+        std::cerr << "usage: oreslang-llvmc [--jit] [--bounded-guest-recursion] [--experimental-ebpf-xdp-ir] [--emit-scalar-effect-ir] [--guest-abi=tenant-vm|atto-wasm-actor-v1] [--experimental-pointer-int-aot] [--experimental-nominal-enum-v1] [--experimental-static-ffi-i64-aot] [--ffi-grant=atto.math.i64.v1] [--release|--strict-aot|--hard-rt] [--freestanding] [--deployment-profile=ebpf-xdp|ebpf-tc|carrier-linux|fpga-hls|asic-rtl (not yet certified)] [--allocator-provider=bounded-arena] [--library-profile=core|std] [--constraint-descriptors] [--mcp-descriptors] [--mcp-embed-descriptors] [--aot-profile=sealed-scalar-v1|sealed-class-fields-v1|actor-region-v1] [--tree-shake] [--tree-shake-root=name ...] [--profile=native-hard-rt] [--check|--analyze] [--rt-check] [--rt-entry=name/arity] [--rt-report=path] [--target=host|wasm32|wasm32-unknown-unknown|thumbv7m-none-eabi|x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|i686-unknown-linux-gnu|armv7-unknown-linux-gnueabihf] [--experimental-owned-int] [--experimental-rt-scalar-loop] [--isolate-entry=name --tenant-execution=trusted|untrusted] [--core-log-level=off|error|warn|info|debug|trace] [--no-core-log] <source.atto|source.ores>\n"
                   << "Supported: int functions/parameters, return arithmetic, and same-module calls.\n";
         return 2;
     }
@@ -2505,6 +2536,19 @@ static int compile_command(int argc, char** argv) {
             // the conservative scalar effect model.
             (void)oreslang::emit_verified_llvm_ir(ast, false, false);
             std::cout << oreslang::emit_native_scalar_effect_ir_v1(ast);
+            std::cout.flush();
+            return 0;
+        }
+
+        if (mcp_descriptors_only) {
+            // Fail closed: an AST accepted by the loader may still be rejected
+            // by LLVM's verified lowering (e.g. reserved ABI symbols).
+            // A descriptor must never advertise a program the backend cannot
+            // compile. This mode does not execute or link the guest.
+            const std::string verified_ir = oreslang::emit_verified_llvm_ir(
+                ast, false, false, false);
+            (void)verified_ir;
+            std::cout << oreslang::runtime::mcp_m1::emit_json(ast);
             std::cout.flush();
             return 0;
         }
@@ -2893,6 +2937,10 @@ static int compile_command(int argc, char** argv) {
             require_supported_tree_shake_surface(ast);
             tree_shake_functions(ast, tree_shake_roots);
         }
+        // Compiler-generated, public-only descriptor from the admitted AST.
+        // No client-provided metadata, runtime reflection or guest invocation.
+        const auto mcp_payload = mcp_embed_descriptors
+            ? oreslang::runtime::mcp_m1::emit_json(ast) : std::string();
         const auto llvm_ir = oreslang::emit_verified_llvm_ir(
                 ast, wasm32_target, cortex_m_target,
                 bounded_allocator_provider, isolate_entry, actor_region_v1_aot,
@@ -2900,7 +2948,8 @@ static int compile_command(int argc, char** argv) {
                                     : std::vector<oreslang::CheckedSourceRoutineV1>{},
                 checked_source_logs ? checked_source_logs->sites
                                     : std::vector<oreslang::CheckedLogSiteV1>{},
-                tenant_vm_guest, hosted_linux_triple.empty() ? nullptr : hosted_linux_triple.c_str(), atto_scalar_actor_abi);
+                tenant_vm_guest, hosted_linux_triple.empty() ? nullptr : hosted_linux_triple.c_str(), atto_scalar_actor_abi,
+                false, mcp_payload);
         const auto write_actor_file = [&](const std::string& target, const std::string& what,
                                           const std::string& text) {
             if (target.empty()) return;
