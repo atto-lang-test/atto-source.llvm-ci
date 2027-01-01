@@ -3,7 +3,7 @@
 //! `define module foo.bar.baz as ... end` declares one flat logical name. It
 //! is not nested in `foo.bar`, and no prefix has to exist. Every declared or
 //! imported dotted path becomes one identifier token, both in its header and
-//! where it qualifies a member. A file without one keeps its exact tokens.
+//! where it qualifies a member. A file without a module keeps its exact tokens.
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::diag::{Diagnostic, Pos};
@@ -73,7 +73,7 @@ pub(crate) fn join<'a>(tokens: Vec<Token>, imported: impl IntoIterator<Item = &'
         heads.insert(at + 2, end);
         known.insert(name);
     }
-    if !known.iter().any(|name| name.contains('.')) {
+    if known.is_empty() {
         return Ok(tokens);
     }
     let mut joined = Vec::with_capacity(tokens.len());
@@ -90,10 +90,7 @@ pub(crate) fn join<'a>(tokens: Vec<Token>, imported: impl IntoIterator<Item = &'
         let end = if let Some(end) = heads.get(&at) {
             *end
         } else if let Some((_, count)) = qualifier(&tokens, at, |name| known.contains(name)) {
-            // A one-component qualifier such as `foo.f()` declares nothing.
-            if count > 1 {
-                scopes.used.push((name, token.pos));
-            }
+            scopes.used.push((name, token.pos));
             at + 2 * count - 1
         } else {
             let called = tokens.get(at + 1).map(|t| &t.tok) == Some(&Tok::LParen);
@@ -203,7 +200,7 @@ impl<'a> Scopes<'a> {
 fn reject_ambiguous(used: &[(&str, Pos)], names: &BTreeSet<&str>) -> R<()> {
     match used.iter().find(|(root, _)| names.contains(root)) {
         Some((root, pos)) => Err(Diagnostic::new(*pos, "E_MODULE_PATH_AMBIGUOUS", format!(
-            "'{root}' starts a dotted module name and is also a name in this scope; \
+            "'{root}' starts a module path and is also a name in this scope; \
              rename it or import the module with 'as'"))),
         None => Ok(()),
     }

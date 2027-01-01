@@ -72,6 +72,17 @@ fn a_path_and_a_local_with_the_same_first_name_are_ambiguous() {
     // A function that does not use the path keeps the name.
     assert_eq!(run(&format!("{module} fnc g(int foo): int {{ return foo; }}
         pub fnc main(): int {{ return foo.bar.f() + g(0); }}")), "42");
+    // The same holds for a plain name, as a local, a parameter or a field.
+    let plain = "define module foo { pub fnc f(): int { return 40; } }";
+    for body in ["fnc g(int foo): int { return foo.f(); } pub fnc main(): int { return g(1); }",
+                 "pub fnc main(): int { const foo = 1; return foo.f() + foo; }"] {
+        rejected(&format!("{plain} {body}"), "E_MODULE_PATH_AMBIGUOUS");
+    }
+    let free = "define class C as pub let int foo = 1; end
+        fnc g(int foo): int { return foo; }
+        fnc h(): int { val c = new C(); const foo = c.foo; return foo; }
+        pub fnc main(): int { return foo.f() + g(1) + h(); }";
+    assert_eq!(run(&format!("{plain} {free}")), "42");
 }
 
 #[test]

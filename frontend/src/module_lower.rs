@@ -373,23 +373,17 @@ pub fn lower_with_manifest(toks: Vec<Token>) -> R<Lowered> {
             }
         }
         if let Tok::Ident(owner) = &expanded[i].0.tok {
-            if let Some(module) = modules.get(owner) {
+            // Followed by a dot, the name starts a module path: `join` has
+            // rejected every function where it could also be a local. Without
+            // one it is an ordinary name, as in `fnc f(int foo)`.
+            let after_dot = i > 0 && expanded[i - 1].0.tok == Tok::Dot;
+            let path = !after_dot && expanded.get(i + 1).map(|x| &x.0.tok) == Some(&Tok::Dot);
+            if let Some(module) = modules.get(owner).filter(|_| path) {
                 let pos = expanded[i].0.pos;
-                if i > 0 && expanded[i - 1].0.tok == Tok::Dot {
-                    return Err(unsupported(pos, "module cannot be a member of a runtime object"));
-                }
-                let member = match (
-                    expanded.get(i + 1).map(|x| &x.0.tok),
-                    expanded.get(i + 2).map(|x| &x.0.tok),
-                    expanded.get(i + 3).map(|x| &x.0.tok),
-                ) {
-                    (Some(Tok::Dot), Some(Tok::Ident(member)), Some(Tok::LParen)) => member,
-                    _ => {
-                        return Err(unsupported(
-                            pos,
-                            "file-local modules support direct qualified calls only, not module values or shadowed bindings",
-                        ))
-                    }
+                let (Some(Tok::Ident(member)), Some(Tok::LParen)) =
+                    (expanded.get(i + 2).map(|x| &x.0.tok), expanded.get(i + 3).map(|x| &x.0.tok))
+                else {
+                    return Err(unsupported(pos, "file-local modules support direct qualified calls only, not module values"));
                 };
                 let found = module
                     .members
