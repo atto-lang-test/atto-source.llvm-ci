@@ -40,6 +40,7 @@ typedef struct {
     const AttoRegionMemoryV1 *memory; /* NULL: malloc */
     String *strings;
     size_t count, capacity, bytes;
+    size_t owned_count; /* this many leading strings borrow nothing */
     size_t scratch_start, scratch_bytes;
     uint64_t scratch_generation;
     int scratch_active;
@@ -54,6 +55,7 @@ struct OresDetachedStringRegion {
     const AttoRegionMemoryV1* memory;
     String* strings;
     size_t count, capacity, bytes;
+    size_t owned_count;
     size_t scratch_start, scratch_bytes;
     uint64_t scratch_generation;
     int scratch_active;
@@ -554,7 +556,8 @@ void ores_string_panic_flush(void) {
 // Literal and substring spans may refer to the previous native stack.
 // Own borrowed spans before that stack retires, preserving handle indices.
 static int own_spans(Region* r, size_t from) {
-    for (size_t i = from; i < r->count; ++i) {
+    // A frame that waits often must not look at all its earlier strings again.
+    for (size_t i = from > r->owned_count ? from : r->owned_count; i < r->count; ++i) {
         String* value = &r->strings[i];
         if (value->owned) continue;
         if (!value->size) { value->data = ""; continue; }
@@ -563,6 +566,7 @@ static int own_spans(Region* r, size_t from) {
         memcpy(owned, value->data, value->size);
         value->data = value->owned = owned;
     }
+    if (from <= r->owned_count) r->owned_count = r->count;
     return 1;
 }
 int ores_string_region_own_spans(void) {
@@ -575,10 +579,10 @@ OresDetachedStringRegion* ores_string_region_detach(size_t max_bytes, size_t max
     if (!ores_string_region_own_spans()) return NULL;
     OresDetachedStringRegion* detached = malloc(sizeof *detached);
     if (!detached) return NULL;
-    *detached = (OresDetachedStringRegion){r->memory, r->strings, r->count, r->capacity, r->bytes,
+    *detached = (OresDetachedStringRegion){r->memory, r->strings, r->count, r->capacity, r->bytes, r->owned_count,
         r->scratch_start, r->scratch_bytes, r->scratch_generation, r->scratch_active, r->identity};
     r->strings = NULL;
-    r->count = r->capacity = r->bytes = 0;
+    r->count = r->capacity = r->bytes = r->owned_count = 0;
     r->active = 0;
     return detached;
 }
@@ -590,6 +594,7 @@ int ores_string_region_attach(OresDetachedStringRegion** detached) {
     region.count = value->count;
     region.capacity = value->capacity;
     region.bytes = value->bytes;
+    region.owned_count = value->owned_count;
     region.scratch_start = value->scratch_start;
     region.scratch_bytes = value->scratch_bytes;
     region.scratch_generation = value->scratch_generation;
@@ -633,6 +638,7 @@ int ores_string_region_scratch_end(void) {
         r->strings[i] = (String){0};
     }
     r->count = r->scratch_start;
+    if (r->owned_count > r->count) r->owned_count = r->count;
     r->bytes = r->scratch_bytes;
     r->scratch_active = 0;
     return !atomic_load(&r->failed);
@@ -677,6 +683,7 @@ int ores_string_region_scratch_detach(OresDetachedStringScratch** out) {
     scratch->generation = r->scratch_generation;
     scratch->root_identity = r->identity;
     r->count = r->scratch_start;
+    if (r->owned_count > r->count) r->owned_count = r->count;
     r->bytes = r->scratch_bytes;
     r->scratch_active = 0;
     *out = scratch;
