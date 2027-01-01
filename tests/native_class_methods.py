@@ -185,7 +185,7 @@ pub fnc main():int{let ValueCell v=new ValueCell(42);return v.read();}
          'define class Budget as pub let int remaining=40;end fnc change(mut Budget b):void{set b.remaining <- 42;return;} pub fnc main():int{val Budget b=new Budget();change(b);return b.remaining;}',
          {}, 'borrowed argument requires explicit'),
         ('canonical-mut-readonly-upgrade',
-         'define class Budget as pub let int remaining=40;end fnc change(mut Budget b):void{set b.remaining <- 42;return;} fnc forward(borrow! Budget b):void{change(mut b);return;} pub fnc main():int{return 0;}',
+         'define class Budget as pub let int remaining=40;end fnc change(mut Budget b):void{set b.remaining <- 42;return;} fnc forward(Budget b):void{change(mut b);return;} pub fnc main():int{return 0;}',
          {}, 'cannot mutably reborrow shared parameter'),
         ('canonical-mut-double-loan',
          'define class Budget as pub let int remaining=40;end fnc change(mut Budget a, mut Budget b):void{set a.remaining <- b.remaining;return;} pub fnc main():int{val Budget b=new Budget();change(mut b, mut b);return b.remaining;}',
@@ -273,7 +273,7 @@ pub fnc main():int{let ValueCell v=new ValueCell(42);return v.read();}
           fnc read(ValueCell other):int{return other.value;}
           pub fnc main():int{let ValueCell c=new ValueCell();return read(take! c);}''',{},'only reads its value; declare it rebind or mut'),
         ('plain-class-parameter-after-move', '''define class ValueCell as pub final int value=42;end
-          fnc consume(take! ValueCell other):int{return other.value;}
+          fnc consume(rebind ValueCell other):int{return other.value;}
           fnc read(ValueCell other):int{return other.value;}
           pub fnc main():int{let ValueCell c=new ValueCell();let int first=consume(take! c);return first+read(c);}''',{},'borrow of moved class'),
         ('static-no-instance-receiver', '''define class ValueCell as let int value=42;

@@ -13,8 +13,8 @@ const writer = formal => 'fnc change(' + formal + '): void {\n  cell.value = 42;
 const main = body => 'pub fnc main(): int {\n  let mut ParityCell cell = new ParityCell();\n  ' + body + '\n}\n';
 function cases(profile) {
   const target = profile === 'borrow-default-v1';
-  const ro = target ? 'borrow! ParityCell cell' : 'borrow ParityCell cell';
-  const rw = target ? 'borrow! mut ParityCell cell' : 'borrow mut ParityCell cell';
+  const ro = target ? 'ParityCell cell' : 'borrow ParityCell cell';
+  const rw = target ? 'mut ParityCell cell' : 'borrow mut ParityCell cell';
   const readArg = target ? 'borrow! cell' : 'rt borrow cell';
   const writeArg = target ? 'borrow! mut cell' : 'rt borrow mut cell';
   const result = [

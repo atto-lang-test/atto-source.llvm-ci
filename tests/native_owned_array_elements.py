@@ -28,7 +28,7 @@ end""")
 TARGET = """define class Target as pub val int id; end
 define class Registry as
   pub val Array<Target> targets = new Array<Target>();
-  pub append(mut self)(take! Target target):void {
+  pub append(mut self)(rebind Target target):void {
     self.targets.add(take! target); return;
   }
 end
@@ -64,7 +64,7 @@ POSITIVE = {
       values.add(42);return new Inner(take! values);
     }
     fnc make_outer():Outer {return new Outer(make_inner());}
-    fnc read(borrow! Outer owner):int {return owner.inner.read();}
+    fnc read(Outer owner):int {return owner.inner.read();}
     pub fnc main():int {return read(make_outer());}""",
     "returned-default-array-and-iteration-loan": MUTABLE_NODE + TREE + """
     fnc make():Tree {return new Tree();}

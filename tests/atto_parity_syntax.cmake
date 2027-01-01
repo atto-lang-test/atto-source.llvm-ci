@@ -238,25 +238,25 @@ reject_case(codepoints_of_int
   "pub fnc main(): int { let int x = 3; let p = x.codepoints(); return p.size; }\n"
   "requires string, got int")
 reject_case(array_parameter_alias
-  "fnc both(borrow! Array<int> a, borrow! mut Array<int> b): void { b.add(a.size); }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); both(borrow! a, borrow! mut a); return 0; }\n"
+  "fnc both(Array<int> a, mut Array<int> b): void { b.add(a.size); }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); both(borrow! a, borrow! mut a); return 0; }\n"
   "Array<int> conflicts with active class loan")
 reject_case(array_parameter_write_shared
-  "fnc put(borrow! Array<int> a): void { a.add(1); }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); put(borrow! a); return 0; }\n"
+  "fnc put(Array<int> a): void { a.add(1); }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); put(borrow! a); return 0; }\n"
   "Array<int> cannot be accessed through a borrowed class")
 reject_case(array_parameter_implicit_mut
-  "fnc put(borrow! mut Array<int> a): void { a.add(1); }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); put(a); return 0; }\n"
+  "fnc put(mut Array<int> a): void { a.add(1); }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); put(a); return 0; }\n"
   "array call requires a named owner or explicit mutable loan")
 reject_case(array_parameter_return_loan
-  "fnc same(borrow! Array<int> a): Array<int> { return a; }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); let b = same(a); return b.size; }\n"
+  "fnc same(Array<int> a): Array<int> { return a; }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); let b = same(a); return b.size; }\n"
   "record return requires a live transferable owner")
 reject_case(array_parameter_shared_self
-  "fnc put(borrow! mut Array<int> a): void { a.add(1); }\ndefine class Held as\n  let mut Array<int> items = new Array<int>();\n  pub grow(): void { put(borrow! mut self.items); }\nend\npub fnc main(): int { let mut Held h = new Held(); h.grow(); return 0; }\n"
+  "fnc put(mut Array<int> a): void { a.add(1); }\ndefine class Held as\n  let mut Array<int> items = new Array<int>();\n  pub grow(): void { put(borrow! mut self.items); }\nend\npub fnc main(): int { let mut Held h = new Held(); h.grow(); return 0; }\n"
   "Array<int> cannot be accessed through a borrowed class")
 reject_case(array_parameter_private_field
-  "fnc count(borrow! Array<int> a): int { return a.size; }\ndefine class Held as\n  let mut Array<int> items = new Array<int>();\nend\npub fnc main(): int { let mut Held h = new Held(); return count(borrow! h.items); }\n"
+  "fnc count(Array<int> a): int { return a.size; }\ndefine class Held as\n  let mut Array<int> items = new Array<int>();\nend\npub fnc main(): int { let mut Held h = new Held(); return count(borrow! h.items); }\n"
   "private class field is not accessible")
 reject_case(array_parameter_string_field
-  "fnc count(borrow! Array<int> a): int { return a.size; }\ndefine class Held as\n  pub let mut Array<String> items = new Array<String>();\nend\npub fnc main(): int { let mut Held h = new Held(); return count(borrow! h.items); }\n"
+  "fnc count(Array<int> a): int { return a.size; }\ndefine class Held as\n  pub let mut Array<String> items = new Array<String>();\nend\npub fnc main(): int { let mut Held h = new Held(); return count(borrow! h.items); }\n"
   "type differs from parameter")
 reject_case(class_owner_use_after_move
   "define pub class Bag as\n let mut Array<int> data = new Array<int>();\n pub push(mut self)(int v): void { self.data.add(v); return; }\n pub size(): int { return self.data.size; }\nend\nfnc bag(): Bag { return new Bag(); }\npub fnc main(): int { let mut Bag a = bag(); let mut Bag b = take! a; return a.size(); }\n"

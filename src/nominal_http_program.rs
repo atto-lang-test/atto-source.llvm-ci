@@ -5180,8 +5180,8 @@ mod tests {
             end
             define class Dispatcher as
               val HttpServer server;
-              pub constructor(take! HttpServer server) { self.server = take! server; }
-              pub susp dispatch(self, take! HttpExchange mut request): void {
+              pub constructor(rebind HttpServer server) { self.server = take! server; }
+              pub susp dispatch(self, rebind mut HttpExchange request): void {
                 await request.respond(200, "text/plain", "ok");
                 return;
               }

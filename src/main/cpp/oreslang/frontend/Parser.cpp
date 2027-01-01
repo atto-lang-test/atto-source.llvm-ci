@@ -1717,8 +1717,7 @@ public:
                 Parameter formal;
                 formal.mode=Parameter::Mode::Borrow;
                 read_passing_prefix(formal, !second_pair);
-                if (token_.text=="borrow" && (type!="borrow" || peek_next().text=="!"))
-                    read_marker();
+                refuse_signature_operator();
                 if (token_.text!=type) {
                     if (token_.text=="byref") fail("E_BYVAL_MODE: byref is not a parameter modifier");
                     if (token_.text=="mut" || token_.text=="take" || token_.text=="share" ||
@@ -4717,14 +4716,36 @@ private:
         return next_lexer.next();
     }
 
+    // Ownership operators are written at call sites only (atto-spec, decision
+    // of 2026-12-31). Names the declaration to write instead. A spaced `!` is
+    // not an operator.
+    void refuse_signature_operator() {
+        const std::string word(token_.text);
+        if (word != "borrow" && word != "take" && word != "move" &&
+                word != "share" && word != "copy")
+            return;
+        Lexer lookahead = lexer_;
+        const Token bang = lookahead.next();
+        if (bang.text != "!" || bang.offset != token_.offset + token_.text.size()) return;
+        const bool writes = word == "borrow" && lookahead.next().text == "mut";
+        const std::string instead =
+            writes ? "'mut T x'" :
+            word == "borrow" ? "'T x'" :
+            word == "share" ? "'Shared<T> x'" :
+            word == "copy" ? "'T x' and copy at the call" :
+            "'rebind T x', or 'mut T x' to write through it";
+        fail("E_SIGNATURE: " + word + (writes ? "! mut" : "!") +
+             " belongs at the call, not on a parameter; write " + instead);
+    }
+
     bool at_http_response_forwarder() const {
         Lexer lookahead = lexer_;
         const auto start = token_.text == "pub" ? lookahead.next() : token_;
         if (start.text != "fnc" || lookahead.next().kind != Kind::Identifier ||
-                lookahead.next().text != "(" || lookahead.next().text != "borrow")
+                lookahead.next().text != "(")
             return false;
         auto mode = lookahead.next();
-        if (mode.text == "!") mode = lookahead.next();
+        if (mode.text == "borrow") mode = lookahead.next();
         return mode.text == "mut" && lookahead.next().text == "HttpExchange";
     }
 
@@ -4736,9 +4757,7 @@ private:
         if (forwarder.name == "init" || forwarder.name == "main")
             fail("native HTTP response helper cannot be a lifecycle entrypoint");
         require("(");
-        const auto borrow_end = token_.offset + token_.text.size();
-        require("borrow");
-        if (token_.text == "!" && token_.offset == borrow_end) advance();
+        (void)accept("borrow");
         require("mut"); require("HttpExchange");
         const auto exchange = identifier();
         require(","); require("int");
@@ -5007,10 +5026,8 @@ private:
             if (!accept(")")) {
                 do {
                     Parameter::Mode mode = Parameter::Mode::Value;
-                    if (token_.text == "borrow") {
-                        const auto marker_offset = token_.offset + token_.text.size();
-                        advance();
-                        if (token_.text == "!" && token_.offset == marker_offset) advance();
+                    refuse_signature_operator();
+                    if (accept("borrow")) {
                         mode = accept("mut") ? Parameter::Mode::BorrowMut
                                              : Parameter::Mode::Borrow;
                     }
@@ -8358,15 +8375,8 @@ private:
                     parameter.receives_owner = parameter.rebindable &&
                         parameter.passing!=Parameter::Passing::Direct;
                 }
-                if (token_.text == "take") {
-                    const auto marker_offset = token_.offset + token_.text.size();
-                    advance();
-                    if (token_.text != "!" || token_.offset != marker_offset)
-                        fail("native ownership transfer formal requires attached take!");
-                    advance();
-                    parameter.takes_owner = true;
-                }
-                const bool explicit_mutable_formal = !parameter.takes_owner && accept("mut");
+                refuse_signature_operator();
+                const bool explicit_mutable_formal = accept("mut");
                 if (parameter.receives_owner && !name_first && peek_next().text == ":") {
                     parameter.name = identifier();
                     require(":");
@@ -8375,12 +8385,8 @@ private:
                 if (explicit_mutable_formal) {
                     parameter.mode = Parameter::Mode::BorrowMut;
                     parameter.receives_owner = parameter.writes_referent = true;
-                } else if (!parameter.takes_owner && token_.text == "borrow") {
-                    const auto marker_offset = token_.offset + token_.text.size();
+                } else if (token_.text == "borrow") {
                     advance();
-                    // Canonical attached bang is an alias for the existing
-                    // parameter ownership mode; a spaced bang is not a modifier.
-                    if (token_.text == "!" && token_.offset == marker_offset) advance();
                     parameter.mode = accept("mut") ? Parameter::Mode::BorrowMut
                                                     : Parameter::Mode::Borrow;
                 }
@@ -8394,7 +8400,6 @@ private:
                 if (token_.kind == Kind::Identifier && token_.text == "structural")
                     fail("native structural parameter requires verified structural shape and ABI lowering");
                 if (accept("Array")) {
-                    if (parameter.takes_owner) fail("native take! Array formal requires consuming region transfer");
                     require("<"); LocalBinding element; array_element(element); require(">");
                     parameter.int_array = true;
                     parameter.array_element_type = element.array_element_type;
@@ -8430,7 +8435,7 @@ private:
                         // A class parameter without a word is a read loan, like an
                         // Array one. The callee never owns it (atto-spec
                         // language/checked-handle-call-loans-v1.md).
-                        if (parameter.mode == Parameter::Mode::Value && !parameter.takes_owner)
+                        if (parameter.mode == Parameter::Mode::Value)
                             parameter.mode = Parameter::Mode::Borrow;
                     }
                 }
@@ -8439,8 +8444,6 @@ private:
                 if (parameter.class_name.empty() && parameter.receives_owner && !explicit_mutable_formal)
                     fail("native rebind formal requires a nominal class referent");
                 if (parameter.class_name.empty()) parameter.receives_owner = false;
-                if (parameter.takes_owner && parameter.class_name.empty())
-                    fail("native take! formal requires a nominal class owner");
                 if (token_.text == "?") {
                     // 'T? name' is a required Option<T> slot, not omittable.
                     if (!parameter.class_name.empty() || !parameter.generic_type.empty() ||
