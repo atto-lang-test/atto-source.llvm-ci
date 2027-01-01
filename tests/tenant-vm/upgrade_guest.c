@@ -43,7 +43,7 @@ static int64_t tally(const OresVmHostApi* h, void* inst, uint8_t* cage, uint64_t
             now->by_new += VERSION >= 2;
             now->from_newer += b > VERSION;
             break;
-        case TALLY_READ: break;
+        case TALLY_READ: case TALLY_LATER: break;
         case TALLY_SEND_ADD: {
             int64_t* add = ORES_VM_AT(int64_t, cage, out);
             add[0] = TALLY_ADD;
@@ -97,13 +97,16 @@ static const OresVmGuestKind kinds[] = {
     [KIND_MAIN + 1] = {run_main, 16, 0, 512, 0, 0, 0},
 #endif
 };
+static const TallyMessage messages[] = {{TALLY_ADD, {1}},  {TALLY_READ, {1}},          {TALLY_SEND_ADD, {1}},
+                                        {TALLY_SPIN, {1}}, {TALLY_ADD_THEN_TRAP, {1}}, {TALLY_SPAWN, {1}}};
+#define MESSAGES sizeof messages / sizeof *messages, (const uint8_t*)messages
 static const AttoVmKindContract contracts[] = {
-    [KIND_TALLY] = {{1}, {VERSION == 5 ? 9 : 1}, offsetof(Instance, taken_over)},
-    [KIND_TOGETHER] = {{2}, {2}, offsetof(Instance, taken_over)},
-    [KIND_MAIN] = {{3}, {0}, 0},
+    [KIND_TALLY] = {{1}, {VERSION == 5 ? 9 : 1}, offsetof(Instance, taken_over), MESSAGES},
+    [KIND_TOGETHER] = {{2}, {2}, offsetof(Instance, taken_over), MESSAGES},
+    [KIND_MAIN] = {{3}, {0}, 0, 0, 0},
 #if VERSION == 6
-    [KIND_MAIN + 1] = {{4}, {0}, 0},
+    [KIND_MAIN + 1] = {{4}, {0}, 0, 0, 0},
 #endif
 };
 __attribute__((visibility("default"))) const OresVmGuestModule ores_vm_guest_module = {ORES_VM_GUEST_ABI_VERSION, sizeof kinds / sizeof *kinds, kinds};
-__attribute__((visibility("default"))) const AttoVmGuestContract atto_vm_guest_contract = {ATTO_VM_CONTRACT_VERSION, sizeof contracts / sizeof *contracts, contracts};
+__attribute__((visibility("default"))) const AttoVmGuestContract atto_vm_guest_contract = {ATTO_VM_CONTRACT_VERSION, sizeof contracts / sizeof *contracts, contracts, sizeof(long long)};

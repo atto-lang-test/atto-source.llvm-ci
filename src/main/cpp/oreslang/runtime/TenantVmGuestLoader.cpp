@@ -212,7 +212,8 @@ LoadedGuest load_guest_library_checked(const std::string& path, const std::strin
             out.error = "guest library resolved to something other than the verified bytes";
             return out;
         }
-        if (contract->version != ATTO_VM_CONTRACT_VERSION || contract->kind_count != module->kind_count || !contract->kinds) {
+        if (contract->version != ATTO_VM_CONTRACT_VERSION) contract = nullptr; // it runs, and cannot be upgraded
+        else if (contract->kind_count != module->kind_count || !contract->kinds) {
             out.error = "guest library has a contract that does not fit its module";
             return out;
         }

@@ -58,7 +58,8 @@ enum class Status {
     ConfidentialComputeUnavailable, // no verified hardware-TEE attestation provider; never downgrade
     // Reasons to refuse an upgrade. Nothing has changed then.
     NoContract,       // one of the two versions does not say what its actors take and keep
-    InterfaceChanged, // a kind takes or answers something else, has another number, or is gone while an actor needs it
+    InterfaceChanged, // a kind is started with something else, has another number, or is gone while an actor needs it. To a
+                      // message: after an upgrade, or while one waits for old mail, the actor does not take it any more
     StateChanged      // a live actor keeps its state in another form than the new version reads
 };
 const char* to_string(Status status) noexcept;
@@ -350,10 +351,12 @@ public:
 
     // Hot upgrade: the actors of a running VM go on with another version of their code. They keep their references, their
     // queued mail and the state of their last turn, and no actor runs old code once another runs new code. Starting hooks do
-    // not run again. It works on any actor whose kind has the same interface and the same form of state in both versions.
-    // Going back to an earlier version is another upgrade.
+    // not run again. It works on any actor whose kind has the same form of state in both versions. Going back to an earlier
+    // version is another upgrade.
     //
-    // No new turn starts from here on, and the caller waits for those in progress, up to `patience`. Then the status is Busy.
+    // No new turn starts from here on, and the caller waits for those in progress. An actor with mail that only its old code
+    // takes then handles its mail up to the last of that. All this may take up to `patience`, or the status is Busy.
+    // Meanwhile a message that `next` does not take is refused as InterfaceChanged, and one that only `next` takes as MailboxFull.
     // Other tenants do not wait. Whenever the status is not Ok, the VM goes on as before, and `next` is let go.
     // Not for a TurnListener, which runs on a carrier: that is refused. A caller admits `next` as it did the first version.
     VmUpgradeResult upgrade(const VmHandle& vm, GuestVersion next, std::chrono::milliseconds patience);

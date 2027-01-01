@@ -4,6 +4,7 @@
 //! message again, and hosts only use this to write messages for it and read its replies.
 use crate::library::quoted;
 use crate::{refuse, sha256, Refused};
+use std::collections::BTreeMap;
 
 pub const SECTION: &str = "atto.tenant.actors.v1";
 /// Two copies of the state and the instance have to fit into what the core gives an actor outside the cage.
@@ -97,6 +98,17 @@ impl<'a> Wire<'a> {
         format!("{what}\t{}\t{}\t{}\n", self.name, self.schema, self.shape)
     }
 
+    /// What every message of this type starts with: `[2, schema, digest of the shape, ..` in MessagePack. The adapter
+    /// has the number of bytes.
+    fn start(&self) -> Vec<u8> {
+        let shape = sha256::hex(format!("oreslang.actor.shape.v2/{}", self.shape).as_bytes());
+        let mut start = vec![0x94, 2, 0xd9, self.schema.len() as u8];
+        start.extend(self.schema.bytes());
+        start.extend([0xc4, 32]);
+        start.extend(bytes(&shape));
+        start
+    }
+
     fn json(&self) -> String {
         format!(
             r#"{{"type": {}, "schema": {}, "shape": {}}}"#,
@@ -116,11 +128,30 @@ fn is_state(text: &str) -> bool {
         .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
 }
 
+fn bytes(hex: &str) -> impl Iterator<Item = u8> + '_ {
+    (0..hex.len() / 2).map(|at| u8::from_str_radix(&hex[2 * at..2 * at + 2], 16).expect("hexadecimal digits"))
+}
+
 /// A digest as the fields of a C array.
 fn digest(text: &str) -> String {
-    let hex = sha256::hex(text.as_bytes());
-    let bytes: Vec<String> = (0..32).map(|at| format!("0x{}", &hex[2 * at..2 * at + 2])).collect();
+    let bytes: Vec<String> = bytes(&sha256::hex(text.as_bytes())).map(|byte| format!("{byte:#04x}")).collect();
     bytes.join(", ")
+}
+
+/// The messages of one kind as `AttoVmKindContract` has them: in order, each start with a digest of the lines of the message.
+/// If a type is there twice, the guest's first receiver gets it.
+fn messages(takes: impl Iterator<Item = (Vec<u8>, String)>) -> String {
+    let mut all = BTreeMap::new();
+    for (start, lines) in takes {
+        all.entry(start).or_insert(lines);
+    }
+    let mut out = format!("{}, (const uint8_t*)", all.len());
+    for (start, lines) in &all {
+        let digest = sha256::hex(format!("atto.tenant.message.v1\n{lines}").as_bytes());
+        let text: String = start.iter().copied().chain(bytes(&digest)).map(|byte| format!("\\{byte:03o}")).collect();
+        out += &format!("\n  \"{text}\"");
+    }
+    out
 }
 
 impl<'a> Interface<'a> {
@@ -129,18 +160,24 @@ impl<'a> Interface<'a> {
     pub fn contract(&self) -> Option<String> {
         let mut lines = String::new();
         for actor in &self.actors {
-            let mut takes = format!("atto.tenant.interface.v1\nactor\t{}\n", actor.name);
-            takes.extend(actor.init.iter().map(|init| init.line("init")));
-            for (message, reply) in &actor.messages {
-                takes += &message.line("message");
-                takes.extend(reply.iter().map(|reply| reply.line("reply")));
-            }
+            let init = actor.init.iter().map(|init| (init.start(), init.line("init")));
+            let begins = format!("atto.tenant.interface.v2\nactor\t{}\n", actor.name);
+            let begins = begins + &init.clone().map(|(_, line)| line).collect::<String>();
+            let receives = actor.messages.iter().map(|(message, reply)| {
+                let reply = reply.as_ref().map_or(String::new(), |reply| reply.line("reply"));
+                (message.start(), message.line("message") + &reply)
+            });
             let keeps = format!("{ADAPTER_STATE}\n{}", actor.state?);
-            lines += &format!("{{{{{}}},\n {{{}}}, ATTO_VM_TAKEN_OVER_AT}},\n", digest(&takes), digest(&keeps));
+            let (begins, keeps) = (digest(&begins), digest(&keeps));
+            lines += &format!(
+                "{{{{{begins}}},\n {{{keeps}}}, ATTO_VM_TAKEN_OVER_AT,\n {}}},\n",
+                messages(init.chain(receives))
+            );
         }
         if let Some(main) = &self.main {
-            let takes = format!("atto.tenant.interface.v1\n{}", main.line("main"));
-            lines += &format!("{{{{{}}},\n {{0}}, 0}},\n", digest(&takes)); // it keeps nothing
+            let begins = format!("atto.tenant.interface.v2\n{}", main.line("main"));
+            lines += &format!("{{{{{}}},\n {{0}}, 0, 0, 0}},\n", digest(&begins));
+            // it keeps nothing and takes nothing
         }
         Some(lines)
     }
@@ -275,17 +312,29 @@ mod tests {
         let kinds = |contract: &str| contract.lines().map(String::from).collect::<Vec<_>>();
 
         let first = kinds(&contract(&text(&state("a"), &message)).unwrap());
-        assert_eq!(first.len(), 2);
+        assert_eq!(first.len(), 4);
         assert_eq!(first[0].matches("0x").count(), 32);
         assert_eq!(first[1].matches("0x").count(), 32);
+        let bytes = 4 * (115 + 32);
+        let start = 4 * 115 + 3; // with the spaces and the quote before it
+        assert_eq!((first[2].as_str(), first[3].len()), (" 1, (const uint8_t*)", bytes + 6));
         let changed_state = kinds(&contract(&text(&state("b"), &message)).unwrap());
-        assert!(changed_state[0] == first[0] && changed_state[1] != first[1]);
+        assert!(changed_state[0] == first[0] && changed_state[1] != first[1] && changed_state[2..] == first[2..]);
         let changed_message = kinds(&contract(&text(&state("a"), &other)).unwrap());
-        assert!(changed_message[0] != first[0] && changed_message[1] == first[1]);
+        assert!(changed_message[..3] == first[..3] && changed_message[3][..start] != first[3][..start]);
+        let replies = kinds(&contract(&text(&state("a"), &(message.clone() + &wire("reply", "R", "I")))).unwrap());
+        assert!(replies[..3] == first[..3] && replies[3][..start] == first[3][..start] && replies[3] != first[3]);
+        // In the order of their bytes, and each once.
+        let several = [&message, &other, &wire("message", "L", "I"), &message].map(|line| line.as_str()).concat();
+        let several = kinds(&contract(&text(&state("a"), &several)).unwrap());
+        assert!(several[2].starts_with(" 3,") && several[3..6].is_sorted(), "{several:?}");
+        // What an actor is started with is among them, and is a part of what has to stay.
+        let init = kinds(&contract(&text(&state("a"), &(wire("init", "init A(int)", "T[I]") + &message))).unwrap());
+        assert!(init[2].starts_with(" 2,") && init[0] != first[0]);
         assert_eq!(contract(&text("", &message)), None);
         assert_eq!(contract(&(text(&state("a"), &message) + "actor\tB\n" + &message)), None); // one is not enough
         let main = contract(&(text(&state("a"), &message) + &wire("main", "int", "I"))).unwrap();
-        assert!(main.ends_with("{0}, 0},\n"), "{main}");
+        assert!(main.ends_with("{0}, 0, 0, 0},\n"), "{main}");
 
         for bad in [
             text(&(state("a") + &state("a")), &message),

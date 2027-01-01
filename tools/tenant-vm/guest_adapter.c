@@ -321,12 +321,13 @@ __attribute__((visibility("default"))) const OresVmGuestModule ores_vm_guest_mod
     ORES_VM_GUEST_ABI_VERSION, sizeof kinds / sizeof kinds[0], kinds};
 
 #if defined(ATTO_VM_HAS_CONTRACT)
-/* One line for each kind: the digests of its interface and of its state. */
+/* One line for each kind: the digests of its interface and of its state, and its messages. */
 #define ATTO_VM_TAKEN_OVER_AT offsetof(Blob, taken_over)
 static const AttoVmKindContract contracts[] = {
 #include "contract.inc"
 };
+#define ATTO_VM_MESSAGE_START_BYTES 115 /* `Wire::start` of lower-guest */
 _Static_assert(sizeof contracts / sizeof contracts[0] == sizeof kinds / sizeof kinds[0], "a contract for each kind");
 __attribute__((visibility("default"))) const AttoVmGuestContract atto_vm_guest_contract = {
-    ATTO_VM_CONTRACT_VERSION, sizeof contracts / sizeof contracts[0], contracts};
+    ATTO_VM_CONTRACT_VERSION, sizeof contracts / sizeof contracts[0], contracts, ATTO_VM_MESSAGE_START_BYTES};
 #endif
