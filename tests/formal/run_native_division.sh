@@ -41,13 +41,18 @@ for opt in 0 2; do
   for case in normal zero overflow; do
     ORESLANG_LLVM_AOT_OPT_LEVEL="$opt" bash scripts/compile-aot.sh "$work/$case.atto" "$work/$case-$opt"
     status=0
-    (ulimit -c 0; exec timeout 10s "$work/$case-$opt" >"$work/out" 2>"$work/err") || status=$?
+    # timeout reports a core dump on its own stderr, so only the program writes to the files.
+    timeout 10s sh -c 'ulimit -c 0; exec "$1" >"$2/out" 2>"$2/err"' sh "$work/$case-$opt" "$work" || status=$?
     # A failed check is SIGILL on x86 and SIGTRAP on ARM, and prints nothing.
     case "$case:$status" in
       normal:42 | zero:132 | zero:133 | overflow:132 | overflow:133) ;;
       *) echo "unexpected exit $status from $case at O$opt" >&2; exit 1 ;;
     esac
-    [[ ! -s "$work/out" && ! -s "$work/err" ]]
+    if [[ -s "$work/out" || -s "$work/err" ]]; then
+      echo "unexpected output from $case at O$opt:" >&2
+      cat "$work/out" "$work/err" >&2
+      exit 1
+    fi
   done
 done
 # Strict AOT must not silently admit a potentially trapping division.
