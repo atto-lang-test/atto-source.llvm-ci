@@ -14,9 +14,10 @@ A program from one compiler can load an actor image from the other.
 - `init` and `on_start` do not run again. A later restart after a failure
   keeps the stored state, skips `init` and runs `on_start` from the current code.
 - Arrays and column stores in the state stay where they are; nothing is copied.
-- A receive that is suspended finishes on the code it began with. If the state
-  fields are the same, new messages meanwhile run on the new code and both see
-  the same state. If not, new messages wait.
+- A receive that is suspended finishes on the code it began with. The switch waits
+  for it and for its tasks, and so do new messages: old and new code never take turns
+  on one actor (atto-spec chapter 27, rule 13). A slow receive can therefore hold up
+  the actor until [the time runs out](#when-the-time-runs-out).
 - `tear_down` runs from the current code.
 
 ### How long a message waits
@@ -109,8 +110,8 @@ another type, so a field of that type cannot be carried or read by a block.
 
 The actor changes in this order (atto-spec chapter 27, section 3):
 
-1. **Drain.** It starts no new receive. Suspended ones finish on the old code,
-   and messages wait in the mailbox.
+1. **Drain.** As in every upgrade, it starts no new receive. Suspended ones finish on
+   the old code, and messages wait in the mailbox.
 2. **Copy.** The block builds the new state in a second heap. The old state
    does not change.
 3. **Switch.** Code and state change together, and messages continue.
@@ -135,8 +136,7 @@ deploy with `atto-deploy stage --drain-policy`, and for everything else with the
 
 `cancel` does this:
 
-- **Receives** are cancelled only if the state fields differ, because only then does
-  the change wait for them. Each runs its `defer` and `finally` blocks on the old
+- **Receives** are cancelled. Each runs its `defer` and `finally` blocks on the old
   code, and its tasks end with it. What a cleanup writes to the state moves along.
 - **Old mail** that only the old code can read is lost, although its `send` returned
   `Ok`. Mail that the new code can read stays, in order.
@@ -293,6 +293,16 @@ With `--compiler atto-cranelift` it runs `$ATTO_CRANELIFT`. Either compiler will
 do, also for a program that the other one compiled. `canary` takes the same
 options, and then builds, stages and tries the version in one command.
 
+To see which types a new source changes, compare it with the one that runs:
+
+```sh
+atto-deploy changed --from v1.atto --source v2.atto
+```
+
+It compiles both with `$ATTO_LLVM` and looks at everything that the code of each
+type can reach. In doubt it says `changed`
+([details](https://github.com/atto-lang/atto-deploy.rs/blob/main/docs/CLI_REFERENCE.md#which-actors-changed)).
+
 Every actor type of the program is one cohort, named like the type. It consists
 of the live actors and of those that are created later. The commands, the
 protocol, who may connect and the rules of the store are in
@@ -312,6 +322,8 @@ protocol, who may connect and the rules of the store are in
 - **A start counts as good** once the program has run for `--actor-confirm-ms`
   (10000 if not given) or has returned 0. After three starts that were not good,
   the program's own version runs.
+- **Only signed versions** are taken with `--actor-control-trust FILE`: see
+  [Signed images](ATTO_DEPLOY_CONTROL_V1.md#signed-images).
 - A program takes one of `--actor-control-service`, `--actor-control-socket` and
   `--actor-control-fd`.
 - At most 64 types can be deployed to. Others are named on standard error.
@@ -375,8 +387,4 @@ in `tests/fixtures/general-actor-upgrade-v1` and runs every rule above.
 
 `node tests/general_actor_upgrade_rules_v1.mjs --compiler PATH --common PATH` compares
 what a waiting actor does with the shared rules `upgrade_wait` and `upgrade_send` of
-atto-common-source. `--common` is a checkout of that repository. One difference is known:
-if the state fields are the same, this runtime does not wait for suspended receives,
-so old and new code can take turns on one actor. Rule 13 of atto-spec chapter 27 does
-not allow that. The test lists the difference and fails if it goes away or if there is
-another one.
+atto-common-source. `--common` is a checkout of that repository.

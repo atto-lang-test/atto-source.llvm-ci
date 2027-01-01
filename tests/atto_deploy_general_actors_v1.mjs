@@ -260,6 +260,38 @@ const scenarios = {
     assert(!existsSync(app.socket));
   },
 };
+// `changed` compares what atto-llvm emits, so a compiler without that output has no such scenario.
+if (!forImages.emit) scenarios['the types that a new source changes are found and deployed'] = async (app) => {
+  const changed = async (from, to) => {
+    const { stdout } = await run(client, ['changed', '--from', join(work, `${from}.atto`), '--source', join(work, `${to}.atto`)], { encoding: 'utf8' });
+    return Object.fromEntries(stdout.trim().split('\n').slice(1).map((line) => line.split('\t'))
+      .map(([state, name]) => (state === 'main' ? [state, name] : [name, state])));
+  };
+  assert.deepEqual(await changed('crew', 'crew'), { Worker: 'unchanged', Late: 'unchanged', main: 'unchanged' });
+  assert.deepEqual(await changed('crew', 'v2'), { Worker: 'changed', Late: 'changed', main: 'unchanged' });
+  const renamed = await changed('crew', 'noLate');
+  assert.deepEqual([renamed.Late, renamed.Later], ['removed', 'added']);
+  // `worker` is called only by Worker. `named` is called by Late, and by Worker through `worker`.
+  const label = change(crew, ['"v1 worker "', 'worker() + " "'], ['"v1 late "', 'named("late") + " "'],
+    ['define actor Worker as', 'fnc named(String what): String { return "v1 " + what; }\nfnc worker(): String { return named("worker"); }\ndefine actor Worker as']);
+  const sources = { label, labelWorker: change(label, ['named("worker")', 'named("WORKER")']), labelBoth: change(label, ['"v1 "', '"v2 "']) };
+  for (const [name, source] of Object.entries(sources)) writeFileSync(join(work, `${name}.atto`), source);
+  assert.deepEqual(await changed('label', 'labelWorker'), { Worker: 'changed', Late: 'unchanged', main: 'unchanged' });
+  assert.deepEqual(await changed('label', 'labelBoth'), { Worker: 'changed', Late: 'changed', main: 'unchanged' });
+  // Deploying what it names is the whole release.
+  await app.work();
+  const release = await changed('crew', 'state');
+  assert.deepEqual(release, { Worker: 'changed', Late: 'unchanged', main: 'unchanged' });
+  for (const type of Object.keys(release).filter((name) => release[name] === 'changed')) {
+    await app.deploy(0, 'stage', '--cohort', type, ...fromSource('state'));
+    await app.deploy(0, 'traffic', '--cohort', type, '--percent', '100');
+    await app.deploy(0, 'promote', '--cohort', type);
+  }
+  assert.deepEqual(await app.work(), all('v2'));
+  assert.equal((await app.inspect('Late')).stable, 'host');
+  app.send('late'); await app.line('v1 late 8');
+  await app.finish();
+};
 
 // One command for several processes. `busy` are the ones that get messages.
 function together(apps, busy, ...args) {
@@ -763,6 +795,99 @@ const restarts = {
     app = await start(binaries.crew, options);
     assert.deepEqual(await app.work(), all('v1'));
     await app.finish();
+  },
+  async 'only signed versions are taken'(start, directory) {
+    const call = async (...args) => (await run(client, args, { encoding: 'utf8' })).stdout;
+    const keys = Object.fromEntries(await Promise.all(['ours', 'next', 'theirs'].map(async (name) => {
+      const path = join(directory, `${name}.pem`), line = (await call('keygen', '--out', path, '--name', name)).match(/^trusted\t(.*)$/m)[1];
+      const sign = async (image, cohort = 'Worker') => (await call('sign', '--key', path, '--cohort', cohort, '--sha256', image.sha256)).match(/^signature\t(.*)$/m)[1];
+      return [name, { path, line, sign }];
+    })));
+    const trust = (name, ...lines) => { const path = join(directory, name); writeFileSync(path, lines.join('\n'), { mode: 0o644 }); return ['--actor-control-trust', path]; };
+    const [ours, both, others] = [trust('1', '# who may deploy', '', keys.ours.line, ''), trust('2', keys.ours.line, keys.next.line), trust('3', keys.next.line)];
+    const store = join(directory, 'store');
+    mkdirSync(store, { mode: 0o700 });
+    const kept = ['--actor-store', store, '--actor-confirm-ms', '50'];
+    let app = await start(binaries.crew, [...ours, ...kept]);
+    assert.deepEqual([(await app.inspect()).trusted_keys, (await app.inspect('Late')).trusted_keys], ['1', '1']);
+    const ask = (...words) => app.raw(['atto-deploy-control/1', ...words].join('\t') + '\n');
+    const { v2, v3 } = images;
+    const space = (await ask('issue', 'Worker')).match(/^operation\t(\d+):\d+$/m)[1], id = [space, 1, 1];
+    const stage = (image, ...rest) => ask('stage', 'Worker', ...id, image.sha256, image.path, ...rest);
+
+    // Refused before any code of the image is loaded, whatever else is right.
+    const good = await keys.ours.sign(v2);
+    for (const [why, ...rest] of [['no signature'], ['no signature, other options', 'drain:cancel'],
+      ['another key', `signature:${await keys.theirs.sign(v2)}`], ['for another actor type', `signature:${await keys.ours.sign(v2, 'Late')}`],
+      ['for another image', `signature:${await keys.ours.sign(v3)}`], ['cut short', `signature:${good.slice(2)}`],
+      ['upper case', `signature:${good.toUpperCase()}`], ['nothing signed', `signature:${'0'.repeat(128)}`]])
+      assert.match(await stage(v2, ...rest), /^atto-deploy-control\/1\t1\tINVALID_ARTIFACT\nran\t0\nerror\t/, why);
+    // The longest request there is. What the actor type takes from a customer is another question.
+    assert.match(await stage(v2, 'argument:1', 'drain:roll-back', `signature:${good}`), /\t7\tINVALID_ARGUMENT\n(reason\t.*\n)?ran\t1\n/);
+    id[1] = (await ask('issue', 'Worker')).match(/^operation\t\d+:(\d+)$/m)[1];
+    for (const rest of [['signature:'], [`signature:${good}`, `signature:${good}`]]) assert.match(await stage(v2, ...rest), /\t7\tINVALID_ARGUMENT\n/);
+    assert.deepEqual([(await app.inspect()).images, (await app.inspect()).candidate], ['0', 'none']);
+    assert.match(await app.stage(2, v2), /takes only signed images/);
+    // None of that used the operation up. A request that is sent again needs its signature again.
+    const whole = ['drain:cancel', `signature:${good}`];
+    assert.match(await stage(v2, ...whole), /\t0\tOK\nran\t1\nreplayed\t0\n/);
+    assert.match(await stage(v2, 'drain:cancel'), /\t1\tINVALID_ARTIFACT\nran\t0\n/);
+    assert.match(await stage(v2, ...whole.reverse()), /\t0\tOK\nran\t1\nreplayed\t1\n/);
+    await app.worker(0, 'abort');
+    const args = (key, image) => ['--image', image.path, '--sha256', image.sha256, '--sign-with', key.path];
+    await app.worker(1, 'stage', ...args(keys.theirs, v2));
+    await app.worker(0, 'stage', ...args(keys.ours, v2));
+    await app.worker(0, 'traffic', '--percent', '100');
+    await app.worker(0, 'promote');
+    assert.deepEqual(await app.work(), all('v2'));
+    const after = await app.inspect();
+    assert.deepEqual([after.stable, after.after_restart], [digest('v2'), digest('v2')]);
+    await app.worker(0, 'canary', ...fromSource('v3'), '--sign-with', keys.ours.path, '--steps', '100', '--samples', '1', '--step-timeout', '1', '--wait', '0');
+    await app.worker(0, 'rollback');
+    await app.kill();
+
+    // The next process checks the stored image again.
+    const begins = async (options, version, restart, reported = version === 'v1') => {
+      app = await start(binaries.crew, [...options, ...kept]);
+      assert.deepEqual(await app.work(), all(version));
+      assert.equal((await app.inspect()).after_restart, restart);
+      assert.equal(/actor Worker starts on the program's own version: no trusted key signed the stored one/.test(app.errors), reported, app.errors);
+      await app.finish();
+    };
+    await begins(ours, 'v2', digest('v2'));
+    await begins(both, 'v2', digest('v2'));
+    await begins(others, 'v1', 'host');
+    await begins(ours, 'v2', digest('v2'));
+    await begins([], 'v2', digest('v2'));
+    await begins(ours, 'v2', digest('v2')); // a start without keys keeps the signature
+    // Someone who can write to the store still cannot bring in an image.
+    const record = join(store, 'Worker.record'), signed = readFileSync(record, 'utf8');
+    assert.match(signed, /\nsignature\t[0-9a-f]{128}\nend\n$/);
+    writeFileSync(join(store, `${v3.sha256}.image`), readFileSync(v3.path));
+    for (const text of [signed.replace(digest('v2'), digest('v3')), signed.replace(digest('v2'), digest('v3')).replace(/signature.*\n/, '')]) {
+      writeFileSync(record, text);
+      await begins(ours, 'v1', 'host');
+    }
+    await begins([], 'v3', digest('v3'));
+
+    // A process that cannot check a signature does not take it, and the command knows that before it sends one.
+    app = await start(binaries.crew);
+    assert.equal((await app.inspect()).trusted_keys, '0');
+    id[0] = (await ask('issue', 'Worker')).match(/^operation\t(\d+):\d+$/m)[1];
+    assert.match(await stage(v2, `signature:${good}`), /^atto-deploy-control\/1\t7\tINVALID_ARGUMENT\nran\t0\nerror\tno keys are trusted here/);
+    assert.equal((await app.inspect()).images, '0');
+    await app.worker(0, 'stage', ...args(keys.ours, v2));
+    await app.finish();
+
+    // No check, no start.
+    const socket = ['--actor-control-socket', join(directory, 'other')];
+    for (const [options, why] of [[[...trust('4', keys.ours.line, 'hello'), ...socket], /--actor-control-trust needs .*: line 2 is not one/],
+      [[...trust('5', '# nobody'), ...socket], /--actor-control-trust needs a file/], [['--actor-control-trust', join(directory, 'none'), ...socket], /--actor-control-trust needs a file/],
+      [ours, /--actor-control-trust needs --actor-control-socket/], [[...ours, '--actor-control-fd', '3'], /--actor-control-trust needs --actor-control-socket/]]) {
+      const other = new Running(binaries.crew, '1', [], options);
+      assert.notEqual(await other.exit, 0, options.join(' '));
+      assert.match(other.errors, why);
+    }
   },
   async 'a version that never starts well is given up'(start, directory) {
     const store = join(directory, 'store');
