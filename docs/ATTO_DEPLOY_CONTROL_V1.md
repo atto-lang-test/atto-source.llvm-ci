@@ -61,6 +61,26 @@ and so does an actor that the host calls unhealthy
   new version until an operator acts.
 - If the process dies during a canary, the next one runs the old version.
 
+### One canary in several processes
+
+With several `--socket` options, `atto-deploy canary` decides once for all of
+them. Each process runs a *held* canary: after a step has passed it waits, and the
+command releases the step when every process has passed it.
+
+- One process that rolls back takes the version back from all of them. So do
+  more than `--failures` failures in all processes together, and a process that
+  no longer answers.
+- `--samples` is for each process. A step in which a process has no actor on the
+  new version passes there at once.
+- The canary needs the command. If it stops, every process takes the version
+  back when its step runs out of time.
+- After the last step the processes promote one by one. If one of them fails in
+  that moment, the others may already run the new version. The command then shows
+  the outcome of each and exits with status 4.
+
+The rule is `canary_held_decide` in atto-common-source
+`stdlib/core/canary_control.atto`.
+
 ## Surviving a restart
 
 Without a store, a restarted process runs the code it was built with. With one,
@@ -121,7 +141,8 @@ tab-separated fields, starting with `atto-deploy-control/1`:
 | Stage | `stage`, cohort, namespace, sequence, epoch, SHA-256 (lower-case hex), absolute path |
 | Traffic | `traffic`, cohort, namespace, sequence, epoch, basis points (0 to 10000) |
 | Promote or abort | `promote` or `abort`, cohort, namespace, sequence, epoch |
-| Start a canary | `canary-start`, cohort, namespace, sequence, epoch, basis points of each step (`100,1000,10000`), then `samples,milliseconds,failures`: the first two per step, the last in total |
+| Start a canary | `canary-start`, cohort, namespace, sequence, epoch, basis points of each step (`100,1000,10000`), then `samples,milliseconds,failures`: the first two per step, the last in total. A final `,held` makes it wait after each step |
+| Release a held canary | `canary-continue`, cohort, namespace, sequence, epoch of the step |
 | Stop a canary | `canary-cancel`, cohort, namespace, sequence |
 | Look up a receipt | `receipt`, cohort, namespace, sequence |
 
@@ -133,7 +154,11 @@ The reply starts with `atto-deploy-control/1`, the numeric status and its name
 process would run as `after_restart`. Both are a digest or `host`, the built-in
 version. `unconfirmed_starts` appears when starts have been counted. The reply to
 `promote` has the same lines. After a canary has started, `canary`,
-`canary_step`, `canary_samples` (in this step) and `canary_failures` follow.
+`canary_step`, `canary_samples` (in this step) and `canary_failures` follow. A held canary
+also has `canary_waiting`: 1 when its step has passed and can be released. Another
+epoch gives `STALE_EPOCH`, a step that does not wait `BUSY`, and a canary that is
+over `NO_CANDIDATE`. `held_canary 1` at the top of the inventory says that this
+endpoint knows them.
 
 For a change, `ran 1` means the operation ran, now or earlier (`replayed 1`), and
 `result` is its outcome. `ran 0` means nothing ran for this request.
@@ -156,8 +181,8 @@ Receipts live in memory: after a restart, old IDs return `OUTCOME_UNKNOWN`. The
 - Native programs only: cohorts of source actors (`AttoActorCohortV1`), and
   [general actors](general-actor-hot-upgrade-v1.md#with-atto-deploy) compiled by
   atto-source.llvm or atto-source.cranelift.
-- An automatic canary covers one process. If the host runs its own through the
-  cohort API, `inspect` does not show it and changes return `BUSY`.
+- If the host runs its own canary through the cohort API, `inspect` does not show
+  it and changes return `BUSY`.
 - Receipts and actor state do not survive a restart.
 - The store has been tested against killed processes, not power loss.
 - A client that stalls keeps others waiting for up to 2 seconds. `poll` itself
