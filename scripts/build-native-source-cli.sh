@@ -50,11 +50,25 @@ if [[ "${ATTO_ACTOR_UPGRADE:-0}" == 1 ]]; then
     upgrade_flag=-DATTO_SOURCE_ACTOR_UPGRADE=1
     if [[ "$(uname -s)" != Darwin ]]; then link=(-rdynamic -ldl); fi
 fi
+# A program under test runs in an order that `atto test --race` chooses and
+# writes down what it did. Any other program contains none of that.
+schedule_flag=-DATTO_SCHEDULE_CONTROL=0
+if [[ "${ATTO_SCHEDULE_CONTROL:-0}" == 1 ]]; then
+    [[ "$mail_flag" == *=1 ]] && ! nm -g "$object" | awk '$2 != "U" && $3 ~ /^_?atto_source_mail_contract_table_v1$/ {found=1} END {exit !found}' &&
+        { printf 'ATTO_SCHEDULE_CONTROL needs the actor contract table of this program\n' >&2; exit 2; }
+    schedule_flag=-DATTO_SCHEDULE_CONTROL=1
+fi
+# A program built with this can write down what its actors did.
+events_flag=-DATTO_SOURCE_ACTOR_EVENTS=0
+if [[ "${ATTO_ACTOR_EVENTS:-0}" == 1 ]]; then
+    [[ "$mail_flag" == *=1 ]] || { printf 'ATTO_ACTOR_EVENTS needs a program with general actors\n' >&2; exit 2; }
+    events_flag=-DATTO_SOURCE_ACTOR_EVENTS=1
+fi
 # A caller that links many guests against one unchanged checkout can name a
 # directory for the runtime objects, so they compile once per set of flags.
 units="$output"
 if [[ -n "${ATTO_RUNTIME_OBJECTS:-}" ]]; then
-    units="$ATTO_RUNTIME_OBJECTS/$(printf '%s ' "${flags[@]}" "$actor_flag" "$pipe_flag" "$network_flag" "$mail_flag" "$upgrade_flag" | shasum -a 256 | cut -c1-16)"
+    units="$ATTO_RUNTIME_OBJECTS/$(printf '%s ' "${flags[@]}" "$actor_flag" "$pipe_flag" "$network_flag" "$mail_flag" "$upgrade_flag" "$schedule_flag" "$events_flag" | shasum -a 256 | cut -c1-16)"
     mkdir -p "$units"
 fi
 unit() { # unit NAME COMMAND...: compile NAME.o unless this run already has it
@@ -69,10 +83,13 @@ unit() { # unit NAME COMMAND...: compile NAME.o unless this run already has it
 for name in NativeActorScheduler ActorOwnedI64Heap NativeOresVM NativeActorFuture SourceActorBootstrap \
     NativeExecutionContextStore NativeContinuationStore NativeAwaitTraceBridge NativeLogicalTrace \
     NativeActorLogicalFramesV1 NativeStringRegion SourceActorStringIngress NativeRecordRegion NativeIntArrayRegion NativeProcessValues NativeStringArrayCodec NativeStringSplit NativeRecordTextRetention; do
-    unit "$name" "$clang" "${flags[@]}" -std=c11 -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.c"
+    unit "$name" "$clang" "${flags[@]}" "$schedule_flag" -std=c11 -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.c"
 done
+if [[ "$schedule_flag" == *=1 ]]; then
+    unit AttoScheduleControlV1 "$clang" "${flags[@]}" "$schedule_flag" -std=c11 -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/AttoScheduleControlV1.c"
+fi
 for name in NativeSourceRootV1 NativeSourceTransferV2 NativeSourceBytesV1 NativeSourceTcpV1; do
-    unit "$name" "$cxx" "${flags[@]}" "$actor_flag" "$pipe_flag" "$network_flag" "$mail_flag" "$upgrade_flag" -std=c++17 -Wall -Wextra -Wpedantic -Werror -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.cpp"
+    unit "$name" "$cxx" "${flags[@]}" "$actor_flag" "$pipe_flag" "$network_flag" "$mail_flag" "$upgrade_flag" "$schedule_flag" "$events_flag" -std=c++17 -Wall -Wextra -Wpedantic -Werror -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.cpp"
 done
 if [[ "$upgrade_flag" == *=1 ]]; then
     for name in AttoActorDeployV1 AttoDeployControlV1 AttoDeployStoreV1; do
