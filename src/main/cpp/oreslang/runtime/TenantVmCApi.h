@@ -20,7 +20,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define ORES_VM_C_API_VERSION 11u
+#define ORES_VM_C_API_VERSION 12u
 /* Call this first and refuse to run if it is lower than the version you were written for. */
 ORES_VM_C_API uint32_t ores_vm_c_api_version(void);
 
@@ -407,6 +407,24 @@ enum {
 ORES_VM_C_API int32_t atto_vm_c_predictor_flush(const OresVmCHost*);
 /* How many flushes there were so far. */
 ORES_VM_C_API uint64_t atto_vm_c_predictor_flushes(const OresVmCHost*);
+
+/* ---- Added in version 12: how deep a turn can go ----
+ *
+ * Without this a turn can use the whole stack of its thread, 8 MiB. So how deep an actor can call depends on the host. */
+typedef struct AttoVmCOpenOptions {
+    OresVmCLimits limits;
+    uint32_t actor_stack_bytes; /* stack of one turn -> its actor restarts, as with any failure. Calls into the host are
+                                 * included and reserve 256 KiB. From 320 KiB to somewhat less than 8 MiB, or 0 = no limit */
+    uint32_t reserved[7];       /* 0. A later version may give one a meaning, and this one then refuses to ignore it */
+} AttoVmCOpenOptions;
+ORES_VM_C_API void atto_vm_c_default_open_options(AttoVmCOpenOptions*);
+/* As ores_vm_c_open_limited, ores_vm_c_open_guest_limited and atto_vm_c_deploy_open. */
+ORES_VM_C_API OresVmCVm* atto_vm_c_open_with(OresVmCHost*, const char* tenant_id, const OresVmGuestModule* module,
+                                             const AttoVmCOpenOptions*, int32_t* status);
+ORES_VM_C_API OresVmCVm* atto_vm_c_open_guest_with(OresVmCHost*, const char* tenant_id, const OresVmCGuest*,
+                                                   const AttoVmCOpenOptions*, int32_t* status);
+ORES_VM_C_API OresVmCVm* atto_vm_c_deploy_open_with(AttoVmCDeploy*, const char* name, const char* tenant_id,
+                                                    const AttoVmCOpenOptions*, int32_t* status);
 #ifdef __cplusplus
 }
 #endif

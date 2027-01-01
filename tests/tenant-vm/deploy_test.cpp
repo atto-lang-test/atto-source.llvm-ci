@@ -115,14 +115,16 @@ struct Process {
         CHECK(access(socket.c_str(), F_OK) != 0);
     }
     Tenant& open(const std::string& name, std::uint64_t heap_bytes = 0) {
-        OresVmCLimits limits;
-        ores_vm_c_default_limits(&limits);
+        AttoVmCOpenOptions options;
+        atto_vm_c_default_open_options(&options);
+        options.actor_stack_bytes = 1u << 20; // the new version runs under it too
+        OresVmCLimits& limits = options.limits;
         limits.turn_deadline_ms = 700;
         limits.restart_budget = 1000;
         limits.restart_backoff_ms = 0;
         if (heap_bytes) limits.heap_bytes = heap_bytes;
         std::int32_t status = -1;
-        OresVmCVm* vm = atto_vm_c_deploy_open(deploy, "shop", name.c_str(), &limits, &status);
+        OresVmCVm* vm = atto_vm_c_deploy_open_with(deploy, "shop", name.c_str(), &options, &status);
         CHECK(vm && status == ORES_VM_C_OK);
         OresVmCActor* actor = ores_vm_c_spawn(host, vm, KIND_TALLY, &status);
         CHECK(actor);
