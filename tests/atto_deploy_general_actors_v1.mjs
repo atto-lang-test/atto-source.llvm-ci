@@ -18,14 +18,15 @@ Object.assign(process.env, { CLANG: clang, ATTO_LLVM: forImages.compiler, ATTO_C
 const fromSource = (name) => ['--source', join(work, `${name}.atto`), '--compiler', forImages.emit ? 'atto-cranelift' : 'atto-llvm'];
 const pause = (ms) => new Promise((next) => setTimeout(next, ms));
 const sockets = mkdtempSync('/tmp/atto-crew.'); // a socket path may have 103 bytes
+process.env.ATTO_DEPLOY_DIR = join(sockets, 'd');
 
 // A program with its endpoint, and the operator's commands for it.
 class Crew extends Running {
-  constructor(binary, carriers, { directory, options = [] } = {}) {
-    directory ??= mkdtempSync(join(sockets, 'p'));
-    const socket = join(directory, 'ctl');
-    super(binary, carriers, options, ['--actor-control-socket', socket]);
-    Object.assign(this, { directory, socket, jobs: 0 });
+  constructor(binary, carriers, { directory, options = [], service } = {}) {
+    if (!service) directory ??= mkdtempSync(join(sockets, 'p'));
+    const socket = service ? undefined : join(directory, 'ctl');
+    super(binary, carriers, options, service ? ['--actor-control-service', service] : ['--actor-control-socket', socket]);
+    Object.assign(this, { directory, socket: socket ?? join(process.env.ATTO_DEPLOY_DIR, service, `${this.child.pid}.sock`), jobs: 0 });
   }
   // The reply of one command, whose exit status must be `code`.
   async deploy(code, ...args) {
@@ -440,6 +441,56 @@ const restarts = {
     assert.equal((await apps[0].inspect()).candidate_bps, '0');
     for (const app of apps) await app.finish();
   },
+  async 'the processes of a service are found by its name'(start, directory) {
+    const service = `crew-${randomBytes(4).toString('hex')}`;
+    const call = async (code, ...args) => {
+      const result = await run(client, [...args, '--service', service], { encoding: 'utf8' }).then((ok) => ({ ...ok, code: 0 }), (error) => error);
+      assert.equal(result.code, code, `${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
+      return result.stdout + result.stderr;
+    };
+    const fresh = (options = []) => start(binaries.crew, options, service);
+    const listed = (text) => [...text.matchAll(/^process\t(.*)$/gm)].map((match) => match[1]).sort();
+    assert.match(await call(2, 'inspect'), /no process of service/);
+    // All at once: none of them takes the socket of another for a dead one.
+    const apps = await Promise.all([fresh(), fresh(), fresh(), fresh()]);
+    assert.deepEqual(listed(await call(0, 'inspect', '--expect', '4')), apps.map((app) => app.socket).sort());
+    const other = await start(binaries.crew, [], `${service}-2`); // another service
+    const image = ['--image', images.v2.path, '--sha256', images.v2.sha256];
+    assert.match(await call(2, 'stage', '--cohort', 'Worker', ...image, '--expect', '5'), /4 processes of service .* found, not 5/);
+    await call(0, 'stage', '--cohort', 'Worker', ...image);
+    await call(0, 'traffic', '--cohort', 'Worker', '--percent', '100');
+    for (const app of apps) assert.deepEqual(await app.work(), all('v2'));
+    assert.deepEqual(await other.work(), all('v1'));
+    await call(0, 'rollback', '--cohort', 'Worker');
+
+    // One dies. It is missed until another starts, which also clears its socket away.
+    const gone = apps.pop();
+    await gone.kill();
+    assert(existsSync(gone.socket));
+    await call(2, 'promote', '--cohort', 'Worker');
+    assert.match(await call(2, 'inspect'), /outcome\tunreachable/);
+    apps.push(await fresh());
+    assert(!existsSync(gone.socket));
+    // The new one lacks the version that the others have staged.
+    await call(2, 'traffic', '--cohort', 'Worker', '--percent', '50');
+    await call(0, 'stage', '--cohort', 'Worker', ...image);
+    await call(0, 'traffic', '--cohort', 'Worker', '--percent', '100');
+    await call(0, 'promote', '--cohort', 'Worker');
+    for (const app of apps) { assert.deepEqual(await app.work(), all('v2')); await app.finish(); }
+    assert(apps.every((app) => !existsSync(app.socket)), 'a program that ends removes its socket');
+    await call(2, 'inspect');
+    await other.finish();
+    // A store belongs to one process, found by name or not.
+    const store = join(directory, 'store');
+    mkdirSync(store, { mode: 0o700 });
+    await (await fresh(['--actor-store', store])).finish();
+    for (const [options, why] of [[['--actor-control-service', 'Crew'], /needs a name/],
+      [['--actor-control-service', service, '--actor-control-socket', join(directory, 's')], /use one of/],
+      [['--actor-store', store], /needs --actor-control-socket or --actor-control-service/]]) {
+      const failed = await run(binaries.crew, [...options, '--'], { encoding: 'utf8' }).then(() => assert.fail('started'), (error) => error);
+      assert.match(failed.stderr, why);
+    }
+  },
   async 'promoted versions survive a restart'(start, directory) {
     const store = join(directory, 'store');
     mkdirSync(store, { mode: 0o700 });
@@ -514,7 +565,7 @@ const restarts = {
       [['--actor-control-socket', 'relative'], /--actor-control-socket needs/],
       [['--actor-control-socket', join(directory, 'other'), '--actor-store', join(directory, 'missing')], /--actor-store needs an absolute directory/],
       [['--actor-store', store], /--actor-store needs --actor-control-socket/],
-      [['--actor-control-socket', join(directory, 'other'), '--actor-control-fd', '3'], /use either/],
+      [['--actor-control-socket', join(directory, 'other'), '--actor-control-fd', '3'], /use one of/],
       [['--actor-control-socket', join(directory, 'other'), '--actor-confirm-ms', '0'], /invalid --actor-confirm-ms/],
     ]) {
       const other = new Running(binaries.crew, '1', [], args);
@@ -553,18 +604,18 @@ try {
       const [name, each] = next;
       let app;
       const started = [];
-      const start = async (binary, options = [], directory = undefined) => {
-        app = new Crew(binary, each, { directory, options });
-        started.push(app);
-        await app.line('ready');
-        return app;
+      const start = async (binary, options = [], directory = undefined, service = undefined) => {
+        const one = app = new Crew(binary, each, { directory, options, service });
+        started.push(one);
+        await one.line('ready');
+        return one;
       };
       try {
         if (scenarios[name]) await scenarios[name](await start(binaries.crew));
         else if (shops[name]) await shops[name](await start(binaries.shop), start);
         else {
           const directory = mkdtempSync(join(sockets, 'r'));
-          await restarts[name]((binary, options) => start(binary, options, options && directory), directory);
+          await restarts[name]((binary, options, service) => start(binary, options, service ? undefined : options && directory, service), directory);
         }
       } catch (error) {
         for (const each of started) each.child.kill('SIGKILL');
