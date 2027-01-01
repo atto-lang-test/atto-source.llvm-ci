@@ -43,6 +43,17 @@ define serial actor Desk as
           on Ok(ack) -> { }
           on Err(err) -> { stdio.println("desk1 " + err.message); }
         end
+        // The message leaves with the end of this turn, which takes a while.
+        if text eq "busy" do
+          stdio.println("desk1 is busy");
+          let int seed = 1;
+          let int i = 0;
+          while i < 150000000 do
+            seed = Integer.rem(seed * 48271, 2147483647);
+            i = i + 1;
+          done
+          stdio.println("desk1 is done " + to_string(seed));
+        fi
       }
     end
   }
@@ -63,6 +74,7 @@ pub susp fnc main(): int {
     elif text eq "add" do desk.send(Step.Add { by: 7, note: "!" });
     elif text eq "quiet" do desk.send(Step.Quiet);
     elif text eq "sale" do desk.send(Step.Sale { ms: 0, text: "sale" });
+    elif text eq "busy sale" do desk.send(Step.Sale { ms: 0, text: "busy" });
     elif text eq "slow sale" do desk.send(Step.Sale { ms: 400, text: "slow" });
     else
       do match desk.send(Step.Old { text: text }) over

@@ -210,7 +210,7 @@ const fleets = new Set(['a type is rolled out by share', 'a rollout migrates sta
 const stores = new Set(['state moves by a block and back', 'a failed block keeps code and state', 'a migration waits for suspended receives',
   'a drain that takes too long is given up', 'a restart keeps migrated state', 'migrations under load']);
 const desks = new Set(['queued variants keep their meaning', 'a changed variant ends on the old code', 'a changed nested type ends on the old code',
-  'old mail that takes too long keeps the old code', 'a rollback takes the way of an upgrade', 'other messages under load', 'sends of a running turn under load']);
+  'old mail that takes too long keeps the old code', 'a rollback takes the way of an upgrade', 'other messages under load', 'sends of a running turn under load', 'a send of a running turn counts as old mail']);
 const drains = { 'a drain that takes too long is given up': '200', 'old mail that takes too long keeps the old code': '200' };
 const scenarios = {
   // Idle upgrade, new code on kept state, rollback, unload.
@@ -677,6 +677,17 @@ const scenarios = {
     assert.equal(old().length + told(), names.length);
     assert.deepEqual(old(), names.filter((name) => old().includes(name)));
     assert(old().length > 10, `${old().length} old messages`);
+  },
+  // The till has accepted the message but does not have it yet, so it waits.
+  async 'a send of a running turn counts as old mail'(app, images) {
+    const id = await app.load(images.tillField), { id: till } = await app.actor('Till');
+    app.send('busy sale'); await app.line('desk1 is busy');
+    await app.done(`publish ${till} ${id} 1`, 'ok generation=2');
+    assert.equal((await app.actor('Till')).adopted, 1);
+    assert(!app.lines.some((line) => line.startsWith('desk1 is done')), 'the turn ended too early to test this');
+    await app.line('till1 busy 5/2');
+    assert.equal((await app.adopted('Till', 2)).failed, undefined);
+    await app.finish();
   },
   // The desk sends to the till while the till changes what it reads.
   async 'sends of a running turn under load'(app, images) {
