@@ -705,7 +705,7 @@ pub fn check_native_portable_provider_candidate(p: &Program) -> R<TProgram> {
         match &e.kind {
             ExprKind::Int(_) => true,
             ExprKind::Unary(UnOp::Neg | UnOp::Plus, inner) => closed(inner, depth + 1, budget),
-            ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div, a, b) =>
+            ExprKind::Binary(BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::DivTrunc, a, b) =>
                 closed(a, depth + 1, budget) && closed(b, depth + 1, budget),
             _ => false,
         }
@@ -3278,10 +3278,14 @@ impl<'a> FnCx<'a> {
                     )),
                 };
             }
+            if *op == BinOp::DivTrunc && (a.ty != Type::Int || b.ty != Type::Int) {
+                return Err(type_err(pos, format!(
+                    "Integer.div_trunc needs two int operands, found {} and {}", self.tn(a.ty), self.tn(b.ty))));
+            }
             let numeric = |t: Type| matches!(t, Type::Int | Type::Float);
             if matches!(
                 op,
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::DivTrunc | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
             ) {
                 if !numeric(a.ty) || !numeric(b.ty) {
                     return Err(type_err(
@@ -3294,8 +3298,9 @@ impl<'a> FnCx<'a> {
                         ),
                     ));
                 }
-                if a.ty == Type::Int && b.ty == Type::Int {
-                    if *op == BinOp::Div {
+                // `/` always gives a float, so two ints widen like a mixed pair.
+                if a.ty == Type::Int && b.ty == Type::Int && *op != BinOp::Div {
+                    if *op == BinOp::DivTrunc {
                         // Signed quotient truncates toward zero. Admit only
                         // divisions proved incapable of a division-specific
                         // ordinary error until typed error edges are available.
@@ -3348,7 +3353,8 @@ impl<'a> FnCx<'a> {
                 }
             }
             let ty = match op {
-                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => Type::Int,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::DivTrunc => Type::Int,
+                BinOp::Div => Type::Float,
                 BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => Type::Bool,
                 BinOp::Eq | BinOp::Ne => {
                     if a.ty != b.ty {
