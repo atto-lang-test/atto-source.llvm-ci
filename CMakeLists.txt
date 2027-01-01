@@ -12583,6 +12583,14 @@ endif()
 if(BUILD_TESTING AND UNIX)
     find_package(SQLite3 QUIET)
     if(SQLite3_FOUND)
+        add_executable(atto-saved-actor-v1-test tests/saved_actor_v1_test.cpp)
+        target_include_directories(atto-saved-actor-v1-test PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+        target_compile_features(atto-saved-actor-v1-test PRIVATE cxx_std_17)
+        target_compile_options(atto-saved-actor-v1-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+        target_link_libraries(atto-saved-actor-v1-test PRIVATE SQLite::SQLite3)
+        add_test(NAME saved_actor_v1 COMMAND atto-saved-actor-v1-test)
+        set_tests_properties(saved_actor_v1 PROPERTIES TIMEOUT 120)
         add_executable(oreslang-native-sqlite-persistence-test
             tests/native_sqlite_persistence_test.cpp)
         target_include_directories(oreslang-native-sqlite-persistence-test PRIVATE
