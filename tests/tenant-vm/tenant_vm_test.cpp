@@ -22,7 +22,7 @@
 using namespace oreslang::runtime::vm;
 using Bytes = std::vector<std::uint8_t>;
 
-#if defined(TENANT_VM_TSAN_BUILD)
+#if defined(TENANT_VM_INTERRUPTS_DEFERRED)
 #define SPIN_OP FAULT_SPIN_IN_HOST_CALLS
 #else
 #define SPIN_OP FAULT_SPIN
@@ -184,7 +184,7 @@ void faults_end_only_that_vm() {
         {"stack-overflow", KIND_FAULT, words({FAULT_STACK}), FailReason::StackOverflow, 2000},
         {"stack-overflow-in-host-calls", KIND_FAULT, words({FAULT_STACK_IN_HOST_CALLS}), FailReason::StackOverflow, 20000},
         {"trap-instruction", KIND_FAULT, words({FAULT_TRAP}), FailReason::Trap, 2000},
-#if !defined(TENANT_VM_TSAN_BUILD) // TSan defers async signals to its next interceptor, which a pure spin never reaches
+#if !defined(TENANT_VM_INTERRUPTS_DEFERRED) // nothing could end a spin that makes no calls
         {"spin-no-checks", KIND_FAULT, words({FAULT_SPIN}), FailReason::TurnDeadline, 100},
 #endif
         {"spin-in-host-calls", KIND_FAULT, words({FAULT_SPIN_IN_HOST_CALLS}), FailReason::TurnDeadline, 100},
@@ -1096,7 +1096,7 @@ void hostile_host_calls_fuzz() {
 
 // ------------------------------------------------------------------- restart
 
-#if defined(TENANT_VM_TSAN_BUILD)
+#if defined(TENANT_VM_INTERRUPTS_DEFERRED)
 #define RESTART_SPIN_OP RESTART_SPIN_IN_HOST_CALLS
 #else
 #define RESTART_SPIN_OP RESTART_SPIN
@@ -1421,7 +1421,7 @@ void restart_stress() {
     std::printf("  %llu turns failed and restarted, across 240 VMs ended in every way\n", static_cast<unsigned long long>(restarted.load()));
 }
 
-#if defined(TENANT_VM_TSAN_BUILD)
+#if defined(TENANT_VM_INTERRUPTS_DEFERRED)
 #define CONC_SPIN_OP CONC_SPIN_IN_HOST_CALLS
 #else
 #define CONC_SPIN_OP CONC_SPIN
