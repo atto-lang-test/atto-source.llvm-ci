@@ -353,8 +353,8 @@ impl<'a> Region<'a> {
                         .chain(arguments)
                         .enumerate()
                         .collect::<Vec<_>>();
-                    for (_, function) in implementations {
-                        self.call(*function, &arguments, &mut stores);
+                    for (_, function) in implementations.list() {
+                        self.call(function, &arguments, &mut stores);
                     }
                 }
                 Node::Value(value) => stores.anywhere |= not_followed(value),
@@ -370,6 +370,7 @@ impl<'a> Region<'a> {
                 self.lifetimes.leaves_arrays[*function]
             }
             Node::Value(Guest::InterfaceCall(implementations, ..)) => implementations
+                .list()
                 .iter()
                 .any(|(_, function)| self.lifetimes.leaves_arrays[*function]),
             Node::Value(value) => not_followed(value),

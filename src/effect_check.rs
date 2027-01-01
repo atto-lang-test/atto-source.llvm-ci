@@ -57,7 +57,7 @@ impl Walker {
             }
             TExpr::Not(arg) | TExpr::IntToFloat(arg) => self.expr(arg, depth + 1)?,
             TExpr::Bin(op, lhs, rhs) => {
-                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div) {
+                if matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::DivTrunc) {
                     self.effects.insert("panic");
                 }
                 self.expr(lhs, depth + 1)?;
@@ -540,7 +540,7 @@ mod tests {
         let lhs = e(TExpr::I64(42));
         let rhs = e(TExpr::I64(0));
         let p = program(vec![vec![TStmt::Return(Some(e(TExpr::Bin(
-            BinOp::Div, Box::new(lhs), Box::new(rhs)
+            BinOp::DivTrunc, Box::new(lhs), Box::new(rhs)
         ))))]]);
         let rows = infer(&p).expect("the checked typed graph is closed");
         assert!(rows[0].effects.contains("panic"));
