@@ -70,7 +70,7 @@ const COOPERATIVE_LOOP: &str = r#"pub suspends fnc main(): int {
         let int rounds = 0;
         while (rounds < 3) {
             await std.time.sleep(0ns);
-            rounds = rounds + 1;
+            set rounds <- rounds + 1;
         }
         writech data, 40;
         return rounds - 2;
@@ -78,13 +78,13 @@ const COOPERATIVE_LOOP: &str = r#"pub suspends fnc main(): int {
     let int count = 0;
     let int tally = 0;
     while (count < 1700) {
-        count = count + 1;
+        set count <- count + 1;
         if (count == 1100) {
             val int one = 1;
             rt cooperate;
-            tally = tally + one;
+            set tally <- tally + one;
         } else {
-            tally = tally + 0;
+            set tally <- tally + 0;
         } fi
     }
     data >> val message;
@@ -113,7 +113,7 @@ pub suspends fnc main(): int {
     val IteratorResult<int> repeated = await stream.next();
     let int result = 0;
     if (terminal.done && repeated.done) {
-        result = first.value.unwrap() + second.value.unwrap();
+        set result <- first.value.unwrap() + second.value.unwrap();
     } fi
     return result;
 }
@@ -123,7 +123,7 @@ const ITERATOR_EXHAUSTION: &str = r#"async gen* values(): AsyncIterator<int> {
     let int index = 0;
     while (index < 2) {
         yield -9223372036854775808 + index;
-        index = index + 1;
+        set index <- index + 1;
     }
     return;
 }
@@ -136,7 +136,7 @@ pub suspends fnc main(): int {
     await stream.close();
     let int result = 0;
     if (!first.done && !second.done && terminal.done) {
-        result = second.value.unwrap() - first.value.unwrap() + 41;
+        set result <- second.value.unwrap() - first.value.unwrap() + 41;
     } fi
     return result;
 }
@@ -146,7 +146,7 @@ const CRITICAL_FAST: &str = r#"pub suspends fnc main(): int {
     val gate = SharedMutex.new(0);
     let int result = 17;
     critical gate {
-        result = result + 2;
+        set result <- result + 2;
     }
     critical gate {
         if (result == 19) {
@@ -175,7 +175,7 @@ const CRITICAL_CONTENDED: &str = r#"pub suspends fnc main(): int {
     val TaskFuture<int> child = task<int> {
         let int first = 17;
         critical gate {
-            first = first + 1;
+            set first <- first + 1;
         }
         writech data, first;
         return 2;
@@ -183,7 +183,7 @@ const CRITICAL_CONTENDED: &str = r#"pub suspends fnc main(): int {
     await readable(0);
     let int second = 19;
     critical gate {
-        second = second + 3;
+        set second <- second + 3;
     }
     data >> val message;
     val int received = message.unwrap().unwrap();
