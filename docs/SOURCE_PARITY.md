@@ -110,7 +110,7 @@ The canonical contract, effect-classification rules, alias checks and negative-t
 
 The native LLVM compiler now has a **flow-sensitive i64-only ownership
 admission pass** (`types/OwnershipChecker.cpp`). `rt copy`, `rt take`, and
-`rt share` compile for trivially copyable `int` values only. They do not
+`share!` compile for trivially copyable `int` values only. They do not
 allocate, share heap memory or bypass destructors. Explicit `rt take x` marks
 the named parameter `x` moved; any later read of `x` within the same
 left-to-right return expression or its function-call arguments is an error,

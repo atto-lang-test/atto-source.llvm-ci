@@ -20,6 +20,8 @@ pub(super) struct MailImports<T> {
     slot_drop: T,
     targets: T,
     broadcast: T,
+    /// Only in an object for debugging.
+    site: Option<T>,
     report: T,
     state_get: T,
     state_set: T,
@@ -47,6 +49,7 @@ impl MailImports<FuncId> {
             targets: import("ores_source_mail_targets", 3)?,
             broadcast: import("ores_source_mail_broadcast", 4)?,
             report: import("ores_source_mail_report", 4)?,
+            site: None,
             state_get: import("ores_source_mail_state_get", 2)?,
             state_set: import("ores_source_mail_state_set", 2)?,
             arrays: program
@@ -62,6 +65,12 @@ impl MailImports<FuncId> {
                 })
                 .transpose()?,
         })
+    }
+    /// Lets spawns and sends say which statement they are.
+    pub(super) fn declare_sites(&mut self, module: &mut IrModule) -> Result<(), String> {
+        let name = "atto_source_mail_site_v1";
+        self.site = Some(declare(module, name, Linkage::Import, 2, &[])?);
+        Ok(())
     }
     pub(super) fn references(
         self,
@@ -80,6 +89,7 @@ impl MailImports<FuncId> {
             targets: r(self.targets),
             broadcast: r(self.broadcast),
             report: r(self.report),
+            site: self.site.map(&mut r),
             state_get: r(self.state_get),
             state_set: r(self.state_set),
             arrays: self.arrays.map(|arrays| StateArrayImports {
@@ -140,6 +150,18 @@ pub(super) fn attach_state_arrays(
 }
 
 impl Lower<'_, '_> {
+    /// Tells the runtime which statement the next spawn or send comes from.
+    fn mail_site(&mut self, site: Option<u32>) -> Result<(), String> {
+        if let (Counters::Sites(list, rows), Some(site)) = (self.counters, site) {
+            let mail = self.imports.mail.as_ref().ok_or("E_MAIL_ACTOR_RUNTIME")?;
+            let runtime = mail.site.ok_or("E_MAIL_ACTOR_RUNTIME")?;
+            let row = rows[site as usize].ok_or("E_COVERAGE_INVENTORY: a statement has no row")?;
+            let list = self.builder.ins().symbol_value(I64, list);
+            let row = constant(self.builder, i64::from(row));
+            self.builder.ins().call(runtime, &[list, row]);
+        }
+        Ok(())
+    }
     /// Ends the current step of a receive at an `await`. A parked wait commits
     /// as it parks; one whose work is already done commits here. Returns the
     /// status it was given.
@@ -159,7 +181,8 @@ impl Lower<'_, '_> {
     pub(super) fn mail_operation(&mut self, op: CliOp, args: Vec<Value>) -> Result<Value, String> {
         let runtime = self.imports.mail.ok_or("E_MAIL_ACTOR_RUNTIME")?;
         match op {
-            CliOp::MailSpawn(ordinal, selection) => {
+            CliOp::MailSpawn(ordinal, selection, site) => {
+                self.mail_site(site)?;
                 let access = self.value_access()?;
                 let ptr = if args.is_empty() {
                     constant(self.builder, 0)
@@ -174,7 +197,8 @@ impl Lower<'_, '_> {
                 );
                 Ok(self.http_out(runtime.spawn, vec![ordinal, ptr, count, access, workers]))
             }
-            CliOp::MailSend(_, ordinal, schema) => {
+            CliOp::MailSend(_, ordinal, schema, site) => {
+                self.mail_site(site)?;
                 let [actor, payload] = args.as_slice() else {
                     return Err("E_MAIL_SEND_ARITY".into());
                 };
@@ -193,7 +217,8 @@ impl Lower<'_, '_> {
                 let ordinal = constant(self.builder, ordinal as i64);
                 Ok(self.http_out(runtime.reserve, vec![ordinal]))
             }
-            CliOp::MailStart => {
+            CliOp::MailStart(site) => {
+                self.mail_site(site)?;
                 let (slot, init) = args.split_first().ok_or("E_MAIL_START_ARITY")?;
                 let access = self.value_access()?;
                 let ptr = if init.is_empty() {
@@ -212,7 +237,8 @@ impl Lower<'_, '_> {
                 Ok(constant(self.builder, 0))
             }
             CliOp::MailTargets => Ok(self.http_out(runtime.targets, args)),
-            CliOp::MailBroadcast => {
+            CliOp::MailBroadcast(site) => {
+                self.mail_site(site)?;
                 let [entries, payload] = args.as_slice() else {
                     return Err("E_MAIL_BROADCAST_ARITY".into());
                 };
