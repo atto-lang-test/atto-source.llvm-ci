@@ -26,6 +26,8 @@ int64_t ores_string_contains_literal(int64_t haystack, int64_t needle);
 int64_t ores_string_replace_literal(int64_t source, int64_t needle, int64_t replacement);
 int64_t ores_string_from_i64(int64_t value);
 int64_t ores_string_from_bool(int64_t value);
+/* The text of a double given as its 64 bits; see AttoDoubleTextV1.h. */
+int64_t atto_string_from_double(int64_t bits);
 int64_t ores_string_print(int64_t handle, int64_t newline);
 int64_t ores_string_print_error(int64_t handle, int64_t newline);
 int64_t ores_string_print_metadata(int64_t handle, int64_t newline);

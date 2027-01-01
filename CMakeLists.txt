@@ -1382,6 +1382,16 @@ if(BUILD_TESTING)
     add_test(NAME native_string_contains_literal_binary_unit
         COMMAND oreslang-native-string-contains-literal-test)
     set_tests_properties(native_string_contains_literal_binary_unit PROPERTIES TIMEOUT 20)
+    # The shortest text of a double, also under a locale that writes a comma.
+    add_executable(atto-double-text-test
+        tests/atto_double_text_test.c
+        src/main/cpp/oreslang/runtime/NativeStringRegion.c)
+    target_include_directories(atto-double-text-test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_link_libraries(atto-double-text-test PRIVATE pthread)
+    target_compile_options(atto-double-text-test PRIVATE
+        $<$<C_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic -Werror -UNDEBUG>)
+    add_test(NAME atto_double_text COMMAND atto-double-text-test)
+    set_tests_properties(atto_double_text PROPERTIES TIMEOUT 20)
     # Real native String-region + checked owned Array<String> cross-boundary
     # runtime. This C ABI test is in addition to source/LLVM/Clang guests.
     add_executable(oreslang-native-string-split-test
