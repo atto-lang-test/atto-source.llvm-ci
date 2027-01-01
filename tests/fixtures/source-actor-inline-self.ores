@@ -1,5 +1,5 @@
 // Receiver marker is an alias for the existing actor-owned on_message/1 slot.
-define actor Worker as {
+define serial actor Worker as {
   const base: int = 40;
   let total: int = 0;
   pub mtd on_message(self, int n): int { return base + n; }

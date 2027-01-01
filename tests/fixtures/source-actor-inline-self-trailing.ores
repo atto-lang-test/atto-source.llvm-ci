@@ -1,5 +1,5 @@
 // A receiver marker requires a normal message parameter after its comma.
-define actor Worker as {
+define serial actor Worker as {
   const base: int = 40;
   let total: int = 0;
   pub mtd on_message(self,): int { return base; }

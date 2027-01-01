@@ -5624,8 +5624,7 @@ private:
         const bool string_receive = unary_http || string_receive_ahead();
         // An explicit method marker does not authorize runtime ingress.
         auto explicit_receive = [&]() {
-            return (token_.text == "mtd" || token_.text == "susp" || token_.text == "suspends") &&
-                peek_next().text == "receive";
+            return token_.text == "mtd" && peek_next().text == "receive";
         };
         if (token_.text == "receive" || token_.text == "on_start" || at_actor_migration()) {
             if (auto state = find_attached_state(actor.name)) {
