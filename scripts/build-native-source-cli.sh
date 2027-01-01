@@ -61,7 +61,7 @@ if [[ "${ATTO_ACTOR_EVENTS:-0}" == 1 ]]; then
     [[ "$mail_flag" == *=1 ]] || { printf 'ATTO_ACTOR_EVENTS needs a program with general actors\n' >&2; exit 2; }
     events_flag=-DATTO_SOURCE_ACTOR_EVENTS=1
 fi
-if [[ "$events_flag" == *=0 ]] && nm -g "$object" | awk '$NF ~ /^_?atto_source_mail_site_v1$/ {found=1} END {exit !found}'; then
+if [[ "$events_flag" == *=0 ]] && nm -g "$object" | awk '$NF ~ /^_?atto_source_mail_(site|fault)_v1$/ {found=1} END {exit !found}'; then
     printf 'this guest was compiled for debugging: build it with ATTO_ACTOR_EVENTS=1\n' >&2; exit 2
 fi
 # A caller that links many guests against one unchanged checkout can name a
@@ -92,7 +92,7 @@ for name in NativeSourceRootV1 NativeSourceTransferV2 NativeSourceBytesV1 Native
     unit "$name" "$cxx" "${flags[@]}" "$actor_flag" "$pipe_flag" "$mail_flag" "$upgrade_flag" "$schedule_flag" "$events_flag" -std=c++17 -Wall -Wextra -Wpedantic -Werror -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.cpp"
 done
 images=()
-if [[ "$upgrade_flag" == *=1 ]]; then images=(AttoActorDeployV1 AttoDeployControlV1 AttoDeployStoreV1)
+if [[ "$upgrade_flag" == *=1 ]]; then images=(AttoActorDeployV1 AttoDeployControlV1 AttoDeployStoreV1 AttoDeploySignatureV1)
 elif [[ "$events_flag" == *=1 ]]; then images=(AttoActorDeployV1); fi # the digest of a file
 for name in ${images[@]+"${images[@]}"}; do
     unit "$name" "$clang" "${flags[@]}" -std=c11 -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.c"
@@ -109,7 +109,7 @@ def git(*args):
     return subprocess.check_output(['git', '-C', str(root), *args], text=True).strip()
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
-files = sorted((root / 'src/main/cpp/oreslang/runtime').glob('*')) + [root / 'scripts/build-native-source-cli.sh']
+files = sorted((root / 'src/main/cpp/oreslang/runtime').rglob('*')) + [root / 'scripts/build-native-source-cli.sh']
 loader = ['otool', '-L'] if sys.platform == 'darwin' else ['ldd']
 receipt = {
     'runtime_commit': git('rev-parse', 'HEAD'),

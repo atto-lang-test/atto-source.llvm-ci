@@ -15,11 +15,11 @@ and modules containing only automatic read loans. Other ordinary modules
 retain their existing compilation path. Mutable loans, private mutation,
 and arbitrary mixed modules are outside this closed v1 profile.
 
-Within this profile, `Point p` and `borrow! Point p` request read loans.
+Within this profile, `Point p` requests a read loan.
 The compiler can carry both field values directly because the complete
 layout is known, values have no identity or cleanup, and admitted bodies
 cannot retain an address. `byval Point p` requires direct placement.
-All three produce the same machine interface here. Do not infer this
+Both produce the same machine interface here. Do not infer this
 equivalence for other layouts or ABIs.
 
 ## Reproduce the comparison

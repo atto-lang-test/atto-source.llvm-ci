@@ -480,6 +480,151 @@ const orders = {
   },
 };
 
+// "long" gives one worker a job of four seconds, and "held" one of a minute. The versions store their count
+// under other names, so that worker cannot change before the job has ended.
+const slow = (source, version) => change(source,
+  ['  receive(ActorMail<int> mail): void using state.write {\n', `  susp receive(ActorMail<int> mail): void using state.write {
+    if mail.value >= 100 do
+      defer stdio.println("${version} closed");
+      stdio.println("${version} waits");
+      await process.sleep_async(mail.value * 40);
+    fi
+`], ['    if order eq "new" do', '    if order eq "long" do a.send(100); fi\n    if order eq "held" do a.send(1500); fi\n    if order eq "new" do']);
+// Once every actor has changed, or has given up doing so.
+async function drained(app) {
+  return app.until_('actors still change', async () => {
+    const { draining, receives_cancelled, messages_lost } = await app.inspect();
+    return draining === '0' && { draining, receives_cancelled, messages_lost };
+  });
+}
+const late = {
+  async 'actors that finish old work are counted until they change'(start) {
+    const app = await start(binaries.slow), { path, sha256 } = images.slowV2;
+    app.send('long'); await app.line('v1 waits');
+    await app.worker(0, 'stage', '--image', path, '--sha256', sha256);
+    assert.equal((await app.inspect()).draining, '0');
+    await app.worker(0, 'traffic', '--percent', '100');
+    const { draining, on_candidate } = await app.inspect();
+    // On a slow computer the job may be over by now.
+    assert(draining === '1' || app.lines.some((line) => line.startsWith('v1 worker 100 job ')), `draining=${draining}`);
+    assert.equal(on_candidate, '8');
+    assert.deepEqual(await drained(app), { draining: '0', receives_cancelled: '0', messages_lost: '0' });
+    app.send('all'); await app.line('v2 worker 0 job 2');
+    await app.finish();
+    assert.equal(app.errors, '');
+  },
+  async 'lost messages are counted'(start) {
+    const app = await start(binaries.slow, ['--actor-drain-ms', '200', '--actor-drain-policy', 'cancel']), { path, sha256 } = images.slowMail;
+    // An actor has at most 64 receives at once, so six messages stay in its mailbox.
+    for (let i = 0; i < 70; ++i) app.send('held');
+    await app.until_('the worker does not take 64 messages', () => app.lines.filter((line) => line === 'v1 waits').length === 64);
+    app.send('new'); await app.line('v1 worker 8 job 1'); // everything before it has been sent
+    await app.worker(0, 'stage', '--image', path, '--sha256', sha256);
+    await app.worker(0, 'traffic', '--percent', '100');
+    await app.until_('the worker does not change', () => app.errors.endsWith('\n'));
+    assert.deepEqual(await drained(app), { draining: '0', receives_cancelled: '64', messages_lost: '6' });
+    await app.worker(0, 'promote');
+    assert.equal((await app.inspect()).messages_lost, '6', 'a promotion keeps the count');
+    await app.finish();
+  },
+  async 'a deploy decides that late actors give way'(start) {
+    const app = await start(binaries.slow, ['--actor-drain-ms', '200']);
+    const stage = (version, ...more) => app.worker(0, 'stage', '--image', version.path, '--sha256', version.sha256, ...more);
+    await app.work();
+    await stage(images.slowV2, '--drain-policy', 'cancel');
+    assert.equal((await app.inspect()).drain, 'cancel');
+    app.send('long'); await app.line('v1 waits');
+    await app.worker(0, 'traffic', '--percent', '100');
+    await app.worker(0, 'promote'); // the worker keeps the policy that it was moved with
+    assert.equal((await app.inspect()).drain, undefined);
+    await app.until_('the worker does not change', () => app.errors.endsWith('\n'));
+    assert.equal(app.errors, 'actor Worker changes its code late: receives cancelled=1 messages lost=0\n');
+    await app.line('v1 closed'); // the report comes first
+    assert.deepEqual(await drained(app), { draining: '0', receives_cancelled: '1', messages_lost: '0' });
+    assert.deepEqual(await app.work(), all('v2'), 'the count moved along');
+    // The next deploy has not asked for it, and the program was not started so.
+    await stage(images.slowV3);
+    assert.equal((await app.inspect()).drain, undefined);
+    assert.equal((await app.inspect()).receives_cancelled, '0', 'the count starts again with each deploy');
+    app.send('long'); await app.line('v2 waits');
+    await app.worker(0, 'traffic', '--percent', '100');
+    await app.until_('the worker does not give up', () => app.errors.includes('Worker did not finish its receives in time and keeps its old code'));
+    assert.equal((await app.inspect()).candidate_unhealthy, '1');
+    assert.deepEqual(await drained(app), { draining: '0', receives_cancelled: '0', messages_lost: '0' });
+    assert.equal(app.errors.match(/changes its code late/g).length, 1);
+    await app.finish();
+    assert(app.lines.some((line) => line.startsWith('v2 worker 100 job ')), 'the old job ended on the old code');
+  },
+  async 'late actors give way in a canary and on the way back'(start) {
+    const app = await start(binaries.slow, ['--actor-drain-ms', '200']);
+    const stage = (version) => app.worker(0, 'stage', '--image', version.path, '--sha256', version.sha256, '--drain-policy', 'cancel');
+    await stage(images.slowV2);
+    app.send('long'); await app.line('v1 waits');
+    let over = false;
+    const ended = app.worker(0, ...canary()).finally(() => { over = true; });
+    ended.catch(() => {});
+    while (!over) await app.work();
+    await ended;
+    await app.until_('the worker does not change', () => app.lines.includes('v1 closed') && app.errors.includes('receives cancelled=1'));
+    assert.deepEqual(await app.work(), all('v2'));
+    await stage(images.slowV3);
+    await app.worker(0, 'traffic', '--percent', '100');
+    assert.deepEqual(await app.work(), all('v3'));
+    app.send('long'); await app.line('v3 waits');
+    await app.worker(0, 'rollback');
+    await app.until_('the worker does not go back', () => app.lines.includes('v3 closed') && app.errors.match(/receives cancelled=1/g).length === 2);
+    assert.deepEqual(await app.work(), all('v2'));
+    await app.worker(0, 'abort');
+    await app.finish();
+    assert(!app.lines.some((line) => / worker 100 /.test(line)));
+  },
+  async 'a deploy decides that late actors keep their code'(start) {
+    const app = await start(binaries.slow, ['--actor-drain-ms', '200', '--actor-drain-policy', 'cancel']);
+    const stage = (...more) => app.worker(0, 'stage', '--image', images.slowV2.path, '--sha256', images.slowV2.sha256, ...more);
+    await stage('--drain-policy', 'roll-back');
+    assert.equal((await app.inspect()).drain, 'roll-back');
+    app.send('long'); await app.line('v1 waits');
+    await app.worker(0, 'traffic', '--percent', '100');
+    await app.until_('the worker does not give up', () => app.errors.endsWith('\n'));
+    assert.equal(app.errors, 'actor Worker did not finish its receives in time and keeps its old code\n');
+    await app.until_('the job is lost', () => app.lines.some((line) => line.startsWith('v1 worker 100 job ')));
+    await app.worker(0, 'rollback');
+    await app.worker(0, 'abort');
+    // The program was started with the other policy, and that counts again.
+    await stage();
+    const waits = app.lines.length;
+    app.send('long'); await app.until_('no second job', () => app.lines.slice(waits).includes('v1 waits'));
+    await app.worker(0, 'traffic', '--percent', '100');
+    await app.until_('the worker does not change', () => app.errors.includes('changes its code late: receives cancelled=1 messages lost=0'));
+    await app.finish();
+  },
+  async 'a drain policy that cannot be used is refused'(start) {
+    const app = await start(binaries.slow), other = await start(binaries.slow), version = images.slowV2;
+    const given = ['--image', version.path, '--sha256', version.sha256];
+    for (const policy of ['wait', 'Cancel', '']) await app.worker(2, 'stage', ...given, '--drain-policy', policy);
+    await app.worker(2, 'traffic', '--percent', '100', '--drain-policy', 'cancel');
+    await app.worker(2, ...canary('--drain-policy', 'cancel'));
+    const ask = (...fields) => app.raw(`atto-deploy-control/1\t${fields.join('\t')}\n`);
+    const issue = async () => /^operation\t(\d+):(\d+)$/m.exec(await ask('issue', 'Worker')).slice(1);
+    const stage = (id, ...more) => ask('stage', 'Worker', ...id, 1, version.sha256, version.path, ...more);
+    for (const more of [['drain:'], ['drain:wait'], ['cancel'], ['drain:cancel', 'drain:cancel'], ['drain:cancel', 'drain:roll-back'], ['drain:cancel', ''], ['argument:1', 'argument:1']])
+      assert.match(await stage(await issue(), ...more), /INVALID_ARGUMENT\nran\t0/, more.join());
+    assert.equal((await app.inspect()).candidate, 'none');
+    const id = await issue();
+    assert.match(await stage(id, 'drain:cancel'), /\tOK\nran\t1\nreplayed\t0/);
+    assert.match(await stage(id, 'drain:cancel'), /\tOK\nran\t1\nreplayed\t1/);
+    for (const more of [[], ['drain:roll-back']]) assert.match(await stage(id, ...more), /OPERATION_CONFLICT/);
+    // All processes of a deploy treat their actors the same.
+    const both = (code, ...args) => app.worker(code, 'stage', '--socket', other.socket, ...given, ...args);
+    await both(2);
+    await both(2, '--drain-policy', 'roll-back');
+    assert.equal((await other.inspect()).candidate, 'none');
+    await both(0, '--drain-policy', 'cancel');
+    assert.equal((await other.inspect()).drain, 'cancel');
+    for (const each of [app, other]) await each.finish();
+  },
+};
+
 // These run the program several times, some on one store.
 const restarts = {
   async 'a canary in several processes promotes in all of them'(start) {
@@ -619,6 +764,99 @@ const restarts = {
     assert.deepEqual(await app.work(), all('v1'));
     await app.finish();
   },
+  async 'only signed versions are taken'(start, directory) {
+    const call = async (...args) => (await run(client, args, { encoding: 'utf8' })).stdout;
+    const keys = Object.fromEntries(await Promise.all(['ours', 'next', 'theirs'].map(async (name) => {
+      const path = join(directory, `${name}.pem`), line = (await call('keygen', '--out', path, '--name', name)).match(/^trusted\t(.*)$/m)[1];
+      const sign = async (image, cohort = 'Worker') => (await call('sign', '--key', path, '--cohort', cohort, '--sha256', image.sha256)).match(/^signature\t(.*)$/m)[1];
+      return [name, { path, line, sign }];
+    })));
+    const trust = (name, ...lines) => { const path = join(directory, name); writeFileSync(path, lines.join('\n'), { mode: 0o644 }); return ['--actor-control-trust', path]; };
+    const [ours, both, others] = [trust('1', '# who may deploy', '', keys.ours.line, ''), trust('2', keys.ours.line, keys.next.line), trust('3', keys.next.line)];
+    const store = join(directory, 'store');
+    mkdirSync(store, { mode: 0o700 });
+    const kept = ['--actor-store', store, '--actor-confirm-ms', '50'];
+    let app = await start(binaries.crew, [...ours, ...kept]);
+    assert.deepEqual([(await app.inspect()).trusted_keys, (await app.inspect('Late')).trusted_keys], ['1', '1']);
+    const ask = (...words) => app.raw(['atto-deploy-control/1', ...words].join('\t') + '\n');
+    const { v2, v3 } = images;
+    const space = (await ask('issue', 'Worker')).match(/^operation\t(\d+):\d+$/m)[1], id = [space, 1, 1];
+    const stage = (image, ...rest) => ask('stage', 'Worker', ...id, image.sha256, image.path, ...rest);
+
+    // Refused before any code of the image is loaded, whatever else is right.
+    const good = await keys.ours.sign(v2);
+    for (const [why, ...rest] of [['no signature'], ['no signature, other options', 'drain:cancel'],
+      ['another key', `signature:${await keys.theirs.sign(v2)}`], ['for another actor type', `signature:${await keys.ours.sign(v2, 'Late')}`],
+      ['for another image', `signature:${await keys.ours.sign(v3)}`], ['cut short', `signature:${good.slice(2)}`],
+      ['upper case', `signature:${good.toUpperCase()}`], ['nothing signed', `signature:${'0'.repeat(128)}`]])
+      assert.match(await stage(v2, ...rest), /^atto-deploy-control\/1\t1\tINVALID_ARTIFACT\nran\t0\nerror\t/, why);
+    // The longest request there is. What the actor type takes from a customer is another question.
+    assert.match(await stage(v2, 'argument:1', 'drain:roll-back', `signature:${good}`), /\t7\tINVALID_ARGUMENT\n(reason\t.*\n)?ran\t1\n/);
+    id[1] = (await ask('issue', 'Worker')).match(/^operation\t\d+:(\d+)$/m)[1];
+    for (const rest of [['signature:'], [`signature:${good}`, `signature:${good}`]]) assert.match(await stage(v2, ...rest), /\t7\tINVALID_ARGUMENT\n/);
+    assert.deepEqual([(await app.inspect()).images, (await app.inspect()).candidate], ['0', 'none']);
+    assert.match(await app.stage(2, v2), /takes only signed images/);
+    // None of that used the operation up. A request that is sent again needs its signature again.
+    const whole = ['drain:cancel', `signature:${good}`];
+    assert.match(await stage(v2, ...whole), /\t0\tOK\nran\t1\nreplayed\t0\n/);
+    assert.match(await stage(v2, 'drain:cancel'), /\t1\tINVALID_ARTIFACT\nran\t0\n/);
+    assert.match(await stage(v2, ...whole.reverse()), /\t0\tOK\nran\t1\nreplayed\t1\n/);
+    await app.worker(0, 'abort');
+    const args = (key, image) => ['--image', image.path, '--sha256', image.sha256, '--sign-with', key.path];
+    await app.worker(1, 'stage', ...args(keys.theirs, v2));
+    await app.worker(0, 'stage', ...args(keys.ours, v2));
+    await app.worker(0, 'traffic', '--percent', '100');
+    await app.worker(0, 'promote');
+    assert.deepEqual(await app.work(), all('v2'));
+    const after = await app.inspect();
+    assert.deepEqual([after.stable, after.after_restart], [digest('v2'), digest('v2')]);
+    await app.worker(0, 'canary', ...fromSource('v3'), '--sign-with', keys.ours.path, '--steps', '100', '--samples', '1', '--step-timeout', '1', '--wait', '0');
+    await app.worker(0, 'rollback');
+    await app.kill();
+
+    // The next process checks the stored image again.
+    const begins = async (options, version, restart, reported = version === 'v1') => {
+      app = await start(binaries.crew, [...options, ...kept]);
+      assert.deepEqual(await app.work(), all(version));
+      assert.equal((await app.inspect()).after_restart, restart);
+      assert.equal(/actor Worker starts on the program's own version: no trusted key signed the stored one/.test(app.errors), reported, app.errors);
+      await app.finish();
+    };
+    await begins(ours, 'v2', digest('v2'));
+    await begins(both, 'v2', digest('v2'));
+    await begins(others, 'v1', 'host');
+    await begins(ours, 'v2', digest('v2'));
+    await begins([], 'v2', digest('v2'));
+    await begins(ours, 'v2', digest('v2')); // a start without keys keeps the signature
+    // Someone who can write to the store still cannot bring in an image.
+    const record = join(store, 'Worker.record'), signed = readFileSync(record, 'utf8');
+    assert.match(signed, /\nsignature\t[0-9a-f]{128}\nend\n$/);
+    writeFileSync(join(store, `${v3.sha256}.image`), readFileSync(v3.path));
+    for (const text of [signed.replace(digest('v2'), digest('v3')), signed.replace(digest('v2'), digest('v3')).replace(/signature.*\n/, '')]) {
+      writeFileSync(record, text);
+      await begins(ours, 'v1', 'host');
+    }
+    await begins([], 'v3', digest('v3'));
+
+    // A process that cannot check a signature does not take it, and the command knows that before it sends one.
+    app = await start(binaries.crew);
+    assert.equal((await app.inspect()).trusted_keys, '0');
+    id[0] = (await ask('issue', 'Worker')).match(/^operation\t(\d+):\d+$/m)[1];
+    assert.match(await stage(v2, `signature:${good}`), /^atto-deploy-control\/1\t7\tINVALID_ARGUMENT\nran\t0\nerror\tno keys are trusted here/);
+    assert.equal((await app.inspect()).images, '0');
+    await app.worker(0, 'stage', ...args(keys.ours, v2));
+    await app.finish();
+
+    // No check, no start.
+    const socket = ['--actor-control-socket', join(directory, 'other')];
+    for (const [options, why] of [[[...trust('4', keys.ours.line, 'hello'), ...socket], /--actor-control-trust needs .*: line 2 is not one/],
+      [[...trust('5', '# nobody'), ...socket], /--actor-control-trust needs a file/], [['--actor-control-trust', join(directory, 'none'), ...socket], /--actor-control-trust needs a file/],
+      [ours, /--actor-control-trust needs --actor-control-socket/], [[...ours, '--actor-control-fd', '3'], /--actor-control-trust needs --actor-control-socket/]]) {
+      const other = new Running(binaries.crew, '1', [], options);
+      assert.notEqual(await other.exit, 0, options.join(' '));
+      assert.match(other.errors, why);
+    }
+  },
   async 'a version that never starts well is given up'(start, directory) {
     const store = join(directory, 'store');
     mkdirSync(store, { mode: 0o700 });
@@ -673,7 +911,7 @@ try {
     ['    if order eq "new" do', '    if order eq "old" do\n      do match a1.send(Order.Old) over\n        on Ok(ack) -> { }\n        on Err(err) -> { stdio.println("main " + err.message); }\n      end\n    fi\n    if order eq "new" do']);
   const ordersV2 = change(ordersV1, ['enum Order { Old, Now }', 'enum Order { Now, Later }'], ['"v1 ', '"v2 '],
     [`on Old ${order.replace('v1', 'v2')}`, 'on Later -> { stdio.println("wrong " + line); }'], ['Order.Old', 'Order.Now']);
-  [binaries.release, binaries.shop, binaries.orders] = await Promise.all([program('release', change(crew, ['"v1 worker', '"v9 worker'])), program('shop', shop), program('orders', ordersV1)]);
+  [binaries.slow, binaries.release, binaries.shop, binaries.orders] = await Promise.all([program('slow', slow(crew, 'v1')), program('release', change(crew, ['"v1 worker', '"v9 worker'])), program('shop', shop), program('orders', ordersV1)]);
   const jobs = (version, blocks) => change(crew, ['"v1 worker', `"${version} worker`], ['let int jobs = 0;', 'let int done = 0;'], ['s.jobs', 's.done'],
     ['let int done = 0;', `let int done = 0;\n  ${blocks}`]);
   const up = 'upgrade from (int jobs) as |old, s| -> { s.done = old.jobs; }', down = 'downgrade to (int jobs) as |cur, s| -> { s.jobs = cur.done; }';
@@ -692,10 +930,16 @@ try {
     shopMail: change(shop, ['"v1 ', '"v2 '], ['receive(ActorMail<int> mail): void using state.write', 'receive(ActorMail<String> mail): void using state.write'])
       .replace(/\b([a-f][12]|cart|other|first|second)\.send\(0\)/g, '$1.send("")'),
     ordersV2,
+    slowMail: change(jobs('v2', `${up}\n  ${down}`), ['receive(ActorMail<int> mail): void using state.write', 'receive(ActorMail<String> mail): void using state.write'],
+      ['to_string(mail.value) + " job', 'mail.value + " job'], ['worker.send(made)', 'worker.send(to_string(made))']).replace(/\b([a-h])\.send\((\d)\)/g, '$1.send("$2")'),
+    slowV2: slow(jobs('v2', `${up}\n  ${down}`), 'v2'),
+    slowV3: slow(change(crew, ['"v1 worker', '"v3 worker'], ['let int jobs = 0;', `let int jobs = 0;
+  upgrade from (int done) as |old, s| -> { s.jobs = old.done; }
+  downgrade to (int done) as |cur, s| -> { s.done = cur.jobs; }`]), 'v3'),
     noLate: change(crew, ['define actor Late', 'define actor Later'], ['spawn Late()', 'spawn Later()']),
   }).map(async ([name, source]) => { images[name] = await image(name, source); }));
   const carriers = option('carriers', '1,2,8').split(','), rounds = Number(option('rounds', '2')), only = option('only', '');
-  const chosen = [scenarios, shops, orders, restarts].flatMap(Object.keys).filter((name) => name.includes(only));
+  const chosen = [scenarios, shops, orders, late, restarts].flatMap(Object.keys).filter((name) => name.includes(only));
   const cases = carriers.flatMap((each) => Array.from({ length: rounds }, () => chosen.map((name) => [name, each])).flat());
   const total = cases.length, failed = [];
   await Promise.all(Array.from({ length: 4 }, async () => {
@@ -713,6 +957,7 @@ try {
         if (scenarios[name]) await scenarios[name](await start(binaries.crew));
         else if (orders[name]) await orders[name](await start(binaries.orders));
         else if (shops[name]) await shops[name](await start(binaries.shop), start);
+        else if (late[name]) await late[name]((binary, options) => start(binary, options));
         else {
           const directory = mkdtempSync(join(sockets, 'r'));
           await restarts[name]((binary, options, service) => start(binary, options, service ? undefined : options && directory, service), directory);

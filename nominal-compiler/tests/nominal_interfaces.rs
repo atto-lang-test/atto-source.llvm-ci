@@ -151,8 +151,12 @@ fn loans_as_interfaces_keep_the_rules_of_loans() {
             "val up = new Up(); return mixed(borrow! up, up);",
             "exclusive object loan",
         ),
-        ("val up = new Up(); return keep(up);", "E_"),
-        // The body of `hold` keeps its `mut` parameter, so only `take!` reaches it.
+        // The bodies of `keep` and `hold` keep their parameter, so only `take!`
+        // reaches it.
+        (
+            "val up = new Up(); val Source s = keep(up); return s.left();",
+            "E_OWNERSHIP: the body keeps parameter s",
+        ),
         (
             "val up = new Up(); val Source s = hold(borrow! up); return s.left();",
             "E_OWNERSHIP: the body keeps parameter s",
@@ -161,7 +165,7 @@ fn loans_as_interfaces_keep_the_rules_of_loans() {
         let source = with(&format!(
             "fnc two(mut Source a, mut Source b): int {{ return a.next() + b.next(); }}
              fnc mixed(mut Source a, Source b): int {{ return a.next() + b.left(); }}
-             fnc keep(take! Source s): int {{ return s.left(); }}
+             fnc keep(rebind Source s): Source {{ return take! s; }}
              fnc hold(mut Source s): Source {{ return s; }}
              pub fnc main(): int {{ {body} }}"
         ));

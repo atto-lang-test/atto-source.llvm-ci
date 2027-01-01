@@ -2,6 +2,7 @@
 #include "NativeIntArrayRegion.h"
 #if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
 #include "AttoDeployControlV1.h"
+#include "AttoDeploySignatureV1.h"
 #include "AttoDeployStoreV1.h"
 #include "AttoImageFileV1.h"
 #if defined(__APPLE__)
@@ -433,7 +434,7 @@ struct ProcessOptions {
 #endif
     uint64_t actor_drain_ns = 30000000000ull; // how long suspended receives may hold up a migration
     bool actor_drain_cancel = false; // cancel them then, instead of keeping the old code
-    std::string actor_deploy_socket, actor_deploy_service, actor_store; // the endpoint of `atto deploy`
+    std::string actor_deploy_socket, actor_deploy_service, actor_store, actor_deploy_trust; // the endpoint of `atto deploy`
     size_t actor_heap_bytes = atto::runtime::ActorMemory::limit, actor_heaps_total_bytes = 0; // 0: no limit
     size_t actor_mailbox_bytes = 0; // 0: no limit
     uint64_t actor_confirm_ns = 10000000000ull;   // when a start on stored versions counts as a good one
@@ -553,6 +554,8 @@ ProcessOptions options(int argc, char **argv) {
             result.actor_deploy_service = argv[++i];
         } else if (arg == "--actor-store" && i + 1 < argc && argv[i + 1][0]) {
             result.actor_store = argv[++i];
+        } else if (arg == "--actor-control-trust" && i + 1 < argc && argv[i + 1][0]) {
+            result.actor_deploy_trust = argv[++i];
         } else if (arg == "--actor-confirm-ms" && i + 1 < argc) {
             const std::string_view raw(argv[++i]);
             uint64_t ms = 0;
@@ -577,6 +580,9 @@ ProcessOptions options(int argc, char **argv) {
         throw std::runtime_error("use one of --actor-control-fd, --actor-control-socket and --actor-control-service");
     if (!result.actor_store.empty() && (!operators || result.actor_control >= 0))
         throw std::runtime_error("--actor-store needs --actor-control-socket or --actor-control-service");
+    // Nor can --actor-control-fd carry a signature, so it must not be open next to trusted keys.
+    if (!result.actor_deploy_trust.empty() && (!operators || result.actor_control >= 0))
+        throw std::runtime_error("--actor-control-trust needs --actor-control-socket or --actor-control-service");
     if (!atto::runtime::ActorMemory::set_limits(result.actor_heap_bytes, result.actor_heaps_total_bytes))
         throw std::runtime_error("--actor-heap-bytes takes " + std::to_string(atto::runtime::ActorMemory::least) + " to " +
                                  std::to_string(atto::runtime::ActorMemory::limit) +
@@ -615,6 +621,10 @@ struct Request {
 struct MailActor;
 struct MailImage;
 struct MailRollout;
+// What the actors of one type gave up because they were late to change their code.
+struct MailLosses {
+    uint64_t receives = 0, messages = 0;
+};
 struct LocalActor;
 struct MailType;
 struct MailMessage {
@@ -746,6 +756,7 @@ struct OresSourceTaskContextV1 {
     bool result_discarded = false;
     bool in_cleanup = false; // a cleanup started it, so a signal to the process does not stop it
     Unwinding unwinding;
+    MailFault fault; // the first one its guest named
     OresSourceTaskPrepareV2 prepare_v2 = nullptr;
     std::optional<OresSourceValueLayoutV2> result_layout;
     std::optional<ores::source_transfer::FrozenValue> result_v2;
@@ -815,6 +826,7 @@ struct OresSourceRootContextV1 {
     uint64_t mail_image_ids = 1;
     uint64_t mail_drain_check = UINT64_MAX; // no migration has to be given up before; guarded by mailbox_mutex
     std::map<size_t, std::shared_ptr<MailRollout>> mail_rollouts; // by actor type; guarded by mailbox_mutex
+    std::map<size_t, MailLosses> mail_losses;                     // the same
     std::map<int64_t, LocalActor> actors;
     size_t mail_unspawned = 0; // reserved slots without a start
 #if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
@@ -6002,15 +6014,17 @@ static bool mail_init_values(const OresSourceMailActorDescriptorV1 &descriptor, 
 extern "C" void atto_source_mail_site_v1(const uint8_t *sites, uint64_t row) {
     mail_site = {sites, row};
 }
+extern "C" void atto_source_mail_fault_v1(const uint8_t *sites, uint64_t row, uint64_t reason) {
+    // The first one is where it began. Callers that pass the failure on name it again.
+    if (!sites || !reason || !active_task || !active_task->home || active_task->fault.reason)
+        return;
+    active_task->fault = {sites, row, std::min<uint64_t>(reason, std::size(mail_fault_reasons) - 1)};
+}
 // The statement behind this call, as MailEvent::site. The caller's image then
 // says which list the row belongs to. mailbox_mutex is held.
 static uint64_t mail_calling_site(OresSourceRootContextV1 &context) {
     const auto *image = mail_site.sites && context.config.actor_events >= 0 ? mail_caller(context) : nullptr;
-    if (!image)
-        return 0;
-    if (!image->sites)
-        std::memcpy(image->sites.emplace().data(), mail_site.sites, sizeof(MailSitesId));
-    return mail_site.row + 1;
+    return image ? mail_named_site_locked(*image, mail_site.sites, mail_site.row) : 0;
 }
 #endif
 // Records what the calling actor did, or main and its tasks. mailbox_mutex is held.

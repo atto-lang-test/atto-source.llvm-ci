@@ -320,6 +320,7 @@ struct MailRollout {
     uint64_t salt = 0, generation = 0;
     uint32_t share = 0;    // of 10000
     uint64_t argument = 0; // see rollout_key_locked
+    bool cancel = false;   // as MailActor::drain_cancel
 };
 #if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
 // Text state appears in a schedule trace as a digest.
@@ -369,10 +370,11 @@ struct MailActor {
     uint64_t failed = 0;                  // the last generation whose migration failed
     uint64_t faults = 0;                  // failed receives and hooks of the routed code since the route last changed
     uint64_t drain_deadline = 0;
+    bool drain_cancel = false; // what happens then: whoever changed the route last chose it
     uint64_t key = 0, key_argument = 0; // the key made from that constructor argument; 0: none yet
     size_t unread = 0;              // accepted messages that the route cannot read; the code handles them first
     bool cancelling = false;        // the time for the change is over: unread mail and, if moving, receives are given up
-    bool moving = false;            // the route has other state fields than the code: once unread is 0, no new receive starts
+    bool moving = false;            // the route is other code: once unread is 0, no new receive starts, and the code changes when no frame is left
     std::unique_ptr<MailMove> move; // set and cleared by the lane, which alone uses what is in it
     std::deque<MailMessage> inbox;
     std::vector<OresNativeWakeTicket> waiters;
@@ -435,6 +437,28 @@ void mail_event([[maybe_unused]] OresSourceRootContextV1 &context, [[maybe_unuse
         return;
     const bool own = actor && actor->mail;
     (own ? actor->mail->events : context.mail_events).add(context.mail_event_sequence, image ? image->id : 0, kind, peer, value, site);
+#endif
+}
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+// A statement of `image` as MailEvent::site. mailbox_mutex is held.
+uint64_t mail_named_site_locked(const MailImage &image, const uint8_t *sites, uint64_t row) {
+    if (!image.sites)
+        std::memcpy(image.sites.emplace().data(), sites, sizeof(MailSitesId));
+    return row + 1;
+}
+#endif
+// Records that a turn or a hook of `actor` failed, with what its guest said.
+void mail_failure_event([[maybe_unused]] OresSourceRootContextV1 &context, [[maybe_unused]] LocalActor &actor,
+                        [[maybe_unused]] const MailImage &image, [[maybe_unused]] const MailFault &fault) {
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+    if (context.config.actor_events < 0)
+        return;
+    uint64_t site = 0;
+    if (fault.reason) {
+        std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+        site = mail_named_site_locked(image, fault.sites, fault.row);
+    }
+    actor.mail->events.add(context.mail_event_sequence, image.id, MailEventKind::panic_notice, 0, 0, site, static_cast<uint8_t>(fault.reason));
 #endif
 }
 void mail_kick_locked(OresSourceRootContextV1 &context, LocalActor &actor) {
@@ -943,6 +967,7 @@ void mail_finish(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id
     if (mail_unheard(mail, id))
         status = ORES_SOURCE_ROOT_FAILED;
     const auto ran = std::move(frame.image); // keeps the image loaded until its result is counted
+    const auto fault = frame.task->fault;
     const bool cancelled = frame.task->cancelled; // with its actor, which ends after its last frame, or to let it change its code
     mail_forget_frame(mail, id);
     if (cancelled) {
@@ -954,7 +979,7 @@ void mail_finish(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id
         return;
     }
     if (status != ORES_SOURCE_ROOT_COMPLETED) {
-        mail_event(context, &actor, ran.get(), MailEventKind::panic_notice);
+        mail_failure_event(context, actor, *ran.get(), fault);
         {
             std::lock_guard<std::mutex> guard(context.mailbox_mutex);
             ++mail_evidence_locked(*ran.get(), mail.type).failed;
@@ -1050,7 +1075,7 @@ void mail_resume(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id
         const auto role = found->second.role;
         const bool ending = task.unwinding.active;
         if (!ending)
-            mail_event(context, &actor, found->second.image.get(), MailEventKind::panic_notice);
+            mail_failure_event(context, actor, *found->second.image.get(), task.fault);
         if (ending) {
             mail_release_frame(context, task);
             mail_returned(context, actor, id, ORES_SOURCE_ROOT_FAILED);
@@ -1066,17 +1091,20 @@ void mail_resume(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id
     else
         mail_arm(context, actor, task);
 }
-// Between turns the state is committed and no hook is running, so new frames
-// may start on other code. Frames that are suspended keep theirs. True when the
-// state has to migrate first and nothing of the old code is left running.
+// Takes up the routed code between turns, when the state is committed and no hook
+// is running. Receives and tasks of two versions never exist at the same time
+// (atto-spec chapter 27, rule 13), so other code waits until no frame is left.
+// True when the state has to migrate first.
 bool mail_adopt_locked(MailActor &mail) {
     if (mail.adopted == mail.generation || mail.exclusive || mail.holder || mail.unread)
         return false;
-    if (mail.moving)
-        return mail.started && mail.frames.empty();
+    if (mail.moving && !mail.frames.empty())
+        return false;
+    if (mail.moving && !same_state(*mail.code.image.get(), *mail.route.image.get(), mail.type))
+        return mail.started;
     mail.code = mail.route;
     mail.adopted = mail.generation;
-    mail.cancelling = false;
+    mail.moving = mail.cancelling = false;
     return false;
 }
 // An actor that was told to end, from here to mail_unwind: its suspended frames

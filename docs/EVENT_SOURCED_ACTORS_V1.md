@@ -68,6 +68,20 @@ is a complete actor.
 
 `tests/event_sourced_actor_v1_host.cpp` is a complete host.
 
+## From other languages
+
+`EventSourcedHostV1.h` is the same host in C, for languages that cannot call C++. Each
+operation is split into a part that computes and a part that waits for the disk, so the
+host chooses the thread that waits. atto-source.net uses it. Build it with the program, or as
+a library:
+
+```sh
+clang++ -std=c++17 -O2 -shared -fPIC -fvisibility=hidden -o libatto_event_sourced.so \
+  src/main/cpp/oreslang/runtime/EventSourcedHostV1.cpp -lsqlite3
+```
+
+`tests/event_sourced_c_host.cpp` is a complete host.
+
 ## On the actor runtime
 
 `Actor` blocks its caller while it writes. `Service` in `EventSourcedServiceV1.hpp` runs
