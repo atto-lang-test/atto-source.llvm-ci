@@ -18,7 +18,9 @@ use cranelift_codegen::ir::{
     Opcode, SigRef, Signature, UserExternalNameRef, ValueDef,
 };
 use cranelift_codegen::isa::CallConv;
-use cranelift_module::{DataDescription, DataId, FuncId, Init, Linkage, ModuleDeclarations, ModuleRelocTarget};
+use cranelift_module::{
+    DataDescription, DataId, FuncId, Init, Linkage, ModuleDeclarations, ModuleRelocTarget,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::ops::Range;
@@ -197,7 +199,10 @@ impl Recorder {
                     }
                 }
                 Symbol::Data(id) => {
-                    let data = self.data.get(&id).ok_or("E_ACTOR_CODE: data without content")?;
+                    let data = self
+                        .data
+                        .get(&id)
+                        .ok_or("E_ACTOR_CODE: data without content")?;
                     let declaration = declarations.get_data_decl(DataId::from_u32(id));
                     let mut pieces = vec![Piece::Text(format!(
                         "data writable={} tls={} align={}\n",
@@ -218,10 +223,18 @@ impl Recorder {
 fn data_pieces(data: &DataDescription, range: Range<usize>) -> Result<Vec<Piece>, String> {
     let mut addresses = Vec::new();
     for (offset, reference) in &data.function_relocs {
-        addresses.push((*offset as usize, target(&data.function_decls[*reference])?, 0));
+        addresses.push((
+            *offset as usize,
+            target(&data.function_decls[*reference])?,
+            0,
+        ));
     }
     for (offset, reference, addend) in &data.data_relocs {
-        addresses.push((*offset as usize, target(&data.data_decls[*reference])?, *addend));
+        addresses.push((
+            *offset as usize,
+            target(&data.data_decls[*reference])?,
+            *addend,
+        ));
     }
     addresses.sort_unstable();
     let mut pieces = vec![Piece::Text(format!("{} bytes ", range.len()))];
@@ -257,8 +270,14 @@ fn shape(signature: &Signature) -> String {
 
 fn target(target: &ModuleRelocTarget) -> Result<Symbol, String> {
     match target {
-        ModuleRelocTarget::User { namespace: 0, index } => Ok(Symbol::Function(*index)),
-        ModuleRelocTarget::User { namespace: 1, index } => Ok(Symbol::Data(*index)),
+        ModuleRelocTarget::User {
+            namespace: 0,
+            index,
+        } => Ok(Symbol::Function(*index)),
+        ModuleRelocTarget::User {
+            namespace: 1,
+            index,
+        } => Ok(Symbol::Data(*index)),
         _ => Err("E_ACTOR_CODE: unknown address in data".into()),
     }
 }
@@ -317,15 +336,18 @@ fn function_pieces(
 fn reference(function: &Function, word: &str) -> Result<Option<Piece>, String> {
     let number = |kind: &str| word.strip_prefix(kind)?.parse::<u32>().ok();
     if let Some(at) = number("fn") {
-        return Ok(Some(Piece::Symbol(called(function, FuncRef::from_u32(at))?)));
+        return Ok(Some(Piece::Symbol(called(
+            function,
+            FuncRef::from_u32(at),
+        )?)));
     }
     if let Some(at) = number("gv") {
         return match &function.global_values[GlobalValue::from_u32(at)] {
-            GlobalValueData::Symbol { name: ExternalName::User(name), offset, .. }
-                if offset.bits() == 0 =>
-            {
-                Ok(Some(Piece::Symbol(named(function, *name)?)))
-            }
+            GlobalValueData::Symbol {
+                name: ExternalName::User(name),
+                offset,
+                ..
+            } if offset.bits() == 0 => Ok(Some(Piece::Symbol(named(function, *name)?))),
             _ => Err("E_ACTOR_CODE: unknown global value".into()),
         };
     }
@@ -384,9 +406,10 @@ fn actor_position(
     };
     Ok(Some(match dfg.value_def(dfg.resolve_aliases(*value)) {
         ValueDef::Result(from, _) => match dfg.insts[from] {
-            InstructionData::UnaryImm { opcode: Opcode::Iconst, imm } => {
-                usize::try_from(imm.bits()).ok()
-            }
+            InstructionData::UnaryImm {
+                opcode: Opcode::Iconst,
+                imm,
+            } => usize::try_from(imm.bits()).ok(),
             _ => None,
         },
         _ => None,
