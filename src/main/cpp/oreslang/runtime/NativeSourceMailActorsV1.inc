@@ -465,6 +465,17 @@ void mail_failure_event([[maybe_unused]] OresSourceRootContextV1 &context, [[may
     actor.mail->events.add(context.mail_event_sequence, image.id, MailEventKind::panic_notice, 0, 0, site, static_cast<uint8_t>(fault.reason));
 #endif
 }
+// Records that main failed, before its actors are ended for it. mailbox_mutex is held.
+void mail_main_failure_event_locked([[maybe_unused]] OresSourceRootContextV1 &context) {
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+    const auto *image = context.mail_program;
+    if (context.config.actor_events < 0 || !image)
+        return;
+    const auto &fault = context.mail_fault;
+    const auto site = fault.reason ? mail_named_site_locked(*image, fault.sites, fault.row) : 0;
+    context.mail_events.add(context.mail_event_sequence, image->id, MailEventKind::panic_notice, 0, 0, site, static_cast<uint8_t>(fault.reason));
+#endif
+}
 void mail_kick_locked(OresSourceRootContextV1 &context, LocalActor &actor) {
     auto &mail = *actor.mail;
     if (mail.kicked || actor.stopped)
