@@ -10,7 +10,7 @@
 #include <thread>
 #include <vector>
 
-#if defined(TENANT_VM_TSAN_BUILD) // TSan holds back the signal that would end a pure spin
+#if defined(TENANT_VM_INTERRUPTS_DEFERRED) // nothing could end a spin that makes no calls
 #define SPIN_OP FAULT_SPIN_IN_HOST_CALLS
 #else
 #define SPIN_OP FAULT_SPIN

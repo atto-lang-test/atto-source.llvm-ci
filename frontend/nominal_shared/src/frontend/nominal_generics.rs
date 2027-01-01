@@ -23,6 +23,7 @@ const RESERVED: &[&str] = &[
     "Borrow",
     "Channel",
     "Future",
+    "InvertedArray",
     "Option",
     "Result",
     "Shared",
@@ -224,7 +225,7 @@ fn walk_statement(statement: &mut Stmt, visit: &mut Visit<'_>) -> Result<(), Str
             walk_body(step, visit)?;
             walk_body(body, visit)
         }
-        Stmt::ForEach(_, values, body) => {
+        Stmt::ForEach(_, _, values, body) => {
             walk_expr(values, visit)?;
             walk_body(body, visit)
         }

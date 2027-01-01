@@ -5,11 +5,15 @@
 use super::migration::{MailField, MailMigration, Migration, StateSlot};
 use super::*;
 
+/// Runtime kind of an array in actor state (NativeSourceMailActorsV1.h).
+pub const STATE_ARRAY: u64 = 4;
+
 pub struct MailActorSignature {
     pub messages: Vec<Ty>,
     pub init_types: Vec<Ty>,
     pub state_kinds: Vec<u64>,
-    /// Each state field and its first runtime cell; an enum takes several.
+    /// Each state field and its first runtime cell; an enum takes several, and an
+    /// `InvertedArray` takes one per column.
     pub(super) slots: Vec<StateSlot>,
     /// What an upgrade can start each field from.
     pub(super) literals: Vec<Option<MailDefault>>,
@@ -48,6 +52,20 @@ pub struct MailActorProgram {
     /// State fields and migration blocks, for a version compiled separately.
     pub fields: Vec<MailField>,
     pub migrations: Vec<MailMigration>,
+}
+
+impl MailActorSignature {
+    /// Position among all arrays of the actor of the one in `cell`.
+    fn state_array(&self, cell: usize) -> usize {
+        let before = &self.state_kinds[..cell];
+        before.iter().filter(|kind| **kind == STATE_ARRAY).count()
+    }
+}
+impl MailActorProgram {
+    pub fn state_arrays(&self) -> usize {
+        let kinds = self.state_kinds.iter();
+        kinds.filter(|kind| **kind == STATE_ARRAY).count()
+    }
 }
 
 impl RawActor {
@@ -101,14 +119,14 @@ impl Parser {
     pub(super) fn outside_method(&mut self, public: bool) -> Result<OutsideMethod, String> {
         self.need("(")?;
         let receiver_mut = self.eat("mut");
-        let targets = self.targets.len();
-        let (owner, type_parameters, named) = if self.eat("self") {
+        let (owner, named) = if self.eat("self") {
             self.need(":")?;
-            (self.name()?, self.type_parameters()?, true)
+            ((self.name()?, self.type_parameters()?), true)
         } else {
-            (self.name()?, self.type_parameters()?, self.eat("self"))
+            let owner = (self.name()?, self.type_parameters()?);
+            (owner, self.eat("self"))
         };
-        let receiver = match (receiver_mut, named) {
+        let mode = match (receiver_mut, named) {
             (true, true) => ReceiverMode::Write,
             (true, false) => {
                 return Err(error("a mutable receiver is written `mut self: Owner`"));
@@ -120,6 +138,22 @@ impl Parser {
         self.need(")")?;
         let name = self.name()?;
         let (params, _) = self.parameters(false)?;
+        let receiver = Receiver {
+            mode,
+            ..Receiver::implicit()
+        };
+        self.method_tail(owner, public, receiver, name, params)
+    }
+    /// The result type, effects and body of a method declared outside its owner.
+    pub(super) fn method_tail(
+        &mut self,
+        (owner, type_parameters): (String, Vec<String>),
+        public: bool,
+        receiver: Receiver,
+        name: String,
+        params: Vec<Parameter>,
+    ) -> Result<OutsideMethod, String> {
+        let targets = self.targets.len();
         if !self.eat(":") {
             self.need("->")?;
         }
@@ -130,7 +164,7 @@ impl Parser {
         } else {
             None
         };
-        if effects.is_some_and(|(_, write)| write) && !receiver_mut {
+        if effects.is_some_and(|(_, write)| write) && receiver.mode != ReceiverMode::Write {
             return Err(error("E_STATE: `using state.write` requires `mut self`"));
         }
         self.need("{")?;
@@ -143,9 +177,11 @@ impl Parser {
             owner,
             type_parameters,
             public,
-            receiver,
             effects,
-            function: actor_function(name, false, params, result, body),
+            function: RawFunction {
+                receiver,
+                ..actor_function(name, false, params, result, body)
+            },
         })
     }
     pub(super) fn actor_field(&mut self, attached: bool) -> Result<RawField, String> {
@@ -217,7 +253,6 @@ pub(super) struct OutsideMethod {
     pub(super) owner: String,
     type_parameters: Vec<String>,
     public: bool,
-    receiver: ReceiverMode,
     effects: Option<(bool, bool)>,
     function: RawFunction,
 }
@@ -228,7 +263,7 @@ impl OutsideMethod {
         }
         let effects = self
             .effects
-            .unwrap_or((true, self.receiver == ReceiverMode::Write));
+            .unwrap_or((true, self.function.receiver.mode == ReceiverMode::Write));
         add_actor_member(&mut actor.members, self.function, effects)
     }
     pub(super) fn add_to_class(self, class: &mut RawClass) -> Result<(), String> {
@@ -253,7 +288,6 @@ impl OutsideMethod {
             )));
         }
         method.public = self.public;
-        method.receiver.mode = self.receiver;
         class.methods.push(method);
         Ok(())
     }
@@ -296,6 +330,31 @@ impl Declarations {
     pub(super) fn is_mail_actor(&self, actor: usize) -> bool {
         self.mail_actors.contains(&actor)
     }
+    /// The arrays a state field of type `ty` owns: one, or one per column.
+    /// The actor keeps them apart from the memory of its messages, so an
+    /// element cannot refer to anything.
+    pub(super) fn state_arrays(&self, ty: Ty) -> Result<usize, String> {
+        let elements: Vec<Ty> = match ty {
+            Ty::Array(element) => vec![self.array_element(element)],
+            Ty::Class(store) => match self.classes[store].rows {
+                Some(class) => {
+                    let fields = self.classes[class].fields.iter();
+                    fields.map(|field| field.ty).collect()
+                }
+                None => return Ok(0),
+            },
+            _ => return Ok(0),
+        };
+        if elements
+            .iter()
+            .any(|ty| !matches!(ty, Ty::Int | Ty::Bool | Ty::Enum(_)))
+        {
+            return Err(error(
+                "E_STATE: an array in actor state holds int, bool or plain enum values",
+            ));
+        }
+        Ok(elements.len())
+    }
     pub(super) fn mail(&self, actor: usize) -> Option<&MailActorSignature> {
         self.actors.get(actor)?.mail.as_ref()
     }
@@ -312,7 +371,7 @@ impl Declarations {
             Ty::Text => 3,
             _ => {
                 return Err(error(
-                    "E_STATE: actor state fields are int, bool, String, enum or ActorRef",
+                    "E_STATE: actor state fields are int, bool, String, enum, ActorRef, Array or InvertedArray",
                 ));
             }
         }])
@@ -391,7 +450,10 @@ impl Declarations {
                 ty,
                 cell: state_kinds.len(),
             });
-            state_kinds.extend(self.state_kinds(ty)?);
+            match self.state_arrays(ty)? {
+                0 => state_kinds.extend(self.state_kinds(ty)?),
+                arrays => state_kinds.extend(std::iter::repeat_n(STATE_ARRAY, arrays)),
+            }
             let kept = field
                 .init
                 .as_ref()
@@ -570,7 +632,7 @@ impl Checker<'_> {
                 if let Some(initial) = initial {
                     let value = self
                         .expression_expected(&mut Scope::new(), initial, Some(field.ty))?
-                        .expect(field.ty, false)?;
+                        .expect(field.ty, field.ty.owner())?;
                     let write = self.mail_state_write(actor, index, field.ty, value)?;
                     code.push(Instruction::Eval(write));
                 }
@@ -881,6 +943,61 @@ impl Checker<'_> {
         }
         self.cli_value(ty, CliOp::MailStateGet(first), vec![])
     }
+    /// An array field inside a loan. Every read in the loan names one local,
+    /// which the loan binds first (`bind_state_arrays`).
+    pub(super) fn mail_state_array(
+        &mut self,
+        index: usize,
+        ty: Ty,
+        mutable: bool,
+    ) -> Result<TypedValue, String> {
+        let write = self.state_guard.as_ref().is_some_and(|(_, write)| *write);
+        let local = match self.state_arrays.get(&index) {
+            Some((local, _)) => *local,
+            None => {
+                let local = self.hidden_local(ty)?;
+                self.state_arrays.insert(index, (local, mutable && write));
+                local
+            }
+        };
+        let root = MAX_LOCALS + index;
+        self.temporary_loans.insert(root);
+        Ok(TypedValue {
+            ty,
+            access: Access::Read,
+            value: Value::Local(local),
+            root: Some(root),
+            place: Some(root),
+            writable: mutable && write,
+        })
+    }
+    /// Names the actor's own arrays. A loan that may write also makes the
+    /// runtime keep what a failed turn returns to.
+    pub(super) fn bind_state_arrays(&mut self) -> Vec<Instruction> {
+        let Some(actor) = self.signature.actor else {
+            return Vec::new();
+        };
+        std::mem::take(&mut self.state_arrays)
+            .into_iter()
+            .map(|(index, (local, write))| {
+                let mail = self.declarations.mail(actor).expect("mail actor");
+                let first = mail.state_array(mail.slots[index].cell);
+                let ty = self.declarations.actors[actor].fields[index].ty;
+                let count = self.declarations.state_arrays(ty).expect("state array");
+                let mut arrays = (0..count).map(|at| {
+                    let touch = if write && at == 0 { count } else { 0 };
+                    Value::Cli(CliOp::MailStateArray(first + at, touch), vec![])
+                });
+                let value = match ty {
+                    Ty::Class(store) => {
+                        Value::New(store, self.mutable_mask(store), arrays.collect())
+                    }
+                    _ => arrays.next().expect("one array"),
+                };
+                Instruction::Let(local, value)
+            })
+            .collect()
+    }
     /// A start hook assigns a `val` field without an initial value once.
     pub(super) fn initializes_state(&mut self, index: usize) -> Result<bool, String> {
         let Some(actor) = self.signature.actor.filter(|_| self.mail_actor().is_some()) else {
@@ -906,6 +1023,28 @@ impl Checker<'_> {
         ty: Ty,
         value: Value,
     ) -> Result<Value, String> {
+        self.uses_cli = true;
+        let arrays = self.declarations.state_arrays(ty)?;
+        if arrays != 0 {
+            let mail = self.declarations.mail(actor).expect("mail actor");
+            let first = mail.state_array(mail.slots[index].cell);
+            let assign = |at, array| {
+                Instruction::Eval(Value::Cli(CliOp::MailStateAssign(first + at), vec![array]))
+            };
+            let local = self.hidden_local(ty)?;
+            let mut code = vec![Instruction::Let(local, value)];
+            code.extend((0..arrays).map(|at| {
+                let whole = Value::Local(local);
+                assign(
+                    at,
+                    match ty {
+                        Ty::Class(store) => Value::Field(store, at, Box::new(whole)),
+                        _ => whole,
+                    },
+                )
+            }));
+            return Ok(Value::Block(code, Box::new(Value::Int(0))));
+        }
         let first = self.declarations.mail(actor).expect("mail actor").slots[index].cell;
         self.write_cells(first, ty, value)
     }
@@ -1173,7 +1312,7 @@ pub(super) const RESULT_ERR: i64 = 12;
 pub(super) fn contains_return(body: &[Stmt]) -> bool {
     body.iter().any(|statement| match statement {
         Stmt::Return(_) => true,
-        Stmt::For(_, _, _, body) | Stmt::ForEach(_, _, body) | Stmt::Loop(body) => {
+        Stmt::For(_, _, _, body) | Stmt::ForEach(_, _, _, body) | Stmt::Loop(body) => {
             contains_return(body)
         }
         Stmt::If(_, yes, no) | Stmt::Try(yes, _, no) => contains_return(yes) || contains_return(no),
@@ -1182,4 +1321,35 @@ pub(super) fn contains_return(body: &[Stmt]) -> bool {
         Stmt::EnumMatch(_, arms) => arms.iter().any(|(_, body)| contains_return(body)),
         _ => false,
     })
+}
+#[cfg(test)]
+mod tests {
+    use super::super::parse;
+
+    // A changed column must change the text: it is all that keeps an upgrade
+    // from reading the arrays of the old code as something else.
+    #[test]
+    fn the_contract_names_every_state_array() {
+        let source = "define enum Colour { Red, Blue }
+             define inverted class Item as
+               pub let int n; pub let Colour colour;
+               pub constructor(int n) { self.n = n; self.colour = Colour.Red; }
+             end
+             define actor Shelf as
+               state {
+                 let Array<bool> flags = new Array<bool>();
+                 let InvertedArray<Item> items = new InvertedArray<Item>();
+               }
+               receive(ActorMail<int> mail): void using state.write {
+                 self.handle_state(critical-write |s| -> { s.items.push(new Item(mail.value)); });
+               }
+             end
+             pub fnc main(): int { val s = spawn Shelf(); s.send(1); return 0; }";
+        let program = parse(source, &[]).unwrap();
+        assert_eq!(
+            program.mail_actors[0].contract.state,
+            "let flags:[bool];let items:class $InvertedArray.Item{val $n:[int];\
+             val $colour:[enum Colour{Red{},Blue{}}];};"
+        );
+    }
 }
