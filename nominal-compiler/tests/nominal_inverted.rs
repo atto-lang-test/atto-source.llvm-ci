@@ -597,3 +597,37 @@ fn sixteen_columns_and_a_suspending_caller() {
     check(&program("pub fnc", ""), 325_205);
     compile(&program("pub susp fnc", "await process.sleep_async(1);")).unwrap();
 }
+
+#[test]
+fn stores_made_in_a_loop_or_a_call_give_back_their_arrays() {
+    // Three columns a round; the host allows 64 live arrays.
+    check(
+        &particles(
+            "let int t = 0;
+             for (let int i = 0; i < 3000; i++) {
+               const mut qs = new InvertedArray<Particle>();
+               qs.push(new Particle(1, 1, i));
+               qs[0].step(1);
+               t = t + qs[0].x;
+             }
+             return t;",
+        ),
+        6000,
+    );
+    // The object that leaves holds no array, so the call frees its columns.
+    check(
+        &format!(
+            "{POINT}fnc round(int seed): Point {{
+               const mut ps = new InvertedArray<Point>();
+               for (let int i = 0; i < 4; i++) {{ ps.push(Point {{ x: i, y: seed }}); }}
+               return Point {{ x: ps[3].x, y: ps[3].y }};
+             }}
+             pub fnc main(): int {{
+               let int t = 0;
+               for (let int i = 0; i < 1000; i++) {{ const p = round(i); t = t + p.x + p.y; }}
+               return t;
+             }}"
+        ),
+        502500,
+    );
+}

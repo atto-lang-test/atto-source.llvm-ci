@@ -134,6 +134,11 @@ class MailArrays {
 };
 // One compiled guest: the program itself, or an actor image loaded later.
 // Everything but the lease count is fixed before other threads see it.
+// What the receives of one actor type came to on one image. A failed start or
+// tear_down hook and a refused change of code count as failures as well.
+struct MailEvidence {
+    uint64_t completed = 0, failed = 0;
+};
 struct MailImage {
     uint64_t id = 0;
     void *library = nullptr; // the program itself has none
@@ -144,10 +149,16 @@ struct MailImage {
     std::vector<size_t> types; // the process-wide number of each descriptor's actor name
     std::vector<const OresSourceMailActorDescriptorV1 *> by_type;
     mutable std::atomic<size_t> leases{0};
+    mutable std::vector<MailEvidence> evidence; // by type; guarded by mailbox_mutex
     const OresSourceMailActorDescriptorV1 *find(size_t type) const {
         return type < by_type.size() ? by_type[type] : nullptr;
     }
 };
+MailEvidence &mail_evidence_locked(const MailImage &image, size_t type) {
+    if (image.evidence.size() <= type)
+        image.evidence.resize(type + 1);
+    return image.evidence[type];
+}
 // Keeps an image loaded. An actor holds one for the code it is on, one for
 // the code it was told to use, and one for each frame. Text literals point
 // into the image, so a frame gives up its lease after its regions.
@@ -214,6 +225,7 @@ struct MailActor {
     uint64_t generation = 1, adopted = 1; // changes of route, and the last one the lane took up
     uint64_t previous = 0;                // the image a rollback returns to
     uint64_t failed = 0;                  // the last generation whose migration failed
+    uint64_t faults = 0;                  // failed receives and hooks of the routed code since the route last changed
     uint64_t drain_deadline = 0;
     bool moving = false;            // the route has other state fields than the code: no new receive starts
     std::unique_ptr<MailMove> move; // set and cleared by the lane, which alone uses what is in it
@@ -582,8 +594,14 @@ void mail_run(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, b
         mail_arm(context, actor, task);
         return;
     }
+    const auto ran = std::move(frame.image); // keeps the image loaded until its result is counted
     mail_forget_frame(mail, id);
     if (status != ORES_SOURCE_ROOT_COMPLETED) {
+        {
+            std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+            ++mail_evidence_locked(*ran.get(), mail.type).failed;
+            mail.faults += ran.get() == mail.route.image.get();
+        }
         if (role == MailRole::receive)
             mail_failed(context, actor);
         else {
@@ -600,6 +618,7 @@ void mail_run(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, b
     } else {
         mail_commit(context, actor);
         std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+        ++mail_evidence_locked(*ran.get(), mail.type).completed;
         --mail.outstanding;
         mail_settle_locked(context, 1);
     }

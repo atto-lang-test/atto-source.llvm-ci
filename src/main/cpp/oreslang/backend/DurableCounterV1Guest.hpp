@@ -22,7 +22,7 @@ inline std::string emit_durable_counter_v1_ir(std::string_view src) {
         if(alpha(c)){while(i<src.size()&&(alpha(src[i])||digit(src[i])))++i;}
         else if(digit(c)){while(i<src.size()&&digit(src[i]))++i;}
         else if(c=='-'&&i<src.size()&&src[i]=='>')++i;
-        else if(std::string_view(":;()<>.={}+").find(c)==std::string_view::npos)deny();
+        else if(std::string_view(":;()<>.={}+-|").find(c)==std::string_view::npos)deny();
         tokens.push_back(src.substr(start,i-start));
         if(tokens.size()>128)deny();
     }
@@ -37,7 +37,20 @@ inline std::string emit_durable_counter_v1_ir(std::string_view src) {
     take({field,":","int","=","0",";","receive","(","ActorMail","<","int",">"});
     auto mail=peek();
     if(mail!="mail"&&mail!="event")deny();
-    take({mail,")","->","void","{","self",".",field,"=","self",".",field,"+",mail,".","value",";","}","end"});
+    take({mail,")","->","void","{"});
+    // Every actor, durable ones included, reaches its state through handle_state.
+    for(std::size_t k=i;k+2<tokens.size();++k)
+        if(tokens[k]=="self"&&tokens[k+1]=="."&&tokens[k+2]==field)
+            throw std::invalid_argument("E_SEALED: actor state '"+std::string(field)+
+                "' is reachable only through self.handle_state");
+    // One guarded update: self.handle_state(critical-write |s| -> { s.f = s.f + mail.value; });
+    if(peek()=="self")take({"self","."});
+    take({"handle_state","(","critical","-","write","|"});
+    const auto guard=peek();
+    if(!alpha(guard.front())||guard==mail||guard==field)deny();
+    for(std::string_view reserved:{"self","handle_state","critical","read","write","value"})
+        if(guard==reserved)deny();
+    take({guard,"|","->","{",guard,".",field,"=",guard,".",field,"+",mail,".","value",";","}",")",";","}","end"});
     if(i!=tokens.size())deny();
     auto fnv=[](std::string_view bytes){
         std::uint64_t h=UINT64_C(0xcbf29ce484222325);

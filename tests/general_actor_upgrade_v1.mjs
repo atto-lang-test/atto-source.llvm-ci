@@ -6,25 +6,12 @@
 //   --only TEXT                             only the scenarios with TEXT in their name
 //   --image-compiler PATH, --image-emit     build the images with another compiler
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { promisify } from 'node:util';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { change, image, option, program, root, Running, sanitize, work } from './general_actor_harness_v1.mjs';
 
-const option = (name, value) => {
-  const at = process.argv.indexOf(`--${name}`);
-  return at < 0 ? value : process.argv[at + 1];
-};
-const root = resolve(import.meta.dirname, '..');
 const programs = join(root, 'tests/fixtures/general-actor-upgrade-v1');
-const forProgram = { compiler: resolve(option('compiler')), emit: option('emit') };
-const forImages = option('image-compiler') ? { compiler: resolve(option('image-compiler')), emit: option('image-emit') } : forProgram;
-const clang = option('cc', 'clang');
-const sanitize = option('sanitize', '0');
-const run = promisify(execFile);
-const work = mkdtempSync(join(realpathSync(tmpdir()), 'atto-actor-upgrade-'));
 const v1 = readFileSync(join(programs, 'v1.atto'), 'utf8');
 const v2 = readFileSync(join(programs, 'v2.atto'), 'utf8');
 const fleet = readFileSync(join(programs, 'fleet.atto'), 'utf8');
@@ -43,13 +30,6 @@ const bucket = (salt, key) => {
 for (const [salt, key, expected] of [[0n, 1n, 2465], [0n, 0x1efan, 7935], [2n ** 64n - 1n, 0x9e3779b97f4a7c15n, 3067]])
   assert.equal(bucket(salt, key), expected);
 
-const change = (text, ...pairs) => {
-  for (const [from, to] of pairs) {
-    assert(text.includes(from), `the program no longer contains: ${from}`);
-    text = text.replaceAll(from, to);
-  }
-  return text;
-};
 // Each of these differs from v1 in one thing that a live actor cannot take.
 const refused = {
   'renamed-field': change(v1, ['int total = 0', 'int sum = 0'], ['s.total', 's.sum']),
@@ -102,97 +82,25 @@ const unloadable = {
   'message-class': change(v1, ['Entry', 'Record']),
 };
 
-async function compile(name, source, { compiler, emit }) {
-  const guest = join(work, `${name}.atto`), object = join(work, `${name}.o`);
-  writeFileSync(guest, source);
-  if (emit) {
-    const { stdout } = await run(compiler, [emit, guest], { encoding: 'buffer', maxBuffer: 1 << 26 });
-    writeFileSync(object, stdout);
-  } else {
-    await run(compiler, ['--emit-nominal-llvm-v1', guest, '-o', join(work, `${name}.ll`)]);
-    await run(clang, ['-Wno-override-module', '-O2', '-fPIC', '-c', join(work, `${name}.ll`), '-o', object]);
+// The canary of the Worker type once it has left the given phase.
+async function canary(app, phase = 'running') {
+  for (const limit = Date.now() + 60000; ;) {
+    const [line, end] = await app.ask('canaries');
+    assert.equal(end, 'ok');
+    const found = /^canary phase=(\S+) step=(\S+) share=(\d+) samples=(\d+) failures=(\d+) stable=(\d+) candidate=(\d+) generation=(\d+) Worker$/.exec(line);
+    assert(found, line);
+    const [, now, step, share, samples, failures, stable, candidate, generation] = found;
+    if (now !== phase) return { phase: now, step, share: Number(share), samples: Number(samples), failures: Number(failures), stable: Number(stable), candidate: Number(candidate), generation: Number(generation) };
+    assert(Date.now() < limit, `the canary stays ${phase}: ${line}`);
+    await new Promise((next) => setTimeout(next, 5));
   }
-  return object;
 }
-async function image(name, source) {
-  const path = join(work, `${name}.image`);
-  await run('bash', [join(root, 'scripts/build-actor-image.sh'), await compile(name, source, forImages), path]);
-  return { path, sha256: createHash('sha256').update(readFileSync(path)).digest('hex') };
-}
-async function program(name, source) {
-  await run('bash', [join(root, 'scripts/build-native-source-cli.sh'), await compile(name, source, forProgram), join(work, name)],
-    { env: { ...process.env, ATTO_ACTOR_UPGRADE: '1', SANITIZE: sanitize, ATTO_RUNTIME_OBJECTS: process.env.ATTO_RUNTIME_OBJECTS ?? join(work, 'runtime') } });
-  return join(work, name, 'native-cli');
-}
+const workerImages = async (app) => (await app.ask('actors')).filter((line) => line.split(' ')[2] === 'Worker').map((line) => Number(/image=(\d+)/.exec(line)[1]));
 
-// The running program: its lines, and the operator's end of the socket.
-class Running {
-  constructor(binary, carriers, options = []) {
-    this.child = spawn(binary, ['--carriers', carriers, ...options, '--actor-control-fd', '3', '--'], { stdio: ['pipe', 'pipe', 'pipe', 'pipe'] });
-    this.lines = []; this.answers = []; this.errors = ''; this.waiting = [];
-    const split = (stream, into) => {
-      let rest = '';
-      stream.setEncoding('utf8').on('data', (text) => {
-        const parts = (rest + text).split('\n');
-        rest = parts.pop();
-        into.push(...parts);
-        this.wake();
-      });
-    };
-    split(this.child.stdout, this.lines);
-    split(this.child.stdio[3], this.answers);
-    this.child.stdio[3].on('error', () => {});
-    this.child.stderr.setEncoding('utf8').on('data', (text) => { this.errors += text; });
-    this.exit = new Promise((done) => this.child.on('close', (code, signal) => { this.closed = true; this.wake(); done(code ?? signal); }));
-  }
-  wake() { for (const check of this.waiting.splice(0)) check(); }
-  async until(what, ready) {
-    const limit = Date.now() + 60000;
-    for (;;) {
-      const value = ready();
-      if (value) return value;
-      assert(!this.closed && Date.now() < limit, `${what}\nprogram output:\n${this.lines.join('\n')}\n${this.errors}`);
-      await new Promise((next) => { this.waiting.push(next); setTimeout(next, 500).unref(); });
-    }
-  }
-  send(line) { this.child.stdin.write(`${line}\n`); }
-  line(text) { return this.until(`no line "${text}"`, () => this.lines.includes(text)); }
-  async ask(request) {
-    this.child.stdio[3].write(`${request}\n`);
-    const last = await this.until(`no answer to "${request}"`, () => this.answers.findIndex((line) => /^(ok|error)/.test(line)) + 1);
-    return this.answers.splice(0, last);
-  }
-  async done(request, answer) { assert.deepEqual(await this.ask(request), [answer], request); }
-  async actor(type) {
-    const line = (await this.ask('actors')).find((each) => each.startsWith('actor ') && each.split(' ')[2] === type);
-    if (!line) return undefined;
-    const [, id, , ...fields] = line.split(' ');
-    return { id, ...Object.fromEntries(fields.map((field) => field.split('=')).map(([key, value]) => [key, Number(value ?? 1)])) };
-  }
-  async adopted(type, generation) {
-    for (const limit = Date.now() + 60000; ;) {
-      const actor = await this.actor(type);
-      if (actor.adopted === generation) return actor;
-      assert(Date.now() < limit, `${type} did not take up generation ${generation}`);
-    }
-  }
-  async leases(id) {
-    const line = (await this.ask('images')).find((each) => each.startsWith(`image ${id} `));
-    return Number(line.split('leases=')[1]);
-  }
-  async load({ path, sha256 }) {
-    const [answer] = await this.ask(`load ${sha256} ${path}`);
-    assert.match(answer, /^ok image=\d+$/);
-    return Number(answer.split('=')[1]);
-  }
-  async finish(code = 0) {
-    this.send('end');
-    assert.equal(await this.exit, code, this.errors);
-  }
-}
-
-// These scenarios run another program than v1.
-const fleets = new Set(['a type is rolled out by share', 'a rollout migrates state', 'a rollout reports failed migrations']);
+// These scenarios run the fleet program; the others run v1.
+const fleets = new Set(['a type is rolled out by share', 'a rollout migrates state', 'a rollout reports failed migrations',
+  'a healthy canary goes to everyone', 'an unhealthy canary is taken back', 'a canary needs evidence in time', 'a failed migration ends a canary',
+  'the operator overrules a canary']);
 const stores = new Set(['state moves by a block and back', 'a failed block keeps code and state', 'a migration waits for suspended receives',
   'a drain that takes too long is given up', 'a restart keeps migrated state', 'migrations under load']);
 const drains = { 'a drain that takes too long is given up': '200' };
@@ -576,6 +484,103 @@ const scenarios = {
     await app.done('progress Worker', 'ok generation=1 moved=1 waiting=0 failed=50 other=0');
     await app.finish();
   },
+  // Each step waits for receives of the new code. New workers bring them.
+  async 'a healthy canary goes to everyone'(app, images) {
+    for (let i = 0; i < 100; ++i) app.send('new');
+    await app.line('v1 worker 99 job 1');
+    const id = await app.load(images.fleet2);
+    await app.done(`canary 1 ${id} 1000,5000,10000 5 60000 0 7 0 Worker`, 'ok generation=1');
+    await app.done(`canary 1 ${id} 10000 5 60000 0 7 1 Worker`, 'error 4 BUSY');
+    // Nothing has run on the new code yet, so the first step holds.
+    await new Promise((next) => setTimeout(next, 100));
+    assert.deepEqual(await app.ask('canaries'), [`canary phase=running step=1/3 share=1000 samples=0 failures=0 stable=1 candidate=${id} generation=1 Worker`, 'ok']);
+    const some = await workerImages(app);
+    assert(some.includes(id) && some.includes(1), 'one tenth of the workers moved');
+    let made = 100;
+    for (let more = true; more;) {
+      for (let i = 0; i < 20; ++i, ++made) app.send('new');
+      await app.until('workers are missing', () => app.lines.filter((line) => line.includes(' worker ')).length >= made);
+      more = (await app.ask('canaries'))[0].includes('phase=running');
+    }
+    const end = await canary(app);
+    assert.deepEqual({ ...end, samples: 0 }, { phase: 'promoted', step: '3/3', share: 10000, samples: 0, failures: 0, stable: 1, candidate: id, generation: 3 });
+    assert(end.samples >= 5);
+    assert((await workerImages(app)).every((image) => image === id));
+    await app.done('canary-cancel Worker', 'error 7 INVALID_ARGUMENT');
+    await app.finish();
+  },
+  async 'an unhealthy canary is taken back'(app, images) {
+    for (let i = 0; i < 100; ++i) app.send('new');
+    await app.line('v1 worker 99 job 1');
+    const id = await app.load(images.fleetPanics);
+    await app.done(`canary 1 ${id} 5000,10000 1000 60000 2 7 0 Worker`, 'ok generation=1');
+    let made = 100;
+    while ((await app.ask('canaries'))[0].includes('phase=running')) {
+      for (let i = 0; i < 4; ++i, ++made) app.send('new');
+      await app.until('workers are missing', () => app.lines.filter((line) => line.includes(' worker ')).length >= made);
+    }
+    const end = await canary(app);
+    assert.equal(end.phase, 'rolled-back');
+    assert.equal(end.step, '1/2');
+    assert(end.failures > 2, 'two failures were allowed');
+    assert((await workerImages(app)).every((image) => image === 1));
+    // Workers that failed run again on the old code, and so do new ones.
+    app.send('new'); await app.line(`v1 worker ${made} job 1`);
+    await app.done(`rollout 1 1 0 7 ${end.generation} Worker`, `ok generation=${end.generation + 1}`);
+    while (await app.leases(id)) await new Promise((next) => setTimeout(next, 5));
+    await app.done(`unload ${id}`, 'ok');
+    assert.equal((await canary(app)).candidate, id, 'the record of a finished canary stays');
+    await app.finish();
+  },
+  // Silence is not health. A step without any actor of the type is.
+  async 'a canary needs evidence in time'(app, images) {
+    const id = await app.load(images.fleet2);
+    await app.done(`canary 1 ${id} 100,10000 1 60000 0 7 0 Worker`, 'ok generation=1');
+    assert.equal((await canary(app)).phase, 'promoted');
+    await app.done('rollout 1 1 0 7 2 Worker', 'ok generation=3');
+    for (let i = 0; i < 100; ++i) app.send('new');
+    await app.line('v1 worker 99 job 1');
+    await app.done(`canary 1 ${id} 5000,10000 1 200 0 7 3 Worker`, 'ok generation=4');
+    const end = await canary(app);
+    assert.deepEqual(end, { phase: 'rolled-back', step: '1/2', share: 5000, samples: 0, failures: 0, stable: 1, candidate: id, generation: 5 });
+    assert((await workerImages(app)).every((image) => image === 1));
+    await app.finish();
+  },
+  async 'a failed migration ends a canary'(app, images) {
+    for (let i = 0; i < 100; ++i) app.send('new');
+    await app.line('v1 worker 99 job 1');
+    const oneWay = await app.load(images.fleetOneWay), id = await app.load(images.fleetFailsBoth);
+    await app.done(`canary 1 ${oneWay} 10000 1 60000 0 7 0 Worker`, 'error 9 ROLLBACK_UNAVAILABLE');
+    await app.done(`canary 1 ${id} 5000,10000 1 60000 0 7 0 Worker`, 'ok generation=1');
+    const end = await canary(app);
+    assert.equal(end.phase, 'rolled-back');
+    assert(end.failures > 0);
+    await app.until('a worker is still moving', () => app.lines.length);
+    for (;;) if ((await app.ask('progress Worker'))[0].includes(' waiting=0 ')) break;
+    assert((await workerImages(app)).every((image) => image === 1));
+    await app.finish();
+  },
+  async 'the operator overrules a canary'(app, images) {
+    for (let i = 0; i < 50; ++i) app.send('new');
+    await app.line('v1 worker 49 job 1');
+    const id = await app.load(images.fleet2);
+    for (const shares of ['', '10000,', '5000', '5000,5000,10000', '0,10000', '10001', 'x,10000', Array.from({ length: 17 }, (_, i) => i < 16 ? i + 1 : 10000).join(',')])
+      await app.done(`canary 1 ${id} ${shares} 1 1000 0 7 0 Worker`, 'error 7 INVALID_ARGUMENT');
+    for (const rest of ['0 1000 0 7 0 Worker', '1 0 0 7 0 Worker', '1 1000 0 7 0 Nobody', '1 1000 0 7 0'])
+      await app.done(`canary 1 ${id} 10000 ${rest}`, 'error 7 INVALID_ARGUMENT');
+    await app.done(`canary 1 1 10000 1 1000 0 7 0 Worker`, 'error 7 INVALID_ARGUMENT');
+    await app.done(`canary 1 ${id} 10000 1 1000 0 7 1 Worker`, 'error 3 STALE_GENERATION');
+    assert.deepEqual(await app.ask('canaries'), ['ok']);
+    await app.done(`canary 1 ${id} 5000,10000 1 60000 0 7 0 Worker`, 'ok generation=1');
+    await app.done(`rollout 1 ${id} 2000 7 1 Worker`, 'ok generation=2');
+    assert.equal((await canary(app)).phase, 'superseded');
+    await app.done('canary-cancel Worker', 'error 7 INVALID_ARGUMENT');
+    await app.done(`canary 1 ${id} 5000,10000 1 60000 0 7 2 Worker`, 'ok generation=3');
+    await app.done('canary-cancel Worker', 'ok generation=4');
+    assert.equal((await canary(app)).phase, 'rolled-back');
+    assert((await workerImages(app)).every((image) => image === 1));
+    await app.finish();
+  },
   // The operator goes away; the program does not notice.
   async 'operator disconnects'(app) {
     app.child.stdio[3].end();
@@ -594,6 +599,9 @@ try {
     fleetOneWay: migrating('upgrade from (int jobs) as |old, s| -> { s.done = old.jobs; }'),
     fleetFails: migrating('upgrade from (int jobs) as |old, s| -> { s.done = Integer.div_trunc(1, old.jobs - 1); }'),
     shelf2: change(shelf, ['v1', 'v2'], ['item.hit(1);', 'item.hit(10);']),
+    fleetFailsBoth: migrating('upgrade from (int jobs) as |old, s| -> { s.done = Integer.div_trunc(1, old.jobs - 1); }\n  downgrade to (int jobs) as |cur, s| -> { s.jobs = cur.done; }'),
+    fleetPanics: change(fleet, ['stdio.println("v1 worker " + to_string(mail.value) + " job " + to_string(jobs));',
+      'stdio.println("v2 worker " + to_string(mail.value) + " job " + to_string(jobs));\n    if jobs > 0 do panic! new Error("asked to fail"); fi']),
     fleet2: change(fleet, ['"v1 worker', '"v2 worker']),
     fleetState: change(fleet, ['let int jobs = 0;', 'let int jobs = 0;\n  let bool busy = false;']),
   }).map(async ([name, source]) => { images[name] = await image(name, source); }));

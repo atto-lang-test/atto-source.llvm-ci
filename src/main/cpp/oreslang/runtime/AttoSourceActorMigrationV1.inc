@@ -138,6 +138,7 @@ void mail_refuse_move_locked(OresSourceRootContextV1 &context, LocalActor &actor
     auto &mail = *actor.mail;
     mail.failed = generation;
     if (mail.generation == generation) {
+        ++mail_evidence_locked(*mail.route.image.get(), mail.type).failed;
         mail.route = mail.code;
         mail.adopted = generation;
         mail.previous = 0;
