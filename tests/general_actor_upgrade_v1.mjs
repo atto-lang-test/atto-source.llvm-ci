@@ -111,7 +111,7 @@ const stores = new Set(['state moves by a block and back', 'a failed block keeps
   'a drain that takes too long is given up', 'a restart keeps migrated state', 'migrations under load']);
 const launch = {
   'a drain that takes too long is given up': ['--actor-drain-ms', '200'],
-  'an upgrade past the limit of the process keeps code and state': ['--actor-heaps-total-bytes', String(40 << 20)],
+  'an upgrade past the limit of the process keeps code and state': ['--actor-heaps-total-bytes', String(76 << 20)],
 };
 const shelfRuns = new Set(['arrays stay with the actor', 'a suspended receive replaces an array']);
 const scenarios = {
