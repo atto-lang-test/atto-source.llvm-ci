@@ -1,5 +1,5 @@
 // Replacing an array field with a local array. main returns 42.
-fnc push(borrow! mut Array<int> values, int value): void { values.add(value); }
+fnc push(mut Array<int> values, int value): void { values.add(value); }
 fnc one(int value): Array<int> { let mut Array<int> made = new Array<int>(); made.add(value); return made; }
 
 define class Shelf as
@@ -46,7 +46,7 @@ define class Shelf as
   }
 end
 
-fnc twice(borrow! mut Shelf shelf): void { shelf.fill(1, 2); shelf.fill(3, 4); shelf.items.add(5); }
+fnc twice(mut Shelf shelf): void { shelf.fill(1, 2); shelf.fill(3, 4); shelf.items.add(5); }
 
 pub fnc main(): int {
   let mut Shelf shelf = new Shelf();

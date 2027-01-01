@@ -52,6 +52,13 @@ AttoDeployStatusV1 atto_deploy_control_add_cohort_v1(
     AttoDeployControlV1* control, const char* name, const char* actor_type, AttoActorCohortV1* cohort);
 #endif
 
+/* How far the actors are with their change to the code that they should run. */
+typedef struct AttoDeployDrainReportV1 {
+    size_t draining;             /* actors that still finish work of the code before */
+    uint64_t receives_cancelled; /* since the last stage, by actors that were late */
+    uint64_t messages_lost;      /* the same: accepted, but only the code before could read them */
+} AttoDeployDrainReportV1;
+
 /* Actors of another runtime. An entry means what the cohort function of the same
  * name means, and a runtime that cannot do something returns its error there.
  * An image pointer is the target's own handle: the endpoint only passes it on
@@ -79,6 +86,8 @@ typedef struct AttoDeployTargetV1 {
     const char* (*reason)(void* target);
     /* What `members` counts, such as "tenant". NULL: actors. */
     const char* member_kind;
+    /* NULL: the members have no such drain. */
+    void (*drain)(void* target, AttoDeployDrainReportV1* out);
 } AttoDeployTargetV1;
 
 /* Like add_cohort_v1. An actor type may also contain dots here. The target must
@@ -92,6 +101,19 @@ AttoDeployStatusV1 atto_deploy_control_add_target_v1(
  * not call the cohort. BUSY while a canary runs. */
 AttoDeployStatusV1 atto_deploy_control_set_health_v1(
     AttoDeployControlV1* control, const char* name, AttoDeployHealthV1 healthy, void* context);
+
+/* --- signed images (optional) ----------------------------------------------
+ *
+ * From now on `stage` needs a signature by one of the keys in this file, and so
+ * does a stored image at the next start: see "Signed images" in atto-common-source
+ * contracts/v1/hot-deploy/README.md. Call it first: INVALID_ARGUMENT once there is
+ * a store or a cohort. INVALID_ARTIFACT: the file cannot be used. `*line` is
+ * then the line at fault, or 0. The host must not go on without the check. */
+#ifndef ATTO_DEPLOY_CONTROL_TARGETS_ONLY
+AttoDeployStatusV1 atto_deploy_control_trust_v1(AttoDeployControlV1* control, const char* path, size_t* line);
+/* Whether restore refuses the stored image of this cohort because no trusted key signed it. */
+int atto_deploy_control_untrusted_v1(AttoDeployControlV1* control, const char* name);
+#endif
 
 /* --- surviving a restart (optional) ---------------------------------------
  *
@@ -120,7 +142,8 @@ AttoDeployStatusV1 atto_deploy_control_use_store_v1(
 
 /* Load the image recorded for a cohort, checked against its recorded SHA-256.
  * OK with NULL: start the built-in version. Any other status also gives NULL:
- * the record or image is damaged, or the store cannot be written; the host
+ * the record or image is damaged, no trusted key signed the image, or the store
+ * cannot be written; the host
  * decides whether to start the built-in version or stop. The endpoint owns the
  * image and keeps it loaded until close. */
 #ifndef ATTO_DEPLOY_CONTROL_TARGETS_ONLY

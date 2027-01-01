@@ -22,7 +22,7 @@ def main():
     root = Path(__file__).resolve().parents[1]
     positives = [
         ("identity", WITNESS + """
-            fnc same(borrow! Shared<Witness> a, borrow! Shared<Witness> b): bool {
+            fnc same(Shared<Witness> a, Shared<Witness> b): bool {
                 return a is b;
             }
             pub fnc main(): int {
@@ -36,7 +36,7 @@ def main():
         ("field-identity", WITNESS + """
             define class Decision as
                 val Shared<Witness> witness;
-                pub same(borrow! Shared<Witness> expected): bool {
+                pub same(Shared<Witness> expected): bool {
                     return self.witness is expected;
                 }
             end
@@ -45,6 +45,19 @@ def main():
                 val Decision decision = new Decision(share! a);
                 if decision.same(borrow! a) && !decision.same(borrow! b) do return 42; fi
                 return 1;
+            }
+        """),
+        ("lent-then-used", WITNESS + """
+            fnc count(Shared<Witness> x, int k): int { return k; }
+            fnc relay(Shared<Witness> x, int k): int { return count(borrow! x, k) + count(k: k, x: borrow! x); }
+            fnc look(Shared<Witness> x): void { return; }
+            pub fnc main(): int {
+                val Shared<Witness> a = share! new Witness();
+                look(borrow! a);
+                if relay(borrow! a, 11) != 22 do return 1; fi
+                if relay(share! a, 10) != 20 do return 2; fi
+                if a is a do return 42; fi
+                return 3;
             }
         """),
         ("move-owner", WITNESS + """
@@ -68,7 +81,7 @@ def main():
          "val Shared<Witness> c = copy! a; return 42;}"),
         ("mutable-payload", "define class Witness as let int marker=0; end\n"
          "pub fnc main(): int {" + TWO + "return 42;}"),
-        ("mutable-loan", WITNESS + "fnc bad(borrow! mut Shared<Witness> a): int {return 42;}"
+        ("mutable-loan", WITNESS + "fnc bad(mut Shared<Witness> a): int {return 42;}"
          "pub fnc main(): int {return 0;}"),
         ("nominal-mismatch", WITNESS + "define class Other as final int marker=0; end\n"
          "pub fnc main(): int {" + TWO + "val Shared<Other> c = share! new Other();"

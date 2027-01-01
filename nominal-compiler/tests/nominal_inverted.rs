@@ -71,7 +71,7 @@ fn rows_pass_to_functions_like_objects() {
             "{PARTICLE}
              fnc speed(Particle p): int {{ return p.v; }}
              fnc gap(Particle a, int scale, Particle b): int {{ return (b.x - a.x) * scale; }}
-             fnc push(borrow! mut Particle p, int by): void {{ p.x = p.x + by; p.step(1); return; }}
+             fnc push(mut Particle p, int by): void {{ p.x = p.x + by; p.step(1); return; }}
              pub fnc main(): int {{
                const mut ps = new InvertedArray<Particle>();
                ps.push(new Particle(1, 2, 7)); ps.push(new Particle(10, 3, 8));
@@ -176,7 +176,7 @@ fn columns_that_grow_are_read_where_they_are_now() {
     check(
         &format!(
             "{PARTICLE}
-             fnc grow(borrow! mut InvertedArray<Particle> ps, int by): int {{
+             fnc grow(mut InvertedArray<Particle> ps, int by): int {{
                let int before = ps[0].x;
                ps[0].x = before + 1;
                for (let int i = 0; i < by; i++) {{
@@ -208,7 +208,7 @@ fn function_values_and_columns_go_together() {
     check(
         &format!(
             "{PARTICLE}
-             fnc total(borrow! InvertedArray<Particle> ps, (fnc(int) => int) f): int {{
+             fnc total(InvertedArray<Particle> ps, (fnc(int) => int) f): int {{
                let int sum = 0;
                for (let int i = 0; i < ps.size; i++) {{ sum = sum + f(ps[i].x); }}
                return sum;
@@ -387,7 +387,7 @@ fn stores_live_in_fields_and_parameters() {
              fnc total(InvertedArray<Particle> ps): int {{
                let int sum = 0; for (const p of ps) {{ sum = sum + p.x; }} return sum;
              }}
-             fnc fill(borrow! mut InvertedArray<Particle> ps): void {{ ps.push(new Particle(4, 0, 0)); return; }}
+             fnc fill(mut InvertedArray<Particle> ps): void {{ ps.push(new Particle(4, 0, 0)); return; }}
              pub fnc main(): int {{
                const mut world = new World(); world.add(1, 2); world.add(3, 4); world.tick(10);
                const mut own = new InvertedArray<Particle>(); fill(borrow! own); fill(borrow! own);
@@ -457,15 +457,15 @@ fn a_row_never_leaves_its_store() {
             "val q = keep(ps[0]); return q.x;",
         ),
         (
-            "fnc eat(take! Point p): int { return p.x; }",
+            "fnc eat(rebind Point p): int { return p.x; }",
             "return eat(ps[0]);",
         ),
         (
-            "fnc eat(take! Point p): int { return p.x; }",
+            "fnc eat(rebind Point p): int { return p.x; }",
             "return eat(take! ps[0]);",
         ),
         (
-            "fnc two(borrow! mut Point a, borrow! mut Point b): void { return; }",
+            "fnc two(mut Point a, mut Point b): void { return; }",
             "two(borrow! ps[0], borrow! ps[1]); return 0;",
         ),
         (

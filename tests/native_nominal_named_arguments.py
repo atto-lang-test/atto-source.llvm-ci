@@ -20,7 +20,7 @@ POSITIVES = {
         }
     """,
     "named-independent-owner": BOX + """
-        fnc inspect(take! Box first, Box second): int {
+        fnc inspect(rebind Box first, Box second): int {
             return first.value + second.value;
         }
         pub fnc main(): int {
@@ -32,7 +32,7 @@ POSITIVES = {
 }
 NEGATIVES = {
     "named-move-then-read": (BOX + """
-        fnc inspect(Box first, take! Box second): int {
+        fnc inspect(Box first, rebind Box second): int {
             return first.value + second.value;
         }
         pub fnc main(): int {
@@ -41,7 +41,7 @@ NEGATIVES = {
         }
     """, "E_MOVED"),
     "named-read-then-move": (BOX + """
-        fnc inspect(take! Box first, Box second): int {
+        fnc inspect(rebind Box first, Box second): int {
             return first.value + second.value;
         }
         pub fnc main(): int {
