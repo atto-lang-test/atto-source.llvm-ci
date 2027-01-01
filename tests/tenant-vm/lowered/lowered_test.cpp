@@ -4,6 +4,7 @@
 #include "hostile_ops.h"
 #include "oreslang/runtime/TenantVm.hpp"
 #include "oreslang/runtime/TenantVmGuestLoader.hpp"
+#include "oreslang/runtime/TenantVmTypes.hpp"
 
 #include <array>
 #include <chrono>
@@ -512,6 +513,62 @@ void typed_atto_actors_start_and_message_each_other() {
     CHECK(terminal.actor_restarts == 0);
     CHECK(terminal.turns == 8);
 }
+
+// Two versions of a program in Atto. A cart gets new code while customers add to it.
+void atto_actor_goes_on_with_another_version() {
+    const LoadedGuest shop = load("atto_typed_shop"), next = load("atto_typed_shop_next");
+    const LoadedGuest other_state = load("atto_typed_shop_state"), message = load("atto_typed_shop_message");
+    if (!shop.module || !next.module || !other_state.module || !message.module) return;
+    if (!shop.contract) {
+        std::fprintf(stderr, "  FAIL this atto-nominal-wasm does not name the state of its actors\n");
+        ++failures;
+        return;
+    }
+    const ActorTypes types(read_file(g_root + "/atto_typed_shop/actors.json"), digest_of("atto_typed_shop"));
+    TenantVmHost host;
+    VmSpec s = spec("shop", shop);
+    s.limits.restart_backoff_ms = 0;
+    auto v = host.open(s);
+    REQUIRE_OK(v);
+    auto cart = host.spawn_actor(v.handle, 0), late = host.spawn_actor(v.handle, 0);
+    REQUIRE_OK(cart);
+    REQUIRE_OK(late);
+    const auto upgrade = [&](const LoadedGuest& to) {
+        return host.upgrade(v.handle, {to.module, to.owner, to.contract}, std::chrono::milliseconds(5000)).status;
+    };
+    const auto text = [&](const TurnResult& r) { return r.status == Status::Ok ? types.from_frame(0, r.payload.data(), r.payload.size()) : to_string(r.status); };
+    const auto ask = [&](const VmActor& actor, const std::string& item, int count) {
+        return host.call(actor, types.to_frame(0, "Add", "{\"item\": \"" + item + "\", \"count\": " + std::to_string(count) + "}"));
+    };
+    const auto is = [&](const TurnResult& r, const std::string& want) {
+        const std::string got = text(r);
+        if (got != want) {
+            std::fprintf(stderr, "  FAIL got %s, want %s\n", got.c_str(), want.c_str());
+            ++failures;
+        }
+    };
+    CHECK_STATUS(host.call(cart.actor, types.to_frame(0, "init", "[100]")).get().status, Status::Ok);
+    is(ask(cart.actor, "tea", 2).get(), R"({"kinds":2,"count":102,"last":"tea"})");
+    CHECK_STATUS(upgrade(other_state), Status::StateChanged);
+    CHECK_STATUS(upgrade(message), Status::InterfaceChanged);
+    is(ask(cart.actor, "", 0).get(), R"({"kinds":3,"count":102,"last":"tea"})");
+    CHECK_STATUS(upgrade(next), Status::Ok);
+    is(ask(cart.actor, "jam", 1).get(), R"({"kinds":4,"count":1103,"last":"teajam"})");
+    CHECK_STATUS(ask(cart.actor, "no", -1).get().status, Status::ActorRestarted); // it panics
+    is(ask(cart.actor, "", 0).get(), R"({"kinds":5,"count":2103,"last":"teajam"})");
+    // One that was still waiting for its arguments gets them on the new code.
+    CHECK_STATUS(host.call(late.actor, types.to_frame(0, "init", "[5]")).get().status, Status::Ok);
+    is(ask(late.actor, "x", 1).get(), R"({"kinds":2,"count":1006,"last":"x"})");
+    // Back, with messages on their way. Each is counted once, by the old or the new code.
+    std::vector<std::future<TurnResult>> sent;
+    for (int i = 0; i < 50; ++i) sent.push_back(ask(cart.actor, "", 1));
+    CHECK_STATUS(upgrade(shop), Status::Ok);
+    for (auto& one : sent) CHECK_STATUS(one.get().status, Status::Ok);
+    const std::string end = text(ask(cart.actor, "", 0).get());
+    CHECK(end.find("\"kinds\":56,") != std::string::npos);
+    const long count = std::strtol(end.c_str() + end.find("\"count\":") + 8, nullptr, 10);
+    CHECK((count - 2103) % 1000 == 50);
+}
 #endif
 
 // ------------------------------------------------------------- real source
@@ -920,6 +977,7 @@ const Case cases[] = {
 #endif
 #if defined(TENANT_VM_HAVE_TYPED_ATTO)
     {"typed_atto_actors_start_and_message_each_other", typed_atto_actors_start_and_message_each_other},
+    {"atto_actor_goes_on_with_another_version", atto_actor_goes_on_with_another_version},
 #endif
 #if defined(TENANT_VM_HAVE_ATTO)
     {"atto_actor_state_is_private_and_durable", atto_actor_state_is_private_and_durable},

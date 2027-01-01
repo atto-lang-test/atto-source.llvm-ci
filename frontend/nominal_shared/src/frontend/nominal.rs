@@ -480,6 +480,8 @@ enum Stmt {
     Raise(Expr),
     /// The rest of a block after `defer`, or a `try` with a `finally`.
     Protect(Vec<Stmt>, Cleanup),
+    /// `task scope { }`: waits for the tasks that its body starts.
+    TaskScope(Vec<Stmt>),
     ActorMatch(Expr, Vec<(TypeSyntax, String, Vec<Stmt>)>),
     TryWriteMatch(Expr, Vec<OutcomeArm>),
     EnumMatch(Expr, Vec<(enums::Pattern, Vec<Stmt>)>),
@@ -510,7 +512,7 @@ fn leaves_guard(body: &[Stmt]) -> bool {
     match body.last() {
         Some(Stmt::Return(_) | Stmt::Break | Stmt::Continue) => true,
         Some(Stmt::If(_, yes, no)) => leaves_guard(yes) && leaves_guard(no),
-        Some(Stmt::Protect(body, _)) => leaves_guard(body),
+        Some(Stmt::Protect(body, _) | Stmt::TaskScope(body)) => leaves_guard(body),
         _ => false,
     }
 }
@@ -527,7 +529,7 @@ fn fails(statement: &Stmt) -> bool {
         Stmt::EnumMatch(_, arms) => arms.iter().any(|arm| arm.1.iter().any(fails)),
         // The body's own `throw!` is caught.
         Stmt::Try(_, _, catch) => catch.iter().any(fails),
-        Stmt::Protect(body, _) => body.iter().any(fails),
+        Stmt::Protect(body, _) | Stmt::TaskScope(body) => body.iter().any(fails),
         _ => false,
     }
 }
@@ -1864,6 +1866,19 @@ impl Parser {
             } else if self.peek() == "match" {
                 self.at += 1;
                 self.match_statement(depth)?
+            } else if self.peek() == "task"
+                && self.tokens.get(self.at + 1).is_some_and(|v| v == "scope")
+            {
+                self.at += 2;
+                if matches!(self.peek(), "supervise" | "deadline") {
+                    return Err(error(
+                        "E_TASK_SCOPE: only a plain task scope is supported here",
+                    ));
+                }
+                self.need("{")?;
+                let body = self.statements(&["}"], depth + 1)?;
+                self.need("}")?;
+                Stmt::TaskScope(body)
             } else if self.eat("try") {
                 self.need("{")?;
                 let guarded = self.statements(&["}"], depth + 1)?;
@@ -3704,6 +3719,7 @@ pub struct Program {
     pub uses_channel_probe: bool,
     pub uses_nio: bool,
     pub uses_cleanup: bool,
+    pub uses_task_scopes: bool,
     pub uses_pop: bool,
     pub uses_codepoints: bool,
     pub uses_double_text: bool,
@@ -5972,6 +5988,7 @@ struct Checker<'a> {
     /// False inside a cleanup that must finish without suspending.
     cleanup_suspends: bool,
     uses_cleanup: bool,
+    uses_task_scopes: bool,
     /// Inside a cleanup, which may not return from its function.
     in_cleanup: bool,
     loan_control_depth: usize,
@@ -6037,6 +6054,7 @@ impl<'d> Checker<'d> {
             exceptional_ownership: Vec::new(),
             cleanup_suspends: true,
             uses_cleanup: false,
+            uses_task_scopes: false,
             in_cleanup: false,
             loan_control_depth: 0,
             temporary_loans: HashSet::new(),
@@ -6627,12 +6645,15 @@ impl<'d> Checker<'d> {
         self.capable(value, capability, matches!(expression, Expr::New(..)))
     }
     /// Checks a cleanup in the scope it was registered in. Everything the
-    /// protected statements may have moved is gone by the time it runs.
+    /// protected statements may have moved is gone by the time it runs. For a
+    /// `task scope`, `ends` is the local with its handle, and the cleanup waits
+    /// for its tasks.
     fn protect(
         &mut self,
         scope: &mut Scope,
         body: &[Stmt],
         cleanup: &Cleanup,
+        ends: Option<usize>,
         result: &mut Vec<Instruction>,
     ) -> Result<bool, String> {
         if mail::contains_return(&cleanup.body) {
@@ -6685,7 +6706,13 @@ impl<'d> Checker<'d> {
         self.cleanup_suspends = suspends && cleanup.suspends;
         let nested = std::mem::replace(&mut self.in_cleanup, true);
         let before = on_exit.clone();
-        let (cleanup, cleanup_ends) = self.statements(&mut on_exit, &cleanup.body)?;
+        let (mut cleanup, cleanup_ends) = self.statements(&mut on_exit, &cleanup.body)?;
+        if let Some(handle) = ends {
+            cleanup.push(Instruction::Eval(Value::Cli(
+                CliOp::TaskScopeClose,
+                vec![Value::Local(handle), Value::Local(pending[0])],
+            )));
+        }
         self.cleanup_suspends = suspends;
         self.in_cleanup = nested;
         self.loop_edges = loops;
@@ -6712,6 +6739,41 @@ impl<'d> Checker<'d> {
         self.record_exceptional_ownership(scope);
         result.push(Instruction::Protect(body, pending[0], pending[1], cleanup));
         Ok(body_returns || cleanup_ends)
+    }
+    /// A failed task stops this body like a cancellation, so only code outside
+    /// the scope can catch that failure.
+    fn task_scope(
+        &mut self,
+        scope: &mut Scope,
+        body: &[Stmt],
+        result: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        self.require_suspendable_cleanup()?;
+        if !self.can_suspend() || self.state_guard.is_some() {
+            return Err(error(
+                "E_EFFECT: a task scope waits for its tasks; use it in a susp function, outside critical code",
+            ));
+        }
+        self.expire_local_loans(scope)?;
+        let handle = self.bind(
+            &mut scope.clone(),
+            format!("$tasks{}", self.locals),
+            Ty::Int,
+            Access::Copy,
+            BindingFlavor::Read,
+            None,
+        )?;
+        let open = Value::Cli(CliOp::TaskScopeOpen, Vec::new());
+        result.push(Instruction::Let(handle, open));
+        self.uses_cli = true;
+        self.uses_task_scopes = true;
+        self.uses_arrays = true; // the typed task runtime has the scopes
+        let cleanup = Cleanup {
+            captures: Vec::new(),
+            body: Vec::new(),
+            suspends: true,
+        };
+        self.protect(scope, body, &cleanup, Some(handle), result)
     }
     /// `return p` of a local that owns its value means `return take! p`, also
     /// inside `Some`, `Ok` or `Err` and in the arms of a conditional or `match`. The
@@ -10376,7 +10438,10 @@ impl<'d> Checker<'d> {
                     result.push(Instruction::Try(body, failure_slot, catch));
                 }
                 Stmt::Protect(body, cleanup) => {
-                    returned = self.protect(scope, body, cleanup, &mut result)?;
+                    returned = self.protect(scope, body, cleanup, None, &mut result)?;
+                }
+                Stmt::TaskScope(body) => {
+                    returned = self.task_scope(scope, body, &mut result)?;
                 }
                 Stmt::Cooperate => {
                     self.require_suspendable_cleanup()?;
@@ -10968,6 +11033,7 @@ fn checked_units(
     let mut uses_channel_probe = false;
     let mut uses_nio = false;
     let mut uses_cleanup = false;
+    let mut uses_task_scopes = false;
     let mut tasks = Vec::new();
     let mut lambdas = Vec::new();
     let mut uses_pop = false;
@@ -11054,6 +11120,7 @@ fn checked_units(
         uses_channel_probe |= checker.uses_channel_probe;
         uses_nio |= checker.uses_nio;
         uses_cleanup |= checker.uses_cleanup;
+        uses_task_scopes |= checker.uses_task_scopes;
         tasks.extend(checker.tasks);
         lambdas.extend(checker.lambdas);
         if let Some(task) = mail_task {
@@ -11145,6 +11212,7 @@ fn checked_units(
         uses_channel_probe,
         uses_nio,
         uses_cleanup,
+        uses_task_scopes,
         uses_pop,
         uses_codepoints,
         uses_double_text,

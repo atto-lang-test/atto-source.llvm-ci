@@ -311,6 +311,21 @@ if(WAT2WASM AND WASM2C AND WASM_RT_INCLUDE AND LOWER_CLANG AND CARGO)
             lower_guest(atto_typed_${fixture} "${CMAKE_CURRENT_LIST_DIR}/lowered/typed/${fixture}.atto"
                 --typed-compiler "${TENANT_VM_TYPED_COMPILER}" ${scratch})
         endforeach()
+        # Other versions of the shop: new code, one more field in the state, and a message with one more field.
+        file(READ "${CMAKE_CURRENT_LIST_DIR}/lowered/typed/shop.atto" SHOP)
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/lowered/typed/shop.atto")
+        function(shop_version name from to)
+            string(REPLACE "${from}" "${to}" changed "${SHOP}")
+            if(changed STREQUAL SHOP)
+                message(FATAL_ERROR "shop.atto has no place to change for ${name}")
+            endif()
+            file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${name}.atto" CONTENT "${changed}" @ONLY)
+            lower_guest(atto_typed_${name} "${CMAKE_CURRENT_BINARY_DIR}/${name}.atto" --typed-compiler "${TENANT_VM_TYPED_COMPILER}")
+            set(LOWERED_OUTPUTS ${LOWERED_OUTPUTS} PARENT_SCOPE)
+        endfunction()
+        shop_version(shop_next "s.count + n" "s.count + n + 1000")
+        shop_version(shop_state "let Array<int> counts;" "let Array<int> counts; let int more = 0;")
+        shop_version(shop_message "pub val String item" "pub val bool gift; pub val String item")
     endif()
 
     set(ATTO_DEFINITION "")
@@ -345,6 +360,7 @@ if(WAT2WASM AND WASM2C AND WASM_RT_INCLUDE AND LOWER_CLANG AND CARGO)
 
     add_executable(tenant_vm_lowered_test lowered/lowered_test.cpp
         "${ROOT}/src/main/cpp/oreslang/runtime/TenantVm.cpp"
+        "${ROOT}/src/main/cpp/oreslang/runtime/TenantVmTypes.cpp"
         "${ROOT}/src/main/cpp/oreslang/runtime/TenantVmGuestLoader.cpp")
     target_include_directories(tenant_vm_lowered_test PRIVATE lowered)
     target_compile_definitions(tenant_vm_lowered_test PRIVATE ${ATTO_DEFINITION} ${TYPED_DEFINITION})

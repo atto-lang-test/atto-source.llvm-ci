@@ -25,6 +25,7 @@ cli_imports! {
     frame_push: "ores_source_cli_frame_push", 2;
     frame_pop: "ores_source_cli_frame_pop", 2;
     cleanup_state: "ores_source_cli_cleanup_state", 1;
+    cleanup_running: "ores_source_cli_cleanup_running", 1;
     cleanup_failed: "ores_source_cli_cleanup_failed", 1;
     args_count: "ores_source_cli_args_count", 1;
     arg: "ores_source_cli_arg", 2;
@@ -550,6 +551,7 @@ impl Lower<'_, '_> {
                 | CliOp::ActorStateSet(..)
                 | CliOp::ActorScalarStateSet(_)
                 | CliOp::TaskCancel
+                | CliOp::TaskScopeOpen
         ) {
             return self.actor_v2_operation(op, args);
         }
@@ -653,6 +655,8 @@ impl Lower<'_, '_> {
             | CliOp::ActorStageReplyV2(_)
             | CliOp::TaskCancel
             | CliOp::TaskDiscard
+            | CliOp::TaskScopeOpen
+            | CliOp::TaskScopeClose
             | CliOp::ActorStateGet(..)
             | CliOp::ActorStateSet(..)
             | CliOp::ActorScalarStateSet(_)
