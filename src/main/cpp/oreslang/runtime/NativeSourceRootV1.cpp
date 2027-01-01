@@ -5837,7 +5837,7 @@ static int32_t mail_reserve(OresSourceRootContextV1 &context, int64_t caller, ui
     } else
         context.mail_slots[out->ref.actor_slot] = out;
     ATTO_SCHEDULE_RECORD("A %lld %llu %lld %zu %llu", (long long)id, (unsigned long long)out->ref.actor_slot,
-                         (long long)caller, out->mail->type, (unsigned long long)descriptor.serial);
+                         (long long)caller, out->mail->type, (unsigned long long)(descriptor.serial & ORES_SOURCE_MAIL_ACTOR_SERIAL));
     ++context.mail_unspawned;
     return ORES_SOURCE_OP_OK;
 }
