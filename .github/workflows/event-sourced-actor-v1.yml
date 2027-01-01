@@ -6,7 +6,7 @@ on:
       - frontend/src/lexer.rs
       - src/event_sourced_native.rs
       - src/main.rs
-      - src/main/cpp/oreslang/runtime/EventSourced*.hpp
+      - src/main/cpp/oreslang/runtime/EventSourced*
       - src/main/cpp/oreslang/runtime/NativeActorScheduler.*
       - src/main/cpp/oreslang/runtime/NativeOresVM.*
       - tests/event_sourced_*
@@ -29,6 +29,7 @@ jobs:
         include:
           - {sanitize: "address,undefined", tests: tests/event_sourced_actor_v1.test.mjs}
           - {sanitize: "address,undefined", tests: "tests/event_sourced_actor_v1_syntax.test.mjs tests/event_sourced_service_v1.test.mjs"}
+          - {sanitize: "address,undefined", host: c, tests: tests/event_sourced_actor_v1.test.mjs}
           - {sanitize: thread, tests: tests/event_sourced_service_v1.test.mjs}
           - {sanitize: "", tests: "tests/event_sourced_actor_v1.test.mjs tests/event_sourced_service_v1.test.mjs", power_cuts: 40}
     steps:
@@ -42,6 +43,7 @@ jobs:
       - name: Compile and run the actors
         env:
           ES_SANITIZE: ${{ matrix.sanitize }}
+          ES_HOST: ${{ matrix.host || 'cpp' }}
         run: |
           set -euo pipefail
           sudo apt-get update -qq

@@ -1,6 +1,9 @@
 // Compiles event-sourced actors with atto-llvm and runs them on real SQLite files.
 //   ATTO_LLVM=path/to/atto-llvm node --test tests/event_sourced_actor_v1.test.mjs
 // Another compiler with the same option works too. ATTO_ACTOR_OUTPUT=.o if it writes objects.
+// ES_HOST=c runs the actors through the C interface. ES_HOST=path/to/command gives another
+// host: `command ACTOR.atto OUTPUT` writes a program that does the same as
+// event_sourced_c_host.cpp.
 // The storage vectors come from atto-spec. In v1, the Java runtime produced the encoded
 // values. In v2, the journal of atto-eventlog.rs produced the rows.
 import {after, describe, test} from 'node:test';
@@ -28,13 +31,14 @@ after(() => rmSync(dir, {recursive: true, force: true}));
 let files = 0;
 const fresh = suffix => join(dir, `${++files}${suffix}`);
 
-const host_object = (async () => {
+const host = process.env.ES_HOST ?? 'cpp';
+const host_objects = Promise.all((host === 'cpp' ? ['event_sourced_actor_v1_host'] : host === 'c' ? ['event_sourced_c_host', 'event_sourced_host_library'] : []).map(async name => {
   const out = fresh('.o');
   await run(cxx, ['-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror', '-pedantic', ...sanitize,
-    `-I${join(root, 'src/main/cpp/oreslang/runtime')}`, '-c', join(root, 'tests/event_sourced_actor_v1_host.cpp'), '-o', out]);
+    `-I${join(root, 'src/main/cpp/oreslang/runtime')}`, '-c', join(root, `tests/${name}.cpp`), '-o', out]);
   return out;
-})();
-host_object.catch(() => {});
+}));
+host_objects.catch(() => {});
 
 async function compile(source) {
   const [atto, ir] = [fresh('.atto'), fresh(process.env.ATTO_ACTOR_OUTPUT ?? '.ll')];
@@ -45,8 +49,15 @@ async function compile(source) {
 const built = new Map();
 function build(source) {
   if (!built.has(source)) built.set(source, (async () => {
-    const [ir, object, out] = [await compile(source), await host_object, fresh('.host')];
-    await run(cxx, ['-O1', '-Wno-override-module', ...sanitize, ir, object, '-lsqlite3', '-o', out]);
+    const out = fresh('.host');
+    if (host !== 'cpp' && host !== 'c') {
+      const atto = fresh('.atto');
+      writeFileSync(atto, source);
+      await run(host, [atto, out]);
+      return out;
+    }
+    const [ir, objects] = [await compile(source), await host_objects];
+    await run(cxx, ['-O1', '-Wno-override-module', ...sanitize, ir, ...objects, '-lsqlite3', '-o', out]);
     return out;
   })());
   return built.get(source);
@@ -155,7 +166,14 @@ function with_rules(stored, rules) {
 }
 
 describe('event-sourced actors', {concurrency: 4}, () => {
-  test('values have the bytes that Java writes, and no others are read', async () => {
+  test('the C interface refuses operations in the wrong order', {skip: host !== 'c'}, async () => {
+    const [ir, [, library]] = [await compile(bank_source), await host_objects], out = fresh('.host');
+    await run(cxx, ['-std=c++17', '-g', '-Wall', '-Wextra', '-Werror', '-pedantic', '-Wno-override-module', ...sanitize, `-I${join(root, 'src/main/cpp/oreslang/runtime')}`,
+      join(root, 'tests/event_sourced_c_host_order.cpp'), ir, library, '-lsqlite3', '-o', out]);
+    assert.equal((await run(out, [fresh('.db')])).stdout, 'ok\n');
+  });
+
+  test('values have the bytes that Java writes, and no others are read', {skip: host !== 'cpp'}, async () => {
     const child = spawn(await build(bank_source), ['--types'], {stdio: ['pipe', 'pipe', 'inherit']});
     const h = text => Buffer.from(text).toString('hex') || '-';
     const asked = [];
