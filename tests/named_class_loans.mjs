@@ -119,6 +119,15 @@ no('loop-outer',C+'let int k = 0;\nval v = borrow! c;\nfor (let int i = 0; i < 3
 ok('loop-outer-read',C+'let int k = 0;\nval v = borrow! c;\nfor (let int i = 0; i < 3; i = i + 1) { k = k + v.x + c.y; }\nc.x = 5;\nreturn k + c.x;',14);
 ok('loop-break',C+'let int k = 0;\nwhile (true) { val w = borrow! mut c; w.x = w.x + 1; if (w.x > 4) { break; } k = k + w.x; }\nreturn k + c.x;',14);
 ok('loop-continue',C+'let int k = 0;\nfor (let int i = 0; i < 4; i = i + 1) { val w = borrow! mut c; if (i == 1) { continue; } w.x = w.x + 1; k = k + w.x; }\nreturn k + c.x;',13);
+// a jump still needs the loans of the code it leads to, and only those
+const W = C + 'let int k = 0;\nlet int n = 0;\nval w = borrow! mut c;\n';
+ok('continue-then-return',W+'while (n < 2) { n = n + 1; if (n == 1) { continue; } else { w.x = w.x + 2; } k = k + 1; return k + c.x; }\nreturn k;',4);
+ok('break-ends-loan',W+'while (n < 5) { n = n + 1; if (n == 3) { c.x = c.x + 10; break; } w.x = w.x + 1; }\nreturn c.x;',13);
+ok('index-break-ends-loan',W+'for (let int i = 0; i < 5; i = i + 1) { if (i == 3) { c.x = c.x + 10; break; } w.x = w.x + 1; }\nreturn c.x;',14);
+ok('index-loop-runs-out',W+'for (let int i = 0; i < 2; i = i + 1) { if (i == 3) { c.x = c.x + 10; break; } w.x = w.x + 1; }\nc.x = c.x + 1;\nreturn c.x;',4);
+no('continue-needs-loan',W+'while (n < 2) { n = n + 1; if (n == 1) { c.x = 5; continue; } w.x = w.x + 2; return w.x; }\nreturn k;','E_BORROW|loan');
+no('break-needs-loan',W+'while (n < 5) { n = n + 1; if (n == 3) { c.x = c.x + 10; break; } w.x = w.x + 1; }\nreturn w.x;','E_BORROW|loan');
+no('inner-break-needs-loan',W+'while (n < 2) { n = n + 1; for (let int i = 0; i < 3; i = i + 1) { if (i == 1) { c.x = 9; break; } w.x = w.x + 1; } }\nreturn c.x;','E_BORROW|loan');
 no('loop-held',C+'let int k = 0;\nfor (let int i = 0; i < 2; i = i + 1) { val v = borrow! c; c.x = 3; k = k + v.x; }\nreturn k;','borrow');
 ok('two-loops-same-name',C+'let int k = 0;\nfor (let int i = 0; i < 2; i = i + 1) { val v = borrow! c; k = k + v.x; }\nc.x = 5;\nfor (let int j = 0; j < 2; j = j + 1) { val v = borrow! c; k = k + v.x; }\nreturn k;',12);
 no('defer-holds',C+'val v = borrow! c;\ndefer look(v);\nc.x = 5;\nreturn c.x;','borrow|defer');
@@ -162,6 +171,29 @@ no('give-back-use',C+'let mut C d = back(take! c);\nreturn d.x + c.y;','move','f
 no('give-back-lend',C+'let mut C d = back(c);\nreturn d.x;','ownership|borrow','fnc back(rebind C c): C { return c; }\n');
 ok('pass-on',C+'return first(take! c);',1,'fnc first(rebind C c): int { return eat(take! c); }\n');
 no('keep-array','return 0;','without arrays',A+'fnc hold(rebind L l): int { let mut L m = take! l; return m.n; }\n');
+// `borrow! c` lends to a `mut` parameter for writing, as `borrow! mut c` does
+const MIX='fnc mix(mut C a, C b): int { a.x = a.x + b.x; return a.x; }\n';
+ok('mut-lend',C+'let int k = bump(borrow! c);\nreturn k * 10 + c.x;',22);
+ok('mut-lend-spellings',C+'bump(borrow! c);\nbump(borrow! mut c);\nreturn c.x;',3);
+ok('mut-lend-inferred',C+'val k = bump(borrow! c);\nreturn k;',2);
+ok('mut-lend-named',C+'val k = add(k: 5, c: borrow! c);\nreturn k + c.x;',12,'fnc add(mut C c, int k): int { c.x = c.x + k; return c.x; }\n');
+ok('mut-lend-on',C+'return on(borrow! c) + c.x;',6,'fnc on(mut C c): int { bump(borrow! c); return bump(c); }\n');
+ok('mut-lend-two',C+'let mut C d = new C();\nreturn mix(borrow! c, borrow! d) + c.x + d.x;',5,MIX);
+ok('mut-lend-method',C+'let mut G g = new G();\nreturn g.eat(borrow! c) + c.x;',12,'define class G as\n  pub eat(self, mut C c): int { c.x = 6; return c.x; }\nend\n');
+ok('mut-lend-array','let mut Array<int> a = new Array<int>();\npush(borrow! a);\npush(borrow! mut a);\nreturn a.size;',2,'fnc push(mut Array<int> a): void { a.add(4); return; }\n');
+// The result has no name, and the later argument must see the write.
+ok('mut-lend-temporary',C+'return copied(borrow! c).plus(c.x);',99,'define class G as\n  pub let int n = 9;\n  pub plus(int k): int { return self.n * 10 + k; }\nend\nfnc copied(mut C c): G { c.x = 9; return new G(); }\n');
+ok('plain-lend-shares',C+'return both(borrow! c, borrow! c);',3,'fnc both(C a, C b): int { return a.x + b.y; }\n');
+no('mut-lend-const','const c = new C();\nreturn bump(borrow! c);','cannot mutably borrow immutable owner');
+no('mut-lend-let','let C c = new C();\nreturn bump(borrow! c);','cannot mutably borrow immutable owner');
+no('mut-lend-readonly','return 0;','cannot mutably reborrow shared','fnc f(C c): int { return bump(borrow! c); }\n');
+no('mut-lend-alias',C+'return mix(borrow! c, c);','conflicting active native borrow',MIX);
+no('mut-lend-alias-first',C+'return xim(borrow! c, borrow! c);','conflicting active native borrow','fnc xim(C a, mut C b): int { return a.x; }\n');
+no('mut-lend-field',C+'return add(borrow! c, c.x);','conflicts with active mutable borrow','fnc add(mut C c, int k): int { return k; }\n');
+no('mut-lend-lent',C+'val v = borrow! c;\nlet int k = bump(borrow! c);\nreturn k + v.x;','conflicting active native borrow');
+no('mut-lend-moved',C+'let int k = eat(take! c);\nreturn k + bump(borrow! c);','move');
+no('mut-lend-kept',C+'return keeps(borrow! c);','explicit take!','fnc keeps(mut C c): int { let mut C d = take! c; return d.x; }\n');
+no('mut-lend-rebind',C+'return eat(borrow! mut c);','borrow mode does not match');
 // not classes: still refused, never silently accepted
 no('scalar-loan','let int n = 3;\nval r = borrow! n;\nreturn r;','borrow|type');
 no('let-loan',C+'let v = borrow! c;\nreturn v.x;','requires a val or const binding');
