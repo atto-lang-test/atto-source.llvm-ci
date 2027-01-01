@@ -14,6 +14,7 @@ class DeployType {
     uint64_t rollout_ = 0; // the generation of its rollout as this object left it
     uint32_t share_ = 0;   // of 10000
     uint64_t argument_ = 0; // what the candidate's actors are chosen by
+    std::string arguments_; // the last answer of arguments()
     ActorCanaries canary_;
     AttoDeployReceiptsV1 receipts_{};
 
@@ -254,6 +255,11 @@ class DeployType {
         out->waiting = out->phase == ATTO_CANARY_RUNNING && view.waiting;
         return status;
     }
+    static const char *arguments(void *target) {
+        auto &deploy = self(target);
+        deploy.arguments_ = argument_list(*deploy.stable_, deploy.type_);
+        return deploy.arguments_.c_str();
+    }
     static AttoDeployStatusV1 issue(void *target, AttoDeployOperationIdV1 *out) {
         return atto_deploy_receipts_issue_v1(&self(target).receipts_, out);
     }
@@ -266,7 +272,7 @@ class DeployType {
     }
 
   public:
-    static constexpr AttoDeployTargetV1 operations{load, retire, epoch, health, tick, issue, submit, status};
+    static constexpr AttoDeployTargetV1 operations{load, retire, epoch, health, tick, issue, submit, status, arguments};
 
     DeployType(OresSourceRootContextV1 &context, std::string name, size_t type)
         : context_(context), name_(std::move(name)), type_(type), stable_(context.mail_images.front()), keep_stable_(*stable_) {
