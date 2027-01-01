@@ -14,6 +14,10 @@ extern "C" {
  * root storage uses the separately authenticated holder API below. */
 int64_t ores_record_region_begin(void);
 int64_t ores_record_region_end(void);
+/* Frees the records of one loop round that nothing uses any more. Returns 1 if it
+ * freed any. */
+int64_t ores_record_region_mark(void);
+int32_t ores_record_region_release(int64_t mark);
 int64_t ores_record_new(int64_t schema, int64_t fields, const int64_t* values);
 /* Mutable scalar records use the same stable logical identity. A compiler
  * schema fixes writable field bits; immutable records always have mask zero.

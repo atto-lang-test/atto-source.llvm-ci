@@ -1,13 +1,30 @@
-//! Which functions and loop rounds may free the arrays they made.
+//! Which functions and loop rounds may free the arrays they made, and which loop
+//! rounds may free their text and objects.
 //!
 //! An invocation has a bounded table of array slots. A function returns the
 //! slots it used when no array made during the call can still be reached
 //! afterwards; a loop does the same after each round. The analysis only looks
 //! for ways out: a result, a store into something older, or an operation it
 //! does not follow. Anything unclear keeps the arrays until the caller returns.
-//! A thrown or raised error is no way out: its fields cannot hold an array.
-use super::{Function, Guest, Instruction, Program};
+//! A thrown or raised error is no way out: its fields cannot hold an array, and
+//! one that leaves a loop also skips the end of the round.
+//!
+//! Text and objects have a bounded table too, in the region of the invocation.
+//! The same analysis finds the rounds after which none of theirs is reachable.
+use super::{Binary, Function, Guest, Instruction, Program, Ty};
+use crate::nominal_frontend::{CliOp, NioOp};
 use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum Kind {
+    #[default]
+    Arrays,
+    /// Text, objects and the other values kept in the region.
+    Handles,
+}
+/// The tables that code adds to.
+pub(super) const TEXT: u8 = 1;
+pub(super) const RECORDS: u8 = 2;
 
 #[derive(Clone, Default, PartialEq)]
 struct Stores {
@@ -15,14 +32,28 @@ struct Stores {
     anywhere: bool,
     /// Into the object or array passed as this parameter.
     parameters: BTreeSet<usize>,
+    /// Text into a variable from before the round, which can keep it.
+    texts: BTreeSet<usize>,
 }
+/// What one round of a loop can free.
+#[derive(Clone, Default)]
+pub(super) struct RoundFrees {
+    /// The tables that it empties again, none if it frees nothing.
+    pub(super) tables: u8,
+    /// The variables whose text stays.
+    pub(super) kept: Vec<usize>,
+}
+const MOST_KEPT: usize = 16;
 #[derive(Default)]
 pub(super) struct ArrayLifetimes {
+    kind: Kind,
     /// Every returned value is an object or array made during the call.
     fresh_result: Vec<bool>,
     stores: Vec<Stores>,
     /// Arrays made during the call are still there after it returns.
     leaves_arrays: Vec<bool>,
+    /// The tables of text and objects that a call adds to.
+    makes: Vec<u8>,
 }
 enum Node<'a> {
     Code(&'a Instruction),
@@ -143,27 +174,43 @@ fn walk_value<'a>(value: &'a Guest, visit: &mut dyn FnMut(Node<'a>)) {
             walk_code(code, visit);
             walk_value(value, visit);
         }
+        // For arrays the visitor gives up at these, for handles at most of them.
+        Guest::StateGuard(code, value) | Guest::ActorInline(code, value) => {
+            walk_code(code, visit);
+            walk_value(value, visit);
+        }
+        Guest::Cli(_, values) | Guest::SuspCall(_, values) => {
+            for value in values {
+                walk_value(value, visit);
+            }
+        }
+        Guest::Await(_, future) | Guest::TrapAwait(_, future) => walk_value(future, visit),
         // Not followed: the visitor sees the operation and gives up there.
-        Guest::StateGuard(..)
-        | Guest::ActorInline(..)
-        | Guest::Http(..)
-        | Guest::Cli(..)
+        Guest::Http(..)
         | Guest::CliStaticSelect(..)
         | Guest::CliMixedSelect(..)
         | Guest::TaskSpawn(..)
         | Guest::TaskSpawnV2(..)
         | Guest::TaskSpawnV3(..)
         | Guest::ChannelNew(..)
-        | Guest::SuspCall(..)
         | Guest::HeldAwait(..)
-        | Guest::TrapAwait(..)
         | Guest::StreamSink(..)
         | Guest::PipeOpen(..)
-        | Guest::HttpServe(..)
-        | Guest::Await(..) => {}
+        | Guest::HttpServe(..) => {}
     }
 }
-fn not_followed(value: &Guest) -> bool {
+fn not_followed(kind: Kind, value: &Guest) -> bool {
+    if kind == Kind::Handles {
+        match value {
+            Guest::StateGuard(..)
+            | Guest::ActorInline(..)
+            | Guest::SuspCall(..)
+            | Guest::Await(..)
+            | Guest::TrapAwait(..) => return false,
+            Guest::Cli(op, _) => return !copies_its_values(*op),
+            _ => {}
+        }
+    }
     matches!(
         value,
         Guest::StateGuard(..)
@@ -183,6 +230,27 @@ fn not_followed(value: &Guest) -> bool {
             | Guest::PipeOpen(..)
             | Guest::HttpServe(..)
             | Guest::Await(..)
+    )
+}
+
+/// The runtime keeps no handle that it is given: it copies text and messages.
+fn copies_its_values(op: CliOp) -> bool {
+    matches!(
+        op,
+        CliOp::Nio(NioOp::Sleep)
+            | CliOp::Write(..)
+            | CliOp::MailSend(..)
+            | CliOp::MailRestarted
+            | CliOp::MailStateGet(_)
+            | CliOp::MailStateSet(_)
+            | CliOp::MailStateArray(..)
+    )
+}
+/// Values of this type are plain numbers, never a place in the region.
+fn scalar(ty: Ty) -> bool {
+    matches!(
+        ty,
+        Ty::Int | Ty::Double | Ty::Bool | Ty::Void | Ty::Enum(_) | Ty::ActorRef(_)
     )
 }
 
@@ -272,8 +340,17 @@ impl<'a> Region<'a> {
             _ => false,
         }
     }
-    /// The value is no array and leads to none.
-    fn array_free(&self, value: &Guest) -> bool {
+    fn free_type(&self, ty: Ty) -> bool {
+        match self.lifetimes.kind {
+            Kind::Arrays => self.program.array_free.ty(ty),
+            Kind::Handles => scalar(ty),
+        }
+    }
+    /// The value is no array and leads to none; or for handles, is none.
+    fn free(&self, value: &Guest) -> bool {
+        if self.lifetimes.kind == Kind::Handles {
+            return self.number(value);
+        }
         let types = &self.program.array_free;
         match value {
             Guest::Int(_)
@@ -302,12 +379,34 @@ impl<'a> Region<'a> {
             }
             Guest::New(class, ..) => types.class(*class),
             Guest::Field(class, field, _) => types.field(*class, *field),
-            Guest::Choose(_, yes, no) => self.array_free(yes) && self.array_free(no),
-            Guest::SumUnwrapOr(_, _, fallback) => self.array_free(fallback),
-            Guest::Sum(_, _, payload) => payload
-                .as_ref()
-                .is_none_or(|payload| self.array_free(payload)),
-            Guest::Block(_, value) => self.array_free(value),
+            Guest::Choose(_, yes, no) => self.free(yes) && self.free(no),
+            Guest::SumUnwrapOr(_, _, fallback) => self.free(fallback),
+            Guest::Sum(_, _, payload) => payload.as_ref().is_none_or(|payload| self.free(payload)),
+            Guest::Block(_, value) => self.free(value),
+            _ => false,
+        }
+    }
+    fn number(&self, value: &Guest) -> bool {
+        match value {
+            Guest::Int(_)
+            | Guest::Unary(..)
+            | Guest::TextLength(_)
+            | Guest::StartsWith(..)
+            | Guest::TextContains(..)
+            | Guest::ArraySize(_)
+            | Guest::SumTest(..) => true,
+            Guest::Binary(operator, ..) => *operator != Binary::Concat,
+            Guest::Local(local) => self
+                .function
+                .local_types
+                .get(*local)
+                .is_some_and(|ty| scalar(*ty)),
+            Guest::Call(function, _)
+            | Guest::CallOrdered(function, _, _)
+            | Guest::SuspCall(function, _) => scalar(self.program.functions[*function].result),
+            Guest::Await(ty, _) => scalar(*ty),
+            Guest::Choose(_, yes, no) => self.number(yes) && self.number(no),
+            Guest::Block(_, value) => self.number(value),
             _ => false,
         }
     }
@@ -337,29 +436,44 @@ impl<'a> Region<'a> {
         for node in &self.nodes {
             match node {
                 Node::Code(Instruction::SetField(_, _, ty, target, value, _)) => {
-                    if !self.program.array_free.ty(*ty) && !self.array_free(value) {
+                    if !self.free_type(*ty) && !self.free(value) {
                         self.store_into(target, &mut stores);
                     }
                 }
                 Node::Code(Instruction::Set(local, value)) => {
                     let rebinds_parameter = self.whole && *local < self.function.parameters;
                     let outlives = !self.whole && !self.declared.contains(local);
-                    if (rebinds_parameter || outlives) && !self.array_free(value) {
-                        stores.anywhere = true;
+                    if (rebinds_parameter || outlives) && !self.free(value) {
+                        let text = matches!(self.function.local_types.get(*local), Some(Ty::Text));
+                        if outlives && text && self.lifetimes.kind == Kind::Handles {
+                            stores.texts.insert(*local);
+                        } else {
+                            stores.anywhere = true;
+                        }
                     }
                 }
                 Node::Code(_) => {}
                 Node::Value(Guest::ArrayAdd(array, value, scalar)) => {
-                    if !scalar && !self.array_free(value) {
+                    if !scalar && !self.free(value) {
                         self.store_into(array, &mut stores);
                     }
                 }
                 Node::Value(Guest::ArraySet(array, _, value, ty)) => {
-                    if !self.program.array_free.ty(*ty) && !self.array_free(value) {
+                    if !self.free_type(*ty) && !self.free(value) {
                         self.store_into(array, &mut stores);
                     }
                 }
-                Node::Value(Guest::Call(function, arguments)) => {
+                Node::Value(
+                    Guest::FlatArrayAdd(_, array, _) | Guest::FlatArraySet(_, array, ..),
+                ) if self.lifetimes.kind == Kind::Handles => {
+                    self.store_into(array, &mut stores);
+                }
+                Node::Value(Guest::SuspCall(..)) if self.lifetimes.kind == Kind::Arrays => {
+                    stores.anywhere = true;
+                }
+                Node::Value(
+                    Guest::Call(function, arguments) | Guest::SuspCall(function, arguments),
+                ) => {
                     let arguments = arguments.iter().enumerate().collect::<Vec<_>>();
                     self.call(*function, &arguments, &mut stores);
                 }
@@ -376,7 +490,7 @@ impl<'a> Region<'a> {
                         self.call(function, &arguments, &mut stores);
                     }
                 }
-                Node::Value(value) => stores.anywhere |= not_followed(value),
+                Node::Value(value) => stores.anywhere |= not_followed(self.lifetimes.kind, value),
             }
         }
         stores
@@ -392,7 +506,44 @@ impl<'a> Region<'a> {
                 .list()
                 .iter()
                 .any(|(_, function)| self.lifetimes.leaves_arrays[*function]),
-            Node::Value(value) => not_followed(value),
+            Node::Value(value) => not_followed(Kind::Arrays, value),
+        })
+    }
+    /// A maker that this misses only costs memory until the invocation ends.
+    fn makes(&self) -> u8 {
+        let called = |function: usize| self.lifetimes.makes[function];
+        self.nodes.iter().fold(0, |made, node| {
+            made | match node {
+                Node::Code(_) => 0,
+                Node::Value(value) => match value {
+                    Guest::Text(_)
+                    | Guest::ToText(..)
+                    | Guest::Replace(..)
+                    | Guest::Print(..)
+                    | Guest::TextSplit(..)
+                    | Guest::Binary(Binary::Concat, ..) => TEXT,
+                    Guest::New(..)
+                    | Guest::Product(..)
+                    | Guest::Sum(..)
+                    | Guest::ArrayGetCopy(..)
+                    | Guest::ArrayPop(..)
+                    | Guest::TrapFlat(..)
+                    | Guest::InterfaceCast(_) => RECORDS,
+                    Guest::TextFromCodepoints(..)
+                    | Guest::Cli(..)
+                    | Guest::Await(..)
+                    | Guest::TrapCall(..)
+                    | Guest::TrapAwait(..) => TEXT | RECORDS,
+                    Guest::Call(function, _)
+                    | Guest::CallOrdered(function, ..)
+                    | Guest::SuspCall(function, _) => called(*function),
+                    Guest::InterfaceCall(implementations, ..) => implementations
+                        .list()
+                        .iter()
+                        .fold(0, |made, (_, function)| made | called(*function)),
+                    _ => 0,
+                },
+            }
         })
     }
     fn returns_fresh(&self) -> bool {
@@ -411,15 +562,17 @@ fn is_plain_call(function: &Function) -> bool {
     !function.suspends && !function.spawns_tasks && function.actor.is_none()
 }
 impl ArrayLifetimes {
-    pub(super) fn new(program: &Program) -> Self {
+    pub(super) fn new(program: &Program, kind: Kind) -> Self {
         let functions = &program.functions;
         let count = functions.len();
         let mut lifetimes = Self {
+            kind,
             fresh_result: vec![false; count],
             stores: vec![Stores::default(); count],
             leaves_arrays: vec![false; count],
+            makes: vec![0; count],
         };
-        if !program.uses_arrays {
+        if kind == Kind::Arrays && !program.uses_arrays {
             return lifetimes;
         }
         // Each fact only ever changes in one direction, so every pass below ends.
@@ -431,6 +584,13 @@ impl ArrayLifetimes {
             let stores = region.stores();
             (stores != lifetimes.stores[index]).then_some(Change::Stores(stores))
         }) {}
+        if kind == Kind::Handles {
+            while lifetimes.pass(program, |region, lifetimes, index| {
+                let makes = region.makes();
+                (makes != lifetimes.makes[index]).then_some(Change::Makes(makes))
+            }) {}
+            return lifetimes;
+        }
         while lifetimes.pass(program, |region, lifetimes, index| {
             let leaves = !lifetimes.leaves_arrays[index]
                 && region.makes_arrays()
@@ -452,6 +612,7 @@ impl ArrayLifetimes {
                 Some(Change::FreshResult) => self.fresh_result[index] = true,
                 Some(Change::Stores(stores)) => self.stores[index] = stores,
                 Some(Change::LeavesArrays) => self.leaves_arrays[index] = true,
+                Some(Change::Makes(makes)) => self.makes[index] = makes,
                 None => {}
             }
         }
@@ -485,9 +646,60 @@ impl ArrayLifetimes {
         let round = Region::new(program, self, function, Some((condition, step, body)));
         round.makes_arrays() && round.stores() == Stores::default()
     }
+    /// The tables that some loop of the program empties.
+    pub(super) fn tables(&self, program: &Program) -> u8 {
+        let tasks = program.tasks.iter().map(|task| &task.function);
+        let functions = program.functions.iter().chain(tasks);
+        functions
+            .flat_map(|function| self.rounds(program, function))
+            .fold(0, |tables, (_, frees)| tables | frees.tables)
+    }
+    /// The loops of a function whose rounds free what they made.
+    pub(super) fn rounds<'a>(
+        &self,
+        program: &Program,
+        function: &'a Function,
+    ) -> Vec<(&'a Instruction, RoundFrees)> {
+        let mut rounds = Vec::new();
+        walk_code(&function.body, &mut |node| {
+            let Node::Code(at) = node else { return };
+            let (condition, step, body) = match at {
+                Instruction::For(_, condition, step, body, _) => (condition, &step[..], body),
+                Instruction::ForEach(.., body) | Instruction::Loop(body, _) => {
+                    (&Guest::Int(0), &[][..], body)
+                }
+                _ => return,
+            };
+            let frees = self.round_handles(program, function, condition, step, body);
+            if frees.tables != 0 {
+                rounds.push((at, frees));
+            }
+        });
+        rounds
+    }
+    /// The text and objects that no longer matter after a round of the loop.
+    pub(super) fn round_handles(
+        &self,
+        program: &Program,
+        function: &Function,
+        condition: &Guest,
+        step: &[Instruction],
+        body: &[Instruction],
+    ) -> RoundFrees {
+        let round = Region::new(program, self, function, Some((condition, step, body)));
+        let stores = round.stores();
+        if stores.anywhere || !stores.parameters.is_empty() || stores.texts.len() > MOST_KEPT {
+            return RoundFrees::default();
+        }
+        RoundFrees {
+            tables: round.makes(),
+            kept: stores.texts.into_iter().collect(),
+        }
+    }
 }
 enum Change {
     FreshResult,
     Stores(Stores),
     LeavesArrays,
+    Makes(u8),
 }
