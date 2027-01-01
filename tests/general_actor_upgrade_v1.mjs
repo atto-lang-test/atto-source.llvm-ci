@@ -6,25 +6,12 @@
 //   --only TEXT                             only the scenarios with TEXT in their name
 //   --image-compiler PATH, --image-emit     build the images with another compiler
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
-import { promisify } from 'node:util';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { change, image, option, program, root, Running, sanitize, work } from './general_actor_harness_v1.mjs';
 
-const option = (name, value) => {
-  const at = process.argv.indexOf(`--${name}`);
-  return at < 0 ? value : process.argv[at + 1];
-};
-const root = resolve(import.meta.dirname, '..');
 const programs = join(root, 'tests/fixtures/general-actor-upgrade-v1');
-const forProgram = { compiler: resolve(option('compiler')), emit: option('emit') };
-const forImages = option('image-compiler') ? { compiler: resolve(option('image-compiler')), emit: option('image-emit') } : forProgram;
-const clang = option('cc', 'clang');
-const sanitize = option('sanitize', '0');
-const run = promisify(execFile);
-const work = mkdtempSync(join(realpathSync(tmpdir()), 'atto-actor-upgrade-'));
 const v1 = readFileSync(join(programs, 'v1.atto'), 'utf8');
 const v2 = readFileSync(join(programs, 'v2.atto'), 'utf8');
 const fleet = readFileSync(join(programs, 'fleet.atto'), 'utf8');
@@ -42,13 +29,6 @@ const bucket = (salt, key) => {
 for (const [salt, key, expected] of [[0n, 1n, 2465], [0n, 0x1efan, 7935], [2n ** 64n - 1n, 0x9e3779b97f4a7c15n, 3067]])
   assert.equal(bucket(salt, key), expected);
 
-const change = (text, ...pairs) => {
-  for (const [from, to] of pairs) {
-    assert(text.includes(from), `the program no longer contains: ${from}`);
-    text = text.replaceAll(from, to);
-  }
-  return text;
-};
 // Each of these differs from v1 in one thing that a live actor cannot take.
 const refused = {
   'renamed-field': change(v1, ['int total = 0', 'int sum = 0'], ['s.total', 's.sum']),
@@ -66,6 +46,12 @@ const refused = {
   'state-nested-variant': change(v1, ['{ Cents { scale: int }, Whole }', '{ Cents { scale: int }, Whole, Tenths }']),
   'no-counter': change(v1, ['define actor Counter', 'define actor Meter'], ['spawn Counter', 'spawn Meter']),
 };
+// Every label message doubles the title: 21 of them make it 14 MiB.
+const storeGrows = change(storeV1, ['set s.title <- text;', 'set s.title <- s.title + text + s.title;'],
+  ['    val title = self.handle_state(critical-read |s| -> s.title);\n', ''], ['"v1 " + title + " "', '"v1 grown "']);
+// Two copies of such a title, while they are made and stored, need more than an
+// actor's heap of 64 MiB.
+const storeTwice = change(storeV2, ['s.label = old.title + "+";', 's.label = old.title + "+";\n    s.note = old.title + "-";']);
 // Other state fields that need no block: they are the same, in another order,
 // or start from a literal.
 const adapted = {
@@ -90,95 +76,6 @@ const unloadable = {
   'message-class': change(v1, ['Entry', 'Record']),
 };
 
-async function compile(name, source, { compiler, emit }) {
-  const guest = join(work, `${name}.atto`), object = join(work, `${name}.o`);
-  writeFileSync(guest, source);
-  if (emit) {
-    const { stdout } = await run(compiler, [emit, guest], { encoding: 'buffer', maxBuffer: 1 << 26 });
-    writeFileSync(object, stdout);
-  } else {
-    await run(compiler, ['--emit-nominal-llvm-v1', guest, '-o', join(work, `${name}.ll`)]);
-    await run(clang, ['-Wno-override-module', '-O2', '-fPIC', '-c', join(work, `${name}.ll`), '-o', object]);
-  }
-  return object;
-}
-async function image(name, source) {
-  const path = join(work, `${name}.image`);
-  await run('bash', [join(root, 'scripts/build-actor-image.sh'), await compile(name, source, forImages), path]);
-  return { path, sha256: createHash('sha256').update(readFileSync(path)).digest('hex') };
-}
-async function program(name, source) {
-  await run('bash', [join(root, 'scripts/build-native-source-cli.sh'), await compile(name, source, forProgram), join(work, name)],
-    { env: { ...process.env, ATTO_ACTOR_UPGRADE: '1', SANITIZE: sanitize, ATTO_RUNTIME_OBJECTS: process.env.ATTO_RUNTIME_OBJECTS ?? join(work, 'runtime') } });
-  return join(work, name, 'native-cli');
-}
-
-// The running program: its lines, and the operator's end of the socket.
-class Running {
-  constructor(binary, carriers, options = []) {
-    this.child = spawn(binary, ['--carriers', carriers, ...options, '--actor-control-fd', '3', '--'], { stdio: ['pipe', 'pipe', 'pipe', 'pipe'] });
-    this.lines = []; this.answers = []; this.errors = ''; this.waiting = [];
-    const split = (stream, into) => {
-      let rest = '';
-      stream.setEncoding('utf8').on('data', (text) => {
-        const parts = (rest + text).split('\n');
-        rest = parts.pop();
-        into.push(...parts);
-        this.wake();
-      });
-    };
-    split(this.child.stdout, this.lines);
-    split(this.child.stdio[3], this.answers);
-    this.child.stdio[3].on('error', () => {});
-    this.child.stderr.setEncoding('utf8').on('data', (text) => { this.errors += text; });
-    this.exit = new Promise((done) => this.child.on('close', (code, signal) => { this.closed = true; this.wake(); done(code ?? signal); }));
-  }
-  wake() { for (const check of this.waiting.splice(0)) check(); }
-  async until(what, ready) {
-    const limit = Date.now() + 60000;
-    for (;;) {
-      const value = ready();
-      if (value) return value;
-      assert(!this.closed && Date.now() < limit, `${what}\nprogram output:\n${this.lines.join('\n')}\n${this.errors}`);
-      await new Promise((next) => { this.waiting.push(next); setTimeout(next, 500).unref(); });
-    }
-  }
-  send(line) { this.child.stdin.write(`${line}\n`); }
-  line(text) { return this.until(`no line "${text}"`, () => this.lines.includes(text)); }
-  async ask(request) {
-    this.child.stdio[3].write(`${request}\n`);
-    const last = await this.until(`no answer to "${request}"`, () => this.answers.findIndex((line) => /^(ok|error)/.test(line)) + 1);
-    return this.answers.splice(0, last);
-  }
-  async done(request, answer) { assert.deepEqual(await this.ask(request), [answer], request); }
-  async actor(type) {
-    const line = (await this.ask('actors')).find((each) => each.startsWith('actor ') && each.split(' ')[2] === type);
-    if (!line) return undefined;
-    const [, id, , ...fields] = line.split(' ');
-    return { id, ...Object.fromEntries(fields.map((field) => field.split('=')).map(([key, value]) => [key, Number(value ?? 1)])) };
-  }
-  async adopted(type, generation) {
-    for (const limit = Date.now() + 60000; ;) {
-      const actor = await this.actor(type);
-      if (actor.adopted === generation) return actor;
-      assert(Date.now() < limit, `${type} did not take up generation ${generation}`);
-    }
-  }
-  async leases(id) {
-    const line = (await this.ask('images')).find((each) => each.startsWith(`image ${id} `));
-    return Number(line.split('leases=')[1]);
-  }
-  async load({ path, sha256 }) {
-    const [answer] = await this.ask(`load ${sha256} ${path}`);
-    assert.match(answer, /^ok image=\d+$/);
-    return Number(answer.split('=')[1]);
-  }
-  async finish(code = 0) {
-    this.send('end');
-    assert.equal(await this.exit, code, this.errors);
-  }
-}
-
 // The canary of the Worker type once it has left the given phase.
 async function canary(app, phase = 'running') {
   for (const limit = Date.now() + 60000; ;) {
@@ -198,7 +95,7 @@ const workerImages = async (app) => (await app.ask('actors')).filter((line) => l
 const fleets = new Set(['a type is rolled out by share', 'a rollout migrates state', 'a rollout reports failed migrations',
   'a healthy canary goes to everyone', 'an unhealthy canary is taken back', 'a canary needs evidence in time', 'a failed migration ends a canary',
   'the operator overrules a canary']);
-const stores = new Set(['state moves by a block and back', 'a failed block keeps code and state', 'a migration waits for suspended receives',
+const stores = new Set(['state moves by a block and back', 'a failed block keeps code and state', 'a block that fills the heap keeps code and state', 'a migration waits for suspended receives',
   'a drain that takes too long is given up', 'a restart keeps migrated state', 'migrations under load']);
 const drains = { 'a drain that takes too long is given up': '200' };
 const scenarios = {
@@ -430,6 +327,22 @@ const scenarios = {
     await app.finish();
     assert(app.errors.includes('actor Store could not migrate its state and keeps its old code'), app.errors);
   },
+  async 'a block that fills the heap keeps code and state'(app, images) {
+    const { id: store } = await app.actor('Store');
+    const grows = await app.load(images.storeGrows), twice = await app.load(images.storeTwice), once = await app.load(images.store2);
+    await app.done(`publish ${store} ${grows} 1`, 'ok generation=2');
+    await app.adopted('Store', 2);
+    for (let i = 0; i < 21; ++i) app.send('abc');
+    app.send('add'); await app.line('v1 grown 1 shut added1');
+    await app.done(`publish ${store} ${twice} 2`, 'ok generation=3');
+    assert.equal((await app.adopted('Store', 3)).failed, 3);
+    app.send('add'); await app.line('v1 grown 2 open added1');
+    await app.done(`publish ${store} ${once} 3`, 'ok generation=4');
+    assert.equal((await app.adopted('Store', 4)).failed, undefined);
+    await app.finish();
+    assert(app.errors.includes('actor Store could not migrate its state and keeps its old code'), app.errors);
+    assert(!app.errors.includes('restarted'), app.errors);
+  },
   async 'a migration waits for suspended receives'(app, images) {
     const id = await app.load(images.store2), { id: store } = await app.actor('Store');
     app.send('slow'); await app.line('v1 waits');
@@ -652,7 +565,7 @@ try {
   const [fleetBinary, storeBinary] = await Promise.all([program('fleet', fleet), program('store', storeV1)]);
   const images = {};
   await Promise.all(Object.entries({
-    v2, ...refused, ...unloadable, ...adapted, store1: storeV1, store2: storeV2,
+    v2, ...refused, ...unloadable, ...adapted, store1: storeV1, store2: storeV2, storeGrows, storeTwice,
     fleetBoth: migrating('upgrade from (int jobs) as |old, s| -> { s.done = old.jobs; }\n  downgrade to (int jobs) as |cur, s| -> { s.jobs = cur.done; }'),
     fleetOneWay: migrating('upgrade from (int jobs) as |old, s| -> { s.done = old.jobs; }'),
     fleetFails: migrating('upgrade from (int jobs) as |old, s| -> { s.done = Integer.div_trunc(1, old.jobs - 1); }'),

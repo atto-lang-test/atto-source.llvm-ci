@@ -26,7 +26,7 @@ for case in "${!expected[@]}"; do
         # shellcheck disable=SC2086
         "$clang" $flags -w -x ir "$work/guest.ll" -x c "$runtime" -std=c11 -pthread \
             -I "$root/src/main/cpp" -o "$work/guest"
-        # The runtime rejects regular-file stdout, so read it through a pipe.
+        # Read stdout through a pipe; its writer is a separate thread.
         set +e
         ASAN_OPTIONS=detect_leaks=0:handle_sigill=0:handle_sigtrap=0 "$work/guest" 2> "$work/stderr" | cat > "$work/stdout"
         status=${PIPESTATUS[0]}

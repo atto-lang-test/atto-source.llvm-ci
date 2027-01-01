@@ -5,6 +5,7 @@
 # LLVM is at least as new as the emitted IR needs (22 works; Apple's clang does not).
 # The program prints main's value. A checked guest failure exits 1.
 # Set ATTO_RUNTIME_OBJECTS to a directory to keep the compiled runtime between runs.
+# SANITIZE=1 builds the program and the runtime with address and undefined-behaviour checks.
 set -eu
 [ "$#" -eq 3 ] || { echo "usage: $0 ATTO_LLVM SOURCE OUTPUT" >&2; exit 2; }
 include=$(cd "$(dirname "$0")/../src/main/cpp" && pwd -P)
@@ -27,7 +28,16 @@ if grep -Eq '^import .*from ["'"'"']\./' "$source" && ! in_package "$source"; th
     printf '[package]\nname = "program"\nversion = "0.0.0"\n' > "$work/package/.atto.pkg.toml"
     source=$work/package/$(basename "$source")
 fi
-"$1" --emit-nominal-llvm-v1 "$source" -o "$work/guest.ll"
+source=$(cd "$(dirname "$source")" && pwd -P)/$(basename "$source")
+flags="-O1 -pthread"
+kind=
+if [ "${SANITIZE:-0}" = 1 ]; then
+    flags="$flags -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all"
+    kind=sanitized-
+    "$1" --emit-nominal-llvm-v1 "$source" -o "$work/guest.ll" --sanitize-address
+else
+    "$1" --emit-nominal-llvm-v1 "$source" -o "$work/guest.ll"
+fi
 cat > "$work/host.c" <<'C'
 #include <stdint.h>
 #include <stdio.h>
@@ -47,11 +57,14 @@ mkdir -p "$objects"
 output=$3
 set --
 for unit in RecordRegion IntArrayRegion StringRegion StringArrayCodec StringSplit RecordTextRetention ProcessValues; do
-    if [ ! -f "$objects/$unit.o" ]; then
+    object=$objects/$kind$unit.o
+    if [ ! -f "$object" ]; then
         # Renamed into place, so runs that share the directory never read half a file.
-        "$cc" -O1 -std=c11 -pthread -I "$include" -c "$include/oreslang/runtime/Native$unit.c" -o "$work/$unit.part"
-        mv "$work/$unit.part" "$objects/$unit.o"
+        # shellcheck disable=SC2086 # the flags are meant to split
+        "$cc" $flags -std=c11 -I "$include" -c "$include/oreslang/runtime/Native$unit.c" -o "$work/$unit.part"
+        mv "$work/$unit.part" "$object"
     fi
-    set -- "$@" "$objects/$unit.o"
+    set -- "$@" "$object"
 done
-"$cc" -O1 -Wno-override-module -pthread "$work/host.c" -x ir "$work/guest.ll" -x none "$@" -o "$output"
+# shellcheck disable=SC2086
+"$cc" $flags -Wno-override-module "$work/host.c" -x ir "$work/guest.ll" -x none "$@" -o "$output"
