@@ -431,6 +431,7 @@ struct ProcessOptions {
     uint64_t actor_drain_ns = 30000000000ull; // how long suspended receives may hold up a migration
     std::string actor_deploy_socket, actor_deploy_service, actor_store; // the endpoint of `atto deploy`
     size_t actor_heap_bytes = atto::runtime::ActorMemory::limit, actor_heaps_total_bytes = 0; // 0: no limit
+    size_t actor_mailbox_bytes = 0; // 0: no limit
     uint64_t actor_confirm_ns = 10000000000ull;   // when a start on stored versions counts as a good one
 #if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
     int actor_events = -1; // the file for what actors did
@@ -497,13 +498,14 @@ ProcessOptions options(int argc, char **argv) {
             if (end != raw.size() || !n || n > 64)
                 throw std::runtime_error("invalid carrier count");
             result.carriers = n;
-        } else if ((arg == "--actor-heap-bytes" || arg == "--actor-heaps-total-bytes") && i + 1 < argc) {
+        } else if ((arg == "--actor-heap-bytes" || arg == "--actor-heaps-total-bytes" || arg == "--actor-mailbox-bytes") && i + 1 < argc) {
             const std::string_view raw(argv[++i]);
             size_t bytes = 0;
             const auto [end, code] = std::from_chars(raw.data(), raw.data() + raw.size(), bytes);
             if (code != std::errc{} || end != raw.data() + raw.size() || !bytes)
                 throw std::runtime_error("invalid " + std::string(arg));
-            (arg == "--actor-heap-bytes" ? result.actor_heap_bytes : result.actor_heaps_total_bytes) = bytes;
+            (arg == "--actor-heap-bytes" ? result.actor_heap_bytes
+                : arg == "--actor-mailbox-bytes" ? result.actor_mailbox_bytes : result.actor_heaps_total_bytes) = bytes;
         } else if (arg == "--threads" && i + 1 < argc) {
             const std::string_view raw(argv[++i]);
             const auto [end, code] = std::from_chars(raw.data(), raw.data() + raw.size(), result.threads);
@@ -605,6 +607,7 @@ struct MailMessage {
     uint64_t sequence = 0, ordinal = 0;
     const MailType *type = nullptr; // what it was sent as; only in a program that takes upgrades
     ores::source_transfer::FrozenValue payload;
+    size_t bytes = 0; // what it counts in the mailbox
 #if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
     const MailImage *image = nullptr; // the sender's code, which lives until the message is published
     uint64_t site = 0;                // as MailEvent::site
@@ -5887,6 +5890,8 @@ static bool mail_admit(OresSourceRootContextV1 &context, LocalActor &actor, uint
     if (!descriptor || ordinal >= descriptor->message_count ||
         !ores::source_transfer::freeze_owned(descriptor->messages[ordinal], access, payload, message.payload))
         return false;
+    message.bytes = mail_bytes(message.payload);
+    const auto most = context.config.actor_mailbox_bytes;
     {
         std::lock_guard<std::mutex> guard(context.mailbox_mutex);
         if (mail.ended || mail.dropped)
@@ -5897,8 +5902,11 @@ static bool mail_admit(OresSourceRootContextV1 &context, LocalActor &actor, uint
             refused = {ORES_SOURCE_SEND_CLOSED, "CLOSED: actor " + mail.name + " does not take this version of the message"};
         else if (!mail_readable_now_locked(mail, message))
             refused = {ORES_SOURCE_SEND_FULL, "FULL: actor " + mail.name + " does not take this message yet"};
-        else if (mail.inbox.size() + mail.reserved >= mail_capacity) {
+        else if (mail.inbox.size() + mail.reserved >= mail_capacity || (most && message.bytes > most - mail.waiting_bytes)) {
             refused = {ORES_SOURCE_SEND_FULL, "FULL: mailbox of actor " + mail.name + " is full"};
+            if (most && message.bytes > most)
+                refused.message = "FULL: a message of " + std::to_string(message.bytes) + " bytes never fits in the mailbox of actor " +
+                                  mail.name + ", which takes " + std::to_string(most);
             mail_sender_event(context, MailEventKind::mailbox_pressure, actor.id);
         } else {
             message.sequence = mail.next_sequence++;
@@ -5910,6 +5918,7 @@ static bool mail_admit(OresSourceRootContextV1 &context, LocalActor &actor, uint
             ATTO_SCHEDULE_RECORD("S %lld %lld %lld %llu 0", (long long)(active_task ? active_task->id : 0),
                                  (long long)actor.id, (long long)sequence, (unsigned long long)ordinal);
             ++mail.outstanding;
+            mail.waiting_bytes += message.bytes;
             ++context.mail_outstanding;
             if (auto *sender = current_mail() ? active_task->home : active_actor ? active_actor->actor : nullptr) {
                 ++mail.reserved;
