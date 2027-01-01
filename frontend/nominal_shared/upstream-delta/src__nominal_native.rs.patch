@@ -2,7 +2,7 @@
 +++ b/src/nominal_native.rs
 @@ -1,2 +1,2 @@
 -//! Independent native code generation for the synchronous nominal graph.
-+//! Nominal graph SSA planning pinned from atto-source.cranelift 9f9494f96c65.
++//! Nominal graph SSA planning pinned from atto-source.cranelift f87eff94121d.
  //! Checked record/String ABI operations are shared with native runtimes; the
 @@ -4,15 +4,13 @@
  use crate::nominal_frontend::{
@@ -26,66 +26,66 @@
 -use cranelift_object::{ObjectBuilder, ObjectModule};
 +use cranelift_module::{DataDescription, FuncId, Linkage};
  use std::collections::{BTreeMap, BTreeSet};
-@@ -81,3 +79,3 @@
+@@ -83,3 +81,3 @@
  fn declare(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      name: &str,
-@@ -215,3 +213,3 @@
+@@ -217,3 +215,3 @@
      fn declare(
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          program: &Program,
-@@ -428,3 +426,3 @@
+@@ -431,3 +429,3 @@
          &self,
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          ctx: &mut cranelift_codegen::Context,
-@@ -564,3 +562,3 @@
+@@ -568,3 +566,3 @@
          &self,
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          ctx: &mut cranelift_codegen::Context,
-@@ -578,3 +576,3 @@
+@@ -582,3 +580,3 @@
  fn serve_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -598,3 +596,3 @@
+@@ -602,3 +600,3 @@
  fn task_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -623,3 +621,3 @@
+@@ -633,3 +631,3 @@
  fn v2_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -655,2 +653,3 @@
+@@ -670,2 +668,3 @@
  /// What a function does with `Instruction::Cover`.
 +#[allow(dead_code)] // this backend only refuses them
  #[derive(Clone, Copy)]
-@@ -680,3 +679,3 @@
+@@ -695,3 +694,3 @@
              let counter = row * 3 + event as u32;
 -            crate::linked_native::count_to(builder, base, counter, CALLS_MAX);
 +            unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter} {CALLS_MAX}");
          }
-@@ -1916,3 +1915,3 @@
+@@ -1931,3 +1930,3 @@
                          let counter = order[*site as usize];
 -                        crate::linked_native::count_hit(self.builder, base, counter);
 +                        unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter}");
                      }
-@@ -2394,3 +2393,3 @@
+@@ -2409,3 +2408,3 @@
  fn emit_function(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2720,3 +2719,3 @@
+@@ -2735,3 +2734,3 @@
  fn emit_wrapper(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2817,44 +2816,11 @@
+@@ -2832,44 +2831,11 @@
  
 -fn object_module() -> Result<ObjectModule, String> {
 -    let mut flags = settings::builder();
@@ -137,7 +137,7 @@
 +) -> Result<String, String> {
 +    emit_with(program, sanitize_address, |_| Ok(Counters::Refused))
  }
-@@ -2863,5 +2829,6 @@
+@@ -2878,5 +2844,6 @@
      program: &Program,
 -    counters: impl FnOnce(&mut ObjectModule) -> Result<Counters<'a, cranelift_module::DataId>, String>,
 -) -> Result<Vec<u8>, String> {
@@ -147,7 +147,7 @@
 +) -> Result<String, String> {
 +    let mut module = IrModule::new();
      if module.target_config().pointer_type() != I64 {
-@@ -3123,3 +3090,3 @@
+@@ -3142,3 +3109,3 @@
      }
 -    module.finish().emit().map_err(|e| e.to_string())
 -}

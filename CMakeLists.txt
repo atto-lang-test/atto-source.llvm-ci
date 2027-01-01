@@ -3345,6 +3345,11 @@ if(BUILD_TESTING)
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_stdout_backpressure.sh"
             "$<TARGET_FILE:oreslang-llvmc>" "${ORE_SOURCE_I64_CLANG}")
     set_tests_properties(native_stdout_backpressure PROPERTIES TIMEOUT 120)
+    # Printed ints, bools, records and literals must not use up string slots.
+    add_test(NAME native_stdout_many_lines
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_stdout_many_lines.sh"
+            "$<TARGET_FILE:oreslang-llvmc>" "${ORE_SOURCE_I64_CLANG}")
+    set_tests_properties(native_stdout_many_lines PROPERTIES TIMEOUT 120)
     # Explicit v1/v2 Atto callable-body grammar through the production native
     # source parser, LLVM IR generator, Clang guest and negative no-IR checks.
     add_test(NAME native_atto_callable_language_versions

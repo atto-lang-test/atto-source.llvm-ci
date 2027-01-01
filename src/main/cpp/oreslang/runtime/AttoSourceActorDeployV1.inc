@@ -316,9 +316,16 @@ class ActorDeploy {
   public:
     explicit ActorDeploy(OresSourceRootContextV1 &context) {
         const auto &config = context.config;
-        if (config.actor_deploy_socket.empty())
+        if (!config.actor_deploy_service.empty()) {
+            const auto status = atto_deploy_control_open_service_v1(config.actor_deploy_service.c_str(), &control_);
+            if (status != ATTO_DEPLOY_OK)
+                throw std::runtime_error(status == ATTO_DEPLOY_BUSY
+                                             ? "--actor-control-service: another process holds the service's directory"
+                                             : "--actor-control-service needs a name of up to 48 characters (a-z, 0-9, '.', '_', '-'), and "
+                                               "$ATTO_DEPLOY_DIR or /tmp/atto-deploy-UID must be a directory that only this user can enter");
+        } else if (config.actor_deploy_socket.empty())
             return;
-        if (atto_deploy_control_open_v1(config.actor_deploy_socket.c_str(), &control_) != ATTO_DEPLOY_OK)
+        else if (atto_deploy_control_open_v1(config.actor_deploy_socket.c_str(), &control_) != ATTO_DEPLOY_OK)
             throw std::runtime_error("--actor-control-socket needs an unused absolute path in a directory that only this user can enter");
         try {
             const bool store = !config.actor_store.empty();

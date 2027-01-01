@@ -1350,6 +1350,8 @@ struct TenantVmHost::Core {
             terminal.mail_lost = vm->mail_lost;
             terminal.actors_terminated = vm->actors_terminated;
             terminal.mail_abandoned = vm->mail_abandoned;
+            terminal.turns = vm->turns;
+            terminal.cpu_ns = vm->cpu_ns.load(std::memory_order_relaxed);
         }
         {
             std::lock_guard<std::mutex> lock(registry_mutex);
