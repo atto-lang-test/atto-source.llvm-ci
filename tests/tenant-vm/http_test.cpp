@@ -35,10 +35,19 @@ using Clock = std::chrono::steady_clock;
 const std::string kOk = "HTTP/1.1 200 OK\r\n";
 std::string sized(const std::string& body) { return kOk + "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body; }
 
+// The body that /seen got last.
+std::mutex seen_mutex;
+std::string seen;
+
 // What to send for a path. It ends the connection afterwards.
 std::string answer_to(const std::string& path, const std::string& request) {
     if (path == "/hello") return sized("hello");
     if (path == "/echo") return sized(request);
+    if (path == "/seen") {
+        std::lock_guard<std::mutex> lock(seen_mutex);
+        seen = (request.find("X-Relay: atto\r\n") == std::string::npos ? "no header " : "") + request.substr(request.find("\r\n\r\n") + 4);
+        return sized("");
+    }
     if (path == "/chunked") return kOk + "Transfer-Encoding: chunked\r\n\r\n3\r\none\r\n4\r\n two\r\n0\r\n\r\n";
     if (path == "/to-the-end") return kOk + "\r\nall of it";
     if (path == "/missing") return "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\n\r\nno";
@@ -324,6 +333,29 @@ void reaches_what_every_ceiling_allows(Host& host, Server& server) {
     SAME(Tenant(host, grant("no-such-name.invalid")).get("http://no-such-name.invalid/"), "not_resolved");
 }
 
+// relay.atto, as the hosts in other languages use it: an actor Relayer gets one page and posts it elsewhere.
+void relays(const std::string& guest, Server& server) {
+    Host host(guest);
+    std::int32_t status = -1;
+    char why[300];
+    OresVmCVm* const vm = ores_vm_c_open_guest(host.host, "relay", host.guest, 5000, &status);
+    const OresVmCHttpGrant allowed = grant("127.0.0.1");
+    OresVmCActor* const http = ores_vm_c_http_open(host.http, vm, 0, host.types, &allowed, &status, why, sizeof why);
+    OresVmCActor* const relayer = ores_vm_c_spawn(host.host, vm, 1, &status);
+    CHECK(vm && http && relayer);
+    host.tell(relayer, 1, "init", "[{\"ActorRef\": 0}]", {http});
+    for (const auto& [from, want] : std::vector<std::pair<std::string, std::string>>{
+             {server.at("/hello"), "200 hello"}, {server.at("/missing"), "404 no"}, {"http://10.0.0.1/", "permission_denied"}, {"x", "invalid_request"}}) {
+        host.tell(relayer, 1, "Relay", "{\"from\": \"" + from + "\", \"to\": \"" + server.at("/seen") + "\"}");
+        CHECK(ores_vm_c_wait_idle(host.host, vm, 5000) == ORES_VM_C_OK);
+        std::lock_guard<std::mutex> lock(seen_mutex);
+        SAME(seen, want);
+    }
+    ores_vm_c_kill(host.host, vm);
+    for (OresVmCActor* actor : {http, relayer}) ores_vm_c_actor_free(actor);
+    ores_vm_c_vm_free(vm);
+}
+
 void grants_are_checked(Host& host) {
     std::int32_t status = -1;
     char why[300];
@@ -486,6 +518,7 @@ int main(int argc, char** argv) {
         say("tenants_end_while_calls_are_open"), tenants_end_while_calls_are_open(host, server);
         say("many_at_once"), many_at_once(host, server);
     }
+    say("relays"), relays(std::string(argv[1]) + "/atto_typed_relay", server);
     say("ends_with_calls_open"), ends_with_calls_open(guest, server);
 #ifdef TENANT_VM_HAVE_TLS
     CHECK(ores_vm_c_http_has_tls());
