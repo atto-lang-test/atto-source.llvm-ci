@@ -59,12 +59,12 @@ standard library tracked in `vendor/atto-stdlib/lock.json`.
 | `stdlib/alloc/string.atto` | `8f7b0088fcce2ac05b0a3405db1eb48c67dcf2cf` |
 | `stdlib/std/json_text_object.atto` | `e6c3ef61da8899b919d364d494e9bb70a10d84b2` |
 
-The allocation String source matches atto-common-source `260d8b6dec1ffaf0b76409e783763970172fb555`, SHA-256 `dc3b21bf5d1e6feb30ef3a8c44f8d121f95d31889b2f75ff05da7e06b4856cf5`.
+The allocation String source matches atto-common-source `728b1c69d21dbda06da78ae3d337c76b394e6760`, SHA-256 `dc3b21bf5d1e6feb30ef3a8c44f8d121f95d31889b2f75ff05da7e06b4856cf5`.
 
-The JSON text object source matches atto-common-source `260d8b6dec1ffaf0b76409e783763970172fb555`, SHA-256 `516179782750b1966d66ec48f2fb07441a6537eb859a6c86dc24a3d060b3a731`.
+The JSON text object source matches atto-common-source `728b1c69d21dbda06da78ae3d337c76b394e6760`, SHA-256 `516179782750b1966d66ec48f2fb07441a6537eb859a6c86dc24a3d060b3a731`.
 
 After synchronizing the root shared-library lock, reproducibly refresh using an authorized local source checkout:
 
-    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift b7439829808405d177f1b441dcb6c24b8ae5479a . --alloc-string-source 260d8b6dec1ffaf0b76409e783763970172fb555 --json-text-source 260d8b6dec1ffaf0b76409e783763970172fb555
+    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift b7439829808405d177f1b441dcb6c24b8ae5479a . --alloc-string-source 728b1c69d21dbda06da78ae3d337c76b394e6760 --json-text-source 728b1c69d21dbda06da78ae3d337c76b394e6760
 
 Use the standalone Cargo manifest for graph and linker tests. This check does not assert that a backend emitted or executed native code.
