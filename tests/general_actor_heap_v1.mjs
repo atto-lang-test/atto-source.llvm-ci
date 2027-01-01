@@ -5,7 +5,7 @@
 //   --emit emit-hosted-nominal-object-v1    for a compiler that writes objects itself
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -28,7 +28,8 @@ const build = async (name) => {
   const source = join(programs, `${name}.atto`);
   const object = join(work, `${name}.o`);
   if (emit) {
-    await run(compiler, [emit, source, '-o', object]);
+    const { stdout } = await run(compiler, [emit, source], { encoding: 'buffer', maxBuffer: 1 << 26 });
+    writeFileSync(object, stdout);
   } else {
     await run(compiler, ['--emit-nominal-llvm-v1', source, '-o', join(work, `${name}.ll`)]);
     await run(clang, ['-Wno-override-module', '-O1', '-c', join(work, `${name}.ll`), '-o', object]);
