@@ -123,3 +123,62 @@ fn a_double_is_no_int() {
     );
     rejects("val x = 1.0e999;", "too large for a double");
 }
+
+/// Reads of elements go through an address that is loaded once for each local,
+/// so a local that is set again must not keep the address of the old array.
+#[test]
+fn a_replaced_array_or_store_is_read_afresh() {
+    check(
+        "define inverted class P as pub let double x; pub constructor(double x) { self.x = x; } end
+         define class Box as
+           pub let Array<double> ds;
+           pub constructor(take! Array<double> ds) { self.ds = take! ds; }
+         end
+         fnc sum(Array<double> xs): double {
+           let double s = 0.0;
+           for (let int i = 0; i < xs.size; i++) { s = s + xs[i]; }
+           return s;
+         }
+         fnc column(InvertedArray<P> ps): double {
+           let double s = 0.0;
+           for (const p of ps) { s = s + p.x; }
+           return s;
+         }
+         fnc total(Box b): double { return sum(b.ds) + b.ds[0]; }
+         fnc made(int n): InvertedArray<P> {
+           const mut ps = new InvertedArray<P>();
+           for (let int i = 0; i < n; i++) { ps.push(new P(n / 2)); }
+           return ps;
+         }
+         pub fnc main(): int {
+           let mut Array<double> xs = [1.0, 2.0];
+           let mut Array<int> ns = [1, 2, 3];
+           let double seen = 0.0;
+           for (let int i = 0; i < 4; i++) {
+             seen = seen + sum(xs) + xs[xs.size - 1] + ns[ns.size - 1];
+             set xs <- [i / 2, 4.0, 8.0];
+             set ns <- [i];
+           }
+           // 3 + 2 + 3, then (i / 2 + 12) + 8 + i for i = 0, 1, 2.
+           if seen != 8.0 + 20.0 + 21.5 + 23.0 { return 1; }
+           let mut ps = made(2);
+           let double rows = 0.0;
+           for (let int i = 3; i < 6; i++) { rows = rows + column(ps) + ps[0].x; set ps <- made(i); }
+           if rows != 3.0 + 6.0 + 10.0 { return 2; }
+           if column(ps) != 12.5 { return 3; }
+           let mut b = new Box([1.0]);
+           val before = total(b);
+           set b <- new Box([2.0, 3.0]);
+           if before != 2.0 || total(b) != 7.0 { return 4; }
+           return 42;
+         }",
+    );
+}
+
+#[test]
+fn take_ends_the_use_of_a_double() {
+    check(
+        "pub fnc main(): int { val x = 1.5; val y = take! x; if y != 1.5 { return 1; } return 42; }",
+    );
+    rejects("val x = 1.5; val y = take! x; val z = x;", "E_MOVED");
+}

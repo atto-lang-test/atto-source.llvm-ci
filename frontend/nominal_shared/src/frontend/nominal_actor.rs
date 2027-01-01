@@ -756,7 +756,7 @@ impl Checker<'_> {
                 } else {
                     BindingFlavor::Read
                 };
-                binding.loan_root = None;
+                binding.end_loans();
                 (name.clone(), binding)
             })
             .collect::<Scope>();
@@ -815,6 +815,7 @@ impl Checker<'_> {
             checked_rows: HashSet::new(),
             receiver_effects: None,
             owned_parameters: HashSet::new(),
+            site: self.site,
         };
         let (mut instructions, returned) = inner.statements(&mut task_scope, body)?;
         if !returned {

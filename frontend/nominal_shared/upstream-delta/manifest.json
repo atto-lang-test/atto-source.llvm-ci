@@ -1,11 +1,11 @@
 {
   "repository": "atto-lang/atto-source.cranelift",
-  "commit": "cbff007c5ec6f273c90bc2523c389a15f91f2141",
-  "tree": "9fdb717498794c96dbe59418b46c7cfb9a21e09f",
+  "commit": "df1ac30d356c8bb2e68b271453fb1fcf5fff46ed",
+  "tree": "1ba21a8e6ec6ae513883d27db3bf2f64534ce2d5",
   "files": {
     "frontend/nominal_shared/src/frontend/nominal.rs": {
       "upstream": "src/frontend/nominal.rs",
-      "blob": "bbf9afac7fac12c709a5e6c33ed87e4d48533d70"
+      "blob": "26171f5e11105ecd6d71fe4bbfe73595935dad4d"
     },
     "frontend/nominal_shared/src/frontend/nominal_http.rs": {
       "upstream": "src/frontend/nominal_http.rs",
@@ -17,19 +17,19 @@
     },
     "frontend/nominal_shared/src/frontend/nominal_cli.rs": {
       "upstream": "src/frontend/nominal_cli.rs",
-      "blob": "f29a74956aa3c4ac56c0fc3e4591402a0231b116"
+      "blob": "3acba16ddd9a17c414b15f744d71432d737abe6e"
     },
     "frontend/nominal_shared/src/frontend/nominal_actor.rs": {
       "upstream": "src/frontend/nominal_actor.rs",
-      "blob": "7cfff62923ca919e7197f4fcc8f4616087643080"
+      "blob": "5f7f3b4d3df985ac1bda555448dd265cc7691174"
     },
     "frontend/nominal_shared/src/frontend/nominal_generics.rs": {
       "upstream": "src/frontend/nominal_generics.rs",
-      "blob": "58227472b47f88e160acda0ea64b3f7b423dcd10"
+      "blob": "6e9cdd2552dad56ce6bddd17ee0f60808bd11f2a"
     },
     "frontend/nominal_shared/src/frontend/nominal_enum.rs": {
       "upstream": "src/frontend/nominal_enum.rs",
-      "blob": "3f12d331d393fd4b9061f13f67e1f1debffa2b9d"
+      "blob": "25f651943283b064a455c6198c48bd5a1e2fc8c7"
     },
     "frontend/nominal_shared/src/frontend/nominal_error.rs": {
       "upstream": "src/frontend/nominal_error.rs",
@@ -37,11 +37,11 @@
     },
     "frontend/nominal_shared/src/frontend/nominal_mail.rs": {
       "upstream": "src/frontend/nominal_mail.rs",
-      "blob": "18b1bd408ca5fd5b3a9ab7d8b3f24d3fd3839f63"
+      "blob": "ba846fd876b61567d3c15b96dd018cc639d6dcd7"
     },
     "frontend/nominal_shared/src/frontend/nominal_migration.rs": {
       "upstream": "src/frontend/nominal_migration.rs",
-      "blob": "d97d400ce987444fe38feb372b0c79792f68b2e7"
+      "blob": "31d6d1992eb3aca38cb4440abe821d7b0cfbb2a1"
     },
     "frontend/nominal_shared/src/frontend/nominal_migration_test.rs": {
       "upstream": "src/frontend/nominal_migration_test.rs",
@@ -49,19 +49,19 @@
     },
     "frontend/nominal_shared/src/frontend/nominal_stream.rs": {
       "upstream": "src/frontend/nominal_stream.rs",
-      "blob": "ecadc7d0d73f4c8c2b808f5f7677fc251e9cdfbd"
+      "blob": "4068b0c95f6eeb7bbfab2e04b2466e48782b6dee"
     },
     "frontend/nominal_shared/src/frontend/nominal_targets.rs": {
       "upstream": "src/frontend/nominal_targets.rs",
-      "blob": "118b13faa31317fde3a5d868ff5c51ac6ee2fa4c"
+      "blob": "cb213c33c820645a999fd3d2cf9d4e4b20c6a88d"
     },
     "frontend/nominal_shared/src/frontend/nominal_purity.rs": {
       "upstream": "src/frontend/nominal_purity.rs",
-      "blob": "62a0eb07ae8e36e0d1f345c6f8d82ad126a261da"
+      "blob": "54d5817b4ede96761f8ff454087aa308d1b377b9"
     },
     "frontend/nominal_shared/src/frontend/nominal_coverage.rs": {
       "upstream": "src/frontend/nominal_coverage.rs",
-      "blob": "fa73cbe2f935cf0c58cd249b7202a04be2d6151a"
+      "blob": "8655aad6e06a2f7e2f90c00930d13e785e7e0f06"
     },
     "frontend/nominal_shared/src/frontend/nominal_inverted.rs": {
       "upstream": "src/frontend/nominal_inverted.rs",
@@ -69,7 +69,7 @@
     },
     "frontend/nominal_shared/src/frontend/nominal_columns.rs": {
       "upstream": "src/frontend/nominal_columns.rs",
-      "blob": "528a8c6a9c7d5db097065b505b320fc08383b640"
+      "blob": "5f9c5ae7346a666a77dbc573e3bd8f86c4658a58"
     },
     "frontend/nominal_shared/src/frontend/nominal_function.rs": {
       "upstream": "src/frontend/nominal_function.rs",
@@ -77,11 +77,15 @@
     },
     "frontend/nominal_shared/src/frontend/nominal_held.rs": {
       "upstream": "src/frontend/nominal_held.rs",
-      "blob": "dc978f89fee9b253579f8724c8b2025d0f96232a"
+      "blob": "5dd5b1dca212a204fa8490cb393821cba06d3b0d"
     },
     "frontend/nominal_shared/src/frontend/nominal_alias.rs": {
       "upstream": "src/frontend/nominal_alias.rs",
       "blob": "6bb863a587551293c9bfda7e9ea49ae33cc0cbfa"
+    },
+    "frontend/nominal_shared/src/frontend/nominal_arrow.rs": {
+      "upstream": "src/frontend/nominal_arrow.rs",
+      "blob": "c45d80a7d056e06301dc9759d61b339b4a37c3ca"
     },
     "frontend/nominal_shared/src/frontend/nominal_double.rs": {
       "upstream": "src/frontend/nominal_double.rs",
@@ -97,7 +101,7 @@
     },
     "src/nominal_native.rs": {
       "upstream": "src/nominal_native.rs",
-      "blob": "f580d864641200a12c82f8f2621b240ca4b1c6d9"
+      "blob": "c345020258d8d164c68ea8ac264502d037c5a4c3"
     },
     "src/nominal_http_native.rs": {
       "upstream": "src/nominal_http_native.rs",
@@ -105,11 +109,11 @@
     },
     "src/nominal_http_program.rs": {
       "upstream": "src/nominal_http_program.rs",
-      "blob": "d6f36ac34c491aeeed9340fe1d1850b35e8bc1f3"
+      "blob": "10800babbd779e2c8c86481f5c53c7b657c475f6"
     },
     "src/nominal_cli_native.rs": {
       "upstream": "src/nominal_cli_native.rs",
-      "blob": "9c0f78c8ccecaac3c00f7e044c5ffe3b6a2395e2"
+      "blob": "43d2abd6ccf9ca66cee32ef01b6d44954618dff4"
     },
     "src/nominal_actor_native.rs": {
       "upstream": "src/nominal_actor_native.rs",
@@ -125,7 +129,7 @@
     },
     "src/nominal_mail_native.rs": {
       "upstream": "src/nominal_mail_native.rs",
-      "blob": "a7545351817c74d63858fad401c3a0ec95dcb549"
+      "blob": "c961d1c1646c6838ffde51ef0647a1026ca2ce5d"
     },
     "src/nominal_mail_schema_native.rs": {
       "upstream": "src/nominal_mail_schema_native.rs",
@@ -141,7 +145,7 @@
     },
     "src/nominal_array_lifetime.rs": {
       "upstream": "src/nominal_array_lifetime.rs",
-      "blob": "f94638d129ef335115a9c46c03630ff601b116c1"
+      "blob": "3bd8ec23781482cc8d73b3cbde57c450b300a5bd"
     },
     "src/nominal_array_programs.rs": {
       "upstream": "src/nominal_array_programs.rs",

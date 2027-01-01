@@ -1073,13 +1073,16 @@ impl Checker<'_> {
             let condition = self.guarded(scope, test, &bindings, guard, lender)?;
             let mut arm = scope.clone();
             let mut code = self.bind_pattern(&mut arm, &bindings, lender)?;
+            let enclosing = self.site;
             let body = if let Expr::Cover(site, body) = body {
                 code.insert(0, Instruction::Cover(*site));
+                self.site = Some(*site);
                 body.as_ref()
             } else {
                 body
             };
             let value = self.expression_expected(&mut arm, body, result)?;
+            self.site = enclosing;
             if self.state_taken != taken {
                 return Err(error("critical state take inside a match expression"));
             }

@@ -2901,7 +2901,9 @@ fn live_before(
                 live.remove(index);
                 local_reads(value, &mut live);
             }
-            Instruction::Eval(value) => local_reads(value, &mut live),
+            Instruction::Eval(value) | Instruction::DropArray(value) => {
+                local_reads(value, &mut live)
+            }
             Instruction::Return(value) => {
                 live.clear();
                 if let Some(value) = value {
@@ -4376,6 +4378,7 @@ fn http_statement_ops(code: &[Instruction], ops: &mut BTreeSet<HttpOp>) {
             Instruction::Let(_, value)
             | Instruction::Set(_, value)
             | Instruction::Eval(value)
+            | Instruction::DropArray(value)
             | Instruction::Return(Some(value))
             | Instruction::Panic(value)
             | Instruction::Raise(value)

@@ -101,7 +101,7 @@ def main():
     if "mod coverage;" in nominal:
         coverage = read("src/frontend/nominal_coverage.rs")
         write("src/frontend/nominal_coverage.rs", coverage.replace("pub(crate)", "pub"))
-    for module in ("inverted", "columns", "function", "held", "alias", "double", "thread", "inference"):
+    for module in ("inverted", "columns", "function", "held", "alias", "arrow", "double", "thread", "inference"):
         if f"mod {module};" in nominal:
             path = f"src/frontend/nominal_{module}.rs"
             write(path, read(path).replace("pub(crate)", "pub"))

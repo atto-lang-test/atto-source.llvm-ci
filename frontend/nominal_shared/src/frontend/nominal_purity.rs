@@ -19,6 +19,8 @@ struct Effects<'a> {
     covers: Vec<u32>,
     /// Every call in the code, with its site and what it can reach.
     placed: Vec<(Option<u32>, Reach)>,
+    /// Every spawn and send, with its site and the one the checker gave it.
+    mail: Vec<(Option<u32>, Option<u32>)>,
 }
 pub(super) enum Reach {
     /// The function, or each implementation of an interface method.
@@ -47,6 +49,13 @@ pub(super) fn calls(body: &[Instruction]) -> Vec<(Option<u32>, Reach)> {
     effects.statements(body);
     effects.placed
 }
+/// The spawns and sends of one checked body: the coverage site each one is
+/// under, and the statement that the checker gave it.
+pub(super) fn mail(body: &[Instruction]) -> Vec<(Option<u32>, Option<u32>)> {
+    let mut effects = Effects::default();
+    effects.statements(body);
+    effects.mail
+}
 impl<'a> Effects<'a> {
     fn mark(&mut self, operation: &'static str) {
         self.effect.get_or_insert(operation);
@@ -69,7 +78,9 @@ impl<'a> Effects<'a> {
                     self.site = Some(*site);
                     self.covers.push(*site);
                 }
-                Instruction::Let(_, value) | Instruction::Eval(value) => self.value(value),
+                Instruction::Let(_, value)
+                | Instruction::Eval(value)
+                | Instruction::DropArray(value) => self.value(value),
                 Instruction::Set(_, value) => {
                     self.mark("local assignment");
                     self.value(value);
@@ -235,11 +246,16 @@ impl<'a> Effects<'a> {
                     self.mark("hosted capability effect");
                 }
                 match op {
-                    CliOp::MailSpawn(actor, _) => {
+                    CliOp::MailSpawn(actor, _, site) => {
+                        self.mail.push((self.site, *site));
                         self.placed.push((self.site, Reach::Spawn(*actor)));
                     }
-                    CliOp::MailSend(actor, _, _) => {
+                    CliOp::MailSend(actor, _, _, site) => {
+                        self.mail.push((self.site, *site));
                         self.placed.push((self.site, Reach::Send(*actor)));
+                    }
+                    CliOp::MailStart(site) | CliOp::MailBroadcast(site) => {
+                        self.mail.push((self.site, *site));
                     }
                     _ => {}
                 }
@@ -365,10 +381,10 @@ fn actor_cli(op: CliOp) -> bool {
                 | CliOp::MailSend(..)
                 | CliOp::MailReserve(_)
                 | CliOp::MailRestarted
-                | CliOp::MailStart
+                | CliOp::MailStart(..)
                 | CliOp::MailSlotDrop
                 | CliOp::MailTargets
-                | CliOp::MailBroadcast
+                | CliOp::MailBroadcast(..)
                 | CliOp::MailReport
                 | CliOp::MailStateGet(_)
                 | CliOp::MailStateSet(_)
