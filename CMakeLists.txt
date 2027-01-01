@@ -3919,6 +3919,21 @@ if(BUILD_TESTING)
         set_tests_properties(native_ownership_bang_aliases_parser_and_checker
             PROPERTIES TIMEOUT 30)
 
+        add_executable(oreslang-stop-is-an-ordinary-name-test
+            tests/stop_is_an_ordinary_name_test.cpp
+            src/main/cpp/oreslang/frontend/Parser.cpp
+            src/main/cpp/oreslang/frontend/MethodResolver.cpp
+            src/main/cpp/oreslang/types/NativeScalarTypes.cpp
+            src/main/cpp/oreslang/types/OwnershipChecker.cpp)
+        target_include_directories(oreslang-stop-is-an-ordinary-name-test PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp"
+            "${LLVM_INCLUDE_DIRS}")
+        target_link_libraries(oreslang-stop-is-an-ordinary-name-test PRIVATE
+            OpenSSL::Crypto ${ORE_LLVM_LIBS})
+        add_test(NAME stop_is_an_ordinary_name
+            COMMAND oreslang-stop-is-an-ordinary-name-test)
+        set_tests_properties(stop_is_an_ordinary_name PROPERTIES TIMEOUT 30)
+
         add_executable(oreslang-native-suspension-effect-aliases-test
             tests/native_suspension_effect_aliases_test.cpp
             src/main/cpp/oreslang/frontend/Parser.cpp
@@ -4767,9 +4782,6 @@ if(BUILD_TESTING)
     oreslang_contract_test(native_rt_while_loop_failclosed
         native-rt-while-reject.ores
         --diagnostic "native rt cooperate requires verified heap-owned continuation lowering")
-    oreslang_contract_test(native_rt_for_loop_failclosed
-        native-rt-for-reject.ores
-        --diagnostic "native realtime source loop requires verified LLVM continuation lowering")
     oreslang_contract_test(native_rt_unbounded_loop_failclosed
         native-rt-loop-reject.ores
         --diagnostic "native rt cooperate requires verified heap-owned continuation lowering")
@@ -4782,9 +4794,6 @@ if(BUILD_TESTING)
     oreslang_contract_test(native_rt_nested_while_failclosed
         native-rt-nested-while-reject.ores
         --diagnostic "native rt cooperate requires verified heap-owned continuation lowering")
-    oreslang_contract_test(native_rt_nested_for_failclosed
-        native-rt-nested-for-reject.ores
-        --diagnostic "native realtime source loop requires verified LLVM continuation lowering")
     oreslang_contract_test(native_rt_nested_loop_failclosed
         native-rt-nested-loop-reject.ores
         --diagnostic "native rt cooperate requires verified heap-owned continuation lowering")
@@ -5208,6 +5217,11 @@ if(BUILD_TESTING)
                     "$<TARGET_FILE:oreslang-llvmc>" "${ORE_CLANG}" --binding-arrow-only)
             set_tests_properties(native_literal_binding_arrow_runtime PROPERTIES TIMEOUT 120)
         endif()
+        # A bounded index loop does not wait, with or without the written type.
+        oreslang_contract_test(native_rt_for_loop_runtime
+            native-rt-for-run.ores --run 42 --clang "${ORE_CLANG}")
+        oreslang_contract_test(native_rt_nested_for_runtime
+            native-rt-nested-for-run.ores --run 3 --clang "${ORE_CLANG}")
         oreslang_contract_test(native_dispatch_signed_min_literal_runtime
             dispatch-signed-min-pattern-run.ores --run 42 --clang "${ORE_CLANG}")
         oreslang_contract_test(native_value_match_arm_result_runtime
@@ -5886,7 +5900,7 @@ if(BUILD_TESTING)
         --diagnostic "NATIVE_ACTOR_STRING_SOURCE_SEND_UNSUPPORTED")
     oreslang_contract_test(reject_native_string_mail_field_escape
         source-actor-string-field-escape-reject.atto
-        --diagnostic "actor field requires int")
+        --diagnostic "sealed actor state action type")
     oreslang_contract_test(reject_native_http_claim_forged_ticket
         source-http-claim-forged-ticket-reject.atto --diagnostic "NATIVE_HTTP_CLAIM_REQUIRES_MAIL")
     oreslang_contract_test(reject_native_http_claim_escape
@@ -12942,6 +12956,22 @@ if(BUILD_TESTING)
   target_compile_options(oreslang-actor-slab-heap-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
   add_test(NAME native_actor_slab_heap_contract COMMAND oreslang-actor-slab-heap-test)
   set_tests_properties(native_actor_slab_heap_contract PROPERTIES TIMEOUT 120)
+  add_executable(atto-actor-memory-v1-test tests/atto_actor_memory_v1_test.cpp)
+  target_include_directories(atto-actor-memory-v1-test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+  target_compile_options(atto-actor-memory-v1-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  add_test(NAME atto_actor_memory_v1 COMMAND atto-actor-memory-v1-test)
+  set_tests_properties(atto_actor_memory_v1 PROPERTIES TIMEOUT 120)
+  add_executable(atto-region-memory-v1-test tests/atto_region_memory_v1_test.cpp
+    src/main/cpp/oreslang/runtime/NativeRecordRegion.c
+    src/main/cpp/oreslang/runtime/NativeStringRegion.c
+    src/main/cpp/oreslang/runtime/NativeIntArrayRegion.c)
+  target_include_directories(atto-region-memory-v1-test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+  target_compile_options(atto-region-memory-v1-test PRIVATE -Wall -Wextra -Wpedantic -Werror)
+  target_link_libraries(atto-region-memory-v1-test PRIVATE Threads::Threads)
+  add_test(NAME atto_region_memory_v1 COMMAND atto-region-memory-v1-test)
+  set_tests_properties(atto_region_memory_v1 PROPERTIES TIMEOUT 120)
   add_executable(oreslang-actor-slab-heap-bench tests/actor_slab_heap_bench.cpp)
   target_include_directories(oreslang-actor-slab-heap-bench PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")

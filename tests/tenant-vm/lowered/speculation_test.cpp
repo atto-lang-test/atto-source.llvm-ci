@@ -16,6 +16,10 @@
 #include <string>
 #include <vector>
 
+#if !defined(__has_feature) // gcc before 14
+#define __has_feature(x) 0
+#endif
+
 using namespace oreslang::runtime::vm;
 
 namespace {
@@ -129,7 +133,11 @@ void without_clamps_the_same_attacks_escape() {
     }
     CHECK(read_sibling);
     CHECK(failure_of(guest, PEEK_FAR, 0xFFFFFFF8) == FailReason::MemoryFault); // still in the tenant's cage
-    CHECK(failure_of(guest, CALL, 0x7FFFFFFF) == FailReason::WildAccess); // it left the tenant's cage
+#if !defined(__SANITIZE_ADDRESS__) && !__has_feature(address_sanitizer)
+    // It left the tenant's cage and hit unmapped memory. AddressSanitizer maps its shadow there, so the same
+    // read finds zeros, and the guest traps on what looks like an empty slot.
+    CHECK(failure_of(guest, CALL, 0x7FFFFFFF) == FailReason::WildAccess);
+#endif
     Pair q(guest);
     CHECK(word(q.run(q.self, CALL, 1, 5)) == 666); // ran a function of the wrong type
 }

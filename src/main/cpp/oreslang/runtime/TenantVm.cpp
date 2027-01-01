@@ -140,8 +140,7 @@ bool valid_module(const OresVmGuestModule* m) {
 
 struct Mail {
     std::vector<std::uint8_t> bytes;
-    bool has_promise = false;
-    std::promise<TurnResult> promise;
+    std::unique_ptr<TurnListener> listener; // null for mail from a guest
 };
 
 struct Actor {
@@ -169,7 +168,7 @@ struct Actor {
     std::atomic<bool> failed{false};
     bool ending = false; // the failure spent the restart budget
     FailReason failure = FailReason::None;
-    std::vector<std::promise<TurnResult>> failed_turns; // told once the actor has been reset or ended
+    std::vector<std::unique_ptr<TurnListener>> failed_turns; // told once the actor has been reset or ended
     bool live = false;
     bool queued = false;
     bool stopping = false;
@@ -236,6 +235,7 @@ struct Carrier {
 
     volatile std::sig_atomic_t in_guest = 0;
     sigjmp_buf resume;
+    sigset_t signals{}; // this thread's mask outside a handler
     FailReason trap_reason = FailReason::None;
     std::uintptr_t fault_address = 0;
     bool trap_was_checked = false; // lowered code stopped itself, as opposed to a signal stopping it
@@ -272,12 +272,18 @@ thread_local Carrier* t_carrier = nullptr;
 #define ORES_VM_SETJMP(env) sigsetjmp(env, 0)
 #endif
 
-void unblock_recovered_signals() {
+void init_signal_mask(Carrier& c) {
+    pthread_sigmask(SIG_SETMASK, nullptr, &c.signals);
+    for (int s : {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP, kInterruptSignal}) sigdelset(&c.signals, s);
+    pthread_sigmask(SIG_SETMASK, &c.signals, nullptr);
+}
+
+// Leaving a handler by a jump keeps everything blocked that was blocked while it ran.
+void restore_signal_mask(const Carrier& c) {
 #if !defined(__APPLE__)
-    sigset_t set;
-    sigemptyset(&set);
-    for (int s : {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP, kInterruptSignal}) sigaddset(&set, s);
-    pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
+    pthread_sigmask(SIG_SETMASK, &c.signals, nullptr);
+#else
+    (void)c; // sigsetjmp saved it
 #endif
 }
 
@@ -340,18 +346,24 @@ void trap_from_guest() {
     siglongjmp(c->resume, 1);
 }
 
+// The handler we replace still runs, through chain_previous(), so it must get the conditions it asked
+// for. The CLR blocks its GC suspend signal this way: that signal arriving while a fault is handled
+// overflows the small stack that fault handlers run on.
+void install_handler(int signal, void (*handler)(int, siginfo_t*, void*), int flags) {
+    struct sigaction& previous = g_previous[signal];
+    if (sigaction(signal, nullptr, &previous) != 0) std::abort();
+    struct sigaction action {};
+    action.sa_sigaction = handler;
+    action.sa_mask = previous.sa_mask;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK | flags | (previous.sa_flags & SA_NODEFER);
+    if (sigaction(signal, &action, nullptr) != 0) std::abort();
+}
+
 void install_handlers_once() {
     static std::once_flag once;
     std::call_once(once, [] {
-        struct sigaction action {};
-        action.sa_sigaction = on_fault;
-        action.sa_flags = SA_SIGINFO | SA_ONSTACK;
-        sigemptyset(&action.sa_mask);
-        for (int s : kFaultSignals)
-            if (sigaction(s, &action, &g_previous[s]) != 0) std::abort();
-        action.sa_sigaction = on_interrupt;
-        action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
-        if (sigaction(kInterruptSignal, &action, &g_previous[kInterruptSignal]) != 0) std::abort();
+        for (int s : kFaultSignals) install_handler(s, on_fault, 0);
+        install_handler(kInterruptSignal, on_interrupt, SA_RESTART);
     });
 }
 
@@ -482,6 +494,7 @@ struct TenantVmHost::Core {
         alt.ss_sp = c->signal_stack;
         alt.ss_size = kSignalStackBytes;
         if (sigaltstack(&alt, nullptr) != 0) std::abort();
+        init_signal_mask(*c);
         for (;;) {
             // Work usually arrives within a few turns' time, and going to sleep costs both this
             // carrier and whoever has to wake it a system call. So look for a moment first.
@@ -562,9 +575,8 @@ struct TenantVmHost::Core {
             if (trapped && alive && (collateral || confined_to_actor(*actor, reason, checked))) {
                 escalate = false;
                 if (!actor->failed.load(std::memory_order_relaxed)) fail_actor_locked(vm, *actor, slot, reason);
-                if (mail.has_promise) actor->failed_turns.push_back(std::move(mail.promise));
+                if (mail.listener) actor->failed_turns.push_back(std::move(mail.listener));
                 else ++vm->mail_lost;
-                mail.has_promise = false;
             }
             if (!escalate) finish_turn_locked(vm, *actor, slot, lane, over_budget, settled);
         }
@@ -576,20 +588,20 @@ struct TenantVmHost::Core {
         }
         settled.report();
         // After the bookkeeping, so that a caller acting on this result sees the actor idle.
-        if (mail.has_promise) mail.promise.set_value(std::move(result));
+        if (mail.listener) mail.listener->done(std::move(result));
         if (over_budget) fail(vm, FailReason::CpuBudget, 0);
         maybe_retire(vm);
     }
 
     // What the last turn out of a failed actor has to tell, after the lock is released.
     struct Settled {
-        std::vector<std::promise<TurnResult>> turns;
+        std::vector<std::unique_ptr<TurnListener>> turns;
         std::deque<Mail> abandoned;
         TurnResult result;
         void report() {
-            for (auto& turn : turns) turn.set_value(result);
+            for (auto& turn : turns) turn->done(result);
             for (auto& mail : abandoned)
-                if (mail.has_promise) mail.promise.set_value(result);
+                if (mail.listener) mail.listener->done(result);
         }
     };
 
@@ -760,7 +772,7 @@ struct TenantVmHost::Core {
                             std::int64_t* out) {
         if (ORES_VM_SETJMP(c->resume) != 0) {
             c->in_guest = 0;
-            unblock_recovered_signals();
+            restore_signal_mask(*c);
             return false;
         }
         c->in_guest = 1;
@@ -1227,10 +1239,10 @@ struct TenantVmHost::Core {
             vm->inflight = 0;
         }
         for (auto& mail : doomed) {
-            if (!mail.has_promise) continue;
+            if (!mail.listener) continue;
             TurnResult r;
             r.status = Status::TenantFailed;
-            mail.promise.set_value(std::move(r));
+            mail.listener->done(std::move(r));
         }
         interrupt_carriers(vm->generation);
         maybe_retire(vm);
@@ -1355,13 +1367,10 @@ struct TenantVmHost::Core {
 };
 
 namespace {
-std::future<TurnResult> ready_result(Status status) {
+struct PromiseListener final : TurnListener {
     std::promise<TurnResult> promise;
-    TurnResult result;
-    result.status = status;
-    promise.set_value(std::move(result));
-    return promise.get_future();
-}
+    void done(TurnResult result) noexcept override { promise.set_value(std::move(result)); }
+};
 } // namespace
 
 const OresVmHostApi TenantVmHost::Core::api = {
@@ -1498,26 +1507,37 @@ VmSpawnResult TenantVmHost::spawn_actor(const VmHandle& handle, std::uint32_t ki
 }
 
 std::future<TurnResult> TenantVmHost::call(const VmActor& ref, std::vector<std::uint8_t> payload) {
+    auto promise = std::make_unique<PromiseListener>();
+    auto future = promise->promise.get_future();
+    std::unique_ptr<TurnListener> listener = std::move(promise);
+    TurnResult refused;
+    refused.status = start(ref, std::move(payload), listener);
+    if (refused.status != Status::Ok) listener->done(std::move(refused));
+    return future;
+}
+
+Status TenantVmHost::start(const VmActor& ref, std::vector<std::uint8_t> payload, std::unique_ptr<TurnListener>& listener) {
     Status status = Status::Ok;
     auto vm = core_->resolve(ref.root_, ref.vm_, ref.generation_, status);
-    if (!vm) return ready_result(status);
+    if (!vm) return status;
     std::lock_guard<std::mutex> lock(vm->mutex);
-    if (vm->current_phase() != Phase::Running) return ready_result(Status::NotRunning);
+    if (vm->current_phase() != Phase::Running) return Status::NotRunning;
     Actor* actor = core_->resolve_actor_locked(*vm, ref.ref_);
-    if (!actor) return ready_result(core_->was_terminated_locked(*vm, ref.ref_) ? Status::ActorTerminated : Status::UnknownActor);
-    if (actor->stopping) return ready_result(Status::ActorStopping);
-    if (payload.size() > Core::mail_capacity(*actor->kind, vm->spec.limits)) return ready_result(Status::PayloadTooLarge);
-    if (actor->mailbox.size() >= vm->spec.limits.mailbox_capacity) return ready_result(Status::MailboxFull);
-    if (vm->inflight >= vm->spec.limits.max_inflight) return ready_result(Status::Busy);
-    if (!core_->charge_mail_locked(*vm, payload.size())) return ready_result(Status::Busy);
-    Mail mail;
-    mail.bytes = std::move(payload);
-    mail.has_promise = true;
-    auto future = mail.promise.get_future();
-    actor->mailbox.push_back(std::move(mail));
+    if (!actor) return core_->was_terminated_locked(*vm, ref.ref_) ? Status::ActorTerminated : Status::UnknownActor;
+    if (actor->stopping) return Status::ActorStopping;
+    if (payload.size() > Core::mail_capacity(*actor->kind, vm->spec.limits)) return Status::PayloadTooLarge;
+    if (actor->mailbox.size() >= vm->spec.limits.mailbox_capacity) return Status::MailboxFull;
+    if (vm->inflight >= vm->spec.limits.max_inflight) return Status::Busy;
+    actor->mailbox.emplace_back(); // before anything is charged, because it can throw
+    if (!core_->charge_mail_locked(*vm, payload.size())) {
+        actor->mailbox.pop_back();
+        return Status::Busy;
+    }
+    actor->mailbox.back().bytes = std::move(payload);
+    actor->mailbox.back().listener = std::move(listener);
     ++vm->inflight;
     core_->make_ready_locked(vm, static_cast<std::uint32_t>(ref.ref_));
-    return future;
+    return Status::Ok;
 }
 
 Status TenantVmHost::bind_actor_fs_lifecycle(const VmActor& ref,

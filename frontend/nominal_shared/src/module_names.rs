@@ -21,6 +21,7 @@ fn identifier(token: &str) -> bool {
 }
 
 /// A module name in source text: one to eight identifiers joined by dots.
+#[allow(dead_code)] // used by the CLI, not the library build
 pub(crate) fn valid(name: &str) -> bool {
     name.split('.').count() <= MAX_COMPONENTS && name.split('.').all(identifier)
 }

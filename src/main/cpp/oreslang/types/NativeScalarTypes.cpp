@@ -1,6 +1,7 @@
 #include "oreslang/types/NativeScalarTypes.hpp"
 #include "oreslang/types/NativeClassLayout.hpp"
 #include "oreslang/types/NativeSumTypes.hpp"
+#include "oreslang/frontend/ArraySignatures.hpp"
 #include "oreslang/frontend/CallableSelector.hpp"
 #include <functional>
 #include <stdexcept>
@@ -341,6 +342,12 @@ void validate_native_scalar_types(const Program& program) {
                     return Type{Kind::Array, "String"};
                 }
                 if (owner.kind != Kind::Array) fail(e.offset, "array receiver");
+                if (e.name == array_signatures::kAddCodepoints) {
+                    if (owner.name != "int" || e.arguments.size() != 1) fail(e.offset, "codepoints destination");
+                    require(expression(*e.arguments[0], locals), scalar(ScalarType::String),
+                            e.offset, "codepoints requires a String receiver");
+                    return scalar(false);
+                }
                 const Type element = owner.name == "String" ? scalar(ScalarType::String) : owner.name == "int" ? scalar(false)
                     : Type{Kind::Class, nominal_record(owner.name).name};
                 if (element.kind == Kind::Class && owned_result(element.name)) {
@@ -556,21 +563,16 @@ void validate_native_scalar_types(const Program& program) {
                             fail(binding.offset, "native Shared<T> requires a fixed readonly local");
                     }
                     if (binding.explicit_factory_take) {
-                        const bool root = std::any_of(fn.statements.begin(), fn.statements.end(),
-                            [&](const Statement& statement) { return &statement == &item; });
-                        if (!root || fn.name != "main" || !fn.parameters.empty() ||
-                                fn.returns_void || fn.return_type != ScalarType::I64 ||
-                                !fn.return_class.empty() || !binding.owner_mutable ||
-                                binding.assignable || !binding.record_view ||
-                                !layouts.at(binding.class_name).owns_arrays ||
-                                !layouts.at(binding.class_name).subobjects.empty() ||
+                        if (binding.assignable || !binding.record_view || !owned_result(binding.class_name) ||
                                 !binding.initializer || binding.initializer->kind != Expression::Kind::Call)
-                            fail(binding.offset, "E_ORDERED_OWNER_PROFILE: requires exact flat root factory result");
+                            fail(binding.offset, "E_ORDERED_OWNER_PROFILE: requires a direct class result");
                     } else if (binding.projected_array_loan) {
                         if (!binding.initializer || !binding.initializer->left ||
                                 !binding.initializer->left->indexed_projection ||
                                 !binding.initializer->left->array_element_loan)
                             fail(binding.offset, "scoped projected loan requires a typed array element");
+                    } else if (binding.move_class) {
+                        // The ownership pass proves the source owner and its class.
                     } else if (!binding.class_name.empty()) {
                         if (owned_result(binding.class_name)) {
                             const bool factory = binding.initializer &&
@@ -580,8 +582,7 @@ void validate_native_scalar_types(const Program& program) {
                                 !layouts.at(binding.class_name).owns_arrays &&
                                 layouts.at(binding.class_name).subobjects.empty() &&
                                 binding.initializer->kind == Expression::Kind::RecordConstruct;
-                            if ((!factory && !flat_constructor) ||
-                                    (layouts.at(binding.class_name).owns_arrays && !binding.owner_mutable))
+                            if (!factory && !flat_constructor)
                                 fail(binding.offset, "scoped owned class result requires a typed factory or fresh flat constructor");
                         } else (void)immutable_record(binding.class_name);
                     }

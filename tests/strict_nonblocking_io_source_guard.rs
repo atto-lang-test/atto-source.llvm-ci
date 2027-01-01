@@ -145,7 +145,8 @@ fn main() {
     }
     // Shared literal slots rely on that, and on scratch never reclaiming them.
     if !body("int64_t ores_string_static_literal(").contains("!r->mask ||")
-            || !body("int ores_string_region_scratch_begin(").contains("|| r->mask ||") {
+            || !body("int ores_string_region_scratch_begin(").contains("|| r->mask ||")
+            || !body("int ores_string_region_own_spans(").contains("!region.mask &&") {
         fail("only regions with output lanes may share static literal slots");
     }
 

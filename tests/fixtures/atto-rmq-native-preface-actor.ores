@@ -3,8 +3,8 @@
 define serial actor PrefaceActor as {
   let digest: int = 0;
   pub fnc on_message(int byte): int {
-    digest = digest * 17 + byte;
-    return digest;
+    self.handle_state(critical-write |s| -> { s.digest = s.digest * 17 + byte; });
+    return self.handle_state(critical-read |s| -> s.digest);
   }
 }
 pub fnc main(): int {
@@ -17,6 +17,6 @@ pub fnc main(): int {
   checker.send(0);
   checker.send(9);
   checker.send(1);
-  stop checker;
+  stop! checker;
   return 43;
 }

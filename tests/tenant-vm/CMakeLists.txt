@@ -62,6 +62,29 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "Clang" AND NOT TENANT_VM_SANITIZE AND NOT TENA
         set_tests_properties(${name} PROPERTIES TIMEOUT 60)
     endforeach()
 endif()
+# Its own process, because the handlers it installs have to come before the first host.
+add_executable(tenant_vm_signal_chaining_test signal_chaining_test.cpp "${ROOT}/src/main/cpp/oreslang/runtime/TenantVm.cpp")
+target_link_libraries(tenant_vm_signal_chaining_test PRIVATE Threads::Threads)
+if(NOT TENANT_VM_SANITIZE AND NOT TENANT_VM_TSAN) # sanitizers own SIGSEGV
+    add_test(NAME tenant_vm_signal_chaining_test COMMAND tenant_vm_signal_chaining_test)
+    set_tests_properties(tenant_vm_signal_chaining_test PROPERTIES TIMEOUT 30)
+endif()
+add_executable(tenant_vm_async_calls_test async_calls_test.cpp
+    "${ROOT}/src/main/cpp/oreslang/runtime/TenantVm.cpp"
+    "${ROOT}/src/main/cpp/oreslang/runtime/TenantVmGuestLoader.cpp"
+    "${ROOT}/src/main/cpp/oreslang/runtime/TenantVmCApi.cpp")
+target_link_libraries(tenant_vm_async_calls_test PRIVATE tenant_vm_guests Threads::Threads ${CMAKE_DL_LIBS})
+if(TENANT_VM_SANITIZE)
+    target_compile_options(tenant_vm_async_calls_test PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(tenant_vm_async_calls_test PRIVATE -fsanitize=address,undefined)
+endif()
+if(TENANT_VM_TSAN)
+    target_compile_definitions(tenant_vm_async_calls_test PRIVATE TENANT_VM_TSAN_BUILD)
+    target_compile_options(tenant_vm_async_calls_test PRIVATE -fsanitize=thread -fno-omit-frame-pointer)
+    target_link_options(tenant_vm_async_calls_test PRIVATE -fsanitize=thread)
+endif()
+add_test(NAME tenant_vm_async_calls_test COMMAND tenant_vm_async_calls_test)
+set_tests_properties(tenant_vm_async_calls_test PROPERTIES TIMEOUT 60)
 add_executable(tenant_vm_restart_backoff_test restart_backoff_test.cpp)
 add_test(NAME tenant_vm_restart_backoff_test COMMAND tenant_vm_restart_backoff_test)
 set_tests_properties(tenant_vm_restart_backoff_test PROPERTIES TIMEOUT 30)
@@ -344,3 +367,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         COMMAND tenant_vm_signed_fs_loader_test "$<TARGET_FILE:tenant_vm_signed_fs_fixture>")
     set_tests_properties(tenant_vm_signed_fs_loader_host_only PROPERTIES TIMEOUT 30)
 endif()
+
+# A library is refused before it runs unless it carries the key the host expects.
+add_library(tenant_vm_artifact_key_fixture SHARED artifact_key_guest.c)
+target_include_directories(tenant_vm_artifact_key_fixture PRIVATE "${ROOT}/src/main/cpp")
+add_executable(tenant_vm_artifact_key_test artifact_key_test.cpp
+    "${ROOT}/src/main/cpp/oreslang/runtime/TenantVmGuestLoader.cpp")
+target_include_directories(tenant_vm_artifact_key_test PRIVATE "${ROOT}/src/main/cpp")
+target_link_libraries(tenant_vm_artifact_key_test PRIVATE ${CMAKE_DL_LIBS})
+add_dependencies(tenant_vm_artifact_key_test tenant_vm_artifact_key_fixture)
+add_test(NAME tenant_vm_artifact_key_test COMMAND tenant_vm_artifact_key_test "$<TARGET_FILE:tenant_vm_artifact_key_fixture>")
+set_tests_properties(tenant_vm_artifact_key_test PROPERTIES TIMEOUT 30)

@@ -155,7 +155,6 @@ echo "ATTO_SCOPED_SETTLEMENT_NATIVE_O0_O2_PASS cases=32"
 # followed by exactly one left and one right emission from ^^.
 order_ir="$tmp/xor-order-once.ll"
 # Native stdio (including int output) uses the compiler-owned string region.
-# Its reactor admits pipes and sockets, not a redirected regular output file.
 root="$(cd "$fixtures/../../.." && pwd -P)"
 string_runtime="$root/src/main/cpp/oreslang/runtime/NativeStringRegion.c"
 test -f "$string_runtime" || { echo "missing pinned native String runtime" >&2; exit 2; }

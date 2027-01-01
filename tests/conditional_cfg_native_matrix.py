@@ -83,9 +83,9 @@ pub fnc main(): int {
   let mut Pair p = new Pair();
   if (p.first eq 1) { p.first = rt take p.second; }
   else { p.first = 41; } fi
-  return p.first;
+  return p.second;
 }
-""", "ownership violation: conditional CFG predecessor ownership mismatch"),
+""", "ownership violation: use-after-move class field"),
     "divergent-ownership": ("""
 fnc consume(int n): void { return; }
 pub fnc main(): int {
@@ -94,13 +94,14 @@ pub fnc main(): int {
   else { consume(n); } fi
   return n;
 }
-""", "ownership violation: conditional CFG predecessor ownership mismatch"),
-    "branch-local-construction": (PAIR + """
+""", "use of explicitly moved int"),
+    "branch-local-alias": (PAIR + """
 pub fnc main(): int {
-  if (1 eq 1) { let mut Pair p = new Pair(); } else { } fi
+  let mut Pair p = new Pair();
+  if (1 eq 1) { let mut Pair q = p; } else { } fi
   return 42;
 }
-""", "native branch-local class owner requires destructor/drop lowering"),
+""", "native class move requires explicit take!"),
     "branch-local-defer": ("""
 fnc update(): void { return; }
 pub fnc main(): int {
@@ -260,12 +261,15 @@ define class Crate as
 end
 fnc create(int n): Crate {
   guard n > 0 { return new Crate(); }
-  return new Crate();
+  let mut Crate other = new Crate();
+  other.value = 7;
+  return other;
 }
 pub fnc main(): int {
   val Crate guarded = create(0);
   val Crate fallthrough = create(1);
-  return guarded.value + fallthrough.value - 42;
+  if (1 eq 1) { let mut Crate local = create(1); local.value = 9; } else { } fi
+  return guarded.value + fallthrough.value * 6 - 42;
 }
 """
 

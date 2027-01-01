@@ -258,6 +258,7 @@ static void check_static_literals(void) {
     for (int round = 0; round != 1000; ++round)
         for (int i = 0; i != 300; ++i)
             assert(ores_string_static_literal(bytes + i, 0) == handles[i]);
+    assert(!ores_string_region_own_spans()); /* copying the bytes would end the sharing */
     assert(ores_string_static_literal(bytes, 11) == first);
     assert(ores_string_static_literal(bytes, 6) == shorter);
     assert(ores_string_equal(first, ores_string_literal("shared text", 11)) == 1);

@@ -31,9 +31,6 @@ public:
     }
 
     void run() {
-        const bool any = std::any_of(program_.classes.begin(), program_.classes.end(),
-            [](const ClassDecl& cls) { return has_body(cls); });
-        if (!any) return;
         for (auto& fn : program_.functions) function(fn);
         for (auto& actor : program_.actors) {
             for (auto& field : actor.fields) local(field);
@@ -62,6 +59,19 @@ private:
             const auto nested = classes_.find(field.class_name);
             return field.int_array || (nested != classes_.end() && owns_arrays(*nested->second));
         });
+    }
+    // See NativeClassLayouts::requires_owned_result.
+    bool owned_result(const ClassDecl& cls) const {
+        return std::any_of(cls.fields.begin(), cls.fields.end(), [&](const ClassField& field) {
+            const auto nested = classes_.find(field.class_name);
+            return field.int_array || (nested != classes_.end() ? owned_result(*nested->second) : !field.final_field);
+        });
+    }
+    // `return new C(...)` can move array arguments out, but not arrays that the
+    // constructor itself creates.
+    static bool creates_arrays(const ClassDecl& cls) {
+        return std::any_of(cls.fields.begin(), cls.fields.end(),
+            [](const ClassField& field) { return field.int_array && !field.constructor_argument; });
     }
     static std::unique_ptr<Expression> node(Expression::Kind kind, std::size_t offset) {
         auto out = std::make_unique<Expression>();
@@ -196,16 +206,36 @@ private:
         }
         expression(fn.caught_throw_value.get());
         expression(fn.result.get());
+        if (fn.return_class.empty()) return;
+        moved_result(fn.result);
+        for (auto& guard : fn.early_returns) moved_result(guard.result);
+        for (auto& item : fn.statements) moved_results(item);
+    }
+    // Returning a class already moves its owner: `return take! c` is `return c`.
+    static void moved_result(std::unique_ptr<Expression>& value) {
+        if (value && value->kind == Expression::Kind::Take && value->left &&
+                value->left->kind == Expression::Kind::Variable) {
+            auto owner = std::move(value->left);
+            value = std::move(owner);
+        }
+    }
+    static void moved_results(Statement& item) {
+        if (item.kind == Statement::Kind::Return) moved_result(item.expression);
+        for (auto& child : item.then_statements) moved_results(child);
+        for (auto& child : item.else_statements) moved_results(child);
     }
 
     void expression(Expression* expr) {
         if (!expr) return;
         if (expr->kind == Expression::Kind::RecordConstruct)
-            if (const auto* cls = with_body(expr->name)) {
-                require_arity(*cls, expr->arguments.size());
-                expr->kind = Expression::Kind::Call;
-                expr->name = factory(*cls, expr->offset);
-            }
+        {
+            const auto found = classes_.find(expr->name);
+            if (found != classes_.end() && (has_body(*found->second) || creates_arrays(*found->second)))
+                call_factory(*expr, *found->second);
+        }
+        if (expr->kind == Expression::Kind::Call || expr->kind == Expression::Kind::ArrayCall)
+            for (auto& argument : expr->arguments)
+                lent(argument && argument->kind == Expression::Kind::Borrow ? argument->left.get() : argument.get());
         for (auto* child : {expr->left.get(), expr->right.get(), expr->condition.get(),
                 expr->condition_lhs.get(), expr->condition_rhs.get(), expr->when_true.get(), expr->when_false.get()})
             expression(child);
@@ -213,12 +243,40 @@ private:
                 &expr->recur_results, &expr->recur_updates})
             for (auto& item : *group) expression(item.get());
     }
+    // A call borrows `new C(1)` from storage that a factory fills.
+    void lent(Expression* made) {
+        if (!made || made->kind != Expression::Kind::RecordConstruct) return;
+        const auto found = classes_.find(made->name);
+        if (found == classes_.end() || !owned_result(*found->second)) return;
+        const auto& fields = found->second->fields;
+        const bool scalars = std::none_of(fields.begin(), fields.end(), [](const ClassField& field) {
+            return field.constructor_argument && (field.int_array || !field.class_name.empty()); });
+        if (scalars) call_factory(*made, *found->second);
+    }
+    void call_factory(Expression& expr, const ClassDecl& cls) {
+        require_arity(cls, expr.arguments.size());
+        expr.kind = Expression::Kind::Call;
+        expr.name = factory(cls, expr.offset);
+    }
+    // A class local inside a block owns its object when results of the class
+    // are written into the caller's storage; otherwise it views a record.
+    void scoped(LocalBinding& binding) {
+        const auto found = classes_.find(binding.class_name);
+        if (found == classes_.end() || !binding.record_view || !binding.initializer ||
+                !owned_result(*found->second)) return;
+        if (binding.initializer->kind == Expression::Kind::RecordConstruct &&
+                binding.initializer->name == binding.class_name)
+            call_factory(*binding.initializer, *found->second);
+    }
     void local(LocalBinding& binding) {
         expression(binding.initializer.get());
         for (auto& argument : binding.constructor_arguments) expression(argument.get());
     }
     void statement(Statement& item) {
-        if (item.branch_local) local(*item.branch_local);
+        if (item.branch_local) {
+            if (item.kind == Statement::Kind::ScopedLocal) scoped(*item.branch_local);
+            local(*item.branch_local);
+        }
         for (auto* child : {item.expression.get(), item.condition.get(), item.condition_lhs.get(),
                 item.condition_rhs.get(), item.loop_step.get(), item.array_commit_length.get()})
             expression(child);
