@@ -129,19 +129,12 @@ fn join(
     heads: &HashSet<usize>,
 ) -> Result<Vec<String>, String> {
     let mut joined = Vec::with_capacity(tokens.len());
-    let mut used: HashSet<&str> = HashSet::new();
-    let mut names: HashSet<&str> = HashSet::new();
+    let mut scopes = Scopes::default();
     let mut at = 0;
     while at < tokens.len() {
         let token = tokens[at].as_str();
-        let callable = matches!(token, "fnc" | "routine" | "mtd");
-        if matches!(token, "define" | "class")
-            || callable && tokens.get(at + 1).is_some_and(|t| identifier(t))
-        {
-            reject_ambiguous(&used, &names)?;
-            used.clear();
-            names.clear();
-        }
+        let next = tokens.get(at + 1).map_or("", String::as_str);
+        scopes.enter(token, next)?;
         let mut count = 1;
         if heads.contains(&at) {
             count = components(&tokens, at);
@@ -155,16 +148,115 @@ fn join(
                 })
                 .unwrap_or(1);
             if count > 1 {
-                used.insert(token);
-            } else if !single.contains(token) {
-                names.insert(token);
+                scopes.used.insert(token);
+            } else if next != "(" && !(next == "." && single.contains(token)) {
+                // A call and a one-component module qualifier declare nothing.
+                scopes.name(token);
             }
         }
         joined.push(path(&tokens, at, count));
         at += 2 * count - 1;
     }
-    reject_ambiguous(&used, &names)?;
+    scopes.finish_class()?;
     Ok(joined)
+}
+
+/// The names that could also own a dotted path: the parameters and locals of
+/// one callable, and the fields of the class around it. Methods need no
+/// keyword, so inside a class a callable also ends where its body closes.
+#[derive(Default)]
+struct Scopes<'a> {
+    used: HashSet<&'a str>,
+    names: HashSet<&'a str>,
+    depth: usize,
+    parens: usize,
+    class_header: bool,
+    class: Option<Class<'a>>,
+}
+
+#[derive(Default)]
+struct Class<'a> {
+    /// Brace depth of the class members.
+    depth: usize,
+    used: HashSet<&'a str>,
+    fields: HashSet<&'a str>,
+}
+
+impl<'a> Scopes<'a> {
+    fn enter(&mut self, token: &'a str, next: &str) -> Result<(), String> {
+        match token {
+            "define" => self.finish_class()?,
+            "class" | "actor" | "struct" if identifier(next) => {
+                self.finish_class()?;
+                self.class_header = true;
+            }
+            "as" if self.class_header => self.open_class(),
+            "fnc" | "routine" | "mtd" if identifier(next) => self.finish()?,
+            "pub" | "private" if self.class.is_some() => self.finish()?,
+            "end" if self.member_level() => self.finish_class()?,
+            "(" | "[" => self.parens += 1,
+            ")" | "]" => self.parens = self.parens.saturating_sub(1),
+            "{" => {
+                self.depth += 1;
+                if self.class_header {
+                    self.open_class();
+                }
+            }
+            "}" => {
+                self.depth = self.depth.saturating_sub(1);
+                if self.class.as_ref().is_some_and(|c| self.depth < c.depth) {
+                    self.finish_class()?;
+                } else if self.member_level() {
+                    self.finish()?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn open_class(&mut self) {
+        self.class_header = false;
+        self.class = Some(Class {
+            depth: self.depth,
+            ..Class::default()
+        });
+    }
+
+    fn member_level(&self) -> bool {
+        let depth = self.depth;
+        self.parens == 0 && self.class.as_ref().is_some_and(|c| c.depth == depth)
+    }
+
+    fn name(&mut self, name: &'a str) {
+        if self.member_level()
+            && let Some(class) = &mut self.class
+        {
+            class.fields.insert(name);
+        } else {
+            self.names.insert(name);
+        }
+    }
+
+    /// Ends one callable. Its paths still count against the class's fields.
+    fn finish(&mut self) -> Result<(), String> {
+        reject_ambiguous(&self.used, &self.names)?;
+        self.names.clear();
+        if let Some(class) = &mut self.class {
+            class.used.extend(&self.used);
+        }
+        self.used.clear();
+        Ok(())
+    }
+
+    fn finish_class(&mut self) -> Result<(), String> {
+        self.finish()?;
+        self.class_header = false;
+        match self.class.take() {
+            Some(class) => reject_ambiguous(&class.used, &class.fields),
+            None => Ok(()),
+        }
+    }
 }
 
 /// A local, parameter or field named like the first component of a used path
@@ -230,6 +322,43 @@ mod tests {
         );
         let error = run("fnc f ( int a ) { return a . b . h ( a ) ; }", &["a.b"]).unwrap_err();
         assert!(error.starts_with("E_MODULE_PATH_AMBIGUOUS"));
+    }
+
+    #[test]
+    fn a_name_counts_only_in_its_own_callable() {
+        // Methods need no keyword, and the classes and functions end in between.
+        for source in [
+            "class C as pub f ( int a ) { return a ; } pub g ( ) { return a . b . h ( ) ; } end",
+            "class C as f ( int a ) { return a ; } g ( ) { return a . b . h ( ) ; } end",
+            "class C { f ( int a ) { return a ; } g ( ) { return a . b . h ( ) ; } }",
+            "class C as let int a = 1 ; end fnc g ( ) { return a . b . h ( ) ; }",
+            "class C { let int a ; } fnc g ( ) { return a . b . h ( ) ; }",
+            "fnc a ( ) { return 1 ; } fnc g ( ) { return a ( ) + a . b . h ( ) ; }",
+        ] {
+            let joined = run(source, &["a.b"]).unwrap();
+            assert!(joined.contains("a.b . h"), "{joined}");
+        }
+    }
+
+    #[test]
+    fn a_field_or_a_name_shared_with_a_short_module_is_ambiguous() {
+        for source in [
+            "class C as let int a = 1 ; pub fnc g ( ) { return a . b . h ( ) ; } end",
+            "class C as let int a = 1 ; g ( ) { return a . b . h ( ) ; } end",
+            "class C { g ( ) { return a . b . h ( ) ; } let int a ; }",
+            "class C as f ( ) { return 1 ; } g ( int a ) { return a . b . h ( ) ; } end",
+            "fnc g ( ) { val int a = 1 ; return a . b . h ( ) + a ; }",
+        ] {
+            let error = run(source, &["a", "a.b"]).unwrap_err();
+            assert!(error.starts_with("E_MODULE_PATH_AMBIGUOUS"), "{error}");
+        }
+        assert!(
+            run(
+                "fnc g ( ) { return a . f ( ) + a . b . h ( ) ; }",
+                &["a", "a.b"]
+            )
+            .is_ok()
+        );
     }
 
     #[test]

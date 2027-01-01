@@ -1,3 +1,4 @@
+#include "oreslang/frontend/ArraySignatures.hpp"
 #include "oreslang/frontend/ModuleLoader.hpp"
 #include "oreslang/frontend/CoreLibrarySources.hpp"
 #include "oreslang/frontend/ImportPathVariables.hpp"
@@ -788,7 +789,8 @@ private:
                     expr->left->name = class_type(unit, receiver);
             }
         }
-        if (expr->kind != Expression::Kind::Call || lexical_methods.count(expr->name)) return;
+        if (expr->kind != Expression::Kind::Call || lexical_methods.count(expr->name) ||
+                expr->name == array_signatures::kCodepoints || expr->name.rfind(array_signatures::kLiteral, 0) == 0) return; // made by ArraySignatures.hpp
         const auto dot = module_dot(unit, expr->name);
         const Unit* target = &unit;
         std::string member = expr->name;

@@ -99,6 +99,11 @@ pub enum CliOp {
     MailReport,
     MailStateGet(usize),
     MailStateSet(usize),
+    /// Array of the running actor by position, and how many arrays from there
+    /// the loan may write.
+    MailStateArray(usize, usize),
+    /// Moves the elements of an array into the actor's own.
+    MailStateAssign(usize),
 }
 impl Ty {
     pub(super) fn cli_receiver(self) -> bool {

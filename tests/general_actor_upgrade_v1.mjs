@@ -15,6 +15,7 @@ const programs = join(root, 'tests/fixtures/general-actor-upgrade-v1');
 const v1 = readFileSync(join(programs, 'v1.atto'), 'utf8');
 const v2 = readFileSync(join(programs, 'v2.atto'), 'utf8');
 const fleet = readFileSync(join(programs, 'fleet.atto'), 'utf8');
+const shelf = readFileSync(join(programs, 'shelf.atto'), 'utf8');
 const storeV1 = readFileSync(join(programs, 'store-v1.atto'), 'utf8');
 const storeV2 = readFileSync(join(programs, 'store-v2.atto'), 'utf8');
 
@@ -46,6 +47,23 @@ const refused = {
   'state-nested-variant': change(v1, ['{ Cents { scale: int }, Whole }', '{ Cents { scale: int }, Whole, Tenths }']),
   'no-counter': change(v1, ['define actor Counter', 'define actor Meter'], ['spawn Counter', 'spawn Meter']),
 };
+// The same for arrays: an element, a column or the order of them is different.
+const shelves = {
+  'shelf-element': change(shelf, ['Array<bool>', 'Array<int>'], ['s.flags.add(n == 1)', 's.flags.add(n)']),
+  'shelf-array-order': change(shelf, ['    let Array<int> log = new Array<int>();\n    let Array<bool> flags = new Array<bool>();\n', '    let Array<bool> flags = new Array<bool>();\n    let Array<int> log = new Array<int>();\n']),
+  'shelf-column-name': change(shelf, ['pub let int hits;', 'pub let int count;'], ['self.hits', 'self.count'], ['item.hits', 'item.count']),
+  'shelf-column-order': change(shelf, ['  pub let int n;\n  pub let int hits;\n', '  pub let int hits;\n  pub let int n;\n']),
+  'shelf-enum-order': change(shelf, ['{ Red, Blue }', '{ Blue, Red }']),
+  'shelf-class-name': change(shelf, ['Item', 'Thing']),
+  // Without an array this needs no block.
+  'shelf-more-fields': change(shelf, ['  state {\n', '  state {\n    let int extra = 0;\n']),
+};
+// Every label message doubles the title: 21 of them make it 14 MiB.
+const storeGrows = change(storeV1, ['set s.title <- text;', 'set s.title <- s.title + text + s.title;'],
+  ['    val title = self.handle_state(critical-read |s| -> s.title);\n', ''], ['"v1 " + title + " "', '"v1 grown "']);
+// Two copies of such a title, while they are made and stored, need more than an
+// actor's heap of 64 MiB.
+const storeTwice = change(storeV2, ['s.label = old.title + "+";', 's.label = old.title + "+";\n    s.note = old.title + "-";']);
 // Other state fields that need no block: they are the same, in another order,
 // or start from a literal.
 const adapted = {
@@ -89,9 +107,10 @@ const workerImages = async (app) => (await app.ask('actors')).filter((line) => l
 const fleets = new Set(['a type is rolled out by share', 'a rollout migrates state', 'a rollout reports failed migrations',
   'a healthy canary goes to everyone', 'an unhealthy canary is taken back', 'a canary needs evidence in time', 'a failed migration ends a canary',
   'the operator overrules a canary']);
-const stores = new Set(['state moves by a block and back', 'a failed block keeps code and state', 'a migration waits for suspended receives',
+const stores = new Set(['state moves by a block and back', 'a failed block keeps code and state', 'a block that fills the heap keeps code and state', 'a migration waits for suspended receives',
   'a drain that takes too long is given up', 'a restart keeps migrated state', 'migrations under load']);
 const drains = { 'a drain that takes too long is given up': '200' };
+const shelfRuns = new Set(['arrays stay with the actor', 'a suspended receive replaces an array']);
 const scenarios = {
   // Idle upgrade, new code on kept state, rollback, unload.
   async 'upgrade and roll back'(app, images) {
@@ -260,6 +279,44 @@ const scenarios = {
     assert(app.lines.slice(before).every((line) => line.startsWith('v2 worker ')));
     await app.finish();
   },
+  // New code reads and writes the arrays of the old code. A failed turn and a
+  // restart after the upgrade give back their committed elements.
+  async 'arrays stay with the actor'(app, images) {
+    app.send('add'); await app.line('v1 1 11');
+    app.send('add'); await app.line('v1 10004 22');
+    const id = await app.load(images.shelf2), { id: actor } = await app.actor('Shelf');
+    for (const name of Object.keys(shelves)) {
+      const other = await app.load(images[name]);
+      await app.done(`publish ${actor} ${other} 1`, 'error 2 INCOMPATIBLE');
+      await app.done(`unload ${other}`, 'ok');
+    }
+    await app.done(`publish ${actor} ${id} 1`, 'ok generation=2');
+    await app.adopted('Shelf', 2);
+    app.send('add'); await app.line('v2 10064 33');
+    app.send('fail'); await app.line('on_start v2');
+    app.send('add'); await app.line('v2 10164 44');
+    await app.done(`rollback ${actor} 2`, 'ok generation=3');
+    await app.adopted('Shelf', 3);
+    await app.done(`unload ${id}`, 'ok');
+    app.send('add'); await app.line('v1 10179 55');
+    await app.finish();
+  },
+  // The old code filled this store; the new code goes on with it.
+  async 'a suspended receive replaces an array'(app, images) {
+    app.send('add'); await app.line('v1 1 11');
+    const id = await app.load(images.shelf2), { id: actor } = await app.actor('Shelf');
+    app.send('slow'); await app.line('v1 waits');
+    await app.done(`publish ${actor} ${id} 1`, 'ok generation=2');
+    await app.adopted('Shelf', 2);
+    app.send('add'); await app.line('v2 10031 22');
+    await app.line('v1 10100 22');
+    app.send('add'); await app.line('v2 21120 33');
+    await app.done(`rollback ${actor} 2`, 'ok generation=3');
+    await app.adopted('Shelf', 3);
+    await app.done(`unload ${id}`, 'ok');
+    app.send('add'); await app.line('v1 21225 44');
+    await app.finish();
+  },
   async 'other fields without a block'(app, images) {
     app.send('first'); await app.line('log1 v1 first 0');
     app.send('add'); await app.line('log1 v1 first 1');
@@ -320,6 +377,22 @@ const scenarios = {
     await app.line('v1 none+ 21 shut added1');
     await app.finish();
     assert(app.errors.includes('actor Store could not migrate its state and keeps its old code'), app.errors);
+  },
+  async 'a block that fills the heap keeps code and state'(app, images) {
+    const { id: store } = await app.actor('Store');
+    const grows = await app.load(images.storeGrows), twice = await app.load(images.storeTwice), once = await app.load(images.store2);
+    await app.done(`publish ${store} ${grows} 1`, 'ok generation=2');
+    await app.adopted('Store', 2);
+    for (let i = 0; i < 21; ++i) app.send('abc');
+    app.send('add'); await app.line('v1 grown 1 shut added1');
+    await app.done(`publish ${store} ${twice} 2`, 'ok generation=3');
+    assert.equal((await app.adopted('Store', 3)).failed, 3);
+    app.send('add'); await app.line('v1 grown 2 open added1');
+    await app.done(`publish ${store} ${once} 3`, 'ok generation=4');
+    assert.equal((await app.adopted('Store', 4)).failed, undefined);
+    await app.finish();
+    assert(app.errors.includes('actor Store could not migrate its state and keeps its old code'), app.errors);
+    assert(!app.errors.includes('restarted'), app.errors);
   },
   async 'a migration waits for suspended receives'(app, images) {
     const id = await app.load(images.store2), { id: store } = await app.actor('Store');
@@ -540,13 +613,14 @@ const scenarios = {
 
 try {
   const binary = await program('v1', v1); // also compiles the runtime that the others share
-  const [fleetBinary, storeBinary] = await Promise.all([program('fleet', fleet), program('store', storeV1)]);
+  const [fleetBinary, storeBinary, shelfBinary] = await Promise.all([program('fleet', fleet), program('store', storeV1), program('shelf', shelf)]);
   const images = {};
   await Promise.all(Object.entries({
-    v2, ...refused, ...unloadable, ...adapted, store1: storeV1, store2: storeV2,
+    v2, ...refused, ...unloadable, ...adapted, ...shelves, store1: storeV1, store2: storeV2, storeGrows, storeTwice,
     fleetBoth: migrating('upgrade from (int jobs) as |old, s| -> { s.done = old.jobs; }\n  downgrade to (int jobs) as |cur, s| -> { s.jobs = cur.done; }'),
     fleetOneWay: migrating('upgrade from (int jobs) as |old, s| -> { s.done = old.jobs; }'),
     fleetFails: migrating('upgrade from (int jobs) as |old, s| -> { s.done = Integer.div_trunc(1, old.jobs - 1); }'),
+    shelf2: change(shelf, ['v1', 'v2'], ['item.hit(1);', 'item.hit(10);']),
     fleetFailsBoth: migrating('upgrade from (int jobs) as |old, s| -> { s.done = Integer.div_trunc(1, old.jobs - 1); }\n  downgrade to (int jobs) as |cur, s| -> { s.jobs = cur.done; }'),
     fleetPanics: change(fleet, ['stdio.println("v1 worker " + to_string(mail.value) + " job " + to_string(jobs));',
       'stdio.println("v2 worker " + to_string(mail.value) + " job " + to_string(jobs));\n    if jobs > 0 do panic! new Error("asked to fail"); fi']),
@@ -562,8 +636,8 @@ try {
   const total = cases.length;
   await Promise.all(Array.from({ length: 4 }, async () => {
     for (let next; (next = cases.shift());) {
-      const [name, count] = next, app = new Running(fleets.has(name) ? fleetBinary : stores.has(name) ? storeBinary : binary, count,
-        drains[name] ? ['--actor-drain-ms', drains[name]] : []);
+      const [name, count] = next, app = new Running(fleets.has(name) ? fleetBinary : stores.has(name) ? storeBinary : shelfRuns.has(name) ? shelfBinary : binary,
+        count, drains[name] ? ['--actor-drain-ms', drains[name]] : []);
       try {
         await app.line('ready');
         await scenarios[name](app, images);

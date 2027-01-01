@@ -11,6 +11,7 @@
 // member-call receiver and rewrites a match into a plain Call. The
 // existing ownership and scalar passes then check that Call like any other, so
 // a typing mistake here can only cause a rejection.
+#include "oreslang/frontend/ArraySignatures.hpp"
 #include "oreslang/frontend/Parser.hpp"
 
 #include <algorithm>
@@ -226,7 +227,10 @@ private:
                 return e.left ? type_of(*e.left, scope) : Type{};
             case K::Conditional:
                 return e.when_true ? type_of(*e.when_true, scope) : Type{};
+            case K::RecordConstruct: return nominal(Type::Kind::Class, e.name);
             case K::Call: {
+                if (e.name == array_signatures::kCodepoints || e.name.rfind(array_signatures::kLiteral, 0) == 0)
+                    return {Type::Kind::Array, ScalarType::I64, {}};
                 const auto found = signatures_.find({e.name, e.arguments.size()});
                 return found == signatures_.end() ? Type{} : result_type(found->second);
             }
@@ -294,6 +298,10 @@ private:
         if (receiver.kind != Type::Kind::Scalar ||
                 (receiver.scalar == ScalarType::String && !declared) ||
                 e.name == "contains_literal" || e.name == "split_literal") {
+            if (extension_only && (receiver.kind == Type::Kind::Class || receiver.kind == Type::Kind::Array)) {
+                pending_.erase(e.member_offset); // an ordinary member; see InferredOwners.hpp
+                return;
+            }
             if (extension_only)
                 fail("E_TYPE: '" + e.name + "' needs a receiver whose type is known to be int or bool here",
                      e.member_offset);

@@ -328,6 +328,7 @@ struct LocalBinding {
     std::string future_await_name;
     bool assignable = false; // mutable lexical slot, distinct from referent capability
     bool explicit_factory_take = false; // direct owned class result, not a place move or record view loan
+    bool declared_mut = false; // written `let mut`; see InferredOwners.hpp
     std::string shared_class;
     std::uint32_t coverage_site = kNoCoverageSite;
 };
@@ -801,6 +802,8 @@ struct ActorDecl {
     // lowering: `mail.value` is the parameter and the self.send value (0 if
     // none) is the turn result the runtime records.
     bool sealed_receive = false;
+    // The source has a self.send. Without one the turn result is a filler 0.
+    bool replies = false;
     // `on_start(): void`, or null. Its steps run once per incarnation, after
     // the field initializers and before the first message. A hot upgrade keeps
     // the incarnation, so it never runs this again.

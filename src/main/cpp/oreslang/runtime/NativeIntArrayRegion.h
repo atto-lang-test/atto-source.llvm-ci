@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include "AttoRegionMemoryV1.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -20,6 +21,10 @@ extern "C" {
  */
 typedef struct OresNativeIntArrayRegion OresNativeIntArrayRegion;
 typedef uint64_t OresNativeIntArrayHandle;
+/* Compiled code opens array regions itself, so the runtime names the memory of
+ * the turn that this thread is running. A region keeps the one it was opened
+ * with, which must outlive it. NULL, the default, means malloc. */
+void atto_int_array_region_memory(const AttoRegionMemoryV1 *memory);
 
 /* Success=0; quota/size exhaustion and out-of-memory are recoverable.
  * Invalid, stale or cross-region handles remain fatal ownership violations.
@@ -49,6 +54,9 @@ OresNativeIntArrayStatus oreslang_int_array_try_region_open(
 /* Hosted CLI text/JSON profile admits one Mi scalar elements per owner. */
 OresNativeIntArrayStatus oreslang_int_array_try_region_open_cli(
     OresNativeIntArrayRegion** out_region);
+/* The same in the given memory, whichever turn this thread is running. */
+OresNativeIntArrayStatus oreslang_int_array_try_region_open_cli_in(
+    OresNativeIntArrayRegion** out_region, const AttoRegionMemoryV1* memory);
 /* Hosted typed nested-collection regions may select a checked larger slot
  * bound (1..1024). The legacy opener retains 64 slots and the same element
  * budget. Invalid/quota or allocation failure leaves out_region unchanged. */
@@ -136,6 +144,20 @@ OresNativeIntArrayStatus oreslang_int_array_try_transfer_many(
     OresNativeIntArrayRegion* destination_region, uint64_t n,
     OresNativeIntArrayHandle* const destinations[],
     OresNativeIntArrayHandle* const sources[]);
+
+/* Trades the elements of two unowned scalar arrays in different regions. Both
+ * handles stay valid and neither array may hold or be a child. Both regions
+ * must use the same memory. LIMIT leaves both unchanged. Nothing is allocated
+ * or copied. */
+OresNativeIntArrayStatus oreslang_int_array_try_exchange(
+    OresNativeIntArrayRegion* first_region, OresNativeIntArrayHandle first,
+    OresNativeIntArrayRegion* second_region, OresNativeIntArrayHandle second);
+/* Replaces the elements of an unowned scalar array with those of another one
+ * in a different region, reusing its storage when that is large enough. On
+ * failure the destination is unchanged. */
+OresNativeIntArrayStatus oreslang_int_array_try_copy_from(
+    OresNativeIntArrayRegion* source_region, OresNativeIntArrayHandle source,
+    OresNativeIntArrayRegion* destination_region, OresNativeIntArrayHandle destination);
 
 OresNativeIntArrayRegion* oreslang_int_array_region_open(void);
 OresNativeIntArrayHandle oreslang_int_array_new(OresNativeIntArrayRegion* region);
