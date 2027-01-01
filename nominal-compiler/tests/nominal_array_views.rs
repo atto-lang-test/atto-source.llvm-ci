@@ -135,3 +135,28 @@ fn a_missing_element_fails_or_is_none() {
         assert_eq!(run(&source.replace("AT", "-1")), None);
     }
 }
+
+#[test]
+fn a_function_value_gets_only_the_arguments_of_its_type() {
+    // Code that calls a value does not know the function, so no view is passed.
+    check(
+        "fnc total(Array<int> xs): int {
+           let int sum = 0;
+           for (const x of xs) { sum = sum + x; }
+           return sum + xs[0];
+         }
+         fnc twice((fnc(Array<int>) => int) f, Array<int> xs): int { return f(xs) + f(xs); }
+         pub fnc main(): int {
+           const mut xs = new Array<int>();
+           for (let int i = 1; i < 5; i++) { xs.add(i); }
+           val int by = xs[1]; val bool up = xs.size > 3;
+           val scaled = |Array<int> ys| : int -> {
+             let int sum = 0;
+             for (let int i = 0; i < ys.size; i++) { sum = sum + ys[i] * (up ? by : 1); }
+             return sum;
+           };
+           return twice(total, xs) * 1000 + twice(scaled, xs) * 10 + total(xs) - 11;
+         }",
+        22 * 1000 + 40 * 10,
+    );
+}

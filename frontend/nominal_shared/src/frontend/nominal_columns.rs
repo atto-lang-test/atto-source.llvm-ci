@@ -28,6 +28,11 @@ enum Kind {
 fn of_store(local: usize) -> std::ops::Range<Column> {
     (local, 0, Kind::Handle)..(local + 1, 0, Kind::Handle)
 }
+/// The row class when `class` is a store. What a function value captures also has
+/// a class number, which is beyond the declared ones.
+fn rows(declarations: &Declarations, class: usize) -> Option<usize> {
+    declarations.classes.get(class)?.rows
+}
 /// Elements that hold no reference.
 fn scalar(ty: Ty) -> bool {
     matches!(ty, Ty::Int | Ty::Bool | Ty::Enum(_))
@@ -35,7 +40,7 @@ fn scalar(ty: Ty) -> bool {
 /// The type of a store, or of an array that is read through a view.
 fn store_type(declarations: &Declarations, ty: Ty) -> Option<Ty> {
     match ty {
-        Ty::Class(class) => declarations.classes[class].rows.map(|_| ty),
+        Ty::Class(class) => rows(declarations, class).map(|_| ty),
         Ty::Array(element) => scalar(declarations.array_element(element)).then_some(ty),
         _ => None,
     }
@@ -53,7 +58,7 @@ fn scalar_column(
             Some((*local, WHOLE))
         }
         Value::Field(class, field, store) => {
-            let row = declarations.classes[*class].rows?;
+            let row = rows(declarations, *class)?;
             match **store {
                 Value::Local(local) if scalar(declarations.classes[row].fields[*field].ty) => {
                     Some((local, *field))
@@ -242,9 +247,7 @@ impl Collector<'_> {
             self.value(operand)?;
         }
         match value {
-            Value::Field(class, field, store)
-                if self.declarations.classes[*class].rows.is_some() =>
-            {
+            Value::Field(class, field, store) if rows(self.declarations, *class).is_some() => {
                 if let Value::Local(local) = store.as_ref() {
                     self.uses.columns.insert((*local, *field, Kind::Handle));
                 }
@@ -440,9 +443,7 @@ impl Rewriter<'_> {
         }
         match value {
             Value::Local(local) => *local = self.moved(*local),
-            Value::Field(class, field, store)
-                if self.declarations.classes[*class].rows.is_some() =>
-            {
+            Value::Field(class, field, store) if rows(self.declarations, *class).is_some() => {
                 if let Value::Local(store) = **store {
                     *value = self.column(*field, store, Kind::Handle);
                 }

@@ -389,6 +389,7 @@ enum Copy {
 struct Expander {
     /// Imports of each unit, by local name.
     imports: Vec<HashMap<String, usize>>,
+    reach: Vec<Reach>,
     /// Classes, interfaces and enums that are not generic, and whether each is
     /// public.
     types: HashMap<(usize, String), bool>,
@@ -434,6 +435,7 @@ impl Expander {
     /// Moves the generic declarations out of `unit` and records its types.
     fn declare(&mut self, index: usize, unit: &mut RawUnit) -> Result<(), String> {
         self.imports.push(unit.imports.clone());
+        self.reach.push(unit.reach.clone());
         let key = |name: &str| (index, name.to_owned());
         let (generic_interfaces, plain): (Vec<_>, Vec<_>) = std::mem::take(&mut unit.interfaces)
             .into_iter()
@@ -533,6 +535,9 @@ impl Expander {
             _ => None,
         }
     }
+    fn reaches(&self, owner: usize, name: &str, unit: usize) -> bool {
+        owner == unit || self.reach[owner].shares(name, &self.reach[unit])
+    }
     /// Replaces the generic classes and interfaces named in `ty` by their copies.
     fn ty(&mut self, unit: usize, ty: &mut TypeSyntax) -> Result<(), String> {
         if ty.name.first().is_some_and(|name| name == UNIT) {
@@ -545,7 +550,7 @@ impl Expander {
             return Ok(());
         };
         if let Some(interface) = self.interfaces.get(&key) {
-            if key.0 != unit && !interface.public {
+            if !self.reaches(key.0, &key.1, unit) && !interface.public {
                 return Err(error(format!("private interface {}", interface.name)));
             }
             let mut interface = interface.clone();
@@ -568,7 +573,7 @@ impl Expander {
         let Some(class) = self.classes.get(&key) else {
             return Ok(());
         };
-        if key.0 != unit && !class.public {
+        if !self.reaches(key.0, &key.1, unit) && !class.public {
             return Err(error(format!("private class {}", class.name)));
         }
         let mut class = class.clone();
@@ -627,7 +632,7 @@ impl Expander {
                 "E_GENERIC: write the type arguments of {name}; they are not inferred yet"
             )));
         };
-        if owner != unit && !function.public {
+        if !self.reaches(owner, name, unit) && !function.public {
             return Err(error("private imported function"));
         }
         let mut function = function.clone();
