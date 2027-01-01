@@ -16,6 +16,7 @@ mode="${1:?mode}"; shift
 case "$mode" in
   list)
     build="${1:?build directory}"; out="${2:?output}"
+    mkdir -p "$(dirname "$out")"
     ctest --test-dir "$build" -N | names_from_listing | LC_ALL=C sort > "$out"
     test -s "$out" || { echo "no CTest tests are registered in $build" >&2; exit 65; }
     test -z "$(uniq -d "$out")" || { echo "duplicate CTest names:" >&2; uniq -d "$out" >&2; exit 65; }
