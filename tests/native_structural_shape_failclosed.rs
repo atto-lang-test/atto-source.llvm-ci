@@ -79,7 +79,7 @@ fn main() {
         ("borrow parameter", "fnc check(borrow structural Shape s):int{return 1;}\n", "native structural parameter requires"),
         ("mutable borrow parameter", "fnc check(borrow mut structural Shape s):int{return 1;}\n", "native structural parameter requires"),
         ("name-first borrow parameter", "fnc check(s: borrow structural Shape):int{return 1;}\n", "native structural parameter requires"),
-        ("attached bang borrow parameter", "fnc check(s: borrow! mut structural Shape):int{return 1;}\n", "native structural parameter requires"),
+        ("attached bang borrow parameter", "fnc check(mut s: structural Shape):int{return 1;}\n", "native structural parameter requires"),
         ("procedural match", "pub fnc main(): int { do match 1 over on structural { id:int } v -> { return 1; } on _ -> { return 0; } end return 1; }\n", "native structural match expression requires"),
         ("value match", "pub fnc main(): int { return match 1 over on structural { id:int } v -> { return 1; } on _ -> { return 0; } end; }\n", "native structural match expression requires"),
     ];

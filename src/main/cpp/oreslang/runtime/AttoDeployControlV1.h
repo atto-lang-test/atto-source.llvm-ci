@@ -52,6 +52,13 @@ AttoDeployStatusV1 atto_deploy_control_add_cohort_v1(
     AttoDeployControlV1* control, const char* name, const char* actor_type, AttoActorCohortV1* cohort);
 #endif
 
+/* How far the actors are with their change to the code that they should run. */
+typedef struct AttoDeployDrainReportV1 {
+    size_t draining;             /* actors that still finish work of the code before */
+    uint64_t receives_cancelled; /* since the last stage, by actors that were late */
+    uint64_t messages_lost;      /* the same: accepted, but only the code before could read them */
+} AttoDeployDrainReportV1;
+
 /* Actors of another runtime. An entry means what the cohort function of the same
  * name means, and a runtime that cannot do something returns its error there.
  * An image pointer is the target's own handle: the endpoint only passes it on
@@ -79,6 +86,8 @@ typedef struct AttoDeployTargetV1 {
     const char* (*reason)(void* target);
     /* What `members` counts, such as "tenant". NULL: actors. */
     const char* member_kind;
+    /* NULL: the members have no such drain. */
+    void (*drain)(void* target, AttoDeployDrainReportV1* out);
 } AttoDeployTargetV1;
 
 /* Like add_cohort_v1. An actor type may also contain dots here. The target must

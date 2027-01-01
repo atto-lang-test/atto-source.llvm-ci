@@ -23,7 +23,7 @@ fnc apply<T>(T value, (fnc(T) => T) change): T { return change(value); }
 fnc turn<T, U>(T value, (fnc(T) => U) change): U { return change(value); }
 fnc open<T>(Box<T> box): int { return 1; }
 fnc size<T>(Array<T> items): int { return items.size; }
-fnc keep<T>(take! Array<T> items): int { return items.size; }
+fnc keep<T>(rebind Array<T> items): int { return items.size; }
 fnc wrap<T>(T value): Box<T> { return new Box<T>(value); }
 fnc first<T>(Source<T> source): T { return source.next(); }
 fnc twice<T>(T value): T { return pick(value, value); }
