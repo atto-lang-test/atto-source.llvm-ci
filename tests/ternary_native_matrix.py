@@ -75,7 +75,7 @@ fnc select_true(borrow Pair p): int {
   return p.first + 9;
 }
 fnc select_false(borrow Pair p): int {
-  return 99 / (p.first - p.first);
+  return Integer.div_trunc(99, p.first - p.first);
 }
 fnc choose(borrow Pair p): int {
   return true

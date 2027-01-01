@@ -42,7 +42,7 @@ jobs:
           test "$(git hash-object stdlib/numeric.atto)" = "5ced991f1d49b3c2a60fdd72b9003c0a4d18cd72"
           test "$(git hash-object stdlib/alloc/int_buffer.atto)" = "25b3d4bc06a0c859aacadaf0795414027a076bdc"
           test "$(git hash-object stdlib/alloc/int_buffer_bundle.atto)" = "07c7083e099a18f1db7097f9639efc677070eb95"
-          test "$(git hash-object stdlib/policy/alloc/bitset.atto)" = "b4535de338cd94b4262627ad63359a4b8820e5cc"
+          test "$(git hash-object stdlib/policy/alloc/bitset.atto)" = "af9c4854968cae42ecb0d5385736350f912b30be"
           test "$(git hash-object stdlib/policy/alloc/linked_list.atto)" = "7768716d5f1a37682b5fc93ae6b24e5c94110f75"
           test "$(git hash-object stdlib/policy/alloc/map.atto)" = "408e1e771d280e55065eeaeef97e0d072e271b4f"
       - name: Execute Rust generator tests and immutable checks
