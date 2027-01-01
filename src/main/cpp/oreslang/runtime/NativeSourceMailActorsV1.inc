@@ -400,7 +400,7 @@ void mail_kick_locked(OresSourceRootContextV1 &context, LocalActor &actor) {
     auto &mail = *actor.mail;
     if (mail.kicked || actor.stopped)
         return;
-    mail.kicked = ores_native_actor_scheduler_try_send(context.scheduler, actor.ref, 0) == ORES_NATIVE_SEND_ACCEPTED;
+    mail.kicked = ores_native_actor_scheduler_try_send(actor_scheduler(context, actor), actor.ref, 0) == ORES_NATIVE_SEND_ACCEPTED;
     require(mail.kicked);
 }
 void mail_force_locked(OresSourceRootContextV1 &context, LocalActor &actor) {
@@ -435,7 +435,7 @@ void mail_wait_locked(LocalActor &actor, OresNativeWakeTicket ticket) {
 // condition, and a retired waiter's ticket is refused by its generation.
 void mail_notify_locked(OresSourceRootContextV1 &context, MailActor &mail) {
     for (auto &ticket : mail.waiters)
-        (void)ores_native_actor_scheduler_publish_wake(context.scheduler, ticket, ORES_NATIVE_WAKE_READY);
+        (void)publish_wake(context, ticket, ORES_NATIVE_WAKE_READY);
     mail.waiters.clear();
 }
 void *mail_storage(LocalActor &actor, size_t bytes, size_t alignment, uint32_t &block) {
@@ -448,9 +448,12 @@ const AttoRegionMemoryV1 *task_memory(const OresSourceTaskContextV1 &task) {
 auto mail_is_text(const MailActor &mail) {
     return [kinds = (mail.move ? mail.move->to : mail.code).descriptor->state_kinds](size_t field) { return kinds[field] == ORES_SOURCE_MAIL_STATE_TEXT; };
 }
-// After main returns: first every accepted message finishes, then actors stop
+// After main returns: first its cancelled tasks end, whose cleanup may still
+// send, and every accepted message finishes. Then actors stop
 // one at a time, newest first, so a child always ends before its creator.
 bool mail_drained_locked(OresSourceRootContextV1 &context) {
+    if (!children_finished(context, 0))
+        return false;
     mail_drop_slots_locked(context, 0);
     if (context.mail_outstanding)
         return false;
@@ -463,9 +466,10 @@ bool mail_drained_locked(OresSourceRootContextV1 &context) {
     }
     return true;
 }
-bool mail_actors_running(OresSourceRootContextV1 &context) {
+// Tasks or general actors that main has to wait for when it returns.
+bool work_left(OresSourceRootContextV1 &context) {
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
-    return std::any_of(context.actors.begin(), context.actors.end(),
+    return !children_finished(context, 0) || std::any_of(context.actors.begin(), context.actors.end(),
                        [](const auto &entry) { return entry.second.mail && !entry.second.stopped; });
 }
 void mail_settle_locked(OresSourceRootContextV1 &context, size_t count) {
@@ -609,7 +613,7 @@ void mail_abandon_frame(OresSourceRootContextV1 &context, MailActor &mail, int64
     auto &task = *mail.frames.at(id).task;
     require(!active && !active_actor && !active_task);
     if (task.ticket.slot_generation)
-        (void)ores_native_actor_scheduler_publish_wake(context.scheduler, task.ticket, ORES_NATIVE_WAKE_CANCELLED);
+        (void)publish_wake(context, task.ticket, ORES_NATIVE_WAKE_CANCELLED);
     task.ticket = {};
     active_task = &task;
     {
@@ -744,9 +748,10 @@ void mail_arm(OresSourceRootContextV1 &context, LocalActor &actor, OresSourceTas
     require(task.generation != UINT64_MAX);
     OresNativeWakeTicket ticket{};
     const auto generation = ++task.generation;
-    require(ores_native_actor_scheduler_reserve_wake(context.scheduler, actor.ref, actor.ref,
+    auto *const scheduler = own_scheduler(context, actor.ref);
+    require(ores_native_actor_scheduler_reserve_wake(scheduler, actor.ref, actor.ref,
                 static_cast<uint64_t>(task.id) + 2, generation, 1, generation, &ticket));
-    require(ores_native_actor_scheduler_transfer_wake(context.scheduler, ticket));
+    require(ores_native_actor_scheduler_transfer_wake(scheduler, ticket));
     ++actor.mail->tickets;
     task.ticket = ticket;
     arm_readiness(context, task.pending, ticket);
@@ -920,7 +925,9 @@ void mail_next(OresSourceRootContextV1 &context, LocalActor &actor) {
         if (mail.tickets || actor.stopped)
             return;
         actor.stopped = actor.retired = true;
-        require(ores_native_actor_scheduler_stop_sealed(context.scheduler, actor.ref));
+        if (actor.isolated)
+            --context.isolated_actors; // whoever waits for its end may start another
+        require(ores_native_actor_scheduler_stop_sealed(actor_scheduler(context, actor), actor.ref));
         mail_notify_locked(context, mail);
         if (!context.mail_outstanding)
             publish_waiter(context, context.drain_waiter);
@@ -930,7 +937,7 @@ void mail_next(OresSourceRootContextV1 &context, LocalActor &actor) {
     if (!mail.spawned && !mail.forced)
         return;
     const bool move = mail_adopt_locked(mail);
-    const auto maximum = mail.code.descriptor->serial ? 1 : mail_live_receives;
+    const auto maximum = mail.code.descriptor->serial & ORES_SOURCE_MAIL_ACTOR_SERIAL ? 1 : mail_live_receives;
     const bool idle = !mail.exclusive && !mail.holder;
     if (mail.forced || move || (!mail.holder && !mail.held.empty()) || (idle && !mail.started) ||
         (idle && (!mail.moving || mail.unread) && !mail.inbox.empty() && mail.receives < maximum) ||
@@ -954,7 +961,7 @@ void mail_turn(OresSourceRootContextV1 &context, LocalActor &actor) {
             mail.move->generation = mail.generation;
         }
         const bool idle = !forced && !move && mail.started && !mail.exclusive && !mail.holder && mail.held.empty();
-        if (idle && (!mail.moving || mail.unread) && !mail.inbox.empty() && mail.receives < (mail.code.descriptor->serial ? 1 : mail_live_receives)) {
+        if (idle && (!mail.moving || mail.unread) && !mail.inbox.empty() && mail.receives < (mail.code.descriptor->serial & ORES_SOURCE_MAIL_ACTOR_SERIAL ? 1 : mail_live_receives)) {
             message = std::move(mail.inbox.front());
             mail.inbox.pop_front();
             if (mail.unread && !mail_readable(message, mail.route.message_type(mail.type)))
@@ -1020,7 +1027,7 @@ bool mail_admit_table(OresSourceRootContextV1 &context, MailImage &image, const 
             !descriptor.name_utf8 || !descriptor.name_bytes || descriptor.name_bytes > 1024 ||
             !valid_text({descriptor.name_utf8, descriptor.name_bytes}) || !descriptor.messages ||
             !descriptor.message_count || descriptor.message_count > 64 || descriptor.init_count > 16 ||
-            descriptor.state_count > 64 || descriptor.serial > 1 || !valid(descriptor.start) || !valid(descriptor.receive) ||
+            descriptor.state_count > 64 || descriptor.serial > ORES_SOURCE_MAIL_ACTOR_ISOLATED || !valid(descriptor.start) || !valid(descriptor.receive) ||
             (descriptor.tear_down.init && !valid(descriptor.tear_down)))
             return false;
         for (uint64_t j = 0; j < descriptor.message_count; ++j)

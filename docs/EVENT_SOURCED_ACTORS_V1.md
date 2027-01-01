@@ -5,8 +5,10 @@ same state after a crash. It can also send messages that are stored together wit
 event, so that neither is lost without the other.
 
 The files follow atto-spec, `architecture/event-sourced-storage-v2.md`. They are journals
-of atto-eventlog.rs, and that program can read and continue them. atto-source.java still
-writes version 1, so an actor cannot move between the two compilers until it has version 2.
+of atto-eventlog.rs, and that program can read and continue them. atto-source.java and
+atto-source.cranelift write the same files, so an actor can move between the three compilers.
+A saved state is used only by the compiler that wrote it, so the first start after such a
+move reads all events.
 
 ## Use
 
@@ -125,5 +127,3 @@ only frozen and wakes up. Its next command gets `Stale`.
   moving the file would then lose the data.
 - Tenant, actor and operation names are ASCII.
 - Hex integers and strings with line breaks are refused. Java accepts them.
-- Java refuses some `==` comparisons and `const` values that use an `int` from a field,
-  such as `s.balance == c`. This compiler accepts them.
