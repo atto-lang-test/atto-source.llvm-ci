@@ -1,8 +1,10 @@
 #include "oreslang/runtime/TenantVmCApi.h"
 #include "oreslang/runtime/TenantVm.hpp"
+#include "oreslang/runtime/TenantVmFiles.hpp"
 #include "oreslang/runtime/TenantVmGuestLoader.hpp"
 #include "oreslang/runtime/TenantVmTypes.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -19,7 +21,8 @@ struct OresVmCVm { VmHandle handle; };
 struct OresVmCActor { VmActor actor; std::uint32_t kind = 0; };
 struct OresVmCServices { ServiceQueue queue; };
 struct OresVmCGuest { LoadedGuest guest; };
-struct OresVmCTypes { ActorTypes types; };
+struct OresVmCTypes { std::shared_ptr<const ActorTypes> types; };
+struct OresVmCFiles { TenantFiles files; };
 
 namespace {
 struct TurnEnd {
@@ -184,6 +187,8 @@ OresVmCActor* spawn(std::uint32_t kind, std::int32_t* status, F start) {
         out->actor = std::move(result.actor);
         out->kind = kind;
         return out.release();
+    } catch (const ValueRefused&) {
+        throw; // for who knows what to do with the reason
     } catch (...) {
         report(status, Status::HeapBudget);
         return nullptr;
@@ -431,7 +436,7 @@ int32_t ores_vm_c_types_read(const char* actors_json, uint64_t actors_json_lengt
     return give(output, capacity, length, [&] {
         if (!types || !sha256 || (!actors_json && actors_json_length)) throw ValueRefused("an argument is NULL");
         // The digest was checked when the library was loaded, so this only tells an old file from a new one.
-        *types = new OresVmCTypes{ActorTypes(text(actors_json, actors_json_length), sha256)};
+        *types = new OresVmCTypes{std::make_shared<ActorTypes>(text(actors_json, actors_json_length), sha256)};
         return std::string();
     });
 }
@@ -441,7 +446,7 @@ int32_t ores_vm_c_to_frame(const OresVmCTypes* t, uint32_t kind, const char* typ
                            uint8_t* output, uint64_t capacity, uint64_t* length) {
     return give(output, capacity, length, [&] {
         if (!t || (!json && json_length)) throw ValueRefused("an argument is NULL");
-        return t->types.to_frame(kind, type ? type : "", text(json, json_length));
+        return t->types->to_frame(kind, type ? type : "", text(json, json_length));
     });
 }
 
@@ -449,7 +454,7 @@ int32_t ores_vm_c_from_frame(const OresVmCTypes* t, uint32_t kind, const uint8_t
                              uint64_t capacity, uint64_t* length) {
     return give(output, capacity, length, [&] {
         if (!t || (!frame && frame_length)) throw ValueRefused("an argument is NULL");
-        return t->types.from_frame(kind, frame, frame_length);
+        return t->types->from_frame(kind, frame, frame_length);
     });
 }
 
@@ -518,14 +523,61 @@ int32_t ores_vm_c_to_frame_with(const OresVmCTypes* t, uint32_t kind, const char
             if (!actors[i]) throw ValueRefused("an actor is NULL");
             targets.push_back({actors[i]->actor.guest_ref(), actors[i]->kind});
         }
-        return t->types.to_frame(kind, type ? type : "", text(json, json_length), targets);
+        return t->types->to_frame(kind, type ? type : "", text(json, json_length), targets);
     });
 }
 int32_t ores_vm_c_message_from_frame(const OresVmCTypes* t, uint32_t kind, const uint8_t* frame, uint64_t frame_length,
                                      char* output, uint64_t capacity, uint64_t* length) {
     return give(output, capacity, length, [&] {
         if (!t || (!frame && frame_length)) throw ValueRefused("an argument is NULL");
-        return t->types.message_from_frame(kind, frame, static_cast<std::size_t>(frame_length));
+        return t->types->message_from_frame(kind, frame, static_cast<std::size_t>(frame_length));
     });
+}
+
+int32_t ores_vm_c_wait_idle(OresVmCHost* h, OresVmCVm* v, uint32_t timeout_ms) {
+    if (!h || !v) return ORES_VM_C_INVALID_ARGUMENT;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        const VmSnapshot now = h->host.snapshot(v->handle);
+        if (now.status == Status::StaleHandle) return ORES_VM_C_OK;
+        if (now.status != Status::Ok) return code(now.status);
+        if (now.inflight == 0 && now.running == 0) return ORES_VM_C_OK;
+        if (std::chrono::steady_clock::now() >= end) return ORES_VM_C_BUSY;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+OresVmCFiles* ores_vm_c_files_new(OresVmCHost* h, uint32_t threads) {
+    if (!h) return nullptr;
+    try { return new OresVmCFiles{{h->host, threads}}; } catch (...) { return nullptr; }
+}
+void ores_vm_c_files_free(OresVmCFiles* f) { delete f; }
+
+OresVmCActor* ores_vm_c_files_open(OresVmCFiles* f, OresVmCVm* v, uint32_t kind, const OresVmCTypes* t, const OresVmCFileGrant* from,
+                                   int32_t* status, char* why, uint32_t why_capacity) {
+    const auto say = [&](const char* reason) {
+        if (!why || !why_capacity) return;
+        const std::size_t length = std::min<std::size_t>(std::strlen(reason), why_capacity - 1);
+        std::memcpy(why, reason, length);
+        why[length] = '\0';
+    };
+    say("");
+    report(status, Status::InvalidArgument);
+    if (!f || !v || !t || !from || !from->root) return nullptr;
+    OresVmCActor* out = nullptr;
+    try {
+        FileGrant grant;
+        grant.root = from->root;
+        grant.max_written_bytes = from->max_written_bytes;
+        for (std::size_t i = 0; i < grant.ceilings.size(); ++i) {
+            const OresVmCFileScopes& scopes = from->ceilings[i];
+            const auto scope = [](const char* s) { return std::string(s ? s : ""); };
+            grant.ceilings[i] = {scope(scopes.allow_read), scope(scopes.allow_write), scope(scopes.deny_read), scope(scopes.deny_write)};
+        }
+        out = spawn(kind, status, [&] { return f->files.open(v->handle, kind, t->types, grant); });
+    } catch (const std::exception& refused) {
+        say(refused.what());
+    }
+    return out;
 }
 } // extern "C"

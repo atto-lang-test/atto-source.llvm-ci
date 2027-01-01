@@ -139,6 +139,7 @@ struct VmSnapshot {
     std::uint64_t cpu_ns = 0;
     std::size_t live_actors = 0;
     std::size_t inflight = 0;
+    std::size_t running = 0; // turns. With none of these and nothing in flight, it does nothing until somebody calls it
     std::uint64_t actor_restarts = 0;
     std::uint64_t mail_lost = 0;
     std::uint64_t actors_terminated = 0;
@@ -288,8 +289,10 @@ public:
     // about. Starting the same kind itself gives a guest an ordinary actor. Guests cannot stop a service.
     // `context` is for the host's own use. It is let go once the service has ended and no message of it is left, perhaps on
     // a carrier with a lock held, so its destructor must be short and must not call this host.
+    // With `one_at_a_time` no message of it can be taken while another is open, so they are handled in the order they came,
+    // as an actor would, and one service cannot hold more than one of the host's threads.
     VmSpawnResult spawn_service(const VmHandle& vm, std::uint32_t kind, const ServiceQueue& queue, std::uint64_t token,
-                                std::shared_ptr<void> context = nullptr);
+                                std::shared_ptr<void> context = nullptr, bool one_at_a_time = false);
     // Never blocks. Exactly one terminal result is delivered per admitted call.
     std::future<TurnResult> call(const VmActor& actor, std::vector<std::uint8_t> payload);
     // The same without a future. Takes the listener only if the status is Ok. The turn may end before this returns.
