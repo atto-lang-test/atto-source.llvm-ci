@@ -1,6 +1,7 @@
 # Hot upgrade of a tenant's actors
 
-`TenantVmHost::upgrade` gives the actors of a running tenant another version of their code, inside the same process and
+`TenantVmHost::upgrade`, or `atto_vm_c_upgrade` in the C API, gives the actors of a running tenant another version of their
+code, inside the same process and
 the same tenant VM. They keep their references, their queued mail and the state of their last committed turn.
 
 ## What happens
@@ -42,7 +43,7 @@ until the tenant ends. Otherwise it is unloaded when `upgrade` returns.
 ## Not there yet
 
 - Actors that take one `int`, compiled by `oreslang-llvmc`, have no contract.
-- The C API, and with it the other host languages, does not offer upgrades.
+- The hosts in other languages have to call `atto_vm_c_upgrade` of the C API, version 8. None does yet.
 - State whose form changed is refused. There are no `upgrade from` blocks here.
 - Mail must have the same types in both versions. Chapter 27 lets old mail finish on the old code.
 - This does not change which tenants may run untrusted code. The same admission applies to every version.
