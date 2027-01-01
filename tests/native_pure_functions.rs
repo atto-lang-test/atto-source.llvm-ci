@@ -89,6 +89,16 @@ const ACCEPTED: &[(&str, &str, i32)] = &[
         42,
     ),
     (
+        "plain_constructor",
+        "define pub class P as
+           pub final int value;
+           pub constructor(int value) { self.value = value; }
+         end
+         pure fnc f(int x): int { val P p = new P(x); return p.value; }
+         pub fnc main(): int { return f(42); }",
+        42,
+    ),
+    (
         "imported",
         "import fnc inc from './honest_lib';
          pure fnc f(int x): int { return inc(x); }
@@ -174,13 +184,24 @@ const REFUSED: &[(&str, &str, &str)] = &[
         "E_UNSUPPORTED: pure fnc 'f'",
     ),
     (
-        // The constructor's own body counts, not only the arguments passed to it.
-        "effect_in_a_constructor_check",
-        "fnc noisy(int x): int { stdio.println(x); return x; }
-         define pub class P as
+        // `plain_constructor` above is this program without the print.
+        "effect_in_a_constructor_body",
+        "define pub class P as
+           pub final int value;
+           pub constructor(int value) { self.value = value; stdio.println(value); }
+         end
+         pure fnc f(int x): int { val P p = new P(x); return p.value; }
+         pub fnc main(): int { return f(1); }",
+        "E_PURE: pure fnc 'f'",
+    ),
+    (
+        // Refused even when the check itself is pure: it can `throw!`, which a
+        // pure body does not support yet.
+        "constructor_with_an_argument_check",
+        "define pub class P as
            pub final int value;
            pub constructor(int value) {
-             if noisy(value) < 1 do throw! new Error(\"bad\"); fi
+             if value < 1 do throw! new Error(\"bad\"); fi
              self.value = value;
            }
          end

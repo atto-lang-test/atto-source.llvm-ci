@@ -39,7 +39,8 @@ Not supported yet, although the spec allows the last three in a `pure` body:
 
 - `pure` on methods, and `pure` together with `using`.
 - Calling a method.
-- `throw!`.
+- `throw!`, and so also building an object whose constructor checks its
+  arguments with `throw!`.
 - Writing to an object or array that the function itself created.
 
 Functions in the standard library are not marked `pure` yet, so a `pure`
