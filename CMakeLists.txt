@@ -3325,6 +3325,11 @@ if(BUILD_TESTING)
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_trap_drains_output.sh"
             "$<TARGET_FILE:oreslang-llvmc>" "${ORE_SOURCE_I64_CLANG}")
     set_tests_properties(native_trap_drains_output PROPERTIES TIMEOUT 180)
+    # Console output must work redirected to a file and /dev/null, not only a pipe.
+    add_test(NAME native_stdout_destinations
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_stdout_destinations.sh"
+            "$<TARGET_FILE:oreslang-llvmc>" "${ORE_SOURCE_I64_CLANG}")
+    set_tests_properties(native_stdout_destinations PROPERTIES TIMEOUT 120)
     # Explicit v1/v2 Atto callable-body grammar through the production native
     # source parser, LLVM IR generator, Clang guest and negative no-IR checks.
     add_test(NAME native_atto_callable_language_versions

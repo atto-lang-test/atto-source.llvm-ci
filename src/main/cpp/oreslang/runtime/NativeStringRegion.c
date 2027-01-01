@@ -122,10 +122,13 @@ static void wake_writer(OutputLane *r) {
     if (written < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
         atomic_store(&r->failed, 1);
 }
+/* O_NONBLOCK does not make regular-file writes nonblocking. They are allowed
+ * because only the lane's own writer thread performs them, never a reactor or
+ * scheduler carrier. Character devices are terminals and /dev/null. */
 static int descriptor_supported(int fd, struct stat *status) {
     if (fstat(fd, status)) return 0;
     if (!S_ISFIFO(status->st_mode) && !S_ISSOCK(status->st_mode) &&
-            !(S_ISCHR(status->st_mode) && isatty(fd))) return 0;
+            !S_ISCHR(status->st_mode) && !S_ISREG(status->st_mode)) return 0;
     int flags = fcntl(fd, F_GETFL);
     return flags >= 0 && (flags & O_ACCMODE) != O_RDONLY;
 }
@@ -189,7 +192,7 @@ int64_t ores_string_region_begin_outputs(int64_t mask) {
     r->mask = (int)mask; r->diagnostic_lane = 1;
     struct stat out_status, err_status;
     /* Validate all requested descriptors before changing either open-file
-     * description. No ambient fd3 discovery; regular-file NIO unsupported. */
+     * description. No ambient fd3 discovery. */
     if ((mask & 1) && !descriptor_supported(STDOUT_FILENO, &out_status)) return 1;
     if ((mask & 2) && !descriptor_supported(STDERR_FILENO, &err_status)) return 1;
     const int shared = mask == 3 && out_status.st_dev == err_status.st_dev &&
