@@ -88,7 +88,7 @@ if [[ ${3:-} == --binding-arrow-only ]]; then
     positive arrow-scoped-set 42 'pub fnc main(): int { if true { let int a <- 0; set a <- 42; return a; } else { return 0; } return 0; }'
     positive arrow-scoped-set-expression 42 'pub fnc main(): int { if true { let int a = 20; set a <- a*2+2; return a; } else { return 0; } return 0; }'
     positive arrow-copy-source 42 'pub fnc main(): int { let int a = 10; let int b = 16; set a <- a + b; return a + b; }'
-    positive arrow-checked-division 42 'pub fnc main(): int { let int a = 84; set a <- a / 2; return a; }'
+    positive arrow-checked-division 42 'pub fnc main(): int { let int a = 84; set a <- Integer.div_trunc(a, 2); return a; }'
     positive arrow-boolean-expression 42 'pub fnc main(): int { let bool a = false; set a <- !a; return a ? 42 : 0; }'
     positive arrow-scoped-expression 42 'pub fnc main(): int { if true { let int a = 21; set a <- a * 2; return a; } else { return 0; } return 0; }'
     positive arrow-loop 42 'pub fnc main(): int { let int i = 0; loop { if i >= 7 do break; fi set i <- i + 1; } return i * 6; }'

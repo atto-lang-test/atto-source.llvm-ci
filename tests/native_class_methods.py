@@ -34,12 +34,18 @@ def main():
           fnc twice(other: ValueCell):int{return read(other)+read(borrow! other);}
           fnc both(ValueCell left, ValueCell right):int{return left.value+right.value;}
           pub fnc main():int{let ValueCell c=new ValueCell();return twice(c)+both(c,c)+c.sum(c);}'''}),
+        # `borrow!` of a copyable value into a plain parameter reads it.
+        ('plain-copyable-parameter', {'main.atto': '''define class ValueCell as pub let int value=7;end
+          fnc read(int n):int{return n;}
+          fnc pick(bool b):int{if b do return 1;fi return 0;}
+          pub fnc main():int{let ValueCell c=new ValueCell();val int n=17;val b=true;
+            val int a=read(borrow! n)+read(borrow! c.value);return a+read(n: borrow! n)+pick(borrow! b);}'''}),
         ('canonical-field-set-arrow', {'main.atto': 'define class Flag as pub let int count=2; end pub fnc main():int{val Flag f=new Flag();set f.count <- f.count+40;return f.count;}'}),
         ('canonical-mut-parameter-reloan', {'main.atto': """
           define class Budget as pub let int remaining=40;end
           fnc change(mut Budget b):void{set b.remaining <- b.remaining+1;return;}
           fnc forward(mut Budget b):void{change(b);change(b);return;}
-          pub fnc main():int{val Budget b=new Budget();forward(mut b);return b.remaining;}
+          pub fnc main():int{val Budget b=new Budget();forward(borrow! b);return b.remaining;}
         """}),
         ('canonical-val-mut-field', {'main.atto': """
           define class Holder as pub val mut int fixed=42; end
@@ -185,10 +191,10 @@ pub fnc main():int{let ValueCell v=new ValueCell(42);return v.read();}
          'define class Budget as pub let int remaining=40;end fnc change(mut Budget b):void{set b.remaining <- 42;return;} pub fnc main():int{val Budget b=new Budget();change(b);return b.remaining;}',
          {}, 'borrowed argument requires explicit'),
         ('canonical-mut-readonly-upgrade',
-         'define class Budget as pub let int remaining=40;end fnc change(mut Budget b):void{set b.remaining <- 42;return;} fnc forward(borrow! Budget b):void{change(mut b);return;} pub fnc main():int{return 0;}',
+         'define class Budget as pub let int remaining=40;end fnc change(mut Budget b):void{set b.remaining <- 42;return;} fnc forward(Budget b):void{change(borrow! b);return;} pub fnc main():int{return 0;}',
          {}, 'cannot mutably reborrow shared parameter'),
         ('canonical-mut-double-loan',
-         'define class Budget as pub let int remaining=40;end fnc change(mut Budget a, mut Budget b):void{set a.remaining <- b.remaining;return;} pub fnc main():int{val Budget b=new Budget();change(mut b, mut b);return b.remaining;}',
+         'define class Budget as pub let int remaining=40;end fnc change(mut Budget a, mut Budget b):void{set a.remaining <- b.remaining;return;} pub fnc main():int{val Budget b=new Budget();change(borrow! b, borrow! b);return b.remaining;}',
          {}, 'active native borrow'),
         ('canonical-private-field-set-arrow', 'define class Flag as let int count=2;end pub fnc main():int{val Flag f=new Flag();set f.count <- 42;return 0;}',{},'private class field'),
         ('public-constructor-private-class', 'define class ValueCell as let int value=42;pub constructor(){return;}end pub fnc main():int{return 0;}',{},'public constructor requires a public class'),
@@ -198,7 +204,7 @@ pub fnc main():int{let ValueCell v=new ValueCell(42);return v.read();}
         ('private-method', '''define class ValueCell as let int value=42;hidden():int{return self.value;}end
           pub fnc main():int{let ValueCell b=new ValueCell();return b.hidden();}''',{},'private instance method'),
         ('readonly-write', '''define class ValueCell as let int value=42;
-          pub write():void{self.value=2;return;}end pub fnc main():int{return 0;}''',{},'shared class borrow'),
+          pub write(self):void{self.value=2;return;}end pub fnc main():int{return 0;}''',{},'shared class borrow'),
         ('immutable-owner-mut-method', COUNTER+'pub fnc main():int{let Counter c=new Counter();c.add(2);return c.read();}',{},'immut'),
         ('shared-receiver-escalation', COUNTER+'''fnc bad(borrow Counter c):int{c.add(2);return 0;}
           pub fnc main():int{return 0;}''',{},'mutably reborrow shared'),
@@ -268,12 +274,14 @@ pub fnc main():int{let ValueCell v=new ValueCell(42);return v.read();}
         ('plain-class-parameter-escalation', '''define class ValueCell as pub let int value=42;end
           fnc change(mut ValueCell other):void{set other.value <- 1;}
           fnc pass(ValueCell other):int{change(borrow! other);return other.value;}
-          pub fnc main():int{let mut ValueCell c=new ValueCell();return pass(c);}''',{},'borrow mode does not match borrowed parameter'),
+          pub fnc main():int{let mut ValueCell c=new ValueCell();return pass(c);}''',{},'cannot mutably reborrow shared parameter'),
         ('plain-class-parameter-transfer', '''define class ValueCell as pub let int value=42;end
           fnc read(ValueCell other):int{return other.value;}
-          pub fnc main():int{let ValueCell c=new ValueCell();return read(take! c);}''',{},'borrowed argument requires explicit'),
+          pub fnc main():int{let ValueCell c=new ValueCell();return read(take! c);}''',{},'only reads its value; declare it rebind or mut'),
+        ('plain-copyable-parameter-exclusive', '''fnc read(int n):int{return n;}
+          pub fnc main():int{let int n=1;return read(borrow! mut n);}''',{},'may only be passed to a borrowed parameter'),
         ('plain-class-parameter-after-move', '''define class ValueCell as pub final int value=42;end
-          fnc consume(take! ValueCell other):int{return other.value;}
+          fnc consume(rebind ValueCell other):int{return other.value;}
           fnc read(ValueCell other):int{return other.value;}
           pub fnc main():int{let ValueCell c=new ValueCell();let int first=consume(take! c);return first+read(c);}''',{},'borrow of moved class'),
         ('static-no-instance-receiver', '''define class ValueCell as let int value=42;
@@ -315,8 +323,8 @@ end
 pub fnc main():int{let ValueCell v=new ValueCell(42);return v.read();}
 ''', {},
          'native scalar constructor must be the last class member'),
-        ('implicit-shared-cannot-mutate',
-         (implicit_self / 'mut-receiver.atto').read_text().replace('answer(mut self)()', 'answer()'), {},
+        ('implicit-readonly-self-cannot-mutate',
+         (implicit_self / 'mut-receiver.atto').read_text().replace('answer(mut self)()', 'answer(self)'), {},
          "cannot mutably reborrow shared parameter 'self'"),
         ('implicit-wrong-arity-no-free-fallback',
          (implicit_self / 'wrong-arity-no-free-fallback.atto').read_text(), {},

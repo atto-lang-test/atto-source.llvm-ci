@@ -26,6 +26,8 @@ v2_imports! {
     task_cancel:"ores_source_cli_task_cancel",1;
     scope_begin:"ores_source_cli_task_scope_begin",1;
     scope_finish:"ores_source_cli_task_scope_finish",2;
+    scope_open:"ores_source_cli_task_scope_open",1;
+    scope_close:"ores_source_cli_task_scope_close",3;
     scope_result:"ores_source_cli_task_scope_result",0;
     stream_subscribe:"ores_source_cli_stream_subscribe",3;
     stream_request:"ores_source_cli_stream_request",3;
@@ -179,6 +181,9 @@ pub(super) fn declare_layouts(
         shapes.extend(task.layout.iter().cloned());
     }
     shapes.extend(program.channels.iter().cloned());
+    for thread in &program.threads {
+        shapes.extend([thread.argument.clone(), thread.result.clone()]);
+    }
     for actor in &program.mail_actors {
         shapes.extend(actor.messages.iter().chain(&actor.init).cloned());
     }
@@ -289,7 +294,7 @@ impl AccessIds<FuncId> {
                 serve_callbacks: BTreeMap::new(),
                 task_callbacks: BTreeMap::new(),
                 task_v2_prepare: BTreeMap::new(),
-                value_layouts: BTreeMap::new(),
+                value_layouts: ValueLayouts::default(),
                 array_access: None,
                 texts: BTreeMap::new(),
                 locals: LocalStorage::Ssa(vec![]),
@@ -301,7 +306,9 @@ impl AccessIds<FuncId> {
                 breaks: vec![],
                 continues: vec![],
                 fail,
-                exception: fail,
+                exception: None,
+                raised: None,
+                protects: Vec::new(),
             };
             match kind {
                 0 => {
@@ -536,6 +543,7 @@ impl Lower<'_, '_> {
     pub(super) fn layout_pointer(&mut self, layout: &ActorValueLayout) -> Result<Value, String> {
         let global = *self
             .value_layouts
+            .layouts
             .get(layout)
             .ok_or("E_V2_TRANSFER_LAYOUT")?;
         Ok(self.builder.ins().symbol_value(I64, global))
@@ -665,6 +673,10 @@ impl Lower<'_, '_> {
             CliOp::ActorStageReplyV2(schema) => {
                 let function = self.imports.v2.as_ref().ok_or("E_V2_RUNTIME")?.stage;
                 self.cli_checked(function, args, schema, REPLY_ERROR_SCHEMA, false)
+            }
+            CliOp::TaskScopeOpen => {
+                let function = self.imports.v2.as_ref().ok_or("E_V2_RUNTIME")?.scope_open;
+                Ok(self.http_out(function, args))
             }
             CliOp::TaskCancel => {
                 let function = self.imports.v2.as_ref().ok_or("E_V2_RUNTIME")?.task_cancel;
@@ -870,6 +882,7 @@ fn callback(
     let serve_callbacks = serve_refs(module, &mut ctx, graph);
     let task_callbacks = task_refs(module, &mut ctx, graph);
     let (task_v2_prepare, value_layouts, array_access) = v2_refs(module, &mut ctx, graph);
+    let counters = graph.counters(module, &mut ctx);
     let mut fbctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut fbctx);
     let entry = b.create_block();
@@ -895,7 +908,7 @@ fn callback(
     one_guard(&mut b, storage, fail);
     let arrays = b.ins().iadd_imm_s(storage, array_offset);
     let state = b.ins().iadd_imm_s(storage, state_offset);
-    let depth = constant(&mut b, 0);
+    let depth = constant(&mut b, control::IN_ACTOR);
     let mut lower = Lower {
         builder: &mut b,
         imports: refs,
@@ -911,12 +924,14 @@ fn callback(
         array_context: Some(arrays),
         array_frame: None,
         actor_heap: None,
-        counters: Counters::Refused,
+        counters,
         depth,
         breaks: vec![],
         continues: vec![],
         fail,
-        exception: fail,
+        exception: None,
+        raised: None,
+        protects: Vec::new(),
     };
     match kind {
         CallbackKind::Prepare => {

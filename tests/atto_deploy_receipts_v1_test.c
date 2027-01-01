@@ -114,6 +114,9 @@ static int vectors(const char* path) {
 /* The reply to "10% traffic" is lost and an operator rolls back meanwhile. The
  * late retry must report the old success without routing anyone again. */
 static void lost_reply(void) {
+    AttoDeployRequestV1 keyed = stage(); /* the host of a cohort gives the keys */
+    keyed.key_argument = 1;
+    CHECK(submit(issue(), keyed) == ATTO_DEPLOY_INVALID_ARGUMENT && got.operation.sequence);
     CHECK(submit(issue(), stage()) == ATTO_DEPLOY_OK && got.kind == ATTO_DEPLOY_OP_STAGE);
     const AttoDeployOperationIdV1 id = issue();
     const AttoDeployRequestV1 ten = traffic(1000);
@@ -168,7 +171,7 @@ static void bad_ids(void) {
     bad.namespace_id ^= 1;
     CHECK(submit(bad, traffic(1000)) == ATTO_DEPLOY_OUTCOME_UNKNOWN);
     CHECK(atto_actor_cohort_operation_status_v1(cohort, bad, &got) == ATTO_DEPLOY_OUTCOME_UNKNOWN);
-    CHECK(submit(id, (AttoDeployRequestV1){.kind = (AttoDeployOperationKindV1)7}) == ATTO_DEPLOY_INVALID_ARGUMENT);
+    CHECK(submit(id, (AttoDeployRequestV1){.kind = (AttoDeployOperationKindV1)8}) == ATTO_DEPLOY_INVALID_ARGUMENT);
     /* None of those used the ID up. A later ID running first does. */
     CHECK(submit(issue(), traffic(0)) == ATTO_DEPLOY_OK);
     CHECK(submit(id, traffic(1000)) == ATTO_DEPLOY_RECEIPT_EXPIRED);

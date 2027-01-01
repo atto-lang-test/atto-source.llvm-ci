@@ -5,13 +5,15 @@
  * each index and each call target also depends on a comparison that is data, not control flow. The
  * branch still gives Wasm its trap; the clamp holds when the branch is predicted wrongly.
  *
- * lower_guest.py includes this in the generated C, after wasm2c's macros and before their first use.
+ * lower-guest includes this in the generated C, after wasm2c's macros and before their first use.
  *
  * Not covered: branch target injection into the indirect call itself, return prediction, speculative
  * store bypass of a spilled index, and host code that handles guest values.
  */
 #ifndef ORES_VM_GUEST_SPECULATION_H
 #define ORES_VM_GUEST_SPECULATION_H
+
+#include "guest_clamp.h"
 
 #if WASM_RT_USE_SEGUE_FOR_THIS_MODULE || WABT_BIG_ENDIAN
 #error "speculative clamps do not cover this addressing mode"
@@ -26,26 +28,6 @@
 #else
 #define ORES_VM_CALL_BARRIER() ((void)0)
 #endif
-
-/* index < limit ? index : 0, without a branch. The asm hides from the compiler what the earlier
- * bounds check proved; otherwise it would delete the clamp as redundant. */
-static inline u64 ores_vm_clamp(u64 index, u64 limit) {
-#if defined(ORES_VM_TEST_NO_CLAMP) /* test builds only: shows that the tests notice a missing clamp */
-  (void)limit;
-  return index;
-#elif defined(__aarch64__)
-  u64 out;
-  __asm__("cmp %1, %2\n\tcsel %0, %1, xzr, lo" : "=r"(out) : "r"(index), "r"(limit) : "cc");
-  return out;
-#elif defined(__x86_64__)
-  u64 mask;
-  __asm__("cmpq %2, %1\n\tsbbq %0, %0" : "=r"(mask) : "r"(index), "r"(limit) : "cc");
-  __asm__("" : "+r"(mask));
-  return index & mask;
-#else
-#error "no speculative clamp for this architecture"
-#endif
-}
 
 /* The whole region: linear memory, then this turn's scratch. A constant, so it cannot itself be a
  * stale or mispredicted load. */

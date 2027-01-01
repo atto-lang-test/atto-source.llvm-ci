@@ -297,6 +297,8 @@ int main(int argc, char** argv) {
     for (const auto invalid : {"borrow! mut!foo", "borrow! mut!! foo",
                                "borrow! mut!/*gap*/ foo", "borrow! mut!"})
         reject_with_diagnostic(invalid, "E_BANG_KEYWORD_WHITESPACE");
+    for (const auto invalid : {"mut foo", "mut! foo", "mut foo.bar"})
+        reject_with_diagnostic(invalid, "E_CALLSITE_MUT_REQUIRES_BORROW");
     reject_with_diagnostic("borrow! mut! mut foo", "duplicate mutable borrow qualifier");
     reject_with_diagnostic("borrow! mut mut! foo", "duplicate mutable borrow qualifier");
     {
@@ -419,7 +421,7 @@ int main(int argc, char** argv) {
                              "let a = 20; set a <- a * 2 + 2; return a;",
                              "let int a = 0; set a = 42; return a;",
                              "let int a = 10; let int b = 16; set a <- a + b; return a + b;",
-                             "let int a = 84; set a <- a / 2; return a;",
+                             "let int a = 84; set a <- Integer.div_trunc(a, 2); return a;",
                              "let bool flag = false; set flag <- !flag; return flag ? 42 : 0;",
                              "let bool flag <- true; return flag ? 42 : 0;",
                              "let bool flag <- false; set flag <- true; return flag ? 42 : 0;"}) {

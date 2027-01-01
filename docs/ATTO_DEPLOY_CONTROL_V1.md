@@ -36,6 +36,36 @@ atto-deploy promote  --cohort pricing     # or: rollback, then abort
 `$DIGEST` comes from the build record. Computing it from the file being
 deployed would check nothing.
 
+## Found by service name
+
+Instead of a path, a host can give the name of its service:
+
+```c
+atto_deploy_control_open_service_v1("pricing", &control);
+```
+
+`atto-deploy inspect --service pricing` then finds every process of that service,
+and `--host web1 --host web2` finds them on other machines. There is no registry:
+the directory is the list.
+
+- **Path.** `DIR/SERVICE/PID.sock`. DIR is `$ATTO_DEPLOY_DIR`, or
+  `/tmp/atto-deploy-UID` with the number of the process's user. A process whose
+  name is taken uses `PID-1.sock` and so on.
+- **Name.** `a` to `z`, `0` to `9`, `.`, `_` and `-`, starting with a letter or
+  digit, at most 48 bytes.
+- **Access.** Both directories are made with mode 0700. One that belongs to
+  another user, or that others can enter, is refused.
+- **After a crash** the socket file stays until the next process of the service
+  starts and removes it. Until then `atto-deploy` reports a process that does not
+  answer, because a busy process can look the same.
+- **Starting together.** A process holds a lock on `DIR/SERVICE/.lock` while it
+  removes dead sockets and creates its own. On macOS, opening that file with
+  `O_CREAT` can fail with ENOENT while another process makes it. Try again then.
+- **systemd.** With `PrivateTmp=yes` the operator sees another `/tmp`. Set
+  `ATTO_DEPLOY_DIR` to a private directory, for the service and for the operator.
+
+A runtime of another backend that follows these rules is found in the same way.
+
 ## Automatic canary
 
 The process can run the whole rollout by itself:
@@ -60,6 +90,66 @@ and so does an actor that the host calls unhealthy
   rolled back: after a failure the canary is `halted`, and the actors stay on the
   new version until an operator acts.
 - If the process dies during a canary, the next one runs the old version.
+
+### One canary in several processes
+
+With several `--socket` options, `atto-deploy canary` decides once for all of
+them. Each process runs a *held* canary: after a step has passed it waits, and the
+command releases the step when every process has passed it.
+
+- One process that rolls back takes the version back from all of them. So do
+  more than `--failures` failures in all processes together, and a process that
+  no longer answers.
+- `--samples` is for each process. A step in which a process has no actor on the
+  new version passes there at once.
+- The canary needs the command. If it stops, every process takes the version
+  back when its step runs out of time.
+- After the last step the processes promote one by one. If one of them fails in
+  that moment, the others may already run the new version. The command then shows
+  the outcome of each and exits with status 4.
+
+The rule is `canary_held_decide` in atto-common-source
+`stdlib/core/canary_control.atto`.
+
+## Tenants
+
+A process that runs tenants in VMs can offer the programs that they run. Each program is one cohort, and its members are
+tenants:
+
+```c
+AttoVmCDeployOptions options = {.service = "shop"};
+AttoVmCDeploy* deploy = atto_vm_c_deploy_new(host, &options, &status, why, sizeof why);
+atto_vm_c_deploy_offer(deploy, "checkout", library, why, sizeof why);
+OresVmCVm* vm = atto_vm_c_deploy_open(deploy, "checkout", "customer-17", &limits, &status);
+while (running) atto_vm_c_deploy_poll(deploy, 100);   /* on a thread that does nothing else */
+```
+
+These functions are in `TenantVmCApi.h` from version 9 on, and `TenantVmDeploy.hpp` has the same for C++. An image is a
+library from `atto-lower-guest`, so use `--image` and not `--source`.
+
+- **A tenant switches as a whole**, by a [hot upgrade](TENANT_VM_HOT_UPGRADE_V1.md). Percentages count tenants. Which ones
+  try a version follows from the version and the tenant's name, so it is the same in every process, and a tenant that is
+  opened meanwhile starts on the code that it would have been switched to. `--key-argument` and `--drain-policy` are refused.
+- **What has to fit.** The actors that both versions have need the same numbers, messages and form of state, because going back
+  is an upgrade too. One version may have more kinds of actor after those.
+- **Added kinds.** A tenant goes back to a version without a kind only when it has no actor of that kind, and no `main` that
+  could start one. Until then it keeps the newer code and is tried again every second, like one without the memory below. So do
+  not rely on `rollback` alone for a version whose new actors live long: deploy a corrected version that has the kind too.
+- **Late tenants.** A tenant with a turn in progress switches when that ends. The change is accepted without waiting for it.
+  `on_candidate` counts the tenants that have switched. Until all have, no step of a canary passes, and `promote` and
+  `abort` return `BUSY`. `poll` tries them again.
+- **No memory.** A tenant whose limit has no room for the new version keeps its code and is tried again every second. It counts as
+  unhealthy and as a failure of a canary, and `promote` stays `BUSY` while there is one. `rollback` and then `abort` always
+  end such a deploy. If a tenant has no room to go *back*, `abort` does not wait for it. It is then the only one that still
+  runs the dropped version, `stable_unhealthy` counts it, and the version stays loaded until it can switch or has ended.
+- **Canary.** A good message is a turn that ended well on the new version. These are failures: an actor that restarts or is
+  terminated, a tenant that fails as a whole, and one that lacks the memory to switch. All customers of one tenant count
+  together, so one busy tenant can supply all the evidence for a step.
+- **Health.** A tenant is unhealthy if it had such a failure since it got its present code.
+- **Few tenants.** With ten of them, 1 percent is probably none, and that step passes at once.
+- **After a restart.** With a store, tenants are opened on the promoted version. Without one they start on the library that the
+  host offers. No state of a tenant survives the process in either case.
+- **Limits.** One process can offer 64 programs. A tenant that is shutting down keeps the version it has.
 
 ## Surviving a restart
 
@@ -118,10 +208,11 @@ tab-separated fields, starting with `atto-deploy-control/1`:
 |---|---|
 | Inventory | `inspect` |
 | New operation ID | `issue`, cohort |
-| Stage | `stage`, cohort, namespace, sequence, epoch, SHA-256 (lower-case hex), absolute path |
+| Stage | `stage`, cohort, namespace, sequence, epoch, SHA-256 (lower-case hex), absolute path. Then, if wanted, `argument:N`: actors with equal values of their Nth constructor argument, counted from 1, get the version together. And `drain:cancel` or `drain:roll-back`: what happens to actors that are not ready in time |
 | Traffic | `traffic`, cohort, namespace, sequence, epoch, basis points (0 to 10000) |
 | Promote or abort | `promote` or `abort`, cohort, namespace, sequence, epoch |
-| Start a canary | `canary-start`, cohort, namespace, sequence, epoch, basis points of each step (`100,1000,10000`), then `samples,milliseconds,failures`: the first two per step, the last in total |
+| Start a canary | `canary-start`, cohort, namespace, sequence, epoch, basis points of each step (`100,1000,10000`), then `samples,milliseconds,failures`: the first two per step, the last in total. A final `,held` makes it wait after each step |
+| Release a held canary | `canary-continue`, cohort, namespace, sequence, epoch of the step |
 | Stop a canary | `canary-cancel`, cohort, namespace, sequence |
 | Look up a receipt | `receipt`, cohort, namespace, sequence |
 
@@ -133,10 +224,45 @@ The reply starts with `atto-deploy-control/1`, the numeric status and its name
 process would run as `after_restart`. Both are a digest or `host`, the built-in
 version. `unconfirmed_starts` appears when starts have been counted. The reply to
 `promote` has the same lines. After a canary has started, `canary`,
-`canary_step`, `canary_samples` (in this step) and `canary_failures` follow.
+`canary_step`, `canary_samples` (in this step) and `canary_failures` follow. A held canary
+also has `canary_waiting`: 1 when its step has passed and can be released. Another
+epoch gives `STALE_EPOCH`, a step that does not wait `BUSY`, and a canary that is
+over `NO_CANDIDATE`. `held_canary 1` at the top of the inventory says that this
+endpoint knows them.
+
+`key argument:N` after `candidate` shows what the staged version's actors are
+chosen by; without the line it is the actor's own key. `rollout_key 1` at the top
+says that this endpoint knows such keys, and an older one refuses the longer
+`stage` request. Cohorts of source actors refuse it too, because their host gives
+each actor its key (`atto_actor_cohort_add_v1`; `atto_deploy_text_key_v1` makes one
+from a text). See [Rollout by customer](general-actor-hot-upgrade-v1.md#rollout-by-customer).
+
+`drain cancel` or `drain roll-back` after `candidate` shows what the staged version was
+staged with; without the line the process follows its own `--actor-drain-policy`.
+`drain_policy 1` at the top says that this endpoint knows the choice, and an older one
+refuses the request. Cohorts of source actors and tenants refuse it too. See
+[When the time runs out](general-actor-hot-upgrade-v1.md#when-the-time-runs-out).
+
+For general actors, three lines follow `candidate_unhealthy`. `draining` counts the actors
+that still finish work of the code they had before; spawned actors only.
+`receives_cancelled` and `messages_lost` say what late actors gave up under the policy
+`cancel`, since the last `stage` in this process or, before the first, since it started.
+The sums are final once `draining` is 0 and no more traffic is moved.
+
+`member_kind` after `epoch` says what `members` counts, such as `tenant`. Without the line it is actors.
+
+`arguments` before `stable` lists what the constructor of the stable version takes:
+`customer:String,number:int`, in order, with the type `int`, `String` or `other`,
+or `none`. `atto-deploy` finds the position for `--key-argument customer` there; a
+`stage` request always has the position. The line is missing for cohorts of source
+actors, and for a program from a compiler that did not write this down
+(`atto_source_mail_arguments_v1`).
 
 For a change, `ran 1` means the operation ran, now or earlier (`replayed 1`), and
 `result` is its outcome. `ran 0` means nothing ran for this request.
+
+If a cohort refuses a change, `reason` can say why, for a person to read. Go by its name and not by its place. A receipt that
+is looked up later may not have it. `error` is something else: the request was malformed or named no cohort, so no cohort has seen it.
 
 `inspect` prints `unknown` for the traffic share and the images if the host has
 changed the routing itself, because the endpoint did not see that change.
@@ -155,9 +281,9 @@ Receipts live in memory: after a restart, old IDs return `OUTCOME_UNKNOWN`. The
   command, also on other machines; the processes do not know about each other.
 - Native programs only: cohorts of source actors (`AttoActorCohortV1`), and
   [general actors](general-actor-hot-upgrade-v1.md#with-atto-deploy) compiled by
-  atto-source.llvm or atto-source.cranelift.
-- An automatic canary covers one process. If the host runs its own through the
-  cohort API, `inspect` does not show it and changes return `BUSY`.
+  atto-source.llvm or atto-source.cranelift. [Tenants](#tenants) from any host of `libtenantvm`.
+- If the host runs its own canary through the cohort API, `inspect` does not show
+  it and changes return `BUSY`.
 - Receipts and actor state do not survive a restart.
 - The store has been tested against killed processes, not power loss.
 - A client that stalls keeps others waiting for up to 2 seconds. `poll` itself
@@ -167,6 +293,12 @@ Receipts live in memory: after a restart, old IDs return `OUTCOME_UNKNOWN`. The
 
 `tests/atto_deploy_general_actors_v1.mjs` covers general actors with the same
 `atto-deploy` binary.
+
+`tests/tenant-vm/deploy_test.cpp` covers tenants.
+
+With `ATTO_DEPLOY_CRASH`, `scripts/test-atto-deploy-control-v1.sh` also checks every moment at which the process or the power
+can fail while the store is written: a new process must run the version that the last reply promised
+([how](https://github.com/atto-lang/atto-deploy.rs/blob/main/docs/STORE_CRASH_CHECK.md)).
 
 `scripts/test-atto-deploy-control-v1.sh` compiles real actors, starts a process
 with 48 of them under constant load, and deploys to it with the `atto-deploy`

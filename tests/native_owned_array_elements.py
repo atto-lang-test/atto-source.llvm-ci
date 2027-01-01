@@ -28,7 +28,7 @@ end""")
 TARGET = """define class Target as pub val int id; end
 define class Registry as
   pub val Array<Target> targets = new Array<Target>();
-  pub append(mut self)(take! Target target):void {
+  pub append(mut self)(rebind Target target):void {
     self.targets.add(take! target); return;
   }
 end
@@ -44,7 +44,7 @@ POSITIVE = {
     }
     pub fnc main():int {
       val Array<int> values=new Array<int>();
-      values.add(20); append(mut values); return sum(values);
+      values.add(20); append(borrow! values); return sum(values);
     }""",
     "borrowed-array-literal": """define class Segment as pub val int id; end
     fnc segment(int id):Segment {return new Segment(id);}
@@ -64,7 +64,7 @@ POSITIVE = {
       values.add(42);return new Inner(take! values);
     }
     fnc make_outer():Outer {return new Outer(make_inner());}
-    fnc read(borrow! Outer owner):int {return owner.inner.read();}
+    fnc read(Outer owner):int {return owner.inner.read();}
     pub fnc main():int {return read(make_outer());}""",
     "returned-default-array-and-iteration-loan": MUTABLE_NODE + TREE + """
     fnc make():Tree {return new Tree();}
@@ -109,7 +109,7 @@ POSITIVE = {
       current.change(20); return;
     }
     pub fnc main():int {
-      val Tree tree=new Tree(); tree.append(); update(mut tree);
+      val Tree tree=new Tree(); tree.append(); update(borrow! tree);
       val node=tree.nodes.get(0);
       return node.read();
     }""",
@@ -188,7 +188,7 @@ POSITIVE = {
         }
         pub fnc main():int {
           val Tree tree=new Tree(); tree.append();
-          val int result=mutate(mut tree);
+          val int result=mutate(borrow! tree);
           if result eq 1 do return tree.nodes[0].read(); fi
           return 0;
         }""",
@@ -209,7 +209,7 @@ NEGATIVE = {
     }
     pub fnc main():int {
       val Array<int> values=new Array<int>();
-      return bad(mut values,values);
+      return bad(borrow! values,values);
     }""",
     "array-formal-wrong-type": """fnc bad(Array<int> values):int {return 42;}
     pub fnc main():int {return bad(Array.of("wrong"));}""",

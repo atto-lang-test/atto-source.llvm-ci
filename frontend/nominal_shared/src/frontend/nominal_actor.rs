@@ -85,6 +85,7 @@ impl Declarations {
                 Ty::Int => (1, 0, vec![], 0),
                 // A general actor reference is an unforgeable address.
                 Ty::ActorRef(actor) if d.is_mail_actor(actor) => (1, 0, vec![], 0),
+                Ty::Double => (1, 0, vec![], 0),
                 Ty::Bool => (2, 0, vec![], 0),
                 Ty::Text => (3, 0, vec![], 0),
                 Ty::Bytes => (9, 0, vec![], 0),
@@ -161,24 +162,31 @@ impl Declarations {
                     .ok_or_else(|| error("unknown actor module"))?,
                 name,
             ),
-            _ => return Err(error("actor name path")),
+            path => match &generics::placed_name(path)? {
+                Some((owner, name)) => return self.actor_named(*owner, name),
+                None => return Err(error("actor name path")),
+            },
         };
-        if owner != unit
-            && !self.units[owner]
-                .actors
-                .iter()
-                .any(|actor| actor.name == *name && actor.public)
-        {
+        let (home, declared) = namespace::type_home(&self.units, owner, name);
+        let public = self.units[home]
+            .actors
+            .iter()
+            .find(|actor| actor.name == declared)
+            .map_or(Visibility::Private, |actor| actor.public);
+        if !self.admits((owner, name, None), unit, public) {
             return Err(error("private actor"));
         }
+        self.actor_named(owner, name)
+    }
+    fn actor_named(&self, owner: usize, name: &str) -> Result<usize, String> {
         self.actor_names
-            .get(&(owner, name.clone()))
+            .get(&(owner, name.to_owned()))
             .copied()
             .ok_or_else(|| error("unknown actor"))
     }
     pub(super) fn actor_value_shape(&self, ty: Ty) -> Result<ActorValueShape, String> {
         let kind = match ty {
-            Ty::Int => 1,
+            Ty::Int | Ty::Double => 1,
             Ty::Bool => 2,
             Ty::Text => 3,
             Ty::Void => 5,
@@ -318,7 +326,7 @@ impl Checker<'_> {
             ));
         }
         self.state_taken.remove(&index);
-        if matches!(ty, Ty::Int | Ty::Bool) {
+        if matches!(ty, Ty::Int | Ty::Double | Ty::Bool) {
             return Ok(self.cli_value(Ty::Void, CliOp::ActorScalarStateSet(index), vec![value]));
         }
         Ok(self.cli_value(Ty::Void, CliOp::ActorStateSet(index, schema), vec![value]))
@@ -404,7 +412,7 @@ impl Checker<'_> {
             all_return &= returned;
             if !returned {
                 if let Some(previous) = &continuing {
-                    Self::check_request_join(scope, previous, &arm_scope)?;
+                    self.check_request_join(scope, previous, &arm_scope)?;
                 }
                 Self::merge_moves(&mut moved, &arm_scope);
                 continuing_reply |= self.claimed_http;
@@ -507,7 +515,7 @@ impl Checker<'_> {
             && (self.signature.name != "main"
                 || self.signature.unit + 1 != self.declarations.units.len()
                 || self.signature.owner.is_some()
-                || !self.signature.public
+                || self.signature.public != Visibility::Public
                 || !self.signature.params.is_empty())
         {
             return Err(error(
@@ -533,18 +541,17 @@ impl Checker<'_> {
                     .expect(*ty, ty.owner())?,
             );
         }
+        // Its place among the unary actors, which have a table of their own.
+        let descriptor = self.declarations.actors[..id]
+            .iter()
+            .filter(|a| a.generic.is_some())
+            .count();
         Ok(self.cli_value(
             Ty::SpawnFuture(id),
             if contract.v2 {
-                CliOp::ActorSpawnV2(
-                    self.declarations.actors[..id]
-                        .iter()
-                        .filter(|a| a.generic.is_some())
-                        .count(),
-                    selection,
-                )
+                CliOp::ActorSpawnV2(descriptor, selection)
             } else {
-                CliOp::ActorSpawn(id, selection)
+                CliOp::ActorSpawn(descriptor, selection)
             },
             operands,
         ))
@@ -722,7 +729,7 @@ impl Checker<'_> {
             unit: self.signature.unit,
             owner: None,
             constructor: None,
-            public: false,
+            public: Visibility::Private,
             routine: false,
             suspends: true,
             actor: None,
@@ -738,19 +745,24 @@ impl Checker<'_> {
                 !binding.moved
                     && (matches!(
                         binding.ty,
-                        Ty::Int | Ty::Bool | Ty::Text | Ty::ActorRef(_) | Ty::Channel(_)
+                        Ty::Int
+                            | Ty::Double
+                            | Ty::Bool
+                            | Ty::Text
+                            | Ty::ActorRef(_)
+                            | Ty::Channel(_)
                     ) || (binding.ty.nio_capability()
                         && binding.access == Access::Own
                         && binding.loan_root.is_none()))
             })
             .map(|(name, binding)| {
                 let mut binding = binding.clone();
-                binding.flavor = if binding.ty.nio_capability() {
-                    BindingFlavor::MutableValue
-                } else {
-                    BindingFlavor::Read
-                };
-                binding.loan_root = None;
+                // A task that takes a socket over gets no more rights than the
+                // name it took it from.
+                if !binding.ty.nio_capability() {
+                    binding.flavor = BindingFlavor::Read;
+                }
+                binding.end_loans();
                 (name.clone(), binding)
             })
             .collect::<Scope>();
@@ -764,12 +776,15 @@ impl Checker<'_> {
             uses_stdout: false,
             uses_process: false,
             uses_http: false,
+            awaits_future: false,
             uses_cli: true,
             uses_channel_probe: false,
             uses_nio: false,
             tail_initial_reads: 0,
             channel_reads: 0,
             tasks: Vec::new(),
+            lambdas: Vec::new(),
+            lambda_base: self.lambda_base + self.lambdas.len(),
             stream_plans: vec![],
             pipe_plans: vec![],
             task_base: self.task_base + self.tasks.len(),
@@ -777,6 +792,7 @@ impl Checker<'_> {
             external_reads: HashSet::new(),
             uses_pop: false,
             uses_codepoints: false,
+            uses_double_text: false,
             uses_split: false,
             uses_dispatch: false,
             uses_array_set: false,
@@ -784,7 +800,6 @@ impl Checker<'_> {
             claimed_http: false,
             reply_protocol: None,
             state_taken: HashSet::new(),
-            state_initialized: HashSet::new(),
             in_init: false,
             state_arrays: BTreeMap::new(),
             state_guard: None,
@@ -794,6 +809,10 @@ impl Checker<'_> {
             member_suspends: None,
             loop_edges: Vec::new(),
             exceptional_ownership: Vec::new(),
+            cleanup_suspends: true,
+            uses_cleanup: false,
+            uses_task_scopes: false,
+            in_cleanup: false,
             loan_control_depth: 0,
             temporary_loans: HashSet::new(),
             temporary_field_loans: HashSet::new(),
@@ -803,6 +822,7 @@ impl Checker<'_> {
             checked_rows: HashSet::new(),
             receiver_effects: None,
             owned_parameters: HashSet::new(),
+            site: self.site,
         };
         let (mut instructions, returned) = inner.statements(&mut task_scope, body)?;
         if !returned {
@@ -814,7 +834,9 @@ impl Checker<'_> {
         if inner.uses_http || !inner.serve_callbacks.is_empty() {
             return Err(error("task HTTP host profile unavailable"));
         }
-        let mut indexes = inner.external_reads.into_iter().collect::<Vec<_>>();
+        let mut indexes = std::mem::take(&mut inner.external_reads)
+            .into_iter()
+            .collect::<Vec<_>>();
         indexes.sort_unstable();
         if indexes.len() > 64 {
             return Err(error("task capture limit"));
@@ -861,18 +883,9 @@ impl Checker<'_> {
                 self.external_reads.insert(*index);
             }
         }
-        self.uses_text |= inner.uses_text;
-        self.uses_arrays |= inner.uses_arrays;
-        self.uses_channel_probe |= inner.uses_channel_probe;
-        self.uses_nio |= inner.uses_nio;
-        self.uses_stdout |= inner.uses_stdout;
-        self.uses_process |= inner.uses_process;
+        self.adopt_uses(&inner);
         self.uses_cli = true;
-        self.uses_pop |= inner.uses_pop;
-        self.uses_codepoints |= inner.uses_codepoints;
-        self.uses_split |= inner.uses_split;
-        self.uses_dispatch |= inner.uses_dispatch;
-        self.uses_array_set |= inner.uses_array_set;
+        self.lambdas.extend(inner.lambdas);
         let spawns_tasks = !inner.tasks.is_empty();
         self.tasks.extend(inner.tasks);
         let index = self.task_base + self.tasks.len();
@@ -901,6 +914,7 @@ impl Checker<'_> {
             captures,
             layout: v2.then(|| layout.clone()),
         });
+        function::not_inside(result)?;
         let Ty::Future(payload) = self.declarations.future_type(result) else {
             unreachable!()
         };

@@ -9,7 +9,7 @@ const MIN=-(1n<<63n), MAX=(1n<<63n)-1n;
 const MASK=(1n<<64n)-1n, wrap=n=>BigInt.asIntN(64,n);
 const range=read('../core/range.atto');
 const cell=read('../stdlib/core/cell.atto');
-const num=read('../stdlib/policy/core/num.atto');
+const num=read('../stdlib/core/num.atto');
 const contracts=read('../stdlib/policy/core/contracts.atto');
 const manifest=JSON.parse(read('../contracts/core-four-v1.json'));
 function add(a,b) {
@@ -72,13 +72,14 @@ test('borrow admission saturates and never claims compiler-enforced Cell',()=>{
 test('contract failure and range endpoint guards have required source shape',()=>{
   for(const f of ['requires','ensures','invariant'])
     assert.match(contracts,new RegExp('pub fnc '+f+'\\(bool condition, String message\\): void'));
-  assert.match(contracts,/rt fail\(message\)/);
+  assert.equal((contracts.match(/throw! new Error\(message\);/g) || []).length,4);
+  assert.doesNotMatch(contracts,/\brt\s+fail\b/);
   assert.match(range,/current > 9223372036854775807 - step/);
   assert.match(range,/current < -9223372036854775808 \+ step/);
   assert.match(range,/start <= value && value < limit/);
   assert.match(range,/start <= value && value <= limit/);
   assert.match(num,/pub fnc checked_add/);
-  assert.match(num,/pub fnc checked_div/);
+  assert.match(num,/pub fnc checked_div_trunc/);
   assert.match(num,/pub fnc wrapping_mul/);
 });
 test('source-modeled i64 operations agree with independent exact BigInt oracle',()=>{

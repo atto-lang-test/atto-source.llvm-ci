@@ -13,8 +13,8 @@ const writer = formal => 'fnc change(' + formal + '): void {\n  cell.value = 42;
 const main = body => 'pub fnc main(): int {\n  let mut ParityCell cell = new ParityCell();\n  ' + body + '\n}\n';
 function cases(profile) {
   const target = profile === 'borrow-default-v1';
-  const ro = target ? 'borrow! ParityCell cell' : 'borrow ParityCell cell';
-  const rw = target ? 'borrow! mut ParityCell cell' : 'borrow mut ParityCell cell';
+  const ro = target ? 'ParityCell cell' : 'borrow ParityCell cell';
+  const rw = target ? 'mut ParityCell cell' : 'borrow mut ParityCell cell';
   const readArg = target ? 'borrow! cell' : 'rt borrow cell';
   const writeArg = target ? 'borrow! mut cell' : 'rt borrow mut cell';
   const result = [
@@ -24,7 +24,7 @@ function cases(profile) {
   ];
   if (target) result.push(
     { id: 'inferred-writer-bare-call', source: cell + writer('ParityCell cell') + main('change(cell); return cell.value;'), reject: true },
-    { id: 'inferred-writer-mut-call', source: cell + writer('ParityCell cell') + main('change(mut cell); return cell.value;'), exit: 42 },
+    { id: 'inferred-writer-borrow-call', source: cell + writer('ParityCell cell') + main('change(borrow! cell); return cell.value;'), exit: 42 },
     { id: 'implicit-read-retains-owner', source: cell + 'fnc inspect(ParityCell cell): int { return cell.value; }\n' + main('cell.value = 21; val first: int = inspect(cell); return first + cell.value;'), exit: 42 },
   );
   return result;

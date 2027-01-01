@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use std::io::{Read as IoRead, Write as IoWrite};
 use std::process::{Command, Stdio};
 
+mod actor_init;
 mod target_native;
 #[cfg(atto_nominal_graph)]
 mod nominal_llvm_ir;
@@ -16,6 +17,7 @@ mod nominal_native;
 mod http_actor_native;
 mod portable_diagnostics_v1;
 mod launcher_check;
+mod namespace_provider;
 /// Experimental compiler metadata identity, not resolver or cache authority.
 pub mod incremental_declaration_id;
 mod owned_unwind;
@@ -106,6 +108,7 @@ struct FunctionEmitter<'a> {
     block_name: String,
     slots: Vec<Type>,
     // Explicitly scoped hosted scalar FP64; actor/core/cache profiles unchanged.
+    initialized_actor: bool,
     allow_float: bool,
     // Only copied scalar parameters whose slots are never written use incoming SSA.
     direct_params: Vec<bool>,
@@ -138,7 +141,7 @@ impl<'a> FunctionEmitter<'a> {
         Self::scan_parameter_writes(&func.body, &mut direct_params);
         Ok(Self {
             program, func, out: String::new(), counter: 0,
-            terminated: false, block_name: String::new(), slots, allow_float, direct_params, stable_symbols: None, direct_callees: Default::default(),
+            initialized_actor: false, terminated: false, block_name: String::new(), slots, allow_float, direct_params, stable_symbols: None, direct_callees: Default::default(),
             loop_targets: Vec::new(),
             emit_debug_probes: false,
             portable_provider: false,
@@ -214,7 +217,10 @@ impl<'a> FunctionEmitter<'a> {
         self.terminated = true;
         self.label(&trap);
         if self.portable_provider { self.instr("ret i32 1"); }
-        else { self.instr("call void @llvm.trap()"); self.instr("unreachable"); }
+        else {
+            self.instr(if self.initialized_actor { "call void @atto_actor_overflow()" } else { "call void @llvm.trap()" });
+            self.instr("unreachable");
+        }
         self.terminated = true;
         self.label(&okay);
         self.instr(format!("%{result} = extractvalue {{ i64, i1 }} %{pair}, 0"));
@@ -291,10 +297,11 @@ impl<'a> FunctionEmitter<'a> {
                     // with unordered not-equal matching the existing Wasm scalar semantics.
                     let operation = match op {
                         BinOp::Add => "fadd", BinOp::Sub => "fsub", BinOp::Mul => "fmul",
+                        BinOp::Div => "fdiv",
                         BinOp::Eq => "fcmp oeq", BinOp::Ne => "fcmp une",
                         BinOp::Lt => "fcmp olt", BinOp::Le => "fcmp ole",
                         BinOp::Gt => "fcmp ogt", BinOp::Ge => "fcmp oge",
-                        _ => return Err("E_UNSUPPORTED_NATIVE_FLOAT_OP: only add/sub/mul and comparisons".into()),
+                        _ => return Err("E_UNSUPPORTED_NATIVE_FLOAT_OP: only add/sub/mul/div and comparisons".into()),
                     };
                     let tmp = self.id("v");
                     self.instr(format!("%{tmp} = {operation} double {a}, {b}"));
@@ -312,7 +319,8 @@ impl<'a> FunctionEmitter<'a> {
                         };
                         Ok(self.checked_math(op_name, &a, &b))
                     }
-                    BinOp::Div => {
+                    BinOp::Div => Err("E_UNSUPPORTED_NATIVE_DIV: '/' is a float operation".into()),
+                    BinOp::DivTrunc => {
                         if ty != "i64" {
                             return Err("E_UNSUPPORTED_NATIVE_DIV: expected int".into());
                         }
@@ -953,8 +961,8 @@ fn link_spin_policy_imports(
     fn registered(path: &str) -> Option<(&'static str, &'static str, &'static [&'static str])> {
         match path {
             "atto.core/utf8_width_v1" => Some(("utf8_width_v1", include_str!("../stdlib/core/utf8_width_v1.atto"), &["scalar_width", "is_octet"])),
-            "atto.alloc/budget_growth_v2" => Some(("budget_growth_v2", include_str!("../stdlib/alloc/budget_growth_v2.atto"), &["plan"])),
-            "atto.std/html_text_width_v1" => Some(("html_text_width_v1", include_str!("../stdlib/std/html_text_width_v1.atto"), &["octet_width", "checked_step"])),
+            "atto.alloc/budget_growth_v2" => Some(("budget_growth_v2", include_str!("../stdlib/core/budget_growth_v2.atto"), &["plan"])),
+            "atto.std/html_text_width_v1" => Some(("html_text_width_v1", include_str!("../stdlib/core/html_text_width_v1.atto"), &["octet_width", "checked_step"])),
             _ => None,
         }
     }
@@ -1132,14 +1140,69 @@ fn compile_ir_impl_export(
 fn compile_ir_impl_with_probes(
     source: &str, profile: LibraryProfile,
     effect_profile: Option<effect_check::Profile>,
-    mut partitions: Option<&mut Vec<String>>,
+    partitions: Option<&mut Vec<String>>,
     qualified_export: Option<&str>,
     emit_debug_probes: bool,
 ) -> Result<String, String> {
-    if qualified_export.is_some() && (partitions.is_some() || profile != LibraryProfile::FreestandingCore || effect_profile.is_some()) {
+    match admit_ir_impl(source, profile, effect_profile, partitions.is_some(), qualified_export.is_some())? {
+        AdmittedIr::Direct(ir) => Ok(ir),
+        AdmittedIr::Typed(typed, startup) => {
+            let float_allowed = profile == LibraryProfile::Hosted && effect_profile.is_none();
+            let entry = match qualified_export {
+                Some(export) => NativeEntry::Qualified(export),
+                None => NativeEntry::Process,
+            };
+            emit_admitted_ir(&typed, startup.as_ref(), float_allowed, partitions, entry, emit_debug_probes)
+        }
+    }
+}
+
+/// Source that passed every frontend and profile gate. `Direct` profiles lower
+/// themselves; `Typed` still needs LLVM emission.
+enum AdmittedIr {
+    Direct(String),
+    Typed(atto_compiler::check::TProgram, Option<actor_init::Plan>),
+}
+
+/// The single externally visible entry of an emitted module.
+#[derive(Clone, Copy)]
+enum NativeEntry<'a> {
+    Process,
+    Qualified(&'a str),
+    /// A checked `int` function with this name and arity, exported full width.
+    #[allow(dead_code)] // only the linux x86-64 session and tests select it
+    Provider(&'a str, usize),
+}
+
+/// Names the collection feature behind a parse failure. Used only once parsing
+/// has failed, so it never refuses source this compiler can lower, such as a
+/// user type called Map. Strings and comments are not tokens and cannot match.
+fn unlowered_collection(toks: &[atto_compiler::lexer::Token]) -> Option<&'static str> {
+    use atto_compiler::lexer::Tok;
+    let word = |i: usize| match toks.get(i).map(|t| &t.tok) { Some(Tok::Ident(w)) => w.as_str(), _ => "" };
+    let is = |i: usize, tok: Tok| toks.get(i).is_some_and(|t| t.tok == tok);
+    if (0..toks.len()).any(|i| matches!(word(i), "Map" | "Entry") && is(i + 1, Tok::Lt)) {
+        return Some("E_UNSUPPORTED_MAP_ENTRY: native Map/Entry ownership, allocation and typed lowering are not implemented");
+    }
+    if (0..toks.len()).any(|i| word(i) == "Record" && !word(i + 1).is_empty()) {
+        return Some("E_UNSUPPORTED_RECORD: native closed Record field typing and mutable slot lowering are not implemented");
+    }
+    if (0..toks.len()).any(|i| is(i + 1, Tok::LBracket)
+        && matches!(toks.get(i + 2).map(|t| &t.tok), Some(Tok::Str(_))) && !word(i).is_empty()) {
+        return Some("E_UNSUPPORTED_INDEX_WRITE: string keys need a typed Map or closed Record; a nominal struct has no bracket index");
+    }
+    None
+}
+
+fn admit_ir_impl(
+    source: &str, profile: LibraryProfile,
+    effect_profile: Option<effect_check::Profile>,
+    partitioned: bool, exported: bool,
+) -> Result<AdmittedIr, String> {
+    if exported && (partitioned || profile != LibraryProfile::FreestandingCore || effect_profile.is_some()) {
         return Err("E_QUALIFIED_PROVIDER: closed core export required".into());
     }
-    if partitions.is_some() && (profile != LibraryProfile::FreestandingCore || effect_profile.is_some()) {
+    if partitioned && (profile != LibraryProfile::FreestandingCore || effect_profile.is_some()) {
         return Err("E_INCREMENTAL_OBJECT: closed core profile required".into());
     }
     if source.len() > atto_compiler::SOURCE_CAP {
@@ -1172,21 +1235,21 @@ fn compile_ir_impl_with_probes(
     }
     if reactive_plan::uses_signals(&toks) {
         if profile != LibraryProfile::Hosted || effect_profile.is_some()
-            || partitions.is_some() || qualified_export.is_some()
+            || partitioned || exported
             || source.lines().next() == Some("// atto-ownership: borrow-default-v1") {
             return Err("E_REACTIVE_INT: incompatible compilation profile".into());
         }
-        return reactive_int::compile(source).map_err(|e| format!("E_REACTIVE_INT: {e}"));
+        return reactive_int::compile(source).map_err(|e| format!("E_REACTIVE_INT: {e}")).map(AdmittedIr::Direct);
     }
     // The closed hosted sequence profile must never bypass strict effect or
     // freestanding/partition gates. Other source retains the normal path.
-    if profile == LibraryProfile::Hosted && effect_profile.is_none() && partitions.is_none()
+    if profile == LibraryProfile::Hosted && effect_profile.is_none() && !partitioned
         && source.lines().next() != Some("// atto-ownership: borrow-default-v1") {
         if let Some(ir) = bounded_fp64::try_lower(&toks)? {
-            return Ok(ir);
+            return Ok(AdmittedIr::Direct(ir));
         }
         if let Some(ir) = sequence_index_guest::try_lower(&toks).map_err(|e| e.to_string())? {
-            return Ok(ir);
+            return Ok(AdmittedIr::Direct(ir));
         }
     }
     let (toks, linked_http) = link_spin_policy_imports(toks, profile)?;
@@ -1204,17 +1267,24 @@ fn compile_ir_impl_with_probes(
             .map_err(|e| e.to_string())?;
         native_readonly::admit_source(&program)?;
         let candidate = check::check_native_readonly_candidate(&program).map_err(|e| e.to_string())?;
-        return native_readonly::emit(&program, &candidate);
+        return native_readonly::emit(&program, &candidate).map(AdmittedIr::Direct);
     }
-    let toks = atto_compiler::module_lower::lower(toks).map_err(|e| e.to_string())?;
+    let mut toks = atto_compiler::module_lower::lower(toks).map_err(|e| e.to_string())?;
+    let startup = actor_init::lower(&mut toks).map_err(|d| d.to_string())?;
+    if startup.is_some() && (profile != LibraryProfile::Hosted || effect_profile.is_some()
+        || linked_http.is_some() || partitioned || exported || target_native::requires_target_link(&toks)) {
+        return Err("E_INIT_PROFILE: plain hosted actors required".into());
+    }
     let mut program = if target_native::requires_target_link(&toks) {
         target_native::lower(&toks)?
     } else if profile == LibraryProfile::FreestandingCore && effect_profile.is_none() {
+        let missing = unlowered_collection(&toks);
         atto_compiler::parser::Parser::parse_freestanding_named_literals(toks)
-            .map_err(|e|e.to_string())?
+            .map_err(|e| missing.map_or_else(|| e.to_string(), str::to_owned))?
     } else {
+        let missing = unlowered_collection(&toks);
         atto_compiler::parser::Parser::new(toks).parse_program()
-            .map_err(|e|e.to_string())?
+            .map_err(|e| missing.map_or_else(|| e.to_string(), str::to_owned))?
     };
     if let Some(library) = linked_http {
         // Merge independently checked source units at the AST boundary, not
@@ -1269,11 +1339,51 @@ fn compile_ir_impl_with_probes(
             return Err("E_UNSUPPORTED_NATIVE_ACTOR: every actor requires receive".into());
         }
     }
+    if startup.is_some() && (typed.actors.len() != 1 || typed.actors[0].inits.len() != 1) {
+        return Err("E_INIT_PROFILE: expected one initialized actor and one field".into());
+    }
     let main = typed.funcs.get(typed.main as usize)
         .ok_or("E_INTERNAL: main index not found")?;
     if !main.params.is_empty() || main.ret != Type::Int {
         return Err("E_UNSUPPORTED_NATIVE_MAIN: requires main(): int".into());
     }
+    Ok(AdmittedIr::Typed(typed, startup))
+}
+
+fn provider_index(typed: &atto_compiler::check::TProgram, symbol: &str, arity: usize) -> Result<usize, String> {
+    let (index, provider) = typed.funcs.iter().enumerate().find(|(_, f)| f.name == symbol)
+        .ok_or("E_NAMESPACE_SYMBOL: checked provider missing")?;
+    if provider.ret != Type::Int || provider.params.len() != arity
+        || provider.params.iter().any(|t| *t != Type::Int) {
+        return Err("E_NAMESPACE_ARITY: checked provider ABI mismatch".into());
+    }
+    Ok(index)
+}
+
+/// Checks a closed freestanding provider without emitting any IR.
+fn admit_provider_source(source: &str, symbol: &str, arity: usize)
+    -> Result<atto_compiler::check::TProgram, String> {
+    match admit_ir_impl(source, LibraryProfile::FreestandingCore, None, false, true)? {
+        AdmittedIr::Typed(typed, _) => {
+            provider_index(&typed, symbol, arity)?;
+            Ok(typed)
+        }
+        AdmittedIr::Direct(_) => Err("E_NAMESPACE_PROFILE: alternate lowering denied".into()),
+    }
+}
+
+fn emit_provider_ir(typed: &atto_compiler::check::TProgram, symbol: &str, arity: usize) -> Result<String, String> {
+    emit_admitted_ir(typed, None, false, None, NativeEntry::Provider(symbol, arity), false)
+}
+
+fn emit_admitted_ir(
+    typed: &atto_compiler::check::TProgram, startup: Option<&actor_init::Plan>, float_allowed: bool,
+    mut partitions: Option<&mut Vec<String>>,
+    entry: NativeEntry<'_>, emit_debug_probes: bool,
+) -> Result<String, String> {
+    let native_actor_mode = !typed.actors.is_empty();
+    let startup_fn = startup.map(|plan| typed.funcs.iter().position(|f| f.name == plan.start())
+        .ok_or("E_INIT_PROFILE: missing startup")).transpose()?;
     let mut out = String::from(
         "; Atto scalar native AOT: checked typed frontend, direct LLVM IR, no guest interpreter\n\
          declare void @llvm.trap()\n\
@@ -1316,10 +1426,24 @@ fn compile_ir_impl_with_probes(
             symbols.push(symbol);
         }
     }
+    if startup.is_some() {
+        out.push_str("declare void @atto_actor_overflow()\ndeclare i32 @atto_actor_spawn_init(i32, ptr, i32)\ndeclare i64 @atto_actor_input(i32)\n");
+    }
     for (idx, func) in typed.funcs.iter().enumerate() {
-        let allow_float = profile == LibraryProfile::Hosted && effect_profile.is_none() && partitions.is_none() && !native_actor_mode && qualified_export.is_none();
-        let mut emitter = FunctionEmitter::new(&typed, func, allow_float)?;
+        if let Some(order)=startup.and_then(|p|p.site(&func.name)) {
+            let params=(0..order.len()).map(|i|format!("i64 %arg{i}")).collect::<Vec<_>>().join(", ");
+            let _=writeln!(out,"define internal i32 @atto_func_{idx}({params}) {{\nentry:\n  %inputs = alloca i64, i32 {}",order.len());
+            for (i,slot) in order.iter().enumerate(){
+                let _=writeln!(out,"  %p{i} = getelementptr i64, ptr %inputs, i32 {slot}\n  store i64 %arg{i}, ptr %p{i}");
+            }
+            let _=writeln!(out,"  %child = call i32 @atto_actor_spawn_init(i32 0, ptr %inputs, i32 {})",order.len());
+            out.push_str("  %bad = icmp eq i32 %child, 0\n  br i1 %bad, label %fail, label %ok\nfail:\n  call void @llvm.trap()\n  unreachable\nok:\n  ret i32 %child\n}\n");
+            continue;
+        }
+        let allow_float = float_allowed && partitions.is_none() && !native_actor_mode && matches!(entry, NativeEntry::Process);
+        let mut emitter = FunctionEmitter::new(typed, func, allow_float)?;
         emitter.emit_debug_probes = emit_debug_probes;
+        emitter.initialized_actor = startup.is_some();
         if partitions.is_some() { emitter.stable_symbols = Some(&symbols); }
         let (body, direct_callees) = emitter.emit_with_callees(idx)?;
         if let Some(parts) = partitions.as_deref_mut() {
@@ -1343,6 +1467,17 @@ fn compile_ir_impl_with_probes(
         // Each actor receives a fresh instance arena and its state initializers
         // run on its own pthread stack. No static LLVM global stores exist.
         for (idx, actor) in typed.actors.iter().enumerate() {
+            if let (Some(plan),Some(start))=(startup,startup_fn) {
+                let _=writeln!(out,"define internal void @atto_func_{}() {{\nentry:",typed.funcs.len()+idx);
+                let mut args=Vec::new();
+                for slot in 0..plan.slots {
+                    let _=writeln!(out,"  %v{slot} = call i64 @atto_actor_input(i32 {slot})");
+                    args.push(format!("i64 %v{slot}"));
+                }
+                let _=writeln!(out,"  %initial = call i64 @atto_func_{start}({})",args.join(", "));
+                let _=writeln!(out,"  call void @atto_actor_state_store(i32 {}, i64 %initial)\n  ret void\n}}",actor.inits[0].0);
+                continue;
+            }
             let mut init = TFunc {
                 name: format!("$actor_init_{idx}"),
                 params: Vec::new(), ret: Type::Void, locals: Vec::new(),
@@ -1350,7 +1485,7 @@ fn compile_ir_impl_with_probes(
                     TStmt::GlobalSet(*slot, value.clone())).collect(),
             };
             init.body.push(TStmt::Return(None));
-            out.push_str(&FunctionEmitter::new(&typed, &init, false)?
+            out.push_str(&FunctionEmitter::new(typed, &init, false)?
                 .emit(typed.funcs.len() + idx)?);
             out.push('\n');
         }
@@ -1397,13 +1532,21 @@ fn compile_ir_impl_with_probes(
     let entry_symbol = if partitions.is_some() {
         symbols.get(typed.main as usize).cloned().ok_or("E_INCREMENTAL_OBJECT: missing entry symbol")?
     } else { format!("atto_func_{}",typed.main) };
-    if let Some(export) = qualified_export {
-        let _ = writeln!(out, "define i64 @{export}() {{\nentry:\n  %answer = call i64 @{entry_symbol}()\n  ret i64 %answer\n}}\n");
-    } else {
-        let _ = writeln!(out,
-            "define i32 @main() {{\nentry:\n  %answer = call i64 @{entry_symbol}()\n{}  %code = trunc i64 %answer to i32\n  ret i32 %code\n}}\n",
-            finish
-        );
+    match entry {
+        NativeEntry::Provider(symbol, arity) => {
+            let index = provider_index(typed, symbol, arity)?;
+            let args = (0..arity).map(|i| format!("i64 %p{i}")).collect::<Vec<_>>().join(", ");
+            let _ = writeln!(out, "define i64 @atto_namespace_provider({args}) {{\nentry:\n  %answer = call i64 @atto_func_{index}({args})\n  ret i64 %answer\n}}\n");
+        }
+        NativeEntry::Qualified(export) => {
+            let _ = writeln!(out, "define i64 @{export}() {{\nentry:\n  %answer = call i64 @{entry_symbol}()\n  ret i64 %answer\n}}\n");
+        }
+        NativeEntry::Process => {
+            let _ = writeln!(out,
+                "define i32 @main() {{\nentry:\n  %answer = call i64 @{entry_symbol}()\n{}  %code = trunc i64 %answer to i32\n  ret i32 %code\n}}\n",
+                finish
+            );
+        }
     }
     if let Some(parts) = partitions {
         let mut wrapper = core_prelude;
@@ -1553,6 +1696,24 @@ fn cli() -> Result<(), String> {
         return Err("E_QUALIFIED_CONSUMER: expected explicit binding arguments".into());
     }
 
+    // Full-width scalar provider over stdin; explicit IR only.
+    if args.first().is_some_and(|mode| mode == "--emit-namespace-provider-ir") {
+        let (namespace, symbol, arity) = match args.as_slice() {
+            [_, namespace, symbol] => (namespace, symbol, 0),
+            [_, namespace, symbol, count] => (namespace, symbol, match count.as_str() {
+                "0" => 0, "1" => 1, "2" => 2, "3" => 3, "4" => 4,
+                _ => return Err("E_NAMESPACE_ARITY: invalid expected arity".into()),
+            }),
+            _ => return Err("E_NAMESPACE_PROFILE: provider arguments".into()),
+        };
+        let mut bytes = Vec::new();
+        std::io::stdin().lock().take(4097).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        if bytes.len() > 4096 { return Err("E_NAMESPACE_PROFILE: source budget".into()); }
+        let source = std::str::from_utf8(&bytes).map_err(|_| "E_NAMESPACE_PROFILE: invalid UTF-8")?;
+        let ir = namespace_provider::compile_arity(source, namespace, symbol, arity)?;
+        return std::io::stdout().lock().write_all(ir.as_bytes()).map_err(|e| e.to_string());
+    }
+
     // Restricted trusted-host provider export. Explicit IR only, no executable main.
     if args.first().is_some_and(|v| v == "--emit-qualified-provider-ir-v1" || v == "--emit-portable-provider-ir-v1") {
         if let [_, package, version, namespace, symbol, src, flag, out] = args.as_slice() {
@@ -1637,6 +1798,35 @@ fn cli() -> Result<(), String> {
             }
             _ => return Err("E_ARGS: --emit-nominal-llvm-v1 source.atto -o output.ll [--sanitize-address] or --check-nominal-source-v1 source.atto".into()),
         }
+    }
+
+    // The same program for atto-debugger: spawns and sends name their statement.
+    #[cfg(atto_nominal_graph)]
+    if args.first().is_some_and(|a| a == "--emit-debug-nominal-object-v1") {
+        let [_, src, unit, map, flag, out] = args.as_slice() else {
+            return Err("E_ARGS: --emit-debug-nominal-object-v1 source.atto UNIT new-map.json -o output.o".into());
+        };
+        if flag != "-o" {
+            return Err("E_ARGS: --emit-debug-nominal-object-v1 source.atto UNIT new-map.json -o output.o".into());
+        }
+        let path = std::path::Path::new(src);
+        let source = nominal_frontend::read_single_file(path)?;
+        let (stage, file) = OutputStage::create(path, std::path::Path::new(out))?;
+        drop(file);
+        let text = nominal_native::actor_sites::compile(&source, unit, &stage.temp)?;
+        // Never overwrite: a map belongs to exactly one object.
+        std::fs::File::create_new(map)
+            .and_then(|mut file| file.write_all(text.as_bytes()))
+            .map_err(|e| format!("E_OUTPUT: {map}: {e}"))?;
+        return stage.publish();
+    }
+    #[cfg(atto_nominal_graph)]
+    if args.first().is_some_and(|a| a == "--instrument-capabilities") {
+        if args.len() != 1 {
+            return Err("E_ARGS: --instrument-capabilities".into());
+        }
+        print!("{}", nominal_native::actor_sites::capabilities());
+        return Ok(());
     }
 
     #[cfg(not(atto_nominal_graph))]
@@ -2143,7 +2333,7 @@ pub fnc main(): int {
         let first = ir.find("call i64 @atto_ro_add(i64 98, i64 1)").unwrap();
         assert!(first < ir.find("call i64 @atto_ro_mul(i64 4, i64 10)").unwrap());
         assert!(ir.contains("call i64 @atto_ro_mul(i64 3, i64 2)"));
-        for invalid in ["x", "self.value", "get(self)", "true", "3 / 2"] {
+        for invalid in ["x", "self.value", "get(self)", "true", "3 / 2", "Integer.div_trunc(3, 2)"] {
             assert!(compile_ir(&source.replace("98 + 1", invalid)).is_err(), "{invalid}");
         }
         assert!(compile_ir(&source.replace("let int value", "val int value")).is_err());
@@ -2343,6 +2533,7 @@ pub fnc main(): int { let r=Rectangle::new(6,7); return r.area; }";
             SOURCE.replace("return p.value;", "p.value = 42; return p.value;"),
             SOURCE.replace("return forward(p) + get(p);", "return forward(new Parcel());"),
             SOURCE.replace("int padding = 99", "int padding = 198 / 2"),
+            SOURCE.replace("int padding = 99", "int padding = Integer.div_trunc(198, 2)"),
         ] {
             assert!(compile_ir(&s).is_err(), "{s}");
         }
@@ -2392,8 +2583,21 @@ mod hosted_fp64_tests {
         assert!(compile_ir_with_profile(source, LibraryProfile::FreestandingCore).is_err());
     }
     #[test]
-    fn unsupported_float_division_and_immutable_write_remain_rejected() {
-        assert!(compile_ir("pub fnc main(): int { val float a = 1.0 / 2.0; return 42; }").is_err());
+    fn slash_is_ieee_division_and_never_an_int() {
+        let ir = compile_ir("fnc q(int a, int b): float { return a / b; } pub fnc main(): int { if q(1, 0) > 1.0 then return 42; fi return 1; }")
+            .expect("int / int is a float");
+        assert_eq!(ir.matches("sitofp i64").count(), 2, "{ir}");
+        assert!(ir.contains("fdiv double"), "{ir}");
+        assert!(!ir.contains("sdiv"), "{ir}");
+        assert!(compile_ir("pub fnc main(): int { val int n = 4 / 2; return n; }").is_err());
+        // Two ints reach a float without any float in the source.
+        assert!(compile_ir_with_profile("pub fnc main(): int { if 1 / 2 < 1 / 1 then return 42; fi return 1; }",
+            LibraryProfile::FreestandingCore).is_err());
+        let ir = compile_ir("pub fnc main(): int { return Integer.div_trunc(85, 2); }").expect("whole-number division");
+        assert!(ir.contains("sdiv i64 85, 2") && !ir.contains("fdiv"), "{ir}");
+    }
+    #[test]
+    fn immutable_float_write_remains_rejected() {
         assert!(compile_ir("pub fnc main(): int { val float a = 1.0; set a <- 2.0; return 42; }").is_err());
     }
 }
@@ -2446,5 +2650,55 @@ mod debug_probes_v1_tests {
             .expect("probed actor compile");
         assert!(probed_ir.contains("define void @atto_actor_receive"));
         assert!(probed_ir.contains("call void @__atto_dbg_on_actor_enter(i64 %dbg_actor_id, i64 0)"), "{probed_ir}");
+    }
+}
+
+#[cfg(test)]
+mod map_entry_feature_admission_tests {
+    use super::compile_ir;
+
+    #[test]
+    fn first_class_dual_ascriptions_fail_closed_until_real_guest_lowering() {
+        let source = include_str!("../tests/fixtures/map-entry/dual-entry-add.atto");
+        let error = compile_ir(source).expect_err("no native Map/Entry guest lowering exists");
+        assert!(error.contains("E_UNSUPPORTED_MAP_ENTRY"), "{error}");
+    }
+
+    #[test]
+    fn empty_typed_map_fails_closed_instead_of_emitting_scalar_stub() {
+        let source = include_str!("../tests/fixtures/map-entry/empty-map.atto");
+        let error = compile_ir(source).expect_err("typed Map cannot be lowered as scalar");
+        assert!(error.contains("E_UNSUPPORTED_MAP_ENTRY"), "{error}");
+    }
+
+    #[test]
+    fn quoted_operator_text_does_not_impersonate_entry_tokens() {
+        let source = include_str!("../tests/fixtures/map-entry/string-pseudocode.atto");
+        let error = compile_ir(source).expect_err("string guest runtime is unsupported here");
+        assert!(!error.contains("E_UNSUPPORTED_MAP_ENTRY"), "{error}");
+    }
+
+    #[test]
+    fn comments_do_not_impersonate_map_or_entry_tokens() {
+        let source = include_str!("../tests/fixtures/map-entry/comment-pseudocode.atto");
+        let ir = compile_ir(source).expect("ordinary scalar guest should remain executable");
+        assert!(ir.contains("define i32 @main"), "{ir}");
+    }
+
+    #[test]
+    fn record_and_struct_string_indexes_name_the_missing_feature() {
+        for (source, expected) in [
+            (include_str!("../tests/fixtures/map-entry/record-static-write.atto"), "E_UNSUPPORTED_RECORD"),
+            (include_str!("../tests/fixtures/map-entry/struct-bracket-denied.atto"), "E_UNSUPPORTED_INDEX_WRITE"),
+        ] {
+            let error = compile_ir(source).expect_err("index write is not lowered");
+            assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn unrelated_syntax_errors_keep_their_own_diagnostic() {
+        let error = compile_ir("pub fnc main(): int { return (42; }").unwrap_err();
+        assert!(!error.contains("E_UNSUPPORTED_"), "{error}");
     }
 }

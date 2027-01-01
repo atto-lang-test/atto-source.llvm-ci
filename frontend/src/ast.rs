@@ -308,6 +308,8 @@ pub enum Pattern {
     Bool(bool),
     /// lower-case name: binds the subject
     Bind(String),
+    /// Whole-subject alias for the copied-scalar match profile.
+    Alias { inner: Box<Pattern>, name: String, ty: Option<Type>, rebind: bool },
     /// `Enum.Variant` (oreslang-source.llvm v1 enum design spelling)
     Variant(String, String),
     /// Tagged built-in ADT variant, optionally binding the payload.
@@ -336,7 +338,10 @@ pub enum BinOp {
     Add,
     Sub,
     Mul,
+    /// `/`: always a `float`, even on two ints
     Div,
+    /// `Integer.div_trunc(a, b)`: whole-number division, truncating toward zero
+    DivTrunc,
     Eq,
     Ne,
     Lt,
@@ -356,6 +361,7 @@ impl BinOp {
             BinOp::Sub => "-",
             BinOp::Mul => "*",
             BinOp::Div => "/",
+            BinOp::DivTrunc => "Integer.div_trunc",
             BinOp::Eq => "eq",
             BinOp::Ne => "neq",
             BinOp::Lt => "<",

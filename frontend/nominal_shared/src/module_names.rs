@@ -10,6 +10,20 @@ use std::collections::HashSet;
 /// Same limit as every other qualified name in the compiler.
 pub(crate) const MAX_COMPONENTS: usize = 8;
 
+/// The keyword table of atto-spec chapter 16. A reserved word may follow a dot
+/// in a use, but never names a declaration (chapter 01).
+const RESERVED: &str = "abstract actor arr as async await block break catch cb class conforms const continue \
+    contract cpu def default defer define do done elif else elseif end eq extends false \
+    fi finally fnc for from generator gpu if ifnot impl implements import interface is \
+    isoactor let loop match matches module mut namespace nb neq new nlex null obj of \
+    over panic private pub quantum raise readch recover return routine rt select self \
+    shared spawn static struct super suspends switch then throw trait trap true try type \
+    typeof types unless untrusted val void while writech yield";
+
+fn reserved(name: &str) -> bool {
+    RESERVED.split_whitespace().any(|word| word == name)
+}
+
 fn identifier(token: &str) -> bool {
     let bytes = token.as_bytes();
     bytes
@@ -55,6 +69,21 @@ fn declared_name(tokens: &[String], at: usize) -> Option<usize> {
     (tokens[at] == "module" && declares).then_some(at + 1)
 }
 
+/// The dotted modules a file offers to its namespace.
+#[allow(dead_code)] // used by the CLI, not the library build
+pub(crate) fn shared_dotted(tokens: &[String]) -> Vec<String> {
+    let shared = |at: &usize| *at < 2 || tokens[at - 2] != "internal";
+    (0..tokens.len())
+        .filter_map(|at| {
+            // `define module` or `define pub module`.
+            let name = declared_name(tokens, at)?;
+            let define = tokens[..at].iter().rposition(|token| token == "define")? + 1;
+            let count = components(tokens, name);
+            (count > 1 && shared(&define)).then(|| path(tokens, name, count))
+        })
+        .collect()
+}
+
 /// Rewrites one file's tokens. `imported` holds the module names its import
 /// lines bind; those lines are gone from the token list. A file without a
 /// dotted name or a braced module keeps its exact tokens.
@@ -84,6 +113,12 @@ pub(crate) fn normalize<'a>(
         }
         if count > MAX_COMPONENTS {
             return Err("E_MODULE_NAME_LIMIT: a module name has at most 8 components".into());
+        }
+        let mut parts = (0..count).map(|i| tokens[name + 2 * i].as_str());
+        if let Some(word) = parts.find(|part| reserved(part)) {
+            return Err(format!(
+                "E_RESERVED: '{word}' is a reserved word and cannot be used in a module name"
+            ));
         }
         let names = if count > 1 { &mut dotted } else { &mut single };
         names.insert(path(&tokens, name, count));
@@ -308,6 +343,21 @@ mod tests {
     fn files_without_dotted_modules_keep_their_tokens() {
         let source = "define module a as fnc f ( ) { return a . b . c ; } end";
         assert_eq!(run(source, &["b"]).unwrap(), source);
+    }
+
+    #[test]
+    fn reserved_words_never_name_a_module() {
+        for name in ["class", "foo . class", "match . foo", "foo . unless . bar"] {
+            for (open, close) in [("as", "end"), ("{", "}")] {
+                let source = format!("define module {name} {open} fnc f ( ) {{ }} {close}");
+                let error = run(&source, &[]).unwrap_err();
+                assert!(error.starts_with("E_RESERVED"), "{source}");
+            }
+        }
+        let source = "define module foo . sync as fnc f ( ) { } end";
+        assert!(run(source, &[]).is_ok());
+        // A use may still name a member with a reserved word.
+        assert!(run("a . b . match ( )", &["a.b"]).is_ok());
     }
 
     #[test]

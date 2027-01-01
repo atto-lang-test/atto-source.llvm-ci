@@ -312,7 +312,7 @@ impl Checker<'_> {
             let signature = &self.declarations.functions[callback];
             if !signature.suspends
                 || signature.result != Ty::Void
-                || !signature.public
+                || signature.public != Visibility::Public
                 || signature.params.len() != 2
                 || signature.params[0].loan != Loan::Borrow
                 || signature.params[1].ty != Ty::HttpExchange
@@ -549,7 +549,9 @@ impl Checker<'_> {
                 TypedValue::plain(result, value)
             });
         }
-        self.uses_http = true;
+        // Whether this is a response or a kept call is known once every body is
+        // checked.
+        self.awaits_future = true;
         if result == Ty::Text {
             self.uses_text = true;
         }

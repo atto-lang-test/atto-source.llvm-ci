@@ -11,6 +11,7 @@ pub const STATE_ARRAY: u64 = 4;
 pub struct MailActorSignature {
     pub messages: Vec<Ty>,
     pub init_types: Vec<Ty>,
+    init_names: Vec<String>,
     pub state_kinds: Vec<u64>,
     /// Each state field and its first runtime cell; an enum takes several, and an
     /// `InvertedArray` takes one per column.
@@ -42,8 +43,14 @@ pub struct MailActorContract {
 pub struct MailActorProgram {
     pub name: String,
     pub serial: bool,
+    /// Runs on a carrier of its own.
+    pub isolated: bool,
     pub messages: Vec<ActorValueLayout>,
     pub init: Vec<ActorValueLayout>,
+    /// "customer:String,number:int" for an operator who chooses a rollout's
+    /// actors by an argument; any other type is `other`. Two versions that
+    /// differ only in the names are compatible.
+    pub arguments: String,
     pub state_kinds: Vec<u64>,
     pub contract: MailActorContract,
     pub start: usize,
@@ -55,6 +62,15 @@ pub struct MailActorProgram {
 }
 
 impl MailActorSignature {
+    fn arguments(&self) -> String {
+        let each = self.init_names.iter().zip(&self.init_types);
+        let each = each.map(|(name, ty)| match ty {
+            Ty::Int => format!("{name}:int"),
+            Ty::Text => format!("{name}:String"),
+            _ => format!("{name}:other"),
+        });
+        each.collect::<Vec<_>>().join(",")
+    }
     /// Position among all arrays of the actor of the one in `cell`.
     fn state_array(&self, cell: usize) -> usize {
         let before = &self.state_kinds[..cell];
@@ -116,7 +132,7 @@ impl Parser {
     }
     /// `mtd (mut self: Owner) name(...)`, `(self: Owner)`, `(Owner self)` or
     /// `(Owner)`. The owner is a class or an actor of the same unit.
-    pub(super) fn outside_method(&mut self, public: bool) -> Result<OutsideMethod, String> {
+    pub(super) fn outside_method(&mut self, public: Visibility) -> Result<OutsideMethod, String> {
         self.need("(")?;
         let receiver_mut = self.eat("mut");
         let (owner, named) = if self.eat("self") {
@@ -136,7 +152,7 @@ impl Parser {
             (false, false) => ReceiverMode::Implicit,
         };
         self.need(")")?;
-        let name = self.name()?;
+        let name = (self.name()?, self.type_parameters()?);
         let (params, _) = self.parameters(false)?;
         let receiver = Receiver {
             mode,
@@ -147,10 +163,10 @@ impl Parser {
     /// The result type, effects and body of a method declared outside its owner.
     pub(super) fn method_tail(
         &mut self,
-        (owner, type_parameters): (String, Vec<String>),
-        public: bool,
+        (owner, type_parameters): (String, Vec<generics::TypeParameter>),
+        public: Visibility,
         receiver: Receiver,
-        name: String,
+        (name, own_parameters): (String, Vec<generics::TypeParameter>),
         params: Vec<Parameter>,
     ) -> Result<OutsideMethod, String> {
         let targets = self.targets.len();
@@ -170,7 +186,7 @@ impl Parser {
         self.need("{")?;
         let body = self.statements(&["}"], 0)?;
         self.need("}")?;
-        if !type_parameters.is_empty() {
+        if !(type_parameters.is_empty() && own_parameters.is_empty()) {
             self.no_targets_since(targets)?;
         }
         Ok(OutsideMethod {
@@ -180,6 +196,7 @@ impl Parser {
             effects,
             function: RawFunction {
                 receiver,
+                type_parameters: own_parameters,
                 ..actor_function(name, false, params, result, body)
             },
         })
@@ -203,7 +220,7 @@ impl Parser {
         Ok(RawField {
             name,
             ty,
-            public: false,
+            public: Visibility::Private,
             mutable,
             writable_ref: false,
             init,
@@ -223,7 +240,7 @@ pub(super) fn actor_function(
         type_parameters: Vec::new(),
         copy: false,
         lifetimes: Vec::new(),
-        public: false,
+        public: Visibility::Private,
         receiver: Receiver::implicit(),
         routine: false,
         suspends,
@@ -251,8 +268,8 @@ pub(super) fn add_actor_field(fields: &mut Vec<RawField>, field: RawField) -> Re
 /// `using state...` clause, which only an actor can have.
 pub(super) struct OutsideMethod {
     pub(super) owner: String,
-    type_parameters: Vec<String>,
-    public: bool,
+    type_parameters: Vec<generics::TypeParameter>,
+    public: Visibility,
     effects: Option<(bool, bool)>,
     function: RawFunction,
 }
@@ -270,7 +287,7 @@ impl OutsideMethod {
         if self.effects.is_some() {
             return Err(error("E_STATE: a class method has no `using state` clause"));
         }
-        if self.type_parameters != class.type_parameters {
+        if !generics::TypeParameter::repeats(&self.type_parameters, &class.type_parameters) {
             return Err(error(format!(
                 "E_GENERIC: the receiver must repeat the type parameters of class {}",
                 class.name
@@ -297,6 +314,11 @@ pub(super) fn add_actor_member(
     member: RawFunction,
     effects: (bool, bool),
 ) -> Result<(), String> {
+    if !member.type_parameters.is_empty() {
+        return Err(error(
+            "E_GENERIC: generic functions in an actor are not supported yet",
+        ));
+    }
     if members
         .iter()
         .any(|(known, _)| known.name == member.name && known.params.len() == member.params.len())
@@ -308,21 +330,132 @@ pub(super) fn add_actor_member(
 }
 /// Fields a hook assigns on every path: direct assignments at the top level
 /// of a critical-write loan that itself runs unconditionally.
-fn assigned_fields(body: &[Stmt], fields: &mut HashSet<String>) {
-    for statement in body {
-        let (Stmt::Eval(guard) | Stmt::Let(_, _, guard, _)) = statement else {
-            continue;
-        };
-        let Expr::StateGuard(true, binding, body, _) = guard else {
-            continue;
-        };
+/// Marks `s.field = value` where it gives a state field its first value.
+const FIRST_VALUE: &str = "$first";
+
+/// Fields a start hook has set, on every path and on some path.
+#[derive(Clone, Default)]
+struct Assigned {
+    all: HashSet<String>,
+    any: HashSet<String>,
+}
+impl Assigned {
+    fn join(self, other: Assigned) -> Assigned {
+        Assigned {
+            all: self.all.intersection(&other.all).cloned().collect(),
+            any: self.any.union(&other.any).cloned().collect(),
+        }
+    }
+}
+/// Finds the assignments that initialize the state fields without a declared
+/// value (`open`: name and whether it is `val`) and marks them.
+struct FirstValues<'a> {
+    open: &'a HashMap<String, bool>,
+    exits: Vec<Assigned>,
+    in_loop: bool,
+}
+impl FirstValues<'_> {
+    fn hook(open: &HashMap<String, bool>, body: &mut [Stmt]) -> Result<Assigned, String> {
+        FirstValues {
+            open,
+            exits: vec![],
+            in_loop: false,
+        }
+        .callable(None, body, Assigned::default())
+    }
+    /// A hook or guard body: `return` leaves it with what is set by then.
+    fn callable(
+        &mut self,
+        state: Option<&str>,
+        body: &mut [Stmt],
+        set: Assigned,
+    ) -> Result<Assigned, String> {
+        let outer = std::mem::take(&mut self.exits);
+        let start = set.clone();
+        let end = self.block(state, body, set)?;
+        let exits = std::mem::replace(&mut self.exits, outer);
+        Ok(exits
+            .into_iter()
+            .chain(end)
+            .reduce(Assigned::join)
+            .unwrap_or(start))
+    }
+    /// `None` when control does not reach the end of the block.
+    fn block(
+        &mut self,
+        state: Option<&str>,
+        body: &mut [Stmt],
+        mut set: Assigned,
+    ) -> Result<Option<Assigned>, String> {
         for statement in body {
-            if let Stmt::Set(Expr::Member(receiver, name), _) = statement
-                && matches!(receiver.as_ref(), Expr::Name(slot) if slot == binding)
-            {
-                fields.insert(name.clone());
+            let ends: Vec<Option<Assigned>> = match statement {
+                Stmt::Eval(Expr::StateGuard(true, binding, body, _))
+                | Stmt::Let(_, _, Expr::StateGuard(true, binding, body, _), _) => {
+                    set = self.callable(Some(binding), body, set)?;
+                    continue;
+                }
+                Stmt::Set(place, _) => {
+                    if let Expr::Member(receiver, name) = &*place
+                        && let (Expr::Name(slot), Some(state)) = (receiver.as_ref(), state)
+                        && slot == state
+                        && let Some(fixed) = self.open.get(name)
+                    {
+                        let name = name.clone();
+                        if *fixed && (self.in_loop || set.any.contains(&name)) {
+                            return Err(error(format!("E_STATE: {name} is assigned twice")));
+                        }
+                        if set.all.insert(name.clone()) {
+                            *place = Expr::Prefix(FIRST_VALUE.to_owned(), Box::new(place.clone()));
+                        }
+                        set.any.insert(name);
+                    }
+                    continue;
+                }
+                Stmt::Return(_) => {
+                    self.exits.push(set);
+                    return Ok(None);
+                }
+                Stmt::Panic(_) | Stmt::Throw(_) | Stmt::Break | Stmt::Continue => return Ok(None),
+                Stmt::If(_, yes, no) => vec![
+                    self.block(state, yes, set.clone())?,
+                    self.block(state, no, set)?,
+                ],
+                Stmt::ActorMatch(_, arms) => arms
+                    .iter_mut()
+                    .map(|(_, _, body)| self.block(state, body, set.clone()))
+                    .collect::<Result<_, _>>()?,
+                Stmt::TryWriteMatch(_, arms) => arms
+                    .iter_mut()
+                    .map(|(_, _, body)| self.block(state, body, set.clone()))
+                    .collect::<Result<_, _>>()?,
+                Stmt::EnumMatch(_, arms) => arms
+                    .iter_mut()
+                    .map(|(_, body)| self.block(state, body, set.clone()))
+                    .collect::<Result<_, _>>()?,
+                Stmt::Try(body, _, caught) => {
+                    let done = self.block(state, body, set.clone())?;
+                    if let Some(done) = &done {
+                        set.any.extend(done.any.iter().cloned());
+                    }
+                    vec![done, self.block(state, caught, set)?]
+                }
+                Stmt::For(_, _, _, body) | Stmt::ForEach(_, _, _, body) | Stmt::Loop(body) => {
+                    let outer = std::mem::replace(&mut self.in_loop, true);
+                    let done = self.block(state, body, set.clone())?;
+                    self.in_loop = outer;
+                    if let Some(done) = done {
+                        set.any.extend(done.any);
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            match ends.into_iter().flatten().reduce(Assigned::join) {
+                Some(joined) => set = joined,
+                None => return Ok(None),
             }
         }
+        Ok(Some(set))
     }
 }
 
@@ -347,10 +480,10 @@ impl Declarations {
         };
         if elements
             .iter()
-            .any(|ty| !matches!(ty, Ty::Int | Ty::Bool | Ty::Enum(_)))
+            .any(|ty| !matches!(ty, Ty::Int | Ty::Double | Ty::Bool | Ty::Enum(_)))
         {
             return Err(error(
-                "E_STATE: an array in actor state holds int, bool or plain enum values",
+                "E_STATE: an array in actor state holds int, double, bool or plain enum values",
             ));
         }
         Ok(elements.len())
@@ -365,13 +498,13 @@ impl Declarations {
             return Ok(cells.iter().map(kind).collect());
         }
         Ok(vec![match ty {
-            Ty::Int => 1,
+            Ty::Int | Ty::Double => 1,
             Ty::ActorRef(target) if self.is_mail_actor(target) => 1,
             Ty::Bool => 2,
             Ty::Text => 3,
             _ => {
                 return Err(error(
-                    "E_STATE: actor state fields are int, bool, String, enum, ActorRef, Array or InvertedArray",
+                    "E_STATE: actor state fields are int, double, bool, String, enum, ActorRef, Array or InvertedArray",
                 ));
             }
         }])
@@ -388,12 +521,18 @@ impl Declarations {
         if receive.result.name.as_slice() != ["void"] {
             return Err(error("E_TYPE: actor receive returns void"));
         }
-        let payload = self.resolve_type(unit, &message.ty.args[0])?;
+        let payload = self.resolve_member(unit, &message.ty.args[0])?;
         let messages = self.union_members(payload);
         if messages.iter().any(|ty| {
             !matches!(
                 ty,
-                Ty::Int | Ty::Bool | Ty::Text | Ty::Class(_) | Ty::Enum(_) | Ty::Data(_)
+                Ty::Int
+                    | Ty::Double
+                    | Ty::Bool
+                    | Ty::Text
+                    | Ty::Class(_)
+                    | Ty::Enum(_)
+                    | Ty::Data(_)
             )
         }) {
             return Err(error("E_TYPE: unsupported ActorMail payload"));
@@ -411,7 +550,7 @@ impl Declarations {
         {
             return Err(error("E_STATE: init cannot suspend"));
         }
-        let (first, on_start) = match (actor.init, actor.on_start) {
+        let (mut first, mut on_start) = match (actor.init, actor.on_start) {
             (Some(init), started) => (init, started),
             (None, Some(started)) => (started, None),
             (None, None) => (
@@ -426,16 +565,32 @@ impl Declarations {
             .0
             .params
             .iter()
-            .map(|param| self.resolve_type(unit, &param.ty))
+            .map(|param| self.resolve_member(unit, &param.ty))
             .collect::<Result<Vec<_>, _>>()?;
         let init_layouts = layouts(&init_types)?;
-        let mut assigned = HashSet::new();
-        assigned_fields(&first.0.body, &mut assigned);
-        if let Some((second, _)) = &on_start {
+        let init_names = first.0.params.iter().map(|param| param.name.clone());
+        let init_names = init_names.collect();
+        let mut open: HashMap<String, bool> = actor
+            .fields
+            .iter()
+            .filter(|field| field.init.is_none())
+            .map(|field| (field.name.clone(), !field.mutable))
+            .collect();
+        let mut assigned = FirstValues::hook(&open, &mut first.0.body)?;
+        if init_once {
+            if let Some(name) = assigned.any.difference(&assigned.all).next() {
+                return Err(error(format!(
+                    "E_INIT: init must set {name} on every path or on none"
+                )));
+            }
+            open.retain(|name, _| !assigned.all.contains(name));
+        }
+        if let Some((second, _)) = &mut on_start {
             if !second.params.is_empty() || second.result.name.as_slice() != ["void"] {
                 return Err(error("actor on_start must be void without parameters"));
             }
-            assigned_fields(&second.body, &mut assigned);
+            let started = FirstValues::hook(&open, &mut second.body)?;
+            assigned.all.extend(started.all);
         }
         let hooks: Vec<_> = std::iter::once(&first.0)
             .chain(on_start.as_ref().map(|(hook, _)| hook))
@@ -444,7 +599,7 @@ impl Declarations {
         let (mut fields, mut defaults) = (vec![], vec![]);
         let (mut state_kinds, mut slots, mut literals) = (vec![], vec![], vec![]);
         for field in actor.fields {
-            let ty = self.resolve_type(unit, &field.ty)?;
+            let ty = self.resolve_member(unit, &field.ty)?;
             slots.push(StateSlot {
                 name: field.name.clone(),
                 ty,
@@ -464,7 +619,7 @@ impl Declarations {
                     "E_STATE: an ActorTargets field is `val` and set by init",
                 ));
             }
-            if field.init.is_none() && !assigned.contains(&field.name) {
+            if field.init.is_none() && !assigned.all.contains(&field.name) {
                 return Err(error(format!(
                     "E_INIT: actor state {} has no initial value and the start hook does not always assign it",
                     field.name
@@ -522,6 +677,7 @@ impl Declarations {
             mail: Some(MailActorSignature {
                 messages,
                 init_types,
+                init_names,
                 state_kinds,
                 slots,
                 literals,
@@ -667,7 +823,7 @@ impl Checker<'_> {
             code = first;
             returned = false;
         }
-        Self::require_consumed_try_writes(scope, 0)?;
+        self.require_consumed_try_writes(scope, 0)?;
         if let Some((hook, effects)) = on_start {
             if returned || contains_return(body) {
                 return Err(error("actor init before on_start cannot return early"));
@@ -679,7 +835,7 @@ impl Checker<'_> {
                 .map_err(|failure| format!("{failure} in actor on_start"))?;
             self.member_effects = None;
             code.extend(statements);
-            Self::require_consumed_try_writes(&hook_scope, 0)?;
+            self.require_consumed_try_writes(&hook_scope, 0)?;
             returned = ended;
         }
         if !returned {
@@ -713,13 +869,7 @@ impl Checker<'_> {
         if code.is_empty() {
             return code;
         }
-        let restarted = self
-            .cli_value(
-                Ty::Bool,
-                CliOp::MailRestarted(self.mail_actor().is_some_and(|mail| mail.init_once)),
-                vec![],
-            )
-            .value;
+        let restarted = self.cli_value(Ty::Bool, CliOp::MailRestarted, vec![]).value;
         vec![Instruction::If(restarted, vec![], code)]
     }
     /// `mail.value` and `mail.sequence`; the token itself is not a value.
@@ -798,7 +948,7 @@ impl Checker<'_> {
                 body.as_slice(),
             ));
         }
-        self.exclusive_arms(scope, vec![], lowered, None)
+        self.exclusive_arms(scope, vec![], lowered, false, None)
     }
     /// `do match result over on Ok(v) -> {...} on Err(e) -> {...} end`.
     pub(super) fn result_match(
@@ -857,16 +1007,20 @@ impl Checker<'_> {
             scope,
             vec![Instruction::Let(local, receipt.value)],
             lowered,
+            lender.is_none(),
             lender,
         )
     }
     /// Lowers arms of which exactly one runs, joining ownership after them.
+    /// `owned` says that nothing else can reach the matched value, so an arm
+    /// may throw or return an error it binds.
     #[allow(clippy::type_complexity)]
     pub(super) fn exclusive_arms(
         &mut self,
         scope: &mut Scope,
         mut code: Vec<Instruction>,
         arms: Vec<(Value, Vec<(Ty, &str, Value)>, &[Stmt])>,
+        owned: bool,
         lender: Option<usize>,
     ) -> Result<(Vec<Instruction>, bool), String> {
         self.uses_text = true;
@@ -877,7 +1031,13 @@ impl Checker<'_> {
         for (condition, bindings, body) in arms.into_iter().rev() {
             let mut arm_scope = scope.clone();
             let mut selected = Vec::new();
+            let payload = self.locals;
             for (ty, name, value) in bindings {
+                if name == "_"
+                    && let Some(unused) = self.declarations.must_use(ty)
+                {
+                    return Err(error(unused));
+                }
                 if name == "_" || ty == Ty::Void {
                     continue;
                 }
@@ -885,10 +1045,10 @@ impl Checker<'_> {
                     &mut arm_scope,
                     name.to_owned(),
                     ty,
-                    if ty.owner() {
-                        Access::Read
+                    if owned && matches!(ty, Ty::Error | Ty::ErrorClass(_)) {
+                        Access::Own
                     } else {
-                        Access::Copy
+                        self.payload_access(ty, lender)
                     },
                     BindingFlavor::Read,
                     lender.filter(|_| ty.owner()),
@@ -906,8 +1066,9 @@ impl Checker<'_> {
             selected.extend(body);
             all_return &= returned;
             if !returned {
+                self.require_consumed_try_writes(&arm_scope, payload)?;
                 if let Some(previous) = &continuing {
-                    Self::check_request_join(scope, previous, &arm_scope)?;
+                    self.check_request_join(scope, previous, &arm_scope)?;
                 }
                 Self::merge_moves(&mut moved, &arm_scope);
                 continuing = Some(arm_scope);
@@ -998,23 +1159,22 @@ impl Checker<'_> {
             })
             .collect()
     }
-    /// A start hook assigns a `val` field without an initial value once.
-    pub(super) fn initializes_state(&mut self, index: usize) -> Result<bool, String> {
-        let Some(actor) = self.signature.actor.filter(|_| self.mail_actor().is_some()) else {
-            return Ok(false);
-        };
-        let field = &self.declarations.actors[actor].fields[index];
-        let once = self.mail_actor().is_some_and(|mail| mail.init_once);
-        if field.has_initial
-            || !self.signature.name.starts_with("$actor_init_")
-            || once && !self.in_init
-        {
-            return Ok(false);
+    /// The place of an assignment, and whether it is the first value of a
+    /// state field.
+    pub(super) fn first_value(target: &Expr) -> (&Expr, bool) {
+        match target {
+            Expr::Prefix(op, place) if op == FIRST_VALUE => (place, true),
+            place => (place, false),
         }
-        if !self.state_initialized.insert(index) {
-            return Err(error(format!("E_STATE: {} is assigned twice", field.name)));
+    }
+    /// `on_start` gives a field its first value once per actor: a restarted
+    /// actor keeps the stored one. A restart skips `init` altogether.
+    pub(super) fn keep_after_restart(&mut self, write: Vec<Instruction>) -> Vec<Instruction> {
+        if self.in_init {
+            write
+        } else {
+            self.unless_restarted(write)
         }
-        Ok(true)
     }
     pub(super) fn mail_state_write(
         &mut self,
@@ -1090,7 +1250,7 @@ impl Checker<'_> {
         let ordinal = self.declarations.mail_index(id);
         Ok(self.cli_value(
             Ty::ActorRef(id),
-            CliOp::MailSpawn(ordinal, selection),
+            CliOp::MailSpawn(ordinal, selection, self.site),
             operands,
         ))
     }
@@ -1109,6 +1269,7 @@ impl Checker<'_> {
         self.uses_arrays = true;
         let mut operands = Vec::new();
         for (arg, ty) in args.iter().zip(types) {
+            self.check_kept_targets(ty, arg)?;
             operands.push(
                 self.expression_expected(scope, arg, Some(ty))?
                     .expect(ty, ty.owner())?,
@@ -1159,7 +1320,12 @@ impl Checker<'_> {
                 let schema = Declarations::sum_schema(result).expect("Result schema");
                 Ok(self.cli_value(
                     result,
-                    CliOp::MailSend(ordinal, schema),
+                    CliOp::MailSend(
+                        self.declarations.mail_index(actor),
+                        ordinal,
+                        schema,
+                        self.site,
+                    ),
                     vec![receiver, value],
                 ))
             }
@@ -1214,13 +1380,18 @@ impl Declarations {
     /// layout or are state fields, so they are finite.
     pub(super) fn contract_type(&self, ty: Ty) -> String {
         let named = |names: &HashMap<(usize, String), usize>, id: usize| {
-            let found = names.iter().filter(|(_, value)| **value == id).min();
-            found.map_or_else(String::new, |((unit, name), _)| {
-                self.unit_name(*unit) + name
-            })
+            // Other files of the namespace have entries for the same number.
+            let found = names
+                .iter()
+                .filter(|((unit, name), value)| {
+                    **value == id && self.units[*unit].declares_type(name)
+                })
+                .min();
+            found.map_or_else(String::new, |(key, _)| self.contract_name(key))
         };
         match ty {
             Ty::Int => "int".into(),
+            Ty::Double => "double".into(),
             Ty::Bool => "bool".into(),
             Ty::Text => "String".into(),
             Ty::Bytes => "bytes".into(),
@@ -1263,6 +1434,33 @@ impl Declarations {
             _ => "?".into(),
         }
     }
+    /// The name of a declared type. A copy of a generic one is spelled with its
+    /// type arguments. Its own name holds the places of files in the program,
+    /// which an import can move.
+    fn contract_name(&self, key: &(usize, String)) -> String {
+        let Some(((unit, name), arguments)) = self.templates.origins.get(key) else {
+            return self.unit_name(key.0) + &key.1;
+        };
+        let arguments: Vec<_> = arguments
+            .iter()
+            .map(|ty| self.contract_syntax(ty))
+            .collect();
+        format!("{}{name}<{}>", self.unit_name(*unit), arguments.join(", "))
+    }
+    fn contract_syntax(&self, ty: &TypeSyntax) -> String {
+        let name = match ty.name.as_slice() {
+            [marker, unit, name] if marker == generics::UNIT => {
+                let unit = unit.parse().expect("the unit of a resolved type");
+                return self.contract_name(&(unit, name.clone()));
+            }
+            name => name.join("."),
+        };
+        if ty.args.is_empty() {
+            return name;
+        }
+        let args: Vec<_> = ty.args.iter().map(|ty| self.contract_syntax(ty)).collect();
+        format!("{name}<{}>", args.join(", "))
+    }
     fn unit_name(&self, unit: usize) -> String {
         let unit = &self.units[unit];
         let mut name = String::new();
@@ -1286,8 +1484,10 @@ impl Declarations {
                 Some(MailActorProgram {
                     name: actor.name.clone(),
                     serial: actor.serial,
+                    isolated: actor.isolated,
                     messages: mail.message_layouts.clone(),
                     init: mail.init_layouts.clone(),
+                    arguments: mail.arguments(),
                     state_kinds: mail.state_kinds.clone(),
                     contract: self.mail_contract(actor, mail),
                     start: tasks[&actor.init.expect("start hook")],
@@ -1312,10 +1512,12 @@ pub(super) const RESULT_ERR: i64 = 12;
 pub(super) fn contains_return(body: &[Stmt]) -> bool {
     body.iter().any(|statement| match statement {
         Stmt::Return(_) => true,
-        Stmt::For(_, _, _, body) | Stmt::ForEach(_, _, _, body) | Stmt::Loop(body) => {
-            contains_return(body)
-        }
+        Stmt::For(_, _, _, body)
+        | Stmt::ForEach(_, _, _, body)
+        | Stmt::Loop(body)
+        | Stmt::TaskScope(body) => contains_return(body),
         Stmt::If(_, yes, no) | Stmt::Try(yes, _, no) => contains_return(yes) || contains_return(no),
+        Stmt::Protect(body, cleanup) => contains_return(body) || contains_return(&cleanup.body),
         Stmt::ActorMatch(_, arms) => arms.iter().any(|(_, _, body)| contains_return(body)),
         Stmt::TryWriteMatch(_, arms) => arms.iter().any(|(_, _, body)| contains_return(body)),
         Stmt::EnumMatch(_, arms) => arms.iter().any(|(_, body)| contains_return(body)),
@@ -1328,6 +1530,30 @@ mod tests {
 
     // A changed column must change the text: it is all that keeps an upgrade
     // from reading the arrays of the old code as something else.
+    #[test]
+    fn arguments_are_described_apart_from_the_contract() {
+        let described = |start: &str| {
+            let source = format!(
+                "define enum Tier {{ Basic, Gold }}
+                 define actor Cart as
+                   state {{ let int total = 0; }}
+                   {start}: void using state.write {{ return; }}
+                   receive(ActorMail<int> mail): void using state.write {{
+                     self.handle_state(critical-write |s| -> {{ s.total = mail.value; }});
+                   }}
+                 end
+                 pub fnc main(): int {{ val c = spawn Cart(\"a\", Tier.Basic, 1); c.send(1); return 0; }}"
+            );
+            let mut program = parse(&source, &[]).unwrap();
+            let actor = program.mail_actors.remove(0);
+            (actor.arguments, actor.contract.init)
+        };
+        let (first, contract) = described("init(String customer, Tier tier, int number)");
+        assert_eq!(first, "customer:String,tier:other,number:int");
+        let (renamed, same) = described("init(String buyer, Tier tier, int count)");
+        assert_eq!(renamed, "buyer:String,tier:other,count:int");
+        assert_eq!(contract, same);
+    }
     #[test]
     fn the_contract_names_every_state_array() {
         let source = "define enum Colour { Red, Blue }

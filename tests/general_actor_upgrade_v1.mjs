@@ -18,6 +18,9 @@ const fleet = readFileSync(join(programs, 'fleet.atto'), 'utf8');
 const shelf = readFileSync(join(programs, 'shelf.atto'), 'utf8');
 const storeV1 = readFileSync(join(programs, 'store-v1.atto'), 'utf8');
 const storeV2 = readFileSync(join(programs, 'store-v2.atto'), 'utf8');
+const desk = readFileSync(join(programs, 'desk-v1.atto'), 'utf8');
+const threads = readFileSync(join(programs, 'threads.atto'), 'utf8');
+const mesh = readFileSync(join(programs, 'mesh.atto'), 'utf8');
 
 // deploy_route in atto-common-source, checked against its shared vectors.
 const bucket = (salt, key) => {
@@ -41,6 +44,8 @@ const refused = {
     ['val label = self.handle_state(critical-read |s| -> s.label);', 'val named = self.handle_state(critical-read |s| -> s.label);\n    val label = named ? "yes" : "no";']),
   'init-argument': change(v1, ['init(ActorRef<Log> log)', 'init(ActorRef<Log> log, int first)'], ['spawn Counter(log)', 'spawn Counter(log, 1)']),
   'one-at-a-time': change(v1, ['define actor Counter', 'define serial actor Counter']),
+  // The actor would have to move to another pool of carriers.
+  'own-pool': change(v1, ['define actor Counter', 'define isolated actor Counter']),
   // Every field keeps its name and type name; only a type inside it differs (atto-cbc21 HU17).
   'state-nested-field': change(v1, ['Cents { scale: int }', 'Cents { digits: int }']),
   'state-nested-type': change(v1, ['Cents { scale: int }', 'Cents { scale: bool }']),
@@ -64,6 +69,24 @@ const storeGrows = change(storeV1, ['set s.title <- text;', 'set s.title <- s.ti
 // Two copies of such a title, while they are made and stored, need more than an
 // actor's heap of 64 MiB.
 const storeTwice = change(storeV2, ['s.label = old.title + "+";', 's.label = old.title + "+";\n    s.note = old.title + "-";']);
+// A store whose slow receive has a cleanup and a task with one. The cleanup
+// changes the state, and waits if the receive was to take very long.
+const careful = change(storeV1, [`        stdio.println("v1 waits");
+        await process.sleep_async(ms);`, `        susp defer {
+          stdio.println("v1 closing");
+          self.handle_state(critical-write |s| -> { set s.count <- s.count + 1000; });
+          if ms > 5000 do await process.sleep_async(700); fi
+          stdio.println("v1 closed");
+        };
+        val helper = task<int> {
+          defer stdio.println("v1 helper closed");
+          await process.sleep_async(ms);
+          return 1;
+        };
+        stdio.println("v1 waits");
+        await process.sleep_async(ms);
+        val helped = await helper;`], ['    elif text eq "fail"', '    elif text eq "longer" do store.send(Step.Slow { ms: 6000 });\n    elif text eq "fail"']);
+const ownPool = (source) => change(source, ['define actor Store', 'define isolated actor Store']);
 // Other state fields that need no block: they are the same, in another order,
 // or start from a literal.
 const adapted = {
@@ -75,17 +98,40 @@ const adapted = {
 };
 const jobs = ['let int jobs = 0;', 'let int done = 0;'];
 const migrating = (blocks) => change(fleet, ['"v1 worker', '"v2 worker'], jobs, ['s.jobs', 's.done'], ['let int done = 0;', `let int done = 0;\n  ${blocks}`]);
-// These change a mail type, so they cannot even be loaded beside v1.
-const unloadable = {
-  'variant-order': change(v1, ['  Fail,\n  Label { text: String },', '  Label { text: String },\n  Fail,']),
-  'variant-name': change(v1, ['Slow {', 'Sleep {']),
-  'message-field': change(v1, ['pub val int total;\n  pub val String text;', 'pub val int total;\n  pub val String line;'], ['mail.value.text +', 'mail.value.line +']),
-  // A class inside the message differs, and no type name does (atto-cbc21 HU18).
-  'nested-field': change(v1, ['pub val int scale;', 'pub val int digits;']),
-  'nested-type': change(v1, ['pub val int scale;', 'pub val bool scale;'], ['new Money(total, 2)', 'new Money(total, true)']),
-  'nested-order': change(v1, ['pub val int amount;\n  pub val int scale;', 'pub val int scale;\n  pub val int amount;']),
-  // Only the class name differs.
-  'message-class': change(v1, ['Entry', 'Record']),
+// Versions of the desk and the till with other messages.
+const steps = /define enum Step \{.*\}\n/.exec(desk)[0];
+const next = change(desk, ['desk1', 'desk2'], ['till1', 'till2']);
+const oldArm = '      on Old { text } -> { stdio.println("desk2 old " + text); }\n';
+const withoutOld = (text) => change(text, [oldArm, ''],
+  ['desk.send(Step.Old { text: text })', 'desk.send(Step.Quiet)']);
+const mailVersions = {
+  // Old is gone, one variant is new, the others stand and are laid out elsewhere (atto-cbc21 HU20).
+  deskVariants: withoutOld(change(next, [steps, 'define enum Step { Fresh { a: String, b: int, c: String }, Quiet, Add { by: int, note: String }, Sale { ms: int, text: String }, Wait { ms: int } }\n'],
+    ['      on Quiet ->', '      on Fresh { a, b, c } -> { stdio.println(a + c + to_string(b)); }\n      on Quiet ->'])),
+  // The name and the field names of Add stay, one type in it differs.
+  deskPayload: change(next, ['Add { by: int, note: String }', 'Add { by: int, note: bool }'], ['to_string(by) + note', 'to_string(by) + (note ? "yes" : "no")'], ['note: "!"', 'note: true']),
+  // The enum has another name, so no message of it is the same.
+  deskName: change(next, ['Step', 'Phase']),
+  // A class inside the message of the till differs, and no type name does (atto-cbc21 HU18).
+  tillField: change(next, ['pub val int scale;', 'pub val int digits;'], ['cost.scale', 'cost.digits']),
+  tillType: change(next, ['pub val int scale;', 'pub val bool scale;'], ['to_string(mail.value.cost.scale)', '(mail.value.cost.scale ? "yes" : "no")'], ['new Money(5, 2)', 'new Money(5, true)']),
+  tillOrder: change(next, ['pub val int amount;\n  pub val int scale;', 'pub val int scale;\n  pub val int amount;']),
+  tillClass: change(next, ['Entry', 'Record']),
+};
+
+// An enum that holds an ActorRef: the same one, another one, and one that names another actor.
+const meshVersions = {
+  mesh2: change(mesh, ['hub1', 'hub2'], ['log1', 'log2']),
+  meshRoute: change(mesh, ['hub1', 'hub3'], ['define enum Order', 'define enum Route { Nowhere, Direct { urgent: bool, to: ActorRef<Log>, name: String } }\ndefine enum Order'],
+    ['  let Link link = Link.Nobody;', `  let Route route = Route.Nowhere;
+  upgrade from (Link link) as |old, s| -> {
+    s.route = match old.link over on Link.Nobody -> Route.Nowhere, on Link.Peer { to, name } -> Route.Direct { urgent: false, to: to, name: name } end;
+  }
+  downgrade to (Link link) as |cur, s| -> {
+    s.link = match cur.route over on Route.Nowhere -> Link.Nobody, on Route.Direct { urgent, to, name } -> Link.Peer { to: to, name: name } end;
+  }`], ['set s.link <- Link.Peer { to', 'set s.route <- Route.Direct { urgent: true, to'], ['s.link)', 's.route)'],
+    ['on Nobody', 'on Nowhere'], ['on Peer { to, name }', 'on Direct { urgent, to, name }'], ['name + " " + text', 'name + (urgent ? "! " : " ") + text']),
+  meshJournal: change(mesh, ['Log', 'Journal']),
 };
 
 // The canary of the Worker type once it has left the given phase.
@@ -107,10 +153,58 @@ const workerImages = async (app) => (await app.ask('actors')).filter((line) => l
 const fleets = new Set(['a type is rolled out by share', 'a rollout migrates state', 'a rollout reports failed migrations',
   'a healthy canary goes to everyone', 'an unhealthy canary is taken back', 'a canary needs evidence in time', 'a failed migration ends a canary',
   'the operator overrules a canary']);
-const stores = new Set(['state moves by a block and back', 'a failed block keeps code and state', 'a block that fills the heap keeps code and state', 'a migration waits for suspended receives',
+const stores = new Set(['state moves by a block and back', 'a failed block keeps code and state', 'a block that fills the heap keeps code and state', 'an upgrade past the limit of the process keeps code and state', 'a migration waits for suspended receives',
   'a drain that takes too long is given up', 'a restart keeps migrated state', 'migrations under load']);
-const drains = { 'a drain that takes too long is given up': '200' };
+const carefuls = new Set(['a program ends while receives are cancelled', 'a late receive is cancelled', 'a cleanup that takes too long keeps the old code', 'cancelled receives under load']);
+const desks = new Set(['late old mail is given up', 'queued variants keep their meaning', 'a changed variant ends on the old code', 'a changed nested type ends on the old code',
+  'old mail that takes too long keeps the old code', 'a rollback takes the way of an upgrade', 'other messages under load', 'sends of a running turn under load', 'a send of a running turn counts as old mail']);
+const cancel = (ms) => ['--actor-drain-policy', 'cancel', '--actor-drain-ms', String(ms)];
+const launch = {
+  'a late receive is cancelled': cancel(200),
+  'a cleanup that takes too long keeps the old code': cancel(200),
+  'a program ends while receives are cancelled': cancel(200),
+  'cancelled receives under load': cancel(15),
+  'cancelled receives under load, in a pool of its own': cancel(15),
+  'late old mail is given up': cancel(200),
+  'a drain that takes too long is given up': ['--actor-drain-ms', '200'],
+  'old mail that takes too long keeps the old code': ['--actor-drain-ms', '200'],
+  'a thread that nobody waits for keeps its code': ['--threads', '4'],
+  'the tasks of a receive keep its code': ['--threads', '4'],
+  'an upgrade past the limit of the process keeps code and state': ['--actor-heaps-total-bytes', String(76 << 20)],
+};
+const threadRuns = new Set(['a thread that nobody waits for keeps its code', 'the tasks of a receive keep its code']);
+const meshRuns = new Set(['an enum in the state holds an ActorRef']);
 const shelfRuns = new Set(['arrays stay with the actor', 'a suspended receive replaces an array']);
+// Workers run on several carriers, so the last one may answer before the others.
+async function hire(app, count) {
+  for (let i = 0; i < count; ++i) app.send('new');
+  for (let i = 0; i < count; ++i) await app.line(`v1 worker ${i} job 1`);
+}
+// Every receive of v1 that began ran its cleanup once, and no message was lost.
+async function cancelUnderLoad(app, next) {
+  const id = await app.load(next), { id: store } = await app.actor('Store');
+  const count = (pattern) => app.lines.filter((line) => pattern.test(line)).length;
+  let adds = 0;
+  for (let round = 0; round < 24; ++round) {
+    for (const line of ['slow', 'add', 'slow', 'add', 'add']) { app.send(line); adds += line === 'add'; }
+    await new Promise((resolve) => setTimeout(resolve, round % 4 * 6));
+    await app.done(`publish ${store} ${round % 2 ? 1 : id} ${round + 1}`, `ok generation=${round + 2}`);
+    if (round % 3) assert.equal((await app.adopted('Store', round + 2)).failed, undefined);
+  }
+  await app.adopted('Store', 25);
+  app.send('end');
+  assert.equal(await app.exit, 0, app.errors);
+  const reports = [...app.errors.matchAll(/^actor Store changes its code late: receives cancelled=(\d+) messages lost=(\d+)$/gm)];
+  const cancelled = reports.reduce((sum, [, receives]) => sum + Number(receives), 0);
+  assert(cancelled > 0);
+  assert(reports.every(([, , lost]) => lost === '0'), app.errors);
+  assert.equal(app.errors.split('\n').length - 1, reports.length, app.errors);
+  const began = count(/^v1 waits$/);
+  assert(began > 0);
+  assert.deepEqual([count(/^v1 closing$/), count(/^v1 closed$/)], [began, began]);
+  const handled = count(/^v[12] none/);
+  assert.equal(handled, adds + 2 * 24 - cancelled, `${adds} adds, ${cancelled} cancelled`);
+}
 const scenarios = {
   // Idle upgrade, new code on kept state, rollback, unload.
   async 'upgrade and roll back'(app, images) {
@@ -182,8 +276,6 @@ const scenarios = {
       await app.done(`publish ${counter} ${other} 1`, 'error 2 INCOMPATIBLE');
       await app.done(`unload ${other}`, 'ok');
     }
-    for (const name of Object.keys(unloadable))
-      await app.done(`load ${images[name].sha256} ${images[name].path}`, 'error 2 INCOMPATIBLE');
     await app.done(`load ${'0'.repeat(64)} ${images.v2.path}`, 'error 1 INVALID_ARTIFACT');
     await app.done(`load ${images.text.sha256} ${images.text.path}`, 'error 1 INVALID_ARTIFACT');
     await app.done(`load ${images.v2.sha256} ${images.v2.path}.missing`, 'error 1 INVALID_ARTIFACT');
@@ -317,6 +409,35 @@ const scenarios = {
     app.send('add'); await app.line('v1 21225 44');
     await app.finish();
   },
+  // The enum stores the address of the actor, which no image changes.
+  async 'an enum in the state holds an ActorRef'(app, images) {
+    app.send('x'); await app.line('hub1 nobody x');
+    app.send('left'); app.send('a'); await app.line('log1 left hub1 L a');
+    const next = await app.load(images.mesh2), route = await app.load(images.meshRoute), journal = await app.load(images.meshJournal);
+    const { id: hub } = await app.actor('Hub');
+    const publish = async (id, from) => {
+      await app.done(`publish ${hub} ${id} ${from}`, `ok generation=${from + 1}`);
+      await app.adopted('Hub', from + 1);
+    };
+    // A queued message brings another reference.
+    for (const line of ['wait', 'right', 'b']) app.send(line);
+    await app.line('hub1 waits');
+    await publish(next, 1);
+    await app.until('the queued message is lost', () => app.lines.find((line) => /^log1 right hub[12] R b$/.test(line)));
+    const logs = (await app.ask('actors')).filter((line) => line.split(' ')[2] === 'Log').map((line) => line.split(' ')[1]);
+    assert.equal(logs.length, 2);
+    for (const log of logs) await app.done(`publish ${log} ${next} 1`, 'ok generation=2');
+    app.send('c'); await app.line('log2 right hub2 R c');
+    // Blocks move the reference to another enum and back.
+    await publish(route, 2);
+    app.send('d'); await app.line('log2 right hub3 R d');
+    app.send('left'); app.send('fail'); app.send('e'); await app.line('log2 left hub3 L! e');
+    await publish(next, 3);
+    app.send('f'); await app.line('log2 left hub2 L f');
+    await app.done(`publish ${hub} ${journal} 4`, 'error 2 INCOMPATIBLE');
+    app.send('g'); await app.line('log2 left hub2 L g');
+    await app.finish();
+  },
   async 'other fields without a block'(app, images) {
     app.send('first'); await app.line('log1 v1 first 0');
     app.send('add'); await app.line('log1 v1 first 1');
@@ -394,6 +515,21 @@ const scenarios = {
     assert(app.errors.includes('actor Store could not migrate its state and keeps its old code'), app.errors);
     assert(!app.errors.includes('restarted'), app.errors);
   },
+  // The actor has both heaps for a moment, and its state fits only once.
+  async 'an upgrade past the limit of the process keeps code and state'(app, images) {
+    const { id: store } = await app.actor('Store');
+    const grows = await app.load(images.storeGrows), once = await app.load(images.store2);
+    await app.done(`publish ${store} ${grows} 1`, 'ok generation=2');
+    await app.adopted('Store', 2);
+    for (let i = 0; i < 21; ++i) app.send('abc');
+    app.send('add'); await app.line('v1 grown 1 shut added1');
+    await app.done(`publish ${store} ${once} 2`, 'ok generation=3');
+    assert.equal((await app.adopted('Store', 3)).failed, 3);
+    app.send('add'); await app.line('v1 grown 2 open added1');
+    await app.finish();
+    assert(app.errors.includes('actor Store could not migrate its state and keeps its old code'), app.errors);
+    assert(!app.errors.includes('restarted'), app.errors);
+  },
   async 'a migration waits for suspended receives'(app, images) {
     const id = await app.load(images.store2), { id: store } = await app.actor('Store');
     app.send('slow'); await app.line('v1 waits');
@@ -427,6 +563,53 @@ const scenarios = {
     app.send('show'); await app.line('v2 none+ 1010 shut loud1 added1 new 40');
     await app.finish();
   },
+  async 'a late receive is cancelled'(app, images) {
+    const id = await app.load(images.store2), { id: store } = await app.actor('Store');
+    app.send('long'); await app.line('v1 waits');
+    await app.done(`publish ${store} ${id} 1`, 'ok generation=2');
+    app.send('add');
+    const after = await app.adopted('Store', 2);
+    assert.deepEqual([after.image, after.failed], [id, undefined]);
+    // What the cleanup wrote moves along, and the message that waited comes after it.
+    await app.line('v2 none+ 10001 open calm low new 41');
+    for (const line of ['v1 closing', 'v1 closed', 'v1 helper closed']) assert.equal(app.lines.filter((each) => each === line).length, 1, line);
+    assert(!app.lines.includes('v1 wakes'));
+    assert.match(app.errors, /^actor Store changes its code late: receives cancelled=1 messages lost=0\n$/);
+    // In time, nothing is cancelled.
+    await app.done(`rollback ${store} 2`, 'ok generation=3');
+    await app.adopted('Store', 3);
+    app.send('show'); await app.line('v1 none+ 1000 open low');
+    await app.finish();
+    assert.equal(app.errors.split('\n').length, 2, app.errors);
+  },
+  async 'a cleanup that takes too long keeps the old code'(app, images) {
+    const id = await app.load(images.store2), { id: store } = await app.actor('Store');
+    app.send('longer'); await app.line('v1 waits');
+    await app.done(`publish ${store} ${id} 1`, 'ok generation=2');
+    const kept = await app.adopted('Store', 2);
+    assert.deepEqual([kept.image, kept.failed], [1, 2]);
+    assert(app.lines.includes('v1 closing') && !app.lines.includes('v1 closed'));
+    app.send('add'); await app.line('v1 none 1001 shut added1');
+    await app.line('v1 closed');
+    await app.done(`publish ${store} ${id} 2`, 'ok generation=3');
+    assert.equal((await app.adopted('Store', 3)).failed, undefined);
+    app.send('show'); await app.line('v2 none+ 10010 shut loud1 added1 new 40');
+    assert(!app.lines.includes('v1 wakes'));
+    await app.finish();
+    assert.equal(app.errors, 'actor Store changes its code late: receives cancelled=1 messages lost=0\nactor Store did not finish its receives in time and keeps its old code\n');
+  },
+  async 'a program ends while receives are cancelled'(app, images) {
+    const id = await app.load(images.store2), { id: store } = await app.actor('Store');
+    app.send('longer'); await app.line('v1 waits');
+    await app.done(`publish ${store} ${id} 1`, 'ok generation=2');
+    await app.line('v1 closing');
+    app.child.kill('SIGTERM');
+    assert.equal(await app.exit, 143, app.errors);
+    for (const line of ['v1 closing', 'v1 closed', 'v1 helper closed']) assert.equal(app.lines.filter((each) => each === line).length, 1, line);
+    assert.equal(app.errors, 'actor Store changes its code late: receives cancelled=1 messages lost=0\n');
+  },
+  async 'cancelled receives under load'(app, images) { await cancelUnderLoad(app, images.store2); },
+  async 'cancelled receives under load, in a pool of its own'(app, images) { await cancelUnderLoad(app, images.store2Own); },
   async 'a restart keeps migrated state'(app, images) {
     app.send('add'); await app.line('v1 none 1 shut added1');
     const id = await app.load(images.store2), { id: store } = await app.actor('Store');
@@ -493,8 +676,7 @@ const scenarios = {
     await app.finish();
   },
   async 'a rollout reports failed migrations'(app, images) {
-    for (let i = 0; i < 50; ++i) app.send('new');
-    await app.line('v1 worker 49 job 1');
+    await hire(app, 50);
     const id = await app.load(images.fleetFails);
     await app.done(`rollout 1 ${id} 10000 7 0 Worker`, 'ok generation=1');
     for (;;) {
@@ -506,10 +688,177 @@ const scenarios = {
     await app.done('progress Worker', 'ok generation=1 moved=1 waiting=0 failed=50 other=0');
     await app.finish();
   },
+  // What both versions know runs on the new code, as the same variant with the
+  // same payload. The old code goes on until the last message only it knows.
+  async 'queued variants keep their meaning'(app, images) {
+    const id = await app.load(images.deskVariants), { id: desk } = await app.actor('Desk');
+    for (const line of ['wait', 'add', 'gone', 'quiet', 'bye', 'add', 'quiet', 'sale']) app.send(line);
+    await app.line('desk1 waits');
+    while ((await app.actor('Desk')).queued < 7) await new Promise((next) => setTimeout(next, 5));
+    await app.done(`publish ${desk} ${id} 1`, 'ok generation=2');
+    // The new code does not know this message, so its sender is told now.
+    app.send('late');
+    await app.line('main CLOSED: actor Desk does not take this version of the message');
+    assert.equal((await app.actor('Desk')).adopted, 1);
+    assert.equal((await app.adopted('Desk', 2)).failed, undefined);
+    await app.line('till1 sale 5/2');
+    app.send('add'); app.send('wait'); await app.line('desk2 wakes');
+    assert.deepEqual(app.lines.filter((line) => line.startsWith('desk')),
+      ['desk1 waits', 'desk1 wakes', 'desk1 add 7!', 'desk1 old gone', 'desk1 quiet', 'desk1 old bye',
+        'desk2 add 7!', 'desk2 quiet', 'desk2 add 7!', 'desk2 waits', 'desk2 wakes']);
+    await app.finish();
+  },
+  async 'a changed variant ends on the old code'(app, images) {
+    let generation = 1;
+    const { id: desk } = await app.actor('Desk');
+    for (const [name, expected] of [
+      ['deskPayload', ['desk1 waits', 'desk1 wakes', 'desk1 quiet', 'desk1 add 7!', 'desk2 quiet']],
+      ['deskName', ['desk1 waits', 'desk1 wakes', 'desk1 quiet', 'desk1 add 7!', 'desk1 quiet']]]) {
+      const id = await app.load(images[name]), from = app.lines.length;
+      for (const line of ['wait', 'quiet', 'add', 'quiet']) app.send(line);
+      while ((await app.actor('Desk')).queued < 3) await new Promise((next) => setTimeout(next, 5));
+      await app.done(`publish ${desk} ${id} ${generation}`, `ok generation=${++generation}`);
+      assert.equal((await app.adopted('Desk', generation)).failed, undefined);
+      await app.until('messages are missing', () => app.lines.length >= from + expected.length);
+      assert.deepEqual(app.lines.slice(from), expected, name);
+      await app.done(`publish ${desk} 1 ${generation}`, `ok generation=${++generation}`);
+      await app.adopted('Desk', generation);
+      await app.done(`unload ${id}`, 'ok');
+    }
+    await app.finish();
+  },
+  async 'a changed nested type ends on the old code'(app, images) {
+    let deskAt = 1, tillAt = 1;
+    const { id: desk } = await app.actor('Desk'), { id: till } = await app.actor('Till');
+    const closed = 'CLOSED: actor Till does not take this version of the message';
+    for (const [name, told] of [['tillField', '5/2'], ['tillType', '5/yes'], ['tillOrder', '2/5'], ['tillClass', '5/2']]) {
+      const id = await app.load(images[name]), from = app.lines.length;
+      const seen = async (...expected) => {
+        await app.until('lines are missing', () => app.lines.length >= from + expected.length);
+        assert.deepEqual(app.lines.slice(from), expected, name);
+      };
+      for (const line of ['slow sale', 'sale', 'sale']) app.send(line);
+      while ((await app.actor('Till')).queued < 2) await new Promise((next) => setTimeout(next, 5));
+      await app.done(`publish ${desk} ${id} ${deskAt}`, `ok generation=${++deskAt}`);
+      await app.adopted('Desk', deskAt);
+      await app.done(`publish ${till} ${id} ${tillAt}`, `ok generation=${++tillAt}`);
+      // The new desk writes what the till reads only after its switch.
+      app.send('sale');
+      const early = ['till1 waits', 'desk2 FULL: actor Till does not take this message yet', 'till1 slow 5/2', 'till1 sale 5/2', 'till1 sale 5/2'];
+      await seen(...early);
+      assert.equal((await app.adopted('Till', tillAt)).failed, undefined);
+      app.send('sale');
+      await seen(...early, `till2 sale ${told}`);
+      await app.done(`publish ${desk} 1 ${deskAt}`, `ok generation=${++deskAt}`);
+      await app.adopted('Desk', deskAt);
+      app.send('sale');
+      await seen(...early, `till2 sale ${told}`, `desk1 ${closed}`);
+      await app.done(`publish ${till} 1 ${tillAt}`, `ok generation=${++tillAt}`);
+      await app.adopted('Till', tillAt);
+      await app.done(`unload ${id}`, 'ok');
+    }
+    await app.finish();
+  },
+  async 'old mail that takes too long keeps the old code'(app, images) {
+    const id = await app.load(images.deskVariants), { id: desk } = await app.actor('Desk');
+    for (const line of ['long', 'gone', 'add']) app.send(line);
+    while ((await app.actor('Desk')).queued < 2) await new Promise((next) => setTimeout(next, 5));
+    await app.done(`publish ${desk} ${id} 1`, 'ok generation=2');
+    const kept = await app.adopted('Desk', 2);
+    assert.deepEqual([kept.image, kept.failed], [1, 2]);
+    assert(!app.lines.includes('desk1 wakes'));
+    app.send('later'); await app.line('desk1 old later');
+    assert.deepEqual(app.lines.filter((line) => line.startsWith('desk')), ['desk1 waits', 'desk1 wakes', 'desk1 old gone', 'desk1 add 7!', 'desk1 old later']);
+    assert.equal(await app.leases(id), 0);
+    await app.done(`publish ${desk} ${id} 2`, 'ok generation=3');
+    assert.equal((await app.adopted('Desk', 3)).failed, undefined);
+    app.send('add'); await app.line('desk2 add 7!');
+    await app.finish();
+  },
+  async 'late old mail is given up'(app, images) {
+    const id = await app.load(images.deskVariants), { id: desk } = await app.actor('Desk');
+    for (const line of ['long', 'gone', 'add', 'gone too']) app.send(line);
+    while ((await app.actor('Desk')).queued < 3) await new Promise((next) => setTimeout(next, 5));
+    await app.done(`publish ${desk} ${id} 1`, 'ok generation=2');
+    const after = await app.adopted('Desk', 2);
+    assert.deepEqual([after.image, after.failed, after.queued], [id, undefined, 1]);
+    // The state has the same form, so the receive that runs need not end for it.
+    assert(!app.lines.includes('desk1 wakes'));
+    await app.line('desk2 add 7!');
+    assert.deepEqual(app.lines.filter((line) => line.startsWith('desk')), ['desk1 waits', 'desk1 wakes', 'desk2 add 7!']);
+    await app.finish();
+    assert.equal(app.errors, 'actor Desk changes its code late: receives cancelled=0 messages lost=2\n');
+  },
+  async 'a rollback takes the way of an upgrade'(app, images) {
+    const id = await app.load(images.deskVariants), { id: desk } = await app.actor('Desk');
+    for (const line of ['wait', 'gone', 'add']) app.send(line);
+    while ((await app.actor('Desk')).queued < 2) await new Promise((next) => setTimeout(next, 5));
+    await app.done(`publish ${desk} ${id} 1`, 'ok generation=2');
+    // Taken back before the old mail ended: the actor never left its code.
+    await app.done(`rollback ${desk} 2`, 'ok generation=3');
+    await app.line('desk1 add 7!');
+    app.send('more'); await app.line('desk1 old more');
+    await app.done(`publish ${desk} ${id} 3`, 'ok generation=4');
+    await app.adopted('Desk', 4);
+    for (const line of ['wait', 'add', 'quiet']) app.send(line);
+    while ((await app.actor('Desk')).queued < 2) await new Promise((next) => setTimeout(next, 5));
+    await app.done(`rollback ${desk} 4`, 'ok generation=5');
+    await app.line('desk1 quiet');
+    assert.deepEqual(app.lines.filter((line) => line.startsWith('desk')).slice(-4), ['desk2 waits', 'desk2 wakes', 'desk1 add 7!', 'desk1 quiet']);
+    await app.finish();
+  },
+  // Every message runs once and in order, or its sender is told.
+  async 'other messages under load'(app, images) {
+    const id = await app.load(images.deskVariants), { id: desk } = await app.actor('Desk');
+    const names = [];
+    for (let round = 0; round < 30; ++round) {
+      for (let i = 0; i < 10; ++i) {
+        app.send(i % 3 ? 'add' : `m${round}.${i}`);
+        if (i % 3 === 0) names.push(`m${round}.${i}`);
+      }
+      await app.done(`publish ${desk} ${round % 2 ? 1 : id} ${round + 1}`, `ok generation=${round + 2}`);
+      if (round % 3 === 0) assert.equal((await app.adopted('Desk', round + 2)).failed, undefined);
+    }
+    const adds = () => app.lines.filter((line) => /^desk[12] add 7!$/.test(line)).length;
+    const told = () => app.lines.filter((line) => line.startsWith('main ')).length;
+    const old = () => app.lines.filter((line) => line.startsWith('desk1 old ')).map((line) => line.slice(10));
+    await app.until('messages were lost', () => adds() >= 180 && old().length + told() >= names.length);
+    await app.finish();
+    assert.equal(adds(), 180);
+    assert.equal(old().length + told(), names.length);
+    assert.deepEqual(old(), names.filter((name) => old().includes(name)));
+    assert(old().length > 10, `${old().length} old messages`);
+  },
+  // The till has accepted the message but does not have it yet, so it waits.
+  async 'a send of a running turn counts as old mail'(app, images) {
+    const id = await app.load(images.tillField), { id: till } = await app.actor('Till');
+    app.send('busy sale'); await app.line('desk1 is busy');
+    await app.done(`publish ${till} ${id} 1`, 'ok generation=2');
+    assert.equal((await app.actor('Till')).adopted, 1);
+    assert(!app.lines.some((line) => line.startsWith('desk1 is done')), 'the turn ended too early to test this');
+    await app.line('till1 busy 5/2');
+    assert.equal((await app.adopted('Till', 2)).failed, undefined);
+    await app.finish();
+  },
+  // The desk sends to the till while the till changes what it reads.
+  async 'sends of a running turn under load'(app, images) {
+    const id = await app.load(images.tillField), { id: till } = await app.actor('Till');
+    let sent = 0;
+    for (let round = 0; round < 60; ++round) {
+      for (let i = 0; i < 20; ++i, ++sent) app.send('sale');
+      await app.done(`publish ${till} ${round % 2 ? 1 : id} ${round + 1}`, `ok generation=${round + 2}`);
+      if (round % 4 === 0) assert.equal((await app.adopted('Till', round + 2)).failed, undefined);
+    }
+    const sold = () => app.lines.filter((line) => line === 'till1 sale 5/2').length;
+    const told = () => app.lines.filter((line) => /^desk1 (CLOSED|FULL): /.test(line)).length;
+    await app.until('messages were lost', () => sold() + told() >= sent);
+    await app.finish();
+    assert.equal(sold() + told(), sent);
+    assert(sold() > 20 && told() > 20, `${sold()} sold, ${told()} refused`);
+  },
   // Each step waits for receives of the new code. New workers bring them.
   async 'a healthy canary goes to everyone'(app, images) {
-    for (let i = 0; i < 100; ++i) app.send('new');
-    await app.line('v1 worker 99 job 1');
+    await hire(app, 100);
     const id = await app.load(images.fleet2);
     await app.done(`canary 1 ${id} 1000,5000,10000 5 60000 0 7 0 Worker`, 'ok generation=1');
     await app.done(`canary 1 ${id} 10000 5 60000 0 7 1 Worker`, 'error 4 BUSY');
@@ -532,8 +881,7 @@ const scenarios = {
     await app.finish();
   },
   async 'an unhealthy canary is taken back'(app, images) {
-    for (let i = 0; i < 100; ++i) app.send('new');
-    await app.line('v1 worker 99 job 1');
+    await hire(app, 100);
     const id = await app.load(images.fleetPanics);
     await app.done(`canary 1 ${id} 5000,10000 1000 60000 2 7 0 Worker`, 'ok generation=1');
     let made = 100;
@@ -560,8 +908,7 @@ const scenarios = {
     await app.done(`canary 1 ${id} 100,10000 1 60000 0 7 0 Worker`, 'ok generation=1');
     assert.equal((await canary(app)).phase, 'promoted');
     await app.done('rollout 1 1 0 7 2 Worker', 'ok generation=3');
-    for (let i = 0; i < 100; ++i) app.send('new');
-    await app.line('v1 worker 99 job 1');
+    await hire(app, 100);
     await app.done(`canary 1 ${id} 5000,10000 1 200 0 7 3 Worker`, 'ok generation=4');
     const end = await canary(app);
     assert.deepEqual(end, { phase: 'rolled-back', step: '1/2', share: 5000, samples: 0, failures: 0, stable: 1, candidate: id, generation: 5 });
@@ -569,8 +916,7 @@ const scenarios = {
     await app.finish();
   },
   async 'a failed migration ends a canary'(app, images) {
-    for (let i = 0; i < 100; ++i) app.send('new');
-    await app.line('v1 worker 99 job 1');
+    await hire(app, 100);
     const oneWay = await app.load(images.fleetOneWay), id = await app.load(images.fleetFailsBoth);
     await app.done(`canary 1 ${oneWay} 10000 1 60000 0 7 0 Worker`, 'error 9 ROLLBACK_UNAVAILABLE');
     await app.done(`canary 1 ${id} 5000,10000 1 60000 0 7 0 Worker`, 'ok generation=1');
@@ -583,8 +929,7 @@ const scenarios = {
     await app.finish();
   },
   async 'the operator overrules a canary'(app, images) {
-    for (let i = 0; i < 50; ++i) app.send('new');
-    await app.line('v1 worker 49 job 1');
+    await hire(app, 50);
     const id = await app.load(images.fleet2);
     for (const shares of ['', '10000,', '5000', '5000,5000,10000', '0,10000', '10001', 'x,10000', Array.from({ length: 17 }, (_, i) => i < 16 ? i + 1 : 10000).join(',')])
       await app.done(`canary 1 ${id} ${shares} 1 1000 0 7 0 Worker`, 'error 7 INVALID_ARGUMENT');
@@ -603,6 +948,42 @@ const scenarios = {
     assert((await workerImages(app)).every((image) => image === 1));
     await app.finish();
   },
+  async 'a thread that nobody waits for keeps its code'(app, images) {
+    app.send('work'); await app.line('v1 kept 7');
+    const id = await app.load(images.threads2), { id: worker } = await app.actor('Worker');
+    await app.done(`publish ${worker} ${id} 1`, 'ok generation=2');
+    await app.adopted('Worker', 2);
+    app.send('work'); await app.line('v2 kept 14');
+    app.send('leave'); await app.line('v2 started');
+    await app.done(`rollback ${worker} 2`, 'ok generation=3');
+    await app.adopted('Worker', 3);
+    app.send('work'); await app.line('v1 kept 21');
+    assert.equal(await app.leases(id), 1, 'the thread holds the image');
+    await app.done(`unload ${id}`, 'error 4 BUSY');
+    while (await app.leases(id)) await new Promise((next) => setTimeout(next, 20));
+    await app.done(`unload ${id}`, 'ok');
+    app.send('work'); await app.line('v1 kept 28');
+    await app.finish();
+  },
+  // A receive and its tasks end on the code they started on, and so does the
+  // cleanup of a task that the end of its receive cancels.
+  async 'the tasks of a receive keep its code'(app, images) {
+    const id = await app.load(images.threads2), { id: worker } = await app.actor('Worker');
+    await app.done(`publish ${worker} ${id} 1`, 'ok generation=2');
+    await app.adopted('Worker', 2);
+    app.send('tasks'); await app.line('v2 task waits');
+    await app.done(`rollback ${worker} 2`, 'ok generation=3');
+    await app.adopted('Worker', 3);
+    app.send('work'); await app.line('v1 kept 7');
+    assert(!app.lines.includes('v2 task wakes'));
+    assert.equal(await app.leases(id), 3, 'the receive and its two tasks hold the image');
+    await app.done(`unload ${id}`, 'error 4 BUSY');
+    await app.line('v2 task wakes'); await app.line('v2 tasks gave 5'); await app.line('v2 cleanup');
+    while (await app.leases(id)) await new Promise((next) => setTimeout(next, 5));
+    await app.done(`unload ${id}`, 'ok');
+    app.send('tasks'); await app.line('v1 cleanup');
+    await app.finish();
+  },
   // The operator goes away; the program does not notice.
   async 'operator disconnects'(app) {
     app.child.stdio[3].end();
@@ -613,13 +994,15 @@ const scenarios = {
 
 try {
   const binary = await program('v1', v1); // also compiles the runtime that the others share
-  const [fleetBinary, storeBinary, shelfBinary] = await Promise.all([program('fleet', fleet), program('store', storeV1), program('shelf', shelf)]);
+  const [carefulBinary, ownBinary] = await Promise.all([program('careful', careful), program('own', ownPool(careful))]);
+  const [fleetBinary, storeBinary, shelfBinary, deskBinary, threadBinary, meshBinary] = await Promise.all([program('fleet', fleet), program('store', storeV1), program('shelf', shelf), program('desk', desk), program('threads', threads), program('mesh', mesh)]);
   const images = {};
   await Promise.all(Object.entries({
-    v2, ...refused, ...unloadable, ...adapted, ...shelves, store1: storeV1, store2: storeV2, storeGrows, storeTwice,
+    v2, ...refused, ...mailVersions, ...adapted, ...shelves, ...meshVersions, store1: storeV1, store2: storeV2, store2Own: ownPool(storeV2), storeGrows, storeTwice,
     fleetBoth: migrating('upgrade from (int jobs) as |old, s| -> { s.done = old.jobs; }\n  downgrade to (int jobs) as |cur, s| -> { s.jobs = cur.done; }'),
     fleetOneWay: migrating('upgrade from (int jobs) as |old, s| -> { s.done = old.jobs; }'),
     fleetFails: migrating('upgrade from (int jobs) as |old, s| -> { s.done = Integer.div_trunc(1, old.jobs - 1); }'),
+    threads2: change(threads, ['v1', 'v2']),
     shelf2: change(shelf, ['v1', 'v2'], ['item.hit(1);', 'item.hit(10);']),
     fleetFailsBoth: migrating('upgrade from (int jobs) as |old, s| -> { s.done = Integer.div_trunc(1, old.jobs - 1); }\n  downgrade to (int jobs) as |cur, s| -> { s.jobs = cur.done; }'),
     fleetPanics: change(fleet, ['stdio.println("v1 worker " + to_string(mail.value) + " job " + to_string(jobs));',
@@ -636,8 +1019,8 @@ try {
   const total = cases.length;
   await Promise.all(Array.from({ length: 4 }, async () => {
     for (let next; (next = cases.shift());) {
-      const [name, count] = next, app = new Running(fleets.has(name) ? fleetBinary : stores.has(name) ? storeBinary : shelfRuns.has(name) ? shelfBinary : binary,
-        count, drains[name] ? ['--actor-drain-ms', drains[name]] : []);
+      const [name, count] = next, app = new Running(name.endsWith('a pool of its own') ? ownBinary : carefuls.has(name) ? carefulBinary : fleets.has(name) ? fleetBinary : stores.has(name) ? storeBinary : shelfRuns.has(name) ? shelfBinary : desks.has(name) ? deskBinary : threadRuns.has(name) ? threadBinary : meshRuns.has(name) ? meshBinary : binary,
+        count, launch[name]);
       try {
         await app.line('ready');
         await scenarios[name](app, images);

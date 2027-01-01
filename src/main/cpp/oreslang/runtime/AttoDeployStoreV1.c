@@ -62,11 +62,19 @@ static int write_all(int fd, const char* data, size_t size) {
     return 1;
 }
 
+/* On macOS, fsync leaves the data in the disk's own cache. */
+static int flush(int fd) {
+#ifdef F_FULLFSYNC
+    if (fcntl(fd, F_FULLFSYNC) == 0) return 1;   /* not every file system has it */
+#endif
+    return fsync(fd) == 0;
+}
+
 /* Flush and close, then give the file its final name, then flush the name. */
 static int publish(int dir, int fd, int ok, const char* from, const char* to) {
-    ok = ok && fsync(fd) == 0;
+    ok = ok && flush(fd);
     ok = close(fd) == 0 && ok;
-    ok = ok && (!to || (renameat(dir, from, dir, to) == 0 && fsync(dir) == 0));
+    ok = ok && (!to || (renameat(dir, from, dir, to) == 0 && flush(dir)));
     if (!ok) unlinkat(dir, from, 0);
     return ok;
 }
@@ -107,7 +115,7 @@ int atto_deploy_store_write_v1(int dir, const char* cohort, const AttoDeployReco
 int atto_deploy_store_remove_v1(int dir, const char* cohort) {
     char name[80];
     record_name(name, cohort);
-    return (unlinkat(dir, name, 0) == 0 || errno == ENOENT) && fsync(dir) == 0;
+    return (unlinkat(dir, name, 0) == 0 || errno == ENOENT) && flush(dir);
 }
 
 int atto_deploy_store_copy_v1(int dir, const char* path) {
@@ -134,7 +142,7 @@ int atto_deploy_store_keep_v1(int dir, const uint8_t sha[32]) {
     char name[80];
     atto_deploy_hex_v1(sha, name);
     strcat(name, ".image");
-    if (renameat(dir, INCOMING, dir, name) == 0 && fsync(dir) == 0) return 1;
+    if (renameat(dir, INCOMING, dir, name) == 0 && flush(dir)) return 1;
     atto_deploy_store_discard_v1(dir);
     return 0;
 }

@@ -4,8 +4,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -53,7 +55,7 @@ struct GenericParameter {
 inline constexpr const char* kMixedCaret =
     "mixed operands are not allowed: operator '^^' takes two bools (exclusive or) or two ints (bitwise XOR)";
 inline constexpr const char* kIntegerOnlyXor =
-    "bool operands are not allowed: '^^=' and Integer.bitXor are integer XOR; use the '^^' or 'xor' operator";
+    "bool operands are not allowed: '^^=' and Integer.bit_xor are integer XOR; use the '^^' or 'xor' operator";
 
 struct Expression {
     enum class Kind {
@@ -64,7 +66,10 @@ struct Expression {
         LogicalAnd, LogicalOr, LogicalXor,
         Conditional, Cast, ClosedRecur,
         Call, ArrayCall, ArrayConstruct, RecordConstruct, SumConstruct, SumAccess, Copy, DeepCopy, Take, Share, Borrow, BorrowMut, Field,
-        ShiftLeft, ShiftRight, ShiftUnsignedRight, Divide, DivideQuantity, CheckedI32, CheckRefinement
+        ShiftLeft, ShiftRight, ShiftUnsignedRight, Divide, DivideQuantity, CheckedI32, CheckRefinement,
+        // `try { return left; } catch (e) { return right; }` for checked int overflow.
+        // It is the whole result of a function, never an operand.
+        OverflowCatch
     };
     Kind kind;
     std::size_t offset = 0;
@@ -72,7 +77,7 @@ struct Expression {
     std::int64_t integer = 0;
     bool boolean = false;
     // BitXor written as infix `^^`: two bools or two ints. `^^=` and
-    // Integer.bitXor leave this false and stay integer-only.
+    // Integer.bit_xor leave this false and stay integer-only.
     bool infix_caret = false;
     // Minted ONLY by the parser for a compiler-owned Box<int>.get() call.
     // The raw Box owner is non-Copy and must never lower as an i64 value.
@@ -87,6 +92,9 @@ struct Expression {
     mutable bool temporary_class_loan = false; // fresh typed class result under call-scoped read loan
     mutable bool native_array_loan = false; // checked lexical call array loan
     mutable bool consumed_class_argument = false; // checked explicit nominal transfer to a call
+    // take! into a mut or rebind formal that only uses the value. The callee
+    // gets the address; the caller's slot stays responsible for the release.
+    mutable bool moved_class_argument = false;
     mutable bool temporary_record_field_read = false; // scalar read of immutable record result
     mutable bool array_element_field_read = false; // checked scalar projection from element
     mutable bool array_element_loan = false; // checked call-scoped element projection
@@ -283,11 +291,24 @@ struct Parameter {
     Passing passing = Passing::Automatic;
     bool rebindable = false;
     std::string shared_class; // frozen nominal payload, opaque handle ABI
-    bool takes_owner = false; // canonical take! nominal formal
+    bool takes_owner = false; // the callee owns the value: take!, or a receiving formal whose body keeps it
+    // mut, rebind: a call may lend, or transfer with take! (atto-spec decision
+    // 2026-12-31-ownership-operators-call-site-only).
+    bool receives_owner = false;
+    bool writes_referent = false; // the formal was spelled with mut
     bool int_array = false; // checked Array<T> formal loan
     ScalarType array_element_type = ScalarType::I64;
     std::string array_record_class{};
+    // A method that does not spell its receiver. The body decides whether it
+    // writes to the object (atto-spec decision 2026-12-31-method-receivers-and-field-writes).
+    bool implicit_receiver = false;
 };
+
+// `borrow! x` lends what the formal declares: a write loan to a `mut` one.
+inline bool lends_for_writing(const Expression& argument, const Parameter& formal) {
+    return formal.mode == Parameter::Mode::BorrowMut && argument.kind == Expression::Kind::Borrow &&
+        (!formal.class_name.empty() || formal.int_array);
+}
 
 // Immutable, lexical i64 slot with initializer-before-publication semantics.
 struct LocalBinding {
@@ -300,6 +321,9 @@ struct LocalBinding {
     std::string array_record_class;
     bool array_iteration_loan = false; // readonly class element from an active for-of loan
     bool projected_array_loan = false; // lexical checked element projection
+    // `val v = borrow! c`: another name for the class c. It has no storage of
+    // its own and ends after its last use.
+    bool named_class_loan = false;
     bool record_view = false; // class-valued initializer: leaf view or uniquely owned array-containing call result
     std::string class_name; // only stack-constructed, bounded multi-field i64 class
     bool new_class = false;
@@ -894,11 +918,25 @@ struct ModuleImport {
     bool selected_class = false;
     // `import fnc name [as alias] from "path";` binds one pub function by name.
     bool selected_function = false;
+    // `import extension name [as alias] from "path";` activates one extension method.
+    bool selected_extension = false;
+    // `import namespace name [as alias] from "./path";` binds one file's public view.
+    bool namespace_file = false;
     std::string selected_module;
     std::string local_name;
     std::string path;
     std::size_t offset = 0;
     bool package_selector = false;
+};
+
+// Extension methods on int, bool and string; see ScalarExtensionMethods.hpp.
+struct ScalarExtensions {
+    struct Declaration { std::size_t offset = 0; bool exported = false; };
+    std::map<std::string, Declaration> declared; // by method name
+    // Member offsets that are legal only as extension calls.
+    std::set<std::size_t> pending;
+    // The calls need other files' declarations; the module loader lowers them.
+    bool deferred = false;
 };
 
 // Syntax-only namespace import. No host, AOT or guest namespace authority is
@@ -1006,6 +1044,8 @@ struct VerifiedProtocolActor;
 struct VerifiedProtocolGuest;
 
 struct Program {
+    // Host-selected: bound guest call depth and report exhaustion as status 75.
+    bool bounded_guest_recursion = false;
     std::optional<NativeContinuationProgram> native_continuation;
     // Host compilation authority, injected by the trusted CLI/loader only.
     // Source code cannot forge this bit; parsed programs default denied.
@@ -1020,6 +1060,7 @@ struct Program {
     std::vector<CooperativeScalarLoop> cooperative_loops;
     std::vector<ScalarGenerator> generators;
     std::string namespace_name;
+    std::size_t linked_units = 1; // source files combined by the module loader
     std::string module;
     bool module_exported = false;
     std::vector<ClassDecl> classes;
@@ -1029,6 +1070,7 @@ struct Program {
     std::vector<std::shared_ptr<const VerifiedProtocolActor>> protocol_actors;
     std::shared_ptr<const VerifiedProtocolGuest> protocol_guest;
     std::vector<Function> functions;
+    ScalarExtensions scalar_extensions;
     std::vector<ModuleContract> contracts;
     std::vector<TypeOnlyDecl> type_only_declarations;
     std::vector<TypeConstraintDescriptor> type_constraint_descriptors;

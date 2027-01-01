@@ -75,7 +75,7 @@ fnc select_true(borrow Pair p): int {
   return p.first + 9;
 }
 fnc select_false(borrow Pair p): int {
-  return 99 / (p.first - p.first);
+  return Integer.div_trunc(99, p.first - p.first);
 }
 fnc choose(borrow Pair p): int {
   return true
@@ -164,14 +164,14 @@ pub fnc main(): int {
   return true ? 42;
 }
 """, "expected ':'"),
-    "reject-optional-param-still-gated": ("""
+    "reject-optional-param-implicit-wrap": ("""
 fnc choose(int? value): int {
   return value;
 }
 pub fnc main(): int {
   return choose(42);
 }
-""", "E_OPTION_TYPE_ABI_UNSUPPORTED"),
+""", "cannot implicitly wrap or erase Option/Result"),
     "reject-optional-presence-still-gated": ("""
 fnc choose(int value?): int {
   return value;
