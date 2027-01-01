@@ -1,14 +1,14 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift 0a721f8eaf19.
+//! Nominal graph SSA planning pinned from atto-source.cranelift df1ac30d356c.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
-    loop_can_exit, Binary, FlatShape, Function, HttpOp, Instruction, LoopScratch, ProcessOp,
-    Program, Ty, Unary, Value as Guest,
+    loop_can_exit, Binary, DoubleOp, FlatShape, Function, HttpOp, Instruction, LoopScratch,
+    ProcessOp, Program, Ty, Unary, Value as Guest,
 };
-use crate::nominal_llvm_ir::IrModule;
 use cranelift_codegen::ir::{
-    condcodes::IntCC, types, AbiParam, AliasRegionData, Block, BlockArg, FuncRef, InstBuilder,
-    MemFlagsData, StackSlotData, StackSlotKind, Value,
+    condcodes::{FloatCC, IntCC},
+    types, AbiParam, AliasRegionData, Block, BlockArg, FuncRef, InstBuilder, MemFlagsData,
+    StackSlotData, StackSlotKind, Value,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{DataDescription, FuncId, Linkage};
@@ -44,10 +44,12 @@ use control::Control;
 mod mail;
 #[path = "nominal_mail_schema_native.rs"]
 mod mail_schema;
+use crate::nominal_llvm_ir::IrModule;
 use actor_v2::{AccessIds, ChannelProbeImports, LayoutData, PipeImports, V2Imports};
 use mail::MailImports;
 
 const I64: cranelift_codegen::ir::Type = types::I64;
+const F64: cranelift_codegen::ir::Type = types::F64;
 const I32: cranelift_codegen::ir::Type = types::I32;
 // Each shared ABI region admits 64 live array owners. The invocation
 // owns a bounded table of regions and nonrecycled logical array indices.
@@ -207,6 +209,8 @@ struct Imports<T> {
     text: Option<TextImports<T>>,
     arrays: Option<ArrayImports<T>>,
     stdout: Option<PrintImports<T>>,
+    /// The text of a `double`, when the program makes one.
+    from_double: Option<T>,
     process: Option<ProcessImports<T>>,
     http: Option<HttpImports<T>>,
     cli: Option<CliImports<T>>,
@@ -236,6 +240,7 @@ impl Imports<FuncId> {
             uses_dispatch,
             uses_array_set,
             uses_array_view,
+            uses_double_text,
             uses_cli,
             ..
         } = *program;
@@ -355,6 +360,9 @@ impl Imports<FuncId> {
         } else {
             None
         };
+        let from_double = uses_double_text
+            .then(|| import("atto_string_from_double", 1, I64))
+            .transpose()?;
         let process = if uses_process {
             Some(ProcessImports {
                 unique_id: import("ores_source_process_unique_id", 1, I32)?,
@@ -410,6 +418,7 @@ impl Imports<FuncId> {
             None
         };
         Ok(Self {
+            from_double,
             begin: import("ores_record_region_begin", 0, I64)?,
             end: import("ores_record_region_end", 0, I64)?,
             rounds: if rounds & array_lifetime::RECORDS != 0 {
@@ -487,6 +496,7 @@ impl Imports<FuncId> {
             schema: self.schema.map(&mut reference),
             get: reference(self.get),
             set: reference(self.set),
+            from_double: self.from_double.map(&mut reference),
             process: self.process.as_ref().map(|process| ProcessImports {
                 unique_id: reference(process.unique_id),
                 monotonic_ns: reference(process.monotonic_ns),
@@ -598,6 +608,9 @@ impl<'a> FunctionGraph<'a> {
     ) -> Counters<'a, cranelift_codegen::ir::GlobalValue> {
         match self.counters {
             Counters::Skipped => Counters::Skipped,
+            Counters::Sites(list, rows) => {
+                Counters::Sites(module.declare_data_in_func(list, &mut ctx.func), rows)
+            }
             Counters::At(data, order) => {
                 Counters::At(module.declare_data_in_func(data, &mut ctx.func), order)
             }
@@ -721,6 +734,9 @@ enum Counters<'a, T> {
     /// Three call counters for each row, and the row of each function. A
     /// function only sees its own row.
     Calls(T, &'a [Option<u32>]),
+    /// No counters: spawns and sends name their statement. The digest of the
+    /// list of statements, and the row of each site in it.
+    Sites(T, &'a [Option<u32>]),
 }
 /// One past the largest count of a profiler row, so that it means "more".
 const CALLS_MAX: i64 = 1 << 32;
@@ -1150,6 +1166,7 @@ impl Lower<'_, '_> {
             Ty::Text => value,
             Ty::Int => call(self.builder, stdout.from_int, &[value]),
             Ty::Bool => call(self.builder, stdout.from_bool, &[value]),
+            Ty::Double => self.double_text(value)?,
             _ => return Err("E_NOMINAL_STDOUT_TYPE".into()),
         };
         one_guard(self.builder, handle, self.fail);
@@ -1230,6 +1247,38 @@ impl Lower<'_, '_> {
         self.checked_call_status(value, status);
         Ok(value)
     }
+    fn double_text(&mut self, value: Value) -> Result<Value, String> {
+        let function = self.imports.from_double.ok_or("E_NOMINAL_DOUBLE_TEXT")?;
+        Ok(call(self.builder, function, &[value]))
+    }
+    /// The bits of a number, which is how a `double` is kept.
+    fn bits(&mut self, number: Value) -> Value {
+        self.builder.ins().bitcast(I64, MemFlagsData::new(), number)
+    }
+    fn double(&mut self, op: DoubleOp, lhs: Value, rhs: Value) -> Value {
+        let [lhs, rhs] =
+            [lhs, rhs].map(|bits| self.builder.ins().bitcast(F64, MemFlagsData::new(), bits));
+        let code = match op {
+            DoubleOp::Add | DoubleOp::Sub | DoubleOp::Mul | DoubleOp::Div => {
+                let ins = self.builder.ins();
+                let number = match op {
+                    DoubleOp::Add => ins.fadd(lhs, rhs),
+                    DoubleOp::Sub => ins.fsub(lhs, rhs),
+                    DoubleOp::Mul => ins.fmul(lhs, rhs),
+                    _ => ins.fdiv(lhs, rhs),
+                };
+                return self.bits(number);
+            }
+            DoubleOp::Eq => FloatCC::Equal,
+            DoubleOp::Ne => FloatCC::NotEqual,
+            DoubleOp::Lt => FloatCC::LessThan,
+            DoubleOp::Le => FloatCC::LessThanOrEqual,
+            DoubleOp::Gt => FloatCC::GreaterThan,
+            DoubleOp::Ge => FloatCC::GreaterThanOrEqual,
+        };
+        let test = self.builder.ins().fcmp(code, lhs, rhs);
+        self.builder.ins().uextend(I64, test)
+    }
     fn expression(&mut self, expr: &Guest) -> Result<Value, String> {
         let result = match expr {
             Guest::TrapCall(schema, is_result, operand) => {
@@ -1265,6 +1314,11 @@ impl Lower<'_, '_> {
                         self.fault_if(overflow, control::OVERFLOW);
                         result
                     }
+                    Unary::ToDouble => {
+                        let number = self.builder.ins().fcvt_from_sint(F64, value);
+                        self.bits(number)
+                    }
+                    Unary::NegateDouble => self.builder.ins().bxor_imm_s(value, i64::MIN),
                 }
             }
             Guest::Binary(Binary::And, lhs, rhs) => {
@@ -1288,6 +1342,7 @@ impl Lower<'_, '_> {
                         self.fault_if(overflow, control::OVERFLOW);
                         value
                     }
+                    Binary::Double(op) => self.double(*op, lhs, rhs),
                     Binary::BitAnd => self.builder.ins().band(lhs, rhs),
                     Binary::BitXor => self.builder.ins().bxor(lhs, rhs),
                     Binary::Rem | Binary::Mod => {
@@ -1747,10 +1802,10 @@ impl Lower<'_, '_> {
             Guest::ToText(ty, expression) => {
                 let value = self.expression(expression)?;
                 let text = self.imports.text.as_ref().ok_or("E_NOMINAL_TEXT_RUNTIME")?;
-                let function = if *ty == Ty::Bool {
-                    text.from_bool
-                } else {
-                    text.from_int
+                let function = match ty {
+                    Ty::Bool => text.from_bool,
+                    Ty::Double => self.imports.from_double.ok_or("E_NOMINAL_DOUBLE_TEXT")?,
+                    _ => text.from_int,
                 };
                 let result = call(self.builder, function, &[value]);
                 let valid = self.builder.ins().icmp_imm_s(IntCC::NotEqual, result, 0);
@@ -2003,7 +2058,7 @@ impl Lower<'_, '_> {
             match instr {
                 Instruction::Cover(site) => match self.counters {
                     Counters::Refused => return Err("E_COVERAGE_UNSUPPORTED".into()),
-                    Counters::Skipped | Counters::Calls(..) => {}
+                    Counters::Skipped | Counters::Calls(..) | Counters::Sites(..) => {}
                     Counters::At(block, order) => {
                         let base = self.builder.ins().symbol_value(I64, block);
                         let counter = order[*site as usize];
@@ -2170,7 +2225,7 @@ impl Lower<'_, '_> {
                     } else {
                         None
                     };
-                    let setter = if matches!(ty, Ty::Int | Ty::Bool | Ty::Enum(_)) {
+                    let setter = if matches!(ty, Ty::Int | Ty::Double | Ty::Bool | Ty::Enum(_)) {
                         self.imports
                             .cli
                             .as_ref()
@@ -3074,7 +3129,10 @@ fn emit_with<'a>(
         (hosted && !program.uses_cli).then(|| http_program::operations(program, &reachable));
     let handles = array_lifetime::ArrayLifetimes::new(program, array_lifetime::Kind::Handles);
     let rounds = handles.tables(program);
-    let imports = Imports::declare(&mut module, program, operations.as_ref(), rounds)?;
+    let mut imports = Imports::declare(&mut module, program, operations.as_ref(), rounds)?;
+    if let (Counters::Sites(..), Some(mail)) = (counters, &mut imports.mail) {
+        mail.declare_sites(&mut module)?;
+    }
     let mut texts = BTreeMap::new();
     for (index, (text, ())) in literals.into_iter().enumerate() {
         let id = module

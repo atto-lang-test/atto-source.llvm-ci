@@ -2,34 +2,44 @@
 +++ b/src/nominal_native.rs
 @@ -1,2 +1,2 @@
 -//! Independent native code generation for the synchronous nominal graph.
-+//! Nominal graph SSA planning pinned from atto-source.cranelift 0a721f8eaf19.
++//! Nominal graph SSA planning pinned from atto-source.cranelift df1ac30d356c.
  //! Checked record/String ABI operations are shared with native runtimes; the
-@@ -4,13 +4,12 @@
+@@ -4,15 +4,12 @@
  use crate::nominal_frontend::{
--    Binary, FlatShape, Function, HttpOp, Instruction, LoopScratch, ProcessOp, Program, Ty, Unary,
--    Value as Guest, loop_can_exit,
-+    loop_can_exit, Binary, FlatShape, Function, HttpOp, Instruction, LoopScratch, ProcessOp,
-+    Program, Ty, Unary, Value as Guest,
+-    Binary, DoubleOp, FlatShape, Function, HttpOp, Instruction, LoopScratch, ProcessOp, Program,
+-    Ty, Unary, Value as Guest, loop_can_exit,
++    loop_can_exit, Binary, DoubleOp, FlatShape, Function, HttpOp, Instruction, LoopScratch,
++    ProcessOp, Program, Ty, Unary, Value as Guest,
  };
-+use crate::nominal_llvm_ir::IrModule;
  use cranelift_codegen::ir::{
 -    AbiParam, AliasRegionData, Block, BlockArg, FuncRef, InstBuilder, MemFlagsData, StackSlotData,
--    StackSlotKind, Value, condcodes::IntCC, types,
-+    condcodes::IntCC, types, AbiParam, AliasRegionData, Block, BlockArg, FuncRef, InstBuilder,
-+    MemFlagsData, StackSlotData, StackSlotKind, Value,
+-    StackSlotKind, Value,
+     condcodes::{FloatCC, IntCC},
+-    types,
++    types, AbiParam, AliasRegionData, Block, BlockArg, FuncRef, InstBuilder, MemFlagsData,
++    StackSlotData, StackSlotKind, Value,
  };
 -use cranelift_codegen::settings::{self, Configurable};
  use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 -use cranelift_module::{DataDescription, FuncId, Linkage, Module, default_libcall_names};
--use cranelift_object::{ObjectBuilder, ObjectModule};
+-use cranelift_object::ObjectBuilder;
 +use cranelift_module::{DataDescription, FuncId, Linkage};
  use std::collections::{BTreeMap, BTreeSet};
-@@ -83,3 +82,3 @@
+@@ -49,7 +46,5 @@
+ mod mail_schema;
+-#[path = "nominal_module.rs"]
+-mod object;
++use crate::nominal_llvm_ir::IrModule;
+ use actor_v2::{AccessIds, ChannelProbeImports, LayoutData, PipeImports, V2Imports};
+ use mail::MailImports;
+-use object::ObjectModule;
+ 
+@@ -89,3 +84,3 @@
  fn declare(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      name: &str,
-@@ -149,2 +148,9 @@
+@@ -155,2 +150,9 @@
      replace: T,
 +    rounds: Option<RoundImports<T>>,
 +}
@@ -39,11 +49,11 @@
 +    mark: T,
 +    release: T,
  }
-@@ -191,2 +197,3 @@
+@@ -197,2 +199,3 @@
      end: T,
 +    rounds: Option<RoundImports<T>>,
      new: T,
-@@ -215,5 +222,6 @@
+@@ -223,5 +226,6 @@
      fn declare(
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
@@ -51,7 +61,7 @@
          http_ops: Option<&BTreeSet<HttpOp>>,
 +        rounds: u8,
      ) -> Result<Self, String> {
-@@ -327,2 +335,10 @@
+@@ -336,2 +340,10 @@
                  replace: import("ores_string_replace_literal", 3, I64)?,
 +                rounds: if rounds & array_lifetime::TEXT != 0 {
 +                    Some(RoundImports {
@@ -62,7 +72,7 @@
 +                    None
 +                },
              })
-@@ -398,2 +414,10 @@
+@@ -411,2 +423,10 @@
              end: import("ores_record_region_end", 0, I64)?,
 +            rounds: if rounds & array_lifetime::RECORDS != 0 {
 +                Some(RoundImports {
@@ -73,54 +83,54 @@
 +                None
 +            },
              new: import("ores_record_new", 3, I64)?,
-@@ -424,3 +448,3 @@
+@@ -437,3 +457,3 @@
          &self,
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          ctx: &mut cranelift_codegen::Context,
-@@ -454,2 +478,6 @@
+@@ -467,2 +487,6 @@
              end: reference(self.end),
 +            rounds: self.rounds.map(|rounds| RoundImports {
 +                mark: reference(rounds.mark),
 +                release: reference(rounds.release),
 +            }),
              new: reference(self.new),
-@@ -500,2 +528,6 @@
+@@ -514,2 +538,6 @@
                  replace: reference(text.replace),
 +                rounds: text.rounds.map(|rounds| RoundImports {
 +                    mark: reference(rounds.mark),
 +                    release: reference(rounds.release),
 +                }),
              }),
-@@ -545,2 +577,3 @@
+@@ -559,2 +587,3 @@
      lifetimes: &'a array_lifetime::ArrayLifetimes,
 +    handles: &'a array_lifetime::ArrayLifetimes,
      ids: &'a [Option<FuncId>],
-@@ -562,3 +595,3 @@
+@@ -576,3 +605,3 @@
          &self,
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          ctx: &mut cranelift_codegen::Context,
-@@ -576,3 +609,3 @@
+@@ -593,3 +622,3 @@
  fn serve_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -596,3 +629,3 @@
+@@ -613,3 +642,3 @@
  fn task_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -627,3 +660,3 @@
+@@ -644,3 +673,3 @@
  fn v2_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -659,2 +692,3 @@
+@@ -676,2 +705,3 @@
      lifetimes: &'a array_lifetime::ArrayLifetimes,
 +    handles: &'a array_lifetime::ArrayLifetimes,
      function: usize,
-@@ -663,3 +697,17 @@
+@@ -680,3 +710,17 @@
  }
 +/// What was in use before a loop, for each table that its rounds can empty again.
 +#[derive(Clone, Default)]
@@ -138,17 +148,17 @@
  /// What a function does with `Instruction::Cover`.
 +#[allow(dead_code)] // this backend only refuses them
  #[derive(Clone, Copy)]
-@@ -689,3 +737,3 @@
+@@ -709,3 +753,3 @@
              let counter = row * 3 + event as u32;
 -            crate::linked_native::count_to(builder, base, counter, CALLS_MAX);
 +            unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter} {CALLS_MAX}");
          }
-@@ -1874,3 +1922,3 @@
+@@ -1933,3 +1977,3 @@
      }
 -    /// Marks the arrays in use before a loop whose rounds can free their own.
 +    /// Marks what is in use before a loop whose rounds can free their own.
      fn round_mark(
-@@ -1880,12 +1928,24 @@
+@@ -1939,12 +1983,24 @@
          body: &[Instruction],
 -    ) -> Option<Value> {
 -        let frame = self.array_frame?;
@@ -183,7 +193,7 @@
 +    fn end_round(&mut self, round: Round) -> Result<(), String> {
 +        if let Some(mark) = round.arrays {
              let context = self.array_context.ok_or("E_NOMINAL_ARRAY_CONTEXT")?;
-@@ -1893,2 +1953,46 @@
+@@ -1952,2 +2008,46 @@
              release_arrays_to(self.builder, arrays, context, mark);
 +        }
 +        self.release_handles(round.handles, &round.kept)
@@ -230,36 +240,36 @@
 +        if let (Some(mark), Some(rounds)) = (records, self.imports.rounds) {
 +            call(self.builder, rounds.release, &[mark]);
          }
-@@ -1905,3 +2009,3 @@
+@@ -1964,3 +2064,3 @@
                          let counter = order[*site as usize];
 -                        crate::linked_native::count_hit(self.builder, base, counter);
 +                        unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter}");
                      }
-@@ -1918,3 +2022,3 @@
+@@ -1977,3 +2077,3 @@
                      } else {
 -                        None
 +                        Round::default()
                      };
-@@ -2011,3 +2115,3 @@
+@@ -2070,3 +2170,3 @@
                      let exit = self.builder.create_block();
 -                    let round_end = mark.map(|_| self.builder.create_block());
 +                    let round_end = mark.frees().then(|| self.builder.create_block());
                      self.builder.ins().jump(header, &[]);
-@@ -2400,3 +2504,3 @@
+@@ -2459,3 +2559,3 @@
  fn emit_function(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2499,2 +2603,3 @@
+@@ -2558,2 +2658,3 @@
              lifetimes: graph.lifetimes,
 +            handles: graph.handles,
              function: index,
-@@ -2737,3 +2842,3 @@
+@@ -2796,3 +2897,3 @@
  fn emit_wrapper(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2834,44 +2939,11 @@
+@@ -2893,73 +2994,11 @@
  
 -fn object_module() -> Result<ObjectModule, String> {
 -    let mut flags = settings::builder();
@@ -301,17 +311,45 @@
 -    })
 -}
 -
+-/// The object of a program from `parse_covered` whose spawns and sends tell the
+-/// runtime their statement: row `rows[i]` of the list named `digest` for site `i`.
+-#[allow(dead_code)] // used by the CLI, not the library build
+-pub(crate) fn emit_actor_sites(
++pub(crate) fn emit_with_address_sanitizer(
+     program: &Program,
+-    digest: [u8; 32],
+-    rows: &[Option<u32>],
+-) -> Result<Vec<u8>, String> {
+-    emit_with(program, |module| {
+-        let name = "atto_source_mail_sites_v1";
+-        let list = module
+-            .declare_data(name, Linkage::Local, false, false)
+-            .map_err(|e| e.to_string())?;
+-        let mut data = DataDescription::new();
+-        data.define(digest.into());
+-        module.define_data(list, &data).map_err(|e| e.to_string())?;
+-        Ok(Counters::Sites(list, rows))
+-    })
+-}
+-
+-/// The same program with the hooks of a fuzzer (docs/FUZZ_OBJECT_V1.md).
+-#[allow(dead_code)] // used by the CLI, not the library build
+-pub(crate) fn emit_fuzzed(program: &Program) -> Result<Vec<u8>, String> {
+-    emit_with(program, |module| {
+-        module.cover()?;
+-        Ok(Counters::Refused)
+-    })
+-}
+-
 -/// The same object without its counters: exactly the bytes of the plain program.
 -#[allow(dead_code)] // used by the CLI, not the library build
 -pub(crate) fn emit_uncounted(program: &Program) -> Result<Vec<u8>, String> {
 -    emit_with(program, |_| Ok(Counters::Skipped))
-+pub(crate) fn emit_with_address_sanitizer(
-+    program: &Program,
 +    sanitize_address: bool,
 +) -> Result<String, String> {
 +    emit_with(program, sanitize_address, |_| Ok(Counters::Refused))
  }
-@@ -2880,5 +2952,6 @@
+@@ -2968,5 +3007,6 @@
      program: &Program,
 -    counters: impl FnOnce(&mut ObjectModule) -> Result<Counters<'a, cranelift_module::DataId>, String>,
 -) -> Result<Vec<u8>, String> {
@@ -321,24 +359,25 @@
 +) -> Result<String, String> {
 +    let mut module = IrModule::new();
      if module.target_config().pointer_type() != I64 {
-@@ -3001,3 +3074,5 @@
+@@ -3089,3 +3129,5 @@
          (hosted && !program.uses_cli).then(|| http_program::operations(program, &reachable));
--    let imports = Imports::declare(&mut module, program, operations.as_ref())?;
+-    let mut imports = Imports::declare(&mut module, program, operations.as_ref())?;
 +    let handles = array_lifetime::ArrayLifetimes::new(program, array_lifetime::Kind::Handles);
 +    let rounds = handles.tables(program);
-+    let imports = Imports::declare(&mut module, program, operations.as_ref(), rounds)?;
-     let mut texts = BTreeMap::new();
-@@ -3115,3 +3190,3 @@
++    let mut imports = Imports::declare(&mut module, program, operations.as_ref(), rounds)?;
+     if let (Counters::Sites(..), Some(mail)) = (counters, &mut imports.mail) {
+@@ -3206,3 +3248,3 @@
      let recursive = recursive_functions(&edges);
 -    let lifetimes = array_lifetime::ArrayLifetimes::new(program);
 +    let lifetimes = array_lifetime::ArrayLifetimes::new(program, array_lifetime::Kind::Arrays);
      let graph = FunctionGraph {
-@@ -3119,2 +3194,3 @@
+@@ -3210,2 +3252,3 @@
          lifetimes: &lifetimes,
 +        handles: &handles,
          ids: &ids,
-@@ -3150,3 +3226,3 @@
+@@ -3241,4 +3284,3 @@
      }
+-    module.close()?;
 -    module.finish().emit().map_err(|e| e.to_string())
 -}
 +    module.finish_llvm(sanitize_address)

@@ -80,7 +80,7 @@ impl Declarations {
     fn thread_value(&self, ty: Ty) -> Result<ActorValueLayout, String> {
         fn plain(d: &Declarations, ty: Ty) -> bool {
             match ty {
-                Ty::Int | Ty::Bool | Ty::Text | Ty::Void | Ty::Enum(_) => true,
+                Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::Void | Ty::Enum(_) => true,
                 Ty::Data(_) => d
                     .enum_cells(ty)
                     .is_some_and(|cells| cells.iter().all(|cell| plain(d, *cell))),
@@ -98,7 +98,7 @@ impl Declarations {
         match self.actor_value_layout(ty) {
             Ok(layout) if plain(self, ty) => Ok(layout),
             _ => Err(error(
-                "E_THREAD: only int, bool, string and owned values built from them can move into or out of a thread",
+                "E_THREAD: only int, double, bool, string and owned values built from them can move into or out of a thread",
             )),
         }
     }
@@ -399,11 +399,11 @@ susp fnc slow(int n): int { await process.sleep_async(n); return n; }
             ),
             (
                 "val queue = Channel<int>.bounded(1); let n = await thread.create(wait, queue).run().join();",
-                "only int, bool, string",
+                "only int, double, bool, string",
             ),
             (
                 "val queue = Channel<int>.bounded(1); let n = await thread.create(drain, new Sink(queue)).run().join();",
-                "only int, bool, string",
+                "only int, double, bool, string",
             ),
             (
                 "let n = await thread.create(noisy, 1).run().join();",

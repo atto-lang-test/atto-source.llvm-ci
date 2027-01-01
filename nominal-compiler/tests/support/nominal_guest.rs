@@ -37,7 +37,7 @@ fn folder() -> &'static Path {
     })
 }
 
-fn output(command: &mut Command) -> Output {
+fn finish(command: &mut Command) -> Output {
     let output = command
         .output()
         .unwrap_or_else(|error| panic!("{command:?}: {error}"));
@@ -51,7 +51,7 @@ fn output(command: &mut Command) -> Output {
 
 fn clang(arguments: &[&str]) {
     let compiler = std::env::var("CC").unwrap_or_else(|_| "clang".into());
-    let built = output(Command::new(compiler).args(arguments));
+    let built = finish(Command::new(compiler).args(arguments));
     assert!(
         built.status.success(),
         "{arguments:?}\n{}",
@@ -104,7 +104,7 @@ pub fn compile(source: &str) -> Result<PathBuf, String> {
     let guest = folder().join(format!("guest-{id}.atto"));
     let ir = folder().join(format!("guest-{id}.ll"));
     std::fs::write(&guest, source).unwrap();
-    let built = output(
+    let built = finish(
         Command::new(env!("CARGO_BIN_EXE_atto-llvm"))
             .arg("--emit-nominal-llvm-v1")
             .args([&guest, Path::new("-o"), &ir]),
@@ -118,7 +118,18 @@ pub fn compile(source: &str) -> Result<PathBuf, String> {
 
 /// What `main` returned, or `None` after a checked guest failure. A crash is
 /// not a checked failure and panics here.
+#[allow(dead_code)] // not every test that includes this file runs programs so
 pub fn run(source: &str) -> Option<i64> {
+    print(source).map(|text| text.trim().parse().unwrap())
+}
+
+/// Everything the program prints, ending with the value of `main`.
+#[allow(dead_code)]
+pub fn output(source: &str) -> String {
+    print(source).expect("checked guest failure")
+}
+
+fn print(source: &str) -> Option<String> {
     let ir = compile(source).unwrap_or_else(|error| panic!("{source}\n{error}"));
     let at = |level: &str| {
         let program = ir.with_extension(&level[1..]);
@@ -126,15 +137,9 @@ pub fn run(source: &str) -> Option<i64> {
         arguments.extend(runtime().iter().map(|object| text(object)));
         arguments.extend(["-o", text(&program)]);
         clang(&arguments);
-        let ran = output(&mut Command::new(&program));
+        let ran = finish(&mut Command::new(&program));
         match ran.status.code() {
-            Some(0) => Some(
-                String::from_utf8(ran.stdout)
-                    .unwrap()
-                    .trim()
-                    .parse()
-                    .unwrap(),
-            ),
+            Some(0) => Some(String::from_utf8(ran.stdout).unwrap()),
             Some(FAILED) => None,
             _ => panic!("{level} {}\n{source}", ran.status),
         }

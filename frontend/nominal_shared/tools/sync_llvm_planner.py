@@ -21,6 +21,14 @@ def replace_once(text, old, new):
 
 
 def adapt_native(text, commit):
+    # Cranelift writes objects through a small module of its own, which can add
+    # the hooks of a fuzzer. This backend has IrModule in that place.
+    wrapper = '#[path = "nominal_module.rs"]\nmod object;\n'
+    if wrapper in text:
+        text = replace_once(text, wrapper, "")
+        text = replace_once(text, "use cranelift_object::ObjectBuilder;\n", "")
+        text = replace_once(text, "use object::IrModule;", "use crate::nominal_llvm_ir::IrModule;")
+        text = replace_once(text, "    module.close()?;\n", "")
     text = replace_once(text, "//! Independent native code generation for the synchronous nominal graph.",
                         f"//! Nominal graph SSA planning pinned from atto-source.cranelift {commit[:12]}.")
     text = replace_once(text, "pub(crate) fn emit(program: &Program) -> Result<Vec<u8>, String> {", """pub(crate) fn emit(program: &Program) -> Result<String, String> {

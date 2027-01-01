@@ -259,7 +259,7 @@ impl Declarations {
             let equal = ty.args.is_empty()
                 && matches!(
                     self.resolve_type(0, ty)?,
-                    Ty::Int | Ty::Bool | Ty::Text | Ty::Enum(_) | Ty::Data(_)
+                    Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::Enum(_) | Ty::Data(_)
                 );
             if !equal {
                 return Err(error(format!(

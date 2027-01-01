@@ -22,8 +22,10 @@ mod cli;
 mod coverage;
 #[allow(unused_imports)]
 pub use coverage::{
-    CallTarget, CoverGuard, CoverSite, Inventory, entry_sites, parse_covered, resolved_calls,
+    CallTarget, CoverGuard, CoverSite, Inventory, actor_sites, entry_sites, parse_covered,
+    resolved_calls,
 };
+pub use double::DoubleOp;
 #[path = "nominal_nio.rs"]
 mod nio;
 #[path = "nominal_thread.rs"]
@@ -37,6 +39,8 @@ mod alias;
 mod arrow;
 #[path = "nominal_columns.rs"]
 mod columns;
+#[path = "nominal_double.rs"]
+mod double;
 #[path = "nominal_enum.rs"]
 mod enums;
 #[path = "nominal_error.rs"]
@@ -181,6 +185,9 @@ fn lex_at(source: &str) -> Result<(Vec<String>, Vec<usize>), String> {
             at += 1;
             while at < bytes.len() && (bytes[at].is_ascii_digit() || bytes[at] == b'_') {
                 at += 1;
+            }
+            if let Some(end) = double::fraction(bytes, at, tokens.last()) {
+                at = end;
             }
         } else if source[at..].starts_with(">>>") || source[at..].starts_with("<<<") {
             at += 3;
@@ -370,6 +377,8 @@ struct RawActor {
 #[derive(Clone, Debug)]
 enum Expr {
     Int(i64),
+    /// The bits of a `double` literal.
+    Double(i64),
     Bool(bool),
     Text(String),
     Name(String),
@@ -800,6 +809,20 @@ impl Parser {
             lifetime: None,
         })
     }
+    /// `Type name` or `name: Type`. Both declare the same parameter. An owned
+    /// one may also be written `Type mut name`.
+    fn typed_name(&mut self, owned: bool) -> Result<(TypeSyntax, String), String> {
+        if self.tokens.get(self.at + 1).is_some_and(|next| next == ":") {
+            let name = self.name()?;
+            self.need(":")?;
+            return Ok((self.ty(0)?, name));
+        }
+        let ty = self.ty(0)?;
+        if self.eat("mut") && !owned {
+            return Err(error("post-type mut requires explicit owned formal"));
+        }
+        Ok((ty, self.name()?))
+    }
     /// The receiver may have its own list, `(mut this)(int n)`, where it can
     /// take any name, or lead the argument list as `(mut self, int n)`. There
     /// only `self` is a receiver, because another name would be a parameter
@@ -832,9 +855,11 @@ impl Parser {
         let mut params = Vec::new();
         if self.peek() != ")" {
             loop {
-                // `rebind` is a type name when only a parameter name follows it.
-                let rebind =
-                    self.peek() == "rebind" && !matches!(token(self, 2), Some("," | ")") | None);
+                // `rebind` is a type name when only a parameter name follows it,
+                // and a parameter name when a `:` does.
+                let rebind = self.peek() == "rebind"
+                    && token(self, 1) != Some(":")
+                    && !matches!(token(self, 2), Some("," | ")") | None);
                 self.at += usize::from(rebind);
                 let loan = if self.eat("borrow!") {
                     if self.eat("mut") {
@@ -854,11 +879,7 @@ impl Parser {
                         "an ownership operator belongs at the call, not in a rebind parameter",
                     ));
                 }
-                let ty = self.ty(0)?;
-                if self.eat("mut") && loan != Loan::Take {
-                    return Err(error("post-type mut requires explicit owned formal"));
-                }
-                let name = self.name()?;
+                let (ty, name) = self.typed_name(loan == Loan::Take)?;
                 params.push(Parameter {
                     name,
                     ty,
@@ -1268,10 +1289,15 @@ impl Parser {
             .first()
             .is_some_and(u8::is_ascii_digit)
         {
-            let text = crate::frontend::integer_digits(self.peek())?;
-            let value = text.parse().map_err(|_| error("integer literal"))?;
+            let token = self.peek();
+            let value = if token.contains('.') {
+                Expr::Double(double::literal(token)?)
+            } else {
+                let text = crate::frontend::integer_digits(token)?;
+                Expr::Int(text.parse().map_err(|_| error("integer literal"))?)
+            };
             self.at += 1;
-            Expr::Int(value)
+            value
         } else {
             Expr::Name(self.name()?)
         };
@@ -3009,6 +3035,8 @@ impl ModuleGraph {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ty {
     Int,
+    /// IEEE 754 binary64, kept as its 64 bits wherever an int could be.
+    Double,
     Bool,
     Text,
     Bytes,
@@ -3098,6 +3126,7 @@ pub enum Ty {
 fn primitive_type(name: &str) -> Option<Ty> {
     Some(match name {
         "int" => Ty::Int,
+        "double" | "f64" => Ty::Double,
         "bool" | "boolean" => Ty::Bool,
         "String" | "string" => Ty::Text,
         "void" => Ty::Void,
@@ -3127,7 +3156,7 @@ impl Ty {
     pub fn persistent_array_element(self) -> bool {
         matches!(
             self,
-            Self::Int | Self::Bool | Self::Enum(_) | Self::Bytes | Self::Channel(_)
+            Self::Int | Self::Double | Self::Bool | Self::Enum(_) | Self::Bytes | Self::Channel(_)
         )
     }
     fn owner(self) -> bool {
@@ -3203,6 +3232,9 @@ enum Access {
 pub enum Unary {
     Not,
     Negate,
+    /// The nearest `double` to an `int`.
+    ToDouble,
+    NegateDouble,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Binary {
@@ -3225,6 +3257,7 @@ pub enum Binary {
     Le,
     Gt,
     Ge,
+    Double(DoubleOp),
     And,
     Or,
     Concat,
@@ -3408,7 +3441,7 @@ pub struct ArrayFreeTypes {
 impl ArrayFreeTypes {
     pub fn ty(&self, ty: Ty) -> bool {
         match ty {
-            Ty::Int | Ty::Bool | Ty::Text | Ty::Void | Ty::Enum(_) => true,
+            Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::Void | Ty::Enum(_) => true,
             // The fields of an error are an int, a bool or a String.
             Ty::Error | Ty::ErrorClass(_) => true,
             Ty::Class(class) => self.class(class),
@@ -3445,6 +3478,7 @@ pub struct Program {
     pub uses_cleanup: bool,
     pub uses_pop: bool,
     pub uses_codepoints: bool,
+    pub uses_double_text: bool,
     pub uses_split: bool,
     /// An interface call has to choose between implementations.
     pub uses_dispatch: bool,
@@ -3516,6 +3550,9 @@ impl TypedValue {
             }
             if held::target(&self.value).is_some() && !matches!(expected, Ty::Future(_)) {
                 return Err(held::not_awaited());
+            }
+            if (self.ty, expected) == (Ty::Double, Ty::Int) {
+                return Err(error(double::NO_INT));
             }
             return Err(error(format!(
                 "type mismatch: expected {expected:?}, found {:?}",
@@ -3764,7 +3801,7 @@ impl Declarations {
         let fields = &self.classes[class].fields;
         if fields
             .iter()
-            .any(|f| f.mutable || !matches!(f.ty, Ty::Int | Ty::Bool | Ty::Text))
+            .any(|f| f.mutable || !matches!(f.ty, Ty::Int | Ty::Double | Ty::Bool | Ty::Text))
         {
             return None;
         }
@@ -3887,7 +3924,7 @@ impl Declarations {
         let copy = |ty: Ty| {
             matches!(
                 ty,
-                Ty::Int | Ty::Bool | Ty::Text | Ty::Enum(_) | Ty::Data(_)
+                Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::Enum(_) | Ty::Data(_)
             ) || self.copy_sum(ty)
         };
         match ty {
@@ -3935,7 +3972,7 @@ impl Declarations {
                     .map(|ty| self.resolve_member(unit, ty))
                     .collect::<Result<Vec<_>, _>>()?;
                 let first = *elements.first().ok_or_else(|| error("empty tuple type"))?;
-                if !matches!(first, Ty::Text | Ty::Int | Ty::Bool)
+                if !matches!(first, Ty::Text | Ty::Int | Ty::Double | Ty::Bool)
                     || elements.iter().any(|ty| *ty != first)
                 {
                     return Err(error(
@@ -4193,6 +4230,7 @@ impl Declarations {
                         }
                         Ty::Int
                         | Ty::Bool
+                        | Ty::Double
                         | Ty::Text
                         | Ty::Product(_)
                         | Ty::Enum(_)
@@ -4308,7 +4346,7 @@ impl Declarations {
         if self.classes[class]
             .fields
             .iter()
-            .any(|field| !matches!(field.ty, Ty::Int | Ty::Bool | Ty::Text))
+            .any(|field| !matches!(field.ty, Ty::Int | Ty::Double | Ty::Bool | Ty::Text))
         {
             return Err(error(
                 "E_LIFETIME: named lifetime profile requires scalar class fields",
@@ -4717,7 +4755,7 @@ impl Declarations {
                 self.classes[id]
                     .fields
                     .iter()
-                    .all(|field| matches!(field.ty, Ty::Int | Ty::Bool | Ty::Text))
+                    .all(|field| matches!(field.ty, Ty::Int | Ty::Double | Ty::Bool | Ty::Text))
                     .then(|| (id, raw.name.clone()))
             })
             .collect();
@@ -4973,6 +5011,12 @@ impl Declarations {
                 if let Some(init) = &field.init {
                     let actual = match init {
                         Expr::Int(_) => Ty::Int,
+                        Expr::Double(_) => Ty::Double,
+                        Expr::Prefix(op, operand)
+                            if op == "-" && matches!(operand.as_ref(), Expr::Double(_)) =>
+                        {
+                            Ty::Double
+                        }
                         Expr::Prefix(op, operand)
                             if op == "-" && matches!(operand.as_ref(), Expr::Int(_)) =>
                         {
@@ -5270,7 +5314,10 @@ impl Declarations {
                     let ty = result.resolve_member(unit, &field.ty)?;
                     let has_initial = field.init.is_some();
                     if pipe.is_some()
-                        && !matches!(ty, Ty::Text | Ty::Int | Ty::Bool | Ty::ActorRef(_))
+                        && !matches!(
+                            ty,
+                            Ty::Text | Ty::Int | Ty::Double | Ty::Bool | Ty::ActorRef(_)
+                        )
                     {
                         return Err(error(
                             "emitting actor state requires a persistent scalar or ActorRef slot",
@@ -5278,6 +5325,7 @@ impl Declarations {
                     }
                     let initial = match (ty, field.init) {
                         (Ty::Int, Some(Expr::Int(value))) => Value::Int(value),
+                        (Ty::Double, Some(Expr::Double(bits))) => Value::Int(bits),
                         (Ty::Bool, Some(Expr::Bool(value))) => Value::Int(i64::from(value)),
                         (Ty::Text, Some(Expr::Text(value))) => Value::Text(value),
                         (Ty::Option(_), Some(Expr::Name(name)))
@@ -5288,14 +5336,17 @@ impl Declarations {
                         (
                             Ty::Int
                             | Ty::Bool
+                            | Ty::Double
                             | Ty::Text
                             | Ty::ActorRef(_)
                             | Ty::Class(_)
                             | Ty::Array(_),
                             None,
                         ) if pipe.is_some()
-                            || (matches!(ty, Ty::Class(_) | Ty::Array(_) | Ty::Int | Ty::Bool)
-                                && generic.as_ref().is_some_and(|g| g.v2)
+                            || (matches!(
+                                ty,
+                                Ty::Class(_) | Ty::Array(_) | Ty::Int | Ty::Double | Ty::Bool
+                            ) && generic.as_ref().is_some_and(|g| g.v2)
                                 && actor.init.is_some()) =>
                         {
                             Value::Int(0)
@@ -5664,6 +5715,7 @@ struct Checker<'a> {
     external_reads: HashSet<usize>,
     uses_pop: bool,
     uses_codepoints: bool,
+    uses_double_text: bool,
     uses_split: bool,
     uses_dispatch: bool,
     uses_array_set: bool,
@@ -5702,6 +5754,8 @@ struct Checker<'a> {
     /// Parameters to read as owned, only while `infer_kept_parameters` reads
     /// the body.
     owned_parameters: HashSet<usize>,
+    /// The statement being checked, if the source has a plan.
+    site: Option<u32>,
 }
 impl<'d> Checker<'d> {
     fn new(declarations: &'d Declarations, signature: &'d Signature) -> Self {
@@ -5731,6 +5785,7 @@ impl<'d> Checker<'d> {
             external_reads: HashSet::new(),
             uses_pop: false,
             uses_codepoints: false,
+            uses_double_text: false,
             uses_split: false,
             uses_dispatch: false,
             uses_array_set: false,
@@ -5759,6 +5814,7 @@ impl<'d> Checker<'d> {
             checked_rows: HashSet::new(),
             receiver_effects: None,
             owned_parameters: HashSet::new(),
+            site: None,
         }
     }
     /// Check one callable from its formals to its last statement.
@@ -5878,6 +5934,9 @@ impl<'d> Checker<'d> {
         }
         if held::target(&value.value).is_some() && !matches!(expected, Ty::Future(_)) {
             return Err(held::not_awaited());
+        }
+        if (value.ty, expected) == (Ty::Double, Ty::Int) {
+            return Err(error(double::NO_INT));
         }
         Err(error(format!(
             "type mismatch: expected {expected:?}, found {:?}",
@@ -6479,7 +6538,10 @@ impl<'d> Checker<'d> {
         // `take!` ends the use of a value too, such as a string or an int.
         if binding.access == Access::Copy
             && (self.signature.copy
-                || matches!(binding.ty, Ty::Int | Ty::Bool | Ty::Text | Ty::Enum(_)))
+                || matches!(
+                    binding.ty,
+                    Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::Enum(_)
+                ))
         {
             if self
                 .capture_limit
@@ -6577,7 +6639,13 @@ impl<'d> Checker<'d> {
     /// rules (sockets, bytes, channels) are not.
     fn exchangeable(&self, ty: Ty) -> bool {
         match ty {
-            Ty::Int | Ty::Bool | Ty::Text | Ty::Enum(_) | Ty::Class(_) | Ty::Shared(_) => true,
+            Ty::Int
+            | Ty::Double
+            | Ty::Bool
+            | Ty::Text
+            | Ty::Enum(_)
+            | Ty::Class(_)
+            | Ty::Shared(_) => true,
             Ty::Array(kind) => self.exchangeable(self.declarations.array_element(kind)),
             Ty::Option(_) => self
                 .declarations
@@ -6942,6 +7010,7 @@ impl<'d> Checker<'d> {
                 Ty::Void
                     | Ty::Int
                     | Ty::Bool
+                    | Ty::Double
                     | Ty::Text
                     | Ty::ActorRef(_)
                     | Ty::Enum(_)
@@ -7229,6 +7298,7 @@ impl<'d> Checker<'d> {
             }
             Expr::Variant(..) => unreachable!("resolved field literal"),
             Expr::Int(n) => TypedValue::plain(Ty::Int, Value::Int(*n)),
+            Expr::Double(bits) => TypedValue::plain(Ty::Double, Value::Int(*bits)),
             Expr::Bool(n) => TypedValue::plain(Ty::Bool, Value::Int(i64::from(*n))),
             Expr::Text(s) => TypedValue::plain(Ty::Text, Value::Text(s.clone())),
             Expr::Spawn(actor, args, capacity, selection) => {
@@ -7855,13 +7925,15 @@ impl<'d> Checker<'d> {
                         Box::new(self.expression(scope, operand)?.expect(Ty::Bool, false)?),
                     ),
                 ),
-                "-" => TypedValue::plain(
-                    Ty::Int,
-                    Value::Unary(
-                        Unary::Negate,
-                        Box::new(self.expression(scope, operand)?.expect(Ty::Int, false)?),
-                    ),
-                ),
+                "-" => {
+                    let inner = self.expression(scope, operand)?;
+                    if inner.ty == Ty::Double {
+                        double::negate(inner)
+                    } else {
+                        let value = Box::new(inner.expect(Ty::Int, false)?);
+                        TypedValue::plain(Ty::Int, Value::Unary(Unary::Negate, value))
+                    }
+                }
                 "~" => TypedValue::plain(
                     Ty::Int,
                     Value::Binary(
@@ -7913,6 +7985,9 @@ impl<'d> Checker<'d> {
                     let skipped = audit.leave_branch(&before_right, &before_right);
                     audit.join(right, skipped);
                 }
+                if double::applies(op, lhs.ty, rhs.ty) {
+                    return double::binary(op, lhs, rhs);
+                }
                 if lhs.ty != rhs.ty {
                     if [&lhs, &rhs]
                         .iter()
@@ -7936,7 +8011,6 @@ impl<'d> Checker<'d> {
                     ("+", Ty::Int) => (Binary::Add, Ty::Int),
                     ("-", Ty::Int) => (Binary::Sub, Ty::Int),
                     ("*", Ty::Int) => (Binary::Mul, Ty::Int),
-                    ("/", Ty::Int) => return Err(error(crate::frontend::INT_DIVISION)),
                     ("&", Ty::Int) => (Binary::BitAnd, Ty::Int),
                     ("^^", Ty::Int) => (Binary::BitXor, Ty::Int),
                     ("<<<", Ty::Int) => (Binary::ShiftLeft, Ty::Int),
@@ -8071,7 +8145,12 @@ impl<'d> Checker<'d> {
             .declarations
             .resolve_type(self.signature.unit, &member.result)?;
         let generic = self.declarations.actors[actor].owned_state();
-        if !generic && !matches!(result_ty, Ty::Void | Ty::Bool | Ty::Int | Ty::Text) {
+        if !generic
+            && !matches!(
+                result_ty,
+                Ty::Void | Ty::Bool | Ty::Int | Ty::Double | Ty::Text
+            )
+        {
             return Err(error(
                 "native actor member currently requires scalar result",
             ));
@@ -8108,6 +8187,7 @@ impl<'d> Checker<'d> {
             prefix.push(Instruction::Let(slot, value));
         }
         self.actor_member_stack.push(name.to_owned());
+        let enclosing = self.site;
         let previous_effects = self.member_effects.replace(effects);
         let previous_suspend = self.member_suspends.replace(member.suspends);
         let lowered = (|| {
@@ -8126,6 +8206,12 @@ impl<'d> Checker<'d> {
                 ));
             }
             prefix.append(&mut instructions);
+            // The result is part of the last statement.
+            let last = body.iter().rev().find_map(|statement| match statement {
+                Stmt::Cover(site) => Some(*site),
+                _ => None,
+            });
+            self.site = last.or(self.site);
             let result = result.map(|value| Self::returned(&member_scope, &value));
             let value = match result {
                 Some(value) => self
@@ -8141,6 +8227,7 @@ impl<'d> Checker<'d> {
                 TypedValue::plain(result_ty, value)
             })
         })();
+        self.site = enclosing;
         self.member_effects = previous_effects;
         self.member_suspends = previous_suspend;
         self.actor_member_stack.pop();
@@ -8222,7 +8309,7 @@ impl<'d> Checker<'d> {
             let mut element = None;
             for arg in args {
                 let value = self.expression(scope, arg)?;
-                if !matches!(value.ty, Ty::Int | Ty::Bool | Ty::Text)
+                if !matches!(value.ty, Ty::Int | Ty::Double | Ty::Bool | Ty::Text)
                     || element.is_some_and(|ty| ty != value.ty)
                 {
                     return Err(error(
@@ -8251,10 +8338,11 @@ impl<'d> Checker<'d> {
             if value.ty == Ty::Text {
                 return Ok(value);
             }
-            if !matches!(value.ty, Ty::Int | Ty::Bool) {
+            if !matches!(value.ty, Ty::Int | Ty::Double | Ty::Bool) {
                 return Err(error("to_string requires scalar value"));
             }
             self.uses_text = true;
+            self.uses_double_text |= value.ty == Ty::Double;
             return Ok(TypedValue::plain(
                 Ty::Text,
                 Value::ToText(value.ty, Box::new(value.value)),
@@ -8330,11 +8418,12 @@ impl<'d> Checker<'d> {
                         return Err(error("stdio output arity"));
                     };
                     let value = self.expression(scope, arg)?;
-                    if !matches!(value.ty, Ty::Int | Ty::Bool | Ty::Text) {
+                    if !matches!(value.ty, Ty::Int | Ty::Double | Ty::Bool | Ty::Text) {
                         return Err(error("unsupported stdio output value"));
                     }
                     self.uses_stdout = true;
                     self.uses_text = true;
+                    self.uses_double_text |= value.ty == Ty::Double;
                     return Ok(TypedValue::plain(
                         Ty::Void,
                         Value::Print(value.ty, false, name != "print", Box::new(value.value)),
@@ -8850,9 +8939,6 @@ impl<'d> Checker<'d> {
                 "E_BORROW_SUSP_CALL_REQUIRES_IMMEDIATE_AWAIT: suspending call with borrowed arguments must be directly awaited",
             ));
         }
-        if signature.routine && !self.signature.routine {
-            return Err(error("fnc cannot call blocking routine"));
-        }
         if actuals.len() + args.len() != signature.params.len() {
             return Err(error("call arity mismatch"));
         }
@@ -9051,7 +9137,7 @@ impl<'d> Checker<'d> {
             match ty {
             Ty::Array(id) => self.declarations.array_element(id).persistent_array_element(),
             Ty::Class(id) => self.declarations.classes[id].fields.iter().all(|field| {
-                matches!(field.ty, Ty::Int | Ty::Bool | Ty::Enum(_))
+                matches!(field.ty, Ty::Int | Ty::Double | Ty::Bool | Ty::Enum(_))
                     || (!field.mutable && (matches!(field.ty, Ty::Channel(_)) || matches!(field.ty, Ty::Array(array) if self.declarations.array_element(array).persistent_array_element())))
             }),
             Ty::Option(_) => self.declarations.byte_option_schema(ty).is_some(),
@@ -9109,7 +9195,7 @@ impl<'d> Checker<'d> {
     }
     fn numeric_continuation_operand(value: &Value) -> bool {
         match value {
-            Value::Await(ty, _) => matches!(ty, Ty::Int | Ty::Bool),
+            Value::Await(ty, _) => matches!(ty, Ty::Int | Ty::Double | Ty::Bool),
             Value::Binary(
                 Binary::Add
                 | Binary::Sub
@@ -9122,7 +9208,8 @@ impl<'d> Checker<'d> {
                 | Binary::Lt
                 | Binary::Le
                 | Binary::Gt
-                | Binary::Ge,
+                | Binary::Ge
+                | Binary::Double(_),
                 left,
                 right,
             ) => {
@@ -9433,6 +9520,16 @@ impl<'d> Checker<'d> {
         scope: &mut Scope,
         body: &[Stmt],
     ) -> Result<(Vec<Instruction>, bool), String> {
+        let enclosing = self.site;
+        let checked = self.statements_in(scope, body);
+        self.site = enclosing;
+        checked
+    }
+    fn statements_in(
+        &mut self,
+        scope: &mut Scope,
+        body: &[Stmt],
+    ) -> Result<(Vec<Instruction>, bool), String> {
         let block_local_start = self.locals;
         let mut result = Vec::new();
         let mut returned = false;
@@ -9475,7 +9572,11 @@ impl<'d> Checker<'d> {
                 next => (None, next),
             };
             let start = result.len();
-            if self.exchange_field(scope, statement, next, &mut result)? {
+            // An exchange belongs to the second statement, as its counter does.
+            let enclosing = self.site;
+            self.site = counter.or(enclosing);
+            let exchange = self.exchange_field(scope, statement, next, &mut result)?;
+            if exchange {
                 exchanged = if let Some(site) = counter {
                     result.insert(start, Instruction::Cover(site));
                     2
@@ -9484,8 +9585,12 @@ impl<'d> Checker<'d> {
                 };
                 continue;
             }
+            self.site = enclosing;
             match statement {
-                Stmt::Cover(site) => result.push(Instruction::Cover(*site)),
+                Stmt::Cover(site) => {
+                    self.site = Some(*site);
+                    result.push(Instruction::Cover(*site));
+                }
                 Stmt::TupleLet(names, value, flavor) => {
                     result.extend(self.destructure(scope, names, value, *flavor)?)
                 }
@@ -9785,7 +9890,10 @@ impl<'d> Checker<'d> {
                     let scoped_ingress = if self.tail_initial_reads != reads_before {
                         LoopScratch::Tail
                     } else if self.channel_reads != channel_reads_before
-                        && matches!(self.signature.result, Ty::Void | Ty::Int | Ty::Bool)
+                        && matches!(
+                            self.signature.result,
+                            Ty::Void | Ty::Int | Ty::Double | Ty::Bool
+                        )
                         && self.can_scope_channel_loop(
                             &before,
                             &body,
@@ -9930,7 +10038,10 @@ impl<'d> Checker<'d> {
                     }
                     returned = statement_index + 1 == statement_count && !loop_can_exit(&body);
                     let scoped = self.channel_reads != channel_reads_before
-                        && matches!(self.signature.result, Ty::Void | Ty::Int | Ty::Bool)
+                        && matches!(
+                            self.signature.result,
+                            Ty::Void | Ty::Int | Ty::Double | Ty::Bool
+                        )
                         && self.can_scope_channel_loop(
                             scope,
                             &body,
@@ -10295,6 +10406,7 @@ impl<'d> Checker<'d> {
         for (at, stmt) in self.signature.body.iter().enumerate() {
             // A counter must not decide when the object is allocated.
             if let Stmt::Cover(site) = stmt {
+                self.site = Some(*site);
                 body.push(Instruction::Cover(*site));
                 continue;
             }
@@ -10591,6 +10703,7 @@ fn checked_units(
     let mut lambdas = Vec::new();
     let mut uses_pop = false;
     let mut uses_codepoints = false;
+    let mut uses_double_text = false;
     let mut uses_split = false;
     let mut uses_dispatch = false;
     let mut uses_array_set = false;
@@ -10680,6 +10793,7 @@ fn checked_units(
         }
         uses_pop |= checker.uses_pop;
         uses_codepoints |= checker.uses_codepoints;
+        uses_double_text |= checker.uses_double_text;
         uses_split |= checker.uses_split;
         uses_dispatch |= checker.uses_dispatch;
         uses_array_set |= checker.uses_array_set;
@@ -10762,6 +10876,7 @@ fn checked_units(
         uses_cleanup,
         uses_pop,
         uses_codepoints,
+        uses_double_text,
         uses_split,
         uses_dispatch,
         uses_array_set,
