@@ -908,6 +908,17 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+    # Canonical if/then guest through the real compiler and Clang, run by the
+    # StateGraph workflow. The script needs GNU timeout and sha256sum.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        find_program(ORE_STATEGRAPH_CLANG_EXECUTABLE NAMES clang)
+        if(ORE_STATEGRAPH_CLANG_EXECUTABLE)
+            add_test(NAME stategraph_canonical_then_native_guest
+                COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test-stategraph-canonical-then-native.sh"
+                    "$<TARGET_FILE:oreslang-llvmc>" "${ORE_STATEGRAPH_CLANG_EXECUTABLE}")
+            set_tests_properties(stategraph_canonical_then_native_guest PROPERTIES TIMEOUT 125)
+        endif()
+    endif()
     add_executable(atto-llvm-borrow-report-v1-test
         tests/borrow_report_v1_test.cpp ${ATTO_BORROW_REPORT_SOURCES})
     target_include_directories(atto-llvm-borrow-report-v1-test PRIVATE
