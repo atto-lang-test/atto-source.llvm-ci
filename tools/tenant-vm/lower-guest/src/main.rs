@@ -80,13 +80,14 @@ struct Options {
     limits: Limits,
 }
 
-const USAGE: &str = "usage: atto-lower-guest INPUT --out FOLDER --wasm-rt-include FOLDER [options]
+const USAGE: &str = "usage: atto-lower-guest INPUT --out FOLDER [options]
 
 INPUT is .atto, .ll, .wat or .wasm
   --compiler FILE           oreslang-llvmc, for .atto
   --clang FILE              lowers generated C for this host
   --wasm-clang FILE         lowers IR to wasm32, when --clang cannot
   --wasm-ld, --wat2wasm, --wasm2c, --nm, --objdump FILE
+  --wasm-rt-include FOLDER  holds wasm-rt.h of the same wabt release as wasm2c (../include from wasm2c)
   --memory-bytes N          of each actor (131072)
   --scratch-bytes N         (4096)
   --tool-seconds N          CPU time for each tool (120)
@@ -152,12 +153,26 @@ impl Options {
         }
         options.input = input.ok_or("no input")?;
         options.out = out.ok_or("no --out")?;
-        options.wasm_rt_include = wasm_rt_include.ok_or("no --wasm-rt-include")?;
+        options.wasm_rt_include = match wasm_rt_include {
+            Some(folder) => folder,
+            None => include_beside(&options.wasm2c).ok_or("no wasm-rt.h beside wasm2c: give --wasm-rt-include")?,
+        };
         if options.wasm_clang.is_empty() {
             options.wasm_clang.clone_from(&options.clang);
         }
         Ok(options)
     }
+}
+
+/// The folder with wabt's header, from where its `wasm2c` is installed. `tool` is a path, or a name to look up in PATH.
+fn include_beside(tool: &str) -> Option<String> {
+    let file = if tool.contains('/') {
+        PathBuf::from(tool)
+    } else {
+        std::env::split_paths(&std::env::var_os("PATH")?).map(|folder| folder.join(tool)).find(|file| file.is_file())?
+    };
+    let include = file.parent()?.parent()?.join("include");
+    include.join("wasm-rt.h").is_file().then(|| include.to_str().map(String::from))?
 }
 
 /// A new folder that only this user can enter, removed at the end.
