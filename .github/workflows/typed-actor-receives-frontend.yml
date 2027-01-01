@@ -79,3 +79,4 @@ jobs:
           echo 'RUST_FRONTEND_TYPED_RECEIVES_SOURCE_WASM=TESTED'
           echo 'LLVM_CPP_NATIVE_AOT=NOT_EXECUTED'
           echo 'ACTOR_CONTROL_DATA_RUNTIME=NOT_EXECUTED'
+# CI baseline of main.
