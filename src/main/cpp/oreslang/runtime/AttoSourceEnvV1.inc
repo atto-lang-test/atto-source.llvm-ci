@@ -1,7 +1,7 @@
 // std.env of a source program. Included by NativeSourceRootV1.cpp, and only for
 // a program that reads the environment.
 namespace {
-// Fixed before the root runs, so every thread reads it without a lock.
+// Fixed before any guest code runs, so every thread reads it without a lock.
 struct Environment {
     EnvGrants grants;
     std::map<std::string, std::string, std::less<>> values; // only the allowed ones
@@ -40,7 +40,18 @@ std::string env_text(std::string_view bytes) {
     }
     return text;
 }
+// A program opens it once. A process that hosts saved actors can open it for each
+// host, but running code does not say which host it belongs to, so all have the
+// permissions of the first.
 void open_environment(const EnvGrants &grants) {
+    static std::mutex mutex;
+    static bool open = false;
+    std::lock_guard<std::mutex> guard(mutex);
+    if (open) {
+        if (grants.allow != environment.grants.allow || grants.deny != environment.grants.deny)
+            throw std::runtime_error("every host in one process needs the same --allow-env and --deny-env");
+        return;
+    }
     environment.grants = grants;
     for (char **entry = environ; entry && *entry; ++entry) {
         const std::string_view line(*entry);
@@ -50,6 +61,7 @@ void open_environment(const EnvGrants &grants) {
             continue;
         environment.values.emplace(line.substr(0, equals), env_text(line.substr(equals + 1)));
     }
+    open = true;
 }
 int64_t env_state(std::string_view name) {
     if (!env_name(name))

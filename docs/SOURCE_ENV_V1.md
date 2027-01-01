@@ -31,6 +31,9 @@ gives the same value, and all threads can read at once. It does not look at the 
 
 Bytes that are not valid UTF-8 become U+FFFD, one for each broken sequence. If a name occurs twice, the first value counts.
 
+A process that hosts saved actors (`docs/SAVED_ACTORS_V1.md`) passes the same options to `atto_saved_open`. Its first host
+makes the copy, and opening another with different environment permissions fails.
+
 A program that does not read the environment contains none of this: `scripts/build-native-source-cli.sh` looks at the
 compiled program.
 
