@@ -17,6 +17,7 @@ pub mod check;
 /// Staged typed V2 call planning; not yet connected to executable lowering.
 pub mod call_presence_v2;
 pub mod diag;
+pub mod event_sourced;
 pub mod directed_pipe;
 pub mod generator_cfg;
 pub mod generator_frame;

@@ -119,6 +119,7 @@ impl Parser {
                 name,
                 ty,
                 loan: Loan::Default,
+                rebind: false,
             });
             if block.header.len() > MAX_FIELDS {
                 return Err(error(format!("{title}: too many fields")));
@@ -513,11 +514,10 @@ impl Checker<'_> {
         Ok(self.enum_of(&Scope::new(), owner)?.is_some())
     }
 }
+/// A migration block with its actor's state slots and their literal defaults.
+type MigrationOf<'a> = (&'a Migration, &'a [StateSlot], &'a [Option<MailDefault>]);
 impl Declarations {
-    fn migration_of(
-        &self,
-        signature: &Signature,
-    ) -> Option<(&Migration, &[StateSlot], &[Option<MailDefault>])> {
+    fn migration_of(&self, signature: &Signature) -> Option<MigrationOf<'_>> {
         if !signature.name.starts_with("$actor_migrate_") {
             return None;
         }

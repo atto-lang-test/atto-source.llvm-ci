@@ -1,7 +1,9 @@
 //! Bounded, explicitly-authorized source graph for the trusted scalar JIT.
 //! Declared path dependencies are admitted for the linked scalar profile.
 //! No fallback to ambient ORES_PATHS, user directories, or arbitrary imports.
-use crate::frontend::{line_break_width, quoted_source::scan_quoted, skip_block_comment};
+use crate::frontend::{
+    DEFAULT_NAMESPACE, line_break_width, quoted_source::scan_quoted, skip_block_comment,
+};
 use crate::functional_pipelines;
 use crate::functional_pipelines::{LinkedImportKind, LinkedUnit};
 use crate::open_source_file;
@@ -319,6 +321,12 @@ fn split_entry(header: ImportHeader<'_>) -> Result<(String, Vec<NamedImport>), S
 // the namespace tokens intact for the declaration and export checkers.
 fn namespace_header(line: &str) -> bool {
     let code = line.split_once("//").map_or(line, |(code, _)| code).trim();
+    if ["default", "folder", "file"]
+        .iter()
+        .any(|kind| code == format!("use {kind} namespace;"))
+    {
+        return true;
+    }
     code.strip_prefix("namespace ")
         .or_else(|| code.strip_prefix("use namespace "))
         .and_then(|name| name.strip_suffix(';'))
@@ -590,7 +598,7 @@ fn parse_canonical_manifest(source: &str, directory: &Path) -> Result<PackageRoo
         for (subpath, value) in table {
             checked_relative_path(subpath)?;
             let namespace = value.as_str().ok_or(INVALID)?;
-            if namespace == "default" || !namespaces.contains_key(namespace) {
+            if namespace == DEFAULT_NAMESPACE || !namespaces.contains_key(namespace) {
                 return Err("E_PACKAGE_NAMESPACE: unknown exported namespace".into());
             }
             exports.insert(subpath.clone(), namespace.to_owned());
@@ -846,6 +854,174 @@ fn resolve_package_export(
     Ok((target, namespace.clone()))
 }
 
+/// How a source file chooses its namespace.
+#[derive(Debug, Eq, PartialEq)]
+enum Header {
+    Named(String),
+    Default,
+    Folder,
+    File,
+    Omitted,
+}
+
+/// A source file's namespace header and the modules it declares, without parsing
+/// the rest. The frontend still checks what is imported.
+fn declared_names(source: &str) -> Result<(Header, HashSet<String>), String> {
+    let bytes = source.as_bytes();
+    let mut words: Vec<&str> = Vec::new();
+    let mut names = HashSet::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if bytes[at..].starts_with(b"//") {
+            while at < bytes.len() && line_break_width(bytes, at) == 0 {
+                at += 1;
+            }
+        } else if bytes[at..].starts_with(b"/*") {
+            at = skip_block_comment(bytes, at)?;
+        } else if matches!(bytes[at], b'\'' | b'"' | b'`') {
+            at = scan_quoted(source, at)?;
+        } else if bytes[at].is_ascii_alphabetic() || bytes[at] == b'_' {
+            let start = at;
+            while at < bytes.len()
+                && (bytes[at].is_ascii_alphanumeric() || matches!(bytes[at], b'_' | b'.'))
+            {
+                at += 1;
+            }
+            let word = &source[start..at];
+            if matches!(
+                words[..],
+                [.., "define", "module"] | [.., "define", "pub", "module"]
+            ) {
+                names.insert(word.to_owned());
+            }
+            words.push(word);
+        } else {
+            at += 1;
+        }
+    }
+    let header = match words[..] {
+        ["namespace", name, ..] | ["use", "namespace", name, ..] => Header::Named(name.to_owned()),
+        ["use", "default", "namespace", ..] => Header::Default,
+        ["use", "folder", "namespace", ..] => Header::Folder,
+        ["use", "file", "namespace", ..] => Header::File,
+        _ => Header::Omitted,
+    };
+    Ok((header, names))
+}
+
+/// The dotted name of a file's namespace, empty for the package's default one.
+/// A file without a header is in the namespace of its folder. `None` is a scope
+/// of the file's own (atto-spec 2026-12-31-folder-namespaces).
+fn namespace_of(package: &PackageRoot, path: &Path, header: &Header) -> Option<String> {
+    let default_entry = package
+        .namespaces
+        .get(DEFAULT_NAMESPACE)
+        .is_some_and(|entry| package.directory.join(entry) == path);
+    match header {
+        Header::Named(name) => Some(name.clone()),
+        Header::Default => Some(String::new()),
+        Header::File => None,
+        Header::Omitted if default_entry => Some(String::new()),
+        // The older manifests know no folder namespaces.
+        Header::Omitted | Header::Folder if !package.canonical => None,
+        Header::Omitted | Header::Folder => {
+            let folder = path.parent()?.strip_prefix(&package.directory).ok()?;
+            let names: Vec<_> = folder
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().replace('-', "_"))
+                .collect();
+            Some(names.join("."))
+        }
+    }
+}
+
+/// Checks that a file the manifest publishes as `key` is in that namespace. The
+/// key of a folder namespace may be shorter than the folder's path. Returns the
+/// header that the frontend has to find.
+fn published_header(
+    package: &PackageRoot,
+    path: &Path,
+    source: &str,
+    key: String,
+) -> Result<String, String> {
+    let (header, _) = declared_names(source)?;
+    let in_default = namespace_of(package, path, &header).is_some_and(|name| name.is_empty());
+    let matches = match &header {
+        Header::Named(name) => *name == key && key != DEFAULT_NAMESPACE,
+        Header::File => false,
+        _ => in_default == (key == DEFAULT_NAMESPACE),
+    };
+    if !matches {
+        return Err(format!(
+            "E_PACKAGE_NAMESPACE: {} is not in the namespace {key} that the manifest names",
+            path.display()
+        ));
+    }
+    Ok(match header {
+        Header::Named(name) => name,
+        _ => DEFAULT_NAMESPACE.to_owned(),
+    })
+}
+
+/// `import module ns1.foo from pkg '@org.team.name'` names a published
+/// namespace and a module in it. The default namespace has no prefix
+/// (atto-spec 2026-12-31-module-import-visibility). Returns the entry file, its
+/// namespace and the module's own name.
+fn resolve_package_module(
+    importer: &PackageRoot,
+    packages: &HashMap<String, PackageRoot>,
+    name: &str,
+    full_name: &str,
+    module_bytes: u64,
+) -> Result<(PathBuf, String, String), String> {
+    if !valid_scoped_name(name) || !importer.dependencies.contains_key(name) {
+        return Err("E_PACKAGE_UNDECLARED: package dependency must be declared".into());
+    }
+    let package = packages
+        .get(name)
+        .ok_or("E_PACKAGE_MISSING: package graph entry is missing")?;
+    let find = |namespace: &str, module: &str| -> Result<Option<PathBuf>, String> {
+        let Some(source) = package.namespaces.get(namespace) else {
+            return Ok(None);
+        };
+        let target = package.directory.join(source);
+        package.admit_source(&target)?;
+        require_no_nested_manifest(&package.directory, &target)?;
+        let (_, declared) = declared_names(&load_bounded(&target, module_bytes)?)?;
+        Ok(declared.contains(module).then_some(target))
+    };
+    let mut found = None;
+    // A module name may contain dots, so every split of the path is possible.
+    let splits = full_name.match_indices('.').map(|(dot, _)| dot);
+    for (namespace, module) in std::iter::once((DEFAULT_NAMESPACE, full_name))
+        .chain(splits.map(|dot| (&full_name[..dot], &full_name[dot + 1..])))
+    {
+        if let Some(target) = find(namespace, module)? {
+            let previous = found.replace((target, namespace.to_owned(), module.to_owned()));
+            if let Some((_, first, _)) = previous {
+                return Err(format!(
+                    "E_DUPLICATE_MODULE: {name} defines {full_name} twice, in the namespaces {first} and {namespace}"
+                ));
+            }
+        }
+    }
+    if let Some(found) = found {
+        return Ok(found);
+    }
+    let mut namespaces: Vec<_> = package.namespaces.keys().collect();
+    namespaces.sort();
+    for namespace in namespaces {
+        if namespace != DEFAULT_NAMESPACE && find(namespace, full_name)?.is_some() {
+            return Err(format!(
+                "E_PACKAGE_NAMESPACE: {name} has no module {full_name} in its default namespace; use {namespace}.{full_name}"
+            ));
+        }
+    }
+    Err(format!(
+        "E_PACKAGE_NAMESPACE: {name} publishes no module {full_name}"
+    ))
+}
+
 /// Resolve the named nominal source graph.
 pub(crate) fn load_nominal_linked_units(
     entry_path: &Path,
@@ -891,8 +1067,12 @@ fn load_source_graph(
         visiting: HashSet::from([entry.clone()]),
         edges: HashSet::new(),
         expanded_edges: 0,
+        modules: HashMap::new(),
         module_bytes,
     };
+    if let Some(root) = &root {
+        graph.admit_module_names(root, &entry, &body)?;
+    }
     let units = graph.resolve(&entry, root.as_ref(), imports, 0)?;
     Ok((body, units))
 }
@@ -902,10 +1082,48 @@ struct SourceGraph<'a> {
     visiting: HashSet<PathBuf>,
     edges: HashSet<(PathBuf, String)>,
     expanded_edges: usize,
+    /// The file that defines each full module name of a package.
+    modules: HashMap<(PathBuf, String), PathBuf>,
     module_bytes: u64,
 }
 
 impl SourceGraph<'_> {
+    /// A namespace holds at most one module of a given name, whichever files of
+    /// the package add to it.
+    fn admit_module_names(
+        &mut self,
+        package: &PackageRoot,
+        path: &Path,
+        source: &str,
+    ) -> Result<(), String> {
+        let (header, modules) = declared_names(source)?;
+        let Some(namespace) = namespace_of(package, path, &header) else {
+            return Ok(());
+        };
+        let prefix = if namespace.is_empty() {
+            namespace
+        } else {
+            namespace + "."
+        };
+        for module in modules {
+            let name = format!("{prefix}{module}");
+            let key = (package.directory.clone(), name);
+            if let Some(first) = self.modules.get(&key) {
+                if first != path {
+                    return Err(format!(
+                        "E_DUPLICATE_MODULE: {} is defined in {} and {}",
+                        key.1,
+                        first.display(),
+                        path.display()
+                    ));
+                }
+            } else {
+                self.modules.insert(key, path.to_path_buf());
+            }
+        }
+        Ok(())
+    }
+
     fn resolve(
         &mut self,
         entry: &Path,
@@ -952,13 +1170,25 @@ impl SourceGraph<'_> {
                 continue;
             }
             let root = root.ok_or("E_LINK_PACKAGE_ROOT_REQUIRED")?;
+            let mut exported_name = import.exported_name;
             let (path, namespace, owner) = if import.package {
-                let (path, namespace) =
-                    resolve_package_export(root, self.packages, &import.specifier)?;
-                let (name, _) = import
+                let name = import
                     .specifier
                     .split_once('/')
-                    .ok_or("E_PACKAGE_NAMESPACE")?;
+                    .map_or(import.specifier.as_str(), |(name, _)| name);
+                let (path, namespace) = if name == import.specifier {
+                    let (path, namespace, module) = resolve_package_module(
+                        root,
+                        self.packages,
+                        name,
+                        &exported_name,
+                        self.module_bytes,
+                    )?;
+                    exported_name = module;
+                    (path, namespace)
+                } else {
+                    resolve_package_export(root, self.packages, &import.specifier)?
+                };
                 let owner = self.packages.get(name).ok_or("E_PACKAGE_MISSING")?;
                 (path, Some(namespace), owner)
             } else {
@@ -971,6 +1201,10 @@ impl SourceGraph<'_> {
             }
             let source = load_bounded(&path, self.module_bytes)?;
             crate::frontend::reject_source_unicode_controls(&source)?;
+            self.admit_module_names(owner, &path, &source)?;
+            let namespace = namespace
+                .map(|key| published_header(owner, &path, &source, key))
+                .transpose()?;
             let (source, imports) = match source_with_import_header(&source)? {
                 Some(header) => split_entry(header)?,
                 None => (source, Vec::new()),
@@ -979,7 +1213,7 @@ impl SourceGraph<'_> {
             self.visiting.remove(&path);
             units.push(LinkedUnit {
                 kind: import.kind,
-                exported_name: import.exported_name,
+                exported_name,
                 local_name: import.local_name,
                 expected_namespace: namespace,
                 compiler_owned: false,
