@@ -8,12 +8,17 @@ A runner takes a folder of guests, each in `atto_NAME` as `tools/tenant-vm/lower
 
 1. Load each guest with the SHA-256 from its `manifest.json`.
 2. For each case: open a tenant, start one actor of that kind, and send the messages one after the other. An integer is
-   sent as 8 bytes, little-endian, and comes back the same way. Then shut the tenant down and check why it ended. Its usage
+   sent as 8 bytes, little-endian, and comes back the same way. `hex:` is followed by all bytes of a message or a reply, two
+   digits each. Then shut the tenant down and check why it ended. Its usage
    then has at least one restart for each `ActorRestarted` answer, one terminated actor if an answer is `ActorTerminated`
    and otherwise none, and no live actors.
 3. Run every case again in 20 tenants each, all at the same time.
 4. If the host has asynchronous turns, do step 3 with them too. Start all messages of a case whose answers are all
-   integers before waiting for the first. Mail of one actor keeps its order.
+   replies before waiting for the first. Mail of one actor keeps its order.
+
+`typed-cases.tsv` has the same form, for actors with typed messages: classes, enums, arrays, options and more, as the frames
+that `contracts/tenant-vm-guest-v1` describes. `atto-nominal-wasm` of atto-source.rs compiles those guests. CMake builds them
+with `-DTENANT_VM_TYPED_COMPILER=FILE`.
 
 Fail on a guest that is missing and on an unknown value; never skip a case. These guests are trusted test programs. The
 attacks are in `../hostile-suite`.
