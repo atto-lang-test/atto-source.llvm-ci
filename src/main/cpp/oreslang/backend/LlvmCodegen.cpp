@@ -6319,15 +6319,18 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                 llvm::GlobalValue::ExternalLinkage, llvm::ConstantArray::get(words, init),
                 "atto_actor_" + actor.name + "_abi_v1");
             descriptor->setAlignment(llvm::Align(8));
+            const auto export_table = [&](const std::vector<std::uint64_t>& table, const char* suffix) {
+                auto* table_type = llvm::ArrayType::get(i64, table.size());
+                std::vector<llvm::Constant*> table_init;
+                for (std::uint64_t v : table) table_init.push_back(llvm::ConstantInt::get(i64, v));
+                auto* exported = new llvm::GlobalVariable(module, table_type, true,
+                    llvm::GlobalValue::ExternalLinkage, llvm::ConstantArray::get(table_type, table_init),
+                    "atto_actor_" + actor.name + suffix);
+                exported->setAlignment(llvm::Align(8));
+            };
             // Per-field table for derived state migrations.
-            const auto table = img::field_table(actor);
-            auto* table_type = llvm::ArrayType::get(i64, table.size());
-            std::vector<llvm::Constant*> table_init;
-            for (std::uint64_t v : table) table_init.push_back(llvm::ConstantInt::get(i64, v));
-            auto* fields_table = new llvm::GlobalVariable(module, table_type, true,
-                llvm::GlobalValue::ExternalLinkage, llvm::ConstantArray::get(table_type, table_init),
-                "atto_actor_" + actor.name + "_fields_v1");
-            fields_table->setAlignment(llvm::Align(8));
+            export_table(img::field_table(actor), "_fields_v1");
+            if (img::has_traits(actor)) export_table(img::traits_table(actor), "_traits_v1");
             emit_actor_migrations(module, actor);
         }
         auto* ctor = actorInits.at(actor.name);
