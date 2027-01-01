@@ -243,6 +243,12 @@ staged with; without the line the process follows its own `--actor-drain-policy`
 refuses the request. Cohorts of source actors and tenants refuse it too. See
 [When the time runs out](general-actor-hot-upgrade-v1.md#when-the-time-runs-out).
 
+For general actors, three lines follow `candidate_unhealthy`. `draining` counts the actors
+that still finish work of the code they had before; spawned actors only.
+`receives_cancelled` and `messages_lost` say what late actors gave up under the policy
+`cancel`, since the last `stage` in this process or, before the first, since it started.
+The sums are final once `draining` is 0 and no more traffic is moved.
+
 `member_kind` after `epoch` says what `members` counts, such as `tenant`. Without the line it is actors.
 
 `arguments` before `stable` lists what the constructor of the stable version takes:
