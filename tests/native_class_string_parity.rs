@@ -1436,7 +1436,7 @@ fn main() {
             "owning-return-borrowed-field" => Some("named lexical array"),
             "owning-return-deferred-source-reuse" => Some("borrow of moved class"),
             "owning-result-use-after-class-move" => Some("use-after-move"),
-            "owning-result-plain-parameter-transfer" => Some("class is non-Copy; use an explicit borrow"),
+            "owning-result-plain-parameter-transfer" => Some("record return requires a live transferable owner"),
             "record-return-integer-forgery" | "record-return-wrong-nominal" |
             "record-return-handle-as-int" => Some("return type"),
             "record-return-mutable-identity" => Some("record return requires"),
