@@ -109,7 +109,7 @@
 -pub(crate) fn loop_can_exit(body: &[Instruction]) -> bool {
 +pub fn loop_can_exit(body: &[Instruction]) -> bool {
      body.iter().any(|instruction| match instruction {
-@@ -3138,44 +3138,44 @@
+@@ -3138,17 +3138,17 @@
  }
 -pub(crate) struct Function {
 -    pub(crate) routine: bool,
@@ -141,8 +141,31 @@
 +    pub captures: Vec<(usize, Ty)>,
 +    pub layout: Option<ActorValueLayout>,
  }
+@@ -3157,3 +3157,3 @@
+ #[derive(Default, PartialEq)]
+-pub(crate) struct ArrayFreeTypes {
++pub struct ArrayFreeTypes {
+     /// Per class, whether each field is free of arrays.
+@@ -3164,3 +3164,3 @@
+ impl ArrayFreeTypes {
+-    pub(crate) fn ty(&self, ty: Ty) -> bool {
++    pub fn ty(&self, ty: Ty) -> bool {
+         match ty {
+@@ -3175,3 +3175,3 @@
+     }
+-    pub(crate) fn class(&self, class: usize) -> bool {
++    pub fn class(&self, class: usize) -> bool {
+         self.classes
+@@ -3180,3 +3180,3 @@
+     }
+-    pub(crate) fn field(&self, class: usize, field: usize) -> bool {
++    pub fn field(&self, class: usize, field: usize) -> bool {
+         self.classes
+@@ -3187,29 +3187,29 @@
+ }
 -pub(crate) struct Program {
 -    pub(crate) functions: Vec<Function>,
+-    pub(crate) array_free: ArrayFreeTypes,
 -    pub(crate) entry: usize,
 -    pub(crate) uses_text: bool,
 -    pub(crate) uses_arrays: bool,
@@ -159,6 +182,7 @@
 -    pub(crate) uses_split: bool,
 +pub struct Program {
 +    pub functions: Vec<Function>,
++    pub array_free: ArrayFreeTypes,
 +    pub entry: usize,
 +    pub uses_text: bool,
 +    pub uses_arrays: bool,
@@ -192,7 +216,7 @@
 -    pub(crate) errors: Vec<(i64, String)>,
 +    pub errors: Vec<(i64, String)>,
  }
-@@ -3361,21 +3361,21 @@
+@@ -3395,21 +3395,21 @@
  }
 -pub(crate) struct ActorStateField {
 -    pub(crate) name: String,
@@ -232,17 +256,17 @@
 +    pub init: Option<usize>,
 +    pub retire: Option<usize>,
      retire_effects: (bool, bool),
-@@ -9734,3 +9734,3 @@
+@@ -9808,3 +9808,3 @@
  
 -pub(crate) fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
 +pub fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
      checked(source, imports, true, None)?.ok_or_else(|| error("main is missing"))
-@@ -9741,3 +9741,3 @@
+@@ -9815,3 +9815,3 @@
  /// an actual declared entry, nor silently accept an invalid main.
 -pub(crate) fn check(source: &str, imports: &[LinkedUnit]) -> Result<(), String> {
 +pub fn check(source: &str, imports: &[LinkedUnit]) -> Result<(), String> {
      checked(source, imports, false, None).map(|_| ())
-@@ -9756,3 +9756,3 @@
+@@ -9830,3 +9830,3 @@
  /// publishes guest code. Pre-ownership failures do not invent an MIR.
 -pub(crate) fn borrow_report(
 +pub fn borrow_report(

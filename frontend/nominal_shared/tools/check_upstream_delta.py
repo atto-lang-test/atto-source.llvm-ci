@@ -28,7 +28,7 @@ FRONTEND = ("nominal", "nominal_http", "nominal_nio", "nominal_cli",
             "nominal_migration_test", "nominal_coverage", "nominal_stream", "nominal_targets", "nominal_purity")
 PLANNER = ("nominal_native", "nominal_http_native", "nominal_http_program",
            "nominal_cli_native", "nominal_actor_native",
-           "nominal_actor_v2_native", "nominal_control_native", "nominal_mail_native", "nominal_mail_schema_native", "nominal_nio_native")
+           "nominal_actor_v2_native", "nominal_control_native", "nominal_array_lifetime", "nominal_mail_native", "nominal_mail_schema_native", "nominal_nio_native")
 # local path -> path in atto-source.cranelift
 COPIES = {f"frontend/nominal_shared/src/frontend/{n}.rs": f"src/frontend/{n}.rs" for n in FRONTEND}
 COPIES |= {f"src/{n}.rs": f"src/{n}.rs" for n in PLANNER}

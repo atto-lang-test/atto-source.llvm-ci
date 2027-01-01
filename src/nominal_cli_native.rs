@@ -156,16 +156,18 @@ impl Lower<'_, '_> {
                     .ins()
                     .load(I64, MemFlagsData::new(), context, ARRAY_SCRATCH_ACTIVE);
             let generation = self.builder.ins().ushr_imm_s(array, ARRAY_SLOT_BITS);
-            let current =
-                self.builder
-                    .ins()
-                    .load(I64, MemFlagsData::new(), context, ARRAY_GENERATION);
-            let different = self
+            let first = self.builder.ins().load(
+                I64,
+                MemFlagsData::new(),
+                context,
+                ARRAY_SCRATCH_GENERATION,
+            );
+            let older = self
                 .builder
                 .ins()
-                .icmp(IntCC::NotEqual, generation, current);
+                .icmp(IntCC::UnsignedLessThan, generation, first);
             let active = self.builder.ins().icmp_imm_s(IntCC::NotEqual, active, 0);
-            let persistent = self.builder.ins().band(different, active);
+            let persistent = self.builder.ins().band(older, active);
             let promote = self.builder.create_block();
             let ordinary = self.builder.create_block();
             let done = self.builder.create_block();

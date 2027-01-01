@@ -75,30 +75,30 @@
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          imports: &Imports<FuncId>,
-@@ -303,3 +297,2 @@
+@@ -304,3 +298,2 @@
                  actor_heap: None,
 -                counters: Counters::Refused,
                  depth,
-@@ -810,3 +803,3 @@
+@@ -811,3 +804,3 @@
  fn callback(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -919,3 +912,2 @@
+@@ -921,3 +914,2 @@
          actor_heap: None,
 -        counters: Counters::Refused,
          depth,
-@@ -1054,3 +1046,3 @@
+@@ -1056,3 +1048,3 @@
  fn layout_table(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      graph: &FunctionGraph<'_>,
-@@ -1081,3 +1073,3 @@
+@@ -1083,3 +1075,3 @@
  pub(super) fn emit_descriptors(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -1269,3 +1261,3 @@
+@@ -1271,3 +1263,3 @@
  pub(super) fn emit_pipe_descriptors(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
