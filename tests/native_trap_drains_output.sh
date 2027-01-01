@@ -27,7 +27,7 @@ cases='add|return a + 1;|9223372036854775807
 sub|return a - 2;|-9223372036854775807
 mul|return a * 2;|9223372036854775807
 neg|int low = a - 1; return -low;|-9223372036854775807
-div|return 7 / a;|0
+div|return Integer.div_trunc(7, a);|0
 rem|return Integer.rem(7, a);|0
 shift|return 1 <<< a;|64'
 

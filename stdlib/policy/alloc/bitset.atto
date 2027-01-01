@@ -11,7 +11,7 @@ define module bitset as
         throw! new Error("bitset: size must be between 0 and 1048576");
       fi
       self.bit_length = length;
-      let int count = (length + 62) / 63;
+      let int count = Integer.div_trunc(length + 62, 63);
       for (let int i = 0; i < count; i = i + 1) {
         self.chunks.add(0);
       }
@@ -32,7 +32,7 @@ define module bitset as
         if remaining % 2 != 0; do
           total = total + 1;
         fi
-        remaining = remaining / 2;
+        remaining = Integer.div_trunc(remaining, 2);
       }
       return total;
     }
@@ -41,8 +41,8 @@ define module bitset as
       let mut int mask = 1;
       let mut int merged = 0;
       for (let int i = 0; i < 63; i = i + 1) {
-        let bool a = ((first / mask) % 2) != 0;
-        let bool b = ((second / mask) % 2) != 0;
+        let bool a = (Integer.div_trunc(first, mask) % 2) != 0;
+        let bool b = (Integer.div_trunc(second, mask) % 2) != 0;
         if intersection; do
           if a && b; do merged = merged + mask; fi
         else
@@ -61,18 +61,18 @@ define module bitset as
         return None;
       fi
       let int mask = self.bit_mask(index % 63);
-      let int word = self.chunks.get(index / 63);
-      return Some(((word / mask) % 2) != 0);
+      let int word = self.chunks.get(Integer.div_trunc(index, 63));
+      return Some((Integer.div_trunc(word, mask) % 2) != 0);
     }
 
     pub try_set(mut self)(int index, bool value): Result<bool, String> {
       if index < 0 || index >= self.bit_length; do
         return Err("IndexOutOfBounds");
       fi
-      let int slot = index / 63;
+      let int slot = Integer.div_trunc(index, 63);
       let int mask = self.bit_mask(index % 63);
       let int previous = self.chunks.get(slot);
-      let bool was_set = ((previous / mask) % 2) != 0;
+      let bool was_set = (Integer.div_trunc(previous, mask) % 2) != 0;
       if value && !was_set; do
         self.chunks.set(slot, previous + mask);
       fi
@@ -100,7 +100,7 @@ define module bitset as
     pub first_set(): Option<int> {
       for (let int i = 0; i < self.bit_length; i = i + 1) {
         let int mask = self.bit_mask(i % 63);
-        if ((self.chunks.get(i / 63) / mask) % 2) != 0; do
+        if (Integer.div_trunc(self.chunks.get(Integer.div_trunc(i, 63)), mask) % 2) != 0; do
           return Some(i);
         fi
       }
