@@ -327,6 +327,10 @@ fn solve(text: &str, op: Op) -> Res<Vec<bool>> {
     if sent.is_err() || !out.status.success() || !out.stderr.is_empty() {
         return Err(format!("solver failed: {} {said}", out.status));
     }
+    read_answers(&said, op)
+}
+
+fn read_answers(said: &str, op: Op) -> Res<Vec<bool>> {
     let answers: Vec<bool> = said.lines().map(|l| match l {
         "sat" => Ok(true),
         "unsat" => Ok(false),
@@ -373,6 +377,26 @@ fn refused(label: &str, ir: &str, symbol: &str, op: Op) -> Res<()> {
             Ok(())
         }
     }
+}
+
+/// Only a full list of plain answers counts.
+fn check_answers() -> Res<()> {
+    let good = "unsat\nunsat\nunsat\nsat\nsat\n";
+    read_answers(good, Op::Div)?;
+    let bad = [
+        ("unknown answer", good.replacen("unsat", "unknown", 1)),
+        ("solver error", format!("(error \"line 1\")\n{good}")),
+        ("missing answer", good.replacen("unsat\n", "", 1)),
+        ("extra answer", format!("{good}sat\n")),
+        ("no answer", String::new()),
+    ];
+    for (label, said) in bad {
+        match read_answers(&said, Op::Div) {
+            Ok(_) => return Err(format!("accepted: {label}")),
+            Err(why) => println!("REFUSED {label}: {why}"),
+        }
+    }
+    Ok(())
 }
 
 fn check_rem_mod(base: &str) -> Res<()> {
@@ -487,6 +511,7 @@ fn main() -> Res<()> {
     let read = |path: &str| std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"));
     match args[..] {
         ["check", rem_mod, division] => {
+            check_answers()?;
             check_rem_mod(&read(rem_mod)?)?;
             check_division(&read(division)?)
         }

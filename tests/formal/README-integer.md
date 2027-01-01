@@ -29,6 +29,8 @@ Any other answer from the solver fails.
 | `rem` and `mod` | 2 | 5 | 27 |
 | `div_trunc` | 4 | 3 | 16 |
 
+The checker also refuses five solver replies that are not a full list of plain answers, such as `unknown`.
+
 ## What is not proved
 
 The proof trusts Z3 and LLVM's meaning of `srem` and `sdiv`, and the range of `srem`. It does not cover the trap intrinsic itself, the rest of the program, optimization, machine code, guest `Result` and `Error`, or actors. Review the assumptions about layout and attributes before using it as a general proof gate.
