@@ -10,6 +10,13 @@
 #include <dlfcn.h>
 #include <sys/socket.h>
 #endif
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+#include "AttoImageFileV1.h"
+#include <cctype>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+#endif
 #include "AttoActorMemoryV1.hpp"
 #include "AttoScheduleControlV1.h"
 #include "AttoSourceActorUpgradeV1.h"
@@ -427,8 +434,12 @@ struct ProcessOptions {
     uint64_t actor_confirm_ns = 10000000000ull;   // when a start on stored versions counts as a good one
 #if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
     int actor_events = -1; // the file for what actors did
+    std::string actor_events_program; // the digest of this program's file
 #endif
 };
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+std::string mail_program_sha256();
+#endif
 ProcessOptions options(int argc, char **argv) {
     ProcessOptions result;
     if (const char *strict = std::getenv("ATTO_REQUIRE_EXPLICIT_SUPERVISOR")) {
@@ -500,7 +511,9 @@ ProcessOptions options(int argc, char **argv) {
                 throw std::runtime_error("invalid thread limit");
 #if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
         } else if (arg == "--actor-events" && i + 1 < argc && result.actor_events < 0) {
-            // Opened before the guest runs, so that a wrong path cannot fail a finished program.
+            // Before the guest runs: nothing here can fail a finished program, and the
+            // program's file is still the one that was started.
+            result.actor_events_program = mail_program_sha256();
             result.actor_events = ::open(argv[++i], O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
             if (result.actor_events < 0)
                 throw std::runtime_error("--actor-events needs the path of a new file");
@@ -590,6 +603,10 @@ struct LocalActor;
 struct MailMessage {
     uint64_t sequence = 0, ordinal = 0;
     ores::source_transfer::FrozenValue payload;
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+    const MailImage *image = nullptr; // the sender's code, which lives until the message is published
+    uint64_t site = 0;                // as MailEvent::site
+#endif
 };
 // A send of the running turn. The target already counts it, so its room is
 // reserved, but the message is published only when the turn commits.
@@ -767,6 +784,7 @@ struct OresSourceRootContextV1 {
 #if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
     std::atomic<uint64_t> mail_event_sequence{0};
     MailEvents mail_events; // guarded by mailbox_mutex
+    std::vector<MailUnloadedImage> mail_unloaded_images; // guarded by mailbox_mutex
 #endif
     std::vector<LocalActor *> mail_slots;
     size_t mail_outstanding = 0; // accepted messages and start hooks not settled
@@ -2981,6 +2999,10 @@ void write_actor_events(const OresSourceRootContextV1 &context) {
     if (context.config.actor_events < 0)
         return;
     MailEventFile file;
+    for (const auto &image : context.mail_unloaded_images)
+        file.image(image.id, image.sha256, image.sites);
+    for (const auto &image : context.mail_images)
+        file.image(image->id, image->library ? image->sha256 : context.config.actor_events_program, image->sites);
     file.add(0, "main", context.mail_events);
     for (const auto &[id, actor] : context.actors)
         if (actor.mail)
@@ -5739,11 +5761,28 @@ static bool mail_init_values(const OresSourceMailActorDescriptorV1 &descriptor, 
             return false;
     return true;
 }
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+extern "C" void atto_source_mail_site_v1(const uint8_t *sites, uint64_t row) {
+    mail_site = {sites, row};
+}
+// The statement behind this call, as MailEvent::site. The caller's image then
+// says which list the row belongs to. mailbox_mutex is held.
+static uint64_t mail_calling_site(OresSourceRootContextV1 &context) {
+    const auto *image = mail_site.sites && context.config.actor_events >= 0 ? mail_caller(context) : nullptr;
+    if (!image)
+        return 0;
+    if (!image->sites)
+        std::memcpy(image->sites.emplace().data(), mail_site.sites, sizeof(MailSitesId));
+    return mail_site.row + 1;
+}
+#endif
 // Records what the calling actor did, or main and its tasks. mailbox_mutex is held.
 static void mail_sender_event([[maybe_unused]] OresSourceRootContextV1 &context, [[maybe_unused]] MailEventKind kind,
                               [[maybe_unused]] int64_t peer) {
 #if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
-    mail_event(context, current_mail() ? active_task->home : active_actor ? active_actor->actor : nullptr, kind, peer);
+    mail_event(context, current_mail() ? active_task->home : active_actor ? active_actor->actor : nullptr,
+               mail_caller(context), kind, peer, 0,
+               mail_calling_site(context));
 #endif
 }
 // `values` are the arguments of an actor that was reserved without them.
@@ -5767,6 +5806,7 @@ static void mail_start(OresSourceRootContextV1 &context, LocalActor &actor, std:
 }
 extern "C" int32_t ores_source_mail_spawn(uint64_t index, const int64_t *args, uint64_t count,
                                           const OresSourceValueAccessV2 *access, uint64_t workers, int64_t *out) {
+    ATTO_MAIL_SITE_USE();
     int64_t caller = 0;
     Pending *pending = nullptr;
     auto *context = request_caller(caller, pending, true);
@@ -5802,6 +5842,7 @@ extern "C" int32_t ores_source_mail_reserve(uint64_t index, int64_t *out) {
     return ORES_SOURCE_OP_OK;
 }
 extern "C" int32_t ores_source_mail_start(int64_t id, const int64_t *args, uint64_t count, const OresSourceValueAccessV2 *access) {
+    ATTO_MAIL_SITE_USE();
     int64_t caller = 0;
     Pending *pending = nullptr;
     auto *context = request_caller(caller, pending, true);
@@ -5847,6 +5888,10 @@ static bool mail_admit(OresSourceRootContextV1 &context, LocalActor &actor, uint
             mail_sender_event(context, MailEventKind::mailbox_pressure, actor.id);
         } else {
             message.sequence = mail.next_sequence++;
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+            message.image = mail_caller(context);
+            message.site = mail_calling_site(context);
+#endif
             sequence = static_cast<int64_t>(message.sequence);
             ATTO_SCHEDULE_RECORD("S %lld %lld %lld %llu 0", (long long)(active_task ? active_task->id : 0),
                                  (long long)actor.id, (long long)sequence, (unsigned long long)ordinal);
@@ -5857,7 +5902,7 @@ static bool mail_admit(OresSourceRootContextV1 &context, LocalActor &actor, uint
                 sender->outbox.push_back({&actor, std::move(message)});
             } else {
                 ATTO_SCHEDULE_RECORD("P %lld %lld", (long long)actor.id, (long long)sequence);
-                mail_event(context, nullptr, MailEventKind::send, actor.id, message.sequence);
+                mail_event(context, nullptr, mail_image_of(message), MailEventKind::send, actor.id, message.sequence, mail_site_of(message));
                 mail.inbox.push_back(std::move(message));
                 mail_kick_locked(context, actor);
             }
@@ -5871,6 +5916,7 @@ static bool mail_admit(OresSourceRootContextV1 &context, LocalActor &actor, uint
 }
 extern "C" int32_t ores_source_mail_send(int64_t id, uint64_t ordinal, int64_t payload,
                                          const OresSourceValueAccessV2 *access, int64_t *out, OresSourceErrorV1 *error) {
+    ATTO_MAIL_SITE_USE();
     int64_t caller = 0;
     Pending *pending = nullptr;
     auto *context = request_caller(caller, pending, true);
@@ -5930,6 +5976,7 @@ extern "C" int32_t ores_source_mail_targets(int64_t list, int64_t limit, int64_t
 }
 // Tries every target in order. The report has one DeliveryStatus digit each.
 extern "C" int32_t ores_source_mail_broadcast(int64_t list, int64_t payload, const OresSourceValueAccessV2 *access, int64_t *out) {
+    ATTO_MAIL_SITE_USE();
     int64_t caller = 0;
     Pending *pending = nullptr;
     auto *context = request_caller(caller, pending, true);

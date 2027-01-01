@@ -283,6 +283,10 @@ int upgrade_unload(OresSourceRootContextV1 &context, uint64_t id) {
     if ((*found)->leases.load(std::memory_order_acquire))
         return ATTO_UPGRADE_BUSY;
     void *library = (*found)->library;
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+    if (context.config.actor_events >= 0)
+        context.mail_unloaded_images.push_back({id, (*found)->sha256, (*found)->sites});
+#endif
     context.mail_images.erase(found);
     return dlclose(library) ? ATTO_UPGRADE_INVALID_ARTIFACT : ATTO_UPGRADE_OK;
 }
