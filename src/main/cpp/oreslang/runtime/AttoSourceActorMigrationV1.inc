@@ -159,10 +159,51 @@ size_t mail_unread_locked(const OresSourceRootContextV1 &context, const MailActo
                 count += target->mail.get() == &mail && !mail_readable(message, to);
     return count;
 }
+// Until the actor changes: does it start receives, on its old code?
+bool mail_takes_mail(const MailActor &mail) {
+    return mail.unread ? !mail.cancelling : !mail.moving;
+}
+// A suspended receive that can be told to end. One that has returned, or that
+// runs its cleanup already, ends by itself.
+bool mail_can_cancel(const MailFrame &frame) {
+    return frame.role == MailRole::receive && !frame.closing && !frame.task->cancelled &&
+           (!frame.task->unwinding.active || frame.task->unwinding.scope);
+}
+// True when the time for a change is over and the lane has something to give up.
+bool mail_gives_way_locked(const MailActor &mail) {
+    if (!mail.cancelling || !mail.started || mail.exclusive || mail.holder)
+        return false;
+    return (mail.moving && std::any_of(mail.frames.begin(), mail.frames.end(), [](const auto &item) { return mail_can_cancel(item.second); })) ||
+           (mail.unread && std::any_of(mail.inbox.begin(), mail.inbox.end(), [&](const auto &message) {
+                return !mail_readable(message, mail.route.message_type(mail.type));
+            }));
+}
+// Messages that only the old code can read are lost, and the others keep their order.
+size_t mail_drop_unread_locked(OresSourceRootContextV1 &context, MailActor &mail) {
+    const auto *const to = mail.route.message_type(mail.type);
+    std::deque<MailMessage> rest;
+    size_t dropped = 0;
+    for (auto &message : mail.inbox) {
+        if (!mail.unread || mail_readable(message, to)) {
+            rest.push_back(std::move(message));
+            continue;
+        }
+        mail.waiting_bytes -= message.bytes;
+        wipe(message.payload);
+        --mail.unread;
+        ++dropped;
+    }
+    mail.inbox = std::move(rest);
+    mail.outstanding -= dropped;
+    mail_settle_locked(context, dropped);
+    return dropped;
+}
 void mail_plan_route_locked(OresSourceRootContextV1 &context, MailActor &mail) {
     const bool waiting = mail.moving || mail.unread;
     mail.unread = mail_unread_locked(context, mail);
     mail.moving = mail.adopted != mail.generation && !same_state(mail_source_locked(mail), *mail.route.image.get(), mail.type);
+    if (!waiting || (!mail.moving && !mail.unread))
+        mail.cancelling = false;
     if (!mail.moving && !mail.unread)
         return;
     if (!waiting)
@@ -191,6 +232,7 @@ void mail_moved(OresSourceRootContextV1 &context, LocalActor &actor, bool done) 
     }
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
     const auto move = std::move(mail.move);
+    mail.cancelling = false;
     if (!done)
         return mail_refuse_move_locked(context, actor, move->generation);
     mail.code = move->to;

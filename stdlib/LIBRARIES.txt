@@ -26,6 +26,8 @@ core   hash         stdlib/core/hash.atto            any
 core   cell         stdlib/core/cell.atto            any
 core   slice        core/slice.atto                  any
 core   iter         core/iter.atto                   any
+core   perf_policy  core/perf_policy.atto            any
+core   tcp_policy   stdlib/core/tcp_policy.atto      any
 std    sync         stdlib/std/sync.atto             any
 std    telemetry    stdlib/std/telemetry.atto        any
 alloc  heap         stdlib/alloc/heap.atto           any  none

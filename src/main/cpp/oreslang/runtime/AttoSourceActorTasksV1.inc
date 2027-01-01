@@ -108,6 +108,18 @@ void mail_cancel_tasks(OresSourceRootContextV1 &context, MailActor &mail, int64_
         if (frame.role == MailRole::task && frame.task->owner_task == parent)
             mail_cancel_task(context, mail, id);
 }
+// The actor is to change its code. Its receives run their cleanup on the old one.
+void mail_give_way(OresSourceRootContextV1 &context, LocalActor &actor, size_t dropped) {
+    auto &mail = *actor.mail;
+    size_t cancelled = 0;
+    if (mail.moving)
+        for (auto &[id, frame] : mail.frames)
+            if (mail_can_cancel(frame)) {
+                mail_cancel_task(context, mail, id);
+                ++cancelled;
+            }
+    mail_report(context, actor, "changes its code late: receives cancelled=" + std::to_string(cancelled) + " messages lost=" + std::to_string(dropped));
+}
 bool mail_scope_ended(const MailActor &mail, int64_t parent, int64_t scope) {
     return std::none_of(mail.frames.begin(), mail.frames.end(), [&](const auto &entry) {
         return entry.second.role == MailRole::task && entry.second.task->owner_task == parent && entry.second.task->scope_id == scope;
