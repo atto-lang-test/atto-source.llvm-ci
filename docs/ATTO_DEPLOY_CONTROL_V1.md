@@ -196,6 +196,13 @@ says that this endpoint knows such keys, and an older one refuses the longer
 each actor its key (`atto_actor_cohort_add_v1`; `atto_deploy_text_key_v1` makes one
 from a text). See [Rollout by customer](general-actor-hot-upgrade-v1.md#rollout-by-customer).
 
+`arguments` before `stable` lists what the constructor of the stable version takes:
+`customer:String,number:int`, in order, with the type `int`, `String` or `other`,
+or `none`. `atto-deploy` finds the position for `--key-argument customer` there; a
+`stage` request always has the position. The line is missing for cohorts of source
+actors, and for a program from a compiler that did not write this down
+(`atto_source_mail_arguments_v1`).
+
 For a change, `ran 1` means the operation ran, now or earlier (`replayed 1`), and
 `result` is its outcome. `ran 0` means nothing ran for this request.
 

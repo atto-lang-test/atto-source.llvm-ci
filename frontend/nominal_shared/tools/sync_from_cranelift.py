@@ -101,7 +101,7 @@ def main():
     if "mod coverage;" in nominal:
         coverage = read("src/frontend/nominal_coverage.rs")
         write("src/frontend/nominal_coverage.rs", coverage.replace("pub(crate)", "pub"))
-    for module in ("inverted", "columns", "function", "held", "alias", "thread"):
+    for module in ("inverted", "columns", "function", "held", "alias", "thread", "inference"):
         if f"mod {module};" in nominal:
             path = f"src/frontend/nominal_{module}.rs"
             write(path, read(path).replace("pub(crate)", "pub"))
@@ -123,7 +123,9 @@ def main():
     ]
     write("src/frontend/mod.rs",
           "//! Pinned source lexer helpers needed by the nominal frontend and module linker.\n"
-          "pub(crate) mod quoted_source;\npub(crate) mod nominal;\n\n" + "\n".join(helpers))
+          "pub(crate) mod quoted_source;\npub(crate) mod nominal;\n"
+          "#[allow(dead_code)]\n#[path = \"../../../src/primitive_spelling.rs\"]\n"
+          "pub(crate) mod primitive_spelling;\n\n" + "\n".join(helpers))
     write("src/frontend/quoted_source.rs", read("src/quoted_source.rs"))
 
     scalar = read("src/functional_pipelines_core.rs")

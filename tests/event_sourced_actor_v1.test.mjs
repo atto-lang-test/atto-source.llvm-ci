@@ -1,5 +1,6 @@
 // Compiles event-sourced actors with atto-llvm and runs them on real SQLite files.
 //   ATTO_LLVM=path/to/atto-llvm node --test tests/event_sourced_actor_v1.test.mjs
+// Another compiler with the same option works too. ATTO_ACTOR_OUTPUT=.o if it writes objects.
 // The storage vectors come from atto-spec. In v1, the Java runtime produced the encoded
 // values. In v2, the journal of atto-eventlog.rs produced the rows.
 import {after, describe, test} from 'node:test';
@@ -36,7 +37,7 @@ const host_object = (async () => {
 host_object.catch(() => {});
 
 async function compile(source) {
-  const [atto, ir] = [fresh('.atto'), fresh('.ll')];
+  const [atto, ir] = [fresh('.atto'), fresh(process.env.ATTO_ACTOR_OUTPUT ?? '.ll')];
   writeFileSync(atto, source);
   await run(compiler, ['--event-sourced-actor-v1', atto, '-o', ir]);
   return ir;
@@ -179,15 +180,16 @@ describe('event-sourced actors', {concurrency: 4}, () => {
   test('fields are stored in the same order as in Java', async () => {
     const {declared, type} = vectors.field_order;
     const zero = {int: '0', bool: 'false', string: '""'};
-    const ir = readFileSync(await compile(`use namespace demo;
+    const out = await compile(`use namespace demo;
       define record Order as ${declared.map(f => f + ';').join(' ')} end
       define durable actor Orders implements EventSourced<Order, int, int> as
         state { let Order order = Order { ${declared.map(f => f.replace(/:(.*)/, (_, t) => `: ${zero[t]}`)).join(', ')} }; }
         pure decide(Order order, int c): Result<Array<int>, string> { return Ok([]); }
         pure apply_event(Order order, int e): Order { return order; }
-      end`), 'utf8');
-    const stored = /^@state_type = .* c"(.*)"$/m.exec(ir)[1];
-    assert.equal(Buffer.from(stored.replaceAll('\\', ''), 'hex').toString(), type + '\0');
+      end`);
+    // An object holds the text itself. In LLVM IR, each byte is an escape.
+    const bytes = out.endsWith('.ll') ? [...type, '\0'].map(c => '\\' + c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')).join('') : type + '\0';
+    assert(readFileSync(out).includes(bytes));
   });
 
   const program_of = (stream, type) => stream === journal.streams[0] ? publishing_source : type.includes('Reset') ? counter() : first_counter;
