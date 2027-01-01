@@ -1,6 +1,7 @@
 //! Native source-supervisor and stateless HTTP continuation entries. The
 //! shared transport runtime alone owns socket readiness and wake admission.
 //! Root and actor continuation PCs represent compiled guest control flow.
+use super::array_lifetime::{RoundFrees, RECORDS, TEXT};
 use super::*;
 use crate::nominal_frontend::{ActorSignature, CliOp, HttpOp, NioOp, SELECT_RESULT_SCHEMA};
 
@@ -64,13 +65,16 @@ struct RootLayout {
     array_offset: Option<i32>,
     select_cursors: i32,
 }
+/// The loops whose rounds free their text and objects: which, and where the
+/// marks are. A loop is known by its place in the program.
+type RoundSlots = BTreeMap<*const Instruction, (RoundFrees, i32)>;
 impl RootLayout {
     fn for_function(
         function: &Function,
         arrays: bool,
         program: &Program,
         graph: &FunctionGraph<'_>,
-    ) -> Result<(Self, BTreeMap<usize, i32>), String> {
+    ) -> Result<(Self, BTreeMap<usize, i32>, RoundSlots), String> {
         let mut locals = i32::try_from(function.locals * 8).map_err(|e| e.to_string())?;
         let mut inline_offsets = BTreeMap::new();
         let mut inline = graph.inline.clone();
@@ -93,6 +97,16 @@ impl RootLayout {
                 )
                 .ok_or("E_HTTP_ROOT_INLINE_STORAGE")?;
         }
+        // A round may end after a suspension, so its marks are in the frame.
+        let mut rounds = RoundSlots::new();
+        for function in
+            std::iter::once(function).chain(inline.iter().map(|i| &program.functions[*i]))
+        {
+            for (at, frees) in graph.handles.rounds(program, function) {
+                rounds.insert(std::ptr::from_ref(at), (frees, locals));
+                locals = locals.checked_add(16).ok_or("E_HTTP_ROOT_ROUND_STORAGE")?;
+            }
+        }
         let select_cursors = locals + 24;
         let array_offset = select_cursors
             + if program.uses_cli {
@@ -110,6 +124,7 @@ impl RootLayout {
                 select_cursors,
             },
             inline_offsets,
+            rounds,
         ))
     }
 }
@@ -188,6 +203,7 @@ struct RootLower<'a, 'b, 'p> {
     resumes: ResumeTable,
     program: &'p Program,
     inline_offsets: BTreeMap<usize, i32>,
+    rounds: RoundSlots,
     inline_active: Vec<usize>,
     lane_callback: bool,
     pipe_stage: bool,
@@ -198,6 +214,38 @@ struct RootLower<'a, 'b, 'p> {
     inline_scratch_bases: Vec<usize>,
 }
 impl RootLower<'_, '_, '_> {
+    /// Whether the rounds of this loop free what they made.
+    fn mark_round(&mut self, at: &Instruction) -> bool {
+        let Some((frees, slot)) = self.rounds.get(&std::ptr::from_ref(at)) else {
+            return false;
+        };
+        let marks = self.lower.handle_marks(frees.tables);
+        for (mark, offset) in marks.into_iter().zip([*slot, *slot + 8]) {
+            if let Some(mark) = mark {
+                let flags = MemFlagsData::new();
+                self.lower
+                    .builder
+                    .ins()
+                    .store(flags, mark, self.storage, offset);
+            }
+        }
+        true
+    }
+    fn end_round(&mut self, at: &Instruction) -> Result<(), String> {
+        let Some((frees, slot)) = self.rounds.get(&std::ptr::from_ref(at)) else {
+            return Ok(());
+        };
+        let marks = [(TEXT, *slot), (RECORDS, *slot + 8)].map(|(table, offset)| {
+            (frees.tables & table != 0).then(|| {
+                let flags = MemFlagsData::new();
+                self.lower
+                    .builder
+                    .ins()
+                    .load(I64, flags, self.storage, offset)
+            })
+        });
+        self.lower.release_handles(marks, &frees.kept)
+    }
     fn return_status(&mut self, status: i64) {
         let status = constant(self.lower.builder, status);
         self.lower.builder.ins().return_(&[status]);
@@ -1703,9 +1751,10 @@ impl RootLower<'_, '_, '_> {
                 }
                 Instruction::Loop(body, scoped) => {
                     let scoped = *scoped && self.scratch_loop_depth == 0;
+                    let frees = !scoped && self.mark_round(instruction);
                     let header = self.lower.builder.create_block();
                     let exit = self.lower.builder.create_block();
-                    let next = if scoped {
+                    let next = if scoped || frees {
                         self.lower.builder.create_block()
                     } else {
                         header
@@ -1729,10 +1778,14 @@ impl RootLower<'_, '_, '_> {
                     if !terminated {
                         self.lower.builder.ins().jump(next, &[]);
                     }
-                    if scoped {
+                    if scoped || frees {
                         self.lower.builder.switch_to_block(next);
                         self.lower.builder.seal_block(next);
-                        self.end_scratch()?;
+                        if scoped {
+                            self.end_scratch()?;
+                        } else {
+                            self.end_round(instruction)?;
+                        }
                         self.lower.builder.ins().jump(header, &[]);
                     }
                     self.lower.builder.seal_block(header);
@@ -1787,6 +1840,7 @@ impl RootLower<'_, '_, '_> {
                     let channel_scope = *scoped == LoopScratch::Channel;
                     let scoped = *scoped != LoopScratch::None && self.scratch_loop_depth == 0;
                     self.statements(init)?;
+                    let frees = !scoped && self.mark_round(instruction);
                     let header = self.lower.builder.create_block();
                     let loop_body = self.lower.builder.create_block();
                     let step_block = self.lower.builder.create_block();
@@ -1821,6 +1875,9 @@ impl RootLower<'_, '_, '_> {
                         self.channel_scratch_depth -= usize::from(channel_scope);
                         self.end_scratch()?;
                     }
+                    if frees {
+                        self.end_round(instruction)?;
+                    }
                     self.lower.builder.ins().jump(header, &[]);
                     self.lower.builder.seal_block(header);
                     self.lower.builder.switch_to_block(exit);
@@ -1834,6 +1891,7 @@ impl RootLower<'_, '_, '_> {
                     self.lower.store_local(*array_index, token)?;
                     let zero = constant(self.lower.builder, 0);
                     self.lower.store_local(*counter_index, zero)?;
+                    let frees = self.mark_round(instruction);
                     let header = self.lower.builder.create_block();
                     let loop_body = self.lower.builder.create_block();
                     let step = self.lower.builder.create_block();
@@ -1869,6 +1927,9 @@ impl RootLower<'_, '_, '_> {
                     let counter = self.lower.load_local(*counter_index)?;
                     let next = self.lower.builder.ins().iadd_imm_s(counter, 1);
                     self.lower.store_local(*counter_index, next)?;
+                    if frees {
+                        self.end_round(instruction)?;
+                    }
                     self.lower.builder.ins().jump(header, &[]);
                     self.lower.builder.seal_block(header);
                     self.lower.builder.switch_to_block(exit);
@@ -1942,7 +2003,7 @@ fn emit_root(
     if function.parameters != 0 || !matches!(function.result, Ty::Void | Ty::Int) {
         return Err("E_HTTP_ROOT_SIGNATURE".into());
     }
-    let (layout, inline_offsets) =
+    let (layout, inline_offsets, rounds) =
         RootLayout::for_function(function, imports.arrays.is_some(), program, graph)?;
     let step = declare(module, "atto_http_root_step_v1", Linkage::Local, 2, &[I64])?;
     let mut ctx = module.make_context();
@@ -2038,6 +2099,7 @@ fn emit_root(
         resumes: ResumeTable::new(),
         program,
         inline_offsets,
+        rounds,
         inline_active: Vec::new(),
         lane_callback: false,
         pipe_stage: false,
@@ -2146,7 +2208,8 @@ fn emit_serve_lane(
     {
         return Err("E_HTTP_SERVE_LANE_LOCAL_OWNERSHIP".into());
     }
-    let (layout, inline_offsets) = RootLayout::for_function(function, false, program, graph)?;
+    let (layout, inline_offsets, rounds) =
+        RootLayout::for_function(function, false, program, graph)?;
     let (step, retire) = *graph.serve.get(&index).ok_or("E_HTTP_SERVE_CALLBACK")?;
     let mut ctx = module.make_context();
     ctx.func.signature = module
@@ -2236,6 +2299,7 @@ fn emit_serve_lane(
         resumes: ResumeTable::new(),
         program,
         inline_offsets,
+        rounds,
         inline_active: Vec::new(),
         lane_callback: true,
         pipe_stage: false,
@@ -3976,7 +4040,7 @@ fn emit_task(
     let task = &program.tasks[index];
     let function = &task.function;
     let (init, resume, retire) = *graph.tasks.get(&index).ok_or("E_TASK_CALLBACK")?;
-    let (layout, inline_offsets) =
+    let (layout, inline_offsets, rounds) =
         RootLayout::for_function(function, imports.arrays.is_some(), program, graph)?;
     if let Some(prepare) = graph.task_v2_prepare.get(&index).copied() {
         let mut ctx = module.make_context();
@@ -4117,6 +4181,7 @@ fn emit_task(
         resumes: ResumeTable::new(),
         program,
         inline_offsets,
+        rounds,
         inline_active: Vec::new(),
         lane_callback: false,
         pipe_stage: false,
@@ -4256,7 +4321,7 @@ pub(super) fn pipe_storage_layout(
     index: usize,
 ) -> Result<(i64, i64, i64), String> {
     let actor = &program.actors[index];
-    let (layout, _) =
+    let (layout, ..) =
         RootLayout::for_function(&program.functions[actor.function], true, program, graph)?;
     let offset = i64::from(layout.array_offset.ok_or("E_PIPE_ARRAY_CONTEXT")?);
     Ok((
@@ -4275,7 +4340,8 @@ pub(super) fn emit_pipe_receive(
 ) -> Result<(FuncId, FuncId, FuncId), String> {
     let actor = &program.actors[index];
     let function = &program.functions[actor.function];
-    let (mut layout, inline_offsets) = RootLayout::for_function(function, true, program, graph)?;
+    let (mut layout, inline_offsets, rounds) =
+        RootLayout::for_function(function, true, program, graph)?;
     layout.bytes += (actor.fields.len() * 16) as i64;
     let step = declare(
         module,
@@ -4363,6 +4429,7 @@ pub(super) fn emit_pipe_receive(
         resumes: ResumeTable::new(),
         program,
         inline_offsets,
+        rounds,
         inline_active: vec![],
         lane_callback: false,
         pipe_stage: true,
