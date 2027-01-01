@@ -6,6 +6,9 @@
 ;;   3  add one, then trap
 ;;   4  add one, then return the value instead of a reply
 ;;   5  send 16 bytes at the value to itself, and reply with what the host said
+;;   6  send itself the message "add the value", and reply with what the host said
+;;   7  the same, then trap
+;;   8  the same, then refuse the message that asked for it
 ;; The reply is four i64: the sum, its copy, how often the actor started, and the turn's number.
 (module
   (import "env" "memory" (memory 2 2))
@@ -40,6 +43,12 @@
     (if (i64.eq (local.get $op) (i64.const 4)) (then (call $add (i64.const 1)) (return (local.get $value))))
     (if (i64.eq (local.get $op) (i64.const 5)) (then
       (local.set $said (i64.extend_i32_u (call $send (i64.const 0) (i32.wrap_i64 (local.get $value)) (i32.const 16))))))
+    (if (i64.ge_u (local.get $op) (i64.const 6)) (then
+      (i64.store (i32.const 2048) (i64.const 0))
+      (i64.store (i32.const 2056) (local.get $value))
+      (local.set $said (i64.extend_i32_u (call $send (i64.const 0) (i32.const 2048) (i32.const 16))))))
+    (if (i64.eq (local.get $op) (i64.const 7)) (then unreachable))
+    (if (i64.eq (local.get $op) (i64.const 8)) (then (return (i64.const -2))))
     (i64.store (local.get $out) (i64.load (i32.const 1024)))
     (i64.store offset=8 (local.get $out) (i64.load (i32.const 1040)))
     (i64.store offset=16 (local.get $out) (i64.load (i32.const 1048)))

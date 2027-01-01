@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 const clock=readFileSync(new URL('../stdlib/perf.atto',import.meta.url),'utf8');
-const alloc=readFileSync(new URL('../stdlib/alloc/perf_trace_buffer.atto',import.meta.url),'utf8');
+// Comments may name what the code must not use.
+const alloc=readFileSync(new URL('../stdlib/alloc/perf_trace_buffer.atto',import.meta.url),'utf8').replace(/\/\/[^\n]*/g,'');
 const ids=readFileSync(new URL('../stdlib/perf_ids.atto',import.meta.url),'utf8');
 test('native AOT clock candidate is guarded before monotonic read',()=>{
  const begin=clock.split('pub fnc begin_ns')[1].split('pub fnc duration_ns')[0];

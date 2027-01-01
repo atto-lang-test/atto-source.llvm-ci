@@ -327,6 +327,8 @@ class ActorDeploy {
             if (status != ATTO_DEPLOY_OK)
                 throw std::runtime_error(status == ATTO_DEPLOY_BUSY
                                              ? "--actor-control-service: another process holds the service's directory"
+                                         : status == ATTO_DEPLOY_RESOURCE_LIMIT
+                                             ? "--actor-control-service: cannot make the lock file or the socket in the service's directory"
                                              : "--actor-control-service needs a name of up to 48 characters (a-z, 0-9, '.', '_', '-'), and "
                                                "$ATTO_DEPLOY_DIR or /tmp/atto-deploy-UID must be a directory that only this user can enter");
         } else if (config.actor_deploy_socket.empty())

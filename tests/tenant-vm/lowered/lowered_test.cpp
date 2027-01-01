@@ -362,7 +362,7 @@ struct TypedActor {
 void typed_actor_keeps_its_state_and_counts_failed_turns() {
     TypedActor t("typed");
     if (!t.guest.module) return;
-    CHECK(t.guest.module->kinds[0].flags == ORES_VM_KIND_RESTARTABLE);
+    CHECK(t.guest.module->kinds[0].flags == (ORES_VM_KIND_RESTARTABLE | ORES_VM_KIND_COMMITS));
     CHECK((four(t.call(0, 5).payload) == Four{5, 5, 1, 1}));
     CHECK_STATUS(t.call(3).status, Status::ActorRestarted);
     CHECK((four(t.call(0, 2).payload) == Four{7, 7, 2, 3}));  // what the failed turn added is gone, its number is not
@@ -372,6 +372,19 @@ void typed_actor_keeps_its_state_and_counts_failed_turns() {
     CHECK_STATUS(t.host.call(t.actor, {}).get().status, Status::GuestError); // to the module this would be a start
     CHECK_STATUS(t.host.call(t.actor, Bytes(3)).get().status, Status::GuestError);
     CHECK((four(t.call(0, 0).payload) == Four{7, 7, 4, 8}));
+}
+
+// A message counts only when the turn that sent it finishes, like the state.
+void typed_actor_sends_nothing_in_a_failed_turn() {
+    TypedActor t("typed");
+    if (!t.guest.module) return;
+    CHECK((four(t.call(6, 5).payload) == Four{0, 0, 1, 1}));
+    CHECK((four(t.call(0, 0).payload) == Four{5, 5, 1, 3})); // its own message came first
+    CHECK_STATUS(t.call(7, 100).status, Status::ActorRestarted);
+    CHECK((four(t.call(0, 0).payload) == Four{5, 5, 2, 5}));
+    CHECK_STATUS(t.call(8, 100).status, Status::GuestError);
+    CHECK((four(t.call(0, 0).payload) == Four{5, 5, 2, 7}));
+    CHECK(t.host.stats().queued_bytes == 0);
 }
 
 // Where its state is and how long, whom it sends what, and how long its reply is: all the guest's word.
@@ -521,7 +534,7 @@ void atto_actor_state_is_private_and_durable() {
 void atto_failed_actor_restarts_from_stored_state() {
     const LoadedGuest counter = load("atto_counter");
     if (!counter.module) return;
-    CHECK(counter.module->kinds[0].flags == ORES_VM_KIND_RESTARTABLE);
+    CHECK(counter.module->kinds[0].flags == (ORES_VM_KIND_RESTARTABLE | ORES_VM_KIND_COMMITS));
     TenantVmHost host;
     VmSpec s = spec("t", counter);
     s.limits.max_parallel_turns = 1;
@@ -871,6 +884,7 @@ const Case cases[] = {
     {"loader_admits_only_exact_bytes", loader_admits_only_exact_bytes},
 #if defined(TENANT_VM_HAVE_TYPED_WAT)
     {"typed_actor_keeps_its_state_and_counts_failed_turns", typed_actor_keeps_its_state_and_counts_failed_turns},
+    {"typed_actor_sends_nothing_in_a_failed_turn", typed_actor_sends_nothing_in_a_failed_turn},
     {"typed_actor_cannot_lie_about_its_memory", typed_actor_cannot_lie_about_its_memory},
     {"typed_actor_may_keep_its_state_anywhere_it_owns", typed_actor_may_keep_its_state_anywhere_it_owns},
     {"typed_actor_a_fault_in_a_commit_cannot_tear_state", typed_actor_a_fault_in_a_commit_cannot_tear_state},

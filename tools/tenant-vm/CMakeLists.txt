@@ -7,6 +7,7 @@ set(TENANT_VM_SOURCES "${CMAKE_CURRENT_LIST_DIR}/../../src/main/cpp")
 add_library(tenantvm SHARED
     "${TENANT_VM_SOURCES}/oreslang/runtime/TenantVm.cpp"
     "${TENANT_VM_SOURCES}/oreslang/runtime/TenantVmGuestLoader.cpp"
+    "${TENANT_VM_SOURCES}/oreslang/runtime/TenantVmTypes.cpp"
     "${TENANT_VM_SOURCES}/oreslang/runtime/TenantVmCApi.cpp")
 target_include_directories(tenantvm PUBLIC "${TENANT_VM_SOURCES}")
 target_compile_features(tenantvm PRIVATE cxx_std_17)
