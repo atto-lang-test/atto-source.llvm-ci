@@ -35,6 +35,9 @@
 
 typedef struct { int known; int from_host; uint8_t sha[32]; } ImageName;
 
+/* Why an operation was refused, kept as long as its receipt. */
+typedef struct { uint64_t sequence; char* text; } ReasonRecord;
+
 /* Which image a stage operation named, so that a resend matches its receipt
  * without loading the file again. The pointer is only ever compared. */
 typedef struct { uint64_t sequence; uint8_t sha[32]; AttoActorImageV1* image; uint64_t id; } StageRecord;
@@ -56,6 +59,7 @@ typedef struct {
     uint64_t starts;
     int unsaved;   /* `stable` was promoted here and is not recorded yet */
     StageRecord stages[ATTO_DEPLOY_RECEIPT_CAPACITY];
+    ReasonRecord reasons[ATTO_DEPLOY_RECEIPT_CAPACITY];
     /* The automatic canary started here, and its latest report. */
     int canary_runs;
     uint32_t canary_steps;
@@ -627,11 +631,21 @@ static void inspect(AttoDeployControlV1* c, Reply* r) {
 
 /* A receipt means the operation ran (perhaps earlier). No receipt lines mean
  * that nothing ran for this request. */
-static void put_receipt(Reply* r, const Cohort* e, AttoDeployStatusV1 st, const AttoDeployOperationReceiptV1* got) {
+static const char* reason_for(Cohort* e, AttoDeployStatusV1 st, const AttoDeployOperationReceiptV1* got) {
+    ReasonRecord* const kept = &e->reasons[got->operation.sequence % ATTO_DEPLOY_RECEIPT_CAPACITY];
+    if (got->replayed) return kept->sequence == got->operation.sequence && kept->text ? kept->text : "";
+    const char* const now = st != ATTO_DEPLOY_OK && e->ops->reason ? e->ops->reason(e->target) : "";
+    if (got->operation.sequence) {
+        free(kept->text);
+        *kept = (ReasonRecord){.sequence = got->operation.sequence, .text = *now ? strdup(now) : NULL};
+    }
+    return now;
+}
+
+static void put_receipt(Reply* r, Cohort* e, AttoDeployStatusV1 st, const AttoDeployOperationReceiptV1* got) {
     static const char* const kinds[] = {"none", "stage", "traffic", "promote", "abort", "canary-start", "canary-cancel", "canary-continue"};
     head(r, st);
-    /* Only for what was refused just now. A receipt does not keep it. */
-    const char* const reason = st != ATTO_DEPLOY_OK && !got->replayed && e->ops->reason ? e->ops->reason(e->target) : "";
+    const char* const reason = reason_for(e, st, got);
     if (*reason) put(r, "reason\t%s\n", reason);
     if (!got->operation.sequence) { put(r, "ran\t0\n"); return; }
     put(r, "ran\t1\nreplayed\t%d\nkind\t%s\noperation\t%" PRIu64 ":%" PRIu64 "\nresult\t%s\n", got->replayed != 0,
@@ -976,6 +990,8 @@ size_t atto_deploy_control_close_v1(AttoDeployControlV1* c) {
     close(c->fd);
     unload_unused(c, 1);
     if (c->store >= 0) close(c->store);
+    for (size_t i = 0; i < c->count; ++i)
+        for (size_t k = 0; k < ATTO_DEPLOY_RECEIPT_CAPACITY; ++k) free(c->cohorts[i].reasons[k].text);
     const size_t left = atto_deploy_control_images_v1(c);
     while (c->loaded) { Loaded* node = c->loaded; c->loaded = node->next; free(node); }
     free(c);

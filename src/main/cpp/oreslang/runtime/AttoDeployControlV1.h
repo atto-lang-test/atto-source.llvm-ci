@@ -74,7 +74,8 @@ typedef struct AttoDeployTargetV1 {
      * the next call. The entry itself may be NULL. */
     const char* (*arguments)(void* target);
     /* Why the last load or submit did not give OK, for a person: one line without
-     * tabs, or empty. Valid until the next call. The entry itself may be NULL. */
+     * tabs, or empty. `status` and `submit` clear the reason of an earlier request.
+     * Valid until the next call. The entry itself may be NULL. */
     const char* (*reason)(void* target);
     /* What `members` counts, such as "tenant". NULL: actors. */
     const char* member_kind;

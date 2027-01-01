@@ -113,12 +113,13 @@ struct Process {
         ores_vm_c_host_free(host);
         CHECK(access(socket.c_str(), F_OK) != 0);
     }
-    Tenant& open(const std::string& name) {
+    Tenant& open(const std::string& name, std::uint64_t heap_bytes = 0) {
         OresVmCLimits limits;
         ores_vm_c_default_limits(&limits);
         limits.turn_deadline_ms = 700;
         limits.restart_budget = 1000;
         limits.restart_backoff_ms = 0;
+        if (heap_bytes) limits.heap_bytes = heap_bytes;
         std::int32_t status = -1;
         OresVmCVm* vm = atto_vm_c_deploy_open(deploy, "shop", name.c_str(), &limits, &status);
         CHECK(vm && status == ORES_VM_C_OK);
@@ -126,6 +127,21 @@ struct Process {
         CHECK(actor);
         tenants.push_back(std::make_unique<Tenant>(Tenant{host, vm, actor}));
         return *tenants.back();
+    }
+    // One whose memory is all in use.
+    Tenant& open_full(const std::string& name) {
+        Tenant& tenant = open(name, std::uint64_t{1} << 20);
+        std::int32_t status = ORES_VM_C_OK;
+        while (OresVmCActor* more = ores_vm_c_spawn(host, tenant.vm, KIND_TALLY, &status)) ores_vm_c_actor_free(more);
+        CHECK(status == ORES_VM_C_HEAP_BUDGET);
+        return tenant;
+    }
+    void end(Tenant& tenant) {
+        ores_vm_c_kill(host, tenant.vm);
+        ores_vm_c_actor_free(tenant.actor);
+        ores_vm_c_vm_free(tenant.vm);
+        for (auto at = tenants.begin(); at != tenants.end(); ++at)
+            if (at->get() == &tenant) { tenants.erase(at); return; }
     }
     void open_many(int count) {
         for (int i = 0; i < count; ++i) open("customer-" + std::to_string(i)).add();
@@ -208,7 +224,7 @@ void by_hand() {
 
     Fields early = process.change("promote");
     CHECK(early["status"] == "BUSY" && early["reason"] == "the version does not have all traffic" && early["ran"] == "1");
-    CHECK(process.ask("receipt\tshop\t" + process.last).count("reason") == 0); // a receipt keeps the outcome only
+    CHECK(process.ask("receipt\tshop\t" + process.last).at("reason") == early["reason"]); // also after a lost reply
     CHECK(process.change("abort")["status"] == "BUSY");
     CHECK(process.change("traffic", "\t10000")["on_candidate"] == "120" && process.on(BETTER) == 120);
     CHECK(process.change("promote")["status"] == "OK");
@@ -235,6 +251,11 @@ void refusals() {
     CHECK(got["status"] == "INCOMPATIBLE" && got["reason"] == "the actor with the number 0 keeps its state in another form");
     got = process.stage(NEW_ACTOR);
     CHECK(got["status"] == "INCOMPATIBLE" && got["reason"].find("the actor with the number 3 is new") == 0);
+    // A stale epoch, which the endpoint refuses itself: not the reason of the one before.
+    std::string id = process.ask("issue\tshop")["operation"];
+    id[id.find(':')] = '\t';
+    got = process.ask("stage\tshop\t" + id + "\t999\t" + digest_of(libraries[1]) + "\t" + libraries[1]);
+    CHECK(got["status"] == "STALE_EPOCH" && got["ran"] == "0" && got.count("reason") == 0);
     got = process.change("stage", "\t" + std::string(64, '0') + "\t" + libraries[1]);
     CHECK(got["status"] == "INVALID_ARTIFACT" && got["reason"] == "guest library does not match its digest" && got["ran"] == "0");
     got = process.change("promote");
@@ -280,6 +301,45 @@ void a_late_tenant() {
     ores_vm_c_queue_free(queue);
 }
 
+// The larger version needs memory that a full tenant does not have, and so does going back from it.
+void no_memory() {
+    Process process("memory");
+    process.open_many(4);
+    Tenant& full = process.open_full("full");
+    CHECK(process.stage(LARGER)["status"] == "OK");
+    Fields got = process.change("traffic", "\t10000");
+    CHECK(got["status"] == "OK" && got["on_candidate"] == "4" && got["members"] == "5" && process.on(LARGER) == 4);
+    got = process.change("promote");
+    CHECK(got["status"] == "BUSY" && got["reason"].find("1 tenant has not switched yet") == 0);
+    CHECK(process.inspect()["stable_unhealthy"] == "1");
+    CHECK(process.change("traffic", "\t0")["status"] == "OK" && process.change("abort")["status"] == "OK" && process.on(GOOD) == 5);
+
+    CHECK(process.stage(LARGER)["status"] == "OK" && process.change("canary-start", "\t10000\t3,60000,0")["status"] == "OK");
+    got = process.follow([&] { process.add_to_all(); });
+    CHECK(got["canary"] == "rolled-back" && got["canary_failures"] == "1" && process.on(GOOD) == 5 && got["stable_unhealthy"] == "0");
+    process.end(full);
+
+    for (const char* const way : {"by-hand", "by-canary"}) {
+        const bool canary = way[3] == 'c';
+        CHECK(process.stage(LARGER)["status"] == "OK");
+        if (canary) CHECK(process.change("canary-start", "\t10000\t1000000,60000,0")["status"] == "OK");
+        else CHECK(process.change("traffic", "\t10000")["on_candidate"] == "4");
+        Tenant& stuck = process.open_full(way);
+        CHECK(process.on(LARGER) == 5);
+        if (canary) {
+            CHECK(process.change("canary-cancel")["status"] == "OK" && process.follow([] {})["canary"] == "rolled-back");
+        } else {
+            CHECK(process.change("traffic", "\t0")["on_candidate"] == "1" && process.change("abort")["status"] == "OK");
+        }
+        got = process.inspect();
+        CHECK(got["candidate"] == "none" && got["stable_unhealthy"] == "1" && got["images"] == "1" && process.on(LARGER) == 1);
+        CHECK(stuck.add());
+        process.end(stuck);
+        while (process.inspect()["images"] != "0") std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        CHECK(process.inspect()["members"] == "4" && process.on(GOOD) == 4);
+    }
+}
+
 void canaries() {
     Process process("canary");
     process.open_many(40);
@@ -303,11 +363,7 @@ void canaries() {
         if (++opened > 20) return;
         // Customers come and go meanwhile.
         process.open("new-" + std::to_string(opened));
-        Tenant& gone = *process.tenants.front();
-        ores_vm_c_kill(process.host, gone.vm);
-        ores_vm_c_actor_free(gone.actor);
-        ores_vm_c_vm_free(gone.vm);
-        process.tenants.erase(process.tenants.begin());
+        process.end(*process.tenants.front());
     });
     CHECK(ended["canary"] == "promoted" && ended["canary_failures"] == "0" && ended["canary_step"] == "3/3");
     CHECK(ended["stable"] == digest_of(libraries[BETTER - 1]) && process.on(BETTER) == 40);
@@ -368,7 +424,7 @@ int main(int argc, char** argv) {
     CHECK(mkdtemp(name));
     directory = name;
     const std::pair<const char*, void (*)()> cases[] = {{"by_hand", by_hand}, {"refusals", refusals}, {"a_late_tenant", a_late_tenant},
-                                                        {"canaries", canaries}, {"after_a_restart", after_a_restart}};
+                                                        {"no_memory", no_memory}, {"canaries", canaries}, {"after_a_restart", after_a_restart}};
     for (const auto& [title, work] : cases) {
         if (argc > 7 && std::strcmp(argv[7], title) != 0) continue;
         work();

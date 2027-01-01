@@ -135,6 +135,10 @@ library from `atto-lower-guest`, so use `--image` and not `--source`.
 - **Late tenants.** A tenant with a turn in progress switches when that ends. The change is accepted without waiting for it.
   `on_candidate` counts the tenants that have switched. Until all have, no step of a canary passes, and `promote` and
   `abort` return `BUSY`. `poll` tries them again.
+- **No memory.** A tenant whose limit has no room for the new version keeps its code and is tried again every second. It counts as
+  unhealthy and as a failure of a canary, and `promote` stays `BUSY` while there is one. `rollback` and then `abort` always
+  end such a deploy. If a tenant has no room to go *back*, `abort` does not wait for it. It is then the only one that still
+  runs the dropped version, `stable_unhealthy` counts it, and the version stays loaded until it can switch or has ended.
 - **Canary.** A good message is a turn that ended well on the new version. These are failures: an actor that restarts or is
   terminated, a tenant that fails as a whole, and one that lacks the memory to switch. All customers of one tenant count
   together, so one busy tenant can supply all the evidence for a step.
@@ -242,8 +246,8 @@ actors, and for a program from a compiler that did not write this down
 For a change, `ran 1` means the operation ran, now or earlier (`replayed 1`), and
 `result` is its outcome. `ran 0` means nothing ran for this request.
 
-If a cohort refuses a change, `reason` can say why, for a person to read. The reply to a later look at the receipt does not have
-it. `error` is something else: the request was malformed or named no cohort, so no cohort has seen it.
+If a cohort refuses a change, `reason` can say why, for a person to read. Go by its name and not by its place. A receipt that
+is looked up later may not have it. `error` is something else: the request was malformed or named no cohort, so no cohort has seen it.
 
 `inspect` prints `unknown` for the traffic share and the images if the host has
 changed the routing itself, because the endpoint did not see that change.

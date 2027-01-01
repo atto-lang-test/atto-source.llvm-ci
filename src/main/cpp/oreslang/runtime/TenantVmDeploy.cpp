@@ -120,7 +120,7 @@ public:
 
 private:
     // The canary is this state machine. IDLE -> RUNNING -> PROMOTED, or -> ROLLING_BACK -> ROLLED_BACK. In ROLLING_BACK no
-    // tenant is wanted on the candidate any more, and it ends when none is there.
+    // tenant is wanted on the candidate any more, and it ends when none is there, other than those that cannot go back.
     struct Canary {
         AttoCanaryPhaseV1 phase = ATTO_CANARY_IDLE;
         AttoCanaryPolicyV1 policy{};
@@ -231,10 +231,12 @@ private:
         ++member.tries;
         return false;
     }
-    // How many running tenants are still on other code than they should be.
-    std::size_t late() {
+    // How many running tenants are still on other code than they should be. Without `stuck`, only those that will switch once
+    // a turn has ended. One without the memory for it may never do so. It keeps its code, which stays loaded for it.
+    std::size_t late(bool stuck) {
         std::size_t out = 0;
-        for (Member* member : present()) out += member->on != wanted(*member) && look(*member).running;
+        for (Member* member : present())
+            out += member->on != wanted(*member) && (stuck || member->refused == Status::Ok) && look(*member).running;
         return out;
     }
     std::string late_reason(std::size_t count) const {
@@ -326,14 +328,14 @@ private:
     AttoDeployStatusV1 promote() {
         if (!candidate_) return ATTO_DEPLOY_NO_CANDIDATE;
         if (share_ != ATTO_DEPLOY_BPS_TOTAL) return refuse(ATTO_DEPLOY_BUSY, "the version does not have all traffic");
-        if (const std::size_t count = late()) return refuse(ATTO_DEPLOY_BUSY, late_reason(count));
+        if (const std::size_t count = late(true)) return refuse(ATTO_DEPLOY_BUSY, late_reason(count));
         end_with(candidate_);
         return ATTO_DEPLOY_OK;
     }
     AttoDeployStatusV1 abort() {
         if (!candidate_) return ATTO_DEPLOY_NO_CANDIDATE;
         if (share_) return refuse(ATTO_DEPLOY_BUSY, "the version has traffic");
-        if (const std::size_t count = late()) return refuse(ATTO_DEPLOY_BUSY, late_reason(count));
+        if (const std::size_t count = late(false)) return refuse(ATTO_DEPLOY_BUSY, late_reason(count));
         end_with(stable_);
         return ATTO_DEPLOY_OK;
     }
@@ -356,7 +358,7 @@ private:
         if (request.expected_epoch != epoch_) return ATTO_DEPLOY_STALE_EPOCH;
         if (!candidate_) return ATTO_DEPLOY_NO_CANDIDATE;
         if (share_) return refuse(ATTO_DEPLOY_BUSY, "the version has traffic");
-        if (const std::size_t count = late()) return refuse(ATTO_DEPLOY_BUSY, late_reason(count));
+        if (const std::size_t count = late(false)) return refuse(ATTO_DEPLOY_BUSY, late_reason(count));
         canary_ = {};
         canary_.policy = request.policy;
         canary_.phase = ATTO_CANARY_RUNNING;
@@ -381,7 +383,9 @@ private:
     void tick(std::uint64_t now) {
         (void)settle(milliseconds(200));
         if (canary_.phase == ATTO_CANARY_RUNNING) step_forward(now);
-        if (canary_.phase == ATTO_CANARY_ROLLING_BACK && !settle(milliseconds(200))) {
+        if (canary_.phase != ATTO_CANARY_ROLLING_BACK) return;
+        (void)settle(milliseconds(200));
+        if (!late(false)) {
             end_with(stable_);
             canary_.phase = ATTO_CANARY_ROLLED_BACK;
         }
