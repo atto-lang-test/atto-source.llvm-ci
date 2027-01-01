@@ -106,3 +106,19 @@ fn a_tuple_literal_is_a_value_and_can_be_taken_apart() {
         assert!(compile(&source).is_err(), "{body}");
     }
 }
+
+#[test]
+fn an_alias_can_name_an_error_class_and_its_parts() {
+    let source = "type Base = Error;
+        type Id = int;
+        define class Missing extends Base as pub val Id id; end
+        type Gone = Missing;
+        pub fnc main(): int {
+          try { throw! new Gone(\"no\", 42); } catch (Gone e) { return e.id; }
+        }";
+    assert_eq!(run(source), Some(42));
+    let source = "define class Missing extends Error as end
+        type Missing = int;
+        pub fnc main(): int { return 1; }";
+    assert!(compile(source).unwrap_err().contains("E_DUPLICATE"));
+}
