@@ -7387,7 +7387,7 @@ impl<'d> Checker<'d> {
                     ("+", Ty::Int) => (Binary::Add, Ty::Int),
                     ("-", Ty::Int) => (Binary::Sub, Ty::Int),
                     ("*", Ty::Int) => (Binary::Mul, Ty::Int),
-                    ("/", Ty::Int) => (Binary::Div, Ty::Int),
+                    ("/", Ty::Int) => return Err(error(crate::frontend::INT_DIVISION)),
                     ("&", Ty::Int) => (Binary::BitAnd, Ty::Int),
                     ("^^", Ty::Int) => (Binary::BitXor, Ty::Int),
                     ("<<<", Ty::Int) => (Binary::ShiftLeft, Ty::Int),

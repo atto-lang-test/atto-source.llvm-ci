@@ -950,18 +950,6 @@ AttoDeployStatusV1 atto_actor_cohort_set_migration_budget_v1(AttoActorCohortV1* 
 
 /* ---- automatic canary controller --------------------------------------- */
 
-/* Mirrors stdlib/core/canary_control.atto canary_decide; the gate checks both
- * against contracts/v1/hot-deploy/canary-vectors-v1.txt. */
-AttoCanaryActionV1 atto_canary_decide_v1(int64_t members, int64_t failures, int64_t max_failures,
-                                         int64_t samples, int64_t min_samples,
-                                         int64_t elapsed, int64_t max_elapsed) {
-    if (members < 0 || failures < 0 || max_failures < 0 || samples < 0
-        || min_samples < 1 || elapsed < 0 || max_elapsed < 1 || failures > max_failures)
-        return ATTO_CANARY_ROLLBACK;
-    if (members == 0 || samples >= min_samples) return ATTO_CANARY_ADVANCE;
-    return elapsed >= max_elapsed ? ATTO_CANARY_ROLLBACK : ATTO_CANARY_HOLD;
-}
-
 static int64_t clamp_i64(uint64_t v) { return v > INT64_MAX ? INT64_MAX : (int64_t)v; }
 
 /* The host health check sees only candidate members that have completed a turn

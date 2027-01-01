@@ -30,6 +30,7 @@
  * SHA-256 names the exact bytes that were loaded; it is not a signature check.
  */
 #include "oreslang/runtime/SourceActorBootstrap.h"
+#include "oreslang/runtime/AttoCanaryDecideV1.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -276,10 +277,6 @@ void atto_deploy_heap_digest_v1(uint64_t schema_fingerprint, const int64_t* fiel
  * Volatile: a controller does not survive the process. */
 #define ATTO_CANARY_MAX_STEPS 16u
 
-typedef enum AttoCanaryActionV1 {
-    ATTO_CANARY_HOLD = 0, ATTO_CANARY_ADVANCE = 1, ATTO_CANARY_ROLLBACK = 2
-} AttoCanaryActionV1;
-
 typedef enum AttoCanaryPhaseV1 {
     ATTO_CANARY_IDLE = 0,
     ATTO_CANARY_RUNNING = 1,
@@ -310,10 +307,6 @@ typedef struct AttoCanaryReportV1 {
     int fenced;
     uint64_t routing_epoch;
 } AttoCanaryReportV1;
-
-AttoCanaryActionV1 atto_canary_decide_v1(
-    int64_t members, int64_t failures, int64_t max_failures, int64_t samples,
-    int64_t min_samples, int64_t elapsed, int64_t max_elapsed);
 
 /* Requires a staged candidate with no traffic. A schema-changing candidate
  * accepts only the single step 10000. */
