@@ -1,11 +1,11 @@
 {
   "repository": "atto-lang/atto-source.cranelift",
-  "commit": "d1a0f611048f0df0e6d504f7e704bee54905476a",
-  "tree": "7b8f809135153463abfd63e3bafb571330d5ad0f",
+  "commit": "13d083d8ad50e4c3f63ba28a18a9480cc0408086",
+  "tree": "e0cdef7844895fd69a52245baf66fd4ac3ab4fe4",
   "files": {
     "frontend/nominal_shared/src/frontend/nominal.rs": {
       "upstream": "src/frontend/nominal.rs",
-      "blob": "34e30b0c2796fa023baaedbd79e7c4cf4829613e"
+      "blob": "4979e30ca26d431d8eaf5c85ae6cd41f543c2995"
     },
     "frontend/nominal_shared/src/frontend/nominal_http.rs": {
       "upstream": "src/frontend/nominal_http.rs",
@@ -29,7 +29,7 @@
     },
     "frontend/nominal_shared/src/frontend/nominal_enum.rs": {
       "upstream": "src/frontend/nominal_enum.rs",
-      "blob": "722f2ea42f707f9bd77301532657b6e0657b528c"
+      "blob": "b4453bd23f99ea94ae5d05c76e00e9ca8d1c6136"
     },
     "frontend/nominal_shared/src/frontend/nominal_error.rs": {
       "upstream": "src/frontend/nominal_error.rs",
@@ -49,7 +49,7 @@
     },
     "frontend/nominal_shared/src/frontend/nominal_coverage.rs": {
       "upstream": "src/frontend/nominal_coverage.rs",
-      "blob": "c35853e768183cfbcacdc53761dd07893d40b842"
+      "blob": "44d54a8fde3ae5de3767527b73e4fc6036cb1c85"
     },
     "frontend/nominal_shared/src/frontend/nominal_stream.rs": {
       "upstream": "src/frontend/nominal_stream.rs",
@@ -61,7 +61,7 @@
     },
     "frontend/nominal_shared/src/frontend/nominal_purity.rs": {
       "upstream": "src/frontend/nominal_purity.rs",
-      "blob": "64eb72f1306f4ca9ef4d3b3fe214340c87bfdf1b"
+      "blob": "e1b05458ddf85a99a12e77373744a9365cea11d3"
     },
     "src/nominal_native.rs": {
       "upstream": "src/nominal_native.rs",

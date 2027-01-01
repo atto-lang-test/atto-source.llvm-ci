@@ -17,7 +17,9 @@ pub use http::HttpOp;
 mod cli;
 #[path = "nominal_coverage.rs"]
 mod coverage;
-pub use coverage::{CoverSite, entry_sites, parse_covered};
+pub use coverage::{
+    CoverGuard, CoverSite, Inventory, entry_sites, parse_covered, resolved_calls,
+};
 #[path = "nominal_nio.rs"]
 mod nio;
 pub use cli::{CliOp, DB_ERROR_SCHEMA, IO_ERROR_SCHEMA, SELECT_RESULT_SCHEMA};
@@ -1161,8 +1163,11 @@ impl Parser {
         } else if let Some(negated) = self.conditional_head() {
             self.value_if(negated, depth)?
         } else if self.eat("new") {
+            let token = self.at - 1;
             let ty = self.ty(0)?;
-            Expr::New(ty, self.arguments(depth + 1)?)
+            let args = self.arguments(depth + 1)?;
+            self.cover_call(token, &ty.name.join("."), true, args.len());
+            Expr::New(ty, args)
         } else if self.peek() == "-"
             && self
                 .tokens
@@ -1243,7 +1248,15 @@ impl Parser {
                 value = Expr::Generic(Box::new(value), arguments);
             }
             if self.peek() == "(" {
-                value = Expr::Call(Box::new(value), self.arguments(depth + 1)?);
+                let open = self.at;
+                let args = self.arguments(depth + 1)?;
+                match &value {
+                    Expr::Name(name) => self.cover_call(open - 1, name, false, args.len()),
+                    // A method is reported at its dot.
+                    Expr::Member(_, name) => self.cover_call(open - 2, name, false, args.len()),
+                    _ => self.cover_call(open, "", false, args.len()),
+                }
+                value = Expr::Call(Box::new(value), args);
                 continue;
             }
             value = match self.variant_fields(value, depth)? {
@@ -1363,6 +1376,7 @@ impl Parser {
         marker: Option<&str>,
         depth: usize,
         head: usize,
+        previous: Option<usize>,
     ) -> Result<Stmt, String> {
         let start = self.at;
         let mut condition = self.expr(0, 0)?;
@@ -1371,7 +1385,11 @@ impl Parser {
         } else {
             self.cover_condition(start)
         };
-        let guard = self.cover_guard();
+        let guard = match previous {
+            Some(previous) => self.cover_next_arm(previous, "elif", arm, start),
+            // `ifnot c` and `unless c` keep the word that negates.
+            None => self.cover_guard("if", arm, start - usize::from(negated)),
+        };
         if negated {
             condition = Expr::Prefix("!".into(), Box::new(condition));
         }
@@ -1389,7 +1407,7 @@ impl Parser {
                 self.need("}")?;
                 let no = if self.eat("else") {
                     self.need("{")?;
-                    let guard = self.cover_guard();
+                    let guard = self.cover_next_arm(guard, "else", head, head);
                     let mut no = self.statements(&["}"], depth + 1)?;
                     self.cover_arm(guard, head, &mut no);
                     self.need("}")?;
@@ -1403,10 +1421,10 @@ impl Parser {
         let mut yes = self.statements(&["elif", "else", "else do", "fi"], depth + 1)?;
         self.cover_arm(guard, arm, &mut yes);
         let no = if self.eat("elif") {
-            vec![self.branch(false, Some(marker), depth + 1, head)?]
+            vec![self.branch(false, Some(marker), depth + 1, head, Some(guard))?]
         } else {
             let no = if self.eat("else") || (marker == "do" && self.eat("else do")) {
-                let guard = self.cover_guard();
+                let guard = self.cover_next_arm(guard, "else", head, head);
                 let mut no = self.statements(&["fi"], depth + 1)?;
                 self.cover_arm(guard, head, &mut no);
                 no
@@ -1433,13 +1451,13 @@ impl Parser {
         while self.eat(",") {
             test = Expr::Binary("&&".into(), Box::new(test), Box::new(self.expr(0, 0)?));
         }
+        let guard = self.cover_guard("if", head, head);
         let end = if self.eat("else") {
             "end"
         } else {
             self.need("{")?;
             "}"
         };
-        let guard = self.cover_guard();
         let mut failure = self.statements(&[end], depth + 1)?;
         self.cover_arm(guard, head, &mut failure);
         self.need(end)?;
@@ -1514,6 +1532,7 @@ impl Parser {
     }
     /// `before` gets the counter of the init clause, which runs once.
     fn for_statement(&mut self, depth: usize, before: &mut Vec<Stmt>) -> Result<Stmt, String> {
+        let header = self.at;
         self.need("(")?;
         if self.peek() == "const"
             && self
@@ -1524,20 +1543,27 @@ impl Parser {
             self.need("const")?;
             let name = self.name()?;
             self.need("of")?;
+            let source = self.at;
             let array = self.expr(0, 0)?;
+            self.cover_guard("for-in", header - 1, source);
             self.need(")")?;
-            return Ok(Stmt::ForEach(name, array, self.loop_body(depth)?));
+            let body = self.loop_body(depth)?;
+            self.cover_close();
+            return Ok(Stmt::ForEach(name, array, body));
         }
         before.extend(self.cover_statement(self.at));
         let init = self.binding_decl()?;
         self.need(";")?;
+        let start = self.at;
         let condition = self.expr(0, 0)?;
-        self.cover_guard();
+        let test = self.cover_condition(start);
         self.need(";")?;
         let step_at = self.at;
         let step = self.set_statement()?;
         self.need(")")?;
+        self.cover_guard("for", test, header);
         let body = self.loop_body(depth)?;
+        self.cover_close();
         // The step is numbered after the body it precedes.
         let step = self
             .cover_statement(step_at)
@@ -1551,6 +1577,7 @@ impl Parser {
             return Err(error("statement nesting limit"));
         }
         let mut body = Vec::new();
+        let enclosing = self.cover_current();
         // A counter can precede each statement, and a `for` has two.
         let limit = if self.cover.is_some() {
             3 * MAX_LOCALS
@@ -1608,12 +1635,14 @@ impl Parser {
             } else if self.eat("for") {
                 self.for_statement(depth, &mut body)?
             } else if self.eat("while") {
+                let start = self.at;
                 let condition = self.expr(0, 0)?;
-                self.cover_guard();
+                self.cover_guard("while", self.cover_condition(start), start);
                 if !self.block_do()? {
                     self.need("do")?;
                 }
                 let body = self.statements(&["done"], depth + 1)?;
+                self.cover_close();
                 self.need("done")?;
                 let mut loop_body = vec![Stmt::If(
                     Expr::Prefix("!".into(), Box::new(condition)),
@@ -1661,7 +1690,7 @@ impl Parser {
                 Stmt::WriteChannel(channel, value)
             } else if self.eat("do") {
                 if let Some(negated) = self.conditional_head() {
-                    body.push(self.branch(negated, Some("then"), depth, head)?);
+                    body.push(self.branch(negated, Some("then"), depth, head, None)?);
                     continue;
                 }
                 if self.peek() == "task" {
@@ -1725,7 +1754,7 @@ impl Parser {
                 }
                 Stmt::Return(value)
             } else if let Some(negated) = self.conditional_head() {
-                self.branch(negated, None, depth, head)?
+                self.branch(negated, None, depth, head, None)?
             } else if self.eat("guard") {
                 self.guard_statement(depth)?
             } else {
@@ -1736,6 +1765,7 @@ impl Parser {
             };
             body.push(statement);
         }
+        self.cover_resume(enclosing);
         Ok(body)
     }
     /// `defer statement;`, `defer { .. };`, `defer || -> { .. };` and the
@@ -1898,12 +1928,19 @@ impl Parser {
     }
     /// A statement match, after the word `match`.
     fn match_statement(&mut self, depth: usize) -> Result<Stmt, String> {
+        let head = self.at - 1;
         if self.eat("<") {
             self.need("void")?;
             self.need(">")?;
         }
+        let subject = self.at;
         let target = self.expr(0, 0)?;
-        self.cover_guard();
+        self.cover_match(head, subject);
+        let statement = self.match_arms(target, depth)?;
+        self.cover_close();
+        Ok(statement)
+    }
+    fn match_arms(&mut self, target: Expr, depth: usize) -> Result<Stmt, String> {
         self.need("over")?;
         // Channel receipts and typed mail both have an `on` introducer.
         // Only the type pattern narrows a borrowed message payload.
@@ -2016,6 +2053,7 @@ impl Parser {
         let result = self.ty(0)?;
         self.named_signature = false;
         self.elided_borrow_result = false;
+        self.cover_signature(method.then_some(&receiver), &params, Some(&result));
         let mut body = if self.eat("{") {
             let body = self.statements(&["}"], 0)?;
             self.need("}")?;
@@ -2029,6 +2067,7 @@ impl Parser {
                 .chain([Stmt::Return(Some(value))])
                 .collect()
         };
+        self.cover_resume(None);
         body.splice(0..0, entry);
         if !type_parameters.is_empty() {
             self.no_targets_since(targets)?;
@@ -2116,6 +2155,7 @@ impl Parser {
                 }
                 let (params, _) = self.parameters(false)?;
                 let entry = self.cover_entry("constructor", params.len(), member);
+                self.cover_signature(Some(&Receiver::implicit()), &params, None);
                 self.need("{")?;
                 self.in_constructor = true;
                 let mut body = self.statements(&["}"], 0)?;

@@ -10,6 +10,16 @@ struct Effects<'a> {
     rooted: Option<&'static str>,
     calls: BTreeSet<usize>,
     conditionals: Vec<&'a Value>,
+    /// The counter in front of the current instruction.
+    site: Option<u32>,
+    /// Every call in the code, with its site and what it can reach.
+    placed: Vec<(Option<u32>, Vec<usize>)>,
+}
+/// The calls of one checked body, each with the coverage site it is under.
+pub(super) fn calls(body: &[Instruction]) -> Vec<(Option<u32>, Vec<usize>)> {
+    let mut effects = Effects::default();
+    effects.statements(body);
+    effects.placed
 }
 impl<'a> Effects<'a> {
     fn mark(&mut self, operation: &'static str) {
@@ -25,8 +35,10 @@ impl<'a> Effects<'a> {
         }
     }
     fn statements(&mut self, code: &'a [Instruction]) {
+        let enclosing = self.site;
         for statement in code {
             match statement {
+                Instruction::Cover(site) => self.site = Some(*site),
                 Instruction::Let(_, value) | Instruction::Eval(value) => self.value(value),
                 Instruction::Set(_, value) => {
                     self.mark("local assignment");
@@ -48,7 +60,7 @@ impl<'a> Effects<'a> {
                     self.statements(body);
                 }
                 Instruction::Loop(body, _) => self.statements(body),
-                Instruction::Break | Instruction::Continue | Instruction::Cover(_) => {}
+                Instruction::Break | Instruction::Continue => {}
                 Instruction::Panic(value)
                 | Instruction::Throw(value)
                 | Instruction::Raise(value) => {
@@ -75,6 +87,7 @@ impl<'a> Effects<'a> {
                 }
             }
         }
+        self.site = enclosing;
     }
     fn value(&mut self, value: &'a Value) {
         match value {
@@ -117,12 +130,15 @@ impl<'a> Effects<'a> {
             }
             Value::Call(function, args) | Value::CallOrdered(function, args, _) => {
                 self.calls.insert(*function);
+                self.placed.push((self.site, vec![*function]));
                 self.values(args);
             }
             Value::InterfaceCall(targets, receiver, args) => {
                 for (_, function) in targets {
                     self.calls.insert(*function);
                 }
+                let reached = targets.iter().map(|(_, function)| *function);
+                self.placed.push((self.site, reached.collect()));
                 if targets.is_empty() {
                     self.mark("unresolved interface dispatch");
                 }

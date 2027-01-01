@@ -261,6 +261,7 @@ impl Parser {
     }
     /// `match value over on A -> expression, ... end`.
     pub(super) fn value_match(&mut self, depth: usize) -> Result<Expr, String> {
+        let head = self.at;
         self.need("match")?;
         let result = if self.eat("<") {
             let ty = self.ty(0)?;
@@ -269,8 +270,9 @@ impl Parser {
         } else {
             None
         };
+        let start = self.at;
         let subject = self.expr(0, depth + 1)?;
-        self.cover_value_match();
+        self.cover_value_match(head, start);
         self.need("over")?;
         let mut arms = Vec::new();
         while !self.eat("end") {
@@ -283,6 +285,7 @@ impl Parser {
                 return Err(error("match arm limit"));
             }
         }
+        self.cover_close();
         Ok(Expr::Match(result, Box::new(subject), arms))
     }
     /// `Msg.Run { id: 7 }`. A block never starts with `name :`.
