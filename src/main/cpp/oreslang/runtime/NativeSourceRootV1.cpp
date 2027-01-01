@@ -37,6 +37,7 @@
 #include "SourceActorStringIngress.h"
 #include <algorithm>
 #include <array>
+#include <tuple>
 #include <atomic>
 #include <cerrno>
 #include <charconv>
@@ -5839,7 +5840,7 @@ static int32_t mail_reserve(OresSourceRootContextV1 &context, int64_t caller, ui
     } else
         context.mail_slots[out->ref.actor_slot] = out;
     ATTO_SCHEDULE_RECORD("A %lld %llu %lld %zu %llu", (long long)id, (unsigned long long)out->ref.actor_slot,
-                         (long long)caller, out->mail->type, (unsigned long long)descriptor.serial);
+                         (long long)caller, out->mail->type, (unsigned long long)(descriptor.serial & ORES_SOURCE_MAIL_ACTOR_SERIAL));
     ++context.mail_unspawned;
     return ORES_SOURCE_OP_OK;
 }
@@ -6127,8 +6128,12 @@ extern "C" int32_t ores_source_mail_restarted(int64_t *out) {
 }
 extern "C" int32_t ores_source_mail_commit(int64_t status) {
     // A parked wait commits as it parks, and a denied one ends the receive.
-    if (status != ORES_SOURCE_AWAIT_PARKED && status != ORES_SOURCE_AWAIT_DENIED && current_mail())
+    if (status != ORES_SOURCE_AWAIT_PARKED && status != ORES_SOURCE_AWAIT_DENIED && current_mail()) {
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
+        mail_trace_arrays(*current_mail(), active_task->id); // the commit forgets what changed
+#endif
         mail_commit(*active_task->owner, *active_task->home);
+    }
     return static_cast<int32_t>(status);
 }
 extern "C" int32_t ores_source_mail_state_get(uint64_t field, int64_t *out) {
