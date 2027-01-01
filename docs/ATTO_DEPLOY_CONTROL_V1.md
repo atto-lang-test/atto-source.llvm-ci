@@ -36,6 +36,36 @@ atto-deploy promote  --cohort pricing     # or: rollback, then abort
 `$DIGEST` comes from the build record. Computing it from the file being
 deployed would check nothing.
 
+## Found by service name
+
+Instead of a path, a host can give the name of its service:
+
+```c
+atto_deploy_control_open_service_v1("pricing", &control);
+```
+
+`atto-deploy inspect --service pricing` then finds every process of that service,
+and `--host web1 --host web2` finds them on other machines. There is no registry:
+the directory is the list.
+
+- **Path.** `DIR/SERVICE/PID.sock`. DIR is `$ATTO_DEPLOY_DIR`, or
+  `/tmp/atto-deploy-UID` with the number of the process's user. A process whose
+  name is taken uses `PID-1.sock` and so on.
+- **Name.** `a` to `z`, `0` to `9`, `.`, `_` and `-`, starting with a letter or
+  digit, at most 48 bytes.
+- **Access.** Both directories are made with mode 0700. One that belongs to
+  another user, or that others can enter, is refused.
+- **After a crash** the socket file stays until the next process of the service
+  starts and removes it. Until then `atto-deploy` reports a process that does not
+  answer, because a busy process can look the same.
+- **Starting together.** A process holds a lock on `DIR/SERVICE/.lock` while it
+  removes dead sockets and creates its own. On macOS, opening that file with
+  `O_CREAT` can fail with ENOENT while another process makes it. Try again then.
+- **systemd.** With `PrivateTmp=yes` the operator sees another `/tmp`. Set
+  `ATTO_DEPLOY_DIR` to a private directory, for the service and for the operator.
+
+A runtime of another backend that follows these rules is found in the same way.
+
 ## Automatic canary
 
 The process can run the whole rollout by itself:
@@ -138,7 +168,7 @@ tab-separated fields, starting with `atto-deploy-control/1`:
 |---|---|
 | Inventory | `inspect` |
 | New operation ID | `issue`, cohort |
-| Stage | `stage`, cohort, namespace, sequence, epoch, SHA-256 (lower-case hex), absolute path |
+| Stage | `stage`, cohort, namespace, sequence, epoch, SHA-256 (lower-case hex), absolute path. Then, if wanted, `argument:N`: actors with equal values of their Nth constructor argument, counted from 1, get the version together |
 | Traffic | `traffic`, cohort, namespace, sequence, epoch, basis points (0 to 10000) |
 | Promote or abort | `promote` or `abort`, cohort, namespace, sequence, epoch |
 | Start a canary | `canary-start`, cohort, namespace, sequence, epoch, basis points of each step (`100,1000,10000`), then `samples,milliseconds,failures`: the first two per step, the last in total. A final `,held` makes it wait after each step |
@@ -159,6 +189,20 @@ also has `canary_waiting`: 1 when its step has passed and can be released. Anoth
 epoch gives `STALE_EPOCH`, a step that does not wait `BUSY`, and a canary that is
 over `NO_CANDIDATE`. `held_canary 1` at the top of the inventory says that this
 endpoint knows them.
+
+`key argument:N` after `candidate` shows what the staged version's actors are
+chosen by; without the line it is the actor's own key. `rollout_key 1` at the top
+says that this endpoint knows such keys, and an older one refuses the longer
+`stage` request. Cohorts of source actors refuse it too, because their host gives
+each actor its key (`atto_actor_cohort_add_v1`; `atto_deploy_text_key_v1` makes one
+from a text). See [Rollout by customer](general-actor-hot-upgrade-v1.md#rollout-by-customer).
+
+`arguments` before `stable` lists what the constructor of the stable version takes:
+`customer:String,number:int`, in order, with the type `int`, `String` or `other`,
+or `none`. `atto-deploy` finds the position for `--key-argument customer` there; a
+`stage` request always has the position. The line is missing for cohorts of source
+actors, and for a program from a compiler that did not write this down
+(`atto_source_mail_arguments_v1`).
 
 For a change, `ran 1` means the operation ran, now or earlier (`replayed 1`), and
 `result` is its outcome. `ran 0` means nothing ran for this request.

@@ -231,6 +231,11 @@ void validate_native_scalar_types(const Program& program) {
                     fail(e.offset, "invalid internal refinement bounds");
                 require(expression(*e.left, locals), scalar(false), e.offset, "checked refinement requires int");
                 return scalar(false);
+            case E::OverflowCatch:
+                if (!e.left || !e.right) fail(e.offset, "overflow catch requires two results");
+                require(expression(*e.left, locals), scalar(false), e.offset, "overflow catch requires int");
+                require(expression(*e.right, locals), scalar(false), e.offset, "overflow catch requires int");
+                return scalar(false);
             case E::Abs:
                 if (!e.left) fail(e.offset, "abs requires an operand");
                 require(expression(*e.left, locals), scalar(false), e.offset, "abs requires int");
@@ -366,8 +371,8 @@ void validate_native_scalar_types(const Program& program) {
                     }
                 }
                 for (std::size_t i = 0; i < e.arguments.size(); ++i) {
-                    const bool index = (e.name == "get" ||
-                        e.name == "get_copy" || e.name == "set") && i == 0;
+                    const bool index = (e.name == "get" || e.name == "get_copy" ||
+                        e.name == "set" || e.name == "reserve") && i == 0;
                     if (!index && element.kind == Kind::Class &&
                             e.arguments[i]->kind != E::RecordConstruct &&
                             e.arguments[i]->kind != E::Call && e.arguments[i]->kind != E::Conditional &&

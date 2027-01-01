@@ -2,6 +2,7 @@
 // Opt-in closed i64 source profile. No ownership, imports, effects, recursive
 // calls, host callbacks or general exception ABI. All failures are SSA status
 // edges. The public output pointer is caller-owned, valid and aligned.
+#include "oreslang/frontend/PrimitiveSpelling.hpp"
 #include "oreslang/backend/LlvmCompat.hpp"
 #include "llvm/IR/Verifier.h"
 #include "llvm/Support/raw_ostream.h"
@@ -48,7 +49,7 @@ class Compiler {
             else if(std::string_view("(){};,:.+-*/").find(src[i])!=std::string_view::npos)++i;
             else reject("unsupported token");
             if(tokens.size()>=4096)reject("token budget");
-            tokens.push_back(src.substr(start,i-start));
+            tokens.push_back(oreslang::frontend::canonical_primitive(src.substr(start,i-start)));
         }
     }
     std::string_view peek()const{return at<tokens.size()?tokens[at]:std::string_view{};}

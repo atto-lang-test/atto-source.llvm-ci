@@ -8,15 +8,18 @@
 #include "oreslang/runtime/AttoDeployControlV1.h"
 #include "oreslang/runtime/AttoDeployStoreV1.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -26,7 +29,8 @@
 #define PROTOCOL "atto-deploy-control/1"
 #define NAME_MAX_BYTES 63
 #define TYPE_MAX_BYTES 127
-#define MAX_FIELDS 8
+#define SERVICE_MAX_BYTES 48
+#define MAX_FIELDS 9
 #define CANARY_TICK_MS 50
 
 typedef struct { int known; int from_host; uint8_t sha[32]; } ImageName;
@@ -45,6 +49,7 @@ typedef struct {
     uint64_t epoch;
     uint32_t bps;
     ImageName stable, candidate;
+    uint64_t key_argument; /* what the candidate's actors are chosen by; 0: their address */
     /* What the store holds for this cohort. */
     ImageName saved;
     int saved_damaged;
@@ -236,6 +241,95 @@ static int plain_text(const char* s, size_t max, const char* extra) {
             return 0;
     }
     return n > 0;
+}
+
+/* --- services ------------------------------------------------------------- */
+
+/* Open a directory that only this user can enter, and make it if it is missing.
+ * Only a path that the user chose may lead through a symbolic link. */
+static int open_private(int at, const char* path, int follow) {
+    if (mkdirat(at, path, 0700) != 0 && errno != EEXIST) return -1;
+    const int fd = openat(at, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW));
+    struct stat s;
+    if (fd >= 0 && fstat(fd, &s) == 0 && s.st_uid == geteuid() && (s.st_mode & 077) == 0) return fd;
+    if (fd >= 0) close(fd);
+    return -1;
+}
+
+/* Without the lock, a process could remove a socket that another one has bound
+ * but not yet listened on. The lock ends with its holder. BUSY: another process
+ * kept it. RESOURCE_LIMIT: the file cannot be made, opened or locked. */
+static AttoDeployStatusV1 lock_service(int dir, int* lock) {
+    const int64_t deadline = now_ms() + ATTO_DEPLOY_CONTROL_IO_MS;
+    int fd;
+    while ((fd = openat(dir, ".lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600)) < 0) {
+        /* When several processes make the file at once, macOS gives ENOENT to some. */
+        if ((errno != ENOENT && errno != EINTR) || now_ms() >= deadline) return ATTO_DEPLOY_RESOURCE_LIMIT;
+        nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+    }
+    while (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        const int held = errno == EWOULDBLOCK;
+        if ((!held && errno != EINTR) || now_ms() >= deadline) {
+            close(fd);
+            return held ? ATTO_DEPLOY_BUSY : ATTO_DEPLOY_RESOURCE_LIMIT;
+        }
+        nanosleep(&(struct timespec){.tv_nsec = 5000000}, NULL);
+    }
+    *lock = fd;
+    return ATTO_DEPLOY_OK;
+}
+
+static void sweep_service(int dir, const char* path) {
+    const int copy = openat(dir, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    DIR* entries = copy >= 0 ? fdopendir(copy) : NULL;
+    if (!entries) { if (copy >= 0) close(copy); return; }
+    for (const struct dirent* e; (e = readdir(entries));) {
+        struct sockaddr_un address = {.sun_family = AF_UNIX};
+        const size_t n = strlen(e->d_name);
+        if (n < 6 || strcmp(e->d_name + n - 5, ".sock") != 0) continue;
+#if !defined(__linux__)
+        /* Elsewhere a process with a full queue refuses connections too. */
+        const long pid = strtol(e->d_name, NULL, 10);
+        if (pid <= 0 || kill((pid_t)pid, 0) == 0 || errno != ESRCH) continue;
+#endif
+        if ((size_t)snprintf(address.sun_path, sizeof address.sun_path, "%s/%s", path, e->d_name) < sizeof address.sun_path)
+            (void)remove_dead_socket(&address);
+    }
+    closedir(entries);
+}
+
+AttoDeployStatusV1 atto_deploy_control_open_service_v1(const char* service, AttoDeployControlV1** out) {
+    if (!out) return ATTO_DEPLOY_INVALID_ARGUMENT;
+    *out = NULL;
+    if (!plain_text(service, SERVICE_MAX_BYTES, "._-") || strchr("._-", service[0])) return ATTO_DEPLOY_INVALID_ARGUMENT;
+    for (const char* p = service; *p; ++p) if (*p >= 'A' && *p <= 'Z') return ATTO_DEPLOY_INVALID_ARGUMENT;
+    const char* chosen = getenv("ATTO_DEPLOY_DIR");
+    const int follow = chosen && *chosen;
+    char base[sizeof(((struct sockaddr_un*)0)->sun_path)], path[sizeof base], name[sizeof base];
+    const int length = follow ? snprintf(base, sizeof base, "%s", chosen)
+                              : snprintf(base, sizeof base, "/tmp/atto-deploy-%lu", (unsigned long)geteuid());
+    if (base[0] != '/' || length < 0 || (size_t)length >= sizeof base ||
+        (size_t)snprintf(path, sizeof path, "%s/%s", base, service) >= sizeof path)
+        return ATTO_DEPLOY_INVALID_ARGUMENT;
+    const int parent = open_private(AT_FDCWD, base, follow);
+    const int dir = parent >= 0 ? open_private(parent, service, 0) : -1;
+    if (parent >= 0) close(parent);
+    if (dir < 0) return ATTO_DEPLOY_INVALID_ARGUMENT;
+    int lock;
+    AttoDeployStatusV1 st = lock_service(dir, &lock);
+    if (st == ATTO_DEPLOY_OK) {
+        sweep_service(dir, path);
+        st = ATTO_DEPLOY_BUSY;
+        /* Containers that share the directory can have equal process IDs. */
+        for (unsigned i = 0; st == ATTO_DEPLOY_BUSY && i < 100; ++i) {
+            const int used = i ? snprintf(name, sizeof name, "%s/%ld-%u.sock", path, (long)getpid(), i)
+                               : snprintf(name, sizeof name, "%s/%ld.sock", path, (long)getpid());
+            st = (size_t)used < sizeof name ? atto_deploy_control_open_v1(name, out) : ATTO_DEPLOY_INVALID_ARGUMENT;
+        }
+        close(lock);
+    }
+    close(dir);
+    return st;
 }
 
 /* --- cohorts of source actors --------------------------------------------- */
@@ -497,7 +591,7 @@ static void head(Reply* r, AttoDeployStatusV1 st) { put(r, PROTOCOL "\t%d\t%s\n"
 
 static void inspect(AttoDeployControlV1* c, Reply* r) {
     head(r, ATTO_DEPLOY_OK);
-    put(r, "pid\t%ld\nheld_canary\t1\nimages\t%zu\n", (long)getpid(), atto_deploy_control_images_v1(c));
+    put(r, "pid\t%ld\nheld_canary\t1\nrollout_key\t1\nimages\t%zu\n", (long)getpid(), atto_deploy_control_images_v1(c));
     for (size_t i = 0; i < c->count; ++i) {
         const Cohort* e = &c->cohorts[i];
         AttoDeployHealthReportV1 h = {0};
@@ -508,8 +602,11 @@ static void inspect(AttoDeployControlV1* c, Reply* r) {
         else put(r, "candidate_bps\tunknown\n");
         put(r, "members\t%zu\non_candidate\t%zu\nstable_unhealthy\t%zu\ncandidate_unhealthy\t%zu\n",
             h.stable_members + h.candidate_members, h.candidate_members, h.stable_unhealthy, h.candidate_unhealthy);
+        const char* const arguments = e->ops->arguments ? e->ops->arguments(e->target) : "";
+        if (*arguments) put(r, "arguments\t%s\n", arguments);
         put_image(r, "stable", &e->stable, epoch == e->epoch);
         put_image(r, "candidate", &e->candidate, epoch == e->epoch);
+        if (epoch == e->epoch && e->candidate.known && e->key_argument) put(r, "key\targument:%" PRIu64 "\n", e->key_argument);
         put_after_restart(e, r);
         if (e->canary.phase != ATTO_CANARY_IDLE) {
             static const char* const phases[] = {"idle", "running", "rolling-back", "promoted", "rolled-back", "halted"};
@@ -535,13 +632,14 @@ static void put_receipt(Reply* r, AttoDeployStatusV1 st, const AttoDeployOperati
         got->routing.moved_to_candidate, got->routing.moved_to_stable);
 }
 
-static void remember(Cohort* e, const AttoDeployOperationReceiptV1* got, uint64_t before, const uint8_t* sha) {
+static void remember(Cohort* e, const AttoDeployOperationReceiptV1* got, uint64_t before, const uint8_t* sha, uint64_t key_argument) {
     if (!got->operation.sequence || got->replayed || before != e->epoch) return;
     e->epoch = got->routing.routing_epoch;
     e->bps = got->routing.candidate_bps;
     if (got->status != ATTO_DEPLOY_OK) return;
     if (got->kind == ATTO_DEPLOY_OP_STAGE) {
         e->candidate = named(sha);
+        e->key_argument = key_argument;
         e->canary = (AttoCanaryReportV1){.phase = ATTO_CANARY_IDLE};
     } else if (got->kind == ATTO_DEPLOY_OP_PROMOTE) {
         e->stable = e->candidate;
@@ -553,8 +651,9 @@ static void remember(Cohort* e, const AttoDeployOperationReceiptV1* got, uint64_
 }
 
 static AttoDeployStatusV1 stage(AttoDeployControlV1* c, Cohort* e, AttoDeployOperationIdV1 id, uint64_t epoch,
-                                const uint8_t sha[32], const char* path, AttoDeployOperationReceiptV1* got) {
-    AttoDeployRequestV1 q = {.kind = ATTO_DEPLOY_OP_STAGE, .expected_epoch = epoch};
+                                const uint8_t sha[32], const char* path, uint64_t key_argument,
+                                AttoDeployOperationReceiptV1* got) {
+    AttoDeployRequestV1 q = {.kind = ATTO_DEPLOY_OP_STAGE, .expected_epoch = epoch, .key_argument = key_argument};
     StageRecord* record = &e->stages[id.sequence % ATTO_DEPLOY_RECEIPT_CAPACITY];
     AttoDeployStatusV1 st = e->ops->status(e->target, id, got);
     if (st == ATTO_DEPLOY_OK) {
@@ -599,7 +698,7 @@ static AttoDeployStatusV1 stage(AttoDeployControlV1* c, Cohort* e, AttoDeployOpe
         *record = (StageRecord){.sequence = id.sequence, .image = q.candidate, .id = q.candidate_id};
         memcpy(record->sha, sha, 32);
     }
-    remember(e, got, before, sha);
+    remember(e, got, before, sha, key_argument);
     return st;
 }
 
@@ -650,8 +749,13 @@ static AttoDeployStatusV1 canary(Cohort* e, AttoDeployOperationIdV1 id, AttoDepl
             e->canary = (AttoCanaryReportV1){.phase = ATTO_CANARY_RUNNING};
         }
     }
-    remember(e, got, before, NULL);
+    remember(e, got, before, NULL, 0);
     return st;
+}
+
+/* "argument:1" and so on. */
+static int parse_key(const char* text, uint64_t* argument) {
+    return strncmp(text, "argument:", 9) == 0 && parse_u64(text + 9, argument) && *argument;
 }
 
 /* Returns 1 if the request was a mutation. */
@@ -689,12 +793,13 @@ static int answer(AttoDeployControlV1* c, char* line, Reply* r) {
             put_receipt(r, st, &got);
             return 1;
         }
-        uint64_t epoch = 0, bps = 0;
+        uint64_t epoch = 0, bps = 0, key_argument = 0;
         uint8_t sha[32];
         if (has_id && n >= 6 && parse_u64(f[5], &epoch)) {
             AttoDeployRequestV1 q = {.expected_epoch = epoch};
-            if (n == 8 && strcmp(verb, "stage") == 0 && atto_deploy_unhex_v1(f[6], sha) && f[7][0] == '/') {
-                const AttoDeployStatusV1 st = stage(c, e, id, epoch, sha, f[7], &got);
+            if ((n == 8 || (n == 9 && parse_key(f[8], &key_argument))) && strcmp(verb, "stage") == 0
+                && atto_deploy_unhex_v1(f[6], sha) && f[7][0] == '/') {
+                const AttoDeployStatusV1 st = stage(c, e, id, epoch, sha, f[7], key_argument, &got);
                 put_receipt(r, st, &got);
                 return 1;
             }
@@ -713,7 +818,7 @@ static int answer(AttoDeployControlV1* c, char* line, Reply* r) {
             if (q.kind) {
                 const uint64_t before = epoch_of(e);
                 const AttoDeployStatusV1 st = e->ops->submit(e->target, id, &q, &got);
-                remember(e, &got, before, NULL);
+                remember(e, &got, before, NULL, 0);
                 put_receipt(r, st, &got);
                 if (q.kind == ATTO_DEPLOY_OP_PROMOTE && got.operation.sequence) {
                     save_promoted(c);

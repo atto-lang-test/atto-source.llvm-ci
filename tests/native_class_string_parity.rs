@@ -281,7 +281,7 @@ fn main() {
           define class Budget as pub let int remaining;end
           fnc inc(mut Budget b):void{set b.remaining <- b.remaining+1;return;}
           fnc build(bool early):Decision{if early do return new Decision(new Path(new Array<String>()),42);fi
-            val Budget budget=new Budget(40);inc(mut budget);return new Decision(new Path(new Array<String>()),budget.remaining+1);}
+            val Budget budget=new Budget(40);inc(borrow! budget);return new Decision(new Path(new Array<String>()),budget.remaining+1);}
           pub fnc main():int{val Decision a=build(true);val Decision b=build(false);a.path.segments.add("one");
             return a.status==42&&b.status==42&&b.path.segments.size==0?0:1;}"#, ""),
         ("inline-array-guarded-return", r#"define class Path as pub val mut Array<int> segments;pub final int code;end
@@ -784,6 +784,8 @@ fn main() {
         ("structured-owning-class-return", r#"define class ArrayOwnerFixture as pub val Array<int> values;end
           fnc make():ArrayOwnerFixture{val Array<int> values=new Array<int>();values.add(42);val ArrayOwnerFixture box=new ArrayOwnerFixture(take! values);for(let int index=0;index<1;index=index+1){return box;}return box;}
           pub fnc main():int{val result=make();return result.values.get(0)==42?0:1;}"#, ""),
+        ("iteration-break-releases-loan", r#"pub fnc main():int{val Array<int> a=new Array<int>();a.add(5);a.add(7);let int t=0;
+          for(const n of a){t=t+n;break;}a.add(9);return t==5&&a.get(2)==9?0:1;}"#, ""),
         ("iteration-mutable-record-read-loan", r#"define class Item as pub let int value=42;end
           pub fnc main():int{val Array<Item> a=new Array<Item>();a.add(new Item());let int total=0;for(const n of a){set total <- total+n.value;}return total==42?0:1;}"#, ""),
         ("mutable-record-array-exclusive-projection", r#"define class Item as pub let int value=1;end
@@ -1174,6 +1176,7 @@ fn main() {
         ("index-backedge-consumes-outer", r#"fnc consume(int n):void{return;}pub fnc main():int{val external_value:int=42;for(let int index=0;index<2;index=index+1){consume(rt take external_value);}return 0;}"#.to_owned(), foo.to_owned()),
         ("index-condition-consumes-counter", r#"fnc yes(int n):bool{return true;}pub fnc main():int{for(let int index=0;yes(rt take index);index=index+1){}return 0;}"#.to_owned(), foo.to_owned()),
         ("structured-return-wrong-type", r#"pub fnc main():int{for(let int index=0;index<1;index=index+1){return true;}return 0;}"#.to_owned(), foo.to_owned()),
+        ("structured-return-ownership-transfer", r#"pub fnc main():int{val external_value:int=42;for(let int index=0;index<1;index=index+1){val int moved=rt take external_value;}return 0;}"#.to_owned(), foo.to_owned()),
         ("late-defer-after-conditional-return", r#"fnc cleanup():void{return;}pub fnc main():int{for(let int index=0;index<1;index=index+1){return 0;}defer cleanup();return 0;}"#.to_owned(), foo.to_owned()),
         ("structured-borrowed-class-return", r#"define class ArrayOwnerFixture as pub val Array<int> values;end fnc bad(borrow ArrayOwnerFixture box):ArrayOwnerFixture{for(let int index=0;index<1;index=index+1){return box;}return box;}pub fnc main():int{return 0;}"#.to_owned(), foo.to_owned()),
 
@@ -1442,6 +1445,7 @@ fn main() {
             "record-return-mutable-identity" => Some("record return requires"),
             "record-return-borrowed-array-owner" | "record-return-incoming-borrow" => Some("record return requires"),
             "record-return-moved-local" => Some("return of moved class"),
+            "structured-return-ownership-transfer" => Some("index back-edge must preserve outer owners"),
             "class-array-loaned-parameter-reconstruction" => Some("requires a unique named lexical array"),
             "record-return-not-os-status" => Some("OS entrypoint requires"),
             "record-return-unknown-type" => Some("unknown record class"),

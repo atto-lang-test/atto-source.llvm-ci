@@ -186,6 +186,8 @@ run_case(class_owners "${fixtures}/class_owners.atto" 42)
 run_case(class_owner_returns "${fixtures}/class_owner_returns.atto" 42)
 run_case(class_owner_bindings "${fixtures}/class_owner_bindings.atto" 42)
 run_case(array_parameters "${fixtures}/array_parameters.atto" 42)
+run_case(mut_parameter_loans "${fixtures}/mut_parameter_loans.atto" 42)
+run_case(lend_self_for_writing "${fixtures}/lend_self_for_writing.atto" 42)
 run_case(array_field_replace "${fixtures}/array_field_replace.atto" 42)
 run_case(array_literals "${fixtures}/array_literals.atto" 42)
 run_case(inferred_class_locals "${fixtures}/inferred_class_locals.atto" 42)
@@ -197,6 +199,8 @@ run_case(quoted_symbols "${fixtures}/quoted_symbols.atto" 0)
 run_case(sum_match "${fixtures}/sum_match.atto" 42)
 run_case(sum_match_once "${fixtures}/sum_match_once.atto" 42)
 run_case(scoped_class_owner "${fixtures}/scoped_class_owner.atto" 5)
+run_case(c_library_names "${fixtures}/c_library_names.atto" 42)
+run_case(c_library_abs "${fixtures}/c_library_abs.atto" 42)
 # Real compiler + LLVM IR + clang + process exit status, not parser-only fixtures.
 run_case(comma_body_fnc_routine "${fixtures}/comma_body_fncs.atto" 42)
 run_case(comma_body_mtd "${fixtures}/comma_body_methods.atto" 42)
@@ -226,6 +230,23 @@ reject_case(array_field_replace_shared_self
 reject_case(plain_class_parameter_write
   "define class C as\n  let mut int n;\n  constructor(int v) { self.n = v; }\n  pub add(mut self, int k): int { set self.n <- self.n + k; return self.n; }\nend\nfnc make(int v): C { return new C(v); }\nfnc bad(C c): int { return c.add(1); }\npub fnc main(): int { let mut c = make(3); return bad(c); }\n"
   "cannot mutably reborrow shared parameter 'c'")
+# mut belongs to the parameter. A call lends with borrow!, which needs an owner
+# that the caller may write.
+foreach(spelling "mut c" "mut! c")
+  string(MAKE_C_IDENTIFIER "call_argument_${spelling}" case_name)
+  reject_case(${case_name}
+    "define class C as\n  pub let int n;\n  constructor(int v) { self.n = v; }\nend\nfnc add(mut C c): void { set c.n <- c.n + 1; }\npub fnc main(): int { let mut C c = new C(1); add(${spelling}); return c.n; }\n"
+    "E_CALLSITE_MUT_REQUIRES_BORROW")
+endforeach()
+reject_case(borrow_argument_of_immutable_owner
+  "define class C as\n  pub let int n;\n  constructor(int v) { self.n = v; }\nend\nfnc add(mut C c): void { set c.n <- c.n + 1; }\npub fnc main(): int { let C c = new C(1); add(borrow! c); return c.n; }\n"
+  "cannot mutably borrow immutable owner 'c'")
+reject_case(borrow_argument_of_shared_parameter
+  "define class C as\n  pub let int n;\n  constructor(int v) { self.n = v; }\nend\nfnc add(mut C c): void { set c.n <- c.n + 1; }\nfnc pass(C c): void { add(borrow! c); }\npub fnc main(): int { let mut C c = new C(1); pass(c); return c.n; }\n"
+  "cannot mutably reborrow shared parameter 'c'")
+reject_case(borrow_argument_twice_for_writing
+  "define class C as\n  pub let int n;\n  constructor(int v) { self.n = v; }\nend\nfnc add(mut C c, C d): void { set c.n <- d.n; }\npub fnc main(): int { let mut C c = new C(1); add(borrow! c, c); return c.n; }\n"
+  "E_BORROW")
 reject_case(complement_of_bool
   "pub fnc main(): int { let bool b = true; return ~b; }\n"
   "bool operands are not allowed")
@@ -587,6 +608,10 @@ reject_case(dotted_module_trailing_dot
   "define module foo. as fnc main(): int { return 1; } end\n" "expected fnc")
 reject_case(dotted_module_reserved_component
   "define module foo.class as fnc main(): int { return 1; } end\n" "expected fnc")
+reject_case(dotted_module_reserved_first_component
+  "define module class.foo as fnc main(): int { return 1; } end\n" "E_RESERVED")
+reject_case(module_named_shared
+  "define module shared as fnc main(): int { return 1; } end\n" "E_RESERVED")
 reject_case(braced_module_needs_brace
   "define module foo.bar { fnc main(): int { return 1; } end\n" "expected fnc")
 reject_case(as_module_needs_end

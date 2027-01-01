@@ -4,7 +4,7 @@
 //   node tests/atto_deploy_general_actors_v1.mjs --deploy PATH --compiler PATH [--emit MODE]
 //        [--sanitize 1] [--carriers 1,8] [--rounds 2] [--only TEXT]
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { connect } from 'node:net';
@@ -12,20 +12,21 @@ import { join, resolve } from 'node:path';
 import { change, clang, forImages, image, option, program, root, run, Running, sanitize, work } from './general_actor_harness_v1.mjs';
 
 const client = resolve(option('deploy'));
-const crew = readFileSync(join(root, 'tests/fixtures/general-actor-upgrade-v1/crew.atto'), 'utf8');
+const [crew, shop] = ['crew', 'shop'].map((name) => readFileSync(join(root, `tests/fixtures/general-actor-upgrade-v1/${name}.atto`), 'utf8'));
 // The command builds images with the compiler that this test uses for them.
 Object.assign(process.env, { CLANG: clang, ATTO_LLVM: forImages.compiler, ATTO_CRANELIFT: forImages.compiler });
 const fromSource = (name) => ['--source', join(work, `${name}.atto`), '--compiler', forImages.emit ? 'atto-cranelift' : 'atto-llvm'];
 const pause = (ms) => new Promise((next) => setTimeout(next, ms));
 const sockets = mkdtempSync('/tmp/atto-crew.'); // a socket path may have 103 bytes
+process.env.ATTO_DEPLOY_DIR = join(sockets, 'd');
 
 // A program with its endpoint, and the operator's commands for it.
 class Crew extends Running {
-  constructor(binary, carriers, { directory, options = [] } = {}) {
-    directory ??= mkdtempSync(join(sockets, 'p'));
-    const socket = join(directory, 'ctl');
-    super(binary, carriers, options, ['--actor-control-socket', socket]);
-    Object.assign(this, { directory, socket, jobs: 0 });
+  constructor(binary, carriers, { directory, options = [], service } = {}) {
+    if (!service) directory ??= mkdtempSync(join(sockets, 'p'));
+    const socket = service ? undefined : join(directory, 'ctl');
+    super(binary, carriers, options, service ? ['--actor-control-service', service] : ['--actor-control-socket', socket]);
+    Object.assign(this, { directory, socket: socket ?? join(process.env.ATTO_DEPLOY_DIR, service, `${this.child.pid}.sock`), jobs: 0 });
   }
   // The reply of one command, whose exit status must be `code`.
   async deploy(code, ...args) {
@@ -271,6 +272,170 @@ function together(apps, busy, ...args) {
 const stageAll = async (apps, version) => { for (const app of apps) await app.stage(0, version); };
 const canary = (...more) => ['canary', '--steps', '50,100', '--samples', '4', '--step-timeout', '60', ...more];
 
+// Where the shared rule puts a customer, worked out apart from the runtime:
+// contracts/v1/hot-deploy/key-vectors-v1.txt in atto-common-source.
+const word = (value) => BigInt.asUintN(64, value);
+const customerKey = (customer) => typeof customer === 'bigint' ? word(customer)
+  : BigInt(`0x${createHash('sha256').update(customer, 'utf8').digest('hex').slice(0, 16)}`);
+function bucket(version, customer) {
+  let z = word((customerKey(customer) ^ BigInt(`0x${version.sha256.slice(0, 16)}`)) + 0x9e3779b97f4a7c15n);
+  z = word((z ^ (z >> 30n)) * 0xbf58476d1ce4e5b9n);
+  z = word((z ^ (z >> 27n)) * 0x94d049bb133111ebn);
+  return Number((z ^ (z >> 31n)) % 10000n);
+}
+const names = ['ann', 'bob', 'chloé', 'dan', '', 'fay'], numbers = [-1n, 0n, 1n, 2n, 3n, 2n ** 63n - 1n];
+// The share at which one of these two customers has the version, and the other not.
+const between = (version, a, b) => Math.floor((bucket(version, a) + bucket(version, b) + 1) / 2);
+const percent = (share) => (share / 100).toFixed(2);
+// Asks every actor of the shop. All carts of one customer must run one version,
+// unless a canary may be moving them between two answers.
+async function customers(app, { moving = false } = {}) {
+  const from = app.lines.length;
+  app.send('all');
+  const answers = await app.until_('the shop does not answer', () => app.lines.length >= from + 18 && app.lines.slice(from));
+  assert.equal(answers.length, 18, answers.join('\n'));
+  const found = { cart: {}, account: {} };
+  for (const answer of answers) {
+    const [, version, kind, name] = /^(v\d) (cart|account) (.*?)(?: \d+)?$/.exec(answer);
+    assert(moving || [undefined, version].includes(found[kind][name]), `the carts of "${name}" run two versions\n${answers.join('\n')}`);
+    found[kind][name] = version;
+  }
+  return found;
+}
+const split = (version, share, all) => Object.fromEntries(all.map((each) => [String(each), bucket(version, each) < share ? 'v2' : 'v1']));
+
+// These run the program whose actors belong to customers.
+const shops = {
+  async 'the actors of a customer move together'(app) {
+    const { shopV2: version } = images;
+    for (const cohort of ['Cart', 'Account']) await app.deploy(0, 'stage', '--cohort', cohort, '--image', version.path, '--sha256', version.sha256, '--key-argument', '1');
+    assert.equal((await app.inspect('Cart')).key, 'argument:1');
+    const last = between(version, 'ann', 'bob');
+    for (const share of [1, 2000, 5000, 8000, 10000, 0, last]) {
+      for (const cohort of ['Cart', 'Account']) await app.deploy(0, 'traffic', '--cohort', cohort, '--percent', percent(share));
+      const found = await customers(app), expected = { cart: split(version, share, names), account: split(version, share, numbers) };
+      assert.deepEqual(found, expected, `share ${share}`);
+      // The two reserved carts belong to nobody yet.
+      const carts = 2 * count(Object.values(expected.cart), 'v2') + (share === 10000 ? 2 : 0);
+      assert.deepEqual([(await app.inspect('Cart')).members, (await app.inspect('Cart')).on_candidate], ['14', String(carts)]);
+    }
+    const expected = split(version, last, names);
+    assert.notEqual(expected.ann, expected.bob);
+    const from = app.lines.length;
+    app.send('new');
+    await app.until_('no new carts', () => app.lines.length === from + 2);
+    assert.deepEqual(app.lines.slice(from).sort(), [`${expected.ann} cart ann 1`, `${expected.bob} cart bob 1`].sort());
+    await app.finish();
+    assert.deepEqual(app.lines.slice(from + 2).sort(), [`${expected.ann} cart ann 1`, `${expected.bob} cart bob 1`].sort(), 'reserved carts get their version with their customer');
+  },
+  async 'customers keep their state'(app) {
+    const { shopState: version } = images, share = between(version, 'ann', 'bob');
+    const stage = ['stage', '--cohort', 'Cart', '--image', version.path, '--sha256', version.sha256, '--key-argument', '1'];
+    await app.deploy(0, ...stage);
+    let over = false;
+    const ended = app.deploy(0, 'canary', '--cohort', 'Cart', '--steps', `${percent(share)},100`, '--samples', '1', '--step-timeout', '60').finally(() => { over = true; });
+    ended.catch(() => {});
+    while (!over) await customers(app, { moving: true });
+    await ended;
+    assert.deepEqual((await customers(app)).cart, split(version, 10000, names));
+    const after = await app.inspect('Cart');
+    assert.deepEqual([after.stable, after.candidate, after.key], [version.sha256, 'none', undefined]);
+    await app.finish();
+    assert(app.lines.includes('v2 cart ann 1'));
+  },
+  async 'a reserved cart changes its state when it learns its customer'(app) {
+    const { shopState: version } = images, share = between(version, 'ann', 'bob'), expected = split(version, share, names);
+    await app.deploy(0, 'stage', '--cohort', 'Cart', '--image', version.path, '--sha256', version.sha256, '--key-argument', '1');
+    await app.deploy(0, 'traffic', '--cohort', 'Cart', '--percent', percent(share));
+    assert.deepEqual((await customers(app)).cart, expected);
+    const from = app.lines.length;
+    await app.finish();
+    assert.deepEqual(app.lines.slice(from).sort(), [`${expected.ann} cart ann 1`, `${expected.bob} cart bob 1`].sort());
+  },
+  async 'a reserved cart handles the mail it got before its customer chose another version'(app) {
+    const { shopMail: version } = images, share = between(version, 'ann', 'bob');
+    await app.deploy(0, 'stage', '--cohort', 'Cart', '--image', version.path, '--sha256', version.sha256, '--key-argument', '1');
+    await app.deploy(0, 'traffic', '--cohort', 'Cart', '--percent', percent(share));
+    const from = app.lines.length;
+    await app.finish();
+    assert.deepEqual(app.lines.slice(from).sort(), ['v1 cart ann 1', 'v1 cart bob 1'], 'the version that the mail was sent to handles it');
+  },
+  async 'a key that cannot be used is refused'(app) {
+    const { shopV2: version } = images;
+    const stage = (code, ...more) => app.deploy(code, 'stage', '--cohort', 'Cart', '--image', version.path, '--sha256', version.sha256, ...more);
+    await stage(1, '--key-argument', '3'); // it takes two
+    await stage(2, '--key-argument', '0');
+    for (const name of ['nobody', 'Customer', 'customer,number', 'none', '1st', '-1', '']) await stage(2, '--key-argument', name);
+    await app.deploy(2, 'canary', '--cohort', 'Cart', '--key-argument', '1', '--steps', '100', '--samples', '1', '--step-timeout', '1');
+    const ask = (...fields) => app.raw(`atto-deploy-control/1\t${fields.join('\t')}\n`);
+    const issue = async () => /^operation\t(\d+):(\d+)$/m.exec(await ask('issue', 'Cart')).slice(1);
+    for (const key of ['argument:0', 'argument:', 'argument:x', 'argument:-1', 'argument:18446744073709551616', 'address', '', '1'])
+      assert.match(await ask('stage', 'Cart', ...await issue(), 1, version.sha256, version.path, key), /INVALID_ARGUMENT\nran\t0/, key);
+    assert.match(await ask('stage', 'Cart', ...await issue(), 1, version.sha256, version.path, 'argument:18446744073709551615'), /INVALID_ARGUMENT\nran\t1/);
+    assert.equal((await app.inspect('Cart')).candidate, 'none');
+    const id = await issue();
+    assert.match(await ask('stage', 'Cart', ...id, 1, version.sha256, version.path, 'argument:2'), /\tOK\nran\t1\nreplayed\t0/);
+    assert.match(await ask('stage', 'Cart', ...id, 1, version.sha256, version.path, 'argument:2'), /\tOK\nran\t1\nreplayed\t1/);
+    for (const other of [['argument:1'], []]) assert.match(await ask('stage', 'Cart', ...id, 1, version.sha256, version.path, ...other), /OPERATION_CONFLICT/);
+    assert.equal((await app.inspect('Cart')).key, 'argument:2');
+    await app.deploy(0, 'abort', '--cohort', 'Cart');
+    // Without a key each cart is chosen by itself again.
+    await stage(0);
+    assert.equal((await app.inspect('Cart')).key, undefined);
+    await app.deploy(0, 'traffic', '--cohort', 'Cart', '--percent', '100');
+    assert.deepEqual(Object.values((await customers(app)).cart), Array(6).fill('v2'));
+    await app.finish();
+  },
+  async 'an argument is chosen by its name'(app) {
+    const { shopV2, shopRenamed } = images, share = between(shopV2, 'ann', 'bob');
+    const stage = (version, code, name) => app.deploy(code, 'stage', '--cohort', 'Cart', '--image', version.path, '--sha256', version.sha256, '--key-argument', name);
+    assert.deepEqual([(await app.inspect('Cart')).arguments, (await app.inspect('Account')).arguments], ['customer:String,number:int', 'customer:int,tier:other']);
+    for (const [code, name] of [[2, 'tier'], [1, '2'], [1, '3'], [0, 'customer']]) // an enum is not a key, also by position
+      await app.deploy(code, 'stage', '--cohort', 'Account', '--image', shopV2.path, '--sha256', shopV2.sha256, '--key-argument', name);
+    await stage(shopV2, 0, 'number');
+    assert.equal((await app.inspect('Cart')).key, 'argument:2');
+    await app.deploy(0, 'abort', '--cohort', 'Cart');
+    await stage(shopV2, 0, 'customer');
+    assert.equal((await app.inspect('Cart')).key, 'argument:1');
+    await app.deploy(0, 'traffic', '--cohort', 'Cart', '--percent', percent(share));
+    assert.deepEqual((await customers(app)).cart, split(shopV2, share, names));
+    await app.deploy(0, 'rollback', '--cohort', 'Cart');
+    await app.deploy(0, 'abort', '--cohort', 'Cart');
+    // A version may call it something else. The name in use counts.
+    await stage(shopRenamed, 2, 'buyer');
+    await stage(shopRenamed, 0, 'customer');
+    assert.equal((await app.inspect('Cart')).arguments, 'customer:String,number:int');
+    await app.deploy(0, 'traffic', '--cohort', 'Cart', '--percent', '100');
+    await app.deploy(0, 'promote', '--cohort', 'Cart');
+    assert.equal((await app.inspect('Cart')).arguments, 'buyer:String,number:int');
+    await stage(shopV2, 2, 'customer');
+    await stage(shopV2, 0, 'buyer');
+    await app.finish();
+  },
+  async 'a version built from source is tried by customer'(app) {
+    await app.deploy(2, 'canary', '--cohort', 'Cart', ...fromSource('shopV2'), '--key-argument', 'nobody', '--steps', '100', '--samples', '1', '--step-timeout', '60');
+    assert.equal((await app.inspect('Cart')).candidate, 'none');
+    await app.deploy(0, 'stage', '--cohort', 'Cart', ...fromSource('shopV2'), '--key-argument', 'customer');
+    assert.equal((await app.inspect('Cart')).key, 'argument:1');
+    await app.finish();
+  },
+  async 'every process chooses the same customers'(app, start) {
+    const { shopV2: version } = images, other = await start(binaries.shop);
+    const both = (code, verb, ...args) => app.deploy(code, verb, '--socket', other.socket, '--cohort', 'Cart', ...args);
+    const stage = ['--image', version.path, '--sha256', version.sha256];
+    await app.deploy(0, 'stage', '--cohort', 'Cart', ...stage, '--key-argument', '1');
+    await both(2, 'stage', ...stage);
+    await both(2, 'stage', ...stage, '--key-argument', '2');
+    assert.equal((await other.inspect('Cart')).candidate, 'none');
+    await both(0, 'stage', ...stage, '--key-argument', 'customer');
+    for (const share of [3000, between(version, 'ann', 'bob')]) {
+      await both(0, 'traffic', '--percent', percent(share));
+      for (const each of [app, other]) assert.deepEqual((await customers(each)).cart, split(version, share, names));
+    }
+    for (const each of [app, other]) await each.finish();
+  },
+};
+
 // These run the program several times, some on one store.
 const restarts = {
   async 'a canary in several processes promotes in all of them'(start) {
@@ -316,6 +481,56 @@ const restarts = {
     assert.equal(await refused.exit, 2, refused.text);
     assert.equal((await apps[0].inspect()).candidate_bps, '0');
     for (const app of apps) await app.finish();
+  },
+  async 'the processes of a service are found by its name'(start, directory) {
+    const service = `crew-${randomBytes(4).toString('hex')}`;
+    const call = async (code, ...args) => {
+      const result = await run(client, [...args, '--service', service], { encoding: 'utf8' }).then((ok) => ({ ...ok, code: 0 }), (error) => error);
+      assert.equal(result.code, code, `${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
+      return result.stdout + result.stderr;
+    };
+    const fresh = (options = []) => start(binaries.crew, options, service);
+    const listed = (text) => [...text.matchAll(/^process\t(.*)$/gm)].map((match) => match[1]).sort();
+    assert.match(await call(2, 'inspect'), /no process of service/);
+    // All at once: none of them takes the socket of another for a dead one.
+    const apps = await Promise.all([fresh(), fresh(), fresh(), fresh()]);
+    assert.deepEqual(listed(await call(0, 'inspect', '--expect', '4')), apps.map((app) => app.socket).sort());
+    const other = await start(binaries.crew, [], `${service}-2`); // another service
+    const image = ['--image', images.v2.path, '--sha256', images.v2.sha256];
+    assert.match(await call(2, 'stage', '--cohort', 'Worker', ...image, '--expect', '5'), /4 processes of service .* found, not 5/);
+    await call(0, 'stage', '--cohort', 'Worker', ...image);
+    await call(0, 'traffic', '--cohort', 'Worker', '--percent', '100');
+    for (const app of apps) assert.deepEqual(await app.work(), all('v2'));
+    assert.deepEqual(await other.work(), all('v1'));
+    await call(0, 'rollback', '--cohort', 'Worker');
+
+    // One dies. It is missed until another starts, which also clears its socket away.
+    const gone = apps.pop();
+    await gone.kill();
+    assert(existsSync(gone.socket));
+    await call(2, 'promote', '--cohort', 'Worker');
+    assert.match(await call(2, 'inspect'), /outcome\tunreachable/);
+    apps.push(await fresh());
+    assert(!existsSync(gone.socket));
+    // The new one lacks the version that the others have staged.
+    await call(2, 'traffic', '--cohort', 'Worker', '--percent', '50');
+    await call(0, 'stage', '--cohort', 'Worker', ...image);
+    await call(0, 'traffic', '--cohort', 'Worker', '--percent', '100');
+    await call(0, 'promote', '--cohort', 'Worker');
+    for (const app of apps) { assert.deepEqual(await app.work(), all('v2')); await app.finish(); }
+    assert(apps.every((app) => !existsSync(app.socket)), 'a program that ends removes its socket');
+    await call(2, 'inspect');
+    await other.finish();
+    // A store belongs to one process, found by name or not.
+    const store = join(directory, 'store');
+    mkdirSync(store, { mode: 0o700 });
+    await (await fresh(['--actor-store', store])).finish();
+    for (const [options, why] of [[['--actor-control-service', 'Crew'], /needs a name/],
+      [['--actor-control-service', service, '--actor-control-socket', join(directory, 's')], /use one of/],
+      [['--actor-store', store], /needs --actor-control-socket or --actor-control-service/]]) {
+      const failed = await run(binaries.crew, [...options, '--'], { encoding: 'utf8' }).then(() => assert.fail('started'), (error) => error);
+      assert.match(failed.stderr, why);
+    }
   },
   async 'promoted versions survive a restart'(start, directory) {
     const store = join(directory, 'store');
@@ -391,7 +606,7 @@ const restarts = {
       [['--actor-control-socket', 'relative'], /--actor-control-socket needs/],
       [['--actor-control-socket', join(directory, 'other'), '--actor-store', join(directory, 'missing')], /--actor-store needs an absolute directory/],
       [['--actor-store', store], /--actor-store needs --actor-control-socket/],
-      [['--actor-control-socket', join(directory, 'other'), '--actor-control-fd', '3'], /use either/],
+      [['--actor-control-socket', join(directory, 'other'), '--actor-control-fd', '3'], /use one of/],
       [['--actor-control-socket', join(directory, 'other'), '--actor-confirm-ms', '0'], /invalid --actor-confirm-ms/],
     ]) {
       const other = new Running(binaries.crew, '1', [], args);
@@ -404,7 +619,7 @@ const restarts = {
 
 try {
   binaries.crew = await program('crew', crew); // also compiles the runtime that the other shares
-  binaries.release = await program('release', change(crew, ['"v1 worker', '"v9 worker']));
+  [binaries.release, binaries.shop] = await Promise.all([program('release', change(crew, ['"v1 worker', '"v9 worker'])), program('shop', shop)]);
   const jobs = (version, blocks) => change(crew, ['"v1 worker', `"${version} worker`], ['let int jobs = 0;', 'let int done = 0;'], ['s.jobs', 's.done'],
     ['let int done = 0;', `let int done = 0;\n  ${blocks}`]);
   const up = 'upgrade from (int jobs) as |old, s| -> { s.done = old.jobs; }', down = 'downgrade to (int jobs) as |cur, s| -> { s.jobs = cur.done; }';
@@ -417,28 +632,34 @@ try {
     fails: jobs('v2', `upgrade from (int jobs) as |old, s| -> { s.done = Integer.div_trunc(old.jobs, old.jobs - old.jobs); }\n  ${down}`),
     panics: change(crew, ['stdio.println("v1 worker " + to_string(mail.value) + " job " + to_string(jobs));', 'if jobs > 0 do panic! new Error("asked to fail"); fi']),
     otherState: change(crew, ['let int jobs = 0;', 'let String jobs = "";'], ['{ set s.jobs <- s.jobs + 1; return s.jobs; }', '{ set s.jobs <- "x"; return 1; }']),
+    shopV2: change(shop, ['"v1 ', '"v2 ']),
+    shopRenamed: change(shop, ['"v1 ', '"v3 '], ['init(String customer, int number)', 'init(String buyer, int number)'], ['copy!(customer)', 'copy!(buyer)']),
+    shopState: change(shop, ['"v1 ', '"v2 '], ['let int asked = 0;', 'let int total = 0;\n  upgrade from (int asked, String customer) as |old, s| -> { s.total = old.asked; s.customer = old.customer; }\n  downgrade to (int asked, String customer) as |cur, s| -> { s.asked = cur.total; s.customer = cur.customer; }'], ['s.asked + 1', 's.total + 1'], ['set s.asked', 'set s.total'], ['to_string(s.asked)', 'to_string(s.total)']),
+    shopMail: change(shop, ['"v1 ', '"v2 '], ['receive(ActorMail<int> mail): void using state.write', 'receive(ActorMail<String> mail): void using state.write'])
+      .replace(/\b([a-f][12]|cart|other|first|second)\.send\(0\)/g, '$1.send("")'),
     noLate: change(crew, ['define actor Late', 'define actor Later'], ['spawn Late()', 'spawn Later()']),
   }).map(async ([name, source]) => { images[name] = await image(name, source); }));
   const carriers = option('carriers', '1,2,8').split(','), rounds = Number(option('rounds', '2')), only = option('only', '');
-  const names = [...Object.keys(scenarios), ...Object.keys(restarts)].filter((name) => name.includes(only));
-  const cases = carriers.flatMap((each) => Array.from({ length: rounds }, () => names.map((name) => [name, each])).flat());
+  const chosen = [scenarios, shops, restarts].flatMap(Object.keys).filter((name) => name.includes(only));
+  const cases = carriers.flatMap((each) => Array.from({ length: rounds }, () => chosen.map((name) => [name, each])).flat());
   const total = cases.length, failed = [];
   await Promise.all(Array.from({ length: 4 }, async () => {
     for (let next; (next = cases.shift());) {
       const [name, each] = next;
       let app;
       const started = [];
-      const start = async (binary, options = [], directory = undefined) => {
-        app = new Crew(binary, each, { directory, options });
-        started.push(app);
-        await app.line('ready');
-        return app;
+      const start = async (binary, options = [], directory = undefined, service = undefined) => {
+        const one = app = new Crew(binary, each, { directory, options, service });
+        started.push(one);
+        await one.line('ready');
+        return one;
       };
       try {
         if (scenarios[name]) await scenarios[name](await start(binaries.crew));
+        else if (shops[name]) await shops[name](await start(binaries.shop), start);
         else {
           const directory = mkdtempSync(join(sockets, 'r'));
-          await restarts[name]((binary, options) => start(binary, options, options && directory), directory);
+          await restarts[name]((binary, options, service) => start(binary, options, service ? undefined : options && directory, service), directory);
         }
       } catch (error) {
         for (const each of started) each.child.kill('SIGKILL');
@@ -447,7 +668,7 @@ try {
     }
   }));
   if (failed.length) throw new Error(failed.join('\n\n'));
-  console.log(`ATTO_DEPLOY_GENERAL_ACTORS_PASS runs=${total} scenarios=${names.length} carriers=${carriers} sanitized=${sanitize}`);
+  console.log(`ATTO_DEPLOY_GENERAL_ACTORS_PASS runs=${total} scenarios=${chosen.length} carriers=${carriers} sanitized=${sanitize}`);
 } catch (error) {
   console.error(error.stderr?.toString() || error.stack);
   process.exitCode = 1;

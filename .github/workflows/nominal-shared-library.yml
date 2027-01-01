@@ -22,8 +22,8 @@ permissions:
   contents: read
 # A newer push to a branch or pull request replaces the older run. Runs on main are kept.
 concurrency:
-  group: nominal-shared-library-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
-  cancel-in-progress: true
+  group: nominal-shared-library-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   shared-library:
     runs-on: ubuntu-24.04
@@ -37,7 +37,7 @@ jobs:
         env:
           # A commit of atto-common-source. Move it when
           # contracts/stdlib-guests-v1/results/llvm-nominal.tsv is recorded again.
-          COMMON_COMMIT: 05022a0a21ab81c8d634b66393526ed8a1b0c7d8
+          COMMON_COMMIT: 3b237f16d97e8b1c50db8bc9112689a3b8f62c6f
         run: |
           set -euo pipefail
           common="$RUNNER_TEMP/common"

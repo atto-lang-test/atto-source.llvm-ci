@@ -73,21 +73,31 @@ if(NOT TENANT_VM_SANITIZE AND NOT TENANT_VM_TSAN) # sanitizers own SIGSEGV
     add_test(NAME tenant_vm_signal_chaining_test COMMAND tenant_vm_signal_chaining_test)
     set_tests_properties(tenant_vm_signal_chaining_test PROPERTIES TIMEOUT 30)
 endif()
-add_executable(tenant_vm_async_calls_test async_calls_test.cpp
-    "${ROOT}/src/main/cpp/oreslang/runtime/TenantVm.cpp"
-    "${ROOT}/src/main/cpp/oreslang/runtime/TenantVmGuestLoader.cpp"
-    "${ROOT}/src/main/cpp/oreslang/runtime/TenantVmCApi.cpp")
-target_link_libraries(tenant_vm_async_calls_test PRIVATE tenant_vm_guests Threads::Threads ${CMAKE_DL_LIBS})
-if(TENANT_VM_SANITIZE)
-    target_compile_options(tenant_vm_async_calls_test PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
-    target_link_options(tenant_vm_async_calls_test PRIVATE -fsanitize=address,undefined)
-endif()
-if(TENANT_VM_TSAN)
-    target_compile_options(tenant_vm_async_calls_test PRIVATE -fsanitize=thread -fno-omit-frame-pointer)
-    target_link_options(tenant_vm_async_calls_test PRIVATE -fsanitize=thread)
-endif()
-add_test(NAME tenant_vm_async_calls_test COMMAND tenant_vm_async_calls_test)
-set_tests_properties(tenant_vm_async_calls_test PROPERTIES TIMEOUT 60)
+# The C API, as hosts in other languages use it.
+foreach(name async_calls limits types)
+    set(name tenant_vm_${name}_test)
+    string(REGEX REPLACE "^tenant_vm_" "" source ${name})
+    add_executable(${name} ${source}.cpp
+        "${ROOT}/src/main/cpp/oreslang/runtime/TenantVm.cpp"
+        "${ROOT}/src/main/cpp/oreslang/runtime/TenantVmGuestLoader.cpp"
+        "${ROOT}/src/main/cpp/oreslang/runtime/TenantVmTypes.cpp"
+        "${ROOT}/src/main/cpp/oreslang/runtime/TenantVmCApi.cpp")
+    target_link_libraries(${name} PRIVATE tenant_vm_guests Threads::Threads ${CMAKE_DL_LIBS})
+    if(TENANT_VM_SANITIZE)
+        target_compile_options(${name} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(${name} PRIVATE -fsanitize=address,undefined)
+    endif()
+    if(TENANT_VM_TSAN)
+        target_compile_options(${name} PRIVATE -fsanitize=thread -fno-omit-frame-pointer)
+        target_link_options(${name} PRIVATE -fsanitize=thread)
+    endif()
+    if(name STREQUAL "tenant_vm_types_test")
+        add_test(NAME ${name} COMMAND ${name} "${CMAKE_CURRENT_LIST_DIR}/typed-frames.tsv")
+    else()
+        add_test(NAME ${name} COMMAND ${name})
+    endif()
+    set_tests_properties(${name} PROPERTIES TIMEOUT 60)
+endforeach()
 add_executable(tenant_vm_restart_backoff_test restart_backoff_test.cpp)
 add_test(NAME tenant_vm_restart_backoff_test COMMAND tenant_vm_restart_backoff_test)
 set_tests_properties(tenant_vm_restart_backoff_test PROPERTIES TIMEOUT 30)
@@ -185,9 +195,10 @@ find_program(WAT2WASM wat2wasm)
 find_program(WASM2C wasm2c)
 find_path(WASM_RT_INCLUDE wasm-rt.h)
 find_program(LOWER_CLANG NAMES clang clang-18 clang-19 clang-20)
-find_package(Python3 COMPONENTS Interpreter)
+find_program(CARGO cargo)
 # Optional, for .atto. The compiler may come from a different build.
 set(TENANT_VM_ATTO_COMPILER "" CACHE FILEPATH "oreslang-llvmc, to lower real .atto source")
+set(TENANT_VM_TYPED_COMPILER "" CACHE FILEPATH "atto-nominal-wasm of atto-source.rs, to compile actors with typed messages")
 set(TENANT_VM_ATTO_IR_DIR "" CACHE PATH "IR already emitted by oreslang-llvmc --target=wasm32, one NAME.ll per fixture")
 set(TENANT_VM_WASM_CLANG "${LOWER_CLANG}" CACHE FILEPATH "clang that can target wasm32")
 if(TENANT_VM_REQUIRE_ATTO_GUESTS)
@@ -197,8 +208,8 @@ if(TENANT_VM_REQUIRE_ATTO_GUESTS)
     if(TENANT_VM_ATTO_IR_DIR)
         message(FATAL_ERROR "ATTO_E2E_NOT_EXECUTED: pre-generated .ll is not a source compiler run")
     endif()
-    if(NOT WAT2WASM OR NOT WASM2C OR NOT WASM_RT_INCLUDE OR NOT LOWER_CLANG OR NOT Python3_FOUND)
-        message(FATAL_ERROR "ATTO_E2E_NOT_EXECUTED: WABT, clang, Python and wasm-rt.h required")
+    if(NOT WAT2WASM OR NOT WASM2C OR NOT WASM_RT_INCLUDE OR NOT LOWER_CLANG OR NOT CARGO)
+        message(FATAL_ERROR "ATTO_E2E_NOT_EXECUTED: WABT, clang, cargo and wasm-rt.h required")
     endif()
 endif()
 find_program(TENANT_VM_WASM_LD NAMES wasm-ld wasm-ld-18 wasm-ld-19 wasm-ld-20)
@@ -206,18 +217,28 @@ if(TENANT_VM_REQUIRE_ATTO_GUESTS AND NOT TENANT_VM_WASM_LD)
     message(FATAL_ERROR "ATTO_E2E_NOT_EXECUTED: wasm-ld required for .atto guest lowering")
 endif()
 
-if(WAT2WASM AND WASM2C AND WASM_RT_INCLUDE AND LOWER_CLANG AND Python3_FOUND)
-    set(LOWER "${CMAKE_CURRENT_LIST_DIR}/../../tools/tenant-vm/lower_guest.py")
-    set(ADAPTER "${CMAKE_CURRENT_LIST_DIR}/../../tools/tenant-vm/guest_adapter.c")
-    set(CLAMPS "${CMAKE_CURRENT_LIST_DIR}/../../tools/tenant-vm/guest_speculation.h")
+if(WAT2WASM AND WASM2C AND WASM_RT_INCLUDE AND LOWER_CLANG AND CARGO)
+    # The adapter, the clamps and the guest ABI are compiled into the tool.
+    set(TOOLS "${CMAKE_CURRENT_LIST_DIR}/../../tools/tenant-vm")
+    set(LOWER "${CMAKE_CURRENT_BINARY_DIR}/lower-guest/release/atto-lower-guest")
+    set(ADMISSION_TEST "${CMAKE_CURRENT_BINARY_DIR}/lower-guest/release/admission-test")
+    file(GLOB LOWER_SOURCES CONFIGURE_DEPENDS "${TOOLS}/lower-guest/src/*.rs")
+    add_custom_command(OUTPUT "${LOWER}" "${ADMISSION_TEST}"
+        COMMAND "${CARGO}" build --release --locked --quiet --manifest-path "${TOOLS}/lower-guest/Cargo.toml"
+            --target-dir "${CMAKE_CURRENT_BINARY_DIR}/lower-guest"
+        COMMAND "${CMAKE_COMMAND}" -E touch "${LOWER}" "${ADMISSION_TEST}"
+        DEPENDS ${LOWER_SOURCES} "${TOOLS}/lower-guest/Cargo.toml" "${TOOLS}/guest_adapter.c" "${TOOLS}/guest_speculation.h" "${TOOLS}/guest_clamp.h"
+            "${ROOT}/src/main/cpp/oreslang/runtime/TenantVmGuestAbi.h" VERBATIM)
+    add_test(NAME tenant_vm_lower_guest_unit_tests COMMAND "${CARGO}" test --locked --quiet
+        --manifest-path "${TOOLS}/lower-guest/Cargo.toml" --target-dir "${CMAKE_CURRENT_BINARY_DIR}/lower-guest")
     set(GEN "${CMAKE_CURRENT_BINARY_DIR}/lowered")
-    set(LOWER_ARGS --include "${ROOT}/src/main/cpp" --adapter "${ADAPTER}" --wasm-rt-include "${WASM_RT_INCLUDE}"
+    set(LOWER_ARGS --wasm-rt-include "${WASM_RT_INCLUDE}"
         --clang "${LOWER_CLANG}" --wat2wasm "${WAT2WASM}" --wasm2c "${WASM2C}")
     set(LOWERED_OUTPUTS "")
     function(lower_guest name input)
         add_custom_command(OUTPUT "${GEN}/${name}/manifest.json"
-            COMMAND "${Python3_EXECUTABLE}" "${LOWER}" "${input}" --out "${GEN}/${name}" ${LOWER_ARGS} ${ARGN}
-            DEPENDS "${input}" "${LOWER}" "${ADAPTER}" "${CLAMPS}" VERBATIM)
+            COMMAND "${LOWER}" "${input}" --out "${GEN}/${name}" ${LOWER_ARGS} ${ARGN}
+            DEPENDS "${input}" "${LOWER}" VERBATIM)
         set(LOWERED_OUTPUTS ${LOWERED_OUTPUTS} "${GEN}/${name}/manifest.json" PARENT_SCOPE)
     endfunction()
     set(HOSTILE "${CMAKE_CURRENT_LIST_DIR}/lowered/hostile.wat")
@@ -229,6 +250,30 @@ if(WAT2WASM AND WASM2C AND WASM_RT_INCLUDE AND LOWER_CLANG AND Python3_FOUND)
     lower_guest(speculation_mispredicted "${SPECULATION}" --test-define ORES_VM_TEST_MISPREDICT=1)
     lower_guest(speculation_unclamped "${SPECULATION}" --test-define ORES_VM_TEST_MISPREDICT=1
         --test-define ORES_VM_TEST_NO_CLAMP=1)
+
+    # An actor with typed messages that lies to its adapter. Only an annotation can put its custom section there.
+    set(TYPED_DEFINITION TENANT_VM_HAVE_TYPED_WAT)
+    execute_process(COMMAND "${WAT2WASM}" --help OUTPUT_VARIABLE WAT2WASM_HELP)
+    set(ANNOTATIONS "")
+    if(WAT2WASM_HELP MATCHES "--enable-annotations")
+        set(ANNOTATIONS --enable-annotations)
+    endif()
+    set(TYPED "${CMAKE_CURRENT_BINARY_DIR}/typed.wasm")
+    add_custom_command(OUTPUT "${TYPED}"
+        COMMAND "${WAT2WASM}" ${ANNOTATIONS} "${CMAKE_CURRENT_LIST_DIR}/lowered/typed.wat" -o "${TYPED}"
+        DEPENDS "${CMAKE_CURRENT_LIST_DIR}/lowered/typed.wat" VERBATIM)
+    lower_guest(typed "${TYPED}")
+    lower_guest(typed_fault "${TYPED}" --test-define ORES_VM_TEST_COMMIT_FAULT_ON=2)
+    lower_guest(typed_unsafe "${TYPED}" --test-define ORES_VM_TEST_COMMIT_FAULT_ON=2 --test-define ORES_VM_TEST_UNSAFE_COMMIT=1)
+    lower_guest(typed_mispredicted "${TYPED}" --test-define ORES_VM_TEST_MISPREDICT=1)
+    lower_guest(typed_unclamped "${TYPED}" --test-define ORES_VM_TEST_MISPREDICT=1 --test-define ORES_VM_TEST_NO_CLAMP=1)
+    if(TENANT_VM_TYPED_COMPILER)
+        list(APPEND TYPED_DEFINITION TENANT_VM_HAVE_TYPED_ATTO)
+        foreach(fixture shop echo office)
+            lower_guest(atto_typed_${fixture} "${CMAKE_CURRENT_LIST_DIR}/lowered/typed/${fixture}.atto"
+                --typed-compiler "${TENANT_VM_TYPED_COMPILER}")
+        endforeach()
+    endif()
 
     set(ATTO_DEFINITION "")
     if(TENANT_VM_WASM_LD AND (TENANT_VM_ATTO_COMPILER OR TENANT_VM_ATTO_IR_DIR))
@@ -264,7 +309,7 @@ if(WAT2WASM AND WASM2C AND WASM_RT_INCLUDE AND LOWER_CLANG AND Python3_FOUND)
         "${ROOT}/src/main/cpp/oreslang/runtime/TenantVm.cpp"
         "${ROOT}/src/main/cpp/oreslang/runtime/TenantVmGuestLoader.cpp")
     target_include_directories(tenant_vm_lowered_test PRIVATE lowered)
-    target_compile_definitions(tenant_vm_lowered_test PRIVATE ${ATTO_DEFINITION})
+    target_compile_definitions(tenant_vm_lowered_test PRIVATE ${ATTO_DEFINITION} ${TYPED_DEFINITION})
     target_link_libraries(tenant_vm_lowered_test PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
     add_dependencies(tenant_vm_lowered_test tenant_vm_lowered_guests)
     if(TENANT_VM_SANITIZE)
@@ -281,6 +326,13 @@ if(WAT2WASM AND WASM2C AND WASM_RT_INCLUDE AND LOWER_CLANG AND Python3_FOUND)
         add_test(NAME tenant_vm_lowered_test COMMAND tenant_vm_lowered_test "${GEN}")
         set_tests_properties(tenant_vm_lowered_test PROPERTIES TIMEOUT 300)
     endif()
+    find_program(TJSV tjsv)
+    if(TJSV)
+        add_test(NAME tenant_vm_guest_manifest_contract COMMAND "${ROOT}/contracts/tenant-vm-guest-v1/check.sh" "${TJSV}" "${GEN}")
+        set_tests_properties(tenant_vm_guest_manifest_contract PROPERTIES TIMEOUT 120)
+    else()
+        message(STATUS "tenant_vm_guest_manifest_contract NOT_EXECUTED: no tjsv")
+    endif()
     find_program(TENANT_VM_OBJDUMP NAMES objdump llvm-objdump)
     add_executable(tenant_vm_speculation_test lowered/speculation_test.cpp
         "${ROOT}/src/main/cpp/oreslang/runtime/TenantVm.cpp"
@@ -294,9 +346,8 @@ if(WAT2WASM AND WASM2C AND WASM_RT_INCLUDE AND LOWER_CLANG AND Python3_FOUND)
     add_test(NAME tenant_vm_speculation_test COMMAND tenant_vm_speculation_test "${GEN}" "${TENANT_VM_OBJDUMP}")
     set_tests_properties(tenant_vm_speculation_test PROPERTIES TIMEOUT 60)
     if(NOT TENANT_VM_INTERRUPTS_DEFERRED)
-        add_test(NAME tenant_vm_admission_test COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/lowered/admission_test.py"
-            "${LOWER}" --wat2wasm "${WAT2WASM}" --runner "$<TARGET_FILE:tenant_vm_lowered_test>" --hostile "${HOSTILE}"
-            --lowered-root "${GEN}" ${LOWER_ARGS})
+        add_test(NAME tenant_vm_admission_test COMMAND "${ADMISSION_TEST}"
+            "${LOWER}" "$<TARGET_FILE:tenant_vm_lowered_test>" "${HOSTILE}" "${GEN}" ${LOWER_ARGS})
         set_tests_properties(tenant_vm_admission_test PROPERTIES TIMEOUT 900)
     endif()
     # What an embedding host in any language has to pass, here in plain C on the shared library.
@@ -309,6 +360,23 @@ if(WAT2WASM AND WASM2C AND WASM_RT_INCLUDE AND LOWER_CLANG AND Python3_FOUND)
             "-DGUEST=${GEN}/hostile_bounds" "-DCASES=${CMAKE_CURRENT_LIST_DIR}/hostile-suite/cases.tsv"
             -P "${CMAKE_CURRENT_LIST_DIR}/hostile-suite/run.cmake")
         set_tests_properties(tenant_vm_hostile_suite PROPERTIES TIMEOUT 120)
+        if(ATTO_DEFINITION)
+            # The same with compiled .atto actors.
+            add_executable(tenant_vm_atto_suite atto-suite/runner.c)
+            target_link_libraries(tenant_vm_atto_suite PRIVATE tenantvm Threads::Threads)
+            add_dependencies(tenant_vm_atto_suite tenant_vm_lowered_guests)
+            add_test(NAME tenant_vm_atto_suite COMMAND tenant_vm_atto_suite "${GEN}" "${CMAKE_CURRENT_LIST_DIR}/atto-suite/cases.tsv")
+            set_tests_properties(tenant_vm_atto_suite PROPERTIES TIMEOUT 120)
+        endif()
+        if(TENANT_VM_TYPED_COMPILER)
+            add_executable(tenant_vm_typed_suite atto-suite/runner.c)
+            target_link_libraries(tenant_vm_typed_suite PRIVATE tenantvm Threads::Threads)
+            add_dependencies(tenant_vm_typed_suite tenant_vm_lowered_guests)
+            add_test(NAME tenant_vm_typed_suite COMMAND tenant_vm_typed_suite "${GEN}" "${CMAKE_CURRENT_LIST_DIR}/atto-suite/typed-cases.tsv")
+            set_tests_properties(tenant_vm_typed_suite PROPERTIES TIMEOUT 120)
+        else()
+            message(STATUS "tenant_vm_typed_suite NOT_EXECUTED: no TENANT_VM_TYPED_COMPILER")
+        endif()
     endif()
     if(TENANT_VM_REQUIRE_ATTO_GUESTS)
         # Require the compiler-dependent source cases, not just the hostile .wat suite.

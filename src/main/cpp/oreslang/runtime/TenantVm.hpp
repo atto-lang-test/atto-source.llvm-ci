@@ -124,6 +124,8 @@ struct VmTerminal {
     std::uint64_t mail_lost = 0; // turns ended by a restart that had no caller to tell
     std::uint64_t actors_terminated = 0; // spent their restart budget
     std::uint64_t mail_abandoned = 0;    // queued for an actor that then ended this way
+    std::uint64_t turns = 0;
+    std::uint64_t cpu_ns = 0;
     std::string detail;
 };
 

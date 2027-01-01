@@ -11,6 +11,7 @@ clang="${CLANG:-clang}"
 cxx="${CXX:-clang++}"
 flags=(-O2 -g)
 if [[ "${SANITIZE:-0}" == 1 ]]; then flags=(-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined); fi
+if [[ "${SANITIZE:-0}" == thread ]]; then flags=(-O1 -g -fno-omit-frame-pointer -fsanitize=thread); fi
 runtime=()
 # On Mach-O a direct weak import in the executable still needs a defining
 # object. Admit the complete optional descriptor inventory at native link.
@@ -64,6 +65,9 @@ if [[ "${ATTO_ACTOR_EVENTS:-0}" == 1 ]]; then
     [[ "$mail_flag" == *=1 ]] || { printf 'ATTO_ACTOR_EVENTS needs a program with general actors\n' >&2; exit 2; }
     events_flag=-DATTO_SOURCE_ACTOR_EVENTS=1
 fi
+if [[ "$events_flag" == *=0 ]] && nm -g "$object" | awk '$NF ~ /^_?atto_source_mail_site_v1$/ {found=1} END {exit !found}'; then
+    printf 'this guest was compiled for debugging: build it with ATTO_ACTOR_EVENTS=1\n' >&2; exit 2
+fi
 # A caller that links many guests against one unchanged checkout can name a
 # directory for the runtime objects, so they compile once per set of flags.
 units="$output"
@@ -91,11 +95,12 @@ fi
 for name in NativeSourceRootV1 NativeSourceTransferV2 NativeSourceBytesV1 NativeSourceTcpV1; do
     unit "$name" "$cxx" "${flags[@]}" "$actor_flag" "$pipe_flag" "$network_flag" "$mail_flag" "$upgrade_flag" "$schedule_flag" "$events_flag" -std=c++17 -Wall -Wextra -Wpedantic -Werror -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.cpp"
 done
-if [[ "$upgrade_flag" == *=1 ]]; then
-    for name in AttoActorDeployV1 AttoDeployControlV1 AttoDeployStoreV1; do
-        unit "$name" "$clang" "${flags[@]}" -std=c11 -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.c"
-    done
-fi
+images=()
+if [[ "$upgrade_flag" == *=1 ]]; then images=(AttoActorDeployV1 AttoDeployControlV1 AttoDeployStoreV1)
+elif [[ "$events_flag" == *=1 ]]; then images=(AttoActorDeployV1); fi # the digest of a file
+for name in ${images[@]+"${images[@]}"}; do
+    unit "$name" "$clang" "${flags[@]}" -std=c11 -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.c"
+done
 "$cxx" "${flags[@]}" -pthread "$object" "${runtime[@]}" ${link[@]+"${link[@]}"} -lsqlite3 -o "$output/native-cli"
 python3 - "$root" "$output" "$object" "$clang" "$cxx" "${SANITIZE:-0}" <<'PY_RECEIPT'
 import hashlib
@@ -120,7 +125,7 @@ receipt = {
     'binary_sha256': sha(output / 'native-cli'),
     'clang': subprocess.check_output([sys.argv[4], '--version'], text=True).splitlines()[0],
     'cxx': subprocess.check_output([sys.argv[5], '--version'], text=True).splitlines()[0],
-    'sanitized': sys.argv[6] == '1',
+    'sanitized': sys.argv[6] != '0',
     'dynamic_dependencies': subprocess.check_output(loader + [str(output / 'native-cli')], text=True).splitlines(),
 }
 (output / 'build-receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')

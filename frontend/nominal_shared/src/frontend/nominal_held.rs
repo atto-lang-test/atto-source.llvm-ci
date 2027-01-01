@@ -53,7 +53,9 @@ pub(super) fn not_awaited() -> String {
 /// The code inside `value`, which runs first, and its direct operands.
 fn parts(value: &mut Value) -> (Option<&mut Vec<Instruction>>, Vec<&mut Value>) {
     let operands: Vec<&mut Value> = match value {
-        Value::Int(_) | Value::Text(_) | Value::Local(_) | Value::Process(_) => vec![],
+        Value::Int(_) | Value::Text(_) | Value::Local(_) | Value::Viewed(_) | Value::Process(_) => {
+            vec![]
+        }
         Value::Block(code, a) | Value::StateGuard(code, a) | Value::ActorInline(code, a) => {
             return (Some(code), vec![&mut **a]);
         }
@@ -64,6 +66,7 @@ fn parts(value: &mut Value) -> (Option<&mut Vec<Instruction>>, Vec<&mut Value>) 
         | Value::TextCodepoints(a)
         | Value::TextFromCodepoints(_, a)
         | Value::ArraySize(a)
+        | Value::ArrayView(a)
         | Value::ArrayPop(_, a)
         | Value::SumTest(_, _, a)
         | Value::SumUnwrap(_, _, a)
@@ -73,7 +76,9 @@ fn parts(value: &mut Value) -> (Option<&mut Vec<Instruction>>, Vec<&mut Value>) 
         | Value::ChannelNew(_, a)
         | Value::Await(_, a)
         | Value::HeldAwait(a, _, _)
-        | Value::TrapAwait(_, a) => vec![&mut **a],
+        | Value::TrapAwait(_, a)
+        | Value::TrapCall(_, _, a)
+        | Value::TrapFlat(_, a) => vec![&mut **a],
         Value::Binary(_, a, b)
         | Value::StartsWith(a, b)
         | Value::TextContains(a, b)
@@ -139,9 +144,11 @@ fn walk(code: &mut [Instruction], visit: &mut Visit) -> Result<(), String> {
             Instruction::Let(local, value) | Instruction::Set(local, value) => {
                 walk_value(Place::Local(*local), value, visit)?;
             }
-            Instruction::Eval(value) | Instruction::Panic(value) | Instruction::Throw(value) => {
-                walk_value(Place::Elsewhere, value, visit)?
-            }
+            Instruction::Eval(value)
+            | Instruction::DropArray(value)
+            | Instruction::Panic(value)
+            | Instruction::Throw(value)
+            | Instruction::Raise(value) => walk_value(Place::Elsewhere, value, visit)?,
             Instruction::Return(Some(value)) => walk_value(Place::Result, value, visit)?,
             Instruction::SetField(_, _, _, receiver, value, _) => {
                 walk_value(Place::Elsewhere, receiver, visit)?;
@@ -161,6 +168,10 @@ fn walk(code: &mut [Instruction], visit: &mut Visit) -> Result<(), String> {
             Instruction::Try(body, _, catch) => {
                 walk(body, visit)?;
                 walk(catch, visit)?;
+            }
+            Instruction::Protect(body, _, _, cleanup) => {
+                walk(body, visit)?;
+                walk(cleanup, visit)?;
             }
             Instruction::If(condition, yes, no) => {
                 walk_value(Place::Elsewhere, condition, visit)?;

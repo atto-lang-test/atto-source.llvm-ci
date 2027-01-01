@@ -15,6 +15,7 @@ pub(super) struct MailImports<T> {
     send: T,
     reserve: T,
     restarted: T,
+    commit: T,
     start: T,
     slot_drop: T,
     targets: T,
@@ -38,7 +39,8 @@ impl MailImports<FuncId> {
         Ok(Self {
             spawn: import("ores_source_mail_spawn", 6)?,
             send: import("ores_source_mail_send", 6)?,
-            restarted: import("ores_source_mail_restarted", 2)?,
+            restarted: import("ores_source_mail_restarted", 1)?,
+            commit: import("ores_source_mail_commit", 1)?,
             reserve: import("ores_source_mail_reserve", 2)?,
             start: import("ores_source_mail_start", 4)?,
             slot_drop: import("ores_source_mail_slot_drop", 1)?,
@@ -71,6 +73,7 @@ impl MailImports<FuncId> {
             spawn: r(self.spawn),
             send: r(self.send),
             restarted: r(self.restarted),
+            commit: r(self.commit),
             reserve: r(self.reserve),
             start: r(self.start),
             slot_drop: r(self.slot_drop),
@@ -137,6 +140,22 @@ pub(super) fn attach_state_arrays(
 }
 
 impl Lower<'_, '_> {
+    /// Ends the current step of a receive at an `await`. A parked wait commits
+    /// as it parks; one whose work is already done commits here. Returns the
+    /// status it was given.
+    pub(super) fn await_commit(&mut self, status: Value) -> Value {
+        match self.imports.mail {
+            Some(runtime) => {
+                let wide = if self.builder.func.dfg.value_type(status) == I32 {
+                    self.builder.ins().uextend(I64, status)
+                } else {
+                    status
+                };
+                call(self.builder, runtime.commit, &[wide])
+            }
+            None => status,
+        }
+    }
     pub(super) fn mail_operation(&mut self, op: CliOp, args: Vec<Value>) -> Result<Value, String> {
         let runtime = self.imports.mail.ok_or("E_MAIL_ACTOR_RUNTIME")?;
         match op {
@@ -169,10 +188,7 @@ impl Lower<'_, '_> {
                     true,
                 )
             }
-            CliOp::MailRestarted(keep) => {
-                let keep = constant(self.builder, i64::from(keep));
-                Ok(self.http_out(runtime.restarted, vec![keep]))
-            }
+            CliOp::MailRestarted => Ok(self.http_out(runtime.restarted, vec![])),
             CliOp::MailReserve(ordinal) => {
                 let ordinal = constant(self.builder, ordinal as i64);
                 Ok(self.http_out(runtime.reserve, vec![ordinal]))
@@ -277,6 +293,33 @@ pub(super) fn export(
         .declare_data(name, Linkage::Export, false, false)
         .map_err(|e| e.to_string())?;
     module.define_data(id, desc).map_err(|e| e.to_string())
+}
+
+/// AttoSourceMailArgumentsV1: one text.
+const ARGUMENTS: usize = 16;
+
+/// The names and types of each actor's constructor arguments, in the same order
+/// as the descriptors. The names are not part of the contract: a version that
+/// only renames an argument still fits.
+fn emit_arguments(module: &mut IrModule, program: &Program) -> Result<(), String> {
+    let actors = &program.mail_actors;
+    let mut bytes = vec![0; actors.len() * ARGUMENTS];
+    let mut texts = Vec::new();
+    for (index, actor) in actors.iter().enumerate() {
+        let base = index * ARGUMENTS;
+        let mut text = actor.arguments.clone().into_bytes();
+        put64(&mut bytes, base + 8, text.len() as u64);
+        text.resize(text.len().max(1), 0);
+        let id = data(module, &format!("atto_mail_arguments_{index}"), text)?;
+        texts.push((base, id));
+    }
+    let mut table = DataDescription::new();
+    table.define(bytes.into_boxed_slice());
+    for (offset, id) in texts {
+        let value = module.declare_data_in_data(id, &mut table);
+        table.write_data_addr(offset as u32, value, 0);
+    }
+    export(module, "atto_source_mail_arguments_v1", &mut table)
 }
 
 /// One contract for each descriptor, in the same order. Only a program that
@@ -386,6 +429,7 @@ pub(super) fn emit_descriptors(
     }
     export(module, "oreslang_source_mail_actor_table_v1", &mut table)?;
     emit_contracts(module, program)?;
+    emit_arguments(module, program)?;
     mail_schema::emit(module, graph, program)?;
     let mut count = DataDescription::new();
     count.define(

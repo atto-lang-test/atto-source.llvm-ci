@@ -1,6 +1,7 @@
 #include "oreslang/runtime/TenantVmCApi.h"
 #include "oreslang/runtime/TenantVm.hpp"
 #include "oreslang/runtime/TenantVmGuestLoader.hpp"
+#include "oreslang/runtime/TenantVmTypes.hpp"
 
 #include <condition_variable>
 #include <cstring>
@@ -15,6 +16,7 @@ struct OresVmCHost { TenantVmHost host; explicit OresVmCHost(HostLimits l) : hos
 struct OresVmCVm { VmHandle handle; };
 struct OresVmCActor { VmActor actor; };
 struct OresVmCGuest { LoadedGuest guest; };
+struct OresVmCTypes { ActorTypes types; };
 
 namespace {
 struct TurnEnd {
@@ -99,19 +101,75 @@ SAME(ORES_VM_C_REASON_HOST_CLOSED, FailReason::HostClosed);
 void report(std::int32_t* status, Status value) { if (status) *status = code(value); }
 
 OresVmCVm* open_vm(OresVmCHost* h, const char* tenant_id, const OresVmGuestModule* module,
-                   std::shared_ptr<const void> owner, std::uint32_t turn_deadline_ms, std::int32_t* status) {
+                   std::shared_ptr<const void> owner, const VmLimits& limits, std::int32_t* status) {
     auto out = std::make_unique<OresVmCVm>(); // first, so that no VM opens without a handle to end it
     VmSpec spec;
     spec.tenant_id = tenant_id;
     spec.module = module;
     spec.module_owner = std::move(owner);
-    spec.limits.turn_deadline_ms = turn_deadline_ms;
+    spec.limits = limits;
     VmOpenResult result = h->host.open(std::move(spec));
     report(status, result.status);
     if (result.status != Status::Ok) return nullptr;
     out->handle = std::move(result.handle);
     return out.release();
 }
+
+VmLimits only_deadline(std::uint32_t turn_deadline_ms) {
+    VmLimits limits;
+    limits.turn_deadline_ms = turn_deadline_ms;
+    return limits;
+}
+
+// Calls f(C field, C++ field) for every limit, so that the two directions cannot differ.
+template <class C, class Cpp, class F>
+void each_limit(C& c, Cpp& cpp, F f) {
+#define LIMIT(name) static_assert(sizeof c.name == sizeof cpp.name, #name); f(c.name, cpp.name)
+    LIMIT(heap_bytes);
+    LIMIT(max_queued_bytes);
+    LIMIT(cpu_budget_ms);
+    LIMIT(max_actors);
+    LIMIT(mailbox_capacity);
+    LIMIT(max_inflight);
+    LIMIT(max_parallel_turns);
+    LIMIT(max_payload_bytes);
+    LIMIT(max_reply_bytes);
+    LIMIT(turn_deadline_ms);
+    LIMIT(restart_budget);
+    LIMIT(restart_window_ms);
+    LIMIT(restart_backoff_ms);
+#undef LIMIT
+}
+static_assert(sizeof(OresVmCLimits) == 64 && sizeof(OresVmCUsage) == 80, "other languages have these layouts compiled in");
+static_assert(sizeof(VmLimits) == 72, "a new limit has to reach the C API too, in a new version of it");
+
+VmLimits from_c(const OresVmCLimits& in) {
+    VmLimits out;
+    each_limit(in, out, [](const auto& from, auto& to) { to = from; });
+    return out;
+}
+
+// Runs `make`, which returns text or bytes, and copies what it returned, or why it refused.
+template <class F>
+std::int32_t give(void* output, std::uint64_t capacity, std::uint64_t* length, F make) {
+    if (length) *length = 0;
+    if (!length || (!output && capacity)) return ORES_VM_C_VALUE_REFUSED;
+    const auto copy = [&](const auto& from, std::int32_t result) {
+        *length = from.size();
+        if (from.size() > capacity) return static_cast<std::int32_t>(ORES_VM_C_VALUE_TOO_LONG);
+        if (!from.empty()) std::memcpy(output, from.data(), from.size());
+        return result;
+    };
+    try {
+        return copy(make(), ORES_VM_C_VALUE_OK);
+    } catch (const ValueRefused& refused) {
+        try { return copy(std::string(refused.what()), ORES_VM_C_VALUE_REFUSED); } catch (...) {}
+    } catch (...) { // out of memory, and then there is none for a reason either
+    }
+    *length = 0;
+    return ORES_VM_C_VALUE_REFUSED;
+}
+std::string text(const char* from, std::uint64_t length) { return length ? std::string(from, length) : std::string(); }
 } // namespace
 
 // No C++ exception may cross into a caller in another language.
@@ -132,7 +190,7 @@ OresVmCVm* ores_vm_c_open(OresVmCHost* h, const char* tenant_id, const OresVmGue
     report(status, Status::InvalidArgument);
     if (!h || !tenant_id || !module) return nullptr;
     try {
-        return open_vm(h, tenant_id, module, nullptr, turn_deadline_ms, status);
+        return open_vm(h, tenant_id, module, nullptr, only_deadline(turn_deadline_ms), status);
     } catch (...) {
         report(status, Status::HostClosed);
         return nullptr;
@@ -156,7 +214,7 @@ OresVmCVm* ores_vm_c_open_guest(OresVmCHost* h, const char* tenant_id, const Ore
     report(status, Status::InvalidArgument);
     if (!h || !tenant_id || !g) return nullptr;
     try {
-        return open_vm(h, tenant_id, g->guest.module, g->guest.owner, turn_deadline_ms, status);
+        return open_vm(h, tenant_id, g->guest.module, g->guest.owner, only_deadline(turn_deadline_ms), status);
     } catch (...) {
         report(status, Status::HostClosed);
         return nullptr;
@@ -293,6 +351,92 @@ void ores_vm_c_queue_close(OresVmCQueue* q) {
         q->queue->closed = true;
     }
     q->queue->changed.notify_all();
+}
+
+void ores_vm_c_default_limits(OresVmCLimits* out) {
+    if (!out) return;
+    const VmLimits defaults;
+    each_limit(*out, defaults, [](auto& to, const auto& from) { to = from; });
+}
+OresVmCVm* ores_vm_c_open_limited(OresVmCHost* h, const char* tenant_id, const OresVmGuestModule* module,
+                                  const OresVmCLimits* limits, int32_t* status) {
+    report(status, Status::InvalidArgument);
+    if (!h || !tenant_id || !module || !limits) return nullptr;
+    try {
+        return open_vm(h, tenant_id, module, nullptr, from_c(*limits), status);
+    } catch (...) {
+        report(status, Status::HostClosed);
+        return nullptr;
+    }
+}
+OresVmCVm* ores_vm_c_open_guest_limited(OresVmCHost* h, const char* tenant_id, const OresVmCGuest* g,
+                                        const OresVmCLimits* limits, int32_t* status) {
+    report(status, Status::InvalidArgument);
+    if (!h || !tenant_id || !g || !limits) return nullptr;
+    try {
+        return open_vm(h, tenant_id, g->guest.module, g->guest.owner, from_c(*limits), status);
+    } catch (...) {
+        report(status, Status::HostClosed);
+        return nullptr;
+    }
+}
+
+int32_t ores_vm_c_usage(OresVmCHost* h, OresVmCVm* v, OresVmCUsage* out) {
+    if (!h || !v || !out) return ORES_VM_C_INVALID_ARGUMENT;
+    *out = {};
+    const auto totals = [out](const auto& from) {
+        out->turns = from.turns;
+        out->turn_ns = from.cpu_ns;
+        out->actor_restarts = from.actor_restarts;
+        out->actors_terminated = from.actors_terminated;
+        out->mail_lost = from.mail_lost;
+        out->mail_abandoned = from.mail_abandoned;
+    };
+    try {
+        const VmSnapshot now = h->host.snapshot(v->handle);
+        if (now.status == Status::StaleHandle) { // it has ended, or is about to have
+            const VmTerminal last = h->host.wait_closed(v->handle);
+            totals(last);
+            return ORES_VM_C_OK;
+        }
+        if (now.status != Status::Ok) return code(now.status);
+        totals(now);
+        out->committed_bytes = now.committed_bytes;
+        out->used_bytes = now.used_bytes;
+        out->live_actors = now.live_actors;
+        out->waiting_messages = now.inflight;
+        return ORES_VM_C_OK;
+    } catch (...) {
+        return ORES_VM_C_BUSY;
+    }
+}
+
+int32_t ores_vm_c_types_read(const char* actors_json, uint64_t actors_json_length, const char* sha256, OresVmCTypes** types,
+                             char* output, uint64_t capacity, uint64_t* length) {
+    if (types) *types = nullptr;
+    return give(output, capacity, length, [&] {
+        if (!types || !sha256 || (!actors_json && actors_json_length)) throw ValueRefused("an argument is NULL");
+        // The digest was checked when the library was loaded, so this only tells an old file from a new one.
+        *types = new OresVmCTypes{ActorTypes(text(actors_json, actors_json_length), sha256)};
+        return std::string();
+    });
+}
+void ores_vm_c_types_free(OresVmCTypes* t) { delete t; }
+
+int32_t ores_vm_c_to_frame(const OresVmCTypes* t, uint32_t kind, const char* type, const char* json, uint64_t json_length,
+                           uint8_t* output, uint64_t capacity, uint64_t* length) {
+    return give(output, capacity, length, [&] {
+        if (!t || (!json && json_length)) throw ValueRefused("an argument is NULL");
+        return t->types.to_frame(kind, type ? type : "", text(json, json_length));
+    });
+}
+
+int32_t ores_vm_c_from_frame(const OresVmCTypes* t, uint32_t kind, const uint8_t* frame, uint64_t frame_length, char* output,
+                             uint64_t capacity, uint64_t* length) {
+    return give(output, capacity, length, [&] {
+        if (!t || (!frame && frame_length)) throw ValueRefused("an argument is NULL");
+        return t->types.from_frame(kind, frame, frame_length);
+    });
 }
 
 } // extern "C"

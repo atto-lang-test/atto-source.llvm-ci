@@ -1,5 +1,5 @@
 // Receiving parameters (`mut C c`, `rebind C c` with `take!`) and named loans
-// (`val v = borrow! c`). Every accepted program is compiled, linked and run; its
+// (`val v = borrow! c`), and methods that do not spell their receiver. Every accepted program is compiled, linked and run; its
 // exit status is the expected value. Every rejected program names its error.
 //
 // node tests/named_class_loans.mjs <oreslang-llvmc> <clang>
@@ -47,6 +47,35 @@ no('take-in-loop',C+'let int k = 0;\nfor (let int i = 0; i < 3; i = i + 1) { k =
 ok('take-inner-loop','let int k = 0;\nfor (let int i = 0; i < 3; i = i + 1) { let mut C c = new C(); k = k + eatm(take! c); }\nreturn k;',33);
 no('take-incoming','return 0;','owner|borrow','fnc f(C c): int { return eat(take! c); }\n');
 ok('name-first',C+'return nf(take! c);',1,'fnc nf(rebind c: C): int { return c.x; }\n');
+// methods: the body decides whether the receiver is written
+const Writers = `define class M as
+  pub let int x = 1;
+  pub let mut Array<int> a = new Array<int>();
+  pub fnc get(): int { return self.x; }
+  pub fnc inc(): int { self.x = self.x + 1; return self.x; }
+  pub fnc twice(): int { self.inc(); return inc(); }
+  pub fnc thrice(): int { let int k = 0; if self.x > 0 then k = self.twice(); fi return k + self.inc(); }
+  pub fnc push(int n): int { self.a.add(n); return self.a.get(0) + self.x; }
+  pub fnc spelled(mut self): int { self.x = self.x + 5; return self.x; }
+  pub fnc calls_spelled(): int { return self.spelled(); }
+  pub fnc reads_self(self): int { return self.x; }
+end
+`;
+const m = 'let mut M m = new M();\n';
+ok('method-writes',m+'return m.inc() + m.x;',4,Writers);
+ok('method-writes-through-methods',m+'return m.thrice() + m.get();',11,Writers);
+ok('method-writes-array-field',m+'m.push(4);\nreturn m.push(5);',5,Writers);
+ok('method-calls-spelled-writer',m+'return m.calls_spelled();',6,Writers);
+ok('method-through-write-loan',m+'val w = borrow! mut m;\nlet int k = w.inc();\nk = k + w.inc();\nreturn k + m.get();',8,Writers);
+ok('reading-method-through-read-loan',m+'val v = borrow! m;\nreturn v.get() + v.reads_self() + m.get();',3,Writers);
+ok('reading-method-of-let','let M m = new M();\nreturn m.get();',1,Writers);
+no('writing-method-of-let','let M m = new M();\nreturn m.inc();','mut|exclusive',Writers);
+no('writing-method-through-read-loan',m+'val v = borrow! m;\nreturn v.twice();','cannot mutably reborrow',Writers);
+no('writing-method-while-read',m+'val v = borrow! m;\nlet int k = m.inc();\nreturn k + v.x;','borrow',Writers);
+no('writing-method-while-written',m+'val w = borrow! mut m;\nlet int k = m.get();\nreturn k + w.inc();','borrow',Writers);
+no('writing-method-of-read-formal','return 0;','reborrow|borrow',Writers+'fnc f(M m): int { return m.inc(); }\n');
+no('spelled-self-writes','return 0;','through shared class borrow','define class S as\n  pub let int x = 1;\n  pub fnc f(self): int { self.x = 2; return self.x; }\nend\n');
+no('spelled-self-calls-writer','return 0;','borrow','define class S as\n  pub let int x = 1;\n  pub fnc g(): int { self.x = 2; return self.x; }\n  pub fnc f(self): int { return self.g(); }\nend\n');
 // named loans
 ok('read',C+'val v = borrow! c;\nreturn v.x + c.x;',2);
 ok('read-typed',C+'val C v = borrow! c;\nreturn v.x;',1);
