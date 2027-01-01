@@ -91,7 +91,7 @@ impl Parser {
         None
     }
     /// `define struct Name as fields end`. Methods come from `mtd` and `impl`.
-    pub(super) fn structure(&mut self, public: bool) -> Result<RawClass, String> {
+    pub(super) fn structure(&mut self, public: Visibility) -> Result<RawClass, String> {
         let name = self.name()?;
         if self.peek() == "<" {
             return Err(error(
@@ -112,8 +112,8 @@ impl Parser {
         let close = if braces { "}" } else { "end" };
         let mut fields: Vec<RawField> = Vec::new();
         while !self.eat(close) {
-            let member_public = self.eat("pub");
-            if !member_public {
+            let member_public = self.visibility()?;
+            if member_public == Visibility::Private {
                 self.eat("private");
             }
             let mutable = self.eat("let");
@@ -167,7 +167,7 @@ impl Parser {
         self.need("as")?;
         let mut methods = Vec::new();
         while !self.eat("end") {
-            let public = self.eat("pub");
+            let public = self.visibility()?;
             self.need("mtd")
                 .map_err(|_| error("E_IMPL: an impl block holds only `mtd` methods"))?;
             if self.peek() == "(" {
@@ -175,7 +175,7 @@ impl Parser {
                     "E_IMPL: the impl block already names the receiver type",
                 ));
             }
-            let name = self.name()?;
+            let name = (self.name()?, self.type_parameters()?);
             let (params, receiver) = self.parameters(true)?;
             methods.push(self.method_tail(owner.clone(), public, receiver, name, params)?);
         }
@@ -250,7 +250,7 @@ fn store_class(class: &RawClass) -> RawClass {
         type_parameters: Vec::new(),
         copy: false,
         lifetimes: Vec::new(),
-        public: true,
+        public: Visibility::Public,
         receiver: Receiver {
             mode: ReceiverMode::Write,
             ..Receiver::implicit()
@@ -328,7 +328,7 @@ fn store_class(class: &RawClass) -> RawClass {
                 RawField {
                     name: column(&field.name),
                     ty: array.clone(),
-                    public: false,
+                    public: Visibility::Private,
                     mutable: false,
                     writable_ref: true,
                     init: Some(Expr::New(array, Vec::new())),
@@ -357,10 +357,15 @@ pub(super) fn add_store_classes(units: &mut [RawUnit]) {
                 .filter(|class| class.inverted)
                 .map(|class| (unit, class.name.clone())),
         );
-        stored.extend(raw.stores.iter().filter_map(|ty| match ty.name.as_slice() {
-            [name] => Some((unit, name.clone())),
-            [module, name] => raw.imports.get(module).map(|unit| (*unit, name.clone())),
-            _ => None,
+        stored.extend(raw.stores.iter().filter_map(|ty| {
+            match ty.name.as_slice() {
+                [name] => Some(namespace::type_home(units, unit, name)),
+                [module, name] => raw.imports.get(module).map(|unit| (*unit, name.clone())),
+                path => generics::placed_name(path)
+                    .ok()
+                    .flatten()
+                    .map(|(unit, name)| namespace::type_home(units, unit, &name)),
+            }
         }));
     }
     for (unit, name) in stored {
@@ -433,9 +438,12 @@ impl Declarations {
             return Err(error(format!("E_INVERTED_FIELD: {name} has no fields")));
         }
         for field in fields {
-            if !matches!(field.ty, Ty::Int | Ty::Bool | Ty::Text | Ty::Enum(_)) {
+            if !matches!(
+                field.ty,
+                Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::Enum(_)
+            ) {
                 return Err(error(format!(
-                    "E_INVERTED_FIELD: field {} of {name} cannot be a column; columns hold int, bool, String or a plain enum",
+                    "E_INVERTED_FIELD: field {} of {name} cannot be a column; columns hold int, double, bool, String or a plain enum",
                     field.name
                 )));
             }
@@ -681,7 +689,7 @@ impl Checker<'_> {
     /// A struct is plain data inside its own module.
     pub(super) fn sees_field(&self, class: usize, field: &Field) -> bool {
         let declared = &self.declarations.classes[class];
-        field.public
+        self.opens(field.public, declared.unit)
             || self.signature.owner == Some(class)
             || (declared.value_type && declared.unit == self.signature.unit)
     }

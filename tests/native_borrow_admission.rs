@@ -267,7 +267,7 @@ fn main() {
         ("mut-share-scalar-reject", "pub fnc main(): int { let int v = 42; return rt mut share v; }\n", "native rt mut share requires verified SharedMutex<T> capability"),
         ("mut-share-borrow-reject", "pub fnc main(): int { let int v = 42; return rt mut share (rt borrow v); }\n", "native rt mut share requires verified SharedMutex<T> capability"),
         ("mut-share-parenthesized-owned-reject", "pub fnc main(): int { let int v = 42; return rt mut share (v); }\n", "native rt mut share requires verified SharedMutex<T> capability"),
-        ("mut-share-over-shared-handle-reject", "pub fnc main(): int { let int v = 42; return rt mut share (rt share v); }\n", "native rt mut share requires verified SharedMutex<T> capability"),
+        ("mut-share-over-shared-handle-reject", "pub fnc main(): int { let int v = 42; return rt mut share (share! v); }\n", "native rt mut share requires verified SharedMutex<T> capability"),
         ("mut-share-over-mutable-borrow-reject", "pub fnc main(): int { let int v = 42; return rt mut share (rt mut borrow v); }\n", "native rt mut share requires verified SharedMutex<T> capability"),
 
         ("mut-share-local-binding-reject", "pub fnc main(): int { let int v = 42; let int alias = rt mut share v; return alias; }\n", "native rt mut share requires verified SharedMutex<T> capability"),

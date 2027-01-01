@@ -51,7 +51,7 @@ const MAX_ERROR_FIELDS: usize = 16 - FIRST_FIELD;
 #[derive(Clone)]
 pub(super) struct RawError {
     name: String,
-    public: bool,
+    public: Visibility,
     parent: Option<TypeSyntax>,
     capabilities: Vec<Capability>,
     fields: Vec<RawField>,
@@ -59,6 +59,9 @@ pub(super) struct RawError {
 impl RawError {
     pub(super) fn name(&self) -> &str {
         &self.name
+    }
+    pub(super) fn public(&self) -> Visibility {
+        self.public
     }
     pub(super) fn walk(&mut self, visit: &mut generics::Visit<'_>) -> Result<(), String> {
         if let Some(parent) = &mut self.parent {
@@ -76,7 +79,7 @@ enum Parent {
 }
 pub(super) struct ErrorClass {
     unit: usize,
-    public: bool,
+    public: Visibility,
     name: String,
     parent: Parent,
     capabilities: Vec<Capability>,
@@ -88,7 +91,7 @@ struct ErrorField {
     unit: usize,
     name: String,
     ty: Ty,
-    public: bool,
+    public: Visibility,
     init: Option<Expr>,
 }
 
@@ -97,7 +100,7 @@ impl Parser {
     /// implements one of the three capabilities.
     pub(super) fn class_or_error(
         &mut self,
-        public: bool,
+        public: Visibility,
         inverted: bool,
         classes: &mut Vec<RawClass>,
         errors: &mut Vec<RawError>,
@@ -225,6 +228,8 @@ impl Declarations {
                 });
             }
         }
+        // A parent can be in another file of the namespace.
+        self.share_errors();
         let mut raws = Vec::new();
         for unit in 0..self.units.len() {
             for raw in self.units[unit].errors.clone() {
@@ -345,7 +350,7 @@ impl Declarations {
         let Some(class) = self.error_names.get(&(owner, name.to_owned())).copied() else {
             return Ok(None);
         };
-        if !self.reaches(owner, name, unit) && !self.errors[class].public {
+        if !self.admits((owner, name, None), unit, self.errors[class].public) {
             return Err(error(format!("private class {name}")));
         }
         Ok(Some(Ty::ErrorClass(class)))
@@ -482,7 +487,7 @@ impl Checker<'_> {
             return Err(error(format!("unknown field {name}")));
         };
         let field = &declared.fields[index];
-        if !field.public && field.unit != self.signature.unit {
+        if field.unit != self.signature.unit && !self.opens(field.public, field.unit) {
             return Err(error("private field"));
         }
         Ok(Some(TypedValue::plain(

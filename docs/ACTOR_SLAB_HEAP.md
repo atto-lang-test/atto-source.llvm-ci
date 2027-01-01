@@ -99,7 +99,7 @@ commit of a new page, not the O(1) path.
    actors, or a first slab sized from the compiler-known actor state size).
    Re-run the 10k/100k rows; the gate is "no worse than malloc at 100 objects
    per actor".
-2. **Compiler integration.** Wire `rt take`, `rt borrow`, `rt share`, STOP,
+2. **Compiler integration.** Wire `rt take`, `rt borrow`, `share!`, STOP,
    cancellation, panic cleanup and continuation frames to this allocator, and
    add compiled `.atto` allocation/deallocation fixtures for x86-64, i686 and
    ARMv7. Nothing here is compiled-guest evidence yet.

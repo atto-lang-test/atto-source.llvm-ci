@@ -85,6 +85,7 @@ impl Declarations {
                 Ty::Int => (1, 0, vec![], 0),
                 // A general actor reference is an unforgeable address.
                 Ty::ActorRef(actor) if d.is_mail_actor(actor) => (1, 0, vec![], 0),
+                Ty::Double => (1, 0, vec![], 0),
                 Ty::Bool => (2, 0, vec![], 0),
                 Ty::Text => (3, 0, vec![], 0),
                 Ty::Bytes => (9, 0, vec![], 0),
@@ -161,24 +162,31 @@ impl Declarations {
                     .ok_or_else(|| error("unknown actor module"))?,
                 name,
             ),
-            _ => return Err(error("actor name path")),
+            path => match &generics::placed_name(path)? {
+                Some((owner, name)) => return self.actor_named(*owner, name),
+                None => return Err(error("actor name path")),
+            },
         };
-        if !self.reaches(owner, name, unit)
-            && !self.units[owner]
-                .actors
-                .iter()
-                .any(|actor| actor.name == *name && actor.public)
-        {
+        let (home, declared) = namespace::type_home(&self.units, owner, name);
+        let public = self.units[home]
+            .actors
+            .iter()
+            .find(|actor| actor.name == declared)
+            .map_or(Visibility::Private, |actor| actor.public);
+        if !self.admits((owner, name, None), unit, public) {
             return Err(error("private actor"));
         }
+        self.actor_named(owner, name)
+    }
+    fn actor_named(&self, owner: usize, name: &str) -> Result<usize, String> {
         self.actor_names
-            .get(&(owner, name.clone()))
+            .get(&(owner, name.to_owned()))
             .copied()
             .ok_or_else(|| error("unknown actor"))
     }
     pub(super) fn actor_value_shape(&self, ty: Ty) -> Result<ActorValueShape, String> {
         let kind = match ty {
-            Ty::Int => 1,
+            Ty::Int | Ty::Double => 1,
             Ty::Bool => 2,
             Ty::Text => 3,
             Ty::Void => 5,
@@ -318,7 +326,7 @@ impl Checker<'_> {
             ));
         }
         self.state_taken.remove(&index);
-        if matches!(ty, Ty::Int | Ty::Bool) {
+        if matches!(ty, Ty::Int | Ty::Double | Ty::Bool) {
             return Ok(self.cli_value(Ty::Void, CliOp::ActorScalarStateSet(index), vec![value]));
         }
         Ok(self.cli_value(Ty::Void, CliOp::ActorStateSet(index, schema), vec![value]))
@@ -507,7 +515,7 @@ impl Checker<'_> {
             && (self.signature.name != "main"
                 || self.signature.unit + 1 != self.declarations.units.len()
                 || self.signature.owner.is_some()
-                || !self.signature.public
+                || self.signature.public != Visibility::Public
                 || !self.signature.params.is_empty())
         {
             return Err(error(
@@ -533,18 +541,17 @@ impl Checker<'_> {
                     .expect(*ty, ty.owner())?,
             );
         }
+        // Its place among the unary actors, which have a table of their own.
+        let descriptor = self.declarations.actors[..id]
+            .iter()
+            .filter(|a| a.generic.is_some())
+            .count();
         Ok(self.cli_value(
             Ty::SpawnFuture(id),
             if contract.v2 {
-                CliOp::ActorSpawnV2(
-                    self.declarations.actors[..id]
-                        .iter()
-                        .filter(|a| a.generic.is_some())
-                        .count(),
-                    selection,
-                )
+                CliOp::ActorSpawnV2(descriptor, selection)
             } else {
-                CliOp::ActorSpawn(id, selection)
+                CliOp::ActorSpawn(descriptor, selection)
             },
             operands,
         ))
@@ -722,7 +729,7 @@ impl Checker<'_> {
             unit: self.signature.unit,
             owner: None,
             constructor: None,
-            public: false,
+            public: Visibility::Private,
             routine: false,
             suspends: true,
             actor: None,
@@ -738,7 +745,12 @@ impl Checker<'_> {
                 !binding.moved
                     && (matches!(
                         binding.ty,
-                        Ty::Int | Ty::Bool | Ty::Text | Ty::ActorRef(_) | Ty::Channel(_)
+                        Ty::Int
+                            | Ty::Double
+                            | Ty::Bool
+                            | Ty::Text
+                            | Ty::ActorRef(_)
+                            | Ty::Channel(_)
                     ) || (binding.ty.nio_capability()
                         && binding.access == Access::Own
                         && binding.loan_root.is_none()))
@@ -780,6 +792,7 @@ impl Checker<'_> {
             external_reads: HashSet::new(),
             uses_pop: false,
             uses_codepoints: false,
+            uses_double_text: false,
             uses_split: false,
             uses_dispatch: false,
             uses_array_set: false,

@@ -250,7 +250,7 @@ fn copies_its_values(op: CliOp) -> bool {
 fn scalar(ty: Ty) -> bool {
     matches!(
         ty,
-        Ty::Int | Ty::Bool | Ty::Void | Ty::Enum(_) | Ty::ActorRef(_)
+        Ty::Int | Ty::Double | Ty::Bool | Ty::Void | Ty::Enum(_) | Ty::ActorRef(_)
     )
 }
 

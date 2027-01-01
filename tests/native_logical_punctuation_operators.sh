@@ -265,12 +265,12 @@ done
 echo "ATTO_COMPOUND_XOR_NATIVE_O0_O2_PASS negatives=$negative_index"
 
 # The words never name a variable or parameter, never take ints, and need two
-# operands; Integer.bitXor stays integer-only.
+# operands; Integer.bit_xor stays integer-only.
 for body in 'val WORD = true; return 0;' 'let int WORD = 1; return 0;' \
             'bool WORD = true; return 0;' 'val WORD: bool = true; return 0;' \
             'return (1 WORD 2) ? 42 : 7;' 'return (true WORD 1) ? 42 : 7;' \
             'return (WORD true) ? 42 : 7;' 'return (true WORD) ? 42 : 7;' \
-            'return Integer.bitXor(true, false) ? 42 : 7;' \
+            'return Integer.bit_xor(true, false) ? 42 : 7;' \
             'return 0; } fnc f(int WORD): int { return 1;' \
             'return 0; } fnc f(WORD: int): int { return 1;'; do
   for word in and or xor; do

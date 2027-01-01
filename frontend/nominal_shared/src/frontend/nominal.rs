@@ -25,6 +25,7 @@ pub use coverage::{
     CallTarget, CoverGuard, CoverSite, Inventory, actor_sites, entry_sites, parse_covered,
     resolved_calls,
 };
+pub use double::DoubleOp;
 #[path = "nominal_nio.rs"]
 mod nio;
 #[path = "nominal_thread.rs"]
@@ -38,6 +39,8 @@ mod alias;
 mod arrow;
 #[path = "nominal_columns.rs"]
 mod columns;
+#[path = "nominal_double.rs"]
+mod double;
 #[path = "nominal_enum.rs"]
 mod enums;
 #[path = "nominal_error.rs"]
@@ -45,6 +48,8 @@ mod errors;
 #[path = "nominal_function.rs"]
 mod function;
 pub use function::Targets;
+#[allow(unused_imports)] // Used by the copy in atto-source.rs.
+pub use interface::{ActorInterface, ActorKind, ActorType};
 #[path = "nominal_actor.rs"]
 mod generic_actor;
 #[path = "nominal_generics.rs"]
@@ -53,12 +58,18 @@ mod generics;
 mod held;
 #[path = "nominal_inference.rs"]
 mod inference;
+#[allow(dead_code)]
+#[path = "nominal_interface.rs"]
+mod interface;
 #[path = "nominal_inverted.rs"]
 mod inverted;
 #[path = "nominal_mail.rs"]
 mod mail;
 #[path = "nominal_migration.rs"]
 mod migration;
+#[path = "nominal_namespace.rs"]
+mod namespace;
+pub use namespace::shared_names;
 #[path = "nominal_stream.rs"]
 mod stream;
 #[path = "nominal_targets.rs"]
@@ -183,6 +194,9 @@ fn lex_at(source: &str) -> Result<(Vec<String>, Vec<usize>), String> {
             while at < bytes.len() && (bytes[at].is_ascii_digit() || bytes[at] == b'_') {
                 at += 1;
             }
+            if let Some(end) = double::fraction(bytes, at, tokens.last()) {
+                at = end;
+            }
         } else if source[at..].starts_with(">>>") || source[at..].starts_with("<<<") {
             at += 3;
         } else if [
@@ -281,7 +295,7 @@ struct Parameter {
 struct RawField {
     name: String,
     ty: TypeSyntax,
-    public: bool,
+    public: Visibility,
     mutable: bool,
     writable_ref: bool,
     init: Option<Expr>,
@@ -293,7 +307,7 @@ struct RawClass {
     type_parameters: Vec<generics::TypeParameter>,
     /// A concrete copy of a generic class.
     copy: bool,
-    public: bool,
+    public: Visibility,
     /// Declared as a struct: built by a field literal, never by `new`.
     value_type: bool,
     /// Declared `inverted`: collections of it are stored in columns.
@@ -309,7 +323,7 @@ struct RawInterface {
     name: String,
     /// Not empty only for a generic interface, like `RawClass::type_parameters`.
     type_parameters: Vec<generics::TypeParameter>,
-    public: bool,
+    public: Visibility,
     parents: Vec<TypeSyntax>,
     methods: Vec<RawInterfaceMethod>,
 }
@@ -322,7 +336,7 @@ struct RawInterfaceMethod {
 }
 #[derive(Clone)]
 struct RawConstructor {
-    public: bool,
+    public: Visibility,
     /// Written `private`: only the class itself may call it.
     class_only: bool,
     params: Vec<Parameter>,
@@ -337,7 +351,7 @@ struct RawFunction {
     copy: bool,
     type_parameter: Option<String>,
     lifetimes: Vec<String>,
-    public: bool,
+    public: Visibility,
     receiver: Receiver,
     routine: bool,
     suspends: bool,
@@ -350,7 +364,7 @@ struct RawFunction {
 #[derive(Clone)]
 struct RawActor {
     name: String,
-    public: bool,
+    public: Visibility,
     contract: Option<(TypeSyntax, TypeSyntax)>,
     pipe_contract: Option<(TypeSyntax, TypeSyntax)>,
     isolated: bool,
@@ -371,6 +385,8 @@ struct RawActor {
 #[derive(Clone, Debug)]
 enum Expr {
     Int(i64),
+    /// The bits of a `double` literal.
+    Double(i64),
     Bool(bool),
     Text(String),
     Name(String),
@@ -514,11 +530,23 @@ fn fails(statement: &Stmt) -> bool {
     }
 }
 
+/// Who may use a declaration or a member, besides its own file or class.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Visibility {
+    /// No keyword: for a top-level declaration, the files of the namespace.
+    Private,
+    /// `pub[pkg]`: the files of the package.
+    Package,
+    /// `pub`.
+    Public,
+}
+
 /// Which other files of its namespace may use a file's declarations.
 #[derive(Clone, Default)]
 struct Reach {
     /// The namespace with its package. `None` is a file on its own.
     scope: Option<String>,
+    package: Option<String>,
     /// The members of a module need `pub`, whoever asks.
     module: bool,
     /// Top-level declarations written `internal`.
@@ -528,10 +556,24 @@ impl Reach {
     /// Whether `name`, which is not `pub`, can be used from another file
     /// (atto-spec 2026-12-31-same-namespace-access).
     fn shares(&self, name: &str, with: &Reach) -> bool {
+        // `Box<int>` is a copy of the declared `Box`.
+        let name = name.split('<').next().unwrap_or(name);
         !self.module
             && self.scope.is_some()
             && self.scope == with.scope
             && !self.internal.contains(name)
+    }
+    /// Whether `user` may use the top-level `name` of this file.
+    fn admits(&self, name: &str, visibility: Visibility, user: &Reach) -> bool {
+        self.opens(visibility, user) || self.shares(name, user)
+    }
+    /// Whether `visibility` opens a declaration of this file to `user`.
+    fn opens(&self, visibility: Visibility, user: &Reach) -> bool {
+        match visibility {
+            Visibility::Private => false,
+            Visibility::Package => self.package.is_some() && self.package == user.package,
+            Visibility::Public => true,
+        }
     }
 }
 
@@ -540,7 +582,9 @@ struct RawUnit {
     reach: Reach,
     namespace: Option<String>,
     module: Option<(String, bool)>,
-    // Modules declared inside the program's own file, in source order.
+    /// Whether the module is `internal` to its file.
+    internal_module: bool,
+    // Modules declared in the file, in source order.
     file_modules: Vec<RawUnit>,
     classes: Vec<RawClass>,
     interfaces: Vec<RawInterface>,
@@ -552,9 +596,11 @@ struct RawUnit {
     targets: Vec<TypeSyntax>,
     /// `T` of every written `InvertedArray<T>`.
     stores: Vec<TypeSyntax>,
-    /// Type aliases, until `alias::expand`.
-    aliases: Vec<(String, TypeSyntax)>,
+    /// Type aliases and whether each is public, until `alias::expand`.
+    aliases: Vec<(String, TypeSyntax, Visibility)>,
     imports: HashMap<String, usize>,
+    /// Imports of one declaration.
+    named: namespace::Named,
     provider: Option<cli::Provider>,
     uses_http: bool,
 }
@@ -617,7 +663,24 @@ fn signature_operator(token: &str, next: Option<&str>) -> Option<(&'static str, 
 }
 impl Parser {
     fn new(source: &str, imports: &[LinkedUnit]) -> Result<Self, String> {
-        let modules = imports.iter().map(|unit| unit.local_name.as_str());
+        Self::with_modules(source, imports, std::iter::empty())
+    }
+    /// `shared` are the dotted modules of other files seen without an import.
+    fn with_modules<'a>(
+        source: &str,
+        imports: &'a [LinkedUnit],
+        shared: impl Iterator<Item = &'a str>,
+    ) -> Result<Self, String> {
+        let modules = imports
+            .iter()
+            .filter(|unit| {
+                matches!(
+                    unit.kind,
+                    LinkedImportKind::Module | LinkedImportKind::Namespace
+                )
+            })
+            .map(|unit| unit.local_name.as_str())
+            .chain(shared);
         Ok(Self {
             tokens: crate::module_names::normalize(lex(source)?, modules).map_err(error)?,
             at: 0,
@@ -804,7 +867,7 @@ impl Parser {
                 if args.len() == 4 {
                     return Err(error("type argument limit"));
                 }
-                args.push(self.ty(depth + 1)?);
+                args.push(self.type_argument(depth + 1)?);
                 if !self.eat(",") {
                     break;
                 }
@@ -1291,10 +1354,15 @@ impl Parser {
             .first()
             .is_some_and(u8::is_ascii_digit)
         {
-            let text = crate::frontend::integer_digits(self.peek())?;
-            let value = text.parse().map_err(|_| error("integer literal"))?;
+            let token = self.peek();
+            let value = if token.contains('.') {
+                Expr::Double(double::literal(token)?)
+            } else {
+                let text = crate::frontend::integer_digits(token)?;
+                Expr::Int(text.parse().map_err(|_| error("integer literal"))?)
+            };
             self.at += 1;
-            Expr::Int(value)
+            value
         } else {
             Expr::Name(self.name()?)
         };
@@ -1320,6 +1388,13 @@ impl Parser {
                 let index = self.expr(0, depth + 1)?;
                 self.need("]")?;
                 value = Expr::Index(Box::new(value), Box::new(index));
+                continue;
+            }
+            if let Some(owner) = self.variant_owner(&value) {
+                value = owner;
+                continue;
+            }
+            if self.variant_clause(&mut value)? {
                 continue;
             }
             if let Some(arguments) = self.call_type_arguments(&value) {
@@ -2079,7 +2154,7 @@ impl Parser {
     fn function(
         &mut self,
         name: String,
-        public: bool,
+        public: Visibility,
         method: bool,
         routine: bool,
     ) -> Result<RawFunction, String> {
@@ -2179,7 +2254,7 @@ impl Parser {
             body,
         })
     }
-    fn class(&mut self, public: bool) -> Result<RawClass, String> {
+    fn class(&mut self, public: Visibility) -> Result<RawClass, String> {
         let name = self.name()?;
         errors::reserved(&name)?;
         self.cover_type(Some(("class", &name)));
@@ -2205,8 +2280,8 @@ impl Parser {
         let mut constructor = None;
         while !self.eat("end") {
             let member = self.at;
-            let member_public = self.eat("pub");
-            let class_only = !member_public && self.eat("private");
+            let member_public = self.visibility()?;
+            let class_only = member_public == Visibility::Private && self.eat("private");
             if matches!(self.peek(), "val" | "final" | "let") {
                 let mutable = self.eat("let");
                 let permits_mut = mutable || self.eat("val");
@@ -2285,9 +2360,6 @@ impl Parser {
                 }
                 let method = self.name()?;
                 let mut function = self.function(method, member_public, !static_method, false)?;
-                if !function.type_parameters.is_empty() {
-                    return Err(error(generics::GENERIC_METHOD));
-                }
                 function.static_method = static_method;
                 function.suspends = suspends;
                 methods.push(function);
@@ -2314,7 +2386,7 @@ impl Parser {
             extends,
         })
     }
-    fn interface(&mut self, public: bool) -> Result<RawInterface, String> {
+    fn interface(&mut self, public: Visibility) -> Result<RawInterface, String> {
         let name = self.name()?;
         errors::reserved(&name)?;
         let type_parameters = self.type_parameters()?;
@@ -2335,6 +2407,9 @@ impl Parser {
         while !self.eat("end") {
             self.eat("pub");
             let name = self.name()?;
+            if self.peek() == "<" {
+                return Err(error(generics::INTERFACE_METHOD));
+            }
             let (params, receiver) = self.parameters(true)?;
             if !self.eat(":") {
                 self.need("->")?;
@@ -2359,7 +2434,7 @@ impl Parser {
             methods,
         })
     }
-    fn actor(&mut self, public: bool) -> Result<RawActor, String> {
+    fn actor(&mut self, public: Visibility) -> Result<RawActor, String> {
         let isolated = self.eat("isolated");
         let serial = if isolated { false } else { self.eat("serial") };
         let unary = !isolated && !serial && self.eat("unary");
@@ -2582,7 +2657,7 @@ impl Parser {
     fn internal_name(&self) -> Result<String, String> {
         let mut words = self.tokens[self.at..].iter().map(String::as_str);
         let named = match words.next() {
-            Some("fnc" | "routine" | "class") => true,
+            Some("fnc" | "routine" | "class" | "type") => true,
             Some("susp") => words.next() == Some("fnc"),
             Some("define") => words
                 .find(|word| {
@@ -2592,7 +2667,10 @@ impl Parser {
                     )
                 })
                 .is_some_and(|word| {
-                    matches!(word, "class" | "struct" | "interface" | "enum" | "actor")
+                    matches!(
+                        word,
+                        "class" | "struct" | "interface" | "enum" | "actor" | "type"
+                    )
                 }),
             _ => false,
         };
@@ -2603,10 +2681,27 @@ impl Parser {
             )),
         }
     }
+    /// `pub`, `pub[pkg]` or nothing.
+    fn visibility(&mut self) -> Result<Visibility, String> {
+        if !self.eat("pub") {
+            return Ok(Visibility::Private);
+        }
+        if matches!(self.peek(), "[" | "(") {
+            let package = self.eat("[") && self.eat("pkg") && self.eat("]");
+            return package.then_some(Visibility::Package).ok_or_else(|| {
+                error("E_VISIBILITY: only `pub` and `pub[pkg]` are visibility keywords")
+            });
+        }
+        Ok(Visibility::Public)
+    }
     fn at_module(&self) -> bool {
         let word = |offset| self.tokens.get(self.at + offset).map(String::as_str);
-        word(0) == Some("define")
-            && (word(1) == Some("module") || (word(1) == Some("pub") && word(2) == Some("module")))
+        let marker = match (word(1), word(2)) {
+            (Some("pub"), Some("[")) => 4,
+            (Some("pub"), _) => 1,
+            _ => 0,
+        };
+        word(0) == Some("define") && word(1 + marker) == Some("module")
     }
     fn unit_body(&mut self, module: bool, allow_library: bool) -> Result<RawUnit, String> {
         let namespace_header = if self.eat("use") {
@@ -2629,16 +2724,15 @@ impl Parser {
         };
         let module = if module {
             if !self.at_module() {
-                return Err(error(
-                    "an imported module file must start with its module; import a file without one as a namespace",
-                ));
+                return Err(error("a compiler library must start with its module"));
             }
             self.need("define")?;
-            let public = self.eat("pub");
+            let public = self.visibility()?;
             self.need("module")?;
             let name = self.name()?;
             self.need("as")?;
-            Some((name, public))
+            // Every file of the package may use a plain module as well.
+            Some((name, public == Visibility::Public))
         } else {
             None
         };
@@ -2670,7 +2764,9 @@ impl Parser {
                 }
                 let outer = std::mem::take(&mut self.targets);
                 let outer_stores = std::mem::take(&mut self.stores);
-                file_modules.push(self.unit_body(true, false)?);
+                let mut module = self.unit_body(true, false)?;
+                module.internal_module = internal_module;
+                file_modules.push(module);
                 self.targets = outer;
                 self.stores = outer_stores;
                 continue;
@@ -2678,7 +2774,7 @@ impl Parser {
             if module.is_none() && self.eat("internal") {
                 internal.insert(self.internal_name()?);
             }
-            let mut public = self.eat("pub");
+            let mut public = self.visibility()?;
             if self.eat("declare") {
                 self.need("actor")?;
                 declared.push(self.name()?);
@@ -2690,7 +2786,7 @@ impl Parser {
                 grouped.extend(block.first().map(|method| method.owner.clone()));
                 methods.extend(block);
             } else if self.eat("define") {
-                public |= self.eat("pub");
+                public = public.max(self.visibility()?);
                 if self.eat("state") {
                     self.need("on")?;
                     self.need("actor")?;
@@ -2704,11 +2800,15 @@ impl Parser {
                     }
                     attached.push((actor, fields));
                 } else if self.eat("type") {
-                    aliases.push(self.type_alias("as")?);
+                    aliases.push(self.type_alias("as", public)?);
                 } else if self.eat("enum") {
                     enums.push(self.enumeration(public)?);
                 } else if self.eat("interface") {
                     interfaces.push(self.interface(public)?);
+                } else if self.peek() == "untrusted" {
+                    return Err(error(
+                        "an untrusted actor runs only inside a tenant VM, which this program is not",
+                    ));
                 } else if matches!(
                     self.peek(),
                     "actor" | "isolated" | "serial" | "unary" | "shared"
@@ -2728,7 +2828,7 @@ impl Parser {
             } else if self.eat("class") {
                 self.class_or_error(public, false, &mut classes, &mut errors)?;
             } else if self.eat("type") {
-                aliases.push(self.type_alias("=")?);
+                aliases.push(self.type_alias("=", public)?);
             } else {
                 let suspends = self.eat("susp");
                 let routine = !self.eat("fnc");
@@ -2812,6 +2912,8 @@ impl Parser {
         if allow_library
             && file_modules.len() == 1
             && classes.is_empty()
+            && errors.is_empty()
+            && aliases.is_empty()
             && enums.is_empty()
             && interfaces.is_empty()
             && actors.is_empty()
@@ -2824,12 +2926,14 @@ impl Parser {
         Ok(RawUnit {
             reach: Reach {
                 scope: None,
+                package: None,
                 module: module.is_some(),
                 internal,
             },
             uses_http,
             namespace,
             module,
+            internal_module: false,
             file_modules,
             classes,
             interfaces,
@@ -2841,6 +2945,7 @@ impl Parser {
             stores: std::mem::take(&mut self.stores),
             aliases,
             imports: HashMap::new(),
+            named: namespace::Named::default(),
             provider: None,
         })
     }
@@ -2851,26 +2956,22 @@ struct ModuleGraph {
     units: Vec<RawUnit>,
     paths: HashMap<PathBuf, usize>,
     libraries: HashMap<String, usize>,
+    /// The modules of files that hold more than one module.
+    modules: HashMap<(PathBuf, String), usize>,
+    dotted: namespace::DottedModules,
+    /// Files that an import binds as a whole.
+    bound: HashSet<usize>,
 }
 impl ModuleGraph {
-    /// Adds the program's file and the modules declared in it. A file module
-    /// sees the file's imports and the modules written before it.
-    fn add_root(&mut self, mut root: RawUnit) -> usize {
-        for mut module in std::mem::take(&mut root.file_modules) {
-            module.imports = root.imports.clone();
-            module.reach.scope.clone_from(&root.reach.scope);
-            let name = module.module.as_ref().map(|(name, _)| name.clone());
-            root.imports
-                .extend(name.map(|name| (name, self.units.len())));
-            self.units.push(module);
+    /// Adds the program's file and the modules declared in it.
+    fn add_root(&mut self, mut root: RawUnit) -> Result<usize, String> {
+        for module in std::mem::take(&mut root.file_modules) {
+            self.add_file_module(&mut root, module)?;
         }
         self.units.push(root);
-        self.units.len() - 1
+        Ok(self.units.len() - 1)
     }
     fn imported(&mut self, unit: &LinkedUnit) -> Result<usize, String> {
-        if unit.kind == LinkedImportKind::Function {
-            return Err(error("nominal module imports only"));
-        }
         if unit.compiler_owned {
             if let Some(index) = self.libraries.get(&unit.exported_name).copied() {
                 return Ok(index);
@@ -2885,8 +2986,8 @@ impl ModuleGraph {
                 "flow" => Some(cli::Provider::Flow),
                 _ => None,
             };
-            Self::validate_export(&parsed, unit)?;
-            parsed.imports = self.imports(&unit.imports)?;
+            Self::validate_export(&parsed, (false, None), unit)?;
+            self.bind_imports(&mut parsed, &unit.imports)?;
             let index = self.units.len();
             self.units.push(parsed);
             self.libraries.insert(unit.exported_name.clone(), index);
@@ -2896,33 +2997,84 @@ impl ModuleGraph {
             .source_identity
             .as_ref()
             .ok_or_else(|| error("missing resolved source identity"))?;
-        if let Some(index) = self.paths.get(path).copied() {
-            Self::validate_export(&self.units[index], unit)?;
-            return Ok(index);
+        let module = (path.clone(), unit.exported_name.clone());
+        if let Some(file) = self.paths.get(path).copied() {
+            let found = self.modules.get(&module).copied();
+            let exported = found.map(|index| &self.units[index]);
+            let parsed = &self.units[file];
+            let modules = self.modules.keys().any(|(other, _)| other == path);
+            let modules = modules || parsed.module.is_some();
+            Self::validate_export(parsed, (modules, exported), unit)?;
+            return Ok(found
+                .filter(|_| unit.kind == LinkedImportKind::Module)
+                .unwrap_or(file));
         }
-        let module = unit.kind == LinkedImportKind::Module;
-        let mut parsed = Parser::new(&unit.source, &unit.imports)?.unit(module, false)?;
-        Self::validate_export(&parsed, unit)?;
-        parsed.imports = self.imports(&unit.imports)?;
+        let mut parsed = {
+            let shared = self.dotted.seen_from(unit.scope.as_deref());
+            Parser::with_modules(&unit.source, &unit.imports, shared)?.unit(false, true)?
+        };
+        let mut modules = parsed.file_modules.iter();
+        let exported = modules.find(|inner| inner.is_module(&module.1));
+        let modules = parsed.module.is_some() || !parsed.file_modules.is_empty();
+        Self::validate_export(&parsed, (modules, exported), unit)?;
+        self.bind_imports(&mut parsed, &unit.imports)?;
         parsed.reach.scope.clone_from(&unit.scope);
+        parsed.reach.package.clone_from(&unit.package);
+        for mut inner in std::mem::take(&mut parsed.file_modules) {
+            inner.namespace.clone_from(&parsed.namespace);
+            let Some((name, _)) = inner.module.clone() else {
+                continue;
+            };
+            let index = self.add_file_module(&mut parsed, inner)?;
+            self.modules.insert((path.clone(), name), index);
+        }
         let index = self.units.len();
         self.units.push(parsed);
         self.paths.insert(path.clone(), index);
+        Ok(self
+            .modules
+            .get(&module)
+            .copied()
+            .filter(|_| unit.kind == LinkedImportKind::Module)
+            .unwrap_or(index))
+    }
+    /// Adds a module declared in `file`. It sees the file's imports and the
+    /// modules written before it.
+    fn add_file_module(
+        &mut self,
+        file: &mut RawUnit,
+        mut module: RawUnit,
+    ) -> Result<usize, String> {
+        module.imports = file.imports.clone();
+        module.named = file.named.clone();
+        module.reach.scope.clone_from(&file.reach.scope);
+        module.reach.package.clone_from(&file.reach.package);
+        let index = self.units.len();
+        if let Some((name, _)) = &module.module
+            && file.imports.insert(name.clone(), index).is_some()
+        {
+            return Err(error("duplicate module binding"));
+        }
+        self.units.push(module);
         Ok(index)
     }
-    /// A namespace import binds one file, so no other file of the program may
-    /// add to that file's namespace (atto-spec package-sources-and-authority-v1).
+    /// A namespace import binds one file, so no other imported file may add to
+    /// that namespace (atto-spec package-sources-and-authority-v1). Files of the
+    /// program's own namespace, and files loaded for theirs, share one scope. An
+    /// import of one declaration binds no namespace.
     fn check_whole_namespaces(&self, root: usize) -> Result<(), String> {
         for (index, unit) in self.units.iter().enumerate() {
-            if index == root || unit.module.is_some() {
+            let own =
+                unit.reach.scope.is_some() && unit.reach.scope == self.units[root].reach.scope;
+            if index == root || unit.module.is_some() || own || !self.bound.contains(&index) {
                 continue;
             }
             if let Some(name) = &unit.namespace
-                && self
-                    .units
-                    .iter()
-                    .enumerate()
-                    .any(|(other, unit)| other != index && unit.namespace.as_ref() == Some(name))
+                && self.units.iter().enumerate().any(|(other, unit)| {
+                    other != index
+                        && (other == root || self.bound.contains(&other))
+                        && unit.namespace.as_ref() == Some(name)
+                })
             {
                 return Err(error(format!(
                     "E_NAMESPACE_PARTIAL: more than one file adds to namespace {name}"
@@ -2939,7 +3091,13 @@ impl ModuleGraph {
             let Some(scope) = unit.reach.scope.as_deref() else {
                 continue;
             };
-            if unit.reach.module {
+            if let Some((name, _)) = &unit.module {
+                let internal = unit.internal_module;
+                let key = (scope, name.clone());
+                let (first, first_internal) = *seen.entry(key).or_insert((index, internal));
+                if self.file(first) != self.file(index) && !(internal && first_internal) {
+                    return Err(self.duplicate_name(name, first, index));
+                }
                 continue;
             }
             let classes = unit.classes.iter().map(|class| class.name.as_str());
@@ -2950,11 +3108,13 @@ impl ModuleGraph {
             let enums = unit.enums.iter().map(|declared| declared.export().0);
             let actors = unit.actors.iter().map(|actor| actor.name.as_str());
             let errors = unit.errors.iter().map(errors::RawError::name);
+            let aliases = unit.aliases.iter().map(|(name, _, _)| name.as_str());
             let types = classes
                 .chain(interfaces)
                 .chain(enums)
                 .chain(actors)
-                .chain(errors);
+                .chain(errors)
+                .chain(aliases);
             let functions = unit.functions.iter().map(|function| {
                 let types: Vec<_> = function.params.iter().map(|formal| &formal.ty).collect();
                 (
@@ -2966,29 +3126,53 @@ impl ModuleGraph {
                 let internal = unit.reach.internal.contains(name);
                 let (first, first_internal) =
                     *seen.entry((scope, key)).or_insert((index, internal));
-                if first != index && !(internal && first_internal) {
-                    return Err(error(format!(
-                        "E_DUPLICATE_NAME: {name} is declared in two files of one namespace: {} and {}",
-                        self.file(first),
-                        self.file(index)
-                    )));
+                if first != index
+                    && !(internal && first_internal)
+                    && (self.units[first].module.is_none() || self.file(first) != self.file(index))
+                {
+                    return Err(self.duplicate_name(name, first, index));
                 }
             }
         }
         Ok(())
     }
+    fn duplicate_name(&self, name: &str, first: usize, second: usize) -> String {
+        error(format!(
+            "E_DUPLICATE_NAME: {name} is declared in two files of one namespace: {} and {}",
+            self.file(first),
+            self.file(second)
+        ))
+    }
     fn file(&self, unit: usize) -> String {
-        let path = self.paths.iter().find(|(_, index)| **index == unit);
+        let files = self.paths.iter().map(|(path, index)| (path, *index));
+        let modules = self.modules.iter().map(|((path, _), index)| (path, *index));
+        let path = files.chain(modules).find(|(_, index)| *index == unit);
         path.map_or("the program's file".into(), |(path, _)| {
             path.display().to_string()
         })
     }
-    fn validate_export(parsed: &RawUnit, unit: &LinkedUnit) -> Result<(), String> {
-        if unit.kind == LinkedImportKind::Namespace {
-            if parsed.module.is_some() || !parsed.file_modules.is_empty() {
+    /// Checks an import of a file: whether it holds modules, and the one of
+    /// that name if it holds several.
+    fn validate_export(
+        parsed: &RawUnit,
+        (modules, module): (bool, Option<&RawUnit>),
+        unit: &LinkedUnit,
+    ) -> Result<(), String> {
+        // A file loaded for its namespace is not bound to a name.
+        if unit.local_name.starts_with('$') {
+            return Ok(());
+        }
+        if unit.kind != LinkedImportKind::Module {
+            if unit.kind == LinkedImportKind::Namespace && modules {
                 return Err(error(
                     "a file that declares modules cannot be imported as a namespace yet",
                 ));
+            }
+            if unit.kind != LinkedImportKind::Namespace {
+                return match unit.expected_namespace.as_deref() {
+                    Some(expected) => Self::check_namespace(parsed, expected),
+                    None => Ok(()),
+                };
             }
             // A file without a header has no name of its own.
             return match &parsed.namespace {
@@ -2999,39 +3183,63 @@ impl ModuleGraph {
                 _ => Ok(()),
             };
         }
+        if !modules && !unit.compiler_owned {
+            return Err(error(
+                "the file declares no module; import a file without one as a namespace",
+            ));
+        }
         // A file path never leaves its package, so only an import from another
         // package, which has an expected namespace, needs the module to be `pub`.
         let needs_public = unit.expected_namespace.is_some() && !unit.compiler_owned;
-        if parsed
+        if module
+            .unwrap_or(parsed)
             .module
             .as_ref()
             .is_none_or(|(name, public)| name != &unit.exported_name || (!public && needs_public))
         {
             return Err(error("module is missing or private"));
         }
-        if unit.expected_namespace.as_deref().is_some_and(|expected| {
-            let expected = (expected != crate::frontend::DEFAULT_NAMESPACE).then_some(expected);
-            parsed.namespace.as_deref() != expected
-        }) {
+        match unit.expected_namespace.as_deref() {
+            Some(expected) => Self::check_namespace(parsed, expected),
+            None => Ok(()),
+        }
+    }
+    fn check_namespace(parsed: &RawUnit, expected: &str) -> Result<(), String> {
+        let expected = (expected != crate::frontend::DEFAULT_NAMESPACE).then_some(expected);
+        if parsed.namespace.as_deref() != expected {
             return Err(error("package namespace mismatch"));
         }
         Ok(())
     }
-    fn imports(&mut self, imports: &[LinkedUnit]) -> Result<HashMap<String, usize>, String> {
-        let mut bindings = HashMap::new();
+    /// Loads the files that `user` imports and binds the local names.
+    fn bind_imports(&mut self, user: &mut RawUnit, imports: &[LinkedUnit]) -> Result<(), String> {
         for unit in imports {
             let index = self.imported(unit)?;
-            if bindings.insert(unit.local_name.clone(), index).is_some() {
+            let local = unit.local_name.clone();
+            if matches!(
+                unit.kind,
+                LinkedImportKind::Function | LinkedImportKind::Type(_)
+            ) {
+                namespace::import_one(user, &self.units[index], index, unit)?;
+                continue;
+            }
+            // No import can spell the name of a file loaded for its namespace.
+            if !local.starts_with('$') {
+                self.bound.insert(index);
+            }
+            if user.imports.insert(local, index).is_some() {
                 return Err(error("duplicate module binding"));
             }
         }
-        Ok(bindings)
+        Ok(())
     }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Ty {
     Int,
+    /// IEEE 754 binary64, kept as its 64 bits wherever an int could be.
+    Double,
     Bool,
     Text,
     Bytes,
@@ -3121,6 +3329,7 @@ pub enum Ty {
 fn primitive_type(name: &str) -> Option<Ty> {
     Some(match name {
         "int" => Ty::Int,
+        "double" | "f64" => Ty::Double,
         "bool" | "boolean" => Ty::Bool,
         "String" | "string" => Ty::Text,
         "void" => Ty::Void,
@@ -3150,7 +3359,7 @@ impl Ty {
     pub fn persistent_array_element(self) -> bool {
         matches!(
             self,
-            Self::Int | Self::Bool | Self::Enum(_) | Self::Bytes | Self::Channel(_)
+            Self::Int | Self::Double | Self::Bool | Self::Enum(_) | Self::Bytes | Self::Channel(_)
         )
     }
     fn owner(self) -> bool {
@@ -3226,6 +3435,9 @@ enum Access {
 pub enum Unary {
     Not,
     Negate,
+    /// The nearest `double` to an `int`.
+    ToDouble,
+    NegateDouble,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Binary {
@@ -3248,6 +3460,7 @@ pub enum Binary {
     Le,
     Gt,
     Ge,
+    Double(DoubleOp),
     And,
     Or,
     Concat,
@@ -3431,7 +3644,7 @@ pub struct ArrayFreeTypes {
 impl ArrayFreeTypes {
     pub fn ty(&self, ty: Ty) -> bool {
         match ty {
-            Ty::Int | Ty::Bool | Ty::Text | Ty::Void | Ty::Enum(_) => true,
+            Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::Void | Ty::Enum(_) => true,
             // The fields of an error are an int, a bool or a String.
             Ty::Error | Ty::ErrorClass(_) => true,
             Ty::Class(class) => self.class(class),
@@ -3468,6 +3681,7 @@ pub struct Program {
     pub uses_cleanup: bool,
     pub uses_pop: bool,
     pub uses_codepoints: bool,
+    pub uses_double_text: bool,
     pub uses_split: bool,
     /// An interface call has to choose between implementations.
     pub uses_dispatch: bool,
@@ -3479,6 +3693,9 @@ pub struct Program {
     pub threads: Vec<ThreadEntry>,
     pub serve_callbacks: Vec<usize>,
     pub mail_actors: Vec<MailActorProgram>,
+    /// The actors another host could run, in source order.
+    #[allow(dead_code)]
+    pub actor_interfaces: Vec<ActorInterface>,
     /// The code word and name of each error class, to report an uncaught one.
     pub errors: Vec<(i64, String)>,
 }
@@ -3540,6 +3757,9 @@ impl TypedValue {
             if held::target(&self.value).is_some() && !matches!(expected, Ty::Future(_)) {
                 return Err(held::not_awaited());
             }
+            if (self.ty, expected) == (Ty::Double, Ty::Int) {
+                return Err(error(double::NO_INT));
+            }
             return Err(error(format!(
                 "type mismatch: expected {expected:?}, found {:?}",
                 self.ty
@@ -3557,13 +3777,13 @@ impl TypedValue {
 struct Field {
     name: String,
     ty: Ty,
-    public: bool,
+    public: Visibility,
     mutable: bool,
     writable_ref: bool,
     init: Option<Expr>,
 }
 struct Interface {
-    public: bool,
+    public: Visibility,
     /// Every interface this one extends, directly or not.
     ancestors: Vec<usize>,
     methods: HashMap<(String, usize), InterfaceMethod>,
@@ -3589,7 +3809,7 @@ impl InterfaceMethod {
 struct Class {
     name: String,
     unit: usize,
-    public: bool,
+    public: Visibility,
     value_type: bool,
     inverted: bool,
     /// The class behind `InvertedArray` of this one.
@@ -3666,7 +3886,7 @@ struct Signature {
     unit: usize,
     owner: Option<usize>,
     constructor: Option<usize>,
-    public: bool,
+    public: Visibility,
     routine: bool,
     suspends: bool,
     actor: Option<usize>,
@@ -3756,6 +3976,9 @@ struct Declarations {
     unary_requests: HashMap<usize, Ty>,
     enums: Vec<enums::Enum>,
     enum_names: HashMap<(usize, String), usize>,
+    /// Names that a module sees in its namespace and does not pass on. The
+    /// number is the parameter count of a function.
+    lent: HashSet<(usize, String, Option<usize>)>,
     errors: Vec<errors::ErrorClass>,
     error_names: HashMap<(usize, String), usize>,
     targets: targets::TargetTypes,
@@ -3787,7 +4010,7 @@ impl Declarations {
         let fields = &self.classes[class].fields;
         if fields
             .iter()
-            .any(|f| f.mutable || !matches!(f.ty, Ty::Int | Ty::Bool | Ty::Text))
+            .any(|f| f.mutable || !matches!(f.ty, Ty::Int | Ty::Double | Ty::Bool | Ty::Text))
         {
             return None;
         }
@@ -3910,7 +4133,7 @@ impl Declarations {
         let copy = |ty: Ty| {
             matches!(
                 ty,
-                Ty::Int | Ty::Bool | Ty::Text | Ty::Enum(_) | Ty::Data(_)
+                Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::Enum(_) | Ty::Data(_)
             ) || self.copy_sum(ty)
         };
         match ty {
@@ -3932,12 +4155,6 @@ impl Declarations {
         Ty::Future(index)
     }
     /// Whether `unit` can use `name` of `owner` although it is not `pub`.
-    fn reaches(&self, owner: usize, name: &str, unit: usize) -> bool {
-        owner == unit
-            || self.units[owner]
-                .reach
-                .shares(name, &self.units[unit].reach)
-    }
     fn resolve_type(&self, unit: usize, ty: &TypeSyntax) -> Result<Ty, String> {
         if ty.lifetime.is_some() || ty.name.as_slice() == ["Borrow"] {
             return Err(error(
@@ -3958,7 +4175,7 @@ impl Declarations {
                     .map(|ty| self.resolve_member(unit, ty))
                     .collect::<Result<Vec<_>, _>>()?;
                 let first = *elements.first().ok_or_else(|| error("empty tuple type"))?;
-                if !matches!(first, Ty::Text | Ty::Int | Ty::Bool)
+                if !matches!(first, Ty::Text | Ty::Int | Ty::Double | Ty::Bool)
                     || elements.iter().any(|ty| *ty != first)
                 {
                     return Err(error(
@@ -4112,13 +4329,13 @@ impl Declarations {
                 .ok_or_else(|| error("unknown provider type"));
         }
         if let Some(class) = self.class_names.get(&(owner, name.clone())).copied() {
-            if !self.reaches(owner, name, unit) && !self.classes[class].public {
+            if !self.admits((owner, name, None), unit, self.classes[class].public) {
                 return Err(error(format!("private class {name}")));
             }
             return Ok(Ty::Class(class));
         }
         if let Some(interface) = self.interface_names.get(&(owner, name.clone())).copied() {
-            if !self.reaches(owner, name, unit) && !self.interfaces[interface].public {
+            if !self.admits((owner, name, None), unit, self.interfaces[interface].public) {
                 return Err(error(format!("private interface {name}")));
             }
             return Ok(Ty::Interface(interface));
@@ -4216,6 +4433,7 @@ impl Declarations {
                         }
                         Ty::Int
                         | Ty::Bool
+                        | Ty::Double
                         | Ty::Text
                         | Ty::Product(_)
                         | Ty::Enum(_)
@@ -4331,7 +4549,7 @@ impl Declarations {
         if self.classes[class]
             .fields
             .iter()
-            .any(|field| !matches!(field.ty, Ty::Int | Ty::Bool | Ty::Text))
+            .any(|field| !matches!(field.ty, Ty::Int | Ty::Double | Ty::Bool | Ty::Text))
         {
             return Err(error(
                 "E_LIFETIME: named lifetime profile requires scalar class fields",
@@ -4356,7 +4574,7 @@ impl Declarations {
                 || self.units.len() != 1
                 || self.units[unit].module.is_some()
                 || function.name.starts_with('$')
-                || (owner.is_none() && function.public)
+                || (owner.is_none() && function.public != Visibility::Private)
             {
                 return Err(error(
                     "E_LIFETIME: elided field result requires a synchronous single-file checked callable",
@@ -4367,7 +4585,7 @@ impl Declarations {
                 .map(Some);
         }
         if owner.is_some()
-            || function.public
+            || function.public != Visibility::Private
             || function.routine
             || function.suspends
             || function.static_method
@@ -4486,7 +4704,7 @@ impl Declarations {
         if !matches!(receiver.as_ref(), Expr::Name(name) if name == origin)
             || !self.classes[parent_class].fields.iter().any(|candidate| {
                 candidate.name == *field
-                    && (candidate.public || owner == Some(parent_class))
+                    && (candidate.public == Visibility::Public || owner == Some(parent_class))
                     && candidate.ty == result
             })
         {
@@ -4688,7 +4906,7 @@ impl Declarations {
         // Arbitrary generic members, owned generic returns and generic
         // module exports still require their own effect/type contracts.
         if owner.is_some()
-            || function.public
+            || function.public != Visibility::Private
             || function.routine
             || function.suspends
             || function.static_method
@@ -4740,7 +4958,7 @@ impl Declarations {
                 self.classes[id]
                     .fields
                     .iter()
-                    .all(|field| matches!(field.ty, Ty::Int | Ty::Bool | Ty::Text))
+                    .all(|field| matches!(field.ty, Ty::Int | Ty::Double | Ty::Bool | Ty::Text))
                     .then(|| (id, raw.name.clone()))
             })
             .collect();
@@ -4859,6 +5077,7 @@ impl Declarations {
             unary_requests: HashMap::new(),
             enums: Vec::new(),
             enum_names: HashMap::new(),
+            lent: HashSet::new(),
             errors: Vec::new(),
             error_names: HashMap::new(),
             targets: targets::TargetTypes::default(),
@@ -4996,6 +5215,12 @@ impl Declarations {
                 if let Some(init) = &field.init {
                     let actual = match init {
                         Expr::Int(_) => Ty::Int,
+                        Expr::Double(_) => Ty::Double,
+                        Expr::Prefix(op, operand)
+                            if op == "-" && matches!(operand.as_ref(), Expr::Double(_)) =>
+                        {
+                            Ty::Double
+                        }
                         Expr::Prefix(op, operand)
                             if op == "-" && matches!(operand.as_ref(), Expr::Int(_)) =>
                         {
@@ -5095,6 +5320,7 @@ impl Declarations {
                 }
             }
         }
+        result.share_functions();
         // References may name later actors, so classify every actor first.
         let http_graph = result.units.iter().any(|unit| unit.uses_http);
         for (unit, raw) in result.units.iter().enumerate() {
@@ -5123,19 +5349,22 @@ impl Declarations {
                         "actor {qualified}: only a general actor, whose receive takes ActorMail<T>, can migrate its state yet"
                     )));
                 }
+                if actor.isolated {
+                    // Never run it on the shared carriers instead.
+                    return Err(error(format!(
+                        "actor {qualified}: only a general actor, whose receive takes ActorMail<T>, can be isolated yet"
+                    )));
+                }
                 if actor.on_start.is_some() {
                     return Err(error("actor declares both init and on_start"));
                 }
                 let id = result.actors.len();
                 let index = result.functions.len();
                 let generic = if let Some((request, reply)) = actor.contract {
-                    if actor.isolated
-                        || actor.members.iter().any(|(member, _)| member.suspends)
+                    if actor.members.iter().any(|(member, _)| member.suspends)
                         || actor.receive.suspends
                     {
-                        return Err(error(
-                            "generic actor isolation/member suspension profile unavailable",
-                        ));
+                        return Err(error("generic actor member suspension profile unavailable"));
                     }
                     let message = result.resolve_member(unit, &request)?;
                     let reply = result.resolve_member(unit, &reply)?;
@@ -5293,7 +5522,10 @@ impl Declarations {
                     let ty = result.resolve_member(unit, &field.ty)?;
                     let has_initial = field.init.is_some();
                     if pipe.is_some()
-                        && !matches!(ty, Ty::Text | Ty::Int | Ty::Bool | Ty::ActorRef(_))
+                        && !matches!(
+                            ty,
+                            Ty::Text | Ty::Int | Ty::Double | Ty::Bool | Ty::ActorRef(_)
+                        )
                     {
                         return Err(error(
                             "emitting actor state requires a persistent scalar or ActorRef slot",
@@ -5301,6 +5533,7 @@ impl Declarations {
                     }
                     let initial = match (ty, field.init) {
                         (Ty::Int, Some(Expr::Int(value))) => Value::Int(value),
+                        (Ty::Double, Some(Expr::Double(bits))) => Value::Int(bits),
                         (Ty::Bool, Some(Expr::Bool(value))) => Value::Int(i64::from(value)),
                         (Ty::Text, Some(Expr::Text(value))) => Value::Text(value),
                         (Ty::Option(_), Some(Expr::Name(name)))
@@ -5311,14 +5544,17 @@ impl Declarations {
                         (
                             Ty::Int
                             | Ty::Bool
+                            | Ty::Double
                             | Ty::Text
                             | Ty::ActorRef(_)
                             | Ty::Class(_)
                             | Ty::Array(_),
                             None,
                         ) if pipe.is_some()
-                            || (matches!(ty, Ty::Class(_) | Ty::Array(_) | Ty::Int | Ty::Bool)
-                                && generic.as_ref().is_some_and(|g| g.v2)
+                            || (matches!(
+                                ty,
+                                Ty::Class(_) | Ty::Array(_) | Ty::Int | Ty::Double | Ty::Bool
+                            ) && generic.as_ref().is_some_and(|g| g.v2)
                                 && actor.init.is_some()) =>
                         {
                             Value::Int(0)
@@ -5600,7 +5836,7 @@ impl Declarations {
                 } else {
                     Loan::Borrow
                 };
-                if !implementation.public
+                if implementation.public != Visibility::Public
                     || implementation.params.first().map(|param| param.loan) != Some(receiver)
                     || implementation.result != contract.result
                     || implementation.params[1..]
@@ -5687,6 +5923,7 @@ struct Checker<'a> {
     external_reads: HashSet<usize>,
     uses_pop: bool,
     uses_codepoints: bool,
+    uses_double_text: bool,
     uses_split: bool,
     uses_dispatch: bool,
     uses_array_set: bool,
@@ -5756,6 +5993,7 @@ impl<'d> Checker<'d> {
             external_reads: HashSet::new(),
             uses_pop: false,
             uses_codepoints: false,
+            uses_double_text: false,
             uses_split: false,
             uses_dispatch: false,
             uses_array_set: false,
@@ -5904,6 +6142,9 @@ impl<'d> Checker<'d> {
         }
         if held::target(&value.value).is_some() && !matches!(expected, Ty::Future(_)) {
             return Err(held::not_awaited());
+        }
+        if (value.ty, expected) == (Ty::Double, Ty::Int) {
+            return Err(error(double::NO_INT));
         }
         Err(error(format!(
             "type mismatch: expected {expected:?}, found {:?}",
@@ -6500,7 +6741,10 @@ impl<'d> Checker<'d> {
         // `take!` ends the use of a value too, such as a string or an int.
         if binding.access == Access::Copy
             && (self.signature.copy
-                || matches!(binding.ty, Ty::Int | Ty::Bool | Ty::Text | Ty::Enum(_)))
+                || matches!(
+                    binding.ty,
+                    Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::Enum(_)
+                ))
         {
             if self
                 .capture_limit
@@ -6598,7 +6842,13 @@ impl<'d> Checker<'d> {
     /// rules (sockets, bytes, channels) are not.
     fn exchangeable(&self, ty: Ty) -> bool {
         match ty {
-            Ty::Int | Ty::Bool | Ty::Text | Ty::Enum(_) | Ty::Class(_) | Ty::Shared(_) => true,
+            Ty::Int
+            | Ty::Double
+            | Ty::Bool
+            | Ty::Text
+            | Ty::Enum(_)
+            | Ty::Class(_)
+            | Ty::Shared(_) => true,
             Ty::Array(kind) => self.exchangeable(self.declarations.array_element(kind)),
             Ty::Option(_) => self
                 .declarations
@@ -6677,6 +6927,9 @@ impl<'d> Checker<'d> {
         {
             let value = Self::returned(scope, value);
             return self.expression_expected(scope, &value, expected);
+        }
+        if let Some(value) = self.open_variant(scope, expr, expected)? {
+            return Ok(value);
         }
         if let Some(ty) = expected
             && let Some(value) = self.function_value(scope, expr, ty)?
@@ -6868,6 +7121,13 @@ impl<'d> Checker<'d> {
     fn guard_expression_allowed(expr: &Expr) -> bool {
         match expr {
             Expr::Int(_) | Expr::Bool(_) | Expr::Text(_) | Expr::Name(_) => true,
+            // `Poll<int>.Pending`, or `Poll.Pending` before its type is known.
+            Expr::Member(owner, _)
+                if matches!(owner.as_ref(), Expr::Type(_))
+                    || inference::open_site(owner).is_some() =>
+            {
+                true
+            }
             Expr::Member(receiver, _) => Self::guard_expression_allowed(receiver),
             Expr::Prefix(op, operand) => {
                 matches!(op.as_str(), "!" | "not" | "-" | "copy!!")
@@ -6963,6 +7223,7 @@ impl<'d> Checker<'d> {
                 Ty::Void
                     | Ty::Int
                     | Ty::Bool
+                    | Ty::Double
                     | Ty::Text
                     | Ty::ActorRef(_)
                     | Ty::Enum(_)
@@ -7143,7 +7404,7 @@ impl<'d> Checker<'d> {
             .enumerate()
             .find(|(_, candidate)| candidate.name == field)
             .ok_or_else(|| error("E_LIFETIME: unknown immediate result field"))?;
-        if !selected.public || selected.ty != Ty::Int {
+        if selected.public != Visibility::Public || selected.ty != Ty::Int {
             return Err(error(
                 "E_LIFETIME: result permits only an immediate public int field read",
             ));
@@ -7226,6 +7487,9 @@ impl<'d> Checker<'d> {
         {
             return self.open_call(scope, callee, site, args);
         }
+        if let Some(value) = self.open_variant(scope, expr, None)? {
+            return Ok(value);
+        }
         if let Some(value) = self.struct_literal(scope, expr)? {
             return Ok(value);
         }
@@ -7250,6 +7514,7 @@ impl<'d> Checker<'d> {
             }
             Expr::Variant(..) => unreachable!("resolved field literal"),
             Expr::Int(n) => TypedValue::plain(Ty::Int, Value::Int(*n)),
+            Expr::Double(bits) => TypedValue::plain(Ty::Double, Value::Int(*bits)),
             Expr::Bool(n) => TypedValue::plain(Ty::Bool, Value::Int(i64::from(*n))),
             Expr::Text(s) => TypedValue::plain(Ty::Text, Value::Text(s.clone())),
             Expr::Spawn(actor, args, capacity, selection) => {
@@ -7592,7 +7857,10 @@ impl<'d> Checker<'d> {
                     // Like a function, a constructor without `pub` belongs to its module.
                     let own_module = signature.unit == self.signature.unit
                         && !self.declarations.class_only_constructors.contains(&class);
-                    if !signature.public && !own_module && self.signature.owner != Some(class) {
+                    if !self.opens(signature.public, signature.unit)
+                        && !own_module
+                        && self.signature.owner != Some(class)
+                    {
                         return Err(error("private explicit constructor"));
                     }
                     if arguments.len() != signature.params.len() {
@@ -7778,7 +8046,8 @@ impl<'d> Checker<'d> {
                             .ok_or_else(|| error("unknown moved field"))?;
                         let binding = Self::local(scope, name)?;
                         if !field.ty.owner()
-                            || (!field.public && self.signature.owner != Some(class))
+                            || (self.signature.owner != Some(class)
+                                && !self.opens(field.public, self.declarations.classes[class].unit))
                             || binding.access != Access::Own
                             || binding.moved_fields.contains(&index)
                             || self.temporary_loans.contains(&binding.index)
@@ -7876,13 +8145,15 @@ impl<'d> Checker<'d> {
                         Box::new(self.expression(scope, operand)?.expect(Ty::Bool, false)?),
                     ),
                 ),
-                "-" => TypedValue::plain(
-                    Ty::Int,
-                    Value::Unary(
-                        Unary::Negate,
-                        Box::new(self.expression(scope, operand)?.expect(Ty::Int, false)?),
-                    ),
-                ),
+                "-" => {
+                    let inner = self.expression(scope, operand)?;
+                    if inner.ty == Ty::Double {
+                        double::negate(inner)
+                    } else {
+                        let value = Box::new(inner.expect(Ty::Int, false)?);
+                        TypedValue::plain(Ty::Int, Value::Unary(Unary::Negate, value))
+                    }
+                }
                 "~" => TypedValue::plain(
                     Ty::Int,
                     Value::Binary(
@@ -7934,6 +8205,9 @@ impl<'d> Checker<'d> {
                     let skipped = audit.leave_branch(&before_right, &before_right);
                     audit.join(right, skipped);
                 }
+                if double::applies(op, lhs.ty, rhs.ty) {
+                    return double::binary(op, lhs, rhs);
+                }
                 if lhs.ty != rhs.ty {
                     if [&lhs, &rhs]
                         .iter()
@@ -7957,7 +8231,6 @@ impl<'d> Checker<'d> {
                     ("+", Ty::Int) => (Binary::Add, Ty::Int),
                     ("-", Ty::Int) => (Binary::Sub, Ty::Int),
                     ("*", Ty::Int) => (Binary::Mul, Ty::Int),
-                    ("/", Ty::Int) => return Err(error(crate::frontend::INT_DIVISION)),
                     ("&", Ty::Int) => (Binary::BitAnd, Ty::Int),
                     ("^^", Ty::Int) => (Binary::BitXor, Ty::Int),
                     ("<<<", Ty::Int) => (Binary::ShiftLeft, Ty::Int),
@@ -8054,8 +8327,10 @@ impl<'d> Checker<'d> {
                 else {
                     return Ok(None);
                 };
-                if !self.declarations.classes[class].public
-                    && !self.declarations.reaches(*unit, name, current)
+                let public = self.declarations.classes[class].public;
+                if !self
+                    .declarations
+                    .admits((*unit, name, None), current, public)
                 {
                     return Err(error("private static class"));
                 }
@@ -8092,7 +8367,12 @@ impl<'d> Checker<'d> {
             .declarations
             .resolve_type(self.signature.unit, &member.result)?;
         let generic = self.declarations.actors[actor].owned_state();
-        if !generic && !matches!(result_ty, Ty::Void | Ty::Bool | Ty::Int | Ty::Text) {
+        if !generic
+            && !matches!(
+                result_ty,
+                Ty::Void | Ty::Bool | Ty::Int | Ty::Double | Ty::Text
+            )
+        {
             return Err(error(
                 "native actor member currently requires scalar result",
             ));
@@ -8251,7 +8531,7 @@ impl<'d> Checker<'d> {
             let mut element = None;
             for arg in args {
                 let value = self.expression(scope, arg)?;
-                if !matches!(value.ty, Ty::Int | Ty::Bool | Ty::Text)
+                if !matches!(value.ty, Ty::Int | Ty::Double | Ty::Bool | Ty::Text)
                     || element.is_some_and(|ty| ty != value.ty)
                 {
                     return Err(error(
@@ -8280,10 +8560,11 @@ impl<'d> Checker<'d> {
             if value.ty == Ty::Text {
                 return Ok(value);
             }
-            if !matches!(value.ty, Ty::Int | Ty::Bool) {
+            if !matches!(value.ty, Ty::Int | Ty::Double | Ty::Bool) {
                 return Err(error("to_string requires scalar value"));
             }
             self.uses_text = true;
+            self.uses_double_text |= value.ty == Ty::Double;
             return Ok(TypedValue::plain(
                 Ty::Text,
                 Value::ToText(value.ty, Box::new(value.value)),
@@ -8359,11 +8640,12 @@ impl<'d> Checker<'d> {
                         return Err(error("stdio output arity"));
                     };
                     let value = self.expression(scope, arg)?;
-                    if !matches!(value.ty, Ty::Int | Ty::Bool | Ty::Text) {
+                    if !matches!(value.ty, Ty::Int | Ty::Double | Ty::Bool | Ty::Text) {
                         return Err(error("unsupported stdio output value"));
                     }
                     self.uses_stdout = true;
                     self.uses_text = true;
+                    self.uses_double_text |= value.ty == Ty::Double;
                     return Ok(TypedValue::plain(
                         Ty::Void,
                         Value::Print(value.ty, false, name != "print", Box::new(value.value)),
@@ -8421,9 +8703,7 @@ impl<'d> Checker<'d> {
                         .static_names
                         .get(&(class, name.clone(), args.len()))
                         .ok_or_else(|| error(format!("unknown static method or arity {name}")))?;
-                    if self.signature.owner != Some(class)
-                        && !self.declarations.functions[index].public
-                    {
+                    if self.signature.owner != Some(class) && !self.opens_function(index) {
                         return Err(error("private static method"));
                     }
                     index
@@ -8435,9 +8715,9 @@ impl<'d> Checker<'d> {
                         .function_names
                         .get(&(*imported, name.clone(), args.len()))
                         .ok_or_else(|| error("unknown imported member or arity"))?;
-                    if !self.declarations.functions[index].public
-                        && !self.declarations.reaches(*imported, name, unit)
-                    {
+                    let public = self.declarations.functions[index].public;
+                    let target = (*imported, name.as_str(), Some(args.len()));
+                    if !self.declarations.admits(target, unit, public) {
                         return Err(error("private imported function"));
                     }
                     index
@@ -8789,9 +9069,7 @@ impl<'d> Checker<'d> {
                         .get(&(class, name.clone(), args.len()))
                         .ok_or_else(|| error(format!("unknown method or arity {name}")))?;
                     self.declarations.uses_method(index);
-                    if self.signature.owner != Some(class)
-                        && !self.declarations.functions[index].public
-                    {
+                    if self.signature.owner != Some(class) && !self.opens_function(index) {
                         return Err(error("private method"));
                     }
                     let signature = &self.declarations.functions[index];
@@ -9077,7 +9355,7 @@ impl<'d> Checker<'d> {
             match ty {
             Ty::Array(id) => self.declarations.array_element(id).persistent_array_element(),
             Ty::Class(id) => self.declarations.classes[id].fields.iter().all(|field| {
-                matches!(field.ty, Ty::Int | Ty::Bool | Ty::Enum(_))
+                matches!(field.ty, Ty::Int | Ty::Double | Ty::Bool | Ty::Enum(_))
                     || (!field.mutable && (matches!(field.ty, Ty::Channel(_)) || matches!(field.ty, Ty::Array(array) if self.declarations.array_element(array).persistent_array_element())))
             }),
             Ty::Option(_) => self.declarations.byte_option_schema(ty).is_some(),
@@ -9135,7 +9413,7 @@ impl<'d> Checker<'d> {
     }
     fn numeric_continuation_operand(value: &Value) -> bool {
         match value {
-            Value::Await(ty, _) => matches!(ty, Ty::Int | Ty::Bool),
+            Value::Await(ty, _) => matches!(ty, Ty::Int | Ty::Double | Ty::Bool),
             Value::Binary(
                 Binary::Add
                 | Binary::Sub
@@ -9148,7 +9426,8 @@ impl<'d> Checker<'d> {
                 | Binary::Lt
                 | Binary::Le
                 | Binary::Gt
-                | Binary::Ge,
+                | Binary::Ge
+                | Binary::Double(_),
                 left,
                 right,
             ) => {
@@ -9829,7 +10108,10 @@ impl<'d> Checker<'d> {
                     let scoped_ingress = if self.tail_initial_reads != reads_before {
                         LoopScratch::Tail
                     } else if self.channel_reads != channel_reads_before
-                        && matches!(self.signature.result, Ty::Void | Ty::Int | Ty::Bool)
+                        && matches!(
+                            self.signature.result,
+                            Ty::Void | Ty::Int | Ty::Double | Ty::Bool
+                        )
                         && self.can_scope_channel_loop(
                             &before,
                             &body,
@@ -9974,7 +10256,10 @@ impl<'d> Checker<'d> {
                     }
                     returned = statement_index + 1 == statement_count && !loop_can_exit(&body);
                     let scoped = self.channel_reads != channel_reads_before
-                        && matches!(self.signature.result, Ty::Void | Ty::Int | Ty::Bool)
+                        && matches!(
+                            self.signature.result,
+                            Ty::Void | Ty::Int | Ty::Double | Ty::Bool
+                        )
                         && self.can_scope_channel_loop(
                             scope,
                             &body,
@@ -10501,7 +10786,12 @@ fn checked(
     require_entry: bool,
     report: Option<&mut BorrowReport<'_>>,
 ) -> Result<Option<Program>, String> {
-    let root = Parser::new(source, imports)?.unit(false, !require_entry)?;
+    let dotted = namespace::DottedModules::of(imports)?;
+    let scope = imports
+        .iter()
+        .find_map(|unit| unit.importer_scope.as_deref());
+    let root = Parser::with_modules(source, imports, dotted.seen_from(scope))?
+        .unit(false, !require_entry)?;
     checked_root(root, imports, require_entry, report)
 }
 
@@ -10511,7 +10801,10 @@ fn checked_root(
     require_entry: bool,
     mut report: Option<&mut BorrowReport<'_>>,
 ) -> Result<Option<Program>, String> {
-    let mut graph = ModuleGraph::default();
+    let mut graph = ModuleGraph {
+        dotted: namespace::DottedModules::of(imports)?,
+        ..ModuleGraph::default()
+    };
     let library_module = root.module.is_some();
     if !require_entry
         && !library_module
@@ -10524,8 +10817,11 @@ fn checked_root(
         return Err(error("source library has no declarations"));
     }
     targets::wrap_result_main(&mut root);
-    root.imports = graph.imports(imports)?;
+    graph.bind_imports(&mut root, imports)?;
     root.reach.scope = imports.iter().find_map(|unit| unit.importer_scope.clone());
+    root.reach.package = imports
+        .iter()
+        .find_map(|unit| unit.importer_package.clone());
     let mut names: HashSet<&str> = root.imports.keys().map(String::as_str).collect();
     for module in &root.file_modules {
         if let Some((name, _)) = &module.module
@@ -10534,9 +10830,10 @@ fn checked_root(
             return Err(error("duplicate module binding"));
         }
     }
-    let root_id = graph.add_root(root);
+    let root_id = graph.add_root(root)?;
     graph.check_whole_namespaces(root_id)?;
     graph.check_shared_names()?;
+    graph.share_modules();
     let mut pass = |units, answers: &_, found| {
         checked_units(
             units,
@@ -10549,7 +10846,11 @@ fn checked_root(
     let mut answers = inference::Answers::default();
     let generic = |unit: &RawUnit| {
         let mut functions = unit.functions.iter();
+        let mut enums = unit.enums.iter();
+        let mut methods = unit.classes.iter().flat_map(|class| &class.methods);
         functions.any(|function| !function.type_parameters.is_empty())
+            || methods.any(|method| !method.type_parameters.is_empty())
+            || enums.any(|item| !item.type_parameters.is_empty())
     };
     if !graph.units.iter().any(generic) {
         return pass(graph.units, &answers, Rc::default());
@@ -10594,7 +10895,7 @@ fn checked_units(
     };
     let root_suspends = if let Some(entry) = entry {
         let signature = &declarations.functions[entry];
-        if !signature.public
+        if signature.public != Visibility::Public
             || !signature.params.is_empty()
             || !matches!(signature.result, Ty::Int | Ty::Void)
         {
@@ -10636,6 +10937,7 @@ fn checked_units(
     let mut lambdas = Vec::new();
     let mut uses_pop = false;
     let mut uses_codepoints = false;
+    let mut uses_double_text = false;
     let mut uses_split = false;
     let mut uses_dispatch = false;
     let mut uses_array_set = false;
@@ -10725,6 +11027,7 @@ fn checked_units(
         }
         uses_pop |= checker.uses_pop;
         uses_codepoints |= checker.uses_codepoints;
+        uses_double_text |= checker.uses_double_text;
         uses_split |= checker.uses_split;
         uses_dispatch |= checker.uses_dispatch;
         uses_array_set |= checker.uses_array_set;
@@ -10787,10 +11090,12 @@ fn checked_units(
         ));
     }
     let mail_actors = declarations.mail_programs(&mail_tasks);
+    let actor_interfaces = declarations.actor_interfaces()?;
     let array_free = declarations.array_free_types();
     let threads = declarations.thread_entries.take();
     Ok(entry.map(|entry| Program {
         mail_actors,
+        actor_interfaces,
         errors: declarations.error_identities(),
         functions,
         array_free,
@@ -10807,6 +11112,7 @@ fn checked_units(
         uses_cleanup,
         uses_pop,
         uses_codepoints,
+        uses_double_text,
         uses_split,
         uses_dispatch,
         uses_array_set,
@@ -10834,6 +11140,48 @@ mod library_checks {
         return;
       }
     end"#;
+
+    #[test]
+    fn a_host_learns_the_types_an_actor_takes_keeps_and_answers() {
+        let program = parse(
+            r#"
+            define enum Job { Write { text: String }, Stop }
+            define actor Clerk as
+              let Job last = Job.Stop;
+              let Array<int> seen = new Array<int>();
+              init(String first): void { }
+              receive(ActorMail<Job | String> mail): void { }
+            end
+            define class Ask implements UnaryRequest<int> as pub val int value; end
+            define unary actor Adder receives Ask sends int as
+              receive(ActorMail<Ask> mail): int { return mail.value.value; }
+            end
+            pub fnc main(): int { return 0; }
+            "#,
+            &[],
+        )
+        .unwrap();
+        let names = |types: &[ActorType]| {
+            let names: Vec<_> = types.iter().map(|ty| ty.name.clone()).collect();
+            names.join(" ")
+        };
+        let [clerk, adder] = &program.actor_interfaces[..] else {
+            panic!("two actors")
+        };
+        assert_eq!((clerk.actor, clerk.name.as_str()), (0, "Clerk"));
+        assert!(matches!(clerk.kind, ActorKind::Mail(0)));
+        assert_eq!(names(&clerk.init), "String");
+        assert_eq!(clerk.messages.len(), 2);
+        assert!(clerk.messages[0].name.contains("Job"));
+        assert_eq!(clerk.messages[1].name, "String");
+        assert!(clerk.replies.is_empty());
+        let state: Vec<_> = clerk.state.iter().flatten().collect();
+        assert_eq!(state[0].name, clerk.messages[0].name);
+        assert_eq!(state[1].name, "[int]");
+        assert!(matches!(adder.kind, ActorKind::Request));
+        assert!(names(&adder.messages).contains("Ask"));
+        assert_eq!(names(&adder.replies), "int");
+    }
 
     #[test]
     fn spawn_supervisor_selection_is_explicit_and_authenticated() {
@@ -11299,6 +11647,8 @@ mod library_checks {
             source_identity: Some(PathBuf::from("/library.atto")),
             scope: None,
             importer_scope: None,
+            package: None,
+            importer_package: None,
         };
         let source = "pub fnc main(): int { val b = new library.Box(); return b.answer(); }";
         assert!(parse(source, &[imported("Entry")]).is_ok());
