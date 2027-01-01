@@ -24,17 +24,19 @@
 +pub use nio::{BytesOp, NIO_PAIR_SCHEMA, NioOp};
 +pub use thread::ThreadEntry;
  #[path = "nominal_alias.rs"]
-@@ -38,3 +41,3 @@
+@@ -40,3 +43,3 @@
  mod function;
 -pub(crate) use function::Targets;
 +pub use function::Targets;
  #[path = "nominal_actor.rs"]
-@@ -55,3 +58,3 @@
+@@ -57,4 +60,4 @@
  mod targets;
+-pub(crate) use errors::ERROR_HAS_FIELDS;
 -pub(crate) use generic_actor::{
++pub use errors::ERROR_HAS_FIELDS;
 +pub use generic_actor::{
      ActorProtocol, ActorValueLayout, ActorValueShape, GenericActorSignature, MAIL_SCHEMA,
-@@ -59,5 +62,5 @@
+@@ -62,5 +65,5 @@
  };
 -pub(crate) use mail::{MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA};
 -pub(crate) use migration::{MailDefault, MailField};
@@ -43,28 +45,28 @@
 +pub use migration::{MailDefault, MailField};
 +pub use stream::StreamStage;
  
-@@ -83,3 +86,5 @@
+@@ -86,3 +89,5 @@
  fn lex_at(source: &str) -> Result<(Vec<String>, Vec<usize>), String> {
 -    use crate::frontend::{line_break_width, quoted_source, skip_block_comment};
 +    use crate::frontend::{
 +        line_break_width, primitive_spelling::canonical_after, quoted_source, skip_block_comment,
 +    };
      if source.len() > MAX_SOURCE {
-@@ -179,2 +184,3 @@
+@@ -198,2 +203,3 @@
          }
 +        let word = canonical_after(tokens.last().map(String::as_str), word);
          tokens.push(word.to_owned());
-@@ -381,3 +387,3 @@
+@@ -404,3 +410,3 @@
  #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 -pub(crate) enum SupervisorSelection {
 +pub enum SupervisorSelection {
      InheritedLegacy,
-@@ -2813,3 +2819,3 @@
+@@ -2975,3 +2981,3 @@
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 -pub(crate) enum Ty {
 +pub enum Ty {
      Int,
-@@ -2925,6 +2931,6 @@
+@@ -3089,6 +3095,6 @@
  }
 -pub(crate) const ERROR_SCHEMA: i64 = 1 << 25;
 +pub const ERROR_SCHEMA: i64 = 1 << 25;
@@ -73,22 +75,22 @@
 -    pub(crate) fn persistent_array_element(self) -> bool {
 +    pub fn persistent_array_element(self) -> bool {
          matches!(
-@@ -3003,3 +3009,3 @@
+@@ -3168,3 +3174,3 @@
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 -pub(crate) enum Unary {
 +pub enum Unary {
      Not,
-@@ -3008,3 +3014,3 @@
+@@ -3173,3 +3179,3 @@
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 -pub(crate) enum Binary {
 +pub enum Binary {
      Add,
-@@ -3035,3 +3041,3 @@
+@@ -3200,3 +3206,3 @@
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 -pub(crate) enum ProcessOp {
 +pub enum ProcessOp {
      UniqueId,
-@@ -3041,9 +3047,9 @@
+@@ -3206,9 +3212,9 @@
  #[derive(Clone, Copy)]
 -pub(crate) struct FlatShape {
 -    pub(crate) schema: i64,
@@ -103,22 +105,34 @@
 -pub(crate) enum Value {
 +pub enum Value {
      Int(i64),
-@@ -3119,3 +3125,3 @@
+@@ -3292,10 +3298,10 @@
+ #[derive(Clone, Copy, PartialEq, Eq)]
+-pub(crate) struct TrapLayers {
+-    pub(crate) target: i64,
+-    pub(crate) wrapped: i64,
+-    pub(crate) inner: i64,
+-    pub(crate) option: bool,
++pub struct TrapLayers {
++    pub target: i64,
++    pub wrapped: i64,
++    pub inner: i64,
++    pub option: bool,
+ }
  #[derive(Clone, Copy, PartialEq, Eq)]
 -pub(crate) enum LoopScratch {
 +pub enum LoopScratch {
      None,
-@@ -3125,3 +3131,3 @@
+@@ -3305,3 +3311,3 @@
  #[derive(Clone)]
 -pub(crate) enum Instruction {
 +pub enum Instruction {
      Let(usize, Value),
-@@ -3151,3 +3157,3 @@
+@@ -3336,3 +3342,3 @@
  }
 -pub(crate) fn loop_can_exit(body: &[Instruction]) -> bool {
 +pub fn loop_can_exit(body: &[Instruction]) -> bool {
      body.iter().any(|instruction| match instruction {
-@@ -3160,17 +3166,17 @@
+@@ -3346,17 +3352,17 @@
  }
 -pub(crate) struct Function {
 -    pub(crate) routine: bool,
@@ -150,27 +164,27 @@
 +    pub captures: Vec<(usize, Ty)>,
 +    pub layout: Option<ActorValueLayout>,
  }
-@@ -3179,3 +3185,3 @@
+@@ -3365,3 +3371,3 @@
  #[derive(Default, PartialEq)]
 -pub(crate) struct ArrayFreeTypes {
 +pub struct ArrayFreeTypes {
      /// Per class, whether each field is free of arrays.
-@@ -3186,3 +3192,3 @@
+@@ -3372,3 +3378,3 @@
  impl ArrayFreeTypes {
 -    pub(crate) fn ty(&self, ty: Ty) -> bool {
 +    pub fn ty(&self, ty: Ty) -> bool {
          match ty {
-@@ -3195,3 +3201,3 @@
+@@ -3383,3 +3389,3 @@
      }
 -    pub(crate) fn class(&self, class: usize) -> bool {
 +    pub fn class(&self, class: usize) -> bool {
          self.classes
-@@ -3200,3 +3206,3 @@
+@@ -3388,3 +3394,3 @@
      }
 -    pub(crate) fn field(&self, class: usize, field: usize) -> bool {
 +    pub fn field(&self, class: usize, field: usize) -> bool {
          self.classes
-@@ -3207,28 +3213,28 @@
+@@ -3395,31 +3401,31 @@
  }
 -pub(crate) struct Program {
 -    pub(crate) functions: Vec<Function>,
@@ -185,6 +199,7 @@
 -    pub(crate) uses_cli: bool,
 -    pub(crate) uses_channel_probe: bool,
 -    pub(crate) uses_nio: bool,
+-    pub(crate) uses_cleanup: bool,
 -    pub(crate) uses_pop: bool,
 -    pub(crate) uses_codepoints: bool,
 -    pub(crate) uses_split: bool,
@@ -201,6 +216,7 @@
 +    pub uses_cli: bool,
 +    pub uses_channel_probe: bool,
 +    pub uses_nio: bool,
++    pub uses_cleanup: bool,
 +    pub uses_pop: bool,
 +    pub uses_codepoints: bool,
 +    pub uses_split: bool,
@@ -223,8 +239,11 @@
 +    pub threads: Vec<ThreadEntry>,
 +    pub serve_callbacks: Vec<usize>,
 +    pub mail_actors: Vec<MailActorProgram>,
+     /// The code word and name of each error class, to report an uncaught one.
+-    pub(crate) errors: Vec<(i64, String)>,
++    pub errors: Vec<(i64, String)>,
  }
-@@ -3429,21 +3435,21 @@
+@@ -3620,21 +3626,21 @@
  }
 -pub(crate) struct ActorStateField {
 -    pub(crate) name: String,
@@ -264,17 +283,17 @@
 +    pub init: Option<usize>,
 +    pub retire: Option<usize>,
      retire_effects: (bool, bool),
-@@ -9838,3 +9844,3 @@
+@@ -10325,3 +10331,3 @@
  
 -pub(crate) fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
 +pub fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
      checked(source, imports, true, None)?.ok_or_else(|| error("main is missing"))
-@@ -9845,3 +9851,3 @@
+@@ -10332,3 +10338,3 @@
  /// an actual declared entry, nor silently accept an invalid main.
 -pub(crate) fn check(source: &str, imports: &[LinkedUnit]) -> Result<(), String> {
 +pub fn check(source: &str, imports: &[LinkedUnit]) -> Result<(), String> {
      checked(source, imports, false, None).map(|_| ())
-@@ -9860,3 +9866,3 @@
+@@ -10347,3 +10353,3 @@
  /// publishes guest code. Pre-ownership failures do not invent an MIR.
 -pub(crate) fn borrow_report(
 +pub fn borrow_report(
