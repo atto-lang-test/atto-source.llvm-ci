@@ -17,20 +17,47 @@ use std::path::Path;
 /// Parse the actual declared .atto package graph. The entry and every linked
 /// module are bounded, no-follow admitted and checked by the typed source reader.
 pub fn parse_file(path: &Path) -> Result<Program, String> {
-    let (body, imports) = read_graph(path)?;
-    parse(&body, &imports)
+    compile_graph(path, parse)
 }
 
 /// A program of one file, for tools that do not follow imports.
 pub fn read_single_file(path: &Path) -> Result<String, String> {
-    let source = read_source(path)?;
-    if module_link::source_with_import_header(&source)?.is_some() {
+    let (source, body, _) = read_graph(path)?;
+    if body != source {
         return Err("E_COVERAGE_UNSUPPORTED: imported modules are not instrumented".into());
     }
     Ok(source)
 }
 
-fn read_source(path: &Path) -> Result<String, String> {
+/// A refused program is compiled again with the files of its namespaces that
+/// declare the names it uses without an import, if there are any.
+fn compile_graph<T>(
+    path: &Path,
+    compile: impl Fn(&str, &[LinkedUnit]) -> Result<T, String>,
+) -> Result<T, String> {
+    let (source, body, imports) = read_graph(path)?;
+    let error = match compile(&body, &imports) {
+        Ok(program) => return Ok(program),
+        Err(error) => error,
+    };
+    match module_link::load_with_namespaces(path, &source) {
+        Ok(None) => Err(error),
+        Ok(Some(program)) => compile(&program.body, &program.units).map_err(|error| {
+            let files: Vec<_> = program
+                .siblings
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect();
+            format!("{error}\nalso read for the namespace: {}", files.join(", "))
+        }),
+        Err(other) => Err(format!(
+            "{error}\nlooking for other files of the namespace: {other}"
+        )),
+    }
+}
+
+/// The source of the entry, and its body and units.
+fn read_graph(path: &Path) -> Result<(String, String, Vec<LinkedUnit>), String> {
     if path.extension().and_then(|extension| extension.to_str()) != Some("atto") {
         return Err("E_NOMINAL_SOURCE: canonical .atto source required".into());
     }
@@ -44,24 +71,18 @@ fn read_source(path: &Path) -> Result<String, String> {
     }
     let source = std::str::from_utf8(&bytes).map_err(|_| "source is not valid UTF-8")?;
     frontend::reject_source_unicode_controls(source)?;
-    Ok(source.to_owned())
-}
-
-fn read_graph(path: &Path) -> Result<(String, Vec<LinkedUnit>), String> {
-    let source = read_source(path)?;
-    let (body, imports) = if let Some(header) = module_link::source_with_import_header(&source)? {
+    let (body, imports) = if let Some(header) = module_link::source_with_import_header(source)? {
         module_link::load_nominal_linked_units(path, header)?
     } else {
-        (source, Vec::new())
+        (source.to_owned(), Vec::new())
     };
-    Ok((body, imports))
+    Ok((source.to_owned(), body, imports))
 }
 
 /// Validate a declaration-only unit through the same package graph and
 /// complete source ownership/type checker, without fabricating an entry.
 pub fn check_file(path: &Path) -> Result<(), String> {
-    let (body, imports) = read_graph(path)?;
-    check(&body, &imports)
+    compile_graph(path, check)
 }
 
 /// Report the same checked single-file ownership graph over authenticated source bytes.

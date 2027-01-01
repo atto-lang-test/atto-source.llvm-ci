@@ -78,16 +78,16 @@
                  init_types,
 +                init_names,
                  state_kinds,
-@@ -1432,2 +1449,3 @@
+@@ -1438,2 +1455,3 @@
                      init: mail.init_layouts.clone(),
 +                    arguments: mail.arguments(),
                      state_kinds: mail.state_kinds.clone(),
-@@ -1449,3 +1467,3 @@
+@@ -1455,3 +1473,3 @@
  }
 -pub(crate) const SEND_ERROR_SCHEMA: i64 = (1 << 25) + 9;
 +pub const SEND_ERROR_SCHEMA: i64 = (1 << 25) + 9;
  pub(super) const RESULT_OK: i64 = 11;
-@@ -1473,2 +1491,26 @@
+@@ -1479,2 +1497,26 @@
      // from reading the arrays of the old code as something else.
 +    #[test]
 +    fn arguments_are_described_apart_from_the_contract() {

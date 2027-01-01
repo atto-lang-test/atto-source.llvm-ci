@@ -495,7 +495,11 @@ impl Checker<'_> {
             };
         };
         let target = &self.declarations.functions[*index];
-        if owner != self.signature.unit && !target.public {
+        let key = (owner, name, Some(params.len()));
+        if !self
+            .declarations
+            .admits(key, self.signature.unit, target.public)
+        {
             return Err(error("private imported function"));
         }
         if target.suspends || target.routine {

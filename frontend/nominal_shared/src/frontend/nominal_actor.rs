@@ -162,18 +162,24 @@ impl Declarations {
                     .ok_or_else(|| error("unknown actor module"))?,
                 name,
             ),
-            _ => return Err(error("actor name path")),
+            path => match &generics::placed_name(path)? {
+                Some((owner, name)) => return self.actor_named(*owner, name),
+                None => return Err(error("actor name path")),
+            },
         };
-        if !self.reaches(owner, name, unit)
-            && !self.units[owner]
-                .actors
-                .iter()
-                .any(|actor| actor.name == *name && actor.public)
-        {
+        let (home, declared) = namespace::type_home(&self.units, owner, name);
+        let public = self.units[home]
+            .actors
+            .iter()
+            .any(|actor| actor.name == declared && actor.public);
+        if !self.admits((owner, name, None), unit, public) {
             return Err(error("private actor"));
         }
+        self.actor_named(owner, name)
+    }
+    fn actor_named(&self, owner: usize, name: &str) -> Result<usize, String> {
         self.actor_names
-            .get(&(owner, name.clone()))
+            .get(&(owner, name.to_owned()))
             .copied()
             .ok_or_else(|| error("unknown actor"))
     }
