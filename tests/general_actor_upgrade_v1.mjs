@@ -19,6 +19,7 @@ const shelf = readFileSync(join(programs, 'shelf.atto'), 'utf8');
 const storeV1 = readFileSync(join(programs, 'store-v1.atto'), 'utf8');
 const storeV2 = readFileSync(join(programs, 'store-v2.atto'), 'utf8');
 const desk = readFileSync(join(programs, 'desk-v1.atto'), 'utf8');
+const threads = readFileSync(join(programs, 'threads.atto'), 'utf8');
 
 // deploy_route in atto-common-source, checked against its shared vectors.
 const bucket = (salt, key) => {
@@ -42,6 +43,8 @@ const refused = {
     ['val label = self.handle_state(critical-read |s| -> s.label);', 'val named = self.handle_state(critical-read |s| -> s.label);\n    val label = named ? "yes" : "no";']),
   'init-argument': change(v1, ['init(ActorRef<Log> log)', 'init(ActorRef<Log> log, int first)'], ['spawn Counter(log)', 'spawn Counter(log, 1)']),
   'one-at-a-time': change(v1, ['define actor Counter', 'define serial actor Counter']),
+  // The actor would have to move to another pool of carriers.
+  'own-pool': change(v1, ['define actor Counter', 'define isolated actor Counter']),
   // Every field keeps its name and type name; only a type inside it differs (atto-cbc21 HU17).
   'state-nested-field': change(v1, ['Cents { scale: int }', 'Cents { digits: int }']),
   'state-nested-type': change(v1, ['Cents { scale: int }', 'Cents { scale: bool }']),
@@ -123,8 +126,11 @@ const desks = new Set(['queued variants keep their meaning', 'a changed variant 
 const launch = {
   'a drain that takes too long is given up': ['--actor-drain-ms', '200'],
   'old mail that takes too long keeps the old code': ['--actor-drain-ms', '200'],
+  'a thread that nobody waits for keeps its code': ['--threads', '4'],
+  'the tasks of a receive keep its code': ['--threads', '4'],
   'an upgrade past the limit of the process keeps code and state': ['--actor-heaps-total-bytes', String(76 << 20)],
 };
+const threadRuns = new Set(['a thread that nobody waits for keeps its code', 'the tasks of a receive keep its code']);
 const shelfRuns = new Set(['arrays stay with the actor', 'a suspended receive replaces an array']);
 // Workers run on several carriers, so the last one may answer before the others.
 async function hire(app, count) {
@@ -784,6 +790,42 @@ const scenarios = {
     assert((await workerImages(app)).every((image) => image === 1));
     await app.finish();
   },
+  async 'a thread that nobody waits for keeps its code'(app, images) {
+    app.send('work'); await app.line('v1 kept 7');
+    const id = await app.load(images.threads2), { id: worker } = await app.actor('Worker');
+    await app.done(`publish ${worker} ${id} 1`, 'ok generation=2');
+    await app.adopted('Worker', 2);
+    app.send('work'); await app.line('v2 kept 14');
+    app.send('leave'); await app.line('v2 started');
+    await app.done(`rollback ${worker} 2`, 'ok generation=3');
+    await app.adopted('Worker', 3);
+    app.send('work'); await app.line('v1 kept 21');
+    assert.equal(await app.leases(id), 1, 'the thread holds the image');
+    await app.done(`unload ${id}`, 'error 4 BUSY');
+    while (await app.leases(id)) await new Promise((next) => setTimeout(next, 20));
+    await app.done(`unload ${id}`, 'ok');
+    app.send('work'); await app.line('v1 kept 28');
+    await app.finish();
+  },
+  // A receive and its tasks end on the code they started on, and so does the
+  // cleanup of a task that the end of its receive cancels.
+  async 'the tasks of a receive keep its code'(app, images) {
+    const id = await app.load(images.threads2), { id: worker } = await app.actor('Worker');
+    await app.done(`publish ${worker} ${id} 1`, 'ok generation=2');
+    await app.adopted('Worker', 2);
+    app.send('tasks'); await app.line('v2 task waits');
+    await app.done(`rollback ${worker} 2`, 'ok generation=3');
+    await app.adopted('Worker', 3);
+    app.send('work'); await app.line('v1 kept 7');
+    assert(!app.lines.includes('v2 task wakes'));
+    assert.equal(await app.leases(id), 3, 'the receive and its two tasks hold the image');
+    await app.done(`unload ${id}`, 'error 4 BUSY');
+    await app.line('v2 task wakes'); await app.line('v2 tasks gave 5'); await app.line('v2 cleanup');
+    while (await app.leases(id)) await new Promise((next) => setTimeout(next, 5));
+    await app.done(`unload ${id}`, 'ok');
+    app.send('tasks'); await app.line('v1 cleanup');
+    await app.finish();
+  },
   // The operator goes away; the program does not notice.
   async 'operator disconnects'(app) {
     app.child.stdio[3].end();
@@ -794,13 +836,14 @@ const scenarios = {
 
 try {
   const binary = await program('v1', v1); // also compiles the runtime that the others share
-  const [fleetBinary, storeBinary, shelfBinary, deskBinary] = await Promise.all([program('fleet', fleet), program('store', storeV1), program('shelf', shelf), program('desk', desk)]);
+  const [fleetBinary, storeBinary, shelfBinary, deskBinary, threadBinary] = await Promise.all([program('fleet', fleet), program('store', storeV1), program('shelf', shelf), program('desk', desk), program('threads', threads)]);
   const images = {};
   await Promise.all(Object.entries({
     v2, ...refused, ...mailVersions, ...adapted, ...shelves, store1: storeV1, store2: storeV2, storeGrows, storeTwice,
     fleetBoth: migrating('upgrade from (int jobs) as |old, s| -> { s.done = old.jobs; }\n  downgrade to (int jobs) as |cur, s| -> { s.jobs = cur.done; }'),
     fleetOneWay: migrating('upgrade from (int jobs) as |old, s| -> { s.done = old.jobs; }'),
     fleetFails: migrating('upgrade from (int jobs) as |old, s| -> { s.done = Integer.div_trunc(1, old.jobs - 1); }'),
+    threads2: change(threads, ['v1', 'v2']),
     shelf2: change(shelf, ['v1', 'v2'], ['item.hit(1);', 'item.hit(10);']),
     fleetFailsBoth: migrating('upgrade from (int jobs) as |old, s| -> { s.done = Integer.div_trunc(1, old.jobs - 1); }\n  downgrade to (int jobs) as |cur, s| -> { s.jobs = cur.done; }'),
     fleetPanics: change(fleet, ['stdio.println("v1 worker " + to_string(mail.value) + " job " + to_string(jobs));',
@@ -817,7 +860,7 @@ try {
   const total = cases.length;
   await Promise.all(Array.from({ length: 4 }, async () => {
     for (let next; (next = cases.shift());) {
-      const [name, count] = next, app = new Running(fleets.has(name) ? fleetBinary : stores.has(name) ? storeBinary : shelfRuns.has(name) ? shelfBinary : desks.has(name) ? deskBinary : binary,
+      const [name, count] = next, app = new Running(fleets.has(name) ? fleetBinary : stores.has(name) ? storeBinary : shelfRuns.has(name) ? shelfBinary : desks.has(name) ? deskBinary : threadRuns.has(name) ? threadBinary : binary,
         count, launch[name]);
       try {
         await app.line('ready');
