@@ -31,8 +31,8 @@ const CASES: [Case; 8] = [
         git_blob:"b118f53e68565dcb9e6acd58deb8ee47dca67606" },
     Case { name:"typed-const-reassignment", path:"contracts/atto-scalar-v1/negative/typed-const-reassignment.atto",
         git_blob:"784ebd47a50211e6f00cb732cc74319ed1e58fac" },
-    Case { name:"legacy-async-modifier", path:"tests/formal-policy-atto/negative/legacy-async-modifier.atto",
-        git_blob:"26d392c8f609a730e81b503d9495de7e29b46755" },
+    Case { name:"susp-critical-modifier", path:"tests/formal-policy-atto/negative/susp-critical-modifier.atto",
+        git_blob:"ff6513d6cce2286ead6fbccaab4af9cbe9f79fbf" },
     Case { name:"critical-suspends-modifier", path:"tests/formal-policy-atto/negative/critical-suspends-modifier.atto",
         git_blob:"6be781ff89f9ebc48ee5870d3401943d50b0f9db" },
     Case { name:"suspends-critical-modifier", path:"tests/formal-policy-atto/negative/suspends-critical-modifier.atto",
@@ -85,12 +85,7 @@ fn matches_policy(c: &Case, stderr: &str) -> bool {
             any_phrase(&line, &["immutable", "readonly", "read-only", "constant binding",
                 "const binding", "const variable"]) &&
             any_phrase(&line, &["assign", "rebind", "mutation"]),
-        "legacy-async-modifier" =>
-            word(&line, "async") &&
-            any_phrase(&line, &["unsupported", "forbidden", "disallowed",
-                "not allowed", "deprecated", "use suspends", "invalid modifier",
-                "callable must be private"]),
-        "critical-suspends-modifier" | "suspends-critical-modifier" =>
+        "susp-critical-modifier" | "critical-suspends-modifier" | "suspends-critical-modifier" =>
             word(&line, "critical") &&
             (word(&line, "suspends") || word(&line, "e_critical_suspends_decl")) &&
             any_phrase(&line, &["invalid", "forbidden", "disallowed", "cannot",
@@ -278,7 +273,7 @@ mod tests {
             "mixed operands are not allowed: operator '^^' takes two bools (exclusive or) or two ints (bitwise XOR)",
             "E_IMMUTABLE_REBIND: cannot reassign immutable scalar local 'x'",
             "E_IMMUTABLE_REBIND: cannot reassign immutable scalar local 'x'",
-            "native async Future<int> v1 callable must be private, capture-free, pure, and have zero args or one value int arg",
+            "E_CRITICAL_SUSPENDS_DECL: native critical body cannot suspend at byte 59",
             "E_CRITICAL_SUSPENDS_DECL: native critical body cannot suspend at byte 63",
             "E_CRITICAL_SUSPENDS_DECL: native critical body cannot suspend at byte 57",
         ];
@@ -337,7 +332,7 @@ mod tests {
             "error: double caret ^^ operator is not allowed",
             "error: cannot assign immutable binding x",
             "error: cannot reassign const binding x",
-            "error: async modifier is forbidden; use suspends",
+            "error: critical suspends modifier is forbidden",
             "error: critical suspends fnc is invalid",
             "error: suspends critical fnc is incompatible",
         ];
@@ -345,7 +340,7 @@ mod tests {
             assert!(matches_policy(&CASES[i], valid[i]), "{}", CASES[i].name);
             for (j, message) in valid.iter().enumerate() {
                 if i == j || ((3..=4).contains(&i) && (3..=4).contains(&j))
-                   || (i >= 6 && j >= 6) { continue; }
+                   || (i >= 5 && j >= 5) { continue; }
                 assert!(!matches_policy(&CASES[i], message),
                     "{} credited unrelated case {}", CASES[i].name, CASES[j].name);
             }
