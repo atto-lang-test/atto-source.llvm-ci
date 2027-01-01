@@ -96,7 +96,8 @@ struct Tls {
         SSL* const ssl = out.ssl.get();
         const bool ok = ssl && SSL_set_fd(ssl, fd) == 1 &&
                         (url.is_address ? X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), url.host.c_str()) == 1
-                                        : SSL_set1_host(ssl, url.host.c_str()) == 1 && SSL_set_tlsext_host_name(ssl, url.host.c_str()) == 1);
+                                        : X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), url.host.data(), url.host.size()) == 1 &&
+                                              SSL_set_tlsext_host_name(ssl, url.host.c_str()) == 1);
         if (ok) SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
         ERR_clear_error();
         return ok;

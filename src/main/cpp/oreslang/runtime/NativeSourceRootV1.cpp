@@ -307,6 +307,10 @@ struct Unwinding {
     bool active = false;      // cancelled once and running its cleanup
     bool deliver = false;     // the next entry takes the failure edge
     bool failed = false;      // a panic ended the cleanup
+    int64_t scope = 0;        // the `task scope` that stopped this frame, if one did
+    bool at_once = false;     // the wait began after a task of the scope had failed
+    uint32_t depth = 0;       // how many cleanups were running when it began
+    uint32_t cleanups = 0;    // how many are running now, one inside the other
 };
 // Saved frames of recursive suspending functions. The buffer belongs to one
 // root or task and comes from its actor's heap when it has one.
@@ -679,6 +683,12 @@ struct TaskScope {
     std::set<int64_t> children;
     bool finishing = false;
     OresNativeWakeTicket waiter{};
+    // A `task scope` block of the source, and what its first failed child left.
+    bool block = false, cancelling = false, stopped = false;
+    bool failed = false, raised = false, panicked = false;
+    std::optional<Failure> failure;
+    uint32_t depth = 0; // how many cleanups were running when it was opened
+    Unwinding outer{};  // what the frame was doing when this scope stopped it
 };
 struct LocalChannel {
     OresSourceValueLayoutV2 layout{};
@@ -704,6 +714,7 @@ struct OresSourceTaskContextV1 {
     const MailImage *image = nullptr; // the code a general actor's frame runs; its MailFrame holds the lease
     int64_t id = 0, owner_task = 0, scope_id = 0;
     std::vector<int64_t> scope_stack;
+    std::map<int64_t, TaskScope> own_scopes; // the `task scope` blocks of a general actor's frame
     OresSourceTaskInitV1 init = nullptr;
     OresSourceTaskResumeV1 resume = nullptr;
     OresSourceTaskRetireV1 retire = nullptr;
@@ -727,6 +738,7 @@ struct OresSourceTaskContextV1 {
     Pending pending;
     bool started = false, completed = false, scratch = false, cancelled = false, guest_prepared = false;
     bool result_discarded = false;
+    bool in_cleanup = false; // a cleanup started it, so a signal to the process does not stop it
     Unwinding unwinding;
     OresSourceTaskPrepareV2 prepare_v2 = nullptr;
     std::optional<OresSourceValueLayoutV2> result_layout;
@@ -863,7 +875,14 @@ template <typename Frame> bool cleaning(const OresSourceRootContextV1 &context, 
 template <typename Frame> bool begin_cleanup(const OresSourceRootContextV1 &context, Frame &frame) {
     if (!frame.unwinding.has_cleanup || frame.unwinding.active || context.cleanup_over.load(std::memory_order_acquire))
         return false;
+    frame.unwinding.depth = frame.unwinding.cleanups;
     return frame.unwinding.active = frame.unwinding.deliver = true;
+}
+// The process is ending, and with it this task.
+bool process_stops(const OresSourceRootContextV1 &context, const OresSourceTaskContextV1 &task) {
+    return context.retiring ||
+        (context.cancellation.load(std::memory_order_acquire) &&
+         !(task.in_cleanup && !context.cleanup_over.load(std::memory_order_acquire)));
 }
 bool root_interrupted(const OresSourceRootContextV1 &context) {
     return context.cancellation.load(std::memory_order_acquire) && !cleaning(context, context);
@@ -1375,6 +1394,8 @@ void cancel_task_locked(OresSourceRootContextV1 &context, OresSourceTaskContextV
     if (task.completed || (task.deferred_completion && !task.deferred_success))
         return; // a failure that came first stays one
     task.cancelled = true;
+    if (task.unwinding.active && task.unwinding.scope)
+        return; // a failed scope stopped it: that cleanup runs to its end first
     cancel_children_locked(context, task.id);
     if (cleaning(context, task))
         return;
@@ -1399,6 +1420,8 @@ void cancel_task_locked(OresSourceRootContextV1 &context, OresSourceTaskContextV
     if (task.ticket.slot_generation)
         (void)publish_wake(context, task.ticket, ORES_NATIVE_WAKE_CANCELLED);
 }
+bool complete_pending(OresSourceRootContextV1 &context, Pending &pending);
+#include "AttoSourceTaskScopesV1.inc"
 void abandon_task_pending_locked(OresSourceRootContextV1 &context, OresSourceTaskContextV1 &task) {
     if (task.pending.kind == PendingKind::actor_request) {
         const auto request = context.requests.find(task.pending.future);
@@ -2632,7 +2655,7 @@ void arm_pending(OresSourceRootContextV1 &context) {
     {
         std::lock_guard<std::mutex> lock(context.wake_mutex);
         context.ticket = ticket;
-        if (root_interrupted(context)) {
+        if (root_interrupted(context) || stops_new_wait(context, nullptr)) {
             require(publish_wake(context, ticket, ORES_NATIVE_WAKE_CANCELLED) == ORES_NATIVE_WAKE_PUBLISHED);
             return;
         }
@@ -2693,7 +2716,10 @@ void task_arm(OresSourceTaskContextV1 &task) {
     // The main thread ends overdue cleanup through this ticket.
     std::lock_guard<std::mutex> lock(context.wake_mutex);
     task.ticket = ticket;
-    if (task.unwinding.active && context.cleanup_over.load(std::memory_order_acquire))
+    const bool stops = !task.deferred_completion && stops_new_wait(context, &task);
+    const bool interrupted = stops || (task.unwinding.active ? context.cleanup_over.load(std::memory_order_acquire)
+                                                             : task.cancelled && !task.deferred_completion);
+    if (interrupted)
         (void)publish_wake(context, ticket, ORES_NATIVE_WAKE_CANCELLED);
     else
         arm_readiness(context, task.pending, ticket);
@@ -2844,12 +2870,16 @@ void task_finish(OresSourceTaskContextV1 &task, bool success, int64_t result) {
             publish_waiter(context, parent->second->children_waiter);
     } else if (children_finished(context, 0))
         publish_waiter(context, context.drain_waiter); // main may have returned already
+    publish_waiter(context, task.waiter);
     if (task.scope_id) {
         const auto scope = context.scopes.find(task.scope_id);
-        if (scope != context.scopes.end() && scope->second.finishing && scope_finished(context, scope->second))
-            publish_waiter(context, scope->second.waiter);
+        if (scope != context.scopes.end()) {
+            if (child_fails_scope(scope->second, task))
+                stop_scope_locked(context, scope->second);
+            if (scope->second.finishing && scope_finished(context, scope->second))
+                publish_waiter(context, scope->second.waiter);
+        }
     }
-    publish_waiter(context, task.waiter);
     notify_local_waits(context);
     context.finished.notify_all();
 }
@@ -2881,8 +2911,7 @@ void task_turn(OresSourceTaskContextV1 &task, bool resume, bool cancelled) {
     task.started = true;
     int64_t status = ORES_SOURCE_ROOT_FAILED, value = 0;
     const auto pc = task.pending.pc;
-    bool stopping = cancelled || task.cancelled || context.retiring
-        || context.cancellation.load(std::memory_order_acquire);
+    bool stopping = cancelled || task.cancelled || process_stops(context, task);
     task.stopped |= stopping;
     if (stopping && resume && !task.deferred_completion) {
         if (begin_cleanup(context, task)) {
@@ -3030,10 +3059,24 @@ void task_wake(OresSourceRootContextV1 &context, OresNativeWakeTicket ticket, Or
         std::lock_guard<std::mutex> lock(context.wake_mutex);
         task.ticket = {};
     }
-    if ((!cleaning(context, task) && (outcome == ORES_NATIVE_WAKE_CANCELLED || task.cancelled ||
-                                     context.retiring || context.cancellation.load(std::memory_order_acquire))) ||
-        (outcome != ORES_NATIVE_WAKE_READY && !mark_readiness_failure(context, task.pending))) {
+    const bool stops = stop_due(context, &task) != 0; // then the wake was the scope's
+    if ((!cleaning(context, task) && ((outcome == ORES_NATIVE_WAKE_CANCELLED && !stops) || task.cancelled ||
+                                     process_stops(context, task))) ||
+        (outcome != ORES_NATIVE_WAKE_READY && !stops && !mark_readiness_failure(context, task.pending))) {
         task_turn(task, true, true);
+        return;
+    }
+    if (const auto scope = stop_due(context, &task)) {
+        if (!ready_before_stop(context, &task, outcome)) {
+            const auto pc = task.pending.pc;
+            {
+                std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+                abandon_task_pending_locked(context, task);
+            }
+            task.pending.pc = pc;
+            stop_body(context, &task, scope);
+        }
+        task_turn(task, true, false);
         return;
     }
     if (complete_pending(context, task.pending))
@@ -3216,6 +3259,7 @@ void abandon_root_pending(OresSourceRootContextV1 &context) {
         if (owner != context.output_owners.end() && owner->second == 0)
             context.output_owners.erase(owner);
     }
+    release_thread_waiter_locked(context, pending);
     pending = {};
 }
 void guest_turn(OresSourceRootContextV1 &context, bool resume) {
@@ -3310,6 +3354,12 @@ void wake(void *raw, size_t slot, OresNativeWakeTicket ticket, OresNativeWakeOut
     }
     ++context.readiness_wakes;
     if (root_interrupted(context) && context.pending.kind != PendingKind::mail_drain && begin_cleanup(context, context)) {
+        guest_turn(context, true);
+        return;
+    }
+    if (const auto scope = root_interrupted(context) ? 0 : stop_due(context, nullptr)) {
+        if (!ready_before_stop(context, nullptr, outcome))
+            stop_body(context, nullptr, scope); // the turn gives up the wait
         guest_turn(context, true);
         return;
     }
@@ -4640,7 +4690,8 @@ extern "C" int32_t ores_source_cli_task_spawn(OresSourceTaskInitV1 init, OresSou
     auto *context = request_caller(caller_id, pending, true);
     if (!context || caller_id < 0 || pending->kind != PendingKind::none || !init || !resume || !shape || !out_future ||
         (count && !captures) || count > 16 || (actor_mask & text_mask) || ((actor_mask | text_mask) >> count) ||
-        !valid_shape(*shape) || (!mail_frame() && context->tasks.size() >= max_tasks))
+        !valid_shape(*shape) || (!mail_frame() && context->tasks.size() >= max_tasks) ||
+        scope_refuses_child(*context, active_task))
         return ORES_SOURCE_OP_DENIED;
     auto task = std::make_unique<OresSourceTaskContextV1>();
     task->owner = context;
@@ -4648,6 +4699,7 @@ extern "C" int32_t ores_source_cli_task_spawn(OresSourceTaskInitV1 init, OresSou
     task->owner_task = caller_id;
     const auto &stack = caller_id ? active_task->scope_stack : context->scope_stack;
     task->scope_id = stack.empty() ? 0 : stack.back();
+    task->in_cleanup = caller_id ? active_task->in_cleanup || cleaning(*context, *active_task) : cleaning(*context, *context);
     task->init = init;
     task->resume = resume;
     task->retire = retire;
@@ -4729,6 +4781,8 @@ extern "C" int32_t ores_source_cli_task_await(int64_t future, int64_t pc) {
     pending->owner_task = caller_id;
     pending->future = future;
     pending->pc = pc;
+    if (context->tasks.at(future)->cancelled && failed_scope(*context, active_task))
+        return ORES_SOURCE_AWAIT_PARKED; // the turn that follows stops the body
     return complete_local_pending_locked(*context, *pending) ? ORES_SOURCE_AWAIT_READY : ORES_SOURCE_AWAIT_PARKED;
 }
 static int32_t task_outcome(const OresSourceTaskContextV1 &task, const OresSourceValueAccessV2 *access, int64_t &out, OresSourceErrorV1 &error) {
@@ -4979,7 +5033,8 @@ extern "C" int32_t ores_source_cli_task_spawn_v3(OresSourceTaskPrepareV2 prepare
     }
     if (!context || caller_id < 0 || caller_pending->kind != PendingKind::none || !prepare || !init || !resume ||
         !layout || !out_future || (count && !captures) || count > 16 || (all_masks >> count) ||
-        !ores::source_transfer::valid_layout(*layout) || (!mail_frame() && context->tasks.size() >= max_tasks))
+        !ores::source_transfer::valid_layout(*layout) || (!mail_frame() && context->tasks.size() >= max_tasks) ||
+        scope_refuses_child(*context, active_task))
         return ORES_SOURCE_OP_DENIED;
     auto task = std::make_unique<OresSourceTaskContextV1>();
     task->owner = context;
@@ -4987,6 +5042,7 @@ extern "C" int32_t ores_source_cli_task_spawn_v3(OresSourceTaskPrepareV2 prepare
     task->owner_task = caller_id;
     const auto &stack = caller_id ? active_task->scope_stack : context->scope_stack;
     task->scope_id = stack.empty() ? 0 : stack.back();
+    task->in_cleanup = caller_id ? active_task->in_cleanup || cleaning(*context, *active_task) : cleaning(*context, *context);
     task->prepare_v2 = prepare;
     task->init = init;
     task->resume = resume;
@@ -5448,9 +5504,9 @@ extern "C" int32_t ores_source_cli_try_read_line(int64_t stream, int64_t *ready,
     *ready = 1;
     return ORES_SOURCE_OP_OK;
 }
-extern "C" int32_t ores_source_cli_task_scope_begin(int64_t *out) {
+static int32_t open_task_scope(int64_t *out, bool block) {
     if (auto *const parent = mail_frame())
-        return mail_scope_begin(*parent, out);
+        return mail_scope_begin(*parent, out, block);
     int64_t caller_id = 0;
     Pending *pending = nullptr;
     auto *context = request_caller(caller_id, pending);
@@ -5463,10 +5519,45 @@ extern "C" int32_t ores_source_cli_task_scope_begin(int64_t *out) {
     const auto id = context->new_handle();
     TaskScope scope;
     scope.owner_task = caller_id;
+    scope.block = block;
+    scope.depth = frame_unwinding(*context, active_task).cleanups;
     context->scopes.emplace(id, std::move(scope));
     stack.push_back(id);
     *out = id;
     return ORES_SOURCE_OP_OK;
+}
+extern "C" int32_t ores_source_cli_task_scope_begin(int64_t *out) {
+    return open_task_scope(out, false);
+}
+extern "C" int32_t ores_source_cli_task_scope_open(int64_t *out) {
+    return open_task_scope(out, true);
+}
+extern "C" int32_t ores_source_cli_task_scope_close(int64_t scope_id, int64_t cancel, int64_t pc) {
+    if (auto *const parent = mail_frame())
+        return mail_scope_close(*parent, scope_id, cancel != 0, pc);
+    int64_t caller_id = 0;
+    Pending *pending = nullptr;
+    auto *context = request_caller(caller_id, pending);
+    if (!context || caller_id < 0 || pc <= 0 || pending->kind != PendingKind::none)
+        return ORES_SOURCE_AWAIT_DENIED;
+    std::lock_guard<std::mutex> guard(context->mailbox_mutex);
+    auto *const scope = close_scope(*context, active_task, scope_id, cancel != 0);
+    if (!scope)
+        return ORES_SOURCE_AWAIT_DENIED;
+    for (const auto id : scope->children) {
+        const auto child = context->tasks.find(id);
+        if (child == context->tasks.end())
+            continue;
+        child->second->scope_id = scope_id;
+        if (cancel)
+            cancel_task_locked(*context, *child->second);
+    }
+    pending->kind = PendingKind::task_scope;
+    pending->pc = pc;
+    pending->future = scope_id;
+    pending->owner_task = caller_id;
+    // A stopped body goes on in a new turn, as a frame that is not unwinding.
+    return !scope->stopped && complete_local_pending_locked(*context, *pending) ? ORES_SOURCE_AWAIT_READY : ORES_SOURCE_AWAIT_PARKED;
 }
 extern "C" int32_t ores_source_cli_task_scope_finish(int64_t scope_id, int64_t pc) {
     if (auto *const parent = mail_frame())
@@ -5511,6 +5602,7 @@ extern "C" int32_t ores_source_cli_task_scope_result(void) {
     if (found == context->scopes.end() || found->second.owner_task != caller_id || !scope_finished(*context, found->second))
         return ORES_SOURCE_OP_DENIED;
     int32_t status = ORES_SOURCE_OP_OK;
+    auto &failure = caller_id ? active_task->operation_failure : context->terminal_failure;
     for (const auto id : found->second.children) {
         const auto child = context->tasks.find(id);
         if (child == context->tasks.end())
@@ -5518,13 +5610,15 @@ extern "C" int32_t ores_source_cli_task_scope_result(void) {
         auto &task = *child->second;
         if (task.panicked)
             status = ORES_SOURCE_OP_DENIED;
-        else if (task.error && !task.cancelled && status == ORES_SOURCE_OP_OK) {
+        else if (!found->second.block && task.error && !task.cancelled && status == ORES_SOURCE_OP_OK) {
             // The first failed child describes the failure of the scope.
             status = task.raised ? ORES_SOURCE_OP_RAISED : ORES_SOURCE_OP_ERROR;
-            (caller_id ? active_task->operation_failure : context->terminal_failure) = std::move(task.error);
+            failure = std::move(task.error);
         }
         context->tasks.erase(child);
     }
+    if (found->second.block)
+        status = scope_status(found->second, status == ORES_SOURCE_OP_DENIED, failure);
     context->scopes.erase(found);
     stack.pop_back();
     *pending = {};
@@ -5543,6 +5637,19 @@ extern "C" int32_t ores_source_cli_cleanup_state(void *frame) {
     if (unwinding->active) // a cancelled receive cleans up like any other frame
         return std::exchange(unwinding->deliver, false) ? 2 : 0;
     return frame == active_task && active_task->home ? 1 : 0;
+}
+// A cleanup of the running frame begins, or is over. A failed `task scope` does
+// not cut it short: the body stops at its next wait behind it.
+extern "C" int32_t ores_source_cli_cleanup_running(int64_t begins) {
+    auto *const context = active_task ? active_task->owner : active;
+    if (!context)
+        return ORES_SOURCE_OP_DENIED;
+    auto &running = frame_unwinding(*context, active_task).cleanups;
+    if (begins)
+        ++running;
+    else if (running)
+        --running;
+    return ORES_SOURCE_OP_OK;
 }
 // A panic that ended a cleanup. It is the outcome of the frame already, unless
 // the frame was cancelled: that stays the outcome, so the panic is reported.

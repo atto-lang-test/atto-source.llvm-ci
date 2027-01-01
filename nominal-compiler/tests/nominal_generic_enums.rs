@@ -264,7 +264,7 @@ fn what_is_wrong_is_rejected() {
         ),
         (
             "let Poll<Array<int>> p = Poll.Pending; return 0;",
-            "enum fields are int, double, bool, String or another enum",
+            "enum fields are int, double, bool, String, another enum or the ActorRef of a general actor",
         ),
         ("return Poll<int>;", "E_NOMINAL_SOURCE"),
         (

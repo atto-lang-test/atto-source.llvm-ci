@@ -533,6 +533,9 @@ fn lower(options: &Options) -> Result<String, Refused> {
         (Some(text), None) => Some(Interface::read(text)?),
         (None, _) => None,
     };
+    if interface.as_ref().is_some_and(|typed| u64::from(typed.state_bytes) > options.memory_bytes) {
+        return refuse("an actor keeps more than its memory holds");
+    }
     let typed = interface.as_ref().map(|typed| Kinds { actors: typed.actors(), main: typed.has_main() });
     if options.typed_compiler.is_some() && typed.is_none() {
         return refuse("the typed compiler's module does not say which actors it has");
@@ -572,11 +575,15 @@ fn lower(options: &Options) -> Result<String, Refused> {
         }
         fs::write(work.file("kinds.inc"), lines)?;
     }
-    let defines = match &interface {
+    let mut defines = match &interface {
         Some(typed) => vec!["-DORES_VM_TYPED_ACTORS=1".into(), format!("-DORES_VM_STATE_BYTES={}u", typed.state_bytes)],
         None if kinds.is_some() => vec!["-DORES_VM_SOURCE_ACTOR=1".into()],
         None => vec![],
     };
+    if let Some(contract) = interface.as_ref().and_then(Interface::contract) {
+        fs::write(work.file("contract.inc"), contract)?;
+        defines.push("-DATTO_VM_HAS_CONTRACT=1".into());
+    }
     let library = fs::read(compile(options, &work, &report, &defines)?)?;
     let digest = sha256::hex(&library);
     let version = |name: &str, tool: &str| -> Result<String, Refused> {
