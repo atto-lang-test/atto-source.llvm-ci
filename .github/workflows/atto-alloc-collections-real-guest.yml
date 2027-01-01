@@ -7,7 +7,8 @@ on:
       - 'stdlib/alloc/map.atto'
       - 'src/main/cpp/oreslang/frontend/CoreLibrarySources.hpp'
       - 'src/main/cpp/oreslang/frontend/Generated*Atto.inc'
-      - 'tests/alloc_collections_native_guest.py'
+      - 'stdlib/LIBRARIES.txt'
+      - 'tools/conformance/**'
       - 'tests/fixtures/alloc-collections-v1/**'
       - 'CMakeLists.txt'
       - '.github/workflows/atto-alloc-collections-real-guest.yml'
@@ -59,11 +60,7 @@ jobs:
       - name: Execute real compiler-to-IR-to-native guest and negative cases
         run: |
           set -euo pipefail
-          ctest --test-dir build --output-on-failure -V -R '^native_alloc_collections_real_guest$' | tee /tmp/atto-alloc-native.log
-          for module in bitset linked_list map; do
-            grep -F "ATTO_LLVM_ALLOC_GUEST|$module|executed=1|exit=42" /tmp/atto-alloc-native.log
-          done
-          grep -F 'ATTO_LLVM_ALLOC_ADMISSION|negative=4|executed=1' /tmp/atto-alloc-native.log
+          ctest --test-dir build --output-on-failure --no-tests=error -V -R '^native_alloc_collections_real_guest$'
           echo 'ATTO_LLVM_ALLOC_REAL_GUEST=PASS'
       - name: Note evidence limits
         if: always()

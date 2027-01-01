@@ -6,6 +6,7 @@ mod admission;
 mod args;
 mod assertions;
 mod compare;
+mod library;
 mod metamorphic;
 mod process;
 mod schema;
@@ -31,6 +32,7 @@ const USAGE: &str = "usage: atto-conformance COMMAND [OPTIONS]
   trace-validate --schema-only | FILE...
   trace-probe    --binary FILE [--repeat N] [--timeout S]
   smoke          --compiler FILE --clang FILE --source-sha SHA --report FILE
+  library        --set libraries|alloc-collections --compiler FILE --clang FILE
 
 ARGV is split like a shell would, never run by one, and contains {source} once.";
 
@@ -55,6 +57,7 @@ fn main() -> ExitCode {
         "trace-validate" => trace::validate_main(&semantics_root.join("traces"), &rest),
         "trace-probe" => trace::probe_main(&semantics_root.join("traces"), &rest),
         "smoke" => smoke::main(&root, &rest),
+        "library" => library::main(&root, &rest),
         _ => Err(format!("unknown command {command:?}\n{USAGE}")),
     };
     match passed {
