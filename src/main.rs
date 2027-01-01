@@ -956,8 +956,8 @@ fn link_spin_policy_imports(
     fn registered(path: &str) -> Option<(&'static str, &'static str, &'static [&'static str])> {
         match path {
             "atto.core/utf8_width_v1" => Some(("utf8_width_v1", include_str!("../stdlib/core/utf8_width_v1.atto"), &["scalar_width", "is_octet"])),
-            "atto.alloc/budget_growth_v2" => Some(("budget_growth_v2", include_str!("../stdlib/alloc/budget_growth_v2.atto"), &["plan"])),
-            "atto.std/html_text_width_v1" => Some(("html_text_width_v1", include_str!("../stdlib/std/html_text_width_v1.atto"), &["octet_width", "checked_step"])),
+            "atto.alloc/budget_growth_v2" => Some(("budget_growth_v2", include_str!("../stdlib/core/budget_growth_v2.atto"), &["plan"])),
+            "atto.std/html_text_width_v1" => Some(("html_text_width_v1", include_str!("../stdlib/core/html_text_width_v1.atto"), &["octet_width", "checked_step"])),
             _ => None,
         }
     }
