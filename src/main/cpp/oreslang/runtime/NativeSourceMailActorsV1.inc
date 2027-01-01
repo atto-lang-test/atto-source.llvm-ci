@@ -177,6 +177,9 @@ void mail_notify_locked(OresSourceRootContextV1 &context, MailActor &mail) {
 void *mail_storage(LocalActor &actor, size_t bytes, size_t alignment, uint32_t &block) {
     return actor.mail->memory->allocate_frame(bytes, alignment, block);
 }
+const AttoRegionMemoryV1 *task_memory(const OresSourceTaskContextV1 &task) {
+    return task.home ? task.home->mail->memory->regions() : nullptr;
+}
 // Which cells of the actor's current heap are text.
 auto mail_is_text(const MailActor &mail) {
     return [kinds = (mail.move ? mail.move->to : mail.code).descriptor->state_kinds](size_t field) { return kinds[field] == ORES_SOURCE_MAIL_STATE_TEXT; };
@@ -296,6 +299,7 @@ void mail_drop_frame(OresSourceRootContextV1 &context, OresSourceTaskContextV1 &
     require(ores_record_region_root_drop(task.records));
     task.records = nullptr;
     (void)ores_string_region_end();
+    atto_int_array_region_memory(nullptr);
     task.bytes.clear();
     if (task.storage)
         task.home->mail->memory->release_frame(task.storage_block);
@@ -442,7 +446,8 @@ void mail_run(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, b
         } catch (const std::exception &) {
             status = ORES_SOURCE_ROOT_FAILED;
         }
-        parked = status == ORES_SOURCE_ROOT_SUSPENDED && task.pending.kind != PendingKind::none && !task.pending.completed;
+        parked = status == ORES_SOURCE_ROOT_SUSPENDED && task.pending.kind != PendingKind::none && !task.pending.completed &&
+            ores_string_region_own_spans(); // no room left in the actor heap: the turn fails
         if (parked)
             task_detach(task);
         else {

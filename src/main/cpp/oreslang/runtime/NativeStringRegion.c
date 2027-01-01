@@ -37,8 +37,10 @@ typedef struct {
     _Atomic int failed, done;
 } OutputLane;
 typedef struct {
+    const AttoRegionMemoryV1 *memory; /* NULL: malloc */
     String *strings;
     size_t count, capacity, bytes;
+    size_t owned_count; /* this many leading strings borrow nothing */
     size_t scratch_start, scratch_bytes;
     uint64_t scratch_generation;
     int scratch_active;
@@ -50,8 +52,10 @@ typedef struct {
 static _Thread_local Region region;
 static _Atomic uint64_t next_region_identity = 1;
 struct OresDetachedStringRegion {
+    const AttoRegionMemoryV1* memory;
     String* strings;
     size_t count, capacity, bytes;
+    size_t owned_count;
     size_t scratch_start, scratch_bytes;
     uint64_t scratch_generation;
     int scratch_active;
@@ -208,6 +212,11 @@ int64_t ores_string_region_begin_outputs(int64_t mask) {
 int64_t ores_string_region_begin(int64_t console) {
     return ores_string_region_begin_outputs(console ? 1 : 0);
 }
+int64_t ores_string_region_begin_in(const AttoRegionMemoryV1 *memory) {
+    const int64_t status = ores_string_region_begin(0);
+    if (!status) region.memory = memory;
+    return status;
+}
 static int64_t current_handle(const Region* r, size_t slot) {
     const uint64_t generation = r->scratch_active ? r->scratch_generation : 0;
     return ores_region_handle(generation, slot);
@@ -217,7 +226,7 @@ static int64_t publish(String value) {
     if (!r->active || atomic_load(&r->failed) || r->count == STRING_LIMIT || value.size > BYTE_LIMIT - r->bytes) goto fail;
     if (r->count == r->capacity) {
         size_t capacity = r->capacity ? r->capacity * 2 : 32;
-        String *strings = realloc(r->strings, capacity * sizeof *strings);
+        String *strings = atto_region_grow(r->memory, r->strings, r->count * sizeof *strings, capacity * sizeof *strings);
         if (!strings) goto fail;
         r->strings = strings; r->capacity = capacity;
     }
@@ -225,7 +234,7 @@ static int64_t publish(String value) {
     r->bytes += value.size;
     return current_handle(r, r->count);
 fail:
-    free(value.owned); atomic_store(&r->failed, 1); return 0;
+    atto_region_give(r->memory, value.owned); atomic_store(&r->failed, 1); return 0;
 }
 static String lookup(int64_t handle) {
     Region *r = &region;
@@ -281,7 +290,7 @@ int64_t ores_string_region_owned_copy(const char* data, size_t size) {
         atomic_store(&r->failed, 1);
         return 0;
     }
-    char* bytes = malloc(size ? size : 1);
+    char* bytes = atto_region_take(r->memory, size ? size : 1);
     if (!bytes) { atomic_store(&r->failed, 1); return 0; }
     if (size) memcpy(bytes, data, size);
     return publish((String){bytes, size, bytes});
@@ -293,7 +302,7 @@ int64_t ores_string_concat(int64_t left, int64_t right) {
         atomic_store(&region.failed, 1); return 0;
     }
     size_t size = a.size + b.size;
-    char *bytes = malloc(size ? size : 1);
+    char *bytes = atto_region_take(region.memory, size ? size : 1);
     if (!bytes) { atomic_store(&region.failed, 1); return 0; }
     if (a.size) memcpy(bytes, a.data, a.size);
     if (b.size) memcpy(bytes + a.size, b.data, b.size);
@@ -307,7 +316,7 @@ int64_t ores_string_from_i64(int64_t value) {
     uint64_t magnitude = value < 0 ? (uint64_t)0 - (uint64_t)value : (uint64_t)value;
     do { digits[count++] = (char)('0' + (int)(magnitude % 10u)); magnitude /= 10u; } while (magnitude);
     size_t size = count + (value < 0);
-    char *bytes = malloc(size);
+    char *bytes = atto_region_take(region.memory, size);
     if (!bytes) { atomic_store(&region.failed, 1); return 0; }
     size_t at = 0;
     if (value < 0) bytes[at++] = '-';
@@ -392,7 +401,7 @@ int64_t ores_string_replace_literal(int64_t source, int64_t needle, int64_t repl
     size_t remaining = BYTE_LIMIT - region.bytes;
     if (unchanged > remaining || value.size > (remaining - unchanged) / count) goto fail;
     size_t length = unchanged + count * value.size;
-    char *bytes = malloc(length ? length : 1);
+    char *bytes = atto_region_take(region.memory, length ? length : 1);
     if (!bytes) goto fail;
     size_t written = 0;
     cursor = 0;
@@ -449,7 +458,7 @@ OresStringViewsStatus ores_string_region_publish_views(
     if (required > r->capacity) {
         size_t capacity = r->capacity ? r->capacity : 32;
         while (capacity < required) capacity *= 2;
-        String *larger = realloc(r->strings, capacity * sizeof *larger);
+        String *larger = atto_region_grow(r->memory, r->strings, r->count * sizeof *larger, capacity * sizeof *larger);
         if (!larger) return ORES_STRING_VIEWS_NO_MEMORY;
         r->strings = larger;
         r->capacity = capacity;
@@ -517,7 +526,7 @@ int64_t ores_string_print_record(const int64_t *handles, int64_t count, int64_t 
     }
     if (size == 0) return 0;
     if (size > BYTE_LIMIT - r->bytes || r->count == STRING_LIMIT) goto fail;
-    char *bytes = malloc(size);
+    char *bytes = atto_region_take(region.memory, size);
     if (!bytes) goto fail;
     size_t at = 0;
     for (int64_t i = 0; i < count; ++i) {
@@ -528,7 +537,7 @@ int64_t ores_string_print_record(const int64_t *handles, int64_t count, int64_t 
         }
     }
     if (newline) bytes[at++] = '\n';
-    if (at != size) { free(bytes); goto fail; }
+    if (at != size) { atto_region_give(r->memory, bytes); goto fail; }
     const int64_t record = publish((String){bytes, size, bytes});
     if (!record) return 1;
     return ores_string_print(record, 0);
@@ -544,38 +553,48 @@ void ores_string_panic_flush(void) {
     if (!r->active) return;
     finish_lanes(r);
 }
+// Literal and substring spans may refer to the previous native stack.
+// Own borrowed spans before that stack retires, preserving handle indices.
+static int own_spans(Region* r, size_t from) {
+    // A frame that waits often must not look at all its earlier strings again.
+    for (size_t i = from > r->owned_count ? from : r->owned_count; i < r->count; ++i) {
+        String* value = &r->strings[i];
+        if (value->owned) continue;
+        if (!value->size) { value->data = ""; continue; }
+        char* owned = atto_region_take(r->memory, value->size);
+        if (!owned) return 0;
+        memcpy(owned, value->data, value->size);
+        value->data = value->owned = owned;
+    }
+    if (from <= r->owned_count) r->owned_count = r->count;
+    return 1;
+}
+int ores_string_region_own_spans(void) {
+    return region.active && !atomic_load(&region.failed) && own_spans(&region, 0);
+}
 OresDetachedStringRegion* ores_string_region_detach(size_t max_bytes, size_t max_handles) {
     Region* r = &region;
     if (!r->active || r->mask || atomic_load(&r->failed)
             || r->count > max_handles || r->bytes > max_bytes) return NULL;
+    if (!ores_string_region_own_spans()) return NULL;
     OresDetachedStringRegion* detached = malloc(sizeof *detached);
     if (!detached) return NULL;
-    // Literal and substring spans may refer to the previous native stack.
-    // Own borrowed spans before that stack retires, preserving handle indices.
-    for (size_t i = 0; i < r->count; ++i) {
-        String* value = &r->strings[i];
-        if (value->owned) continue;
-        if (!value->size) { value->data = ""; continue; }
-        char* owned = malloc(value->size);
-        if (!owned) { free(detached); return NULL; }
-        memcpy(owned, value->data, value->size);
-        value->data = owned;
-        value->owned = owned;
-    }
-    *detached = (OresDetachedStringRegion){r->strings, r->count, r->capacity, r->bytes,
+    *detached = (OresDetachedStringRegion){r->memory, r->strings, r->count, r->capacity, r->bytes, r->owned_count,
         r->scratch_start, r->scratch_bytes, r->scratch_generation, r->scratch_active, r->identity};
     r->strings = NULL;
-    r->count = r->capacity = r->bytes = 0;
+    r->count = r->capacity = r->bytes = r->owned_count = 0;
     r->active = 0;
     return detached;
 }
 int ores_string_region_attach(OresDetachedStringRegion** detached) {
     if (!detached || !*detached || region.active || ores_string_region_begin(0)) return 0;
     OresDetachedStringRegion* value = *detached;
+    region.memory = value->memory;
     region.strings = value->strings;
     region.count = value->count;
     region.capacity = value->capacity;
     region.bytes = value->bytes;
+    region.owned_count = value->owned_count;
     region.scratch_start = value->scratch_start;
     region.scratch_bytes = value->scratch_bytes;
     region.scratch_generation = value->scratch_generation;
@@ -587,8 +606,8 @@ int ores_string_region_attach(OresDetachedStringRegion** detached) {
 }
 void ores_string_region_detached_destroy(OresDetachedStringRegion* detached) {
     if (!detached) return;
-    for (size_t i = 0; i < detached->count; ++i) free(detached->strings[i].owned);
-    free(detached->strings);
+    for (size_t i = 0; i < detached->count; ++i) atto_region_give(detached->memory, detached->strings[i].owned);
+    atto_region_give(detached->memory, detached->strings);
     free(detached);
 }
 
@@ -615,10 +634,11 @@ int ores_string_region_scratch_end(void) {
     Region* r = &region;
     if (!r->active || !r->scratch_active) return 0;
     for (size_t i = r->scratch_start; i < r->count; ++i) {
-        free(r->strings[i].owned);
+        atto_region_give(r->memory, r->strings[i].owned);
         r->strings[i] = (String){0};
     }
     r->count = r->scratch_start;
+    if (r->owned_count > r->count) r->owned_count = r->count;
     r->bytes = r->scratch_bytes;
     r->scratch_active = 0;
     return !atomic_load(&r->failed);
@@ -628,13 +648,14 @@ int64_t ores_string_region_end(void) {
     Region *r = &region;
     if (!r->active) return 1;
     finish_lanes(r);
-    for (size_t i = 0; i != r->count; ++i) free(r->strings[i].owned);
-    free(r->strings); r->strings = NULL; r->active = 0;
+    for (size_t i = 0; i != r->count; ++i) atto_region_give(r->memory, r->strings[i].owned);
+    atto_region_give(r->memory, r->strings); r->strings = NULL; r->active = 0;
     return atomic_load(&r->failed) || atomic_load(&r->lanes[0].failed) ||
         atomic_load(&r->lanes[1].failed) ? 1 : 0;
 }
 
 struct OresDetachedStringScratch {
+    const AttoRegionMemoryV1* memory;
     String* strings;
     size_t count, bytes, root_count, root_bytes;
     uint64_t generation;
@@ -646,18 +667,11 @@ int ores_string_region_scratch_detach(OresDetachedStringScratch** out) {
     OresDetachedStringScratch* scratch = calloc(1, sizeof *scratch);
     if (!scratch) return 0;
     const size_t count = r->count - r->scratch_start;
-    if (count && !(scratch->strings = calloc(count, sizeof *scratch->strings))) { free(scratch); return 0; }
+    scratch->memory = r->memory;
+    if (count && !(scratch->strings = atto_region_take_zeroed(r->memory, count * sizeof *scratch->strings))) { free(scratch); return 0; }
     // Borrowed literal/substring spans may point into prior carriers or an
     // exchange whose authority was moved. Own them before publishing a park.
-    for (size_t i = r->scratch_start; i < r->count; ++i) {
-        String* value = &r->strings[i];
-        if (value->owned) continue;
-        if (!value->size) { value->data = ""; continue; }
-        char* bytes = malloc(value->size);
-        if (!bytes) { free(scratch->strings); free(scratch); return 0; }
-        memcpy(bytes, value->data, value->size);
-        value->data = value->owned = bytes;
-    }
+    if (!own_spans(r, r->scratch_start)) { atto_region_give(r->memory, scratch->strings); free(scratch); return 0; }
     for (size_t i = 0; i < count; ++i) {
         scratch->strings[i] = r->strings[r->scratch_start + i];
         r->strings[r->scratch_start + i] = (String){0};
@@ -669,6 +683,7 @@ int ores_string_region_scratch_detach(OresDetachedStringScratch** out) {
     scratch->generation = r->scratch_generation;
     scratch->root_identity = r->identity;
     r->count = r->scratch_start;
+    if (r->owned_count > r->count) r->owned_count = r->count;
     r->bytes = r->scratch_bytes;
     r->scratch_active = 0;
     *out = scratch;
@@ -678,11 +693,11 @@ int ores_string_region_scratch_attach(OresDetachedStringScratch** in) {
     Region* r = &region;
     if (!r->active || r->scratch_active || r->mask || atomic_load(&r->failed) || !in || !*in) return 0;
     OresDetachedStringScratch* scratch = *in;
-    if (scratch->root_identity != r->identity || scratch->root_count != r->count || scratch->root_bytes != r->bytes
+    if (scratch->root_identity != r->identity || scratch->memory != r->memory || scratch->root_count != r->count || scratch->root_bytes != r->bytes
             || scratch->count > STRING_LIMIT - r->count || scratch->bytes > BYTE_LIMIT - r->bytes) return 0;
     const size_t total = r->count + scratch->count;
     if (total > r->capacity) {
-        String* strings = realloc(r->strings, total * sizeof *strings);
+        String* strings = atto_region_grow(r->memory, r->strings, r->count * sizeof *strings, total * sizeof *strings);
         if (!strings) return 0;
         r->strings = strings;
         r->capacity = total;
@@ -694,12 +709,12 @@ int ores_string_region_scratch_attach(OresDetachedStringScratch** in) {
     r->scratch_active = 1;
     r->count += scratch->count;
     r->bytes += scratch->bytes;
-    free(scratch->strings); free(scratch);
+    atto_region_give(r->memory, scratch->strings); free(scratch);
     *in = NULL;
     return 1;
 }
 void ores_string_region_scratch_drop(OresDetachedStringScratch* scratch) {
     if (!scratch) return;
-    for (size_t i = 0; i < scratch->count; ++i) free(scratch->strings[i].owned);
-    free(scratch->strings); free(scratch);
+    for (size_t i = 0; i < scratch->count; ++i) atto_region_give(scratch->memory, scratch->strings[i].owned);
+    atto_region_give(scratch->memory, scratch->strings); free(scratch);
 }
