@@ -32,7 +32,7 @@ for source in "$fx"/refused/*.atto; do
   grep -Fq "$want" "$work/err" || { cat "$work/err" >&2; fail "$source: expected '$want'"; }
   refused=$((refused + 1))
 done
-test "$refused" -eq 18
+test "$refused" -eq 19
 echo "ATTO_MIGRATION_REFUSED_PASS files=$refused"
 
 versions=(v1 v2 v3-one-way v4-may-fail v5-on-start)

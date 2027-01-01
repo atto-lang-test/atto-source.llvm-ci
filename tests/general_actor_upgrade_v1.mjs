@@ -20,6 +20,7 @@ const storeV1 = readFileSync(join(programs, 'store-v1.atto'), 'utf8');
 const storeV2 = readFileSync(join(programs, 'store-v2.atto'), 'utf8');
 const desk = readFileSync(join(programs, 'desk-v1.atto'), 'utf8');
 const threads = readFileSync(join(programs, 'threads.atto'), 'utf8');
+const mesh = readFileSync(join(programs, 'mesh.atto'), 'utf8');
 
 // deploy_route in atto-common-source, checked against its shared vectors.
 const bucket = (salt, key) => {
@@ -100,6 +101,21 @@ const mailVersions = {
   tillClass: change(next, ['Entry', 'Record']),
 };
 
+// An enum that holds an ActorRef: the same one, another one, and one that names another actor.
+const meshVersions = {
+  mesh2: change(mesh, ['hub1', 'hub2'], ['log1', 'log2']),
+  meshRoute: change(mesh, ['hub1', 'hub3'], ['define enum Order', 'define enum Route { Nowhere, Direct { urgent: bool, to: ActorRef<Log>, name: String } }\ndefine enum Order'],
+    ['  let Link link = Link.Nobody;', `  let Route route = Route.Nowhere;
+  upgrade from (Link link) as |old, s| -> {
+    s.route = match old.link over on Link.Nobody -> Route.Nowhere, on Link.Peer { to, name } -> Route.Direct { urgent: false, to: to, name: name } end;
+  }
+  downgrade to (Link link) as |cur, s| -> {
+    s.link = match cur.route over on Route.Nowhere -> Link.Nobody, on Route.Direct { urgent, to, name } -> Link.Peer { to: to, name: name } end;
+  }`], ['set s.link <- Link.Peer { to', 'set s.route <- Route.Direct { urgent: true, to'], ['s.link)', 's.route)'],
+    ['on Nobody', 'on Nowhere'], ['on Peer { to, name }', 'on Direct { urgent, to, name }'], ['name + " " + text', 'name + (urgent ? "! " : " ") + text']),
+  meshJournal: change(mesh, ['Log', 'Journal']),
+};
+
 // The canary of the Worker type once it has left the given phase.
 async function canary(app, phase = 'running') {
   for (const limit = Date.now() + 60000; ;) {
@@ -131,6 +147,7 @@ const launch = {
   'an upgrade past the limit of the process keeps code and state': ['--actor-heaps-total-bytes', String(76 << 20)],
 };
 const threadRuns = new Set(['a thread that nobody waits for keeps its code', 'the tasks of a receive keep its code']);
+const meshRuns = new Set(['an enum in the state holds an ActorRef']);
 const shelfRuns = new Set(['arrays stay with the actor', 'a suspended receive replaces an array']);
 // Workers run on several carriers, so the last one may answer before the others.
 async function hire(app, count) {
@@ -339,6 +356,35 @@ const scenarios = {
     await app.adopted('Shelf', 3);
     await app.done(`unload ${id}`, 'ok');
     app.send('add'); await app.line('v1 21225 44');
+    await app.finish();
+  },
+  // The enum stores the address of the actor, which no image changes.
+  async 'an enum in the state holds an ActorRef'(app, images) {
+    app.send('x'); await app.line('hub1 nobody x');
+    app.send('left'); app.send('a'); await app.line('log1 left hub1 L a');
+    const next = await app.load(images.mesh2), route = await app.load(images.meshRoute), journal = await app.load(images.meshJournal);
+    const { id: hub } = await app.actor('Hub');
+    const publish = async (id, from) => {
+      await app.done(`publish ${hub} ${id} ${from}`, `ok generation=${from + 1}`);
+      await app.adopted('Hub', from + 1);
+    };
+    // A queued message brings another reference.
+    for (const line of ['wait', 'right', 'b']) app.send(line);
+    await app.line('hub1 waits');
+    await publish(next, 1);
+    await app.until('the queued message is lost', () => app.lines.find((line) => /^log1 right hub[12] R b$/.test(line)));
+    const logs = (await app.ask('actors')).filter((line) => line.split(' ')[2] === 'Log').map((line) => line.split(' ')[1]);
+    assert.equal(logs.length, 2);
+    for (const log of logs) await app.done(`publish ${log} ${next} 1`, 'ok generation=2');
+    app.send('c'); await app.line('log2 right hub2 R c');
+    // Blocks move the reference to another enum and back.
+    await publish(route, 2);
+    app.send('d'); await app.line('log2 right hub3 R d');
+    app.send('left'); app.send('fail'); app.send('e'); await app.line('log2 left hub3 L! e');
+    await publish(next, 3);
+    app.send('f'); await app.line('log2 left hub2 L f');
+    await app.done(`publish ${hub} ${journal} 4`, 'error 2 INCOMPATIBLE');
+    app.send('g'); await app.line('log2 left hub2 L g');
     await app.finish();
   },
   async 'other fields without a block'(app, images) {
@@ -836,10 +882,10 @@ const scenarios = {
 
 try {
   const binary = await program('v1', v1); // also compiles the runtime that the others share
-  const [fleetBinary, storeBinary, shelfBinary, deskBinary, threadBinary] = await Promise.all([program('fleet', fleet), program('store', storeV1), program('shelf', shelf), program('desk', desk), program('threads', threads)]);
+  const [fleetBinary, storeBinary, shelfBinary, deskBinary, threadBinary, meshBinary] = await Promise.all([program('fleet', fleet), program('store', storeV1), program('shelf', shelf), program('desk', desk), program('threads', threads), program('mesh', mesh)]);
   const images = {};
   await Promise.all(Object.entries({
-    v2, ...refused, ...mailVersions, ...adapted, ...shelves, store1: storeV1, store2: storeV2, storeGrows, storeTwice,
+    v2, ...refused, ...mailVersions, ...adapted, ...shelves, ...meshVersions, store1: storeV1, store2: storeV2, storeGrows, storeTwice,
     fleetBoth: migrating('upgrade from (int jobs) as |old, s| -> { s.done = old.jobs; }\n  downgrade to (int jobs) as |cur, s| -> { s.jobs = cur.done; }'),
     fleetOneWay: migrating('upgrade from (int jobs) as |old, s| -> { s.done = old.jobs; }'),
     fleetFails: migrating('upgrade from (int jobs) as |old, s| -> { s.done = Integer.div_trunc(1, old.jobs - 1); }'),
@@ -860,7 +906,7 @@ try {
   const total = cases.length;
   await Promise.all(Array.from({ length: 4 }, async () => {
     for (let next; (next = cases.shift());) {
-      const [name, count] = next, app = new Running(fleets.has(name) ? fleetBinary : stores.has(name) ? storeBinary : shelfRuns.has(name) ? shelfBinary : desks.has(name) ? deskBinary : threadRuns.has(name) ? threadBinary : binary,
+      const [name, count] = next, app = new Running(fleets.has(name) ? fleetBinary : stores.has(name) ? storeBinary : shelfRuns.has(name) ? shelfBinary : desks.has(name) ? deskBinary : threadRuns.has(name) ? threadBinary : meshRuns.has(name) ? meshBinary : binary,
         count, launch[name]);
       try {
         await app.line('ready');
