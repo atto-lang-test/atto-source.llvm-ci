@@ -1,4 +1,4 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift d1316713e338.
+//! Nominal graph SSA planning pinned from atto-source.cranelift b9cedc4e2def.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
@@ -564,6 +564,9 @@ impl<'a> FunctionGraph<'a> {
     ) -> Counters<'a, cranelift_codegen::ir::GlobalValue> {
         match self.counters {
             Counters::Skipped => Counters::Skipped,
+            Counters::Sites(list, rows) => {
+                Counters::Sites(module.declare_data_in_func(list, &mut ctx.func), rows)
+            }
             Counters::At(data, order) => {
                 Counters::At(module.declare_data_in_func(data, &mut ctx.func), order)
             }
@@ -673,6 +676,9 @@ enum Counters<'a, T> {
     /// Three call counters for each row, and the row of each function. A
     /// function only sees its own row.
     Calls(T, &'a [Option<u32>]),
+    /// No counters: spawns and sends name their statement. The digest of the
+    /// list of statements, and the row of each site in it.
+    Sites(T, &'a [Option<u32>]),
 }
 /// One past the largest count of a profiler row, so that it means "more".
 const CALLS_MAX: i64 = 1 << 32;
@@ -784,6 +790,20 @@ impl Lower<'_, '_> {
             .load(I64, MemFlagsData::new(), address, 0);
         one_guard(self.builder, token, self.fail);
         Ok((region, token))
+    }
+    /// Frees an array and empties its slot, so that the call's end skips it.
+    fn drop_array(&mut self, array: Value, region: Value, token: Value) -> Result<(), String> {
+        let arrays = self.imports.arrays.as_ref().ok_or("E_NOMINAL_ARRAY_ABI")?;
+        self.builder.ins().call(arrays.drop, &[region, token]);
+        let context = self.array_context.ok_or("E_NOMINAL_ARRAY_CONTEXT")?;
+        let slot = self.builder.ins().band_imm_s(array, ARRAY_SLOT_MASK);
+        let slot = self.builder.ins().iadd_imm_s(slot, -1);
+        let address = indexed_address(self.builder, context, ARRAY_TOKENS, slot);
+        let zero = constant(self.builder, 0);
+        self.builder
+            .ins()
+            .store(MemFlagsData::new(), zero, address, 0);
+        Ok(())
     }
     /// Removes the last element: whether there was one, and its bits.
     fn pop_element(&mut self, array: &Guest) -> Result<[Value; 2], String> {
@@ -1885,7 +1905,7 @@ impl Lower<'_, '_> {
             match instr {
                 Instruction::Cover(site) => match self.counters {
                     Counters::Refused => return Err("E_COVERAGE_UNSUPPORTED".into()),
-                    Counters::Skipped | Counters::Calls(..) => {}
+                    Counters::Skipped | Counters::Calls(..) | Counters::Sites(..) => {}
                     Counters::At(block, order) => {
                         let base = self.builder.ins().symbol_value(I64, block);
                         let counter = order[*site as usize];
@@ -2063,22 +2083,13 @@ impl Lower<'_, '_> {
                     let status = call(self.builder, setter, &[receiver, schema, field, value]);
                     zero_guard(self.builder, status, self.fail);
                     if let Some((old, region, token)) = old {
-                        let drop = self
-                            .imports
-                            .arrays
-                            .as_ref()
-                            .ok_or("E_NOMINAL_ARRAY_ABI")?
-                            .drop;
-                        self.builder.ins().call(drop, &[region, token]);
-                        let context = self.array_context.ok_or("E_NOMINAL_ARRAY_CONTEXT")?;
-                        let slot = self.builder.ins().band_imm_s(old, ARRAY_SLOT_MASK);
-                        let slot = self.builder.ins().iadd_imm_s(slot, -1);
-                        let address = indexed_address(self.builder, context, ARRAY_TOKENS, slot);
-                        let zero = constant(self.builder, 0);
-                        self.builder
-                            .ins()
-                            .store(MemFlagsData::new(), zero, address, 0);
+                        self.drop_array(old, region, token)?;
                     }
+                }
+                Instruction::DropArray(old) => {
+                    let old = self.expression(old)?;
+                    let (region, token) = self.writable_array(old)?;
+                    self.drop_array(old, region, token)?;
                 }
                 // An unused popped element needs no Option record.
                 Instruction::Eval(Guest::ArrayPop(_, array)) => {
@@ -2294,6 +2305,7 @@ fn collect_code(code: &[Instruction], texts: &mut BTreeMap<String, ()>, calls: &
             Instruction::Let(_, expr)
             | Instruction::Set(_, expr)
             | Instruction::Eval(expr)
+            | Instruction::DropArray(expr)
             | Instruction::Return(Some(expr))
             | Instruction::Panic(expr)
             | Instruction::Raise(expr)
@@ -2961,7 +2973,10 @@ fn emit_with<'a>(
     }
     let operations =
         (hosted && !program.uses_cli).then(|| http_program::operations(program, &reachable));
-    let imports = Imports::declare(&mut module, program, operations.as_ref())?;
+    let mut imports = Imports::declare(&mut module, program, operations.as_ref())?;
+    if let (Counters::Sites(..), Some(mail)) = (counters, &mut imports.mail) {
+        mail.declare_sites(&mut module)?;
+    }
     let mut texts = BTreeMap::new();
     for (index, (text, ())) in literals.into_iter().enumerate() {
         let id = module

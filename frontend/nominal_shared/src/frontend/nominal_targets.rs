@@ -502,7 +502,7 @@ impl Checker<'_> {
         let sent = self
             .cli_value(
                 Ty::Text,
-                CliOp::MailBroadcast,
+                CliOp::MailBroadcast(self.site),
                 vec![entries, Value::Local(once)],
             )
             .value;
@@ -557,7 +557,7 @@ impl Checker<'_> {
                 let slot = self.consume(scope, local)?.value;
                 let mut values = vec![slot];
                 values.extend(operands);
-                Ok(self.cli_value(Ty::Void, CliOp::MailStart, values))
+                Ok(self.cli_value(Ty::Void, CliOp::MailStart(self.site), values))
             }
             _ => Err(error("ActorSlot has actor_ref() and spawn(...)")),
         }

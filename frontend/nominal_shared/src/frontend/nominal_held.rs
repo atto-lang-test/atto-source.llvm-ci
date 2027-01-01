@@ -145,6 +145,7 @@ fn walk(code: &mut [Instruction], visit: &mut Visit) -> Result<(), String> {
                 walk_value(Place::Local(*local), value, visit)?;
             }
             Instruction::Eval(value)
+            | Instruction::DropArray(value)
             | Instruction::Panic(value)
             | Instruction::Throw(value)
             | Instruction::Raise(value) => walk_value(Place::Elsewhere, value, visit)?,
