@@ -6,6 +6,7 @@
  */
 #include <stddef.h>
 #include <stdint.h>
+#include "AttoRegionMemoryV1.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -25,6 +26,12 @@ int ores_string_region_view(int64_t handle, const char **bytes, size_t *length);
 // Trusted invocation-owned no-output region. Detach owns every published
 // span, preserving handle indices; attach moves onto the continuation carrier.
 typedef struct OresDetachedStringRegion OresDetachedStringRegion;
+/* Starts a region without output whose storage is in `memory`, which must
+ * outlive it, also while it is detached. NULL means malloc. */
+int64_t ores_string_region_begin_in(const AttoRegionMemoryV1* memory);
+/* Copies every span the region only borrows, which detach needs. Returns 0,
+ * with the region still attached, when there is no room or it has failed. */
+int ores_string_region_own_spans(void);
 OresDetachedStringRegion* ores_string_region_detach(size_t max_bytes, size_t max_handles);
 int ores_string_region_attach(OresDetachedStringRegion** detached);
 void ores_string_region_detached_destroy(OresDetachedStringRegion* detached);
