@@ -2,7 +2,8 @@
 //! `atto-nominal-wasm --tenant-vm` writes. A tenant can write anything there, so this accepts only the exact form and
 //! hosts get what was parsed, never the section. A lie about a type harms only the tenant: the module checks every
 //! message again, and hosts only use this to write messages for it and read its replies.
-use crate::{quoted, refuse, sha256, Refused};
+use crate::library::quoted;
+use crate::{refuse, sha256, Refused};
 use std::collections::BTreeMap;
 
 pub const SECTION: &str = "atto.tenant.actors.v1";

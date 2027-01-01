@@ -26,6 +26,9 @@ same as in `cases.tsv`. `atto-nominal-wasm` of atto-source.rs compiles those gue
 Fail on a guest that is missing and on an unknown value; never skip a case. These guests are trusted test programs. The
 attacks are in `../hostile-suite`.
 
+`../assembly/cases.tsv` is a third table with the same columns, for AttoAssembly programs. It is experimental, so it runs only
+with `-DTENANT_VM_ASSEMBLY=ON`. `../assembly/README.md` says more.
+
 ## One command
 
 Every host library also has a command that compiles an `.atto` file, starts one of its actors in a tenant VM of its own
