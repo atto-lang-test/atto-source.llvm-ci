@@ -319,9 +319,25 @@ fn wrong_declarations_are_rejected() {
     }
 }
 
-/// The printable texts in an object that describe an enum.
-fn enum_texts(object: &[u8]) -> Vec<String> {
-    let texts = object.split(|byte| !(b' '..=b'~').contains(byte));
+/// The printable texts in LLVM IR that describe an enum. The IR writes every
+/// byte of a constant as `\XX`.
+fn enum_texts(ir: &[u8]) -> Vec<String> {
+    let mut bytes = Vec::new();
+    let mut rest = ir;
+    while let Some((&first, after)) = rest.split_first() {
+        let digits = after.get(..2).and_then(|two| std::str::from_utf8(two).ok());
+        match digits.and_then(|two| u8::from_str_radix(two, 16).ok()) {
+            Some(byte) if first == b'\\' => {
+                bytes.push(byte);
+                rest = &after[2..];
+            }
+            _ => {
+                bytes.push(first);
+                rest = after;
+            }
+        }
+    }
+    let texts = bytes.split(|byte| !(b' '..=b'~').contains(byte));
     let mut texts: Vec<_> = texts
         .map(|text| String::from_utf8(text.to_vec()).unwrap())
         .filter(|text| text.contains("enum Poll"))
