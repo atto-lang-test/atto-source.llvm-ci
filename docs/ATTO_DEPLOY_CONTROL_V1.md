@@ -200,8 +200,8 @@ from a text). See [Rollout by customer](general-actor-hot-upgrade-v1.md#rollout-
 `customer:String,number:int`, in order, with the type `int`, `String` or `other`,
 or `none`. `atto-deploy` finds the position for `--key-argument customer` there; a
 `stage` request always has the position. The line is missing for cohorts of source
-actors, and for a program from a compiler that did not write the names down
-(`atto_source_mail_init_names_v1`).
+actors, and for a program from a compiler that did not write this down
+(`atto_source_mail_arguments_v1`).
 
 For a change, `ran 1` means the operation ran, now or earlier (`replayed 1`), and
 `result` is its outcome. `ran 0` means nothing ran for this request.

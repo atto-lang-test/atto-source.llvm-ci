@@ -67,7 +67,7 @@ int upgrade_load(OresSourceRootContextV1 &context, const std::string &path, cons
     image->contracts = static_cast<const AttoSourceMailContractV1 *>(
         dlsym(image->library, "atto_source_mail_contract_table_v1"));
     image->schemas = static_cast<const AttoSourceMailSchemaV1 *>(dlsym(image->library, "atto_source_mail_schema_table_v1"));
-    image->init_names = static_cast<const AttoSourceMailInitNamesV1 *>(dlsym(image->library, "atto_source_mail_init_names_v1"));
+    image->arguments = static_cast<const AttoSourceMailArgumentsV1 *>(dlsym(image->library, "atto_source_mail_arguments_v1"));
     if (!count || !image->contracts || !mail_admit_table(context, *image, table, *count))
         return refuse(ATTO_UPGRADE_INVALID_ARTIFACT);
     for (size_t i = 0; i < image->types.size(); ++i)
@@ -104,29 +104,29 @@ uint32_t argument_kind(const OresSourceMailActorDescriptorV1 &descriptor, uint64
     return shape.nodes[shape.root].kind;
 }
 // "customer:String,number:int" for an operator who chooses such an argument, or
-// "none". Empty if the compiler of this image did not write the names down.
+// "none". Empty if the compiler of this image did not write it down.
 std::string argument_list(const MailImage &image, size_t type) {
     const auto position = mail_position(image, type);
-    if (!image.init_names || position >= image.types.size())
+    if (!image.arguments || position >= image.types.size())
         return {};
-    const auto &names = image.init_names[position];
-    std::string_view rest(names.text, names.bytes);
-    std::string out;
-    for (uint64_t i = 1; i <= image.descriptors[position]->init_count; ++i) {
-        const auto end = std::min(rest.find(','), rest.size());
-        const auto kind = argument_kind(*image.descriptors[position], i);
-        if (!end)
-            return {};
-        out.append(i == 1 ? "" : ",").append(rest.substr(0, end));
-        out += kind == ORES_SOURCE_VALUE_INT ? ":int" : kind == ORES_SOURCE_VALUE_STRING ? ":String" : ":other";
-        rest.remove_prefix(std::min(end + 1, rest.size()));
-    }
-    return out.empty() ? "none" : out;
+    const auto &list = image.arguments[position];
+    return list.bytes ? std::string(list.text, list.bytes) : "none";
 }
 bool key_argument_valid(const MailImage &image, size_t type, uint64_t argument) {
     const auto *descriptor = image.find(type);
     const auto kind = descriptor ? argument_kind(*descriptor, argument) : 0;
-    return !argument || kind == ORES_SOURCE_VALUE_INT || kind == ORES_SOURCE_VALUE_STRING;
+    if (!argument)
+        return true;
+    if (kind != ORES_SOURCE_VALUE_INT && kind != ORES_SOURCE_VALUE_STRING)
+        return false;
+    // Other types may have the shape of an int.
+    std::string_view rest = image.arguments ? std::string_view(image.arguments[mail_position(image, type)].text,
+                                                               image.arguments[mail_position(image, type)].bytes)
+                                            : std::string_view();
+    for (uint64_t i = 1; i < argument && !rest.empty(); ++i)
+        rest.remove_prefix(std::min(rest.find(','), rest.size() - 1) + 1);
+    rest = rest.substr(0, rest.find(','));
+    return !image.arguments || rest.substr(std::min(rest.find(':'), rest.size())) != ":other";
 }
 // What an actor is chosen by: its address, or with `argument` the value that its
 // constructor got there. Neither changes while the actor lives, and versions

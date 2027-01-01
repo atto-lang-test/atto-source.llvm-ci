@@ -45,9 +45,10 @@ pub struct MailActorProgram {
     pub serial: bool,
     pub messages: Vec<ActorValueLayout>,
     pub init: Vec<ActorValueLayout>,
-    /// What the constructor calls its arguments. Operators see these names;
-    /// two versions that differ only here are compatible.
-    pub init_names: Vec<String>,
+    /// "customer:String,number:int" for an operator who chooses a rollout's
+    /// actors by an argument; any other type is `other`. Two versions that
+    /// differ only in the names are compatible.
+    pub arguments: String,
     pub state_kinds: Vec<u64>,
     pub contract: MailActorContract,
     pub start: usize,
@@ -59,6 +60,15 @@ pub struct MailActorProgram {
 }
 
 impl MailActorSignature {
+    fn arguments(&self) -> String {
+        let each = self.init_names.iter().zip(&self.init_types);
+        let each = each.map(|(name, ty)| match ty {
+            Ty::Int => format!("{name}:int"),
+            Ty::Text => format!("{name}:String"),
+            _ => format!("{name}:other"),
+        });
+        each.collect::<Vec<_>>().join(",")
+    }
     /// Position among all arrays of the actor of the one in `cell`.
     fn state_array(&self, cell: usize) -> usize {
         let before = &self.state_kinds[..cell];
@@ -1425,7 +1435,7 @@ impl Declarations {
                     serial: actor.serial,
                     messages: mail.message_layouts.clone(),
                     init: mail.init_layouts.clone(),
-                    init_names: mail.init_names.clone(),
+                    arguments: mail.arguments(),
                     state_kinds: mail.state_kinds.clone(),
                     contract: self.mail_contract(actor, mail),
                     start: tasks[&actor.init.expect("start hook")],
@@ -1468,31 +1478,28 @@ mod tests {
     // A changed column must change the text: it is all that keeps an upgrade
     // from reading the arrays of the old code as something else.
     #[test]
-    fn argument_names_are_kept_apart_from_the_contract() {
-        let named = |start: &str| {
+    fn arguments_are_described_apart_from_the_contract() {
+        let described = |start: &str| {
             let source = format!(
-                "define actor Cart as
+                "define enum Tier {{ Basic, Gold }}
+                 define actor Cart as
                    state {{ let int total = 0; }}
-                   {start}
+                   {start}: void using state.write {{ return; }}
                    receive(ActorMail<int> mail): void using state.write {{
                      self.handle_state(critical-write |s| -> {{ s.total = mail.value; }});
                    }}
                  end
-                 pub fnc main(): int {{ val c = spawn Cart(\"a\", 1); c.send(1); return 0; }}"
+                 pub fnc main(): int {{ val c = spawn Cart(\"a\", Tier.Basic, 1); c.send(1); return 0; }}"
             );
             let mut program = parse(&source, &[]).unwrap();
             let actor = program.mail_actors.remove(0);
-            (actor.init_names, actor.contract.init)
+            (actor.arguments, actor.contract.init)
         };
-        let types = "String,int".to_string();
-        assert_eq!(
-            named("init(String customer, int number): void using state.write { return; }"),
-            (vec!["customer".into(), "number".into()], types.clone())
-        );
-        assert_eq!(
-            named("init(String buyer, int count): void using state.write { return; }"),
-            (vec!["buyer".into(), "count".into()], types)
-        );
+        let (first, contract) = described("init(String customer, Tier tier, int number)");
+        assert_eq!(first, "customer:String,tier:other,number:int");
+        let (renamed, same) = described("init(String buyer, Tier tier, int count)");
+        assert_eq!(renamed, "buyer:String,tier:other,count:int");
+        assert_eq!(contract, same);
     }
     #[test]
     fn the_contract_names_every_state_array() {

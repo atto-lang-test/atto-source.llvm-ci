@@ -389,7 +389,9 @@ const shops = {
   async 'an argument is chosen by its name'(app) {
     const { shopV2, shopRenamed } = images, share = between(shopV2, 'ann', 'bob');
     const stage = (version, code, name) => app.deploy(code, 'stage', '--cohort', 'Cart', '--image', version.path, '--sha256', version.sha256, '--key-argument', name);
-    assert.deepEqual([(await app.inspect('Cart')).arguments, (await app.inspect('Account')).arguments], ['customer:String,number:int', 'customer:int']);
+    assert.deepEqual([(await app.inspect('Cart')).arguments, (await app.inspect('Account')).arguments], ['customer:String,number:int', 'customer:int,tier:other']);
+    for (const [code, name] of [[2, 'tier'], [1, '2'], [1, '3'], [0, 'customer']]) // an enum is not a key, also by position
+      await app.deploy(code, 'stage', '--cohort', 'Account', '--image', shopV2.path, '--sha256', shopV2.sha256, '--key-argument', name);
     await stage(shopV2, 0, 'number');
     assert.equal((await app.inspect('Cart')).key, 'argument:2');
     await app.deploy(0, 'abort', '--cohort', 'Cart');
