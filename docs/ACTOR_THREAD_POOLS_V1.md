@@ -40,6 +40,8 @@ actor still finishes one message, with its tasks, before the next one.
   the receive does.
 - An actor may have 128 tasks at once. Starting another one fails.
 - A task cannot use the state of the actor, and actors cannot create channels yet.
+Work on a carrier is cooperative: it goes on until it waits. Every sleep ends the
+turn, also `process.sleep_async(0)`, so a loop can use that to let others run.
 
 A pool keeps one kind of work from holding up another. It is not a security
 boundary: see `NativeOresVM.h` and the tenant VM documents for that.

@@ -3862,7 +3862,8 @@ extern "C" int32_t ores_source_cli_sleep(int64_t ms, int64_t pc) {
         return ORES_SOURCE_AWAIT_READY;
     }
     pending->deadline = now_ns() + static_cast<uint64_t>(ms) * 1000000;
-    return net_ready(caller, *pending);
+    // Also a sleep of zero ends this turn. A loop of them would otherwise keep its carrier for good.
+    return ORES_SOURCE_AWAIT_PARKED;
 }
 extern "C" int32_t ores_source_cli_sleep_result(OresSourceErrorV1 *error) {
     return net_void_result(PendingKind::sleep, error);
