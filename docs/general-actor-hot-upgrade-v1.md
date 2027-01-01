@@ -23,18 +23,23 @@ A program from one compiler can load an actor image from the other.
 ### How long a message waits
 
 `tests/general_actor_upgrade_pause_v1.mjs` sends messages to a live actor one at a time while it is upgraded again and
-again. This is how much longer the first message of the new code took than an ordinary one, at the median of 300 upgrades on an
-Apple M4 Max that was busy with other work. Programs from atto-source.llvm and atto-source.cranelift use the same runtime.
+again. This is how much longer the first message of the new code took than an ordinary one. Each number is the middle one of
+several runs, and each run takes the median of 300 upgrades. Measured on 2027-01-01 with programs from atto-source.llvm.
 
-| Upgrade | LLVM | Cranelift |
-|---|---|---|
-| New code, same state | 0.05 ms | 0.05 ms |
-| Migration, 4 bytes of text | 0.05 ms | 0.05 ms |
-| Migration that copies 1 MiB of text | 0.08 ms | 0.09 ms |
-| Migration that copies 8 MiB of text | 1.4 to 2 ms | 2.9 ms |
+| Upgrade | Apple M4 Max | Linux, AMD EPYC 9V74 | Linux, Arm Neoverse-N2 |
+|---|---|---|---|
+| New code, same state | 0.06 ms | 0.08 ms | 0.08 ms |
+| Migration, 4 bytes of text | 0.06 ms | 0.25 ms | 0.27 ms |
+| Migration that copies 1 MiB of text | 0.11 ms | 1.1 ms | 0.9 ms |
+| Migration that copies 8 MiB of text | 2.5 ms | 12 ms | 8.4 ms |
 
-An ordinary message took about 0.25 ms, most of it in the pipes between the two programs. A pause that is much shorter
-than that cannot be seen here.
+The Linux machines were GitHub runners with 4 virtual CPUs. The Mac was running other work too. An ordinary message took
+0.2 to 0.35 ms, most of it in the pipes between the two programs. A pause that is much shorter than that cannot be seen here.
+
+Programs from atto-source.cranelift use the same runtime. On the Mac they took as long in an earlier measurement, except for
+8 MiB of text: 2.9 ms instead of 1.4 to 2 ms.
+
+The actor had no suspended receive. If it has one, new messages also wait until that receive ends or the time runs out.
 
 ## What is refused
 
