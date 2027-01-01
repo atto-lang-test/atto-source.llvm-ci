@@ -179,6 +179,9 @@ pub(super) fn declare_layouts(
         shapes.extend(task.layout.iter().cloned());
     }
     shapes.extend(program.channels.iter().cloned());
+    for thread in &program.threads {
+        shapes.extend([thread.argument.clone(), thread.result.clone()]);
+    }
     for actor in &program.mail_actors {
         shapes.extend(actor.messages.iter().chain(&actor.init).cloned());
     }
@@ -289,7 +292,7 @@ impl AccessIds<FuncId> {
                 serve_callbacks: BTreeMap::new(),
                 task_callbacks: BTreeMap::new(),
                 task_v2_prepare: BTreeMap::new(),
-                value_layouts: BTreeMap::new(),
+                value_layouts: ValueLayouts::default(),
                 array_access: None,
                 texts: BTreeMap::new(),
                 locals: LocalStorage::Ssa(vec![]),
@@ -538,6 +541,7 @@ impl Lower<'_, '_> {
     pub(super) fn layout_pointer(&mut self, layout: &ActorValueLayout) -> Result<Value, String> {
         let global = *self
             .value_layouts
+            .layouts
             .get(layout)
             .ok_or("E_V2_TRANSFER_LAYOUT")?;
         Ok(self.builder.ins().symbol_value(I64, global))

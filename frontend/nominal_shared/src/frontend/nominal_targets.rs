@@ -606,6 +606,7 @@ impl Checker<'_> {
                 "E_TYPE: postfix ? requires a callable that returns the same error type",
             ));
         }
+        self.require_consumed_try_writes(scope, 0)?;
         let schema = Declarations::sum_schema(operand.ty).expect("sum schema");
         let returned = Declarations::sum_schema(result).expect("sum schema");
         let local = self.bind(

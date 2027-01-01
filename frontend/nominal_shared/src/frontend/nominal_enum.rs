@@ -909,10 +909,13 @@ impl Checker<'_> {
     /// How an arm holds its payload. An owned payload is read through its lender.
     /// A nested `Option` or `Result` of plain values has none and never changes,
     /// so the arm owns it and may pass it on with `take!`.
+    /// It also owns a value that it has to use, such as a thread handle.
     pub(super) fn payload_access(&self, ty: Ty, lender: Option<usize>) -> Access {
         if !ty.owner() {
             Access::Copy
-        } else if lender.is_none() && self.declarations.copy_sum(ty) {
+        } else if lender.is_none()
+            && (self.declarations.copy_sum(ty) || self.declarations.must_use(ty).is_some())
+        {
             Access::Own
         } else {
             Access::Read
@@ -1091,7 +1094,7 @@ impl Checker<'_> {
             } else {
                 Value::Block(code, Box::new(value))
             };
-            Self::check_request_join(scope, &moved, &arm)?;
+            self.check_request_join(scope, &moved, &arm)?;
             Self::merge_moves(&mut moved, &arm);
             lowered.push((condition, value));
         }

@@ -1410,14 +1410,20 @@ impl RootLower<'_, '_, '_> {
             NioOp::Write => (imports.write, imports.write_result, false),
             NioOp::Close => (imports.close, imports.close_result, false),
             NioOp::Sleep => (imports.sleep, imports.sleep_result, false),
+            NioOp::ThreadJoin(_) => (imports.thread_join, imports.thread_join_result, true),
             NioOp::Split => return Err("E_NIO_SPLIT_IS_SYNCHRONOUS".into()),
         };
         let status = call(self.lower.builder, begin, &values);
         self.await_stage(status, resume);
+        // A joined result is copied into the heap of the one that waited.
+        let mut args = Vec::new();
+        if matches!(op, NioOp::ThreadJoin(_)) {
+            args.push(self.lower.value_access()?);
+        }
         if let Some(schema) = trap_schema {
             return self.lower.cli_checked(
                 result,
-                vec![],
+                args,
                 schema,
                 crate::nominal_frontend::ERROR_SCHEMA,
                 has_out,
@@ -1426,7 +1432,8 @@ impl RootLower<'_, '_, '_> {
         let error = self.lower.cli_stack(2);
         if has_out {
             let out = self.lower.cli_stack(1);
-            let status = call(self.lower.builder, result, &[out, error]);
+            args.extend([out, error]);
+            let status = call(self.lower.builder, result, &args);
             self.lower.receipt_status(status, error)?;
             return Ok(self
                 .lower

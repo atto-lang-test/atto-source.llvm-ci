@@ -36,19 +36,19 @@ code dependency.
 
 The graph planner and descriptor emission were adapted from the same exact
 source revision as the typed frontend, atto-source.cranelift
-`69fbf37c365d4dc1e719214cd27a2ea4f071338f` (tree
-`8798a3bad2d430c520f6d5a1e6839c9fc5692c41`), updated from the initial 435a83d extraction. Their original blobs are:
+`3635eb0b213788d9facdfa20a59326b2caa7343e` (tree
+`06795994dd285efb299e06aee82f9f243401fe9e`), updated from the initial 435a83d extraction. Their original blobs are:
 
 | Upstream file | Git blob |
 | --- | --- |
-| `src/nominal_native.rs` | `f97bca5168d73ae3be8d591666d47b6c6f2bdea6` |
+| `src/nominal_native.rs` | `07e998cb3fb7dbcb08a733592e749d9a47523b05` |
 | `src/nominal_http_native.rs` | `6faed859e5862443713156550af09d6820a73620` |
-| `src/nominal_http_program.rs` | `15aee0ec305cc871ea3b93d3f1c49db9d84d8717` |
-| `src/nominal_cli_native.rs` | `0366f0f7f51ee940a92cf1eb07835c4a0a110071` |
+| `src/nominal_http_program.rs` | `d48a1a90349f41b6a3d7b34c2f6eb73fb62f619d` |
+| `src/nominal_cli_native.rs` | `9c0f78c8ccecaac3c00f7e044c5ffe3b6a2395e2` |
 | `src/nominal_actor_native.rs` | `a2e64f82cea3f6bc12eb7bae6247f2c785b815e3` |
-| `src/nominal_actor_v2_native.rs` | `63700594910a55bb535673ec1d1d2b78ac3a0d4d` |
+| `src/nominal_actor_v2_native.rs` | `65b517ffa505d6a2710694cbb7552a53d93f6724` |
 | `src/nominal_mail_native.rs` | `a7545351817c74d63858fad401c3a0ec95dcb549` |
-| `src/nominal_nio_native.rs` | `4afeebcb8987aa9ce8bdd6a71acbedeb4747b418` |
+| `src/nominal_nio_native.rs` | `436b982f521a90835d607f17ba77dd07cdc8ee66` |
 | `src/nominal_control_native.rs` | `552fa49426e46a127a1ac89aa797064822168c89` |
 `606d649df8ea20cea03991806c1a23487a6425e4` (tree
 `f89c7184c4980d1b4311a116c84ba8880617858d`), updated from the initial 435a83d extraction. Their original blobs are:
@@ -66,10 +66,12 @@ source revision as the typed frontend, atto-source.cranelift
 `c116db8471d7934cd4e02ed9ba0f77bfe0db9654`), updated from the initial 435a83d extraction. Their original blobs are:
 `94d08c8567b0c97a91a52b13bf46e74a0c78da74` (tree
 `8da3907e7c3ff949a5546446525ee5fa60e979c7`), updated from the initial 435a83d extraction. Their original blobs are:
+`a9ce2402be26c265aba727fc563a0b372e06c5ec` (tree
+`5b0b3b31472a25b785847247952c74f1aba3fd21`), updated from the initial 435a83d extraction. Their original blobs are:
 
 | Upstream file | Git blob |
 | --- | --- |
-| `src/nominal_native.rs` | `823f536c9c73140216a909b5738ea1207c5bdb02` |
+| `src/nominal_native.rs` | `65d8fe18ba3007ec3e0653907c9701b656ff1c81` |
 | `src/nominal_http_native.rs` | `c7db62d86e7eeb7bfb5f7351b30d9530eb2b84a9` |
 | `src/nominal_http_program.rs` | `260000fad37c376141d16b678c28a5dcf00d3a43` |
 | `src/nominal_cli_native.rs` | `dd887ae83bc9faca0bb9fed67f96ed440ff62c39` |
@@ -85,10 +87,12 @@ source revision as the typed frontend, atto-source.cranelift
 | `src/nominal_http_program.rs` | `1b175f0c62167fec91adc38e397e4cc21b9cee27` |
 | `src/nominal_http_program.rs` | `b4b8e8286a30b277072a7030025b8b8720b9cd8c` |
 | `src/nominal_cli_native.rs` | `6a4a1fbd9f2402bb25f2f13c4e761dec3cf9cc1e` |
+| `src/nominal_http_program.rs` | `09758072488342f31d8a60cd15ea5fa381d72532` |
+| `src/nominal_cli_native.rs` | `905184cca5041a87826e28774b8ea4fb65333371` |
 | `src/nominal_actor_native.rs` | `a2e64f82cea3f6bc12eb7bae6247f2c785b815e3` |
-| `src/nominal_actor_v2_native.rs` | `034fefaef7f30fb3d7f71534ebb07b7eb5740330` |
+| `src/nominal_actor_v2_native.rs` | `12e956905668914bce76ff39e9b5d6bc373c4390` |
 | `src/nominal_mail_native.rs` | `0530aefadd89696ee0fd9dec76e74c439beface3` |
-| `src/nominal_nio_native.rs` | `915087fb2596b67d329404a7e28b51bee652b756` |
+| `src/nominal_nio_native.rs` | `cb30d7d48463f28a143fc8c014d6837ff28da365` |
 | `src/nominal_mail_schema_native.rs` | `bad6b7941391ac0d32ae2e5cef07e74d42c01803` |
 | `src/nominal_array_lifetime.rs` | `f94638d129ef335115a9c46c03630ff601b116c1` |
 | `src/nominal_array_programs.rs` | `b7e4d23272d77f9412637904dcbec6162c03e774` |
@@ -97,6 +101,7 @@ source revision as the typed frontend, atto-source.cranelift
 | `src/nominal_array_lifetime.rs` | `02e99d9225fcbd90be5d3e0f9875e42f7a2a073e` |
 | `src/nominal_array_lifetime.rs` | `4990585eef4e82f5a8e614ae3fd44017d222e714` |
 | `src/nominal_array_lifetime.rs` | `ebb88c173d1f72da86b53a5d6590de8a5493259c` |
+| `src/nominal_thread_native.rs` | `ce3d156b3782aa6dc7edbfad25d615096549b61e` |
 | `src/http_actor_native.rs` (descriptor subsection) | `d9ae06153bf6fb571ce034d94647bfabbbbc2c76` |
 
 `upstream-delta/` records every local difference in the copied files, and

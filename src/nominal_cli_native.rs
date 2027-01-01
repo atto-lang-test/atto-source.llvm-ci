@@ -478,6 +478,12 @@ impl Lower<'_, '_> {
         if let CliOp::Nio(op) = op {
             return self.nio_operation(op, args);
         }
+        if matches!(
+            op,
+            CliOp::ThreadCreate(..) | CliOp::ThreadRun | CliOp::ThreadRunResult(_)
+        ) {
+            return self.thread_operation(op, args);
+        }
         if let CliOp::TryRead(result, option, outer) = op {
             let [stream] = args.as_slice() else {
                 return Err("E_CLI_TRY_READ_ARITY".into());
@@ -682,7 +688,10 @@ impl Lower<'_, '_> {
             | CliOp::MailStateGet(_)
             | CliOp::MailStateSet(_)
             | CliOp::MailStateArray(..)
-            | CliOp::MailStateAssign(_) => unreachable!(),
+            | CliOp::MailStateAssign(_)
+            | CliOp::ThreadCreate(..)
+            | CliOp::ThreadRun
+            | CliOp::ThreadRunResult(_) => unreachable!(),
             CliOp::StreamNext(..) => return Err("E_STREAM_NEXT_REQUIRES_CONTINUATION".into()),
         };
         self.cli_checked(function, args, schema, error_schema, has_out)

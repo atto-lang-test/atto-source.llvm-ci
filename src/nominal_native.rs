@@ -1,4 +1,4 @@
-//! Nominal graph SSA planning pinned from atto-source.cranelift 69fbf37c365d.
+//! Nominal graph SSA planning pinned from atto-source.cranelift 3635eb0b2137.
 //! Checked record/String ABI operations are shared with native runtimes; the
 //! application control flow, typed calls and constructor values are CLIF.
 use crate::nominal_frontend::{
@@ -31,6 +31,8 @@ mod nio;
 use nio::NioImports;
 #[path = "nominal_actor_native.rs"]
 mod generic_actor;
+#[path = "nominal_thread_native.rs"]
+mod thread;
 use generic_actor::{GenericActorImports, TaskImports};
 #[path = "nominal_actor_v2_native.rs"]
 mod actor_v2;
@@ -283,7 +285,8 @@ impl Imports<FuncId> {
             .any(|a| a.pipe.is_some() || a.generic.as_ref().is_some_and(|g| g.v2))
             || program.tasks.iter().any(|t| t.layout.is_some())
             || (uses_arrays && !program.tasks.is_empty())
-            || !program.channels.is_empty())
+            || !program.channels.is_empty()
+            || !program.threads.is_empty())
         .then(|| V2Imports::declare(module))
         .transpose()?;
         let pipe = program
@@ -548,6 +551,7 @@ struct FunctionGraph<'a> {
     tasks: &'a BTreeMap<usize, (FuncId, FuncId, FuncId)>,
     task_v2_prepare: &'a BTreeMap<usize, FuncId>,
     layouts: &'a BTreeMap<ActorValueLayout, LayoutData>,
+    threads: &'a [cranelift_module::DataId],
     array_access: Option<AccessIds<FuncId>>,
     counters: Counters<'a, cranelift_module::DataId>,
 }
@@ -608,9 +612,15 @@ fn task_refs(
         })
         .collect()
 }
+/// The data one function refers to: value layouts, and thread descriptors.
+#[derive(Default)]
+struct ValueLayouts {
+    layouts: BTreeMap<ActorValueLayout, cranelift_codegen::ir::GlobalValue>,
+    threads: Vec<cranelift_codegen::ir::GlobalValue>,
+}
 type V2References = (
     BTreeMap<usize, FuncRef>,
-    BTreeMap<ActorValueLayout, cranelift_codegen::ir::GlobalValue>,
+    ValueLayouts,
     Option<AccessIds<FuncRef>>,
 );
 fn v2_refs(
@@ -634,7 +644,12 @@ fn v2_refs(
         })
         .collect();
     let access = graph.array_access.map(|ids| ids.references(module, ctx));
-    (prepare, layouts, access)
+    let threads = graph
+        .threads
+        .iter()
+        .map(|data| module.declare_data_in_func(*data, &mut ctx.func))
+        .collect();
+    (prepare, ValueLayouts { layouts, threads }, access)
 }
 /// How one function gives back the array slots it used.
 #[derive(Clone, Copy)]
@@ -685,7 +700,7 @@ struct Lower<'a, 'b> {
     serve_callbacks: BTreeMap<usize, (FuncRef, FuncRef)>,
     task_callbacks: BTreeMap<usize, (FuncRef, FuncRef, FuncRef)>,
     task_v2_prepare: BTreeMap<usize, FuncRef>,
-    value_layouts: BTreeMap<ActorValueLayout, cranelift_codegen::ir::GlobalValue>,
+    value_layouts: ValueLayouts,
     array_access: Option<AccessIds<FuncRef>>,
     texts: BTreeMap<String, cranelift_codegen::ir::GlobalValue>,
     locals: LocalStorage,
@@ -2850,6 +2865,7 @@ fn emit_with<'a>(
         control::error_texts(&mut literals);
         literals.extend(program.errors.iter().map(|(_, name)| (name.clone(), ())));
     }
+    pending.extend(program.threads.iter().map(|thread| thread.function));
     for task in &program.tasks {
         let mut called = Vec::new();
         collect_code(&task.function.body, &mut literals, &mut called);
@@ -3050,6 +3066,7 @@ fn emit_with<'a>(
         }
     }
     let layouts = actor_v2::declare_layouts(&mut module, program)?;
+    let threads = thread::declare_descriptors(&mut module, program)?;
     let array_access = if imports.v2.is_some() {
         let access = AccessIds::declare(&mut module)?;
         access.emit(&mut module, &imports)?;
@@ -3070,6 +3087,7 @@ fn emit_with<'a>(
         tasks: &task_ids,
         task_v2_prepare: &task_v2_prepare,
         layouts: &layouts,
+        threads: &threads,
         array_access,
         counters,
     };
@@ -3081,6 +3099,7 @@ fn emit_with<'a>(
     }
     if hosted {
         http_program::emit_entries(&mut module, &imports, &graph, program, &texts)?;
+        thread::emit_entries(&mut module, &imports, &graph)?;
         if !program.mail_actors.is_empty() {
             mail::emit_descriptors(&mut module, &graph, program)?;
         }
