@@ -100,13 +100,13 @@ const KEPT: &[(&str, &str)] = &[
         "define class Box as
   pub let mut Array<int> items = new Array<int>();
 end
-fnc fill(borrow! mut Box box, int a): int {
+fnc fill(mut Box box, int a): int {
   let mut Array<int> next = new Array<int>();
   next.add(a);
   set box.items <- take! next;
   return 0;
 }
-fnc through(borrow! mut Box box, int a): int { return fill(borrow! mut box, a); }
+fnc through(mut Box box, int a): int { return fill(borrow! mut box, a); }
 fnc noise(int a): int { let Array<int> x = [a, a]; return x.size; }
 pub fnc main(): int {
   let mut box = new Box();
@@ -279,7 +279,7 @@ pub fnc main(): int {
   pub let mut Array<int> items = new Array<int>();
 end
 fnc noise(int a): int { let Array<int> x = [a, a]; return x.size; }
-fnc fill(borrow! mut Box box, int a): int {
+fnc fill(mut Box box, int a): int {
   defer {
     let mut Array<int> next = new Array<int>();
     next.add(a);

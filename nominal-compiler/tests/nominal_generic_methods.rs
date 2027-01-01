@@ -26,7 +26,7 @@ define class Tools as
   pub pick<A>(A a): A { return a; }
   pub count<A>(A a): int { self.calls = self.calls + 1; return self.calls; }
   pub size<A>(Array<A> items): int { return items.size; }
-  pub keep<A>(take! Array<A> items): int { return items.size; }
+  pub keep<A>(rebind Array<A> items): int { return items.size; }
   pub static fnc choose<U>(U value): U { return value; }
 end
 define class Plain as
