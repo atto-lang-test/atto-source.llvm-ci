@@ -78,7 +78,7 @@ private:
                 fail("E_SHAPE: struct '" + name + "' has no field '" + label + "'", expr.offset);
             const auto index = static_cast<std::size_t>(field - fields.begin());
             if (ordered[index])
-                fail("E_SHAPE: field '" + label + "' of struct '" + name + "' is given twice", expr.offset);
+                fail("E_DUPLICATE: field '" + label + "' of struct '" + name + "' is given twice", expr.offset);
             in_order = in_order && index == i;
             ordered[index] = std::move(expr.arguments[i]);
         }
