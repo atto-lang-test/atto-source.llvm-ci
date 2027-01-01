@@ -331,9 +331,12 @@ const AttoRegionMemoryV1 *task_memory(const OresSourceTaskContextV1 &task) {
 auto mail_is_text(const MailActor &mail) {
     return [kinds = (mail.move ? mail.move->to : mail.code).descriptor->state_kinds](size_t field) { return kinds[field] == ORES_SOURCE_MAIL_STATE_TEXT; };
 }
-// After main returns: first every accepted message finishes, then actors stop
+// After main returns: first its tasks end, which may still send, and every
+// accepted message finishes. Then actors stop
 // one at a time, newest first, so a child always ends before its creator.
 bool mail_drained_locked(OresSourceRootContextV1 &context) {
+    if (!children_finished(context, 0))
+        return false;
     mail_drop_slots_locked(context, 0);
     if (context.mail_outstanding)
         return false;
@@ -346,9 +349,10 @@ bool mail_drained_locked(OresSourceRootContextV1 &context) {
     }
     return true;
 }
-bool mail_actors_running(OresSourceRootContextV1 &context) {
+// Tasks or general actors that main has to wait for when it returns.
+bool work_left(OresSourceRootContextV1 &context) {
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
-    return std::any_of(context.actors.begin(), context.actors.end(),
+    return !children_finished(context, 0) || std::any_of(context.actors.begin(), context.actors.end(),
                        [](const auto &entry) { return entry.second.mail && !entry.second.stopped; });
 }
 void mail_settle_locked(OresSourceRootContextV1 &context, size_t count) {
@@ -779,6 +783,8 @@ void mail_next(OresSourceRootContextV1 &context, LocalActor &actor) {
         if (mail.tickets || actor.stopped)
             return;
         actor.stopped = actor.retired = true;
+        if (actor.isolated)
+            --context.isolated_actors; // whoever waits for its end may start another
         require(ores_native_actor_scheduler_stop_sealed(actor_scheduler(context, actor), actor.ref));
         mail_notify_locked(context, mail);
         if (!context.mail_outstanding)

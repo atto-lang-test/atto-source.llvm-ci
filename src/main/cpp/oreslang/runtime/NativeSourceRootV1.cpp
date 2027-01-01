@@ -797,7 +797,9 @@ struct OresSourceRootContextV1 {
     std::recursive_mutex output_mutex;
     std::map<int, int64_t> output_owners;
     size_t next_actor_slot = 1;
-    size_t isolated_actors = 0; // live ones; guarded by mailbox_mutex
+    // Isolated actors that have not ended, and their carriers, which end a little
+    // later. Guarded by mailbox_mutex.
+    size_t isolated_actors = 0, isolated_carriers = 0;
     uint64_t shared_domain = 0;  // fixed before the root runs
     std::shared_mutex pools_mutex; // taken last, and only around `pools`
     std::map<uint64_t, ActorPool *> pools; // by the domain of their references
@@ -2798,7 +2800,8 @@ void task_finish(OresSourceTaskContextV1 &task, bool success, int64_t result) {
         require(parent != context.tasks.end());
         if (children_finished(context, task.owner_task))
             publish_waiter(context, parent->second->children_waiter);
-    }
+    } else if (children_finished(context, 0))
+        publish_waiter(context, context.drain_waiter); // main may have returned already
     if (task.scope_id) {
         const auto scope = context.scopes.find(task.scope_id);
         if (scope != context.scopes.end() && scope->second.finishing && scope_finished(context, scope->second))
@@ -3031,6 +3034,7 @@ void write_actor_events(const OresSourceRootContextV1 &context) {
 #endif
 void retire(OresSourceRootContextV1 &context, bool success) {
     bool mail_failed = false;
+    std::string unheard;
     {
         std::lock_guard<std::mutex> guard(context.mailbox_mutex);
         context.retiring = true;
@@ -3070,8 +3074,10 @@ void retire(OresSourceRootContextV1 &context, bool success) {
             if (!task->completed) {
                 success = false;
                 cancel_task_locked(context, *task);
-            } else if (task->error && !task->cancelled)
-                success = false;
+            } else if (task->error && !task->cancelled) {
+                success = false; // nobody awaited it, so it is the failure of main
+                unheard = "a task that nobody awaited failed: " + task->error->message + "\n";
+            }
         }
     }
     oreslang_source_main_retire(&context);
@@ -3118,10 +3124,10 @@ void retire(OresSourceRootContextV1 &context, bool success) {
     if (signal)
         context.exit_code = 128 + signal;
     else if (!success || !healthy) {
-        if (!context.exit_set && context.stdio[2] >= 0) {
-            const std::string message = context.terminal_failure
+        if ((!context.exit_set || !unheard.empty()) && context.stdio[2] >= 0) {
+            const std::string message = !context.exit_set && context.terminal_failure
                 ? "source root failed: " + context.terminal_failure->message + "\n"
-                : "source root failed\n";
+                : !unheard.empty() ? unheard : "source root failed\n";
             size_t offset = 0;
             while (offset < message.size()) {
                 const auto count = ::write(context.stdio[2], message.data() + offset, message.size() - offset);
@@ -3202,8 +3208,9 @@ void guest_turn(OresSourceRootContextV1 &context, bool resume) {
             detach(context);
             arm_pending(context);
         } else if (status == ORES_SOURCE_ROOT_COMPLETED && context.pending.kind == PendingKind::none &&
-                   mail_actors_running(context)) {
-            // main returned; its actors finish their accepted messages first.
+                   work_left(context)) {
+            // main returned; its tasks end and its actors finish their accepted
+            // messages first.
             context.pending.kind = PendingKind::mail_drain;
             detach(context);
             arm_pending(context);

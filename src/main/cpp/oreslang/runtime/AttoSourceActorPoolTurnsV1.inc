@@ -81,6 +81,7 @@ struct PoolClaim {
                 return false;
             }
             ++context.isolated_actors;
+            ++context.isolated_carriers;
         }
         if ((pool = open_pool(context)))
             return true;
@@ -97,6 +98,7 @@ struct PoolClaim {
     void give_back() {
         std::lock_guard<std::mutex> guard(context.mailbox_mutex);
         --context.isolated_actors;
+        --context.isolated_carriers;
     }
 };
 // A schedule plan chooses every turn of a program on one carrier.
@@ -113,7 +115,7 @@ void reap_pools(OresSourceRootContextV1 &context) {
     std::vector<std::shared_ptr<ActorPool>> ended;
     {
         std::lock_guard<std::mutex> guard(context.mailbox_mutex);
-        if (!context.isolated_actors)
+        if (!context.isolated_carriers)
             return;
         for (auto &[id, actor] : context.actors) {
             (void)id;
@@ -127,5 +129,5 @@ void reap_pools(OresSourceRootContextV1 &context) {
     const auto count = ended.size();
     ended.clear();
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
-    context.isolated_actors -= count;
+    context.isolated_carriers -= count;
 }
