@@ -33,8 +33,8 @@ message contents.
 | `stop` | the actor | it ended, by itself or after a failure |
 | `cancel` | the actor | it was ended from outside |
 
-- A `send` is recorded when the sender's turn commits. What a failed turn sent
-  was never delivered, so it has no event.
+- A `send` is recorded when the sender's step commits: at an `await`, and at the
+  end of the turn. What a failed step sent was never delivered, so it has no event.
 - `panic_notice` does not say why. The runtime cannot tell an uncaught `throw`
   or `raise` from `panic!` or a checked failure such as an overflow.
 - A receive that waits and continues has one `receive`. There are no events for

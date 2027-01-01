@@ -43,9 +43,11 @@ int32_t ores_source_mail_spawn(uint64_t descriptor, const int64_t *args, uint64_
 int32_t ores_source_mail_send(int64_t actor, uint64_t message, int64_t payload, const OresSourceValueAccessV2 *access,
                               int64_t *out_sequence, OresSourceErrorV1 *error);
 /* 1 while a start hook runs for an incarnation after the first, which sees
- * the stored state. What the hook writes then is kept only if it says so;
- * otherwise the hook is the actor's initializer and the stored state wins. */
-int32_t ores_source_mail_restarted(uint64_t keep_writes, int64_t *out);
+ * the stored state. The hook then writes no field its first value. */
+int32_t ores_source_mail_restarted(int64_t *out);
+/* Ends the running receive's step at an await that did not park, and returns
+ * the await status it was given. Outside a general actor it does nothing. */
+int32_t ores_source_mail_commit(int64_t status);
 /* Only in a runtime that records actor events, and only called by a guest that
  * was compiled for debugging: the next spawn, start, send or broadcast of this
  * thread comes from statement `row` of the list that the 32 bytes at `sites`

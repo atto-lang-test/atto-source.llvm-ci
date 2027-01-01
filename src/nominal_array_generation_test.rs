@@ -3,6 +3,11 @@
 use super::*;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
+
+#[path = "nominal_array_programs.rs"]
+mod programs;
+use programs::programs;
 
 const HOST: &str = "#include <stdint.h>
 extern int32_t oreslang_nominal_entry_v1(int64_t*);
@@ -47,6 +52,40 @@ pub fnc main(): int {
   return pair.left[0] + pair.left[1] + pair.right.size - 1;
 }";
 
+/// The real array, record and string runtime, compiled once for all tests.
+fn runtime_objects() -> &'static [PathBuf] {
+    static OBJECTS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    OBJECTS.get_or_init(|| {
+        let include = Path::new(env!("ATTO_LLVM_REPO_ROOT")).join("src/main/cpp");
+        let directory =
+            std::env::temp_dir().join(format!("atto-array-runtime-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        [
+            "NativeRecordRegion",
+            "NativeIntArrayRegion",
+            "NativeStringRegion",
+            "NativeStringArrayCodec",
+            "NativeRecordTextRetention",
+            "NativeProcessValues",
+        ]
+        .iter()
+        .map(|file| {
+            let object = directory.join(format!("{file}.o"));
+            let built = Command::new("clang")
+                .args(["-O2", "-pthread", "-c", "-I"])
+                .arg(&include)
+                .arg(include.join(format!("oreslang/runtime/{file}.c")))
+                .arg("-o")
+                .arg(&object)
+                .status()
+                .unwrap();
+            assert!(built.success(), "{file}: clang failed");
+            object
+        })
+        .collect()
+    })
+}
+
 fn run(name: &str, ir: &str, host: &str, defines: &[String], runtime: bool) -> i32 {
     let directory = std::env::temp_dir().join(format!(
         "atto-array-generation-{name}-{}",
@@ -58,16 +97,7 @@ fn run(name: &str, ir: &str, host: &str, defines: &[String], runtime: bool) -> i
     let include = Path::new(env!("ATTO_LLVM_REPO_ROOT")).join("src/main/cpp");
     let mut sources: Vec<PathBuf> = vec![directory.join("guest.ll"), directory.join("host.c")];
     if runtime {
-        for file in [
-            "NativeRecordRegion.c",
-            "NativeIntArrayRegion.c",
-            "NativeStringRegion.c",
-            "NativeStringArrayCodec.c",
-            "NativeRecordTextRetention.c",
-            "NativeProcessValues.c",
-        ] {
-            sources.push(include.join("oreslang/runtime").join(file));
-        }
+        sources.extend_from_slice(runtime_objects());
     }
     let binary = directory.join("guest");
     let built = Command::new("clang")
@@ -90,38 +120,6 @@ fn is_generation_pointer(line: &str) -> Option<&str> {
     (rest.starts_with("getelementptr i8, ptr ")
         && rest.ends_with(&format!(", i64 {ARRAY_GENERATION}")))
     .then_some(name)
-}
-
-/// Start the invocation as if `generation - 1` requests had already run.
-fn starting_at(ir: &str, generation: i64) -> String {
-    let mut pointer = None;
-    let mut entry = false;
-    let mut replaced = 0;
-    let mut output = String::new();
-    for line in ir.lines() {
-        if line.starts_with("define ") {
-            pointer = None;
-            // Functions that free their arrays store the next generation.
-            entry = line.contains("@oreslang_nominal_entry_v1(");
-        }
-        let store = pointer
-            .as_ref()
-            .filter(|_| entry)
-            .is_some_and(|name| line.contains("store i64 ") && line.contains(&format!("ptr {name},")));
-        if store {
-            replaced += 1;
-            let name = pointer.as_ref().unwrap();
-            output.push_str(&format!("  store i64 {generation}, ptr {name}, align 1\n"));
-        } else {
-            output.push_str(line);
-            output.push('\n');
-        }
-        if let Some(name) = is_generation_pointer(line) {
-            pointer = Some(name.to_owned());
-        }
-    }
-    assert_eq!(replaced, 1, "one initial generation store expected");
-    output
 }
 
 /// Record each array under a generation 2^32 later than its handle carries.
@@ -160,7 +158,6 @@ fn with_later_owner(ir: &str) -> String {
 #[test]
 fn array_handles_work_past_the_32_bit_generation_range() {
     let program = crate::nominal_frontend::parse(GUEST, &[]).expect("checked array guest");
-    let ir = emit(&program).expect("array guest IR");
     for (name, generation) in [
         ("first", 1),
         ("i31", 1 << 31),
@@ -168,8 +165,10 @@ fn array_handles_work_past_the_32_bit_generation_range() {
         ("past-u32", (1 << 32) + 1),
         ("last", ARRAY_GENERATION_LIMIT),
     ] {
-        let code = run(name, &starting_at(&ir, generation), HOST, &[], true);
-        assert_eq!(code, 42, "generation {generation}");
+        FIRST_ARRAY_GENERATION.set(generation);
+        let ir = emit(&program).expect("array guest IR");
+        FIRST_ARRAY_GENERATION.set(1);
+        assert_eq!(run(name, &ir, HOST, &[], true), 42, "generation {generation}");
     }
 }
 
@@ -213,193 +212,11 @@ fn request_scratch_opens_past_the_32_bit_generation_range() {
     assert_eq!(run("begin", &ir, BEGIN_HOST, &defines, false), 42);
 }
 
-/// Each `main` runs far more rounds than there are array slots.
-const REUSE: &[(&str, &str)] = &[
-    (
-        "arrays a function only uses itself",
-        "fnc size(int a): int {
-  let mut Array<int> out = new Array<int>();
-  out.add(a);
-  return out.size;
-}
-pub fnc main(): int {
-  let int total = 0;
-  for (let int i = 0; i < 20000; set i <- i + 1) do set total <- total + size(i); done
-  if total != 20000 do return 2; fi
-  return 42;
-}",
-    ),
-    (
-        "arrays handed to the caller, then dropped",
-        "fnc made(int a): Array<int> {
-  let mut Array<int> out = new Array<int>();
-  out.add(a);
-  return take! out;
-}
-fnc last(int a): int {
-  let bytes = made(a);
-  if a < 0 do return -1; fi
-  return bytes[0];
-}
-pub fnc main(): int {
-  for (let int i = 0; i < 20000; set i <- i + 1) do
-    if last(i) != i do return 2; fi
-  done
-  return 42;
-}",
-    ),
-    (
-        "loop rounds in one function, with continue and break",
-        "fnc made(int a): Array<int> {
-  let mut Array<int> out = new Array<int>();
-  out.add(a);
-  return take! out;
-}
-pub fnc main(): int {
-  val keep = made(7);
-  let int total = 0;
-  for (let int i = 0; i < 20000; set i <- i + 1) do
-    val bytes = made(i);
-    if i < 10000 do continue; fi
-    set total <- total + bytes.size;
-  done
-  if total != 10000 do return 2; fi
-  let int n = 0;
-  while true do
-    val bytes = made(n);
-    set n <- n + bytes.size;
-    if n == 20000 do break; fi
-  done
-  if n != 20000 do return 3; fi
-  let int seen = 0;
-  while made(seen).size == 1 && seen < 20000 do set seen <- seen + 1; done
-  if seen != 20000 || keep[0] != 7 do return 4; fi
-  return 42;
-}",
-    ),
-    (
-        "an object whose array field a method replaces",
-        "define class Text as
-  let mut Array<int> bytes = new Array<int>();
-  pub size() -> int { return self.bytes.size; }
-  pub append(mut self)(int value) -> void {
-    let mut Array<int> staged = new Array<int>();
-    for (let int i = 0; i < self.bytes.size; set i <- i + 1) do staged.add(self.bytes[i]); done
-    staged.add(value);
-    set self.bytes <- take! staged;
-  }
-end
-fnc build(int a): int {
-  let mut text = new Text();
-  text.append(a);
-  text.append(a);
-  return text.size();
-}
-pub fnc main(): int {
-  for (let int i = 0; i < 10000; set i <- i + 1) do
-    if build(i) != 2 do return 2; fi
-  done
-  return 42;
-}",
-    ),
-];
-
-/// Arrays that are still reachable after a call or a round, next to arrays that
-/// are freed. A wrong free makes the later read fail.
-const KEPT: &[(&str, &str)] = &[
-    (
-        "a field set through a borrowed parameter",
-        "define class Box as
-  pub let mut Array<int> items = new Array<int>();
-end
-fnc fill(borrow! mut Box box, int a): int {
-  let mut Array<int> next = new Array<int>();
-  next.add(a);
-  set box.items <- take! next;
-  return 0;
-}
-fnc through(borrow! mut Box box, int a): int { return fill(borrow! mut box, a); }
-fnc noise(int a): int { let Array<int> x = [a, a]; return x.size; }
-pub fnc main(): int {
-  let mut box = new Box();
-  if through(borrow! mut box, 40) != 0 || noise(1) != 2 do return 2; fi
-  for (let int i = 0; i < 3; set i <- i + 1) do
-    val ignored = fill(borrow! mut box, 40 + i);
-    if noise(i) != 2 do return 3; fi
-  done
-  if box.items[0] != 42 do return 4; fi
-  return box.items[0];
-}",
-    ),
-    (
-        "a field of an older object, set in the loop",
-        "define class Box as
-  pub let mut Array<int> items = new Array<int>();
-end
-fnc noise(int a): int { let Array<int> x = [a, a]; return x.size; }
-pub fnc main(): int {
-  let mut box = new Box();
-  for (let int i = 0; i < 43; set i <- i + 1) do
-    let mut Array<int> next = new Array<int>();
-    next.add(i);
-    set box.items <- take! next;
-    if noise(i) != 2 do return 2; fi
-  done
-  return box.items[0];
-}",
-    ),
-    (
-        "an object with an array, added to an older array",
-        "define class Box as
-  pub let mut Array<int> items = new Array<int>();
-end
-fnc boxed(int a): Box {
-  let mut box = new Box();
-  box.items.add(a);
-  return take! box;
-}
-fnc noise(int a): int { let Array<int> x = [a, a]; return x.size; }
-pub fnc main(): int {
-  let mut Array<Box> boxes = new Array<Box>();
-  for (let int i = 0; i < 10; set i <- i + 1) do
-    let one = boxed(i);
-    boxes.add(take! one);
-    if noise(i) != 2 do return 2; fi
-  done
-  let int total = 0;
-  for (let int i = 0; i < 10; set i <- i + 1) do set total <- total + boxes[i].items[0]; done
-  if total != 45 do return 3; fi
-  return 42;
-}",
-    ),
-    (
-        "a result that carries the array",
-        "fnc found(int a): Option<Array<int>> {
-  if a < 0 do return None; fi
-  let mut Array<int> out = new Array<int>();
-  out.add(a);
-  return Some(take! out);
-}
-fnc noise(int a): int { let Array<int> x = [a, a]; return x.size; }
-pub fnc main(): int {
-  let int total = 0;
-  for (let int i = 0; i < 6000; set i <- i + 1) do
-    val one = found(i).unwrap();
-    if noise(i) != 2 || one[0] != i do return 2; fi
-    set total <- total + one.size;
-  done
-  if total != 6000 do return 3; fi
-  val last = found(42).unwrap();
-  if noise(1) != 2 do return 4; fi
-  return last[0];
-}",
-    ),
-];
-
+/// More arrays than one invocation has slots, on the real runtime.
 #[test]
 fn dropped_arrays_give_their_slots_back() {
     let mut wrong = Vec::new();
-    for (index, (what, source)) in REUSE.iter().chain(KEPT).enumerate() {
+    for (index, (what, source)) in programs().enumerate() {
         let program = crate::nominal_frontend::parse(source, &[])
             .unwrap_or_else(|error| panic!("{what}: {error}"));
         let ir = emit(&program).unwrap_or_else(|error| panic!("{what}: {error}"));

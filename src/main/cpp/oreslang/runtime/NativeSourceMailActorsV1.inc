@@ -68,7 +68,6 @@ class MailArrays {
         }
     };
     Copy live_, saved_;
-    std::unique_ptr<Copy> stored_; // replaces what a restarted initializer writes
     std::vector<bool> changed_;
 
     // Runs `keep`, and once more without the storage of earlier turns.
@@ -125,27 +124,17 @@ class MailArrays {
                 require(live_.exchange(i, saved_.region(), saved_.tokens()[i]));
         commit();
     }
-    // The next incarnation's arrays, in its heap: the committed elements, both as
-    // the current and as the stored state. Null when there is no room.
+    // The next incarnation's arrays, in its heap: the committed elements. Null when
+    // there is no room.
     std::unique_ptr<MailArrays> restart(const AttoRegionMemoryV1 *memory) {
         rollback();
         auto next = open(size(), memory);
         if (!next)
             return nullptr;
-        next->stored_ = std::make_unique<Copy>();
-        if (!next->stored_->open(size(), memory))
-            return nullptr;
         for (size_t i = 0; i < size(); ++i)
-            if (!next->live_.copy(i, live_) || !next->stored_->copy(i, live_))
+            if (!next->live_.copy(i, live_))
                 return nullptr;
         return next;
-    }
-    void keep_writes() { stored_.reset(); }
-    void restore() {
-        if (stored_)
-            for (size_t i = 0; i < size(); ++i)
-                require(live_.exchange(i, stored_->region(), stored_->tokens()[i]));
-        stored_.reset();
     }
 };
 // One compiled guest: the program itself, or an actor image loaded later.
@@ -427,7 +416,8 @@ void mail_discard(OresSourceRootContextV1 &context, LocalActor &sender) {
 // restores the last committed values and its messages are never delivered.
 void mail_commit(OresSourceRootContextV1 &context, LocalActor &actor) {
     auto &mail = *actor.mail;
-    mail_publish(context, actor);
+    if (!actor.outbox.empty())
+        mail_publish(context, actor);
     mail.memory->commit(mail_is_text(mail));
     if (mail.arrays)
         mail.arrays->commit();
@@ -487,6 +477,9 @@ void mail_drop_frame(OresSourceRootContextV1 &context, OresSourceTaskContextV1 &
         task.home->mail->memory->release_frame(task.storage_block);
     task.storage = nullptr;
     task.storage_block = 0;
+    if (task.frames.data)
+        task.home->mail->memory->release_frame(task.frames.block);
+    task.frames = {};
 }
 void mail_forget_frame(MailActor &mail, int64_t id) {
     const auto found = mail.frames.find(id);
@@ -583,9 +576,6 @@ void mail_end(OresSourceRootContextV1 &context, LocalActor &actor, bool failed) 
 }
 void mail_started(OresSourceRootContextV1 &context, LocalActor &actor) {
     auto &mail = *actor.mail;
-    mail.memory->take_stored(mail_is_text(mail));
-    if (mail.arrays)
-        mail.arrays->restore();
     mail_commit(context, actor);
     mail.started = true;
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
