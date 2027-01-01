@@ -240,3 +240,21 @@ void atto_schedule_on_idle(void (*idle)(void *), void *context) {
 void atto_schedule_idle(void) {
     if (control.idle) control.idle(control.idle_context);
 }
+#if ATTO_SCHEDULE_CONTROL >= 2
+static _Thread_local void (*access_seen)(void *, const void *, int);
+static _Thread_local void *access_context;
+void atto_schedule_on_access(void (*see)(void *, const void *, int), void *context) {
+    access_seen = see;
+    access_context = context;
+}
+void atto_schedule_access(const void *address, int how) {
+    if (access_seen) access_seen(access_context, address, how);
+}
+/* What clang, and orescranelift, call before each load and store. */
+#define HOOKS(size)                                                                                            \
+    void __sanitizer_cov_load##size(const void *address) { atto_schedule_access(address, ATTO_SCHEDULE_CHECKED); } \
+    void __sanitizer_cov_store##size(const void *address) {                                                    \
+        atto_schedule_access(address, ATTO_SCHEDULE_WRITE | ATTO_SCHEDULE_CHECKED);                            \
+    }
+HOOKS(1) HOOKS(2) HOOKS(4) HOOKS(8) HOOKS(16)
+#endif

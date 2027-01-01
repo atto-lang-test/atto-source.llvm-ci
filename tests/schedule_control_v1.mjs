@@ -3,6 +3,7 @@
 //
 //   node tests/schedule_control_v1.mjs --compiler PATH
 //   --emit emit-hosted-nominal-object-v1    for a compiler that writes objects itself
+//   --emit-race emit-race-nominal-object-v1 and this with calls for array accesses
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import { closeSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
@@ -16,7 +17,7 @@ const option = (name, value) => {
   return at < 0 ? value : process.argv[at + 1];
 };
 const root = resolve(import.meta.dirname, '..');
-const compiler = resolve(option('compiler')), emit = option('emit');
+const compiler = resolve(option('compiler')), emit = option('emit'), emitRace = option('emit-race');
 const run = promisify(execFile);
 const work = mkdtempSync(join(realpathSync(tmpdir()), 'atto-schedule-'));
 const objects = process.env.ATTO_RUNTIME_OBJECTS ?? join(work, 'runtime');
@@ -24,11 +25,13 @@ const objects = process.env.ATTO_RUNTIME_OBJECTS ?? join(work, 'runtime');
 async function build(name, control) {
   const source = join(root, 'tests/fixtures/schedule-control-v1', `${name}.atto`);
   const object = join(work, `${name}-${control}.o`);
+  const elements = control === '2';
   if (emit) {
-    writeFileSync(object, (await run(compiler, [emit, source], { encoding: 'buffer', maxBuffer: 1 << 26 })).stdout);
+    writeFileSync(object, (await run(compiler, [elements ? emitRace : emit, source], { encoding: 'buffer', maxBuffer: 1 << 26 })).stdout);
   } else {
     await run(compiler, ['--emit-nominal-llvm-v1', source, '-o', `${object}.ll`]);
-    await run(option('cc', 'clang'), ['-Wno-override-module', '-O2', '-c', `${object}.ll`, '-o', object]);
+    await run(option('cc', 'clang'), ['-Wno-override-module', '-O2',
+      ...(elements ? ['-fsanitize-coverage=func,trace-loads,trace-stores'] : []), '-c', `${object}.ll`, '-o', object]);
   }
   const output = join(work, `${name}-${control}`);
   await run('bash', [join(root, 'scripts/build-native-source-cli.sh'), object, output],
@@ -119,11 +122,31 @@ try {
     ['--schedule-plan', join(work, 'bad.plan')]])
     await assert.rejects(run(update, [...args, '--']), /invalid --schedule-plan or --schedule-trace/);
 
+  // With 2 a turn also names the elements of arrays that it used.
+  if (!emit || emitRace) {
+    const shelf = await play(await build('arrays', '2'));
+    assert.equal(shelf.code, 0);
+    assert.deepEqual(shelf.all('n').filter(([, part]) => part === 'cells').map((line) => line.slice(2)), [[], ['2', '1', '1']]);
+    const [receive] = shelf.all('B').find(([, actor, role]) => actor === '1' && role === '1');
+    const turns = [[]];
+    for (const line of shelf.text.split('\n').map((text) => text.split(' ')))
+      if (line[0] === 'D') turns.push([]);
+      else if (line[1] === receive && 'rwv'.includes(line[0])) turns.at(-1).push([line[0], ...line.slice(2)].join(' '));
+    assert.deepEqual(turns.filter((turn) => turn.length), [
+      ['r 2 1 1'],
+      ['w 2 2 2', // the commit in the middle of the turn
+        'v 2 2 2', 'w 2 -1 -1', 'w 2 4 4'],
+      ['r 2 -1 -1', 'r 2 0 4'],
+      ['w 0 -1 -1', 'w 0 0 0', 'w 1 -1 -1', 'w 1 0 0', 'r 2 0 1'],
+      ['v 2 0 0', 'w 2 -1 -1', 'w 2 1 4'], // another array, whose first element is the same
+    ]);
+  }
+
   // An ordinary build has none of this.
   await run(ordinary, ['--']);
   await assert.rejects(run(ordinary, ['--schedule-plan', join(work, 'run-0.plan'), '--schedule-trace', join(work, 'x'), '--']));
   assert.equal((await run('nm', [ordinary], { maxBuffer: 1 << 26 })).stdout.includes('atto_schedule'), false);
-  console.log(`schedule control: ${runs} runs of 3 programs`);
+  console.log(`schedule control: ${runs} runs of ${!emit || emitRace ? 4 : 3} programs`);
 } finally {
   rmSync(work, { recursive: true, force: true });
 }

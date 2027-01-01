@@ -90,7 +90,13 @@ class MailArrays {
     static std::unique_ptr<MailArrays> open(size_t count, const AttoRegionMemoryV1 *memory) {
         auto arrays = std::make_unique<MailArrays>();
         arrays->changed_.assign(count, false);
-        return arrays->live_.open(count, memory) && arrays->saved_.open(count, memory) ? std::move(arrays) : nullptr;
+        if (!arrays->live_.open(count, memory) || !arrays->saved_.open(count, memory))
+            return nullptr;
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL >= 2
+        for (const auto token : arrays->live_.tokens())
+            arrays->seen_.emplace_back().view = atto_int_array_view(arrays->live_.region(), token);
+#endif
+        return arrays;
     }
     size_t size() const { return changed_.size(); }
     void attach(int64_t *region, int64_t *tokens) const {
@@ -103,19 +109,103 @@ class MailArrays {
     }
     // The old elements move to `saved`, or back to the hook that ends soon.
     bool assign(size_t at, OresNativeIntArrayRegion *region, OresNativeIntArrayHandle token) {
-        return region != live_.region() &&
-               save(at, [&] { return saved_.exchange(at, live_.region(), live_.tokens()[at]); }) &&
-               live_.exchange(at, region, token);
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL >= 2
+        seen_[at].replace();
+#endif
+        const bool done = region != live_.region() &&
+                          save(at, [&] { return saved_.exchange(at, live_.region(), live_.tokens()[at]); }) &&
+                          live_.exchange(at, region, token);
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL >= 2
+        seen_[at].replace();
+#endif
+        return done;
     }
 #if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
     bool changed(size_t at) const { return changed_[at]; }
     // The elements as one number, without those of an unfinished turn.
     int64_t digest(size_t at, bool committed) const {
         const Copy &copy = committed && changed_[at] ? saved_ : live_;
-        std::vector<int64_t> elements(oreslang_int_array_length(copy.region(), copy.tokens()[at]));
-        for (size_t i = 0; i < elements.size(); ++i)
-            elements[i] = oreslang_int_array_get(copy.region(), copy.tokens()[at], i);
-        return elements.empty() ? 0 : static_cast<int64_t>(atto_schedule_digest(elements.data(), elements.size() * sizeof(int64_t)));
+        const auto &view = *atto_int_array_view(copy.region(), copy.tokens()[at]); // not seen as a read of the turn
+        return view.length ? static_cast<int64_t>(atto_schedule_digest(view.values, view.length * sizeof(int64_t))) : 0;
+    }
+#endif
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL >= 2
+  private:
+    // What this turn did to one array so far.
+    struct Seen {
+        const AttoIntArrayView *view = nullptr; // stays valid, unlike the elements
+        std::vector<uint8_t> elements;          // 1 read, 2 written, 4 changed
+        bool length_read = false, length_written = false;
+        bool asked = false; // the length was loaded, perhaps only to check an index
+        void mark(size_t at, uint8_t what) {
+            if (elements.size() <= at)
+                elements.resize(at + 1);
+            elements[at] |= what;
+        }
+        void replace() {
+            for (size_t i = 0; i < view->length; ++i)
+                mark(i, 2);
+            length_written = true;
+        }
+    };
+    std::vector<Seen> seen_;
+
+  public:
+    static void see(void *arrays, const void *address, int how) {
+        const auto at = reinterpret_cast<uintptr_t>(address);
+        const bool write = how & ATTO_SCHEDULE_WRITE;
+        for (auto &seen : static_cast<MailArrays *>(arrays)->seen_) {
+            if (at == reinterpret_cast<uintptr_t>(&seen.view->length)) {
+                if (write)
+                    seen.length_written = true;
+                else if (seen.asked)
+                    seen.length_read = true; // the check comes last, so the one before was no check
+                else
+                    seen.asked = true;
+                return;
+            }
+            const auto first = reinterpret_cast<uintptr_t>(seen.view->values);
+            if (at >= first && at - first < seen.view->length * sizeof(int64_t)) {
+                if (how & ATTO_SCHEDULE_CHECKED)
+                    seen.asked = false;
+                seen.mark((at - first) / sizeof(int64_t), write ? 2 : 1);
+                return;
+            }
+        }
+    }
+    // Names the ranges used since the last call: first(-1) is the length.
+    template <typename Tell> void tell(size_t at, Tell tell) {
+        auto &seen = seen_[at];
+        const size_t length = seen.view->length;
+        size_t before = length;
+        if (changed_[at]) { // also by code without the hooks
+            before = oreslang_int_array_length(saved_.region(), saved_.tokens()[at]);
+            for (size_t i = 0; i < std::max(before, length); ++i)
+                if (i >= before || i >= length ||
+                    oreslang_int_array_get(saved_.region(), saved_.tokens()[at], i) != seen.view->values[i])
+                    seen.mark(i, 2 | 4);
+            seen.length_written = seen.length_written || before != length;
+        }
+        // Whoever reads all of several elements depends on how many there are.
+        const auto read = [](uint8_t what) { return (what & 1) != 0; };
+        seen.length_read = seen.length_read || seen.asked ||
+            (length > 1 && seen.elements.size() == length && std::all_of(seen.elements.begin(), seen.elements.end(), read));
+        const bool resized = before != length;
+        for (const auto [mask, what, tag, whole] : {std::tuple{1, 1, 'r', seen.length_read},
+                                                    std::tuple{6, 2, 'v', seen.length_written && !resized},
+                                                    std::tuple{4, 4, 'w', seen.length_written && resized}}) {
+            if (whole)
+                tell(tag, -1, -1);
+            for (size_t i = 0; i < seen.elements.size(); ++i) {
+                const size_t first = i;
+                while (i < seen.elements.size() && (seen.elements[i] & mask) == what)
+                    ++i;
+                if (i > first)
+                    tell(tag, static_cast<long long>(first), static_cast<long long>(i) - 1);
+            }
+        }
+        seen.elements.clear();
+        seen.length_read = seen.length_written = seen.asked = false;
     }
 #endif
     void commit() { changed_.assign(size(), false); }
@@ -542,13 +632,17 @@ size_t mail_abandon_all(OresSourceRootContextV1 &context, MailActor &mail) {
     return receives;
 }
 #if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
-// Arrays are written in place, so what a turn did to them is recorded at its
-// end. Reads of an array are not seen here.
+// Arrays are used in place, so what a turn did to them is recorded at its end.
 void mail_trace_arrays(const MailActor &mail, int64_t frame) {
     const auto &descriptor = *mail.code.descriptor;
     for (size_t i = 0, at = 0; mail.arrays && i < descriptor.state_count; ++i) {
         if (descriptor.state_kinds[i] != ORES_SOURCE_MAIL_STATE_ARRAY)
             continue;
+#if ATTO_SCHEDULE_CONTROL >= 2
+        mail.arrays->tell(at, [&](char tag, long long first, long long last) {
+            atto_schedule_record("%c %lld %zu %lld %lld", tag, (long long)frame, i, first, last);
+        });
+#endif
         if (mail.arrays->changed(at))
             atto_schedule_record("W %lld %zu %lld", (long long)frame, i, (long long)mail.arrays->digest(at, false));
         ++at;
@@ -677,6 +771,10 @@ void mail_run(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, b
         ores::source_bytes::Scope byte_scope(task.bytes);
         task_attach(task, !task.started);
         task.started = true;
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL >= 2
+        if (mail.arrays && role != MailRole::migrate)
+            atto_schedule_on_access(MailArrays::see, mail.arrays.get());
+#endif
         try {
             if (resume)
                 status = task.resume(&task, task.pending.pc, &value);
@@ -688,6 +786,9 @@ void mail_run(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, b
         } catch (const std::exception &) {
             status = ORES_SOURCE_ROOT_FAILED;
         }
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL >= 2
+        atto_schedule_on_access(nullptr, nullptr);
+#endif
         parked = status == ORES_SOURCE_ROOT_SUSPENDED && task.pending.kind != PendingKind::none && !task.pending.completed &&
             ores_string_region_own_spans(); // no room left in the actor heap: the turn fails
 #if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
@@ -974,6 +1075,11 @@ bool load_mail_descriptors(OresSourceRootContextV1 &context) {
         atto_schedule_record("n %zu state %s", program->types[i], text(contract.state, contract.state_bytes).c_str());
         atto_schedule_record("n %zu messages %s", program->types[i], text(contract.messages, contract.message_bytes).c_str());
         atto_schedule_record("n %zu mailbox %zu", program->types[i], mail_capacity);
+        const auto &schema = atto_source_mail_schema_table_v1[i];
+        std::string cells;
+        for (uint64_t at = 0; at < schema.field_count; ++at)
+            cells += ' ' + std::to_string(schema.fields[at].cells);
+        atto_schedule_record("n %zu cells%s", program->types[i], cells.c_str());
     }
 #endif
     context.mail_program = program.get();
