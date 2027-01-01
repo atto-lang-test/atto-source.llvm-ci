@@ -42,6 +42,11 @@ called the same way, with the receiver first: `ints.is_even(n)`. The import does
 make `n.is_even()` available; only `import extension` does. If the file has a
 `use namespace` header, the selected name must match it. A mixed list can name the
 namespace too: `import (extension [a, b as c], namespace ints) from "./ints.atto";`.
+An extension method can also have a class receiver, if the file gets the class with
+`import class`. `(Point self)` lends the object for reading. `(mut self: Point)`
+lends it for writing and needs a writable receiver; the qualified call is
+`geo.grow(mut p, 1)`. The body sees only public members. Structs, enums, records
+and `geo.Point` receivers are not supported yet.
 Package selectors, `+` project-root paths and the `ns` and default spellings are not
 linked for namespaces yet.
 

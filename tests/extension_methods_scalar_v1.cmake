@@ -1,4 +1,4 @@
-# Extension methods on int, bool and string: real compile, link and run.
+# Extension methods on int, bool, string and imported classes: real compile, link and run.
 # The shared cases live in atto-platform-conformance/fixtures/extension-methods-v1.
 # This file covers what is specific to this compiler. Run via CTest.
 if(NOT EXISTS "${COMPILER}" OR NOT DEFINED WORK OR NOT CLANG OR NOT DEFINED RUNTIME OR NOT DEFINED INCLUDE)
@@ -327,6 +327,92 @@ return ints.double(21);]=] "3\n1\n2\n<a!!>\n")
 set(prelude "use namespace numbers;\nextension mtd (int self) twice(): int { return self * 2; }\nfnc three(): int { return 3; }\n")
 runs(namespaced_entry 6 "" "return three().twice();")
 
+# Class receivers. geo.atto names a private helper after a private member.
+file(WRITE "${WORK}/types.atto" [=[
+pub define class Point as
+  pub let int x=3; pub let int y=4; let int secret=9; pub let string name="pt";
+  pub next(): int { return self.x + 1; }
+  hide(): int { return self.secret; }
+  pub bump(mut self, int k): void { self.x = self.x + k; return; }
+end
+pub define class Leaf as pub final int v; end
+pub fnc make_point(): Point { let Point p = new Point(); return take! p; }
+]=])
+file(WRITE "${WORK}/geo.atto" [=[
+import class Point from "./types.atto";
+import class Leaf as Node from "./types.atto";
+pub extension mtd (Point self) area(): int { return self.x * self.y; }
+pub extension mtd (mut self: Point) grow(int k): int { self.x = self.x + k; self.bump(1); return self.area(); }
+pub extension mtd (self: Point) label(string a): string { return a + self.name + "]"; }
+pub extension mtd (Node self) twice(): int { return self.v * 2; }
+extension mtd (Point self) quiet(): int { return 1; }
+]=])
+file(WRITE "${WORK}/other.atto" "pub define class Point as pub let int x=100; end\n")
+file(WRITE "${WORK}/more.atto" [=[
+import class Point from "./other.atto";
+pub extension mtd (Point self) area(): int { return self.x + 1; }
+]=])
+# This class uses an extension on itself, through an import cycle.
+file(WRITE "${WORK}/self_a.atto" [=[
+import extension dbl from "./self_b.atto";
+pub define class Value as pub let int x=5; let int sec=1; pub two(): int { return self.dbl(); } end
+pub fnc go(): int { let Value v = new Value(); return v.dbl() + v.two(); }
+]=])
+file(WRITE "${WORK}/self_b.atto" [=[
+import class Value from "./self_a.atto";
+pub extension mtd (Value self) dbl(): int { return self.x * 2; }
+pub extension mtd (Value self) sec(): int { return 1; }
+]=])
+set(prelude [=[
+import class Point from "./types.atto";
+import class Leaf from "./types.atto";
+import class Point as Other from "./other.atto";
+import fnc make_point from "./types.atto";
+import fnc go from "./self_a.atto";
+import extension area, grow, label, twice from "./geo.atto";
+import extension area from "./more.atto";
+import extension inc from "./words.atto";
+import namespace geo from "./geo.atto";
+]=])
+runs(classes 42 [=[
+extension mtd (Point self) scaled(int by, int plus): int { return self.area() * by + plus; }
+extension mtd (Other self) hide(): int { return self.x; }
+extension mtd (Point self) secret(): int { return 5; }
+extension mtd (Point self) contains_literal(int k): int { return self.x + k; }
+extension mtd (mut self: Point) add(int k): void { self.y = self.y + k; return; }
+extension mtd (Point self) doubled(): Point { let mut Point n = new Point(); n.x = self.x * 2; return take! n; }
+extension mtd (Point self) sum(Point other): int { return self.x + other.x; }
+define class Holder as pub val Leaf inner; pub go(): int { return self.inner.twice(); } end
+fnc trace(int n): int { stdio.println(n); return n; }
+fnc look(Point p): int { return p.area() + p.scaled(1, 0); }
+fnc widen(mut Point p): int { return p.grow(1); }
+fnc again(mut Point p): void { for (let int i = 0; i < 3; i = i + 1) { p.grow(1); } return; }
+]=] [=[
+let mut Point p = new Point();
+let Other o = new Other();
+if p.area() != 12 { return 1; }
+if p.grow(k: 2) != 24 { return 2; }
+if o.area() != 101 { return 3; }
+if look(p) != 48 { return 4; }
+if widen(mut p) != 32 { return 5; }
+stdio.println(p.label("[").inc());
+val m = make_point();
+if m.area() != 12 || make_point().area() != 12 || (new Point()).area() != 12 { return 6; }
+if p.doubled().doubled().x != 32 { return 7; }
+let Holder h = new Holder(new Leaf(6));
+if h.inner.twice() != 12 || h.go() != 12 { return 8; }
+if o.hide() + m.secret() != 105 { return 9; }
+if m.contains_literal(1) != 4 { return 10; }
+p.add(1);
+if p.y != 5 { return 11; }
+if m.scaled(plus: trace(1), by: trace(2)) != 25 { return 12; }
+again(mut p);
+if p.area() != 70 { return 13; }
+if geo.grow(mut p, k: 1) != 80 || geo.area(p) != 80 || geo.area(borrow! p) != 80 { return 14; }
+if geo.area(make_point()) != 12 || go() != 20 { return 15; }
+if m.sum(m) != 6 || m.next() != 4 { return 16; }
+return 42;]=] "[pt]!\n1\n2\n")
+
 # Rejections: file "imports", then the body of main.
 function(rejects_import name diagnostic imports body)
     set(prelude "${imports}\n")
@@ -356,6 +442,52 @@ rejects_import(other_mixed_kind "E_UNSUPPORTED: 'import class'" "import extensio
 rejects_import(package_source "E_UNSUPPORTED" "import extension inc from pkg \"@a.b.c\";" "return 0;")
 rejects_import(namespaced_class "NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED" "import class Cell from \"./ns_class.atto\";" "return 0;")
 rejects_import(private_namespaced_function "private imported function 'hidden'" "import fnc hidden from \"./ints.atto\";" "return 0;")
+set(point "import class Point from \"./types.atto\";\n")
+set(geo "${point}import extension area, grow from \"./geo.atto\";\n")
+foreach(member x next)
+    rejects_import(class_member_${member} "E_EXTENSION_SHADOWS_MEMBER: Point already has a member named '${member}'"
+        "${point}extension mtd (Point self) ${member}(int a, int b): int { return 1; }" "return 0;")
+    rejects_import(class_alias_${member} "E_EXTENSION_SHADOWS_MEMBER: Point already has a member named '${member}'"
+        "import extension area as ${member} from \"./geo.atto\";" "return 0;")
+endforeach()
+foreach(name to_string call init)
+    rejects_import(class_reserved_${name} "E_EXTENSION_SHADOWS_MEMBER" "${point}extension mtd (Point self) ${name}(): int { return 1; }" "return 0;")
+endforeach()
+rejects_import(class_alias_to_string "E_EXTENSION_SHADOWS_MEMBER" "import extension area as to_string from \"./geo.atto\";" "return 0;")
+# A private member is visible in the file that declares the class.
+file(WRITE "${WORK}/own_a.atto" "import extension sec from \"./own_b.atto\";\npub define class Value as let int sec=1; end\npub fnc go(): int { return 1; }\n")
+file(WRITE "${WORK}/own_b.atto" "import class Value from \"./own_a.atto\";\npub extension mtd (Value self) sec(): int { return 1; }\n")
+rejects_import(class_own_private_member "E_EXTENSION_SHADOWS_MEMBER: Value already has a member named 'sec'"
+    "import fnc go from \"./own_a.atto\";" "return go();")
+rejects_import(class_owned "E_EXTENSION_OWNED" "define class Cell as pub let int x=1; end\nextension mtd (Cell self) bad(): int { return 1; }" "return 0;")
+rejects_import(class_generic "E_EXTENSION_RECEIVER" "${point}extension mtd (Point<int> self) bad(): int { return 1; }" "return 0;")
+rejects_import(class_qualified "E_SYNTAX|E_UNSUPPORTED|E_EXTENSION_RECEIVER" "import namespace forms from \"./types.atto\";\nextension mtd (forms.Point self) bad(): int { return 1; }" "return 0;")
+rejects_import(class_not_imported "E_UNSUPPORTED" "extension mtd (Point self) bad(): int { return 1; }" "return 0;")
+rejects_import(class_unknown "unknown or private imported class" "import class Nope from \"./types.atto\";\nextension mtd (Nope self) bad(): int { return 1; }" "return 0;")
+rejects_import(class_private_field "private class field" "${point}extension mtd (Point self) bad(): int { return self.secret; }" "return 0;")
+rejects_import(class_private_method "private instance method" "${point}extension mtd (Point self) bad(): int { return self.hide(); }" "return 0;")
+rejects_import(class_readonly_self "cannot mutate through shared" "${point}extension mtd (Point self) bad(): void { self.x = 1; return; }" "return 0;")
+rejects_import(class_readonly_self_grows "cannot mutably reborrow" "${geo}extension mtd (Point self) bad(): int { return self.grow(1); }" "return 0;")
+rejects_import(class_moves_self "record return requires" "${point}extension mtd (Point self) bad(): Point { return self; }" "return 0;")
+rejects_import(class_let_receiver "cannot mutably borrow immutable owner" "${geo}" "let Point p = new Point(); return p.grow(1);")
+rejects_import(class_const_receiver "cannot mutably borrow immutable owner" "${geo}" "const p = new Point(); return p.grow(1);")
+rejects_import(class_temporary_receiver "addressable" "${geo}" "return (new Point()).grow(1);")
+rejects_import(class_conflicting_loan "conflicts with active mutable borrow" "${geo}" "let mut Point p = new Point(); return p.grow(p.x);")
+rejects_import(class_aliasing_loan "conflicting active native borrow" "${point}extension mtd (mut self: Point) pull(Point o): void { self.x = o.x; return; }" "let mut Point p = new Point(); p.pull(p); return 0;")
+rejects_import(class_uncalled "E_UNSUPPORTED: 'area' is an extension method" "${geo}" "let Point p = new Point(); val f = p.area; return 0;")
+rejects_import(class_arity "E_ARITY: extension method 'area' takes 0" "${geo}" "let Point p = new Point(); return p.area(1);")
+rejects_import(class_failed_member "wrong explicit call arity 'next'" "${geo}extension mtd (int self) next(int k): int { return k; }" "let Point p = new Point(); return p.next(1);")
+rejects_import(class_not_activated "unknown method" "${point}" "let Point p = new Point(); return p.area();")
+rejects_import(class_other_same_name "unknown method" "${geo}import class Point as Other from \"./other.atto\";" "let Other o = new Other(); return o.area();")
+rejects_import(class_on_int "E_TYPE: extension method 'area' is declared for Point, not int" "${geo}" "return 5.area();")
+rejects_import(class_option_lifting "unsupported native sum method" "${geo}" "let Option<Point> o = Some(new Point()); return o.area();")
+rejects_import(class_private_extension "E_PRIVATE" "import extension quiet from \"./geo.atto\";" "return 0;")
+rejects_import(class_imported_twice "E_DUPLICATE: extension method 'area' on Point is imported twice" "import extension area, label as area from \"./geo.atto\";" "return 0;")
+rejects_import(class_declared_and_imported "E_DUPLICATE: extension method 'area' on Point is both" "${geo}extension mtd (Point self) area(): int { return 1; }" "return 0;")
+set(geo_ns "${point}import namespace geo from \"./geo.atto\";")
+rejects_import(class_namespace_needs_mut "requires explicit" "${geo_ns}" "let mut Point p = new Point(); return geo.grow(p, 1);")
+rejects_import(class_namespace_take "E_OWNERSHIP" "${geo_ns}" "let mut Point p = new Point(); return geo.grow(take! p, 1);")
+rejects_import(class_namespace_other "type mismatch" "${geo_ns}import class Point as Other from \"./other.atto\";" "let Other o = new Other(); return geo.area(o);")
 set(ints "import namespace ints from \"./ints.atto\";")
 rejects_import(namespace_activates_nothing "E_TYPE: unknown member 'inc'" "${ints}" "return 4.inc();")
 rejects_import(namespace_activates_nothing_local "array receiver|supports only" "${ints}" "val n = 4; return n.inc();")

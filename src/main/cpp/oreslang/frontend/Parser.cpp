@@ -3345,6 +3345,7 @@ public:
                 fail("E_PRELUDE_SPOOF: module import alias cannot replace compiler-owned core identity");
             if (!module_names_.insert(imported.local_name).second)
                 fail("duplicate imported module binding '" + imported.local_name + "'");
+            if (imported.selected_class) class_import_names_.insert(imported.local_name);
             require("from");
             if (accept("pkg")) {
                 if (imported.selected_class)
@@ -7365,8 +7366,8 @@ private:
     }
 
     // extension mtd (T self) name(...), (self: T) or (mut self: T), where T is
-    // int, bool or a transparent alias of one, or string. See
-    // ScalarExtensionMethods.hpp.
+    // int, bool or a transparent alias of one, string, or a class that this
+    // file imports by name. See ScalarExtensionMethods.hpp.
     Function scalar_extension_method() {
         const auto header = "E_SYNTAX: expected 'extension mtd (T self) name(...)', "
                             "'(self: T)' or '(mut self: T)'";
@@ -7394,7 +7395,7 @@ private:
         } else {
             if (token_.kind != Kind::Identifier)
                 fail("E_EXTENSION_RECEIVER: extension receiver must be a named, non-generic type");
-            const std::string kind = declared_nominal_kind(type);
+            const std::string kind = class_import_names_.count(type) ? "" : declared_nominal_kind(type);
             if (scalar_extensions::generic_or_runtime_type(type) || peek_next().text == "<" ||
                     kind == "actor" || kind == "interface" || kind == "trait")
                 fail("E_EXTENSION_RECEIVER: '" + type + "' cannot be an extension receiver");
@@ -7402,21 +7403,33 @@ private:
                 fail("E_EXTENSION_OWNED: " + kind + " '" + type +
                      "' is declared in this file; declare an ordinary 'mtd (" + type +
                      " self)' method");
-            if (!accept_pending_scalar_alias(self.pending_type_alias))
-                fail("E_UNSUPPORTED: extension methods currently support only int, bool and string "
-                     "receivers, not '" + type + "'");
+            if (class_import_names_.count(type)) {
+                advance();
+                self.class_name = type;
+                self.mode = Parameter::Mode::Borrow;
+            } else if (!accept_pending_scalar_alias(self.pending_type_alias)) {
+                fail("E_UNSUPPORTED: extension methods currently support only int, bool, string and "
+                     "'import class' receivers, not '" + type + "'");
+            }
         }
         if (!self_first) {
             mutable_receiver = accept("mut");
             expect("self");
         }
         expect(")");
-        if (mutable_receiver)
-            fail("E_EXTENSION_RECEIVER: scalar receiver '" + type + "' cannot be 'mut'");
+        if (mutable_receiver) {
+            if (self.class_name.empty())
+                fail("E_EXTENSION_RECEIVER: scalar receiver '" + type + "' cannot be 'mut'");
+            // Like a method's `mut self`, it never receives ownership.
+            self.mode = Parameter::Mode::BorrowMut;
+            self.writes_referent = true;
+        }
 
         const std::string name(token_.text);
         const auto shadowing = scalar_extensions::shadowing_error(self.scalar_type, name);
-        if (!shadowing.empty()) fail(shadowing);
+        if (!self.class_name.empty() && scalar_extensions::reserved_method_name(name))
+            fail("E_EXTENSION_SHADOWS_MEMBER: '" + name + "' is reserved on every receiver");
+        if (self.class_name.empty() && !shadowing.empty()) fail(shadowing);
         const std::string method = identifier();
         if (token_.text == "<")
             fail("E_UNSUPPORTED: generic extension methods are not supported yet");
@@ -19459,6 +19472,7 @@ private:
     std::size_t unsafe_base_offset_ = 0;
     std::size_t last_token_end_ = 0;
     std::unordered_set<std::string> module_names_;
+    std::unordered_set<std::string> class_import_names_;
     InlineModules* inline_modules_ = nullptr;
     std::unordered_map<std::string, MacroKind> macros_;
     std::size_t macro_expansions_ = 0;
