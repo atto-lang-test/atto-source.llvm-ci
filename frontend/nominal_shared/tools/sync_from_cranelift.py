@@ -98,6 +98,10 @@ def main():
     if "mod coverage;" in nominal:
         coverage = read("src/frontend/nominal_coverage.rs")
         write("src/frontend/nominal_coverage.rs", coverage.replace("pub(crate)", "pub"))
+    for module in ("inverted", "columns"):
+        if f"mod {module};" in nominal:
+            path = f"src/frontend/nominal_{module}.rs"
+            write(path, read(path).replace("pub(crate)", "pub"))
     if "mod purity;" in nominal:
         purity = read("src/frontend/nominal_purity.rs")
         write("src/frontend/nominal_purity.rs", purity.replace("pub(crate)", "pub")
