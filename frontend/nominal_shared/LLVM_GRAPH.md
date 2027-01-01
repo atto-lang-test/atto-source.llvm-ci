@@ -36,8 +36,8 @@ code dependency.
 
 The graph planner and descriptor emission were adapted from the same exact
 source revision as the typed frontend, atto-source.cranelift
-`e24f779c520463c3504d95374e14b298dd38cabb` (tree
-`d4e17e845a10e7bdb760de01c10f0e69125d47d4`), updated from the initial 435a83d extraction. Their original blobs are:
+`63a611000e79470625ebd9604db2ae279faee10d` (tree
+`3e042a5c70f41310a8928839ddedfd5fd785f022`), updated from the initial 435a83d extraction. Their original blobs are:
 
 | Upstream file | Git blob |
 | --- | --- |
@@ -75,6 +75,7 @@ source revision as the typed frontend, atto-source.cranelift
 | `src/nominal_nio_native.rs` | `915087fb2596b67d329404a7e28b51bee652b756` |
 | `src/nominal_mail_schema_native.rs` | `bad6b7941391ac0d32ae2e5cef07e74d42c01803` |
 | `src/nominal_array_lifetime.rs` | `eaf6d7428117ae2b71e880b7940bab29132015f4` |
+| `src/nominal_array_programs.rs` | `bd12e5e22e207aa5fde1f58c8ff1cdbcc0c6ee19` |
 | `src/http_actor_native.rs` (descriptor subsection) | `d9ae06153bf6fb571ce034d94647bfabbbbc2c76` |
 
 `upstream-delta/` records every local difference in the copied files, and

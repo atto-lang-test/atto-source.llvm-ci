@@ -3,6 +3,11 @@
 use super::*;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
+
+#[path = "nominal_array_programs.rs"]
+mod programs;
+use programs::programs;
 
 const HOST: &str = "#include <stdint.h>
 extern int32_t oreslang_nominal_entry_v1(int64_t*);
@@ -47,6 +52,40 @@ pub fnc main(): int {
   return pair.left[0] + pair.left[1] + pair.right.size - 1;
 }";
 
+/// The real array, record and string runtime, compiled once for all tests.
+fn runtime_objects() -> &'static [PathBuf] {
+    static OBJECTS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    OBJECTS.get_or_init(|| {
+        let include = Path::new(env!("ATTO_LLVM_REPO_ROOT")).join("src/main/cpp");
+        let directory =
+            std::env::temp_dir().join(format!("atto-array-runtime-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        [
+            "NativeRecordRegion",
+            "NativeIntArrayRegion",
+            "NativeStringRegion",
+            "NativeStringArrayCodec",
+            "NativeRecordTextRetention",
+            "NativeProcessValues",
+        ]
+        .iter()
+        .map(|file| {
+            let object = directory.join(format!("{file}.o"));
+            let built = Command::new("clang")
+                .args(["-O2", "-pthread", "-c", "-I"])
+                .arg(&include)
+                .arg(include.join(format!("oreslang/runtime/{file}.c")))
+                .arg("-o")
+                .arg(&object)
+                .status()
+                .unwrap();
+            assert!(built.success(), "{file}: clang failed");
+            object
+        })
+        .collect()
+    })
+}
+
 fn run(name: &str, ir: &str, host: &str, defines: &[String], runtime: bool) -> i32 {
     let directory = std::env::temp_dir().join(format!(
         "atto-array-generation-{name}-{}",
@@ -58,16 +97,7 @@ fn run(name: &str, ir: &str, host: &str, defines: &[String], runtime: bool) -> i
     let include = Path::new(env!("ATTO_LLVM_REPO_ROOT")).join("src/main/cpp");
     let mut sources: Vec<PathBuf> = vec![directory.join("guest.ll"), directory.join("host.c")];
     if runtime {
-        for file in [
-            "NativeRecordRegion.c",
-            "NativeIntArrayRegion.c",
-            "NativeStringRegion.c",
-            "NativeStringArrayCodec.c",
-            "NativeRecordTextRetention.c",
-            "NativeProcessValues.c",
-        ] {
-            sources.push(include.join("oreslang/runtime").join(file));
-        }
+        sources.extend_from_slice(runtime_objects());
     }
     let binary = directory.join("guest");
     let built = Command::new("clang")
@@ -90,34 +120,6 @@ fn is_generation_pointer(line: &str) -> Option<&str> {
     (rest.starts_with("getelementptr i8, ptr ")
         && rest.ends_with(&format!(", i64 {ARRAY_GENERATION}")))
     .then_some(name)
-}
-
-/// Start the invocation as if `generation - 1` requests had already run.
-fn starting_at(ir: &str, generation: i64) -> String {
-    let mut pointer = None;
-    let mut replaced = 0;
-    let mut output = String::new();
-    for line in ir.lines() {
-        if line.starts_with("define ") {
-            pointer = None;
-        }
-        let store = pointer
-            .as_ref()
-            .is_some_and(|name| line.contains("store i64 ") && line.contains(&format!("ptr {name},")));
-        if store {
-            replaced += 1;
-            let name = pointer.as_ref().unwrap();
-            output.push_str(&format!("  store i64 {generation}, ptr {name}, align 1\n"));
-        } else {
-            output.push_str(line);
-            output.push('\n');
-        }
-        if let Some(name) = is_generation_pointer(line) {
-            pointer = Some(name.to_owned());
-        }
-    }
-    assert_eq!(replaced, 1, "one initial generation store expected");
-    output
 }
 
 /// Record each array under a generation 2^32 later than its handle carries.
@@ -156,7 +158,6 @@ fn with_later_owner(ir: &str) -> String {
 #[test]
 fn array_handles_work_past_the_32_bit_generation_range() {
     let program = crate::nominal_frontend::parse(GUEST, &[]).expect("checked array guest");
-    let ir = emit(&program).expect("array guest IR");
     for (name, generation) in [
         ("first", 1),
         ("i31", 1 << 31),
@@ -164,8 +165,10 @@ fn array_handles_work_past_the_32_bit_generation_range() {
         ("past-u32", (1 << 32) + 1),
         ("last", ARRAY_GENERATION_LIMIT),
     ] {
-        let code = run(name, &starting_at(&ir, generation), HOST, &[], true);
-        assert_eq!(code, 42, "generation {generation}");
+        FIRST_ARRAY_GENERATION.set(generation);
+        let ir = emit(&program).expect("array guest IR");
+        FIRST_ARRAY_GENERATION.set(1);
+        assert_eq!(run(name, &ir, HOST, &[], true), 42, "generation {generation}");
     }
 }
 
@@ -207,4 +210,20 @@ fn request_scratch_opens_past_the_32_bit_generation_range() {
         format!("-DACTIVE={}", ARRAY_SCRATCH_ACTIVE / 8),
     ];
     assert_eq!(run("begin", &ir, BEGIN_HOST, &defines, false), 42);
+}
+
+/// More arrays than one invocation has slots, on the real runtime.
+#[test]
+fn dropped_arrays_give_their_slots_back() {
+    let mut wrong = Vec::new();
+    for (index, (what, source)) in programs().enumerate() {
+        let program = crate::nominal_frontend::parse(source, &[])
+            .unwrap_or_else(|error| panic!("{what}: {error}"));
+        let ir = emit(&program).unwrap_or_else(|error| panic!("{what}: {error}"));
+        let code = run(&format!("reuse-{index}"), &ir, HOST, &[], true);
+        if code != 42 {
+            wrong.push(format!("{what}: {code}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
