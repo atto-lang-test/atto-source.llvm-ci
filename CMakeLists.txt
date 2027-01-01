@@ -4263,6 +4263,11 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/coverage-ir-v1.mjs"
                 "$<TARGET_FILE:oreslang-llvmc>" "${ORE_CLANG}")
         set_tests_properties(native_coverage_ir_v1 PROPERTIES TIMEOUT 120)
+        add_test(NAME native_named_class_loans
+            COMMAND "${ORE_NODE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/named_class_loans.mjs"
+                "$<TARGET_FILE:oreslang-llvmc>" "${ORE_CLANG}")
+        set_tests_properties(native_named_class_loans PROPERTIES TIMEOUT 600)
         add_test(NAME native_index_checked_branch_cfg
             COMMAND "${ORE_NODE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/index-checked-branch-cfg.mjs"

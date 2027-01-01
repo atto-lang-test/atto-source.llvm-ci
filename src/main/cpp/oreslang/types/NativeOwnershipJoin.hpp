@@ -43,6 +43,8 @@ struct LocalOwnership {
     std::string class_name;
     std::string element_loan_root; // lexical array projection freezes this owner
     std::size_t element_loan_ticket = 0; // that loan's ticket in its owner
+    std::string class_loan_root;   // named class loan; empty once the loan has ended
+    std::size_t class_loan_ticket = 0; // that loan's ticket in its owner
     std::unordered_set<std::string> mutable_paths;
     std::unordered_map<std::string, std::string> subobjects;
     std::unordered_set<std::string> class_fields;
@@ -143,6 +145,8 @@ inline bool same_affine_state(const Locals& left, const Locals& right) {
             a.class_name != b.class_name ||
             a.element_loan_root != b.element_loan_root ||
             a.element_loan_ticket != b.element_loan_ticket ||
+            a.class_loan_root != b.class_loan_root ||
+            a.class_loan_ticket != b.class_loan_ticket ||
             a.mutable_paths != b.mutable_paths ||
             a.subobjects != b.subobjects ||
             a.class_fields != b.class_fields ||

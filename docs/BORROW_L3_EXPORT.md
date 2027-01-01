@@ -53,13 +53,18 @@ The profile admits:
   formal.
 - **Parameters:** scalars by value (a Copy owner), and borrowed scalar or class
   formals. A borrowed formal is a loan on a synthetic Copy owner that stands
-  for the caller's storage.
+  for the caller's storage. `rebind C c` and `mut C c` can also receive a class
+  owner through `take!`.
 - **Values:** `int`, `bool` and `String` are Copy. So are `Option` and
   `Result`, whose payloads are always scalars in this compiler. The Java
   checker classifies these types the same way.
 - **Locals:** scalar initializers, `new` class owners (non-Copy) and
   class-to-class moves (`Move`, which introduces its target owner), in the
   function body or in a nested scope.
+- **Named loans:** `val v = borrow! c` and `val w = borrow! mut c` are a
+  `Borrow`, with an `EndBorrow` after the last statement that can still use the
+  name. On a branch that no longer uses it, the loan ends at the start of that
+  branch. A loan used in a loop lasts for the whole loop if it was made outside.
 - **Statements:**
   - direct calls, including `|>` stages, and stdio writes, which read every
     operand;
@@ -71,7 +76,8 @@ The profile admits:
   - `return` anywhere. A returned class owner is moved out (`Move`).
 - **Calls:** a class argument to a borrowed formal is a call-scoped loan
   (`Borrow` before the call, `EndBorrow` after it). A borrow local passed on is
-  a read through its loan.
+  a read through its loan. A class argument given with `take!` is a `Move` into
+  an owner that is dropped after the call.
 - **Returns:** a guarded early return is a test block with a returning arm.
 
 Owners of the function body are released by the canonical exit drops. A nested
@@ -90,16 +96,18 @@ Outside the profile, and so not exported:
 - generic, actor, async and throwing callables, and declared effects;
 - `for ... of` over arrays;
 - heap, array, record-view and box bindings;
-- a mutable reborrow of a borrowed parameter.
+- a mutable reborrow of a borrowed parameter;
+- a loan of a named write loan.
 
 ## Evidence (2026-12-31)
 
 Master checker: atto-borrow-checker.rs d7520e1, hybrid engine.
 
-**Ownership fixtures** (`tests/fixtures/borrow-report-l3`): 20 programs, 10
-accepted and 10 rejected. They cover moves, shared and exclusive loans, loops,
-branches and owners declared in nested scopes. The LLVM checker and the master agree on all 20 verdicts and on the
-error family.
+**Ownership fixtures** (`tests/fixtures/borrow-report-l3`): 27 programs, 13
+accepted and 14 rejected. They cover moves, shared and exclusive loans, named
+loans, parameters that receive an owner, loops, branches and owners declared in
+nested scopes. The LLVM checker and the master agree on all 27 verdicts and on
+the error family.
 
 **Whole corpus**: the `.atto` files in this repository plus the
 `atto-platform-conformance` borrow fixtures.

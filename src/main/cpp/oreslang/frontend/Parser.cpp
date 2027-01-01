@@ -1474,6 +1474,14 @@ std::shared_ptr<const ModulePaths> dotted_module_paths(std::string_view source, 
             before = token;
             token = look.next();
             if (!header || token.kind != Kind::Identifier) continue;
+            // No part of a module name is a reserved word (atto-spec chapter 16,
+            // which also lists `shared`; elsewhere this parser allows it).
+            const auto keyword = [](const Token& part) {
+                return part.kind == Kind::Identifier && part.text != "pattern" && (reserved(part.text) || part.text == "shared");
+            };
+            if (keyword(token))
+                throw std::length_error("E_RESERVED: '" + std::string(token.text) +
+                                        "' cannot be used in a module name at byte " + std::to_string(token.offset));
             const std::string root(token.text);
             std::string path = root;
             std::size_t count = 1;
@@ -1481,7 +1489,7 @@ std::shared_ptr<const ModulePaths> dotted_module_paths(std::string_view source, 
             while ((token = look.next()).kind == Kind::Symbol && token.text == ".") {
                 before = token;
                 token = look.next();
-                if (token.kind != Kind::Identifier || reserved(token.text)) break;
+                if (token.kind != Kind::Identifier || keyword(token)) break;
                 if (++count <= ModulePaths::kMaxComponents)
                     path.append(1, '.').append(token.text);
                 before = token;
@@ -1543,6 +1551,12 @@ public:
         if (!modules) return;
         modules->leading.reset();
         module_names_.insert(modules->bound.begin(), modules->bound.end());
+    }
+
+    /** `borrow! c` or `borrow! mut c` of a named place. */
+    static bool is_class_loan(const Expression& e) {
+        return (e.kind == Expression::Kind::Borrow || e.kind == Expression::Kind::BorrowMut) &&
+            e.left && e.left->kind == Expression::Kind::Variable;
     }
 
     // Shared by the ordinary callable parser and the closed aggregate
@@ -8339,11 +8353,10 @@ private:
                         name_first = true;
                     }
                 }
-                if (!name_first && (token_.text=="byval" ||
-                        (token_.text=="rebind" && peek_next().text=="byval"))) {
+                if (!name_first && (token_.text=="byval" || token_.text=="rebind")) {
                     read_passing_prefix(parameter,true);
-                    if (parameter.rebindable && parameter.passing!=Parameter::Passing::Direct)
-                        fail("E_BYVAL_MODE: unsupported rebind prefix");
+                    parameter.receives_owner = parameter.rebindable &&
+                        parameter.passing!=Parameter::Passing::Direct;
                 }
                 if (token_.text == "take") {
                     const auto marker_offset = token_.offset + token_.text.size();
@@ -8354,8 +8367,14 @@ private:
                     parameter.takes_owner = true;
                 }
                 const bool explicit_mutable_formal = !parameter.takes_owner && accept("mut");
+                if (parameter.receives_owner && !name_first && peek_next().text == ":") {
+                    parameter.name = identifier();
+                    require(":");
+                    name_first = true;
+                }
                 if (explicit_mutable_formal) {
                     parameter.mode = Parameter::Mode::BorrowMut;
+                    parameter.receives_owner = parameter.writes_referent = true;
                 } else if (!parameter.takes_owner && token_.text == "borrow") {
                     const auto marker_offset = token_.offset + token_.text.size();
                     advance();
@@ -8417,6 +8436,9 @@ private:
                 }
                 if (explicit_mutable_formal && parameter.class_name.empty() && !parameter.int_array)
                     fail("native mut formal requires a nominal class referent");
+                if (parameter.class_name.empty() && parameter.receives_owner && !explicit_mutable_formal)
+                    fail("native rebind formal requires a nominal class referent");
+                if (parameter.class_name.empty()) parameter.receives_owner = false;
                 if (parameter.takes_owner && parameter.class_name.empty())
                     fail("native take! formal requires a nominal class owner");
                 if (token_.text == "?") {
@@ -9322,6 +9344,8 @@ private:
                             binding.move_source = binding.initializer->left->name;
                             binding.move_class = true;
                             binding.initializer.reset();
+                        } else if (is_class_loan(*binding.initializer)) {
+                            binding.named_class_loan = true;
                         } else if (binding.initializer->kind != Expression::Kind::Call &&
                                 binding.initializer->kind != Expression::Kind::Conditional &&
                                 binding.initializer->kind != Expression::Kind::ArrayCall)
