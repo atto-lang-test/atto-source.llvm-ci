@@ -62,10 +62,12 @@ source revision as the typed frontend, atto-source.cranelift
 `789dcd26ae4434ad4e7c5a7611fdfd83819974cf`), updated from the initial 435a83d extraction. Their original blobs are:
 `d6a014ca5b367412526efbb2d06ae385a4bd2280` (tree
 `fd71cba8d9102556679bbda6a0e1dcc3958cd369`), updated from the initial 435a83d extraction. Their original blobs are:
+`6219cc61283484b32694b1d9e5df86846df4127a` (tree
+`c116db8471d7934cd4e02ed9ba0f77bfe0db9654`), updated from the initial 435a83d extraction. Their original blobs are:
 
 | Upstream file | Git blob |
 | --- | --- |
-| `src/nominal_native.rs` | `171ee1dbffe5c6409e27c5f0a796b59d6da5af8d` |
+| `src/nominal_native.rs` | `eba58160d85facae022bfee71b314df9ebd7a882` |
 | `src/nominal_http_native.rs` | `c7db62d86e7eeb7bfb5f7351b30d9530eb2b84a9` |
 | `src/nominal_http_program.rs` | `260000fad37c376141d16b678c28a5dcf00d3a43` |
 | `src/nominal_cli_native.rs` | `dd887ae83bc9faca0bb9fed67f96ed440ff62c39` |
@@ -78,6 +80,7 @@ source revision as the typed frontend, atto-source.cranelift
 | `src/nominal_http_program.rs` | `984e0ab3ba5fdc1de334845feb51b4c510a0e6c9` |
 | `src/nominal_cli_native.rs` | `e3031cd2ef7dc2e01f88bcf3273c7fbdc5bcda68` |
 | `src/nominal_http_program.rs` | `73e7fad8ba512fb8ef2c41f4e20e5943c27f2af6` |
+| `src/nominal_http_program.rs` | `1b175f0c62167fec91adc38e397e4cc21b9cee27` |
 | `src/nominal_cli_native.rs` | `6a4a1fbd9f2402bb25f2f13c4e761dec3cf9cc1e` |
 | `src/nominal_actor_native.rs` | `a2e64f82cea3f6bc12eb7bae6247f2c785b815e3` |
 | `src/nominal_actor_v2_native.rs` | `dff573713b717ea9ee1df0807cdee3fded25ec05` |
@@ -89,6 +92,7 @@ source revision as the typed frontend, atto-source.cranelift
 | `src/nominal_array_lifetime.rs` | `e2f054b4f7c3ac8daa96adccc362a6ec1da6d606` |
 | `src/nominal_array_lifetime.rs` | `e272316109d7c711a2085423026e7323f23009dd` |
 | `src/nominal_array_lifetime.rs` | `02e99d9225fcbd90be5d3e0f9875e42f7a2a073e` |
+| `src/nominal_array_lifetime.rs` | `4990585eef4e82f5a8e614ae3fd44017d222e714` |
 | `src/http_actor_native.rs` (descriptor subsection) | `d9ae06153bf6fb571ce034d94647bfabbbbc2c76` |
 
 `upstream-delta/` records every local difference in the copied files, and
