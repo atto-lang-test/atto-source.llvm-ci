@@ -340,6 +340,7 @@ impl Declarations {
                 });
             }
         }
+        self.share_types();
         for unit in 0..self.units.len() {
             for raw in self.units[unit].enums.clone() {
                 let id = self.enum_names[&(unit, raw.name.clone())];
@@ -376,18 +377,17 @@ impl Declarations {
             let mut fields = Vec::new();
             let mut used = HashSet::from([0]);
             for (field, syntax) in raw_fields {
-                let nested = match syntax.name.as_slice() {
-                    [name] => self.enum_names.get(&(unit, name.clone())).copied(),
-                    _ => None,
+                let key = match syntax.name.as_slice() {
+                    [name] => Some((unit, name.clone())),
+                    path => generics::placed_name(path)?,
                 };
-                if let Some(nested) = nested {
-                    let raw = self.units[unit]
-                        .enums
-                        .iter()
-                        .find(|raw| Some(&raw.name) == syntax.name.first())
-                        .cloned()
-                        .expect("registered enum");
-                    self.define_enum(unit, nested, &raw, depth + 1)?;
+                if let Some((from, name)) = key
+                    && let Some(nested) = self.enum_names.get(&(from, name.clone())).copied()
+                {
+                    let (home, name) = namespace::type_home(&self.units, from, &name);
+                    let raw = self.units[home].enums.iter().find(|raw| raw.name == name);
+                    let raw = raw.cloned().ok_or_else(|| error("missing enum"))?;
+                    self.define_enum(home, nested, &raw, depth + 1)?;
                 }
                 let ty = self.resolve_member(unit, syntax)?;
                 let kinds = match ty {
@@ -465,7 +465,7 @@ impl Declarations {
         let Some(id) = self.enum_names.get(&(unit, name.to_owned())).copied() else {
             return Ok(self.target_enum(name));
         };
-        if !self.reaches(unit, name, from) && !self.enums[id].public {
+        if !self.admits((unit, name, None), from, self.enums[id].public) {
             return Err(error(format!("private enum {name}")));
         }
         Ok(Some(self.enum_type(id)))

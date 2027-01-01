@@ -1355,7 +1355,13 @@ impl Declarations {
     /// layout or are state fields, so they are finite.
     pub(super) fn contract_type(&self, ty: Ty) -> String {
         let named = |names: &HashMap<(usize, String), usize>, id: usize| {
-            let found = names.iter().filter(|(_, value)| **value == id).min();
+            // Other files of the namespace have entries for the same number.
+            let found = names
+                .iter()
+                .filter(|((unit, name), value)| {
+                    **value == id && self.units[*unit].declares_type(name)
+                })
+                .min();
             found.map_or_else(String::new, |((unit, name), _)| {
                 self.unit_name(*unit) + name
             })

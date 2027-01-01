@@ -21,6 +21,7 @@ const OPEN: &str = "$infer";
 /// The name of each type without parts, as a type argument spells it.
 const SIMPLE: &[&str] = &[
     "int",
+    "double",
     "bool",
     "String",
     "Bytes",
@@ -48,6 +49,9 @@ pub(super) struct Templates {
     pub(super) functions: HashMap<(usize, String, usize), RawFunction>,
     /// The generic class or interface behind each copy, and its arguments.
     pub(super) origins: HashMap<Named, (Named, Vec<TypeSyntax>)>,
+    /// The generic declaration behind each type name that a generic function
+    /// writes, by the file it is written in.
+    pub(super) heads: HashMap<(usize, Vec<String>), Named>,
     pub(super) sites: Vec<(Site, (usize, String, usize))>,
     /// Arguments of `T: Eq` parameters, with the declaration that asks.
     pub(super) equalities: Vec<(String, TypeSyntax)>,
@@ -119,7 +123,10 @@ impl Declarations {
         let named = |names: &HashMap<(usize, String), usize>, at| {
             names
                 .iter()
-                .find(|(_, index)| **index == at)
+                // Other files of the namespace have an entry for it too.
+                .find(|((unit, name), index)| {
+                    **index == at && self.units[*unit].declares_type(name)
+                })
                 .map(|(key, _)| key.clone())
         };
         match ty {
@@ -155,11 +162,7 @@ impl Declarations {
         })
     }
     fn generic_named(&self, unit: usize, path: &[String]) -> Option<(usize, String)> {
-        match path {
-            [name] => Some((unit, name.clone())),
-            [module, name] => Some((*self.units[unit].imports.get(module)?, name.clone())),
-            _ => None,
-        }
+        self.templates.heads.get(&(unit, path.to_vec())).cloned()
     }
     /// The arguments with which `ty` is a copy of `generic`, or implements one.
     fn arguments_of(&self, ty: Ty, generic: &(usize, String)) -> Option<Vec<Ty>> {

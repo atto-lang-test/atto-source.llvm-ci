@@ -113,12 +113,14 @@ impl Checker<'_> {
             }
             Expr::Member(module, name) => match module.as_ref() {
                 Expr::Name(alias) if !scope.contains_key(alias) => {
-                    let imports = &self.declarations.units[unit].imports;
-                    imports
-                        .get(alias)
-                        .and_then(|imported| names.get(&(*imported, name.clone(), 1)))
-                        .copied()
-                        .filter(|index| self.declarations.functions[*index].public)
+                    let owner = self.declarations.units[unit].imports.get(alias).copied();
+                    owner.and_then(|owner| {
+                        let index = *names.get(&(owner, name.clone(), 1))?;
+                        let public = self.declarations.functions[index].public;
+                        self.declarations
+                            .admits((owner, name, Some(1)), unit, public)
+                            .then_some(index)
+                    })
                 }
                 _ => None,
             },

@@ -6,10 +6,7 @@ use nominal_guest::{compile, output, run};
 
 /// Both programs compile to the same LLVM IR, which returns `value`.
 fn same(type_first: &str, name_first: &str, value: i64) {
-    let code = |source: &str| {
-        let path = compile(source).unwrap_or_else(|e| panic!("{source}\n{e}"));
-        std::fs::read_to_string(path).unwrap()
-    };
+    let code = |source: &str| compile(source).unwrap_or_else(|e| panic!("{source}\n{e}"));
     assert!(
         code(type_first) == code(name_first),
         "different LLVM IR:\n{type_first}\n{name_first}"
