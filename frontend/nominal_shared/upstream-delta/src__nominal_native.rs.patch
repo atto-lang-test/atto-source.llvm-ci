@@ -2,7 +2,7 @@
 +++ b/src/nominal_native.rs
 @@ -1,2 +1,2 @@
 -//! Independent native code generation for the synchronous nominal graph.
-+//! Nominal graph SSA planning pinned from atto-source.cranelift e382f324afc1.
++//! Nominal graph SSA planning pinned from atto-source.cranelift f9028742b7de.
  //! Checked record/String ABI operations are shared with native runtimes; the
 @@ -4,13 +4,12 @@
  use crate::nominal_frontend::{
@@ -68,22 +68,22 @@
 -            crate::linked_native::count_to(builder, base, counter, CALLS_MAX);
 +            unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter} {CALLS_MAX}");
          }
-@@ -1850,3 +1850,3 @@
+@@ -1866,3 +1866,3 @@
                          let counter = order[*site as usize];
 -                        crate::linked_native::count_hit(self.builder, base, counter);
 +                        unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter}");
                      }
-@@ -2328,3 +2328,3 @@
+@@ -2344,3 +2344,3 @@
  fn emit_function(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2654,3 +2654,3 @@
+@@ -2670,3 +2670,3 @@
  fn emit_wrapper(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2751,44 +2751,11 @@
+@@ -2767,44 +2767,11 @@
  
 -fn object_module() -> Result<ObjectModule, String> {
 -    let mut flags = settings::builder();
@@ -135,7 +135,7 @@
 +) -> Result<String, String> {
 +    emit_with(program, sanitize_address, |_| Ok(Counters::Refused))
  }
-@@ -2797,5 +2764,6 @@
+@@ -2813,5 +2780,6 @@
      program: &Program,
 -    counters: impl FnOnce(&mut ObjectModule) -> Result<Counters<'a, cranelift_module::DataId>, String>,
 -) -> Result<Vec<u8>, String> {
@@ -145,7 +145,7 @@
 +) -> Result<String, String> {
 +    let mut module = IrModule::new();
      if module.target_config().pointer_type() != I64 {
-@@ -3057,3 +3025,3 @@
+@@ -3073,3 +3041,3 @@
      }
 -    module.finish().emit().map_err(|e| e.to_string())
 -}

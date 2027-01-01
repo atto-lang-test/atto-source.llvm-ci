@@ -1,8 +1,8 @@
 # Source frontend provenance
 
 Source repository: `atto-lang/atto-source.cranelift` (authorized local Git checkout).
-Pinned source commit: `e382f324afc1837f291bd6c73294d3a0395e135d`.
-Pinned source tree: `7db40001756b17665a0c791a1f2eb57f74457c99`.
+Pinned source commit: `f9028742b7decbaa58c5d9ec6ba0db34655f3fee`.
+Pinned source tree: `abe7faa8b76cdb431adb0ad895b4ecb897cc5482`.
 
 This source-only crate carries the checked nominal AST, type and ownership graph,
 HTTP capability declarations, and validated source package graph resolver.
@@ -34,7 +34,7 @@ standard library tracked in `vendor/atto-stdlib/lock.json`.
 | `src/frontend/nominal_stream.rs` | `0d6b2fc6edb149fc8d31e1e268cbd619207e8596` |
 | `src/frontend/nominal_coverage.rs` | `fa73cbe2f935cf0c58cd249b7202a04be2d6151a` |
 | `src/frontend/nominal_inverted.rs` | `58cb2ca9ae44cb44858be1c73923e11a785ba025` |
-| `src/frontend/nominal_columns.rs` | `68234cc6f87576a4681575d7ce1dc117e022ffb3` |
+| `src/frontend/nominal_columns.rs` | `54b2f2c03763ef30fe9d0e20d31a1554c32f99a8` |
 | `src/frontend/nominal_function.rs` | `fb4e2016fe8fc6ec2a8cc73a18d2dd0c73d03e60` |
 | `src/frontend/nominal_held.rs` | `e6f781fa4e92ee5835998eff8dc1709f495efa27` |
 | `src/frontend/nominal_purity.rs` | `bfe84564e06a55066f6be80f93190417b3dd9afb` |
@@ -56,6 +56,6 @@ The JSON text object source matches atto-common-source `5eea9d7378d4d8d05a06d441
 
 After synchronizing the root shared-library lock, reproducibly refresh using an authorized local source checkout:
 
-    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift e382f324afc1837f291bd6c73294d3a0395e135d . --alloc-string-source 5eea9d7378d4d8d05a06d4413060a72c02e872f4 --json-text-source 5eea9d7378d4d8d05a06d4413060a72c02e872f4
+    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift f9028742b7decbaa58c5d9ec6ba0db34655f3fee . --alloc-string-source 5eea9d7378d4d8d05a06d4413060a72c02e872f4 --json-text-source 5eea9d7378d4d8d05a06d4413060a72c02e872f4
 
 Use the standalone Cargo manifest for graph and linker tests. This check does not assert that a backend emitted or executed native code.
