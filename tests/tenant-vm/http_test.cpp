@@ -425,8 +425,10 @@ SSL_CTX* server_tls(const char* names, const std::string& file, long valid_for =
     ASN1_INTEGER_set(X509_get_serialNumber(cert), 1);
     X509_gmtime_adj(X509_getm_notBefore(cert), -7200);
     X509_gmtime_adj(X509_getm_notAfter(cert), valid_for);
-    X509_NAME_add_entry_by_txt(X509_get_subject_name(cert), "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(names), -1, -1, 0);
-    X509_set_issuer_name(cert, X509_get_subject_name(cert));
+    X509_NAME* const name = X509_NAME_new();
+    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(names), -1, -1, 0);
+    CHECK(X509_set_subject_name(cert, name) == 1 && X509_set_issuer_name(cert, name) == 1);
+    X509_NAME_free(name);
     X509_set_pubkey(cert, key);
     X509_EXTENSION* const extension = X509V3_EXT_conf_nid(nullptr, nullptr, NID_subject_alt_name, names);
     CHECK(extension && X509_add_ext(cert, extension, -1) == 1 && X509_sign(cert, key, EVP_sha256()) > 0);
