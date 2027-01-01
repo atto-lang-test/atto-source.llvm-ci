@@ -252,6 +252,58 @@ static int64_t concurrent(const OresVmHostApi* h, void* inst, uint8_t* cage, uin
     }
 }
 
+/* KIND_COMMITS: keeps its total as the adapters do, in two slots and a version that only the host writes. */
+typedef struct { uint32_t version, reserved; int64_t slots[2]; } Total;
+static void commit_total(const OresVmHostApi* h, uint8_t* cage, uint32_t state, Total* stored) {
+    const uint32_t next = stored->version + 1;
+    stored->slots[next & 1] = READ_I64(cage, state);
+    h->commit(offsetof(Total, version), next);
+}
+static int64_t steps(const OresVmHostApi* h, void* inst, uint8_t* cage, uint64_t self, uint32_t state, uint32_t in,
+                     uint32_t in_len, uint32_t out, uint32_t cap) {
+    (void)self; (void)cap;
+    int64_t* ready = (int64_t*)inst;
+    Total* stored = (Total*)((char*)inst + 16);
+    if (!*ready) {
+        WRITE_I64(cage, state, stored->slots[stored->version & 1]);
+        *ready = 1;
+    }
+    int64_t said = 0;
+    uint64_t spawned = 0;
+    for (uint32_t at = in; at + 24 <= in + in_len; at += 24) {
+        const int64_t a = READ_I64(cage, at + 8), b = READ_I64(cage, at + 16);
+        uint64_t target = (uint64_t)a;
+        int64_t amount = b;
+        switch (READ_I64(cage, at)) {
+            case STEP_ADD: WRITE_I64(cage, state, READ_I64(cage, state) + a); break;
+            case STEP_SEND_ADD_TO_SPAWNED: target = spawned; amount = a; /* fall through */
+            case STEP_SEND_ADD: {
+                const int64_t message[] = {STEP_ADD, amount, 0, STEP_COMMIT, 0, 0};
+                for (uint32_t i = 0; i < 6; ++i) WRITE_I64(cage, out + 8 * i, message[i]);
+                said = h->send(target, out, sizeof message);
+                break;
+            }
+            case STEP_SPAWN: said = (int64_t)(spawned = h->spawn((uint32_t)a)); break;
+            case STEP_STOP: said = h->stop(target); break;
+            case STEP_COMMIT: commit_total(h, cage, state, stored); break;
+            case STEP_TRAP: h->trap(); break;
+            case STEP_RETURN: return a;
+            case STEP_SPIN: for (;;) (void)h->alloc(1, 1);
+            case STEP_BURN: for (volatile int64_t i = 0; i < a; ++i) {} break;
+            case STEP_BAD_COMMITS: /* outside its stored bytes, and not where a uint32_t can be */
+                h->commit(sizeof(Total), 7);
+                h->commit(sizeof(Total) - 3, 7);
+                h->commit(1, 7);
+                h->commit(0xFFFFFFFCu, 7);
+                break;
+            default: return -3;
+        }
+    }
+    WRITE_I64(cage, out, READ_I64(cage, state));
+    WRITE_I64(cage, out + 8, said);
+    return 16;
+}
+
 /* Where the host API lives. Compiled modules keep this address, so it must outlive every host. */
 static int64_t host_table(const OresVmHostApi* h, void* inst, uint8_t* cage, uint64_t self, uint32_t state,
                           uint32_t in, uint32_t in_len, uint32_t out, uint32_t cap) {
@@ -277,5 +329,7 @@ static const OresVmGuestKind kinds[] = {
     [KIND_RESTART_UNFLAGGED] = {restartable, 16, 8192, 64, 16, 8, 0},
     [KIND_CONCURRENT] = {concurrent, 16, 8192, 72, 0, 0, ORES_VM_KIND_RESTARTABLE | ORES_VM_KIND_CONCURRENT},
     [KIND_HOST_TABLE] = {host_table, 16, 0, 64, 0, 0, 0},
+    [KIND_COMMITS] = {steps, 16, 4096, 1024, 16, sizeof(Total), ORES_VM_KIND_RESTARTABLE | ORES_VM_KIND_COMMITS},
+    [KIND_COMMITS_ONCE] = {steps, 16, 4096, 1024, 16, sizeof(Total), ORES_VM_KIND_COMMITS},
 };
 const OresVmGuestModule ores_vm_test_module = {ORES_VM_GUEST_ABI_VERSION, sizeof kinds / sizeof kinds[0], kinds};

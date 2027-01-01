@@ -5,6 +5,7 @@
 #include "oreslang/runtime/TenantVm.hpp"
 #include "oreslang/runtime/TenantVmGuestLoader.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -324,6 +325,168 @@ void loader_admits_only_exact_bytes() {
     }
 }
 
+// ------------------------------------------------------- typed actors
+
+#if defined(TENANT_VM_HAVE_TYPED_WAT)
+Bytes pair(std::int64_t op, std::int64_t value = 0) {
+    Bytes out(16);
+    std::memcpy(out.data(), &op, 8);
+    std::memcpy(out.data() + 8, &value, 8);
+    return out;
+}
+using Four = std::array<std::int64_t, 4>; // the sum, its copy, the starts, the turn
+Four four(const Bytes& b) {
+    Four out{-1, -1, -1, -1};
+    if (b.size() == sizeof out) std::memcpy(out.data(), b.data(), sizeof out);
+    return out;
+}
+struct TypedActor {
+    LoadedGuest guest;
+    TenantVmHost host;
+    VmHandle vm;
+    VmActor actor;
+    explicit TypedActor(const char* name) : guest(load(name)) {
+        if (!guest.module) return;
+        VmSpec s = spec("t", guest);
+        s.limits.restart_budget = 1000;
+        s.limits.restart_backoff_ms = 0;
+        auto opened = host.open(s);
+        vm = opened.handle;
+        auto spawned = host.spawn_actor(vm, 0);
+        actor = spawned.actor;
+        CHECK_STATUS(spawned.status, Status::Ok);
+    }
+    TurnResult call(std::int64_t op, std::int64_t value = 0) { return host.call(actor, pair(op, value)).get(); }
+};
+
+void typed_actor_keeps_its_state_and_counts_failed_turns() {
+    TypedActor t("typed");
+    if (!t.guest.module) return;
+    CHECK(t.guest.module->kinds[0].flags == (ORES_VM_KIND_RESTARTABLE | ORES_VM_KIND_COMMITS));
+    CHECK((four(t.call(0, 5).payload) == Four{5, 5, 1, 1}));
+    CHECK_STATUS(t.call(3).status, Status::ActorRestarted);
+    CHECK((four(t.call(0, 2).payload) == Four{7, 7, 2, 3}));  // what the failed turn added is gone, its number is not
+    CHECK_STATUS(t.call(3).status, Status::ActorRestarted);
+    CHECK_STATUS(t.call(3).status, Status::ActorRestarted);   // the start before it still counts
+    CHECK((four(t.call(0, 0).payload) == Four{7, 7, 4, 6}));
+    CHECK_STATUS(t.host.call(t.actor, {}).get().status, Status::GuestError); // to the module this would be a start
+    CHECK_STATUS(t.host.call(t.actor, Bytes(3)).get().status, Status::GuestError);
+    CHECK((four(t.call(0, 0).payload) == Four{7, 7, 4, 8}));
+}
+
+// A message counts only when the turn that sent it finishes, like the state.
+void typed_actor_sends_nothing_in_a_failed_turn() {
+    TypedActor t("typed");
+    if (!t.guest.module) return;
+    CHECK((four(t.call(6, 5).payload) == Four{0, 0, 1, 1}));
+    CHECK((four(t.call(0, 0).payload) == Four{5, 5, 1, 3})); // its own message came first
+    CHECK_STATUS(t.call(7, 100).status, Status::ActorRestarted);
+    CHECK((four(t.call(0, 0).payload) == Four{5, 5, 2, 5}));
+    CHECK_STATUS(t.call(8, 100).status, Status::GuestError);
+    CHECK((four(t.call(0, 0).payload) == Four{5, 5, 2, 7}));
+    CHECK(t.host.stats().queued_bytes == 0);
+}
+
+// Where its state is and how long, whom it sends what, and how long its reply is: all the guest's word.
+void typed_actor_cannot_lie_about_its_memory() {
+    TypedActor t("typed");
+    if (!t.guest.module) return;
+    constexpr std::int64_t kMemory = 131072;
+    std::int64_t starts = 1;
+    CHECK((four(t.call(0, 5).payload) == Four{5, 5, 1, 1}));
+    for (const std::int64_t at : {kMemory - 31, kMemory, std::int64_t{0x7FFFFFFF}, std::int64_t{0x80000000}, std::int64_t{0xFFFFFFFF}, std::int64_t{0xFFFFFFE0}}) {
+        CHECK_STATUS(t.call(1, at).status, Status::ActorRestarted);
+        CHECK((four(t.call(0, 0).payload)[0] == 5 && four(t.call(0, 0).payload)[2] == ++starts));
+    }
+    for (const std::int64_t length : {65, 131072, 0x7FFFFFFF, -1}) {
+        CHECK_STATUS(t.call(2, length).status, Status::ActorRestarted);
+        CHECK((four(t.call(0, 0).payload)[0] == 5 && four(t.call(0, 0).payload)[2] == ++starts));
+    }
+    for (const std::int64_t at : {kMemory - 15, kMemory, std::int64_t{0xFFFFFFFF}}) {
+        CHECK_STATUS(t.call(5, at).status, Status::ActorRestarted);
+        ++starts;
+    }
+    CHECK(four(t.call(5, kMemory - 16).payload)[3] == 1);     // the end of its own memory, which is two zeros: nothing to add
+    CHECK_STATUS(t.call(4, -7).status, Status::GuestError);   // a refused message: the state of before is what a restart gets
+    CHECK_STATUS(t.call(3).status, Status::ActorRestarted);
+    CHECK((four(t.call(0, 0).payload)[0] == 5));
+    ++starts;
+    const auto reply = t.call(4, std::int64_t{1} << 40);      // longer than there is room for
+    CHECK(reply.status != Status::Ok || reply.payload.size() < 4096);
+    CHECK(t.host.stats().wild_accesses == 0);
+}
+
+// The last place the state can be, and the end of its memory, belong to the actor.
+void typed_actor_may_keep_its_state_anywhere_it_owns() {
+    TypedActor t("typed");
+    if (!t.guest.module) return;
+    CHECK_STATUS(t.call(1, 131072 - 32).status, Status::Ok);
+    CHECK_STATUS(t.call(1, 0).status, Status::Ok);
+}
+
+void typed_actor_a_fault_in_a_commit_cannot_tear_state() {
+    const auto run = [](const char* name) -> Four {
+        TypedActor t(name);
+        if (!t.guest.module) return {};
+        CHECK((four(t.call(0, 5).payload) == Four{5, 5, 1, 1}));
+        CHECK_STATUS(t.call(0, 5).status, Status::ActorRestarted); // faults in its commit
+        return four(t.call(0, 1).payload);
+    };
+    CHECK((run("typed_fault") == Four{6, 6, 2, 3}));
+    const Four torn = run("typed_unsafe");
+    CHECK(torn[0] != torn[1]); // so the case above would notice
+}
+
+// As a CPU that predicted the check wrongly would: run on, with a place for the state that is not the actor's.
+void typed_actor_clamps_what_its_check_let_through() {
+    {
+        TypedActor t("typed_mispredicted");
+        if (!t.guest.module) return;
+        CHECK_STATUS(t.call(1, 0x40000000).status, Status::Ok);
+        CHECK(t.host.stats().wild_accesses == 0);
+    }
+    TypedActor t("typed_unclamped");
+    if (!t.guest.module) return;
+    CHECK_STATUS(t.call(1, 0x40000000).status, Status::TenantFailed); // without the clamp it does go there
+    CHECK_REASON(t.host.wait_closed(t.vm).reason, FailReason::MemoryFault);
+}
+#endif
+
+#if defined(TENANT_VM_HAVE_TYPED_ATTO)
+// The boss starts a printer and a clerk, gives the clerk its arguments and two jobs, and the clerk sends each to the printer.
+void typed_atto_actors_start_and_message_each_other() {
+    const LoadedGuest office = load("atto_typed_office");
+    if (!office.module) return;
+    TenantVmHost host;
+    auto v = host.open(spec("office", office));
+    REQUIRE_OK(v);
+    auto boss = host.spawn_actor(v.handle, 3);
+    REQUIRE_OK(boss);
+    // The int 2 in its frame: [2, schema, SHA-256 of the shape, value].
+    Bytes two = {0x94, 2, 0xD9, 77};
+    for (const char c : std::string("atto.type.v1.6da88c34ba124c41f977db66a4fc5c1a951708d285c81bb0d47c3206f4c27ca8"))
+        two.push_back(static_cast<std::uint8_t>(c));
+    const std::string shape = "bfcb16c25c75866e2ca861be6e74d5fa38f9647ffcab5a67fbfc06ac30bf8f43"; // of "oreslang.actor.shape.v2/I"
+    two.insert(two.end(), {0xC4, 32});
+    for (std::size_t i = 0; i < shape.size(); i += 2) two.push_back(static_cast<std::uint8_t>(std::stoi(shape.substr(i, 2), nullptr, 16)));
+    Bytes wrong = two;
+    two.push_back(2);
+    wrong.push_back(0xC0);
+    CHECK_STATUS(host.call(boss.actor, wrong).get().status, Status::GuestError);
+    const auto said = host.call(boss.actor, two).get();
+    CHECK_STATUS(said.status, Status::Ok);
+    CHECK(said.payload.empty()); // a general actor answers nothing
+    // The refused message, this one, two starts, two jobs and two lines. An actor cannot send once the shutdown began.
+    for (int i = 0; i < 500 && host.snapshot(v.handle).turns < 8; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(host.snapshot(v.handle).live_actors == 3);
+    CHECK_STATUS(host.begin_shutdown(v.handle), Status::Ok);
+    const VmTerminal terminal = host.wait_closed(v.handle);
+    CHECK(terminal.phase == Phase::Stopped);
+    CHECK(terminal.actor_restarts == 0);
+    CHECK(terminal.turns == 8);
+}
+#endif
+
 // ------------------------------------------------------------- real source
 
 #if defined(TENANT_VM_HAVE_ATTO)
@@ -371,7 +534,7 @@ void atto_actor_state_is_private_and_durable() {
 void atto_failed_actor_restarts_from_stored_state() {
     const LoadedGuest counter = load("atto_counter");
     if (!counter.module) return;
-    CHECK(counter.module->kinds[0].flags == ORES_VM_KIND_RESTARTABLE);
+    CHECK(counter.module->kinds[0].flags == (ORES_VM_KIND_RESTARTABLE | ORES_VM_KIND_COMMITS));
     TenantVmHost host;
     VmSpec s = spec("t", counter);
     s.limits.max_parallel_turns = 1;
@@ -719,6 +882,17 @@ const Case cases[] = {
     {"attack_matrix_guard_pages_alone", [] { attack_matrix("hostile_guard", false); }},
     {"actors_of_one_tenant", actors_of_one_tenant},
     {"loader_admits_only_exact_bytes", loader_admits_only_exact_bytes},
+#if defined(TENANT_VM_HAVE_TYPED_WAT)
+    {"typed_actor_keeps_its_state_and_counts_failed_turns", typed_actor_keeps_its_state_and_counts_failed_turns},
+    {"typed_actor_sends_nothing_in_a_failed_turn", typed_actor_sends_nothing_in_a_failed_turn},
+    {"typed_actor_cannot_lie_about_its_memory", typed_actor_cannot_lie_about_its_memory},
+    {"typed_actor_may_keep_its_state_anywhere_it_owns", typed_actor_may_keep_its_state_anywhere_it_owns},
+    {"typed_actor_a_fault_in_a_commit_cannot_tear_state", typed_actor_a_fault_in_a_commit_cannot_tear_state},
+    {"typed_actor_clamps_what_its_check_let_through", typed_actor_clamps_what_its_check_let_through},
+#endif
+#if defined(TENANT_VM_HAVE_TYPED_ATTO)
+    {"typed_atto_actors_start_and_message_each_other", typed_atto_actors_start_and_message_each_other},
+#endif
 #if defined(TENANT_VM_HAVE_ATTO)
     {"atto_actor_state_is_private_and_durable", atto_actor_state_is_private_and_durable},
     {"atto_failed_actor_restarts_from_stored_state", atto_failed_actor_restarts_from_stored_state},
@@ -758,6 +932,9 @@ int main(int argc, char** argv) {
     }
 #if !defined(TENANT_VM_HAVE_ATTO)
     std::printf("NOT_EXECUTED: .atto cases, this build has no compiler or IR\n");
+#endif
+#if !defined(TENANT_VM_HAVE_TYPED_ATTO)
+    std::printf("NOT_EXECUTED: .atto cases with typed messages, this build has no atto-nominal-wasm\n");
 #endif
     std::printf("%d cases, %d failed\n", ran, failed);
     return ran == 0 || failed != 0;
