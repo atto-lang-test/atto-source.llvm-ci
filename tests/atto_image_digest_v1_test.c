@@ -9,6 +9,9 @@
 extern void atto_test_image_code_ran(void);
 __attribute__((constructor)) static void on_load(void) { atto_test_image_code_ran(); }
 #else
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE 1 /* truncate */
+#endif
 #include "oreslang/runtime/AttoActorDeployV1.h"
 #include "oreslang/runtime/AttoImageFileV1.h"
 
