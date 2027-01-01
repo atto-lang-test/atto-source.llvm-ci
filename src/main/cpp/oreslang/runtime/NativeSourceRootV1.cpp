@@ -5983,6 +5983,10 @@ static int32_t mail_reserve(OresSourceRootContextV1 &context, int64_t caller, ui
     ATTO_SCHEDULE_RECORD("A %lld %llu %lld %zu %llu", (long long)id, (unsigned long long)out->ref.actor_slot,
                          (long long)caller, out->mail->type, (unsigned long long)(descriptor.serial & ORES_SOURCE_MAIL_ACTOR_SERIAL));
     ++context.mail_unspawned;
+    if (active_task && active_task->home) {
+        out->mail->parent = active_task->home;
+        out->mail->parent->mail->children.emplace(id, out);
+    }
     return ORES_SOURCE_OP_OK;
 }
 static bool mail_init_values(const OresSourceMailActorDescriptorV1 &descriptor, const int64_t *args, uint64_t count,

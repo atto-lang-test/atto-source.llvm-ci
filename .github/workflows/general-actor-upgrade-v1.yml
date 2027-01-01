@@ -23,6 +23,8 @@ on:
       - tests/actor_events_v1.mjs
       - tests/actor_events_upgrade_v1.mjs
       - tests/fixtures/actor-events-v1/**
+      - tests/actor_retirement_v1.mjs
+      - tests/fixtures/actor-retirement-v1/**
       - .github/workflows/general-actor-upgrade-v1.yml
 permissions:
   contents: read
@@ -81,4 +83,8 @@ jobs:
           node tests/actor_events_v1.mjs \
             --compiler nominal-compiler/target/release/atto-llvm --sanitize ${{ matrix.sanitize }}
           node tests/actor_events_upgrade_v1.mjs \
+            --compiler nominal-compiler/target/release/atto-llvm --sanitize ${{ matrix.sanitize }}
+      - name: Release what ended actors held
+        run: |
+          node tests/actor_retirement_v1.mjs \
             --compiler nominal-compiler/target/release/atto-llvm --sanitize ${{ matrix.sanitize }}
