@@ -54,10 +54,10 @@ fi
 # A program under test runs in an order that `atto test --race` chooses and
 # writes down what it did. Any other program contains none of that.
 schedule_flag=-DATTO_SCHEDULE_CONTROL=0
-if [[ "${ATTO_SCHEDULE_CONTROL:-0}" == 1 ]]; then
+if [[ "${ATTO_SCHEDULE_CONTROL:-0}" == [12] ]]; then
     [[ "$mail_flag" == *=1 ]] && ! nm -g "$object" | awk '$2 != "U" && $3 ~ /^_?atto_source_mail_contract_table_v1$/ {found=1} END {exit !found}' &&
         { printf 'ATTO_SCHEDULE_CONTROL needs the actor contract table of this program\n' >&2; exit 2; }
-    schedule_flag=-DATTO_SCHEDULE_CONTROL=1
+    schedule_flag=-DATTO_SCHEDULE_CONTROL=$ATTO_SCHEDULE_CONTROL # 2: with the elements of arrays
 fi
 # A program built with this can write down what its actors did.
 events_flag=-DATTO_SOURCE_ACTOR_EVENTS=0
@@ -89,7 +89,7 @@ for name in NativeActorScheduler ActorOwnedI64Heap NativeOresVM NativeActorFutur
     NativeActorLogicalFramesV1 NativeStringRegion SourceActorStringIngress NativeRecordRegion NativeIntArrayRegion NativeProcessValues NativeStringArrayCodec NativeStringSplit NativeRecordTextRetention; do
     unit "$name" "$clang" "${flags[@]}" "$schedule_flag" -std=c11 -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.c"
 done
-if [[ "$schedule_flag" == *=1 ]]; then
+if [[ "$schedule_flag" != *=0 ]]; then
     unit AttoScheduleControlV1 "$clang" "${flags[@]}" "$schedule_flag" -std=c11 -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/AttoScheduleControlV1.c"
 fi
 for name in NativeSourceRootV1 NativeSourceTransferV2 NativeSourceBytesV1 NativeSourceTcpV1; do

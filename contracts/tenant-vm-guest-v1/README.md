@@ -24,6 +24,7 @@ wrongly is a `GuestError` and never reaches the actor.
 - If `init` is not null, its frame has to be the first message. The reply is empty.
 - The single byte nil (`c0`) is no message. It makes an actor start, if it has no `init` and nothing to do yet.
 - A host must not use an `actors.json` whose `library_sha256` is not that of the manifest.
+- As JSON a value looks the same from every host. `TenantVmTypes.hpp` has the rules, and the C API does the work.
 - The text comes from the tenant's module. `lower-guest` checks its form, but a type's name can be anything printable.
 
 To check the contract, and the files of a build:

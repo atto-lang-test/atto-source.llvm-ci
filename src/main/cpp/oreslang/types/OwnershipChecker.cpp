@@ -679,6 +679,7 @@ void check_value(const Expression& expr, Locals& locals, const Functions& functi
         case Expression::Kind::Greater:
         case Expression::Kind::GreaterEqual:
         case Expression::Kind::LogicalXor:
+        case Expression::Kind::OverflowCatch: // both sides only read
             check_value(*expr.left, locals, functions);
             check_value(*expr.right, locals, functions);
             return;
@@ -785,6 +786,8 @@ void check_pure_guard(const Expression& expr, Locals& locals, const Functions& f
     switch (expr.kind) {
         case Expression::Kind::ClosedRecur:
             reject(expr, "closed recur is not admitted as a pure guard");
+        case Expression::Kind::OverflowCatch:
+            reject(expr, "overflow catch is not admitted as a pure guard");
         case Expression::Kind::Integer:
         case Expression::Kind::Boolean:
         case Expression::Kind::String:
