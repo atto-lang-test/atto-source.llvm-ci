@@ -20,7 +20,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define ORES_VM_C_API_VERSION 6u
+#define ORES_VM_C_API_VERSION 8u
 /* Call this first and refuse to run if it is lower than the version you were written for. */
 ORES_VM_C_API uint32_t ores_vm_c_api_version(void);
 
@@ -278,6 +278,57 @@ ORES_VM_C_API void ores_vm_c_files_free(OresVmCFiles*);
  * `why` gets a text for a person, cut to fit and with a NUL at its end. */
 ORES_VM_C_API OresVmCActor* ores_vm_c_files_open(OresVmCFiles*, OresVmCVm*, uint32_t kind, const OresVmCTypes*,
                                                  const OresVmCFileGrant*, int32_t* status, char* why, uint32_t why_capacity);
+
+/* ---- Added in version 7: a service that calls web servers ----
+ *
+ * TenantVmHttp.hpp says which messages the guest's actor has to receive, what the answers are, and what the lists of
+ * servers may hold. */
+typedef struct OresVmCHttp OresVmCHttp;
+typedef struct OresVmCHttpScopes { /* NULL for nothing. Deny wins over allow. */
+    const char* allow;
+    const char* deny;
+} OresVmCHttpScopes;
+typedef struct OresVmCHttpGrant { /* a 0 stands for what TenantVmHttp.hpp says */
+    OresVmCHttpScopes ceilings[6]; /* in the order of OresVmCFileGrant */
+    uint32_t max_open;
+    uint32_t timeout_ms;
+    uint64_t max_body_bytes;
+} OresVmCHttpGrant;
+/* 0 if this library was built without TLS. Every https call then fails. */
+ORES_VM_C_API int32_t ores_vm_c_http_has_tls(void);
+/* `ca_file` has the certificates to trust, in PEM. NULL for the system's. If NULL comes back, `why` says why, as below. */
+ORES_VM_C_API OresVmCHttp* ores_vm_c_http_new(OresVmCHost*, uint32_t lookups, const char* ca_file, char* why, uint32_t why_capacity);
+/* Ends the calls that are under way. Before the host is freed. */
+ORES_VM_C_API void ores_vm_c_http_free(OresVmCHttp*);
+/* As ores_vm_c_files_open. */
+ORES_VM_C_API OresVmCActor* ores_vm_c_http_open(OresVmCHttp*, OresVmCVm*, uint32_t kind, const OresVmCTypes*,
+                                                const OresVmCHttpGrant*, int32_t* status, char* why, uint32_t why_capacity);
+
+/* ---- Added in version 8: new code for a tenant that runs ---- */
+/* Statuses of atto_vm_c_upgrade alone. Nothing has changed then. */
+enum {
+    ATTO_VM_C_NO_CONTRACT = 25,       /* one of the two libraries does not say what its actors take and keep */
+    ATTO_VM_C_INTERFACE_CHANGED = 26, /* a kind takes or answers something else, is gone, or has another number */
+    ATTO_VM_C_STATE_CHANGED = 27      /* a live actor keeps its state in another form than the new library reads */
+};
+typedef struct AttoVmCUpgrade {
+    uint64_t code_generation; /* 1 for the library the VM was opened with, and one more with each upgrade */
+    uint64_t switched;        /* actors that now run the new code */
+    uint64_t left;            /* actors without state to take over, as main. They run the old code until they end */
+    uint32_t kind;            /* the first one in the way, if the status is INTERFACE_CHANGED or STATE_CHANGED */
+    uint32_t reserved;        /* 0 */
+} AttoVmCUpgrade;
+/* The tenant's actors go on with the code of another library. They keep their references, their waiting messages and the
+ * state of their last turn. Only for a VM from ores_vm_c_open_guest or ores_vm_c_open_guest_limited.
+ *
+ * No turn of this tenant starts from now on, and this waits up to `patience_ms`, at most an hour, for those that run.
+ * ORES_VM_C_BUSY if that was not enough, or if another upgrade is under way. With any status but ORES_VM_C_OK the tenant goes
+ * on with the code it had. Going back to earlier code is another upgrade.
+ *
+ * The tenant's ores_vm_c_types still fit its old kinds. New kinds need those of the new library. `result` may be NULL, and
+ * the library's handle may be freed right after this. */
+ORES_VM_C_API int32_t atto_vm_c_upgrade(OresVmCHost*, OresVmCVm*, const OresVmCGuest* next, uint32_t patience_ms,
+                                        AttoVmCUpgrade* result);
 #ifdef __cplusplus
 }
 #endif

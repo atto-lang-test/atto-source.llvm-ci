@@ -2,6 +2,7 @@
 #include "oreslang/runtime/TenantVm.hpp"
 #include "oreslang/runtime/TenantVmFiles.hpp"
 #include "oreslang/runtime/TenantVmGuestLoader.hpp"
+#include "oreslang/runtime/TenantVmHttp.hpp"
 #include "oreslang/runtime/TenantVmTypes.hpp"
 
 #include <algorithm>
@@ -23,6 +24,7 @@ struct OresVmCServices { ServiceQueue queue; };
 struct OresVmCGuest { LoadedGuest guest; };
 struct OresVmCTypes { std::shared_ptr<const ActorTypes> types; };
 struct OresVmCFiles { TenantFiles files; };
+struct OresVmCHttp { TenantHttp http; };
 
 namespace {
 struct TurnEnd {
@@ -93,6 +95,9 @@ SAME(ORES_VM_C_SIGNAL_HANDLER_LOST, Status::SignalHandlerLost);
 SAME(ORES_VM_C_ACTOR_RESTARTED, Status::ActorRestarted);
 SAME(ORES_VM_C_ACTOR_TERMINATED, Status::ActorTerminated);
 SAME(ORES_VM_C_CONFIDENTIAL_COMPUTE_UNAVAILABLE, Status::ConfidentialComputeUnavailable);
+SAME(ATTO_VM_C_NO_CONTRACT, Status::NoContract);
+SAME(ATTO_VM_C_INTERFACE_CHANGED, Status::InterfaceChanged);
+SAME(ATTO_VM_C_STATE_CHANGED, Status::StateChanged);
 SAME(ORES_VM_C_REASON_NONE, FailReason::None);
 SAME(ORES_VM_C_REASON_MEMORY_FAULT, FailReason::MemoryFault);
 SAME(ORES_VM_C_REASON_WILD_ACCESS, FailReason::WildAccess);
@@ -106,19 +111,25 @@ SAME(ORES_VM_C_REASON_HOST_CLOSED, FailReason::HostClosed);
 
 void report(std::int32_t* status, Status value) { if (status) *status = code(value); }
 
-OresVmCVm* open_vm(OresVmCHost* h, const char* tenant_id, const OresVmGuestModule* module,
-                   std::shared_ptr<const void> owner, const VmLimits& limits, std::int32_t* status) {
+OresVmCVm* open_vm(OresVmCHost* h, const char* tenant_id, const LoadedGuest& guest, const VmLimits& limits, std::int32_t* status) {
     auto out = std::make_unique<OresVmCVm>(); // first, so that no VM opens without a handle to end it
     VmSpec spec;
     spec.tenant_id = tenant_id;
-    spec.module = module;
-    spec.module_owner = std::move(owner);
+    spec.module = guest.module;
+    spec.module_owner = guest.owner;
+    spec.contract = guest.contract;
     spec.limits = limits;
     VmOpenResult result = h->host.open(std::move(spec));
     report(status, result.status);
     if (result.status != Status::Ok) return nullptr;
     out->handle = std::move(result.handle);
     return out.release();
+}
+
+LoadedGuest only_module(const OresVmGuestModule* module) {
+    LoadedGuest guest;
+    guest.module = module;
+    return guest;
 }
 
 VmLimits only_deadline(std::uint32_t turn_deadline_ms) {
@@ -146,7 +157,7 @@ void each_limit(C& c, Cpp& cpp, F f) {
     LIMIT(restart_backoff_ms);
 #undef LIMIT
 }
-static_assert(sizeof(OresVmCLimits) == 64 && sizeof(OresVmCUsage) == 80, "other languages have these layouts compiled in");
+static_assert(sizeof(OresVmCLimits) == 64 && sizeof(OresVmCUsage) == 80 && sizeof(AttoVmCUpgrade) == 32, "other languages have these layouts compiled in");
 static_assert(sizeof(VmLimits) == 72, "a new limit has to reach the C API too, in a new version of it");
 
 VmLimits from_c(const OresVmCLimits& in) {
@@ -219,7 +230,7 @@ OresVmCVm* ores_vm_c_open(OresVmCHost* h, const char* tenant_id, const OresVmGue
     report(status, Status::InvalidArgument);
     if (!h || !tenant_id || !module) return nullptr;
     try {
-        return open_vm(h, tenant_id, module, nullptr, only_deadline(turn_deadline_ms), status);
+        return open_vm(h, tenant_id, only_module(module), only_deadline(turn_deadline_ms), status);
     } catch (...) {
         report(status, Status::HostClosed);
         return nullptr;
@@ -243,7 +254,7 @@ OresVmCVm* ores_vm_c_open_guest(OresVmCHost* h, const char* tenant_id, const Ore
     report(status, Status::InvalidArgument);
     if (!h || !tenant_id || !g) return nullptr;
     try {
-        return open_vm(h, tenant_id, g->guest.module, g->guest.owner, only_deadline(turn_deadline_ms), status);
+        return open_vm(h, tenant_id, g->guest, only_deadline(turn_deadline_ms), status);
     } catch (...) {
         report(status, Status::HostClosed);
         return nullptr;
@@ -382,7 +393,7 @@ OresVmCVm* ores_vm_c_open_limited(OresVmCHost* h, const char* tenant_id, const O
     report(status, Status::InvalidArgument);
     if (!h || !tenant_id || !module || !limits) return nullptr;
     try {
-        return open_vm(h, tenant_id, module, nullptr, from_c(*limits), status);
+        return open_vm(h, tenant_id, only_module(module), from_c(*limits), status);
     } catch (...) {
         report(status, Status::HostClosed);
         return nullptr;
@@ -393,7 +404,7 @@ OresVmCVm* ores_vm_c_open_guest_limited(OresVmCHost* h, const char* tenant_id, c
     report(status, Status::InvalidArgument);
     if (!h || !tenant_id || !g || !limits) return nullptr;
     try {
-        return open_vm(h, tenant_id, g->guest.module, g->guest.owner, from_c(*limits), status);
+        return open_vm(h, tenant_id, g->guest, from_c(*limits), status);
     } catch (...) {
         report(status, Status::HostClosed);
         return nullptr;
@@ -547,6 +558,17 @@ int32_t ores_vm_c_wait_idle(OresVmCHost* h, OresVmCVm* v, uint32_t timeout_ms) {
     }
 }
 
+} // extern "C"
+namespace {
+std::string text(const char* s) { return s ? s : ""; }
+void say(char* why, std::uint32_t capacity, const char* reason) {
+    if (!why || !capacity) return;
+    const std::size_t length = std::min<std::size_t>(std::strlen(reason), capacity - 1);
+    std::memcpy(why, reason, length);
+    why[length] = '\0';
+}
+} // namespace
+extern "C" {
 OresVmCFiles* ores_vm_c_files_new(OresVmCHost* h, uint32_t threads) {
     if (!h) return nullptr;
     try { return new OresVmCFiles{{h->host, threads}}; } catch (...) { return nullptr; }
@@ -555,13 +577,7 @@ void ores_vm_c_files_free(OresVmCFiles* f) { delete f; }
 
 OresVmCActor* ores_vm_c_files_open(OresVmCFiles* f, OresVmCVm* v, uint32_t kind, const OresVmCTypes* t, const OresVmCFileGrant* from,
                                    int32_t* status, char* why, uint32_t why_capacity) {
-    const auto say = [&](const char* reason) {
-        if (!why || !why_capacity) return;
-        const std::size_t length = std::min<std::size_t>(std::strlen(reason), why_capacity - 1);
-        std::memcpy(why, reason, length);
-        why[length] = '\0';
-    };
-    say("");
+    say(why, why_capacity, "");
     report(status, Status::InvalidArgument);
     if (!f || !v || !t || !from || !from->root) return nullptr;
     OresVmCActor* out = nullptr;
@@ -571,13 +587,56 @@ OresVmCActor* ores_vm_c_files_open(OresVmCFiles* f, OresVmCVm* v, uint32_t kind,
         grant.max_written_bytes = from->max_written_bytes;
         for (std::size_t i = 0; i < grant.ceilings.size(); ++i) {
             const OresVmCFileScopes& scopes = from->ceilings[i];
-            const auto scope = [](const char* s) { return std::string(s ? s : ""); };
-            grant.ceilings[i] = {scope(scopes.allow_read), scope(scopes.allow_write), scope(scopes.deny_read), scope(scopes.deny_write)};
+            grant.ceilings[i] = {text(scopes.allow_read), text(scopes.allow_write), text(scopes.deny_read), text(scopes.deny_write)};
         }
         out = spawn(kind, status, [&] { return f->files.open(v->handle, kind, t->types, grant); });
     } catch (const std::exception& refused) {
-        say(refused.what());
+        say(why, why_capacity, refused.what());
     }
     return out;
+}
+
+int32_t ores_vm_c_http_has_tls(void) { return TenantHttp::has_tls(); }
+OresVmCHttp* ores_vm_c_http_new(OresVmCHost* h, uint32_t lookups, const char* ca_file, char* why, uint32_t why_capacity) {
+    say(why, why_capacity, "");
+    if (!h) return nullptr;
+    try {
+        return new OresVmCHttp{{h->host, lookups, text(ca_file)}};
+    } catch (const std::exception& refused) {
+        say(why, why_capacity, refused.what());
+        return nullptr;
+    }
+}
+void ores_vm_c_http_free(OresVmCHttp* h) { delete h; }
+
+OresVmCActor* ores_vm_c_http_open(OresVmCHttp* h, OresVmCVm* v, uint32_t kind, const OresVmCTypes* t, const OresVmCHttpGrant* from,
+                                  int32_t* status, char* why, uint32_t why_capacity) {
+    say(why, why_capacity, "");
+    report(status, Status::InvalidArgument);
+    if (!h || !v || !t || !from) return nullptr;
+    OresVmCActor* out = nullptr;
+    try {
+        HttpGrant grant;
+        for (std::size_t i = 0; i < grant.ceilings.size(); ++i) grant.ceilings[i] = {text(from->ceilings[i].allow), text(from->ceilings[i].deny)};
+        if (from->max_open) grant.max_open = from->max_open;
+        if (from->timeout_ms) grant.timeout_ms = from->timeout_ms;
+        if (from->max_body_bytes) grant.max_body_bytes = static_cast<std::size_t>(from->max_body_bytes);
+        out = spawn(kind, status, [&] { return h->http.open(v->handle, kind, t->types, grant); });
+    } catch (const std::exception& refused) {
+        say(why, why_capacity, refused.what());
+    }
+    return out;
+}
+int32_t atto_vm_c_upgrade(OresVmCHost* h, OresVmCVm* v, const OresVmCGuest* next, uint32_t patience_ms, AttoVmCUpgrade* result) {
+    if (result) *result = {};
+    if (!h || !v || !next) return ORES_VM_C_INVALID_ARGUMENT;
+    try {
+        const LoadedGuest& guest = next->guest;
+        const VmUpgradeResult done = h->host.upgrade(v->handle, {guest.module, guest.owner, guest.contract}, std::chrono::milliseconds(patience_ms));
+        if (result) *result = {done.code_generation, done.switched, done.left, done.kind, 0};
+        return code(done.status);
+    } catch (...) {
+        return ORES_VM_C_BUSY;
+    }
 }
 } // extern "C"

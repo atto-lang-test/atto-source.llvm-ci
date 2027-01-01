@@ -1,7 +1,7 @@
 // What a tenant can reach through the file service, through the C API.
 //   tenant_vm_files_test LOWERED_FOLDER
 // notes.atto: an actor Notes asks the service for files, and reports what came of it to an actor whose work this test does.
-#include "oreslang/runtime/TenantVmCApi.h"
+#include "typed_host.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -20,40 +20,12 @@
 #include <unistd.h>
 
 namespace {
-#define CHECK(condition)                                                                \
-    do {                                                                                \
-        if (!(condition)) {                                                             \
-            std::fprintf(stderr, "  FAIL %s:%d: %s\n", __FILE__, __LINE__, #condition); \
-            std::_Exit(1);                                                              \
-        }                                                                               \
-    } while (0)
-#define SAME(got, want) same(got, want, __LINE__)
-void same(const std::string& got, const std::string& want, int line) {
-    if (got == want) return;
-    std::fprintf(stderr, "  FAIL line %d got %.300s\n      want %.300s\n", line, got.c_str(), want.c_str());
-    std::_Exit(1);
-}
-
-using Bytes = std::vector<std::uint8_t>;
 enum { FILES, REPORT, NOTES };
 
-std::string read_file(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) return "(no file)";
-    std::ostringstream out;
-    out << in.rdbuf();
-    return out.str();
-}
 void put(const std::string& path, const std::string& text) {
     std::ofstream out(path, std::ios::binary);
     out << text;
     CHECK(out.flush());
-}
-std::string field(const std::string& manifest, const std::string& name) {
-    const std::string before = "\"" + name + "\": \"";
-    const std::size_t at = manifest.find(before);
-    CHECK(at != std::string::npos);
-    return manifest.substr(at + before.size(), manifest.find('"', at + before.size()) - at - before.size());
 }
 void remove_tree(const std::string& path) { // never follows a link
     struct stat st;
@@ -81,34 +53,17 @@ OresVmCFileGrant grant(const std::string& root, OresVmCFileScopes scopes, std::u
 OresVmCFileGrant grant(std::string&&, OresVmCFileScopes, std::uint64_t = 0) = delete; // it would point into what is gone
 const OresVmCFileScopes kAll = {"*", "*", nullptr, nullptr};
 
-struct Host {
-    OresVmCHost* host = ores_vm_c_host_new(2, 64);
-    OresVmCFiles* files = ores_vm_c_files_new(host, 2);
-    OresVmCGuest* guest;
-    OresVmCTypes* types = nullptr;
+int open_files() {
+    int count = 0;
+    for (int fd = 0; fd < 1024; ++fd) count += fcntl(fd, F_GETFD) != -1;
+    return count;
+}
 
-    explicit Host(const std::string& folder) {
-        const std::string manifest = read_file(folder + "/manifest.json"), actors = read_file(folder + "/actors.json");
-        const std::string sha256 = field(manifest, "sha256");
-        guest = ores_vm_c_guest_load((folder + "/" + field(manifest, "library")).c_str(), sha256.c_str());
-        CHECK(host && files && guest);
-        std::uint64_t length = 0;
-        CHECK(ores_vm_c_types_read(actors.data(), actors.size(), sha256.c_str(), &types, nullptr, 0, &length) == ORES_VM_C_VALUE_OK);
-    }
-    ~Host() {
-        ores_vm_c_files_free(files);
-        ores_vm_c_types_free(types);
-        ores_vm_c_host_free(host);
-        ores_vm_c_guest_free(guest);
-    }
-    Bytes frame(std::uint32_t kind, const char* type, const std::string& json, const std::vector<OresVmCActor*>& actors = {}) {
-        Bytes out(1 << 18);
-        std::uint64_t length = 0;
-        CHECK(ores_vm_c_to_frame_with(types, kind, type, json.data(), json.size(), actors.data(), static_cast<std::uint32_t>(actors.size()),
-                                      out.data(), out.size(), &length) == ORES_VM_C_VALUE_OK);
-        out.resize(length);
-        return out;
-    }
+struct Host : TypedHost {
+    OresVmCFiles* files = ores_vm_c_files_new(host, 2);
+    const int open_before = open_files(); // without any tenant
+    explicit Host(const std::string& folder) : TypedHost(folder) { CHECK(files); }
+    ~Host() { ores_vm_c_files_free(files); }
 };
 
 // A tenant whose Notes has been lent a service with that grant.
@@ -151,19 +106,12 @@ struct Tenant {
         tell("init", "[{\"ActorRef\": 0}, {\"ActorRef\": 1}]", {files, report});
     }
     void tell(const char* type, const std::string& json, const std::vector<OresVmCActor*>& actors = {}) {
-        const Bytes bytes = on.frame(NOTES, type, json, actors);
-        CHECK(ores_vm_c_tell(on.host, notes, bytes.data(), static_cast<std::uint32_t>(bytes.size())) == ORES_VM_C_OK);
+        on.tell(notes, NOTES, type, json, actors);
     }
     void ask(const std::string& path) { tell("String", "\"" + path + "\""); }
     // What Notes reports next, without the number, which has to be that of the last request.
     std::string next() {
-        OresVmCServiceMail mail;
-        CHECK(ores_vm_c_services_take(services, &mail) == 1);
-        std::string json(1 << 18, '\0');
-        std::uint64_t length = 0;
-        CHECK(ores_vm_c_message_from_frame(on.types, REPORT, mail.payload, mail.payload_length, &json[0], json.size(), &length) == ORES_VM_C_VALUE_OK);
-        json.resize(length);
-        ores_vm_c_service_mail_free(&mail);
+        const std::string json = on.take(services, REPORT);
         const std::string before = "{\"type\":\"String\",\"value\":\"" + std::to_string(++asked) + " ";
         SAME(json.substr(0, before.size()), before);
         return json.substr(before.size(), json.size() - before.size() - 2);
@@ -379,24 +327,8 @@ void grants_are_checked(Host& host, const std::string& base) {
     CHECK(!ores_vm_c_files_open(host.files, tenant.vm, FILES, host.types, &all, &status, why, sizeof why) && status != ORES_VM_C_OK);
 }
 
-int open_files() {
-    int count = 0;
-    for (int fd = 0; fd < 1024; ++fd) count += fcntl(fd, F_GETFD) != -1;
-    return count;
-}
-
 void tenants_end_while_files_are_open(Host& host, const std::string& base) {
     const std::string root = base + "/root", text(20000, 'x');
-    const auto settle = [] { // the service lets go of a root a moment after its tenant has ended
-        int count = open_files();
-        for (int same_for = 0, now; same_for < 20; count = now) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            now = open_files();
-            same_for = now == count ? same_for + 1 : 0;
-        }
-        return count;
-    };
-    const int before = settle();
     for (int round = 0; round < 40; ++round) {
         Tenant tenant(host, grant(root, kAll));
         for (int i = 0; i < 12; ++i) {
@@ -405,7 +337,11 @@ void tenants_end_while_files_are_open(Host& host, const std::string& base) {
         }
         for (int i = 0; i < round % 4; ++i) tenant.next();
     }
-    CHECK(settle() == before);
+    // The service lets go of a root a moment after its tenant has ended.
+    for (int waited = 0; open_files() != host.open_before; ++waited) {
+        CHECK(waited < 6000);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
     SAME(read_file(root + "/data/sub/round.txt"), text); // whole, whenever its tenant was killed
     DIR* const folder = opendir((root + "/data/sub").c_str());
     while (const dirent* entry = readdir(folder)) CHECK(std::strncmp(entry->d_name, ".atto-t-", 8) != 0);
