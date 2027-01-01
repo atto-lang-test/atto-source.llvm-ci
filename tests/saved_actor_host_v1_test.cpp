@@ -20,7 +20,7 @@
 
 using namespace atto::saved_actor_v1;
 namespace {
-int checks = 0;
+std::atomic<int> checks = 0; // some tests check on several threads
 std::string directory, carriers = "2";
 std::map<std::string, std::pair<std::string, std::string>> images; // path and SHA-256 by name
 
@@ -462,5 +462,5 @@ int main(int argc, char **argv) {
     outputs_of_another_program_arrive();
     arrays_and_enums();
     what_is_refused();
-    std::printf("PASS saved actor host: %d checks\n", checks);
+    std::printf("PASS saved actor host: %d checks\n", checks.load());
 }
