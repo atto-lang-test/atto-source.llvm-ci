@@ -152,6 +152,8 @@ struct RegionMoveLowering {
     // on this fast failure path until a cleanup-safe frame ABI exists.
     llvm::GlobalVariable* guest_frame_exhausted = nullptr;
     llvm::BasicBlock* guest_frame_failed_return = nullptr;
+    // The program's functions, for evaluating calls inside an overflow catch.
+    const std::vector<Function>* catch_callees = nullptr;
 };
 
 llvm::Value* receiver_array_region(const Expression& receiver, const RegionMoveLowering* moves) {
@@ -317,6 +319,87 @@ llvm::Value* lower_trapped_i64(const Expression& e, llvm::IRBuilder<>& builder,
     builder.CreateCondBr(overflow, failure, proceed);
     builder.SetInsertPoint(proceed);
     return value;
+}
+
+// A function that only computes an int from int parameters: nothing to clean up
+// and nothing observable, so an overflow can leave it directly.
+bool overflow_catch_callee(const Function& fn) {
+    return fn.result && fn.return_type == ScalarType::I64 && !fn.returns_void &&
+        fn.pending_return_type_alias.empty() && fn.return_class.empty() && fn.return_sum.empty() &&
+        fn.generic_parameters.empty() && !fn.foreign_import && !fn.async_source_i64 &&
+        fn.method_owner.empty() && fn.c_export_u32_symbol.empty() && !fn.scalar_while &&
+        !fn.bounded_actor_churn && fn.locals.empty() && fn.statements.empty() &&
+        fn.early_returns.empty() && fn.actor_spawns.empty() && fn.source_tasks.empty() &&
+        fn.actor_task_await_name.empty() && fn.future_pipelines.empty() &&
+        fn.ready_await_actor.empty() && fn.done_await_actor.empty() &&
+        fn.ready_future_name.empty() && fn.actor_sends.empty() && fn.actor_stops.empty() &&
+        fn.actor_actions.empty() && fn.actor_field_writes.empty() && !fn.caught_throw_value &&
+        fn.coverage_entry == kNoCoverageSite &&
+        std::all_of(fn.parameters.begin(), fn.parameters.end(), [](const Parameter& p) {
+            return p.mode == Parameter::Mode::Value && p.scalar_type == ScalarType::I64 &&
+                p.class_name.empty() && p.generic_type.empty() && p.pending_type_alias.empty() &&
+                p.sum_type.empty() && p.structural_contract.empty() && p.shared_class.empty() &&
+                !p.int_array && !p.takes_owner;
+        });
+}
+
+// The protected result of `try { return ...; } catch (e) { ... }`. Every checked
+// step branches to `caught`. Calls are evaluated in place, so an overflow inside
+// a callee also reaches the handler. Anything else is refused here: lowered as an
+// ordinary call it would stop the program instead of being caught.
+llvm::Value* lower_overflow_catch_value(
+        const Expression& e, llvm::IRBuilder<>& builder, llvm::Type* i64,
+        llvm::BasicBlock* caught, const std::vector<Function>* callees,
+        const std::function<llvm::Value*(const Expression&)>& read, std::size_t& calls) {
+    using K = Expression::Kind;
+    const auto value = [&](const Expression& operand) {
+        return lower_overflow_catch_value(operand, builder, i64, caught, callees, read, calls);
+    };
+    auto* zero = llvm::ConstantInt::get(i64, 0);
+    if (e.kind == K::Integer) return llvm::ConstantInt::getSigned(i64, e.integer);
+    if (e.kind == K::Variable || e.kind == K::Field) return read(e);
+    if (e.kind == K::Negate || e.kind == K::Abs) {
+        auto* operand = value(*e.left);
+        auto* negated = checked_signed_arithmetic(builder,
+            llvm::Intrinsic::ssub_with_overflow, zero, operand, "catch.neg", caught);
+        return e.kind == K::Negate ? negated
+            : builder.CreateSelect(builder.CreateICmpSLT(operand, zero), negated, operand, "catch.abs");
+    }
+    if (e.kind == K::Add || e.kind == K::Subtract || e.kind == K::Multiply) {
+        auto* left = value(*e.left);
+        auto* right = value(*e.right);
+        return checked_signed_arithmetic(builder,
+            e.kind == K::Add ? llvm::Intrinsic::sadd_with_overflow
+                : e.kind == K::Subtract ? llvm::Intrinsic::ssub_with_overflow
+                : llvm::Intrinsic::smul_with_overflow,
+            left, right, "catch.arithmetic", caught);
+    }
+    if (e.kind != K::Call || !callees)
+        throw std::runtime_error("native overflow catch supports int arithmetic and calls only");
+    const auto slot = native_function_slot(e.name, e.arguments.size());
+    const auto callee = std::find_if(callees->begin(), callees->end(), [&](const Function& fn) {
+        return native_function_slot(fn.name, fn.parameters.size()) == slot;
+    });
+    if (callee == callees->end() || !overflow_catch_callee(*callee))
+        throw std::runtime_error("native overflow catch can call only functions that return int arithmetic: '" +
+            e.name + "'");
+    if (++calls > 64)
+        throw std::runtime_error("native overflow catch calls too many functions or a recursive one: '" +
+            e.name + "'");
+    std::unordered_map<std::string, llvm::Value*> parameters;
+    for (std::size_t i = 0; i < e.arguments.size(); ++i) {
+        const auto& label = i < e.argument_names.size() ? e.argument_names[i] : std::string{};
+        if (!parameters.emplace(label.empty() ? callee->parameters[i].name : label,
+                value(*e.arguments[i])).second)
+            throw std::runtime_error("duplicate native call argument");
+    }
+    return lower_overflow_catch_value(*callee->result, builder, i64, caught, callees,
+        [&](const Expression& name) -> llvm::Value* {
+            const auto found = name.kind == K::Variable ? parameters.find(name.name) : parameters.end();
+            if (found == parameters.end())
+                throw std::runtime_error("native overflow catch callee reads more than its parameters");
+            return found->second;
+        }, calls);
 }
 
 llvm::Value* lower(const Expression& expr,
@@ -1239,6 +1322,29 @@ llvm::Value* lower(const Expression& expr,
                     expr.kind == Expression::Kind::LogicalOr ? 1 : 0),
                 leftExit);
             result->addIncoming(rightCanonical, rhsExit);
+            return result;
+        }
+        case Expression::Kind::OverflowCatch: {
+            auto& context = builder.getContext();
+            auto* parent = builder.GetInsertBlock()->getParent();
+            auto* caught = llvm::BasicBlock::Create(context, "overflow.caught", parent);
+            auto* joined = llvm::BasicBlock::Create(context, "overflow.joined", parent);
+            std::size_t calls = 0;
+            auto* value = lower_overflow_catch_value(*expr.left, builder, i64, caught,
+                moves ? moves->catch_callees : nullptr,
+                [&](const Expression& read) {
+                    return lower(read, builder, i64, storage, field_storage, functions, moves);
+                }, calls);
+            auto* returned = builder.GetInsertBlock();
+            builder.CreateBr(joined);
+            builder.SetInsertPoint(caught);
+            auto* recovered = lower(*expr.right, builder, i64, storage, field_storage, functions, moves);
+            auto* handled = builder.GetInsertBlock();
+            builder.CreateBr(joined);
+            builder.SetInsertPoint(joined);
+            auto* result = builder.CreatePHI(i64, 2, "overflow.result");
+            result->addIncoming(value, returned);
+            result->addIncoming(recovered, handled);
             return result;
         }
         case Expression::Kind::ClosedRecur: {
@@ -3628,6 +3734,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
         region_moves.array_clear = arrayClear;
         region_moves.array_reserve = arrayReserve;
         region_moves.status_results = &status_results;
+        region_moves.catch_callees = &source.functions;
         if (replaces_lent_arrays) region_moves.lent_array_shadows = &array_failure_places;
         if (actor_region_v1) {
             region_moves.actor_region_fields = &actor_region_fields;

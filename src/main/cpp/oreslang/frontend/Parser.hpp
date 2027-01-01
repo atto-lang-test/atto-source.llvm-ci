@@ -66,7 +66,10 @@ struct Expression {
         LogicalAnd, LogicalOr, LogicalXor,
         Conditional, Cast, ClosedRecur,
         Call, ArrayCall, ArrayConstruct, RecordConstruct, SumConstruct, SumAccess, Copy, DeepCopy, Take, Share, Borrow, BorrowMut, Field,
-        ShiftLeft, ShiftRight, ShiftUnsignedRight, Divide, DivideQuantity, CheckedI32, CheckRefinement
+        ShiftLeft, ShiftRight, ShiftUnsignedRight, Divide, DivideQuantity, CheckedI32, CheckRefinement,
+        // `try { return left; } catch (e) { return right; }` for checked int overflow.
+        // It is the whole result of a function, never an operand.
+        OverflowCatch
     };
     Kind kind;
     std::size_t offset = 0;

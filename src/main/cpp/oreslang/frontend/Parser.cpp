@@ -831,6 +831,26 @@ bool nonthrowing_protected_read(const Expression& expr) {
            expr.left->kind == Expression::Kind::Variable;
 }
 
+// The protected result of an overflow catch: int arithmetic over reads, plus
+// calls. Code generation checks that each callee is the same kind of arithmetic.
+bool native_overflow_catch_tree(const Expression& expr, bool& may_overflow, std::size_t depth = 1) {
+    require_expression_depth(depth, expr);
+    using K = Expression::Kind;
+    if (expr.kind == K::Integer || expr.kind == K::Variable ||
+            (expr.kind == K::Field && expr.left && expr.left->kind == K::Variable)) return true;
+    const bool unary = expr.kind == K::Negate || expr.kind == K::Abs;
+    if (unary || expr.kind == K::Add || expr.kind == K::Subtract || expr.kind == K::Multiply) {
+        may_overflow = true;
+        return expr.left && native_overflow_catch_tree(*expr.left, may_overflow, depth + 1) &&
+            (unary || (expr.right && native_overflow_catch_tree(*expr.right, may_overflow, depth + 1)));
+    }
+    if (expr.kind != K::Call) return false;
+    may_overflow = true;
+    return std::all_of(expr.arguments.begin(), expr.arguments.end(), [&](const auto& argument) {
+        return argument && native_overflow_catch_tree(*argument, may_overflow, depth + 1);
+    });
+}
+
 // Restrict arithmetic to checked scalar reads. General calls, array
 // mutations, ownership transfers and suspension are excluded. The source of
 // an explicit update (`set x <- ...`) may also divide, call and read fields:
@@ -10016,6 +10036,7 @@ private:
                     never_falls_through(last.else_statements));
         };
         bool terminal_try_finally = false;
+        bool overflow_catch = false;
         // throw! new Error("literal"). No handler can catch it here: general
         // catch is rejected, and trap takes no call. So it always ends the
         // program (spec 07), after the pending defers have run.
@@ -11708,8 +11729,12 @@ private:
                     fail("experimental scalar loop must return the counter");
                 if (value.bounded_actor_churn && !valid_bounded_actor_churn(value))
                     fail("bounded actor churn requires the exact scoped actor and final counter");
-                if (terminal_try_finally && !nonthrowing_protected_read(*value.result))
-                    fail("native protected try return requires nonthrowing scalar/field read");
+                if (terminal_try_finally && !nonthrowing_protected_read(*value.result)) {
+                    bool may_overflow = false;
+                    if (!native_overflow_catch_tree(*value.result, may_overflow) || !may_overflow)
+                        fail("native protected try return requires nonthrowing scalar/field read or int arithmetic");
+                    overflow_catch = true;
+                }
             } else if (token_.text != ";" && token_.text != "}") {
                 fail("RETURN_VOID_VALUE: void function cannot return a value");
             }
@@ -11718,18 +11743,33 @@ private:
         }
         if (terminal_try_finally) {
             require("}");
-            // Java/Graal syntax requires catch. This native subset has no
-            // throw-capable operations inside try; catch must be empty and
-            // remains unreachable until typed exceptional CFG is implemented.
+            // Only int overflow can throw inside this native try. Any other
+            // protected return makes the handler unreachable by construction,
+            // so it may only return an integer literal and is never lowered.
             require("catch");
             require("(");
-            identifier();
+            std::string caught = identifier();
+            if (token_.kind == Kind::Identifier) {
+                if (caught != "ArithmeticOverflowError" && caught != "Error")
+                    fail("native catch supports ArithmeticOverflowError only");
+                caught = identifier();
+            }
             require(")");
             require("{");
-            // Native try cannot throw: allow the Java-required catch return
-            // only as a literal sentinel. It is unreachable by construction,
-            // never lowered as a fake catch handler.
-            if (accept_return_marker()) {
+            if (overflow_catch) {
+                const auto offset = token_.offset;
+                if (!accept_return_marker()) fail("native overflow catch requires one return");
+                auto recovered = expression();
+                if (!nonthrowing_protected_read(*recovered))
+                    fail("native overflow catch return requires nonthrowing scalar/field read");
+                if ((recovered->kind == Expression::Kind::Field ? recovered->left->name : recovered->name) == caught)
+                    fail("native overflow catch cannot read the caught error");
+                require(";");
+                auto both = make_expression(Expression::Kind::OverflowCatch, offset);
+                both->left = std::move(value.result);
+                both->right = std::move(recovered);
+                value.result = std::move(both);
+            } else if (accept_return_marker()) {
                 if (value.returns_void)
                     fail("native nonthrowing catch return requires int result");
                 if (token_.kind != Kind::Integer)
@@ -11738,7 +11778,7 @@ private:
                 require(";");
             }
             if (token_.text != "}")
-                fail("native nonthrowing catch requires only an optional integer literal return");
+                fail("native catch requires only one return");
             require("}");
             require("finally");
             require("{");
@@ -16946,6 +16986,10 @@ private:
             case Expression::Kind::CheckRefinement:
                 validate_expression(*expr.left, parameters, functions, depth + 1);
                 return;
+            case Expression::Kind::OverflowCatch:
+                validate_expression(*expr.left, parameters, functions, depth + 1);
+                validate_expression(*expr.right, parameters, functions, depth + 1);
+                return;
             case Expression::Kind::Negate:
             case Expression::Kind::CheckedI32:
             case Expression::Kind::Abs:
@@ -17414,6 +17458,11 @@ private:
                 require_type(operand, ScalarType::I64, "checked refinement");
                 return ScalarType::I64;
             }
+            case Expression::Kind::OverflowCatch:
+                for (const auto* side : {expr.left.get(), expr.right.get()})
+                    require_type(validate_scalar_expression(*side, variables, functions, depth + 1),
+                        ScalarType::I64, "overflow catch");
+                return ScalarType::I64;
             case Expression::Kind::Abs: {
                 ScalarType operand = validate_scalar_expression(
                     *expr.left, variables, functions, depth + 1);

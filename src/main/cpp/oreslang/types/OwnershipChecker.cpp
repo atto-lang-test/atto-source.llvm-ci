@@ -673,6 +673,7 @@ void check_value(const Expression& expr, Locals& locals, const Functions& functi
         case Expression::Kind::Greater:
         case Expression::Kind::GreaterEqual:
         case Expression::Kind::LogicalXor:
+        case Expression::Kind::OverflowCatch: // both sides only read
             check_value(*expr.left, locals, functions);
             check_value(*expr.right, locals, functions);
             return;
