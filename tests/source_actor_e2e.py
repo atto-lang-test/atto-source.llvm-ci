@@ -522,6 +522,7 @@ def main():
                     assert f"call i32 @ores_actor_i64_heap_field_try_{op}(" in guest.stdout, name
                 assert guest.stdout.count(PANIC_CALL) >= 2, name
             ll = pathlib.Path(temp, name + ".ll")
+            ll.parent.mkdir(parents=True, exist_ok=True)
             ll.write_text(guest.stdout)
             exe = pathlib.Path(temp, name + ".guest")
             flags = (["-O1", "-g", "-fno-omit-frame-pointer", "-fsanitize=address,undefined"]
