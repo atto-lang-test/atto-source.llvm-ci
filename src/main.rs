@@ -29,6 +29,7 @@ mod bounded_fp64;
 mod regex_guest;
 mod reactive_int;
 mod supervised_actor;
+mod event_sourced_native;
 use atto_compiler::reactive_plan;
 // Explicit host-side experimental API; no default CLI activation.
 pub mod incremental_core;
@@ -1587,6 +1588,26 @@ fn cli() -> Result<(), String> {
             }
         }
         return Err("--emit-borrow-report SOURCE.atto --out REPORT --compiler-git-sha SHA".into());
+    }
+
+    // An event-sourced durable actor as LLVM IR. A host links it and runs it with
+    // src/main/cpp/oreslang/runtime/EventSourcedActorV1.hpp.
+    if args.first().is_some_and(|mode| mode == "--event-sourced-actor-v1") {
+        let [_, src, flag, out] = args.as_slice() else {
+            return Err("E_ARGS: --event-sourced-actor-v1 source.atto -o output.ll".into());
+        };
+        if flag != "-o" || !src.ends_with(".atto") {
+            return Err("E_ARGS: --event-sourced-actor-v1 source.atto -o output.ll".into());
+        }
+        let mut source = String::new();
+        std::fs::File::open(src).map_err(|e| format!("E_INPUT: {e}"))?
+            .take(65537).read_to_string(&mut source).map_err(|e| format!("E_INPUT: {e}"))?;
+        let ir = event_sourced_native::compile(&source)?;
+        let (stage, mut file) = OutputStage::create(std::path::Path::new(src), std::path::Path::new(out))?;
+        file.write_all(ir.as_bytes()).map_err(|e| format!("E_OUTPUT: {e}"))?;
+        file.flush().map_err(|e| format!("E_OUTPUT: {e}"))?;
+        drop(file);
+        return stage.publish();
     }
 
     // Native nominal source graph, with explicit independently lowered LLVM IR.
