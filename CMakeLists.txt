@@ -6680,6 +6680,16 @@ if(BUILD_TESTING)
         -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
     add_test(NAME native_actor_scheduler_timers_phase
         COMMAND oreslang-native-actor-scheduler-timer-test)
+    add_executable(oreslang-native-actor-scheduler-fairness-test
+        tests/native_actor_scheduler_fairness_test.c
+        src/main/cpp/oreslang/runtime/NativeActorScheduler.c)
+    target_include_directories(oreslang-native-actor-scheduler-fairness-test PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/main/cpp")
+    target_link_libraries(oreslang-native-actor-scheduler-fairness-test PRIVATE Threads::Threads)
+    target_compile_options(oreslang-native-actor-scheduler-fairness-test PRIVATE
+        -Wall -Wextra -Wpedantic -Werror -UNDEBUG)
+    add_test(NAME native_actor_scheduler_fairness
+        COMMAND oreslang-native-actor-scheduler-fairness-test)
     set_tests_properties(native_actor_scheduler_timers_phase PROPERTIES TIMEOUT 60)
 
     add_executable(oreslang-native-actor-scheduler-channel-test
