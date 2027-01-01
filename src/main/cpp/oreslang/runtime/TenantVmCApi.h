@@ -20,7 +20,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define ORES_VM_C_API_VERSION 6u
+#define ORES_VM_C_API_VERSION 7u
 /* Call this first and refuse to run if it is lower than the version you were written for. */
 ORES_VM_C_API uint32_t ores_vm_c_api_version(void);
 
@@ -278,6 +278,31 @@ ORES_VM_C_API void ores_vm_c_files_free(OresVmCFiles*);
  * `why` gets a text for a person, cut to fit and with a NUL at its end. */
 ORES_VM_C_API OresVmCActor* ores_vm_c_files_open(OresVmCFiles*, OresVmCVm*, uint32_t kind, const OresVmCTypes*,
                                                  const OresVmCFileGrant*, int32_t* status, char* why, uint32_t why_capacity);
+
+/* ---- Added in version 7: a service that calls web servers ----
+ *
+ * TenantVmHttp.hpp says which messages the guest's actor has to receive, what the answers are, and what the lists of
+ * servers may hold. */
+typedef struct OresVmCHttp OresVmCHttp;
+typedef struct OresVmCHttpScopes { /* NULL for nothing. Deny wins over allow. */
+    const char* allow;
+    const char* deny;
+} OresVmCHttpScopes;
+typedef struct OresVmCHttpGrant { /* a 0 stands for what TenantVmHttp.hpp says */
+    OresVmCHttpScopes ceilings[6]; /* in the order of OresVmCFileGrant */
+    uint32_t max_open;
+    uint32_t timeout_ms;
+    uint64_t max_body_bytes;
+} OresVmCHttpGrant;
+/* 0 if this library was built without TLS. Every https call then fails. */
+ORES_VM_C_API int32_t ores_vm_c_http_has_tls(void);
+/* `ca_file` has the certificates to trust, in PEM. NULL for the system's. If NULL comes back, `why` says why, as below. */
+ORES_VM_C_API OresVmCHttp* ores_vm_c_http_new(OresVmCHost*, uint32_t lookups, const char* ca_file, char* why, uint32_t why_capacity);
+/* Ends the calls that are under way. Before the host is freed. */
+ORES_VM_C_API void ores_vm_c_http_free(OresVmCHttp*);
+/* As ores_vm_c_files_open. */
+ORES_VM_C_API OresVmCActor* ores_vm_c_http_open(OresVmCHttp*, OresVmCVm*, uint32_t kind, const OresVmCTypes*,
+                                                const OresVmCHttpGrant*, int32_t* status, char* why, uint32_t why_capacity);
 #ifdef __cplusplus
 }
 #endif
