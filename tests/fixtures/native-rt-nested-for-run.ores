@@ -1,5 +1,5 @@
 pub routine main(): int {
-  if (1 == 1) {
+  if (1 == 2) {
   } else {
     for (let i = 0; i < 3; i = i + 1) do
       return 3;

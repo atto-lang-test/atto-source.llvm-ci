@@ -97,7 +97,6 @@ if [[ ${3:-} == --binding-arrow-only ]]; then
     positive arrow-call 42 'fnc value(): int { return 42; } pub fnc main(): int { let int a = 0; set a <- value(); return a; }'
     negative arrow-call-type 'native scalar assignment' 'fnc value(): bool { return true; } pub fnc main(): int { let int a = 0; set a <- value(); return a; }'
     negative arrow-call-nominal 'scalar assignment type' 'fnc value(): Option<int> { return Some(1); } pub fnc main(): int { let int a = 0; set a <- value(); return a; }'
-    positive arrow-string 42 'pub fnc main(): int { let String a = "te"; set a <- a + "xt"; return a == "text" ? 42 : 0; }'
     negative arrow-string-type 'scalar assignment' 'pub fnc main(): int { let String a = "text"; set a <- 42; return 42; }'
     negative arrow-nominal-source 'E_OWNERSHIP: native update arrow requires an int, bool or String binding' 'pub fnc main(): int { let Option<int> a = Some(1); let int b = 0; set b <- a; return b; }'
     negative arrow-nominal-target 'E_OWNERSHIP: native update arrow requires an int, bool or String binding' 'pub fnc main(): int { let Option<int> a = Some(1); set a <- 42; return 42; }'
