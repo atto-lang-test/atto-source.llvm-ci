@@ -8377,7 +8377,8 @@ private:
                 }
                 refuse_signature_operator();
                 const bool explicit_mutable_formal = accept("mut");
-                if (parameter.receives_owner && !name_first && peek_next().text == ":") {
+                if ((parameter.receives_owner || explicit_mutable_formal) && !name_first &&
+                        peek_next().text == ":") {
                     parameter.name = identifier();
                     require(":");
                     name_first = true;
