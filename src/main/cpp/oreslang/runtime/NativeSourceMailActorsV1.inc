@@ -357,8 +357,8 @@ const AttoRegionMemoryV1 *task_memory(const OresSourceTaskContextV1 &task) {
 auto mail_is_text(const MailActor &mail) {
     return [kinds = (mail.move ? mail.move->to : mail.code).descriptor->state_kinds](size_t field) { return kinds[field] == ORES_SOURCE_MAIL_STATE_TEXT; };
 }
-// After main returns: first its tasks end, which may still send, and every
-// accepted message finishes. Then actors stop
+// After main returns: first its cancelled tasks end, whose cleanup may still
+// send, and every accepted message finishes. Then actors stop
 // one at a time, newest first, so a child always ends before its creator.
 bool mail_drained_locked(OresSourceRootContextV1 &context) {
     if (!children_finished(context, 0))
