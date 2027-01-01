@@ -14,9 +14,8 @@
 > answers HTTP requests: see `examples/native-http/worker.atto` and
 > `serial_worker.atto`.
 >
-> **Known gap:** the older `on_message(int): int` handler has no `handle_state`
-> yet. Until it does, a serial actor may still name its fields directly there;
-> any other actor is refused.
+> The older `on_message(int): int` handler takes the same guards, and refuses
+> direct field access in every actor.
 
 **Normative syntax as of October 12, 2026.** This branch originated under
 an older experimental grammar. The archived prototype below is not a
