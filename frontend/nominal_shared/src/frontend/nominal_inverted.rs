@@ -431,9 +431,12 @@ impl Declarations {
             return Err(error(format!("E_INVERTED_FIELD: {name} has no fields")));
         }
         for field in fields {
-            if !matches!(field.ty, Ty::Int | Ty::Bool | Ty::Text | Ty::Enum(_)) {
+            if !matches!(
+                field.ty,
+                Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::Enum(_)
+            ) {
                 return Err(error(format!(
-                    "E_INVERTED_FIELD: field {} of {name} cannot be a column; columns hold int, bool, String or a plain enum",
+                    "E_INVERTED_FIELD: field {} of {name} cannot be a column; columns hold int, double, bool, String or a plain enum",
                     field.name
                 )));
             }

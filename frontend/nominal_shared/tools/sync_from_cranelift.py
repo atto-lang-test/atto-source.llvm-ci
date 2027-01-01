@@ -98,7 +98,7 @@ def main():
     if "mod coverage;" in nominal:
         coverage = read("src/frontend/nominal_coverage.rs")
         write("src/frontend/nominal_coverage.rs", coverage.replace("pub(crate)", "pub"))
-    for module in ("inverted", "columns", "function", "held", "alias"):
+    for module in ("inverted", "columns", "function", "held", "alias", "double"):
         if f"mod {module};" in nominal:
             path = f"src/frontend/nominal_{module}.rs"
             write(path, read(path).replace("pub(crate)", "pub"))
@@ -109,8 +109,8 @@ def main():
 
     lexer = read("src/frontend.rs")
     helpers = [line + "\n" for line in lexer.splitlines()
-               if line.startswith(("pub(crate) const DEFAULT_NAMESPACE:", "pub(crate) const INT_DIVISION:"))]
-    if len(helpers) != 2:
+               if line.startswith("pub(crate) const DEFAULT_NAMESPACE:")]
+    if len(helpers) != 1:
         raise SystemExit("upstream frontend constants changed")
     helpers += [
         excerpt(lexer, "pub(crate) fn line_break_width(", "\nfn whitespace_width("),
@@ -160,7 +160,7 @@ mod module_link;
 mod module_names;
 
 pub use frontend::nominal::{
-    ActorSignature, ActorStateField, Binary, Function, HttpOp, Instruction, ProcessOp,
+    ActorSignature, ActorStateField, Binary, DoubleOp, Function, HttpOp, Instruction, ProcessOp,
     Program, Ty, Unary, Value, parse,
 };
 pub use functional_pipelines::{LinkedImportKind, LinkedUnit};

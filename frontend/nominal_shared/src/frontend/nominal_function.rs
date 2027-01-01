@@ -670,9 +670,9 @@ impl Checker<'_> {
             let Some(binding) = scope.get(&name) else {
                 continue;
             };
-            if !matches!(binding.ty, Ty::Int | Ty::Bool) || binding.flavor.rebinds() {
+            if !matches!(binding.ty, Ty::Int | Ty::Double | Ty::Bool) || binding.flavor.rebinds() {
                 return Err(error(format!(
-                    "E_CAPTURE: a function value can keep only int and bool values that never change, and {name} is not one; for a let binding, copy it to a val first"
+                    "E_CAPTURE: a function value can keep only int, double and bool values that never change, and {name} is not one; for a let binding, copy it to a val first"
                 )));
             }
             let ty = binding.ty;
@@ -724,6 +724,7 @@ impl Checker<'_> {
         self.uses_cli |= inner.uses_cli;
         self.uses_pop |= inner.uses_pop;
         self.uses_codepoints |= inner.uses_codepoints;
+        self.uses_double_text |= inner.uses_double_text;
         self.uses_split |= inner.uses_split;
         self.uses_dispatch |= inner.uses_dispatch;
         self.uses_array_set |= inner.uses_array_set;

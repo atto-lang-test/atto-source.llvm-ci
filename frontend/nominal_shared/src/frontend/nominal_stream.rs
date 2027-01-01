@@ -384,7 +384,10 @@ impl Checker<'_> {
             .filter(|(_, binding)| {
                 !binding.moved
                     && !binding.flavor.rebinds()
-                    && matches!(binding.ty, Ty::Int | Ty::Bool | Ty::Text | Ty::ActorRef(_))
+                    && matches!(
+                        binding.ty,
+                        Ty::Int | Ty::Double | Ty::Bool | Ty::Text | Ty::ActorRef(_)
+                    )
             })
             .map(|(name, binding)| (name.clone(), binding.clone()))
             .collect::<Scope>();

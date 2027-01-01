@@ -1488,6 +1488,7 @@ impl RootLower<'_, '_, '_> {
             Ty::Text => value,
             Ty::Int => call(self.lower.builder, stdout.from_int, &[value]),
             Ty::Bool => call(self.lower.builder, stdout.from_bool, &[value]),
+            Ty::Double => self.lower.double_text(value)?,
             _ => return Err("E_HTTP_ROOT_STDOUT_TYPE".into()),
         };
         one_guard(self.lower.builder, text, self.lower.fail);
@@ -2138,6 +2139,7 @@ fn emit_serve_lane(
                 Ty::Int
                     | Ty::Text
                     | Ty::Bool
+                    | Ty::Double
                     | Ty::HttpExchange
                     | Ty::HttpServer
                     | Ty::HttpHandler
@@ -2710,6 +2712,7 @@ impl ActorLower<'_, '_, '_> {
             self.function.local_types[index],
             Ty::Int
                 | Ty::Bool
+                | Ty::Double
                 | Ty::Text
                 | Ty::Enum(_)
                 | Ty::Data(_)
@@ -2971,6 +2974,7 @@ impl ActorLower<'_, '_, '_> {
             Ty::Text => value,
             Ty::Int => call(self.lower.builder, output.from_int, &[value]),
             Ty::Bool => call(self.lower.builder, output.from_bool, &[value]),
+            Ty::Double => self.lower.double_text(value)?,
             _ => return Err("E_HTTP_ACTOR_STDOUT_TYPE".into()),
         };
         one_guard(self.lower.builder, text, self.lower.fail);

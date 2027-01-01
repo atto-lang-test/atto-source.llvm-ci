@@ -90,13 +90,13 @@ impl Declarations {
         self.targets.report = add(Enum::text_record());
         for (index, (unit, syntax)) in written.into_iter().enumerate() {
             let message = self.resolve_member(unit, &syntax)?;
-            let copyable = matches!(message, Ty::Int | Ty::Bool)
+            let copyable = matches!(message, Ty::Int | Ty::Double | Ty::Bool)
                 || self
                     .enum_cells(message)
                     .is_some_and(|cells| !cells.contains(&Ty::Text));
             if !copyable {
                 return Err(error(
-                    "E_TYPE: ActorTargets messages are int, bool or an enum of those",
+                    "E_TYPE: ActorTargets messages are int, double, bool or an enum of those",
                 ));
             }
             if self.targets.lists.iter().any(|(ty, _, _)| *ty == message) {
