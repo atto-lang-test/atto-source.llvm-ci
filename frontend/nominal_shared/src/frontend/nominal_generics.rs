@@ -320,6 +320,7 @@ pub(super) fn walk_expr(expr: &mut Expr, visit: &mut Visit<'_>) -> Result<(), St
     visit(Node::Expr(expr))?;
     match expr {
         Expr::Int(_)
+        | Expr::Double(_)
         | Expr::Bool(_)
         | Expr::Text(_)
         | Expr::Name(_)

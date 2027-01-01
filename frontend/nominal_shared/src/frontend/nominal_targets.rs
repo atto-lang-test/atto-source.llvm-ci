@@ -91,13 +91,13 @@ impl Declarations {
         self.targets.report = add(Enum::text_record());
         for (index, (unit, syntax)) in written.into_iter().enumerate() {
             let message = self.resolve_member(unit, &syntax)?;
-            let copyable = matches!(message, Ty::Int | Ty::Bool)
+            let copyable = matches!(message, Ty::Int | Ty::Double | Ty::Bool)
                 || self
                     .enum_cells(message)
                     .is_some_and(|cells| !cells.contains(&Ty::Text));
             if !copyable {
                 return Err(error(
-                    "E_TYPE: ActorTargets messages are int, bool or an enum of those",
+                    "E_TYPE: ActorTargets messages are int, double, bool or an enum of those",
                 ));
             }
             if self.targets.lists.iter().any(|(ty, _, _)| *ty == message) {
@@ -502,7 +502,7 @@ impl Checker<'_> {
         let sent = self
             .cli_value(
                 Ty::Text,
-                CliOp::MailBroadcast,
+                CliOp::MailBroadcast(self.site),
                 vec![entries, Value::Local(once)],
             )
             .value;
@@ -557,7 +557,7 @@ impl Checker<'_> {
                 let slot = self.consume(scope, local)?.value;
                 let mut values = vec![slot];
                 values.extend(operands);
-                Ok(self.cli_value(Ty::Void, CliOp::MailStart, values))
+                Ok(self.cli_value(Ty::Void, CliOp::MailStart(self.site), values))
             }
             _ => Err(error("ActorSlot has actor_ref() and spawn(...)")),
         }
