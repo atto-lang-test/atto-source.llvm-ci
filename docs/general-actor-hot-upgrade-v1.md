@@ -142,6 +142,7 @@ deploy with `atto-deploy stage --drain-policy`, and for everything else with the
   `Ok`. Mail that the new code can read stays, in order.
 - The program writes one line to standard error:
   `actor Store changes its code late: receives cancelled=1 messages lost=0`.
+  `atto-deploy inspect` adds these up for a deploy: `receives_cancelled` and `messages_lost`.
 
 The cleanup gets `--actor-drain-ms` once more. If it takes longer, the actor keeps
 its old code after all, and `actors` shows `failed=GENERATION`. What was cancelled

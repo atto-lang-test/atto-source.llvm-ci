@@ -205,6 +205,8 @@ run_case(c_library_abs "${fixtures}/c_library_abs.atto" 42)
 run_case(comma_body_fnc_routine "${fixtures}/comma_body_fncs.atto" 42)
 run_case(comma_body_mtd "${fixtures}/comma_body_methods.atto" 42)
 run_case(comma_body_named_pipe "${fixtures}/comma_body_named_pipe.atto" 42)
+run_case(name_first_mut_parameter "${fixtures}/name_first_mut_parameter.atto" 42)
+run_case(lend_copyable_argument "${fixtures}/lend_copyable_argument.atto" 0)
 
 
 # Constructor bodies: a field must hold a value before statements that could
@@ -256,26 +258,52 @@ reject_case(loop_step_other_counter
 reject_case(codepoints_of_int
   "pub fnc main(): int { let int x = 3; let p = x.codepoints(); return p.size; }\n"
   "requires string, got int")
+# Ownership operators are written at call sites only. The message names the
+# declaration to write.
+reject_case(signature_operator_borrow
+  "define class Cell as\n  pub let int n = 1;\nend\nfnc f(borrow! Cell c): int { return 1; }\npub fnc main(): int { let mut Cell c = new Cell(); return f(c); }\n"
+  "E_SIGNATURE: borrow! belongs at the call, not on a parameter")
+reject_case(signature_operator_borrow_mut
+  "define class Cell as\n  pub let int n = 1;\nend\nfnc f(borrow! mut Cell c): int { return 1; }\npub fnc main(): int { let mut Cell c = new Cell(); return f(c); }\n"
+  "E_SIGNATURE: borrow! mut belongs at the call, not on a parameter")
+reject_case(signature_operator_take
+  "define class Cell as\n  pub let int n = 1;\nend\nfnc f(take! Cell c): int { return 1; }\npub fnc main(): int { let mut Cell c = new Cell(); return f(c); }\n"
+  "E_SIGNATURE: take! belongs at the call, not on a parameter")
+reject_case(signature_operator_take_name_first
+  "define class Cell as\n  pub let int n = 1;\nend\nfnc f(take! c: Cell): int { return 1; }\npub fnc main(): int { let mut Cell c = new Cell(); return f(c); }\n"
+  "E_SIGNATURE: take! belongs at the call, not on a parameter")
+reject_case(signature_operator_move
+  "define class Cell as\n  pub let int n = 1;\nend\nfnc f(move! Cell c): int { return 1; }\npub fnc main(): int { let mut Cell c = new Cell(); return f(c); }\n"
+  "E_SIGNATURE: move! belongs at the call, not on a parameter")
+reject_case(signature_operator_share
+  "define class Cell as\n  pub let int n = 1;\nend\nfnc f(share! Cell c): int { return 1; }\npub fnc main(): int { let mut Cell c = new Cell(); return f(c); }\n"
+  "E_SIGNATURE: share! belongs at the call, not on a parameter")
+reject_case(signature_operator_copy
+  "define class Cell as\n  pub let int n = 1;\nend\nfnc f(copy! Cell c): int { return 1; }\npub fnc main(): int { let mut Cell c = new Cell(); return f(c); }\n"
+  "E_SIGNATURE: copy! belongs at the call, not on a parameter")
+reject_case(signature_operator_borrow_scalar
+  "define class Cell as\n  pub let int n = 1;\nend\nfnc f(borrow! int c): int { return 1; }\npub fnc main(): int { let mut Cell c = new Cell(); return f(c); }\n"
+  "E_SIGNATURE: borrow! belongs at the call, not on a parameter")
 reject_case(array_parameter_alias
-  "fnc both(borrow! Array<int> a, borrow! mut Array<int> b): void { b.add(a.size); }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); both(borrow! a, borrow! mut a); return 0; }\n"
+  "fnc both(Array<int> a, mut Array<int> b): void { b.add(a.size); }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); both(borrow! a, borrow! mut a); return 0; }\n"
   "Array<int> conflicts with active class loan")
 reject_case(array_parameter_write_shared
-  "fnc put(borrow! Array<int> a): void { a.add(1); }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); put(borrow! a); return 0; }\n"
+  "fnc put(Array<int> a): void { a.add(1); }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); put(borrow! a); return 0; }\n"
   "Array<int> cannot be accessed through a borrowed class")
 reject_case(array_parameter_implicit_mut
-  "fnc put(borrow! mut Array<int> a): void { a.add(1); }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); put(a); return 0; }\n"
+  "fnc put(mut Array<int> a): void { a.add(1); }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); put(a); return 0; }\n"
   "array call requires a named owner or explicit mutable loan")
 reject_case(array_parameter_return_loan
-  "fnc same(borrow! Array<int> a): Array<int> { return a; }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); let b = same(a); return b.size; }\n"
+  "fnc same(Array<int> a): Array<int> { return a; }\npub fnc main(): int { let mut Array<int> a = new Array<int>(); let b = same(a); return b.size; }\n"
   "record return requires a live transferable owner")
 reject_case(array_parameter_shared_self
-  "fnc put(borrow! mut Array<int> a): void { a.add(1); }\ndefine class Held as\n  let mut Array<int> items = new Array<int>();\n  pub grow(): void { put(borrow! mut self.items); }\nend\npub fnc main(): int { let mut Held h = new Held(); h.grow(); return 0; }\n"
+  "fnc put(mut Array<int> a): void { a.add(1); }\ndefine class Held as\n  let mut Array<int> items = new Array<int>();\n  pub grow(): void { put(borrow! mut self.items); }\nend\npub fnc main(): int { let mut Held h = new Held(); h.grow(); return 0; }\n"
   "Array<int> cannot be accessed through a borrowed class")
 reject_case(array_parameter_private_field
-  "fnc count(borrow! Array<int> a): int { return a.size; }\ndefine class Held as\n  let mut Array<int> items = new Array<int>();\nend\npub fnc main(): int { let mut Held h = new Held(); return count(borrow! h.items); }\n"
+  "fnc count(Array<int> a): int { return a.size; }\ndefine class Held as\n  let mut Array<int> items = new Array<int>();\nend\npub fnc main(): int { let mut Held h = new Held(); return count(borrow! h.items); }\n"
   "private class field is not accessible")
 reject_case(array_parameter_string_field
-  "fnc count(borrow! Array<int> a): int { return a.size; }\ndefine class Held as\n  pub let mut Array<String> items = new Array<String>();\nend\npub fnc main(): int { let mut Held h = new Held(); return count(borrow! h.items); }\n"
+  "fnc count(Array<int> a): int { return a.size; }\ndefine class Held as\n  pub let mut Array<String> items = new Array<String>();\nend\npub fnc main(): int { let mut Held h = new Held(); return count(borrow! h.items); }\n"
   "type differs from parameter")
 reject_case(class_owner_use_after_move
   "define pub class Bag as\n let mut Array<int> data = new Array<int>();\n pub push(mut self)(int v): void { self.data.add(v); return; }\n pub size(): int { return self.data.size; }\nend\nfnc bag(): Bag { return new Bag(); }\npub fnc main(): int { let mut Bag a = bag(); let mut Bag b = take! a; return a.size(); }\n"

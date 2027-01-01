@@ -5,7 +5,7 @@ define class Counter as
   pub get(self): int { return self.n; }
 end
 fnc make(int start): Counter { return new Counter(start); }
-fnc read(borrow! Counter c): int { return c.get(); }
+fnc read(Counter c): int { return c.get(); }
 fnc half(int n): Option<int> { if n > 0 do return Some(n); fi return None; }
 pub fnc main(): int {
   let mut a = make(3);
