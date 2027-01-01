@@ -780,6 +780,8 @@ void check_pure_guard(const Expression& expr, Locals& locals, const Functions& f
     switch (expr.kind) {
         case Expression::Kind::ClosedRecur:
             reject(expr, "closed recur is not admitted as a pure guard");
+        case Expression::Kind::OverflowCatch:
+            reject(expr, "overflow catch is not admitted as a pure guard");
         case Expression::Kind::Integer:
         case Expression::Kind::Boolean:
         case Expression::Kind::String:
