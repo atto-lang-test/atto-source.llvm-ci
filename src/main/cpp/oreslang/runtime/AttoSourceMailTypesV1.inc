@@ -18,6 +18,7 @@ struct MailType {
     std::vector<Variant> variants; // empty unless the message is an enum
     std::vector<bool> text_cells;  // for each cell, whether it is a String
 };
+#if defined(ORES_SOURCE_HAS_MAIL_ACTORS) && ORES_SOURCE_HAS_MAIL_ACTORS
 class MailTypeReader {
     std::string_view rest_;
     bool eat(std::string_view word) {
@@ -107,6 +108,7 @@ bool mail_type_fits(const MailType &type, const OresSourceMailActorDescriptorV1 
             return false;
     return true;
 }
+#endif
 constexpr size_t no_variant = SIZE_MAX;
 // The position that this message's variant has in `to`, or no_variant when `to`
 // has no such message. Types are interned, so equal types are one object.

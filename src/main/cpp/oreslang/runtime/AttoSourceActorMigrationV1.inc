@@ -48,6 +48,7 @@ std::vector<size_t> own_cells(size_t count) {
         cells[i] = i;
     return cells;
 }
+#if defined(ORES_SOURCE_HAS_MAIL_ACTORS) && ORES_SOURCE_HAS_MAIL_ACTORS
 // Interns the message types of an image whose contracts are valid. False if a
 // type does not describe the image's own layout.
 bool mail_read_types(OresSourceRootContextV1 &context, MailImage &image) {
@@ -66,6 +67,7 @@ bool mail_read_types(OresSourceRootContextV1 &context, MailImage &image) {
     }
     return fits;
 }
+#endif
 // Whether an actor can start on, or move to, `to` in place of `from`: the same
 // arguments for the start hook and the same discipline. Its messages may differ:
 // the old code handles what the new one cannot read. init runs
