@@ -497,7 +497,7 @@ static void head(Reply* r, AttoDeployStatusV1 st) { put(r, PROTOCOL "\t%d\t%s\n"
 
 static void inspect(AttoDeployControlV1* c, Reply* r) {
     head(r, ATTO_DEPLOY_OK);
-    put(r, "pid\t%ld\nimages\t%zu\n", (long)getpid(), atto_deploy_control_images_v1(c));
+    put(r, "pid\t%ld\nheld_canary\t1\nimages\t%zu\n", (long)getpid(), atto_deploy_control_images_v1(c));
     for (size_t i = 0; i < c->count; ++i) {
         const Cohort* e = &c->cohorts[i];
         AttoDeployHealthReportV1 h = {0};
