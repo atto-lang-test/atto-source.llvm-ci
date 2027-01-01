@@ -115,6 +115,21 @@ std::optional<Failure> start_thread_locked(OresSourceRootContextV1 &context, Att
     ++context.running_threads;
     return std::nullopt;
 }
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
+// A chosen schedule has to be repeatable, and while a thread ran it would look
+// like a deadlock. A thread shares nothing with the program, so that it ends
+// before `run` returns is one of the orders a real run could have.
+void settle_thread(OresSourceRootContextV1 &context, int64_t id) {
+    for (;;) {
+        {
+            std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+            if (context.threads.at(id)->state == ThreadState::finished)
+                return;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+}
+#endif
 // The program ends only after its threads have, unless the whole process has
 // been told to stop.
 bool await_threads(OresSourceRootContextV1 &context, const sigset_t &signals) {
