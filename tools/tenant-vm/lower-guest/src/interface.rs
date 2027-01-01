@@ -250,14 +250,14 @@ impl<'a> Interface<'a> {
             let keeps = format!("{ADAPTER_STATE}\n{}", actor.state?);
             let (begins, keeps) = (digest(&begins), digest(&keeps));
             lines += &format!(
-                "{{{{{begins}}},\n {{{keeps}}}, ATTO_VM_TAKEN_OVER_AT,\n {},\n {}}},\n",
+                "{{{{{begins}}},\n {{{keeps}}}, ATTO_VM_TAKEN_OVER_AT,\n {},\n {}, ATTO_VM_WAITS_AT}},\n",
                 messages(init.chain(receives)),
                 if migrates(kind) { actor.migration() } else { "0, 0, 0, 0, 0".into() }
             );
         }
         if let Some(main) = &self.main {
             let begins = format!("atto.tenant.interface.v2\n{}", main.line("main"));
-            lines += &format!("{{{{{}}},\n {{0}}, 0, 0, 0, 0, 0, 0, 0, 0}},\n", digest(&begins));
+            lines += &format!("{{{{{}}},\n {{0}}, 0, 0, 0, 0, 0, 0, 0, 0, 0}},\n", digest(&begins));
             // it keeps nothing and takes nothing
         }
         Some(lines)
@@ -416,7 +416,7 @@ mod tests {
         let kinds = |contract: &str| contract.lines().map(String::from).collect::<Vec<_>>();
 
         let first = kinds(&contract(&text(&state("a"), &message)).unwrap());
-        assert_eq!((first.len(), first[4].as_str()), (5, " 0, 0, 0, 0, 0},"));
+        assert_eq!((first.len(), first[4].as_str()), (5, " 0, 0, 0, 0, 0, ATTO_VM_WAITS_AT},"));
         assert_eq!(first[0].matches("0x").count(), 32);
         assert_eq!(first[1].matches("0x").count(), 32);
         let bytes = 4 * (115 + 32);
