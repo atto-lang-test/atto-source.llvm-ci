@@ -8,6 +8,9 @@ pub const SECTION: &str = "atto.tenant.actors.v1";
 /// Two copies of the state and the instance have to fit into what the core gives an actor outside the cage.
 pub const MAX_STATE_BYTES: u32 = 500 << 10;
 const MAX_NAME_BYTES: usize = 4096;
+const STATE: &str = "atto.state.v1.";
+/// How the adapter stores the state outside the actor's memory. A change of `Stored` there needs another name here.
+const ADAPTER_STATE: &str = "atto.tenant.stored.v1";
 const MAX_SHAPE_BYTES: usize = 64 << 10;
 const MAX_SHAPE_DEPTH: u32 = 64;
 
@@ -21,6 +24,8 @@ struct Wire<'a> {
 #[derive(Debug, PartialEq)]
 struct Actor<'a> {
     name: &'a str,
+    /// Names the type of its state. Without it the actor cannot be taken over by another version of the module.
+    state: Option<&'a str>,
     init: Option<Wire<'a>>,
     /// Each message, with its reply if the actor answers.
     messages: Vec<(Wire<'a>, Option<Wire<'a>>)>,
@@ -86,6 +91,11 @@ impl<'a> Wire<'a> {
         Ok(Self { name, schema, shape })
     }
 
+    /// The line it came from.
+    fn line(&self, what: &str) -> String {
+        format!("{what}\t{}\t{}\t{}\n", self.name, self.schema, self.shape)
+    }
+
     fn json(&self) -> String {
         format!(
             r#"{{"type": {}, "schema": {}, "shape": {}}}"#,
@@ -100,7 +110,40 @@ fn or_null(wire: Option<&Wire>) -> String {
     wire.map_or("null".into(), Wire::json)
 }
 
+fn is_state(text: &str) -> bool {
+    text.strip_prefix(STATE)
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// A digest as the fields of a C array.
+fn digest(text: &str) -> String {
+    let hex = sha256::hex(text.as_bytes());
+    let bytes: Vec<String> = (0..32).map(|at| format!("0x{}", &hex[2 * at..2 * at + 2])).collect();
+    bytes.join(", ")
+}
+
 impl<'a> Interface<'a> {
+    /// What another version of this module has to agree on to take over its actors: a line for each kind, as
+    /// `guest_adapter.c` includes them. None if an actor does not say what it keeps, as older compilers' do not.
+    pub fn contract(&self) -> Option<String> {
+        let mut lines = String::new();
+        for actor in &self.actors {
+            let mut takes = format!("atto.tenant.interface.v1\nactor\t{}\n", actor.name);
+            takes.extend(actor.init.iter().map(|init| init.line("init")));
+            for (message, reply) in &actor.messages {
+                takes += &message.line("message");
+                takes.extend(reply.iter().map(|reply| reply.line("reply")));
+            }
+            let keeps = format!("{ADAPTER_STATE}\n{}", actor.state?);
+            lines += &format!("{{{{{}}},\n {{{}}}, ATTO_VM_TAKEN_OVER_AT}},\n", digest(&takes), digest(&keeps));
+        }
+        if let Some(main) = &self.main {
+            let takes = format!("atto.tenant.interface.v1\n{}", main.line("main"));
+            lines += &format!("{{{{{}}},\n {{0}}, 0}},\n", digest(&takes)); // it keeps nothing
+        }
+        Some(lines)
+    }
+
     pub fn read(text: &'a str) -> Result<Self, Refused> {
         let bad = |line: &str| refuse(format!("section {SECTION}: unexpected line {line:?}"));
         let Some(text) = text.strip_suffix('\n') else { return bad("without an end") };
@@ -120,7 +163,16 @@ impl<'a> Interface<'a> {
             let actor = actors.last_mut();
             match (words[0], actor) {
                 ("actor", _) if words.len() == 2 => {
-                    actors.push(Actor { name: named(words[1])?, init: None, messages: Vec::new() });
+                    actors.push(Actor { name: named(words[1])?, state: None, init: None, messages: Vec::new() });
+                }
+                ("state", Some(actor))
+                    if words.len() == 2
+                        && is_state(words[1])
+                        && actor.state.is_none()
+                        && actor.init.is_none()
+                        && actor.messages.is_empty() =>
+                {
+                    actor.state = Some(words[1]);
                 }
                 ("init", Some(actor)) if actor.init.is_none() && actor.messages.is_empty() => {
                     actor.init = Some(Wire::read(&words[1..])?);
@@ -190,8 +242,13 @@ mod tests {
         format!("{what}\t{name}\tatto.type.v1.{}\t{shape}\n", sha256::hex(name.as_bytes()))
     }
     fn whole() -> String {
-        ["state_bytes\t64\nactor\tCart\n", &wire("init", "init Cart(int)", "T[I]"), &wire("message", "Add", "T[S,I]")]
-            .concat()
+        [
+            "state_bytes\t64\nactor\tCart\n",
+            &format!("state\t{STATE}{}\n", "0f".repeat(32)),
+            &wire("init", "init Cart(int)", "T[I]"),
+            &wire("message", "Add", "T[S,I]"),
+        ]
+        .concat()
             + &[&wire("reply", "Sum", "T[I,A[O[R[B,N]]],T[]]"), "actor\tLog\n", &wire("message", "String", "S")]
                 .concat()
             + &wire("main", "int", "I")
@@ -206,6 +263,39 @@ mod tests {
         assert!(interface.actors[0].init.is_some() && interface.actors[1].messages[0].1.is_none());
         let json = interface.json("00");
         assert!(json.contains(r#""init": null"#) && json.contains(r#""reply": null"#), "{json}");
+    }
+
+    #[test]
+    fn a_contract_says_what_must_stay_the_same() {
+        let state = |digit: &str| format!("state\t{STATE}{}\n", digit.repeat(64));
+        let (message, other) = (wire("message", "M", "I"), wire("message", "M", "S"));
+        let contract = |text: &str| Interface::read(text).unwrap().contract();
+        let text = |state: &str, message: &str| format!("state_bytes\t64\nactor\tA\n{state}{message}");
+        let kinds = |contract: &str| contract.lines().map(String::from).collect::<Vec<_>>();
+
+        let first = kinds(&contract(&text(&state("a"), &message)).unwrap());
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].matches("0x").count(), 32);
+        assert_eq!(first[1].matches("0x").count(), 32);
+        let changed_state = kinds(&contract(&text(&state("b"), &message)).unwrap());
+        assert!(changed_state[0] == first[0] && changed_state[1] != first[1]);
+        let changed_message = kinds(&contract(&text(&state("a"), &other)).unwrap());
+        assert!(changed_message[0] != first[0] && changed_message[1] == first[1]);
+        assert_eq!(contract(&text("", &message)), None);
+        assert_eq!(contract(&(text(&state("a"), &message) + "actor\tB\n" + &message)), None); // one is not enough
+        let main = contract(&(text(&state("a"), &message) + &wire("main", "int", "I"))).unwrap();
+        assert!(main.ends_with("{0}, 0},\n"), "{main}");
+
+        for bad in [
+            text(&(state("a") + &state("a")), &message),
+            text(&state("A"), &message),
+            text(&state("g"), &message),
+            text("state\tatto.state.v1.ab\n", &message),
+            text(&state("a").replace("\n", "\tI\n"), &message),
+            text(&message, &state("a")),
+        ] {
+            assert!(Interface::read(&bad).is_err(), "{bad}");
+        }
     }
 
     /// Whatever it is, a changed section is refused or has another meaning. It never panics.

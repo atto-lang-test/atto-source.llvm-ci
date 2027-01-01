@@ -275,6 +275,32 @@ if(WAT2WASM AND WASM2C AND WASM_RT_INCLUDE AND LOWER_CLANG AND CARGO)
     lower_guest(typed_unsafe "${TYPED}" --test-define ORES_VM_TEST_COMMIT_FAULT_ON=2 --test-define ORES_VM_TEST_UNSAFE_COMMIT=1)
     lower_guest(typed_mispredicted "${TYPED}" --test-define ORES_VM_TEST_MISPREDICT=1)
     lower_guest(typed_unclamped "${TYPED}" --test-define ORES_VM_TEST_MISPREDICT=1 --test-define ORES_VM_TEST_NO_CLAMP=1)
+    # Other versions of it, for hot upgrades: one that adds the value twice, one with another state, one that does not say
+    # what its state is, and one that claims more state than it has memory, which must be refused.
+    file(READ "${CMAKE_CURRENT_LIST_DIR}/lowered/typed.wat" TYPED_WAT)
+    function(typed_version name from to)
+        string(REPLACE "${from}" "${to}" changed "${TYPED_WAT}")
+        if(changed STREQUAL TYPED_WAT)
+            message(FATAL_ERROR "typed.wat has no place to change for ${name}")
+        endif()
+        file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${name}.wat" CONTENT "${changed}" @ONLY)
+        add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/${name}.wasm"
+            COMMAND "${WAT2WASM}" ${ANNOTATIONS} "${CMAKE_CURRENT_BINARY_DIR}/${name}.wat" -o "${CMAKE_CURRENT_BINARY_DIR}/${name}.wasm"
+            DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/${name}.wat" VERBATIM)
+    endfunction()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_LIST_DIR}/lowered/typed.wat")
+    typed_version(typed_next "(then (call $add (local.get $value))))" "(then (call $add (i64.mul (local.get $value) (i64.const 2)))))")
+    typed_version(typed_other_state "0001\\n" "0002\\n")
+    typed_version(typed_silent "state\\tatto.state.v1.0000000000000000000000000000000000000000000000000000000000000001\\n" "")
+    typed_version(typed_greedy "state_bytes\\t64" "state_bytes\\t200000")
+    foreach(name typed_next typed_other_state typed_silent)
+        lower_guest(${name} "${CMAKE_CURRENT_BINARY_DIR}/${name}.wasm")
+    endforeach()
+    add_custom_target(tenant_vm_typed_greedy ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/typed_greedy.wasm")
+    add_test(NAME tenant_vm_typed_greedy_is_refused COMMAND "${LOWER}" "${CMAKE_CURRENT_BINARY_DIR}/typed_greedy.wasm"
+        --out "${GEN}/typed_greedy" ${LOWER_ARGS})
+    set_tests_properties(tenant_vm_typed_greedy_is_refused PROPERTIES TIMEOUT 60
+        PASS_REGULAR_EXPRESSION "REFUSED: an actor keeps more than its memory holds")
     if(TENANT_VM_TYPED_COMPILER)
         list(APPEND TYPED_DEFINITION TENANT_VM_HAVE_TYPED_ATTO)
         foreach(fixture shop echo office notes copier fetcher relay)
