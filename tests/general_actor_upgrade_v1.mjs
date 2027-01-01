@@ -155,13 +155,14 @@ const fleets = new Set(['a type is rolled out by share', 'a rollout migrates sta
   'the operator overrules a canary']);
 const stores = new Set(['state moves by a block and back', 'a failed block keeps code and state', 'a block that fills the heap keeps code and state', 'an upgrade past the limit of the process keeps code and state', 'a migration waits for suspended receives',
   'a drain that takes too long is given up', 'a restart keeps migrated state', 'migrations under load']);
-const carefuls = new Set(['a late receive is cancelled', 'a cleanup that takes too long keeps the old code', 'cancelled receives under load']);
+const carefuls = new Set(['a program ends while receives are cancelled', 'a late receive is cancelled', 'a cleanup that takes too long keeps the old code', 'cancelled receives under load']);
 const desks = new Set(['late old mail is given up', 'queued variants keep their meaning', 'a changed variant ends on the old code', 'a changed nested type ends on the old code',
   'old mail that takes too long keeps the old code', 'a rollback takes the way of an upgrade', 'other messages under load', 'sends of a running turn under load', 'a send of a running turn counts as old mail']);
 const cancel = (ms) => ['--actor-drain-policy', 'cancel', '--actor-drain-ms', String(ms)];
 const launch = {
   'a late receive is cancelled': cancel(200),
   'a cleanup that takes too long keeps the old code': cancel(200),
+  'a program ends while receives are cancelled': cancel(200),
   'cancelled receives under load': cancel(15),
   'cancelled receives under load, in a pool of its own': cancel(15),
   'late old mail is given up': cancel(200),
@@ -596,6 +597,16 @@ const scenarios = {
     assert(!app.lines.includes('v1 wakes'));
     await app.finish();
     assert.equal(app.errors, 'actor Store changes its code late: receives cancelled=1 messages lost=0\nactor Store did not finish its receives in time and keeps its old code\n');
+  },
+  async 'a program ends while receives are cancelled'(app, images) {
+    const id = await app.load(images.store2), { id: store } = await app.actor('Store');
+    app.send('longer'); await app.line('v1 waits');
+    await app.done(`publish ${store} ${id} 1`, 'ok generation=2');
+    await app.line('v1 closing');
+    app.child.kill('SIGTERM');
+    assert.equal(await app.exit, 143, app.errors);
+    for (const line of ['v1 closing', 'v1 closed', 'v1 helper closed']) assert.equal(app.lines.filter((each) => each === line).length, 1, line);
+    assert.equal(app.errors, 'actor Store changes its code late: receives cancelled=1 messages lost=0\n');
   },
   async 'cancelled receives under load'(app, images) { await cancelUnderLoad(app, images.store2); },
   async 'cancelled receives under load, in a pool of its own'(app, images) { await cancelUnderLoad(app, images.store2Own); },
