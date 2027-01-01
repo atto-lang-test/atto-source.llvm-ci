@@ -4,6 +4,7 @@ on:
     paths:
       - 'scripts/cgl-*'
       - 'scripts/compile-aot.sh'
+      - 'scripts/audit_no_gc_ir.rs'
       - 'src/main/cpp/oreslang/**'
       - 'tests/fixtures/**'
       - 'tests/test_cgl_preflight.py'

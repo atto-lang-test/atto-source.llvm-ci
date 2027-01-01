@@ -25,8 +25,19 @@ def stack_token(name, words=3):
 
 
 def call(kind, token):
-    result = f"{token}.status = call i32" if kind == NEW else "call void"
-    return f"  {result} @{kind}(ptr %heap, i64 %domain, i64 %epoch, ptr {token})"
+    if kind == NEW:
+        return (f"  {token}.status = call i32 @{kind}"
+                f"(ptr %heap, i64 %domain, i64 %epoch, i64 %value, ptr {token})")
+    return f"  call void @{kind}(ptr %heap, i64 %domain, i64 %epoch, ptr {token})"
+
+
+def branch_on_result(token, ok, denied):
+    return (f"  {token}.issued = icmp ne i32 {token}.status, 0\n"
+            f"  br i1 {token}.issued, label %{ok}, label %{denied}")
+
+
+FIRST_BRANCH = branch_on_result(PREVIOUS, "alloc.ok", "alloc.denied")
+SECOND_BRANCH = branch_on_result(DOUBLED, "alloc.ok1", "alloc.denied1")
 
 
 PANIC = "  call void @oreslang_source_actor_panic()"
@@ -40,15 +51,20 @@ def good(first_denied=(), second_denied=(PREVIOUS,)):
     """Each allocation can fail, and then drops only what was issued before it."""
     return "\n".join([
         "; ModuleID = 'owned-actor'",
-        "define i64 @actor_handler(ptr %heap, i64 %domain, i64 %epoch) {",
+        f"declare i32 @{NEW}(ptr, i64, i64, i64, ptr)",
+        f"declare void @{DROP}(ptr, i64, i64, ptr)",
+        "declare void @oreslang_source_actor_panic()",
+        "define i64 @actor_handler(ptr %heap, i64 %domain, i64 %epoch, i64 %value, i1 %overflow) {",
         "entry:",
         stack_token(PREVIOUS),
         call(NEW, PREVIOUS),
+        FIRST_BRANCH,
         "",
         panic_exit("alloc.denied", *first_denied),
         "alloc.ok:",
         stack_token(DOUBLED),
         call(NEW, DOUBLED),
+        SECOND_BRANCH,
         "",
         panic_exit("alloc.denied1", *second_denied),
         "alloc.ok1:",
@@ -62,9 +78,11 @@ def good(first_denied=(), second_denied=(PREVIOUS,)):
 def with_panics(first=(PREVIOUS,), second=(DOUBLED, PREVIOUS)):
     """One panic exit while `previous` is live and one while both are."""
     return good().replace(
-        stack_token(DOUBLED), panic_exit("mul.trap", *first) + "\nmul.ok:\n" + stack_token(DOUBLED)
+        stack_token(DOUBLED), "  br i1 %overflow, label %mul.trap, label %mul.ok\n\n"
+        + panic_exit("mul.trap", *first) + "\nmul.ok:\n" + stack_token(DOUBLED)
     ).replace(
-        call(NEW, DOUBLED), call(NEW, DOUBLED) + "\n\n" + panic_exit("add.trap", *second) + "\nadd.ok:")
+        "alloc.ok1:", "alloc.ok1:\n  br i1 %overflow, label %add.trap, label %add.ok\n\n"
+        + panic_exit("add.trap", *second) + "\nadd.ok:")
 
 
 class NativeOwnedIrVerifierTest(unittest.TestCase):
@@ -94,6 +112,22 @@ class NativeOwnedIrVerifierTest(unittest.TestCase):
             self.assertNotEqual(good(), forged)
             with self.assertRaises(AssertionError):
                 verify(forged, "allocation-forge")
+
+    def test_allocation_result_must_select_its_failure_exit(self):
+        for branch in (FIRST_BRANCH, SECOND_BRANCH):
+            test, jump = branch.split("\n")
+            ok, denied = jump.split("label %")[1].rstrip(", "), jump.split("label %")[2]
+            for wrong in (f"  br label %{ok}",
+                          branch.replace("icmp ne", "icmp eq"),
+                          branch.replace("status, 0", "status, 1"),
+                          test + "\n" + jump.replace(".issued", ".other"),
+                          test + "\n" + jump.replace(ok, "swap", 1).replace(denied, ok).replace("swap", denied),
+                          branch.replace(f"label %{denied}", "label %" +
+                                         ("alloc.denied1" if denied == "alloc.denied" else "alloc.denied"))):
+                forged = good().replace(branch, wrong)
+                self.assertNotEqual(good(), forged)
+                with self.assertRaises(AssertionError, msg=wrong):
+                    verify(forged, "ignored-result-forge")
 
     def test_incidental_i64_3_does_not_prove_owner_tokens(self):
         with self.assertRaises(AssertionError):

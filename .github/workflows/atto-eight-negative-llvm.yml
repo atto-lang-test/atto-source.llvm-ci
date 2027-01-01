@@ -6,6 +6,7 @@ on:
       - 'tests/formal-policy-atto/negative/**'
       - 'tests/atto_negative_semantic_gate.rs'
       - 'scripts/verify-atto-negative-aot-artifacts.sh'
+      - 'scripts/audit_no_gc_ir.rs'
       - '.github/workflows/atto-eight-negative-llvm.yml'
       - 'src/main/cpp/oreslang/**'
       - 'CMakeLists.txt'

@@ -11,6 +11,7 @@ on:
       - 'tests/fixtures/source-actor-checked-id-v1/**'
       - 'scripts/test-source-actor-checked-id-aba-v1.sh'
       - 'scripts/test-source-actor-checked-id-guest-v1.sh'
+      - 'scripts/audit_no_gc_ir.rs'
       - '.github/workflows/source-actor-checked-id-aba-v1.yml'
   push:
     paths:
@@ -23,6 +24,7 @@ on:
       - 'tests/fixtures/source-actor-checked-id-v1/**'
       - 'scripts/test-source-actor-checked-id-aba-v1.sh'
       - 'scripts/test-source-actor-checked-id-guest-v1.sh'
+      - 'scripts/audit_no_gc_ir.rs'
       - '.github/workflows/source-actor-checked-id-aba-v1.yml'
   workflow_dispatch:
 permissions:
