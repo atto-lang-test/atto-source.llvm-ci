@@ -279,13 +279,11 @@ Receipts live in memory: after a restart, old IDs return `OUTCOME_UNKNOWN`. The
 `tests/atto_deploy_general_actors_v1.mjs` covers general actors with the same
 `atto-deploy` binary.
 
-<<<<<<< HEAD
+`tests/tenant-vm/deploy_test.cpp` covers tenants.
+
 With `ATTO_DEPLOY_CRASH`, `scripts/test-atto-deploy-control-v1.sh` also checks every moment at which the process or the power
 can fail while the store is written: a new process must run the version that the last reply promised
 ([how](https://github.com/atto-lang/atto-deploy.rs/blob/main/docs/STORE_CRASH_CHECK.md)).
-=======
-`tests/tenant-vm/deploy_test.cpp` covers tenants.
->>>>>>> origin/main
 
 `scripts/test-atto-deploy-control-v1.sh` compiles real actors, starts a process
 with 48 of them under constant load, and deploys to it with the `atto-deploy`
