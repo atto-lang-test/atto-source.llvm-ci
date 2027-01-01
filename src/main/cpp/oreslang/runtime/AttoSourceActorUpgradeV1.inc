@@ -108,6 +108,7 @@ void upgrade_route_locked(OresSourceRootContextV1 &context, LocalActor &actor, c
     mail.previous = rollback ? 0 : mail.route.image.get()->id;
     mail.route = {MailLease(image), image.find(mail.type)};
     ++mail.generation;
+    mail.faults = 0;
     mail_plan_route_locked(context, mail);
     mail_kick_locked(context, actor);
 }
@@ -143,9 +144,12 @@ int upgrade_publish(OresSourceRootContextV1 &context, int64_t id, uint64_t image
     generation = mail.generation;
     return ATTO_UPGRADE_OK;
 }
+struct RolloutMoves {
+    size_t to_candidate = 0, to_stable = 0;
+};
 // Moves every actor of the type to where the new shares put it, or none.
 int upgrade_rollout(OresSourceRootContextV1 &context, uint64_t stable, uint64_t candidate, uint64_t share, uint64_t salt,
-                    uint64_t &generation, const std::string &name) {
+                    uint64_t &generation, const std::string &name, RolloutMoves *moves = nullptr) {
     auto next = std::make_shared<MailRollout>();
     next->stable = mail_image(context, stable);
     next->candidate = mail_image(context, candidate);
@@ -184,8 +188,12 @@ int upgrade_rollout(OresSourceRootContextV1 &context, uint64_t stable, uint64_t 
             return &to == next->stable.get() ? ATTO_UPGRADE_ROLLBACK_UNAVAILABLE : ATTO_UPGRADE_INCOMPATIBLE;
         moving.push_back(&actor);
     }
-    for (auto *actor : moving)
-        upgrade_route_locked(context, *actor, rollout_image(*next, actor->id), false);
+    for (auto *actor : moving) {
+        const auto &to = rollout_image(*next, actor->id);
+        if (moves)
+            ++(&to == next->candidate.get() ? moves->to_candidate : moves->to_stable);
+        upgrade_route_locked(context, *actor, to, false);
+    }
     generation = ++(next->generation = generation);
     context.mail_rollouts[number] = std::move(next);
     return ATTO_UPGRADE_OK;
@@ -227,6 +235,7 @@ int upgrade_unload(OresSourceRootContextV1 &context, uint64_t id) {
     return dlclose(library) ? ATTO_UPGRADE_INVALID_ARTIFACT : ATTO_UPGRADE_OK;
 }
 #include "AttoSourceActorCanaryV1.inc"
+#include "AttoSourceActorDeployV1.inc"
 class ActorControl {
     static constexpr size_t most_request = 8192, most_backlog = 4 * 1024 * 1024;
     int fd_ = -1;

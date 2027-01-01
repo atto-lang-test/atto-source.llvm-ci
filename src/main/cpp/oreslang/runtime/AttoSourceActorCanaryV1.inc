@@ -151,6 +151,26 @@ class ActorCanaries {
             if (canary.phase == Phase::running || canary.phase == Phase::rolling_back)
                 tick(context, type, canary);
     }
+    // What `atto deploy` shows of the canary of one type.
+    struct View {
+        AttoCanaryPhaseV1 phase = ATTO_CANARY_IDLE;
+        uint32_t step = 0, share = 0;
+        uint64_t samples = 0, failures = 0, generation = 0;
+    };
+    View view(size_t type) const {
+        const auto found = canaries_.find(type);
+        if (found == canaries_.end())
+            return {};
+        const auto &canary = found->second;
+        // Nothing else changes a rollout that `atto deploy` started.
+        const auto phase = canary.phase == Phase::running        ? ATTO_CANARY_RUNNING
+                           : canary.phase == Phase::rolling_back ? ATTO_CANARY_ROLLING_BACK
+                           : canary.phase == Phase::promoted     ? ATTO_CANARY_PROMOTED
+                           : canary.phase == Phase::rolled_back  ? ATTO_CANARY_ROLLED_BACK
+                                                                 : ATTO_CANARY_HALTED;
+        return {phase, static_cast<uint32_t>(canary.step), static_cast<uint32_t>(canary.policy.steps[canary.step]),
+                canary.seen.completed - canary.at_step.completed, canary.seen.failed - canary.at_start.failed, canary.generation};
+    }
     std::string list() const {
         std::string text;
         for (const auto &[type, canary] : canaries_) {
