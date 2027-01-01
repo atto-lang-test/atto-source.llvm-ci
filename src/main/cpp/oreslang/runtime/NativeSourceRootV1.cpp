@@ -1,6 +1,11 @@
 #include "NativeSourceRootV1.h"
 #if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
+#include "AttoDeployControlV1.h"
+#include "AttoDeployStoreV1.h"
 #include "AttoImageFileV1.h"
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 #include <dlfcn.h>
 #include <sys/socket.h>
 #endif
@@ -399,6 +404,8 @@ struct ProcessOptions {
     std::vector<std::string> network_listen_grants;
     int actor_control = -1; // the operator's end of actor hot upgrade
     uint64_t actor_drain_ns = 30000000000ull; // how long suspended receives may hold up a migration
+    std::string actor_deploy_socket, actor_store; // the endpoint of `atto deploy`
+    uint64_t actor_confirm_ns = 10000000000ull;   // when a start on stored versions counts as a good one
 };
 ProcessOptions options(int argc, char **argv) {
     ProcessOptions result;
@@ -464,6 +471,17 @@ ProcessOptions options(int argc, char **argv) {
             if (code != std::errc{} || end != raw.data() + raw.size() || !ms || ms > 3600000)
                 throw std::runtime_error("invalid --actor-drain-ms");
             result.actor_drain_ns = ms * 1000000;
+        } else if (arg == "--actor-control-socket" && i + 1 < argc && argv[i + 1][0]) {
+            result.actor_deploy_socket = argv[++i];
+        } else if (arg == "--actor-store" && i + 1 < argc && argv[i + 1][0]) {
+            result.actor_store = argv[++i];
+        } else if (arg == "--actor-confirm-ms" && i + 1 < argc) {
+            const std::string_view raw(argv[++i]);
+            uint64_t ms = 0;
+            const auto [end, code] = std::from_chars(raw.data(), raw.data() + raw.size(), ms);
+            if (code != std::errc{} || end != raw.data() + raw.size() || !ms || ms > 86400000)
+                throw std::runtime_error("invalid --actor-confirm-ms");
+            result.actor_confirm_ns = ms * 1000000;
 #endif
         } else
             throw std::runtime_error(
@@ -475,6 +493,11 @@ ProcessOptions options(int argc, char **argv) {
             throw std::runtime_error("invalid guest argument");
         result.arguments.emplace_back(text);
     }
+    // Two operators would undo each other's rollouts.
+    if (result.actor_control >= 0 && !result.actor_deploy_socket.empty())
+        throw std::runtime_error("use either --actor-control-fd or --actor-control-socket");
+    if (!result.actor_store.empty() && result.actor_deploy_socket.empty())
+        throw std::runtime_error("--actor-store needs --actor-control-socket");
     return result;
 }
 } // namespace
@@ -3160,6 +3183,9 @@ int run(OresSourceRootContextV1 &context) {
     OresNativeVMWakeConfig wakes{};
     OresNativeVMTaskConfig tasks{};
     require(load_descriptors(context) && load_pipe_descriptors(context) && load_mail_descriptors(context));
+#if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
+    ActorDeploy deploy(context);
+#endif
     for (auto &domain : config.domains) {
         domain.actor_slots = 1;
         domain.mailbox_capacity = 1;
@@ -3211,6 +3237,7 @@ int run(OresSourceRootContextV1 &context) {
         publish_worker_notices(context);
 #if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
         control.poll(context);
+        deploy.poll();
         mail_expire_drains(context);
 #endif
         lock.lock();
@@ -3280,6 +3307,10 @@ int run(OresSourceRootContextV1 &context) {
     require(ores_native_vm_close(context.vm));
     context.vm = nullptr;
     write_workers_receipt(context);
+#if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
+    if (!context.exit_code && !context.cancellation.load(std::memory_order_acquire))
+        deploy.started();
+#endif
     return context.exit_code;
 }
 } // namespace

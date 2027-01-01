@@ -110,6 +110,7 @@ struct MailActor {
     uint64_t generation = 1, adopted = 1; // changes of route, and the last one the lane took up
     uint64_t previous = 0;                // the image a rollback returns to
     uint64_t failed = 0;                  // the last generation whose migration failed
+    uint64_t faults = 0;                  // failed receives and hooks of the routed code since the route last changed
     uint64_t drain_deadline = 0;
     bool moving = false;            // the route has other state fields than the code: no new receive starts
     std::unique_ptr<MailMove> move; // set and cleared by the lane, which alone uses what is in it
@@ -479,6 +480,7 @@ void mail_run(OresSourceRootContextV1 &context, LocalActor &actor, int64_t id, b
         {
             std::lock_guard<std::mutex> guard(context.mailbox_mutex);
             ++mail_evidence_locked(*ran.get(), mail.type).failed;
+            mail.faults += ran.get() == mail.route.image.get();
         }
         if (role == MailRole::receive)
             mail_failed(context, actor);
