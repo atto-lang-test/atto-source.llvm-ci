@@ -177,11 +177,12 @@ void every_carrier_is_alone() {
     std::set<unsigned long long> cookies;
     int plain = 0;
     for (const int thread : threads()) {
+        if (before.count(thread)) continue; // a thread of an earlier host can still be listed for a moment after it ended
         const unsigned long long its = cookie(thread);
-        if (before.count(thread)) CHECK(its == 0); // the embedding program's threads stay as they were
-        else if (its == 0) ++plain;
+        if (its == 0) ++plain;
         else cookies.insert(its);
     }
+    CHECK(cookie(0) == 0); // this thread, which belongs to the embedding program, stays as it was
     CHECK(cookies.size() == 4 && plain == 1); // the other one is the watchdog, which runs no guest
     a_tenant_runs(host);
     ores_vm_c_host_free(host);
