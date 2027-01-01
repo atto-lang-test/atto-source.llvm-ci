@@ -5,6 +5,7 @@ on:
       - 'src/main/cpp/oreslang/runtime/AttoActorDeployV1.*'
       - 'src/main/cpp/oreslang/runtime/AttoDeployControlV1.*'
       - 'src/main/cpp/oreslang/runtime/AttoDeployStoreV1.*'
+      - 'src/main/cpp/oreslang/runtime/AttoDeployRulesV1.*'
       - 'tests/atto_deploy_control_v1_test.c'
       - 'scripts/test-atto-deploy-control-v1.sh'
       - 'src/main/cpp/oreslang/runtime/AttoImageIdentityV1.h'

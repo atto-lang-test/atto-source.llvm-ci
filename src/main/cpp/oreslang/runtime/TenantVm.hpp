@@ -131,6 +131,7 @@ struct VmTerminal {
     std::uint64_t actors_terminated = 0; // spent their restart budget
     std::uint64_t mail_abandoned = 0;    // queued for an actor that then ended this way
     std::uint64_t turns = 0;
+    std::uint64_t good_turns = 0; // that ended with Status::Ok
     std::uint64_t cpu_ns = 0;
     std::string detail;
 };
@@ -142,6 +143,7 @@ struct VmSnapshot {
     std::uint64_t committed_bytes = 0;
     std::uint64_t used_bytes = 0;
     std::uint64_t turns = 0;
+    std::uint64_t good_turns = 0;
     std::uint64_t cpu_ns = 0;
     std::size_t live_actors = 0;
     std::size_t inflight = 0;
@@ -166,7 +168,12 @@ struct VmUpgradeResult {
     std::size_t switched = 0;          // actors that now run the new code
     std::size_t left = 0;              // actors without state to take over. They run the old code until they end.
     std::uint64_t code_generation = 0; // if status is Ok
+    // The VM's totals at that moment, if status is Ok. What a later snapshot has more, the new code did.
+    std::uint64_t good_turns = 0;
+    std::uint64_t failures = 0; // actor_restarts and actors_terminated
 };
+// Whether any tenant on `from` could go on with `to`, whatever actors it has. Sets status and kind.
+VmUpgradeResult check_upgrade(const GuestVersion& from, const GuestVersion& to);
 
 struct TurnResult {
     Status status = Status::HostClosed;
@@ -347,6 +354,7 @@ public:
 private:
     friend class ServiceQueue;
     friend class ServiceMail;
+    friend VmUpgradeResult check_upgrade(const GuestVersion&, const GuestVersion&);
     struct Core;
     std::shared_ptr<Core> core_;
 };

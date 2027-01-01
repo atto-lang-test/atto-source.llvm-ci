@@ -111,6 +111,39 @@ command releases the step when every process has passed it.
 The rule is `canary_held_decide` in atto-common-source
 `stdlib/core/canary_control.atto`.
 
+## Tenants
+
+A process that runs tenants in VMs can offer the programs that they run. Each program is one cohort, and its members are
+tenants:
+
+```c
+AttoVmCDeployOptions options = {.service = "shop"};
+AttoVmCDeploy* deploy = atto_vm_c_deploy_new(host, &options, &status, why, sizeof why);
+atto_vm_c_deploy_offer(deploy, "checkout", library, why, sizeof why);
+OresVmCVm* vm = atto_vm_c_deploy_open(deploy, "checkout", "customer-17", &limits, &status);
+while (running) atto_vm_c_deploy_poll(deploy, 100);   /* on a thread that does nothing else */
+```
+
+These functions are in `TenantVmCApi.h` from version 9 on, and `TenantVmDeploy.hpp` has the same for C++. An image is a
+library from `atto-lower-guest`, so use `--image` and not `--source`.
+
+- **A tenant switches as a whole**, by a [hot upgrade](TENANT_VM_HOT_UPGRADE_V1.md). Percentages count tenants. Which ones
+  try a version follows from the version and the tenant's name, so it is the same in every process, and a tenant that is
+  opened meanwhile starts on the code that it would have been switched to. `--key-argument` is refused.
+- **What has to fit.** All actors of both versions need the same numbers, messages and form of state, because going back is an
+  upgrade too. So a version with another kind of actor is refused.
+- **Late tenants.** A tenant with a turn in progress switches when that ends. The change is accepted without waiting for it.
+  `on_candidate` counts the tenants that have switched. Until all have, no step of a canary passes, and `promote` and
+  `abort` return `BUSY`. `poll` tries them again.
+- **Canary.** A good message is a turn that ended well on the new version. These are failures: an actor that restarts or is
+  terminated, a tenant that fails as a whole, and one that lacks the memory to switch. All customers of one tenant count
+  together, so one busy tenant can supply all the evidence for a step.
+- **Health.** A tenant is unhealthy if it had such a failure since it got its present code.
+- **Few tenants.** With ten of them, 1 percent is probably none, and that step passes at once.
+- **After a restart.** With a store, tenants are opened on the promoted version. Without one they start on the library that the
+  host offers. No state of a tenant survives the process in either case.
+- **Limits.** One process can offer 64 programs. A tenant that is shutting down keeps the version it has.
+
 ## Surviving a restart
 
 Without a store, a restarted process runs the code it was built with. With one,
@@ -197,6 +230,8 @@ says that this endpoint knows such keys, and an older one refuses the longer
 each actor its key (`atto_actor_cohort_add_v1`; `atto_deploy_text_key_v1` makes one
 from a text). See [Rollout by customer](general-actor-hot-upgrade-v1.md#rollout-by-customer).
 
+`member_kind` after `epoch` says what `members` counts, such as `tenant`. Without the line it is actors.
+
 `arguments` before `stable` lists what the constructor of the stable version takes:
 `customer:String,number:int`, in order, with the type `int`, `String` or `other`,
 or `none`. `atto-deploy` finds the position for `--key-argument customer` there; a
@@ -206,6 +241,9 @@ actors, and for a program from a compiler that did not write this down
 
 For a change, `ran 1` means the operation ran, now or earlier (`replayed 1`), and
 `result` is its outcome. `ran 0` means nothing ran for this request.
+
+If a cohort refuses a change, `reason` can say why, for a person to read. The reply to a later look at the receipt does not have
+it. `error` is something else: the request was malformed or named no cohort, so no cohort has seen it.
 
 `inspect` prints `unknown` for the traffic share and the images if the host has
 changed the routing itself, because the endpoint did not see that change.
@@ -224,7 +262,7 @@ Receipts live in memory: after a restart, old IDs return `OUTCOME_UNKNOWN`. The
   command, also on other machines; the processes do not know about each other.
 - Native programs only: cohorts of source actors (`AttoActorCohortV1`), and
   [general actors](general-actor-hot-upgrade-v1.md#with-atto-deploy) compiled by
-  atto-source.llvm or atto-source.cranelift.
+  atto-source.llvm or atto-source.cranelift. [Tenants](#tenants) from any host of `libtenantvm`.
 - If the host runs its own canary through the cohort API, `inspect` does not show
   it and changes return `BUSY`.
 - Receipts and actor state do not survive a restart.
@@ -236,6 +274,8 @@ Receipts live in memory: after a restart, old IDs return `OUTCOME_UNKNOWN`. The
 
 `tests/atto_deploy_general_actors_v1.mjs` covers general actors with the same
 `atto-deploy` binary.
+
+`tests/tenant-vm/deploy_test.cpp` covers tenants.
 
 `scripts/test-atto-deploy-control-v1.sh` compiles real actors, starts a process
 with 48 of them under constant load, and deploys to it with the `atto-deploy`
