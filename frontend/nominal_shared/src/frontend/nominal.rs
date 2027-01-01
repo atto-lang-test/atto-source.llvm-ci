@@ -5142,6 +5142,15 @@ impl Declarations {
                 });
             }
         }
+        // References may name later actors, so classify every actor first.
+        let http_graph = result.units.iter().any(|unit| unit.uses_http);
+        for (unit, raw) in result.units.iter().enumerate() {
+            for actor in raw.actors.iter().filter(|actor| actor.is_mail(http_graph)) {
+                result
+                    .mail_actors
+                    .insert(result.actor_names[&(unit, actor.name.clone())]);
+            }
+        }
         result.register_errors()?;
         result.register_enums()?;
         result.check_equalities()?;
@@ -5323,15 +5332,6 @@ impl Declarations {
             }
         }
         result.share_functions();
-        // References may name later actors, so classify every actor first.
-        let http_graph = result.units.iter().any(|unit| unit.uses_http);
-        for (unit, raw) in result.units.iter().enumerate() {
-            for actor in raw.actors.iter().filter(|actor| actor.is_mail(http_graph)) {
-                result
-                    .mail_actors
-                    .insert(result.actor_names[&(unit, actor.name.clone())]);
-            }
-        }
         let mut actor_names = HashSet::new();
         for unit in 0..result.units.len() {
             for actor in result.units[unit].actors.clone() {

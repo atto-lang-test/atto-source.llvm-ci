@@ -5526,6 +5526,7 @@ private:
 
     /** Only arithmetic over the fields being read. No call can be checked for
      * effects here, so none is allowed. */
+    static constexpr const char* kImpureMigration = "E_UPGRADE_MIGRATE_IMPURE: a migration block may only use constants, arithmetic and the fields it is given, not calls or the new state";
     void require_pure_migration(const Expression* e, const ActorMigration& block,
                                 std::unordered_set<std::string>& read) const {
         using K = Expression::Kind;
@@ -5544,7 +5545,7 @@ private:
             case K::LogicalAnd: case K::LogicalOr: case K::LogicalXor: case K::Conditional:
                 break;
             default:
-                fail("E_UPGRADE_MIGRATE_IMPURE: a migration block may only use constants, arithmetic and the fields it is given, not calls or the new state");
+                fail(kImpureMigration);
         }
         for (const auto* part : {e->left.get(), e->right.get(), e->condition.get(), e->condition_lhs.get(),
                                  e->condition_rhs.get(), e->when_true.get(), e->when_false.get()})
@@ -5578,8 +5579,9 @@ private:
         const auto& source = block.reverse ? state.names : header;
         const auto& target = block.reverse ? header : state.names;
 
-        struct Scope { Parser& p; ~Scope() { p.receive_fields_ = nullptr; p.receive_guard_.clear(); } } scope{*this};
+        struct Scope { Parser& p; ~Scope() { p.receive_fields_ = nullptr; p.receive_guard_.clear(); p.in_migration_ = false; } } scope{*this};
         receive_fields_ = &source;
+        in_migration_ = true;
         require("as");
         require("|");
         const std::string from = identifier();
@@ -19594,6 +19596,11 @@ private:
                     "async suspension, ownership and nonparking actor continuations "
                     "required at byte " + std::to_string(token_.offset));
         }
+        // A migration block never waits, whatever this backend supports elsewhere.
+        if (in_migration_ && (token_.text == "await" || token_.text == "select" || token_.text == "nb-select" ||
+            token_.text == "readch" || token_.text == "writech" || token_.text == "nb" || (token_.text == "do" && do_starts_suspension()) ||
+            token_.text == "yield" || token_.text == "cooperate"))
+            throw std::runtime_error(std::string(kImpureMigration) + " at byte " + std::to_string(token_.offset));
         // Syntactic admission is a safety boundary: rejecting actor/channel
         // keywords also means no unverified borrowed reference can enter a
         // suspended/native execution frame or deferred callback.
@@ -19688,6 +19695,7 @@ private:
     const std::unordered_set<std::string>* receive_fields_ = nullptr;
     std::string receive_mail_;
     std::string receive_guard_;
+    bool in_migration_ = false;
     std::unordered_set<std::string> hook_locals_;
     std::unordered_set<std::string> unassigned_state_; // while parsing on_start
     unsigned used_state_effects_ = 0;
