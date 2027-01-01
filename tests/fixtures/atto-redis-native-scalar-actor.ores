@@ -38,6 +38,6 @@ pub fnc main(): int {
   worker.send(201);
   worker.send(301);
   worker.send(401);
-  stop worker;
+  stop! worker;
   return 43;
 }

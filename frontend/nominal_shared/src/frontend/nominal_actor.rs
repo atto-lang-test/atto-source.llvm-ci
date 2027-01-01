@@ -778,6 +778,7 @@ impl Checker<'_> {
             uses_pop: false,
             uses_codepoints: false,
             uses_split: false,
+            uses_dispatch: false,
             uses_array_set: false,
             serve_callbacks: HashSet::new(),
             claimed_http: false,
@@ -787,6 +788,7 @@ impl Checker<'_> {
             in_init: false,
             state_arrays: BTreeMap::new(),
             state_guard: None,
+            migration_source: None,
             actor_member_stack: vec![],
             member_effects: None,
             member_suspends: None,
@@ -800,6 +802,7 @@ impl Checker<'_> {
             audit: None,
             checked_rows: HashSet::new(),
             receiver_effects: None,
+            owned_parameters: HashSet::new(),
         };
         let (mut instructions, returned) = inner.statements(&mut task_scope, body)?;
         if !returned {
@@ -868,6 +871,7 @@ impl Checker<'_> {
         self.uses_pop |= inner.uses_pop;
         self.uses_codepoints |= inner.uses_codepoints;
         self.uses_split |= inner.uses_split;
+        self.uses_dispatch |= inner.uses_dispatch;
         self.uses_array_set |= inner.uses_array_set;
         let spawns_tasks = !inner.tasks.is_empty();
         self.tasks.extend(inner.tasks);

@@ -11,11 +11,14 @@ const ENUM_SCHEMA: i64 = 1 << 27;
 /// The ordinal, plus at most 31 cells after nested enums are flattened.
 const MAX_CELLS: usize = 32;
 
+/// One field of a variant: its name (none for `Count: int`) and its type.
+type RawField = (Option<String>, TypeSyntax);
+
 #[derive(Clone)]
 pub(super) struct RawEnum {
     name: String,
     public: bool,
-    variants: Vec<(String, Vec<(Option<String>, TypeSyntax)>)>,
+    variants: Vec<(String, Vec<RawField>)>,
 }
 impl RawEnum {
     pub(super) fn export(&self) -> (&str, bool) {
@@ -86,6 +89,18 @@ type Arm<T> = (Pattern, T);
 impl Pattern {
     pub(super) fn guard_mut(&mut self) -> Option<&mut Expr> {
         self.guard.as_mut()
+    }
+    pub(super) fn guard(&self) -> Option<&Expr> {
+        self.guard.as_ref()
+    }
+    /// Every name this pattern binds.
+    pub(super) fn names(&self) -> impl Iterator<Item = &String> {
+        let payload = match &self.payload {
+            PatternPayload::None => &[],
+            PatternPayload::Named(names) => names.as_slice(),
+            PatternPayload::Single(name) => std::slice::from_ref(name),
+        };
+        payload.iter().chain(&self.alias)
     }
     /// The arms `Ok(v)` and `Full(v)` are also read for built-in outcomes.
     pub(super) fn single(name: &str, binding: Option<String>) -> Self {
@@ -163,7 +178,7 @@ impl Parser {
             variants,
         })
     }
-    fn pattern(&mut self) -> Result<Pattern, String> {
+    pub(super) fn pattern(&mut self) -> Result<Pattern, String> {
         self.need("on")?;
         let literal = match self.peek() {
             "true" | "false" => Some(Literal::Bool(self.peek() == "true")),
@@ -246,6 +261,7 @@ impl Parser {
     }
     /// `match value over on A -> expression, ... end`.
     pub(super) fn value_match(&mut self, depth: usize) -> Result<Expr, String> {
+        let head = self.at;
         self.need("match")?;
         let result = if self.eat("<") {
             let ty = self.ty(0)?;
@@ -254,18 +270,22 @@ impl Parser {
         } else {
             None
         };
+        let start = self.at;
         let subject = self.expr(0, depth + 1)?;
+        self.cover_value_match(head, start);
         self.need("over")?;
         let mut arms = Vec::new();
         while !self.eat("end") {
+            let at = self.at;
             let pattern = self.pattern()?;
-            let value = self.expr(0, depth + 1)?;
+            let value = self.cover_value(at, |parser| parser.expr(0, depth + 1))?;
             self.eat(",");
             arms.push((pattern, value));
             if arms.len() > MAX_FIELDS {
                 return Err(error("match arm limit"));
             }
         }
+        self.cover_close();
         Ok(Expr::Match(result, Box::new(subject), arms))
     }
     /// `Msg.Run { id: 7 }`. A block never starts with `name :`.
@@ -477,7 +497,7 @@ impl Checker<'_> {
             None,
         )
     }
-    fn enum_of(&self, scope: &Scope, expr: &Expr) -> Result<Option<usize>, String> {
+    pub(super) fn enum_of(&self, scope: &Scope, expr: &Expr) -> Result<Option<usize>, String> {
         let unit = self.signature.unit;
         let ty = match expr {
             Expr::Name(name) if !scope.contains_key(name) => {
@@ -1036,7 +1056,13 @@ impl Checker<'_> {
         for (test, bindings, guard, body) in self.enum_patterns(subject.ty, local, arms, lender)? {
             let condition = self.guarded(scope, test, &bindings, guard, lender)?;
             let mut arm = scope.clone();
-            let code = self.bind_pattern(&mut arm, &bindings, lender)?;
+            let mut code = self.bind_pattern(&mut arm, &bindings, lender)?;
+            let body = if let Expr::Cover(site, body) = body {
+                code.insert(0, Instruction::Cover(*site));
+                body.as_ref()
+            } else {
+                body
+            };
             let value = self.expression_expected(&mut arm, body, result)?;
             if self.state_taken != taken {
                 return Err(error("critical state take inside a match expression"));

@@ -11,6 +11,6 @@ pub fnc main(): int {
   const count: int = 2;
   worker.send(rt take count);
   worker.send(count);
-  stop worker;
+  stop! worker;
   return 43;
 }

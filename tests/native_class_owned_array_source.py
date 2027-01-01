@@ -404,7 +404,7 @@ pub fnc main(): int {
   const items = spawn Worker();
   let mut ValueCell box = new ValueCell();
   box.items.send(5);
-  stop items;
+  stop! items;
   return 42;
 }
 """, "native actor send requires direct named ActorRef receiver"),
@@ -413,11 +413,12 @@ pub fnc main(): int {
   return rt take(shelf.first.size);
 }
 """, "native rt take requires a direct named class field"),
-    "immutable-owner": (CLASS + """pub fnc main(): int {
+    "immutable-owner-array-write": (CLASS + """pub fnc main(): int {
   let Shelf shelf = new Shelf();
+  shelf.first.add(1);
   return shelf.number;
 }
-""", "class with Array<int> fields requires let mut owner"),
+""", "mutation requires live let mut owner"),
     "forbid-reuse-after-move": (CLASS + """pub fnc main(): int {
   let mut Shelf shelf = new Shelf();
   let mut Shelf moved = rt take(shelf);
@@ -431,12 +432,13 @@ pub fnc main(): int {
   return first.number;
 }
 """, "class move requires live unborrowed owner"),
-    "forbid-immutable-move-target": (CLASS + """pub fnc main(): int {
+    "forbid-write-through-immutable-move-target": (CLASS + """pub fnc main(): int {
   let mut Shelf shelf = new Shelf();
   let Shelf moved = rt take(shelf);
+  moved.number = 1;
   return moved.number;
 }
-""", "moved Array<int> class requires let mut owner"),
+""", "class mutation requires let mut owner"),
     "forbid-shared-borrow-mutation": (CLASS + """fnc read(borrow Shelf shelf): int {
   shelf.first.add(1);
   return shelf.number;
@@ -590,7 +592,7 @@ def check(compiler, clang, source_root, sanitizers):
 pub fnc main(): int {
   const worker = spawn Worker();
   worker.send(1);
-  stop worker;
+  stop! worker;
   return 42;
 }
 """, encoding="utf-8")

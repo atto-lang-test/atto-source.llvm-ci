@@ -59,6 +59,7 @@ impl Parser {
             }
         }
         self.need(">")?;
+        self.cover_refuse("generic declarations");
         Ok(names)
     }
     /// Builders are made per written `ActorTargets<T>`, before copies exist.
@@ -97,13 +98,18 @@ impl Parser {
 
 /// A type or call reached by `walk`. The outermost type is given; an expression
 /// is given before its parts.
-enum Node<'a> {
+pub(super) enum Node<'a> {
     Type(&'a mut TypeSyntax),
     Expr(&'a mut Expr),
+    /// The target of an assignment, before its parts.
+    Place(&'a mut Expr),
 }
-type Visit<'a> = dyn FnMut(Node<'_>) -> Result<(), String> + 'a;
+pub(super) type Visit<'a> = dyn FnMut(Node<'_>) -> Result<(), String> + 'a;
 
-fn walk_parameters(parameters: &mut [Parameter], visit: &mut Visit<'_>) -> Result<(), String> {
+pub(super) fn walk_parameters(
+    parameters: &mut [Parameter],
+    visit: &mut Visit<'_>,
+) -> Result<(), String> {
     parameters
         .iter_mut()
         .try_for_each(|parameter| visit(Node::Type(&mut parameter.ty)))
@@ -136,6 +142,16 @@ fn walk_class(class: &mut RawClass, visit: &mut Visit<'_>) -> Result<(), String>
         .iter_mut()
         .try_for_each(|ty| visit(Node::Type(ty)))
 }
+fn walk_interface(interface: &mut RawInterface, visit: &mut Visit<'_>) -> Result<(), String> {
+    for method in &mut interface.methods {
+        walk_parameters(&mut method.params, visit)?;
+        visit(Node::Type(&mut method.result))?;
+    }
+    interface
+        .parents
+        .iter_mut()
+        .try_for_each(|ty| visit(Node::Type(ty)))
+}
 fn walk_actor(actor: &mut RawActor, visit: &mut Visit<'_>) -> Result<(), String> {
     for (input, output) in actor.contract.iter_mut().chain(&mut actor.pipe_contract) {
         visit(Node::Type(input))?;
@@ -152,6 +168,9 @@ fn walk_actor(actor: &mut RawActor, visit: &mut Visit<'_>) -> Result<(), String>
     for (hook, _) in hooks {
         walk_function(hook, visit)?;
     }
+    for block in &mut actor.migrations {
+        block.walk(visit)?;
+    }
     Ok(())
 }
 fn walk_unit(unit: &mut RawUnit, visit: &mut Visit<'_>) -> Result<(), String> {
@@ -159,10 +178,7 @@ fn walk_unit(unit: &mut RawUnit, visit: &mut Visit<'_>) -> Result<(), String> {
         walk_class(class, visit)?;
     }
     for interface in &mut unit.interfaces {
-        for method in &mut interface.methods {
-            walk_parameters(&mut method.params, visit)?;
-            visit(Node::Type(&mut method.result))?;
-        }
+        walk_interface(interface, visit)?;
     }
     for actor in &mut unit.actors {
         walk_actor(actor, visit)?;
@@ -177,7 +193,7 @@ fn walk_unit(unit: &mut RawUnit, visit: &mut Visit<'_>) -> Result<(), String> {
         .iter_mut()
         .try_for_each(|ty| visit(Node::Type(ty)))
 }
-fn walk_body(body: &mut [Stmt], visit: &mut Visit<'_>) -> Result<(), String> {
+pub(super) fn walk_body(body: &mut [Stmt], visit: &mut Visit<'_>) -> Result<(), String> {
     body.iter_mut()
         .try_for_each(|statement| walk_statement(statement, visit))
 }
@@ -194,14 +210,19 @@ fn walk_statement(statement: &mut Stmt, visit: &mut Visit<'_>) -> Result<(), Str
         | Stmt::Panic(value)
         | Stmt::Throw(value)
         | Stmt::Eval(value) => walk_expr(value, visit),
-        Stmt::Set(place, value) | Stmt::WriteChannel(place, value) => {
+        Stmt::Set(place, value) => {
+            visit(Node::Place(place))?;
+            walk_expr(place, visit)?;
+            walk_expr(value, visit)
+        }
+        Stmt::WriteChannel(place, value) => {
             walk_expr(place, visit)?;
             walk_expr(value, visit)
         }
         Stmt::For(init, condition, step, body) => {
             walk_statement(init, visit)?;
             walk_expr(condition, visit)?;
-            walk_statement(step, visit)?;
+            walk_body(step, visit)?;
             walk_body(body, visit)
         }
         Stmt::ForEach(_, _, values, body) => {
@@ -209,7 +230,7 @@ fn walk_statement(statement: &mut Stmt, visit: &mut Visit<'_>) -> Result<(), Str
             walk_body(body, visit)
         }
         Stmt::Loop(body) => walk_body(body, visit),
-        Stmt::Break | Stmt::Continue | Stmt::Cooperate => Ok(()),
+        Stmt::Break | Stmt::Continue | Stmt::Cooperate | Stmt::Cover(_) => Ok(()),
         Stmt::ActorMatch(value, arms) => {
             walk_expr(value, visit)?;
             for (ty, _, body) in arms {
@@ -247,7 +268,7 @@ fn walk_statement(statement: &mut Stmt, visit: &mut Visit<'_>) -> Result<(), Str
         }
     }
 }
-fn walk_expr(expr: &mut Expr, visit: &mut Visit<'_>) -> Result<(), String> {
+pub(super) fn walk_expr(expr: &mut Expr, visit: &mut Visit<'_>) -> Result<(), String> {
     visit(Node::Expr(expr))?;
     match expr {
         Expr::Int(_)
@@ -260,6 +281,7 @@ fn walk_expr(expr: &mut Expr, visit: &mut Visit<'_>) -> Result<(), String> {
         | Expr::Prefix(_, value)
         | Expr::Lambda(_, _, value)
         | Expr::NamedArg(_, value)
+        | Expr::Cover(_, value)
         | Expr::SelectPlan(value)
         | Expr::Early(value) => walk_expr(value, visit),
         Expr::Index(left, right)
@@ -344,6 +366,7 @@ fn walk_expr(expr: &mut Expr, visit: &mut Visit<'_>) -> Result<(), String> {
 
 enum Copy {
     Class(RawClass),
+    Interface(RawInterface),
     Function(RawFunction),
 }
 #[derive(Default)]
@@ -355,6 +378,7 @@ struct Expander {
     types: HashMap<(usize, String), bool>,
     actors: HashSet<(usize, String)>,
     classes: HashMap<(usize, String), RawClass>,
+    interfaces: HashMap<(usize, String), RawInterface>,
     /// By unit, name and parameter count, like every other function.
     functions: HashMap<(usize, String, usize), RawFunction>,
     made: HashSet<(usize, String, Option<usize>)>,
@@ -377,6 +401,10 @@ pub(super) fn expand(units: &mut [RawUnit]) -> Result<(), String> {
                 walk_class(&mut class, &mut |node| expander.node(index, node))?;
                 units[index].classes.push(class);
             }
+            Copy::Interface(mut interface) => {
+                walk_interface(&mut interface, &mut |node| expander.node(index, node))?;
+                units[index].interfaces.push(interface);
+            }
             Copy::Function(mut function) => {
                 walk_function(&mut function, &mut |node| expander.node(index, node))?;
                 units[index].functions.push(function);
@@ -391,9 +419,13 @@ impl Expander {
     fn declare(&mut self, index: usize, unit: &mut RawUnit) -> Result<(), String> {
         self.imports.push(unit.imports.clone());
         let key = |name: &str| (index, name.to_owned());
-        for interface in &unit.interfaces {
+        let (generic_interfaces, plain): (Vec<_>, Vec<_>) = std::mem::take(&mut unit.interfaces)
+            .into_iter()
+            .partition(|interface| !interface.type_parameters.is_empty());
+        for interface in &plain {
             self.types.insert(key(&interface.name), interface.public);
         }
+        unit.interfaces = plain;
         for item in &unit.enums {
             let (name, public) = item.export();
             self.types.insert(key(name), public);
@@ -421,6 +453,22 @@ impl Expander {
             parameters.extend(class.type_parameters.iter().cloned());
             self.classes.insert(key, class);
         }
+        for interface in generic_interfaces {
+            let key = key(&interface.name);
+            if RESERVED.contains(&interface.name.as_str())
+                || self.types.contains_key(&key)
+                || self.actors.contains(&key)
+                || self.classes.contains_key(&key)
+                || self.interfaces.contains_key(&key)
+            {
+                return Err(error(format!(
+                    "E_DUPLICATE: generic interface {}",
+                    interface.name
+                )));
+            }
+            parameters.extend(interface.type_parameters.iter().cloned());
+            self.interfaces.insert(key, interface);
+        }
         let (generic, plain): (Vec<_>, Vec<_>) = std::mem::take(&mut unit.functions)
             .into_iter()
             .partition(|function| !function.type_parameters.is_empty());
@@ -445,6 +493,7 @@ impl Expander {
             if self.types.contains_key(&key)
                 || self.actors.contains(&key)
                 || self.classes.contains_key(&key)
+                || self.interfaces.contains_key(&key)
             {
                 return Err(error(format!(
                     "E_GENERIC: type parameter {name} is also a declared type"
@@ -457,7 +506,7 @@ impl Expander {
         match node {
             Node::Type(ty) => self.ty(unit, ty),
             Node::Expr(Expr::Call(callee, arguments)) => self.callee(unit, callee, arguments.len()),
-            Node::Expr(_) => Ok(()),
+            Node::Expr(_) | Node::Place(_) => Ok(()),
         }
     }
     /// The unit and name of `name` or `import.name`, as written in `unit`.
@@ -468,7 +517,7 @@ impl Expander {
             _ => None,
         }
     }
-    /// Replaces the generic classes named in `ty` by their copies.
+    /// Replaces the generic classes and interfaces named in `ty` by their copies.
     fn ty(&mut self, unit: usize, ty: &mut TypeSyntax) -> Result<(), String> {
         if ty.name.first().is_some_and(|name| name == UNIT) {
             return Ok(());
@@ -479,6 +528,27 @@ impl Expander {
         let Some(key) = self.place(unit, &ty.name) else {
             return Ok(());
         };
+        if let Some(interface) = self.interfaces.get(&key) {
+            if key.0 != unit && !interface.public {
+                return Err(error(format!("private interface {}", interface.name)));
+            }
+            let mut interface = interface.clone();
+            let (name, arguments) =
+                self.bind(unit, &key.1, &interface.type_parameters, &ty.args)?;
+            if self.is_new((key.0, name.clone(), None))? {
+                interface.name.clone_from(&name);
+                interface.type_parameters.clear();
+                walk_interface(&mut interface, &mut |node| {
+                    if let Node::Type(ty) = node {
+                        substitute(ty, &arguments);
+                    }
+                    Ok(())
+                })?;
+                self.queue.push_back((key.0, Copy::Interface(interface)));
+            }
+            *ty = placed(key.0, name);
+            return Ok(());
+        }
         let Some(class) = self.classes.get(&key) else {
             return Ok(());
         };

@@ -263,6 +263,7 @@ fn store_class(class: &RawClass) -> RawClass {
                 name,
                 ty,
                 loan: Loan::Default,
+                rebind: false,
             })
             .collect(),
         result: syntax("void", vec![]),
@@ -484,6 +485,12 @@ impl Declarations {
                 let Ty::Class(class) = param.ty else {
                     return Err(error("row place for a parameter that is not an object"));
                 };
+                if param.rebind {
+                    return Err(error(format!(
+                        "E_INVERTED_ESCAPE: {} may replace {}, so it cannot take a stored row; pass snapshot()",
+                        signature.name, param.name
+                    )));
+                }
                 param.ty = Ty::Row(class);
             }
         }
@@ -499,6 +506,9 @@ impl Declarations {
                     name: STORE_PARAMETER.into(),
                     ty: Ty::Class(store),
                     loan: Loan::BorrowMut,
+                    declared: Loan::BorrowMut,
+                    transfer: false,
+                    rebind: false,
                 },
             );
             result = Ty::Void;

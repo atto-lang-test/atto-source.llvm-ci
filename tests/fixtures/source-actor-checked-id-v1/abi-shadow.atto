@@ -6,6 +6,6 @@ define serial actor Worker as {
 pub fnc oreslang_source_actor_send_id(): int { return 0; }
 pub fnc main(): int {
   const worker = spawn Worker();
-  stop worker;
+  stop! worker;
   return 43;
 }

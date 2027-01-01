@@ -28,7 +28,7 @@ fn operands(value: &mut Value) -> Option<Vec<&mut Value>> {
         | Value::ArrayPop(_, a)
         | Value::SumTest(_, _, a)
         | Value::SumUnwrap(_, _, a)
-        | Value::InterfaceCast(_, _, a)
+        | Value::InterfaceCast(a)
         | Value::Print(_, _, _, a)
         | Value::ToText(_, a)
         | Value::Await(_, a)
@@ -55,7 +55,7 @@ fn operands(value: &mut Value) -> Option<Vec<&mut Value>> {
         | Value::SuspCall(_, all)
         | Value::Call(_, all)
         | Value::CallOrdered(_, all, _) => all.iter_mut().collect(),
-        Value::InterfaceCall(_, _, receiver, all) => {
+        Value::InterfaceCall(_, receiver, all) => {
             let mut values = vec![receiver.as_mut()];
             values.extend(all);
             values
@@ -135,7 +135,10 @@ impl Collector<'_> {
                     self.code(body)?;
                 }
                 Instruction::Loop(body, _) => self.code(body)?,
-                Instruction::Break | Instruction::Continue | Instruction::Return(None) => {}
+                Instruction::Break
+                | Instruction::Continue
+                | Instruction::Cover(_)
+                | Instruction::Return(None) => {}
                 Instruction::Panic(value)
                 | Instruction::Throw(value)
                 | Instruction::Eval(value)
@@ -265,7 +268,10 @@ impl Rewriter<'_> {
                     self.code(body);
                 }
                 Instruction::Loop(body, _) => self.code(body),
-                Instruction::Break | Instruction::Continue | Instruction::Return(None) => {}
+                Instruction::Break
+                | Instruction::Continue
+                | Instruction::Cover(_)
+                | Instruction::Return(None) => {}
                 Instruction::Panic(value)
                 | Instruction::Throw(value)
                 | Instruction::Eval(value)
