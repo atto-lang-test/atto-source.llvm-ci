@@ -313,6 +313,9 @@ enum class MailRole { start, receive, tear_down, migrate, task };
 // What follows when a receive or hook has thrown and the other frames have run
 // their cleanup.
 enum class MailAfter { nothing, restart, fail };
+// The tear_down hook of an actor. When the program fails, the actor waits with
+// it until no receive is left anywhere and all newer actors have ended.
+enum class MailDown { no, waits, due, runs, over };
 struct MailFrame {
     MailLease image; // first, so that it is released last
     std::unique_ptr<OresSourceTaskContextV1> task;
@@ -365,6 +368,7 @@ struct MailActor {
     size_t reserved = 0;    // accepted messages of senders that have not committed
     size_t waiting_bytes = 0; // MailMessage::bytes of the inbox and the reserved messages
     bool spawned = false, dropped = false; // a reserved slot until spawned
+    MailDown down = MailDown::no;
     bool start_counted = false, stopping = false, forced = false, ended = false, kicked = false;
     // Lane state.
     MailCode code; // what new frames run; follows route between turns
@@ -377,8 +381,9 @@ struct MailActor {
     size_t receives = 0, tickets = 0;
     bool unwinding = false; // it ends or recovers, and the lane has marked the frames
     MailAfter after = MailAfter::nothing;  // not nothing: it recovers from a throw or raise
-    std::atomic<bool> cleanup_over{false}; // that cleanup ran out of time, or panicked
-    uint64_t cleanup_deadline = 0;         // of that cleanup; 0: none. Guarded by mailbox_mutex
+    bool cleanup_over = false;             // that cleanup ran out of time, or panicked
+    OresNativeWakeTicket limit{};          // the timer of that cleanup
+    uint64_t limits = 0;                   // such timers so far
     int64_t exclusive = 0; // the start or tear_down hook runs alone
     int64_t holder = 0;    // waits for output the source did not await
     bool started = false, restarted = false;
@@ -690,6 +695,24 @@ void mail_abandon_frame(OresSourceRootContextV1 &context, MailActor &mail, int64
         mail_release_frame(context, task);
     mail_forget_frame(mail, id);
 }
+// A cleanup before a restart has a time limit. Its timer is a wake of the actor
+// that belongs to no frame.
+constexpr uint64_t mail_limit_slot = 1;
+void mail_arm_limit(OresSourceRootContextV1 &context, LocalActor &actor) {
+    auto &mail = *actor.mail;
+    auto *const scheduler = own_scheduler(context, actor.ref);
+    const auto generation = ++mail.limits;
+    require(ores_native_actor_scheduler_reserve_wake(scheduler, actor.ref, actor.ref, mail_limit_slot, generation, 1, generation, &mail.limit));
+    require(ores_native_actor_scheduler_transfer_wake(scheduler, mail.limit));
+    ++mail.tickets;
+    if (!ores_native_actor_scheduler_arm_wake_timer(scheduler, mail.limit, cleanup_deadline_ns))
+        (void)publish_wake(context, mail.limit, ORES_NATIVE_WAKE_FAILED);
+}
+void mail_drop_limit(OresSourceRootContextV1 &context, MailActor &mail) {
+    if (mail.limit.slot_generation)
+        (void)publish_wake(context, mail.limit, ORES_NATIVE_WAKE_CANCELLED);
+    mail.limit = {};
+}
 size_t mail_abandon_all(OresSourceRootContextV1 &context, MailActor &mail) {
     const auto receives = mail.receives;
     mail.settled.clear();
@@ -716,9 +739,30 @@ void mail_trace_arrays(const MailActor &mail, int64_t frame) {
     }
 }
 #endif
+// The program has failed. Once no actor has a receive left, they run tear_down
+// one at a time, the newest first, so a child always before its creator.
+void mail_pass_down_locked(OresSourceRootContextV1 &context) {
+    if (!context.retiring)
+        return;
+    LocalActor *next = nullptr;
+    for (auto found = context.actors.rbegin(); found != context.actors.rend(); ++found) {
+        auto &actor = found->second;
+        if (!actor.mail || !actor.mail->forced || actor.mail->ended)
+            continue;
+        if (actor.mail->down != MailDown::waits)
+            return;
+        if (!next)
+            next = &actor;
+    }
+    if (!next)
+        return;
+    next->mail->down = MailDown::due;
+    mail_kick_locked(context, *next);
+}
 void mail_end(OresSourceRootContextV1 &context, LocalActor &actor, bool failed) {
     auto &mail = *actor.mail;
     (void)mail_abandon_all(context, mail);
+    mail_drop_limit(context, mail);
     mail_discard(context, actor);
 #if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
     for (size_t i = 0, arrays = 0; mail.memory && i < mail.memory->fields(); ++i) {
@@ -761,6 +805,7 @@ void mail_end(OresSourceRootContextV1 &context, LocalActor &actor, bool failed) 
         actor.terminal_kind = ORES_NATIVE_CONTROL_CANCELLED;
     mail_notify_locked(context, mail);
     mail_settle_locked(context, std::exchange(mail.outstanding, 0) + std::exchange(mail.start_counted, false));
+    mail_pass_down_locked(context);
 }
 void mail_started(OresSourceRootContextV1 &context, LocalActor &actor) {
     auto &mail = *actor.mail;
@@ -796,15 +841,14 @@ void mail_restart(OresSourceRootContextV1 &context, LocalActor &actor, size_t fa
     mail.memory = std::move(memory);
     mail.started = false;
     mail.restarted = true;
-    mail.unwinding = false;
+    mail.unwinding = mail.cleanup_over = false;
     mail.after = MailAfter::nothing;
+    mail_drop_limit(context, mail);
 #if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
     ++mail.events.incarnation;
 #endif
     mail_event(context, &actor, mail.code.image.get(), MailEventKind::restart);
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
-    mail.cleanup_deadline = 0;
-    mail.cleanup_over.store(false, std::memory_order_release);
     if (!std::exchange(mail.start_counted, true))
         ++context.mail_outstanding;
     mail.outstanding -= abandoned;
@@ -998,6 +1042,10 @@ void mail_begin(OresSourceRootContextV1 &context, LocalActor &actor, MailRole ro
         mail_event(context, &actor, image.get(), MailEventKind::receive, 0, message.sequence);
     } else
         mail.exclusive = id;
+    if (role == MailRole::tear_down) {
+        std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+        mail.down = MailDown::runs;
+    }
     ATTO_SCHEDULE_RECORD("B %lld %lld %d %llu %llu", (long long)id, (long long)actor.id, static_cast<int>(role),
                          (unsigned long long)message.sequence, (unsigned long long)message.ordinal);
     mail_run(context, actor, id, false, &message);
@@ -1079,8 +1127,8 @@ bool mail_adopt_locked(MailActor &mail) {
 // started it. Each has its own stack, so one that waits does not hold up the
 // others. A task that a cleanup starts is not cancelled.
 void mail_cut(MailActor &mail) {
-    if (std::exchange(mail.unwinding, true))
-        return;
+    if (std::exchange(mail.unwinding, true) || mail.down == MailDown::runs)
+        return; // tear_down goes on to its end
     for (auto &[id, frame] : mail.frames) {
         (void)id;
         if (frame.role != MailRole::task)
@@ -1110,10 +1158,12 @@ void mail_recover(OresSourceRootContextV1 &context, LocalActor &actor, int64_t i
         frame.status = ORES_SOURCE_ROOT_FAILED;
     } else
         mail_forget_frame(mail, id);
-    mail_cut(mail);
+    mail_arm_limit(context, actor);
+    mail.unwinding = false;
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
-    mail.cleanup_deadline = now_ns() + cleanup_deadline_ns;
-    context.mail_cleanup_check = std::min(context.mail_cleanup_check, mail.cleanup_deadline);
+    if (mail.down == MailDown::runs)
+        mail.down = MailDown::over;
+    mail_cut(mail);
     if (!receive)
         return;
     mail.start_counted = true; // the program does not end before the restart
@@ -1124,32 +1174,14 @@ void mail_recover(OresSourceRootContextV1 &context, LocalActor &actor, int64_t i
     }
 }
 bool mail_cleanup_over(const OresSourceRootContextV1 &context, const MailActor &mail) {
-    return context.cleanup_over.load(std::memory_order_acquire) || mail.cleanup_over.load(std::memory_order_acquire);
-}
-// Ends the cleanup of actors whose time for it is over. Called by the host loop.
-void mail_expire_cleanups(OresSourceRootContextV1 &context) {
-    std::lock_guard<std::mutex> guard(context.mailbox_mutex);
-    const auto now = now_ns();
-    if (now < context.mail_cleanup_check)
-        return;
-    context.mail_cleanup_check = UINT64_MAX;
-    for (auto &[id, actor] : context.actors) {
-        (void)id;
-        if (!actor.mail || !actor.mail->cleanup_deadline || actor.mail->ended)
-            continue;
-        if (now < actor.mail->cleanup_deadline) {
-            context.mail_cleanup_check = std::min(context.mail_cleanup_check, actor.mail->cleanup_deadline);
-            continue;
-        }
-        actor.mail->cleanup_deadline = 0;
-        actor.mail->cleanup_over.store(true, std::memory_order_release);
-        mail_kick_locked(context, actor); // its lane drops the frames
-    }
+    return mail.cleanup_over || context.cleanup_over.load(std::memory_order_acquire);
 }
 // True when the lane has something to do for it now.
 bool mail_can_unwind(const OresSourceRootContextV1 &context, const MailActor &mail) {
-    if (!mail.unwinding || mail.frames.empty() || mail_cleanup_over(context, mail))
+    if (!mail.unwinding || mail_cleanup_over(context, mail))
         return true;
+    if (mail.frames.empty())
+        return mail.down != MailDown::waits;
     if (mail.holder)
         return mail.frames.at(mail.holder).cut;
     return !mail.held.empty() || std::any_of(mail.frames.begin(), mail.frames.end(), [](const auto &item) { return item.second.cut; });
@@ -1179,12 +1211,28 @@ void mail_unwind(OresSourceRootContextV1 &context, LocalActor &actor, bool force
         mail.held.pop_front();
         mail_resume(context, actor, id, outcome);
     }
-    if (!mail.frames.empty() && !mail_cleanup_over(context, mail))
+    const bool over = mail_cleanup_over(context, mail);
+    if (!mail.frames.empty() && !over)
         return;
-    if (forced || mail.after == MailAfter::fail)
-        mail_end(context, actor, mail.after == MailAfter::fail);
-    else
+    if (!forced && mail.after != MailAfter::fail) {
         mail_restart(context, actor, 0);
+        return;
+    }
+    if (!over && mail.started && mail.after != MailAfter::fail && mail.code.descriptor->tear_down.init) {
+        std::unique_lock<std::mutex> lock(context.mailbox_mutex);
+        if (mail.down == MailDown::due) {
+            lock.unlock();
+            mail_begin(context, actor, MailRole::tear_down);
+            return;
+        }
+        if (mail.down == MailDown::no) {
+            mail.down = MailDown::waits;
+            mail_pass_down_locked(context);
+        }
+        if (mail.down == MailDown::waits || mail.down == MailDown::due)
+            return;
+    }
+    mail_end(context, actor, mail.after == MailAfter::fail);
 }
 // Ends every lane callback: keep going while there is runnable work, and
 // retire the physical actor once no wake can still name it.
@@ -1272,6 +1320,14 @@ void mail_wake(OresSourceRootContextV1 &context, LocalActor &actor, OresNativeWa
     auto &mail = *actor.mail;
     require(mail.tickets);
     --mail.tickets;
+    if (ticket.continuation_slot == mail_limit_slot) {
+        if (mail.limit.slot_generation == ticket.slot_generation && mail.limits == ticket.continuation_generation) {
+            mail.limit = {};
+            mail.cleanup_over = true; // its lane drops the frames
+        }
+        mail_next(context, actor);
+        return;
+    }
     const auto id = static_cast<int64_t>(ticket.continuation_slot - 2);
     const auto found = mail.frames.find(id);
     bool unwinds = mail.after != MailAfter::nothing;

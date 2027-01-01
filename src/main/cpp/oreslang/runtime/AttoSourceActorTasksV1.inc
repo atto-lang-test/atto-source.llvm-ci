@@ -291,7 +291,7 @@ void mail_returned(OresSourceRootContextV1 &context, LocalActor &actor, int64_t 
     auto &frame = mail.frames.at(id);
     const bool completed = status == ORES_SOURCE_ROOT_COMPLETED;
     if (mail.after != MailAfter::nothing && frame.task->unwinding.failed)
-        mail.cleanup_over.store(true, std::memory_order_release); // a panic: no other cleanup runs
+        mail.cleanup_over = true; // a panic: no other cleanup runs
     if (frame.role == MailRole::task) {
         if (status == ORES_SOURCE_ROOT_FAILED && !frame.task->cancelled)
             mail_discard(context, actor);

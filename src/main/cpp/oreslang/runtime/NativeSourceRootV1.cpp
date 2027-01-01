@@ -819,7 +819,6 @@ struct OresSourceRootContextV1 {
     std::map<std::string, std::shared_ptr<const MailType>> mail_message_types;
     uint64_t mail_image_ids = 1;
     uint64_t mail_drain_check = UINT64_MAX; // no migration has to be given up before; guarded by mailbox_mutex
-    uint64_t mail_cleanup_check = UINT64_MAX; // no cleanup before a restart has to end before; the same
     std::map<size_t, std::shared_ptr<MailRollout>> mail_rollouts; // by actor type; guarded by mailbox_mutex
     std::map<size_t, MailLosses> mail_losses;                     // the same
     std::map<int64_t, LocalActor> actors;
@@ -891,17 +890,19 @@ template <typename Frame> bool begin_cleanup(const OresSourceRootContextV1 &cont
     frame.unwinding.depth = frame.unwinding.cleanups;
     return frame.unwinding.active = frame.unwinding.deliver = true;
 }
+// A cleanup started this task and may wait for it, also while the program ends.
+bool cleanup_work(const OresSourceRootContextV1 &context, const OresSourceTaskContextV1 &task) {
+    return task.in_cleanup && !context.cleanup_over.load(std::memory_order_acquire);
+}
 // The process is ending, and with it this task.
 bool process_stops(const OresSourceRootContextV1 &context, const OresSourceTaskContextV1 &task) {
-    return context.retiring ||
-        (context.cancellation.load(std::memory_order_acquire) &&
-         !(task.in_cleanup && !context.cleanup_over.load(std::memory_order_acquire)));
+    return (context.retiring || context.cancellation.load(std::memory_order_acquire)) && !cleanup_work(context, task);
 }
 bool root_interrupted(const OresSourceRootContextV1 &context) {
     return context.cancellation.load(std::memory_order_acquire) && !cleaning(context, context);
 }
 bool task_may_operate(const OresSourceTaskContextV1 &task) {
-    return !task.owner->retiring || cleaning(*task.owner, task);
+    return !task.owner->retiring || cleaning(*task.owner, task) || cleanup_work(*task.owner, task);
 }
 OresSourceRootContextV1 *current(bool retirement = false) {
     if (!active || (!retirement && active->retiring) ||
@@ -1396,6 +1397,14 @@ void cancel_task_locked(OresSourceRootContextV1 &context, OresSourceTaskContextV
 bool unheard(const OresSourceTaskContextV1 &task) {
     return task.completed && task.error && !task.cancelled;
 }
+// A cleanup that still runs waits for this task.
+bool serves_cleanup(const OresSourceRootContextV1 &context, const OresSourceTaskContextV1 &task) {
+    if (task.cancelled || !cleanup_work(context, task))
+        return false;
+    const auto owner = context.tasks.find(task.owner_task);
+    return owner != context.tasks.end() && !owner->second->completed &&
+        (cleaning(context, *owner->second) || serves_cleanup(context, *owner->second));
+}
 void cancel_children_locked(OresSourceRootContextV1 &context, int64_t parent) {
     for (auto &[id, child] : context.tasks) {
         (void)id;
@@ -1409,9 +1418,9 @@ void cancel_task_locked(OresSourceRootContextV1 &context, OresSourceTaskContextV
     task.cancelled = true;
     if (task.unwinding.active && task.unwinding.scope)
         return; // a failed scope stopped it: that cleanup runs to its end first
-    cancel_children_locked(context, task.id);
     if (cleaning(context, task))
-        return;
+        return; // the tasks it has now belong to its cleanup
+    cancel_children_locked(context, task.id);
     if (task.pending.kind == PendingKind::actor_request) {
         const auto request = context.requests.find(task.pending.future);
         if (request != context.requests.end())
@@ -3171,7 +3180,8 @@ void retire(OresSourceRootContextV1 &context, bool success) {
             (void)id;
             if (!task->completed) {
                 success = false;
-                cancel_task_locked(context, *task);
+                if (!serves_cleanup(context, *task))
+                    cancel_task_locked(context, *task);
             } else if (unheard(*task)) {
                 success = false; // nobody awaited it, so it is the failure of main
                 failed_task = "a task that nobody awaited failed: " + task->error->message + "\n";
@@ -3438,7 +3448,7 @@ void limit_cleanup(OresSourceRootContextV1 &context, const sigset_t &signals, bo
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
     for (const auto &[id, task] : context.tasks) {
         (void)id;
-        if (task->unwinding.active && task->ticket.slot_generation)
+        if ((task->unwinding.active || task->in_cleanup) && task->ticket.slot_generation)
             (void)publish_wake(context, task->ticket, ORES_NATIVE_WAKE_CANCELLED);
     }
     for (auto &[id, actor] : context.actors) {
@@ -3589,7 +3599,6 @@ int run(OresSourceRootContextV1 &context) {
                 (void)publish_wake(context, context.ticket, ORES_NATIVE_WAKE_CANCELLED);
         }
         limit_cleanup(context, signals, false, cleanup_deadline);
-        mail_expire_cleanups(context);
     }
     lock.unlock();
     // A root guest can retire before cancelled descendants finish their
@@ -3623,7 +3632,6 @@ int run(OresSourceRootContextV1 &context) {
         if (settled)
             break;
         limit_cleanup(context, signals, true, cleanup_deadline);
-        mail_expire_cleanups(context);
         std::unique_lock<std::mutex> retirement_lock(context.finish_mutex);
         context.finished.wait_for(retirement_lock, host_poll);
     }
