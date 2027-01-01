@@ -155,6 +155,22 @@ int main() {
                has(record(method, "main"), "{\"op\":\"Borrow\",\"owner\":1,\"loan\":1,\"kind\":\"Mutable\"}"),
            "a mut receiver is an exclusive loan on both sides", method);
 
+    // A call that changes the object through a named loan writes through it. The
+    // method does not say `mut self`: its body does.
+    const std::string lent = report(
+        "define class W as\n  pub let int x = 1;\n"
+        "  pub fnc grow(): int { self.x = self.x + 1; return self.x; }\nend\n"
+        "fnc bump(mut W w): int { w.x = w.x + 1; return w.x; }\n"
+        "pub fnc main(): int {\n  let mut W a = new W();\n  val w = borrow! mut a;\n"
+        "  let int k = w.grow();\n  return k + bump(borrow! mut w);\n}\n",
+        "lent.atto", kSha);
+    const std::string lent_main = record(lent, "main");
+    const std::string write = "{\"op\":\"WriteThrough\",\"owner\":1,\"loan\":1}";
+    const auto first_write = lent_main.find(write);
+    expect(has(lent_main, "\"verdict\":\"accept\"") && first_write != std::string::npos &&
+               lent_main.find(write, first_write + 1) != std::string::npos,
+           "a changing call through a loan is a write through it", lent_main);
+
     // A returned class moves out of the function, and the caller owns it.
     const std::string result = report(
         "define class R as\n  pub let int x = 1;\nend\n"

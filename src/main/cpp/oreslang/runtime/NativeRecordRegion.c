@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -10,8 +11,8 @@
  * int64 slots whatever the real field count). They are now packed in a bump
  * arena at their exact size: a 16-byte header plus 8 bytes per actual field.
  * A 32-bit offset index maps each logical slot to its record. Records are
- * never freed one by one (the whole region ends at once), so a bump arena is
- * the optimal layout. NativeRegionHandle.h defines the handle layout.
+ * freed from the top only, by a loop round or when the whole region ends, so a
+ * bump arena is the optimal layout. NativeRegionHandle.h defines the handle layout.
  * No payload address ever escapes, and growth only moves the arena, never a
  * logical identity. */
 enum { RECORD_LIMIT = 65536, FIELD_LIMIT = 16 };
@@ -44,6 +45,7 @@ typedef struct {
     size_t count, capacity;
     uint64_t generation;
     int active, failed, exclusive;
+    int guest;                /* compiled main: no caller looks at failed in time */
 } Region;
 typedef struct {
     Region storage;
@@ -112,6 +114,31 @@ int64_t ores_record_region_begin(void) {
     return begin_region(&region, NULL);
 }
 
+/* Printed lines may still be queued for the string region's writer thread.
+ * NativeStringRegion.c overrides this no-op when it is linked. */
+void ores_string_panic_flush(void);
+__attribute__((weak)) void ores_string_panic_flush(void) {}
+
+int64_t ores_record_region_begin_guest(void) {
+    const int64_t status = ores_record_region_begin();
+    if (!status) region.guest = 1;
+    return status;
+}
+
+/* A compiled program uses the handle without looking at it, and a failed
+ * region reads as zeros, so it must not run on. Hosts of other regions check
+ * the result of the turn. */
+static int64_t refuse_record(Region* r) {
+    r->failed = 1;
+    if (!r->guest) return 0;
+    ores_string_panic_flush();
+    if (r->count >= RECORD_LIMIT)
+        fprintf(stderr, "atto: stopped: more than %d Option, Result or class values in memory\n", RECORD_LIMIT);
+    else
+        fputs("atto: stopped: no memory for another Option, Result or class value\n", stderr);
+    abort();
+}
+
 /* One growth event (one allocation attempt) covers both arrays, so the
  * failure-injection hook counts growth exactly as before. Failure leaves the
  * region unchanged apart from marking it failed. */
@@ -147,16 +174,15 @@ int64_t ores_record_new_mutable(int64_t schema, int64_t fields, const int64_t* v
                               uint64_t writable_fields) {
     Region* r = current_region();
     if (!r->active || r->failed || schema <= 0 || fields < 0 || fields > FIELD_LIMIT ||
-            (fields != 0 && !values) || r->count >= RECORD_LIMIT ||
+            (fields != 0 && !values) ||
             (fields >= 0 && fields <= FIELD_LIMIT && (writable_fields >> (unsigned)fields) != 0)) {
         r->failed = 1;
         return 0;
     }
+    if (r->count >= RECORD_LIMIT) return refuse_record(r);
     const size_t bytes = sizeof(RecordHeader) + (size_t)fields * sizeof(int64_t);
-    if ((r->count == r->capacity || r->arena_capacity - r->used < bytes) && !grow(r, bytes)) {
-        r->failed = 1;
-        return 0;
-    }
+    if ((r->count == r->capacity || r->arena_capacity - r->used < bytes) && !grow(r, bytes))
+        return refuse_record(r);
     RecordHeader header = {schema, (uint32_t)fields, (uint32_t)writable_fields};
     memcpy(r->arena + r->used, &header, sizeof header);
     if (fields) memcpy(r->arena + r->used + sizeof header, values, (size_t)fields * sizeof(int64_t));
@@ -458,6 +484,72 @@ int32_t ores_record_resource_drop(int64_t handle, int64_t schema, OresRecordReso
     // Retire before calling the native destructor. Even a callback failure
     // cannot leave a second destruction authority behind.
     attachment->drop(context);
+    return 1;
+}
+
+int64_t ores_record_round_begin(void) {
+    const Region* r = current_region();
+    return r->active ? ores_region_handle(r->generation, r->count) : 0;
+}
+
+int32_t ores_record_round_end(int64_t mark, int64_t* kept, int64_t count) {
+    Region* r = current_region();
+    const size_t base = ores_region_handle_slot(mark);
+    if (mark <= 0 || !r->active || r->failed || count < 0 || (count && !kept) ||
+            ores_region_handle_generation(mark) != r->generation || base >= r->count) return 0;
+    for (const RecordResource* attached = r->resources; attached; attached = attached->next) {
+        if (attached->slot <= base) continue;
+        if (attached->context) return 0; /* still owns something */
+        for (int64_t i = 0; i < count; ++i)
+            if (kept[i] == ores_region_handle(r->generation, attached->slot)) return 0;
+    }
+    for (RecordResource** link = &r->resources; *link;) {
+        RecordResource* attached = *link;
+        if (attached->slot <= base) { link = &attached->next; continue; }
+        *link = attached->next;
+        free(attached);
+    }
+    /* Move the kept records down in slot order, which is also arena order. */
+    const int64_t end = ores_region_handle(r->generation, r->count);
+    size_t top = base, used = r->index[base];
+    for (int64_t last = mark;;) {
+        int64_t next = 0;
+        for (int64_t i = 0; i < count; ++i)
+            if (kept[i] > last && kept[i] <= end && (!next || kept[i] < next)) next = kept[i];
+        if (!next) break;
+        last = next;
+        const size_t at = r->index[ores_region_handle_slot(next) - 1];
+        RecordHeader header;
+        memcpy(&header, r->arena + at, sizeof header);
+        const size_t bytes = sizeof header + (size_t)header.count * sizeof(int64_t);
+        memmove(r->arena + used, r->arena + at, bytes);
+        r->index[top++] = (uint32_t)used;
+        used += bytes;
+        /* No new handle is above `last`, so none is taken for an old one. */
+        const int64_t moved = ores_region_handle(r->generation, top);
+        for (int64_t i = 0; i < count; ++i) if (kept[i] == next) kept[i] = moved;
+    }
+    r->count = top;
+    r->used = used;
+    return 1;
+}
+
+/* One round of a loop: what it makes after the mark goes when it ends. */
+int64_t ores_record_region_mark(void) {
+    const Region* r = current_region();
+    return r->active ? ores_region_handle(r->generation, r->count) : -1;
+}
+/* The caller proves that no record from after the mark is used again. A mark of
+ * another region, or a record with a native resource, frees nothing. */
+int32_t ores_record_region_release(int64_t mark) {
+    Region* r = current_region();
+    const size_t kept = ores_region_handle_slot(mark);
+    if (mark < 0 || !r->active || r->failed || kept >= r->count ||
+            mark != ores_region_handle(r->generation, kept)) return 0;
+    for (const RecordResource* attached = r->resources; attached; attached = attached->next)
+        if (attached->slot > kept) return 0;
+    r->used = r->index[kept];
+    r->count = kept;
     return 1;
 }
 

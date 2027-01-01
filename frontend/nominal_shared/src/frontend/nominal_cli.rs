@@ -34,6 +34,10 @@ pub enum CliOp {
     ByteOptionTake(i64),
     ByteOptionSet(i64),
     Nio(NioOp),
+    /// The entry function, and which options are given: 1 name, 2 stack size.
+    ThreadCreate(usize, i64),
+    ThreadRun,
+    ThreadRunResult(i64),
     ArgsCount,
     Arg,
     Stdin,
@@ -69,6 +73,9 @@ pub enum CliOp {
     TaskAwait,
     TaskCancel,
     TaskDiscard,
+    TaskScopeOpen,
+    /// The scope and how its body ended. Only the last cleanup of a scope.
+    TaskScopeClose,
     ActorStateGet(usize, i64, bool),
     ActorStateSet(usize, i64),
     ActorScalarStateSet(usize),
@@ -86,17 +93,18 @@ pub enum CliOp {
     PipeSpawn(usize, i64, SupervisorSelection),
     PipeAwaitDone(i64),
     PipeEmit,
-    MailSpawn(usize, SupervisorSelection),
+    /// Spawns and sends end with their statement, if the source has a plan.
+    MailSpawn(usize, SupervisorSelection, Option<u32>),
     /// The actor, the position of the message in its mail type, and the schema.
-    MailSend(usize, usize, i64),
+    MailSend(usize, usize, i64, Option<u32>),
     MailReserve(usize),
     /// Whether this start hook follows a restart, and whether its state
     /// writes then outlive the stored state.
-    MailRestarted(bool),
-    MailStart,
+    MailRestarted,
+    MailStart(Option<u32>),
     MailSlotDrop,
     MailTargets,
-    MailBroadcast,
+    MailBroadcast(Option<u32>),
     MailReport,
     MailStateGet(usize),
     MailStateSet(usize),
@@ -197,7 +205,7 @@ impl Checker<'_> {
             if !returned {
                 continuing_reply |= self.claimed_http;
                 if let Some(previous) = &mut continuing {
-                    Self::check_request_join(scope, previous, &arm_scope)?;
+                    self.check_request_join(scope, previous, &arm_scope)?;
                     for (name, binding) in scope.iter() {
                         if matches!(binding.ty, Ty::TryWrite(_))
                             && previous[name].moved != arm_scope[name].moved
@@ -684,8 +692,8 @@ impl Checker<'_> {
 }
 
 // Each admitted snapshot row starts a fresh ephemeral generation. Reject a
-// direct String escape through a loop-carried local; owned record/array
-// publication must use its typed retained-storage path.
+// String or an object that escapes through a loop-carried local or a field;
+// owned record/array publication must use its typed retained-storage path.
 pub(super) fn rebinds_outer_text(
     code: &[Instruction],
     local_start: usize,
@@ -693,11 +701,19 @@ pub(super) fn rebinds_outer_text(
 ) -> bool {
     code.iter().any(|instruction| match instruction {
         Instruction::Set(index, _) => {
-            *index < local_start && matches!(local_types[*index], Ty::Text | Ty::Data(_))
+            let ty = local_types[*index];
+            *index < local_start
+                && (matches!(ty, Ty::Text | Ty::Data(_)) || (ty.owner() && ty != Ty::Bytes))
         }
+        // An exchange (`true`) stores an object that it already had.
+        Instruction::SetField(_, _, ty, _, _, false) => ty.owner() && !matches!(ty, Ty::Array(_)),
         Instruction::If(_, yes, no) | Instruction::Try(yes, _, no) => {
             rebinds_outer_text(yes, local_start, local_types)
                 || rebinds_outer_text(no, local_start, local_types)
+        }
+        Instruction::Protect(body, _, _, cleanup) => {
+            rebinds_outer_text(body, local_start, local_types)
+                || rebinds_outer_text(cleanup, local_start, local_types)
         }
         Instruction::For(init, _, step, body, _) => {
             rebinds_outer_text(init, local_start, local_types)

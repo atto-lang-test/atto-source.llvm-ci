@@ -348,6 +348,23 @@ static void exchange_and_copy(void) {
     oreslang_int_array_drop(d, b); oreslang_int_array_drop(d, c); oreslang_int_array_drop(s, a);
     oreslang_int_array_region_close(s); oreslang_int_array_region_close(d);
 }
+/* A view stays where it is while the array grows, loses and trades elements. */
+static void views(void) {
+    OresNativeIntArrayRegion *s = oreslang_int_array_region_open(), *d = oreslang_int_array_region_open();
+    const uint64_t a = oreslang_int_array_new(s), b = oreslang_int_array_new(d);
+    const AttoIntArrayView *const first = atto_int_array_view(s, a), *const second = atto_int_array_view(d, b);
+    CHECK(first->length == 0);
+    for (int i = 0; i < 1000; ++i) oreslang_int_array_add(s, a, i);
+    CHECK(atto_int_array_view(s, a) == first && first->length == 1000 && first->values[999] == 999);
+    first->values[3] = 42;
+    CHECK(oreslang_int_array_get(s, a, 3) == 42);
+    oreslang_int_array_add(d, b, 7);
+    CHECK(oreslang_int_array_try_exchange(s, a, d, b) == ORES_NATIVE_ARRAY_OK);
+    CHECK(first->length == 1 && first->values[0] == 7 && second->length == 1000 && second->values[3] == 42);
+    oreslang_int_array_drop(s, a); oreslang_int_array_drop(d, b);
+    CHECK(first->length == 0 && first->values == NULL);
+    oreslang_int_array_region_close(s); oreslang_int_array_region_close(d);
+}
 static void *take_block(void *context, size_t bytes) { (void)context; return calloc(1, bytes); }
 static void give_block(void *context, void *data) { (void)context; free(data); }
 static void invalid_exchange(int mode) {
@@ -364,12 +381,20 @@ static void invalid_exchange(int mode) {
         CHECK(oreslang_int_array_try_region_open_cli_in(&own, &memory) == ORES_NATIVE_ARRAY_OK);
         (void)oreslang_int_array_try_exchange(s, a, own, oreslang_int_array_new(own));
     }
+    if (mode == 5) { oreslang_int_array_drop(s, a); (void)atto_int_array_view(s, a); }
+    if (mode == 6) (void)atto_int_array_view(d, a); // another region's array
+    if (mode == 7) { // an array that owns others has no view
+        uint64_t child = oreslang_int_array_new(s), *places[] = {&child};
+        CHECK(oreslang_int_array_try_add_owned(s, a, 1, 1, places) == ORES_NATIVE_ARRAY_OK);
+        (void)atto_int_array_view(s, a);
+    }
     _exit(0);
 }
 
 int main(void) {
     exchange_and_copy();
-    for (int i = 0; i != 5; ++i) {
+    views();
+    for (int i = 0; i != 8; ++i) {
         pid_t child = fork(); CHECK(child >= 0);
         if (!child) invalid_exchange(i);
         int status = 0; CHECK(waitpid(child, &status, 0) == child);

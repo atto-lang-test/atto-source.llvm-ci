@@ -1212,8 +1212,8 @@ fn native_remainder_parity(compiler: &Path, clang: &Path) -> Result<(), String> 
         ("mod-runtime", format!("{mod_fn}pub fnc main(): int {{ return m(-9, 4); }}\n"), 3),
         ("mod-runtime-min-minus-one", format!("{mod_fn}pub fnc main(): int {{ return m({min}, -1) + 5; }}\n"), 5),
         ("mod-full-width", format!("{mod_fn}pub fnc main(): int {{ return (m(-1, {min}) == 9223372036854775807) ? 0 : 1; }}\n"), 0),
-        ("bitxor", "pub fnc main(): int { return Integer.bitXor(5, 3); }\n".into(), 6),
-        ("bitxor-full-width", format!("pub fnc main(): int {{ return (Integer.bitXor({min}, 9223372036854775807) == -1) ? 0 : 1; }}\n"), 0),
+        ("bitxor", "pub fnc main(): int { return Integer.bit_xor(5, 3); }\n".into(), 6),
+        ("bitxor-full-width", format!("pub fnc main(): int {{ return (Integer.bit_xor({min}, 9223372036854775807) == -1) ? 0 : 1; }}\n"), 0),
         ("double-caret-int", "pub fnc main(): int { return 7 ^^ 3; }\n".into(), 4),
         ("double-caret-bool", "pub fnc main(): int { return (true ^^ false) ? 0 : 1; }\n".into(), 0),
         ("bool-xor", "pub fnc main(): int { return (Xor(true, false) && !Xor(true, true)) ? 0 : 1; }\n".into(), 0),
@@ -1311,7 +1311,7 @@ fn native_remainder_parity(compiler: &Path, clang: &Path) -> Result<(), String> 
         )?;
     }
     println!(
-        "Native Integer.div_trunc/rem/mod/bitXor: {} compiled cases and {} divisor traps at -O0/-O2, {} reserved-operator negatives",
+        "Native Integer.div_trunc/rem/mod/bit_xor: {} compiled cases and {} divisor traps at -O0/-O2, {} reserved-operator negatives",
         positives.len(), traps.len(), negatives.len()
     );
     Ok(())

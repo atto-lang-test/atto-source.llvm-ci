@@ -53,3 +53,8 @@ check_killed_mutant generation-fence "$workspace/no-generation-fence.c"
 
 replace_exact_once 'owner != current ||' '0 ||' "$workspace/no-scratch-write-fence.c"
 check_killed_mutant scratch-write-fence "$workspace/no-scratch-write-fence.c"
+
+replace_exact_once '            if (kept[i] == ores_region_handle(r->generation, attached->slot)) return 0;' '            (void)i;' "$workspace/no-round-owner-fence.c"
+check_killed_mutant round-owner-fence "$workspace/no-round-owner-fence.c"
+replace_exact_once 'if (kept[i] == next) kept[i] = moved;' '(void)moved;' "$workspace/no-round-new-handle.c"
+check_killed_mutant round-new-handle "$workspace/no-round-new-handle.c"

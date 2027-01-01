@@ -11,6 +11,7 @@
 #include "oreslang/frontend/NamedRecursiveScalarSource.hpp"
 #include "oreslang/frontend/SourceInput.hpp"
 #include "oreslang/frontend/PortableUnicodeIdentifier.hpp"
+#include "oreslang/frontend/PrimitiveSpelling.hpp"
 #include "oreslang/frontend/QuantityUnit.hpp"
 #include "oreslang/frontend/VerifiedI64Range.hpp"
 #include "oreslang/frontend/VerifiedProtocol.hpp"
@@ -30,6 +31,7 @@
 #include "oreslang/types/NativeScalarTypes.hpp"
 #include "oreslang/types/InvertedProductionSourceMir.hpp"
 #include "oreslang/types/NativeSumTypes.hpp"
+#include "oreslang/types/NominalErrorAdmission.hpp"
 
 #include <array>
 #include <algorithm>
@@ -77,9 +79,9 @@ public:
     friend constexpr bool operator==(const char* a, TokenText b) { return TokenText(a) == b; }
     friend constexpr bool operator!=(TokenText a, TokenText b) { return !(a == b); }
     friend constexpr bool operator!=(TokenText a, std::string_view b) { return !(a == b); }
-    friend constexpr bool operator!=(std::string_view a, TokenText b) { return !(a == b); }
+    [[maybe_unused]] friend constexpr bool operator!=(std::string_view a, TokenText b) { return !(a == b); }
     friend constexpr bool operator!=(TokenText a, const char* b) { return !(a == b); }
-    friend constexpr bool operator!=(const char* a, TokenText b) { return !(a == b); }
+    [[maybe_unused]] friend constexpr bool operator!=(const char* a, TokenText b) { return !(a == b); }
 private:
     bool literal_ = false;
 };
@@ -245,6 +247,7 @@ bool reserved(std::string_view name) {
         "panic", "recover", "val", "const",
         "let", "mut", "self", "true", "false", "null", "obj", "arr",
         "gpu", "cpu", "quantum", "over", "int", "bool",
+        "i8", "i16", "i32", "u8", "u16", "u32", "u64",
         "Some", "None", "Ok", "Err", "critical-read", "critical-write", "nb-select"
     };
     return std::find(std::begin(words), std::end(words), name) != std::end(words);
@@ -350,6 +353,7 @@ public:
 
     Token next() {
         Token token = scan();
+        resolve_primitive(token);
         if (!module_paths_) return token;
         const std::string_view before = std::exchange(previous_, spelling(token));
         if (token.kind != Kind::Identifier || before == "." ||
@@ -358,6 +362,20 @@ public:
     }
 
 private:
+    // Import-free type names such as int64 and boolean become the one spelling
+    // the parser knows. A member name after '.' keeps its own spelling.
+    void resolve_primitive(Token& token) {
+        const std::string_view before = std::exchange(before_primitive_, spelling(token));
+        if (token.kind != Kind::Identifier || before == "." || before == "?.") return;
+        const auto canonical = frontend::canonical_primitive(token.text);
+        if (canonical == std::string_view(token.text)) return;
+        if (before == "type" || before == "alias" || before == "class" ||
+                before == "enum" || before == "struct")
+            throw std::runtime_error("E_TYPE_ALIAS_SHADOWED: " + std::string(token.text) +
+                " is a primitive type name and cannot be declared (at byte " +
+                std::to_string(token.offset) + ")");
+        token.text = canonical;
+    }
     // Quoted text never counts as a keyword or a dot.
     static std::string_view spelling(const Token& token) {
         return token.kind == Kind::Identifier || token.kind == Kind::Symbol ? std::string_view(token.text) : std::string_view{};
@@ -734,7 +752,7 @@ private:
             return {Kind::Symbol, source_.substr(start, 1), start};
         }
         if (ch == '^')
-            throw std::runtime_error("'^' is reserved and is not AttoLang source syntax; use Integer.bitXor(a, b) at byte "
+            throw std::runtime_error("'^' is reserved and is not AttoLang source syntax; use Integer.bit_xor(a, b) at byte "
                                      + std::to_string(start));
         throw std::runtime_error("unsupported Oreslang token at byte "
                                  + std::to_string(start));
@@ -748,6 +766,7 @@ private:
     std::size_t at_ = 0;
     bool allow_pointer_int_ = false; // only the exact opt-in closed-world profile
     ChannelLexing channel_lexing_;
+    std::string_view before_primitive_;
     std::shared_ptr<const ModulePaths> module_paths_;
     std::string_view previous_; // last token text, kept only with module_paths_
 };
@@ -828,6 +847,26 @@ bool nonthrowing_protected_read(const Expression& expr) {
             expr.kind == Expression::Kind::Variable) return true;
     return expr.kind == Expression::Kind::Field && expr.left &&
            expr.left->kind == Expression::Kind::Variable;
+}
+
+// The protected result of an overflow catch: int arithmetic over reads, plus
+// calls. Code generation checks that each callee is the same kind of arithmetic.
+bool native_overflow_catch_tree(const Expression& expr, bool& may_overflow, std::size_t depth = 1) {
+    require_expression_depth(depth, expr);
+    using K = Expression::Kind;
+    if (expr.kind == K::Integer || expr.kind == K::Variable ||
+            (expr.kind == K::Field && expr.left && expr.left->kind == K::Variable)) return true;
+    const bool unary = expr.kind == K::Negate || expr.kind == K::Abs;
+    if (unary || expr.kind == K::Add || expr.kind == K::Subtract || expr.kind == K::Multiply) {
+        may_overflow = true;
+        return expr.left && native_overflow_catch_tree(*expr.left, may_overflow, depth + 1) &&
+            (unary || (expr.right && native_overflow_catch_tree(*expr.right, may_overflow, depth + 1)));
+    }
+    if (expr.kind != K::Call) return false;
+    may_overflow = true;
+    return std::all_of(expr.arguments.begin(), expr.arguments.end(), [&](const auto& argument) {
+        return argument && native_overflow_catch_tree(*argument, may_overflow, depth + 1);
+    });
 }
 
 // Restrict arithmetic to checked scalar reads. General calls, array
@@ -1309,6 +1348,26 @@ bool namespace_checked_scalar_main(const Program& program) {
         && !program.functions.front().caught_throw_value;
 }
 
+// An entry file with a `use namespace` header. Its header adds no identity to
+// link, so it may hold plain functions when it declares an extension method or
+// imports files. Other multi-function namespaced programs stay rejected until
+// verified package linking exists.
+bool namespace_function_entry(const Program& program, bool has_extensions) {
+    return (has_extensions || !program.imports.empty() || program.linked_units > 1) &&
+        program.module.empty() && program.namespace_imports.empty() &&
+        program.exports.empty() && program.actors.empty() &&
+        (program.classes.empty() || program.linked_units > 1) &&
+        program.contracts.empty() && program.conforms.empty() &&
+        program.type_only_declarations.empty() && program.type_constraint_descriptors.empty() &&
+        program.inverted_structs.empty() && !program.inverted_main &&
+        !program.pointer_int_plan && program.cooperative_loops.empty() &&
+        program.generators.empty() &&
+        std::any_of(program.functions.begin(), program.functions.end(), [](const Function& fn) {
+            return fn.name == "main" && fn.exported && fn.parameters.empty() &&
+                fn.generic_parameters.empty() && !fn.async_source_i64;
+        });
+}
+
 // Calls `visit(source, offset)` for each `${...}` of a template token. Stops at
 // a malformed one, which the parser reports.
 template <class Visit>
@@ -1474,6 +1533,14 @@ std::shared_ptr<const ModulePaths> dotted_module_paths(std::string_view source, 
             before = token;
             token = look.next();
             if (!header || token.kind != Kind::Identifier) continue;
+            // No part of a module name is a reserved word (atto-spec chapter 16,
+            // which also lists `shared`; elsewhere this parser allows it).
+            const auto keyword = [](const Token& part) {
+                return part.kind == Kind::Identifier && part.text != "pattern" && (reserved(part.text) || part.text == "shared");
+            };
+            if (keyword(token))
+                throw std::length_error("E_RESERVED: '" + std::string(token.text) +
+                                        "' cannot be used in a module name at byte " + std::to_string(token.offset));
             const std::string root(token.text);
             std::string path = root;
             std::size_t count = 1;
@@ -1481,7 +1548,7 @@ std::shared_ptr<const ModulePaths> dotted_module_paths(std::string_view source, 
             while ((token = look.next()).kind == Kind::Symbol && token.text == ".") {
                 before = token;
                 token = look.next();
-                if (token.kind != Kind::Identifier || reserved(token.text)) break;
+                if (token.kind != Kind::Identifier || keyword(token)) break;
                 if (++count <= ModulePaths::kMaxComponents)
                     path.append(1, '.').append(token.text);
                 before = token;
@@ -1545,6 +1612,12 @@ public:
         module_names_.insert(modules->bound.begin(), modules->bound.end());
     }
 
+    /** `borrow! c` or `borrow! mut c` of a named place. */
+    static bool is_class_loan(const Expression& e) {
+        return (e.kind == Expression::Kind::Borrow || e.kind == Expression::Kind::BorrowMut) &&
+            e.left && e.left->kind == Expression::Kind::Variable;
+    }
+
     // Shared by the ordinary callable parser and the closed aggregate
     // lowerer. A two-token "byval p" or "rebind p" can name a nominal
     // type. Neither that spelling nor a name-first binding is a modifier.
@@ -1589,6 +1662,21 @@ public:
                     fail("E_BYVAL_BORROW: expected attached borrow! and whitespace");
                 advance();
         };
+        // In this profile a shallow temporary contains only checked integer
+        // leaves. Its identity cannot escape or be observed, and it has no
+        // drop work. Forwarding the immutable SSA value elides the copy.
+        // Never apply this rule to formals, rebinding or unverified layouts.
+        auto argument_marker = [&]() {
+            if (peek_next().text!="!") return;
+            if (token_.text=="borrow") { read_marker(); return; }
+            if (token_.text!="copy") return;
+            const auto bang=token_.offset+4;
+            advance();
+            if (token_.offset!=bang || bang+1>=source_.size() ||
+                !std::isspace(static_cast<unsigned char>(source_[bang+1])))
+                fail("E_BYVAL_COPY: expected attached copy! and whitespace");
+            advance();
+        };
         struct Signature {
             unsigned prefix;
             std::optional<Parameter> loan;
@@ -1601,7 +1689,7 @@ public:
         // every nesting boundary so no implicit padding enters a slot.
         auto width=[](std::string_view t) -> unsigned {
             if (t=="i32" || t=="u32") return 4;
-            if (t=="i64" || t=="u64") return 8;
+            if (t=="int" || t=="u64") return 8;
             return 0;
         };
         struct Leaf { std::string path, type; unsigned offset; };
@@ -1688,8 +1776,7 @@ public:
                 Parameter formal;
                 formal.mode=Parameter::Mode::Borrow;
                 read_passing_prefix(formal, !second_pair);
-                if (token_.text=="borrow" && (type!="borrow" || peek_next().text=="!"))
-                    read_marker();
+                refuse_signature_operator();
                 if (token_.text!=type) {
                     if (token_.text=="byref") fail("E_BYVAL_MODE: byref is not a parameter modifier");
                     if (token_.text=="mut" || token_.text=="take" || token_.text=="share" ||
@@ -1899,7 +1986,7 @@ public:
                         args+="i64 "+scalar_operand()+", ";
                         require(",");
                     }
-                    if (token_.text=="borrow" && peek_next().text=="!") read_marker();
+                    argument_marker();
                     if (!live(token_.text) || token_.kind!=Kind::Identifier)
                         fail("E_BYVAL_ORIGIN: expected incoming read loan");
                     const bool first_other=secondary(token_.text);
@@ -1910,7 +1997,7 @@ public:
                         if (contract.second->mode!=Parameter::Mode::Borrow ||
                             contract.second->class_name!=first_formal->class_name)
                             fail("E_BYVAL_ORIGIN: incompatible second read loan");
-                        if (token_.text=="borrow" && peek_next().text=="!") read_marker();
+                        argument_marker();
                         const bool other=secondary(token_.text);
                         if (token_.kind!=Kind::Identifier || !live(token_.text))
                             fail("E_BYVAL_ORIGIN: expected live read loan for second argument");
@@ -3198,6 +3285,10 @@ public:
             // ordinary execution still rejects their distinct AST records below.
             if (token_.text == "contract")
                 fail("native contract imports require a validated cross-unit linker");
+            if (namespace_list_ahead()) {
+                named_import_declaration(program);
+                continue;
+            }
             if (accept("namespace")) {
                 // Parse namespace syntax into a separate AST family. A source
                 // spelling must never be interpreted as an existing module
@@ -3241,15 +3332,24 @@ public:
                 }
                 if (token_.kind != Kind::String)
                     fail("native namespace import requires a quoted package selector");
+                if (!verified_namespace_metadata_only_ && relative_source_path(token_.text)) {
+                    ModuleImport imported;
+                    imported.namespace_file = true;
+                    imported.offset = selected.offset;
+                    imported.selected_module = selected.namespace_name;
+                    imported.local_name = selected.local_name;
+                    imported.path = source_path();
+                    require(";");
+                    require_namespace_binding(imported.local_name);
+                    program.imports.push_back(std::move(imported));
+                    continue;
+                }
                 selected.package_selector = std::string(token_.text);
                 if (selected.package_selector.empty())
                     fail("native namespace package selector is empty");
                 if (selected.package_selector.size() > 128)
                     fail("native namespace package selector exceeds 128 bytes");
                 const auto& selector = selected.package_selector;
-                if (selector.rfind("./", 0) == 0 || selector.rfind("../", 0) == 0)
-                    fail("E_UNSUPPORTED: a source file is not a namespace selector here; "
-                         "invalid native namespace package alias");
                 if (selector != "+/") {
                     if (!((selector.front() >= 'A' && selector.front() <= 'Z')
                             || (selector.front() >= 'a' && selector.front() <= 'z')))
@@ -3268,12 +3368,11 @@ public:
                     fail("native namespace import limit exceeded (32)");
                 continue;
             }
-            if (token_.text == "fnc" || at_import_kind("extension")) {
+            if (token_.text == "fnc" || token_.text == "(" || token_.text == "[" ||
+                    at_import_kind("extension")) {
                 named_import_declaration(program);
                 continue;
             }
-            if (token_.text == "(" || token_.text == "[")
-                fail("E_UNSUPPORTED: delimited mixed import lists are not supported yet");
             ModuleImport imported;
             imported.offset = token_.offset;
             imported.selected_class = accept("class");
@@ -3284,6 +3383,7 @@ public:
                 fail("E_PRELUDE_SPOOF: module import alias cannot replace compiler-owned core identity");
             if (!module_names_.insert(imported.local_name).second)
                 fail("duplicate imported module binding '" + imported.local_name + "'");
+            if (imported.selected_class) class_import_names_.insert(imported.local_name);
             require("from");
             if (accept("pkg")) {
                 if (imported.selected_class)
@@ -3846,7 +3946,10 @@ public:
             // Only the existing explicit relative-file function linker may
             // consume a function-only file with a namespace header. The header
             // grants no `import namespace` identity here. The standalone
-            // parser and final resolver retain their existing gates.
+            // parser and final resolver retain their existing gates, except
+            // for namespace_function_entry.
+            const bool linked_entry = !relative_import_unit_ &&
+                namespace_function_entry(program, !scalar_extensions_.empty());
             const bool linked_functions = relative_import_unit_ &&
                 program.module.empty() &&
                 program.namespace_imports.empty() && program.exports.empty() &&
@@ -3866,7 +3969,7 @@ public:
                 program.type_only_declarations.empty() && program.type_constraint_descriptors.empty() &&
                 program.inverted_structs.empty() && !program.inverted_main && !program.pointer_int_plan &&
                 program.cooperative_loops.empty() && program.generators.empty();
-            if (!checked_scalar_main && !linked_functions && !checked_package_module)
+            if (!checked_scalar_main && !linked_entry && !linked_functions && !checked_package_module)
                 fail("NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED: only standalone checked scalar main and verified scalar package modules are native-lowered");
         }
         if (!provisional_kinds.empty())
@@ -3925,10 +4028,6 @@ public:
                  !program.classes.empty() || !program.module.empty())) {
             fail("first AOT continuation slice requires exactly one standalone suspend function");
         }
-        if (boolean_alias_used_ && (boolean_nominal_seen_ || program.module == "boolean" ||
-                defined_type_aliases_.count("boolean") || forwards_.count("boolean") ||
-                !program.imports.empty() || !program.namespace_imports.empty()))
-            fail("E_TYPE_ALIAS_SHADOWED: boolean requires unambiguous standalone scalar type resolution");
         program.sum_types = std::move(sum_types_);
         return program;
     }
@@ -4084,7 +4183,6 @@ private:
         decl.exported = exported;
         decl.offset = token_.offset;
         decl.name = identifier();
-        if (decl.name == "boolean") boolean_nominal_seen_ = true;
         if (!inverted_struct_names_.insert(decl.name).second)
             fail("duplicate inverted struct declaration");
         require("as");
@@ -4101,7 +4199,7 @@ private:
             if (!members.insert(field.name).second)
                 fail("duplicate inverted struct field");
             require(":");
-            if (accept("int") || accept("i64"))
+            if (accept("int"))
                 field.type = InvertedScalarKind::I64;
             else if (accept("bool"))
                 field.type = InvertedScalarKind::Bool;
@@ -4209,7 +4307,7 @@ private:
     }
 
     std::string type_alias_target() {
-        if (accept("int") || accept("i64")) return "int";
+        if (accept("int")) return "int";
         if (accept("bool")) return "bool";
         if (token_.kind == Kind::Identifier && !reserved(token_.text))
             return identifier();
@@ -4397,7 +4495,6 @@ private:
                   "define model is a runtime type and value");
 
         decl.name = identifier();
-        if (decl.name == "boolean") boolean_nominal_seen_ = true;
         if (types::protected_core_identity(decl.name))
             fail("E_PRELUDE_SPOOF: type/trait declaration cannot replace compiler-owned core identity");
         if (native_ownership_intrinsic_name(decl.name))
@@ -4439,18 +4536,35 @@ private:
             const bool braces = accept("{");
             if (!braces) require("as");
             std::unordered_set<std::string> member_names;
+            std::unordered_set<std::string> field_names;
+            std::unordered_set<std::string> method_names;
             while (token_.kind != Kind::End &&
                     token_.text != (braces ? "}" : "end")) {
-                // Structural interface field layouts are not yet admitted.
+                // Parse the field shape so duplicates get their own error, without
+                // exposing a runtime structural ABI before lowering is ready.
                 if (decl.kind == TypeOnlyDecl::Kind::Interface &&
                         token_.kind == Kind::Identifier && !reserved(token_.text) &&
-                        peek_next().text == ":")
-                    fail("native structural interface field requires verified shape metadata and ABI lowering");
+                        peek_next().text == ":") {
+                    if (decl.fields.size() >= 16)
+                        fail("STRUCTURAL_FIELD_BUDGET: maximum 16 interface shape fields");
+                    TypeOnlyDecl::Field field;
+                    field.name = identifier();
+                    if (method_names.count(field.name) || !field_names.insert(field.name).second)
+                        fail("TYPE_ONLY_DUPLICATE_MEMBER: duplicate or colliding interface field '" + field.name + "'");
+                    require(":");
+                    field.type_name = type_only_scalar(false);
+                    require(";");
+                    decl.fields.push_back(std::move(field));
+                    continue;
+                }
                 if (decl.methods.size() >= 128)
                     fail("TYPE_ONLY_MEMBER_BUDGET: maximum 128 method signatures");
                 require("fnc");
                 TypeOnlyDecl::Method method;
                 method.name = callable_identifier();
+                if (field_names.count(method.name))
+                    fail("TYPE_ONLY_DUPLICATE_MEMBER: interface field/method name collision '" + method.name + "'");
+                method_names.insert(method.name);
                 require("(");
                 std::unordered_set<std::string> formal_names;
                 if (!accept(")")) {
@@ -4493,6 +4607,11 @@ private:
                 decl.methods.push_back(std::move(method));
             }
             require(braces ? "}" : "end");
+            // Keep field-only and mixed interface declarations fail-closed
+            // until the ownership and native projection lowering are integrated.
+            // Do not publish partial metadata into the Program catalog.
+            if (!decl.fields.empty())
+                fail("STRUCTURAL_DECLARATION_LOWERING_PENDING: native readonly projection lowering not yet integrated");
         }
         if (program.type_only_declarations.size() >= 1024)
             fail("TYPE_ONLY_DECL_BUDGET: maximum 1024 type-only declarations");
@@ -4667,14 +4786,36 @@ private:
         return next_lexer.next();
     }
 
+    // Ownership operators are written at call sites only (atto-spec, decision
+    // of 2026-12-31). Names the declaration to write instead. A spaced `!` is
+    // not an operator.
+    void refuse_signature_operator() {
+        const std::string word(token_.text);
+        if (word != "borrow" && word != "take" && word != "move" &&
+                word != "share" && word != "copy")
+            return;
+        Lexer lookahead = lexer_;
+        const Token bang = lookahead.next();
+        if (bang.text != "!" || bang.offset != token_.offset + token_.text.size()) return;
+        const bool writes = word == "borrow" && lookahead.next().text == "mut";
+        const std::string instead =
+            writes ? "'mut T x'" :
+            word == "borrow" ? "'T x'" :
+            word == "share" ? "'Shared<T> x'" :
+            word == "copy" ? "'T x' and copy at the call" :
+            "'rebind T x', or 'mut T x' to write through it";
+        fail("E_SIGNATURE: " + word + (writes ? "! mut" : "!") +
+             " belongs at the call, not on a parameter; write " + instead);
+    }
+
     bool at_http_response_forwarder() const {
         Lexer lookahead = lexer_;
         const auto start = token_.text == "pub" ? lookahead.next() : token_;
         if (start.text != "fnc" || lookahead.next().kind != Kind::Identifier ||
-                lookahead.next().text != "(" || lookahead.next().text != "borrow")
+                lookahead.next().text != "(")
             return false;
         auto mode = lookahead.next();
-        if (mode.text == "!") mode = lookahead.next();
+        if (mode.text == "borrow") mode = lookahead.next();
         return mode.text == "mut" && lookahead.next().text == "HttpExchange";
     }
 
@@ -4686,9 +4827,7 @@ private:
         if (forwarder.name == "init" || forwarder.name == "main")
             fail("native HTTP response helper cannot be a lifecycle entrypoint");
         require("(");
-        const auto borrow_end = token_.offset + token_.text.size();
-        require("borrow");
-        if (token_.text == "!" && token_.offset == borrow_end) advance();
+        (void)accept("borrow");
         require("mut"); require("HttpExchange");
         const auto exchange = identifier();
         require(","); require("int");
@@ -4957,10 +5096,8 @@ private:
             if (!accept(")")) {
                 do {
                     Parameter::Mode mode = Parameter::Mode::Value;
-                    if (token_.text == "borrow") {
-                        const auto marker_offset = token_.offset + token_.text.size();
-                        advance();
-                        if (token_.text == "!" && token_.offset == marker_offset) advance();
+                    refuse_signature_operator();
+                    if (accept("borrow")) {
                         mode = accept("mut") ? Parameter::Mode::BorrowMut
                                              : Parameter::Mode::Borrow;
                     }
@@ -5407,6 +5544,7 @@ private:
 
     /** Only arithmetic over the fields being read. No call can be checked for
      * effects here, so none is allowed. */
+    static constexpr const char* kImpureMigration = "E_UPGRADE_MIGRATE_IMPURE: a migration block may only use constants, arithmetic and the fields it is given, not calls or the new state";
     void require_pure_migration(const Expression* e, const ActorMigration& block,
                                 std::unordered_set<std::string>& read) const {
         using K = Expression::Kind;
@@ -5425,7 +5563,7 @@ private:
             case K::LogicalAnd: case K::LogicalOr: case K::LogicalXor: case K::Conditional:
                 break;
             default:
-                fail("E_UPGRADE_MIGRATE_IMPURE: a migration block may only use constants, arithmetic and the fields it is given, not calls or the new state");
+                fail(kImpureMigration);
         }
         for (const auto* part : {e->left.get(), e->right.get(), e->condition.get(), e->condition_lhs.get(),
                                  e->condition_rhs.get(), e->when_true.get(), e->when_false.get()})
@@ -5459,8 +5597,9 @@ private:
         const auto& source = block.reverse ? state.names : header;
         const auto& target = block.reverse ? header : state.names;
 
-        struct Scope { Parser& p; ~Scope() { p.receive_fields_ = nullptr; p.receive_guard_.clear(); } } scope{*this};
+        struct Scope { Parser& p; ~Scope() { p.receive_fields_ = nullptr; p.receive_guard_.clear(); p.in_migration_ = false; } } scope{*this};
         receive_fields_ = &source;
+        in_migration_ = true;
         require("as");
         require("|");
         const std::string from = identifier();
@@ -5819,7 +5958,6 @@ private:
             if (unary_http) fail("native unary HTTP actor requires typed inline receive");
             if (declared_payload == ScalarType::String)
                 fail("NATIVE_ACTOR_RECEIVES_TYPE_MISMATCH: String ingress requires inline receive(ActorMail<String>)");
-            if (actor.fields.empty()) fail("actor requires at least one scalar field");
             method.exported = accept("pub");
             suspends_actor = parse_legacy_actor_handler_header(method, hosted_socket);
         }
@@ -6126,7 +6264,10 @@ private:
                 fail("native HTTP response requires the exchange claimed by this receive");
             require(".");
             reply->forwarder = receiver + "." + identifier();
-            require("("); require("mut");
+            require("(");
+            if (token_.text == "mut")
+                fail("E_CALLSITE_MUT_REQUIRES_BORROW: use borrow! at the call site and mut on the parameter");
+            require("borrow"); require("!"); accept("mut");
             if (!accept(actor_http_exchange_binding_))
                 fail("native HTTP response helper requires the exchange claimed by this receive");
             require(",");
@@ -6183,6 +6324,13 @@ private:
         if (method.name != "on_message") fail("native actor supports only on_message");
         require("(");
         if (token_.text == "@") fail("native @Default actor method formal requires checked annotation ABI lowering");
+        // An explicit receiver names the existing actor instance, as in Java.
+        // It is neither a user argument nor part of the overload identity.
+        if (accept("self")) {
+            require(",");
+            if (token_.text == ")")
+                fail("receiver 'self' must be followed by a value parameter after ','");
+        }
         const bool socket_formal = accept("NioConnection");
         if (socket_formal && !suspends_actor)
             fail("NATIVE_HOST_SOCKET_SUSPENDS_REQUIRED: NioConnection read needs a suspends actor");
@@ -6269,6 +6417,9 @@ private:
             // The hosted backend uses the task plan instead of this result.
             method.result = make_expression(Expression::Kind::Integer, method.offset);
             actor.on_message = std::move(method);
+            if (token_.text == "pub" || token_.text == "mtd" ||
+                    token_.text == "fnc" || token_.text == "on_message")
+                fail("native actor permits only one on_message slot; self is not an overload parameter");
             if (braced) require("}");
             else require("end");
             return actor;
@@ -6395,6 +6546,9 @@ private:
         }
         require("}");
         actor.on_message = std::move(method);
+        if (token_.text == "pub" || token_.text == "mtd" ||
+                token_.text == "fnc" || token_.text == "on_message")
+            fail("native actor permits only one on_message slot; self is not an overload parameter");
         if (braced) require("}");
         else require("end");
         return actor;
@@ -6771,6 +6925,12 @@ private:
                 field.scalar_type = accept("bool") ? ScalarType::Bool :
                     (accept("String") || accept("string")) ? ScalarType::String : ScalarType::I64;
                 if (field.scalar_type == ScalarType::I64 && field.sum_type.empty()) require("int");
+                if (token_.text == "?") {
+                    if (!field.sum_type.empty())
+                        fail("E_OPTION_TYPE_ABI_UNSUPPORTED: 'T?' supports only int, bool and String payloads");
+                    field.sum_type = optional_scalar_suffix(field.scalar_type);
+                    field.scalar_type = ScalarType::I64;
+                }
                 field.name = identifier();
                 if (!seen.insert(field.name).second)
                     fail("duplicate class field '" + field.name + "'");
@@ -7124,20 +7284,56 @@ private:
             (next.kind == Kind::Identifier && next.text != "from" && next.text != "as");
     }
 
+    // `namespace a [as b],`: one file's namespace beside other kinds.
+    bool namespace_list_ahead() const {
+        if (!at_import_kind("namespace")) return false;
+        Lexer look = lexer_;
+        (void)look.next();
+        Token next = look.next();
+        if (next.text == "as") { (void)look.next(); next = look.next(); }
+        return next.text == ",";
+    }
+
+    static bool relative_source_path(std::string_view path) {
+        return path.rfind("./", 0) == 0 || path.rfind("../", 0) == 0;
+    }
+
+    std::string source_path() {
+        if (token_.kind != Kind::String) fail("native function import requires a quoted source path");
+        const std::string path(token_.text);
+        if (path.empty() || path.size() > 4096) fail("native import path must contain 1..4096 bytes");
+        for (unsigned char ch : path)
+            if (ch < 32 || ch == 127 || ch == '\\')
+                fail("native import path escapes/control characters unsupported");
+        advance();
+        return path;
+    }
+
+    void require_namespace_binding(const std::string& name) {
+        if (types::protected_core_identity(name))
+            fail("E_PRELUDE_SPOOF: namespace import cannot replace compiler-owned core identity");
+        if (function_import_names_.count(name))
+            fail("duplicate imported namespace binding '" + name + "'");
+    }
+
     // import fnc a, b from "p";             import extension a, b as c from "p";
     // import fnc a as b, extension [c, d as e] from "p";
+    // import (extension [a, b], namespace n as m) from "./p.atto";
     // One record per name. The module loader binds each to the target file.
     void named_import_declaration(Program& program) {
         std::vector<ModuleImport> selected;
         const std::size_t offset = token_.offset;
-        bool aliased = false, extension = false, inherited_kind = false;
+        bool aliased = false, extension = false, file_namespace = false, inherited_kind = false;
         std::size_t kinds = 0;
+        const std::string_view outer = token_.text == "(" ? ")" : token_.text == "[" ? "]" : "";
+        if (!outer.empty()) advance();
         const auto select = [&] {
             ModuleImport imported;
-            imported.offset = extension ? token_.offset : offset;
-            imported.selected_function = !extension;
+            imported.offset = extension || file_namespace ? token_.offset : offset;
+            imported.selected_function = !extension && !file_namespace;
             imported.selected_extension = extension;
-            const auto name = [&] { return extension ? identifier() : callable_identifier(); };
+            imported.namespace_file = file_namespace;
+            const auto name = [&] { return extension || file_namespace ? identifier() : callable_identifier(); };
             imported.selected_module = name();
             imported.local_name = imported.selected_module;
             if (accept("as")) {
@@ -7146,20 +7342,22 @@ private:
             }
             if (extension && scalar_extensions::reserved_method_name(imported.local_name))
                 fail("E_EXTENSION_SHADOWS_MEMBER: '" + imported.local_name +
-                     "' is a compiler-owned member name");
+                     "' is reserved on every receiver");
             selected.push_back(std::move(imported));
         };
         do {
-            for (const auto* kind : {"class", "module", "namespace", "ns", "const", "actor",
+            for (const auto* kind : {"class", "module", "ns", "const", "actor",
                                      "enum", "type", "trait", "interface"})
                 if (at_import_kind(kind))
                     fail(std::string("E_UNSUPPORTED: 'import ") + kind +
                          "' cannot be combined with other import kinds yet");
-            if (token_.text == "fnc" || at_import_kind("extension")) {
+            if (token_.text == "fnc" || at_import_kind("extension") || at_import_kind("namespace")) {
                 extension = token_.text == "extension";
+                file_namespace = token_.text == "namespace";
                 advance();
                 ++kinds;
             } else {
+                if (kinds == 0) fail("E_UNSUPPORTED: a mixed import list must name its import kinds");
                 inherited_kind = true;
             }
             if (extension && (token_.text == "(" || token_.text == "[")) {
@@ -7177,18 +7375,20 @@ private:
             [](const ModuleImport& item) { return item.selected_function; });
         if (functions_only && aliased && selected.size() != 1)
             fail("named import aliases require exactly one selected name");
+        if (!outer.empty()) require(outer);
         require("from");
         if (!functions_only && token_.kind != Kind::String)
             fail("E_UNSUPPORTED: 'import extension' supports only quoted source file paths");
-        if (token_.kind != Kind::String) fail("native function import requires a quoted source path");
-        const std::string path(token_.text);
-        if (path.empty() || path.size() > 4096) fail("native import path must contain 1..4096 bytes");
-        for (unsigned char ch : path)
-            if (ch < 32 || ch == 127 || ch == '\\')
-                fail("native import path escapes/control characters unsupported");
-        advance();
+        const std::string path = source_path();
         require(";");
         for (auto& imported : selected) {
+            if (imported.namespace_file) {
+                if (!relative_source_path(path))
+                    fail("E_UNSUPPORTED: a mixed import list can name a namespace only from a relative source file");
+                require_namespace_binding(imported.local_name);
+                if (!module_names_.insert(imported.local_name).second)
+                    fail("duplicate imported namespace binding '" + imported.local_name + "'");
+            }
             // Extension names stay out of the value and function namespace.
             if (imported.selected_function &&
                     (module_names_.count(imported.local_name) ||
@@ -7222,7 +7422,8 @@ private:
     }
 
     // extension mtd (T self) name(...), (self: T) or (mut self: T), where T is
-    // int, bool or a transparent alias of one. See ScalarExtensionMethods.hpp.
+    // int, bool or a transparent alias of one, string, or a class that this
+    // file imports by name. See ScalarExtensionMethods.hpp.
     Function scalar_extension_method() {
         const auto header = "E_SYNTAX: expected 'extension mtd (T self) name(...)', "
                             "'(self: T)' or '(mut self: T)'";
@@ -7243,12 +7444,14 @@ private:
         const std::string type(token_.text);
         if (accept("int")) {
             self.scalar_type = ScalarType::I64;
-        } else if (accept_boolean_type()) {
+        } else if (accept("bool")) {
             self.scalar_type = ScalarType::Bool;
+        } else if (accept("string") || accept("String")) {
+            self.scalar_type = ScalarType::String;
         } else {
             if (token_.kind != Kind::Identifier)
                 fail("E_EXTENSION_RECEIVER: extension receiver must be a named, non-generic type");
-            const std::string kind = declared_nominal_kind(type);
+            const std::string kind = class_import_names_.count(type) ? "" : declared_nominal_kind(type);
             if (scalar_extensions::generic_or_runtime_type(type) || peek_next().text == "<" ||
                     kind == "actor" || kind == "interface" || kind == "trait")
                 fail("E_EXTENSION_RECEIVER: '" + type + "' cannot be an extension receiver");
@@ -7256,21 +7459,33 @@ private:
                 fail("E_EXTENSION_OWNED: " + kind + " '" + type +
                      "' is declared in this file; declare an ordinary 'mtd (" + type +
                      " self)' method");
-            if (!accept_pending_scalar_alias(self.pending_type_alias))
-                fail("E_UNSUPPORTED: extension methods currently support only int and bool "
-                     "receivers, not '" + type + "'");
+            if (class_import_names_.count(type)) {
+                advance();
+                self.class_name = type;
+                self.mode = Parameter::Mode::Borrow;
+            } else if (!accept_pending_scalar_alias(self.pending_type_alias)) {
+                fail("E_UNSUPPORTED: extension methods currently support only int, bool, string and "
+                     "'import class' receivers, not '" + type + "'");
+            }
         }
         if (!self_first) {
             mutable_receiver = accept("mut");
             expect("self");
         }
         expect(")");
-        if (mutable_receiver)
-            fail("E_EXTENSION_RECEIVER: scalar receiver '" + type + "' cannot be 'mut'");
+        if (mutable_receiver) {
+            if (self.class_name.empty())
+                fail("E_EXTENSION_RECEIVER: scalar receiver '" + type + "' cannot be 'mut'");
+            // Like a method's `mut self`, it never receives ownership.
+            self.mode = Parameter::Mode::BorrowMut;
+            self.writes_referent = true;
+        }
 
         const std::string name(token_.text);
-        if (scalar_extensions::reserved_method_name(name))
-            fail("E_EXTENSION_SHADOWS_MEMBER: '" + name + "' is a compiler-owned member name");
+        const auto shadowing = scalar_extensions::shadowing_error(self.scalar_type, name);
+        if (!self.class_name.empty() && scalar_extensions::reserved_method_name(name))
+            fail("E_EXTENSION_SHADOWS_MEMBER: '" + name + "' is reserved on every receiver");
+        if (self.class_name.empty() && !shadowing.empty()) fail(shadowing);
         const std::string method = identifier();
         if (token_.text == "<")
             fail("E_UNSUPPORTED: generic extension methods are not supported yet");
@@ -7812,7 +8027,7 @@ private:
     // ABIs. Lookahead is declaration-local; it never retokenizes '<'/'-'.
     static bool scalar_prefix_type(Token t) {
         return t.kind == Kind::Identifier &&
-            (t.text == "int" || t.text == "bool" || t.text == "boolean" || t.text == "void");
+            (t.text == "int" || t.text == "bool" || t.text == "void");
     }
 
     // After a type's first identifier: `.B.C name` or just `name`.
@@ -7862,7 +8077,7 @@ private:
         value.returns_void = accept("void");
         if (!value.returns_void) {
             if (accept("int")) value.return_type = ScalarType::I64;
-            else if (accept_boolean_type()) value.return_type = ScalarType::Bool;
+            else if (accept("bool")) value.return_type = ScalarType::Bool;
             else fail("native return prefix requires int, bool or void");
         }
         if (wrapped) require(">");
@@ -8181,7 +8396,6 @@ private:
             do {
                 GenericParameter slot;
                 slot.name = identifier();
-                if (slot.name == "boolean") boolean_nominal_seen_ = true;
                 if (slot.name == "_" || slot.name.rfind("$", 0) == 0)
                     fail("invalid generic parameter name");
                 for (const auto& prior : value.generic_parameters)
@@ -8227,6 +8441,8 @@ private:
             receiver.name = "self"; receiver.class_name = owner;
             receiver.mode = external_class_receiver_mutable_ || constructing_body
                 ? Parameter::Mode::BorrowMut : Parameter::Mode::Borrow;
+            receiver.implicit_receiver = !external_class_receiver_active_ &&
+                token_.text != "self" && token_.text != "mut";
             if (external_class_receiver_active_ &&
                     (token_.text == "self" ||
                     (token_.text == "mut" && peek_next().text == "self")))
@@ -8285,29 +8501,24 @@ private:
                         name_first = true;
                     }
                 }
-                if (!name_first && (token_.text=="byval" ||
-                        (token_.text=="rebind" && peek_next().text=="byval"))) {
+                if (!name_first && (token_.text=="byval" || token_.text=="rebind")) {
                     read_passing_prefix(parameter,true);
-                    if (parameter.rebindable && parameter.passing!=Parameter::Passing::Direct)
-                        fail("E_BYVAL_MODE: unsupported rebind prefix");
+                    parameter.receives_owner = parameter.rebindable &&
+                        parameter.passing!=Parameter::Passing::Direct;
                 }
-                if (token_.text == "take") {
-                    const auto marker_offset = token_.offset + token_.text.size();
-                    advance();
-                    if (token_.text != "!" || token_.offset != marker_offset)
-                        fail("native ownership transfer formal requires attached take!");
-                    advance();
-                    parameter.takes_owner = true;
+                refuse_signature_operator();
+                const bool explicit_mutable_formal = accept("mut");
+                if ((parameter.receives_owner || explicit_mutable_formal) && !name_first &&
+                        peek_next().text == ":") {
+                    parameter.name = identifier();
+                    require(":");
+                    name_first = true;
                 }
-                const bool explicit_mutable_formal = !parameter.takes_owner && accept("mut");
                 if (explicit_mutable_formal) {
                     parameter.mode = Parameter::Mode::BorrowMut;
-                } else if (!parameter.takes_owner && token_.text == "borrow") {
-                    const auto marker_offset = token_.offset + token_.text.size();
+                    parameter.receives_owner = parameter.writes_referent = true;
+                } else if (token_.text == "borrow") {
                     advance();
-                    // Canonical attached bang is an alias for the existing
-                    // parameter ownership mode; a spaced bang is not a modifier.
-                    if (token_.text == "!" && token_.offset == marker_offset) advance();
                     parameter.mode = accept("mut") ? Parameter::Mode::BorrowMut
                                                     : Parameter::Mode::Borrow;
                 }
@@ -8321,7 +8532,6 @@ private:
                 if (token_.kind == Kind::Identifier && token_.text == "structural")
                     fail("native structural parameter requires verified structural shape and ABI lowering");
                 if (accept("Array")) {
-                    if (parameter.takes_owner) fail("native take! Array formal requires consuming region transfer");
                     require("<"); LocalBinding element; array_element(element); require(">");
                     parameter.int_array = true;
                     parameter.array_element_type = element.array_element_type;
@@ -8329,7 +8539,7 @@ private:
                     if (parameter.mode == Parameter::Mode::Value) parameter.mode = Parameter::Mode::Borrow;
                 } else if (accept("int")) {
                     parameter.scalar_type = ScalarType::I64;
-                } else if (accept_boolean_type()) {
+                } else if (accept("bool")) {
                     parameter.scalar_type = ScalarType::Bool;
                 } else if (accept("string") || accept("String")) {
                     parameter.scalar_type = ScalarType::String;
@@ -8357,17 +8567,23 @@ private:
                         // A class parameter without a word is a read loan, like an
                         // Array one. The callee never owns it (atto-spec
                         // language/checked-handle-call-loans-v1.md).
-                        if (parameter.mode == Parameter::Mode::Value && !parameter.takes_owner)
+                        if (parameter.mode == Parameter::Mode::Value)
                             parameter.mode = Parameter::Mode::Borrow;
                     }
                 }
                 if (explicit_mutable_formal && parameter.class_name.empty() && !parameter.int_array)
                     fail("native mut formal requires a nominal class referent");
-                if (parameter.takes_owner && parameter.class_name.empty())
-                    fail("native take! formal requires a nominal class owner");
-                if (token_.text == "?")
-                    fail("E_OPTION_TYPE_ABI_UNSUPPORTED: 'T? name' is a required Option<T> "
-                         "slot, not omittable; versioned Option payload ABI is not implemented");
+                if (parameter.class_name.empty() && parameter.receives_owner && !explicit_mutable_formal)
+                    fail("native rebind formal requires a nominal class referent");
+                if (parameter.class_name.empty()) parameter.receives_owner = false;
+                if (token_.text == "?") {
+                    // 'T? name' is a required Option<T> slot, not omittable.
+                    if (!parameter.class_name.empty() || !parameter.generic_type.empty() ||
+                            !parameter.pending_type_alias.empty() || !parameter.sum_type.empty())
+                        fail("E_OPTION_TYPE_ABI_UNSUPPORTED: 'T?' supports only int, bool and String payloads");
+                    parameter.sum_type = optional_scalar_suffix(parameter.scalar_type);
+                    parameter.scalar_type = ScalarType::I64;
+                }
                 if (!name_first && alias_extension && token_.text == "self")
                     fail("EXTENSION_SELF_SHADOW: explicit extension parameter cannot be named self");
                 if (!name_first) parameter.name = identifier();
@@ -8399,6 +8615,7 @@ private:
         if (!prefix_result && (token_.text == "tuple" || token_.text == "structural") &&
                 (peek_next().text == "(" || peek_next().text == "tuple"))
             fail("native positional tuple return requires verified tuple ABI lowering");
+        bool scalar_result = false;
         if (!prefix_result) {
         value.returns_void = accept("void");
         if (!value.returns_void) {
@@ -8407,10 +8624,13 @@ private:
                 value.return_type = ScalarType::I64;
             } else if (accept("int")) {
                 value.return_type = ScalarType::I64;
-            } else if (accept_boolean_type()) {
+                scalar_result = true;
+            } else if (accept("bool")) {
                 value.return_type = ScalarType::Bool;
+                scalar_result = true;
             } else if (accept("string") || accept("String")) {
                 value.return_type = ScalarType::String;
+                scalar_result = true;
             } else if (accept_pending_scalar_alias(value.pending_return_type_alias)) {
                 // Deferred scalar aliases are admitted only after full resolution.
             } else if (token_.kind == Kind::Identifier &&
@@ -8431,9 +8651,12 @@ private:
             }
         }
         }
-        if (token_.text == "?")
-            fail("E_OPTION_RETURN_ABI_UNSUPPORTED: type-level '?' returns Option<T>, "
-                 "not an omitted argument; native tagged return ABI is missing");
+        if (token_.text == "?") {
+            if (!scalar_result)
+                fail("E_OPTION_RETURN_ABI_UNSUPPORTED: 'T?' returns support only int, bool and String payloads");
+            value.return_sum = optional_scalar_suffix(value.return_type);
+            value.return_type = ScalarType::I64;
+        }
         if (accept("using")) {
             value.has_declared_effects = true;
             do {
@@ -9010,8 +9233,7 @@ private:
                 binding.initializer = expression();
             } else if (alias_prefixed || type_first_const || type_right_const ||
                     ((token_.text == "val" || token_.text == "const" || token_.text == "let") &&
-                    (sum_first.text == "int" || sum_first.text == "bool" || sum_first.text == "String" || sum_first.text == "string" ||
-                     (sum_first.text == "boolean" && sum_look.next().kind == Kind::Identifier)))) {
+                    (sum_first.text == "int" || sum_first.text == "bool" || sum_first.text == "String" || sum_first.text == "string"))) {
                 const std::string mode = scalar_const_mut ? "val" :
                     type_first_const ? "const" : std::string(token_.text);
                 if (!type_first_const) {
@@ -9031,12 +9253,18 @@ private:
                     advance();
                     binding.scalar_type = resolve_scalar_alias(binding.pending_type_alias);
                 } else {
-                    binding.scalar_type = accept_boolean_type() ? ScalarType::Bool : (accept("String") || accept("string")) ? ScalarType::String : ScalarType::I64;
+                    binding.scalar_type = accept("bool") ? ScalarType::Bool : (accept("String") || accept("string")) ? ScalarType::String : ScalarType::I64;
                     if (binding.scalar_type == ScalarType::I64) require("int");
+                    if (token_.text == "?") {
+                        binding.sum_type = optional_scalar_suffix(binding.scalar_type);
+                        binding.scalar_type = ScalarType::I64;
+                    }
                 }
                 if (!type_right_const) binding.name = identifier();
                 if (token_.text == ";") fail("E_MISSING_INITIALIZER: explicit initializer required");
                 require("=");
+                if (!binding.sum_type.empty() && token_.text == "await")
+                    fail("E_OPTION_TYPE_ABI_UNSUPPORTED: an optional local cannot be initialized by await");
                 // Lower a terminal unary `pending |> std.await` through
                 // the *same* checked Future/Task await slot and ownership
                 // obligations as `await pending`. No implicit flattening,
@@ -9132,8 +9360,11 @@ private:
                 binding.name = "$effect" + std::to_string(value.locals.size());
                 binding.initializer = primary();
                 if (binding.initializer->kind != Expression::Kind::ArrayCall ||
-                        (binding.initializer->name != "add" && binding.initializer->name != "set"))
-                    fail("native array effect supports only add(value) or set(index,value)");
+                        (binding.initializer->name != "add" &&
+                         binding.initializer->name != "set" &&
+                         binding.initializer->name != "clear" &&
+                         binding.initializer->name != "reserve"))
+                    fail("native array effect supports only add(value), set(index,value), clear() or reserve(capacity)");
             } else if (token_.text == "stdio" ||
                        (token_.text == "process" && peek_next().text == ".")) {
                 // ANF: discard an effect's integer status in an unspellable
@@ -9247,6 +9478,8 @@ private:
                             binding.move_source = binding.initializer->left->name;
                             binding.move_class = true;
                             binding.initializer.reset();
+                        } else if (is_class_loan(*binding.initializer)) {
+                            binding.named_class_loan = true;
                         } else if (binding.initializer->kind != Expression::Kind::Call &&
                                 binding.initializer->kind != Expression::Kind::Conditional &&
                                 binding.initializer->kind != Expression::Kind::ArrayCall)
@@ -9441,7 +9674,7 @@ private:
                         binding.heap_owned = experimental_owned_int_ && accept("owned");
                         if (accept("int")) {
                             binding.scalar_type = ScalarType::I64;
-                        } else if (accept_boolean_type()) {
+                        } else if (accept("bool")) {
                             if (binding.heap_owned)
                                 fail("native owned bool region lowering is not admitted");
                             binding.scalar_type = ScalarType::Bool;
@@ -9653,7 +9886,11 @@ private:
             }
             auto type_name = [&]() -> std::string {
                 for (const auto* scalar : {"int", "bool", "string", "String"})
-                    if (accept(scalar)) return scalar;
+                    if (accept(scalar)) {
+                        const auto option = optional_scalar_suffix(scalar[0] == 'i' ? ScalarType::I64 :
+                            scalar[0] == 'b' ? ScalarType::Bool : ScalarType::String);
+                        return option.empty() ? std::string(scalar) : option;
+                    }
                 return type_identifier();
             };
             if (token_.kind == Kind::Identifier && peek_next().text == "=") {
@@ -9912,6 +10149,7 @@ private:
                     never_falls_through(last.else_statements));
         };
         bool terminal_try_finally = false;
+        bool overflow_catch = false;
         // throw! new Error("literal"). No handler can catch it here: general
         // catch is rejected, and trap takes no call. So it always ends the
         // program (spec 07), after the pending defers have run.
@@ -10655,6 +10893,30 @@ private:
 
         bool return_guards_started = false;
         std::size_t branch_count = 0;
+        // Rewrite `if c { return v; }` guards into the ordered conditionals that
+        // `if c then return v; fi` already produces, so more can follow them.
+        auto order_return_guards = [&]() {
+            for (const auto& g : value.early_returns)
+                if (!g.condition || !g.result || g.return_on_false || g.lhs || g.rhs)
+                    fail("native mixed conditional requires ordinary true-arm return guards");
+            if (value.early_returns.size() > 128 - branch_count)
+                fail("native conditional CFG limit exceeded (128)");
+            for (auto& g : value.early_returns) {
+                Statement conditional;
+                conditional.kind = Statement::Kind::Conditional;
+                conditional.offset = g.offset;
+                conditional.condition = std::move(g.condition);
+                Statement terminal;
+                terminal.kind = Statement::Kind::Return;
+                terminal.offset = g.return_offset;
+                terminal.expression = std::move(g.result);
+                conditional.then_statements.push_back(std::move(terminal));
+                value.statements.push_back(std::move(conditional));
+                ++branch_count;
+            }
+            value.early_returns.clear();
+            return_guards_started = false;
+        };
         // Legacy guards are emitted after the statement list. When the next
         // conditional needs structured CFG, move the preceding guards into
         // that list in source order instead of allowing it to leapfrog them.
@@ -10686,26 +10948,7 @@ private:
                                  p.scalar_type == ScalarType::Bool);
                         }))
                 fail("native conditional statements cannot follow return guards in this context");
-            for (const auto& g : value.early_returns)
-                if (!g.condition || !g.result || g.return_on_false || g.lhs || g.rhs)
-                    fail("native mixed conditional requires ordinary true-arm return guards");
-            if (value.early_returns.size() > 128 - branch_count)
-                fail("native conditional CFG limit exceeded (128)");
-            for (auto& g : value.early_returns) {
-                Statement conditional;
-                conditional.kind = Statement::Kind::Conditional;
-                conditional.offset = g.offset;
-                conditional.condition = std::move(g.condition);
-                Statement terminal;
-                terminal.kind = Statement::Kind::Return;
-                terminal.offset = g.return_offset;
-                terminal.expression = std::move(g.result);
-                conditional.then_statements.push_back(std::move(terminal));
-                value.statements.push_back(std::move(conditional));
-                ++branch_count;
-            }
-            value.early_returns.clear();
-            return_guards_started = false;
+            order_return_guards();
         };
         while ((token_.text != "return" && token_.text != "^") || sum_match_ahead(token_.text == "return")) {
             if (const bool returning = token_.text == "return"; sum_match_ahead(returning)) {
@@ -11174,8 +11417,11 @@ private:
                 }
                 continue;
             }
-            if (return_guards_started)
-                fail("native statements cannot follow guarded returns");
+            if (return_guards_started) {
+                if (terminal_try_finally || !value.return_class.empty())
+                    fail("native statements cannot follow guarded returns");
+                order_return_guards();
+            }
             if (token_.text == "using" && peek_next().kind == Kind::Identifier) {
                 if (terminal_try_finally)
                     fail("native telemetry scope inside protected try requires unified unwind proof");
@@ -11273,6 +11519,31 @@ private:
                     fail("native async/channel/select boundary unsupported: only ActorRef.get_ready/get_done is lowered");
                 }
                 continue;
+            }
+            if (token_.text == "throw" || token_.text == "raise" ||
+                    token_.text == "panic") {
+                // Outside the narrow legacy caught-int-throw slice, no guest
+                // exceptional operand has a trusted nominal Error proof yet.
+                // Class names or source-supplied imports cannot forge one.
+                const std::string operation(token_.text);
+                advance();
+                ExceptionalOperandProof operand;
+                if (token_.kind == Kind::Integer ||
+                        token_.text == "true" || token_.text == "false")
+                    operand.shape = ExceptionalValueShape::Primitive;
+                else if (token_.kind == Kind::String)
+                    operand.shape = ExceptionalValueShape::String;
+                else if (token_.text == "null")
+                    operand.shape = ExceptionalValueShape::Null;
+                else if (token_.text == "Any")
+                    operand.shape = ExceptionalValueShape::Any;
+                // All other expressions remain Unknown until the native
+                // type resolver provides canonical trusted ancestry metadata.
+                const auto verdict = require_nominal_error_operand(operand, {});
+                fail("native exception/control effect unsupported: " +
+                    operation + " requires owned non-null canonical std/error.Error "
+                    "or proven nominal descendant (" +
+                    std::string(error_operand_verdict_name(verdict)) + ")");
             }
             if (token_.text != "defer" && exceptional_control(token_.text))
                 fail("native exception/control effect unsupported");
@@ -11579,8 +11850,12 @@ private:
                     fail("experimental scalar loop must return the counter");
                 if (value.bounded_actor_churn && !valid_bounded_actor_churn(value))
                     fail("bounded actor churn requires the exact scoped actor and final counter");
-                if (terminal_try_finally && !nonthrowing_protected_read(*value.result))
-                    fail("native protected try return requires nonthrowing scalar/field read");
+                if (terminal_try_finally && !nonthrowing_protected_read(*value.result)) {
+                    bool may_overflow = false;
+                    if (!native_overflow_catch_tree(*value.result, may_overflow) || !may_overflow)
+                        fail("native protected try return requires nonthrowing scalar/field read or int arithmetic");
+                    overflow_catch = true;
+                }
             } else if (token_.text != ";" && token_.text != "}") {
                 fail("RETURN_VOID_VALUE: void function cannot return a value");
             }
@@ -11589,18 +11864,33 @@ private:
         }
         if (terminal_try_finally) {
             require("}");
-            // Java/Graal syntax requires catch. This native subset has no
-            // throw-capable operations inside try; catch must be empty and
-            // remains unreachable until typed exceptional CFG is implemented.
+            // Only int overflow can throw inside this native try. Any other
+            // protected return makes the handler unreachable by construction,
+            // so it may only return an integer literal and is never lowered.
             require("catch");
             require("(");
-            identifier();
+            std::string caught = identifier();
+            if (token_.kind == Kind::Identifier) {
+                if (caught != "ArithmeticOverflowError" && caught != "Error")
+                    fail("native catch supports ArithmeticOverflowError only");
+                caught = identifier();
+            }
             require(")");
             require("{");
-            // Native try cannot throw: allow the Java-required catch return
-            // only as a literal sentinel. It is unreachable by construction,
-            // never lowered as a fake catch handler.
-            if (accept_return_marker()) {
+            if (overflow_catch) {
+                const auto offset = token_.offset;
+                if (!accept_return_marker()) fail("native overflow catch requires one return");
+                auto recovered = expression();
+                if (!nonthrowing_protected_read(*recovered))
+                    fail("native overflow catch return requires nonthrowing scalar/field read");
+                if ((recovered->kind == Expression::Kind::Field ? recovered->left->name : recovered->name) == caught)
+                    fail("native overflow catch cannot read the caught error");
+                require(";");
+                auto both = make_expression(Expression::Kind::OverflowCatch, offset);
+                both->left = std::move(value.result);
+                both->right = std::move(recovered);
+                value.result = std::move(both);
+            } else if (accept_return_marker()) {
                 if (value.returns_void)
                     fail("native nonthrowing catch return requires int result");
                 if (token_.kind != Kind::Integer)
@@ -11609,7 +11899,7 @@ private:
                 require(";");
             }
             if (token_.text != "}")
-                fail("native nonthrowing catch requires only an optional integer literal return");
+                fail("native catch requires only one return");
             require("}");
             require("finally");
             require("{");
@@ -11797,6 +12087,13 @@ private:
         return factor;
     }
 
+    QuantityUnit read_declared_dimension() {
+        const auto name = identifier();
+        const auto found = quantity_dimensions_.find(name);
+        if (found == quantity_dimensions_.end()) fail("E_UNIT_NAME: unknown or forward dimension");
+        return found->second;
+    }
+
     void quantity_declaration() {
         require("define");
         const bool dimension = accept("dimension");
@@ -11807,8 +12104,23 @@ private:
         if (quantity_dimensions_.count(name) || quantity_units_.count(name))
             fail("E_UNIT_DUPLICATE: quantity name '" + name + "' is already declared");
         if (dimension) {
+            auto vector = QuantityUnit::base(name);
+            if (accept("=")) {
+                if (strict_i64_) fail("E_VERIFY_UNSUPPORTED: compound dimension pilot is not strict-profile admitted");
+                vector = read_declared_dimension();
+                unsigned factors = 1;
+                while (token_.text == "*" || token_.text == "/") {
+                    const bool divide = accept("/");
+                    if (!divide) require("*");
+                    if (++factors > 128) fail("E_UNIT_LIMIT: compound dimension factor budget exceeded");
+                    vector = vector.combine(read_declared_dimension(), divide);
+                }
+                if (vector.powers().empty()) fail("E_UNIT_DIMENSION: empty vector requires explicit nominal kind admission");
+                for (const auto& entry : quantity_dimensions_)
+                    if (entry.second.same_dimension(vector)) fail("E_UNIT_DIMENSION: equal vectors require explicit nominal kind admission");
+            }
             require(";");
-            quantity_dimensions_.emplace(name, QuantityUnit::base(name));
+            quantity_dimensions_.emplace(name, std::move(vector));
             return;
         }
         require(":");
@@ -12106,7 +12418,7 @@ private:
         bool i32 = false;
 
         void require(const RefinedQuantity& actual, const char* category, const std::string& operation) const {
-            if (unit.scalar() && !actual.unit.scalar())
+            if (std::string_view(category) != "E_REFINEMENT_BINDING" && unit.scalar() && !actual.unit.scalar())
                 throw std::runtime_error("E_UNIT_ERASURE: " + operation + " requires dimensionless scale one");
             unit.require_compatible(actual.unit);
             if (!range.includes(actual.range))
@@ -12480,6 +12792,22 @@ private:
         while (token_.kind != Kind::End) {
             if (program.functions.size() >= 64) fail("E_REFINEMENT_LIMIT: too many verified functions");
             if (main_seen) fail("E_REFINEMENT_SCOPE: main must be the final verified function");
+            struct AnnotationSpan { Lexer lexer; Token token; std::size_t previous_end; std::size_t end; bool requires_clause; };
+            std::vector<AnnotationSpan> annotations;
+            while (accept("@")) {
+                if(annotations.size()>=16)fail("E_REFINEMENT_CONTRACT: contract budget");
+                const bool requires_clause=accept("requires");
+                if(!requires_clause&&!accept("ensures"))fail("E_REFINEMENT_CONTRACT: unsupported annotation");
+                require("(");
+                AnnotationSpan span{lexer_,token_,last_token_end_,0,requires_clause};
+                std::size_t count=0;
+                while(token_.text!=")") {
+                    if(token_.kind==Kind::End||++count>32||token_.text=="("||token_.text=="{"||token_.text=="}"||token_.text==";"||token_.text=="@")
+                        fail("E_REFINEMENT_CONTRACT: invalid bounded annotation predicate");
+                    advance();
+                }
+                span.end=token_.offset;annotations.push_back(std::move(span));advance();
+            }
             const bool exported = accept("pub");
             if (!exported) accept("private");
             require("fnc");
@@ -12515,18 +12843,34 @@ private:
             if (main && (!function.parameters.empty() || !declared_result.unit.scalar()
                     || !declared_result.range.includes(VerifiedI64Range())))
                 fail("E_REFINEMENT_EXPORT: main must have signature () -> int");
-            while (accept("requires")) {
+            const auto contract_start = token_.offset;
+            std::size_t clause_count=annotations.size(), next_requires=0;
+            if(main&&clause_count)fail("E_REFINEMENT_CONTRACT: entrypoint annotations");
+            while(true) {
+                while(next_requires<annotations.size()&&!annotations[next_requires].requires_clause)++next_requires;
+                auto resume_lexer=lexer_;auto resume_token=token_;auto resume_end=last_token_end_;
+                const AnnotationSpan* span=next_requires<annotations.size()?&annotations[next_requires++]:nullptr;
+                if(span){lexer_=span->lexer;token_=span->token;last_token_end_=span->previous_end;}
+                else {if(!accept("requires"))break;if(++clause_count>16)fail("E_REFINEMENT_CONTRACT: contract budget");}
                 if (main) fail("E_REFINEMENT_EXPORT: main cannot require caller facts");
                 const auto parameter = identifier();
                 auto actual = verified_locals_.find(parameter);
                 if (actual == verified_locals_.end()) fail("E_REFINEMENT_NAME: requires must name a parameter");
-                actual->second = read_verified_bound(actual->second, read_quantity_comparison());
+                const auto comparison=accept("!=")?std::string("!="):read_quantity_comparison();
+                actual->second = read_verified_bound(actual->second, comparison);
+                if(span){if(token_.offset!=span->end)fail("E_REFINEMENT_CONTRACT: trailing annotation tokens");lexer_=resume_lexer;token_=resume_token;last_token_end_=resume_end;}
             }
             VerifiedFunction signature;
             signature.lowered_name = function.name;
             for (const auto& parameter : function.parameters)
                 signature.parameters.push_back(verified_locals_.at(parameter.name));
-            while (accept("ensures")) {
+            std::size_t next_ensures=0;
+            while(true) {
+                while(next_ensures<annotations.size()&&annotations[next_ensures].requires_clause)++next_ensures;
+                auto resume_lexer=lexer_;auto resume_token=token_;auto resume_end=last_token_end_;
+                const AnnotationSpan* span=next_ensures<annotations.size()?&annotations[next_ensures++]:nullptr;
+                if(span){lexer_=span->lexer;token_=span->token;last_token_end_=span->previous_end;}
+                else {if(!accept("ensures"))break;if(++clause_count>16)fail("E_REFINEMENT_CONTRACT: contract budget");}
                 require("result");
                 const auto op = read_quantity_comparison();
                 if (op == "<=" && token_.kind == Kind::Identifier) {
@@ -12541,9 +12885,23 @@ private:
                 } else {
                     guaranteed_result = read_verified_bound(std::move(guaranteed_result), op);
                 }
+                if(span){if(token_.offset!=span->end)fail("E_REFINEMENT_CONTRACT: trailing annotation tokens");lexer_=resume_lexer;token_=resume_token;last_token_end_=resume_end;}
             }
             signature.result = guaranteed_result;
-            require("{");
+            const bool contracted = !annotations.empty() || token_.offset != contract_start;
+            bool end_delimited = false;
+            if (!accept("{")) {
+                if (accept("::")) end_delimited = true;
+                else if (token_.text == "begin") {
+                    if (contracted && (last_token_end_ > token_.offset ||
+                        source_.substr(last_token_end_, token_.offset-last_token_end_).find('\n') == std::string_view::npos))
+                        fail("E_SYNTAX: contracted begin must start on a later line");
+                    advance();
+                    end_delimited = true;
+                } else fail("E_SYNTAX: expected verified callable body opener");
+            }
+            if (end_delimited && (token_.text == "begin" || token_.text == "::" || token_.text == "{"))
+                fail("E_SYNTAX: combined verified callable body openers");
             if (main && !program.protocol_actors.empty() && token_.text == "val") {
                 auto lookahead = lexer_;
                 if (lookahead.next().kind == Kind::Identifier && lookahead.next().text == "=" &&
@@ -12553,6 +12911,7 @@ private:
                         guaranteed_result.range.maximum() != declared_result.range.maximum() ||
                         !signature.upper_parameters.empty())
                         fail("E_PROTOCOL_GUEST: actor main requires a standalone uncontracted entrypoint");
+                    if (end_delimited) fail("E_PROTOCOL_GUEST: protocol guest still requires braces");
                     parse_protocol_guest(program);
                     return;
                 }
@@ -12562,7 +12921,10 @@ private:
                 LocalBinding local;
                 local.offset = token_.offset;
                 RefinedQuantity type;
-                if (peek_next().text == ":") {
+                const bool inferred = peek_next().text == "=";
+                if (inferred) {
+                    local.name = identifier();
+                } else if (peek_next().text == ":") {
                     local.name = identifier();
                     require(":");
                     type = read_refined_type();
@@ -12572,6 +12934,7 @@ private:
                 }
                 require("=");
                 auto value = verified_expression(0);
+                if (inferred) type = value.type();
                 type.require(value.type(), "E_REFINEMENT_BINDING", "binding " + local.name);
                 require(";");
                 if (!verified_locals_.emplace(local.name, RefinedQuantity{type.unit, value.range, type.i32}).second)
@@ -12589,7 +12952,7 @@ private:
                 if(!strict_statement_block(declared_result,guaranteed_result,signature,function,name,
                         function.statements,{},0,true))
                     fail("E_VERIFY_UNSUPPORTED: strict function must return on all paths");
-                require("}");
+                if (!accept(end_delimited ? "end" : "}")) fail("E_SYNTAX: missing or mismatched verified callable closer");
             } else {
                 if (!accept("return"))
                     fail("E_REFINEMENT_BODY: expected an explicit return after immutable bindings");
@@ -12602,7 +12965,7 @@ private:
                         fail("E_REFINEMENT_POSTCONDITION: cannot prove result <= " + parameter);
                 }
                 require(";");
-                require("}");
+                if (!accept(end_delimited ? "end" : "}")) fail("E_SYNTAX: missing or mismatched verified callable closer");
                 function.result = std::move(result.expression);
             }
             program.functions.push_back(std::move(function));
@@ -12715,7 +13078,8 @@ private:
         if(depth>16)fail("E_VERIFY_UNSUPPORTED: strict block depth");
         constexpr std::string_view prefix="__atto_strict_version_";
         bool returned=false;
-        while(token_.text!="}"){
+        // Only the callable body itself may close with `end`; nested blocks use braces.
+        while(token_.text!="}"&&!(root&&token_.text=="end")){
             if(returned)fail("E_VERIFY_UNSUPPORTED: statement after strict return");
             if(body.size()>=128)fail("E_REFINEMENT_LIMIT: strict statement budget");
             const auto at=token_.offset;
@@ -13003,7 +13367,7 @@ private:
     QuantityTerm attach_verified_unit(QuantityTerm term, const std::string& name) {
         auto found = quantity_units_.find(name);
         if (found == quantity_units_.end()) fail("E_UNIT_NAME: unknown unit");
-        if (refinement_aliases_.count(name) || name == "int" || name == "i64" || name == "i32")
+        if (refinement_aliases_.count(name) || name == "int" || name == "i32")
             fail("E_UNIT_NAME: ambiguous unit and type target");
         if (!term.unit.scalar()) fail("E_UNIT_ATTACHMENT: unit attachment requires dimensionless scale one");
         if (++term.depth >= kMaxNativeExpressionDepth) fail("E_UNIT_LIMIT: quantity expression is too deep");
@@ -13018,10 +13382,7 @@ private:
             advance();
             return attach_verified_unit(std::move(term), name);
         }
-        RefinedQuantity target;
-        if (name == "i64") advance();
-        else target = read_refined_type();
-        return apply_verified_cast(std::move(term), std::move(target), offset);
+        return apply_verified_cast(std::move(term), read_refined_type(), offset);
     }
 
     QuantityTerm apply_verified_cast(QuantityTerm term, RefinedQuantity target, std::size_t offset) {
@@ -13078,7 +13439,8 @@ private:
             advance();
             auto right = quantity_atom(depth);
             const bool divide = op.text == "/";
-            if (divide && !left.i32 && !right.i32 && left.unit.scalar() && right.unit.scalar())
+            // Quantities with units keep their own division; plain integers of any width do not.
+            if (divide && left.unit.scalar() && right.unit.scalar())
                 fail(kIntDivision);
             auto unit = left.unit.combine(right.unit, divide);
             left = quantity_binary(divide ? Expression::Kind::DivideQuantity : Expression::Kind::Multiply,
@@ -13140,8 +13502,7 @@ private:
         if (token_.text == "<") {
             const auto offset = token_.offset;
             advance();
-            RefinedQuantity target;
-            if (!accept("i64")) target = read_refined_type();
+            auto target = read_refined_type();
             require(">");
             return apply_verified_cast(quantity_atom(depth + 1), std::move(target), offset);
         }
@@ -13185,6 +13546,12 @@ private:
         return quantity_literal(start, integer_literal());
     }
 
+    static bool integer_literal_term(const QuantityTerm& term) {
+        const Expression* value = term.expression.get();
+        if (value->kind == Expression::Kind::Negate) value = value->left.get();
+        return value->kind == Expression::Kind::Integer;
+    }
+
     // Integer.div_trunc(a, b) on two plain ints, with the same range proof and
     // runtime checks that division of quantities has.
     QuantityTerm quantity_div_trunc(std::size_t depth) {
@@ -13201,6 +13568,10 @@ private:
         require(")");
         if (!left.unit.scalar() || !right.unit.scalar())
             fail("E_UNIT_EXPRESSION: Integer.div_trunc takes two plain ints; use '/' for values with units");
+        // Two values of one integer type, and the result has that type
+        // (atto-spec #1289). A literal takes the type of the other operand.
+        if (left.i32 != right.i32 && !integer_literal_term(left.i32 ? right : left))
+            fail("E_TYPE: Integer.div_trunc requires two values of one integer type, found i32 and int");
         return quantity_binary(Expression::Kind::DivideQuantity, offset,
             std::move(left), std::move(right), QuantityUnit());
     }
@@ -13307,7 +13678,7 @@ private:
         // not lower: keep legacy's reserved-token diagnostic.
         if (token_.kind == Kind::Symbol && token_.text == "^")
             throw std::runtime_error("'^' is reserved and is not AttoLang source syntax; "
-                                     "use Integer.bitXor(a, b) at byte "
+                                     "use Integer.bit_xor(a, b) at byte "
                                      + std::to_string(token_.offset));
         return value;
     }
@@ -13579,7 +13950,7 @@ private:
                     fail("native as? requires Option<T> checked-cast lowering");
                 auto cast = make_expression(Expression::Kind::Cast, offset);
                 if (accept("int")) cast->cast_target = ScalarType::I64;
-                else if (accept_boolean_type()) cast->cast_target = ScalarType::Bool;
+                else if (accept("bool")) cast->cast_target = ScalarType::Bool;
                 else if (accept("string") || accept("String"))
                     cast->cast_target = ScalarType::String;
                 else if (token_.kind == Kind::Identifier &&
@@ -13685,10 +14056,10 @@ private:
         return left;
     }
 
-    // `/` on two ints gives a double, which this front end does not have, so
+    // `/` on two integers gives a double, which this front end does not have, so
     // it is an error and never a truncated int.
     static constexpr const char* kIntDivision =
-        "E_INT_DIVISION: '/' on two ints gives a double, which this compiler does not "
+        "E_INT_DIVISION: '/' on two integers gives a double, which this compiler does not "
         "support yet; whole-number division is Integer.div_trunc(a, b)";
 
     [[noreturn]] void refuse_int_division(const Expression& left, const Expression& right) {
@@ -13864,13 +14235,8 @@ private:
                         return result;
                     }
                 }
-                // A mutable argument requests an exclusive loan. Its
-                // addressability and caller write capability are checked
-                // exactly as for the attached-bang spelling.
-                advance();
-                auto result = make_expression(Expression::Kind::BorrowMut, start);
-                result->left = unary();
-                return result;
+                // mut belongs to the parameter; a call lends with borrow!.
+                fail("E_CALLSITE_MUT_REQUIRES_BORROW: use borrow! at the call site and mut on the parameter");
             } else if (operation == "copy" || operation == "take" ||
                        operation == "borrow" || operation == "share") {
                 const Token marker = probe.next();
@@ -14468,7 +14834,7 @@ private:
                 gpu::typed_ir::Parameter type;
                 if (accept("f32")) {
                     type = gpu::typed_ir::Parameter::F32;
-                } else if (accept("int") || accept("i64")) {
+                } else if (accept("int")) {
                     type = gpu::typed_ir::Parameter::I64;
                 } else if (accept("u64")) {
                     type = gpu::typed_ir::Parameter::U64;
@@ -15673,8 +16039,8 @@ private:
             Expression::Kind kind;
             if (operation == "rem") kind = Expression::Kind::Remainder;
             else if (operation == "mod") kind = Expression::Kind::Modulo;
-            else if (operation == "bitXor") kind = Expression::Kind::BitXor;
-            else fail("native Integer." + operation + " is unsupported; use Integer.div_trunc, Integer.rem, Integer.mod or Integer.bitXor");
+            else if (operation == "bit_xor") kind = Expression::Kind::BitXor;
+            else fail("native Integer." + operation + " is unsupported; use Integer.div_trunc, Integer.rem, Integer.mod or Integer.bit_xor");
             require("(");
             auto call = make_expression(kind, offset);
             call->left = expression();
@@ -16060,16 +16426,6 @@ private:
         return true;
     }
 
-    // Contextual alias: consume only an unqualified type token, not an identifier
-    // in expression position. Ambiguous declarations are checked before IR.
-    bool accept_boolean_type() {
-        if (accept("bool")) return true;
-        if (token_.text != "boolean" || peek_next().text == ".") return false;
-        boolean_alias_used_ = true;
-        advance();
-        return true;
-    }
-
     // Statement arms are `if c do ... fi` or `do if c then ... fi`. A bare
     // statement `if c then ... fi` is the migration spelling: the shared
     // libraries still use it and the Java reference still accepts it.
@@ -16226,6 +16582,24 @@ private:
         else if (!accept("int")) binding.array_record_class = type_identifier();
     }
 
+    // Type-position `T?` on a scalar is exactly `Option<T>`: a required slot,
+    // unrelated to an omittable `name?`. Returns the registered Option name,
+    // or an empty string when there is no suffix.
+    std::string optional_scalar_suffix(ScalarType payload) {
+        if (!accept("?")) return {};
+        if (token_.text == "?")
+            fail("E_OPTION_TYPE_DUPLICATE: repeated '?' type suffix is invalid");
+        NativeSumType type;
+        type.kind = NativeSumType::Kind::Option;
+        type.value_type = payload;
+        type.name = payload == ScalarType::String ? "Option<String>" :
+            payload == ScalarType::Bool ? "Option<bool>" : "Option<int>";
+        if (std::none_of(sum_types_.begin(), sum_types_.end(),
+                [&](const NativeSumType& t) { return t.name == type.name; }))
+            sum_types_.push_back(type);
+        return type.name;
+    }
+
     std::string type_identifier() {
         reject_unlowered_result_type();
         if (token_.text == "any" || token_.text == "unknown")
@@ -16298,7 +16672,6 @@ private:
         // '_' is reserved for wildcard/inference-hole use, never a
         // stable runtime nominal identity or module contract name.
         std::string name = identifier();
-        if (name == "boolean") boolean_nominal_seen_ = true;
         if (native_ownership_intrinsic_name(name))
             fail("NATIVE_OWNERSHIP_INTRINSIC_RESERVED: compiler-owned nominal cannot be redefined");
         if (name == "Option" || name == "Result")
@@ -16381,6 +16754,9 @@ private:
             fail("native ActorGroup source lowering unsupported: "
                  "typed membership capabilities and lifecycle authority required");
         if (token_.kind != Kind::Identifier || (reserved(token_.text) && token_.text != "pattern")) {
+            if (token_.kind == Kind::Identifier && frontend::narrow_primitive(token_.text))
+                fail(std::string(token_.text) + " is a primitive type name: it cannot name a value "
+                     "and is not supported as a type here");
             fail("expected non-keyword identifier");
         }
         std::string result(token_.text);
@@ -16729,6 +17105,10 @@ private:
             case Expression::Kind::CheckRefinement:
                 validate_expression(*expr.left, parameters, functions, depth + 1);
                 return;
+            case Expression::Kind::OverflowCatch:
+                validate_expression(*expr.left, parameters, functions, depth + 1);
+                validate_expression(*expr.right, parameters, functions, depth + 1);
+                return;
             case Expression::Kind::Negate:
             case Expression::Kind::CheckedI32:
             case Expression::Kind::Abs:
@@ -17075,10 +17455,16 @@ private:
                 const ScalarType element = element_slot == variables.end() ? ScalarType::I64 : element_slot->second;
                 const bool codepoints = expr.name == array_signatures::kAddCodepoints;
                 const std::size_t expected = expr.name == "get" ||
-                    expr.name == "get_copy" || expr.name == "add" || codepoints
+                    expr.name == "get_copy" || expr.name == "add" ||
+                    expr.name == "reserve" || codepoints
                     ? 1 : expr.name == "set" ? 2 : 0;
-                if (expected == 0 || expr.arguments.size() != expected)
-                    throw std::runtime_error("native Array<int> effect supports only add(value) or set(index,value); scalar expression supports only get(index) at byte " +
+                // clear() is a capacity-preserving length reset: a nullary
+                // effect, never an allocating scalar expression.
+                const bool clear_effect = expr.name == "clear";
+                if (clear_effect ?
+                        !expr.arguments.empty() :
+                        (expected == 0 || expr.arguments.size() != expected))
+                    throw std::runtime_error("native Array<int> effect supports only add(value), set(index,value), clear() or reserve(capacity); scalar expression supports only get(index) at byte " +
                         std::to_string(expr.offset));
                 for (std::size_t i = 0; i < expr.arguments.size(); ++i) {
                     const auto& argument = expr.arguments[i];
@@ -17086,8 +17472,11 @@ private:
                         *argument, variables, functions, depth + 1);
                     const bool index = (expr.name == "get" ||
                         expr.name == "get_copy" || expr.name == "set") && i == 0;
+                    // reserve(capacity) takes a scalar count, not an element;
+                    // for Array<String> the count is still an int.
+                    const bool count = expr.name == "reserve" && i == 0;
                     if (codepoints && actual == ScalarType::String) continue;
-                    if (codepoints || actual != (index ? ScalarType::I64 : element))
+                    if (codepoints || actual != (index || count ? ScalarType::I64 : element))
                         throw std::runtime_error(std::string(element == ScalarType::I64
                             ? "native Array<int> arguments require int, got "
                             : "native Array<String> argument type mismatch, got ") +
@@ -17188,6 +17577,11 @@ private:
                 require_type(operand, ScalarType::I64, "checked refinement");
                 return ScalarType::I64;
             }
+            case Expression::Kind::OverflowCatch:
+                for (const auto* side : {expr.left.get(), expr.right.get()})
+                    require_type(validate_scalar_expression(*side, variables, functions, depth + 1),
+                        ScalarType::I64, "overflow catch");
+                return ScalarType::I64;
             case Expression::Kind::Abs: {
                 ScalarType operand = validate_scalar_expression(
                     *expr.left, variables, functions, depth + 1);
@@ -18405,12 +18799,16 @@ private:
                          argument.kind == Expression::Kind::SumAccess || argument.kind == Expression::Kind::Variable ||
                          argument.kind == Expression::Kind::Field))
                     return true;
+                if (!formal.sum_type.empty() && mode == Parameter::Mode::Value &&
+                        argument.kind == Expression::Kind::Variable)
+                    return true;
                 if (formal.int_array && mode == Parameter::Mode::Borrow &&
                         (argument.kind == Expression::Kind::Variable || argument.kind == Expression::Kind::Field ||
                          argument.kind == Expression::Kind::ArrayConstruct))
                     return true;
-                return argument.left && ((argument.kind == Expression::Kind::Borrow && mode == Parameter::Mode::Borrow) ||
-                    (argument.kind == Expression::Kind::BorrowMut && mode == Parameter::Mode::BorrowMut));
+                return argument.left && ((argument.kind == Expression::Kind::Borrow && mode != Parameter::Mode::BorrowMut) ||
+                    (argument.kind == Expression::Kind::BorrowMut && mode == Parameter::Mode::BorrowMut) ||
+                    lends_for_writing(argument, formal));
             };
             std::function<void(const Expression&, std::size_t)> check_inferred_scalar_shape;
             check_inferred_scalar_shape = [&](const Expression& expr, std::size_t depth) {
@@ -19221,6 +19619,11 @@ private:
                     "async suspension, ownership and nonparking actor continuations "
                     "required at byte " + std::to_string(token_.offset));
         }
+        // A migration block never waits, whatever this backend supports elsewhere.
+        if (in_migration_ && (token_.text == "await" || token_.text == "select" || token_.text == "nb-select" ||
+            token_.text == "readch" || token_.text == "writech" || token_.text == "nb" || (token_.text == "do" && do_starts_suspension()) ||
+            token_.text == "yield" || token_.text == "cooperate"))
+            throw std::runtime_error(std::string(kImpureMigration) + " at byte " + std::to_string(token_.offset));
         // Syntactic admission is a safety boundary: rejecting actor/channel
         // keywords also means no unverified borrowed reference can enter a
         // suspended/native execution frame or deferred callback.
@@ -19257,6 +19660,7 @@ private:
     std::size_t unsafe_base_offset_ = 0;
     std::size_t last_token_end_ = 0;
     std::unordered_set<std::string> module_names_;
+    std::unordered_set<std::string> class_import_names_;
     InlineModules* inline_modules_ = nullptr;
     std::unordered_map<std::string, MacroKind> macros_;
     std::size_t macro_expansions_ = 0;
@@ -19286,8 +19690,6 @@ private:
     bool legacy_source_ = false;
     // Type-only declarations retain source alias identity until checked
     // catalog validation and extension-call rewriting complete.
-    bool boolean_alias_used_ = false;
-    bool boolean_nominal_seen_ = false;
     std::unordered_map<std::string, std::string> scalar_alias_targets_;
     std::unordered_set<std::string> type_only_nominals_;
     std::unordered_set<std::string> constrained_aliases_;
@@ -19316,6 +19718,7 @@ private:
     const std::unordered_set<std::string>* receive_fields_ = nullptr;
     std::string receive_mail_;
     std::string receive_guard_;
+    bool in_migration_ = false;
     std::unordered_set<std::string> hook_locals_;
     std::unordered_set<std::string> unassigned_state_; // while parsing on_start
     unsigned used_state_effects_ = 0;
@@ -19745,14 +20148,16 @@ void resolve_and_validate_program(Program& program) {
     // A host-only, parsed namespace AST is not a codegen authorization.
     // Prevent callers of the general validator from taking a parsed v2
     // namespace source around the default frontend's executable gate.
-    // The single admitted exception is the namespace checked-scalar main
-    // slice, re-proved here from the AST rather than trusted from a flag.
+    // The admitted exceptions are the namespace checked-scalar main slice and
+    // namespace_function_entry, re-proved here from the AST rather than trusted
+    // from a flag.
     if (!program.namespace_imports.empty() ||
             (!program.namespace_name.empty() &&
                 (!program.functions.empty() || !program.classes.empty() ||
                  !program.actors.empty() || !program.contracts.empty() ||
                  !program.cooperative_loops.empty() || !program.generators.empty()) &&
-                !namespace_checked_scalar_main(program)))
+                !namespace_checked_scalar_main(program) &&
+                !namespace_function_entry(program, !program.scalar_extensions.declared.empty())))
         throw std::runtime_error(
             "NAMESPACE_RUNTIME_BACKEND_UNSUPPORTED: verified namespace AST requires typed cross-unit lowering");
     if (!program.imports.empty())

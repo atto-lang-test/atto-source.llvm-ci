@@ -11,6 +11,7 @@ clang="${CLANG:-clang}"
 cxx="${CXX:-clang++}"
 flags=(-O2 -g)
 if [[ "${SANITIZE:-0}" == 1 ]]; then flags=(-O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined); fi
+if [[ "${SANITIZE:-0}" == thread ]]; then flags=(-O1 -g -fno-omit-frame-pointer -fsanitize=thread); fi
 runtime=()
 # On Mach-O a direct weak import in the executable still needs a defining
 # object. Admit the complete optional descriptor inventory at native link.
@@ -29,10 +30,6 @@ case "$pipe_symbols" in
     2) pipe_flag=-DORES_SOURCE_HAS_PIPE_ACTORS=1 ;;
     *) printf 'incomplete source pipe actor descriptor inventory\n' >&2; exit 2 ;;
 esac
-network_flag=-DORES_SOURCE_HAS_NETWORK=0
-if nm -u "$object" | awk '$NF ~ /^_?ores_source_cli_net_(listen|accept|read|write|split)$/ {found=1} END {exit !found}'; then
-    network_flag=-DORES_SOURCE_HAS_NETWORK=1
-fi
 mail_symbols="$(nm -g "$object" | awk '$2 != "U" && $3 ~ /^_?oreslang_source_mail_actor_(count|table)_v1$/ {count++} END {print count+0}')"
 mail_flag=-DORES_SOURCE_HAS_MAIL_ACTORS=0
 case "$mail_symbols" in
@@ -50,11 +47,28 @@ if [[ "${ATTO_ACTOR_UPGRADE:-0}" == 1 ]]; then
     upgrade_flag=-DATTO_SOURCE_ACTOR_UPGRADE=1
     if [[ "$(uname -s)" != Darwin ]]; then link=(-rdynamic -ldl); fi
 fi
+# A program under test runs in an order that `atto test --race` chooses and
+# writes down what it did. Any other program contains none of that.
+schedule_flag=-DATTO_SCHEDULE_CONTROL=0
+if [[ "${ATTO_SCHEDULE_CONTROL:-0}" == [12] ]]; then
+    [[ "$mail_flag" == *=1 ]] && ! nm -g "$object" | awk '$2 != "U" && $3 ~ /^_?atto_source_mail_contract_table_v1$/ {found=1} END {exit !found}' &&
+        { printf 'ATTO_SCHEDULE_CONTROL needs the actor contract table of this program\n' >&2; exit 2; }
+    schedule_flag=-DATTO_SCHEDULE_CONTROL=$ATTO_SCHEDULE_CONTROL # 2: with the elements of arrays
+fi
+# A program built with this can write down what its actors did.
+events_flag=-DATTO_SOURCE_ACTOR_EVENTS=0
+if [[ "${ATTO_ACTOR_EVENTS:-0}" == 1 ]]; then
+    [[ "$mail_flag" == *=1 ]] || { printf 'ATTO_ACTOR_EVENTS needs a program with general actors\n' >&2; exit 2; }
+    events_flag=-DATTO_SOURCE_ACTOR_EVENTS=1
+fi
+if [[ "$events_flag" == *=0 ]] && nm -g "$object" | awk '$NF ~ /^_?atto_source_mail_(site|fault)_v1$/ {found=1} END {exit !found}'; then
+    printf 'this guest was compiled for debugging: build it with ATTO_ACTOR_EVENTS=1\n' >&2; exit 2
+fi
 # A caller that links many guests against one unchanged checkout can name a
 # directory for the runtime objects, so they compile once per set of flags.
 units="$output"
 if [[ -n "${ATTO_RUNTIME_OBJECTS:-}" ]]; then
-    units="$ATTO_RUNTIME_OBJECTS/$(printf '%s ' "${flags[@]}" "$actor_flag" "$pipe_flag" "$network_flag" "$mail_flag" "$upgrade_flag" | shasum -a 256 | cut -c1-16)"
+    units="$ATTO_RUNTIME_OBJECTS/$(printf '%s ' "${flags[@]}" "$actor_flag" "$pipe_flag" "$mail_flag" "$upgrade_flag" "$schedule_flag" "$events_flag" | shasum -a 256 | cut -c1-16)"
     mkdir -p "$units"
 fi
 unit() { # unit NAME COMMAND...: compile NAME.o unless this run already has it
@@ -69,16 +83,20 @@ unit() { # unit NAME COMMAND...: compile NAME.o unless this run already has it
 for name in NativeActorScheduler ActorOwnedI64Heap NativeOresVM NativeActorFuture SourceActorBootstrap \
     NativeExecutionContextStore NativeContinuationStore NativeAwaitTraceBridge NativeLogicalTrace \
     NativeActorLogicalFramesV1 NativeStringRegion SourceActorStringIngress NativeRecordRegion NativeIntArrayRegion NativeProcessValues NativeStringArrayCodec NativeStringSplit NativeRecordTextRetention; do
+    unit "$name" "$clang" "${flags[@]}" "$schedule_flag" -std=c11 -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.c"
+done
+if [[ "$schedule_flag" != *=0 ]]; then
+    unit AttoScheduleControlV1 "$clang" "${flags[@]}" "$schedule_flag" -std=c11 -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/AttoScheduleControlV1.c"
+fi
+for name in NativeSourceRootV1 NativeSourceTransferV2 NativeSourceBytesV1 NativeSourceTcpV1; do
+    unit "$name" "$cxx" "${flags[@]}" "$actor_flag" "$pipe_flag" "$mail_flag" "$upgrade_flag" "$schedule_flag" "$events_flag" -std=c++17 -Wall -Wextra -Wpedantic -Werror -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.cpp"
+done
+images=()
+if [[ "$upgrade_flag" == *=1 ]]; then images=(AttoActorDeployV1 AttoDeployControlV1 AttoDeployStoreV1)
+elif [[ "$events_flag" == *=1 ]]; then images=(AttoActorDeployV1); fi # the digest of a file
+for name in ${images[@]+"${images[@]}"}; do
     unit "$name" "$clang" "${flags[@]}" -std=c11 -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.c"
 done
-for name in NativeSourceRootV1 NativeSourceTransferV2 NativeSourceBytesV1 NativeSourceTcpV1; do
-    unit "$name" "$cxx" "${flags[@]}" "$actor_flag" "$pipe_flag" "$network_flag" "$mail_flag" "$upgrade_flag" -std=c++17 -Wall -Wextra -Wpedantic -Werror -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.cpp"
-done
-if [[ "$upgrade_flag" == *=1 ]]; then
-    for name in AttoActorDeployV1 AttoDeployControlV1 AttoDeployStoreV1; do
-        unit "$name" "$clang" "${flags[@]}" -std=c11 -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.c"
-    done
-fi
 "$cxx" "${flags[@]}" -pthread "$object" "${runtime[@]}" ${link[@]+"${link[@]}"} -lsqlite3 -o "$output/native-cli"
 python3 - "$root" "$output" "$object" "$clang" "$cxx" "${SANITIZE:-0}" <<'PY_RECEIPT'
 import hashlib
@@ -103,7 +121,7 @@ receipt = {
     'binary_sha256': sha(output / 'native-cli'),
     'clang': subprocess.check_output([sys.argv[4], '--version'], text=True).splitlines()[0],
     'cxx': subprocess.check_output([sys.argv[5], '--version'], text=True).splitlines()[0],
-    'sanitized': sys.argv[6] == '1',
+    'sanitized': sys.argv[6] != '0',
     'dynamic_dependencies': subprocess.check_output(loader + [str(output / 'native-cli')], text=True).splitlines(),
 }
 (output / 'build-receipt.json').write_text(json.dumps(receipt, indent=2) + '\n')

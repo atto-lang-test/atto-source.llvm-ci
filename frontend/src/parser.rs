@@ -31,6 +31,7 @@ pub const MAX_TREE_HEIGHT: u32 = 256;
 
 /// Words reserved by the reference lexer (spec chapter 16 keyword table).
 const RESERVED: &[&str] = &[
+    "unsafe",
     "define",
     "def",
     "module",
@@ -2053,6 +2054,18 @@ impl Parser {
         if self.is_word("structural") {
             return Err(unsupported(pos, "structural parameters"));
         }
+        // Contextual marker: a parameter or a nominal type named `rebind` stays legal.
+        let rebind = self.is_word("rebind") && self.word_at(1).is_some()
+            && !matches!(self.peek_at(2), Tok::Comma | Tok::RParen | Tok::Assign | Tok::Question);
+        if rebind {
+            self.advance();
+            if self.is_word("rebind") && self.word_at(1).is_some() {
+                return Err(Diagnostic::new(pos, "E_SYNTAX", "duplicate rebind marker"));
+            }
+            if self.is_word("mut") && self.word_at(1).is_some() {
+                return Err(unsupported(pos, "rebind with writable referent access"));
+            }
+        }
         let exclusive = self.eat_word("mut");
         let name_first = matches!(self.peek(), Tok::Ident(_))
             && (*self.peek_at(1) == Tok::Colon
@@ -2078,6 +2091,12 @@ impl Parser {
         };
         if exclusive && mutable {
             return Err(Diagnostic::new(pos, "E_SYNTAX", "duplicate mut formal"));
+        }
+        if rebind {
+            if mutable || option || omittable || !matches!(ty, Type::Int | Type::Bool) {
+                return Err(unsupported(pos, "rebind outside the copied scalar parameters"));
+            }
+            return self.finish_param(name, ty, true, false, false, allow_omittable, pos);
         }
         if option {
             if mutable || exclusive {
@@ -2823,6 +2842,33 @@ impl Parser {
         ] })
     }
 
+    /// `pattern as [binding] [Type] name`: a whole-subject alias for copied scalars.
+    /// No cast or ownership action; the checker verifies the actual subject type.
+    fn parse_scalar_match_alias(&mut self, pattern: Pattern) -> R<Pattern> {
+        if !self.eat_word("as") { return Ok(pattern); }
+        let pos = self.pos();
+        if !matches!(&pattern, Pattern::Wild | Pattern::Int(_) | Pattern::Bool(_)) {
+            return Err(unsupported(pos, "non-scalar or compound match alias pattern"));
+        }
+        let mut rebind = self.is_word("rebind") && self.word_at(1).is_some_and(|w| w != "when");
+        if rebind { self.advance(); }
+        if self.is_word("mut") { return Err(unsupported(pos, "match alias referent mutation")); }
+        if rebind && (self.is_word("const") || self.is_word("val") || self.is_word("let") ||
+            (self.is_word("rebind") && self.word_at(1).is_some_and(|w| w != "when"))) {
+            return Err(Diagnostic::new(pos, "E_SYNTAX", "duplicate or conflicting alias modifier"));
+        }
+        if self.eat_word("const") || self.eat_word("val") { /* fixed runtime alias */ }
+        else if self.eat_word("let") { rebind = true; }
+        if self.is_word("mut") { return Err(unsupported(pos, "match alias referent mutation")); }
+        let ty = if self.word_at(1).is_some_and(|w| w != "when") || *self.peek_at(1) == Tok::Lt {
+            Some(self.parse_type()?)
+        } else { None };
+        let (name, _) = self.ident("a match alias name")?;
+        if name == "_" { return Err(unsupported(pos, "discard as a whole-subject alias")); }
+        if self.is_word("as") { return Err(Diagnostic::new(self.pos(), "E_SYNTAX", "duplicate match alias")); }
+        Ok(Pattern::Alias { inner: Box::new(pattern), name, ty, rebind })
+    }
+
     /// A value-producing return-position match reuses the existing checked
     /// exhaustive Match lowering rather than creating a second evaluator.
     // Restricted lexical result proof for return-position lowering.
@@ -2954,7 +3000,8 @@ impl Parser {
             } else if self.is_word("is") {
                 self.parse_static_type_pattern()?
             } else if self.eat_word("on") {
-                self.parse_pattern()?
+                let pattern = self.parse_pattern()?;
+                self.parse_scalar_match_alias(pattern)?
             } else {
                 self.parse_direct_pattern_arm()?
             };
@@ -3173,7 +3220,8 @@ impl Parser {
             } else if !over && self.eat_word("else") {
                 Pattern::Wild
             } else {
-                self.parse_pattern()?
+                let pattern = self.parse_pattern()?;
+                if over { self.parse_scalar_match_alias(pattern)? } else { pattern }
             };
             let guard = if self.eat_word("when") { Some(self.parse_expr()?) } else { None };
             if *self.peek() == Tok::Assign && *self.peek_at(1) == Tok::Gt {
@@ -4234,6 +4282,50 @@ impl Parser {
             c = Expr { kind: ExprKind::Call(name, args), pos };
         }
         self.height -= links;
+        // Right associative: f <| g <| x is f(g(x)); retain existing
+        // checked call/type/overflow semantics. Mixed bare |> / <| is
+        // deliberately rejected instead of silently reordering effects.
+        if *self.peek() == Tok::PipeLt {
+            let pos = self.pos();
+            if links != 0 {
+                return Err(Diagnostic::new(pos, "E_PIPE_DIRECTION",
+                    "mixing '|>' and '<|' without parentheses is ambiguous"));
+            }
+            let (name, mut args) = match c.kind {
+                ExprKind::Var(name) => (name, Vec::new()),
+                ExprKind::Call(name, args) => (name, args),
+                _ => return Err(unsupported(pos, "reverse-pipeline callee other than a named function")),
+            };
+            if args.len() >= MAX_PARAMS {
+                return Err(Diagnostic::new(pos, "E_SOURCE_LIMIT", "pipeline exceeds call argument limit"));
+            }
+            self.advance();
+            let rhs_start = self.i;
+            self.enter()?;
+            let argument = self.parse_ternary();
+            self.leave();
+            let argument = argument?;
+            // A reverse right operand may contain a grouped forward pipe,
+            // but an unparenthesized mixed chain has no defined ordering.
+            let mut group_depth = 0usize;
+            for token in &self.toks[rhs_start..self.i] {
+                match &token.tok {
+                    Tok::LParen | Tok::LBracket | Tok::LBrace => group_depth += 1,
+                    Tok::RParen | Tok::RBracket | Tok::RBrace => {
+                        group_depth = group_depth.saturating_sub(1);
+                    }
+                    Tok::PipeGt if group_depth == 0 => return Err(Diagnostic::new(
+                        token.pos, "E_PIPE_DIRECTION",
+                        "mixing '<|' and '|>' without parentheses is ambiguous",
+                    )),
+                    _ => {}
+                }
+            }
+            self.grow(1)?;
+            args.insert(0, argument);
+            c = Expr { kind: ExprKind::Call(name, args), pos };
+            self.height -= 1;
+        }
         match self.peek() {
             Tok::Pipe => {
                 return Err(Diagnostic::new(
@@ -4576,7 +4668,16 @@ impl Parser {
                     return Err(unsupported(self.pos(), "spread arguments"));
                 }
                 let arg_pos = self.pos();
-                let exclusive = self.eat_word("mut");
+                if self.is_word("mut") {
+                    return Err(Diagnostic::new(arg_pos, "E_CALLSITE_MUT_REQUIRES_BORROW",
+                        "use borrow! at the call site and mut on the parameter"));
+                }
+                let exclusive = self.is_word("borrow") && *self.peek_at(1) == Tok::Bang;
+                if exclusive {
+                    self.advance();
+                    self.advance();
+                    self.eat_word("mut");
+                }
                 // Only a bare positional token can be a hole. Preserve its
                 // identifier until the caller's lexical scope is available.
                 let hole = self.struct_target && !exclusive
@@ -5011,6 +5112,7 @@ fn describe(t: &Tok) -> String {
                 Tok::Question => "?",
                 Tok::Pipe => "|",
                 Tok::PipeGt => "|>",
+                Tok::PipeLt => "<|",
                 Tok::Amp => "&",
                 Tok::Caret => "^",
                 Tok::At => "@",

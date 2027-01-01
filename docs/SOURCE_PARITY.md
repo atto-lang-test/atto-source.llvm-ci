@@ -12,7 +12,8 @@ LLVM parity roadmap: [issue #1](https://github.com/ores-truffle-oreslang/oreslan
 
 - Zero or one `define module M [as] ... end` wrapper.
 - Multiple zero- or multi-argument `[pub] fnc`/`routine` declarations,
-  with `int` parameters and `: int` return annotation.
+  with `int` parameters and the legacy native `: int` return annotation.
+  `-> int` with a braced, `::` or newline body is also lowered; see below.
 - Exactly one `return <expr>;` statement per function.
 - Decimal int literals, unary negative, binary add/subtract/multiply, grouping,
   integer parameters, same-module function calls (including forward calls).
@@ -21,6 +22,17 @@ LLVM parity roadmap: [issue #1](https://github.com/ores-truffle-oreslang/oreslan
 Semantic check runs before LLVM lowering: rejects unknown variables/callees,
 mismatched call arity and duplicate declarations/parameters. Unexpected tokens fail closed.
 The LLVM verifier runs before IR is emitted.
+
+## Keyword-delimited callable and tuple return parity boundary
+
+The native frontend lowers two keyword-delimited bodies for free and module
+callables with a scalar result: `fnc f() -> int :: ... end`, and a body that
+starts on the line after the `-> int` header and closes with `end`.
+
+A header followed by `as` or the retired `do`, a callable-typed return, and a
+finite tuple return such as `tuple (int, int)` have no native lowering. They
+are rejected before any LLVM IR is emitted, and CTest fixtures check that.
+This is rejection parity for those forms, not implementation parity.
 
 ## Type-only declaration parity slice (2026-10-23)
 
@@ -98,7 +110,7 @@ The canonical contract, effect-classification rules, alias checks and negative-t
 
 The native LLVM compiler now has a **flow-sensitive i64-only ownership
 admission pass** (`types/OwnershipChecker.cpp`). `rt copy`, `rt take`, and
-`rt share` compile for trivially copyable `int` values only. They do not
+`share!` compile for trivially copyable `int` values only. They do not
 allocate, share heap memory or bypass destructors. Explicit `rt take x` marks
 the named parameter `x` moved; any later read of `x` within the same
 left-to-right return expression or its function-call arguments is an error,
@@ -144,10 +156,11 @@ Java/LLVM conformance; simply accepting the parser grammar is insufficient.
 
 | Java capability | LLVM status |
 | --- | --- |
-| Lexer, modules, functions | Partial i64-only subset; full syntax and module parity still required |
+| Lexer, modules, functions | Partial i64-only subset; braced `-> Type {` signatures admitted, `::` and newline `-> int ... end` callables lowered; full syntax and module parity still required |
 | Function calls, expressions | i64 arithmetic and same-module calls |
 | Type/ownership checking | Name/arity, i64 explicit moves and scoped nonescaping scalar loans; heap references and async unsupported |
 | LLVM IR verification | Implemented |
+| ORC JIT compiled host execution | Opt-in `--jit` for closed host programs; differential tests compare it with Clang AOT |
 | Compile and execute native guest | Clang can link i64 main on supported host |
 | General target-specific ABI/object emission | Not implemented |
 | Actors/supervisors, async frames, channels | Not implemented |

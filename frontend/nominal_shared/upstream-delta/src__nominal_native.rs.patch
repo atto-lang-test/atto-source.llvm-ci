@@ -2,101 +2,103 @@
 +++ b/src/nominal_native.rs
 @@ -1,2 +1,2 @@
 -//! Independent native code generation for the synchronous nominal graph.
-+//! Nominal graph SSA planning pinned from atto-source.cranelift 47a438facb5a.
++//! Nominal graph SSA planning pinned from atto-source.cranelift a8dd8f4ca34e.
  //! Checked record/String ABI operations are shared with native runtimes; the
-@@ -4,13 +4,12 @@
+@@ -4,15 +4,12 @@
  use crate::nominal_frontend::{
--    Binary, FlatShape, Function, HttpOp, Instruction, LoopScratch, ProcessOp, Program, Ty, Unary,
--    Value as Guest, loop_can_exit,
-+    loop_can_exit, Binary, FlatShape, Function, HttpOp, Instruction, LoopScratch, ProcessOp,
-+    Program, Ty, Unary, Value as Guest,
+-    Binary, DoubleOp, FlatShape, Function, HttpOp, Instruction, LoopScratch, ProcessOp, Program,
+-    Ty, Unary, Value as Guest, loop_can_exit,
++    loop_can_exit, Binary, DoubleOp, FlatShape, Function, HttpOp, Instruction, LoopScratch,
++    ProcessOp, Program, Ty, Unary, Value as Guest,
  };
-+use crate::nominal_llvm_ir::IrModule;
  use cranelift_codegen::ir::{
--    AbiParam, Block, BlockArg, FuncRef, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind,
--    Value, condcodes::IntCC, types,
-+    condcodes::IntCC, types, AbiParam, Block, BlockArg, FuncRef, InstBuilder, MemFlagsData,
+-    AbiParam, AliasRegionData, Block, BlockArg, FuncRef, InstBuilder, MemFlagsData, StackSlotData,
+-    StackSlotKind, Value,
+     condcodes::{FloatCC, IntCC},
+-    types,
++    types, AbiParam, AliasRegionData, Block, BlockArg, FuncRef, InstBuilder, MemFlagsData,
 +    StackSlotData, StackSlotKind, Value,
  };
 -use cranelift_codegen::settings::{self, Configurable};
  use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 -use cranelift_module::{DataDescription, FuncId, Linkage, Module, default_libcall_names};
--use cranelift_object::{ObjectBuilder, ObjectModule};
+-use cranelift_object::ObjectBuilder;
 +use cranelift_module::{DataDescription, FuncId, Linkage};
  use std::collections::{BTreeMap, BTreeSet};
-@@ -78,3 +77,3 @@
+@@ -45,2 +42,4 @@
+ use control::Control;
++#[path = "nominal_actor_sites.rs"]
++pub(crate) mod actor_sites;
+ #[path = "nominal_mail_native.rs"]
+@@ -49,7 +48,5 @@
+ mod mail_schema;
+-#[path = "nominal_module.rs"]
+-mod object;
++use crate::nominal_llvm_ir::IrModule;
+ use actor_v2::{AccessIds, ChannelProbeImports, LayoutData, PipeImports, V2Imports};
+ use mail::MailImports;
+-use object::ObjectModule;
+ 
+@@ -89,3 +86,3 @@
  fn declare(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      name: &str,
-@@ -198,3 +197,3 @@
+@@ -231,3 +228,3 @@
      fn declare(
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          program: &Program,
-@@ -402,3 +401,3 @@
+@@ -462,3 +459,3 @@
          &self,
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          ctx: &mut cranelift_codegen::Context,
-@@ -501,10 +500,9 @@
-     match &function.body[function.body.len() - 2..] {
--        [
--            Instruction::Eval(Guest::Print(ty, stderr, newline, _)),
--            Instruction::Return(None),
--        ] => Some(PreparedOutput {
--            ty: *ty,
--            stderr: *stderr,
--            newline: *newline,
--        }),
-+        [Instruction::Eval(Guest::Print(ty, stderr, newline, _)), Instruction::Return(None)] => {
-+            Some(PreparedOutput {
-+                ty: *ty,
-+                stderr: *stderr,
-+                newline: *newline,
-+            })
-+        }
-         _ => None,
-@@ -526,3 +524,3 @@
+@@ -610,3 +607,3 @@
+         &self,
+-        module: &mut ObjectModule,
++        module: &mut IrModule,
+         ctx: &mut cranelift_codegen::Context,
+@@ -627,3 +624,3 @@
  fn serve_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -546,3 +544,3 @@
+@@ -647,3 +644,3 @@
  fn task_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -571,3 +569,3 @@
+@@ -678,3 +675,3 @@
  fn v2_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -603,2 +601,3 @@
+@@ -729,2 +726,3 @@
  /// What a function does with `Instruction::Cover`.
-+#[allow(dead_code)] // this backend only refuses them
++#[allow(dead_code)] // this backend refuses coverage and call counters
  #[derive(Clone, Copy)]
-@@ -628,3 +627,3 @@
+@@ -757,3 +755,3 @@
              let counter = row * 3 + event as u32;
 -            crate::linked_native::count_to(builder, base, counter, CALLS_MAX);
 +            unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter} {CALLS_MAX}");
          }
-@@ -1752,3 +1751,3 @@
+@@ -2068,3 +2066,3 @@
                          let counter = order[*site as usize];
 -                        crate::linked_native::count_hit(self.builder, base, counter);
 +                        unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter}");
                      }
-@@ -2225,3 +2224,3 @@
+@@ -2563,3 +2561,3 @@
  fn emit_function(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2554,3 +2553,3 @@
+@@ -2901,3 +2899,3 @@
  fn emit_wrapper(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2651,44 +2650,11 @@
+@@ -2998,82 +2996,11 @@
  
 -fn object_module() -> Result<ObjectModule, String> {
 -    let mut flags = settings::builder();
@@ -138,17 +140,54 @@
 -    })
 -}
 -
+-/// The object of a program from `parse_covered` whose spawns and sends tell the
+-/// runtime their statement: row `rows[i]` of the list named `digest` for site `i`.
+-#[allow(dead_code)] // used by the CLI, not the library build
+-pub(crate) fn emit_actor_sites(
++pub(crate) fn emit_with_address_sanitizer(
+     program: &Program,
+-    digest: [u8; 32],
+-    rows: &[Option<u32>],
+-) -> Result<Vec<u8>, String> {
+-    emit_with(program, |module| {
+-        let name = "atto_source_mail_sites_v1";
+-        let list = module
+-            .declare_data(name, Linkage::Local, false, false)
+-            .map_err(|e| e.to_string())?;
+-        let mut data = DataDescription::new();
+-        data.define(digest.into());
+-        module.define_data(list, &data).map_err(|e| e.to_string())?;
+-        Ok(Counters::Sites(list, rows))
+-    })
+-}
+-
+-/// The same program with the hooks of a fuzzer (docs/FUZZ_OBJECT_V1.md).
+-#[allow(dead_code)] // used by the CLI, not the library build
+-pub(crate) fn emit_hooked(
+-    program: &Program,
+-    coverage: bool,
+-    arrays: bool,
+-) -> Result<Vec<u8>, String> {
+-    emit_with(program, |module| {
+-        if coverage {
+-            module.cover()?;
+-        }
+-        if arrays {
+-            module.watch_arrays()?;
+-        }
+-        Ok(Counters::Refused)
+-    })
+-}
+-
 -/// The same object without its counters: exactly the bytes of the plain program.
 -#[allow(dead_code)] // used by the CLI, not the library build
 -pub(crate) fn emit_uncounted(program: &Program) -> Result<Vec<u8>, String> {
 -    emit_with(program, |_| Ok(Counters::Skipped))
-+pub(crate) fn emit_with_address_sanitizer(
-+    program: &Program,
 +    sanitize_address: bool,
 +) -> Result<String, String> {
 +    emit_with(program, sanitize_address, |_| Ok(Counters::Refused))
  }
-@@ -2697,5 +2663,6 @@
+@@ -3082,5 +3009,6 @@
      program: &Program,
 -    counters: impl FnOnce(&mut ObjectModule) -> Result<Counters<'a, cranelift_module::DataId>, String>,
 -) -> Result<Vec<u8>, String> {
@@ -158,8 +197,9 @@
 +) -> Result<String, String> {
 +    let mut module = IrModule::new();
      if module.target_config().pointer_type() != I64 {
-@@ -2964,3 +2931,3 @@
+@@ -3358,4 +3286,3 @@
      }
+-    module.close()?;
 -    module.finish().emit().map_err(|e| e.to_string())
 -}
 +    module.finish_llvm(sanitize_address)

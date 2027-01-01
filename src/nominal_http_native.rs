@@ -127,7 +127,11 @@ fn operation_spec(op: HttpOp) -> Option<(&'static str, usize, bool)> {
     })
 }
 impl HttpImports<FuncId> {
-    pub(super) fn declare(module: &mut IrModule, used: &BTreeSet<HttpOp>) -> Result<Self, String> {
+    pub(super) fn declare(
+        module: &mut IrModule,
+        used: &BTreeSet<HttpOp>,
+        program: &Program,
+    ) -> Result<Self, String> {
         let mut state_init_signature = module.make_signature();
         state_init_signature
             .params
@@ -153,9 +157,8 @@ impl HttpImports<FuncId> {
         if used.contains(&HttpOp::ClientHeaderValues) {
             used.insert(HttpOp::ClientHeaderValueAt);
         }
-        let client = used
-            .iter()
-            .any(|op| {
+        let client = (http_program::handles_failures(program)
+            || used.iter().any(|op| {
                 matches!(
                     op,
                     HttpOp::ClientRequest(_)
@@ -169,17 +172,17 @@ impl HttpImports<FuncId> {
                         | HttpOp::ClientResponseClose
                         | HttpOp::RespondBytes
                 )
+            }))
+        .then(|| -> Result<ClientImports<FuncId>, String> {
+            Ok(ClientImports {
+                invocation_storage: import("ores_source_http_actor_invocation_storage", 4)?,
+                byte_buffer: import("ores_source_http_actor_byte_buffer", 2)?,
+                result_status: import("ores_source_http_future_result_status", 1)?,
+                take_error: import("ores_source_http_future_take_error", 3)?,
+                take_response: import("ores_source_http_future_take_client_response", 2)?,
             })
-            .then(|| -> Result<ClientImports<FuncId>, String> {
-                Ok(ClientImports {
-                    invocation_storage: import("ores_source_http_actor_invocation_storage", 4)?,
-                    byte_buffer: import("ores_source_http_actor_byte_buffer", 2)?,
-                    result_status: import("ores_source_http_future_result_status", 1)?,
-                    take_error: import("ores_source_http_future_take_error", 3)?,
-                    take_response: import("ores_source_http_future_take_client_response", 2)?,
-                })
-            })
-            .transpose()?;
+        })
+        .transpose()?;
         for op in &used {
             if let Some((name, arity, output)) = operation_spec(*op) {
                 operations.insert(
@@ -452,15 +455,51 @@ impl Lower<'_, '_> {
     pub(super) fn http_status(&mut self, status: Value) {
         // Shared ABI: 2 is a recoverable provider exception; 1 success;
         // authority/cancellation/invariant rejection follows the failure path.
-        let thrown = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 2);
+        let success = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 1);
         let normal = self.builder.create_block();
+        let failed = self.builder.create_block();
+        self.builder.ins().brif(success, normal, &[], failed, &[]);
+        self.builder.switch_to_block(failed);
+        self.builder.seal_block(failed);
+        let thrown = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 2);
+        let error = constant(self.builder, control::HOST_FAILURE);
+        let (target, args) = self.edge(self.exception, error);
         self.builder
             .ins()
-            .brif(thrown, self.exception, &[], normal, &[]);
+            .brif(thrown, target, &args, self.fail, &[]);
         self.builder.switch_to_block(normal);
         self.builder.seal_block(normal);
+    }
+    /// Like `http_status` for an operation that describes its own failure.
+    /// Status 3 is an error that a child task raised.
+    pub(super) fn receipt_status(&mut self, status: Value, receipt: Value) -> Result<(), String> {
         let success = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 1);
-        guard(self.builder, success, self.fail);
+        let normal = self.builder.create_block();
+        let failed = self.builder.create_block();
+        let described = self.builder.create_block();
+        self.builder.ins().brif(success, normal, &[], failed, &[]);
+        self.builder.switch_to_block(failed);
+        self.builder.seal_block(failed);
+        let known = self.builder.ins().iadd_imm_s(status, -2);
+        let known = self
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::UnsignedLessThanOrEqual, known, 1);
+        self.builder
+            .ins()
+            .brif(known, described, &[], self.fail, &[]);
+        self.builder.switch_to_block(described);
+        self.builder.seal_block(described);
+        let error = self.cli_error(crate::nominal_frontend::ERROR_SCHEMA, receipt, 0)?;
+        let thrown = self.builder.ins().icmp_imm_s(IntCC::Equal, status, 2);
+        let (catch, catch_args) = self.edge(self.exception, error);
+        let (raise, raise_args) = self.edge(self.raised, error);
+        self.builder
+            .ins()
+            .brif(thrown, catch, &catch_args, raise, &raise_args);
+        self.builder.switch_to_block(normal);
+        self.builder.seal_block(normal);
+        Ok(())
     }
     pub(super) fn http_out(&mut self, function: FuncRef, mut args: Vec<Value>) -> Value {
         let slot = self.builder.create_sized_stack_slot(StackSlotData::new(

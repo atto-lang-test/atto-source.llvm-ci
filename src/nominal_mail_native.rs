@@ -15,10 +15,13 @@ pub(super) struct MailImports<T> {
     send: T,
     reserve: T,
     restarted: T,
+    commit: T,
     start: T,
     slot_drop: T,
     targets: T,
     broadcast: T,
+    /// Only in an object for debugging.
+    site: Option<T>,
     report: T,
     state_get: T,
     state_set: T,
@@ -38,13 +41,15 @@ impl MailImports<FuncId> {
         Ok(Self {
             spawn: import("ores_source_mail_spawn", 6)?,
             send: import("ores_source_mail_send", 6)?,
-            restarted: import("ores_source_mail_restarted", 2)?,
+            restarted: import("ores_source_mail_restarted", 1)?,
+            commit: import("ores_source_mail_commit", 1)?,
             reserve: import("ores_source_mail_reserve", 2)?,
             start: import("ores_source_mail_start", 4)?,
             slot_drop: import("ores_source_mail_slot_drop", 1)?,
             targets: import("ores_source_mail_targets", 3)?,
             broadcast: import("ores_source_mail_broadcast", 4)?,
             report: import("ores_source_mail_report", 4)?,
+            site: None,
             state_get: import("ores_source_mail_state_get", 2)?,
             state_set: import("ores_source_mail_state_set", 2)?,
             arrays: program
@@ -61,6 +66,12 @@ impl MailImports<FuncId> {
                 .transpose()?,
         })
     }
+    /// Lets spawns and sends say which statement they are.
+    pub(super) fn declare_sites(&mut self, module: &mut IrModule) -> Result<(), String> {
+        let name = "atto_source_mail_site_v1";
+        self.site = Some(declare(module, name, Linkage::Import, 2, &[])?);
+        Ok(())
+    }
     pub(super) fn references(
         self,
         module: &mut IrModule,
@@ -71,12 +82,14 @@ impl MailImports<FuncId> {
             spawn: r(self.spawn),
             send: r(self.send),
             restarted: r(self.restarted),
+            commit: r(self.commit),
             reserve: r(self.reserve),
             start: r(self.start),
             slot_drop: r(self.slot_drop),
             targets: r(self.targets),
             broadcast: r(self.broadcast),
             report: r(self.report),
+            site: self.site.map(&mut r),
             state_get: r(self.state_get),
             state_set: r(self.state_set),
             arrays: self.arrays.map(|arrays| StateArrayImports {
@@ -137,10 +150,39 @@ pub(super) fn attach_state_arrays(
 }
 
 impl Lower<'_, '_> {
+    /// Tells the runtime which statement the next spawn or send comes from.
+    fn mail_site(&mut self, site: Option<u32>) -> Result<(), String> {
+        if let (Counters::Sites(list, rows), Some(site)) = (self.counters, site) {
+            let mail = self.imports.mail.as_ref().ok_or("E_MAIL_ACTOR_RUNTIME")?;
+            let runtime = mail.site.ok_or("E_MAIL_ACTOR_RUNTIME")?;
+            let row = rows[site as usize].ok_or("E_COVERAGE_INVENTORY: a statement has no row")?;
+            let list = self.builder.ins().symbol_value(I64, list);
+            let row = constant(self.builder, i64::from(row));
+            self.builder.ins().call(runtime, &[list, row]);
+        }
+        Ok(())
+    }
+    /// Ends the current step of a receive at an `await`. A parked wait commits
+    /// as it parks; one whose work is already done commits here. Returns the
+    /// status it was given.
+    pub(super) fn await_commit(&mut self, status: Value) -> Value {
+        match self.imports.mail {
+            Some(runtime) => {
+                let wide = if self.builder.func.dfg.value_type(status) == I32 {
+                    self.builder.ins().uextend(I64, status)
+                } else {
+                    status
+                };
+                call(self.builder, runtime.commit, &[wide])
+            }
+            None => status,
+        }
+    }
     pub(super) fn mail_operation(&mut self, op: CliOp, args: Vec<Value>) -> Result<Value, String> {
         let runtime = self.imports.mail.ok_or("E_MAIL_ACTOR_RUNTIME")?;
         match op {
-            CliOp::MailSpawn(ordinal, selection) => {
+            CliOp::MailSpawn(ordinal, selection, site) => {
+                self.mail_site(site)?;
                 let access = self.value_access()?;
                 let ptr = if args.is_empty() {
                     constant(self.builder, 0)
@@ -155,7 +197,8 @@ impl Lower<'_, '_> {
                 );
                 Ok(self.http_out(runtime.spawn, vec![ordinal, ptr, count, access, workers]))
             }
-            CliOp::MailSend(_, ordinal, schema) => {
+            CliOp::MailSend(_, ordinal, schema, site) => {
+                self.mail_site(site)?;
                 let [actor, payload] = args.as_slice() else {
                     return Err("E_MAIL_SEND_ARITY".into());
                 };
@@ -169,15 +212,13 @@ impl Lower<'_, '_> {
                     true,
                 )
             }
-            CliOp::MailRestarted(keep) => {
-                let keep = constant(self.builder, i64::from(keep));
-                Ok(self.http_out(runtime.restarted, vec![keep]))
-            }
+            CliOp::MailRestarted => Ok(self.http_out(runtime.restarted, vec![])),
             CliOp::MailReserve(ordinal) => {
                 let ordinal = constant(self.builder, ordinal as i64);
                 Ok(self.http_out(runtime.reserve, vec![ordinal]))
             }
-            CliOp::MailStart => {
+            CliOp::MailStart(site) => {
+                self.mail_site(site)?;
                 let (slot, init) = args.split_first().ok_or("E_MAIL_START_ARITY")?;
                 let access = self.value_access()?;
                 let ptr = if init.is_empty() {
@@ -196,7 +237,8 @@ impl Lower<'_, '_> {
                 Ok(constant(self.builder, 0))
             }
             CliOp::MailTargets => Ok(self.http_out(runtime.targets, args)),
-            CliOp::MailBroadcast => {
+            CliOp::MailBroadcast(site) => {
+                self.mail_site(site)?;
                 let [entries, payload] = args.as_slice() else {
                     return Err("E_MAIL_BROADCAST_ARITY".into());
                 };
@@ -279,6 +321,33 @@ pub(super) fn export(
     module.define_data(id, desc).map_err(|e| e.to_string())
 }
 
+/// AttoSourceMailArgumentsV1: one text.
+const ARGUMENTS: usize = 16;
+
+/// The names and types of each actor's constructor arguments, in the same order
+/// as the descriptors. The names are not part of the contract: a version that
+/// only renames an argument still fits.
+fn emit_arguments(module: &mut IrModule, program: &Program) -> Result<(), String> {
+    let actors = &program.mail_actors;
+    let mut bytes = vec![0; actors.len() * ARGUMENTS];
+    let mut texts = Vec::new();
+    for (index, actor) in actors.iter().enumerate() {
+        let base = index * ARGUMENTS;
+        let mut text = actor.arguments.clone().into_bytes();
+        put64(&mut bytes, base + 8, text.len() as u64);
+        text.resize(text.len().max(1), 0);
+        let id = data(module, &format!("atto_mail_arguments_{index}"), text)?;
+        texts.push((base, id));
+    }
+    let mut table = DataDescription::new();
+    table.define(bytes.into_boxed_slice());
+    for (offset, id) in texts {
+        let value = module.declare_data_in_data(id, &mut table);
+        table.write_data_addr(offset as u32, value, 0);
+    }
+    export(module, "atto_source_mail_arguments_v1", &mut table)
+}
+
 /// One contract for each descriptor, in the same order. Only a program that
 /// accepts new actor code while it runs reads this table.
 fn emit_contracts(module: &mut IrModule, program: &Program) -> Result<(), String> {
@@ -330,7 +399,12 @@ pub(super) fn emit_descriptors(
         put64(&mut bytes, base + 32, actor.messages.len() as u64);
         put64(&mut bytes, base + 48, actor.init.len() as u64);
         put64(&mut bytes, base + 64, actor.state_kinds.len() as u64);
-        put64(&mut bytes, base + 72, u64::from(actor.serial));
+        // How it takes its turns: 1 one message at a time, 2 on a carrier of its own.
+        put64(
+            &mut bytes,
+            base + 72,
+            u64::from(actor.serial) | u64::from(actor.isolated) << 1,
+        );
         let name = data(
             module,
             &format!("atto_mail_name_{index}"),
@@ -386,6 +460,7 @@ pub(super) fn emit_descriptors(
     }
     export(module, "oreslang_source_mail_actor_table_v1", &mut table)?;
     emit_contracts(module, program)?;
+    emit_arguments(module, program)?;
     mail_schema::emit(module, graph, program)?;
     let mut count = DataDescription::new();
     count.define(

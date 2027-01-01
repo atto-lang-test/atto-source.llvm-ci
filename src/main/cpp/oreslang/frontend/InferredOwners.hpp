@@ -214,6 +214,8 @@ private:
                 argument->argument_names.clear();
                 continue;
             }
+            // Before temporaries are named, so that pass sees the write.
+            if (parameter && lends_for_writing(*argument, *parameter)) argument->kind = K::BorrowMut;
             if (!parameter || parameter->mode != Parameter::Mode::Borrow || parameter->class_name.empty() ||
                     argument->kind != K::Variable ||
                     class_of(*argument) != parameter->class_name) continue;
@@ -314,8 +316,9 @@ private:
         out.made = true;
         return true;
     }
+    // A parameter that can receive an owner gets the new object itself.
     static bool lent(const Expression& argument, const Parameter& parameter) {
-        return parameter.mode == Parameter::Mode::Borrow && (parameter.int_array || !parameter.class_name.empty()) &&
+        return parameter.mode == Parameter::Mode::Borrow && !parameter.receives_owner && (parameter.int_array || !parameter.class_name.empty()) &&
             argument.kind != K::BorrowMut;
     }
     static Expr copy(const Expression& expr) {
