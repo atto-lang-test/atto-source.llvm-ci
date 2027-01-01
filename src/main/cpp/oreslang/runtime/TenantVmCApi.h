@@ -20,7 +20,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define ORES_VM_C_API_VERSION 8u
+#define ORES_VM_C_API_VERSION 9u
 /* Call this first and refuse to run if it is lower than the version you were written for. */
 ORES_VM_C_API uint32_t ores_vm_c_api_version(void);
 
@@ -329,6 +329,33 @@ typedef struct AttoVmCUpgrade {
  * the library's handle may be freed right after this. */
 ORES_VM_C_API int32_t atto_vm_c_upgrade(OresVmCHost*, OresVmCVm*, const OresVmCGuest* next, uint32_t patience_ms,
                                         AttoVmCUpgrade* result);
+
+/* ---- Added in version 9: `atto deploy` for tenants ----
+ *
+ * An operator changes the library of running tenants with the atto-deploy command, step by step and back again.
+ * docs/ATTO_DEPLOY_CONTROL_V1.md has the protocol, and TenantVmDeploy.hpp what it means for tenants. */
+typedef struct AttoVmCDeploy AttoVmCDeploy;
+typedef struct AttoVmCDeployOptions {
+    const char* socket;  /* an absolute path in a directory that only this user can enter, or NULL if there is a service */
+    const char* service; /* a name, for `atto-deploy --service NAME`, or NULL if there is a socket */
+    const char* store;   /* a directory for promoted versions, or NULL. Without it the next process starts on the built-in ones */
+    const char* build;   /* with a store: names the build of this process, such as its commit */
+} AttoVmCDeployOptions;
+/* If NULL comes back, `why` says why, as in ores_vm_c_files_open. */
+ORES_VM_C_API AttoVmCDeploy* atto_vm_c_deploy_new(OresVmCHost*, const AttoVmCDeployOptions*, int32_t* status, char* why, uint32_t why_capacity);
+/* Removes the socket. Its tenants go on. Before the host is freed, and no thread may be inside any other function of it. */
+ORES_VM_C_API void atto_vm_c_deploy_free(AttoVmCDeploy*);
+/* A program that tenants run, under the name that the operator gives as --cohort. Before its first tenant. With a store, its
+ * tenants start on the version that was promoted last. If that cannot be used, they start on `built_in`, the status is
+ * ORES_VM_C_OK all the same, and `why` is not empty. The handle of the library may be freed right after this. */
+ORES_VM_C_API int32_t atto_vm_c_deploy_offer(AttoVmCDeploy*, const char* name, const OresVmCGuest* built_in, char* why, uint32_t why_capacity);
+/* As ores_vm_c_open_guest_limited, with the version that this tenant should run now. Not for atto_vm_c_upgrade. */
+ORES_VM_C_API OresVmCVm* atto_vm_c_deploy_open(AttoVmCDeploy*, const char* name, const char* tenant_id, const OresVmCLimits*, int32_t* status);
+/* Answers one request of the operator, if it comes in that time, and goes on with what is under way. So call it again and
+ * again, from a thread that does nothing else. 1: there was a request. 0: none. -1: the socket failed. */
+ORES_VM_C_API int32_t atto_vm_c_deploy_poll(AttoVmCDeploy*, uint32_t timeout_ms);
+/* With a store: this process is healthy. After three starts without this, promoted versions are not started any more. */
+ORES_VM_C_API int32_t atto_vm_c_deploy_started(AttoVmCDeploy*);
 #ifdef __cplusplus
 }
 #endif

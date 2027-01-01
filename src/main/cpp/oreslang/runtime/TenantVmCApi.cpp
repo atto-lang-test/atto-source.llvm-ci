@@ -1,5 +1,6 @@
 #include "oreslang/runtime/TenantVmCApi.h"
 #include "oreslang/runtime/TenantVm.hpp"
+#include "oreslang/runtime/TenantVmDeploy.hpp"
 #include "oreslang/runtime/TenantVmFiles.hpp"
 #include "oreslang/runtime/TenantVmGuestLoader.hpp"
 #include "oreslang/runtime/TenantVmHttp.hpp"
@@ -25,6 +26,7 @@ struct OresVmCGuest { LoadedGuest guest; };
 struct OresVmCTypes { std::shared_ptr<const ActorTypes> types; };
 struct OresVmCFiles { TenantFiles files; };
 struct OresVmCHttp { TenantHttp http; };
+struct AttoVmCDeploy { TenantDeploy deploy; };
 
 namespace {
 struct TurnEnd {
@@ -639,4 +641,64 @@ int32_t atto_vm_c_upgrade(OresVmCHost* h, OresVmCVm* v, const OresVmCGuest* next
         return ORES_VM_C_BUSY;
     }
 }
+
+AttoVmCDeploy* atto_vm_c_deploy_new(OresVmCHost* h, const AttoVmCDeployOptions* from, int32_t* status, char* why, uint32_t why_capacity) {
+    say(why, why_capacity, "");
+    report(status, Status::InvalidArgument);
+    if (!h || !from) return nullptr;
+    try {
+        std::unique_ptr<AttoVmCDeploy> out(new AttoVmCDeploy{TenantDeploy(h->host)});
+        std::string reason;
+        const Status got = out->deploy.listen({text(from->socket), text(from->service), text(from->store), text(from->build)}, reason);
+        report(status, got);
+        say(why, why_capacity, reason.c_str());
+        return got == Status::Ok ? out.release() : nullptr;
+    } catch (...) {
+        report(status, Status::Busy);
+        return nullptr;
+    }
+}
+void atto_vm_c_deploy_free(AttoVmCDeploy* d) { delete d; }
+
+int32_t atto_vm_c_deploy_offer(AttoVmCDeploy* d, const char* name, const OresVmCGuest* built_in, char* why, uint32_t why_capacity) {
+    say(why, why_capacity, "");
+    if (!d || !name || !built_in) return ORES_VM_C_INVALID_ARGUMENT;
+    try {
+        std::string reason;
+        const Status got = d->deploy.offer(name, built_in->guest, reason);
+        say(why, why_capacity, reason.c_str());
+        return code(got);
+    } catch (...) {
+        return ORES_VM_C_BUSY;
+    }
+}
+
+OresVmCVm* atto_vm_c_deploy_open(AttoVmCDeploy* d, const char* name, const char* tenant_id, const OresVmCLimits* limits, int32_t* status) {
+    report(status, Status::InvalidArgument);
+    if (!d || !name || !tenant_id || !limits) return nullptr;
+    try {
+        auto out = std::make_unique<OresVmCVm>();
+        VmSpec spec;
+        spec.tenant_id = tenant_id;
+        spec.limits = from_c(*limits);
+        VmOpenResult result = d->deploy.open(name, std::move(spec));
+        report(status, result.status);
+        if (result.status != Status::Ok) return nullptr;
+        out->handle = std::move(result.handle);
+        return out.release();
+    } catch (...) {
+        report(status, Status::HostClosed);
+        return nullptr;
+    }
+}
+
+int32_t atto_vm_c_deploy_poll(AttoVmCDeploy* d, uint32_t timeout_ms) {
+    if (!d) return -1;
+    try {
+        return d->deploy.poll(static_cast<int>(std::min<std::uint32_t>(timeout_ms, INT32_MAX)));
+    } catch (...) { // out of memory. The next call goes on.
+        return 0;
+    }
+}
+int32_t atto_vm_c_deploy_started(AttoVmCDeploy* d) { return d && d->deploy.started() ? ORES_VM_C_OK : ORES_VM_C_INVALID_ARGUMENT; }
 } // extern "C"

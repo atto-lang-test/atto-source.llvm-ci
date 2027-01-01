@@ -5,6 +5,7 @@ on:
       - 'src/main/cpp/oreslang/runtime/AttoActorDeployV1.*'
       - 'src/main/cpp/oreslang/runtime/AttoDeployControlV1.*'
       - 'src/main/cpp/oreslang/runtime/AttoDeployStoreV1.*'
+      - 'src/main/cpp/oreslang/runtime/AttoDeployRulesV1.*'
       - 'tests/atto_deploy_control_v1_test.c'
       - 'scripts/test-atto-deploy-control-v1.sh'
       - 'src/main/cpp/oreslang/runtime/AttoImageIdentityV1.h'
@@ -65,7 +66,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: atto-lang/atto-deploy.rs
-          ref: b075d533c783531dc88d8b0f3651a033f947d1b4
+          ref: 82973d3dfa7a4e026a81b0b87ca8d9fa13374339
           path: _deploy
           persist-credentials: false
       - name: Build compiler and run the hot deploy gate

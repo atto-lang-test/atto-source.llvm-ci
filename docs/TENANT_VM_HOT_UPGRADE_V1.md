@@ -16,6 +16,8 @@ last committed turn.
 
 Going back to an earlier version is another upgrade.
 
+An operator can do this for all tenants of a program, step by step, with [`atto deploy`](ATTO_DEPLOY_CONTROL_V1.md#tenants).
+
 The host libraries of the other backends offer it too: `TenantVm::upgrade` in atto-source.cranelift, `TenantVM.Upgrade` in
 atto-source.net and `TenantVm.upgrade` in atto-source.java. They need version 8 of the C API.
 
@@ -46,7 +48,6 @@ until the tenant ends. Otherwise it is unloaded when `upgrade` returns.
 ## Not there yet
 
 - Actors that take one `int`, compiled by `oreslang-llvmc`, have no contract.
-- `atto deploy` cannot reach tenants.
 - State whose form changed is refused. There are no `upgrade from` blocks here.
 - Mail must have the same types in both versions. Chapter 27 lets old mail finish on the old code.
 - This does not change which tenants may run untrusted code. The same admission applies to every version.
