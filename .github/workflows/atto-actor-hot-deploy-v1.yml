@@ -12,6 +12,7 @@ on:
       - 'src/main/cpp/oreslang/runtime/SourceActorBootstrap.*'
       - 'src/main/cpp/oreslang/backend/AttoActorCodeImageV1.hpp'
       - 'src/main/cpp/oreslang/backend/AttoActorStateManifestV1.hpp'
+      - 'src/main/cpp/oreslang/backend/AttoActorInterfaceV1.hpp'
       - 'src/main/cpp/oreslang/main.cpp'
       - 'src/main/cpp/oreslang/backend/LlvmCodegen.cpp'
       - 'tests/atto_actor_hot_deploy_v1_test.c'
@@ -29,6 +30,9 @@ on:
       - 'scripts/test-atto-receive-actormail-v1.sh'
       - 'scripts/test-atto-actor-upgrade-check-v1.sh'
       - 'tests/atto_actor_state_manifest_v1_test.cpp'
+      - 'scripts/test-atto-actor-interface-v1.sh'
+      - 'tests/atto_actor_interface_v1_test.c'
+      - 'tests/fixtures/atto-actor-interface/**'
       - 'scripts/test-atto-actor-hot-deploy-v1.sh'
       - '.github/workflows/atto-actor-hot-deploy-v1.yml'
   workflow_dispatch:
@@ -92,6 +96,11 @@ jobs:
           set -euo pipefail
           ATTOLANG_LLVMC="$PWD/build/oreslang-llvmc" CLANG=clang CC=clang \
             timeout 600 scripts/test-atto-actor-migration-v1.sh
+      - name: Generated actor interface files
+        run: |
+          set -euo pipefail
+          ATTOLANG_LLVMC="$PWD/build/oreslang-llvmc" CLANG=clang CC=clang \
+            timeout 300 scripts/test-atto-actor-interface-v1.sh
       - name: Deploy to a running process with the atto-deploy CLI
         run: |
           set -euo pipefail
