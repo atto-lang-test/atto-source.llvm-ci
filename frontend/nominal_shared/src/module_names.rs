@@ -70,6 +70,7 @@ fn declared_name(tokens: &[String], at: usize) -> Option<usize> {
 }
 
 /// The dotted modules a file offers to its namespace.
+#[allow(dead_code)] // used by the CLI, not the library build
 pub(crate) fn shared_dotted(tokens: &[String]) -> Vec<String> {
     let shared = |at: &usize| *at < 2 || tokens[at - 2] != "internal";
     (0..tokens.len())

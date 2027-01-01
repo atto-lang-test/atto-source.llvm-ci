@@ -319,24 +319,25 @@ fn wrong_declarations_are_rejected() {
     }
 }
 
-/// The bytes of the constants in LLVM IR, each ended by a zero. They are
-/// written as `c"\41\42"`, every byte as two hex digits.
-fn constants(ir: &[u8]) -> Vec<u8> {
-    let ir = std::str::from_utf8(ir).unwrap();
-    let mut bytes = Vec::new();
-    for constant in ir.split("c\"").skip(1) {
-        let hex = constant.split('"').next().unwrap();
-        let each = hex.split('\\').skip(1);
-        bytes.extend(each.map(|byte| u8::from_str_radix(byte, 16).unwrap()));
-        bytes.push(0);
-    }
-    bytes
-}
-
-/// The printable texts in a program that describe an enum.
+/// The printable texts in LLVM IR that describe an enum. The IR writes every
+/// byte of a constant as `\XX`.
 fn enum_texts(ir: &[u8]) -> Vec<String> {
-    let object = constants(ir);
-    let texts = object.split(|byte| !(b' '..=b'~').contains(byte));
+    let mut bytes = Vec::new();
+    let mut rest = ir;
+    while let Some((&first, after)) = rest.split_first() {
+        let digits = after.get(..2).and_then(|two| std::str::from_utf8(two).ok());
+        match digits.and_then(|two| u8::from_str_radix(two, 16).ok()) {
+            Some(byte) if first == b'\\' => {
+                bytes.push(byte);
+                rest = &after[2..];
+            }
+            _ => {
+                bytes.push(first);
+                rest = after;
+            }
+        }
+    }
+    let texts = bytes.split(|byte| !(b' '..=b'~').contains(byte));
     let mut texts: Vec<_> = texts
         .map(|text| String::from_utf8(text.to_vec()).unwrap())
         .filter(|text| text.contains("enum Poll"))

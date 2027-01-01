@@ -405,6 +405,8 @@ inline void validate_native_aot_global_symbol(const std::string& symbol) {
         "ores_string_region_begin", "ores_string_region_end",
         "ores_record_new", "ores_record_get", "ores_record_check_shape",
         "ores_record_check", "ores_record_region_begin",
+        "ores_record_region_begin_guest", "ores_record_round_begin",
+        "ores_record_round_end",
         "ores_record_region_end", "oreslang_source_actor_send",
         "oreslang_source_actor_spawn", "oreslang_source_actor_stop"
     };

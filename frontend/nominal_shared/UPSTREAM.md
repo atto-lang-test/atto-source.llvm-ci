@@ -1,8 +1,8 @@
 # Source frontend provenance
 
 Source repository: `atto-lang/atto-source.cranelift` (authorized local Git checkout).
-Pinned source commit: `b7439829808405d177f1b441dcb6c24b8ae5479a`.
-Pinned source tree: `9b91bc2c24a7f4f8278cb5d2d834ef047923b03e`.
+Pinned source commit: `abf9e4be5c58b61a22bcb696b99e6637d7d58345`.
+Pinned source tree: `03a20e71978bf8f9f422dd4ab38a05c1d0758ff4`.
 
 This source-only crate carries the checked nominal AST, type and ownership graph,
 HTTP capability declarations, and validated source package graph resolver.
@@ -19,7 +19,7 @@ standard library tracked in `vendor/atto-stdlib/lock.json`.
 
 | Upstream path | Git blob |
 | --- | --- |
-| `src/frontend/nominal.rs` | `da16c8a33d73594f4a92ea671b084dc0b2a5ce10` |
+| `src/frontend/nominal.rs` | `3d9c423b81f8810ecaf6c73fcf75b01976e7fa92` |
 | `src/frontend/nominal_borrow_audit.rs` | `9263ca3c62084dba93fc08d40e4b96512d72833d` |
 | `src/frontend/nominal_http.rs` | `e2513554ab8cf31f410badf16a058cebd26dd1d0` |
 | `src/frontend/nominal_nio.rs` | `0d655d70b42d663b557b54e056010745268fbbb7` |
@@ -30,7 +30,7 @@ standard library tracked in `vendor/atto-stdlib/lock.json`.
 | `src/frontend/nominal_migration.rs` | `a786c3c4295bcc94ccede6e0bbca85eb428a9be8` |
 | `src/frontend/nominal_migration_test.rs` | `0b8ceace31c63ab1f14284f1552c8b0ce9e557b1` |
 | `src/frontend/nominal_enum.rs` | `7c8d36e4af8440684351699d9254f7ce43bb605e` |
-| `src/frontend/nominal_error.rs` | `37956697b2e43cc2f922230a0a57c10e403cc1d2` |
+| `src/frontend/nominal_error.rs` | `625a5f0735fb23e5f4e77cdccd354cdb7a180fcd` |
 | `src/frontend/nominal_targets.rs` | `1c7f641e88f9a76f09bec55baf763333f26b371f` |
 | `src/frontend/nominal_stream.rs` | `4068b0c95f6eeb7bbfab2e04b2466e48782b6dee` |
 | `src/frontend/nominal_coverage.rs` | `8655aad6e06a2f7e2f90c00930d13e785e7e0f06` |
@@ -43,14 +43,15 @@ standard library tracked in `vendor/atto-stdlib/lock.json`.
 | `src/frontend/nominal_double.rs` | `88858cf2e575c35801a527391f57677dda3a6750` |
 | `src/frontend/nominal_thread.rs` | `aac21f7c976d5290b2b916a002e07ff1b77da67f` |
 | `src/frontend/nominal_inference.rs` | `740a6b1840764d4b4d2242e5611561813a1ec2d9` |
+| `src/frontend/nominal_namespace.rs` | `46aabcca70c4626562dec7ac0eb7f8faf9629d9c` |
+| `src/frontend/nominal_export.rs` | `565161299f29299cd83b64b68b37c6a85594dc7b` |
 | `src/frontend/nominal_interface.rs` | `a30464874f14c1a8fcdb68e0fc3cd3f74773a691` |
-| `src/frontend/nominal_namespace.rs` | `b22caa27d9c849efd98a8535e5d1e455fcd04648` |
-| `src/frontend/nominal_purity.rs` | `343e4d0a0ae3e4414c7015eac4e12b4dfa004501` |
+| `src/frontend/nominal_purity.rs` | `a9d023fa504c6174779c4a381a8e6dcf57c73426` |
 | `src/frontend.rs` | `83fe77be0eb96a8c29225eb41bdd4efd5d2173c5` |
 | `src/quoted_source.rs` | `b98689d7cf5e4a7c55c3cb65b7fe98642640bbbe` |
 | `src/functional_pipelines_core.rs` | `425cd83ff75e3ece140d428dbc2ce6ee72f87e99` |
 | `src/module_link.rs` | `eacf021ae7adf15c63f0476de50b22d36895d75d` |
-| `src/module_names.rs` | `11b3db071b3a48db7e03e0ba8c594d19c649cf5e` |
+| `src/module_names.rs` | `9bb49f4f7ffeffce11a7725916f9603f8e7718e8` |
 | `src/import_statement.rs` | `224fdd0d3d86b6dab355c3fad0c3f5200e6912e9` |
 | `src/main.rs` | `e5a6cc49b6de264a23f53d0599d8e682368ee9b5` |
 | `stdlib/core/budget_growth_v2.atto` | `c42b30cbd7c417a27d9aa95941c9a27e3a7e1a87` |
@@ -65,6 +66,6 @@ The JSON text object source matches atto-common-source `728b1c69d21dbda06da78ae3
 
 After synchronizing the root shared-library lock, reproducibly refresh using an authorized local source checkout:
 
-    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift b7439829808405d177f1b441dcb6c24b8ae5479a . --alloc-string-source 728b1c69d21dbda06da78ae3d337c76b394e6760 --json-text-source 728b1c69d21dbda06da78ae3d337c76b394e6760
+    python3 tools/sync_from_cranelift.py /path/to/atto-source.cranelift abf9e4be5c58b61a22bcb696b99e6637d7d58345 . --alloc-string-source 728b1c69d21dbda06da78ae3d337c76b394e6760 --json-text-source 728b1c69d21dbda06da78ae3d337c76b394e6760
 
 Use the standalone Cargo manifest for graph and linker tests. This check does not assert that a backend emitted or executed native code.

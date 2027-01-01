@@ -50,6 +50,8 @@ mod function;
 pub use function::Targets;
 #[allow(unused_imports)] // Used by the copy in atto-source.rs.
 pub use interface::{ActorInterface, ActorKind, ActorType};
+#[path = "nominal_export.rs"]
+mod export;
 #[path = "nominal_actor.rs"]
 mod generic_actor;
 #[path = "nominal_generics.rs"]
@@ -2750,6 +2752,7 @@ impl Parser {
         let mut grouped: Vec<String> = Vec::new();
         let mut file_modules: Vec<RawUnit> = Vec::new();
         let mut internal = HashSet::new();
+        let mut exports = Vec::new();
         let terminator = if module.is_some() { "end" } else { "<eof>" };
         while self.peek() != terminator {
             let internal_module = self.peek() == "internal" && {
@@ -2769,6 +2772,13 @@ impl Parser {
                 file_modules.push(module);
                 self.targets = outer;
                 self.stores = outer_stores;
+                continue;
+            }
+            if module.is_none() && self.eat("export") {
+                if exports.len() == MAX_FUNCTIONS {
+                    return Err(error("declaration limit"));
+                }
+                exports.push(self.export()?);
                 continue;
             }
             if module.is_none() && self.eat("internal") {
@@ -2908,22 +2918,7 @@ impl Parser {
             .tokens
             .iter()
             .any(|token| matches!(token.as_str(), "http" | "HttpHandler" | "HttpRequest"));
-        // A file holding one module and nothing else is that module's library.
-        if allow_library
-            && file_modules.len() == 1
-            && classes.is_empty()
-            && errors.is_empty()
-            && aliases.is_empty()
-            && enums.is_empty()
-            && interfaces.is_empty()
-            && actors.is_empty()
-            && functions.is_empty()
-        {
-            let mut library = file_modules.remove(0);
-            library.namespace = namespace;
-            return Ok(library);
-        }
-        Ok(RawUnit {
+        let mut unit = RawUnit {
             reach: Reach {
                 scope: None,
                 package: None,
@@ -2947,7 +2942,24 @@ impl Parser {
             imports: HashMap::new(),
             named: namespace::Named::default(),
             provider: None,
-        })
+        };
+        unit.apply(&exports)?;
+        // A file holding one module and nothing else is that module's library.
+        if allow_library
+            && unit.file_modules.len() == 1
+            && unit.classes.is_empty()
+            && unit.errors.is_empty()
+            && unit.aliases.is_empty()
+            && unit.enums.is_empty()
+            && unit.interfaces.is_empty()
+            && unit.actors.is_empty()
+            && unit.functions.is_empty()
+        {
+            let mut library = unit.file_modules.remove(0);
+            library.namespace = unit.namespace;
+            return Ok(library);
+        }
+        Ok(unit)
     }
 }
 
