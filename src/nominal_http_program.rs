@@ -2,12 +2,15 @@
 //! shared transport runtime alone owns socket readiness and wake admission.
 //! Root and actor continuation PCs represent compiled guest control flow.
 use super::*;
-use crate::nominal_frontend::{ActorSignature, CliOp, HttpOp, NioOp, SELECT_RESULT_SCHEMA};
+use crate::nominal_frontend::{
+    ActorSignature, CliOp, HttpOp, NioOp, TrapLayers, SELECT_RESULT_SCHEMA,
+};
 
 const ROOT_FAILED: i64 = 0;
 const ROOT_SUSPENDED: i64 = 1;
 const ROOT_COMPLETED: i64 = 2;
 const ROOT_THROWN: i64 = 3;
+const ROOT_RAISED: i64 = 4;
 const AWAIT_READY: i64 = 1;
 const AWAIT_PARKED: i64 = 2;
 const AWAIT_THROW: i64 = 3;
@@ -16,10 +19,15 @@ const MAX_RESUME_POINTS: usize = 256;
 
 struct ResumeTable {
     blocks: Vec<(i64, Block)>,
+    /// Where a cancelled frame goes instead of a resume block.
+    cancels: Vec<(Block, Block)>,
 }
 impl ResumeTable {
     fn new() -> Self {
-        Self { blocks: Vec::new() }
+        Self {
+            blocks: Vec::new(),
+            cancels: Vec::new(),
+        }
     }
     fn add(&mut self, builder: &mut FunctionBuilder<'_>) -> Result<(i64, Block), String> {
         if self.blocks.len() == MAX_RESUME_POINTS {
@@ -36,10 +44,34 @@ impl ResumeTable {
         dispatch: Block,
         initial: Block,
         pc: Value,
+        cancelled: Option<Value>,
         fail: Block,
     ) {
         builder.switch_to_block(dispatch);
         builder.seal_block(dispatch);
+        if let Some(cancelled) = cancelled {
+            let normal = builder.create_block();
+            let cancel = builder.create_block();
+            builder.ins().brif(cancelled, cancel, &[], normal, &[]);
+            builder.switch_to_block(cancel);
+            builder.seal_block(cancel);
+            for (resume, target) in &self.cancels {
+                let Some((point, _)) = self.blocks.iter().find(|(_, block)| block == resume) else {
+                    continue;
+                };
+                let next = builder.create_block();
+                let selected = builder.ins().icmp_imm_s(IntCC::Equal, pc, *point);
+                builder.ins().brif(selected, *target, &[], next, &[]);
+                builder.switch_to_block(next);
+                builder.seal_block(next);
+            }
+            builder.ins().jump(fail, &[]);
+            builder.switch_to_block(normal);
+            builder.seal_block(normal);
+        }
+        for (_, target) in &self.cancels {
+            builder.seal_block(*target);
+        }
         let mut options = Vec::with_capacity(self.blocks.len() + 1);
         options.push((0, initial));
         options.extend(self.blocks);
@@ -88,7 +120,7 @@ impl RootLayout {
             inline_offsets.insert(*index, locals);
             locals = locals
                 .checked_add(
-                    i32::try_from(program.functions[*index].locals * 8 + 16)
+                    i32::try_from((program.functions[*index].locals + FRAME_EXTRA_WORDS) * 8)
                         .map_err(|e| e.to_string())?,
                 )
                 .ok_or("E_HTTP_ROOT_INLINE_STORAGE")?;
@@ -180,6 +212,18 @@ pub(super) fn end_array_scratch(
     builder.seal_block(done);
 }
 
+/// A function whose body is being lowered into this frame.
+struct InlineFrame {
+    index: usize,
+    entry: Block,
+    offset: i32,
+    /// Where each recursive call continues, in the order of their numbers.
+    sites: Vec<Block>,
+}
+/// Slots behind a function's locals: its task scope, its result, and the
+/// number of the recursive call it returns to (zero for the first call).
+const FRAME_EXTRA_WORDS: usize = 3;
+
 struct RootLower<'a, 'b, 'p> {
     lower: Lower<'a, 'b>,
     context: Value,
@@ -188,7 +232,8 @@ struct RootLower<'a, 'b, 'p> {
     resumes: ResumeTable,
     program: &'p Program,
     inline_offsets: BTreeMap<usize, i32>,
-    inline_active: Vec<usize>,
+    inline_active: Vec<InlineFrame>,
+    recursive: BTreeSet<usize>,
     lane_callback: bool,
     pipe_stage: bool,
     task_result: Option<Value>,
@@ -349,6 +394,11 @@ impl RootLower<'_, '_, '_> {
         Ok(())
     }
     fn await_stage(&mut self, status: Value, resume: Block) {
+        let status = self.lower.await_commit(status);
+        self.output_stage(status, resume);
+    }
+    /// Waiting for output is not an `await`: it never ends a receive's step.
+    fn output_stage(&mut self, status: Value, resume: Block) {
         let ready = self
             .lower
             .builder
@@ -383,17 +433,26 @@ impl RootLower<'_, '_, '_> {
             .builder
             .ins()
             .icmp_imm_s(IntCC::Equal, status, AWAIT_THROW);
+        let error = constant(self.lower.builder, control::HOST_FAILURE);
+        let (target, args) = self.lower.edge(self.lower.exception, error);
         self.lower
             .builder
             .ins()
-            .brif(thrown, self.lower.exception, &[], self.lower.fail, &[]);
+            .brif(thrown, target, &args, self.lower.fail, &[]);
+        if self.program.uses_cleanup {
+            // Cancellation passes every catch and trap, like a panic.
+            let cancel = self.lower.builder.create_block();
+            self.lower.builder.switch_to_block(cancel);
+            self.lower.builder.ins().jump(self.lower.fail, &[]);
+            self.resumes.cancels.push((resume, cancel));
+        }
         // This block also has a direct runtime-dispatch predecessor. It is
         // sealed only when the complete PC table has been emitted.
         self.lower.builder.switch_to_block(resume);
     }
     fn await_value(&mut self, ty: Ty, expression: &Guest) -> Result<Value, String> {
         if let Guest::SuspCall(function, args) = expression {
-            return self.inline_suspend(*function, args);
+            return self.await_helper(*function, args);
         }
         if let Guest::HeldAwait(future, local, calls) = expression {
             return self.start_held(future, *local, calls);
@@ -485,7 +544,7 @@ impl RootLower<'_, '_, '_> {
             let out = self.lower.cli_stack(1);
             let error = self.lower.cli_stack(2);
             let status = call(self.lower.builder, function, &[out, error]);
-            self.lower.http_status(status);
+            self.lower.receipt_status(status, error)?;
             return Ok(self
                 .lower
                 .builder
@@ -517,7 +576,7 @@ impl RootLower<'_, '_, '_> {
                     let access = self.lower.value_access()?;
                     let out = self.lower.cli_stack(1);
                     let status = call(self.lower.builder, probe.read_result, &[access, out, error]);
-                    self.lower.http_status(status);
+                    self.lower.receipt_status(status, error)?;
                     return Ok(self
                         .lower
                         .builder
@@ -525,7 +584,7 @@ impl RootLower<'_, '_, '_> {
                         .load(I64, MemFlagsData::new(), out, 0));
                 }
                 let status = call(self.lower.builder, probe.write_result, &[error]);
-                self.lower.http_status(status);
+                self.lower.receipt_status(status, error)?;
                 return Ok(constant(self.lower.builder, 0));
             }
             if *op == CliOp::ChannelRead {
@@ -569,7 +628,7 @@ impl RootLower<'_, '_, '_> {
                     .result;
                 call(self.lower.builder, function, &[out, error])
             };
-            self.lower.http_status(status);
+            self.lower.receipt_status(status, error)?;
             return Ok(self
                 .lower
                 .builder
@@ -756,8 +815,11 @@ impl RootLower<'_, '_, '_> {
         let lease = self.lower.http_out(function, vec![endpoint, max_bytes]);
         self.lower.store_local(lease_local, lease)?;
         let outer_exception = self.lower.exception;
-        let sink_error = self.lower.builder.create_block();
-        self.lower.exception = sink_error;
+        let outer_raised = self.lower.raised;
+        let sink_error = self.lower.error_block();
+        let sink_raised = self.lower.error_block();
+        self.lower.exception = Some(sink_error);
+        self.lower.raised = Some(sink_raised);
         let header = self.lower.builder.create_block();
         let eof = self.lower.builder.create_block();
         let item = self.lower.builder.create_block();
@@ -770,7 +832,7 @@ impl RootLower<'_, '_, '_> {
         let error = self.lower.cli_stack(2);
         let function = self.lower.imports.v2.as_ref().unwrap().stream_request;
         let status = call(self.lower.builder, function, &[lease, one, error]);
-        self.lower.http_status(status);
+        self.lower.receipt_status(status, error)?;
         let (pc, resume) = self.resumes.add(self.lower.builder)?;
         let pc = constant(self.lower.builder, pc);
         let function = self.lower.imports.v2.as_ref().unwrap().stream_next;
@@ -780,9 +842,24 @@ impl RootLower<'_, '_, '_> {
         let (_, result) = self.lower.cli_line_result(result_schema, option_schema)?;
         let tag = self.lower.sum_tag(result_schema, result);
         let ok = self.lower.builder.ins().icmp_imm_s(IntCC::Equal, tag, 1);
-        guard(self.lower.builder, ok, sink_error);
         let schema = constant(self.lower.builder, result_schema);
         let payload_index = constant(self.lower.builder, 1);
+        let received = self.lower.builder.create_block();
+        let refused = self.lower.builder.create_block();
+        self.lower
+            .builder
+            .ins()
+            .brif(ok, received, &[], refused, &[]);
+        self.lower.builder.switch_to_block(refused);
+        self.lower.builder.seal_block(refused);
+        let error = call(
+            self.lower.builder,
+            self.lower.imports.get,
+            &[result, schema, payload_index],
+        );
+        self.lower.throw(error);
+        self.lower.builder.switch_to_block(received);
+        self.lower.builder.seal_block(received);
         let option = call(
             self.lower.builder,
             self.lower.imports.get,
@@ -819,16 +896,24 @@ impl RootLower<'_, '_, '_> {
         self.lower.builder.ins().jump(header, &[]);
         self.lower.builder.seal_block(header);
         self.lower.exception = outer_exception;
+        self.lower.raised = outer_raised;
         self.lower.builder.switch_to_block(eof);
         self.lower.builder.seal_block(eof);
         self.close_stream(lease_local)?;
         self.end_scratch()?;
         self.lower.builder.ins().jump(done, &[]);
-        self.lower.builder.switch_to_block(sink_error);
-        self.lower.builder.seal_block(sink_error);
-        self.close_stream(lease_local)?;
-        self.end_scratch()?;
-        self.lower.builder.ins().jump(outer_exception, &[]);
+        // The scratch region stays open: it holds the error.
+        for (block, raises) in [(sink_error, false), (sink_raised, true)] {
+            self.lower.builder.switch_to_block(block);
+            self.lower.builder.seal_block(block);
+            let error = self.lower.builder.block_params(block)[0];
+            self.close_stream(lease_local)?;
+            if raises {
+                self.lower.raise(error);
+            } else {
+                self.lower.throw(error);
+            }
+        }
         self.lower.builder.switch_to_block(done);
         self.lower.builder.seal_block(done);
         Ok(constant(self.lower.builder, 0))
@@ -856,18 +941,145 @@ impl RootLower<'_, '_, '_> {
                 self.cli_mixed_select(streams, arms, *result, *option)
             }
             Guest::TrapAwait(schema, awaited) => self.trap_task(*schema, awaited),
-            Guest::Call(function, args) if self.inlined_value(*function) => {
+            Guest::TrapFlat(layers, value) => {
+                let value = self.value(value)?;
+                self.lower.trap_flat(*layers, value)
+            }
+            Guest::TrapCall(schema, is_result, operand) => self.trap(*schema, *is_result, operand),
+            Guest::Call(function, args) if self.suspends(value) => {
                 self.inline_suspend(*function, args)
             }
             _ => self.lower.expression(value),
         }
     }
-    /// A helper that prints runs inside the root, which owns the output wait.
-    fn inlined_value(&self, function: usize) -> bool {
-        self.program.uses_cli
-            && self.lower.prepared_outputs[function].is_none()
-            && self.inline_offsets.contains_key(&function)
-            && !self.program.functions[function].suspends
+    /// A recursive function keeps its temporaries across its own calls, so
+    /// its loops must not retire them between iterations.
+    fn may_scope_loop(&self) -> bool {
+        self.scratch_loop_depth == 0
+            && !self
+                .inline_active
+                .iter()
+                .any(|frame| self.recursive.contains(&frame.index))
+    }
+    fn frame_words(&self, frame: &InlineFrame) -> usize {
+        self.program.functions[frame.index].locals + FRAME_EXTRA_WORDS
+    }
+    fn frame_memory(&mut self, words: usize, push: bool) -> Result<Value, String> {
+        let cli = self
+            .lower
+            .imports
+            .cli
+            .as_ref()
+            .ok_or("E_CLI_RECURSIVE_SUSPENDING_HELPER")?;
+        let function = if push { cli.frame_push } else { cli.frame_pop };
+        let bytes = constant(self.lower.builder, (words * 8) as i64);
+        let out = self.lower.cli_stack(1);
+        let status = call(self.lower.builder, function, &[bytes, out]);
+        self.lower.cli_success(status);
+        Ok(self
+            .lower
+            .builder
+            .ins()
+            .load(I64, MemFlagsData::new(), out, 0))
+    }
+    /// Calls a function that is already active in this frame. Its slots move
+    /// to the task's frame stack on the heap, the function starts over in the
+    /// same slots, and the caller's come back when it is done. Recursion costs
+    /// heap memory only: neither the native stack nor another task.
+    fn recurse(&mut self, position: usize, values: Vec<Value>) -> Result<Value, String> {
+        let ranges = self.inline_active[position..]
+            .iter()
+            .map(|frame| (frame.offset, self.frame_words(frame)))
+            .collect::<Vec<_>>();
+        let words = ranges.iter().map(|(_, words)| words).sum::<usize>();
+        let saved = self.frame_memory(words, true)?;
+        self.copy_frames(&ranges, saved, true);
+        let arrive = self.lower.builder.create_block();
+        let status = self.lower.builder.append_block_param(arrive, I64);
+        let value = self.lower.builder.append_block_param(arrive, I64);
+        let frame = &mut self.inline_active[position];
+        frame.sites.push(arrive);
+        let (site, entry, offset) = (frame.sites.len(), frame.entry, frame.offset);
+        let site_offset = self.site_offset(position);
+        let site = constant(self.lower.builder, site as i64);
+        self.lower
+            .builder
+            .ins()
+            .store(MemFlagsData::new(), site, self.storage, site_offset);
+        for (index, value) in values.into_iter().enumerate() {
+            self.lower.builder.ins().store(
+                MemFlagsData::new(),
+                value,
+                self.storage,
+                offset + (index * 8) as i32,
+            );
+        }
+        self.lower.builder.ins().jump(entry, &[]);
+        self.lower.builder.switch_to_block(arrive);
+        let saved = self.frame_memory(words, false)?;
+        self.copy_frames(&ranges, saved, false);
+        self.lower.checked_call_status(value, status);
+        Ok(value)
+    }
+    fn site_offset(&self, position: usize) -> i32 {
+        let frame = &self.inline_active[position];
+        frame.offset + ((self.frame_words(frame) - 1) * 8) as i32
+    }
+    fn copy_frames(&mut self, ranges: &[(i32, usize)], saved: Value, save: bool) {
+        let mut position = 0;
+        for (offset, words) in ranges {
+            for word in 0..*words {
+                let slot = offset + (word * 8) as i32;
+                let (from, to) = if save {
+                    ((self.storage, slot), (saved, position))
+                } else {
+                    ((saved, position), (self.storage, slot))
+                };
+                let word = self
+                    .lower
+                    .builder
+                    .ins()
+                    .load(I64, MemFlagsData::new(), from.0, from.1);
+                self.lower
+                    .builder
+                    .ins()
+                    .store(MemFlagsData::new(), word, to.0, to.1);
+                position += 8;
+            }
+        }
+    }
+    /// The helper's last step ends when it returns, throws or raises.
+    fn await_helper(&mut self, index: usize, args: &[Guest]) -> Result<Value, String> {
+        if self.lower.imports.mail.is_none() {
+            return self.inline_suspend(index, args);
+        }
+        let thrown = self.lower.error_block();
+        let raised = self.lower.error_block();
+        let outer_exception = self.lower.exception.replace(thrown);
+        let outer_raised = self.lower.raised.replace(raised);
+        let value = self.inline_suspend(index, args)?;
+        self.lower.exception = outer_exception;
+        self.lower.raised = outer_raised;
+        let ready = constant(self.lower.builder, AWAIT_READY);
+        self.lower.await_commit(ready);
+        let done = self.lower.builder.create_block();
+        self.lower.builder.append_block_param(done, I64);
+        self.lower
+            .builder
+            .ins()
+            .jump(done, &[BlockArg::Value(value)]);
+        for (left, outer) in [(thrown, outer_exception), (raised, outer_raised)] {
+            self.lower.builder.switch_to_block(left);
+            self.lower.builder.seal_block(left);
+            let error = self.lower.builder.block_params(left)[0];
+            let failed = constant(self.lower.builder, AWAIT_THROW);
+            self.lower.await_commit(failed);
+            let (target, args) = self.lower.edge(outer, error);
+            self.lower.builder.ins().jump(target, &args);
+        }
+        self.lower.builder.switch_to_block(done);
+        self.lower.builder.seal_block(done);
+        Ok(self.lower.builder.block_params(done)[0])
     }
     /// Runs a kept call. The record's schema names the function it was made for.
     fn start_held(
@@ -879,7 +1091,7 @@ impl RootLower<'_, '_, '_> {
         let record = self.root_value(future)?;
         self.lower.store_local(local, record)?;
         if let [(_, function, args)] = calls {
-            return self.inline_suspend(*function, args);
+            return self.await_helper(*function, args);
         }
         let schema = self.lower.imports.schema.ok_or("E_NOMINAL_DISPATCH_ABI")?;
         let found = call(self.lower.builder, schema, &[record]);
@@ -899,7 +1111,7 @@ impl RootLower<'_, '_, '_> {
                 .brif(selected, target, &[], next, &[]);
             self.lower.builder.switch_to_block(target);
             self.lower.builder.seal_block(target);
-            let value = self.inline_suspend(*function, args)?;
+            let value = self.await_helper(*function, args)?;
             self.lower
                 .builder
                 .ins()
@@ -913,35 +1125,158 @@ impl RootLower<'_, '_, '_> {
         Ok(self.lower.builder.block_params(join)[0])
     }
     fn inline_suspend(&mut self, index: usize, args: &[Guest]) -> Result<Value, String> {
-        if self.inline_active.contains(&index) {
-            return Err("E_CLI_RECURSIVE_SUSPENDING_HELPER".into());
-        }
         let function = &self.program.functions[index];
-        if !(function.suspends || self.inlined_value(index)) || args.len() != function.parameters {
+        if args.len() != function.parameters {
             return Err("E_CLI_SUSPENDING_HELPER_SIGNATURE".into());
         }
-        let mut values = Vec::new();
-        for arg in args {
-            values.push(self.root_value(arg)?);
+        if self.lane_callback && !function.suspends {
+            return Err("E_HTTP_SERVE_INLINE_OUTPUT_OWNERSHIP".into());
+        }
+        // No value may live only in a register while another argument suspends.
+        let suspending = args.iter().filter(|arg| self.suspends(arg)).count();
+        let simple = |arg: &Guest| matches!(arg, Guest::Local(_) | Guest::Int(_) | Guest::Text(_));
+        if suspending > 1
+            || (suspending == 1 && !args.iter().all(|arg| self.suspends(arg) || simple(arg)))
+        {
+            return Err(
+                "E_CLI_ARGUMENT_CONTINUATION: bind the suspending argument to a local first".into(),
+            );
+        }
+        let mut values = vec![None; args.len()];
+        for pass in [true, false] {
+            for (position, arg) in args.iter().enumerate() {
+                if self.suspends(arg) == pass {
+                    values[position] = Some(self.root_value(arg)?);
+                }
+            }
+        }
+        let values = values.into_iter().flatten().collect::<Vec<_>>();
+        if let Some(position) = self
+            .inline_active
+            .iter()
+            .position(|frame| frame.index == index)
+        {
+            return self.recurse(position, values);
         }
         let offset = *self
             .inline_offsets
             .get(&index)
             .ok_or("E_CLI_SUSPENDING_HELPER_STORAGE")?;
+        for (position, value) in values.into_iter().enumerate() {
+            self.lower.builder.ins().store(
+                MemFlagsData::new(),
+                value,
+                self.storage,
+                offset + (position * 8) as i32,
+            );
+        }
+        let entry = self.lower.builder.create_block();
+        self.inline_active.push(InlineFrame {
+            index,
+            entry,
+            offset,
+            sites: Vec::new(),
+        });
+        if !self.recursive.contains(&index) {
+            self.lower.builder.ins().jump(entry, &[]);
+            self.lower.builder.switch_to_block(entry);
+            self.lower.builder.seal_block(entry);
+            let value = self.inline_body(function, offset)?;
+            self.inline_active.pop();
+            return Ok(value);
+        }
+        // Every way out of a recursive function meets in one block, which
+        // continues at the call this invocation came from.
+        let site_offset = self.site_offset(self.inline_active.len() - 1);
+        let first = constant(self.lower.builder, 0);
+        self.lower
+            .builder
+            .ins()
+            .store(MemFlagsData::new(), first, self.storage, site_offset);
+        self.lower.builder.ins().jump(entry, &[]);
+        self.lower.builder.switch_to_block(entry);
+        let leave = self.lower.builder.create_block();
+        let status = self.lower.builder.append_block_param(leave, I64);
+        let result = self.lower.builder.append_block_param(leave, I64);
+        let thrown = self.lower.error_block();
+        let raised = self.lower.error_block();
+        let failed = self.lower.builder.create_block();
+        let outer_exception = self.lower.exception.replace(thrown);
+        let outer_raised = self.lower.raised.replace(raised);
+        let outer_fail = std::mem::replace(&mut self.lower.fail, failed);
+        let value = self.inline_body(function, offset)?;
+        self.lower.exception = outer_exception;
+        self.lower.raised = outer_raised;
+        self.lower.fail = outer_fail;
+        let ok = constant(self.lower.builder, 0);
+        let exit = [BlockArg::Value(ok), BlockArg::Value(value)];
+        self.lower.builder.ins().jump(leave, &exit);
+        for (block, status) in [
+            (thrown, control::CALL_THROWN),
+            (raised, control::CALL_RAISED),
+            (failed, 1),
+        ] {
+            self.lower.builder.switch_to_block(block);
+            self.lower.builder.seal_block(block);
+            let status = constant(self.lower.builder, status);
+            let error = if block == failed {
+                constant(self.lower.builder, 0)
+            } else {
+                self.lower.builder.block_params(block)[0]
+            };
+            let exit = [BlockArg::Value(status), BlockArg::Value(error)];
+            self.lower.builder.ins().jump(leave, &exit);
+        }
+        let frame = self
+            .inline_active
+            .pop()
+            .ok_or("E_CLI_SUSPENDING_HELPER_STORAGE")?;
+        self.lower.builder.seal_block(entry);
+        self.lower.builder.switch_to_block(leave);
+        self.lower.builder.seal_block(leave);
+        let site =
+            self.lower
+                .builder
+                .ins()
+                .load(I64, MemFlagsData::new(), self.storage, site_offset);
+        for (number, arrive) in frame.sites.into_iter().enumerate() {
+            let next = self.lower.builder.create_block();
+            let here = self
+                .lower
+                .builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, site, number as i64 + 1);
+            let exit = [BlockArg::Value(status), BlockArg::Value(result)];
+            self.lower
+                .builder
+                .ins()
+                .brif(here, arrive, &exit, next, &[]);
+            self.lower.builder.seal_block(arrive);
+            self.lower.builder.switch_to_block(next);
+            self.lower.builder.seal_block(next);
+        }
+        self.lower.checked_call_status(result, status);
+        Ok(result)
+    }
+    /// One invocation of an inlined function, from its stored arguments.
+    fn inline_body(&mut self, function: &Function, offset: i32) -> Result<Value, String> {
         let scope_offset = offset + (function.locals * 8) as i32;
         let result_offset = scope_offset + 8;
         let scoped = function.spawns_tasks && self.lower.imports.v2.is_some();
         let outer_exception = self.lower.exception;
-        let error = if scoped {
+        let outer_raised = self.lower.raised;
+        let edges = if scoped {
             let function = self.lower.imports.v2.as_ref().unwrap().scope_begin;
             let scope = self.lower.http_out(function, vec![]);
             self.lower
                 .builder
                 .ins()
                 .store(MemFlagsData::new(), scope, self.storage, scope_offset);
-            let error = self.lower.builder.create_block();
-            self.lower.exception = error;
-            Some(error)
+            let error = self.lower.error_block();
+            let raised = self.lower.error_block();
+            self.lower.exception = Some(error);
+            self.lower.raised = Some(raised);
+            Some((error, raised))
         } else {
             None
         };
@@ -949,27 +1284,24 @@ impl RootLower<'_, '_, '_> {
             &mut self.lower.locals,
             LocalStorage::Root(self.storage, offset),
         );
-        let join = self.lower.builder.create_block();
-        self.lower.builder.append_block_param(join, I64);
-        self.inline_active.push(index);
+        let join = self.lower.error_block();
+        let protects = std::mem::take(&mut self.lower.protects);
         self.inline_returns.push(join);
         self.inline_scratch_bases.push(self.channel_scratch_depth);
-        for (i, value) in values.into_iter().enumerate() {
-            self.lower.store_local(i, value)?;
-        }
         let terminated = self.statements(&function.body)?;
         if !terminated {
             return Err("E_CLI_SUSPENDING_HELPER_RETURN".into());
         }
-        self.inline_active.pop();
         self.inline_returns.pop();
         self.inline_scratch_bases.pop();
         self.lower.locals = caller;
+        self.lower.protects = protects;
         self.lower.exception = outer_exception;
+        self.lower.raised = outer_raised;
         self.lower.builder.switch_to_block(join);
         self.lower.builder.seal_block(join);
         let value = self.lower.builder.block_params(join)[0];
-        if let Some(error) = error {
+        if let Some((error, raised)) = edges {
             self.lower
                 .builder
                 .ins()
@@ -977,10 +1309,42 @@ impl RootLower<'_, '_, '_> {
             self.finish_task_scope(scope_offset)?;
             let done = self.lower.builder.create_block();
             self.lower.builder.ins().jump(done, &[]);
-            self.lower.builder.switch_to_block(error);
-            self.lower.builder.seal_block(error);
-            self.finish_task_scope(scope_offset)?;
-            self.lower.builder.ins().jump(outer_exception, &[]);
+            for (block, raises) in [(error, false), (raised, true)] {
+                self.lower.builder.switch_to_block(block);
+                self.lower.builder.seal_block(block);
+                let error = self.lower.builder.block_params(block)[0];
+                self.lower.builder.ins().store(
+                    MemFlagsData::new(),
+                    error,
+                    self.storage,
+                    result_offset,
+                );
+                // Joining the children can fail as well. The first error wins.
+                let joined = self.lower.error_block();
+                self.lower.exception = Some(joined);
+                self.lower.raised = Some(joined);
+                self.finish_task_scope(scope_offset)?;
+                self.lower.exception = outer_exception;
+                self.lower.raised = outer_raised;
+                let zero = constant(self.lower.builder, 0);
+                self.lower
+                    .builder
+                    .ins()
+                    .jump(joined, &[BlockArg::Value(zero)]);
+                self.lower.builder.switch_to_block(joined);
+                self.lower.builder.seal_block(joined);
+                let error = self.lower.builder.ins().load(
+                    I64,
+                    MemFlagsData::new(),
+                    self.storage,
+                    result_offset,
+                );
+                if raises {
+                    self.lower.raise(error);
+                } else {
+                    self.lower.throw(error);
+                }
+            }
             self.lower.builder.switch_to_block(done);
             self.lower.builder.seal_block(done);
             return Ok(self.lower.builder.ins().load(
@@ -1011,6 +1375,16 @@ impl RootLower<'_, '_, '_> {
         self.await_stage(status, resume);
         let function = self.lower.imports.v2.as_ref().unwrap().scope_result;
         let status = call(self.lower.builder, function, &[]);
+        let next = self.lower.builder.create_block();
+        let raised = self.lower.builder.ins().icmp_imm_s(IntCC::Equal, status, 3);
+        let error = constant(self.lower.builder, control::HOST_FAILURE);
+        let (target, args) = self.lower.edge(self.lower.raised, error);
+        self.lower
+            .builder
+            .ins()
+            .brif(raised, target, &args, next, &[]);
+        self.lower.builder.switch_to_block(next);
+        self.lower.builder.seal_block(next);
         self.lower.http_status(status);
         Ok(())
     }
@@ -1055,16 +1429,12 @@ impl RootLower<'_, '_, '_> {
                 has_out,
             );
         }
-        let error = if matches!(op, NioOp::ThreadJoin(_)) {
-            constant(self.lower.builder, 0)
-        } else {
-            self.lower.cli_stack(2)
-        };
+        let error = self.lower.cli_stack(2);
         if has_out {
             let out = self.lower.cli_stack(1);
             args.extend([out, error]);
             let status = call(self.lower.builder, result, &args);
-            self.lower.http_status(status);
+            self.lower.receipt_status(status, error)?;
             return Ok(self
                 .lower
                 .builder
@@ -1072,7 +1442,7 @@ impl RootLower<'_, '_, '_> {
                 .load(I64, MemFlagsData::new(), out, 0));
         }
         let status = call(self.lower.builder, result, &[error]);
-        self.lower.http_status(status);
+        self.lower.receipt_status(status, error)?;
         Ok(constant(self.lower.builder, 0))
     }
     fn trap_task(&mut self, schema: i64, awaited: &Guest) -> Result<Value, String> {
@@ -1117,43 +1487,7 @@ impl RootLower<'_, '_, '_> {
             );
         }
         let Guest::Cli(CliOp::TaskAwait, args) = pending.as_ref() else {
-            let outer_exception = self.lower.exception;
-            let thrown = self.lower.builder.create_block();
-            let join = self.lower.builder.create_block();
-            self.lower.builder.append_block_param(join, I64);
-            self.lower.exception = thrown;
-            let value = self.root_value(awaited)?;
-            self.lower.exception = outer_exception;
-            let tag = constant(self.lower.builder, 1);
-            let result = self.lower.allocate_record(schema, 0, &[tag, value])?;
-            self.lower
-                .builder
-                .ins()
-                .jump(join, &[BlockArg::Value(result)]);
-            self.lower.builder.switch_to_block(thrown);
-            self.lower.builder.seal_block(thrown);
-            let error = if self.lower.imports.cli.is_some() {
-                self.lower.cli_trapped_error()?
-            } else {
-                let code = constant(self.lower.builder, 1);
-                let message = self
-                    .lower
-                    .expression(&Guest::Text("source callable failed".into()))?;
-                self.lower.allocate_record(
-                    crate::nominal_frontend::ERROR_SCHEMA,
-                    0,
-                    &[code, message],
-                )?
-            };
-            let tag = constant(self.lower.builder, 0);
-            let result = self.lower.allocate_record(schema, 0, &[tag, error])?;
-            self.lower
-                .builder
-                .ins()
-                .jump(join, &[BlockArg::Value(result)]);
-            self.lower.builder.switch_to_block(join);
-            self.lower.builder.seal_block(join);
-            return Ok(self.lower.builder.block_params(join)[0]);
+            return self.trap(schema, false, awaited);
         };
         let [future] = args.as_slice() else {
             return Err("E_TASK_AWAIT_ARITY".into());
@@ -1288,15 +1622,8 @@ impl RootLower<'_, '_, '_> {
             let value = if expected == 1 {
                 self.mixed_line(status, payload, receipt, result_schema, option_schema)?
             } else {
-                if expected == 2 && self.lower.imports.channel_probe.is_some() {
-                    let closed = self.lower.builder.ins().icmp_imm_s(IntCC::Equal, status, 2);
-                    let open = self.lower.builder.create_block();
-                    self.lower
-                        .builder
-                        .ins()
-                        .brif(closed, self.lower.exception, &[], open, &[]);
-                    self.lower.builder.switch_to_block(open);
-                    self.lower.builder.seal_block(open);
+                if expected == 3 || self.lower.imports.channel_probe.is_some() {
+                    self.select_failure(status, receipt, expected == 3)?;
                 }
                 let valid = self.lower.builder.ins().icmp_imm_s(IntCC::Equal, status, 1);
                 guard(self.lower.builder, valid, self.lower.fail);
@@ -1315,6 +1642,36 @@ impl RootLower<'_, '_, '_> {
         self.lower.builder.switch_to_block(join);
         self.lower.builder.seal_block(join);
         Ok(self.lower.builder.block_params(join)[0])
+    }
+    /// A closed channel throws. A failed task throws or raises its error;
+    /// a panicked one is refused by the runtime before any arm runs.
+    fn select_failure(&mut self, status: Value, receipt: Value, task: bool) -> Result<(), String> {
+        for (failure, raises) in [(2, false), (4, true)] {
+            if raises && !task {
+                continue;
+            }
+            let failed = self.lower.builder.create_block();
+            let open = self.lower.builder.create_block();
+            let this = self
+                .lower
+                .builder
+                .ins()
+                .icmp_imm_s(IntCC::Equal, status, failure);
+            self.lower.builder.ins().brif(this, failed, &[], open, &[]);
+            self.lower.builder.switch_to_block(failed);
+            self.lower.builder.seal_block(failed);
+            let error = self
+                .lower
+                .cli_error(crate::nominal_frontend::ERROR_SCHEMA, receipt, 32)?;
+            if raises {
+                self.lower.raise(error);
+            } else {
+                self.lower.throw(error);
+            }
+            self.lower.builder.switch_to_block(open);
+            self.lower.builder.seal_block(open);
+        }
+        Ok(())
     }
     fn mixed_line(
         &mut self,
@@ -1469,7 +1826,7 @@ impl RootLower<'_, '_, '_> {
             .ok_or("E_CLI_RUNTIME")?
             .write;
         let status = call(self.lower.builder, function, &[channel, value, newline, pc]);
-        self.await_stage(status, resume);
+        self.output_stage(status, resume);
         let function = self
             .lower
             .imports
@@ -1518,7 +1875,7 @@ impl RootLower<'_, '_, '_> {
             .ok_or("E_HTTP_ROOT_RUNTIME")?;
         let function = if stderr { runtime.log } else { runtime.println };
         let status = call(self.lower.builder, function, &[text, pc]);
-        self.await_stage(status, resume);
+        self.output_stage(status, resume);
         let function = self
             .lower
             .imports
@@ -1530,89 +1887,39 @@ impl RootLower<'_, '_, '_> {
         self.lower.http_status(status);
         Ok(())
     }
-    fn inline_output(&mut self, index: usize, args: &[Guest]) -> Result<(), String> {
-        if self.lane_callback {
-            return Err("E_HTTP_SERVE_INLINE_OUTPUT_OWNERSHIP".into());
+    /// Values that may suspend this frame while they are computed. A
+    /// function that prints is one: it is inlined, and output can park.
+    fn suspends(&self, value: &Guest) -> bool {
+        match value {
+            Guest::Await(..)
+            | Guest::CliStaticSelect(..)
+            | Guest::CliMixedSelect(..)
+            | Guest::TrapAwait(..) => true,
+            Guest::Call(function, _) | Guest::CallOrdered(function, _, _) => {
+                self.inline_offsets.contains_key(function)
+            }
+            Guest::TrapCall(_, _, value) | Guest::TrapFlat(_, value) => self.suspends(value),
+            _ => false,
         }
-        if self.inline_active.contains(&index) {
-            return Err("E_HTTP_ROOT_INLINE_RECURSION".into());
-        }
-        let function = &self.program.functions[index];
-        if function.result != Ty::Void
-            || function.parameters != args.len()
-            || !matches!(function.body.last(), Some(Instruction::Return(None)))
-        {
-            return Err("E_HTTP_ROOT_INLINE_OUTPUT_PROFILE".into());
-        }
-        let offset = *self
-            .inline_offsets
-            .get(&index)
-            .ok_or("E_HTTP_ROOT_INLINE_STORAGE")?;
-        let values = args
-            .iter()
-            .map(|value| self.lower.expression(value))
-            .collect::<Result<Vec<_>, _>>()?;
-        self.inline_active.push(index);
-        let caller = std::mem::replace(
-            &mut self.lower.locals,
-            LocalStorage::Root(self.storage, offset),
-        );
-        for (index, value) in values.into_iter().enumerate() {
-            self.lower.store_local(index, value)?;
-        }
-        if self.statements(&function.body[..function.body.len() - 1])? {
-            return Err("E_HTTP_ROOT_INLINE_EARLY_RETURN".into());
-        }
-        self.lower.locals = caller;
-        self.inline_active.pop();
-        Ok(())
     }
     fn statements(&mut self, code: &[Instruction]) -> Result<bool, String> {
         for (position, instruction) in code.iter().enumerate() {
             match instruction {
-                Instruction::Let(index, value @ Guest::Call(function, _))
-                | Instruction::Set(index, value @ Guest::Call(function, _))
-                    if self.inlined_value(*function) =>
+                Instruction::Let(index, value) | Instruction::Set(index, value)
+                    if self.suspends(value) =>
                 {
                     let value = self.root_value(value)?;
-                    self.lower.store_local(*index, value)?;
-                }
-                Instruction::Eval(Guest::Call(function, args)) if self.inlined_value(*function) => {
-                    self.inline_suspend(*function, args)?;
-                }
-                Instruction::Let(
-                    index,
-                    value @ (Guest::CliMixedSelect(..) | Guest::TrapAwait(..)),
-                )
-                | Instruction::Set(
-                    index,
-                    value @ (Guest::CliMixedSelect(..) | Guest::TrapAwait(..)),
-                ) => {
-                    let value = self.root_value(value)?;
-                    self.lower.store_local(*index, value)?;
-                }
-                Instruction::Let(index, Guest::CliStaticSelect(result, option, streams, arms))
-                | Instruction::Set(index, Guest::CliStaticSelect(result, option, streams, arms)) => {
-                    let value = self.cli_static_select(*result, *option, streams, arms)?;
                     self.lower.store_local(*index, value)?;
                 }
                 Instruction::Eval(Guest::Cli(CliOp::Write(channel, newline), args)) => {
                     let [text] = args.as_slice() else {
                         return Err("E_CLI_WRITE_ARITY".into());
                     };
-                    let text = self.lower.expression(text)?;
+                    let text = self.root_value(text)?;
                     self.cli_write(*channel, *newline, text)?;
                 }
-                Instruction::Let(index, Guest::Await(ty, future))
-                | Instruction::Set(index, Guest::Await(ty, future)) => {
-                    let result = self.await_value(*ty, future)?;
-                    self.lower.store_local(*index, result)?;
-                }
-                Instruction::Eval(Guest::Await(ty, future)) => {
-                    self.await_value(*ty, future)?;
-                }
                 Instruction::Eval(Guest::Print(ty, stderr, newline, expression)) => {
-                    let value = self.lower.expression(expression)?;
+                    let value = self.root_value(expression)?;
                     self.print_value(*ty, *stderr, *newline, value)?;
                 }
                 Instruction::Eval(Guest::Call(function, args))
@@ -1622,98 +1929,34 @@ impl RootLower<'_, '_, '_> {
                     let value = self.lower.call_guest(*function, args)?;
                     self.print_value(output.ty, output.stderr, output.newline, value)?;
                 }
-                Instruction::Eval(Guest::Call(function, args))
-                    if self.inline_offsets.contains_key(function) =>
-                {
-                    self.inline_output(*function, args)?;
+                Instruction::Eval(value) if self.suspends(value) => {
+                    self.root_value(value)?;
                 }
-                Instruction::Throw(message) => {
-                    self.lower.expression(message)?;
-                    self.lower.builder.ins().jump(self.lower.exception, &[]);
+                Instruction::Throw(error) => {
+                    let error = self.lower.expression(error)?;
+                    self.lower.throw(error);
                     return Ok(true);
                 }
-                Instruction::Panic(message) => {
-                    self.lower.expression(message)?;
+                Instruction::Raise(error) => {
+                    let error = self.lower.expression(error)?;
+                    self.lower.raise(error);
+                    return Ok(true);
+                }
+                Instruction::Panic(error) => {
+                    self.lower.expression(error)?;
                     self.lower.builder.ins().jump(self.lower.fail, &[]);
                     return Ok(true);
                 }
-                Instruction::Return(None) => {
-                    if let Some(join) = self.inline_returns.last().copied() {
-                        if self.channel_scratch_depth
-                            > self.inline_scratch_bases.last().copied().unwrap_or(0)
-                        {
-                            self.end_scratch()?;
-                        }
-                        let zero = constant(self.lower.builder, 0);
-                        self.lower
-                            .builder
-                            .ins()
-                            .jump(join, &[BlockArg::Value(zero)]);
-                        return Ok(true);
-                    }
-                    if let Some(out) = self.task_result {
-                        let zero = constant(self.lower.builder, 0);
-                        self.lower
-                            .builder
-                            .ins()
-                            .store(MemFlagsData::new(), zero, out, 0);
-                        self.return_status(ROOT_COMPLETED);
-                        return Ok(true);
-                    }
-                    if self.pipe_stage {
-                        self.return_status(ROOT_COMPLETED);
-                        return Ok(true);
-                    }
-                    self.retire_lane_arrays();
-                    self.end_scratch()?;
-                    self.return_status(ROOT_COMPLETED);
-                    return Ok(true);
-                }
-                Instruction::Return(Some(value)) => {
-                    if let Some(join) = self.inline_returns.last().copied() {
-                        let value = self.root_value(value)?;
-                        if self.channel_scratch_depth
-                            > self.inline_scratch_bases.last().copied().unwrap_or(0)
-                        {
-                            self.end_scratch()?;
-                        }
-                        self.lower
-                            .builder
-                            .ins()
-                            .jump(join, &[BlockArg::Value(value)]);
-                        return Ok(true);
-                    }
-                    if let Some(out) = self.task_result {
-                        let value = self.root_value(value)?;
-                        self.lower
-                            .builder
-                            .ins()
-                            .store(MemFlagsData::new(), value, out, 0);
-                        self.return_status(ROOT_COMPLETED);
-                        return Ok(true);
-                    }
-                    if self.lane_callback || self.pipe_stage {
-                        return Err("E_HTTP_SERVE_NONVOID_RETURN".into());
-                    }
-                    let value = self.root_value(value)?;
-                    let set_exit = if let Some(cli) = &self.lower.imports.cli {
-                        cli.set_exit_code
-                    } else {
-                        self.lower
-                            .imports
-                            .http
-                            .as_ref()
-                            .ok_or("E_HTTP_ROOT_RUNTIME")?
-                            .set_exit_code
+                Instruction::Return(value) => {
+                    let value = match value {
+                        Some(value) => Some(self.root_value(value)?),
+                        None => None,
                     };
-                    let status = call(self.lower.builder, set_exit, &[value]);
-                    self.lower.http_status(status);
-                    self.end_scratch()?;
-                    self.return_status(ROOT_COMPLETED);
+                    self.finish_return(value)?;
                     return Ok(true);
                 }
                 Instruction::Loop(body, scoped) => {
-                    let scoped = *scoped && self.scratch_loop_depth == 0;
+                    let scoped = *scoped && self.may_scope_loop();
                     let header = self.lower.builder.create_block();
                     let exit = self.lower.builder.create_block();
                     let next = if scoped {
@@ -1758,17 +2001,15 @@ impl RootLower<'_, '_, '_> {
                     }
                 }
                 Instruction::Continue => {
-                    let header = *self.lower.continues.last().ok_or("E_CLI_CONTINUE_TARGET")?;
-                    self.lower.builder.ins().jump(header, &[]);
+                    self.finish_loop_exit(true)?;
                     return Ok(true);
                 }
                 Instruction::Break => {
-                    let exit = *self.lower.breaks.last().ok_or("E_HTTP_ROOT_BREAK_TARGET")?;
-                    self.lower.builder.ins().jump(exit, &[]);
+                    self.finish_loop_exit(false)?;
                     return Ok(true);
                 }
                 Instruction::If(condition, yes, no) => {
-                    let condition = self.lower.expression(condition)?;
+                    let condition = self.root_value(condition)?;
                     let yes_block = self.lower.builder.create_block();
                     let no_block = self.lower.builder.create_block();
                     let join = self.lower.builder.create_block();
@@ -1796,7 +2037,7 @@ impl RootLower<'_, '_, '_> {
                 }
                 Instruction::For(init, condition, step, body, scoped) => {
                     let channel_scope = *scoped == LoopScratch::Channel;
-                    let scoped = *scoped != LoopScratch::None && self.scratch_loop_depth == 0;
+                    let scoped = *scoped != LoopScratch::None && self.may_scope_loop();
                     self.statements(init)?;
                     let header = self.lower.builder.create_block();
                     let loop_body = self.lower.builder.create_block();
@@ -1885,8 +2126,15 @@ impl RootLower<'_, '_, '_> {
                     self.lower.builder.switch_to_block(exit);
                     self.lower.builder.seal_block(exit);
                 }
-                Instruction::Try(..) => {
-                    return Err("E_HTTP_ROOT_CONTINUATION_CONTROL_PROFILE".into());
+                Instruction::Try(body, slot, catch) => {
+                    if self.lower_try(body, *slot, catch)? {
+                        return Ok(true);
+                    }
+                }
+                Instruction::Protect(body, kind, value, cleanup) => {
+                    if self.lower_protect(body, *kind, *value, cleanup)? {
+                        return Ok(true);
+                    }
                 }
                 _ => {
                     if self.lower.statements(std::slice::from_ref(instruction))? {
@@ -1899,6 +2147,65 @@ impl RootLower<'_, '_, '_> {
     }
 }
 
+impl<'a, 'b: 'a> Control<'a, 'b> for RootLower<'a, 'b, '_> {
+    fn core(&mut self) -> &mut Lower<'a, 'b> {
+        &mut self.lower
+    }
+    fn run(&mut self, code: &[Instruction]) -> Result<bool, String> {
+        self.statements(code)
+    }
+    fn value(&mut self, value: &Guest) -> Result<Value, String> {
+        self.root_value(value)
+    }
+    fn complete(&mut self, value: Option<Value>) -> Result<(), String> {
+        if let Some(join) = self.inline_returns.last().copied() {
+            let value = value.unwrap_or_else(|| constant(self.lower.builder, 0));
+            if self.channel_scratch_depth > self.inline_scratch_bases.last().copied().unwrap_or(0) {
+                self.end_scratch()?;
+            }
+            self.lower
+                .builder
+                .ins()
+                .jump(join, &[BlockArg::Value(value)]);
+            return Ok(());
+        }
+        if let Some(out) = self.task_result {
+            let value = value.unwrap_or_else(|| constant(self.lower.builder, 0));
+            self.lower
+                .builder
+                .ins()
+                .store(MemFlagsData::new(), value, out, 0);
+            self.return_status(ROOT_COMPLETED);
+            return Ok(());
+        }
+        let Some(value) = value else {
+            if !self.pipe_stage {
+                self.retire_lane_arrays();
+                self.end_scratch()?;
+            }
+            self.return_status(ROOT_COMPLETED);
+            return Ok(());
+        };
+        if self.lane_callback || self.pipe_stage {
+            return Err("E_HTTP_SERVE_NONVOID_RETURN".into());
+        }
+        let set_exit = if let Some(cli) = &self.lower.imports.cli {
+            cli.set_exit_code
+        } else {
+            self.lower
+                .imports
+                .http
+                .as_ref()
+                .ok_or("E_HTTP_ROOT_RUNTIME")?
+                .set_exit_code
+        };
+        let status = call(self.lower.builder, set_exit, &[value]);
+        self.lower.http_status(status);
+        self.end_scratch()?;
+        self.return_status(ROOT_COMPLETED);
+        Ok(())
+    }
+}
 const WHOLE_LINES: &str = "E_HTTP_STDIO_PRINT: this runtime writes whole lines; use stdio.println";
 
 fn refs_for_helpers(
@@ -1942,6 +2249,28 @@ fn root_storage(
     guard(builder, success, fail);
     builder.ins().load(I64, MemFlagsData::new(), out, 0)
 }
+/// Asks the runtime what a frame with cleanup needs to know on every entry:
+/// the call depth marked for an actor, and whether this entry only delivers a
+/// cancellation. Asking also tells the runtime that cancelling the frame has
+/// cleanup to run.
+fn cleanup_state(
+    b: &mut FunctionBuilder<'_>,
+    refs: &Imports<FuncRef>,
+    program: &Program,
+    context: Value,
+) -> (Value, Option<Value>) {
+    let Some(cli) = refs.cli.as_ref().filter(|_| program.uses_cleanup) else {
+        return (constant(b, 0), None);
+    };
+    let state = call(b, cli.cleanup_state, &[context]);
+    let state = b.ins().uextend(I64, state);
+    let in_actor = b.ins().band_imm_s(state, 1);
+    let depth = b
+        .ins()
+        .ishl_imm_s(in_actor, control::IN_ACTOR.trailing_zeros() as i64);
+    (depth, Some(b.ins().band_imm_s(state, 2)))
+}
+
 fn emit_root(
     module: &mut IrModule,
     imports: &Imports<FuncId>,
@@ -1975,6 +2304,8 @@ fn emit_root(
     let dispatch = builder.create_block();
     let start = builder.create_block();
     let fail = builder.create_block();
+    let uncaught = builder.create_block();
+    builder.append_block_param(uncaught, I64);
     builder.append_block_params_for_function_params(entry);
     builder.switch_to_block(entry);
     builder.seal_block(entry);
@@ -1997,7 +2328,7 @@ fn emit_root(
     let array_context = layout
         .array_offset
         .map(|offset| builder.ins().iadd_imm_s(storage, i64::from(offset)));
-    let depth = constant(&mut builder, 0);
+    let (depth, cancelled) = cleanup_state(&mut builder, &refs, program, context);
     builder.ins().jump(dispatch, &[]);
     builder.switch_to_block(start);
     let initialized = builder
@@ -2040,7 +2371,9 @@ fn emit_root(
         breaks: Vec::new(),
         continues: Vec::new(),
         fail,
-        exception: fail,
+        exception: program.uses_cli.then_some(uncaught),
+        raised: program.uses_cli.then_some(uncaught),
+        protects: Vec::new(),
     };
     let mut root = RootLower {
         lower,
@@ -2051,6 +2384,7 @@ fn emit_root(
         program,
         inline_offsets,
         inline_active: Vec::new(),
+        recursive: graph.recursive.clone(),
         lane_callback: false,
         pipe_stage: false,
         task_result: None,
@@ -2065,8 +2399,27 @@ fn emit_root(
     {
         return Err("E_HTTP_ROOT_MISSING_TERMINATOR".into());
     }
+    if program.uses_cli {
+        // The root has no parent: record what ended it for the report.
+        let lower = &mut root.lower;
+        lower.builder.switch_to_block(uncaught);
+        lower.builder.seal_block(uncaught);
+        lower.exception = None;
+        lower.raised = None;
+        let error = lower.builder.block_params(uncaught)[0];
+        let error = lower.caught_error(error)?;
+        let name = lower.error_name(&program.errors, error)?;
+        let report = lower
+            .imports
+            .cli
+            .as_ref()
+            .ok_or("E_CLI_RUNTIME")?
+            .root_error;
+        call(lower.builder, report, &[error, name]);
+        lower.builder.ins().jump(fail, &[]);
+    }
     let resumes = root.resumes;
-    resumes.dispatch(&mut builder, dispatch, start, pc, fail);
+    resumes.dispatch(&mut builder, dispatch, start, pc, cancelled, fail);
     builder.switch_to_block(fail);
     builder.seal_block(fail);
     let failed = constant(&mut builder, ROOT_FAILED);
@@ -2239,7 +2592,9 @@ fn emit_serve_lane(
         breaks: Vec::new(),
         continues: Vec::new(),
         fail,
-        exception: fail,
+        exception: None,
+        raised: None,
+        protects: Vec::new(),
     };
     let mut lane = RootLower {
         lower,
@@ -2250,6 +2605,7 @@ fn emit_serve_lane(
         program,
         inline_offsets,
         inline_active: Vec::new(),
+        recursive: graph.recursive.clone(),
         lane_callback: true,
         pipe_stage: false,
         task_result: None,
@@ -2265,7 +2621,7 @@ fn emit_serve_lane(
         return Err("E_HTTP_SERVE_LANE_TERMINATOR".into());
     }
     let resumes = lane.resumes;
-    resumes.dispatch(&mut builder, dispatch, start, pc, fail);
+    resumes.dispatch(&mut builder, dispatch, start, pc, None, fail);
     builder.switch_to_block(fail);
     builder.seal_block(fail);
     let failed = constant(&mut builder, ROOT_FAILED);
@@ -2456,7 +2812,10 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
                 reads.remove(local);
             }
         }
-        Guest::ChannelNew(_, value) | Guest::TrapAwait(_, value) => local_reads(value, reads),
+        Guest::ChannelNew(_, value)
+        | Guest::TrapCall(_, _, value)
+        | Guest::TrapFlat(_, value)
+        | Guest::TrapAwait(_, value) => local_reads(value, reads),
         Guest::HeldAwait(future, _, _) => local_reads(future, reads),
         Guest::CliMixedSelect(streams, arms, _, _) => {
             for (_, stream) in streams {
@@ -2547,7 +2906,7 @@ fn live_before(
                     local_reads(value, &mut live);
                 }
             }
-            Instruction::Panic(value) | Instruction::Throw(value) => {
+            Instruction::Panic(value) | Instruction::Throw(value) | Instruction::Raise(value) => {
                 live.clear();
                 local_reads(value, &mut live);
             }
@@ -2574,6 +2933,15 @@ fn live_before(
                 live.extend(live_before(body, &live, break_exit));
                 local_reads(array, &mut live);
             }
+            Instruction::Protect(body, kind, value, cleanup) => {
+                // Every exit of the body runs the cleanup.
+                live.extend(break_exit.iter().copied());
+                let mut cleanup = live_before(cleanup, &live, break_exit);
+                cleanup.remove(kind);
+                cleanup.remove(value);
+                live = live_before(body, &cleanup, &cleanup);
+                live.extend(cleanup);
+            }
             Instruction::Try(body, failure, catch) => {
                 let mut on_failure = live_before(catch, &live, break_exit);
                 on_failure.remove(failure);
@@ -2594,12 +2962,41 @@ struct ActorLower<'a, 'b, 'p> {
     wait: Variable,
     record_open: Value,
     invocation: Option<Value>,
-    trap_error: Option<Block>,
     break_reads: Vec<BTreeSet<usize>>,
 }
+impl<'a, 'b: 'a> Control<'a, 'b> for ActorLower<'a, 'b, '_> {
+    fn core(&mut self) -> &mut Lower<'a, 'b> {
+        &mut self.lower
+    }
+    // Only for receives that keep their locals in invocation storage, where
+    // nothing has to be saved across a suspension.
+    fn run(&mut self, code: &[Instruction]) -> Result<bool, String> {
+        let before = self.initialized.clone();
+        let ends = self.statements(code, &BTreeSet::new())?;
+        self.initialized = before;
+        Ok(ends)
+    }
+    fn value(&mut self, value: &Guest) -> Result<Value, String> {
+        self.lower.expression(value)
+    }
+    fn complete(&mut self, value: Option<Value>) -> Result<(), String> {
+        if let Some(value) = value {
+            let runtime = self
+                .lower
+                .imports
+                .http
+                .as_ref()
+                .ok_or("E_HTTP_ACTOR_RUNTIME")?;
+            let status = call(self.lower.builder, runtime.unary_return, &[value]);
+            self.lower.http_status(status);
+        }
+        self.cleanup()
+    }
+}
 impl ActorLower<'_, '_, '_> {
+    /// Throws the error that a failed client operation left in its future.
     fn client_exception(&mut self, future: Value) -> Result<(), String> {
-        if let Some(target) = self.trap_error {
+        if self.lower.exception.is_some() {
             let function = self
                 .lower
                 .imports
@@ -2628,21 +3025,15 @@ impl ActorLower<'_, '_, '_> {
                 0,
                 &[code, message],
             )?;
-            self.lower
-                .builder
-                .ins()
-                .jump(target, &[BlockArg::Value(error)]);
+            self.lower.throw(error);
         } else {
-            self.lower.builder.ins().jump(self.lower.exception, &[]);
+            let error = constant(self.lower.builder, control::HOST_FAILURE);
+            self.lower.throw(error);
         }
         Ok(())
     }
-    fn trap_await(
-        &mut self,
-        schema: i64,
-        awaited: &Guest,
-        live: &BTreeSet<usize>,
-    ) -> Result<Value, String> {
+    fn trap_await(&mut self, trap: &Guest, live: &BTreeSet<usize>) -> Result<Value, String> {
+        let (schema, awaited, layers) = awaited_trap(trap).ok_or("E_HTTP_ACTOR_TRAP_AWAIT")?;
         if self.invocation.is_none() {
             return Err("E_HTTP_ACTOR_TRAP_REQUIRES_TYPED_INVOCATION".into());
         }
@@ -2653,9 +3044,9 @@ impl ActorLower<'_, '_, '_> {
         self.lower.builder.append_block_param(thrown, I64);
         let join = self.lower.builder.create_block();
         self.lower.builder.append_block_param(join, I64);
-        let previous = self.trap_error.replace(thrown);
+        let outer = self.lower.exception.replace(thrown);
         let value = self.await_value(*ty, future, live)?;
-        self.trap_error = previous;
+        self.lower.exception = outer;
         let tag = constant(self.lower.builder, 1);
         let result = self.lower.allocate_record(schema, 0, &[tag, value])?;
         self.lower
@@ -2665,6 +3056,7 @@ impl ActorLower<'_, '_, '_> {
         self.lower.builder.switch_to_block(thrown);
         self.lower.builder.seal_block(thrown);
         let error = self.lower.builder.block_params(thrown)[0];
+        let error = self.lower.caught_error(error)?;
         let tag = constant(self.lower.builder, 0);
         let result = self.lower.allocate_record(schema, 0, &[tag, error])?;
         self.lower
@@ -2673,7 +3065,11 @@ impl ActorLower<'_, '_, '_> {
             .jump(join, &[BlockArg::Value(result)]);
         self.lower.builder.switch_to_block(join);
         self.lower.builder.seal_block(join);
-        Ok(self.lower.builder.block_params(join)[0])
+        let result = self.lower.builder.block_params(join)[0];
+        match layers {
+            Some(layers) => self.lower.trap_flat(layers, result),
+            None => Ok(result),
+        }
     }
     fn saved_local(&mut self, index: usize, value: Value) -> Result<(), String> {
         if let Some(storage) = self.invocation {
@@ -2882,10 +3278,12 @@ impl ActorLower<'_, '_, '_> {
             self.lower.builder.seal_block(error);
             self.client_exception(future)?;
         } else {
+            let error = constant(self.lower.builder, control::HOST_FAILURE);
+            let (target, args) = self.lower.edge(self.lower.exception, error);
             self.lower
                 .builder
                 .ins()
-                .brif(thrown, self.lower.exception, &[], self.lower.fail, &[]);
+                .brif(thrown, target, &args, self.lower.fail, &[]);
         }
         // Only the scheduler-dispatched resume block loads persisted slots.
         // A ready future continues with the original SSA values.
@@ -3089,15 +3487,16 @@ impl ActorLower<'_, '_, '_> {
                 Instruction::Eval(Guest::Await(ty, future)) => {
                     self.await_value(*ty, future, &live)?;
                 }
-                Instruction::Let(index, Guest::TrapAwait(schema, awaited))
-                | Instruction::Set(index, Guest::TrapAwait(schema, awaited)) => {
+                Instruction::Let(index, trap) | Instruction::Set(index, trap)
+                    if awaited_trap(trap).is_some() =>
+                {
                     live.remove(index);
-                    let value = self.trap_await(*schema, awaited, &live)?;
+                    let value = self.trap_await(trap, &live)?;
                     self.lower.store_local(*index, value)?;
                     self.initialized.insert(*index);
                 }
-                Instruction::Eval(Guest::TrapAwait(schema, awaited)) => {
-                    self.trap_await(*schema, awaited, &live)?;
+                Instruction::Eval(trap) if awaited_trap(trap).is_some() => {
+                    self.trap_await(trap, &live)?;
                 }
                 Instruction::Let(index, Guest::ActorInline(body, value))
                 | Instruction::Set(index, Guest::ActorInline(body, value)) => {
@@ -3131,22 +3530,38 @@ impl ActorLower<'_, '_, '_> {
                     return Ok(true);
                 }
                 Instruction::Return(value) => {
-                    if self.actor.unary {
+                    let value = if self.actor.unary {
                         let value = value.as_ref().ok_or("E_HTTP_UNARY_RETURN_MISSING")?;
-                        let value = self.lower.expression(value)?;
-                        let runtime = self
-                            .lower
-                            .imports
-                            .http
-                            .as_ref()
-                            .ok_or("E_HTTP_ACTOR_RUNTIME")?;
-                        let status = call(self.lower.builder, runtime.unary_return, &[value]);
-                        self.lower.http_status(status);
+                        Some(self.lower.expression(value)?)
                     } else if value.is_some() {
                         return Err("E_HTTP_ORDINARY_RETURN".into());
-                    }
-                    self.cleanup()?;
+                    } else {
+                        None
+                    };
+                    self.finish_return(value)?;
                     return Ok(true);
+                }
+                Instruction::Throw(error) => {
+                    let error = self.lower.expression(error)?;
+                    self.lower.throw(error);
+                    return Ok(true);
+                }
+                Instruction::Raise(error) => {
+                    let error = self.lower.expression(error)?;
+                    self.lower.raise(error);
+                    return Ok(true);
+                }
+                Instruction::Try(body, failure, catch) if self.invocation.is_some() => {
+                    self.initialized.insert(*failure);
+                    if self.lower_try(body, *failure, catch)? {
+                        return Ok(true);
+                    }
+                }
+                Instruction::Protect(body, kind, value, cleanup) if self.invocation.is_some() => {
+                    self.initialized.extend([*kind, *value]);
+                    if self.lower_protect(body, *kind, *value, cleanup)? {
+                        return Ok(true);
+                    }
                 }
                 Instruction::If(condition, yes, no) => {
                     let condition = self.lower.expression(condition)?;
@@ -3195,9 +3610,11 @@ impl ActorLower<'_, '_, '_> {
                     self.lower.builder.switch_to_block(header);
                     let header_live = loop_live(body, &live);
                     self.lower.breaks.push(exit);
+                    self.lower.continues.push(header);
                     self.break_reads.push(live);
                     let done = self.statements(body, &header_live)?;
                     self.break_reads.pop();
+                    self.lower.continues.pop();
                     self.lower.breaks.pop();
                     if !done {
                         self.lower.builder.ins().jump(header, &[]);
@@ -3208,10 +3625,15 @@ impl ActorLower<'_, '_, '_> {
                     self.initialized = before;
                 }
                 Instruction::Break => {
-                    let exit = *self.lower.breaks.last().ok_or("E_HTTP_ACTOR_BREAK")?;
-                    self.lower.builder.ins().jump(exit, &[]);
+                    self.finish_loop_exit(false)?;
                     return Ok(true);
                 }
+                // The liveness of saved locals does not follow this edge.
+                Instruction::Continue if self.invocation.is_some() => {
+                    self.finish_loop_exit(true)?;
+                    return Ok(true);
+                }
+                Instruction::Continue => return Err("E_HTTP_ACTOR_CONTINUE".into()),
                 Instruction::For(init, condition, step, body, _) => {
                     let header_live = for_live(condition, step, body, &live);
                     if self.statements(init, &header_live)? {
@@ -3232,17 +3654,21 @@ impl ActorLower<'_, '_, '_> {
                     self.lower.builder.switch_to_block(iteration);
                     self.lower.builder.seal_block(iteration);
                     self.lower.breaks.push(exit);
+                    self.lower.continues.push(advance);
                     self.break_reads.push(live.clone());
                     let step_live = live_before(step, &header_live, &live);
                     let terminated = self.statements(body, &step_live)?;
+                    self.lower.continues.pop();
                     if !terminated {
                         self.lower.builder.ins().jump(advance, &[]);
                     }
                     self.lower.builder.switch_to_block(advance);
                     self.lower.builder.seal_block(advance);
-                    if !terminated && !self.statements(step, &header_live)? {
-                        self.lower.builder.ins().jump(header, &[]);
-                    } else if terminated {
+                    if !terminated || self.invocation.is_some() {
+                        if !self.statements(step, &header_live)? {
+                            self.lower.builder.ins().jump(header, &[]);
+                        }
+                    } else {
                         // The block has no predecessors when all iteration
                         // paths terminate or break before reaching the step.
                         self.lower.builder.ins().jump(exit, &[]);
@@ -3309,7 +3735,7 @@ impl ActorLower<'_, '_, '_> {
                     self.lower.builder.seal_block(exit);
                     self.initialized = before;
                 }
-                Instruction::ForEach(..) | Instruction::Try(..) => {
+                Instruction::ForEach(..) | Instruction::Try(..) | Instruction::Protect(..) => {
                     return Err("E_HTTP_ACTOR_CONTINUATION_CONTROL_PROFILE".into());
                 }
                 _ => {
@@ -3507,7 +3933,7 @@ fn emit_actor<'a>(
     } else {
         None
     };
-    let depth = constant(&mut builder, 0);
+    let depth = constant(&mut builder, control::IN_ACTOR);
     builder.ins().jump(dispatch, &[]);
     builder.switch_to_block(start);
     if let (true, Some(context)) = (invocation.is_some(), array_context) {
@@ -3537,7 +3963,9 @@ fn emit_actor<'a>(
         breaks: Vec::new(),
         continues: Vec::new(),
         fail,
-        exception: fail,
+        exception: None,
+        raised: None,
+        protects: Vec::new(),
     };
     let mut emitter = ActorLower {
         lower,
@@ -3548,7 +3976,6 @@ fn emit_actor<'a>(
         wait,
         record_open,
         invocation,
-        trap_error: None,
         break_reads: Vec::new(),
     };
     // The native actor ingress authenticates the exact mailbox String through
@@ -3591,7 +4018,7 @@ fn emit_actor<'a>(
         return Err("E_HTTP_ACTOR_MISSING_TERMINATOR".into());
     }
     let resumes = emitter.resumes;
-    resumes.dispatch(&mut builder, dispatch, start, pc, fail);
+    resumes.dispatch(&mut builder, dispatch, start, pc, None, fail);
     builder.switch_to_block(fail);
     builder.seal_block(fail);
     // The same segment's compiler-owned arrays and record region retire on
@@ -3654,7 +4081,7 @@ fn emit_actor<'a>(
         let locals = (0..init_function.map_or(0, |function| function.locals))
             .map(|_| builder.declare_var(I64))
             .collect();
-        let depth = constant(&mut builder, 0);
+        let depth = constant(&mut builder, control::IN_ACTOR);
         let mut lower = Lower {
             builder: &mut builder,
             imports: refs,
@@ -3675,7 +4102,9 @@ fn emit_actor<'a>(
             breaks: Vec::new(),
             continues: Vec::new(),
             fail,
-            exception: fail,
+            exception: None,
+            raised: None,
+            protects: Vec::new(),
         };
         for (index, field) in actor.fields.iter().enumerate() {
             let value = lower.expression(&field.initial)?;
@@ -3901,7 +4330,10 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
                 http_expression_ops(arm, ops);
             }
         }
-        Guest::ChannelNew(_, value) | Guest::TrapAwait(_, value) => http_expression_ops(value, ops),
+        Guest::ChannelNew(_, value)
+        | Guest::TrapCall(_, _, value)
+        | Guest::TrapFlat(_, value)
+        | Guest::TrapAwait(_, value) => http_expression_ops(value, ops),
         Guest::HeldAwait(future, _, _) => http_expression_ops(future, ops),
         Guest::CliMixedSelect(streams, arms, _, _) => {
             for (_, stream) in streams {
@@ -3942,6 +4374,7 @@ fn http_statement_ops(code: &[Instruction], ops: &mut BTreeSet<HttpOp>) {
             | Instruction::Eval(value)
             | Instruction::Return(Some(value))
             | Instruction::Panic(value)
+            | Instruction::Raise(value)
             | Instruction::Throw(value) => http_expression_ops(value, ops),
             Instruction::SetField(_, _, _, receiver, value, _) => {
                 http_expression_ops(receiver, ops);
@@ -3963,6 +4396,10 @@ fn http_statement_ops(code: &[Instruction], ops: &mut BTreeSet<HttpOp>) {
                 http_statement_ops(body, ops);
             }
             Instruction::Loop(body, _) => http_statement_ops(body, ops),
+            Instruction::Protect(body, _, _, cleanup) => {
+                http_statement_ops(body, ops);
+                http_statement_ops(cleanup, ops);
+            }
             Instruction::Try(body, _, catch) => {
                 http_statement_ops(body, ops);
                 http_statement_ops(catch, ops);
@@ -3973,6 +4410,45 @@ fn http_statement_ops(code: &[Instruction], ops: &mut BTreeSet<HttpOp>) {
             | Instruction::Cover(_) => {}
         }
     }
+}
+/// A `trap!` over an await: its schema, the await and the layers to join.
+fn awaited_trap(guest: &Guest) -> Option<(i64, &Guest, Option<TrapLayers>)> {
+    match guest {
+        Guest::TrapAwait(schema, awaited) => Some((*schema, awaited, None)),
+        Guest::TrapFlat(layers, value) => match value.as_ref() {
+            Guest::TrapAwait(schema, awaited) => Some((*schema, awaited, Some(*layers))),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+/// Whether an HTTP actor catches failures or has cleanup. Its receive then
+/// keeps every local in invocation storage, so a handler or a cleanup finds
+/// them wherever the receive was suspended.
+pub(super) fn handles_failures(program: &Program) -> bool {
+    fn value(guest: &Guest) -> bool {
+        match guest {
+            Guest::ActorInline(body, result) => code(body) || value(result),
+            _ => awaited_trap(guest).is_some(),
+        }
+    }
+    fn code(body: &[Instruction]) -> bool {
+        body.iter().any(|statement| match statement {
+            Instruction::Try(..) | Instruction::Protect(..) => true,
+            Instruction::Let(_, guest) | Instruction::Set(_, guest) | Instruction::Eval(guest) => {
+                value(guest)
+            }
+            Instruction::If(_, yes, no) => code(yes) || code(no),
+            Instruction::Loop(body, _) | Instruction::ForEach(_, _, _, _, body) => code(body),
+            Instruction::For(init, _, step, body, _) => code(init) || code(step) || code(body),
+            _ => false,
+        })
+    }
+    !program.uses_cli
+        && program
+            .actors
+            .iter()
+            .any(|actor| code(&program.functions[actor.function].body))
 }
 pub(super) fn operations(program: &Program, reachable: &[bool]) -> BTreeSet<HttpOp> {
     let mut ops = BTreeSet::new();
@@ -4069,6 +4545,10 @@ fn emit_task(
     let dispatch = b.create_block();
     let start = b.create_block();
     let fail = b.create_block();
+    let thrown = b.create_block();
+    let raised = b.create_block();
+    b.append_block_param(thrown, I64);
+    b.append_block_param(raised, I64);
     b.append_block_params_for_function_params(entry);
     b.switch_to_block(entry);
     b.seal_block(entry);
@@ -4087,7 +4567,7 @@ fn emit_task(
     let array_context = layout
         .array_offset
         .map(|offset| b.ins().iadd_imm_s(storage, i64::from(offset)));
-    let depth = constant(&mut b, 0);
+    let (depth, cancelled) = cleanup_state(&mut b, &refs, program, context);
     b.ins().jump(dispatch, &[]);
     b.switch_to_block(start);
     let initialized = b
@@ -4120,7 +4600,9 @@ fn emit_task(
         breaks: Vec::new(),
         continues: Vec::new(),
         fail,
-        exception: fail,
+        exception: Some(thrown),
+        raised: Some(raised),
+        protects: Vec::new(),
     };
     let capture = lower.imports.task.as_ref().ok_or("E_TASK_RUNTIME")?.capture;
     for (ordinal, (local, _)) in task.captures.iter().enumerate() {
@@ -4137,6 +4619,7 @@ fn emit_task(
         program,
         inline_offsets,
         inline_active: Vec::new(),
+        recursive: graph.recursive.clone(),
         lane_callback: false,
         pipe_stage: false,
         task_result: Some(out),
@@ -4148,7 +4631,20 @@ fn emit_task(
     if !root.statements(&function.body)? {
         return Err("E_TASK_MISSING_TERMINATOR".into());
     }
-    root.resumes.dispatch(&mut b, dispatch, start, pc, fail);
+    for (block, status) in [(thrown, ROOT_THROWN), (raised, ROOT_RAISED)] {
+        let lower = &mut root.lower;
+        lower.builder.switch_to_block(block);
+        lower.builder.seal_block(block);
+        let error = lower.builder.block_params(block)[0];
+        let error = lower.caught_error(error)?;
+        lower
+            .builder
+            .ins()
+            .store(MemFlagsData::new(), error, out, 0);
+        root.return_status(status);
+    }
+    root.resumes
+        .dispatch(&mut b, dispatch, start, pc, cancelled, fail);
     b.switch_to_block(fail);
     b.seal_block(fail);
     let failed = constant(&mut b, ROOT_FAILED);
@@ -4323,6 +4819,7 @@ pub(super) fn emit_pipe_receive(
     let start = b.create_block();
     let fail = b.create_block();
     let exception = b.create_block();
+    b.append_block_param(exception, I64);
     b.append_block_params_for_function_params(entry);
     b.switch_to_block(entry);
     b.seal_block(entry);
@@ -4343,7 +4840,7 @@ pub(super) fn emit_pipe_receive(
         storage,
         i64::from(layout.array_offset.ok_or("E_PIPE_ARRAY_CONTEXT")?),
     );
-    let depth = constant(&mut b, 0);
+    let depth = constant(&mut b, control::IN_ACTOR);
     b.ins().jump(dispatch, &[]);
     b.switch_to_block(start);
     let mut lower = Lower {
@@ -4366,7 +4863,9 @@ pub(super) fn emit_pipe_receive(
         breaks: vec![],
         continues: vec![],
         fail,
-        exception,
+        exception: Some(exception),
+        raised: None,
+        protects: Vec::new(),
     };
     let zero = constant(lower.builder, 0);
     let record = lower.allocate_record(
@@ -4384,6 +4883,7 @@ pub(super) fn emit_pipe_receive(
         program,
         inline_offsets,
         inline_active: vec![],
+        recursive: graph.recursive.clone(),
         lane_callback: false,
         pipe_stage: true,
         task_result: None,
@@ -4395,7 +4895,8 @@ pub(super) fn emit_pipe_receive(
     if !root.statements(&function.body)? {
         return Err("E_PIPE_RECEIVE_MISSING_RETURN".into());
     }
-    root.resumes.dispatch(&mut b, dispatch, start, pc, fail);
+    root.resumes
+        .dispatch(&mut b, dispatch, start, pc, None, fail);
     b.switch_to_block(fail);
     b.seal_block(fail);
     let failed = constant(&mut b, ROOT_FAILED);
