@@ -366,6 +366,13 @@ typedef enum AttoDeployOperationKindV1 {
     ATTO_DEPLOY_OP_CANARY_CONTINUE = 7
 } AttoDeployOperationKindV1;
 
+/* What happens to an actor whose old receives or old mail do not end in time. */
+typedef enum AttoDeployDrainPolicyV1 {
+    ATTO_DEPLOY_DRAIN_DEFAULT = 0,   /* as the process was started */
+    ATTO_DEPLOY_DRAIN_ROLL_BACK = 1, /* it keeps its old code */
+    ATTO_DEPLOY_DRAIN_CANCEL = 2     /* it gives them up, and then changes */
+} AttoDeployDrainPolicyV1;
+
 /* Set the fields the kind uses; the others are ignored. */
 typedef struct AttoDeployRequestV1 {
     AttoDeployOperationKindV1 kind;
@@ -374,6 +381,8 @@ typedef struct AttoDeployRequestV1 {
     uint64_t candidate_id;       /* STAGE: atto_actor_image_id_v1(candidate) */
     uint64_t key_argument;       /* STAGE: 0, or which constructor argument chooses the actors that run
                                   * the candidate, counted from 1. Cohorts refuse it: their host gives the keys */
+    AttoDeployDrainPolicyV1 drain_policy; /* STAGE: for every move of this deploy, also back. Cohorts refuse
+                                           * all but the default: they have no such drain */
     uint32_t candidate_bps;      /* SET_TRAFFIC */
     AttoCanaryPolicyV1 policy;   /* CANARY_START */
     uint64_t now;                /* CANARY_START */

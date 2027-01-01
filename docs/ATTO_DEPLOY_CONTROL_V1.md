@@ -129,7 +129,7 @@ library from `atto-lower-guest`, so use `--image` and not `--source`.
 
 - **A tenant switches as a whole**, by a [hot upgrade](TENANT_VM_HOT_UPGRADE_V1.md). Percentages count tenants. Which ones
   try a version follows from the version and the tenant's name, so it is the same in every process, and a tenant that is
-  opened meanwhile starts on the code that it would have been switched to. `--key-argument` is refused.
+  opened meanwhile starts on the code that it would have been switched to. `--key-argument` and `--drain-policy` are refused.
 - **What has to fit.** The actors that both versions have need the same numbers, messages and form of state, because going back
   is an upgrade too. One version may have more kinds of actor after those.
 - **Added kinds.** A tenant goes back to a version without a kind only when it has no actor of that kind, and no `main` that
@@ -208,7 +208,7 @@ tab-separated fields, starting with `atto-deploy-control/1`:
 |---|---|
 | Inventory | `inspect` |
 | New operation ID | `issue`, cohort |
-| Stage | `stage`, cohort, namespace, sequence, epoch, SHA-256 (lower-case hex), absolute path. Then, if wanted, `argument:N`: actors with equal values of their Nth constructor argument, counted from 1, get the version together |
+| Stage | `stage`, cohort, namespace, sequence, epoch, SHA-256 (lower-case hex), absolute path. Then, if wanted, `argument:N`: actors with equal values of their Nth constructor argument, counted from 1, get the version together. And `drain:cancel` or `drain:roll-back`: what happens to actors that are not ready in time |
 | Traffic | `traffic`, cohort, namespace, sequence, epoch, basis points (0 to 10000) |
 | Promote or abort | `promote` or `abort`, cohort, namespace, sequence, epoch |
 | Start a canary | `canary-start`, cohort, namespace, sequence, epoch, basis points of each step (`100,1000,10000`), then `samples,milliseconds,failures`: the first two per step, the last in total. A final `,held` makes it wait after each step |
@@ -236,6 +236,12 @@ says that this endpoint knows such keys, and an older one refuses the longer
 `stage` request. Cohorts of source actors refuse it too, because their host gives
 each actor its key (`atto_actor_cohort_add_v1`; `atto_deploy_text_key_v1` makes one
 from a text). See [Rollout by customer](general-actor-hot-upgrade-v1.md#rollout-by-customer).
+
+`drain cancel` or `drain roll-back` after `candidate` shows what the staged version was
+staged with; without the line the process follows its own `--actor-drain-policy`.
+`drain_policy 1` at the top says that this endpoint knows the choice, and an older one
+refuses the request. Cohorts of source actors and tenants refuse it too. See
+[When the time runs out](general-actor-hot-upgrade-v1.md#when-the-time-runs-out).
 
 `member_kind` after `epoch` says what `members` counts, such as `tenant`. Without the line it is actors.
 

@@ -124,11 +124,13 @@ image cannot be unloaded.
 
 ## When the time runs out
 
-Whoever starts the program chooses what happens then (atto-spec chapter 27, rule 12):
+Whoever upgrades chooses what happens then (atto-spec chapter 27, rule 12): for one
+deploy with `atto-deploy stage --drain-policy`, and for everything else with the program's
+`--actor-drain-policy`:
 
-| `--actor-drain-policy` | After `--actor-drain-ms` |
+| Policy | After `--actor-drain-ms` |
 | --- | --- |
-| `roll-back`, if not given | The actor keeps its old code, its receives and its mail. |
+| `roll-back`, if neither is given | The actor keeps its old code, its receives and its mail. |
 | `cancel` | The actor gives up what holds it back, and then changes. |
 
 `cancel` does this:
@@ -145,6 +147,10 @@ The cleanup gets `--actor-drain-ms` once more. If it takes longer, the actor kee
 its old code after all, and `actors` shows `failed=GENERATION`. What was cancelled
 or lost by then does not come back. An actor whose start hook still runs is not
 cancelled.
+
+The policy of a deploy holds from `stage` until the version is promoted or dropped, for
+every actor that it moves: to the new version and also back. An actor that still waits
+when the version is promoted keeps the policy it was moved with.
 
 ## Using it
 

@@ -14,6 +14,7 @@ class DeployType {
     uint64_t rollout_ = 0; // the generation of its rollout as this object left it
     uint32_t share_ = 0;   // of 10000
     uint64_t argument_ = 0; // what the candidate's actors are chosen by
+    AttoDeployDrainPolicyV1 drain_ = ATTO_DEPLOY_DRAIN_DEFAULT; // for the actors that this deploy moves
     std::string arguments_; // the last answer of arguments()
     ActorCanaries canary_;
     AttoDeployReceiptsV1 receipts_{};
@@ -41,7 +42,7 @@ class DeployType {
         return value;
     }
     AttoDeployStatusV1 route(const MailImage &stable, const MailImage &candidate, uint32_t share, RolloutMoves *moves = nullptr) {
-        return deployed(upgrade_rollout(context_, stable.id, candidate.id, share, salt(candidate), rollout_, name_, argument_, moves));
+        return deployed(upgrade_rollout(context_, stable.id, candidate.id, share, salt(candidate), rollout_, name_, argument_, drain_, moves));
     }
     bool canary_runs() const {
         const auto phase = canary_.view(type_).phase;
@@ -77,6 +78,7 @@ class DeployType {
         candidate_ = image;
         keep_candidate_ = MailLease(*image);
         argument_ = request.key_argument;
+        drain_ = request.drain_policy;
         canary_ = {};
         return ATTO_DEPLOY_OK;
     }
@@ -126,6 +128,7 @@ class DeployType {
         keep_candidate_ = {};
         share_ = 0;
         argument_ = 0;
+        drain_ = ATTO_DEPLOY_DRAIN_DEFAULT;
         ++epoch_;
         return ATTO_DEPLOY_OK;
     }
@@ -161,7 +164,7 @@ class DeployType {
         if (share_)
             return ATTO_DEPLOY_BUSY;
         auto generation = rollout_;
-        const auto status = deployed(canary_.start(context_, stable_->id, candidate_->id, std::move(policy), salt(*candidate_), generation, name_, argument_));
+        const auto status = deployed(canary_.start(context_, stable_->id, candidate_->id, std::move(policy), salt(*candidate_), generation, name_, argument_, drain_));
         return status == ATTO_DEPLOY_OK ? follow_canary() : status;
     }
     AttoDeployStatusV1 continue_canary(uint64_t expected_epoch) {

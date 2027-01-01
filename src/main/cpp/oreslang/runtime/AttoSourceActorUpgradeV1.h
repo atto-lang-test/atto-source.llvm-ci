@@ -32,8 +32,9 @@ extern "C" {
  * If a block fails, or the receives take longer than --actor-drain-ms (30000),
  * that actor keeps its old code and its state: "actors" then shows
  * failed=GENERATION, and the operator may publish again. Other actors of the
- * same rollout are not affected. With --actor-drain-policy cancel, such receives
- * are cancelled and old mail is dropped instead, and the actor changes.
+ * same rollout are not affected. With --actor-drain-policy cancel, or in a deploy
+ * that was staged so, such receives are cancelled and old mail is dropped instead,
+ * and the actor changes.
  *
  * An image is unloaded only on request and only when no actor and no
  * suspended frame uses it.

@@ -746,6 +746,7 @@ struct OresSourceTaskContextV1 {
     bool result_discarded = false;
     bool in_cleanup = false; // a cleanup started it, so a signal to the process does not stop it
     Unwinding unwinding;
+    MailFault fault; // the first one its guest named
     OresSourceTaskPrepareV2 prepare_v2 = nullptr;
     std::optional<OresSourceValueLayoutV2> result_layout;
     std::optional<ores::source_transfer::FrozenValue> result_v2;
@@ -5998,15 +5999,17 @@ static bool mail_init_values(const OresSourceMailActorDescriptorV1 &descriptor, 
 extern "C" void atto_source_mail_site_v1(const uint8_t *sites, uint64_t row) {
     mail_site = {sites, row};
 }
+extern "C" void atto_source_mail_fault_v1(const uint8_t *sites, uint64_t row, uint64_t reason) {
+    // The first one is where it began. Callers that pass the failure on name it again.
+    if (!sites || !reason || !active_task || !active_task->home || active_task->fault.reason)
+        return;
+    active_task->fault = {sites, row, std::min<uint64_t>(reason, std::size(mail_fault_reasons) - 1)};
+}
 // The statement behind this call, as MailEvent::site. The caller's image then
 // says which list the row belongs to. mailbox_mutex is held.
 static uint64_t mail_calling_site(OresSourceRootContextV1 &context) {
     const auto *image = mail_site.sites && context.config.actor_events >= 0 ? mail_caller(context) : nullptr;
-    if (!image)
-        return 0;
-    if (!image->sites)
-        std::memcpy(image->sites.emplace().data(), mail_site.sites, sizeof(MailSitesId));
-    return mail_site.row + 1;
+    return image ? mail_named_site_locked(*image, mail_site.sites, mail_site.row) : 0;
 }
 #endif
 // Records what the calling actor did, or main and its tasks. mailbox_mutex is held.

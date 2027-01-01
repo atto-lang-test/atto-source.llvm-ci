@@ -116,6 +116,7 @@ static int canonical_request(const AttoDeployRequestV1* in, AttoDeployRequestV1*
             out->candidate = in->candidate;
             out->candidate_id = in->candidate_id;
             out->key_argument = in->key_argument;
+            out->drain_policy = in->drain_policy;
             return 1;
         case ATTO_DEPLOY_OP_SET_TRAFFIC: out->candidate_bps = in->candidate_bps; return 1;
         case ATTO_DEPLOY_OP_PROMOTE:
@@ -136,6 +137,7 @@ static int same_request(const AttoDeployRequestV1* a, const AttoDeployRequestV1*
     const AttoCanaryPolicyV1 *p = &a->policy, *q = &b->policy;
     return a->kind == b->kind && a->expected_epoch == b->expected_epoch
         && a->candidate == b->candidate && a->candidate_id == b->candidate_id && a->key_argument == b->key_argument
+        && a->drain_policy == b->drain_policy
         && a->candidate_bps == b->candidate_bps && a->now == b->now
         && memcmp(p->steps_bps, q->steps_bps, sizeof p->steps_bps) == 0
         && p->step_count == q->step_count && p->min_samples == q->min_samples
