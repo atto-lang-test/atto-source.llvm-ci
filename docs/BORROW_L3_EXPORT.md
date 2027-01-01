@@ -69,7 +69,8 @@ The profile admits:
   - direct calls, including `|>` stages, and stdio writes, which read every
     operand;
   - scalar assignment (`Write`);
-  - field writes (`Write` on an owner, `WriteThrough` on a mutable loan);
+  - field writes (`Write` on an owner, `WriteThrough` on a mutable loan, also when
+    a call gets that loan for writing);
   - `if` / `else` as a structured CFG (test, two arms, join), which also
     covers `match` on `Option` and `Result`;
   - `loop`, `while` and index `for`, with `break` and `continue`;
@@ -96,7 +97,7 @@ Outside the profile, and so not exported:
 - generic, actor, async and throwing callables, and declared effects;
 - `for ... of` over arrays;
 - heap, array, record-view and box bindings;
-- a mutable reborrow of a borrowed parameter;
+- a loan that a call gets for writing while another argument uses it;
 - a loan of a named write loan.
 
 ## Evidence (2026-12-31)
