@@ -2,6 +2,7 @@
 //   host DATABASE TENANT KEY   then the lines that are described there
 #include "EventSourcedHostV1.h"
 
+#include <cstdint>
 #include <iostream>
 #include <sstream>
 #include <string>

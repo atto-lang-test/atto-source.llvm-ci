@@ -1,6 +1,7 @@
 // Calls of the C interface in an unusual order, and from several threads.
 #include "EventSourcedHostV1.h"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <string>

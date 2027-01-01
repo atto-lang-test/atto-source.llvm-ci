@@ -1,6 +1,7 @@
 #include "EventSourcedHostV1.h"
 #include "EventSourcedActorV1.hpp"
 
+#include <cstdint>
 #include <cstdio>
 #include <deque>
 #include <memory>
