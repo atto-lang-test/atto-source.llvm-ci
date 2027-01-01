@@ -157,14 +157,14 @@ mod tests {
         let t=Temp::new();let store=ArtifactStore::open(&t.0).unwrap();
         let data=receipt::seal(&KEY,PAYLOAD,&SECRET).unwrap();
         assert!(store.load(&KEY,&SECRET).unwrap().is_none());
-        store.publish(&KEY,&data,&SECRET).unwrap();
+        after_fork(||store.publish(&KEY,&data,&SECRET)).unwrap();
         let status=Command::new(std::env::current_exe().unwrap()).args(["--exact","compiler_artifact_store::tests::child_read","--nocapture"])
             .env("ATTO_CACHE_TEST_CHILD_ROOT",&t.0).status().unwrap();
         assert!(status.success());
         let path=t.0.join(slot(&KEY));
         let mut forged=data.clone();forged[112]^=1;
         let hash=crate::sha256::sha256(&forged[112..]);forged[48..80].copy_from_slice(&hash);
-        assert!(store.publish(&KEY,&forged,&SECRET).is_err());
+        assert!(after_fork(||store.publish(&KEY,&forged,&SECRET)).is_err());
         assert_eq!(store.load(&KEY,&SECRET).unwrap().unwrap(),PAYLOAD);
         fs::write(&path,&forged).unwrap();assert!(store.load(&KEY,&SECRET).is_err());
         let mut altered_key=data.clone();altered_key[39]^=1;
@@ -172,11 +172,11 @@ mod tests {
         let mut wrong_slot=data.clone();wrong_slot[8]^=0x80;
         fs::write(&path,&wrong_slot).unwrap();assert!(store.load(&KEY,&SECRET).is_err());
         fs::write(t.0.join(PENDING),b"partial").unwrap();
-        store.publish(&KEY,&data,&SECRET).unwrap();
+        after_fork(||store.publish(&KEY,&data,&SECRET)).unwrap();
         assert!(!t.0.join(PENDING).exists());
         assert_eq!(store.load(&KEY,&SECRET).unwrap().unwrap(),PAYLOAD);
         let mut other=KEY;other[31]^=1;
-        store.publish(&other,&receipt::seal(&other,b"other",&SECRET).unwrap(),&SECRET).unwrap();
+        after_fork(||store.publish(&other,&receipt::seal(&other,b"other",&SECRET).unwrap(),&SECRET)).unwrap();
         assert!(store.load(&KEY,&SECRET).unwrap().is_none());
         assert_eq!(store.load(&other,&SECRET).unwrap().unwrap(),b"other");
         println!("CACHE_STORE_RUST|second-process|forgery|interrupted-writer|eviction");
@@ -208,7 +208,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let t=Temp::new();let store=ArtifactStore::open(&t.0).unwrap();
         let data=receipt::seal(&KEY,PAYLOAD,&SECRET).unwrap();
-        store.publish(&KEY,&data,&SECRET).unwrap();
+        after_fork(||store.publish(&KEY,&data,&SECRET)).unwrap();
         let path=t.0.join(slot(&KEY));
         for mode in [0o644,0o660,0o604] {
             fs::set_permissions(&path,fs::Permissions::from_mode(mode)).unwrap();
@@ -223,7 +223,7 @@ mod tests {
         let t=Temp::new();let real=t.0.join("real");
         fs::DirBuilder::new().mode(0o700).create(&real).unwrap();
         let store=ArtifactStore::open(&real).unwrap();let data=receipt::seal(&KEY,PAYLOAD,&SECRET).unwrap();
-        store.publish(&KEY,&data,&SECRET).unwrap();
+        after_fork(||store.publish(&KEY,&data,&SECRET)).unwrap();
         let retired=t.0.join("retired");fs::rename(&real,&retired).unwrap();
         symlink(&retired,&real).unwrap();assert!(ArtifactStore::open(&real).is_err());
         assert_eq!(store.load(&KEY,&SECRET).unwrap().unwrap(),PAYLOAD);
@@ -331,7 +331,7 @@ mod tests {
         let key=fixture_key(A);
         let cold=compile_fixture(A).unwrap();
         let lease=authority.lease("tenant/a",&old,SECRET).unwrap();
-        store.publish(&key,&receipt::seal(&key,&cold,&lease.secret()).unwrap(),&lease.secret()).unwrap();
+        after_fork(||store.publish(&key,&receipt::seal(&key,&cold,&lease.secret()).unwrap(),&lease.secret())).unwrap();
         assert_eq!(store.load(&key,&lease.secret()).unwrap().unwrap(),cold);
         execute_native(&t.0,&cold,42);
         let status=Command::new(std::env::current_exe().unwrap())
