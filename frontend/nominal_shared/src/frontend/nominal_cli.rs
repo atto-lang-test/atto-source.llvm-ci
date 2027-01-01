@@ -73,6 +73,9 @@ pub enum CliOp {
     TaskAwait,
     TaskCancel,
     TaskDiscard,
+    TaskScopeOpen,
+    /// The scope and how its body ended. Only the last cleanup of a scope.
+    TaskScopeClose,
     ActorStateGet(usize, i64, bool),
     ActorStateSet(usize, i64),
     ActorScalarStateSet(usize),
@@ -90,17 +93,18 @@ pub enum CliOp {
     PipeSpawn(usize, i64, SupervisorSelection),
     PipeAwaitDone(i64),
     PipeEmit,
-    MailSpawn(usize, SupervisorSelection),
+    /// Spawns and sends end with their statement, if the source has a plan.
+    MailSpawn(usize, SupervisorSelection, Option<u32>),
     /// The actor, the position of the message in its mail type, and the schema.
-    MailSend(usize, usize, i64),
+    MailSend(usize, usize, i64, Option<u32>),
     MailReserve(usize),
     /// Whether this start hook follows a restart, and whether its state
     /// writes then outlive the stored state.
     MailRestarted,
-    MailStart,
+    MailStart(Option<u32>),
     MailSlotDrop,
     MailTargets,
-    MailBroadcast,
+    MailBroadcast(Option<u32>),
     MailReport,
     MailStateGet(usize),
     MailStateSet(usize),

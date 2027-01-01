@@ -9,7 +9,7 @@ const MIN=-(1n<<63n), MAX=(1n<<63n)-1n;
 const MASK=(1n<<64n)-1n, wrap=n=>BigInt.asIntN(64,n);
 const range=read('../core/range.atto');
 const cell=read('../stdlib/core/cell.atto');
-const num=read('../stdlib/policy/core/num.atto');
+const num=read('../stdlib/core/num.atto');
 const contracts=read('../stdlib/policy/core/contracts.atto');
 const manifest=JSON.parse(read('../contracts/core-four-v1.json'));
 function add(a,b) {
@@ -79,7 +79,7 @@ test('contract failure and range endpoint guards have required source shape',()=
   assert.match(range,/start <= value && value < limit/);
   assert.match(range,/start <= value && value <= limit/);
   assert.match(num,/pub fnc checked_add/);
-  assert.match(num,/pub fnc checked_div/);
+  assert.match(num,/pub fnc checked_div_trunc/);
   assert.match(num,/pub fnc wrapping_mul/);
 });
 test('source-modeled i64 operations agree with independent exact BigInt oracle',()=>{

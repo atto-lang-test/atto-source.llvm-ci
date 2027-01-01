@@ -19,6 +19,22 @@ A program from one compiler can load an actor image from the other.
   the same state. If not, new messages wait.
 - `tear_down` runs from the current code.
 
+### How long a message waits
+
+`tests/general_actor_upgrade_pause_v1.mjs` sends messages to a live actor one at a time while it is upgraded again and
+again. This is how much longer the first message of the new code took than an ordinary one, at the median of 300 upgrades on an
+Apple M4 Max that was busy with other work. Programs from atto-source.llvm and atto-source.cranelift use the same runtime.
+
+| Upgrade | LLVM | Cranelift |
+|---|---|---|
+| New code, same state | 0.05 ms | 0.05 ms |
+| Migration, 4 bytes of text | 0.05 ms | 0.05 ms |
+| Migration that copies 1 MiB of text | 0.08 ms | 0.09 ms |
+| Migration that copies 8 MiB of text | 1.4 to 2 ms | 2.9 ms |
+
+An ordinary message took about 0.25 ms, most of it in the pipes between the two programs. A pause that is much shorter
+than that cannot be seen here.
+
 ## What is refused
 
 The compiler writes the message and `init` types of each actor, by name and in
@@ -47,7 +63,8 @@ queued message, the actor stays on the old code up to and including the last
 such message. Then it switches, and the messages behind it run on the new code.
 This takes its time from the same `--actor-drain-ms` as the drain below. If the
 time runs out, the actor keeps its old code and all its mail, and `actors` shows
-`failed=GENERATION`.
+`failed=GENERATION`. With [another policy](#when-the-time-runs-out) it loses that
+mail and changes.
 
 A send is checked when it is made:
 
@@ -104,6 +121,37 @@ its old state. The same happens if the suspended receives take longer than
 `failed=GENERATION` for it and the program writes a line to standard error. The
 operator can publish again. A failed actor still uses its old image, so that
 image cannot be unloaded.
+
+## When the time runs out
+
+Whoever upgrades chooses what happens then (atto-spec chapter 27, rule 12): for one
+deploy with `atto-deploy stage --drain-policy`, and for everything else with the program's
+`--actor-drain-policy`:
+
+| Policy | After `--actor-drain-ms` |
+| --- | --- |
+| `roll-back`, if neither is given | The actor keeps its old code, its receives and its mail. |
+| `cancel` | The actor gives up what holds it back, and then changes. |
+
+`cancel` does this:
+
+- **Receives** are cancelled only if the state fields differ, because only then does
+  the change wait for them. Each runs its `defer` and `finally` blocks on the old
+  code, and its tasks end with it. What a cleanup writes to the state moves along.
+- **Old mail** that only the old code can read is lost, although its `send` returned
+  `Ok`. Mail that the new code can read stays, in order.
+- The program writes one line to standard error:
+  `actor Store changes its code late: receives cancelled=1 messages lost=0`.
+  `atto-deploy inspect` adds these up for a deploy: `receives_cancelled` and `messages_lost`.
+
+The cleanup gets `--actor-drain-ms` once more. If it takes longer, the actor keeps
+its old code after all, and `actors` shows `failed=GENERATION`. What was cancelled
+or lost by then does not come back. An actor whose start hook still runs is not
+cancelled.
+
+The policy of a deploy holds from `stage` until the version is promoted or dropped, for
+every actor that it moves: to the new version and also back. An actor that still waits
+when the version is promoted keeps the policy it was moved with.
 
 ## Using it
 
@@ -324,3 +372,11 @@ The keys are defined in atto-common-source `contracts/v1/hot-deploy`. The
 
 `node tests/general_actor_upgrade_v1.mjs --compiler PATH` builds the programs
 in `tests/fixtures/general-actor-upgrade-v1` and runs every rule above.
+
+`node tests/general_actor_upgrade_rules_v1.mjs --compiler PATH --common PATH` compares
+what a waiting actor does with the shared rules `upgrade_wait` and `upgrade_send` of
+atto-common-source. `--common` is a checkout of that repository. One difference is known:
+if the state fields are the same, this runtime does not wait for suspended receives,
+so old and new code can take turns on one actor. Rule 13 of atto-spec chapter 27 does
+not allow that. The test lists the difference and fails if it goes away or if there is
+another one.

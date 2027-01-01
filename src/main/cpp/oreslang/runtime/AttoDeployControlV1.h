@@ -45,10 +45,19 @@ AttoDeployStatusV1 atto_deploy_control_open_v1(const char* socket_path, AttoDepl
  * socket could not be made. */
 AttoDeployStatusV1 atto_deploy_control_open_service_v1(const char* service, AttoDeployControlV1** out);
 
+#ifndef ATTO_DEPLOY_CONTROL_TARGETS_ONLY /* a library without actor cohorts */
 /* Offer a cohort under a name ([A-Za-z0-9._-], 1 to 63 bytes). It must have no
  * candidate yet, and must outlive the last poll. BUSY: the name is taken. */
 AttoDeployStatusV1 atto_deploy_control_add_cohort_v1(
     AttoDeployControlV1* control, const char* name, const char* actor_type, AttoActorCohortV1* cohort);
+#endif
+
+/* How far the actors are with their change to the code that they should run. */
+typedef struct AttoDeployDrainReportV1 {
+    size_t draining;             /* actors that still finish work of the code before */
+    uint64_t receives_cancelled; /* since the last stage, by actors that were late */
+    uint64_t messages_lost;      /* the same: accepted, but only the code before could read them */
+} AttoDeployDrainReportV1;
 
 /* Actors of another runtime. An entry means what the cohort function of the same
  * name means, and a runtime that cannot do something returns its error there.
@@ -71,6 +80,14 @@ typedef struct AttoDeployTargetV1 {
      * the type `int`, `String` or `other`, or "none". Empty: not known. Valid until
      * the next call. The entry itself may be NULL. */
     const char* (*arguments)(void* target);
+    /* Why the last load or submit did not give OK, for a person: one line without
+     * tabs, or empty. `status` and `submit` clear the reason of an earlier request.
+     * Valid until the next call. The entry itself may be NULL. */
+    const char* (*reason)(void* target);
+    /* What `members` counts, such as "tenant". NULL: actors. */
+    const char* member_kind;
+    /* NULL: the members have no such drain. */
+    void (*drain)(void* target, AttoDeployDrainReportV1* out);
 } AttoDeployTargetV1;
 
 /* Like add_cohort_v1. An actor type may also contain dots here. The target must
@@ -115,8 +132,10 @@ AttoDeployStatusV1 atto_deploy_control_use_store_v1(
  * the record or image is damaged, or the store cannot be written; the host
  * decides whether to start the built-in version or stop. The endpoint owns the
  * image and keeps it loaded until close. */
+#ifndef ATTO_DEPLOY_CONTROL_TARGETS_ONLY
 AttoDeployStatusV1 atto_deploy_control_restore_v1(
     AttoDeployControlV1* control, const char* name, const char* actor_type, AttoActorImageV1** out);
+#endif
 
 /* The same for a target that is not added yet. */
 AttoDeployStatusV1 atto_deploy_control_restore_target_v1(

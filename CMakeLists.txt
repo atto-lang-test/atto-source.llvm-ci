@@ -913,6 +913,17 @@ endif()
 
 include(CTest)
 if(BUILD_TESTING)
+    # Canonical if/then guest through the real compiler and Clang, run by the
+    # StateGraph workflow. The script needs GNU timeout and sha256sum.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        find_program(ORE_STATEGRAPH_CLANG_EXECUTABLE NAMES clang)
+        if(ORE_STATEGRAPH_CLANG_EXECUTABLE)
+            add_test(NAME stategraph_canonical_then_native_guest
+                COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/scripts/test-stategraph-canonical-then-native.sh"
+                    "$<TARGET_FILE:oreslang-llvmc>" "${ORE_STATEGRAPH_CLANG_EXECUTABLE}")
+            set_tests_properties(stategraph_canonical_then_native_guest PROPERTIES TIMEOUT 125)
+        endif()
+    endif()
     add_executable(atto-llvm-borrow-report-v1-test
         tests/borrow_report_v1_test.cpp ${ATTO_BORROW_REPORT_SOURCES})
     target_include_directories(atto-llvm-borrow-report-v1-test PRIVATE
@@ -3412,6 +3423,11 @@ if(BUILD_TESTING)
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_stdout_many_lines.sh"
             "$<TARGET_FILE:oreslang-llvmc>" "${ORE_SOURCE_I64_CLANG}")
     set_tests_properties(native_stdout_many_lines PROPERTIES TIMEOUT 120)
+    # A loop may create any number of Option, Result and class values.
+    add_test(NAME native_record_rounds
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_record_rounds.sh"
+            "$<TARGET_FILE:oreslang-llvmc>" "${ORE_SOURCE_I64_CLANG}")
+    set_tests_properties(native_record_rounds PROPERTIES TIMEOUT 180)
     # Explicit v1/v2 Atto callable-body grammar through the production native
     # source parser, LLVM IR generator, Clang guest and negative no-IR checks.
     add_test(NAME native_atto_callable_language_versions
@@ -8031,7 +8047,7 @@ if(BUILD_TESTING)
     oreslang_contract_test(reject_reusable_case_write unsupported-select-case-write.ores --diagnostic "native SelectPlan/SelectCase ownership unsupported")
     oreslang_contract_test(reject_undefined undefined-name.ores --diagnostic "unknown parameter")
 
-    # Native i64 is a Copy value: rt copy/rt share are scalar value copies,
+    # Native i64 is a Copy value: rt copy/share! are scalar value copies,
     # while rt take invalidates named scalar binding until function exit.
     # Actual source-compiled, Clang-linked native .atto guest executions.
     # These are executable gates (not parser-only smoke tests) and reuse the

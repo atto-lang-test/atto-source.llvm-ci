@@ -20,6 +20,9 @@ typedef struct {
     OresSourceTaskResumeV1 resume;
     OresSourceTaskRetireV1 retire;
 } OresSourceMailCallbacksV1;
+/* How an actor takes its turns: the `serial` word of its descriptor. A runtime
+ * that does not know a bit refuses the program. */
+enum { ORES_SOURCE_MAIL_ACTOR_SERIAL = 1, ORES_SOURCE_MAIL_ACTOR_ISOLATED = 2 };
 typedef struct {
     uint32_t abi_version, struct_size;
     const char *name_utf8;
@@ -53,6 +56,12 @@ int32_t ores_source_mail_commit(int64_t status);
  * thread comes from statement `row` of the list that the 32 bytes at `sites`
  * name. It changes nothing that the guest can observe. */
 void atto_source_mail_site_v1(const uint8_t *sites, uint64_t row);
+/* As above, right before the running code fails in statement `row`, or passes
+ * on the failure of a callee. The first call of a turn or hook counts. Reasons:
+ * 1 throw, 2 raise, 3 panic, 4 overflow, 5 division by zero, 6 shift count,
+ * 7 out of bounds, 8 anything else. A guest that can catch a failure must not
+ * call this: the turn would keep the reason of a failure it has handled. */
+void atto_source_mail_fault_v1(const uint8_t *sites, uint64_t row, uint64_t reason);
 /* ActorSlot: reserve opens the mailbox, start runs the actor once, and drop
  * ends a slot that was never started. */
 int32_t ores_source_mail_reserve(uint64_t descriptor, int64_t *out_actor);

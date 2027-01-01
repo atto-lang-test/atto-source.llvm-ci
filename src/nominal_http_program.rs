@@ -1912,6 +1912,7 @@ impl RootLower<'_, '_, '_> {
             Ty::Text => value,
             Ty::Int => call(self.lower.builder, stdout.from_int, &[value]),
             Ty::Bool => call(self.lower.builder, stdout.from_bool, &[value]),
+            Ty::Double => self.lower.double_text(value)?,
             _ => return Err("E_HTTP_ROOT_STDOUT_TYPE".into()),
         };
         one_guard(self.lower.builder, text, self.lower.fail);
@@ -2219,6 +2220,86 @@ impl RootLower<'_, '_, '_> {
 impl<'a, 'b: 'a> Control<'a, 'b> for RootLower<'a, 'b, '_> {
     fn core(&mut self) -> &mut Lower<'a, 'b> {
         &mut self.lower
+    }
+    fn panics_skip_cleanup(&mut self) -> Value {
+        // The call depth says how this entry began. A scope that refuses a
+        // task stops its body in the middle of one.
+        let (in_actor, _) = cleanup_state(
+            self.lower.builder,
+            &self.lower.imports,
+            self.program,
+            self.context,
+        );
+        in_actor
+    }
+    fn cleanup_running(&mut self, begins: bool) {
+        let Some(cli) = (self.lower.imports.cli.as_ref()).filter(|_| self.program.uses_task_scopes)
+        else {
+            return;
+        };
+        let runtime = cli.cleanup_running;
+        let begins = constant(self.lower.builder, i64::from(begins));
+        call(self.lower.builder, runtime, &[begins]);
+    }
+    fn close_task_scope(&mut self, scope: &Guest, cancel: Value) -> Result<(), String> {
+        let runtime = self.lower.imports.v2.as_ref().ok_or("E_V2_RUNTIME")?;
+        let (close, result) = (runtime.scope_close, runtime.scope_result);
+        // The slot of the handle outlives a suspension, its value does not.
+        let interrupted = self.lower.builder.create_block();
+        let outer = std::mem::replace(&mut self.lower.fail, interrupted);
+        let handle = self.value(scope)?;
+        let (pc, resume) = self.resumes.add(self.lower.builder)?;
+        let pc = constant(self.lower.builder, pc);
+        let status = call(self.lower.builder, close, &[handle, cancel, pc]);
+        self.await_stage(status, resume);
+        let ready = self.lower.builder.create_block();
+        self.lower.builder.ins().jump(ready, &[]);
+        // Cancelled, or stopped by an outer scope, in the middle of the wait:
+        // the tasks still end before any cleanup outside the scope.
+        self.lower.fail = outer;
+        self.lower.builder.switch_to_block(interrupted);
+        self.lower.builder.seal_block(interrupted);
+        let handle = self.value(scope)?;
+        let (pc, resume) = self.resumes.add(self.lower.builder)?;
+        let pc = constant(self.lower.builder, pc);
+        let yes = constant(self.lower.builder, 1);
+        let status = call(self.lower.builder, close, &[handle, yes, pc]);
+        self.await_stage(status, resume);
+        call(self.lower.builder, result, &[]);
+        self.lower.builder.ins().jump(outer, &[]);
+        self.lower.builder.switch_to_block(ready);
+        self.lower.builder.seal_block(ready);
+        let status = call(self.lower.builder, result, &[]);
+        let failed = self.lower.builder.create_block();
+        let done = self.lower.builder.create_block();
+        let builder = &mut *self.lower.builder;
+        let ended = builder.ins().icmp_imm_s(IntCC::Equal, status, 1);
+        builder.ins().brif(ended, done, &[], failed, &[]);
+        builder.switch_to_block(failed);
+        builder.seal_block(failed);
+        // Status 2 is what a task threw, 3 what it raised.
+        for (kind, raises) in [(2, false), (3, true)] {
+            let builder = &mut *self.lower.builder;
+            let fails = builder.create_block();
+            let next = builder.create_block();
+            let this = builder.ins().icmp_imm_s(IntCC::Equal, status, kind);
+            builder.ins().brif(this, fails, &[], next, &[]);
+            builder.switch_to_block(fails);
+            builder.seal_block(fails);
+            // Cleanup outside the scope may replace the last host failure.
+            let error = self.lower.cli_trapped_error()?;
+            if raises {
+                self.lower.raise(error);
+            } else {
+                self.lower.throw(error);
+            }
+            self.lower.builder.switch_to_block(next);
+            self.lower.builder.seal_block(next);
+        }
+        self.lower.builder.ins().jump(self.lower.fail, &[]);
+        self.lower.builder.switch_to_block(done);
+        self.lower.builder.seal_block(done);
+        Ok(())
     }
     fn run(&mut self, code: &[Instruction]) -> Result<bool, String> {
         self.statements(code)
@@ -2572,6 +2653,7 @@ fn emit_serve_lane(
                 Ty::Int
                     | Ty::Text
                     | Ty::Bool
+                    | Ty::Double
                     | Ty::HttpExchange
                     | Ty::HttpServer
                     | Ty::HttpHandler
@@ -3191,6 +3273,7 @@ impl ActorLower<'_, '_, '_> {
             self.function.local_types[index],
             Ty::Int
                 | Ty::Bool
+                | Ty::Double
                 | Ty::Text
                 | Ty::Enum(_)
                 | Ty::Data(_)
@@ -3454,6 +3537,7 @@ impl ActorLower<'_, '_, '_> {
             Ty::Text => value,
             Ty::Int => call(self.lower.builder, output.from_int, &[value]),
             Ty::Bool => call(self.lower.builder, output.from_bool, &[value]),
+            Ty::Double => self.lower.double_text(value)?,
             _ => return Err("E_HTTP_ACTOR_STDOUT_TYPE".into()),
         };
         one_guard(self.lower.builder, text, self.lower.fail);
@@ -5084,6 +5168,8 @@ mod tests {
             source_identity: None,
             scope: None,
             importer_scope: None,
+            package: None,
+            importer_package: None,
         };
         let source = r#"
             define actor Proxy as

@@ -5,8 +5,10 @@ same state after a crash. It can also send messages that are stored together wit
 event, so that neither is lost without the other.
 
 The files follow atto-spec, `architecture/event-sourced-storage-v2.md`. They are journals
-of atto-eventlog.rs, and that program can read and continue them. atto-source.java still
-writes version 1, so an actor cannot move between the two compilers until it has version 2.
+of atto-eventlog.rs, and that program can read and continue them. atto-source.java and
+atto-source.cranelift write the same files, so an actor can move between the three compilers.
+A saved state is used only by the compiler that wrote it, so the first start after such a
+move reads all events.
 
 ## Use
 
@@ -65,6 +67,20 @@ twice, but always with the same ID. `tests/fixtures/event-sourced-actor-v1/publi
 is a complete actor.
 
 `tests/event_sourced_actor_v1_host.cpp` is a complete host.
+
+## From other languages
+
+`EventSourcedHostV1.h` is the same host in C, for languages that cannot call C++. Each
+operation is split into a part that computes and a part that waits for the disk, so the
+host chooses the thread that waits. atto-source.net uses it. Build it with the program, or as
+a library:
+
+```sh
+clang++ -std=c++17 -O2 -shared -fPIC -fvisibility=hidden -o libatto_event_sourced.so \
+  src/main/cpp/oreslang/runtime/EventSourcedHostV1.cpp -lsqlite3
+```
+
+`tests/event_sourced_c_host.cpp` is a complete host.
 
 ## On the actor runtime
 
@@ -125,5 +141,3 @@ only frozen and wakes up. Its next command gets `Stale`.
   moving the file would then lose the data.
 - Tenant, actor and operation names are ASCII.
 - Hex integers and strings with line breaks are refused. Java accepts them.
-- Java refuses some `==` comparisons and `const` values that use an `int` from a field,
-  such as `s.balance == c`. This compiler accepts them.

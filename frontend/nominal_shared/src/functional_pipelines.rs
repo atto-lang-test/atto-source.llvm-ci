@@ -14,6 +14,9 @@ pub enum LinkedImportKind {
     Module,
     /// The public declarations of a file that declares no module.
     Namespace,
+    /// One type of a file, with the keyword that declares it.
+    #[allow(dead_code)] // Constructed by the CLI, like `Function`.
+    Type(&'static str),
 }
 
 pub struct LinkedUnit {
@@ -33,4 +36,9 @@ pub struct LinkedUnit {
     pub scope: Option<String>,
     #[allow(dead_code)]
     pub importer_scope: Option<String>,
+    /// The packages of this file and of the file that imports it.
+    #[allow(dead_code)]
+    pub package: Option<String>,
+    #[allow(dead_code)]
+    pub importer_package: Option<String>,
 }
