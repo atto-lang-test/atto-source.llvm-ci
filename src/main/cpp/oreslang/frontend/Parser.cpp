@@ -13289,6 +13289,12 @@ private:
         return quantity_literal(start, integer_literal());
     }
 
+    static bool integer_literal_term(const QuantityTerm& term) {
+        const Expression* value = term.expression.get();
+        if (value->kind == Expression::Kind::Negate) value = value->left.get();
+        return value->kind == Expression::Kind::Integer;
+    }
+
     // Integer.div_trunc(a, b) on two plain ints, with the same range proof and
     // runtime checks that division of quantities has.
     QuantityTerm quantity_div_trunc(std::size_t depth) {
@@ -13305,6 +13311,10 @@ private:
         require(")");
         if (!left.unit.scalar() || !right.unit.scalar())
             fail("E_UNIT_EXPRESSION: Integer.div_trunc takes two plain ints; use '/' for values with units");
+        // Two values of one integer type, and the result has that type
+        // (atto-spec #1289). A literal takes the type of the other operand.
+        if (left.i32 != right.i32 && !integer_literal_term(left.i32 ? right : left))
+            fail("E_TYPE: Integer.div_trunc requires two values of one integer type, found i32 and int");
         return quantity_binary(Expression::Kind::DivideQuantity, offset,
             std::move(left), std::move(right), QuantityUnit());
     }
