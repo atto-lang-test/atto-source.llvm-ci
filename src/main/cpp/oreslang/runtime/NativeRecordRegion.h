@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+#include "AttoRegionMemoryV1.h"
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -60,6 +61,9 @@ int32_t ores_record_resource_drop(int64_t handle, int64_t schema,
  * scratch_end always retires active scratch; a poisoned scratch returns 0. */
 typedef struct OresRecordRegionRootHolder OresRecordRegionRootHolder;
 int32_t ores_record_region_root_create(OresRecordRegionRootHolder** out);
+/* The same, with the payload of its records in `memory`, which must outlive the
+ * holder. NULL means malloc. */
+int32_t ores_record_region_root_create_in(OresRecordRegionRootHolder** out, const AttoRegionMemoryV1* memory);
 int32_t ores_record_region_root_attach(OresRecordRegionRootHolder* holder);
 int32_t ores_record_region_root_detach(OresRecordRegionRootHolder* holder);
 int32_t ores_record_region_root_drop(OresRecordRegionRootHolder* holder);

@@ -23,7 +23,7 @@ define module linked_list as
         return recycled;
       fi
       if self.items.size >= 1048576; do
-        rt fail("linked_list: capacity exceeded");
+        throw! new Error("linked_list: capacity exceeded");
       fi
       let int index = self.items.size;
       self.items.add(value);

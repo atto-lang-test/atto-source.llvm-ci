@@ -35,10 +35,16 @@ typedef struct {
     Output output[OUTPUT_SLOTS];
     _Atomic size_t head, tail;
     _Atomic int failed, done;
+    /* Backpressure: the producer waits here while its queue is full. */
+    _Atomic int producer_waiting;
+    pthread_mutex_t space_lock;
+    pthread_cond_t space;
 } OutputLane;
 typedef struct {
+    const AttoRegionMemoryV1 *memory; /* NULL: malloc */
     String *strings;
     size_t count, capacity, bytes;
+    size_t owned_count; /* this many leading strings borrow nothing */
     size_t scratch_start, scratch_bytes;
     uint64_t scratch_generation;
     int scratch_active;
@@ -50,8 +56,10 @@ typedef struct {
 static _Thread_local Region region;
 static _Atomic uint64_t next_region_identity = 1;
 struct OresDetachedStringRegion {
+    const AttoRegionMemoryV1* memory;
     String* strings;
     size_t count, capacity, bytes;
+    size_t owned_count;
     size_t scratch_start, scratch_bytes;
     uint64_t scratch_generation;
     int scratch_active;
@@ -80,11 +88,34 @@ static int write_ready(OutputLane *r, const char *data, size_t size) {
     }
     return 1;
 }
-static void *output_reactor(void *argument) {
-    OutputLane *r = argument;
+/* The producer publishes producer_waiting before it rechecks tail and failed;
+ * the writer publishes tail or failed before it reads producer_waiting. All
+ * four are sequentially consistent, so one side always sees the other. */
+static void wake_producer(OutputLane *r) {
+    if (!atomic_load(&r->producer_waiting)) return;
+    if (pthread_mutex_lock(&r->space_lock) || pthread_cond_signal(&r->space) ||
+            pthread_mutex_unlock(&r->space_lock)) abort();
+}
+static size_t queued(OutputLane *r) {
+    return atomic_load_explicit(&r->head, memory_order_relaxed) - atomic_load(&r->tail);
+}
+/* Park the synchronous host main until its queue is half empty, or the writer
+ * gives up. The writer owns the time limit: every record it cannot write fails
+ * the lane after the stall limit, which ends this wait. Actors and tasks never
+ * get here, because detachable regions have no output lanes. */
+static int wait_for_space(OutputLane *r) {
+    if (pthread_mutex_lock(&r->space_lock)) abort();
+    atomic_store(&r->producer_waiting, 1);
+    while (queued(r) > OUTPUT_SLOTS / 2 && !atomic_load(&r->failed))
+        if (pthread_cond_wait(&r->space, &r->space_lock)) abort();
+    atomic_store(&r->producer_waiting, 0);
+    if (pthread_mutex_unlock(&r->space_lock)) abort();
+    return !atomic_load(&r->failed);
+}
+static void write_queued(OutputLane *r) {
     sigset_t blocked;
     sigemptyset(&blocked); sigaddset(&blocked, SIGPIPE);
-    if (pthread_sigmask(SIG_BLOCK, &blocked, NULL)) { atomic_store(&r->failed, 1); return NULL; }
+    if (pthread_sigmask(SIG_BLOCK, &blocked, NULL)) { atomic_store(&r->failed, 1); return; }
     for (;;) {
         size_t tail = atomic_load_explicit(&r->tail, memory_order_relaxed);
         size_t head = atomic_load_explicit(&r->head, memory_order_acquire);
@@ -92,24 +123,31 @@ static void *output_reactor(void *argument) {
             Output item = r->output[tail % OUTPUT_SLOTS];
             if (!write_ready(r, item.value.data, item.value.size) ||
                     (item.newline && !write_ready(r, "\n", 1))) {
-                atomic_store(&r->failed, 1); return NULL;
+                atomic_store(&r->failed, 1); return;
             }
-            atomic_store_explicit(&r->tail, tail + 1, memory_order_release);
+            atomic_store(&r->tail, tail + 1);
+            if (queued(r) <= OUTPUT_SLOTS / 2) wake_producer(r);
         } else {
             if (atomic_load_explicit(&r->done, memory_order_acquire)) {
                 /* Acquire done before the final head read: an earlier empty
                  * snapshot must not discard the producer's final record. */
-                if (tail == atomic_load_explicit(&r->head, memory_order_acquire)) return NULL;
+                if (tail == atomic_load_explicit(&r->head, memory_order_acquire)) return;
                 continue;
             }
             struct pollfd descriptor = {r->wake[0], POLLIN, 0};
             if (poll(&descriptor, 1, 100) < 0 && errno != EINTR) {
-                atomic_store(&r->failed, 1); return NULL;
+                atomic_store(&r->failed, 1); return;
             }
             char bytes[64];
             while (read(r->wake[0], bytes, sizeof bytes) > 0) {}
         }
     }
+}
+static void *output_reactor(void *argument) {
+    OutputLane *r = argument;
+    write_queued(r);
+    wake_producer(r); /* a failed writer must not leave the producer parked */
+    return NULL;
 }
 static void wake_writer(OutputLane *r) {
     /* Full wake pipe already represents readiness; the queue is authoritative. */
@@ -118,16 +156,20 @@ static void wake_writer(OutputLane *r) {
     if (written < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)
         atomic_store(&r->failed, 1);
 }
+/* O_NONBLOCK does not make regular-file writes nonblocking. They are allowed
+ * because only the lane's own writer thread performs them, never a reactor or
+ * scheduler carrier. Character devices are terminals and /dev/null. */
 static int descriptor_supported(int fd, struct stat *status) {
     if (fstat(fd, status)) return 0;
     if (!S_ISFIFO(status->st_mode) && !S_ISSOCK(status->st_mode) &&
-            !(S_ISCHR(status->st_mode) && isatty(fd))) return 0;
+            !S_ISCHR(status->st_mode) && !S_ISREG(status->st_mode)) return 0;
     int flags = fcntl(fd, F_GETFL);
     return flags >= 0 && (flags & O_ACCMODE) != O_RDONLY;
 }
 static void init_lane(OutputLane *lane) {
     atomic_init(&lane->head, 0); atomic_init(&lane->tail, 0);
     atomic_init(&lane->failed, 0); atomic_init(&lane->done, 0);
+    atomic_init(&lane->producer_waiting, 0);
     lane->fd = lane->wake[0] = lane->wake[1] = -1;
 }
 static int start_lane(OutputLane *r, int fd) {
@@ -149,7 +191,11 @@ static int start_lane(OutputLane *r, int fd) {
 #ifdef F_SETNOSIGPIPE
     if (fcntl(r->wake[1], F_SETNOSIGPIPE, 1)) goto fail;
 #endif
-    if (pthread_create(&r->writer, NULL, output_reactor, r)) goto fail;
+    if (pthread_mutex_init(&r->space_lock, NULL)) goto fail;
+    if (pthread_cond_init(&r->space, NULL)) { pthread_mutex_destroy(&r->space_lock); goto fail; }
+    if (pthread_create(&r->writer, NULL, output_reactor, r)) {
+        pthread_cond_destroy(&r->space); pthread_mutex_destroy(&r->space_lock); goto fail;
+    }
     r->active = 1;
     return 1;
 fail:
@@ -167,6 +213,7 @@ static void finish_lanes(Region *r) {
     for (int i = 0; i != 2; ++i) if (r->lanes[i].active) {
         OutputLane *lane = &r->lanes[i];
         if (pthread_join(lane->writer, NULL)) abort();
+        pthread_cond_destroy(&lane->space); pthread_mutex_destroy(&lane->space_lock);
         if (fcntl(lane->fd, F_SETFL, lane->original_flags)) atomic_store(&lane->failed, 1);
         close(lane->fd); close(lane->wake[0]); close(lane->wake[1]); lane->active = 0;
     }
@@ -185,7 +232,7 @@ int64_t ores_string_region_begin_outputs(int64_t mask) {
     r->mask = (int)mask; r->diagnostic_lane = 1;
     struct stat out_status, err_status;
     /* Validate all requested descriptors before changing either open-file
-     * description. No ambient fd3 discovery; regular-file NIO unsupported. */
+     * description. No ambient fd3 discovery. */
     if ((mask & 1) && !descriptor_supported(STDOUT_FILENO, &out_status)) return 1;
     if ((mask & 2) && !descriptor_supported(STDERR_FILENO, &err_status)) return 1;
     const int shared = mask == 3 && out_status.st_dev == err_status.st_dev &&
@@ -208,6 +255,11 @@ int64_t ores_string_region_begin_outputs(int64_t mask) {
 int64_t ores_string_region_begin(int64_t console) {
     return ores_string_region_begin_outputs(console ? 1 : 0);
 }
+int64_t ores_string_region_begin_in(const AttoRegionMemoryV1 *memory) {
+    const int64_t status = ores_string_region_begin(0);
+    if (!status) region.memory = memory;
+    return status;
+}
 static int64_t current_handle(const Region* r, size_t slot) {
     const uint64_t generation = r->scratch_active ? r->scratch_generation : 0;
     return ores_region_handle(generation, slot);
@@ -217,7 +269,7 @@ static int64_t publish(String value) {
     if (!r->active || atomic_load(&r->failed) || r->count == STRING_LIMIT || value.size > BYTE_LIMIT - r->bytes) goto fail;
     if (r->count == r->capacity) {
         size_t capacity = r->capacity ? r->capacity * 2 : 32;
-        String *strings = realloc(r->strings, capacity * sizeof *strings);
+        String *strings = atto_region_grow(r->memory, r->strings, r->count * sizeof *strings, capacity * sizeof *strings);
         if (!strings) goto fail;
         r->strings = strings; r->capacity = capacity;
     }
@@ -225,7 +277,7 @@ static int64_t publish(String value) {
     r->bytes += value.size;
     return current_handle(r, r->count);
 fail:
-    free(value.owned); atomic_store(&r->failed, 1); return 0;
+    atto_region_give(r->memory, value.owned); atomic_store(&r->failed, 1); return 0;
 }
 static String lookup(int64_t handle) {
     Region *r = &region;
@@ -281,7 +333,7 @@ int64_t ores_string_region_owned_copy(const char* data, size_t size) {
         atomic_store(&r->failed, 1);
         return 0;
     }
-    char* bytes = malloc(size ? size : 1);
+    char* bytes = atto_region_take(r->memory, size ? size : 1);
     if (!bytes) { atomic_store(&r->failed, 1); return 0; }
     if (size) memcpy(bytes, data, size);
     return publish((String){bytes, size, bytes});
@@ -293,7 +345,7 @@ int64_t ores_string_concat(int64_t left, int64_t right) {
         atomic_store(&region.failed, 1); return 0;
     }
     size_t size = a.size + b.size;
-    char *bytes = malloc(size ? size : 1);
+    char *bytes = atto_region_take(region.memory, size ? size : 1);
     if (!bytes) { atomic_store(&region.failed, 1); return 0; }
     if (a.size) memcpy(bytes, a.data, a.size);
     if (b.size) memcpy(bytes + a.size, b.data, b.size);
@@ -307,7 +359,7 @@ int64_t ores_string_from_i64(int64_t value) {
     uint64_t magnitude = value < 0 ? (uint64_t)0 - (uint64_t)value : (uint64_t)value;
     do { digits[count++] = (char)('0' + (int)(magnitude % 10u)); magnitude /= 10u; } while (magnitude);
     size_t size = count + (value < 0);
-    char *bytes = malloc(size);
+    char *bytes = atto_region_take(region.memory, size);
     if (!bytes) { atomic_store(&region.failed, 1); return 0; }
     size_t at = 0;
     if (value < 0) bytes[at++] = '-';
@@ -392,7 +444,7 @@ int64_t ores_string_replace_literal(int64_t source, int64_t needle, int64_t repl
     size_t remaining = BYTE_LIMIT - region.bytes;
     if (unchanged > remaining || value.size > (remaining - unchanged) / count) goto fail;
     size_t length = unchanged + count * value.size;
-    char *bytes = malloc(length ? length : 1);
+    char *bytes = atto_region_take(region.memory, length ? length : 1);
     if (!bytes) goto fail;
     size_t written = 0;
     cursor = 0;
@@ -449,7 +501,7 @@ OresStringViewsStatus ores_string_region_publish_views(
     if (required > r->capacity) {
         size_t capacity = r->capacity ? r->capacity : 32;
         while (capacity < required) capacity *= 2;
-        String *larger = realloc(r->strings, capacity * sizeof *larger);
+        String *larger = atto_region_grow(r->memory, r->strings, r->count * sizeof *larger, capacity * sizeof *larger);
         if (!larger) return ORES_STRING_VIEWS_NO_MEMORY;
         r->strings = larger;
         r->capacity = capacity;
@@ -479,9 +531,8 @@ static int64_t print_to(int64_t handle, int64_t newline, int diagnostic) {
         atomic_store(&r->failed, 1); return 1;
     }
     size_t head = atomic_load_explicit(&lane->head, memory_order_relaxed);
-    if (head - atomic_load_explicit(&lane->tail, memory_order_acquire) == OUTPUT_SLOTS) {
-        atomic_store(&lane->failed, 1); return 1;
-    }
+    if (head - atomic_load_explicit(&lane->tail, memory_order_acquire) == OUTPUT_SLOTS &&
+            !wait_for_space(lane)) return 1;
     lane->output[head % OUTPUT_SLOTS] = (Output){value, newline != 0};
     atomic_store_explicit(&lane->head, head + 1, memory_order_release);
     wake_writer(lane);
@@ -517,7 +568,7 @@ int64_t ores_string_print_record(const int64_t *handles, int64_t count, int64_t 
     }
     if (size == 0) return 0;
     if (size > BYTE_LIMIT - r->bytes || r->count == STRING_LIMIT) goto fail;
-    char *bytes = malloc(size);
+    char *bytes = atto_region_take(region.memory, size);
     if (!bytes) goto fail;
     size_t at = 0;
     for (int64_t i = 0; i < count; ++i) {
@@ -528,7 +579,7 @@ int64_t ores_string_print_record(const int64_t *handles, int64_t count, int64_t 
         }
     }
     if (newline) bytes[at++] = '\n';
-    if (at != size) { free(bytes); goto fail; }
+    if (at != size) { atto_region_give(r->memory, bytes); goto fail; }
     const int64_t record = publish((String){bytes, size, bytes});
     if (!record) return 1;
     return ores_string_print(record, 0);
@@ -544,38 +595,48 @@ void ores_string_panic_flush(void) {
     if (!r->active) return;
     finish_lanes(r);
 }
+// Literal and substring spans may refer to the previous native stack.
+// Own borrowed spans before that stack retires, preserving handle indices.
+static int own_spans(Region* r, size_t from) {
+    // A frame that waits often must not look at all its earlier strings again.
+    for (size_t i = from > r->owned_count ? from : r->owned_count; i < r->count; ++i) {
+        String* value = &r->strings[i];
+        if (value->owned) continue;
+        if (!value->size) { value->data = ""; continue; }
+        char* owned = atto_region_take(r->memory, value->size);
+        if (!owned) return 0;
+        memcpy(owned, value->data, value->size);
+        value->data = value->owned = owned;
+    }
+    if (from <= r->owned_count) r->owned_count = r->count;
+    return 1;
+}
+int ores_string_region_own_spans(void) {
+    return region.active && !atomic_load(&region.failed) && own_spans(&region, 0);
+}
 OresDetachedStringRegion* ores_string_region_detach(size_t max_bytes, size_t max_handles) {
     Region* r = &region;
     if (!r->active || r->mask || atomic_load(&r->failed)
             || r->count > max_handles || r->bytes > max_bytes) return NULL;
+    if (!ores_string_region_own_spans()) return NULL;
     OresDetachedStringRegion* detached = malloc(sizeof *detached);
     if (!detached) return NULL;
-    // Literal and substring spans may refer to the previous native stack.
-    // Own borrowed spans before that stack retires, preserving handle indices.
-    for (size_t i = 0; i < r->count; ++i) {
-        String* value = &r->strings[i];
-        if (value->owned) continue;
-        if (!value->size) { value->data = ""; continue; }
-        char* owned = malloc(value->size);
-        if (!owned) { free(detached); return NULL; }
-        memcpy(owned, value->data, value->size);
-        value->data = owned;
-        value->owned = owned;
-    }
-    *detached = (OresDetachedStringRegion){r->strings, r->count, r->capacity, r->bytes,
+    *detached = (OresDetachedStringRegion){r->memory, r->strings, r->count, r->capacity, r->bytes, r->owned_count,
         r->scratch_start, r->scratch_bytes, r->scratch_generation, r->scratch_active, r->identity};
     r->strings = NULL;
-    r->count = r->capacity = r->bytes = 0;
+    r->count = r->capacity = r->bytes = r->owned_count = 0;
     r->active = 0;
     return detached;
 }
 int ores_string_region_attach(OresDetachedStringRegion** detached) {
     if (!detached || !*detached || region.active || ores_string_region_begin(0)) return 0;
     OresDetachedStringRegion* value = *detached;
+    region.memory = value->memory;
     region.strings = value->strings;
     region.count = value->count;
     region.capacity = value->capacity;
     region.bytes = value->bytes;
+    region.owned_count = value->owned_count;
     region.scratch_start = value->scratch_start;
     region.scratch_bytes = value->scratch_bytes;
     region.scratch_generation = value->scratch_generation;
@@ -587,8 +648,8 @@ int ores_string_region_attach(OresDetachedStringRegion** detached) {
 }
 void ores_string_region_detached_destroy(OresDetachedStringRegion* detached) {
     if (!detached) return;
-    for (size_t i = 0; i < detached->count; ++i) free(detached->strings[i].owned);
-    free(detached->strings);
+    for (size_t i = 0; i < detached->count; ++i) atto_region_give(detached->memory, detached->strings[i].owned);
+    atto_region_give(detached->memory, detached->strings);
     free(detached);
 }
 
@@ -615,10 +676,11 @@ int ores_string_region_scratch_end(void) {
     Region* r = &region;
     if (!r->active || !r->scratch_active) return 0;
     for (size_t i = r->scratch_start; i < r->count; ++i) {
-        free(r->strings[i].owned);
+        atto_region_give(r->memory, r->strings[i].owned);
         r->strings[i] = (String){0};
     }
     r->count = r->scratch_start;
+    if (r->owned_count > r->count) r->owned_count = r->count;
     r->bytes = r->scratch_bytes;
     r->scratch_active = 0;
     return !atomic_load(&r->failed);
@@ -628,13 +690,14 @@ int64_t ores_string_region_end(void) {
     Region *r = &region;
     if (!r->active) return 1;
     finish_lanes(r);
-    for (size_t i = 0; i != r->count; ++i) free(r->strings[i].owned);
-    free(r->strings); r->strings = NULL; r->active = 0;
+    for (size_t i = 0; i != r->count; ++i) atto_region_give(r->memory, r->strings[i].owned);
+    atto_region_give(r->memory, r->strings); r->strings = NULL; r->active = 0;
     return atomic_load(&r->failed) || atomic_load(&r->lanes[0].failed) ||
         atomic_load(&r->lanes[1].failed) ? 1 : 0;
 }
 
 struct OresDetachedStringScratch {
+    const AttoRegionMemoryV1* memory;
     String* strings;
     size_t count, bytes, root_count, root_bytes;
     uint64_t generation;
@@ -646,18 +709,11 @@ int ores_string_region_scratch_detach(OresDetachedStringScratch** out) {
     OresDetachedStringScratch* scratch = calloc(1, sizeof *scratch);
     if (!scratch) return 0;
     const size_t count = r->count - r->scratch_start;
-    if (count && !(scratch->strings = calloc(count, sizeof *scratch->strings))) { free(scratch); return 0; }
+    scratch->memory = r->memory;
+    if (count && !(scratch->strings = atto_region_take_zeroed(r->memory, count * sizeof *scratch->strings))) { free(scratch); return 0; }
     // Borrowed literal/substring spans may point into prior carriers or an
     // exchange whose authority was moved. Own them before publishing a park.
-    for (size_t i = r->scratch_start; i < r->count; ++i) {
-        String* value = &r->strings[i];
-        if (value->owned) continue;
-        if (!value->size) { value->data = ""; continue; }
-        char* bytes = malloc(value->size);
-        if (!bytes) { free(scratch->strings); free(scratch); return 0; }
-        memcpy(bytes, value->data, value->size);
-        value->data = value->owned = bytes;
-    }
+    if (!own_spans(r, r->scratch_start)) { atto_region_give(r->memory, scratch->strings); free(scratch); return 0; }
     for (size_t i = 0; i < count; ++i) {
         scratch->strings[i] = r->strings[r->scratch_start + i];
         r->strings[r->scratch_start + i] = (String){0};
@@ -669,6 +725,7 @@ int ores_string_region_scratch_detach(OresDetachedStringScratch** out) {
     scratch->generation = r->scratch_generation;
     scratch->root_identity = r->identity;
     r->count = r->scratch_start;
+    if (r->owned_count > r->count) r->owned_count = r->count;
     r->bytes = r->scratch_bytes;
     r->scratch_active = 0;
     *out = scratch;
@@ -678,11 +735,11 @@ int ores_string_region_scratch_attach(OresDetachedStringScratch** in) {
     Region* r = &region;
     if (!r->active || r->scratch_active || r->mask || atomic_load(&r->failed) || !in || !*in) return 0;
     OresDetachedStringScratch* scratch = *in;
-    if (scratch->root_identity != r->identity || scratch->root_count != r->count || scratch->root_bytes != r->bytes
+    if (scratch->root_identity != r->identity || scratch->memory != r->memory || scratch->root_count != r->count || scratch->root_bytes != r->bytes
             || scratch->count > STRING_LIMIT - r->count || scratch->bytes > BYTE_LIMIT - r->bytes) return 0;
     const size_t total = r->count + scratch->count;
     if (total > r->capacity) {
-        String* strings = realloc(r->strings, total * sizeof *strings);
+        String* strings = atto_region_grow(r->memory, r->strings, r->count * sizeof *strings, total * sizeof *strings);
         if (!strings) return 0;
         r->strings = strings;
         r->capacity = total;
@@ -694,12 +751,12 @@ int ores_string_region_scratch_attach(OresDetachedStringScratch** in) {
     r->scratch_active = 1;
     r->count += scratch->count;
     r->bytes += scratch->bytes;
-    free(scratch->strings); free(scratch);
+    atto_region_give(r->memory, scratch->strings); free(scratch);
     *in = NULL;
     return 1;
 }
 void ores_string_region_scratch_drop(OresDetachedStringScratch* scratch) {
     if (!scratch) return;
-    for (size_t i = 0; i < scratch->count; ++i) free(scratch->strings[i].owned);
-    free(scratch->strings); free(scratch);
+    for (size_t i = 0; i < scratch->count; ++i) atto_region_give(scratch->memory, scratch->strings[i].owned);
+    atto_region_give(scratch->memory, scratch->strings); free(scratch);
 }
