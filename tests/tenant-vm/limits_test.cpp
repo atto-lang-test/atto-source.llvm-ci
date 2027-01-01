@@ -289,7 +289,7 @@ void usage_after_the_end(OresVmCHost* host) {
 } // namespace
 
 int main() {
-    CHECK(ores_vm_c_api_version() == 8);
+    CHECK(ores_vm_c_api_version() == 9);
     OresVmCHost* host = ores_vm_c_host_new(4, 64);
     CHECK(host);
     {

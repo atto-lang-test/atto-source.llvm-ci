@@ -8,6 +8,8 @@
 #   CC               sanitizing C compiler (default: clang; macOS /usr/bin/clang)
 #   ATTO_DEPLOY_CLI  built atto-deploy (atto-deploy.rs). Without it only the raw
 #                    protocol is tested, and the last line says so.
+#   ATTO_DEPLOY_CRASH  built atto-deploy-crash (also atto-deploy.rs). Without it no
+#                    crash between two writes to the store is tested.
 #   SSHD             OpenSSH server for the other-machine tests (default:
 #                    /usr/sbin/sshd). Runs as this user, on loopback only, with
 #                    keys made for this run. SSHD=none skips them.
@@ -16,6 +18,7 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 llvmc="${ATTOLANG_LLVMC:?set ATTOLANG_LLVMC to the built oreslang-llvmc}"
 clang="${CLANG:-clang}"
 cli="${ATTO_DEPLOY_CLI:-}"
+crash="${ATTO_DEPLOY_CRASH:-}"; [ -n "$cli" ] || crash=
 sshd="${SSHD:-/usr/sbin/sshd}"; [ -n "$cli" ] || sshd=none
 fx="$root/tests/fixtures/atto-hot-deploy"
 rt="$root/src/main/cpp/oreslang/runtime"
@@ -67,7 +70,7 @@ one_process() {
   fail() { echo "ATTO_DEPLOY_FAIL $name opt=$opt line ${BASH_LINENO[*]} $*" >&2; cat "$dir/cli" "$dir/err" >&2; ls -l "$store" >&2; exit 1; }
   start() { # BASE : a new process
     rm -f "$dir/in" "$dir/out"; mkfifo "$dir/in" "$dir/out"
-    "$dir/../host" serve "$ATTO_DEPLOY_SOCKET" "$store" "$1" <"$dir/in" >"$dir/out" 2>"$dir/err" & host=$!
+    ${record[@]+"${record[@]}"} "$dir/../host" serve "$ATTO_DEPLOY_SOCKET" "$store" "$1" <"$dir/in" >"$dir/out" 2>"$dir/err" & host=$!
     exec 3>"$dir/in" 4<"$dir/out"
     read -r -t 120 line <&4 || fail "no start"
   }
@@ -199,6 +202,31 @@ restarts() (
   start build-b; runs host host; probe 48 0 0; stored
   die; start build-a; runs host host
   finish ATTO_DEPLOY_RESTART_PASS
+)
+
+# Every moment at which the process or the power can fail while the store is
+# written. After each of them a new process must run the version that the last
+# reply promised. Runs inside gate().
+crashes() (
+  one_process crashes; shown=0
+  life() { cp -Rp "$store" "$dir/before$1"; record=("$crash" record --store "$store" --trace "$dir/trace$1" --); start "$2"; want 0 inspect; }
+  over() { # LIFE BASE [OPTION] : end this life and check all of its moments
+    [ "$host" = 0 ] || die
+    [ -d "$dir/after$1" ] || cp -Rp "$store" "$dir/after$1"
+    "$crash" check --before "$dir/before$1" --trace "$dir/trace$1" --after "$dir/after$1" --cohort counter ${3+"$3"} \
+      -- "$dir/../host" serve '{socket}' '{store}' "$2" >"$dir/cli" 2>"$dir/err"; }
+  good() { over "$@" || fail "life $1"; shown=$((shown + $(awk -F'\t' '$1=="states"{print $2}' "$dir/cli"))); }
+  promote() { ramp "$1" "$2"; want 0 promote "${c[@]}"; said "after_restart\t$2"; }
+
+  life 1 build-a; promote "$v2" "$s2"; promote "$v3" "$s3"; promote "$v2" "$s2"
+  ramp "$v3" "$s3"; want 0 rollback "${c[@]}"; want 0 abort "${c[@]}"; want 0 inspect; good 1 build-a
+  # The check can fail: it sees when the first image had not been flushed.
+  if over 1 build-a --ignore-flush=1; then fail 'the check misses a flush'; fi; grep -q '^LOST' "$dir/err" || fail 'another failure'
+  # On a stored version, with what a crash left behind.
+  echo cut >"$store/+record"; echo cut >"$store/+image"; chmod 600 "$store"/+*
+  life 2 build-a; said "stable\t$s2"; promote "$v3" "$s3"; good 2 build-a
+  life 3 build-b; said 'stable\thost'; promote "$v2" "$s2"; good 3 build-b
+  echo "ATTO_DEPLOY_CRASH_PASS opt=$opt states=$shown"
 )
 
 # What only another machine can do wrong. Runs inside gate().
@@ -345,12 +373,13 @@ gate() (
   fleet fleet "" & fleet=$!
   far=; [ "$sshd" = none ] || { { fleet far_fleet far: & a=$!; other_machine & b=$!; wait "$a" && wait "$b"; } & far=$!; }
   canary & canary=$!
+  crashes=; [ -z "$crash" ] || { crashes & crashes=$!; }
   from_source & from_source=$!
 
   mkfifo "$dir/in" "$dir/out"
   export ATTO_DEPLOY_SOCKET="$dir/run/ctl.sock"
   "$dir/host" serve "$ATTO_DEPLOY_SOCKET" <"$dir/in" >"$dir/out" 2>"$dir/err" & host=$!
-  trap 'kill "$host" "$self" "$restarts" "$fleet" "$canary" "$from_source" $far 2>/dev/null || true' EXIT
+  trap 'kill "$host" "$self" "$restarts" "$fleet" "$canary" "$from_source" $crashes $far 2>/dev/null || true' EXIT
   exec 3>"$dir/in" 4<"$dir/out"
   hear() { read -r -t 120 line <&4 || { echo "host stopped" >&2; tail -20 "$dir/err" >&2; exit 1; }; }
   fail() { echo "ATTO_DEPLOY_CLI_FAIL opt=$opt $*" >&2; cat "$dir/cli" "$dir/cli-err" "$dir/err" >&2; exit 1; }
@@ -406,6 +435,7 @@ gate() (
   wait "$restarts" || fail "restart test"
   wait "$fleet" || fail "several-process test"
   wait "$canary" || fail "canary test"
+  [ -z "$crashes" ] || wait "$crashes" || fail "crash test"
   wait "$from_source" || fail "source test"
   [ -z "$far" ] || wait "$far" || fail "other-machine test"
   trap - EXIT
@@ -416,4 +446,4 @@ gate() (
 pids=(); for o in 0 2; do gate "$o" & pids+=($!); done
 status=0; for p in "${pids[@]}"; do wait "$p" || status=1; done
 [ "$status" = 0 ]
-echo "ATTO_DEPLOY_CONTROL_V1_GATE_PASS opt=0,2 sanitizers=asan,ubsan cli=$([ -n "$cli" ] && echo executed || echo not_requested) ssh=$([ "$sshd" != none ] && echo executed || echo not_requested)"
+echo "ATTO_DEPLOY_CONTROL_V1_GATE_PASS opt=0,2 sanitizers=asan,ubsan cli=$([ -n "$cli" ] && echo executed || echo not_requested) crash=$([ -n "$crash" ] && echo executed || echo not_requested) ssh=$([ "$sshd" != none ] && echo executed || echo not_requested)"

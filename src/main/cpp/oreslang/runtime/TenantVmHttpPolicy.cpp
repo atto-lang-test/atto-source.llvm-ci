@@ -129,7 +129,7 @@ bool is_public(const Address& a) {
 }
 
 std::string Url::authority() const {
-    std::string out = is_address && !address.is_v4() ? "[" + host + "]" : host;
+    std::string out = host.find(':') == std::string::npos ? host : "[" + host + "]"; // also ::ffff:1.2.3.4
     if (port != (tls ? 443 : 80)) out += ":" + std::to_string(port);
     return out;
 }
