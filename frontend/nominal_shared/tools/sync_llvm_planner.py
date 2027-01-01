@@ -33,6 +33,17 @@ pub(crate) fn emit_with_address_sanitizer(program: &Program, sanitize_address: b
     native_end = text.index("\n}\n\n", native_start) + 3
     text = text[:native_start] + text[native_end:]
     text = replace_once(text, "let mut module = object_module()?;", "let mut module = IrModule::new();")
+    # Coverage and call counters of nominal programs exist on Cranelift only.
+    counted = text.index("/// The object of a program from `parse_covered`.")
+    text = text[:counted] + text[text.index("fn emit_with<'a>(", counted):]
+    text = replace_once(text, "emit_with(program, |_| Ok(Counters::Refused))",
+                        "emit_with(program, sanitize_address, |_| Ok(Counters::Refused))")
+    text = replace_once(text, "fn emit_with<'a>(\n    program: &Program,\n", "fn emit_with<'a>(\n    program: &Program,\n    sanitize_address: bool,\n")
+    text = replace_once(text, "DataId>, String>,\n) -> Result<Vec<u8>, String> {", "DataId>, String>,\n) -> Result<String, String> {")
+    text = replace_once(text, "#[derive(Clone, Copy)]\nenum Counters<'a, T> {", "#[allow(dead_code)] // this backend only refuses them\n#[derive(Clone, Copy)]\nenum Counters<'a, T> {")
+    for counter in ("count_to(builder, base, counter, CALLS_MAX);", "count_hit(self.builder, base, counter);"):
+        text = replace_once(text, "crate::linked_native::" + counter,
+                            'unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter}' + (' {CALLS_MAX}' if "MAX" in counter else '') + '");')
     return replace_once(text, "module.finish().emit().map_err(|e| e.to_string())", "module.finish_llvm(sanitize_address)")
 
 
@@ -84,7 +95,7 @@ def main():
         raise SystemExit("sync the matching source-only frontend before refreshing the planner")
     blobs = {}
     files = list(FILES)
-    for candidate in ("nominal_cli_native.rs", "nominal_actor_native.rs", "nominal_actor_v2_native.rs", "nominal_mail_native.rs", "nominal_mail_schema_native.rs", "nominal_task_native.rs", "nominal_nio_native.rs"):
+    for candidate in ("nominal_cli_native.rs", "nominal_actor_native.rs", "nominal_actor_v2_native.rs", "nominal_mail_native.rs", "nominal_mail_schema_native.rs", "nominal_task_native.rs", "nominal_nio_native.rs", "nominal_array_lifetime.rs"):
         probe = subprocess.run(["git", "-C", str(args.checkout), "cat-file", "-e", f"{commit}:src/{candidate}"],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if probe.returncode == 0:

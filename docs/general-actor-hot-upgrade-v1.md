@@ -11,6 +11,7 @@ A program from one compiler can load an actor image from the other.
 - It keeps its address, mailbox, message sequence, state and supervisor.
 - The switch happens between two messages. Messages that were already queued
   run on the new code, unless it cannot read them (see "Other messages").
+- Arrays and column stores in the state stay where they are; nothing is copied.
 - A receive that is suspended finishes on the code it began with. If the state
   fields are the same, new messages meanwhile run on the new code and both see
   the same state. If not, new messages wait.
@@ -213,11 +214,61 @@ failure and the way back.
 Requests are handled by the thread that waits for the program to end. An
 upgrade adds no thread and does not block a carrier.
 
+## With `atto deploy`
+
+The requests above suit a parent process that holds the socket. An operator can
+use the `atto-deploy` command of
+[atto-deploy.rs](https://github.com/atto-lang/atto-deploy.rs) instead:
+
+```sh
+out/native-cli --actor-control-socket /run/shop/deploy/ctl.sock --actor-store /var/lib/shop/deploy --
+
+export ATTO_DEPLOY_SOCKET=/run/shop/deploy/ctl.sock
+atto-deploy stage   --cohort Counter --image v2.image --sha256 "$DIGEST"
+atto-deploy canary  --cohort Counter --steps 1,10,50,100 --samples 500 --step-timeout 120
+atto-deploy inspect
+```
+
+The command can also build the image. It needs the compiler and a clang that
+links the image:
+
+```sh
+export ATTO_LLVM=/opt/atto/bin/atto-llvm CLANG=clang-22
+atto-deploy stage --cohort Counter --source v2.atto --compiler atto-llvm
+```
+
+With `--compiler atto-cranelift` it runs `$ATTO_CRANELIFT`. Either compiler will
+do, also for a program that the other one compiled. `canary` takes the same
+options, and then builds, stages and tries the version in one command.
+
+Every actor type of the program is one cohort, named like the type. It consists
+of the live actors and of those that are created later. The commands, the
+protocol, who may connect and the rules of the store are in
+[ATTO_DEPLOY_CONTROL_V1.md](ATTO_DEPLOY_CONTROL_V1.md). For general actors:
+
+- **Who tries a version first** follows from the version's digest and the
+  actor's address. Another version is tried by other actors.
+- **Unhealthy** actors in `inspect` are those with a failed receive since they
+  last changed code, and those that stayed on other code than they should run.
+  `promote` tries the latter once more.
+- **A canary** always needs the way back, also with the single step 100.
+- **After a restart** the actors of a type start on its promoted version. That
+  includes a type whose first actor is created much later. The store belongs to
+  one build of the program, known by the SHA-256 of its file; another build
+  drops what was deployed to the earlier one.
+- **A start counts as good** once the program has run for `--actor-confirm-ms`
+  (10000 if not given) or has returned 0. After three starts that were not good,
+  the program's own version runs.
+- A program takes either `--actor-control-socket` or `--actor-control-fd`.
+- At most 64 types can be deployed to. Others are named on standard error.
+
 ## Not in this version
 
 - Without a rollout, a new actor starts on the code of whoever spawns it.
 - Buckets use the actor's address, not a business key such as a tenant.
-- Operation receipts exist only for the older actor profile.
+- Operation receipts exist only with `atto deploy`.
+- `atto-deploy --source` builds images for the older actor profile. Build those
+  of general actors with `scripts/build-actor-image.sh`.
 - A canary judges one process, and does not survive a restart of it.
 - Mail cannot be migrated: the message types must stay the same.
 

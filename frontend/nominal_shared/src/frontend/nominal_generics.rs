@@ -23,6 +23,7 @@ const RESERVED: &[&str] = &[
     "Borrow",
     "Channel",
     "Future",
+    "InvertedArray",
     "Option",
     "Result",
     "Shared",
@@ -58,6 +59,7 @@ impl Parser {
             }
         }
         self.need(">")?;
+        self.cover_refuse("generic declarations");
         Ok(names)
     }
     /// Builders are made per written `ActorTargets<T>`, before copies exist.
@@ -220,15 +222,15 @@ fn walk_statement(statement: &mut Stmt, visit: &mut Visit<'_>) -> Result<(), Str
         Stmt::For(init, condition, step, body) => {
             walk_statement(init, visit)?;
             walk_expr(condition, visit)?;
-            walk_statement(step, visit)?;
+            walk_body(step, visit)?;
             walk_body(body, visit)
         }
-        Stmt::ForEach(_, values, body) => {
+        Stmt::ForEach(_, _, values, body) => {
             walk_expr(values, visit)?;
             walk_body(body, visit)
         }
         Stmt::Loop(body) => walk_body(body, visit),
-        Stmt::Break | Stmt::Continue | Stmt::Cooperate => Ok(()),
+        Stmt::Break | Stmt::Continue | Stmt::Cooperate | Stmt::Cover(_) => Ok(()),
         Stmt::ActorMatch(value, arms) => {
             walk_expr(value, visit)?;
             for (ty, _, body) in arms {
@@ -279,6 +281,7 @@ pub(super) fn walk_expr(expr: &mut Expr, visit: &mut Visit<'_>) -> Result<(), St
         | Expr::Prefix(_, value)
         | Expr::Lambda(_, _, value)
         | Expr::NamedArg(_, value)
+        | Expr::Cover(_, value)
         | Expr::SelectPlan(value)
         | Expr::Early(value) => walk_expr(value, visit),
         Expr::Index(left, right)

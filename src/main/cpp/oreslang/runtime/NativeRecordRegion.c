@@ -36,6 +36,7 @@ typedef struct RecordResource {
 } RecordResource;
 
 typedef struct {
+    const AttoRegionMemoryV1* memory; /* arena and index; NULL: malloc */
     RecordResource* resources; /* LIFO attachment order, including retired tombstones */
     unsigned char* arena;     /* packed records, 8-byte aligned */
     size_t used, arena_capacity;
@@ -95,11 +96,12 @@ static uint64_t fresh_generation(void) {
     }
 }
 
-static int64_t begin_region(Region* r) {
+static int64_t begin_region(Region* r, const AttoRegionMemoryV1* memory) {
     if (r->active) { r->failed = 1; return 1; }
     uint64_t generation = fresh_generation();
     if (!generation) return 1;
     memset(r, 0, sizeof *r);
+    r->memory = memory;
     r->generation = generation;
     r->active = 1;
     return 0;
@@ -107,7 +109,7 @@ static int64_t begin_region(Region* r) {
 
 int64_t ores_record_region_begin(void) {
     if (root_holder) { current_region()->failed = 1; return 1; }
-    return begin_region(&region);
+    return begin_region(&region, NULL);
 }
 
 /* One growth event (one allocation attempt) covers both arrays, so the
@@ -127,13 +129,13 @@ static int grow(Region* r, size_t need_bytes) {
     }
     if (!allocation_allowed()) return 0;
     if (capacity != r->capacity) {
-        uint32_t* index = realloc(r->index, capacity * sizeof(uint32_t));
+        uint32_t* index = atto_region_grow(r->memory, r->index, r->count * sizeof(uint32_t), capacity * sizeof(uint32_t));
         if (!index) return 0;
         r->index = index;
         r->capacity = capacity;
     }
     if (arena_capacity != r->arena_capacity) {
-        unsigned char* arena = realloc(r->arena, arena_capacity);
+        unsigned char* arena = atto_region_grow(r->memory, r->arena, r->used, arena_capacity);
         if (!arena) return 0;
         r->arena = arena;
         r->arena_capacity = arena_capacity;
@@ -304,11 +306,11 @@ static void retained_destroy(RetainedRecord* record) {
     for (size_t i = 0; i < FIELD_LIMIT; ++i) {
         volatile char* bytes = record->text[i];
         for (size_t j = 0; j < record->lengths[i]; ++j) bytes[j] = 0;
-        free(record->text[i]);
+        atto_region_give(record->storage.memory, record->text[i]);
     }
     volatile unsigned char* data = record->storage.arena;
     for (size_t i = 0; i < record->storage.used; ++i) data[i] = 0;
-    free(record->storage.arena);
+    atto_region_give(record->storage.memory, record->storage.arena);
     free(record);
 }
 
@@ -332,7 +334,8 @@ int32_t ores_record_region_retain_flat(int64_t handle, int64_t schema,
     RetainedRecord* retained = calloc(1, sizeof *retained);
     if (!retained) return 0;
     const size_t bytes = sizeof header + (size_t)fields * sizeof(int64_t);
-    retained->storage.arena = malloc(bytes);
+    retained->storage.memory = root_holder->root.memory;
+    retained->storage.arena = atto_region_take(retained->storage.memory, bytes);
     if (!retained->storage.arena) { retained_destroy(retained); return 0; }
     retained->storage.used = bytes;
     memcpy(retained->storage.arena, &header, sizeof header);
@@ -349,7 +352,7 @@ int32_t ores_record_region_retain_flat(int64_t handle, int64_t schema,
             retained_destroy(retained);
             return 0;
         }
-        retained->text[field] = malloc(length ? length : 1);
+        retained->text[field] = atto_region_take(retained->storage.memory, length ? length : 1);
         if (!retained->text[field]) { retained_destroy(retained); return 0; }
         if (length) memcpy(retained->text[field], source, length);
         retained->lengths[field] = length;
@@ -470,12 +473,14 @@ static int64_t end_region(Region* r) {
         memset(attachment, 0, sizeof *attachment);
         free(attachment);
     }
-    volatile unsigned char* bytes = (volatile unsigned char*)r->arena;
-    for (size_t i = 0; i < r->arena_capacity; ++i) bytes[i] = 0;
-    volatile unsigned char* slots = (volatile unsigned char*)r->index;
-    for (size_t i = 0; i < r->capacity * sizeof(uint32_t); ++i) slots[i] = 0;
-    free(r->arena);
-    free(r->index);
+    if (!r->memory) { /* otherwise giving it back clears it */
+        volatile unsigned char* bytes = (volatile unsigned char*)r->arena;
+        for (size_t i = 0; i < r->arena_capacity; ++i) bytes[i] = 0;
+        volatile unsigned char* slots = (volatile unsigned char*)r->index;
+        for (size_t i = 0; i < r->capacity * sizeof(uint32_t); ++i) slots[i] = 0;
+    }
+    atto_region_give(r->memory, r->arena);
+    atto_region_give(r->memory, r->index);
     memset(r, 0, sizeof *r);
     return result;
 }
@@ -485,14 +490,17 @@ int64_t ores_record_region_end(void) {
     return end_region(&region);
 }
 
-int32_t ores_record_region_root_create(OresRecordRegionRootHolder** out) {
+int32_t ores_record_region_root_create_in(OresRecordRegionRootHolder** out, const AttoRegionMemoryV1* memory) {
     if (!out || *out) return 0;
     OresRecordRegionRootHolder* holder = calloc(1, sizeof *holder);
     if (!holder) return 0;
     atomic_init(&holder->attached, 0);
-    if (begin_region(&holder->root)) { free(holder); return 0; }
+    if (begin_region(&holder->root, memory)) { free(holder); return 0; }
     *out = holder;
     return 1;
+}
+int32_t ores_record_region_root_create(OresRecordRegionRootHolder** out) {
+    return ores_record_region_root_create_in(out, NULL);
 }
 
 int32_t ores_record_region_root_attach(OresRecordRegionRootHolder* holder) {
@@ -530,7 +538,7 @@ int32_t ores_record_region_root_drop(OresRecordRegionRootHolder* holder) {
 
 int32_t ores_record_region_scratch_begin(void) {
     if (!root_holder || root_holder->root.failed || root_holder->scratch.active) return 0;
-    return begin_region(&root_holder->scratch) == 0;
+    return begin_region(&root_holder->scratch, root_holder->root.memory) == 0;
 }
 
 int32_t ores_record_region_scratch_begin_exclusive(void) {

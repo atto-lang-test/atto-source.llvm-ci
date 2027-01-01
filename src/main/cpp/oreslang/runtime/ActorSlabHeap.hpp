@@ -670,6 +670,11 @@ private:
 
 public:
     // Checked dereference: `bytes` must fit inside the live block.
+    // The reference of a block that resolve() gave this address for. free() and
+    // resolve() still check that it is the start of a live block.
+    Ref reference(const void* data) const noexcept {
+        return encode(static_cast<std::size_t>(static_cast<const std::byte*>(data) - base_)).value;
+    }
     Result<void*> resolve(Ref ref, std::size_t bytes) const noexcept {
         const auto at = locate(ref);
         if (!at) return {at.status, nullptr};
