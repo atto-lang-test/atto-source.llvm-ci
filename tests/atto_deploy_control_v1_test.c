@@ -9,6 +9,9 @@
  *       With a store it starts from the recorded image; exit 10 + status if that
  *       fails, and "crash" makes it exit 9 before it reports a good start.
  */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE   /* lstat, setenv, symlink */
+#endif
 #include "oreslang/runtime/AttoDeployControlV1.h"
 
 #include <fcntl.h>
