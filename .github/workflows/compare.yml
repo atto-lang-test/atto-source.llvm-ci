@@ -1,0 +1,42 @@
+name: Compare the persistent provider test
+on:
+  push:
+    branches: ['two-fixes-20270101/lock-compare']
+permissions:
+  contents: read
+jobs:
+  repeat:
+    name: repeat ${{ matrix.what }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {what: main-base, sha: 928894064cda5af03101f903c5c7792d82be9326}
+          - {what: division, sha: 7b38472a506eb633b81728458199cc2200a8105d}
+          - {what: lock-fix, sha: b25995ad9}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build
+        run: |
+          git fetch -q origin '+refs/heads/*:refs/remotes/origin/*'
+          git checkout -q ${{ matrix.sha }} && git rev-parse HEAD
+          rustup toolchain install 1.97.0 --profile minimal --no-self-update
+          sudo apt-get update -q && sudo apt-get install -yq clang libsqlite3-dev zlib1g-dev
+          cargo +1.97.0 build --locked --manifest-path nominal-compiler/Cargo.toml --bins
+          cargo +1.97.0 test --locked --no-run --manifest-path nominal-compiler/Cargo.toml --bin atto-llvm
+      - name: Repeat the whole test program
+        run: |
+          end=$((SECONDS+1080)); n=0; bad=0
+          while [ $SECONDS -lt $end ]; do
+            n=$((n+1)); s=0
+            cargo +1.97.0 test --locked --manifest-path nominal-compiler/Cargo.toml --bin atto-llvm >out 2>&1 || s=$?
+            r=$(grep -E 'persistent_bound_provider \.\.\.' out | head -1); o=$(grep -cE '\.\.\. FAILED' out || :)
+            case "$r" in *FAILED*) bad=$((bad+1)); grep -A1 -E "persistent_bound_provider' .*panicked" out;; esac
+            echo "RUN $n exit=$s failed_tests=$o $r"
+          done
+          echo "TOTAL ${{ matrix.what }} runs=$n provider_failures=$bad"
