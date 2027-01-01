@@ -2,7 +2,7 @@
 //! (NativeSourceMailActorsV1.h).
 use super::actor_v2::{data, fill_layout, put32, put64, reloc_layout, LayoutData};
 use super::*;
-use crate::nominal_frontend::{CliOp, SupervisorSelection, SEND_ERROR_SCHEMA};
+use crate::nominal_frontend::{CliOp, MailActorProgram, SupervisorSelection, SEND_ERROR_SCHEMA};
 use cranelift_module::DataId;
 
 const DESCRIPTOR: usize = 176;
@@ -22,9 +22,18 @@ pub(super) struct MailImports<T> {
     report: T,
     state_get: T,
     state_set: T,
+    /// Only in a program that keeps arrays in actor state, so that every
+    /// other program links with a runtime that has none.
+    arrays: Option<StateArrayImports<T>>,
+}
+#[derive(Clone, Copy)]
+struct StateArrayImports<T> {
+    attach: T,
+    touch: T,
+    assign: T,
 }
 impl MailImports<FuncId> {
-    pub(super) fn declare(module: &mut IrModule) -> Result<Self, String> {
+    pub(super) fn declare(module: &mut IrModule, program: &Program) -> Result<Self, String> {
         let mut import = |name, count| declare(module, name, Linkage::Import, count, &[I32]);
         Ok(Self {
             spawn: import("ores_source_mail_spawn", 6)?,
@@ -38,6 +47,18 @@ impl MailImports<FuncId> {
             report: import("ores_source_mail_report", 4)?,
             state_get: import("ores_source_mail_state_get", 2)?,
             state_set: import("ores_source_mail_state_set", 2)?,
+            arrays: program
+                .mail_actors
+                .iter()
+                .any(|actor| actor.state_arrays() != 0)
+                .then(|| {
+                    Ok::<_, String>(StateArrayImports {
+                        attach: import("ores_source_mail_state_arrays", 3)?,
+                        touch: import("ores_source_mail_state_touch", 2)?,
+                        assign: import("ores_source_mail_state_assign", 3)?,
+                    })
+                })
+                .transpose()?,
         })
     }
     pub(super) fn references(
@@ -58,8 +79,61 @@ impl MailImports<FuncId> {
             report: r(self.report),
             state_get: r(self.state_get),
             state_set: r(self.state_set),
+            arrays: self.arrays.map(|arrays| StateArrayImports {
+                attach: r(arrays.attach),
+                touch: r(arrays.touch),
+                assign: r(arrays.assign),
+            }),
         }
     }
+}
+
+/// The arrays an actor keeps in its state, when `task` is one of its hooks.
+/// They take the first region of the hook's array table.
+pub(super) fn state_arrays(program: &Program, task: usize) -> usize {
+    let runs = |actor: &&MailActorProgram| {
+        actor.start == task || actor.receive == task || actor.tear_down == Some(task)
+    };
+    let actor = program.mail_actors.iter().find(runs);
+    actor.map_or(0, MailActorProgram::state_arrays)
+}
+/// Array and region counts of a hook that holds nothing but the actor's arrays.
+pub(super) fn array_marks(program: &Program, task: usize) -> (i64, i64) {
+    match state_arrays(program, task) {
+        0 => (0, 0),
+        _ => (ARRAYS_PER_REGION, 1),
+    }
+}
+/// Names the actor's region and arrays in a new hook's table.
+pub(super) fn attach_state_arrays(
+    builder: &mut FunctionBuilder<'_>,
+    imports: &Imports<FuncRef>,
+    context: Value,
+    arrays: usize,
+    fail: Block,
+) -> Result<(), String> {
+    let mail = imports.mail.as_ref().ok_or("E_MAIL_ACTOR_RUNTIME")?;
+    let runtime = mail.arrays.ok_or("E_MAIL_STATE_ARRAYS")?;
+    let count = constant(builder, arrays as i64);
+    let region = builder.ins().iadd_imm_s(context, i64::from(ARRAY_REGIONS));
+    let tokens = builder.ins().iadd_imm_s(context, i64::from(ARRAY_TOKENS));
+    let status = call(builder, runtime.attach, &[count, region, tokens]);
+    let attached = builder.ins().icmp_imm_s(IntCC::Equal, status, 1);
+    guard(builder, attached, fail);
+    let generation = constant(builder, first_array_generation());
+    for at in 0..arrays {
+        let offset = ARRAY_GENERATIONS + at as i32 * 8;
+        builder
+            .ins()
+            .store(MemFlagsData::new(), generation, context, offset);
+    }
+    for (offset, count) in [(ARRAY_COUNT, ARRAYS_PER_REGION), (REGION_COUNT, 1)] {
+        let count = constant(builder, count);
+        builder
+            .ins()
+            .store(MemFlagsData::new(), count, context, offset);
+    }
+    Ok(())
 }
 
 impl Lower<'_, '_> {
@@ -81,7 +155,7 @@ impl Lower<'_, '_> {
                 );
                 Ok(self.http_out(runtime.spawn, vec![ordinal, ptr, count, access, workers]))
             }
-            CliOp::MailSend(ordinal, schema) => {
+            CliOp::MailSend(_, ordinal, schema) => {
                 let [actor, payload] = args.as_slice() else {
                     return Err("E_MAIL_SEND_ARITY".into());
                 };
@@ -140,6 +214,28 @@ impl Lower<'_, '_> {
                 };
                 let index = constant(self.builder, index as i64);
                 let status = call(self.builder, runtime.state_set, &[index, *value]);
+                self.cli_success(status);
+                Ok(constant(self.builder, 0))
+            }
+            CliOp::MailStateArray(index, touch) => {
+                let arrays = runtime.arrays.ok_or("E_MAIL_STATE_ARRAYS")?;
+                if touch != 0 {
+                    let first = constant(self.builder, index as i64);
+                    let count = constant(self.builder, touch as i64);
+                    let status = call(self.builder, arrays.touch, &[first, count]);
+                    self.cli_success(status);
+                }
+                let handle = first_array_generation() << ARRAY_SLOT_BITS | (index as i64 + 1);
+                Ok(constant(self.builder, handle))
+            }
+            CliOp::MailStateAssign(index) => {
+                let arrays = runtime.arrays.ok_or("E_MAIL_STATE_ARRAYS")?;
+                let [value] = args.as_slice() else {
+                    return Err("E_MAIL_STATE_ARITY".into());
+                };
+                let (region, token) = self.array_handle(*value)?;
+                let index = constant(self.builder, index as i64);
+                let status = call(self.builder, arrays.assign, &[index, region, token]);
                 self.cli_success(status);
                 Ok(constant(self.builder, 0))
             }

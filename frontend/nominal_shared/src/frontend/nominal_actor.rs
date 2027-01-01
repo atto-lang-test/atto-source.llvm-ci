@@ -237,6 +237,9 @@ impl Checker<'_> {
                     "E_SEALED: an ActorTargets field is only broadcast to",
                 ));
             }
+            if ty.owner() {
+                return self.mail_state_array(index, ty, mutable);
+            }
             return Ok(self.mail_state_read(index, ty));
         }
         if self.state_taken.contains(&index) {
@@ -767,6 +770,8 @@ impl Checker<'_> {
             tail_initial_reads: 0,
             channel_reads: 0,
             tasks: Vec::new(),
+            lambdas: Vec::new(),
+            lambda_base: self.lambda_base + self.lambdas.len(),
             stream_plans: vec![],
             pipe_plans: vec![],
             task_base: self.task_base + self.tasks.len(),
@@ -783,6 +788,7 @@ impl Checker<'_> {
             state_taken: HashSet::new(),
             state_initialized: HashSet::new(),
             in_init: false,
+            state_arrays: BTreeMap::new(),
             state_guard: None,
             migration_source: None,
             actor_member_stack: vec![],
@@ -796,7 +802,9 @@ impl Checker<'_> {
             temporary_exclusive: HashSet::new(),
             suspension_count: 0,
             audit: None,
+            checked_rows: HashSet::new(),
             receiver_effects: None,
+            owned_parameters: HashSet::new(),
         };
         let (mut instructions, returned) = inner.statements(&mut task_scope, body)?;
         if !returned {
@@ -808,7 +816,9 @@ impl Checker<'_> {
         if inner.uses_http || !inner.serve_callbacks.is_empty() {
             return Err(error("task HTTP host profile unavailable"));
         }
-        let mut indexes = inner.external_reads.into_iter().collect::<Vec<_>>();
+        let mut indexes = std::mem::take(&mut inner.external_reads)
+            .into_iter()
+            .collect::<Vec<_>>();
         indexes.sort_unstable();
         if indexes.len() > 64 {
             return Err(error("task capture limit"));
@@ -855,18 +865,9 @@ impl Checker<'_> {
                 self.external_reads.insert(*index);
             }
         }
-        self.uses_text |= inner.uses_text;
-        self.uses_arrays |= inner.uses_arrays;
-        self.uses_channel_probe |= inner.uses_channel_probe;
-        self.uses_nio |= inner.uses_nio;
-        self.uses_stdout |= inner.uses_stdout;
-        self.uses_process |= inner.uses_process;
+        self.adopt_uses(&inner);
         self.uses_cli = true;
-        self.uses_pop |= inner.uses_pop;
-        self.uses_codepoints |= inner.uses_codepoints;
-        self.uses_split |= inner.uses_split;
-        self.uses_dispatch |= inner.uses_dispatch;
-        self.uses_array_set |= inner.uses_array_set;
+        self.lambdas.extend(inner.lambdas);
         let spawns_tasks = !inner.tasks.is_empty();
         self.tasks.extend(inner.tasks);
         let index = self.task_base + self.tasks.len();
@@ -895,6 +896,7 @@ impl Checker<'_> {
             captures,
             layout: v2.then(|| layout.clone()),
         });
+        function::not_inside(result)?;
         let Ty::Future(payload) = self.declarations.future_type(result) else {
             unreachable!()
         };

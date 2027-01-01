@@ -304,6 +304,11 @@ fleet() (
   want 0 promote "${c[@]}" --socket "$at$dir/0.sock"
   want 0 promote "${c[@]}" "${all[@]}"; outcomes already,done,done; each stable "$s2" "$s2" "$s2"
 
+  # One canary for all of them: what one process finds bad goes back everywhere.
+  want 0 stage "${c[@]}" --image "$v3" --sha256 "$s3" "${all[@]}"
+  want 1 canary "${c[@]}" --steps 10,100 --samples 50 --step-timeout 60 "${all[@]}"; outcomes rolled-back,rolled-back,rolled-back
+  each stable "$s2" "$s2" "$s2"; each candidate none none none; each candidate_bps 0 0 0
+
   # A dead process blocks a change to all, and a process on another version is refused.
   kill -9 "${hosts[2]}"
   want 2 stage "${c[@]}" --image "$v3" --sha256 "$s3" "${all[@]}"; each candidate none none -

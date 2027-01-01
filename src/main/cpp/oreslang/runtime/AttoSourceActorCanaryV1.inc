@@ -10,6 +10,7 @@ struct CanaryPolicy {
     uint64_t samples = 0;        // receives that the candidate must complete in each step
     uint64_t step_ns = 0;        // how long a step may take to get them
     uint64_t failures = 0;       // failures of the candidate allowed in the whole canary
+    bool held = false;           // after each passed step, wait until `release`
 };
 bool canary_policy_valid(const CanaryPolicy &policy) {
     uint64_t previous = 0;
@@ -33,6 +34,7 @@ class ActorCanaries {
         uint64_t step_began = 0, members = 0;
         MailEvidence at_start, at_step, seen;
         Phase phase = Phase::running;
+        bool waiting = false, released = false; // held: this step passed; its controller let it go
     };
     std::map<size_t, Canary> canaries_; // by type; a finished one stays until the next
 
@@ -58,6 +60,7 @@ class ActorCanaries {
         canary.step_began = now_ns();
         canary.at_step = canary.seen = before;
         canary.members = members_locked(context, type, *context.mail_rollouts.at(type));
+        canary.waiting = canary.released = false;
         return ATTO_UPGRADE_OK;
     }
     void roll_back(OresSourceRootContextV1 &context, Canary &canary) {
@@ -85,9 +88,15 @@ class ActorCanaries {
         if (canary.phase == Phase::rolling_back)
             return roll_back(context, canary);
         const auto count = [](uint64_t value) { return static_cast<int64_t>(value); };
-        switch (atto_canary_decide_v1(count(canary.members), count(canary.seen.failed - canary.at_start.failed),
-                                      count(canary.policy.failures), count(canary.seen.completed - canary.at_step.completed),
-                                      count(canary.policy.samples), count(now - canary.step_began), count(canary.policy.step_ns))) {
+        const auto elapsed = count(now - canary.step_began), deadline = count(canary.policy.step_ns);
+        auto action = atto_canary_decide_v1(count(canary.members), count(canary.seen.failed - canary.at_start.failed),
+                                            count(canary.policy.failures), count(canary.seen.completed - canary.at_step.completed),
+                                            count(canary.policy.samples), elapsed, deadline);
+        if (canary.policy.held) {
+            canary.waiting = action == ATTO_CANARY_ADVANCE;
+            action = atto_canary_held_decide_v1(action, canary.released, elapsed, deadline);
+        }
+        switch (action) {
         case ATTO_CANARY_HOLD: return;
         case ATTO_CANARY_ROLLBACK: return roll_back(context, canary);
         case ATTO_CANARY_ADVANCE: break;
@@ -146,6 +155,13 @@ class ActorCanaries {
         generation = found->second.generation;
         return ATTO_UPGRADE_OK;
     }
+    // Lets a held canary go on. False: it does not wait.
+    bool release(size_t type) {
+        const auto found = canaries_.find(type);
+        if (found == canaries_.end() || found->second.phase != Phase::running || !found->second.waiting)
+            return false;
+        return found->second.released = true;
+    }
     void tick(OresSourceRootContextV1 &context) {
         for (auto &[type, canary] : canaries_)
             if (canary.phase == Phase::running || canary.phase == Phase::rolling_back)
@@ -156,6 +172,7 @@ class ActorCanaries {
         AttoCanaryPhaseV1 phase = ATTO_CANARY_IDLE;
         uint32_t step = 0, share = 0;
         uint64_t samples = 0, failures = 0, generation = 0;
+        bool waiting = false;
     };
     View view(size_t type) const {
         const auto found = canaries_.find(type);
@@ -169,7 +186,8 @@ class ActorCanaries {
                            : canary.phase == Phase::rolled_back  ? ATTO_CANARY_ROLLED_BACK
                                                                  : ATTO_CANARY_HALTED;
         return {phase, static_cast<uint32_t>(canary.step), static_cast<uint32_t>(canary.policy.steps[canary.step]),
-                canary.seen.completed - canary.at_step.completed, canary.seen.failed - canary.at_start.failed, canary.generation};
+                canary.seen.completed - canary.at_step.completed, canary.seen.failed - canary.at_start.failed, canary.generation,
+                canary.phase == Phase::running && canary.waiting};
     }
     std::string list() const {
         std::string text;

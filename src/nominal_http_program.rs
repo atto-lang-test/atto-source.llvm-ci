@@ -143,6 +143,9 @@ pub(super) fn begin_array_scratch(builder: &mut FunctionBuilder<'_>, context: Va
     builder
         .ins()
         .store(MemFlagsData::new(), next, context, ARRAY_GENERATION);
+    builder
+        .ins()
+        .store(MemFlagsData::new(), next, context, ARRAY_SCRATCH_GENERATION);
     let one = constant(builder, 1);
     builder
         .ins()
@@ -1972,7 +1975,9 @@ fn emit_root(
         texts: text,
         locals: LocalStorage::Root(storage, 0),
         array_context,
+        array_frame: None,
         actor_heap: None,
+        counters: Counters::Refused,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -2168,7 +2173,9 @@ fn emit_serve_lane(
         texts: text,
         locals: LocalStorage::Root(storage, 0),
         array_context,
+        array_frame: None,
         actor_heap: None,
+        counters: Counters::Refused,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -2340,6 +2347,7 @@ fn local_reads(expression: &Guest, reads: &mut BTreeSet<usize>) {
         | Guest::Await(_, value)
         | Guest::ArrayPop(_, value) => local_reads(value, reads),
         Guest::Binary(_, lhs, rhs)
+        | Guest::Row(lhs, rhs)
         | Guest::ArrayGet(lhs, rhs)
         | Guest::ArrayGetCopy(_, lhs, rhs)
         | Guest::ProductIndex(_, _, lhs, rhs)
@@ -2493,6 +2501,7 @@ fn live_before(
                 live = joined;
             }
             Instruction::Loop(body, _) => live = loop_live(body, &live),
+            Instruction::Cover(_) => {}
             Instruction::Break | Instruction::Continue => live = break_exit.clone(),
             // These general loop/catch forms are not yet suspendable actor
             // control regions. Keep their analysis conservative.
@@ -3459,7 +3468,9 @@ fn emit_actor<'a>(
             LocalStorage::Ssa(locals)
         },
         array_context,
+        array_frame: None,
         actor_heap: Some([heap, domain, epoch]),
+        counters: Counters::Refused,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -3594,7 +3605,9 @@ fn emit_actor<'a>(
             texts: text,
             locals: LocalStorage::Ssa(locals),
             array_context: None,
+            array_frame: None,
             actor_heap: Some(heap),
+            counters: Counters::Refused,
             depth,
             breaks: Vec::new(),
             continues: Vec::new(),
@@ -3777,6 +3790,7 @@ fn http_expression_ops(value: &Guest, ops: &mut BTreeSet<HttpOp>) {
         | Guest::Await(_, value)
         | Guest::ArrayPop(_, value) => http_expression_ops(value, ops),
         Guest::Binary(_, a, b)
+        | Guest::Row(a, b)
         | Guest::ArrayGet(a, b)
         | Guest::ArrayGetCopy(_, a, b)
         | Guest::ProductIndex(_, _, a, b)
@@ -3887,7 +3901,10 @@ fn http_statement_ops(code: &[Instruction], ops: &mut BTreeSet<HttpOp>) {
                 http_statement_ops(body, ops);
                 http_statement_ops(catch, ops);
             }
-            Instruction::Return(None) | Instruction::Break | Instruction::Continue => {}
+            Instruction::Return(None)
+            | Instruction::Break
+            | Instruction::Continue
+            | Instruction::Cover(_) => {}
         }
     }
 }
@@ -3944,6 +3961,10 @@ fn emit_task(
         let offset = layout.array_offset.ok_or("E_TASK_V2_ARRAY_OWNER")?;
         let array = b.ins().iadd_imm_s(storage, i64::from(offset));
         init_array_context(&mut b, array);
+        let arrays = mail::state_arrays(program, index);
+        if arrays != 0 {
+            mail::attach_state_arrays(&mut b, &runtime, array, arrays, fail)?;
+        }
         access.store(&mut b, array, args[1]);
         let success = b.ins().iconst(I32, 1);
         b.ins().return_(&[success]);
@@ -4025,7 +4046,9 @@ fn emit_task(
         texts,
         locals: LocalStorage::Root(storage, 0),
         array_context,
+        array_frame: None,
         actor_heap: None,
+        counters: Counters::Refused,
         depth,
         breaks: Vec::new(),
         continues: Vec::new(),
@@ -4125,7 +4148,11 @@ fn emit_task(
     );
     if let (Some(offset), Some(arrays)) = (layout.array_offset, &refs.arrays) {
         let context = b.ins().iadd_imm_s(storage, i64::from(offset));
-        close_arrays(&mut b, arrays, context);
+        // The actor's own arrays outlive the hook.
+        let (array_mark, region_mark) = mail::array_marks(program, index);
+        let array_mark = constant(&mut b, array_mark);
+        let region_mark = constant(&mut b, region_mark);
+        retire_arrays_to(&mut b, arrays, context, array_mark, region_mark);
     }
     b.ins().jump(done, &[]);
     b.switch_to_block(done);
@@ -4264,7 +4291,9 @@ pub(super) fn emit_pipe_receive(
         texts,
         locals: LocalStorage::Root(storage, 0),
         array_context: Some(arrays),
+        array_frame: None,
         actor_heap: None,
+        counters: Counters::Refused,
         depth,
         breaks: vec![],
         continues: vec![],

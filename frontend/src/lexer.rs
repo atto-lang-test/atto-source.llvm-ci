@@ -74,7 +74,7 @@ pub const MAX_TOKENS: usize = 32_768;
 pub const MAX_STRING_BYTES: usize = 4_096;
 
 // Match the Java reference's CR, LF and CRLF source position semantics.
-fn advance_source_position(c: char, previous_cr: &mut bool, line: &mut u32, col: &mut u32) {
+pub(crate) fn advance_source_position(c: char, previous_cr: &mut bool, line: &mut u32, col: &mut u32) {
     match c {
         '\r' => { *line += 1; *col = 1; }
         '\n' if *previous_cr => {}

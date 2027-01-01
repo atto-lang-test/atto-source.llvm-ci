@@ -261,6 +261,7 @@ impl Parser {
     }
     /// `match value over on A -> expression, ... end`.
     pub(super) fn value_match(&mut self, depth: usize) -> Result<Expr, String> {
+        let head = self.at;
         self.need("match")?;
         let result = if self.eat("<") {
             let ty = self.ty(0)?;
@@ -269,18 +270,22 @@ impl Parser {
         } else {
             None
         };
+        let start = self.at;
         let subject = self.expr(0, depth + 1)?;
+        self.cover_value_match(head, start);
         self.need("over")?;
         let mut arms = Vec::new();
         while !self.eat("end") {
+            let at = self.at;
             let pattern = self.pattern()?;
-            let value = self.expr(0, depth + 1)?;
+            let value = self.cover_value(at, |parser| parser.expr(0, depth + 1))?;
             self.eat(",");
             arms.push((pattern, value));
             if arms.len() > MAX_FIELDS {
                 return Err(error("match arm limit"));
             }
         }
+        self.cover_close();
         Ok(Expr::Match(result, Box::new(subject), arms))
     }
     /// `Msg.Run { id: 7 }`. A block never starts with `name :`.
@@ -290,7 +295,12 @@ impl Parser {
         depth: usize,
     ) -> Result<Result<Expr, Expr>, String> {
         let token = |at: usize| self.tokens.get(self.at + at).map_or("", String::as_str);
-        if !matches!(callee, Expr::Member(..)) || token(0) != "{" || token(2) != ":" {
+        let named = match &callee {
+            Expr::Member(..) => true,
+            Expr::Name(name) => name.starts_with(char::is_uppercase),
+            _ => false,
+        };
+        if !named || token(0) != "{" || token(2) != ":" {
             return Ok(Err(callee));
         }
         self.at += 1;
@@ -378,7 +388,7 @@ impl Declarations {
                         .expect("registered enum");
                     self.define_enum(unit, nested, &raw, depth + 1)?;
                 }
-                let ty = self.resolve_type(unit, syntax)?;
+                let ty = self.resolve_member(unit, syntax)?;
                 let kinds = match ty {
                     Ty::Int | Ty::Bool | Ty::Enum(_) => vec![Ty::Int],
                     Ty::Text => vec![Ty::Text],
@@ -895,9 +905,24 @@ impl Checker<'_> {
         .then_some(subject.root)
         .flatten()
     }
-    /// Lets a borrowed `Option` or `Result` of plain values be returned.
+    /// How an arm holds its payload. An owned payload is read through its lender.
+    /// A nested `Option` or `Result` of plain values has none and never changes,
+    /// so the arm owns it and may pass it on with `take!`.
+    pub(super) fn payload_access(&self, ty: Ty, lender: Option<usize>) -> Access {
+        if !ty.owner() {
+            Access::Copy
+        } else if lender.is_none() && self.declarations.copy_sum(ty) {
+            Access::Own
+        } else {
+            Access::Read
+        }
+    }
+    /// Lets a borrowed function, or a borrowed `Option` or `Result` of plain values, be
+    /// returned. None of them ever changes, so the lender and the caller may share it.
     pub(super) fn share_copy_sum(&self, value: TypedValue) -> TypedValue {
-        if value.access == Access::Read && self.declarations.copy_sum(value.ty) {
+        if value.access == Access::Read
+            && (matches!(value.ty, Ty::Function(_)) || self.declarations.copy_sum(value.ty))
+        {
             return TypedValue::owned(value.ty, value.value);
         }
         value
@@ -985,12 +1010,7 @@ impl Checker<'_> {
                     arm,
                     (*name).to_owned(),
                     *ty,
-                    // A nested Option or Result is read through the value matched.
-                    if ty.owner() {
-                        Access::Read
-                    } else {
-                        Access::Copy
-                    },
+                    self.payload_access(*ty, lender),
                     BindingFlavor::Read,
                     lender.filter(|_| ty.owner()),
                 )?;
@@ -1046,7 +1066,13 @@ impl Checker<'_> {
         for (test, bindings, guard, body) in self.enum_patterns(subject.ty, local, arms, lender)? {
             let condition = self.guarded(scope, test, &bindings, guard, lender)?;
             let mut arm = scope.clone();
-            let code = self.bind_pattern(&mut arm, &bindings, lender)?;
+            let mut code = self.bind_pattern(&mut arm, &bindings, lender)?;
+            let body = if let Expr::Cover(site, body) = body {
+                code.insert(0, Instruction::Cover(*site));
+                body.as_ref()
+            } else {
+                body
+            };
             let value = self.expression_expected(&mut arm, body, result)?;
             if self.state_taken != taken {
                 return Err(error("critical state take inside a match expression"));

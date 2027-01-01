@@ -4,8 +4,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -803,6 +805,8 @@ struct ActorDecl {
     // lowering: `mail.value` is the parameter and the self.send value (0 if
     // none) is the turn result the runtime records.
     bool sealed_receive = false;
+    // The source has a self.send. Without one the turn result is a filler 0.
+    bool replies = false;
     // `on_start(): void`, or null. Its steps run once per incarnation, after
     // the field initializers and before the first message. A hot upgrade keeps
     // the incarnation, so it never runs this again.
@@ -895,11 +899,23 @@ struct ModuleImport {
     bool selected_class = false;
     // `import fnc name [as alias] from "path";` binds one pub function by name.
     bool selected_function = false;
+    // `import extension name [as alias] from "path";` activates one extension method.
+    bool selected_extension = false;
     std::string selected_module;
     std::string local_name;
     std::string path;
     std::size_t offset = 0;
     bool package_selector = false;
+};
+
+// Extension methods on int and bool; see ScalarExtensionMethods.hpp.
+struct ScalarExtensions {
+    struct Declaration { std::size_t offset = 0; bool exported = false; };
+    std::map<std::string, Declaration> declared; // by method name
+    // Member offsets that are legal only as extension calls.
+    std::set<std::size_t> pending;
+    // The calls need other files' declarations; the module loader lowers them.
+    bool deferred = false;
 };
 
 // Syntax-only namespace import. No host, AOT or guest namespace authority is
@@ -1030,6 +1046,7 @@ struct Program {
     std::vector<std::shared_ptr<const VerifiedProtocolActor>> protocol_actors;
     std::shared_ptr<const VerifiedProtocolGuest> protocol_guest;
     std::vector<Function> functions;
+    ScalarExtensions scalar_extensions;
     std::vector<ModuleContract> contracts;
     std::vector<TypeOnlyDecl> type_only_declarations;
     std::vector<TypeConstraintDescriptor> type_constraint_descriptors;

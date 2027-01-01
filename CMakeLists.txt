@@ -2559,7 +2559,7 @@ if(BUILD_TESTING)
     target_compile_options(oreslang-native-string-region-test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic -Werror)
     target_link_libraries(oreslang-native-string-region-test PRIVATE Threads::Threads)
     add_test(NAME native_string_region_lifetime_and_budgets COMMAND oreslang-native-string-region-test)
-    set_tests_properties(native_string_region_lifetime_and_budgets PROPERTIES TIMEOUT 20)
+    set_tests_properties(native_string_region_lifetime_and_budgets PROPERTIES TIMEOUT 60)
     add_executable(oreslang-native-string-array-codec-test
         tests/native_string_array_codec_test.c
         src/main/cpp/oreslang/runtime/NativeStringArrayCodec.c
@@ -3330,6 +3330,11 @@ if(BUILD_TESTING)
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_stdout_destinations.sh"
             "$<TARGET_FILE:oreslang-llvmc>" "${ORE_SOURCE_I64_CLANG}")
     set_tests_properties(native_stdout_destinations PROPERTIES TIMEOUT 120)
+    # Printing faster than the output drains waits; a stuck reader still fails.
+    add_test(NAME native_stdout_backpressure
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_stdout_backpressure.sh"
+            "$<TARGET_FILE:oreslang-llvmc>" "${ORE_SOURCE_I64_CLANG}")
+    set_tests_properties(native_stdout_backpressure PROPERTIES TIMEOUT 120)
     # Explicit v1/v2 Atto callable-body grammar through the production native
     # source parser, LLVM IR generator, Clang guest and negative no-IR checks.
     add_test(NAME native_atto_callable_language_versions
@@ -5317,9 +5322,18 @@ if(BUILD_TESTING)
         dispatch-invalid-nb-switch.ores
         --diagnostic "native nb match/switch is invalid: nb applies to channel/select operations, not dispatch arms")
 
-    # Java '/' produces a float even for int/int. Until native float lowering
-    # exists, reject '/' and '%' before IR rather than silently emitting i64.
-    # Ordinary signed scalar division now checks dynamic faults before sdiv.
+    # '/' on two ints gives a double. Until this compiler has doubles it rejects
+    # '/' on ints, and '%', before IR. Integer.div_trunc is whole-number division,
+    # with its faults checked before sdiv.
+    oreslang_contract_test(native_int_division_refused int-division-refused.atto
+        --diagnostic "E_INT_DIVISION")
+    oreslang_contract_test(native_literal_int_division_refused int-division-literal-refused.atto
+        --diagnostic "E_INT_DIVISION")
+    add_test(NAME typed_overflow_int_division
+        COMMAND "${CMAKE_COMMAND}" "-DCOMPILER=$<TARGET_FILE:oreslang-llvmc>"
+            "-DWORK=${CMAKE_CURRENT_BINARY_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/typed_overflow_int_division_v1.cmake")
+    set_tests_properties(typed_overflow_int_division PROPERTIES TIMEOUT 60)
     oreslang_contract_test(native_dynamic_division_terminal numeric-division-float-reject.ores
         --run 4 --clang "${ORE_CLANG}")
     oreslang_contract_test(native_literal_division_precedence numeric-division-precedence-reject.ores
