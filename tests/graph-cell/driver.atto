@@ -2,7 +2,7 @@
 // folded into 256 ordered digests, one per 256 masks, instead of one line each.
 fnc mix(int h, int v): int {
     val int t = h*1000003+v+130;
-    return t-(t/2147483647)*2147483647;
+    return t-Integer.div_trunc(t, 2147483647)*2147483647;
 }
 pub fnc main(): int {
     for (let int part = 0; part < 256; part = part + 1) {
