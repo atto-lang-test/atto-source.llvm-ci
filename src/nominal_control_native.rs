@@ -5,7 +5,7 @@
 //! suspended frame and a running one follow the same edges.
 
 use super::*;
-use crate::nominal_frontend::{TrapLayers, ERROR_HAS_FIELDS};
+use crate::nominal_frontend::{CliOp, TrapLayers, ERROR_HAS_FIELDS};
 
 /// Set in the call depth of code that runs for an actor. A panic there skips
 /// cleanup, because the actor's whole heap is reclaimed with it.
@@ -69,6 +69,15 @@ pub(super) struct Protected {
     returned: Option<bool>,
     broke: bool,
     continued: bool,
+}
+
+/// Protected statements that are lowered, and the edges outside them.
+pub(super) struct Region {
+    exits: Protected,
+    ends: bool,
+    exception: Option<Block>,
+    raised: Option<Block>,
+    fail: Block,
 }
 
 impl<'b> Lower<'_, 'b> {
@@ -286,6 +295,20 @@ pub(super) trait Control<'a, 'b: 'a> {
     /// A return with no cleanup left to run.
     fn complete(&mut self, value: Option<Value>) -> Result<(), String>;
 
+    /// Whether a panic here skips cleanup, because it ends a whole actor. A
+    /// frame that is cancelled, or stopped by a failed task, does clean up.
+    fn panics_skip_cleanup(&mut self) -> Value {
+        let core = self.core();
+        core.builder.ins().band_imm_s(core.depth, IN_ACTOR)
+    }
+    /// Tells the runtime that a cleanup begins or is over: a failed task does
+    /// not stop the body of its scope in the middle of one.
+    fn cleanup_running(&mut self, _begins: bool) {}
+    /// Waits for the tasks of a scope whose body is over, and fails as they did.
+    fn close_task_scope(&mut self, _scope: &Guest, _cancel: Value) -> Result<(), String> {
+        Err("E_TASK_SCOPE_PROFILE".into())
+    }
+
     fn leave(&mut self, kind: i64, value: Option<Value>) -> Result<(), String> {
         let core = self.core();
         let scope = core.protects.last().ok_or("E_CLEANUP_SCOPE")?;
@@ -397,6 +420,71 @@ pub(super) trait Control<'a, 'b: 'a> {
         value: usize,
         cleanup: &[Instruction],
     ) -> Result<bool, String> {
+        let region = self.protected_body(body, kind, value)?;
+        if let [Instruction::Eval(Guest::Cli(CliOp::TaskScopeClose, operands))] = cleanup {
+            // The failure of a task is thrown behind the scope, not a panic.
+            let core = self.core();
+            let ended = core.load_local(kind)?;
+            let failed =
+                core.builder
+                    .ins()
+                    .icmp_imm_s(IntCC::SignedGreaterThanOrEqual, ended, THREW);
+            let cancel = core.builder.ins().uextend(I64, failed);
+            self.close_task_scope(&operands[0], cancel)?;
+            return self.resume_exit(&region, kind, value, false);
+        }
+        // An error that escapes the cleanup is a panic.
+        let core = self.core();
+        let escaped = core.error_block();
+        let broken = core.builder.create_block();
+        core.exception = Some(escaped);
+        core.raised = Some(escaped);
+        core.fail = broken;
+        self.cleanup_running(true);
+        let cleanup_ends = self.run(cleanup)?;
+        if !cleanup_ends {
+            self.cleanup_running(false);
+        }
+        let core = self.core();
+        core.exception = region.exception;
+        core.raised = region.raised;
+        core.fail = region.fail;
+        // Where the cleanup went on, if it did.
+        let after = (!cleanup_ends).then(|| {
+            let after = core.builder.create_block();
+            core.builder.ins().jump(after, &[]);
+            after
+        });
+        core.builder.switch_to_block(broken);
+        core.builder.seal_block(broken);
+        let error = constant(core.builder, HOST_FAILURE);
+        core.builder.ins().jump(escaped, &[BlockArg::Value(error)]);
+        core.builder.switch_to_block(escaped);
+        core.builder.seal_block(escaped);
+        self.cleanup_running(false);
+        let core = self.core();
+        // The runtime keeps it when a stronger outcome, a cancellation, hides it.
+        if let Some(cli) = &core.imports.cli {
+            let report = cli.cleanup_failed;
+            let error = core.builder.block_params(escaped)[0];
+            call(core.builder, report, &[error]);
+        }
+        core.builder.ins().jump(region.fail, &[]);
+        let Some(after) = after else {
+            return Ok(true);
+        };
+        core.builder.switch_to_block(after);
+        core.builder.seal_block(after);
+        self.resume_exit(&region, kind, value, cleanup_ends)
+    }
+    /// Lowers statements whose every exit arrives at one cleanup, and goes on
+    /// where that cleanup begins.
+    fn protected_body(
+        &mut self,
+        body: &[Instruction],
+        kind: usize,
+        value: usize,
+    ) -> Result<Region, String> {
         let core = self.core();
         let entry = core.builder.create_block();
         let thrown = core.error_block();
@@ -414,8 +502,8 @@ pub(super) trait Control<'a, 'b: 'a> {
         let outer_exception = core.exception.replace(thrown);
         let outer_raised = core.raised.replace(raised);
         let outer_fail = std::mem::replace(&mut core.fail, panicked);
-        let body_ends = self.run(body)?;
-        if !body_ends {
+        let ends = self.run(body)?;
+        if !ends {
             self.leave(FELL_THROUGH, None)?;
         }
         for (block, exit) in [(thrown, THREW), (raised, RAISED)] {
@@ -428,92 +516,84 @@ pub(super) trait Control<'a, 'b: 'a> {
         let core = self.core();
         core.builder.switch_to_block(panicked);
         core.builder.seal_block(panicked);
-        let in_actor = core.builder.ins().band_imm_s(core.depth, IN_ACTOR);
+        let skips = self.panics_skip_cleanup();
+        let core = self.core();
         let clean = core.builder.create_block();
-        core.builder
-            .ins()
-            .brif(in_actor, outer_fail, &[], clean, &[]);
+        core.builder.ins().brif(skips, outer_fail, &[], clean, &[]);
         core.builder.switch_to_block(clean);
         core.builder.seal_block(clean);
         self.leave(PANICKED, None)?;
-
-        // An error that escapes the cleanup is a panic.
         let core = self.core();
         let exits = core.protects.pop().ok_or("E_CLEANUP_SCOPE")?;
-        let escaped = core.error_block();
-        let broken = core.builder.create_block();
-        core.exception = Some(escaped);
-        core.raised = Some(escaped);
-        core.fail = broken;
-        core.builder.switch_to_block(entry);
-        core.builder.seal_block(entry);
-        let cleanup_ends = self.run(cleanup)?;
-        let core = self.core();
         core.exception = outer_exception;
         core.raised = outer_raised;
         core.fail = outer_fail;
-        if !cleanup_ends {
-            let pending = core.load_local(kind)?;
-            for exit in [RETURNED, BROKE, CONTINUED, THREW, RAISED] {
-                let used = match exit {
-                    RETURNED => exits.returned.is_some(),
-                    BROKE => exits.broke,
-                    CONTINUED => exits.continued,
-                    _ => true,
-                };
-                if !used {
-                    continue;
-                }
-                let core = self.core();
-                let yes = core.builder.create_block();
-                let no = core.builder.create_block();
-                let this = core.builder.ins().icmp_imm_s(IntCC::Equal, pending, exit);
-                core.builder.ins().brif(this, yes, &[], no, &[]);
-                core.builder.switch_to_block(yes);
-                core.builder.seal_block(yes);
-                let result = core.load_local(value)?;
-                match exit {
-                    RETURNED => {
-                        self.finish_return(exits.returned.unwrap_or(false).then_some(result))?
-                    }
-                    BROKE => self.finish_loop_exit(false)?,
-                    CONTINUED => self.finish_loop_exit(true)?,
-                    THREW => core.throw(result),
-                    _ => core.raise(result),
-                }
-                let core = self.core();
-                core.builder.switch_to_block(no);
-                core.builder.seal_block(no);
+        core.builder.switch_to_block(entry);
+        core.builder.seal_block(entry);
+        Ok(Region {
+            exits,
+            ends,
+            exception: outer_exception,
+            raised: outer_raised,
+            fail: outer_fail,
+        })
+    }
+    /// Continues behind the cleanup in the way the statements had ended.
+    fn resume_exit(
+        &mut self,
+        region: &Region,
+        kind: usize,
+        value: usize,
+        cleanup_ends: bool,
+    ) -> Result<bool, String> {
+        if cleanup_ends {
+            return Ok(true);
+        }
+        let exits = &region.exits;
+        let pending = self.core().load_local(kind)?;
+        for exit in [RETURNED, BROKE, CONTINUED, THREW, RAISED] {
+            let used = match exit {
+                RETURNED => exits.returned.is_some(),
+                BROKE => exits.broke,
+                CONTINUED => exits.continued,
+                _ => true,
+            };
+            if !used {
+                continue;
             }
+            let core = self.core();
+            let yes = core.builder.create_block();
+            let no = core.builder.create_block();
+            let this = core.builder.ins().icmp_imm_s(IntCC::Equal, pending, exit);
+            core.builder.ins().brif(this, yes, &[], no, &[]);
+            core.builder.switch_to_block(yes);
+            core.builder.seal_block(yes);
+            let result = core.load_local(value)?;
+            match exit {
+                RETURNED => {
+                    self.finish_return(exits.returned.unwrap_or(false).then_some(result))?
+                }
+                BROKE => self.finish_loop_exit(false)?,
+                CONTINUED => self.finish_loop_exit(true)?,
+                THREW => core.throw(result),
+                _ => core.raise(result),
+            }
+            let core = self.core();
+            core.builder.switch_to_block(no);
+            core.builder.seal_block(no);
         }
         let core = self.core();
-        let done = (!body_ends && !cleanup_ends).then(|| core.builder.create_block());
-        if let Some(done) = done {
-            let pending = core.load_local(kind)?;
-            let normal = core
-                .builder
-                .ins()
-                .icmp_imm_s(IntCC::Equal, pending, FELL_THROUGH);
-            core.builder.ins().brif(normal, done, &[], outer_fail, &[]);
-        } else if !cleanup_ends {
-            core.builder.ins().jump(outer_fail, &[]);
-        }
-        core.builder.switch_to_block(broken);
-        core.builder.seal_block(broken);
-        let error = constant(core.builder, HOST_FAILURE);
-        core.builder.ins().jump(escaped, &[BlockArg::Value(error)]);
-        core.builder.switch_to_block(escaped);
-        core.builder.seal_block(escaped);
-        // The runtime keeps it when a stronger outcome, a cancellation, hides it.
-        if let Some(cli) = &core.imports.cli {
-            let report = cli.cleanup_failed;
-            let error = core.builder.block_params(escaped)[0];
-            call(core.builder, report, &[error]);
-        }
-        core.builder.ins().jump(outer_fail, &[]);
-        let Some(done) = done else {
+        if region.ends {
+            core.builder.ins().jump(region.fail, &[]);
             return Ok(true);
-        };
+        }
+        let done = core.builder.create_block();
+        let pending = core.load_local(kind)?;
+        let normal = core
+            .builder
+            .ins()
+            .icmp_imm_s(IntCC::Equal, pending, FELL_THROUGH);
+        core.builder.ins().brif(normal, done, &[], region.fail, &[]);
         core.builder.switch_to_block(done);
         core.builder.seal_block(done);
         Ok(false)
