@@ -82,6 +82,10 @@ std::optional<MailPlan> mail_plan(const MailImage &from, const MailImage &to, si
     if (!from.schemas || !to.schemas)
         return std::nullopt;
     const auto a = mail_position(from, type), b = mail_position(to, type);
+    // The elements of an array are not in the cells that a plan moves.
+    for (const auto *each : {from.descriptors[a], to.descriptors[b]})
+        if (std::count(each->state_kinds, each->state_kinds + each->state_count, uint64_t{ORES_SOURCE_MAIL_STATE_ARRAY}))
+            return std::nullopt;
     const auto &old_schema = from.schemas[a], &new_schema = to.schemas[b];
     for (uint64_t i = 0; i < new_schema.migration_count; ++i)
         if (const auto &block = new_schema.migrations[i]; !block.reverse && same_fields(block, old_schema, plan.read)) {

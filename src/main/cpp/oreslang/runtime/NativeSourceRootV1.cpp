@@ -1,4 +1,5 @@
 #include "NativeSourceRootV1.h"
+#include "NativeIntArrayRegion.h"
 #if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
 #include "AttoDeployControlV1.h"
 #include "AttoDeployStoreV1.h"
@@ -5498,8 +5499,13 @@ static int32_t mail_reserve(OresSourceRootContextV1 &context, int64_t caller, ui
 #if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
     mail_start_code_locked(context, entry.id, *entry.mail);
 #endif
-    entry.mail->memory = atto::runtime::ActorMemory::create(entry.mail->code.descriptor->state_count);
-    if (!entry.mail->memory) {
+    const auto &state = *entry.mail->code.descriptor;
+    const auto arrays = std::count(state.state_kinds, state.state_kinds + state.state_count, uint64_t{ORES_SOURCE_MAIL_STATE_ARRAY});
+    entry.mail->memory = atto::runtime::ActorMemory::create(state.state_count);
+    // Not in the heap of the actor whose turn this is.
+    if (arrays && entry.mail->memory)
+        entry.mail->arrays = MailArrays::open(static_cast<size_t>(arrays), entry.mail->memory->regions());
+    if (!entry.mail->memory || (arrays && !entry.mail->arrays)) {
         (caller ? active_task->operation_failure : context.terminal_failure) =
             io_failure(ENOMEM, "E_SPAWN_QUOTA: no memory for another actor heap");
         return ORES_SOURCE_OP_DENIED;
@@ -5756,7 +5762,7 @@ extern "C" int32_t ores_source_mail_state_get(uint64_t field, int64_t *out) {
         field = move->plan.read[field];
     }
     const auto &memory = move ? *move->old : *mail->memory;
-    if (field >= memory.fields())
+    if (field >= memory.fields() || mail->code.descriptor->state_kinds[field] == ORES_SOURCE_MAIL_STATE_ARRAY)
         return ORES_SOURCE_OP_DENIED;
     if (mail->code.descriptor->state_kinds[field] != ORES_SOURCE_MAIL_STATE_TEXT) {
         *out = memory.number(field);
@@ -5764,6 +5770,29 @@ extern "C" int32_t ores_source_mail_state_get(uint64_t field, int64_t *out) {
     }
     *out = publish_string(memory.text(field));
     return *out ? ORES_SOURCE_OP_OK : ORES_SOURCE_OP_DENIED;
+}
+extern "C" int32_t ores_source_mail_state_arrays(uint64_t count, int64_t *out_region, int64_t *out_tokens) {
+    const auto *mail = current_mail();
+    if (!mail || !mail->arrays || mail->arrays->size() != count || !out_region || !out_tokens)
+        return ORES_SOURCE_OP_DENIED;
+    mail->arrays->attach(out_region, out_tokens);
+    return ORES_SOURCE_OP_OK;
+}
+extern "C" int32_t ores_source_mail_state_touch(uint64_t first, uint64_t count) {
+    auto *mail = current_mail();
+    if (!mail || !mail->arrays || first > mail->arrays->size() || count > mail->arrays->size() - first)
+        return ORES_SOURCE_OP_DENIED;
+    for (uint64_t i = first; i < first + count; ++i)
+        if (!mail->arrays->touch(i))
+            return ORES_SOURCE_OP_DENIED;
+    return ORES_SOURCE_OP_OK;
+}
+extern "C" int32_t ores_source_mail_state_assign(uint64_t array, int64_t region, int64_t token) {
+    auto *mail = current_mail();
+    if (!mail || !mail->arrays || array >= mail->arrays->size() || !region || !token)
+        return ORES_SOURCE_OP_DENIED;
+    auto *source = reinterpret_cast<OresNativeIntArrayRegion *>(static_cast<uintptr_t>(region));
+    return mail->arrays->assign(array, source, static_cast<uint64_t>(token)) ? ORES_SOURCE_OP_OK : ORES_SOURCE_OP_DENIED;
 }
 extern "C" int32_t ores_source_mail_state_set(uint64_t field, int64_t value) {
     auto *mail = current_mail();
@@ -5778,6 +5807,8 @@ extern "C" int32_t ores_source_mail_state_set(uint64_t field, int64_t value) {
     if (field >= mail->memory->fields())
         return ORES_SOURCE_OP_DENIED;
     const auto kind = (mail->move ? mail->move->to : mail->code).descriptor->state_kinds[field];
+    if (kind == ORES_SOURCE_MAIL_STATE_ARRAY)
+        return ORES_SOURCE_OP_DENIED;
     if (kind != ORES_SOURCE_MAIL_STATE_TEXT) {
         if (kind == ORES_SOURCE_MAIL_STATE_BOOL && value != 0 && value != 1)
             return ORES_SOURCE_OP_DENIED;

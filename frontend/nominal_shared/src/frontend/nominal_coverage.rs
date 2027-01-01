@@ -35,17 +35,25 @@ pub struct CoverGuard {
 /// A function as it was declared.
 pub struct Signature {
     pub function: String,
-    pub class: Option<String>,
+    /// `class` or `actor`, and its name.
+    pub owner: Option<(&'static str, String)>,
     pub receiver: Option<String>,
     /// Name and type of each parameter.
     pub params: Vec<(String, String)>,
     pub result: String,
 }
 
+impl Signature {
+    /// Whether this is the `receive` handler of an actor.
+    pub fn receives(&self) -> bool {
+        matches!(&self.owner, Some(("actor", name)) if self.function == format!("{name}.receive/1"))
+    }
+}
+
 /// A call as it is written. What it reaches is only known after checking.
 pub struct CoverCall {
     pub function: String,
-    /// `<name>/<arity>`, or `<Class>.constructor/<arity>`.
+    /// `<name>/<arity>`, `<Class>.constructor/<arity>` or `spawn <Actor>`.
     pub written: String,
     /// The statement that it belongs to, as an index of the sites.
     site: Option<usize>,
@@ -64,30 +72,20 @@ pub struct Inventory {
     pub calls: Vec<CoverCall>,
 }
 
-/// Words with no coverage lowering yet. A source that uses one is refused.
+/// Words with no facts and no counters yet. A source that uses one is refused.
 const REFUSED: &[&str] = &[
-    "actor",
-    "spawn",
     "task",
     "select",
-    "susp",
-    "suspends",
-    "await",
     "readch",
     "writech",
     "Channel",
     "Stream",
     "HttpServer",
-    "throw",
-    "raise",
-    "raise!",
     "try",
     "catch",
     "finally",
     "defer",
     "recover",
-    "panic",
-    "panic!",
     "trap",
     "trap!",
     "module",
@@ -95,6 +93,10 @@ const REFUSED: &[&str] = &[
     "namespace",
     "rt",
     "mtd",
+];
+/// Words that the index describes, but that have no counters yet.
+const UNCOUNTED: &[&str] = &[
+    "susp", "suspends", "await", "throw", "raise", "raise!", "panic", "panic!",
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -120,7 +122,7 @@ pub(super) struct Plan {
     current: Option<usize>,
     /// The guards around the current token, as indexes of `guards`.
     open: Vec<usize>,
-    pub(super) class: Option<String>,
+    owner: Option<(&'static str, String)>,
     function: String,
     next: Ordinals,
     refused: Option<String>,
@@ -155,8 +157,16 @@ fn unsupported(what: &str) -> String {
 }
 
 impl Plan {
-    fn new(source: &str, tokens: &[String], starts: &[usize]) -> Result<Self, String> {
-        if let Some(word) = tokens.iter().find(|word| REFUSED.contains(&word.as_str())) {
+    fn new(
+        source: &str,
+        tokens: &[String],
+        starts: &[usize],
+        counted: bool,
+    ) -> Result<Self, String> {
+        let refused = |word: &&String| {
+            REFUSED.contains(&word.as_str()) || counted && UNCOUNTED.contains(&word.as_str())
+        };
+        if let Some(word) = tokens.iter().find(refused) {
             return Err(unsupported(&format!("'{word}' has no coverage lowering")));
         }
         let (mut line, mut column, mut from) = (1, 1, 0);
@@ -184,7 +194,7 @@ impl Plan {
             calls: Vec::new(),
             current: None,
             open: Vec::new(),
-            class: None,
+            owner: None,
             function: String::new(),
             next: Ordinals::default(),
             refused: None,
@@ -214,11 +224,17 @@ impl Plan {
 }
 
 impl Parser {
+    /// The functions that follow belong to this class or actor, or to none.
+    pub(super) fn cover_type(&mut self, owner: Option<(&'static str, &str)>) {
+        if let Some(plan) = self.cover.as_mut() {
+            plan.owner = owner.map(|(kind, name)| (kind, name.to_owned()));
+        }
+    }
     /// Starts a function whose name is at `token`, and counts its entry.
     pub(super) fn cover_entry(&mut self, name: &str, arity: usize, token: usize) -> Option<Stmt> {
         let plan = self.cover.as_mut()?;
-        plan.function = match &plan.class {
-            Some(class) => format!("{class}.{name}/{arity}"),
+        plan.function = match &plan.owner {
+            Some((_, owner)) => format!("{owner}.{name}/{arity}"),
             None => format!("{name}/{arity}"),
         };
         plan.next = Ordinals::default();
@@ -250,16 +266,15 @@ impl Parser {
             plan.current = enclosing;
         }
     }
-    pub(super) fn cover_call(&mut self, token: usize, name: &str, new: bool, arity: usize) {
+    pub(super) fn cover_call(&mut self, token: usize, written: String, arity: usize) {
         // A field initializer is in no function.
         if let Some(plan) = self.cover.as_mut()
             && plan.current.is_some()
         {
             let (line, column) = plan.positions.get(token).copied().unwrap_or((0, 0));
-            let member = if new { ".constructor" } else { "" };
             plan.calls.push(CoverCall {
                 function: plan.function.clone(),
-                written: format!("{name}{member}/{arity}"),
+                written,
                 site: plan.current,
                 arity,
                 line,
@@ -387,7 +402,7 @@ impl Parser {
         if let Some(plan) = self.cover.as_mut() {
             plan.signatures.push(Signature {
                 function: plan.function.clone(),
-                class: plan.class.clone(),
+                owner: plan.owner.clone(),
                 receiver: receiver.map(|receiver| receiver.name.clone()),
                 params: params
                     .iter()
@@ -459,13 +474,14 @@ impl Parser {
 }
 
 /// The same program as `parse`, with an `Instruction::Cover` at every site.
-pub fn parse_covered(source: &str) -> Result<(Program, Inventory), String> {
+/// Only a `counted` one is for an object; the index takes more programs.
+pub fn parse_covered(source: &str, counted: bool) -> Result<(Program, Inventory), String> {
     let (tokens, starts) = lex_at(source)?;
     let mut parser = Parser::new(source, &[])?;
     if parser.tokens != tokens {
         return Err(unsupported("module declarations"));
     }
-    parser.cover = Some(Plan::new(source, &tokens, &starts)?);
+    parser.cover = Some(Plan::new(source, &tokens, &starts, counted)?);
     let root = parser.unit_body(false, false)?;
     let plan = parser.cover.take().expect("the plan stays until here");
     if let Some(what) = plan.refused {
@@ -485,12 +501,20 @@ pub fn parse_covered(source: &str) -> Result<(Program, Inventory), String> {
     Ok((program, inventory))
 }
 
+/// Every checked body. The hooks of an actor are tasks.
+fn bodies(program: &Program) -> impl Iterator<Item = &Function> {
+    let tasks = program.tasks.iter().map(|task| &task.function);
+    program.functions.iter().chain(tasks)
+}
+
 /// A function that counts its entry must count all of its sites. Otherwise a
 /// lost site would read as "never ran".
 fn require_all(program: &Program, sites: &[CoverSite]) -> Result<(), String> {
     let mut placed = vec![false; sites.len()];
-    for function in &program.functions {
-        mark(&function.body, &mut placed);
+    for function in bodies(program) {
+        for site in purity::covers(&function.body) {
+            placed[site as usize] = true;
+        }
     }
     let entered: HashSet<&str> = sites
         .iter()
@@ -524,35 +548,69 @@ pub fn entry_sites(program: &Program, sites: &[CoverSite]) -> Vec<Option<usize>>
         .map(|function| function.body.iter().find_map(entry))
         .collect()
 }
-/// What each written call reaches, as indexes of the functions with a counted
-/// entry; `None` for a builtin and for a call that cannot be told apart. The
+/// What a call reaches, by function key, or the name of the actor it spawns.
+#[derive(Clone, PartialEq)]
+pub struct CallTarget {
+    /// `call`, `spawn` or `send`.
+    pub kind: &'static str,
+    /// More than one for an interface method.
+    pub reached: Vec<String>,
+}
+
+/// What each written call reaches; `None` for a builtin and for a call that cannot be told apart. The
 /// checked program has the targets but no positions, so a written call is known
 /// only when all calls of its name in the statement reach the same functions.
-pub fn resolved_calls(program: &Program, inventory: &Inventory) -> Vec<Option<Vec<String>>> {
+pub fn resolved_calls(program: &Program, inventory: &Inventory) -> Vec<Option<CallTarget>> {
     let names: Vec<Option<String>> = entry_sites(program, &inventory.sites)
         .into_iter()
         .map(|entry| entry.map(|site| inventory.sites[site].function.clone()))
         .collect();
-    let mut reached: HashMap<(usize, String), Vec<Vec<String>>> = HashMap::new();
-    for function in &program.functions {
-        for (site, targets) in purity::calls(&function.body) {
-            let targets: Option<Vec<String>> = targets
-                .iter()
-                .map(|&target| names.get(target).cloned().flatten())
-                .collect();
-            let (Some(site), Some(mut targets)) = (site, targets) else {
-                continue;
-            };
-            let Some(first) = targets.first() else {
-                continue;
-            };
-            let written = match first.split_once('.') {
-                Some((_, method)) if !method.starts_with("constructor/") => method.to_owned(),
-                _ => first.clone(),
-            };
-            targets.sort_unstable();
-            let calls = reached.entry((site as usize, written)).or_default();
-            calls.push(targets);
+    // How a call of this function is written.
+    let written_as = |key: &String| match key.split_once('.') {
+        Some((_, method)) if !method.starts_with("constructor/") => method.to_owned(),
+        _ => key.clone(),
+    };
+    let target = |reach: purity::Reach| {
+        let (kind, written, mut reached) = match reach {
+            purity::Reach::Functions(targets) => {
+                let keys: Option<Vec<String>> = targets
+                    .iter()
+                    .map(|&target| names.get(target).cloned().flatten())
+                    .collect();
+                let keys = keys?;
+                ("call", written_as(keys.first()?), keys)
+            }
+            purity::Reach::Member(entry) => {
+                let site = &inventory.sites[entry as usize];
+                if site.kind != "function" {
+                    return None;
+                }
+                ("call", written_as(&site.key), vec![site.key.clone()])
+            }
+            purity::Reach::Spawn(actor) => {
+                let name = &program.mail_actors.get(actor)?.name;
+                ("spawn", format!("spawn {name}"), vec![name.clone()])
+            }
+            purity::Reach::Send(actor) => {
+                let name = &program.mail_actors.get(actor)?.name;
+                ("send", "send/1".into(), vec![format!("{name}.receive/1")])
+            }
+        };
+        reached.sort_unstable();
+        Some((written, CallTarget { kind, reached }))
+    };
+    let mut reached: HashMap<(usize, String), Vec<CallTarget>> = HashMap::new();
+    // An actor member is in the program once for each call of it.
+    let mut copies = vec![0; inventory.sites.len()];
+    for function in bodies(program) {
+        for site in purity::covers(&function.body) {
+            copies[site as usize] += 1;
+        }
+        for (site, reach) in purity::calls(&function.body) {
+            if let (Some(site), Some((written, target))) = (site, target(reach)) {
+                let calls = reached.entry((site as usize, written)).or_default();
+                calls.push(target);
+            }
         }
     }
     let key = |call: &CoverCall| Some((call.site?, call.written.clone()));
@@ -564,34 +622,8 @@ pub fn resolved_calls(program: &Program, inventory: &Inventory) -> Vec<Option<Ve
         let key = key(call)?;
         let targets = reached.get(&key)?;
         let same = targets.iter().all(|other| *other == targets[0]);
-        (same && targets.len() == written[&key]).then(|| targets[0].clone())
+        let all = targets.len() == written[&key] * copies[key.0];
+        (same && all).then(|| targets[0].clone())
     });
     calls.collect()
-}
-fn mark(code: &[Instruction], placed: &mut [bool]) {
-    for instruction in code {
-        match instruction {
-            Instruction::Cover(site) => placed[*site as usize] = true,
-            Instruction::Let(_, value) | Instruction::Return(Some(value)) => {
-                let mut value = value;
-                while let Value::Block(code, inner) = value {
-                    mark(code, placed);
-                    value = inner;
-                }
-            }
-            Instruction::If(_, yes, no) | Instruction::Try(yes, _, no) => {
-                mark(yes, placed);
-                mark(no, placed);
-            }
-            Instruction::For(init, _, step, body, _) => {
-                mark(init, placed);
-                mark(step, placed);
-                mark(body, placed);
-            }
-            Instruction::ForEach(_, _, _, _, body) | Instruction::Loop(body, _) => {
-                mark(body, placed)
-            }
-            _ => {}
-        }
-    }
 }

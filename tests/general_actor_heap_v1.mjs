@@ -47,6 +47,12 @@ const checks = {
     assert.deepEqual(lines(stdout), ['done 300']);
     assert.equal(stderr, '');
   },
+  // State arrays outlive the heap of the actor that spawned theirs, and a full heap.
+  arrays({ stdout, stderr }) {
+    assert.deepEqual(lines(stdout).sort(), ['child 20000', 'kept 1001', 'kept 2004']);
+    for (const actor of ['Parent', 'Keeper'])
+      assert(lines(stderr).includes(`actor ${actor} restarted after a failure`), stderr);
+  },
   // Too much for one actor ends that actor's turns and nobody else's.
   limit({ stdout, stderr }) {
     const printed = lines(stdout);

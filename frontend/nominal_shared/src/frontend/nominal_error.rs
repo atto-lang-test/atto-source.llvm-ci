@@ -87,10 +87,12 @@ impl Parser {
     pub(super) fn class_or_error(
         &mut self,
         public: bool,
+        inverted: bool,
         classes: &mut Vec<RawClass>,
         errors: &mut Vec<RawError>,
     ) -> Result<(), String> {
         let mut class = self.class(public)?;
+        class.inverted = inverted;
         let capabilities: Vec<_> = class
             .implements
             .iter()
@@ -109,6 +111,9 @@ impl Parser {
             return Err(error(
                 "E_ERROR_CLASS: an error class cannot have methods or its own constructor yet",
             ));
+        }
+        if inverted {
+            return Err(error("E_ERROR_CLASS: an error class cannot be inverted"));
         }
         if class.fields.iter().any(|field| field.mutable) {
             return Err(error("E_ERROR_CLASS: the fields of an error class are val"));

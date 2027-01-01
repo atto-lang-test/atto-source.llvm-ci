@@ -295,7 +295,12 @@ impl Parser {
         depth: usize,
     ) -> Result<Result<Expr, Expr>, String> {
         let token = |at: usize| self.tokens.get(self.at + at).map_or("", String::as_str);
-        if !matches!(callee, Expr::Member(..)) || token(0) != "{" || token(2) != ":" {
+        let named = match &callee {
+            Expr::Member(..) => true,
+            Expr::Name(name) => name.starts_with(char::is_uppercase),
+            _ => false,
+        };
+        if !named || token(0) != "{" || token(2) != ":" {
             return Ok(Err(callee));
         }
         self.at += 1;

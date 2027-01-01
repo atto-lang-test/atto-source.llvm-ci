@@ -290,7 +290,7 @@ fnc fill(borrow! mut Box box, int a): int {
 pub fnc main(): int {
   let mut box = new Box();
   for (let int i = 0; i < 43; set i <- i + 1) do
-    try { val n = fill(borrow! mut box, i); return 2; } catch (e) { if noise(i) != 2 do return 3; fi }
+    try { val n = fill(borrow! box, i); return 2; } catch (e) { if noise(i) != 2 do return 3; fi }
     if noise(i) != 2 || box.items[0] != i do return 4; fi
   done
   return box.items[0];

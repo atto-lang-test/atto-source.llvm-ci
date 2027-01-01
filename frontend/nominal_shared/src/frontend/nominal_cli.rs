@@ -87,7 +87,8 @@ pub enum CliOp {
     PipeAwaitDone(i64),
     PipeEmit,
     MailSpawn(usize, SupervisorSelection),
-    MailSend(usize, i64),
+    /// The actor, the position of the message in its mail type, and the schema.
+    MailSend(usize, usize, i64),
     MailReserve(usize),
     /// Whether this start hook follows a restart, and whether its state
     /// writes then outlive the stored state.
@@ -99,6 +100,11 @@ pub enum CliOp {
     MailReport,
     MailStateGet(usize),
     MailStateSet(usize),
+    /// Array of the running actor by position, and how many arrays from there
+    /// the loan may write.
+    MailStateArray(usize, usize),
+    /// Moves the elements of an array into the actor's own.
+    MailStateAssign(usize),
 }
 impl Ty {
     pub(super) fn cli_receiver(self) -> bool {
