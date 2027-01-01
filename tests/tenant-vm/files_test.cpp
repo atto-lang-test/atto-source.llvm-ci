@@ -287,6 +287,10 @@ void tenants_have_their_own_files(Host& host, const std::string& base) {
         SAME(b.next(), "ok other");
         SAME(a.next(), "ok top");
     }
+    b.ask("top.txt");
+    CHECK(ores_vm_c_wait_idle(host.host, b.vm, 30) == ORES_VM_C_BUSY); // its report is not taken yet
+    SAME(b.next(), "ok other");
+    CHECK(ores_vm_c_wait_idle(host.host, b.vm, 10000) == ORES_VM_C_OK);
     SAME(b.read("data/a.txt"), "not_found");
     SAME(b.write("mine.txt", "b"), "ok ");
     SAME(a.read("mine.txt"), "not_found");
@@ -304,6 +308,40 @@ void tenants_have_their_own_files(Host& host, const std::string& base) {
     SAME(a.read("mine.txt"), "ok b");
     ores_vm_c_actor_free(first);
     ores_vm_c_actor_free(before);
+}
+
+// An actor whose work is all on the disk, for hosts that have only this service.
+void copies_files(const std::string& guest, const std::string& base) {
+    Host host(guest);
+    std::int32_t status = -1;
+    OresVmCVm* const vm = ores_vm_c_open_guest(host.host, "copier", host.guest, 5000, &status);
+    const std::string root = base + "/root";
+    OresVmCFileGrant allowed = grant(root, kAll);
+    allowed.ceilings[3].deny_read = "data/private";
+    OresVmCActor* const files = ores_vm_c_files_open(host.files, vm, 0, host.types, &allowed, &status, nullptr, 0);
+    OresVmCActor* const copier = ores_vm_c_spawn(host.host, vm, 1, &status);
+    CHECK(files && copier);
+    const auto tell = [&](const char* type, const std::string& json) {
+        const Bytes bytes = host.frame(1, type, json, {files});
+        CHECK(ores_vm_c_tell(host.host, copier, bytes.data(), static_cast<std::uint32_t>(bytes.size())) == ORES_VM_C_OK);
+        CHECK(ores_vm_c_wait_idle(host.host, vm, 10000) == ORES_VM_C_OK);
+    };
+    tell("init", "[{\"ActorRef\": 0}]");
+    const auto copy = [&](const std::string& from) {
+        tell("Copy", "{\"from\": \"" + from + "\", \"to\": \"copy.txt\"}");
+        return read_file(root + "/copy.txt");
+    };
+    SAME(copy("top.txt"), "top");
+    SAME(copy("data/a.txt"), "one");
+    SAME(copy("data/private/key.txt"), "permission_denied");
+    SAME(copy("none.txt"), "not_found");
+    SAME(copy("../secret.txt"), "invalid_path");
+    CHECK(ores_vm_c_kill(host.host, vm) == ORES_VM_C_OK);
+    CHECK(ores_vm_c_wait_idle(host.host, vm, 10000) == ORES_VM_C_OK);
+    CHECK(ores_vm_c_wait_idle(host.host, nullptr, 0) == ORES_VM_C_INVALID_ARGUMENT);
+    ores_vm_c_actor_free(files);
+    ores_vm_c_actor_free(copier);
+    ores_vm_c_vm_free(vm);
 }
 
 void grants_are_checked(Host& host, const std::string& base) {
@@ -401,7 +439,7 @@ void make_files(const std::string& base) {
 
 int main(int argc, char** argv) {
     if (argc != 2) return 2;
-    const std::string guest = std::string(argv[1]) + "/atto_typed_notes";
+    const std::string guest = std::string(argv[1]) + "/atto_typed_notes", copier = std::string(argv[1]) + "/atto_typed_copier";
     char here[4096], name[] = "files-test-XXXXXX"; // not in /tmp, which is a link on macOS
     CHECK(getcwd(here, sizeof here) && mkdtemp(name));
     const std::string base = std::string(here) + "/" + name;
@@ -417,15 +455,17 @@ int main(int argc, char** argv) {
     };
     {
         Host host(guest);
-        for (const auto& test : cases) {
-            std::printf("%s\n", test.name);
+        const auto with_files = [&](const char* name, const auto& run) {
+            std::printf("%s\n", name);
             std::fflush(stdout);
             make_files(base);
-            test.run(host, base);
+            run();
             remove_tree(base + "/root");
             remove_tree(base + "/other");
             remove_tree(base + "/secret.txt");
-        }
+        };
+        for (const auto& test : cases) with_files(test.name, [&] { test.run(host, base); });
+        with_files("copies_files", [&] { copies_files(copier, base); });
     }
     remove_tree(base);
     std::puts("FILES_TEST_PASS");

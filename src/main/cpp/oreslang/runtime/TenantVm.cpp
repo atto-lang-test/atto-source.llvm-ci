@@ -2076,6 +2076,7 @@ VmSnapshot TenantVmHost::snapshot(const VmHandle& handle) const {
     out.cpu_ns = vm->cpu_ns.load(std::memory_order_relaxed);
     out.live_actors = vm->live_actors;
     out.inflight = vm->inflight;
+    out.running = vm->running;
     out.actor_restarts = vm->actor_restarts;
     out.mail_lost = vm->mail_lost;
     out.actors_terminated = vm->actors_terminated;

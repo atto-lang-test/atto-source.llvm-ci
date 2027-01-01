@@ -247,7 +247,12 @@ ORES_VM_C_API int32_t ores_vm_c_to_frame_with(const OresVmCTypes*, uint32_t kind
 ORES_VM_C_API int32_t ores_vm_c_message_from_frame(const OresVmCTypes*, uint32_t kind, const uint8_t* frame, uint64_t frame_length,
                                                    char* output, uint64_t output_capacity, uint64_t* output_length);
 
-/* ---- Added in version 6: a service that reads and writes files ----
+/* ---- Added in version 6 ---- */
+/* Blocks until the tenant has nothing to do: no turn runs, and no message waits for an actor or is open at a service. It
+ * looks about once in a millisecond. ORES_VM_C_OK then, or if the tenant has ended, and ORES_VM_C_BUSY after the time. */
+ORES_VM_C_API int32_t ores_vm_c_wait_idle(OresVmCHost*, OresVmCVm*, uint32_t timeout_ms);
+
+/* ---- A service that reads and writes files ----
  *
  * TenantVmFiles.hpp says which messages the guest's actor has to receive, and what the answers are. */
 typedef struct OresVmCFiles OresVmCFiles;

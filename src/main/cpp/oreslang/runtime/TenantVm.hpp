@@ -139,6 +139,7 @@ struct VmSnapshot {
     std::uint64_t cpu_ns = 0;
     std::size_t live_actors = 0;
     std::size_t inflight = 0;
+    std::size_t running = 0; // turns. With none of these and nothing in flight, it does nothing until somebody calls it
     std::uint64_t actor_restarts = 0;
     std::uint64_t mail_lost = 0;
     std::uint64_t actors_terminated = 0;

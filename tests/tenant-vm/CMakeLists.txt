@@ -269,9 +269,9 @@ if(WAT2WASM AND WASM2C AND WASM_RT_INCLUDE AND LOWER_CLANG AND CARGO)
     lower_guest(typed_unclamped "${TYPED}" --test-define ORES_VM_TEST_MISPREDICT=1 --test-define ORES_VM_TEST_NO_CLAMP=1)
     if(TENANT_VM_TYPED_COMPILER)
         list(APPEND TYPED_DEFINITION TENANT_VM_HAVE_TYPED_ATTO)
-        foreach(fixture shop echo office notes)
+        foreach(fixture shop echo office notes copier)
             set(scratch "")
-            if(fixture STREQUAL "notes")
+            if(fixture MATCHES "^(notes|copier)$")
                 set(scratch --scratch-bytes 131072) # room for messages of 64 KiB, with the text of a file
             endif()
             lower_guest(atto_typed_${fixture} "${CMAKE_CURRENT_LIST_DIR}/lowered/typed/${fixture}.atto"

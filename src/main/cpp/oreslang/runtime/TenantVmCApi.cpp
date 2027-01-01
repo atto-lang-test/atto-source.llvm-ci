@@ -534,6 +534,19 @@ int32_t ores_vm_c_message_from_frame(const OresVmCTypes* t, uint32_t kind, const
     });
 }
 
+int32_t ores_vm_c_wait_idle(OresVmCHost* h, OresVmCVm* v, uint32_t timeout_ms) {
+    if (!h || !v) return ORES_VM_C_INVALID_ARGUMENT;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        const VmSnapshot now = h->host.snapshot(v->handle);
+        if (now.status == Status::StaleHandle) return ORES_VM_C_OK;
+        if (now.status != Status::Ok) return code(now.status);
+        if (now.inflight == 0 && now.running == 0) return ORES_VM_C_OK;
+        if (std::chrono::steady_clock::now() >= end) return ORES_VM_C_BUSY;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
 OresVmCFiles* ores_vm_c_files_new(OresVmCHost* h, uint32_t threads) {
     if (!h) return nullptr;
     try { return new OresVmCFiles{{h->host, threads}}; } catch (...) { return nullptr; }
