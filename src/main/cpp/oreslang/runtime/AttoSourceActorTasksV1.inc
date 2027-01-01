@@ -118,6 +118,12 @@ void mail_give_way(OresSourceRootContextV1 &context, LocalActor &actor, size_t d
                 mail_cancel_task(context, mail, id);
                 ++cancelled;
             }
+    {
+        std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+        auto &losses = context.mail_losses[mail.type];
+        losses.receives += cancelled;
+        losses.messages += dropped;
+    }
     mail_report(context, actor, "changes its code late: receives cancelled=" + std::to_string(cancelled) + " messages lost=" + std::to_string(dropped));
 }
 bool mail_scope_ended(const MailActor &mail, int64_t parent, int64_t scope) {
