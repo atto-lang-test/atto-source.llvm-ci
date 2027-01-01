@@ -23,11 +23,33 @@
 #include <stdexcept>
 #include <sys/mman.h>
 #include <thread>
+#include <type_traits>
 #include <unistd.h>
 #include <unordered_map>
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #include <mach/thread_act.h>
+#endif
+
+#if defined(__SANITIZE_THREAD__)
+#define ORES_VM_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define ORES_VM_TSAN 1
+#endif
+#endif
+// ThreadSanitizer holds an asynchronous signal back until the thread's next intercepted call. Guest code that
+// spins never makes one, so the signal that ends its turn would never arrive. On Linux a TSan build therefore
+// installs the interrupt handler past TSan, and the handler jumps only out of guest code. Anywhere else it
+// might interrupt TSan itself, so there it returns and the watchdog sends the signal again.
+#if defined(ORES_VM_TSAN) && defined(__linux__)
+#define ORES_VM_TSAN_INTERRUPTS 1
+#if defined(__clang__)
+#define ORES_VM_UNINSTRUMENTED __attribute__((noinline, disable_sanitizer_instrumentation))
+#else
+#define ORES_VM_UNINSTRUMENTED __attribute__((noinline, no_sanitize_thread))
+#endif
+extern "C" int __sigaction(int, const struct sigaction*, struct sigaction*) noexcept; // TSan wraps only sigaction
 #endif
 
 namespace oreslang::runtime::vm {
@@ -234,6 +256,9 @@ struct Carrier {
     std::uint64_t watched_cpu_start_ns = 0;
 
     volatile std::sig_atomic_t in_guest = 0;
+#if defined(ORES_VM_TSAN_INTERRUPTS)
+    volatile std::sig_atomic_t in_guest_code = 0; // as in_guest, but never set while instrumented code runs
+#endif
     sigjmp_buf resume;
     sigset_t signals{}; // this thread's mask outside a handler
     FailReason trap_reason = FailReason::None;
@@ -336,6 +361,44 @@ void on_interrupt(int signal, siginfo_t* info, void* context) {
     }
 }
 
+#if defined(ORES_VM_TSAN_INTERRUPTS)
+ORES_VM_UNINSTRUMENTED void on_interrupt_in_guest_code(int signal, siginfo_t* info, void* context) {
+    if (t_carrier && t_carrier->in_guest_code) on_interrupt(signal, info, context);
+}
+
+ORES_VM_UNINSTRUMENTED std::int64_t run_guest_code(Carrier* c, const OresVmGuestKind* kind, const OresVmHostApi* api,
+                                                   void* instance, std::uint8_t* cage, std::uint64_t self,
+                                                   std::uint32_t state, std::uint32_t input, std::uint32_t input_length,
+                                                   std::uint32_t output, std::uint32_t capacity) {
+    c->in_guest_code = 1;
+    const std::int64_t value = kind->turn(api, instance, cage, self, state, input, input_length, output, capacity);
+    c->in_guest_code = 0;
+    return value;
+}
+
+// What guests call instead of `Call`, so that in_guest_code is clear before any instrumented code runs.
+template <auto Call> struct FromGuestCode;
+template <typename R, typename... A, R (*Call)(A...)> struct FromGuestCode<Call> {
+    ORES_VM_UNINSTRUMENTED static R call(A... args) {
+        Carrier* c = t_carrier;
+        if (!c) return Call(args...);
+        const std::sig_atomic_t before = c->in_guest_code;
+        c->in_guest_code = 0;
+        if constexpr (std::is_void_v<R>) {
+            Call(args...);
+            c->in_guest_code = before;
+        } else {
+            const R result = Call(args...);
+            c->in_guest_code = before;
+            return result;
+        }
+    }
+};
+#define ORES_VM_HOST_CALL(function) (&FromGuestCode<(function)>::call)
+#else
+#define ORES_VM_HOST_CALL(function) (function)
+#endif
+
 void trap_from_guest() {
     Carrier* c = t_carrier;
     if (!c || !c->in_guest) std::abort(); // only lowered guest code may call this
@@ -363,7 +426,14 @@ void install_handlers_once() {
     static std::once_flag once;
     std::call_once(once, [] {
         for (int s : kFaultSignals) install_handler(s, on_fault, 0);
+#if defined(ORES_VM_TSAN_INTERRUPTS)
+        struct sigaction action {};
+        action.sa_sigaction = on_interrupt_in_guest_code;
+        action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
+        if (__sigaction(kInterruptSignal, &action, nullptr) != 0) std::abort();
+#else
         install_handler(kInterruptSignal, on_interrupt, SA_RESTART);
+#endif
     });
 }
 
@@ -772,6 +842,9 @@ struct TenantVmHost::Core {
                             std::int64_t* out) {
         if (ORES_VM_SETJMP(c->resume) != 0) {
             c->in_guest = 0;
+#if defined(ORES_VM_TSAN_INTERRUPTS)
+            c->in_guest_code = 0;
+#endif
             restore_signal_mask(*c);
             return false;
         }
@@ -783,7 +856,11 @@ struct TenantVmHost::Core {
             c->trap_reason = FailReason::HostKill;
             return false;
         }
+#if defined(ORES_VM_TSAN_INTERRUPTS)
+        const std::int64_t value = run_guest_code(c, kind, api, instance, cage, self, state, input, input_length, output, capacity);
+#else
         const std::int64_t value = kind->turn(api, instance, cage, self, state, input, input_length, output, capacity);
+#endif
         c->in_guest = 0;
         std::atomic_signal_fence(std::memory_order_seq_cst);
         *out = value;
@@ -1374,8 +1451,13 @@ struct PromiseListener final : TurnListener {
 } // namespace
 
 const OresVmHostApi TenantVmHost::Core::api = {
-    ORES_VM_GUEST_ABI_VERSION, &Core::host_alloc, &Core::host_free, &Core::host_send,
-    &Core::host_spawn,         &Core::host_stop,  &trap_from_guest,
+    ORES_VM_GUEST_ABI_VERSION,
+    ORES_VM_HOST_CALL(&Core::host_alloc),
+    ORES_VM_HOST_CALL(&Core::host_free),
+    ORES_VM_HOST_CALL(&Core::host_send),
+    ORES_VM_HOST_CALL(&Core::host_spawn),
+    ORES_VM_HOST_CALL(&Core::host_stop),
+    ORES_VM_HOST_CALL(&trap_from_guest),
 };
 
 TenantVmHost::TenantVmHost(HostLimits limits) : core_(std::make_shared<Core>(limits)) {

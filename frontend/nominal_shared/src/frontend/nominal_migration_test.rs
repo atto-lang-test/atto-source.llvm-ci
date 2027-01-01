@@ -283,3 +283,30 @@ fn a_conditional_value_takes_every_head_and_needs_an_else() {
         assert!(check(&main(body), &[]).is_err(), "{body}");
     }
 }
+
+/// The runtime refuses an image whose fields do not add up to its cells.
+#[test]
+fn arrays_have_one_cell_per_column_and_no_blocks_yet() {
+    let state = "let int total = 0;
+        let Array<bool> open = new Array<bool>();
+        let InvertedArray<Item> items = new InvertedArray<Item>();";
+    let item = "define inverted class Item as
+        pub let int n; pub let bool sold; pub let int price;
+        pub constructor(int n) { self.n = n; self.sold = false; self.price = 0; }
+        end\n";
+    let source = item.to_string() + &program(state, "");
+    let actor = &parse(&source, &[]).unwrap().mail_actors[1];
+    let cells: Vec<_> = actor.fields.iter().map(|field| field.cells).collect();
+    assert_eq!(cells, [1, 1, 3]);
+    assert_eq!(actor.state_kinds, [1, 4, 4, 4, 4]);
+    assert!(
+        actor
+            .fields
+            .iter()
+            .skip(1)
+            .all(|field| field.default.is_none())
+    );
+    let block = "upgrade from (int count) as |old, s| -> { s.total = old.count; }";
+    let failure = check(&(item.to_string() + &program(state, block)), &[]).unwrap_err();
+    assert!(failure.contains("'open' is an array"), "{failure}");
+}

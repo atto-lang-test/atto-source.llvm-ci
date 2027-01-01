@@ -50,6 +50,8 @@ fn builder_class(index: usize) -> RawClass {
         type_parameters: vec![],
         copy: false,
         public: true,
+        value_type: false,
+        inverted: false,
         fields: vec![
             field("$entries", "String", true),
             field("$limit", "int", false),
