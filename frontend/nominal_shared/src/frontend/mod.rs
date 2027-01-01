@@ -7,8 +7,6 @@ pub(crate) mod primitive_spelling;
 
 pub(crate) const DEFAULT_NAMESPACE: &str = "default";
 
-pub(crate) const INT_DIVISION: &str = "E_INT_DIVISION: '/' on two integers gives a double, which this compiler does not support yet; use Integer.div_trunc(a, b) for whole-number division";
-
 pub(crate) fn line_break_width(bytes: &[u8], at: usize) -> usize {
     match bytes.get(at).copied() {
         Some(b'\r' | b'\n') => 1,

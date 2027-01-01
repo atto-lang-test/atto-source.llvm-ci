@@ -317,6 +317,54 @@ void a_small_reply_cannot_become_a_large_text() {
     CHECK(!echo({"[int]", "A[I]"}).from_frame(frame + "\xDD\xFF\xFF\xFF\xFF\x01").ok());
 }
 
+// The tenant chooses how long its types and its replies are. The time is for both added up, not multiplied. When every
+// value went through all cases, a reply of a megabyte could take minutes.
+double there_and_back(std::size_t cases, std::size_t count) {
+    std::string bare = "enum E{", fields = "class C{", shape = "T[", object = "{";
+    for (std::size_t i = 0; i < cases; ++i) {
+        const std::string n = std::to_string(i);
+        bare += (i ? ",C" : "C") + n + "{}";
+        fields += "val f" + n + ":int;";
+        shape += i ? ",I" : "I";
+        object += (i ? ",\"f" : "\"f") + n + "\":1";
+    }
+    const auto list = [&](const std::string& value) {
+        std::string out = "[" + value;
+        for (std::size_t i = 1; i < count; ++i) out += "," + value;
+        return out + "]";
+    };
+    const std::string last = list("\"C" + std::to_string(cases - 1) + "\"");
+    const Typed one_field{"[" + bare + ",Z{a:int;}}]", "A[T[I,I]]"};
+    const std::vector<std::pair<Typed, std::string>> all = {{{"[" + bare + "}]", "A[I]"}, last}, {one_field, last},
+        {one_field, list("{\"Z\":{\"a\":7}}")}, {{fields + "}", shape + "]"}, object + "}"}};
+    return seconds([&] {
+        for (const auto& [type, value] : all) {
+            const Types t = echo(type);
+            CHECK(t.opened.ok());
+            const Answer frame = t.to_frame(value);
+            CHECK(frame.ok() && t.from_frame(frame.out).out == value);
+        }
+    });
+}
+void long_types_and_long_replies_do_not_multiply() {
+    const double short_type = there_and_back(2, 25000), long_type = there_and_back(20000, 25000);
+    std::printf("  %.3f s with 2 cases, %.3f s with 20000\n", short_type, long_type);
+    CHECK(long_type < 1 + 30 * short_type);
+
+    // Without a name the value is tried with each type, so there is a limit on those.
+    std::vector<std::pair<Typed, std::string>> many;
+    for (int i = 0; i < 65; ++i) many.push_back({{"class M" + std::to_string(i) + "{val f" + std::to_string(i) + ":int;}", "T[I]"}, "null"});
+    const Types over(file({{"null", many}}));
+    CHECK(over.to_frame("{\"f0\":1}").out.find("name the type in full") != std::string::npos);
+    CHECK(over.to_frame("{\"f64\":1}", "M64").ok());
+    many.pop_back();
+    CHECK(Types(file({{"null", many}})).to_frame("{\"f63\":1}").ok());
+    // And on the JSON itself: of a value, and of the file.
+    const std::string space((std::size_t{16} << 20) + 1, ' ');
+    CHECK(over.to_frame(space).out.find("longer than 16 MiB as JSON") != std::string::npos);
+    CHECK(Types(space.substr(0, (std::size_t{4} << 20) + 1)).opened.out.find("longer than 4 MiB as JSON") != std::string::npos);
+}
+
 // Each value has one form, and only what has that form is a reply.
 void replies_in_a_form_that_no_actor_writes() {
     const auto refused = [](const Typed& type, const char* json, const Bytes& payload, const std::string& why) {
@@ -481,6 +529,7 @@ int main(int argc, char** argv) {
     RUN(files_that_are_not_right());
     RUN(replies_in_a_form_that_no_actor_writes());
     RUN(a_small_reply_cannot_become_a_large_text());
+    RUN(long_types_and_long_replies_do_not_multiply());
     RUN(random_values_come_back(argc == 3 ? std::atoi(argv[2]) : 2000));
     std::puts("TYPES_PASS");
 }

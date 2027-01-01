@@ -522,6 +522,22 @@ fn require_all(program: &Program, sites: &[CoverSite]) -> Result<(), String> {
         None => Ok(()),
     }
 }
+/// The statements that spawn or send, in the order of their sites.
+pub fn actor_sites(program: &Program) -> Result<Vec<u32>, String> {
+    let mut sites = std::collections::BTreeSet::new();
+    for function in bodies(program) {
+        for (walked, checked) in purity::mail(&function.body) {
+            if walked != checked {
+                return Err(
+                    "E_COVERAGE_INVENTORY: a spawn or send has the wrong statement (compiler bug)"
+                        .into(),
+                );
+            }
+            sites.extend(checked);
+        }
+    }
+    Ok(sites.into_iter().collect())
+}
 /// The function-entry site of each function. Bodies that the compiler made
 /// itself have none.
 pub fn entry_sites(program: &Program, sites: &[CoverSite]) -> Vec<Option<usize>> {

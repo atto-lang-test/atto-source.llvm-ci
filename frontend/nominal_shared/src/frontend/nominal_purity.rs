@@ -17,8 +17,12 @@ struct Effects<'a> {
     site: Option<u32>,
     /// Every counter in the code.
     covers: Vec<u32>,
+    /// The tasks it starts, as indexes of the task list.
+    tasks: BTreeSet<usize>,
     /// Every call in the code, with its site and what it can reach.
     placed: Vec<(Option<u32>, Reach)>,
+    /// Every spawn and send, with its site and the one the checker gave it.
+    mail: Vec<(Option<u32>, Option<u32>)>,
 }
 pub(super) enum Reach {
     /// The function, or each implementation of an interface method.
@@ -46,6 +50,13 @@ pub(super) fn calls(body: &[Instruction]) -> Vec<(Option<u32>, Reach)> {
     let mut effects = Effects::default();
     effects.statements(body);
     effects.placed
+}
+/// The spawns and sends of one checked body: the coverage site each one is
+/// under, and the statement that the checker gave it.
+pub(super) fn mail(body: &[Instruction]) -> Vec<(Option<u32>, Option<u32>)> {
+    let mut effects = Effects::default();
+    effects.statements(body);
+    effects.mail
 }
 impl<'a> Effects<'a> {
     fn mark(&mut self, operation: &'static str) {
@@ -237,11 +248,16 @@ impl<'a> Effects<'a> {
                     self.mark("hosted capability effect");
                 }
                 match op {
-                    CliOp::MailSpawn(actor, _) => {
+                    CliOp::MailSpawn(actor, _, site) => {
+                        self.mail.push((self.site, *site));
                         self.placed.push((self.site, Reach::Spawn(*actor)));
                     }
-                    CliOp::MailSend(actor, _, _) => {
+                    CliOp::MailSend(actor, _, _, site) => {
+                        self.mail.push((self.site, *site));
                         self.placed.push((self.site, Reach::Send(*actor)));
+                    }
+                    CliOp::MailStart(site) | CliOp::MailBroadcast(site) => {
+                        self.mail.push((self.site, *site));
                     }
                     _ => {}
                 }
@@ -263,10 +279,12 @@ impl<'a> Effects<'a> {
                     self.value(arm);
                 }
             }
-            Value::TaskSpawn(_, _, _, _, args)
-            | Value::TaskSpawnV2(_, _, _, _, _, args)
-            | Value::TaskSpawnV3(_, _, _, _, _, _, args) => {
-                self.root_only("task creation");
+            Value::TaskSpawn(task, _, _, _, args)
+            | Value::TaskSpawnV2(task, _, _, _, _, args)
+            | Value::TaskSpawnV3(task, _, _, _, _, _, args) => {
+                self.tasks.insert(*task);
+                self.scheduled.get_or_insert("task creation");
+                self.mark("task creation");
                 self.values(args);
             }
             Value::ChannelNew(_, capacity) => {
@@ -358,7 +376,14 @@ fn actor_cli(op: CliOp) -> bool {
             op,
             CliOp::Bytes(..)
                 | CliOp::ByteOptionSet(_)
-                | CliOp::Nio(NioOp::Sleep)
+                | CliOp::Nio(NioOp::Sleep | NioOp::ThreadJoin(_))
+                | CliOp::ThreadCreate(..)
+                | CliOp::ThreadRun
+                | CliOp::ThreadRunResult(_)
+                | CliOp::TaskAwait
+                | CliOp::TaskCancel
+                | CliOp::TaskScopeOpen
+                | CliOp::TaskScopeClose
                 | CliOp::Write(..)
                 | CliOp::ActorAwaitSpawn
                 | CliOp::ActorAwaitDone
@@ -367,10 +392,10 @@ fn actor_cli(op: CliOp) -> bool {
                 | CliOp::MailSend(..)
                 | CliOp::MailReserve(_)
                 | CliOp::MailRestarted
-                | CliOp::MailStart
+                | CliOp::MailStart(..)
                 | CliOp::MailSlotDrop
                 | CliOp::MailTargets
-                | CliOp::MailBroadcast
+                | CliOp::MailBroadcast(..)
                 | CliOp::MailReport
                 | CliOp::MailStateGet(_)
                 | CliOp::MailStateSet(_)
@@ -515,18 +540,26 @@ pub(super) fn check(
             pending.extend(&summaries[index].calls);
         }
     }
-    for task in tasks {
-        let mut summary = Effects::default();
-        summary.statements(&task.function.body);
+    let started: Vec<_> = tasks
+        .iter()
+        .map(|task| {
+            let mut summary = Effects::default();
+            summary.statements(&task.function.body);
+            summary
+        })
+        .collect();
+    for (task, summary) in tasks.iter().zip(&started) {
         if let Some(actor) = task.function.actor {
-            let mut visited = BTreeSet::new();
-            let mut pending = summary.calls.clone();
-            let mut rooted = summary.rooted;
-            while let Some(index) = pending.pop_first() {
-                if visited.insert(index) {
-                    rooted = rooted.or(summaries[index].rooted);
-                    pending.extend(&summaries[index].calls);
-                }
+            // What the receive calls and the tasks it starts run in the actor too.
+            let mut visited = (BTreeSet::new(), BTreeSet::new());
+            let mut pending = vec![summary];
+            let mut rooted = None;
+            while let Some(part) = pending.pop() {
+                rooted = rooted.or(part.rooted);
+                let calls = part.calls.iter().filter(|call| visited.0.insert(**call));
+                pending.extend(calls.map(|call| &summaries[*call]));
+                let tasks = part.tasks.iter().filter(|task| visited.1.insert(**task));
+                pending.extend(tasks.map(|task| &started[*task]));
             }
             if let Some(operation) = rooted {
                 return Err(error(format!(
@@ -535,7 +568,7 @@ pub(super) fn check(
                 )));
             }
         }
-        for choice in summary.conditionals {
+        for choice in &summary.conditionals {
             verify_choice(choice, "task", &summaries, declarations)?;
         }
     }
