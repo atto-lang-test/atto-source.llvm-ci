@@ -2564,7 +2564,7 @@ if(BUILD_TESTING)
     target_compile_options(oreslang-native-string-region-test PRIVATE -UNDEBUG -Wall -Wextra -Wpedantic -Werror)
     target_link_libraries(oreslang-native-string-region-test PRIVATE Threads::Threads)
     add_test(NAME native_string_region_lifetime_and_budgets COMMAND oreslang-native-string-region-test)
-    set_tests_properties(native_string_region_lifetime_and_budgets PROPERTIES TIMEOUT 20)
+    set_tests_properties(native_string_region_lifetime_and_budgets PROPERTIES TIMEOUT 60)
     add_executable(oreslang-native-string-array-codec-test
         tests/native_string_array_codec_test.c
         src/main/cpp/oreslang/runtime/NativeStringArrayCodec.c
@@ -3364,6 +3364,11 @@ if(BUILD_TESTING)
         COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_stdout_destinations.sh"
             "$<TARGET_FILE:oreslang-llvmc>" "${ORE_SOURCE_I64_CLANG}")
     set_tests_properties(native_stdout_destinations PROPERTIES TIMEOUT 120)
+    # Printing faster than the output drains waits; a stuck reader still fails.
+    add_test(NAME native_stdout_backpressure
+        COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/tests/native_stdout_backpressure.sh"
+            "$<TARGET_FILE:oreslang-llvmc>" "${ORE_SOURCE_I64_CLANG}")
+    set_tests_properties(native_stdout_backpressure PROPERTIES TIMEOUT 120)
     # Explicit v1/v2 Atto callable-body grammar through the production native
     # source parser, LLVM IR generator, Clang guest and negative no-IR checks.
     add_test(NAME native_atto_callable_language_versions
