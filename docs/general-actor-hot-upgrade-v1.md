@@ -19,6 +19,22 @@ A program from one compiler can load an actor image from the other.
   the same state. If not, new messages wait.
 - `tear_down` runs from the current code.
 
+### How long a message waits
+
+`tests/general_actor_upgrade_pause_v1.mjs` sends messages to a live actor one at a time while it is upgraded again and
+again. This is how much longer the first message of the new code took than an ordinary one, at the median of 300 upgrades on an
+Apple M4 Max that was busy with other work. Programs from atto-source.llvm and atto-source.cranelift use the same runtime.
+
+| Upgrade | LLVM | Cranelift |
+|---|---|---|
+| New code, same state | 0.05 ms | 0.05 ms |
+| Migration, 4 bytes of text | 0.05 ms | 0.05 ms |
+| Migration that copies 1 MiB of text | 0.08 ms | 0.09 ms |
+| Migration that copies 8 MiB of text | 1.4 to 2 ms | 2.9 ms |
+
+An ordinary message took about 0.25 ms, most of it in the pipes between the two programs. A pause that is much shorter
+than that cannot be seen here.
+
 ## What is refused
 
 The compiler writes the message and `init` types of each actor, by name and in
