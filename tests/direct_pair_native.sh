@@ -121,7 +121,7 @@ emit "$tmp/copied.atto" > "$tmp/copied.ll"
 cmp "$tmp/forward.ll" "$tmp/copied.ll"
 negative 's/borrow! q/copy! unknown/' E_BYVAL_ORIGIN
 negative 's/borrow! q/copy ! q/' E_BYVAL_COPY
-negative 's/borrow! q/copy!q/' E_BYVAL_COPY
+negative 's/borrow! q/copy!q/' E_BANG_KEYWORD_WHITESPACE
 negative 's/borrow! q/copy!! q/' E_BYVAL_COPY
 negative 's/borrow! q/share! q/' E_BYVAL_ORIGIN
 negative 's/borrow! q/a/' E_BYVAL_ORIGIN

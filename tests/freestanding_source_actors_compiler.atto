@@ -22,7 +22,7 @@ pub fnc main(): int {
     b.send(11);
     a.send(2);
     b.send(3);
-    stop a;
-    stop b;
+    stop! a;
+    stop! b;
     return 43;
 }

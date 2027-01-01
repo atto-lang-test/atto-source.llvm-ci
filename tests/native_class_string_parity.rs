@@ -782,6 +782,8 @@ fn main() {
         ("structured-owning-class-return", r#"define class ArrayOwnerFixture as pub val Array<int> values;end
           fnc make():ArrayOwnerFixture{val Array<int> values=new Array<int>();values.add(42);val ArrayOwnerFixture box=new ArrayOwnerFixture(take! values);for(let int index=0;index<1;index=index+1){return box;}return box;}
           pub fnc main():int{val result=make();return result.values.get(0)==42?0:1;}"#, ""),
+        ("iteration-break-releases-loan", r#"pub fnc main():int{val Array<int> a=new Array<int>();a.add(5);a.add(7);let int t=0;
+          for(const n of a){t=t+n;break;}a.add(9);return t==5&&a.get(2)==9?0:1;}"#, ""),
         ("iteration-mutable-record-read-loan", r#"define class Item as pub let int value=42;end
           pub fnc main():int{val Array<Item> a=new Array<Item>();a.add(new Item());let int total=0;for(const n of a){set total <- total+n.value;}return total==42?0:1;}"#, ""),
         ("mutable-record-array-exclusive-projection", r#"define class Item as pub let int value=1;end
@@ -1189,7 +1191,6 @@ fn main() {
         ("iteration-read-loan-mutation", r#"define class Item as pub let int value=1;end pub fnc main():int{val Array<Item> a=new Array<Item>();a.add(new Item());for(const n of a){set n.value <- 42;}return 0;}"#.to_owned(), foo.to_owned()),
         ("scoped-mutable-record-snapshot", r#"define class Item as pub let int value=1;end pub fnc main():int{val Item i=new Item();if(true){val Item j=i;}else{}fi return 0;}"#.to_owned(), foo.to_owned()),
         ("iteration-element-write", r#"define class Item as pub val int value;end pub fnc main():int{val Array<Item> a=new Array<Item>();for(const n of a){n.value=2;}return 0;}"#.to_owned(), foo.to_owned()),
-        ("iteration-break-without-cleanup", r#"pub fnc main():int{val Array<int> a=new Array<int>();for(const n of a){break;}return 0;}"#.to_owned(), foo.to_owned()),
         ("iteration-non-array-source", r#"pub fnc main():int{val int a=1;for(const n of a){}return 0;}"#.to_owned(), foo.to_owned()),
 
         ("owning-return-duplicate-array", "define class Pair as val Array<int> a;val Array<int> b;end fnc bad():Pair{val Array<int> values=new Array<int>();return new Pair(values,values);}pub fnc main():int{return 0;}".to_owned(), foo.to_owned()),

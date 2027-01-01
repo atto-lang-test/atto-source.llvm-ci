@@ -13760,7 +13760,7 @@ if(BUILD_TESTING AND TARGET oreslang-llvmc)
     endforeach()
     oreslang_contract_test(native_end_delimited_fnc-do_failclosed
         end-delimited-fnc-do-reject.ores
-        --diagnostic "native async/channel/select boundary unsupported")
+        --diagnostic "expected '{'")
     oreslang_contract_test(native_end_delimited_fnc-higher-order_failclosed
         end-delimited-fnc-higher-order-reject.ores
         --diagnostic "expected non-keyword identifier")

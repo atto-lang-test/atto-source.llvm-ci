@@ -64,6 +64,8 @@
 #include <array>
 #include <string_view>
 #include "llvm/Support/FileSystem.h"
+#include "llvm/Support/SHA256.h"
+#include "llvm/ADT/StringExtras.h"
 
 
 // Compiler failures can include guest-controlled tokens and filenames.
@@ -1031,7 +1033,7 @@ static int compile_command(int argc, char** argv) {
             if (compiler.empty())
                 throw std::runtime_error("cannot bind coverage to the compiler executable");
             const auto out = oreslang::emit_coverage_ir_v1(
-                source, argv[3], oreslang::package_interface::sha256(compiler));
+                source, argv[3], llvm::toHex(llvm::SHA256::hash(compiler), /*LowerCase=*/true));
             // Never overwrite a map: runs already recorded may name it.
             std::unique_ptr<std::FILE, int (*)(std::FILE*)> map(std::fopen(argv[4], "wx"), std::fclose);
             if (!map || std::fwrite(out.map.data(), 1, out.map.size(), map.get()) != out.map.size() ||

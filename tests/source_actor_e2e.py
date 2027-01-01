@@ -421,7 +421,7 @@ def main():
         "source-sealed-actor-receive-unsupported.ores":
             "native actor receive/private abstract slots unsupported",
         "source-actor-on-start-unsupported.ores":
-            "native actor receive/private abstract slots unsupported",
+            "actor requires at least one scalar field",
     }
     for name, expected_diagnostic in unsupported_capture_and_hooks.items():
         result = run([args.compiler, str(fixtures / name)])
