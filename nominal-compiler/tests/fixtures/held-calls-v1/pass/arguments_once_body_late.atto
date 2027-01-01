@@ -8,7 +8,7 @@ susp fnc later(rebind Item item): int {
 }
 susp fnc plain(int x): int { return x; }
 define class Log as pub let int n; end
-fnc note(borrow! mut Log log, int digit): int {
+fnc note(mut Log log, int digit): int {
   log.n = log.n * 10 + digit;
   return digit;
 }

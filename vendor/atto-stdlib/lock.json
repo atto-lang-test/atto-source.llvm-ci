@@ -1,8 +1,8 @@
 {
   "version": 1,
   "upstream": {
-    "commit": "bb9e95d45cb4ce9a75d9291cdcf899584f2e941f",
-    "tree": "3c1736420226bf2e50db101d2b45830a2c4d8580"
+    "commit": "60b0b163f4fcf3e950bee3526b5dec3dc937e8b9",
+    "tree": "07c446a9eb3882010ce7f8eeeea481c87f96eeb4"
   },
   "units": [
     {
@@ -83,6 +83,12 @@
       "output": "stdlib/alloc/byte_region.atto",
       "source_sha256": "063a373f2d1a46c43b211ffc07173d50a07f2c8004226b759329d0eb8319654e",
       "output_sha256": "063a373f2d1a46c43b211ffc07173d50a07f2c8004226b759329d0eb8319654e"
+    },
+    {
+      "source": "stdlib/alloc/contracts.atto",
+      "output": "stdlib/alloc/contracts.atto",
+      "source_sha256": "2abca4028255cc6968d9cc6b21e93239fec08a9b5ec0f1aced78073dd75b5a08",
+      "output_sha256": "2abca4028255cc6968d9cc6b21e93239fec08a9b5ec0f1aced78073dd75b5a08"
     },
     {
       "source": "stdlib/alloc/db_pool.atto",
@@ -390,6 +396,12 @@
       "output_sha256": "c7f6ac8a6daa828bfc301b3d5aaf91655503b96b636403518d5a77ba487ad38e"
     },
     {
+      "source": "stdlib/core/coordination.atto",
+      "output": "stdlib/core/coordination.atto",
+      "source_sha256": "4bc0bb97a99b515b823d6f1f785879f53403e37fbaca1b49153612a9456fa000",
+      "output_sha256": "4bc0bb97a99b515b823d6f1f785879f53403e37fbaca1b49153612a9456fa000"
+    },
+    {
       "source": "stdlib/core/counter_math.atto",
       "output": "stdlib/core/counter_math.atto",
       "source_sha256": "cc9233830cfd37233de2db34104e47cd265de8493b59a1eb7aca00aebf03fad7",
@@ -629,6 +641,12 @@
       "output": "stdlib/core/reactive.atto",
       "source_sha256": "38d149dc4e5084bc31a3b63f098ef9cc3661e9f15347cc1143587290ba8d2dfd",
       "output_sha256": "38d149dc4e5084bc31a3b63f098ef9cc3661e9f15347cc1143587290ba8d2dfd"
+    },
+    {
+      "source": "stdlib/core/reconcile_policy.atto",
+      "output": "stdlib/core/reconcile_policy.atto",
+      "source_sha256": "d1ce6ab60fbf5f507017368839b10a0726c356c368ffdec16dac870acf2a5dfc",
+      "output_sha256": "d1ce6ab60fbf5f507017368839b10a0726c356c368ffdec16dac870acf2a5dfc"
     },
     {
       "source": "stdlib/core/result.atto",

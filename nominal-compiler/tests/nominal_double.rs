@@ -132,7 +132,7 @@ fn a_replaced_array_or_store_is_read_afresh() {
         "define inverted class P as pub let double x; pub constructor(double x) { self.x = x; } end
          define class Box as
            pub let Array<double> ds;
-           pub constructor(take! Array<double> ds) { self.ds = take! ds; }
+           pub constructor(rebind Array<double> ds) { self.ds = take! ds; }
          end
          fnc sum(Array<double> xs): double {
            let double s = 0.0;

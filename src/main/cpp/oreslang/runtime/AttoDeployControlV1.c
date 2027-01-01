@@ -370,7 +370,7 @@ static AttoDeployStatusV1 cohort_status(void* cohort, AttoDeployOperationIdV1 id
 }
 static const AttoDeployTargetV1 cohort_ops = {
     cohort_load, cohort_retire, cohort_epoch, cohort_health, cohort_canary_tick, cohort_issue, cohort_submit, cohort_status,
-    NULL, NULL, NULL};
+    NULL, NULL, NULL, NULL};
 #endif
 
 static uint64_t epoch_of(const Cohort* e) { return e->ops->epoch(e->target); }
@@ -615,6 +615,12 @@ static void inspect(AttoDeployControlV1* c, Reply* r) {
         else put(r, "candidate_bps\tunknown\n");
         put(r, "members\t%zu\non_candidate\t%zu\nstable_unhealthy\t%zu\ncandidate_unhealthy\t%zu\n",
             h.stable_members + h.candidate_members, h.candidate_members, h.stable_unhealthy, h.candidate_unhealthy);
+        if (e->ops->drain) {
+            AttoDeployDrainReportV1 drain = {0};
+            e->ops->drain(e->target, &drain);
+            put(r, "draining\t%zu\nreceives_cancelled\t%" PRIu64 "\nmessages_lost\t%" PRIu64 "\n",
+                drain.draining, drain.receives_cancelled, drain.messages_lost);
+        }
         const char* const arguments = e->ops->arguments ? e->ops->arguments(e->target) : "";
         if (*arguments) put(r, "arguments\t%s\n", arguments);
         put_image(r, "stable", &e->stable, epoch == e->epoch);

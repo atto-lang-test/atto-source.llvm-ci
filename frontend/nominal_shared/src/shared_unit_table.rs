@@ -3,26 +3,23 @@
 use std::path::{Path, PathBuf};
 use std::{env, fs};
 
-/// `repository` is the folder that holds vendor/atto-stdlib/lock.json. The lock
-/// has one `"source"` and one `"output"` line per file, in this order.
+/// `repository` is the folder that holds vendor/atto-stdlib/lock.json. Programs get
+/// the original text in vendor/atto-stdlib/upstream, because the repository's own
+/// file can be a variant for another compiler.
 pub fn write(repository: &Path) {
     let root = repository.canonicalize().expect("repository folder");
-    let lock = root.join("vendor/atto-stdlib/lock.json");
+    let vendor = root.join("vendor/atto-stdlib");
+    let lock = vendor.join("lock.json");
     println!("cargo:rerun-if-changed={}", lock.display());
     let text = fs::read_to_string(&lock).expect("read the shared library lock");
     let mut units = Vec::new();
-    let mut name = None;
-    for line in text.lines() {
-        if let Some(source) = field(line, "source") {
-            let unit = source
-                .strip_prefix("stdlib/")
-                .and_then(|unit| unit.strip_suffix(".atto"));
-            name = Some(unit.expect("a stdlib/*.atto source").to_owned());
-        } else if let Some(output) = field(line, "output") {
-            let path = root.join(output);
-            println!("cargo:rerun-if-changed={}", path.display());
-            units.push((name.take().expect("source before output"), path));
-        }
+    for source in text.lines().filter_map(source) {
+        let unit = source
+            .strip_prefix("stdlib/")
+            .and_then(|unit| unit.strip_suffix(".atto"));
+        let path = vendor.join("upstream").join(source);
+        println!("cargo:rerun-if-changed={}", path.display());
+        units.push((unit.expect("a stdlib/*.atto source"), path));
     }
     assert!(!units.is_empty(), "no files in {}", lock.display());
     units.sort();
@@ -35,7 +32,8 @@ pub fn write(repository: &Path) {
     fs::write(out, table).expect("write the table of shared files");
 }
 
-fn field(line: &str, name: &str) -> Option<String> {
-    let rest = line.trim().strip_prefix(&format!("\"{name}\": \""))?;
-    Some(rest.trim_end_matches([',', '"']).to_owned())
+/// The lock has one `"source"` line for each file.
+fn source(line: &str) -> Option<&str> {
+    let rest = line.trim().strip_prefix("\"source\": \"")?;
+    Some(rest.trim_end_matches([',', '"']))
 }
