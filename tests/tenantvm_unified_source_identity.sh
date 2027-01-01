@@ -40,7 +40,7 @@ while IFS=' ' read -r blob path; do
   fi
   printf 'TENANTVM_EXACT_SOURCE_BLOB %s %s\n' "$path" "$blob"
 done <<'PINNED_GIT_BLOBS'
-ed796aa0853d23c59dcba80797c84f3f55d13fc1 src/main/cpp/oreslang/main.cpp
+b2d9142dc6506e5f0a3a9c60927ea91169362750 src/main/cpp/oreslang/main.cpp
 ac05a911c1fcbe55a770171950931776b63a814f tests/fixtures/tenantvm-trusted-scalar.atto
 cc0d1d146950928ac75b42dec80cf09b677db723 tests/native_tenantvm_atto_guest_test.cpp
 805d6951ee678cdab028f9685d4430fae3dfc8fb src/main/cpp/oreslang/runtime/OresVM.hpp
