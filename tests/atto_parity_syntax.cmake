@@ -186,6 +186,8 @@ run_case(class_owners "${fixtures}/class_owners.atto" 42)
 run_case(class_owner_returns "${fixtures}/class_owner_returns.atto" 42)
 run_case(class_owner_bindings "${fixtures}/class_owner_bindings.atto" 42)
 run_case(array_parameters "${fixtures}/array_parameters.atto" 42)
+run_case(mut_parameter_loans "${fixtures}/mut_parameter_loans.atto" 42)
+run_case(lend_self_for_writing "${fixtures}/lend_self_for_writing.atto" 42)
 run_case(array_field_replace "${fixtures}/array_field_replace.atto" 42)
 run_case(array_literals "${fixtures}/array_literals.atto" 42)
 run_case(inferred_class_locals "${fixtures}/inferred_class_locals.atto" 42)
@@ -228,6 +230,23 @@ reject_case(array_field_replace_shared_self
 reject_case(plain_class_parameter_write
   "define class C as\n  let mut int n;\n  constructor(int v) { self.n = v; }\n  pub add(mut self, int k): int { set self.n <- self.n + k; return self.n; }\nend\nfnc make(int v): C { return new C(v); }\nfnc bad(C c): int { return c.add(1); }\npub fnc main(): int { let mut c = make(3); return bad(c); }\n"
   "cannot mutably reborrow shared parameter 'c'")
+# mut belongs to the parameter. A call lends with borrow!, which needs an owner
+# that the caller may write.
+foreach(spelling "mut c" "mut! c")
+  string(MAKE_C_IDENTIFIER "call_argument_${spelling}" case_name)
+  reject_case(${case_name}
+    "define class C as\n  pub let int n;\n  constructor(int v) { self.n = v; }\nend\nfnc add(mut C c): void { set c.n <- c.n + 1; }\npub fnc main(): int { let mut C c = new C(1); add(${spelling}); return c.n; }\n"
+    "E_CALLSITE_MUT_REQUIRES_BORROW")
+endforeach()
+reject_case(borrow_argument_of_immutable_owner
+  "define class C as\n  pub let int n;\n  constructor(int v) { self.n = v; }\nend\nfnc add(mut C c): void { set c.n <- c.n + 1; }\npub fnc main(): int { let C c = new C(1); add(borrow! c); return c.n; }\n"
+  "cannot mutably borrow immutable owner 'c'")
+reject_case(borrow_argument_of_shared_parameter
+  "define class C as\n  pub let int n;\n  constructor(int v) { self.n = v; }\nend\nfnc add(mut C c): void { set c.n <- c.n + 1; }\nfnc pass(C c): void { add(borrow! c); }\npub fnc main(): int { let mut C c = new C(1); pass(c); return c.n; }\n"
+  "cannot mutably reborrow shared parameter 'c'")
+reject_case(borrow_argument_twice_for_writing
+  "define class C as\n  pub let int n;\n  constructor(int v) { self.n = v; }\nend\nfnc add(mut C c, C d): void { set c.n <- d.n; }\npub fnc main(): int { let mut C c = new C(1); add(borrow! c, c); return c.n; }\n"
+  "E_BORROW")
 reject_case(complement_of_bool
   "pub fnc main(): int { let bool b = true; return ~b; }\n"
   "bool operands are not allowed")

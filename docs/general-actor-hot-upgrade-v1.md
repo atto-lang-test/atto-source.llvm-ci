@@ -279,17 +279,21 @@ define actor Cart as
 ```
 
 ```sh
-atto-deploy stage   --cohort Cart --image v2.image --sha256 "$DIGEST" --key-argument 1
+atto-deploy stage   --cohort Cart --image v2.image --sha256 "$DIGEST" --key-argument customer
 atto-deploy traffic --cohort Cart --percent 5
 ```
 
 Now 5 percent of the customers have the new version, each with all of their
-carts. `--key-argument 1` names the first argument of the constructor. The choice
+carts. `customer` is an argument of the constructor. The choice
 holds until the version is promoted or dropped, also for a canary.
 
 - **Same customers everywhere.** Every process chooses the same customers. So do
   other actor types that are deployed from the same image with the same
   percentage and a key of the same type.
+- **The name** is the one in the version that runs now. `inspect` lists them:
+  `arguments customer:String,number:int`. A new version may rename an argument;
+  it still fits. The position works as well: `--key-argument 1`. A program from an
+  older compiler does not contain the names and shows no such line.
 - **The argument** is an `int` or a `String`. Any other type, or a position that
   the constructor does not have, gives `INVALID_ARGUMENT`. The program needs no
   change and no new build.

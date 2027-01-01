@@ -321,6 +321,33 @@ pub(super) fn export(
     module.define_data(id, desc).map_err(|e| e.to_string())
 }
 
+/// AttoSourceMailArgumentsV1: one text.
+const ARGUMENTS: usize = 16;
+
+/// The names and types of each actor's constructor arguments, in the same order
+/// as the descriptors. The names are not part of the contract: a version that
+/// only renames an argument still fits.
+fn emit_arguments(module: &mut IrModule, program: &Program) -> Result<(), String> {
+    let actors = &program.mail_actors;
+    let mut bytes = vec![0; actors.len() * ARGUMENTS];
+    let mut texts = Vec::new();
+    for (index, actor) in actors.iter().enumerate() {
+        let base = index * ARGUMENTS;
+        let mut text = actor.arguments.clone().into_bytes();
+        put64(&mut bytes, base + 8, text.len() as u64);
+        text.resize(text.len().max(1), 0);
+        let id = data(module, &format!("atto_mail_arguments_{index}"), text)?;
+        texts.push((base, id));
+    }
+    let mut table = DataDescription::new();
+    table.define(bytes.into_boxed_slice());
+    for (offset, id) in texts {
+        let value = module.declare_data_in_data(id, &mut table);
+        table.write_data_addr(offset as u32, value, 0);
+    }
+    export(module, "atto_source_mail_arguments_v1", &mut table)
+}
+
 /// One contract for each descriptor, in the same order. Only a program that
 /// accepts new actor code while it runs reads this table.
 fn emit_contracts(module: &mut IrModule, program: &Program) -> Result<(), String> {
@@ -428,6 +455,7 @@ pub(super) fn emit_descriptors(
     }
     export(module, "oreslang_source_mail_actor_table_v1", &mut table)?;
     emit_contracts(module, program)?;
+    emit_arguments(module, program)?;
     mail_schema::emit(module, graph, program)?;
     let mut count = DataDescription::new();
     count.define(

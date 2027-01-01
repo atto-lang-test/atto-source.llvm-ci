@@ -46,3 +46,14 @@ reject 'list! for x in take! [1, 2], -> x' E_LIST_OWNER
 reject 'list! for x in borrow! xs, for y in borrow! x, -> y' E_LIST_ITERABLE
 reject 'list! for x in borrow! xs, -> borrow! x' E_LIST_BORROW_ESCAPE
 reject 'list! for x in xs, -> borrow! xs' E_LIST_BORROW_ESCAPE
+# i64 and int64 are int, and boolean is bool: the output must be the same.
+spell() {
+    printf 'pub fnc main(): %s { val List<%s> xs = [1, 2]; val List<%s> f = list! for x in xs, -> x > 1; return 42; }\n' "$1" "$1" "$2" >"$root/in.atto"
+    "$frontend" "$root/in.atto"
+}
+spell int bool >"$root/expected"
+test -s "$root/expected"
+for names in 'int64 boolean' 'i64 bool'; do
+    spell ${names% *} ${names#* } | cmp - "$root/expected"
+done
+echo LIST_TYPE_SPELLINGS_PASS
