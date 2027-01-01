@@ -1,6 +1,7 @@
 #include "oreslang/types/NativeNumericErrorAbi.hpp"
 #include "oreslang/types/ActorSendOrder.hpp"
 #include "oreslang/backend/LlvmCodegen.hpp"
+#include "oreslang/backend/CLibraryNames.hpp"
 #include "oreslang/frontend/ArraySignatures.hpp"
 #include "oreslang/backend/VerifiedScalarPromotionV1.hpp"
 #include "oreslang/backend/IndexVerifiedLlvmCfgV1.hpp"
@@ -3248,9 +3249,13 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
                     throw std::runtime_error("native AOT specialized LLVM parameter ABI mismatch");
             }
         }
+        // A public function named read, close or poll would replace the C
+        // library's for the runtime that is linked into the same program.
+        const bool named_like_c_library = native_main && is_c_library_function(symbol);
         llvm::Function* declaration = llvm::Function::Create(
             signature,
-            (bounded_scalar_recursion || fn.native_internal || fn.async_source_i64 ||
+            (bounded_scalar_recursion || named_like_c_library ||
+             fn.native_internal || fn.async_source_i64 ||
              !fn.c_export_u32_symbol.empty() ||
              specialization != nullptr)
                 ? llvm::Function::InternalLinkage
@@ -7277,6 +7282,21 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
             throw std::runtime_error("invalid promoted closure scalar IR: "+post_errors.str());
     }
     if (cfg_functions) *cfg_functions = index_llvm_cfg_v1::functions(source, module);
+    // LLVM knows C library functions by name, private or not: at -O2 it turned a
+    // call of the program's own labs into the C one. A private function gets
+    // another name, a public one keeps its name and its calls are marked. Last,
+    // because earlier passes find functions by their symbol.
+    for (auto& fn : module) {
+        if (fn.isDeclaration() || !is_c_library_function(fn.getName().str())) continue;
+        if (fn.hasInternalLinkage()) {
+            fn.setName("atto." + fn.getName().str());
+            continue;
+        }
+        for (auto* user : fn.users())
+            if (auto* call = llvm::dyn_cast<llvm::CallBase>(user);
+                    call && call->getCalledOperand() == &fn)
+                call->addFnAttr(llvm::Attribute::NoBuiltin);
+    }
     std::string result;
     llvm::raw_string_ostream output(result);
     module.print(output, nullptr);

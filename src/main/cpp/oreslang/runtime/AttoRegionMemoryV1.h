@@ -20,9 +20,8 @@ typedef struct AttoRegionMemoryV1 {
     void (*release)(void *context, void *data);
 } AttoRegionMemoryV1;
 
-/* A freestanding runtime has no malloc: it uses the type, never these. */
+/* A build without an operating system has no malloc; its regions bring their own. */
 #if __STDC_HOSTED__
-
 static inline void *atto_region_take(const AttoRegionMemoryV1 *memory, size_t bytes) {
     return memory ? memory->allocate(memory->context, bytes) : malloc(bytes);
 }

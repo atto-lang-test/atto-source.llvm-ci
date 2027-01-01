@@ -309,6 +309,14 @@ if(WAT2WASM AND WASM2C AND WASM_RT_INCLUDE AND LOWER_CLANG AND Python3_FOUND)
             "-DGUEST=${GEN}/hostile_bounds" "-DCASES=${CMAKE_CURRENT_LIST_DIR}/hostile-suite/cases.tsv"
             -P "${CMAKE_CURRENT_LIST_DIR}/hostile-suite/run.cmake")
         set_tests_properties(tenant_vm_hostile_suite PROPERTIES TIMEOUT 120)
+        if(ATTO_DEFINITION)
+            # The same with compiled .atto actors.
+            add_executable(tenant_vm_atto_suite atto-suite/runner.c)
+            target_link_libraries(tenant_vm_atto_suite PRIVATE tenantvm Threads::Threads)
+            add_dependencies(tenant_vm_atto_suite tenant_vm_lowered_guests)
+            add_test(NAME tenant_vm_atto_suite COMMAND tenant_vm_atto_suite "${GEN}" "${CMAKE_CURRENT_LIST_DIR}/atto-suite/cases.tsv")
+            set_tests_properties(tenant_vm_atto_suite PROPERTIES TIMEOUT 120)
+        endif()
     endif()
     if(TENANT_VM_REQUIRE_ATTO_GUESTS)
         # Require the compiler-dependent source cases, not just the hostile .wat suite.
