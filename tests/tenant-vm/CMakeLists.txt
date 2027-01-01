@@ -259,6 +259,13 @@ if(WAT2WASM AND WASM2C AND WASM_RT_INCLUDE AND LOWER_CLANG AND CARGO)
     lower_guest(speculation_unclamped "${SPECULATION}" --test-define ORES_VM_TEST_MISPREDICT=1
         --test-define ORES_VM_TEST_NO_CLAMP=1)
 
+    # The tool looks for the clamps in the machine code. Here it has to find them in many places, and then not at all.
+    lower_guest(indirect "${CMAKE_CURRENT_LIST_DIR}/lowered/indirect.wat")
+    add_test(NAME tenant_vm_missing_clamp_is_refused COMMAND "${LOWER}" "${SPECULATION}" --out "${GEN}/no_clamp" ${LOWER_ARGS}
+        --test-define ORES_VM_TEST_NO_CLAMP=2)
+    set_tests_properties(tenant_vm_missing_clamp_is_refused PROPERTIES TIMEOUT 60
+        PASS_REGULAR_EXPRESSION "REFUSED: an indirect call without its clamp")
+
     # An actor with typed messages that lies to its adapter. Only an annotation can put its custom section there.
     set(TYPED_DEFINITION TENANT_VM_HAVE_TYPED_WAT)
     execute_process(COMMAND "${WAT2WASM}" --help OUTPUT_VARIABLE WAT2WASM_HELP)

@@ -13,6 +13,7 @@
 //! is pinned by digest, and only that digest should be loaded.
 mod admit;
 mod interface;
+mod machine;
 mod sha256;
 mod tools;
 
@@ -52,6 +53,15 @@ const ALLOWED_IMPORTS: &str = "
     ceil ceilf floor floorf trunc truncf nearbyint nearbyintf rint rintf
     sqrt sqrtf fabs fabsf copysign copysignf fmin fminf fmax fmaxf
     __cxa_finalize __cxa_atexit dyld_stub_binder __gmon_start__ _ITM_deregisterTMCloneTable _ITM_registerTMCloneTable";
+/// What the C library's start files and the linker put into each library on Linux.
+const C_LIBRARY_CODE: [&str; 6] = [
+    "deregister_tm_clones",
+    "register_tm_clones",
+    "__do_global_dtors_aux",
+    "_do_global_dtors_aux",
+    "frame_dummy",
+    "__clang_call_terminate",
+];
 const ALLOWED_WRITABLE_SYMBOL: &str = "g_host";
 
 /// Language features of wabt's tools. Each release turns more on by default, and some of them would break the addressing
@@ -403,6 +413,13 @@ fn imports(listing: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Without the names that an object only uses, such as those of the tenant's functions in the adapter.
+fn defined(listing: &str) -> String {
+    let defines =
+        |line: &&str| line.split_whitespace().rev().nth(1).is_some_and(|kind| !["U", "w", "v"].contains(&kind));
+    listing.lines().filter(defines).map(|line| format!("{line}\n")).collect()
+}
+
 /// The build must contain exactly what the adapter says it does: no surprises from wasm2c.
 fn check_library(options: &Options, objects: &[String], library: &str) -> Result<(), Refused> {
     let listing = options.limits.text("nm", &options.nm, &[if MACOS { "-g" } else { "-D" }, "-u", library])?;
@@ -431,7 +448,13 @@ fn check_library(options: &Options, objects: &[String], library: &str) -> Result
             return refuse("thread-local storage in lowered code: it can allocate during a turn");
         }
     }
-    Ok(())
+    let adapter = options.limits.text("nm", &options.nm, &[&objects[1]])?;
+    let adapter = defined(&adapter);
+    let trusted = imports(&adapter).into_iter().chain(C_LIBRARY_CODE).collect();
+    let code = options.limits.text("disassembly", &options.objdump, &["-d", "--no-show-raw-insn", library])?;
+    // A test build without clamps has none to find. With 2 instead of 1 it is refused, which a test wants to see.
+    let clamped = !options.guard && !options.test_defines.iter().any(|define| define == "ORES_VM_TEST_NO_CLAMP=1");
+    machine::check(machine::CPU, &code, &trusted, clamped)
 }
 
 fn compile(options: &Options, work: &Work, report: &Report, actors: &[String]) -> Result<String, Refused> {
