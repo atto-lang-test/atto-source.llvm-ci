@@ -81,22 +81,22 @@
 -            crate::linked_native::count_to(builder, base, counter, CALLS_MAX);
 +            unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter} {CALLS_MAX}");
          }
-@@ -1752,3 +1751,3 @@
+@@ -1753,3 +1752,3 @@
                          let counter = order[*site as usize];
 -                        crate::linked_native::count_hit(self.builder, base, counter);
 +                        unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter}");
                      }
-@@ -2225,3 +2224,3 @@
+@@ -2230,3 +2229,3 @@
  fn emit_function(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2554,3 +2553,3 @@
+@@ -2559,3 +2558,3 @@
  fn emit_wrapper(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2651,44 +2650,11 @@
+@@ -2656,44 +2655,11 @@
  
 -fn object_module() -> Result<ObjectModule, String> {
 -    let mut flags = settings::builder();
@@ -148,7 +148,7 @@
 +) -> Result<String, String> {
 +    emit_with(program, sanitize_address, |_| Ok(Counters::Refused))
  }
-@@ -2697,5 +2663,6 @@
+@@ -2702,5 +2668,6 @@
      program: &Program,
 -    counters: impl FnOnce(&mut ObjectModule) -> Result<Counters<'a, cranelift_module::DataId>, String>,
 -) -> Result<Vec<u8>, String> {
@@ -158,7 +158,7 @@
 +) -> Result<String, String> {
 +    let mut module = IrModule::new();
      if module.target_config().pointer_type() != I64 {
-@@ -2964,3 +2931,3 @@
+@@ -2969,3 +2936,3 @@
      }
 -    module.finish().emit().map_err(|e| e.to_string())
 -}

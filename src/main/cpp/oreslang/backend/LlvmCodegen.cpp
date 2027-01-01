@@ -188,24 +188,26 @@ llvm::AllocaInst* entry_alloca(llvm::IRBuilder<>& builder, llvm::Type* type, llv
     return slots.CreateAlloca(type, count, name);
 }
 
-// Console output is queued for the string region's writer thread, and a trap
-// ends the process before that thread has written it. Drain the queue ahead of
-// every trap in the finished module, so no trap lowering has to know whether
+// Console output is queued for the string region's writer thread, and a trap or
+// abort ends the process before that thread has written it. Drain the queue
+// ahead of every one in the finished module, so no lowering has to know whether
 // the program prints. Only synchronous guests may use the string region, so
 // the trapping thread always owns it; the call does nothing once it is closed.
-void drain_console_before_traps(llvm::Module& module) {
-    std::vector<llvm::CallInst*> traps;
+void drain_console_before_exits(llvm::Module& module) {
+    std::vector<llvm::CallInst*> exits;
     for (auto& function : module)
         for (auto& block : function)
             for (auto& instruction : block)
                 if (auto* call = llvm::dyn_cast<llvm::CallInst>(&instruction))
                     if (const auto* target = call->getCalledFunction();
-                            target && target->getIntrinsicID() == llvm::Intrinsic::trap)
-                        traps.push_back(call);
-    if (traps.empty()) return;
+                            target && (target->getIntrinsicID() == llvm::Intrinsic::trap ||
+                                target->getName() == "abort" ||
+                                target->getName() == "oreslang_int_array_unhandled_resource_failure"))
+                        exits.push_back(call);
+    if (exits.empty()) return;
     auto flush = module.getOrInsertFunction("ores_string_panic_flush",
         llvm::FunctionType::get(llvm::Type::getVoidTy(module.getContext()), false));
-    for (auto* trap : traps) llvm::IRBuilder<>(trap).CreateCall(flush);
+    for (auto* exit : exits) llvm::IRBuilder<>(exit).CreateCall(flush);
 }
 
 // Both operands are already lowered, so exclusive or always evaluates both.
@@ -7047,7 +7049,7 @@ static std::string emit_verified_llvm_ir_impl(const Program& source, bool wasm32
     }
     pending_cleanup_v1::report(module, !wasm32_target && !cortex_m_target);
     // A zero mask starts no writer, so such programs gain no runtime import.
-    if (native_main && console_mask) drain_console_before_traps(module);
+    if (native_main && console_mask) drain_console_before_exits(module);
     std::string diagnostics;
     llvm::raw_string_ostream errors(diagnostics);
     if (llvm::verifyModule(module, &errors)) {
