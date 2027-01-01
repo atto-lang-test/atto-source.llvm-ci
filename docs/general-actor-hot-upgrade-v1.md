@@ -371,3 +371,11 @@ The keys are defined in atto-common-source `contracts/v1/hot-deploy`. The
 
 `node tests/general_actor_upgrade_v1.mjs --compiler PATH` builds the programs
 in `tests/fixtures/general-actor-upgrade-v1` and runs every rule above.
+
+`node tests/general_actor_upgrade_rules_v1.mjs --compiler PATH --common PATH` compares
+what a waiting actor does with the shared rules `upgrade_wait` and `upgrade_send` of
+atto-common-source. `--common` is a checkout of that repository. One difference is known:
+if the state fields are the same, this runtime does not wait for suspended receives,
+so old and new code can take turns on one actor. Rule 13 of atto-spec chapter 27 does
+not allow that. The test lists the difference and fails if it goes away or if there is
+another one.
