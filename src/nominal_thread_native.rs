@@ -187,10 +187,10 @@ impl Lower<'_, '_> {
             }
             CliOp::ThreadRun => {
                 let out = self.cli_stack(1);
-                let untrapped = constant(self.builder, 0);
-                let args = [args.as_slice(), &[out, untrapped]].concat();
+                let error = self.cli_stack(2);
+                let args = [args.as_slice(), &[out, error]].concat();
                 let status = call(self.builder, run, &args);
-                self.http_status(status);
+                self.receipt_status(status, error)?;
                 Ok(self.builder.ins().load(I64, MemFlagsData::new(), out, 0))
             }
             CliOp::ThreadRunResult(schema) => self.cli_checked(

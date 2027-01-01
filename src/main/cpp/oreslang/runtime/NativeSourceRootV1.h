@@ -9,10 +9,14 @@ extern "C" {
  * context-owned capability handles or checked invocation String handles. */
 typedef struct OresSourceRootContextV1 OresSourceRootContextV1;
 /* THROWN is a stage callback's graph-handled source exception, distinct
- * from panic/fatal failure. Root/task callbacks retain their existing ABI. */
+ * from panic/fatal failure. A task callback returns THROWN or RAISED with its
+ * Error record in the result slot; FAILED is a panic. OP_RAISED hands a raised
+ * child error to the parent task. */
 enum { ORES_SOURCE_ROOT_FAILED = 0, ORES_SOURCE_ROOT_SUSPENDED = 1,
-       ORES_SOURCE_ROOT_COMPLETED = 2, ORES_SOURCE_ROOT_THROWN = 3 };
-enum { ORES_SOURCE_OP_DENIED = 0, ORES_SOURCE_OP_OK = 1, ORES_SOURCE_OP_ERROR = 2 };
+       ORES_SOURCE_ROOT_COMPLETED = 2, ORES_SOURCE_ROOT_THROWN = 3,
+       ORES_SOURCE_ROOT_RAISED = 4 };
+enum { ORES_SOURCE_OP_DENIED = 0, ORES_SOURCE_OP_OK = 1, ORES_SOURCE_OP_ERROR = 2,
+       ORES_SOURCE_OP_RAISED = 3 };
 enum { ORES_SOURCE_AWAIT_DENIED = 0, ORES_SOURCE_AWAIT_READY = 1, ORES_SOURCE_AWAIT_PARKED = 2 };
 enum { ORES_SOURCE_LINE_EOF = 0, ORES_SOURCE_LINE_VALUE = 1, ORES_SOURCE_LINE_ERROR = 2 };
 /* Failure is materialized by generated code as typed IoError/DbError,
