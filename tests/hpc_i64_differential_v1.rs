@@ -315,8 +315,7 @@ fn main() {
         successful_at(
             "native_clang_link", "clang",
             &[
-                // The IR names no target, so Clang warns that it picks one.
-                &format!("-O{level}"), "-Wno-override-module",
+                &format!("-O{level}"),
                 "-x", "ir", ir_str, "-x", "c", "-std=c11",
                 "-Wall", "-Wextra", "-Werror", "-Wpedantic",
                 c_str, "-o", binary_str,
