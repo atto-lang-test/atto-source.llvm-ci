@@ -84,6 +84,16 @@ int await_ticket(atto_fs_async_service* service, const atto_fs_host_actor& actor
     } while (std::chrono::steady_clock::now() < give_up);
     return -ETIMEDOUT;
 }
+
+// A submission never waits for the service lock, so it answers EAGAIN while the worker holds it.
+template <class Submit> int accepted(Submit submit) {
+    const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    for (;;) {
+        const int rc = submit();
+        if (rc != -EAGAIN || std::chrono::steady_clock::now() >= give_up) return rc;
+        sched_yield();
+    }
+}
 } // namespace
 
 int main() {
@@ -133,16 +143,16 @@ int main() {
     std::uint64_t ticket = 0;
     std::uint8_t output[64] = {};
     std::size_t size = 0;
-    assert(atto_fs_async_submit_read(old, &owner, "data/input.txt", sizeof(output), &ticket) == 0);
+    assert(accepted([&] { return atto_fs_async_submit_read(old, &owner, "data/input.txt", sizeof(output), &ticket); }) == 0);
     assert(await_ticket(old, owner, ticket, output, sizeof(output), &size) == 0);
     assert(size == 10u && std::memcmp(output, "authorized", size) == 0);
-    assert(atto_fs_async_submit_write(old, &owner, "out/copy.txt", output, size, &ticket) == 0);
+    assert(accepted([&] { return atto_fs_async_submit_write(old, &owner, "out/copy.txt", output, size, &ticket); }) == 0);
     assert(await_ticket(old, owner, ticket, nullptr, 0, &size) == 0);
     expect_file(copy, "authorized");
 
     // Live actor restart preserves actor_ref but increments FS incarnation.
     // Its old service and outstanding tickets can NEVER be used again.
-    assert(atto_fs_async_submit_read(old, &owner, "data/input.txt", 64u, &ticket) == 0);
+    assert(accepted([&] { return atto_fs_async_submit_read(old, &owner, "data/input.txt", 64u, &ticket); }) == 0);
     const auto restarted = host.call(actor.actor, words(RESTART_ADD_THEN_TRAP, 1)).get();
     assert(restarted.status == Status::ActorRestarted);
     assert(atto_fs_async_owner_matches(old, &owner) == 0);

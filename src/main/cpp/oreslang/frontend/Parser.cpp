@@ -1563,6 +1563,12 @@ public:
         module_names_.insert(modules->bound.begin(), modules->bound.end());
     }
 
+    /** `borrow! c` or `borrow! mut c` of a named place. */
+    static bool is_class_loan(const Expression& e) {
+        return (e.kind == Expression::Kind::Borrow || e.kind == Expression::Kind::BorrowMut) &&
+            e.left && e.left->kind == Expression::Kind::Variable;
+    }
+
     // Shared by the ordinary callable parser and the closed aggregate
     // lowerer. A two-token "byval p" or "rebind p" can name a nominal
     // type. Neither that spelling nor a name-first binding is a modifier.
@@ -8295,11 +8301,10 @@ private:
                         name_first = true;
                     }
                 }
-                if (!name_first && (token_.text=="byval" ||
-                        (token_.text=="rebind" && peek_next().text=="byval"))) {
+                if (!name_first && (token_.text=="byval" || token_.text=="rebind")) {
                     read_passing_prefix(parameter,true);
-                    if (parameter.rebindable && parameter.passing!=Parameter::Passing::Direct)
-                        fail("E_BYVAL_MODE: unsupported rebind prefix");
+                    parameter.receives_owner = parameter.rebindable &&
+                        parameter.passing!=Parameter::Passing::Direct;
                 }
                 if (token_.text == "take") {
                     const auto marker_offset = token_.offset + token_.text.size();
@@ -8310,8 +8315,14 @@ private:
                     parameter.takes_owner = true;
                 }
                 const bool explicit_mutable_formal = !parameter.takes_owner && accept("mut");
+                if (parameter.receives_owner && !name_first && peek_next().text == ":") {
+                    parameter.name = identifier();
+                    require(":");
+                    name_first = true;
+                }
                 if (explicit_mutable_formal) {
                     parameter.mode = Parameter::Mode::BorrowMut;
+                    parameter.receives_owner = parameter.writes_referent = true;
                 } else if (!parameter.takes_owner && token_.text == "borrow") {
                     const auto marker_offset = token_.offset + token_.text.size();
                     advance();
@@ -8373,6 +8384,9 @@ private:
                 }
                 if (explicit_mutable_formal && parameter.class_name.empty() && !parameter.int_array)
                     fail("native mut formal requires a nominal class referent");
+                if (parameter.class_name.empty() && parameter.receives_owner && !explicit_mutable_formal)
+                    fail("native rebind formal requires a nominal class referent");
+                if (parameter.class_name.empty()) parameter.receives_owner = false;
                 if (parameter.takes_owner && parameter.class_name.empty())
                     fail("native take! formal requires a nominal class owner");
                 if (token_.text == "?")
@@ -9256,6 +9270,8 @@ private:
                             binding.move_source = binding.initializer->left->name;
                             binding.move_class = true;
                             binding.initializer.reset();
+                        } else if (is_class_loan(*binding.initializer)) {
+                            binding.named_class_loan = true;
                         } else if (binding.initializer->kind != Expression::Kind::Call &&
                                 binding.initializer->kind != Expression::Kind::Conditional &&
                                 binding.initializer->kind != Expression::Kind::ArrayCall)

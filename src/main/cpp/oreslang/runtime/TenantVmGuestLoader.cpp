@@ -1,4 +1,5 @@
 #include "oreslang/runtime/TenantVmGuestLoader.hpp"
+#include "oreslang/runtime/AttoElfWholeV1.h"
 
 #include <algorithm>
 #include <array>
@@ -179,6 +180,10 @@ LoadedGuest load_guest_library_checked(const std::string& path, const std::strin
     // resolved, and its result is not a guest bearer capability.
     if (verifier && !verifier(bytes.data(), bytes.size(), context)) {
         out.error = "guest library failed its admission check";
+        return out;
+    }
+    if (atto_elf_is_cut_short_v1(bytes.data(), bytes.size())) {
+        out.error = "guest library is cut short";
         return out;
     }
     std::string name;
