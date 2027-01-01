@@ -40,6 +40,7 @@ void urls() {
     CHECK(url("http://a.b:8080?x").target == "/?x" && url("http://a.b:8080?x").authority() == "a.b:8080");
     CHECK(url("http://a.b").target == "/" && url("http://a.b:80/").authority() == "a.b");
     CHECK(url("http://[::1]:81/").authority() == "[::1]:81" && url("http://[::1]/").is_address);
+    CHECK(url("http://[::ffff:8.8.8.8]:81/").authority() == "[::ffff:8.8.8.8]:81");
     CHECK(url("http://127.0.0.1/").address == url("http://[::ffff:127.0.0.1]/").address);
     for (const char* bad : {"", "example.com", "ftp://a.b/", "file:///etc/passwd", "http://", "http:///x", "http://a b/", "http://a.b/ x", "http://a.b/\r\nX: 1",
                             "http://user@a.b/", "http://a.b@c.d/", "http://a.b#@c.d/", "http://a.b\\@c.d/", "http://a.b:0/", "http://a.b:65536/",
