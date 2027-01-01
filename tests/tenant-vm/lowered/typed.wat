@@ -13,7 +13,7 @@
 (module
   (import "env" "memory" (memory 2 2))
   (import "env" "atto_vm_send" (func $send (param i64 i32 i32) (result i32)))
-  (@custom "atto.tenant.actors.v1" "state_bytes\t64\nactor\tPair\nmessage\tint\tatto.type.v1.6da88c34ba124c41f977db66a4fc5c1a951708d285c81bb0d47c3206f4c27ca8\tI\n")
+  (@custom "atto.tenant.actors.v1" "state_bytes\t64\nactor\tPair\nstate\tatto.state.v1.0000000000000000000000000000000000000000000000000000000000000001\nmessage\tint\tatto.type.v1.6da88c34ba124c41f977db66a4fc5c1a951708d285c81bb0d47c3206f4c27ca8\tI\n")
   (global $at (mut i32) (i32.const 1024))
   (global $length (mut i32) (i32.const 0))
   ;; At 1024: the sum, a word that is always 7, the copy of the sum, and the starts.
@@ -24,7 +24,8 @@
   (func (export "atto_state_length") (result i32) (global.get $length))
   (func (export "atto_restore") (param $length i32)
     (if (i32.ne (local.get $length) (i32.const 32)) (then unreachable))
-    (if (i64.ne (i64.load (i32.const 1032)) (i64.const 7)) (then unreachable)))
+    (if (i64.ne (i64.load (i32.const 1032)) (i64.const 7)) (then unreachable))
+    (global.set $length (local.get $length)))
   (func (export "atto_turn_0") (param $in i32) (param $size i32) (param $out i32) (param $room i32) (param $turn i64) (result i64)
     (local $op i64) (local $value i64) (local $said i64)
     (if (i32.eqz (local.get $size)) (then

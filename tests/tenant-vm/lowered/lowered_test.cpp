@@ -62,6 +62,7 @@ VmSpec spec(const std::string& id, const LoadedGuest& guest, std::uint32_t deadl
     s.tenant_id = id;
     s.module = guest.module;
     s.module_owner = guest.owner;
+    s.contract = guest.contract;
     s.limits.turn_deadline_ms = deadline_ms;
     return s;
 }
@@ -435,6 +436,32 @@ void typed_actor_a_fault_in_a_commit_cannot_tear_state() {
     CHECK((run("typed_fault") == Four{6, 6, 2, 3}));
     const Four torn = run("typed_unsafe");
     CHECK(torn[0] != torn[1]); // so the case above would notice
+}
+
+void typed_actor_goes_on_with_another_version() {
+    TypedActor t("typed");
+    const LoadedGuest first = load("typed"), next = load("typed_next"), other = load("typed_other_state"), silent = load("typed_silent");
+    if (!t.guest.module || !next.module || !other.module || !silent.module) return;
+    const auto upgrade = [&](const LoadedGuest& to) {
+        return t.host.upgrade(t.vm, {to.module, to.owner, to.contract}, std::chrono::milliseconds(5000)).status;
+    };
+    const VmActor fresh = t.host.spawn_actor(t.vm, 0).actor;
+    CHECK((four(t.call(0, 5).payload) == Four{5, 5, 1, 1}));
+    CHECK(silent.contract == nullptr);
+    CHECK_STATUS(upgrade(silent), Status::NoContract);
+    CHECK_STATUS(upgrade(other), Status::StateChanged);
+    CHECK((four(t.call(0, 1).payload) == Four{6, 6, 1, 2}));
+    CHECK_STATUS(upgrade(next), Status::Ok);
+    CHECK((four(t.call(0, 5).payload) == Four{16, 16, 1, 3})); // adds twice, and did not start again
+    CHECK_STATUS(t.call(3).status, Status::ActorRestarted);
+    CHECK((four(t.call(0, 1).payload) == Four{18, 18, 2, 5})); // a restart does
+    CHECK((four(t.host.call(fresh, pair(0, 1)).get().payload) == Four{2, 2, 1, 1})); // it had never started
+    // There and back without a turn between, then a fault before the first turn has ended.
+    CHECK_STATUS(upgrade(first), Status::Ok);
+    CHECK_STATUS(upgrade(next), Status::Ok);
+    CHECK_STATUS(upgrade(first), Status::Ok);
+    CHECK_STATUS(t.call(3).status, Status::ActorRestarted);
+    CHECK((four(t.call(0, 1).payload) == Four{19, 19, 3, 7}));
 }
 
 // As a CPU that predicted the check wrongly would: run on, with a place for the state that is not the actor's.
@@ -889,6 +916,7 @@ const Case cases[] = {
     {"typed_actor_may_keep_its_state_anywhere_it_owns", typed_actor_may_keep_its_state_anywhere_it_owns},
     {"typed_actor_a_fault_in_a_commit_cannot_tear_state", typed_actor_a_fault_in_a_commit_cannot_tear_state},
     {"typed_actor_clamps_what_its_check_let_through", typed_actor_clamps_what_its_check_let_through},
+    {"typed_actor_goes_on_with_another_version", typed_actor_goes_on_with_another_version},
 #endif
 #if defined(TENANT_VM_HAVE_TYPED_ATTO)
     {"typed_atto_actors_start_and_message_each_other", typed_atto_actors_start_and_message_each_other},

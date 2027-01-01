@@ -36,6 +36,7 @@ typedef struct {
 #endif
     uint32_t ready;
     uint32_t main_ran;
+    uint32_t taken_over; /* the host sets it after a hot upgrade, see AttoVmKindContract */
 } Blob;
 
 /* The same value for every turn of a host: its host API. Never reachable from guest code. */
@@ -227,6 +228,8 @@ typedef struct {
 #else
 #define ORES_VM_REQUIRE(ok) do { if (!(ok)) wasm_rt_trap(WASM_RT_TRAP_OOB); } while (0)
 #endif
+/* Otherwise the check of where the state is would wrap around. */
+_Static_assert(ORES_VM_STATE_BYTES <= ORES_VM_MEMORY_BYTES, "an actor keeps more than its memory holds");
 typedef u64 (*TypedTurn)(w2c_guest*, u32 input, u32 length, u32 output, u32 capacity, u64 turn);
 
 static uint8_t* state_block(Blob* blob, uint32_t length) {
@@ -263,9 +266,12 @@ static inline __attribute__((always_inline)) int64_t typed_turn(TypedTurn run, c
             memcpy(state_block(blob, length), stored->slots[version & 1], length);
             w2c_guest_atto_restore(&blob->instance, length);
         }
-        /* The start hook, in a turn of its own: a message that fails does not undo it. */
-        if (run(&blob->instance, input - state, 0, output - state, capacity, stored->turns)) wasm_rt_trap(WASM_RT_TRAP_OOB);
-        commit(host, blob, stored);
+        /* The start hook, in a turn of its own: a message that fails does not undo it. An actor that only got new code has
+         * started before, unless it had no turn yet that it could keep. */
+        if (!blob->taken_over || !version) {
+            if (run(&blob->instance, input - state, 0, output - state, capacity, stored->turns)) wasm_rt_trap(WASM_RT_TRAP_OOB);
+            commit(host, blob, stored);
+        }
         blob->ready = 1;
     }
     if (!input_length) return -2; /* to the module this means a start, which is not for others to send */
@@ -313,3 +319,14 @@ static const OresVmGuestKind kinds[] = {{turn, ORES_VM_MEMORY_BYTES, 0, ORES_VM_
 
 __attribute__((visibility("default"))) const OresVmGuestModule ores_vm_guest_module = {
     ORES_VM_GUEST_ABI_VERSION, sizeof kinds / sizeof kinds[0], kinds};
+
+#if defined(ATTO_VM_HAS_CONTRACT)
+/* One line for each kind: the digests of its interface and of its state. */
+#define ATTO_VM_TAKEN_OVER_AT offsetof(Blob, taken_over)
+static const AttoVmKindContract contracts[] = {
+#include "contract.inc"
+};
+_Static_assert(sizeof contracts / sizeof contracts[0] == sizeof kinds / sizeof kinds[0], "a contract for each kind");
+__attribute__((visibility("default"))) const AttoVmGuestContract atto_vm_guest_contract = {
+    ATTO_VM_CONTRACT_VERSION, sizeof contracts / sizeof contracts[0], contracts};
+#endif
