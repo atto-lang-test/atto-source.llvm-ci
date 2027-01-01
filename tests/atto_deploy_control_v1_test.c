@@ -9,8 +9,12 @@
  *       With a store it starts from the recorded image; exit 10 + status if that
  *       fails, and "crash" makes it exit 9 before it reports a good start.
  */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE   /* lstat, setenv, symlink */
+#endif
 #include "oreslang/runtime/AttoDeployControlV1.h"
 
+#include <fcntl.h>
 #include <inttypes.h>
 #include <poll.h>
 #include <pthread.h>
@@ -19,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -246,6 +251,68 @@ static void socket_rules(const char* dir) {
     CHECK(rmdir(open_dir) == 0);
 }
 
+static int exists(const char* dir, const char* name) {
+    char path[160];
+    struct stat s;
+    snprintf(path, sizeof path, "%s/%s", dir, name);
+    return lstat(path, &s) == 0;
+}
+
+/* Sockets that are found by the name of a service. */
+static void service_rules(const char* dir) {
+    char base[80], shop[100], path[160], mine[40], second[40];
+    AttoDeployControlV1 *one = NULL, *two = NULL;
+    snprintf(base, sizeof base, "%s/d", dir);
+    snprintf(shop, sizeof shop, "%s/shop", base);
+    snprintf(mine, sizeof mine, "%ld.sock", (long)getpid());
+    snprintf(second, sizeof second, "%ld-1.sock", (long)getpid());
+    const char* const bad[] = {"", ".", "..", ".lock", "-a", "_a", "Shop", "a/b", "a b", "a\n", "a\xc3\xa4",
+                               "1234567890123456789012345678901234567890123456789"};
+    CHECK(setenv("ATTO_DEPLOY_DIR", base, 1) == 0);
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i)
+        CHECK(atto_deploy_control_open_service_v1(bad[i], &one) == ATTO_DEPLOY_INVALID_ARGUMENT && !one);
+    CHECK(atto_deploy_control_open_service_v1(NULL, &one) == ATTO_DEPLOY_INVALID_ARGUMENT);
+    CHECK(!exists(dir, "d"));
+
+    /* Both directories are made, private. A second endpoint gets another name. */
+    CHECK(atto_deploy_control_open_service_v1("shop", &one) == ATTO_DEPLOY_OK);
+    struct stat s;
+    CHECK(stat(base, &s) == 0 && (s.st_mode & 0777) == 0700 && stat(shop, &s) == 0 && (s.st_mode & 0777) == 0700);
+    CHECK(atto_deploy_control_open_service_v1("shop", &two) == ATTO_DEPLOY_OK);
+    CHECK(exists(shop, mine) && exists(shop, second));
+    CHECK(atto_deploy_control_close_v1(two) == 0 && !exists(shop, second));
+
+    /* What a dead process left is removed. A live socket and other files stay. */
+    struct sockaddr_un a = {.sun_family = AF_UNIX};
+    CHECK((size_t)snprintf(a.sun_path, sizeof a.sun_path, "%s/99999999.sock", shop) < sizeof a.sun_path);
+    const int dead = socket(AF_UNIX, SOCK_STREAM, 0);
+    CHECK(bind(dead, (struct sockaddr*)&a, sizeof a) == 0 && close(dead) == 0);
+    snprintf(path, sizeof path, "%s/99999998.sock", shop);
+    fclose(fopen(path, "w"));
+    CHECK(atto_deploy_control_open_service_v1("shop", &two) == ATTO_DEPLOY_OK);
+    CHECK(!exists(shop, "99999999.sock") && exists(shop, "99999998.sock") && exists(shop, mine));
+    CHECK(atto_deploy_control_close_v1(two) == 0 && atto_deploy_control_close_v1(one) == 0 && !exists(shop, mine));
+
+    /* Another process is starting, and does not get on. */
+    snprintf(path, sizeof path, "%s/.lock", shop);
+    const int lock = open(path, O_RDWR);
+    CHECK(lock >= 0 && flock(lock, LOCK_EX) == 0);
+    CHECK(atto_deploy_control_open_service_v1("shop", &one) == ATTO_DEPLOY_BUSY && !one);
+    close(lock);
+
+    /* Directories that others can enter, or that lead elsewhere. */
+    CHECK(chmod(shop, 0750) == 0 && atto_deploy_control_open_service_v1("shop", &one) == ATTO_DEPLOY_INVALID_ARGUMENT);
+    CHECK(chmod(shop, 0700) == 0 && chmod(base, 0701) == 0);
+    CHECK(atto_deploy_control_open_service_v1("shop", &one) == ATTO_DEPLOY_INVALID_ARGUMENT && chmod(base, 0700) == 0);
+    snprintf(path, sizeof path, "%s/link", base);
+    CHECK(symlink("shop", path) == 0 && atto_deploy_control_open_service_v1("link", &one) == ATTO_DEPLOY_INVALID_ARGUMENT);
+    CHECK(setenv("ATTO_DEPLOY_DIR", "relative", 1) == 0);
+    CHECK(atto_deploy_control_open_service_v1("shop", &one) == ATTO_DEPLOY_INVALID_ARGUMENT);
+    snprintf(path, sizeof path, "%s/%0100d", dir, 0);
+    CHECK(setenv("ATTO_DEPLOY_DIR", path, 1) == 0);
+    CHECK(atto_deploy_control_open_service_v1("shop", &one) == ATTO_DEPLOY_INVALID_ARGUMENT && unsetenv("ATTO_DEPLOY_DIR") == 0);
+}
+
 static void malformed(void) {
     static const char* const bad[] = {
         "", "nope", "inspect\t", "inspect\tcounter", "issue", "issue\tother", "receipt\tcounter\t1", "receipt\tcounter\t1\t0",
@@ -339,6 +406,7 @@ int main(int argc, char** argv) {
     CHECK(argc == 7 && strcmp(argv[1], "self") == 0);
     pthread_t thread;
     socket_rules(argv[2]);
+    service_rules(argv[2]);
     open_cohort();
     CHECK((size_t)snprintf(socket_path, sizeof socket_path, "%s/c.sock", argv[2]) < sizeof socket_path);
     CHECK(atto_deploy_control_open_v1(socket_path, &control) == ATTO_DEPLOY_OK);

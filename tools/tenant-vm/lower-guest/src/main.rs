@@ -526,6 +526,7 @@ fn lower(options: &Options) -> Result<String, Refused> {
         Ok(text.lines().next().unwrap_or("").to_string())
     };
     let input = options.input.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+    // contracts/tenant-vm-guest-v1 defines the manifest, and a new field needs a new version of it.
     let (mode, name) = (if options.guard { "guard" } else { "bounds" }, library_name());
     let actors = kinds.map_or(0, |kinds| kinds.actors);
     let main = kinds.filter(|kinds| kinds.main).map_or("null".into(), |kinds| kinds.actors.to_string());
