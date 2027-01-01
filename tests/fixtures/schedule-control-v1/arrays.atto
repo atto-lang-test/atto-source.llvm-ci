@@ -39,7 +39,7 @@ define actor Shelf as
     });
     self.handle_state(critical-write |s| -> { s.items.push(new Item(two)); });
     await process.sleep_async(1);
-    self.handle_state(critical-write |s| -> { set s.counts <- [7]; });
+    self.handle_state(critical-write |s| -> { set s.counts <- [1]; });
   }
 end
 pub fnc main(): int {
