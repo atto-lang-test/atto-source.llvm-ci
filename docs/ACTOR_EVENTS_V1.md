@@ -45,9 +45,10 @@ message contents.
 Tab-separated lines:
 
 ```
-atto-actor-events-v1
+atto-actor-events-v2
+image  ID  SITES
 actor  ID  NAME  KEPT  DROPPED
-event  SEQUENCE  ACTOR  INCARNATION  IMAGE  KIND  PEER  MAIL
+event  SEQUENCE  ACTOR  INCARNATION  IMAGE  KIND  PEER  MAIL  SITE
 end  EVENTS
 ```
 
@@ -58,7 +59,11 @@ end  EVENTS
 - `IMAGE` is the code that the actor ran, as in `atto deploy`; 1 is the program.
 - `PEER` is the spawned actor or the receiver. `MAIL` is the number of the
   message in the receiver's mailbox. `-` means none.
+- `SITE` is the statement that spawned or sent, as a row of the compiler's list.
+  `-` means that the guest did not say. `SITES` is the digest that names the list
+  of an image; images without a list have no line.
 - A file without the `end` line is not complete.
+- Version 1 had no `image` lines and no `SITE`.
 
 ## Limits
 
@@ -70,6 +75,21 @@ Recording allocates nothing, takes no lock and cannot fail. The buffers take
 about 12 KiB for each actor. They stay until the program ends, so this is for
 debugging and not for a server that spawns actors without end.
 
-There are no source positions yet: an event names the actor, not the statement.
+## Source positions
+
+A guest that was compiled for debugging says where it spawns and sends. Right
+before each `ores_source_mail_spawn`, `_start`, `_send` and `_broadcast` it calls
+
+```c
+void atto_source_mail_site_v1(const uint8_t *sites, uint64_t row);
+```
+
+`sites` points to the 32-byte digest of the list and `row` is the statement. The
+runtime keeps both only until that next call returns, so a call that says nothing
+never gets the statement of another one. `build-native-source-cli.sh` refuses such
+a guest without `ATTO_ACTOR_EVENTS=1`.
+
+atto-source.cranelift compiles such guests with `emit-debug-nominal-object-v1`,
+which also writes the list. The LLVM compiler does not yet.
 
 `tests/actor_events_v1.mjs` checks all of this on compiled guests.

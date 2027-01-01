@@ -46,6 +46,11 @@ int32_t ores_source_mail_send(int64_t actor, uint64_t message, int64_t payload, 
  * the stored state. What the hook writes then is kept only if it says so;
  * otherwise the hook is the actor's initializer and the stored state wins. */
 int32_t ores_source_mail_restarted(uint64_t keep_writes, int64_t *out);
+/* Only in a runtime that records actor events, and only called by a guest that
+ * was compiled for debugging: the next spawn, start, send or broadcast of this
+ * thread comes from statement `row` of the list that the 32 bytes at `sites`
+ * name. It changes nothing that the guest can observe. */
+void atto_source_mail_site_v1(const uint8_t *sites, uint64_t row);
 /* ActorSlot: reserve opens the mailbox, start runs the actor once, and drop
  * ends a slot that was never started. */
 int32_t ores_source_mail_reserve(uint64_t descriptor, int64_t *out_actor);

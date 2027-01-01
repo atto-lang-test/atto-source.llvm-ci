@@ -24,8 +24,13 @@ const run = promisify(execFile);
 const work = mkdtempSync(join(realpathSync(tmpdir()), 'atto-actor-events-'));
 const BUFFER = 256;
 
-async function build(name, events) {
-  const source = join(programs, `${name}.atto`), object = join(work, `${name}.o`), output = join(work, `${name}-${events}`);
+async function link(object, output, events) {
+  await run('bash', [join(root, 'scripts/build-native-source-cli.sh'), object, output],
+    { env: { ...process.env, SANITIZE: option('sanitize', '0'), ATTO_ACTOR_EVENTS: events, ATTO_RUNTIME_OBJECTS: process.env.ATTO_RUNTIME_OBJECTS ?? join(work, 'runtime') } });
+  return join(output, 'native-cli');
+}
+async function compile(name) {
+  const source = join(programs, `${name}.atto`), object = join(work, `${name}.o`);
   if (emit) {
     const { stdout } = await run(compiler, [emit, source], { encoding: 'buffer', maxBuffer: 1 << 26 });
     writeFileSync(object, stdout);
@@ -33,9 +38,23 @@ async function build(name, events) {
     await run(compiler, ['--emit-nominal-llvm-v1', source, '-o', join(work, `${name}.ll`)]);
     await run(clang, ['-Wno-override-module', '-O1', '-c', join(work, `${name}.ll`), '-o', object]);
   }
-  await run('bash', [join(root, 'scripts/build-native-source-cli.sh'), object, output],
-    { env: { ...process.env, SANITIZE: option('sanitize', '0'), ATTO_ACTOR_EVENTS: events, ATTO_RUNTIME_OBJECTS: join(work, 'runtime') } });
-  return join(output, 'native-cli');
+  return object;
+}
+// A guest whose calls of `functions` name their statement: each call in the
+// LLVM IR is one. Returns the program and what each row calls.
+const SITES = Array.from({ length: 32 }, (_, at) => at * 7);
+async function buildWithSites(name, functions) {
+  const hex = SITES.map((byte) => `\\${byte.toString(16).padStart(2, '0').toUpperCase()}`).join('');
+  const rows = [], output = join(work, `${name}-sites-${functions.length}`);
+  const source = readFileSync(join(work, `${name}.ll`), 'utf8').replace(/^.* call i32 @ores_source_mail_(\w+)\(/gm, (line, called) => {
+    if (!functions.includes(called)) return line;
+    rows.push(called);
+    return `  call void @atto_source_mail_site_v1(ptr @test_sites, i64 ${rows.length - 1})\n${line}`;
+  });
+  writeFileSync(`${output}.ll`, `${source}\n@test_sites = private constant [32 x i8] c"${hex}"\ndeclare void @atto_source_mail_site_v1(ptr, i64)\n`);
+  await run(clang, ['-Wno-override-module', '-O1', '-c', `${output}.ll`, '-o', `${output}.o`]);
+  await assert.rejects(link(`${output}.o`, output, '0'), /build it with ATTO_ACTOR_EVENTS=1/);
+  return { rows, program: await link(`${output}.o`, output, '1') };
 }
 function execute(binary, lanes, file) {
   const result = spawnSync(binary, ['--carriers', lanes, ...(file ? ['--actor-events', file] : []), '--'], { encoding: 'utf8', timeout: 120000 });
@@ -47,20 +66,23 @@ function read(file) {
   const text = readFileSync(file, 'utf8');
   assert(text.endsWith('\n'));
   const [version, ...rows] = text.slice(0, -1).split('\n').map((line) => line.split('\t'));
-  assert.deepEqual(version, ['atto-actor-events-v1']);
+  assert.deepEqual(version, ['atto-actor-events-v2']);
   assert.deepEqual(rows.pop(), ['end', String(rows.filter(([kind]) => kind === 'event').length)]);
-  const actors = new Map(), events = [];
+  const actors = new Map(), events = [], images = new Map();
   for (const [row, ...fields] of rows) {
-    if (row === 'actor') {
+    if (row === 'image') {
+      assert(!actors.size && fields.length === 2 && !images.has(fields[0]));
+      images.set(...fields);
+    } else if (row === 'actor') {
       assert(!events.length && fields.length === 4);
       const [id, name, kept, dropped] = fields;
       assert(!actors.has(id));
       actors.set(id, { name, kept: Number(kept), dropped: Number(dropped), seen: 0, incarnation: 1 });
     } else {
       assert.equal(row, 'event');
-      assert.equal(fields.length, 7);
-      const [sequence, actor, incarnation, image, kind, peer, mail] = fields;
-      events.push({ sequence: Number(sequence), actor, incarnation: Number(incarnation), image, kind, peer, mail });
+      assert.equal(fields.length, 8);
+      const [sequence, actor, incarnation, image, kind, peer, mail, site] = fields;
+      events.push({ sequence: Number(sequence), actor, incarnation: Number(incarnation), image, kind, peer, mail, site });
     }
   }
   const complete = [...actors.values()].every(({ dropped }) => !dropped);
@@ -78,6 +100,7 @@ function read(file) {
     assert.equal(event.peer !== '-', ['spawn', 'send', 'mailbox_pressure'].includes(event.kind));
     assert(event.peer === '-' || actors.has(event.peer));
     assert.equal(event.mail !== '-', ['send', 'receive'].includes(event.kind));
+    assert(event.site === '-' || (images.has(event.image) && ['spawn', 'send', 'mailbox_pressure'].includes(event.kind)));
     if (event.kind === 'spawn') spawned.add(event.peer);
     if (event.kind === 'send') { assert(!sent.has(key)); sent.add(key); }
     if (event.kind === 'receive') {
@@ -95,7 +118,7 @@ function read(file) {
   }
   const history = (name) => events.filter(({ actor }) => actors.get(actor).name === name)
     .map(({ kind, peer, mail }) => [kind, peer === '-' ? '' : actors.get(peer).name, mail === '-' ? '' : mail].filter(Boolean).join(' '));
-  return { actors, events, history };
+  return { actors, events, images, history };
 }
 
 const checks = {
@@ -123,7 +146,8 @@ const checks = {
 
 try {
   for (const [name, check] of Object.entries(checks)) {
-    const [plain, recorded] = [await build(name, '0'), await build(name, '1')];
+    const object = await compile(name);
+    const [plain, recorded] = await Promise.all(['0', '1'].map((events) => link(object, join(work, `${name}-${events}`), events)));
     for (const lanes of carriers) {
       const file = join(work, `${name}-${lanes}.tsv`);
       const expected = execute(plain, lanes);
@@ -132,6 +156,7 @@ try {
       assert.deepEqual(quiet, expected, `${name}: not asked to record`);
       assert.deepEqual(loud, expected, `${name}: recording`);
       check(read(file));
+      assert(!read(file).images.size, 'this guest names no statements');
       const before = readFileSync(file);
       const again = execute(recorded, lanes, file);
       assert(again.code !== 0 && again.out.join('') === '' && again.err.includes('--actor-events needs the path of a new file'));
@@ -141,6 +166,26 @@ try {
     const file = join(work, `${name}-none.tsv`);
     assert.notEqual(execute(plain, '1', file).code, 0);
     assert(!existsSync(file) && !readFileSync(plain).includes('atto-actor-events-v1\n'));
+  }
+  // An event has the statement of its own call, and none if that call named none.
+  const calls = { spawn: ['spawn', 'start'], send: ['send', 'broadcast'], mailbox_pressure: ['send', 'broadcast'] };
+  for (const [name, functions] of emit ? [] : [['slots', ['spawn', 'start', 'send', 'broadcast']], ['slots', ['start', 'send']], ['failures', ['send']], ['pressure', ['send']]]) {
+    if (name === 'slots') await compile(name);
+    const { rows, program } = await buildWithSites(name, functions);
+    for (const lanes of carriers) {
+      const file = join(work, `${name}-sites-${functions.length}-${lanes}.tsv`);
+      assert.deepEqual(execute(program, lanes, file), execute(program, lanes), `${name}: recording`);
+      const { events, images } = read(file);
+      assert.deepEqual([...images], [['1', Buffer.from(SITES).toString('hex')]]);
+      const used = new Set();
+      for (const { kind, site } of events.filter((event) => calls[event.kind])) {
+        if (site !== '-') assert(calls[kind].includes(rows[Number(site)]), `${kind} at ${rows[Number(site)]}`);
+        if (calls[kind].every((call) => functions.includes(call))) assert.notEqual(site, '-', `${name}: every ${kind} names its statement`);
+        used.add(site);
+      }
+      if (name === 'slots') assert(rows.every((_, row) => used.has(String(row))));
+      if (name === 'failures') assert(events.every(({ kind, site }) => kind !== 'spawn' || site === '-'));
+    }
   }
   console.log(`ATTO_ACTOR_EVENTS_PASS programs=${Object.keys(checks).length} carriers=${carriers} sanitized=${option('sanitize', '0')}`);
 } finally {

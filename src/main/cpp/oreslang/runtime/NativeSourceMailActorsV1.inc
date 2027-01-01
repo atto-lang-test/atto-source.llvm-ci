@@ -166,6 +166,9 @@ struct MailImage {
     std::vector<const OresSourceMailActorDescriptorV1 *> by_type;
     mutable std::atomic<size_t> leases{0};
     mutable std::vector<MailEvidence> evidence; // by type; guarded by mailbox_mutex
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+    mutable std::optional<MailSitesId> sites; // guarded by mailbox_mutex
+#endif
     const OresSourceMailActorDescriptorV1 *find(size_t type) const {
         return type < by_type.size() ? by_type[type] : nullptr;
     }
@@ -277,17 +280,25 @@ struct MailActor {
     MailEvents events;
 #endif
 };
+// The statement that sent a message, as MailEvent::site.
+uint64_t mail_site_of([[maybe_unused]] const MailMessage &message) {
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+    return message.site;
+#else
+    return 0;
+#endif
+}
 // Records what `actor` did, or with null what code outside general actors did.
 // The caller is on the actor's lane, or holds mailbox_mutex for null.
 void mail_event([[maybe_unused]] OresSourceRootContextV1 &context, [[maybe_unused]] LocalActor *actor,
                 [[maybe_unused]] MailEventKind kind, [[maybe_unused]] int64_t peer = 0,
-                [[maybe_unused]] uint64_t value = 0) noexcept {
+                [[maybe_unused]] uint64_t value = 0, [[maybe_unused]] uint64_t site = 0) noexcept {
 #if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
     if (context.config.actor_events < 0)
         return;
     const bool own = actor && actor->mail;
     const auto *image = own ? actor->mail->code.image.get() : context.mail_program;
-    (own ? actor->mail->events : context.mail_events).add(context.mail_event_sequence, image ? image->id : 0, kind, peer, value);
+    (own ? actor->mail->events : context.mail_events).add(context.mail_event_sequence, image ? image->id : 0, kind, peer, value, site);
 #endif
 }
 void mail_kick_locked(OresSourceRootContextV1 &context, LocalActor &actor) {
@@ -382,7 +393,7 @@ void mail_publish(OresSourceRootContextV1 &context, LocalActor &sender) {
         }
         --target->mail->reserved;
         ATTO_SCHEDULE_RECORD("P %lld %llu", (long long)target->id, (unsigned long long)message.sequence);
-        mail_event(context, &sender, MailEventKind::send, target->id, message.sequence);
+        mail_event(context, &sender, MailEventKind::send, target->id, message.sequence, mail_site_of(message));
         target->mail->inbox.push_back(std::move(message));
         mail_kick_locked(context, *target);
     }
