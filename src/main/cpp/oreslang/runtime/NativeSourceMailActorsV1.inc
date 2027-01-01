@@ -728,6 +728,7 @@ bool load_mail_descriptors(OresSourceRootContextV1 &context) {
         atto_schedule_record("N %zu %s", program->types[i], text(descriptor.name_utf8, descriptor.name_bytes).c_str());
         atto_schedule_record("n %zu state %s", program->types[i], text(contract.state, contract.state_bytes).c_str());
         atto_schedule_record("n %zu messages %s", program->types[i], text(contract.messages, contract.message_bytes).c_str());
+        atto_schedule_record("n %zu mailbox %zu", program->types[i], mail_capacity);
     }
 #endif
     context.mail_program = program.get();

@@ -15,13 +15,15 @@
  * The runner names two files before the guest's own arguments:
  *   --schedule-plan PATH    read once, before the program starts
  *   --schedule-trace PATH   created by the runtime, written as it runs
+ *                           (after a crash, zero bytes follow the last record)
  * The guest cannot see either name.
  *
- * With --schedule-serve as the first argument the process instead makes many
- * runs. It reads one request per line, five paths separated by tabs: plan,
- * trace, the program's input, and files for its output and error output. It
- * answers with the process id of the run, and when that ended with "exit CODE"
- * or "signal NUMBER".
+ * With --schedule-serve PATH as the first arguments the process instead makes
+ * many runs. PATH is a file, or shm:NAME for shared memory, with an
+ * AttoScheduleBlock, through which plan, input, trace and output go. For each
+ * newline that it reads it makes one run, answers with the process id, and when
+ * the run has ended with "exit CODE" or "signal NUMBER". A trace that does not
+ * fit ends like one with too many turns.
  *
  * Plan, one directive per line:
  *   pick STEP LANE    at this step run LANE. Lane -1 lets time pass, lane 0 is
@@ -35,6 +37,7 @@
  *   atto-schedule 1
  *   N TYPE NAME                 actor type; then its fields and messages:
  *   n TYPE state|messages TEXT  the compiler's contract text
+ *   n TYPE mailbox COUNT        how many messages wait at most
  *   D LANE KIND LANES...        the turn that runs, then every lane that could;
  *                               the first D is step 0
  *   C NANOSECONDS               the clock, after a step that let time pass
@@ -68,15 +71,25 @@ enum { ATTO_SCHEDULE_TIME = -1, ATTO_SCHEDULE_TASK = -2 };
 enum { ATTO_SCHEDULE_EXIT_DEADLOCK = 97, ATTO_SCHEDULE_EXIT_TURNS = 98 };
 /* Both files, or neither. Returns 0 if a file or a directive is unusable. */
 int atto_schedule_open(const char *plan, const char *trace);
-typedef struct { char *plan, *trace; } AttoScheduleFiles;
-/* Serves requests until its input ends, then exits. Returns in every run. */
-AttoScheduleFiles atto_schedule_serve(void);
+enum { ATTO_SCHEDULE_OUTPUT = 1 << 20 };
+typedef struct {
+    /* The runner sets the first two, and the process the others. */
+    uint64_t plan_bytes, in_bytes, out_bytes, err_bytes, trace_bytes, reserved[3];
+    char plan[1 << 17], in[1 << 16], out[ATTO_SCHEDULE_OUTPUT], err[ATTO_SCHEDULE_OUTPUT];
+    char coverage[1 << 18]; /* for the coverage hooks of the runner */
+    /* The trace follows, to the end of the file. */
+} AttoScheduleBlock;
+/* Serves requests until its input ends, then exits. Returns in every run, with
+ * the plan read and the trace open. */
+void atto_schedule_serve(const char *path);
 int atto_schedule_active(void);
 uint64_t atto_schedule_clock_ns(void);
 void atto_schedule_clock_advance(uint64_t ns);
 /* Chooses among the lanes, of which preferred is the runtime's own choice. */
 size_t atto_schedule_pick(const int64_t *lanes, size_t count, size_t preferred);
 void atto_schedule_record(const char *format, ...) __attribute__((format(printf, 1, 2)));
+/* Ends the process with a last record that says why. */
+void atto_schedule_give_up(const char *why, int code) __attribute__((noreturn));
 /* A 64-bit digest, for state that is text. */
 uint64_t atto_schedule_digest(const void *data, size_t bytes);
 /* Called without scheduler locks when nothing can run and no timer or

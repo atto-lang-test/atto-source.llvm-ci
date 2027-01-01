@@ -11,6 +11,16 @@ atto-source.llvm and atto-source.cranelift, because they share this runtime.
 The plan and trace formats are in
 `src/main/cpp/oreslang/runtime/AttoScheduleControlV1.h`.
 
+A program that is run thousands of times is started once:
+
+    native-cli --schedule-serve PATH -- [program arguments]
+
+PATH is a file, or `shm:NAME` for POSIX shared memory, that holds an
+`AttoScheduleBlock`. The caller writes the plan and the input there and sends a
+newline; the process forks, the child makes that one run, and its trace and
+output are in the block when the answer arrives. No run opens a file. A served
+run gives the same trace as one that was started by itself.
+
 - The same plan gives the same trace, byte for byte.
 - An empty plan gives the runtime's own order on one carrier.
 - Exit 97 is a deadlock: main has not finished, and nothing can run, no timer

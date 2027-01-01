@@ -419,8 +419,9 @@ ProcessOptions options(int argc, char **argv) {
     if (result.schedule_plan || result.schedule_trace) {
         if (!atto_schedule_open(result.schedule_plan, result.schedule_trace))
             throw std::runtime_error("invalid --schedule-plan or --schedule-trace");
-        result.carriers = 1;
     }
+    if (atto_schedule_active())
+        result.carriers = 1; // also for a run that the run server started
 #endif
     return result;
 }
@@ -3002,11 +3003,15 @@ void schedule_idle(void *raw) {
         if (context.done)
             return;
     }
-    atto_schedule_record("F deadlock");
-    _exit(ATTO_SCHEDULE_EXIT_DEADLOCK);
+    atto_schedule_give_up("deadlock", ATTO_SCHEDULE_EXIT_DEADLOCK);
 }
 #endif
 int run(OresSourceRootContextV1 &context) {
+    auto host_poll = std::chrono::microseconds(10000);
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
+    if (atto_schedule_active())
+        host_poll = std::chrono::microseconds(100); // thousands of short runs wait here
+#endif
     Nonblocking endpoints(context.stdio);
 #if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
     ActorControl control(context.config.actor_control);
@@ -3071,7 +3076,7 @@ int run(OresSourceRootContextV1 &context) {
                 ORES_NATIVE_SEND_ACCEPTED);
     std::unique_lock<std::mutex> lock(context.finish_mutex);
     while (!context.done) {
-        context.finished.wait_for(lock, std::chrono::milliseconds(10));
+        context.finished.wait_for(lock, host_poll);
         lock.unlock();
         publish_worker_notices(context);
 #if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
@@ -3123,7 +3128,7 @@ int run(OresSourceRootContextV1 &context) {
         if (settled)
             break;
         std::unique_lock<std::mutex> retirement_lock(context.finish_mutex);
-        context.finished.wait_for(retirement_lock, std::chrono::milliseconds(10));
+        context.finished.wait_for(retirement_lock, host_poll);
     }
     require(ores_native_actor_scheduler_drain(context.scheduler));
     if (context.workers.scheduler_domain) {
@@ -3913,11 +3918,10 @@ int main(int argc, char **argv) {
 #if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
     // Each run is a fork of this process, made before it has any thread.
     std::vector<char *> served;
-    if (argc > 1 && std::string_view(argv[1]) == "--schedule-serve") {
-        const auto files = atto_schedule_serve();
-        static char plan[] = "--schedule-plan", trace[] = "--schedule-trace";
-        served = {argv[0], plan, files.plan, trace, files.trace};
-        served.insert(served.end(), argv + 2, argv + argc);
+    if (argc > 2 && std::string_view(argv[1]) == "--schedule-serve") {
+        atto_schedule_serve(argv[2]);
+        served = {argv[0]};
+        served.insert(served.end(), argv + 3, argv + argc);
         argc = static_cast<int>(served.size());
         served.push_back(nullptr);
         argv = served.data();

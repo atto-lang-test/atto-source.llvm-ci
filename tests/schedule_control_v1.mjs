@@ -5,7 +5,7 @@
 //   --emit emit-hosted-nominal-object-v1    for a compiler that writes objects itself
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, truncateSync, writeFileSync, writeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createInterface } from 'node:readline';
 import { join, resolve } from 'node:path';
@@ -60,6 +60,7 @@ try {
   assert.equal(first.text, second.text);
   assert.equal(first.final, '70', 'the two withdrawals overlap in the runtime\'s own order');
   assert.deepEqual(first.all('n').find(([, part]) => part === 'state').slice(2).join(' '), 'let balance:int;');
+  assert(first.all('n').some(([, part, count]) => part === 'mailbox' && count === '512'));
 
   // Other orders reach the other result, and the steps of a random run can be
   // written as picks that repeat it.
@@ -83,17 +84,30 @@ try {
   assert(timed.some((each) => each.all('E').every(([, ok]) => ok === '1')), 'the report always overtook the job');
 
   // One process can make many runs, each as if it had been started for it.
-  const paths = ['plan', 'trace', 'in', 'out', 'err'].map((name) => join(work, `served.${name}`));
-  writeFileSync(paths[2], '');
-  const server = spawn(update, ['--schedule-serve', '--'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  // The offsets are those of AttoScheduleBlock.
+  const planAt = 64, inAt = planAt + (1 << 17), outAt = inAt + (1 << 16), traceAt = outAt + 2 * (1 << 20) + (1 << 18);
+  const path = join(work, 'block');
+  writeFileSync(path, '');
+  truncateSync(path, traceAt + (1 << 20));
+  const block = openSync(path, 'r+');
+  const server = spawn(update, ['--schedule-serve', path, '--'], { stdio: ['pipe', 'pipe', 'inherit'] });
   const answers = createInterface({ input: server.stdout })[Symbol.asyncIterator]();
-  for (const [seed, expected] of [['random 1', played[0]], ['', first], ['random 2', played[1]], ['', first]]) {
-    writeFileSync(paths[0], seed && `${seed}\n`);
-    server.stdin.write(`${paths.join('\t')}\n`);
+  const order = Array.from({ length: 48 }, (_, i) => i % 2 ? ['', first] : [`${seeds[i / 2]}\n`, played[i / 2]]);
+  for (const [plan, expected] of order) {
+    const sizes = Buffer.alloc(16);
+    sizes.writeBigUInt64LE(BigInt(plan.length));
+    writeSync(block, sizes, 0, 16, 0);
+    writeSync(block, plan, planAt);
+    server.stdin.write('\n');
     assert.match((await answers.next()).value, /^\d+$/);
     assert.equal((await answers.next()).value, 'exit 0');
-    assert.equal(readFileSync(paths[1], 'utf8'), expected.text);
+    const size = Buffer.alloc(8);
+    readSync(block, size, 0, 8, 32);
+    const trace = Buffer.alloc(Number(size.readBigUInt64LE()));
+    readSync(block, trace, 0, trace.length, traceAt);
+    assert.equal(trace.toString(), expected.text);
   }
+  closeSync(block);
   server.stdin.end();
   assert.equal(await new Promise((done) => server.on('close', done)), 0);
 
