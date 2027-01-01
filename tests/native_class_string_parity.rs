@@ -1175,7 +1175,7 @@ fn main() {
         ("index-backedge-consumes-outer", r#"fnc consume(int n):void{return;}pub fnc main():int{val external_value:int=42;for(let int index=0;index<2;index=index+1){consume(rt take external_value);}return 0;}"#.to_owned(), foo.to_owned()),
         ("index-condition-consumes-counter", r#"fnc yes(int n):bool{return true;}pub fnc main():int{for(let int index=0;yes(rt take index);index=index+1){}return 0;}"#.to_owned(), foo.to_owned()),
         ("structured-return-wrong-type", r#"pub fnc main():int{for(let int index=0;index<1;index=index+1){return true;}return 0;}"#.to_owned(), foo.to_owned()),
-        ("structured-return-ownership-transfer", r#"pub fnc main():int{val external_value:int=42;for(let int index=0;index<1;index=index+1){return rt take external_value;}return 0;}"#.to_owned(), foo.to_owned()),
+        ("structured-return-ownership-transfer", r#"pub fnc main():int{val external_value:int=42;for(let int index=0;index<1;index=index+1){val int moved=rt take external_value;}return 0;}"#.to_owned(), foo.to_owned()),
         ("late-defer-after-conditional-return", r#"fnc cleanup():void{return;}pub fnc main():int{for(let int index=0;index<1;index=index+1){return 0;}defer cleanup();return 0;}"#.to_owned(), foo.to_owned()),
         ("structured-borrowed-class-return", r#"define class ArrayOwnerFixture as pub val Array<int> values;end fnc bad(borrow ArrayOwnerFixture box):ArrayOwnerFixture{for(let int index=0;index<1;index=index+1){return box;}return box;}pub fnc main():int{return 0;}"#.to_owned(), foo.to_owned()),
 
@@ -1441,8 +1441,9 @@ fn main() {
             "record-return-integer-forgery" | "record-return-wrong-nominal" |
             "record-return-handle-as-int" => Some("return type"),
             "record-return-mutable-identity" => Some("record return requires"),
-            "record-return-borrowed-array-owner" | "record-return-incoming-borrow" |
-            "record-return-moved-local" => Some("record return requires"),
+            "record-return-borrowed-array-owner" | "record-return-incoming-borrow" => Some("record return requires"),
+            "record-return-moved-local" => Some("return of moved class"),
+            "structured-return-ownership-transfer" => Some("index back-edge must preserve outer owners"),
             "record-return-not-os-status" => Some("OS entrypoint requires"),
             "record-return-unknown-type" => Some("unknown record class"),
             "wrong-console-type" => Some("stdio requires string, int or bool"),

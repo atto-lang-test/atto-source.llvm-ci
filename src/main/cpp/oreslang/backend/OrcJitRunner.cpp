@@ -8,6 +8,10 @@
 
 #include <llvm/Config/llvm-config.h>
 #include <llvm/ExecutionEngine/Orc/LLJIT.h>
+#if LLVM_VERSION_MAJOR < 18
+#include <llvm/ExecutionEngine/Orc/RTDyldObjectLinkingLayer.h>
+#include <llvm/ExecutionEngine/SectionMemoryManager.h>
+#endif
 #include <llvm/ExecutionEngine/Orc/ThreadSafeModule.h>
 #include <llvm/IR/CallingConv.h>
 #include <llvm/IR/Function.h>
@@ -85,7 +89,19 @@ int execute_host_llvm_ir_with_orc(const std::string& verified_ir) {
         if (global.isDeclaration())
             throw std::runtime_error("ORC JIT: unresolved external global is not admitted");
 
-    auto jit_result = llvm::orc::LLJITBuilder().create();
+    llvm::orc::LLJITBuilder builder;
+#if LLVM_VERSION_MAJOR < 18
+    // Before LLVM 18 the default linker looks up its exception-frame hook
+    // among the symbols this program exports, and it exports none. This linker
+    // registers the frames itself.
+    builder.setObjectLinkingLayerCreator(
+        [](llvm::orc::ExecutionSession& session, const llvm::Triple&)
+                -> llvm::Expected<std::unique_ptr<llvm::orc::ObjectLayer>> {
+            return std::make_unique<llvm::orc::RTDyldObjectLinkingLayer>(
+                session, [] { return std::make_unique<llvm::SectionMemoryManager>(); });
+        });
+#endif
+    auto jit_result = builder.create();
     if (!jit_result)
         throw std::runtime_error("ORC JIT: " + llvm::toString(jit_result.takeError()));
     auto jit = std::move(*jit_result);
