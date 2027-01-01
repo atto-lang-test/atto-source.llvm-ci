@@ -20,7 +20,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define ORES_VM_C_API_VERSION 3u
+#define ORES_VM_C_API_VERSION 4u
 /* Call this first and refuse to run if it is lower than the version you were written for. */
 ORES_VM_C_API uint32_t ores_vm_c_api_version(void);
 
@@ -174,6 +174,30 @@ typedef struct OresVmCUsage {
 } OresVmCUsage;
 /* Can wait for a moment while the tenant ends. */
 ORES_VM_C_API int32_t ores_vm_c_usage(OresVmCHost*, OresVmCVm*, OresVmCUsage*);
+
+/* ---- Added in version 4: typed messages as JSON ----
+ *
+ * An actor with typed messages takes and answers frames. These functions turn JSON into frames and back, by the
+ * actors.json that is next to the guest's library. TenantVmTypes.hpp says what each type looks like as JSON. */
+typedef struct OresVmCTypes OresVmCTypes;
+enum {
+    ORES_VM_C_VALUE_OK = 0,
+    ORES_VM_C_VALUE_REFUSED = 1,  /* the output is the reason, for a person to read */
+    ORES_VM_C_VALUE_TOO_LONG = 2  /* the output does not fit. Nothing was written. Ask again with *output_length bytes */
+};
+/* All text here is UTF-8 with a length, and without a NUL at its end, except `sha256_hex` and `type`.
+ * *output_length is always set, and `output` only for OK and REFUSED. *types is NULL unless the result is OK. */
+ORES_VM_C_API int32_t ores_vm_c_types_read(const char* actors_json, uint64_t actors_json_length, const char* sha256_hex,
+                                           OresVmCTypes** types, char* output, uint64_t output_capacity, uint64_t* output_length);
+ORES_VM_C_API void ores_vm_c_types_free(OresVmCTypes*);
+/* A message for an actor of that kind. `type` is the name of the message's class or enum, or its type as in
+ * actors.json, or "init" for the arguments of an actor. With NULL the value has to fit exactly one type that the actor
+ * receives. */
+ORES_VM_C_API int32_t ores_vm_c_to_frame(const OresVmCTypes*, uint32_t kind, const char* type, const char* json,
+                                         uint64_t json_length, uint8_t* output, uint64_t output_capacity, uint64_t* output_length);
+/* A reply of an actor of that kind, or of main. An actor that answers nothing has empty replies, which are no frames. */
+ORES_VM_C_API int32_t ores_vm_c_from_frame(const OresVmCTypes*, uint32_t kind, const uint8_t* frame, uint64_t frame_length,
+                                           char* output, uint64_t output_capacity, uint64_t* output_length);
 #ifdef __cplusplus
 }
 #endif

@@ -46,6 +46,10 @@ def fixture():
                        evidence, ("ret i64 42" if evidence == "--ir" else
                                   "native rt cooperate requires verified heap-owned continuation lowering"
                                   if name == "native_rt_while_loop_failclosed" else
+                                  "raise requires owned non-null canonical std/error.Error"
+                                  if name == "reject_raise_effect" else
+                                  "panic requires owned non-null canonical std/error.Error"
+                                  if name == "reject_panic_effect" else
                                   "native exceptional-control boundary unsupported")]
         elif name in SOURCE_ACTOR_TESTS:
             command = [sys.executable, "/work/src/tests/source_actor_e2e.py",
