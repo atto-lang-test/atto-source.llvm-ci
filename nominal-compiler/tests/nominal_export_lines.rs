@@ -118,7 +118,6 @@ fn what_an_export_line_cannot_say() {
             "define module M as pub fnc f(): int { return 1; } end export pub fnc M.f;",
             "declares no M.f",
         ),
-        ("export pub fnc f from \"./x.atto\";", "not supported yet"),
         (
             "export pub both; fnc both(): int { return 1; } define class both as end",
             "several things",
