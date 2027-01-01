@@ -427,8 +427,10 @@ struct MailActor;
 struct MailImage;
 struct MailRollout;
 struct LocalActor;
+struct MailType;
 struct MailMessage {
     uint64_t sequence = 0, ordinal = 0;
+    const MailType *type = nullptr; // what it was sent as; only in a program that takes upgrades
     ores::source_transfer::FrozenValue payload;
 };
 // A send of the running turn. The target already counts it, so its room is
@@ -578,6 +580,9 @@ struct OresSourceRootContextV1 {
     std::vector<std::shared_ptr<MailImage>> mail_images;
     const MailImage *mail_program = nullptr;
     std::map<std::string, size_t> mail_types;
+    // Message types by their contract text. Queued messages point to them, so they
+    // outlive the images they came from.
+    std::map<std::string, std::shared_ptr<const MailType>> mail_message_types;
     uint64_t mail_image_ids = 1;
     uint64_t mail_drain_check = UINT64_MAX; // no migration has to be given up before; guarded by mailbox_mutex
     std::map<size_t, std::shared_ptr<MailRollout>> mail_rollouts; // by actor type; guarded by mailbox_mutex
@@ -5266,7 +5271,9 @@ static bool mail_admit(OresSourceRootContextV1 &context, LocalActor &actor, uint
     auto &mail = *actor.mail;
     MailMessage message;
     message.ordinal = ordinal;
-    const auto *descriptor = mail_caller(context)->find(mail.type);
+    const auto *caller = mail_caller(context);
+    const auto *descriptor = caller->find(mail.type);
+    message.type = caller->message_type(mail.type);
     if (!descriptor || ordinal >= descriptor->message_count ||
         !ores::source_transfer::freeze_owned(descriptor->messages[ordinal], access, payload, message.payload))
         return false;
@@ -5276,6 +5283,10 @@ static bool mail_admit(OresSourceRootContextV1 &context, LocalActor &actor, uint
             refused = {ORES_SOURCE_SEND_TERMINATED, "TERMINATED: actor " + mail.name + " has ended"};
         else if (mail.stopping)
             refused = {ORES_SOURCE_SEND_CLOSED, "CLOSED: actor " + mail.name + " is stopping"};
+        else if (!mail_readable(message, mail.route.message_type(mail.type)))
+            refused = {ORES_SOURCE_SEND_CLOSED, "CLOSED: actor " + mail.name + " does not take this version of the message"};
+        else if (!mail_readable_now_locked(mail, message))
+            refused = {ORES_SOURCE_SEND_FULL, "FULL: actor " + mail.name + " does not take this message yet"};
         else if (mail.inbox.size() + mail.reserved >= mail_capacity)
             refused = {ORES_SOURCE_SEND_FULL, "FULL: mailbox of actor " + mail.name + " is full"};
         else {
