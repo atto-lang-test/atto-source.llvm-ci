@@ -1,11 +1,11 @@
 {
   "repository": "atto-lang/atto-source.cranelift",
-  "commit": "ef3309a222be9243f96ede1f55cad159ce2955b4",
-  "tree": "791f755319199a981b5ed6781e1d9251967ed535",
+  "commit": "a8dd8f4ca34e4bb384ae2307e4bba6639bd11408",
+  "tree": "54b40cc7cb6331053e154b5459c5d1628a713471",
   "files": {
     "frontend/nominal_shared/src/frontend/nominal.rs": {
       "upstream": "src/frontend/nominal.rs",
-      "blob": "b76c0eebb503219733c7dceba0bdfd8cde15445d"
+      "blob": "c804f152becb4d63d657be15582ee15b2011f503"
     },
     "frontend/nominal_shared/src/frontend/nominal_http.rs": {
       "upstream": "src/frontend/nominal_http.rs",
@@ -41,7 +41,7 @@
     },
     "frontend/nominal_shared/src/frontend/nominal_migration.rs": {
       "upstream": "src/frontend/nominal_migration.rs",
-      "blob": "2f5f878a3dc91d98532d3bfdf66e97fd38e86c58"
+      "blob": "a786c3c4295bcc94ccede6e0bbca85eb428a9be8"
     },
     "frontend/nominal_shared/src/frontend/nominal_migration_test.rs": {
       "upstream": "src/frontend/nominal_migration_test.rs",
@@ -69,7 +69,7 @@
     },
     "frontend/nominal_shared/src/frontend/nominal_columns.rs": {
       "upstream": "src/frontend/nominal_columns.rs",
-      "blob": "5f9c5ae7346a666a77dbc573e3bd8f86c4658a58"
+      "blob": "b77b5d350344557143ba3cc988ac915e25df3f1b"
     },
     "frontend/nominal_shared/src/frontend/nominal_function.rs": {
       "upstream": "src/frontend/nominal_function.rs",
@@ -121,7 +121,7 @@
     },
     "src/nominal_http_program.rs": {
       "upstream": "src/nominal_http_program.rs",
-      "blob": "fe4d2c3fc207b8eb79faa110acbc8e77ab9b262e"
+      "blob": "4eb53e926ffde51474b131c4a6fc8563c9e2e134"
     },
     "src/nominal_cli_native.rs": {
       "upstream": "src/nominal_cli_native.rs",
@@ -161,7 +161,7 @@
     },
     "src/nominal_array_programs.rs": {
       "upstream": "src/nominal_array_programs.rs",
-      "blob": "b7e4d23272d77f9412637904dcbec6162c03e774"
+      "blob": "ba65c3a8a6c8c9552fb0381576f027426e53e865"
     },
     "frontend/nominal_shared/src/frontend/quoted_source.rs": {
       "upstream": "src/quoted_source.rs",

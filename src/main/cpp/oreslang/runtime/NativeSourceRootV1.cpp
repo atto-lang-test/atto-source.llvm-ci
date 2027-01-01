@@ -615,6 +615,10 @@ struct Request {
 struct MailActor;
 struct MailImage;
 struct MailRollout;
+// What the actors of one type gave up because they were late to change their code.
+struct MailLosses {
+    uint64_t receives = 0, messages = 0;
+};
 struct LocalActor;
 struct MailType;
 struct MailMessage {
@@ -816,6 +820,7 @@ struct OresSourceRootContextV1 {
     uint64_t mail_image_ids = 1;
     uint64_t mail_drain_check = UINT64_MAX; // no migration has to be given up before; guarded by mailbox_mutex
     std::map<size_t, std::shared_ptr<MailRollout>> mail_rollouts; // by actor type; guarded by mailbox_mutex
+    std::map<size_t, MailLosses> mail_losses;                     // the same
     std::map<int64_t, LocalActor> actors;
     size_t mail_unspawned = 0; // reserved slots without a start
 #if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
