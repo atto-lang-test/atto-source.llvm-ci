@@ -47,6 +47,19 @@ def main():
                 return 1;
             }
         """),
+        ("lent-then-used", WITNESS + """
+            fnc count(Shared<Witness> x, int k): int { return k; }
+            fnc relay(Shared<Witness> x, int k): int { return count(borrow! x, k) + count(k: k, x: borrow! x); }
+            fnc look(Shared<Witness> x): void { return; }
+            pub fnc main(): int {
+                val Shared<Witness> a = share! new Witness();
+                look(borrow! a);
+                if relay(borrow! a, 11) != 22 do return 1; fi
+                if relay(share! a, 10) != 20 do return 2; fi
+                if a is a do return 42; fi
+                return 3;
+            }
+        """),
         ("move-owner", WITNESS + """
             pub fnc main(): int {
                 val Shared<Witness> a = share! new Witness();

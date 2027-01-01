@@ -78,6 +78,33 @@ void infer_writing_receivers(Program& program) {
     }
 }
 
+/**
+ * A `Shared<T> x` parameter owns one count of a frozen object and drops it, so
+ * a call that writes `borrow!` passes a new count, exactly as `share!` does.
+ */
+void share_lent_handles(Program& program) {
+    std::unordered_map<std::string, const Function*> functions;
+    for (const auto& fn : program.functions)
+        functions.emplace(native_function_slot(fn.name, fn.parameters.size()), &fn);
+    auto seen = [&](const Expression& call) {
+        if (call.kind != Expression::Kind::Call) return;
+        const auto target = functions.find(native_function_slot(call.name, call.arguments.size()));
+        if (target == functions.end()) return;
+        const auto& formals = target->second->parameters;
+        for (std::size_t i = 0; i < call.arguments.size(); ++i) {
+            const auto label = i < call.argument_names.size() ? call.argument_names[i] : std::string{};
+            const auto formal = label.empty() ? formals.begin() + static_cast<std::ptrdiff_t>(i)
+                : std::find_if(formals.begin(), formals.end(),
+                      [&](const Parameter& candidate) { return candidate.name == label; });
+            if (formal != formals.end() && !formal->shared_class.empty() &&
+                    formal->mode == Parameter::Mode::Value &&
+                    call.arguments[i]->kind == Expression::Kind::Borrow)
+                call.arguments[i]->kind = Expression::Kind::Share;
+        }
+    };
+    for (const auto& fn : program.functions) ast_names::visit(fn, seen);
+}
+
 } // namespace
 
 void resolve_native_methods(Program& program) {
@@ -569,6 +596,6 @@ void resolve_native_methods(Program& program) {
             actor_expression(actor.http_response->body.get());
         }
     }
-
+    share_lent_handles(program);
 }
 }
