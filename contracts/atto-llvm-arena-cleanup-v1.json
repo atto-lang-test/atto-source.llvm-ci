@@ -14,8 +14,8 @@
     },
     {
       "path": "stdlib/policy/core/arena_limits.atto",
-      "sha256": "c10b1dc77dc758490404936acc7063cd7a8ba435f0b186b10fbdd3959dbace2d",
-      "bytes": 1380
+      "sha256": "27586381eb9a0c3a36dd71ebb6157e3c52728804cd2d04702e5136ea00965b45",
+      "bytes": 1439
     },
     {
       "path": "stdlib/policy/std/arena_advice.atto",

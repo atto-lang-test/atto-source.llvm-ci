@@ -45,8 +45,8 @@ esac
 upgrade_flag=-DATTO_SOURCE_ACTOR_UPGRADE=0
 link=()
 if [[ "${ATTO_ACTOR_UPGRADE:-0}" == 1 ]]; then
-    nm -g "$object" | awk '$2 != "U" && $3 ~ /^_?atto_source_mail_contract_table_v1$/ {found=1} END {exit !found}' ||
-        { printf 'ATTO_ACTOR_UPGRADE needs a program with general actors\n' >&2; exit 2; }
+    nm -g "$object" | awk '$2 != "U" && $3 ~ /^_?atto_source_mail_(contract|schema)_table_v1$/ {found++} END {exit found != 2}' ||
+        { printf 'ATTO_ACTOR_UPGRADE needs a program with general actors, from a compiler that writes their state schema\n' >&2; exit 2; }
     upgrade_flag=-DATTO_SOURCE_ACTOR_UPGRADE=1
     if [[ "$(uname -s)" != Darwin ]]; then link=(-rdynamic -ldl); fi
 fi
@@ -75,7 +75,9 @@ for name in NativeSourceRootV1 NativeSourceTransferV2 NativeSourceBytesV1 Native
     unit "$name" "$cxx" "${flags[@]}" "$actor_flag" "$pipe_flag" "$network_flag" "$mail_flag" "$upgrade_flag" -std=c++17 -Wall -Wextra -Wpedantic -Werror -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.cpp"
 done
 if [[ "$upgrade_flag" == *=1 ]]; then
-    unit AttoImageFileV1 "$clang" "${flags[@]}" -std=c11 -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/AttoImageFileV1.c"
+    for name in AttoActorDeployV1 AttoDeployControlV1 AttoDeployStoreV1; do
+        unit "$name" "$clang" "${flags[@]}" -std=c11 -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.c"
+    done
 fi
 "$cxx" "${flags[@]}" -pthread "$object" "${runtime[@]}" ${link[@]+"${link[@]}"} -lsqlite3 -o "$output/native-cli"
 python3 - "$root" "$output" "$object" "$clang" "$cxx" "${SANITIZE:-0}" <<'PY_RECEIPT'

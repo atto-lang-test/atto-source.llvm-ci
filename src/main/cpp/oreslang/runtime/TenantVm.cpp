@@ -3,6 +3,7 @@
 #include "oreslang/runtime/TenantVmRestartBackoff.hpp"
 #include "oreslang/runtime/ActorSlabHeap32.hpp"
 #include "oreslang/runtime/TenantVmFsTurnAuth.hpp"
+#include "oreslang/runtime/TenantVmSpeculation.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -235,6 +236,7 @@ struct Carrier {
 
     volatile std::sig_atomic_t in_guest = 0;
     sigjmp_buf resume;
+    sigset_t signals{}; // this thread's mask outside a handler
     FailReason trap_reason = FailReason::None;
     std::uintptr_t fault_address = 0;
     bool trap_was_checked = false; // lowered code stopped itself, as opposed to a signal stopping it
@@ -271,12 +273,18 @@ thread_local Carrier* t_carrier = nullptr;
 #define ORES_VM_SETJMP(env) sigsetjmp(env, 0)
 #endif
 
-void unblock_recovered_signals() {
+void init_signal_mask(Carrier& c) {
+    pthread_sigmask(SIG_SETMASK, nullptr, &c.signals);
+    for (int s : {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP, kInterruptSignal}) sigdelset(&c.signals, s);
+    pthread_sigmask(SIG_SETMASK, &c.signals, nullptr);
+}
+
+// Leaving a handler by a jump keeps everything blocked that was blocked while it ran.
+void restore_signal_mask(const Carrier& c) {
 #if !defined(__APPLE__)
-    sigset_t set;
-    sigemptyset(&set);
-    for (int s : {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP, kInterruptSignal}) sigaddset(&set, s);
-    pthread_sigmask(SIG_UNBLOCK, &set, nullptr);
+    pthread_sigmask(SIG_SETMASK, &c.signals, nullptr);
+#else
+    (void)c; // sigsetjmp saved it
 #endif
 }
 
@@ -339,18 +347,24 @@ void trap_from_guest() {
     siglongjmp(c->resume, 1);
 }
 
+// The handler we replace still runs, through chain_previous(), so it must get the conditions it asked
+// for. The CLR blocks its GC suspend signal this way: that signal arriving while a fault is handled
+// overflows the small stack that fault handlers run on.
+void install_handler(int signal, void (*handler)(int, siginfo_t*, void*), int flags) {
+    struct sigaction& previous = g_previous[signal];
+    if (sigaction(signal, nullptr, &previous) != 0) std::abort();
+    struct sigaction action {};
+    action.sa_sigaction = handler;
+    action.sa_mask = previous.sa_mask;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK | flags | (previous.sa_flags & SA_NODEFER);
+    if (sigaction(signal, &action, nullptr) != 0) std::abort();
+}
+
 void install_handlers_once() {
     static std::once_flag once;
     std::call_once(once, [] {
-        struct sigaction action {};
-        action.sa_sigaction = on_fault;
-        action.sa_flags = SA_SIGINFO | SA_ONSTACK;
-        sigemptyset(&action.sa_mask);
-        for (int s : kFaultSignals)
-            if (sigaction(s, &action, &g_previous[s]) != 0) std::abort();
-        action.sa_sigaction = on_interrupt;
-        action.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_RESTART;
-        if (sigaction(kInterruptSignal, &action, &g_previous[kInterruptSignal]) != 0) std::abort();
+        for (int s : kFaultSignals) install_handler(s, on_fault, 0);
+        install_handler(kInterruptSignal, on_interrupt, SA_RESTART);
     });
 }
 
@@ -481,6 +495,7 @@ struct TenantVmHost::Core {
         alt.ss_sp = c->signal_stack;
         alt.ss_size = kSignalStackBytes;
         if (sigaltstack(&alt, nullptr) != 0) std::abort();
+        init_signal_mask(*c);
         for (;;) {
             // Work usually arrives within a few turns' time, and going to sleep costs both this
             // carrier and whoever has to wake it a system call. So look for a moment first.
@@ -759,7 +774,7 @@ struct TenantVmHost::Core {
                             std::int64_t* out) {
         if (ORES_VM_SETJMP(c->resume) != 0) {
             c->in_guest = 0;
-            unblock_recovered_signals();
+            restore_signal_mask(*c);
             return false;
         }
         c->in_guest = 1;
@@ -847,12 +862,14 @@ struct TenantVmHost::Core {
             result.guest_code = value;
             return result;
         }
-        if (static_cast<std::uint64_t>(value) > capacity) {
+        if (!ORES_VM_HOST_CHECK(static_cast<std::uint64_t>(value) <= capacity)) {
             result.status = Status::ReplyTooLarge;
             return result;
         }
         result.status = Status::Ok;
-        result.payload.assign(vm.cage + output, vm.cage + output + value);
+        // memcpy loads the end of its source early, so a wild length reaches past the cage and its guard.
+        const std::uint64_t length = internal::clamp_index(static_cast<std::uint64_t>(value), std::uint64_t{capacity} + 1);
+        result.payload.assign(vm.cage + output, vm.cage + output + length);
         return result;
     }
 
@@ -914,8 +931,8 @@ struct TenantVmHost::Core {
 
     Status spawn_locked(const std::shared_ptr<Vm>& vm, std::uint32_t kind_index, std::uint64_t& out_ref) {
         Vm& v = *vm;
-        if (kind_index >= v.spec.module->kind_count) return Status::BadKind;
-        const OresVmGuestKind* kind = &v.spec.module->kinds[kind_index];
+        if (!ORES_VM_HOST_CHECK(kind_index < v.spec.module->kind_count)) return Status::BadKind;
+        const OresVmGuestKind* kind = &v.spec.module->kinds[internal::clamp_index(kind_index, v.spec.module->kind_count)];
         if (v.live_actors >= v.spec.limits.max_actors) return Status::ActorQuota;
         const std::uint32_t lanes = kind->flags & ORES_VM_KIND_CONCURRENT
             ? std::min({v.spec.limits.max_parallel_turns, limits.carriers, kMaxLanes}) : 1;
@@ -986,9 +1003,13 @@ struct TenantVmHost::Core {
         --vm.live_actors;
     }
 
-    Actor* resolve_actor_locked(Vm& vm, std::uint64_t ref) {
-        const auto slot = static_cast<std::uint32_t>(ref);
-        if (slot >= vm.actors.size()) return nullptr;
+    // Guests choose `ref`. Use the slot this returns, never the bits of `ref`, to index anything after.
+    Actor* resolve_actor_locked(Vm& vm, std::uint64_t ref, std::uint32_t* resolved_slot = nullptr) {
+        const auto chosen = static_cast<std::uint32_t>(ref);
+        const std::uint64_t slots = vm.actors.size();
+        if (!ORES_VM_HOST_CHECK(chosen < slots)) return nullptr;
+        const auto slot = static_cast<std::uint32_t>(internal::clamp_index(chosen, slots));
+        if (resolved_slot) *resolved_slot = slot;
         Actor* actor = vm.actors[slot].get();
         const auto generation = static_cast<std::uint32_t>((ref & ~(std::uint64_t{1} << 63)) >> 32);
         if (!actor->live || actor->generation != generation) return nullptr;
@@ -1108,7 +1129,8 @@ struct TenantVmHost::Core {
         // The host is about to read these bytes with faults fatal, so the range must be mapped:
         // above the unmapped first page, and within what is committed, which never shrinks here.
         if (length != 0 && (offset < page_size() || std::uint64_t{offset} + length > vm.committed)) return 0;
-        Actor* actor = resolve_actor_locked(vm, target);
+        std::uint32_t slot = 0;
+        Actor* actor = resolve_actor_locked(vm, target, &slot);
         if (!actor || actor->stopping || actor->mailbox.size() >= vm.spec.limits.mailbox_capacity ||
             vm.inflight >= vm.spec.limits.max_inflight ||
             length > mail_capacity(*actor->kind, vm.spec.limits))
@@ -1118,7 +1140,7 @@ struct TenantVmHost::Core {
         if (!charge_mail_locked(vm, length)) return 0;
         actor->mailbox.push_back(std::move(mail));
         ++vm.inflight;
-        make_ready_locked(shared, static_cast<std::uint32_t>(target));
+        make_ready_locked(shared, slot);
         return 1;
     }
 
@@ -1157,12 +1179,13 @@ struct TenantVmHost::Core {
     int stop_impl(const std::shared_ptr<Vm>& shared, std::uint64_t target) {
         std::lock_guard<std::mutex> lock(shared->mutex);
         if (shared->current_phase() != Phase::Running) return 0;
-        Actor* actor = resolve_actor_locked(*shared, target);
+        std::uint32_t slot = 0;
+        Actor* actor = resolve_actor_locked(*shared, target, &slot);
         if (!actor || actor->stopping) return 0;
         actor->stopping = true;
         revoke_actor_fs_locked(*actor);
         if (!actor->running && actor->mailbox.empty())
-            release_actor_locked(*shared, *actor, static_cast<std::uint32_t>(target));
+            release_actor_locked(*shared, *actor, slot);
         return 1;
     }
 

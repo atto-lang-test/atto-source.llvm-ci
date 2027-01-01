@@ -3,7 +3,7 @@
 //! All guest expressions are lowered to a typed graph before native emission.
 use crate::functional_pipelines::{LinkedImportKind, LinkedUnit};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 #[path = "nominal_borrow_audit.rs"]
 mod borrow_audit;
@@ -23,8 +23,12 @@ pub use nio::{BytesOp, NIO_PAIR_SCHEMA, NioOp};
 mod enums;
 #[path = "nominal_actor.rs"]
 mod generic_actor;
+#[path = "nominal_generics.rs"]
+mod generics;
 #[path = "nominal_mail.rs"]
 mod mail;
+#[path = "nominal_migration.rs"]
+mod migration;
 #[path = "nominal_stream.rs"]
 mod stream;
 #[path = "nominal_targets.rs"]
@@ -34,16 +38,19 @@ pub use generic_actor::{
     PIPE_ERROR_SCHEMA, PipeActorSignature, REPLY_ERROR_SCHEMA, REQUEST_ERROR_SCHEMA,
 };
 pub use mail::{MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA};
+pub use migration::{MailDefault, MailField};
 pub use stream::StreamStage;
 
 const MAX_SOURCE: usize = 64 * 1024;
 const MAX_TOKENS: usize = 32768;
 const MAX_DEPTH: usize = 48;
 const MAX_FIELDS: usize = 16;
+const MAX_PARENTS: usize = 8;
 const MAX_ARGUMENTS: usize = 128;
 const MAX_FUNCTIONS: usize = 512;
 const MAX_CLASSES: usize = 512;
 const MAX_LOCALS: usize = 256;
+const MAX_FILE_MODULES: usize = 64;
 
 fn error(detail: impl std::fmt::Display) -> String {
     format!("E_NOMINAL_SOURCE: {detail}")
@@ -122,22 +129,48 @@ fn lex(source: &str) -> Result<Vec<String>, String> {
             while at < bytes.len() && (bytes[at].is_ascii_digit() || bytes[at] == b'_') {
                 at += 1;
             }
-        } else if source[at..].starts_with(">>>") {
+        } else if source[at..].starts_with(">>>") || source[at..].starts_with("<<<") {
             at += 3;
-        } else if ["->", "<-", "==", "!=", "<=", ">=", "&&", "||", "++", "|>"]
-            .iter()
-            .any(|op| source[at..].starts_with(op))
+        } else if [
+            "->", "<-", "==", "!=", "<=", ">=", "&&", "||", "++", "|>", "^^",
+        ]
+        .iter()
+        .any(|op| source[at..].starts_with(op))
         {
             at += 2;
-        } else if b"(){}[]:;,<>.+-*/!?=^|&#".contains(&bytes[at]) {
+        } else if b"(){}[]:;,<>.+-*/!?=^|&#~".contains(&bytes[at]) {
             at += 1;
         } else {
             return Err(error(format!("unexpected lexical token at byte {at}")));
         }
-        tokens.push(source[begin..at].to_owned());
+        let word = &source[begin..at];
+        if word == "else"
+            && let Some(marker) = else_do(&bytes[at..])
+        {
+            at += marker;
+            tokens.push("else do".into());
+            continue;
+        }
+        tokens.push(word.to_owned());
     }
     tokens.push("<eof>".into());
     Ok(tokens)
+}
+
+/// The length of a `do` that belongs to the `else` before it (atto-spec 27): on the
+/// same line, and not the start of a nested `do if`, `do ifnot` or `do unless` there.
+fn else_do(after: &[u8]) -> Option<usize> {
+    let line = after.split(|&b| b == b'\n' || b == b'\r').next()?;
+    let blank = |bytes: &[u8]| bytes.iter().take_while(|b| b.is_ascii_whitespace()).count();
+    let word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let start = blank(line);
+    let rest = line[start..].strip_prefix(b"do")?;
+    if start == 0 || rest.first().is_some_and(word) {
+        return None;
+    }
+    let next = &rest[blank(rest)..];
+    let end = next.iter().take_while(|b| word(b)).count();
+    (!matches!(&next[..end], b"if" | b"ifnot" | b"unless")).then_some(start + 2)
 }
 
 #[derive(Clone, Debug)]
@@ -153,6 +186,32 @@ enum Loan {
     Take,
     Default,
 }
+/// How a method declares the object it is called on. The receiver is never part
+/// of the arity or the overload key.
+#[derive(Clone)]
+struct Receiver {
+    name: String,
+    mode: ReceiverMode,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReceiverMode {
+    /// Nothing written: the body decides whether the method needs a writable
+    /// object.
+    Implicit,
+    /// `(self)`: a checked promise that the method changes nothing.
+    Read,
+    /// `(mut self)`.
+    Write,
+}
+impl Receiver {
+    fn implicit() -> Self {
+        Self {
+            name: "self".into(),
+            mode: ReceiverMode::Implicit,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Parameter {
     name: String,
@@ -172,6 +231,10 @@ struct RawField {
 #[derive(Clone)]
 struct RawClass {
     name: String,
+    /// Not empty only for a generic class; `generics::expand` removes those.
+    type_parameters: Vec<String>,
+    /// A concrete copy of a generic class.
+    copy: bool,
     public: bool,
     fields: Vec<RawField>,
     methods: Vec<RawFunction>,
@@ -181,7 +244,10 @@ struct RawClass {
 #[derive(Clone)]
 struct RawInterface {
     name: String,
+    /// Not empty only for a generic interface, like `RawClass::type_parameters`.
+    type_parameters: Vec<String>,
     public: bool,
+    parents: Vec<TypeSyntax>,
     methods: Vec<RawInterfaceMethod>,
 }
 #[derive(Clone)]
@@ -194,16 +260,22 @@ struct RawInterfaceMethod {
 #[derive(Clone)]
 struct RawConstructor {
     public: bool,
+    /// Written `private`: only the class itself may call it.
+    class_only: bool,
     params: Vec<Parameter>,
     body: Vec<Stmt>,
 }
 #[derive(Clone)]
 struct RawFunction {
     name: String,
+    /// Not empty only for a generic function, like `RawClass::type_parameters`.
+    type_parameters: Vec<String>,
+    /// A concrete copy of a generic function, or a method of a copied class.
+    copy: bool,
     type_parameter: Option<String>,
     lifetimes: Vec<String>,
     public: bool,
-    receiver_mut: bool,
+    receiver: Receiver,
     routine: bool,
     suspends: bool,
     static_method: bool,
@@ -230,6 +302,7 @@ struct RawActor {
     init_written: bool,
     retire: Option<(RawFunction, (bool, bool))>,
     members: Vec<(RawFunction, (bool, bool))>,
+    migrations: Vec<migration::RawMigration>,
 }
 
 #[derive(Clone, Debug)]
@@ -241,6 +314,8 @@ enum Expr {
     Member(Box<Expr>, String),
     Index(Box<Expr>, Box<Expr>),
     Call(Box<Expr>, Vec<Expr>),
+    /// The callee `name<int>` of a call, until `generics::expand`.
+    Generic(Box<Expr>, Vec<TypeSyntax>),
     New(TypeSyntax, Vec<Expr>),
     Prefix(String, Box<Expr>),
     Binary(String, Box<Expr>, Box<Expr>),
@@ -272,6 +347,9 @@ pub enum SupervisorSelection {
     InheritedLegacy,
     Workers,
 }
+
+/// One arm of a channel write or `Result` match: tag, binding and body.
+type OutcomeArm = (i64, Option<String>, Vec<Stmt>);
 
 #[derive(Clone, Debug)]
 struct SelectArmSyntax {
@@ -310,7 +388,7 @@ enum Stmt {
     Panic(Expr),
     Throw(Expr),
     ActorMatch(Expr, Vec<(TypeSyntax, String, Vec<Stmt>)>),
-    TryWriteMatch(Expr, Vec<(i64, Option<String>, Vec<Stmt>)>),
+    TryWriteMatch(Expr, Vec<OutcomeArm>),
     EnumMatch(Expr, Vec<(enums::Pattern, Vec<Stmt>)>),
     WriteChannel(Expr, Expr),
     Cooperate,
@@ -320,9 +398,37 @@ enum Stmt {
     Eval(Expr),
 }
 
+/// Whether every path through a guard failure block leaves the guard. A jump that
+/// ends the block acts on a loop around the guard; an inner loop keeps its own.
+fn leaves_guard(body: &[Stmt]) -> bool {
+    match body.last() {
+        Some(Stmt::Return(_) | Stmt::Break | Stmt::Continue) => true,
+        Some(Stmt::If(_, yes, no)) => leaves_guard(yes) && leaves_guard(no),
+        _ => false,
+    }
+}
+/// Whether a statement can leave the block by failing, which is not a guard exit.
+fn fails(statement: &Stmt) -> bool {
+    match statement {
+        Stmt::Throw(_) | Stmt::Panic(_) => true,
+        Stmt::If(_, yes, no) => yes.iter().chain(no).any(fails),
+        Stmt::Loop(body) | Stmt::For(_, _, _, body) | Stmt::ForEach(_, _, body) => {
+            body.iter().any(fails)
+        }
+        Stmt::ActorMatch(_, arms) => arms.iter().any(|arm| arm.2.iter().any(fails)),
+        Stmt::TryWriteMatch(_, arms) => arms.iter().any(|arm| arm.2.iter().any(fails)),
+        Stmt::EnumMatch(_, arms) => arms.iter().any(|arm| arm.1.iter().any(fails)),
+        // The body's own `throw!` is caught.
+        Stmt::Try(_, _, catch) => catch.iter().any(fails),
+        _ => false,
+    }
+}
+
 struct RawUnit {
     namespace: Option<String>,
     module: Option<(String, bool)>,
+    // Modules declared inside the program's own file, in source order.
+    file_modules: Vec<RawUnit>,
     classes: Vec<RawClass>,
     interfaces: Vec<RawInterface>,
     actors: Vec<RawActor>,
@@ -334,6 +440,24 @@ struct RawUnit {
     provider: Option<cli::Provider>,
     uses_http: bool,
 }
+/// Passed as the precedence, reads one operand and stops at any binary operator.
+/// It is below every operator rank, so it is never a rank plus one.
+const OPERAND: u8 = 8;
+/// Binary operator ranks, loosest first (atto-spec bitwise-and-stream-operators-v1).
+fn binary_rank(op: &str) -> Option<u8> {
+    Some(match op {
+        "||" | "or" | "|>" | "pipe" => 10,
+        "&&" | "and" => 11,
+        "^^" => 12,
+        "&" => 13,
+        "==" | "!=" | "eq" | "neq" | "is" => 14,
+        "<" | "<=" | ">" | ">=" => 15,
+        "<<<" | ">>>" | "ashr" => 16,
+        "+" | "-" => 17,
+        "*" | "/" => 18,
+        _ => return None,
+    })
+}
 struct Parser {
     tokens: Vec<String>,
     at: usize,
@@ -341,16 +465,26 @@ struct Parser {
     targets: Vec<TypeSyntax>,
     named_signature: bool,
     elided_borrow_result: bool,
+    in_constructor: bool,
 }
+/// Whether a token is 2^63, which is an int only after a minus sign.
+fn is_minimum_magnitude(token: &str) -> bool {
+    token.starts_with(|c: char| c.is_ascii_digit())
+        && crate::frontend::integer_digits(token)
+            .is_ok_and(|digits| digits.parse() == Ok(i64::MIN.unsigned_abs()))
+}
+
 impl Parser {
-    fn new(source: &str) -> Result<Self, String> {
+    fn new(source: &str, imports: &[LinkedUnit]) -> Result<Self, String> {
+        let modules = imports.iter().map(|unit| unit.local_name.as_str());
         Ok(Self {
-            tokens: lex(source)?,
+            tokens: crate::module_names::normalize(lex(source)?, modules).map_err(error)?,
             at: 0,
             guard_binding: None,
             targets: Vec::new(),
             named_signature: false,
             elided_borrow_result: false,
+            in_constructor: false,
         })
     }
     fn peek(&self) -> &str {
@@ -387,7 +521,7 @@ impl Parser {
             .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
             || !value
                 .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.')
             || matches!(
                 value,
                 "define"
@@ -401,7 +535,10 @@ impl Parser {
                     | "routine"
                     | "return"
                     | "if"
+                    | "ifnot"
+                    | "unless"
                     | "do"
+                    | "guard"
                     | "else"
                     | "elif"
                     | "fi"
@@ -539,26 +676,30 @@ impl Parser {
             lifetime: None,
         })
     }
-    fn parameters(&mut self, method: bool) -> Result<(Vec<Parameter>, bool), String> {
+    /// The receiver may have its own list, `(mut this)(int n)`, where it can
+    /// take any name, or lead the argument list as `(mut self, int n)`. There
+    /// only `self` is a receiver, because another name would be a parameter
+    /// without a type.
+    fn parameters(&mut self, method: bool) -> Result<(Vec<Parameter>, Receiver), String> {
         self.need("(")?;
-        let mut receiver_mut = false;
-        let explicit_self = method
-            && (self.peek() == "self"
-                || (self.peek() == "mut"
-                    && self
-                        .tokens
-                        .get(self.at + 1)
-                        .is_some_and(|token| token == "self")));
-        if explicit_self {
-            receiver_mut = self.eat("mut");
-            self.need("self")?;
+        let mut receiver = Receiver::implicit();
+        let token = |offset: usize| self.tokens.get(self.at + offset).map(String::as_str);
+        let named = usize::from(self.peek() == "mut");
+        let own_list = token(named + 1) == Some(")") && token(named + 2) == Some("(");
+        if method && (own_list || token(named) == Some("self")) {
+            receiver.mode = if self.eat("mut") {
+                ReceiverMode::Write
+            } else {
+                ReceiverMode::Read
+            };
+            receiver.name = self.name()?;
             if self.eat(")") {
                 let params = if self.peek() == "(" {
                     self.parameters(false)?.0
                 } else {
                     Vec::new()
                 };
-                return Ok((params, receiver_mut));
+                return Ok((params, receiver));
             }
             self.need(",")?;
         }
@@ -593,7 +734,7 @@ impl Parser {
             }
         }
         self.need(")")?;
-        Ok((params, receiver_mut))
+        Ok((params, receiver))
     }
     fn arguments(&mut self, depth: usize) -> Result<Vec<Expr>, String> {
         self.need("(")?;
@@ -633,21 +774,30 @@ impl Parser {
         self.need(")")?;
         Ok(args)
     }
+    fn at_tokens(&self, expected: &[&str]) -> bool {
+        self.tokens
+            .get(self.at..self.at + expected.len())
+            .is_some_and(|tokens| {
+                tokens
+                    .iter()
+                    .zip(expected)
+                    .all(|(token, text)| token == text)
+            })
+    }
     fn expr(&mut self, precedence: u8, depth: usize) -> Result<Expr, String> {
         if depth > MAX_DEPTH {
             return Err(error("expression nesting limit"));
         }
-        let mut value = if self.peek() == "self"
-            && self
-                .tokens
-                .get(self.at + 1)
-                .is_some_and(|token| token == ".")
-            && self
-                .tokens
-                .get(self.at + 2)
-                .is_some_and(|token| token == "handle_state")
-        {
-            self.at += 3;
+        // `handle_state(...)` and `self.handle_state(...)` are one intrinsic.
+        let guard = if self.at_tokens(&["self", ".", "handle_state"]) {
+            3
+        } else if self.at_tokens(&["handle_state", "(", "critical", "-"]) {
+            1
+        } else {
+            0
+        };
+        let mut value = if guard != 0 {
+            self.at += guard;
             self.need("(")?;
             self.need("critical")?;
             self.need("-")?;
@@ -928,13 +1078,25 @@ impl Parser {
             Expr::PipeBuffer(ty, Box::new(args.pop().unwrap()))
         } else if self.peek() == "match" {
             self.value_match(depth)?
+        } else if let Some(negated) = self.conditional_head() {
+            self.value_if(negated, depth)?
         } else if self.eat("new") {
             let ty = self.ty(0)?;
             Expr::New(ty, self.arguments(depth + 1)?)
+        } else if self.peek() == "-"
+            && self
+                .tokens
+                .get(self.at + 1)
+                .is_some_and(|token| is_minimum_magnitude(token))
+        {
+            // The magnitude alone does not fit in an int; with its sign it does.
+            self.at += 2;
+            Expr::Int(i64::MIN)
         } else if matches!(
             self.peek(),
             "!" | "not"
                 | "-"
+                | "~"
                 | "share!"
                 | "take!"
                 | "copy!"
@@ -951,7 +1113,7 @@ impl Parser {
             if op == "borrow!" && self.eat("mut") {
                 op = "borrow! mut".into();
             }
-            Expr::Prefix(op, Box::new(self.expr(8, depth + 1)?))
+            Expr::Prefix(op, Box::new(self.expr(OPERAND, depth + 1)?))
         } else if self.eat("true") {
             Expr::Bool(true)
         } else if self.eat("false") {
@@ -993,6 +1155,9 @@ impl Parser {
                 self.need("]")?;
                 value = Expr::Index(Box::new(value), Box::new(index));
                 continue;
+            }
+            if let Some(arguments) = self.call_type_arguments(&value) {
+                value = Expr::Generic(Box::new(value), arguments);
             }
             if self.peek() == "(" {
                 value = Expr::Call(Box::new(value), self.arguments(depth + 1)?);
@@ -1048,17 +1213,10 @@ impl Parser {
                 value = Expr::Choose(Box::new(value), Box::new(yes), Box::new(no));
                 continue;
             }
-            let level = match self.peek() {
-                "||" | "or" | "|>" | "pipe" => 1,
-                "&&" | "and" => 2,
-                "==" | "!=" | "eq" | "neq" | "is" => 3,
-                "<" | "<=" | ">" | ">=" => 4,
-                "&" | ">>>" => 5,
-                "+" | "-" => 6,
-                "*" | "/" => 7,
-                _ => break,
+            let Some(level) = binary_rank(self.peek()) else {
+                break;
             };
-            if level < precedence {
+            if precedence == OPERAND || level < precedence {
                 break;
             }
             let op = self.peek().to_owned();
@@ -1068,35 +1226,128 @@ impl Parser {
         }
         Ok(value)
     }
-    fn branch(&mut self, depth: usize) -> Result<Stmt, String> {
-        let condition = self.expr(0, 0)?;
-        if self.eat("do") {
-            let yes = self.statements(&["elif", "else", "fi"], depth + 1)?;
-            let no = if self.eat("elif") {
-                vec![self.branch(depth + 1)?]
-            } else if self.eat("else") {
-                let no = self.statements(&["fi"], depth + 1)?;
-                self.need("fi")?;
-                no
-            } else {
-                self.need("fi")?;
-                Vec::new()
-            };
-            Ok(Stmt::If(condition, yes, no))
+    /// `if c then a elif d then b else c fi` as a value (atto-spec chapter 27).
+    fn value_if(&mut self, negated: bool, depth: usize) -> Result<Expr, String> {
+        let mut condition = self.expr(0, depth + 1)?;
+        if negated {
+            condition = Expr::Prefix("!".into(), Box::new(condition));
+        }
+        self.need("then")?;
+        let yes = self.expr(0, depth + 1)?;
+        let no = if self.eat("elif") {
+            self.value_if(false, depth + 1)?
+        } else {
+            self.need("else")?;
+            let no = self.expr(0, depth + 1)?;
+            self.need("fi")?;
+            no
+        };
+        Ok(Expr::Choose(
+            Box::new(condition),
+            Box::new(yes),
+            Box::new(no),
+        ))
+    }
+    /// `do`, or `; do`. A semicolon can only be followed by `do`.
+    fn block_do(&mut self) -> Result<bool, String> {
+        if self.eat(";") {
+            self.need("do")?;
+            return Ok(true);
+        }
+        Ok(self.eat("do"))
+    }
+    /// The body of a `for`: `do … done` or `{ … }`.
+    fn loop_body(&mut self, depth: usize) -> Result<Vec<Stmt>, String> {
+        let end = if self.eat("do") {
+            "done"
         } else {
             self.need("{")?;
-            let yes = self.statements(&["}"], depth + 1)?;
-            self.need("}")?;
-            let no = if self.eat("else") {
+            "}"
+        };
+        let body = self.statements(&[end], depth + 1)?;
+        self.need(end)?;
+        Ok(body)
+    }
+    /// A conditional statement after its first word: `if c { ... }`, `if c do ... fi` or
+    /// `do if c then ... fi`. `marker` is the word that opens the arms, once known.
+    fn branch(
+        &mut self,
+        negated: bool,
+        marker: Option<&str>,
+        depth: usize,
+    ) -> Result<Stmt, String> {
+        let mut condition = self.expr(0, 0)?;
+        if negated {
+            condition = Expr::Prefix("!".into(), Box::new(condition));
+        }
+        let marker = match marker {
+            Some("then") => {
+                self.need("then")?;
+                "then"
+            }
+            _ if self.block_do()? => "do",
+            Some(word) => return Err(self.need(word).unwrap_err()),
+            None => {
                 self.need("{")?;
-                let no = self.statements(&["}"], depth + 1)?;
+                let yes = self.statements(&["}"], depth + 1)?;
                 self.need("}")?;
-                no
+                let no = if self.eat("else") {
+                    self.need("{")?;
+                    let no = self.statements(&["}"], depth + 1)?;
+                    self.need("}")?;
+                    no
+                } else {
+                    Vec::new()
+                };
+                return Ok(Stmt::If(condition, yes, no));
+            }
+        };
+        let yes = self.statements(&["elif", "else", "else do", "fi"], depth + 1)?;
+        let no = if self.eat("elif") {
+            vec![self.branch(false, Some(marker), depth + 1)?]
+        } else {
+            let no = if self.eat("else") || (marker == "do" && self.eat("else do")) {
+                self.statements(&["fi"], depth + 1)?
             } else {
                 Vec::new()
             };
-            Ok(Stmt::If(condition, yes, no))
+            self.need("fi")?;
+            no
+        };
+        Ok(Stmt::If(condition, yes, no))
+    }
+    /// Whether the head of a conditional comes next, and whether it negates.
+    fn conditional_head(&mut self) -> Option<bool> {
+        if self.eat("if") {
+            return Some(false);
         }
+        (self.eat("ifnot") || self.eat("unless")).then_some(true)
+    }
+    /// `guard test, test { ... }` or `guard test, test else ... end`: an `if` on the
+    /// failed tests whose block leaves on every path (atto-spec 29).
+    fn guard_statement(&mut self, depth: usize) -> Result<Stmt, String> {
+        let mut test = self.expr(0, 0)?;
+        while self.eat(",") {
+            test = Expr::Binary("&&".into(), Box::new(test), Box::new(self.expr(0, 0)?));
+        }
+        let end = if self.eat("else") {
+            "end"
+        } else {
+            self.need("{")?;
+            "}"
+        };
+        let failure = self.statements(&[end], depth + 1)?;
+        self.need(end)?;
+        if !leaves_guard(&failure) || failure.iter().any(fails) {
+            return Err(error(
+                "E_GUARD: every path of a guard failure block must end with return, or with break or continue for a loop around the guard",
+            ));
+        }
+        Ok(Stmt::If(
+            Expr::Prefix("!".into(), Box::new(test)),
+            failure,
+            Vec::new(),
+        ))
     }
     fn binding_decl(&mut self) -> Result<Stmt, String> {
         let flavor = if self.eat("let") {
@@ -1147,7 +1398,7 @@ impl Parser {
     fn set_statement(&mut self) -> Result<Stmt, String> {
         // `x = e` and `x++` mean `set x <- e` and `set x++`.
         let arrow = self.eat("set");
-        let target = self.expr(8, 0)?;
+        let target = self.expr(OPERAND, 0)?;
         let value = if self.eat("++") {
             Expr::Binary("+".into(), Box::new(target.clone()), Box::new(Expr::Int(1)))
         } else {
@@ -1169,10 +1420,7 @@ impl Parser {
             self.need("of")?;
             let array = self.expr(0, 0)?;
             self.need(")")?;
-            self.need("{")?;
-            let body = self.statements(&["}"], depth + 1)?;
-            self.need("}")?;
-            return Ok(Stmt::ForEach(name, array, body));
+            return Ok(Stmt::ForEach(name, array, self.loop_body(depth)?));
         }
         let init = self.binding_decl()?;
         self.need(";")?;
@@ -1180,9 +1428,7 @@ impl Parser {
         self.need(";")?;
         let step = self.set_statement()?;
         self.need(")")?;
-        self.need("{")?;
-        let body = self.statements(&["}"], depth + 1)?;
-        self.need("}")?;
+        let body = self.loop_body(depth)?;
         Ok(Stmt::For(Box::new(init), condition, Box::new(step), body))
     }
     fn statements(&mut self, terminators: &[&str], depth: usize) -> Result<Vec<Stmt>, String> {
@@ -1216,7 +1462,14 @@ impl Parser {
                 self.need("=")?;
                 let value = self.expr(0, 0)?;
                 self.need(";")?;
-                Stmt::InitField(field, value)
+                // Only a constructor initializes. Elsewhere this is an ordinary
+                // write, with the ownership and actor state rules of `set`.
+                if self.in_constructor {
+                    Stmt::InitField(field, value)
+                } else {
+                    let place = Expr::Member(Box::new(Expr::Name("self".into())), field);
+                    Stmt::Set(place, value)
+                }
             } else if self.peek() == "set"
                 || (self
                     .tokens
@@ -1233,7 +1486,9 @@ impl Parser {
                 self.for_statement(depth)?
             } else if self.eat("while") {
                 let condition = self.expr(0, 0)?;
-                self.need("do")?;
+                if !self.block_do()? {
+                    self.need("do")?;
+                }
                 let body = self.statements(&["done"], depth + 1)?;
                 self.need("done")?;
                 let mut loop_body = vec![Stmt::If(
@@ -1265,6 +1520,10 @@ impl Parser {
                 self.need(";")?;
                 Stmt::WriteChannel(channel, value)
             } else if self.eat("do") {
+                if let Some(negated) = self.conditional_head() {
+                    body.push(self.branch(negated, Some("then"), depth)?);
+                    continue;
+                }
                 if self.peek() == "task" {
                     let task = self.expr(0, depth + 1)?;
                     self.need(";")?;
@@ -1296,19 +1555,27 @@ impl Parser {
                 let failure = self.expr(0, 0)?;
                 self.need(";")?;
                 Stmt::Panic(failure)
+            } else if let Some(statement) = self.return_match_blocks(depth)? {
+                statement
             } else if self.eat("return") || self.eat("^") {
-                let value = if self.peek() == ";" {
+                let void = self.eat("void");
+                let value = if void || self.peek() == ";" {
                     None
                 } else {
                     Some(self.expr(0, 0)?)
                 };
                 // `return match ... end` is closed by its own `end`.
-                if !matches!(value, Some(Expr::Match(..))) || self.peek() == ";" {
+                if !self.eat(";")
+                    && !matches!(value, Some(Expr::Match(..)))
+                    && !(void && terminators.contains(&self.peek()))
+                {
                     self.need(";")?;
                 }
                 Stmt::Return(value)
-            } else if self.eat("if") {
-                self.branch(depth)?
+            } else if let Some(negated) = self.conditional_head() {
+                self.branch(negated, None, depth)?
+            } else if self.eat("guard") {
+                self.guard_statement(depth)?
             } else {
                 let expr = self.expr(0, 0)?;
                 self.need(";")?;
@@ -1319,10 +1586,7 @@ impl Parser {
         Ok(body)
     }
     /// The arms of a channel write outcome or a `Result`.
-    fn outcome_arms(
-        &mut self,
-        depth: usize,
-    ) -> Result<Vec<(i64, Option<String>, Vec<Stmt>)>, String> {
+    fn outcome_arms(&mut self, depth: usize) -> Result<Vec<OutcomeArm>, String> {
         let result_arms = self
             .tokens
             .get(self.at + 1)
@@ -1359,6 +1623,47 @@ impl Parser {
         }
         self.eat(";");
         Ok(arms)
+    }
+    /// `return match v over on P -> { return a; } ... end`. Every arm leaves the
+    /// function with its own `return`, so this is the statement match. The
+    /// first arm decides: `None` leaves any other statement unread.
+    fn return_match_blocks(&mut self, depth: usize) -> Result<Option<Stmt>, String> {
+        let start = self.at;
+        if !matches!(self.peek(), "return" | "^")
+            || self
+                .tokens
+                .get(start + 1)
+                .is_none_or(|token| token != "match")
+        {
+            return Ok(None);
+        }
+        self.at += 2;
+        let block = self.expr(0, 0).is_ok()
+            && self.eat("over")
+            && self.peek() == "on"
+            && self.pattern().is_ok()
+            && self.peek() == "{";
+        self.at = start;
+        if !block {
+            return Ok(None);
+        }
+        self.at += 2;
+        let statement = self.match_statement(depth)?;
+        let bodies: Vec<&Vec<Stmt>> = match &statement {
+            Stmt::TryWriteMatch(_, arms) => arms.iter().map(|arm| &arm.2).collect(),
+            Stmt::EnumMatch(_, arms) => arms.iter().map(|arm| &arm.1).collect(),
+            _ => Vec::new(),
+        };
+        if bodies.is_empty()
+            || !bodies
+                .iter()
+                .all(|body| matches!(body.last(), Some(Stmt::Return(Some(_)))))
+        {
+            return Err(error(
+                "each block arm of a returned match must end with return and a value",
+            ));
+        }
+        Ok(Some(statement))
     }
     /// A statement match, after the word `match`.
     fn match_statement(&mut self, depth: usize) -> Result<Stmt, String> {
@@ -1418,6 +1723,18 @@ impl Parser {
     ) -> Result<RawFunction, String> {
         let mut lifetimes = Vec::new();
         let mut type_parameter = None;
+        let targets = self.targets.len();
+        // `<T, lt! a>` is a borrow signature, `<T>` a generic function.
+        let token = |at: usize| self.tokens.get(self.at + at).map(String::as_str);
+        let is_lifetime = |token| matches!(token, Some("lt!" | "lifetime!"));
+        let type_parameters = if token(0) != Some("<")
+            || is_lifetime(token(1))
+            || (token(2) == Some(",") && is_lifetime(token(3)))
+        {
+            Vec::new()
+        } else {
+            self.type_parameters()?
+        };
         if self.eat("<") {
             if !matches!(self.peek(), "lt!" | "lifetime!") {
                 let parameter = self
@@ -1455,7 +1772,7 @@ impl Parser {
             self.need(">")?;
         }
         self.named_signature = !lifetimes.is_empty();
-        let (params, receiver_mut) = self.parameters(method)?;
+        let (params, receiver) = self.parameters(method)?;
         if !self.eat(":") {
             self.need("->")?;
         }
@@ -1473,12 +1790,17 @@ impl Parser {
             self.need(";")?;
             vec![Stmt::Return(Some(value))]
         };
+        if !type_parameters.is_empty() {
+            self.no_targets_since(targets)?;
+        }
         Ok(RawFunction {
             name,
+            type_parameters,
+            copy: false,
             type_parameter,
             lifetimes,
             public,
-            receiver_mut,
+            receiver,
             routine,
             suspends: false,
             static_method: false,
@@ -1489,6 +1811,8 @@ impl Parser {
     }
     fn class(&mut self, public: bool) -> Result<RawClass, String> {
         let name = self.name()?;
+        let targets = self.targets.len();
+        let type_parameters = self.type_parameters()?;
         let mut implements = Vec::new();
         if self.eat("implements") {
             loop {
@@ -1504,6 +1828,7 @@ impl Parser {
         let mut constructor = None;
         while !self.eat("end") {
             let member_public = self.eat("pub");
+            let class_only = !member_public && self.eat("private");
             if matches!(self.peek(), "val" | "final" | "let") {
                 let mutable = self.eat("let");
                 let permits_mut = mutable || self.eat("val");
@@ -1541,10 +1866,13 @@ impl Parser {
                 }
                 let (params, _) = self.parameters(false)?;
                 self.need("{")?;
+                self.in_constructor = true;
                 let body = self.statements(&["}"], 0)?;
+                self.in_constructor = false;
                 self.need("}")?;
                 constructor = Some(RawConstructor {
                     public: member_public,
+                    class_only,
                     params,
                     body,
                 });
@@ -1558,6 +1886,9 @@ impl Parser {
                 }
                 let method = self.name()?;
                 let mut function = self.function(method, member_public, !static_method, false)?;
+                if !function.type_parameters.is_empty() {
+                    return Err(error(generics::GENERIC_METHOD));
+                }
                 function.static_method = static_method;
                 function.suspends = suspends;
                 methods.push(function);
@@ -1566,8 +1897,13 @@ impl Parser {
                 }
             }
         }
+        if !type_parameters.is_empty() {
+            self.no_targets_since(targets)?;
+        }
         Ok(RawClass {
             name,
+            type_parameters,
+            copy: false,
             public,
             fields,
             methods,
@@ -1577,12 +1913,25 @@ impl Parser {
     }
     fn interface(&mut self, public: bool) -> Result<RawInterface, String> {
         let name = self.name()?;
+        let type_parameters = self.type_parameters()?;
+        let mut parents = Vec::new();
+        if self.eat("extends") {
+            loop {
+                parents.push(self.ty(0)?);
+                if parents.len() > MAX_PARENTS {
+                    return Err(error("interface parent limit"));
+                }
+                if !self.eat(",") {
+                    break;
+                }
+            }
+        }
         self.need("as")?;
         let mut methods = Vec::new();
         while !self.eat("end") {
             self.eat("pub");
             let name = self.name()?;
-            let (params, receiver_mut) = self.parameters(true)?;
+            let (params, receiver) = self.parameters(true)?;
             if !self.eat(":") {
                 self.need("->")?;
             }
@@ -1590,7 +1939,7 @@ impl Parser {
             self.need(";")?;
             methods.push(RawInterfaceMethod {
                 name,
-                receiver_mut,
+                receiver_mut: receiver.mode == ReceiverMode::Write,
                 params,
                 result,
             });
@@ -1600,7 +1949,9 @@ impl Parser {
         }
         Ok(RawInterface {
             name,
+            type_parameters,
             public,
+            parents,
             methods,
         })
     }
@@ -1684,8 +2035,13 @@ impl Parser {
         self.need("as")?;
         let mut fields = Vec::new();
         let mut members = Vec::new();
+        let mut migrations = Vec::new();
         let (mut init, mut on_start, mut receive, mut retire) = (None, None, None, None);
         while !self.eat("end") {
+            if self.at_migration() {
+                migrations.push(self.migration()?);
+                continue;
+            }
             if self.peek() == "state" && self.tokens.get(self.at + 1).is_some_and(|t| t == "{") {
                 self.at += 2;
                 while !self.eat("}") {
@@ -1779,6 +2135,7 @@ impl Parser {
             init_written,
             retire,
             members,
+            migrations,
         })
     }
     fn actor_effects(&mut self) -> Result<(bool, bool), String> {
@@ -1807,6 +2164,16 @@ impl Parser {
         Ok((read, write))
     }
     fn unit(mut self, module: bool, allow_library: bool) -> Result<RawUnit, String> {
+        let unit = self.unit_body(module, allow_library)?;
+        self.need("<eof>")?;
+        Ok(unit)
+    }
+    fn at_module(&self) -> bool {
+        let word = |offset| self.tokens.get(self.at + offset).map(String::as_str);
+        word(0) == Some("define")
+            && (word(1) == Some("module") || (word(1) == Some("pub") && word(2) == Some("module")))
+    }
+    fn unit_body(&mut self, module: bool, allow_library: bool) -> Result<RawUnit, String> {
         let namespace_header = if self.eat("use") {
             self.need("namespace")?;
             true
@@ -1820,21 +2187,12 @@ impl Parser {
         } else {
             None
         };
-        let library_module = allow_library
-            && self.peek() == "define"
-            && (self
-                .tokens
-                .get(self.at + 1)
-                .is_some_and(|word| word == "module")
-                || (self
-                    .tokens
-                    .get(self.at + 1)
-                    .is_some_and(|word| word == "pub")
-                    && self
-                        .tokens
-                        .get(self.at + 2)
-                        .is_some_and(|word| word == "module")));
-        let module = if module || library_module {
+        let module = if module {
+            if !self.at_module() {
+                return Err(error(
+                    "an imported module file must start with its module; import a file without one as a namespace",
+                ));
+            }
             self.need("define")?;
             let public = self.eat("pub");
             self.need("module")?;
@@ -1849,19 +2207,29 @@ impl Parser {
         let mut enums = Vec::new();
         let mut actors: Vec<RawActor> = Vec::new();
         let mut functions = Vec::new();
-        // Out-of-line actor parts bind to their actor once the unit is read.
+        // Parts declared outside their owner bind to it once the unit is read.
         let mut declared = Vec::new();
         let mut attached = Vec::new();
         let mut methods = Vec::new();
+        let mut file_modules: Vec<RawUnit> = Vec::new();
         let terminator = if module.is_some() { "end" } else { "<eof>" };
         while self.peek() != terminator {
+            if module.is_none() && self.at_module() {
+                if file_modules.len() == MAX_FILE_MODULES {
+                    return Err(error("file module limit"));
+                }
+                let outer = std::mem::take(&mut self.targets);
+                file_modules.push(self.unit_body(true, false)?);
+                self.targets = outer;
+                continue;
+            }
             let mut public = self.eat("pub");
             if self.eat("declare") {
                 self.need("actor")?;
                 declared.push(self.name()?);
                 self.need(";")?;
             } else if self.eat("mtd") {
-                methods.push(self.actor_method()?);
+                methods.push(self.outside_method(public)?);
             } else if self.eat("define") {
                 public |= self.eat("pub");
                 if self.eat("state") {
@@ -1921,7 +2289,6 @@ impl Parser {
         if module.is_some() {
             self.need("end")?;
         }
-        self.need("<eof>")?;
         for name in declared {
             if !actors.iter().any(|actor| actor.name == name) {
                 return Err(error(format!("E_UNLINKED: actor {name} is never defined")));
@@ -1937,27 +2304,46 @@ impl Parser {
                 mail::add_actor_field(&mut actor.fields, field)?;
             }
         }
-        for (name, method, effects) in methods {
-            let actor = actors
-                .iter_mut()
-                .find(|actor| actor.name == name)
-                .ok_or_else(|| unknown(&name))?;
-            mail::add_actor_member(&mut actor.members, method, effects)?;
+        for method in methods {
+            if let Some(class) = classes.iter_mut().find(|class| class.name == method.owner) {
+                method.add_to_class(class)?;
+            } else if let Some(actor) = actors.iter_mut().find(|actor| actor.name == method.owner) {
+                method.add_to_actor(actor)?;
+            } else {
+                return Err(error(format!(
+                    "E_UNLINKED: unknown class or actor {}",
+                    method.owner
+                )));
+            }
         }
         let uses_http = self
             .tokens
             .iter()
             .any(|token| matches!(token.as_str(), "http" | "HttpHandler" | "HttpRequest"));
+        // A file holding one module and nothing else is that module's library.
+        if allow_library
+            && file_modules.len() == 1
+            && classes.is_empty()
+            && enums.is_empty()
+            && interfaces.is_empty()
+            && actors.is_empty()
+            && functions.is_empty()
+        {
+            let mut library = file_modules.remove(0);
+            library.namespace = namespace;
+            return Ok(library);
+        }
         Ok(RawUnit {
             uses_http,
             namespace,
             module,
+            file_modules,
             classes,
             interfaces,
             actors,
             functions,
             enums,
-            targets: self.targets,
+            targets: std::mem::take(&mut self.targets),
             imports: HashMap::new(),
             provider: None,
         })
@@ -1971,15 +2357,28 @@ struct ModuleGraph {
     libraries: HashMap<String, usize>,
 }
 impl ModuleGraph {
+    /// Adds the program's file and the modules declared in it. A file module
+    /// sees the file's imports and the modules written before it.
+    fn add_root(&mut self, mut root: RawUnit) -> usize {
+        for mut module in std::mem::take(&mut root.file_modules) {
+            module.imports = root.imports.clone();
+            let name = module.module.as_ref().map(|(name, _)| name.clone());
+            root.imports
+                .extend(name.map(|name| (name, self.units.len())));
+            self.units.push(module);
+        }
+        self.units.push(root);
+        self.units.len() - 1
+    }
     fn imported(&mut self, unit: &LinkedUnit) -> Result<usize, String> {
-        if unit.kind != LinkedImportKind::Module {
+        if unit.kind == LinkedImportKind::Function {
             return Err(error("nominal module imports only"));
         }
         if unit.compiler_owned {
             if let Some(index) = self.libraries.get(&unit.exported_name).copied() {
                 return Ok(index);
             }
-            let mut parsed = Parser::new(&unit.source)?.unit(true, false)?;
+            let mut parsed = Parser::new(&unit.source, &unit.imports)?.unit(true, false)?;
             parsed.provider = match unit.exported_name.as_str() {
                 "fs" => Some(cli::Provider::Fs),
                 "http" => Some(cli::Provider::HttpClient),
@@ -2004,7 +2403,8 @@ impl ModuleGraph {
             Self::validate_export(&self.units[index], unit)?;
             return Ok(index);
         }
-        let mut parsed = Parser::new(&unit.source)?.unit(true, false)?;
+        let module = unit.kind == LinkedImportKind::Module;
+        let mut parsed = Parser::new(&unit.source, &unit.imports)?.unit(module, false)?;
         Self::validate_export(&parsed, unit)?;
         parsed.imports = self.imports(&unit.imports)?;
         let index = self.units.len();
@@ -2012,10 +2412,51 @@ impl ModuleGraph {
         self.paths.insert(path.clone(), index);
         Ok(index)
     }
+    /// A namespace import binds one file, so no other file of the program may
+    /// add to that file's namespace (atto-spec package-sources-and-authority-v1).
+    fn check_whole_namespaces(&self, root: usize) -> Result<(), String> {
+        for (index, unit) in self.units.iter().enumerate() {
+            if index == root || unit.module.is_some() {
+                continue;
+            }
+            if let Some(name) = &unit.namespace
+                && self
+                    .units
+                    .iter()
+                    .enumerate()
+                    .any(|(other, unit)| other != index && unit.namespace.as_ref() == Some(name))
+            {
+                return Err(error(format!(
+                    "E_NAMESPACE_PARTIAL: more than one file adds to namespace {name}"
+                )));
+            }
+        }
+        Ok(())
+    }
     fn validate_export(parsed: &RawUnit, unit: &LinkedUnit) -> Result<(), String> {
-        if parsed.module.as_ref().is_none_or(|(name, public)| {
-            name != &unit.exported_name || (!public && !unit.compiler_owned)
-        }) {
+        if unit.kind == LinkedImportKind::Namespace {
+            if parsed.module.is_some() || !parsed.file_modules.is_empty() {
+                return Err(error(
+                    "a file that declares modules cannot be imported as a namespace yet",
+                ));
+            }
+            // A file without a header has no name of its own.
+            return match &parsed.namespace {
+                Some(name) if *name != unit.exported_name => Err(error(format!(
+                    "E_NAMESPACE: the file declares namespace {name}, not {}",
+                    unit.exported_name
+                ))),
+                _ => Ok(()),
+            };
+        }
+        // A file path never leaves its package, so only an import from another
+        // package, which has an expected namespace, needs the module to be `pub`.
+        let needs_public = unit.expected_namespace.is_some() && !unit.compiler_owned;
+        if parsed
+            .module
+            .as_ref()
+            .is_none_or(|(name, public)| name != &unit.exported_name || (!public && needs_public))
+        {
             return Err(error("module is missing or private"));
         }
         if unit
@@ -2119,6 +2560,33 @@ pub enum Ty {
     /// A reserved actor that has not been spawned.
     Slot(usize),
 }
+/// A type named by one word that no declaration can replace.
+fn primitive_type(name: &str) -> Option<Ty> {
+    Some(match name {
+        "int" => Ty::Int,
+        "bool" | "boolean" => Ty::Bool,
+        "String" | "string" => Ty::Text,
+        "void" => Ty::Void,
+        "Bytes" => Ty::Bytes,
+        "NioListener" => Ty::NioListener,
+        "NioConnection" => Ty::NioConnection,
+        "NioReader" => Ty::NioReader,
+        "NioWriter" => Ty::NioWriter,
+        "HttpExchange" => Ty::HttpExchange,
+        "HttpHandler" => Ty::HttpHandler,
+        "HttpServer" => Ty::HttpServer,
+        "HttpRequest" => Ty::HttpRequest,
+        "HttpResponse" => Ty::HttpResponse,
+        "Error" => Ty::Error,
+        "IoError" => Ty::IoError,
+        "RequestError" => Ty::RequestError,
+        "ReplyError" => Ty::ReplyError,
+        "SelectCase" => Ty::SelectCase,
+        "SelectPlan" => Ty::SelectPlan,
+        "SelectResult" => Ty::SelectResult,
+        _ => return None,
+    })
+}
 pub const ERROR_SCHEMA: i64 = 1 << 25;
 
 impl Ty {
@@ -2203,8 +2671,15 @@ pub enum Binary {
     Sub,
     Mul,
     Div,
+    /// Truncating remainder; the sign follows the dividend.
+    Rem,
+    /// Euclidean modulus; never negative.
+    Mod,
     BitAnd,
+    BitXor,
+    ShiftLeft,
     LogicalShiftRight,
+    ArithmeticShiftRight,
     Eq,
     Ne,
     Lt,
@@ -2247,6 +2722,9 @@ pub enum Value {
     TextCodepoints(Box<Value>),
     TextFromCodepoints(i64, Box<Value>),
     StartsWith(Box<Value>, Box<Value>),
+    TextContains(Box<Value>, Box<Value>),
+    /// The parts of a String between a separator, as a new Array<String>.
+    TextSplit(Box<Value>, Box<Value>),
     ArrayNew(Vec<Value>),
     Product(i64, Vec<Value>),
     ProductIndex(i64, usize, Box<Value>, Box<Value>),
@@ -2261,9 +2739,11 @@ pub enum Value {
     SumTest(i64, i64, Box<Value>),
     SumUnwrap(i64, i64, Box<Value>),
     SumUnwrapOr(i64, Box<Value>, Box<Value>),
-    InterfaceCast(usize, usize, Box<Value>),
-    InterfaceCall(usize, Vec<(usize, usize)>, Box<Value>, Vec<Value>),
-    Print(Ty, bool, Box<Value>),
+    InterfaceCast(Box<Value>),
+    /// The class and function of each implementation, the receiver, arguments.
+    InterfaceCall(Vec<(usize, usize)>, Box<Value>, Vec<Value>),
+    /// Writes a value: whether to stderr, and whether to end the line.
+    Print(Ty, bool, bool, Box<Value>),
     ToText(Ty, Box<Value>),
     Process(ProcessOp),
     Http(HttpOp, Vec<Value>),
@@ -2296,7 +2776,9 @@ pub enum LoopScratch {
 pub enum Instruction {
     Let(usize, Value),
     Set(usize, Value),
-    SetField(usize, usize, Ty, Value, Value),
+    /// Class, field, type, object, new value, and whether the old value has
+    /// already been moved out (otherwise the store retires it).
+    SetField(usize, usize, Ty, Value, Value, bool),
     For(
         Vec<Instruction>,
         Value,
@@ -2354,6 +2836,9 @@ pub struct Program {
     pub uses_nio: bool,
     pub uses_pop: bool,
     pub uses_codepoints: bool,
+    pub uses_split: bool,
+    /// An interface call has to choose between implementations.
+    pub uses_dispatch: bool,
     pub uses_array_set: bool,
     pub actors: Vec<ActorSignature>,
     pub tasks: Vec<TaskSignature>,
@@ -2437,6 +2922,8 @@ struct Field {
 }
 struct Interface {
     public: bool,
+    /// Every interface this one extends, directly or not.
+    ancestors: Vec<usize>,
     methods: HashMap<(String, usize), InterfaceMethod>,
 }
 #[derive(Clone)]
@@ -2444,6 +2931,18 @@ struct InterfaceMethod {
     receiver_mut: bool,
     params: Vec<Formal>,
     result: Ty,
+}
+impl InterfaceMethod {
+    /// Parameter names are not part of the contract.
+    fn same_contract(&self, other: &Self) -> bool {
+        self.receiver_mut == other.receiver_mut
+            && self.result == other.result
+            && self
+                .params
+                .iter()
+                .zip(&other.params)
+                .all(|(a, b)| a.ty == b.ty && a.loan == b.loan)
+    }
 }
 struct Class {
     unit: usize,
@@ -2469,6 +2968,11 @@ struct NamedLifetimeContract {
     inferred_field: Option<String>,
 }
 struct Signature {
+    /// Made from a generic declaration, where `take!` also applies to scalars.
+    copy: bool,
+    /// A method of a copied generic class. Its body is checked only when it is
+    /// called, so `Box<Point>` may have a method that only works for `int`.
+    checked_on_call: bool,
     name: String,
     unit: usize,
     owner: Option<usize>,
@@ -2477,6 +2981,8 @@ struct Signature {
     routine: bool,
     suspends: bool,
     actor: Option<usize>,
+    /// `params[0]` is a receiver whose loan is still to be read off the body.
+    implicit_receiver: bool,
     params: Vec<Formal>,
     result: Ty,
     named_lifetime: Option<NamedLifetimeContract>,
@@ -2506,6 +3012,21 @@ pub struct ActorSignature {
     init_effects: (bool, bool),
     members: Vec<(RawFunction, (bool, bool))>,
 }
+impl Signature {
+    fn never_called(&self) -> Function {
+        Function {
+            routine: self.routine,
+            suspends: self.suspends,
+            spawns_tasks: false,
+            actor: None,
+            result: self.result,
+            parameters: self.params.len(),
+            locals: self.params.len(),
+            local_types: self.params.iter().map(|formal| formal.ty).collect(),
+            body: vec![Instruction::Panic(Value::Int(0))],
+        }
+    }
+}
 impl ActorSignature {
     fn owned_state(&self) -> bool {
         self.pipe.is_some() || self.mail.is_some() || self.generic.as_ref().is_some_and(|g| g.v2)
@@ -2526,8 +3047,11 @@ struct Declarations {
     function_names: HashMap<(usize, String, usize), usize>,
     generic_borrows: HashMap<(usize, String, usize), GenericBorrowDispatch>,
     method_names: HashMap<(usize, String, usize), usize>,
+    /// Methods of copied classes that checked code calls.
+    called_copies: RefCell<BTreeSet<usize>>,
     static_names: HashMap<(usize, String, usize), usize>,
     constructors: HashMap<usize, usize>,
+    class_only_constructors: HashSet<usize>,
     array_types: RefCell<Vec<Ty>>,
     product_types: RefCell<Vec<(Ty, usize)>>,
     option_types: RefCell<Vec<Ty>>,
@@ -2544,6 +3068,12 @@ struct Declarations {
     targets: targets::TargetTypes,
 }
 impl Declarations {
+    /// Every place that resolves a method to run must report it here.
+    fn uses_method(&self, index: usize) {
+        if self.functions[index].checked_on_call {
+            self.called_copies.borrow_mut().insert(index);
+        }
+    }
     fn array_type(&self, element: Ty) -> Ty {
         let mut types = self.array_types.borrow_mut();
         if let Some(index) = types.iter().position(|existing| *existing == element) {
@@ -2642,6 +3172,24 @@ impl Declarations {
                 Ok(if success { ok } else { err })
             }
             _ => Err(error("sum payload type does not match variant")),
+        }
+    }
+    /// An `Option` or `Result` holding only plain values, at any depth. Its record never
+    /// changes after construction, so any number of names may share it.
+    fn copy_sum(&self, ty: Ty) -> bool {
+        let copy = |ty: Ty| {
+            matches!(
+                ty,
+                Ty::Int | Ty::Bool | Ty::Text | Ty::Enum(_) | Ty::Data(_)
+            ) || self.copy_sum(ty)
+        };
+        match ty {
+            Ty::Option(index) => copy(self.option_types.borrow()[index]),
+            Ty::Result(index) => {
+                let (ok, err) = self.result_types.borrow()[index];
+                copy(ok) && copy(err)
+            }
+            _ => false,
         }
     }
     fn future_type(&self, payload: Ty) -> Ty {
@@ -2778,24 +3326,6 @@ impl Declarations {
             }
             if ty.args.is_empty() {
                 let primitive = match name.as_str() {
-                    "int" => Some(Ty::Int),
-                    "bool" | "boolean" => Some(Ty::Bool),
-                    "String" | "string" => Some(Ty::Text),
-                    "void" => Some(Ty::Void),
-                    "Bytes" => Some(Ty::Bytes),
-                    "NioListener" => Some(Ty::NioListener),
-                    "NioConnection" => Some(Ty::NioConnection),
-                    "NioReader" => Some(Ty::NioReader),
-                    "NioWriter" => Some(Ty::NioWriter),
-                    "HttpExchange" => Some(Ty::HttpExchange),
-                    "HttpHandler" => Some(Ty::HttpHandler),
-                    "HttpServer" => Some(Ty::HttpServer),
-                    "HttpRequest" => Some(Ty::HttpRequest),
-                    "HttpResponse" => Some(Ty::HttpResponse),
-                    "Error" => Some(Ty::Error),
-                    "IoError" => Some(Ty::IoError),
-                    "RequestError" => Some(Ty::RequestError),
-                    "ReplyError" => Some(Ty::ReplyError),
                     "Ack" | "SendError"
                         if !self.class_names.contains_key(&(unit, name.clone())) =>
                     {
@@ -2805,10 +3335,7 @@ impl Declarations {
                             Ty::SendError
                         })
                     }
-                    "SelectCase" => Some(Ty::SelectCase),
-                    "SelectPlan" => Some(Ty::SelectPlan),
-                    "SelectResult" => Some(Ty::SelectResult),
-                    _ => None,
+                    name => primitive_type(name),
                 };
                 if let Some(ty) = primitive {
                     return Ok(ty);
@@ -2818,8 +3345,14 @@ impl Declarations {
         if !ty.args.is_empty() {
             return Err(error("generic type has no nominal lowering"));
         }
+        // A resolved type argument was checked where it was written.
+        let mut unit = unit;
         let (owner, name) = match ty.name.as_slice() {
             [name] => (unit, name),
+            [marker, owner, name] if marker == generics::UNIT => {
+                unit = owner.parse().map_err(|_| error("type argument unit"))?;
+                (unit, name)
+            }
             [module, name] => (
                 *self.units[unit]
                     .imports
@@ -2850,6 +3383,69 @@ impl Declarations {
             return Ok(ty);
         }
         Err(error(format!("unknown class or interface {name}")))
+    }
+
+    /// Adds the methods of parent interfaces, so that a call needs one lookup.
+    fn inherit_interfaces(&mut self) -> Result<(), String> {
+        let mut parents = vec![Vec::new(); self.interfaces.len()];
+        for unit in 0..self.units.len() {
+            for interface in &self.units[unit].interfaces {
+                let index = self.interface_names[&(unit, interface.name.clone())];
+                for parent in &interface.parents {
+                    let Ty::Interface(parent) = self.resolve_type(unit, parent)? else {
+                        return Err(error("extends requires an interface"));
+                    };
+                    if parents[index].contains(&parent) {
+                        return Err(error("duplicate parent interface"));
+                    }
+                    parents[index].push(parent);
+                }
+            }
+        }
+        let mut done = vec![false; parents.len()];
+        while let Some(index) = (0..parents.len())
+            .find(|index| !done[*index] && parents[*index].iter().all(|parent| done[*parent]))
+        {
+            for parent in &parents[index] {
+                let inherited = self.interfaces[*parent].methods.clone();
+                let mut ancestors = self.interfaces[*parent].ancestors.clone();
+                ancestors.push(*parent);
+                let child = &mut self.interfaces[index];
+                for ancestor in ancestors {
+                    if !child.ancestors.contains(&ancestor) {
+                        child.ancestors.push(ancestor);
+                    }
+                }
+                for (key, method) in inherited {
+                    match child.methods.get(&key) {
+                        Some(own) if !own.same_contract(&method) => {
+                            return Err(error(format!(
+                                "interface method {} has two different signatures",
+                                key.0
+                            )));
+                        }
+                        Some(_) => {}
+                        None => {
+                            child.methods.insert(key, method);
+                        }
+                    }
+                }
+            }
+            done[index] = true;
+        }
+        if done.contains(&false) {
+            return Err(error("an interface cannot extend itself"));
+        }
+        Ok(())
+    }
+
+    /// Whether every value of `from` is also a value of `to`.
+    fn is_interface(&self, from: Ty, to: usize) -> bool {
+        match from {
+            Ty::Class(class) => self.implements.contains(&(class, to)),
+            Ty::Interface(interface) => self.interfaces[interface].ancestors.contains(&to),
+            _ => false,
+        }
     }
 
     fn frozen(&self, index: usize) -> bool {
@@ -3093,12 +3689,12 @@ impl Declarations {
         function: &RawFunction,
     ) -> Result<NamedLifetimeContract, String> {
         let (parent, origin) = if let Some(class) = owner {
-            if function.receiver_mut || !function.params.is_empty() {
+            if function.receiver.mode == ReceiverMode::Write || !function.params.is_empty() {
                 return Err(error(
                     "E_LIFETIME: elided method result requires self as sole read origin",
                 ));
             }
-            (Ty::Class(class), "self")
+            (Ty::Class(class), function.receiver.name.as_str())
         } else {
             let [formal] = function.params.as_slice() else {
                 return Err(error(
@@ -3179,13 +3775,16 @@ impl Declarations {
         }
         let named_lifetime = self.named_lifetime_contract(unit, owner, &function)?;
         let mut params = Vec::new();
+        let implicit_receiver = owner.is_some()
+            && !function.static_method
+            && function.receiver.mode == ReceiverMode::Implicit;
         if let Some(class) = owner
             && !function.static_method
         {
             params.push(Formal {
-                name: "self".into(),
+                name: function.receiver.name,
                 ty: Ty::Class(class),
-                loan: if function.receiver_mut {
+                loan: if function.receiver.mode == ReceiverMode::Write {
                     Loan::BorrowMut
                 } else {
                     Loan::Borrow
@@ -3196,7 +3795,7 @@ impl Declarations {
             .iter()
             .map(|p| p.name.clone())
             .collect::<HashSet<_>>();
-        for (index, param) in function.params.into_iter().enumerate() {
+        for (index, mut param) in function.params.into_iter().enumerate() {
             let ty = if let Some(borrow) = named_lifetime
                 .as_ref()
                 .and_then(|contract| contract.parameters[index])
@@ -3205,6 +3804,10 @@ impl Declarations {
             } else {
                 self.resolve_type(unit, &param.ty)?
             };
+            // `take! T value` takes a copy when `T` is a scalar.
+            if function.copy && param.loan == Loan::Take && !ty.owner() {
+                param.loan = Loan::Default;
+            }
             if ty == Ty::Void
                 || (ty.nio_capability() && param.loan != Loan::Take)
                 || (param.loan == Loan::BorrowMut
@@ -3264,6 +3867,8 @@ impl Declarations {
             return Err(error("duplicate callable"));
         }
         self.functions.push(Signature {
+            copy: function.copy,
+            checked_on_call: false,
             name: callable_name,
             unit,
             owner,
@@ -3272,6 +3877,7 @@ impl Declarations {
             routine: function.routine,
             suspends: function.suspends,
             actor: None,
+            implicit_receiver,
             params,
             result,
             named_lifetime,
@@ -3441,6 +4047,7 @@ impl Declarations {
     }
 
     fn build(mut units: Vec<RawUnit>) -> Result<Self, String> {
+        generics::expand(&mut units)?;
         targets::add_builder_classes(&mut units);
         let mut result = Self {
             units,
@@ -3453,8 +4060,10 @@ impl Declarations {
             function_names: HashMap::new(),
             generic_borrows: HashMap::new(),
             method_names: HashMap::new(),
+            called_copies: RefCell::new(BTreeSet::new()),
             static_names: HashMap::new(),
             constructors: HashMap::new(),
+            class_only_constructors: HashSet::new(),
             array_types: RefCell::new(Vec::new()),
             product_types: RefCell::new(Vec::new()),
             option_types: RefCell::new(Vec::new()),
@@ -3514,6 +4123,7 @@ impl Declarations {
                 }
                 result.interfaces.push(Interface {
                     public: interface.public,
+                    ancestors: Vec::new(),
                     methods: HashMap::new(),
                 });
             }
@@ -3567,6 +4177,7 @@ impl Declarations {
                 }
             }
         }
+        result.inherit_interfaces()?;
         for unit in 0..result.units.len() {
             for class in result.units[unit].classes.clone() {
                 let id = result.class_names[&(unit, class.name.clone())];
@@ -3604,6 +4215,9 @@ impl Declarations {
                         Expr::Bool(_) => Ty::Bool,
                         Expr::Text(_) => Ty::Text,
                         Expr::Member(..) if matches!(field.ty, Ty::Enum(_)) => field.ty,
+                        Expr::Name(name) if name == "None" && matches!(field.ty, Ty::Option(_)) => {
+                            field.ty
+                        }
                         Expr::ChannelNew(ty, capacity) if matches!(capacity.as_ref(), Expr::Int(value) if *value > 0) => {
                             result.resolve_type(class.unit, ty)?
                         }
@@ -3657,10 +4271,12 @@ impl Declarations {
                         Some(id),
                         RawFunction {
                             name: "$constructor".into(),
+                            type_parameters: Vec::new(),
+                            copy: class.copy,
                             type_parameter: None,
                             lifetimes: Vec::new(),
                             public: constructor.public,
-                            receiver_mut: false,
+                            receiver: Receiver::implicit(),
                             routine: false,
                             suspends: false,
                             static_method: true,
@@ -3675,9 +4291,18 @@ impl Declarations {
                     )?;
                     result.functions[index].constructor = Some(id);
                     result.constructors.insert(id, index);
+                    if constructor.class_only {
+                        result.class_only_constructors.insert(id);
+                    }
                 }
+                // An interface call may reach every method.
+                let on_call = class.copy && class.implements.is_empty();
                 for method in class.methods {
+                    let index = result.functions.len();
                     result.register_function(unit, Some(id), method)?;
+                    if on_call && let Some(signature) = result.functions.get_mut(index) {
+                        signature.checked_on_call = true;
+                    }
                 }
             }
         }
@@ -3703,6 +4328,11 @@ impl Declarations {
                 if result.is_mail_actor(result.actors.len()) {
                     result.register_mail_actor(unit, qualified, actor)?;
                     continue;
+                }
+                if !actor.migrations.is_empty() {
+                    return Err(error(format!(
+                        "actor {qualified}: only a general actor, whose receive takes ActorMail<T>, can migrate its state yet"
+                    )));
                 }
                 if actor.on_start.is_some() {
                     return Err(error("actor declares both init and on_start"));
@@ -4016,6 +4646,7 @@ impl Declarations {
         for unit in 0..result.units.len() {
             for class in result.units[unit].classes.clone() {
                 let id = result.class_names[&(unit, class.name)];
+                let mut named = HashSet::new();
                 for interface in class.implements {
                     if interface.name.as_slice() == ["UnaryRequest"] {
                         continue;
@@ -4023,40 +4654,19 @@ impl Declarations {
                     let Ty::Interface(interface) = result.resolve_type(unit, &interface)? else {
                         return Err(error("implements requires interface"));
                     };
-                    if !result.implements.insert((id, interface)) {
+                    if !named.insert(interface) {
                         return Err(error("duplicate implemented interface"));
                     }
-                    for ((name, arity), contract) in &result.interfaces[interface].methods {
-                        let function = *result
-                            .method_names
-                            .get(&(id, name.clone(), *arity))
-                            .ok_or_else(|| {
-                                error(format!("missing interface implementation {name}"))
-                            })?;
-                        let implementation = &result.functions[function];
-                        let receiver = if contract.receiver_mut {
-                            Loan::BorrowMut
-                        } else {
-                            Loan::Borrow
-                        };
-                        if !implementation.public
-                            || implementation.params.first().map(|param| param.loan)
-                                != Some(receiver)
-                            || implementation.result != contract.result
-                            || implementation.params[1..].iter().zip(&contract.params).any(
-                                |(actual, expected)| {
-                                    actual.ty != expected.ty || actual.loan != expected.loan
-                                },
-                            )
-                        {
-                            return Err(error(format!(
-                                "interface implementation signature mismatch {name}"
-                            )));
-                        }
+                    // A class also implements what its interfaces extend.
+                    result.implements.insert((id, interface));
+                    for ancestor in result.interfaces[interface].ancestors.clone() {
+                        result.implements.insert((id, ancestor));
                     }
                 }
             }
         }
+        result.infer_receivers();
+        result.check_implementations()?;
         for interface in &result.interfaces {
             for method in interface.methods.values() {
                 result.validate_frozen_type(method.result)?;
@@ -4067,6 +4677,98 @@ impl Declarations {
         }
         Ok(result)
     }
+    /// Give every unwritten receiver the loan its body needs. Each body is
+    /// checked once with a writable receiver, noting whether it writes through
+    /// the receiver and which methods it calls on it; the answer then travels
+    /// from those methods to their callers, so recursion needs no special case.
+    /// Errors are left for the ordinary check, which runs with the final loans.
+    fn infer_receivers(&mut self) {
+        let types = (
+            self.array_types.borrow().len(),
+            self.product_types.borrow().len(),
+            self.option_types.borrow().len(),
+            self.result_types.borrow().len(),
+            self.future_types.borrow().len(),
+            self.union_types.borrow().len(),
+            self.channel_types.borrow().len(),
+        );
+        let called = self.called_copies.borrow().clone();
+        let mut callers: HashMap<usize, Vec<usize>> = HashMap::new();
+        let mut writers = Vec::new();
+        for (index, signature) in self.functions.iter().enumerate() {
+            if !signature.implicit_receiver {
+                continue;
+            }
+            let mut checker = Checker::new(self, signature);
+            checker.receiver_effects = Some(ReceiverEffects::default());
+            let _ = checker.callable(&mut None);
+            let effects = checker.receiver_effects.unwrap_or_default();
+            if effects.writes {
+                writers.push(index);
+            }
+            for callee in effects.calls {
+                callers.entry(callee).or_default().push(index);
+            }
+        }
+        // Inference must not change the numbering of structural types, nor which
+        // copies of generic methods count as called.
+        *self.called_copies.borrow_mut() = called;
+        self.array_types.borrow_mut().truncate(types.0);
+        self.product_types.borrow_mut().truncate(types.1);
+        self.option_types.borrow_mut().truncate(types.2);
+        self.result_types.borrow_mut().truncate(types.3);
+        self.future_types.borrow_mut().truncate(types.4);
+        self.union_types.borrow_mut().truncate(types.5);
+        self.channel_types.borrow_mut().truncate(types.6);
+        while let Some(index) = writers.pop() {
+            if self.functions[index].params[0].loan == Loan::BorrowMut {
+                continue;
+            }
+            self.functions[index].params[0].loan = Loan::BorrowMut;
+            writers.extend(callers.remove(&index).unwrap_or_default());
+        }
+    }
+    fn check_implementations(&self) -> Result<(), String> {
+        let mut implements: Vec<_> = self.implements.iter().copied().collect();
+        implements.sort_unstable();
+        for (class, interface) in implements {
+            for ((name, arity), contract) in &self.interfaces[interface].methods {
+                let function = *self
+                    .method_names
+                    .get(&(class, name.clone(), *arity))
+                    .ok_or_else(|| error(format!("missing interface implementation {name}")))?;
+                let implementation = &self.functions[function];
+                let receiver = if contract.receiver_mut {
+                    Loan::BorrowMut
+                } else {
+                    Loan::Borrow
+                };
+                if !implementation.public
+                    || implementation.params.first().map(|param| param.loan) != Some(receiver)
+                    || implementation.result != contract.result
+                    || implementation.params[1..].iter().zip(&contract.params).any(
+                        |(actual, expected)| {
+                            actual.ty != expected.ty || actual.loan != expected.loan
+                        },
+                    )
+                {
+                    return Err(error(format!(
+                        "interface implementation signature mismatch {name}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What a method body does with an unwritten receiver.
+#[derive(Default)]
+struct ReceiverEffects {
+    writes: bool,
+    /// Methods called on the receiver, or on an object it holds, whose own
+    /// receiver is unwritten as well.
+    calls: HashSet<usize>,
 }
 
 #[derive(Clone)]
@@ -4083,6 +4785,8 @@ struct Binding {
     returned_read_loan: bool,
 }
 type Scope = HashMap<String, Binding>;
+/// Formals are bound first, so a method's receiver is always local 0.
+const RECEIVER: usize = 0;
 
 #[derive(Default)]
 struct LoopOwnershipEdges {
@@ -4118,6 +4822,8 @@ struct Checker<'a> {
     external_reads: HashSet<usize>,
     uses_pop: bool,
     uses_codepoints: bool,
+    uses_split: bool,
+    uses_dispatch: bool,
     uses_array_set: bool,
     serve_callbacks: HashSet<usize>,
     claimed_http: bool,
@@ -4128,6 +4834,8 @@ struct Checker<'a> {
     /// Inside the `init` of a general actor.
     in_init: bool,
     state_guard: Option<(String, bool)>,
+    /// Old state that a migration block has read into locals.
+    migration_source: Option<migration::OldState>,
     actor_member_stack: Vec<String>,
     member_effects: Option<(bool, bool)>,
     member_suspends: Option<bool>,
@@ -4139,8 +4847,121 @@ struct Checker<'a> {
     temporary_exclusive: HashSet<usize>,
     suspension_count: usize,
     audit: Option<Audit>,
+    /// Present only while `infer_receivers` reads the body.
+    receiver_effects: Option<ReceiverEffects>,
 }
-impl Checker<'_> {
+impl<'d> Checker<'d> {
+    fn new(declarations: &'d Declarations, signature: &'d Signature) -> Self {
+        Self {
+            declarations,
+            signature,
+            locals: 0,
+            local_types: Vec::new(),
+            uses_text: false,
+            uses_arrays: false,
+            uses_stdout: false,
+            uses_process: false,
+            uses_http: false,
+            uses_cli: false,
+            uses_channel_probe: false,
+            uses_nio: false,
+            tail_initial_reads: 0,
+            channel_reads: 0,
+            tasks: Vec::new(),
+            stream_plans: vec![],
+            pipe_plans: vec![],
+            task_base: 0,
+            capture_limit: None,
+            external_reads: HashSet::new(),
+            uses_pop: false,
+            uses_codepoints: false,
+            uses_split: false,
+            uses_dispatch: false,
+            uses_array_set: false,
+            serve_callbacks: HashSet::new(),
+            claimed_http: false,
+            reply_protocol: None,
+            state_taken: HashSet::new(),
+            state_initialized: HashSet::new(),
+            in_init: false,
+            state_guard: None,
+            migration_source: None,
+            actor_member_stack: Vec::new(),
+            member_effects: None,
+            member_suspends: None,
+            loop_edges: Vec::new(),
+            exceptional_ownership: Vec::new(),
+            loan_control_depth: 0,
+            temporary_loans: HashSet::new(),
+            temporary_field_loans: HashSet::new(),
+            temporary_exclusive: HashSet::new(),
+            suspension_count: 0,
+            audit: None,
+            receiver_effects: None,
+        }
+    }
+    /// Check one callable from its formals to its last statement.
+    fn callable(
+        &mut self,
+        mail_task: &mut Option<TaskSignature>,
+    ) -> Result<Vec<Instruction>, String> {
+        let signature = self.signature;
+        let mut scope = Scope::new();
+        for (position, param) in signature.params.iter().enumerate() {
+            let loan = if position == RECEIVER && self.receiver_effects.is_some() {
+                Loan::BorrowMut
+            } else {
+                param.loan
+            };
+            self.bind(
+                &mut scope,
+                param.name.clone(),
+                param.ty,
+                if param.ty.owner() {
+                    if loan == Loan::Take {
+                        Access::Own
+                    } else if loan == Loan::BorrowMut {
+                        Access::Write
+                    } else {
+                        Access::Read
+                    }
+                } else {
+                    Access::Copy
+                },
+                if loan == Loan::BorrowMut || loan == Loan::Take {
+                    BindingFlavor::MutableValue
+                } else {
+                    BindingFlavor::Read
+                },
+                None,
+            )?;
+        }
+        if self.mail_actor().is_some() && self.member_effects.is_none() {
+            *mail_task = Some(self.mail_callback(&mut scope)?);
+            return Ok(vec![Instruction::Return(None)]);
+        }
+        let (mut body, returned) = if let Some(class) = signature.constructor {
+            (
+                self.constructor_body(&mut scope, class)
+                    .map_err(|err| format!("{err} in constructor"))?,
+                true,
+            )
+        } else {
+            self.statements(&mut scope, &signature.body)
+                .map_err(|err| format!("{err} in callable {}", signature.name))?
+        };
+        if !returned {
+            if signature.result != Ty::Void {
+                return Err(error("missing return on a control-flow path"));
+            }
+            body.push(Instruction::Return(None));
+            if let Some(audit) = &mut self.audit {
+                audit.return_scope(&scope);
+            }
+        }
+        Checker::require_consumed_try_writes(&scope, 0)?;
+        Ok(body)
+    }
     fn can_suspend(&self) -> bool {
         self.member_suspends.unwrap_or(self.signature.suspends)
     }
@@ -4154,18 +4975,26 @@ impl Checker<'_> {
         {
             return Ok(TypedValue::owned(expected, value.value));
         }
-        if let (Ty::Class(class), Ty::Interface(interface)) = (value.ty, expected) {
-            if !self.declarations.implements.contains(&(class, interface))
-                || value.access != Access::Own
-            {
-                return Err(error(
-                    "interface conversion requires declared owned implementation",
-                ));
+        // The interface value is the object itself, so a loan stays a loan of the
+        // same object, with the same rights.
+        if let Ty::Interface(interface) = expected {
+            if !self.declarations.is_interface(value.ty, interface) {
+                return Err(error(format!(
+                    "{:?} does not implement the interface it is used as",
+                    value.ty
+                )));
             }
-            return Ok(TypedValue::owned(
-                expected,
-                Value::InterfaceCast(interface, class, Box::new(value.value)),
-            ));
+            let access = value.access;
+            let cast = Value::InterfaceCast(Box::new(value.value));
+            return Ok(if access == Access::Own {
+                TypedValue::owned(expected, cast)
+            } else {
+                TypedValue {
+                    ty: expected,
+                    value: cast,
+                    ..value
+                }
+            });
         }
         Err(error(format!(
             "type mismatch: expected {expected:?}, found {:?}",
@@ -4477,6 +5306,11 @@ impl Checker<'_> {
             audit.take(binding);
         }
         let binding = Self::local(scope, name)?.clone();
+        // In a copy with `T` = int, `take! value` still ends the use of `value`.
+        if self.signature.copy && binding.access == Access::Copy {
+            scope.get_mut(name).expect("checked binding").moved = true;
+            return Ok(TypedValue::plain(binding.ty, Value::Local(binding.index)));
+        }
         if !binding.ty.owner()
             || binding.access != Access::Own
             || !binding.moved_fields.is_empty()
@@ -4553,13 +5387,37 @@ impl Checker<'_> {
             self.temporary_loans.remove(&root);
             self.temporary_exclusive.insert(root);
         }
+        if value.root == Some(RECEIVER)
+            && let Some(effects) = &mut self.receiver_effects
+        {
+            effects.writes = true;
+        }
         value.access = Access::Write;
         Ok(value)
+    }
+    /// Values that a plain store can move. Handles with their own retirement
+    /// rules (sockets, bytes, channels) are not.
+    fn exchangeable(&self, ty: Ty) -> bool {
+        match ty {
+            Ty::Int | Ty::Bool | Ty::Text | Ty::Enum(_) | Ty::Class(_) | Ty::Shared(_) => true,
+            Ty::Array(kind) => self.exchangeable(self.declarations.array_element(kind)),
+            Ty::Option(_) => self
+                .declarations
+                .sum_payload(ty, true)
+                .is_ok_and(|payload| self.exchangeable(payload)),
+            Ty::Result(_) => [true, false].into_iter().all(|side| {
+                self.declarations
+                    .sum_payload(ty, side)
+                    .is_ok_and(|payload| payload == Ty::Void || self.exchangeable(payload))
+            }),
+            _ => false,
+        }
     }
     fn mutable_field(
         &self,
         receiver: &TypedValue,
         name: &str,
+        exchanged: bool,
     ) -> Result<(usize, usize, Ty), String> {
         let Ty::Class(class) = receiver.ty else {
             return Err(error("field writer requires a nominal owner"));
@@ -4573,6 +5431,7 @@ impl Checker<'_> {
         if !field.mutable
             || (!field.public && self.signature.owner != Some(class))
             || (field.ty.owner()
+                && !(exchanged && self.exchangeable(field.ty))
                 && !matches!(field.ty, Ty::Array(kind) if !self.declarations.array_element(kind).owner()))
         {
             return Err(error(
@@ -4676,6 +5535,18 @@ impl Checker<'_> {
                 ),
             ));
         }
+        if let (Expr::List(items), Some(ty @ Ty::Array(kind))) = (expr, expected) {
+            let element = self.declarations.array_element(kind);
+            let mut values = Vec::with_capacity(items.len());
+            for item in items {
+                values.push(
+                    self.expression_expected(scope, item, Some(element))?
+                        .expect(element, element.owner())?,
+                );
+            }
+            self.uses_arrays = true;
+            return Ok(TypedValue::owned(ty, Value::ArrayNew(values)));
+        }
         if let Expr::Match(result, subject, arms) = expr {
             let result = match result {
                 Some(ty) => Some(self.declarations.resolve_type(self.signature.unit, ty)?),
@@ -4735,6 +5606,18 @@ impl Checker<'_> {
             writable: yes.writable && no.writable,
             value: Value::Choose(Box::new(condition), Box::new(yes.value), Box::new(no.value)),
         })
+    }
+    /// `Integer` names the built-in module, not something this unit declares.
+    fn builtin_integer(&self, receiver: &Expr) -> bool {
+        let unit = self.signature.unit;
+        matches!(receiver, Expr::Name(module) if module == "Integer")
+            && !self.declarations.units[unit]
+                .imports
+                .contains_key("Integer")
+            && !self
+                .declarations
+                .class_names
+                .contains_key(&(unit, "Integer".into()))
     }
     fn state_member(
         &self,
@@ -5117,7 +6000,9 @@ impl Checker<'_> {
         }
         let result = match expr {
             Expr::Match(..) => return self.expression_expected(scope, expr, None),
-            Expr::Type(_) => return Err(error("a generic type is not a value")),
+            Expr::Type(_) | Expr::Generic(..) => {
+                return Err(error("a generic type is not a value"));
+            }
             Expr::Early(operand) => {
                 if self.can_suspend() {
                     return Err(error("bind the result of this postfix ? to a local first"));
@@ -5143,7 +6028,7 @@ impl Checker<'_> {
             Expr::TryChannelWrite(channel, value) => {
                 return self.cli_try_channel_write(scope, channel, value);
             }
-            Expr::List(_) => return Err(error("contextual descriptor list required")),
+            Expr::List(_) => return Err(error("a list literal needs a declared Array type here")),
             Expr::Lambda(..) | Expr::NamedArg(..) | Expr::Symbol(..) => {
                 return Err(error("contextual stream factory argument required"));
             }
@@ -5229,6 +6114,9 @@ impl Checker<'_> {
                     return self.enum_case_member(id, ordinal, binding.index, name);
                 }
                 if let Some(value) = self.pipe_mail_member(scope, receiver, name, false)? {
+                    return Ok(value);
+                }
+                if let Some(value) = self.old_state(receiver, name) {
                     return Ok(value);
                 }
                 if let Some(value) = self.mail_member(scope, receiver, name)? {
@@ -5435,7 +6323,10 @@ impl Checker<'_> {
                 };
                 if let Some(constructor) = self.declarations.constructors.get(&class).copied() {
                     let signature = &self.declarations.functions[constructor];
-                    if !signature.public && self.signature.owner != Some(class) {
+                    // Like a function, a constructor without `pub` belongs to its module.
+                    let own_module = signature.unit == self.signature.unit
+                        && !self.declarations.class_only_constructors.contains(&class);
+                    if !signature.public && !own_module && self.signature.owner != Some(class) {
                         return Err(error("private explicit constructor"));
                     }
                     if arguments.len() != signature.params.len() {
@@ -5484,6 +6375,10 @@ impl Checker<'_> {
                             }
                             Expr::Int(_) | Expr::Bool(_) | Expr::Text(_) | Expr::ChannelNew(..) => {
                                 self.expression(scope, &initial)?
+                            }
+                            // Declaration checking admits only `None`.
+                            Expr::Name(_) => {
+                                self.expression_expected(scope, &initial, Some(field.ty))?
                             }
                             Expr::Prefix(ref op, ref operand)
                                 if op == "-" && matches!(operand.as_ref(), Expr::Int(_)) =>
@@ -5705,6 +6600,14 @@ impl Checker<'_> {
                         Box::new(self.expression(scope, operand)?.expect(Ty::Int, false)?),
                     ),
                 ),
+                "~" => TypedValue::plain(
+                    Ty::Int,
+                    Value::Binary(
+                        Binary::BitXor,
+                        Box::new(self.expression(scope, operand)?.expect(Ty::Int, false)?),
+                        Box::new(Value::Int(-1)),
+                    ),
+                ),
                 _ => return Err(error("mutable loan or unsupported prefix")),
             },
             Expr::Binary(op, left, right) => {
@@ -5767,7 +6670,10 @@ impl Checker<'_> {
                     ("*", Ty::Int) => (Binary::Mul, Ty::Int),
                     ("/", Ty::Int) => (Binary::Div, Ty::Int),
                     ("&", Ty::Int) => (Binary::BitAnd, Ty::Int),
+                    ("^^", Ty::Int) => (Binary::BitXor, Ty::Int),
+                    ("<<<", Ty::Int) => (Binary::ShiftLeft, Ty::Int),
                     (">>>", Ty::Int) => (Binary::LogicalShiftRight, Ty::Int),
+                    ("ashr", Ty::Int) => (Binary::ArithmeticShiftRight, Ty::Int),
                     ("<", Ty::Int) => (Binary::Lt, Ty::Bool),
                     ("<=", Ty::Int) => (Binary::Le, Ty::Bool),
                     (">", Ty::Int) => (Binary::Gt, Ty::Bool),
@@ -5807,6 +6713,15 @@ impl Checker<'_> {
                 }
             }
             Expr::Call(callee, args) => {
+                // Inside an actor the name is the actor's own guard. A call that
+                // is not one is an error, not a function outside the actor.
+                if self.signature.actor.is_some()
+                    && matches!(callee.as_ref(), Expr::Name(name) if name == "handle_state")
+                {
+                    return Err(error(
+                        "E_ACTOR_STATE_GUARD: use handle_state(critical-read |s| -> ...) or handle_state(critical-write |s| -> { ... })",
+                    ));
+                }
                 if matches!(callee.as_ref(), Expr::Name(name) if matches!(name.as_str(), "Some" | "Ok" | "Err"))
                 {
                     return self.expression_expected(scope, expr, None);
@@ -6081,6 +6996,23 @@ impl Checker<'_> {
                 {
                     return self.http_client_global(scope, name, args);
                 }
+                if self.builtin_integer(receiver) && !scope.contains_key("Integer") {
+                    let op = match name.as_str() {
+                        "div_trunc" => Binary::Div,
+                        "rem" => Binary::Rem,
+                        "mod" => Binary::Mod,
+                        _ => return Err(error(format!("unsupported Integer.{name}"))),
+                    };
+                    let [left, right] = args else {
+                        return Err(error(format!("Integer.{name} takes two arguments")));
+                    };
+                    let left = self.expression(scope, left)?.expect(Ty::Int, false)?;
+                    let right = self.expression(scope, right)?.expect(Ty::Int, false)?;
+                    return Ok(TypedValue::plain(
+                        Ty::Int,
+                        Value::Binary(op, Box::new(left), Box::new(right)),
+                    ));
+                }
                 if matches!(receiver.as_ref(), Expr::Name(alias) if alias == "http") {
                     return self.http_global(scope, name, args);
                 }
@@ -6096,7 +7028,7 @@ impl Checker<'_> {
                     return self.actor_member_call(scope, name, args);
                 }
                 if matches!(receiver.as_ref(), Expr::Name(alias) if alias == "stdio")
-                    && matches!(name.as_str(), "println" | "log")
+                    && matches!(name.as_str(), "print" | "println" | "log")
                 {
                     if self.state_guard.is_some() {
                         return Err(error("stdio output cannot park while holding a state loan"));
@@ -6112,7 +7044,7 @@ impl Checker<'_> {
                     self.uses_text = true;
                     return Ok(TypedValue::plain(
                         Ty::Void,
-                        Value::Print(value.ty, false, Box::new(value.value)),
+                        Value::Print(value.ty, false, name != "print", Box::new(value.value)),
                     ));
                 }
                 if matches!(receiver.as_ref(), Expr::Name(alias) if alias == "String")
@@ -6226,13 +7158,10 @@ impl Checker<'_> {
                             })
                             .collect::<Vec<_>>();
                         targets.sort_unstable();
+                        self.uses_dispatch |= targets.len() > 1;
                         let ty = contract.result;
-                        let value = Value::InterfaceCall(
-                            interface,
-                            targets,
-                            Box::new(receiver.value),
-                            arguments,
-                        );
+                        let value =
+                            Value::InterfaceCall(targets, Box::new(receiver.value), arguments);
                         return Ok(if ty.owner() {
                             TypedValue::owned(ty, value)
                         } else {
@@ -6456,6 +7385,28 @@ impl Checker<'_> {
                             Value::StartsWith(Box::new(receiver.value), Box::new(prefix)),
                         ));
                     }
+                    if receiver.ty == Ty::Text
+                        && matches!(name.as_str(), "contains_literal" | "split_literal")
+                    {
+                        let [other] = args else {
+                            return Err(error(format!("{name} arity")));
+                        };
+                        let other = self.expression(scope, other)?.expect(Ty::Text, false)?;
+                        let (receiver, other) = (Box::new(receiver.value), Box::new(other));
+                        self.uses_text = true;
+                        if name == "contains_literal" {
+                            return Ok(TypedValue::plain(
+                                Ty::Bool,
+                                Value::TextContains(receiver, other),
+                            ));
+                        }
+                        self.uses_arrays = true;
+                        self.uses_split = true;
+                        return Ok(TypedValue::owned(
+                            self.declarations.array_type(Ty::Text),
+                            Value::TextSplit(receiver, other),
+                        ));
+                    }
                     if receiver.ty == Ty::Text && name == "replace_literal" {
                         let [needle, replacement] = args else {
                             return Err(error("replace_literal arity"));
@@ -6482,6 +7433,7 @@ impl Checker<'_> {
                         .method_names
                         .get(&(class, name.clone(), args.len()))
                         .ok_or_else(|| error(format!("unknown method or arity {name}")))?;
+                    self.declarations.uses_method(index);
                     if self.signature.owner != Some(class)
                         && !self.declarations.functions[index].public
                     {
@@ -6520,6 +7472,11 @@ impl Checker<'_> {
                     }
                     if signature.params[0].loan == Loan::BorrowMut {
                         receiver = self.acquire_write(scope, receiver, &previous_reads)?;
+                    } else if receiver.root == Some(RECEIVER)
+                        && self.declarations.functions[index].implicit_receiver
+                        && let Some(effects) = &mut self.receiver_effects
+                    {
+                        effects.calls.insert(index);
                     }
                     actuals.push(receiver.value);
                     index
@@ -6974,7 +7931,7 @@ impl Checker<'_> {
                         .iter()
                         .any(|argument| Self::expression_may_use(argument, name))
             }
-            Expr::New(_, arguments) => arguments
+            Expr::New(_, arguments) | Expr::List(arguments) => arguments
                 .iter()
                 .any(|argument| Self::expression_may_use(argument, name)),
             Expr::Choose(condition, yes, no) => [condition, yes, no]
@@ -7010,6 +7967,108 @@ impl Checker<'_> {
         }
     }
 
+    /// `let T old = take! self.field;` directly followed by
+    /// `self.field = value;`, where `self` is a mutable loan. The two are one
+    /// exchange: `value` is evaluated first, so when that fails the caller's
+    /// object still owns its field. No other use can see the field empty.
+    fn exchange_field(
+        &mut self,
+        scope: &mut Scope,
+        take: &Stmt,
+        next: Option<&Stmt>,
+        code: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        let Stmt::Let(name, annotation, Expr::Prefix(op, place), flavor) = take else {
+            return Ok(false);
+        };
+        let ("take!", Expr::Member(object, field)) = (op.as_str(), place.as_ref()) else {
+            return Ok(false);
+        };
+        let Expr::Name(owner) = object.as_ref() else {
+            return Ok(false);
+        };
+        let Some(binding) = scope.get(owner).cloned() else {
+            return Ok(false);
+        };
+        if binding.access != Access::Write || !matches!(binding.ty, Ty::Class(_)) {
+            return Ok(false);
+        }
+        let value = match next {
+            Some(Stmt::Set(Expr::Member(object, target), value))
+                if target == field
+                    && matches!(object.as_ref(), Expr::Name(name) if name == owner) =>
+            {
+                value
+            }
+            Some(Stmt::InitField(target, value)) if target == field && owner == "self" => value,
+            _ => {
+                return Err(error(
+                    "E_BORROW: a field taken from a mutable loan must be set again by the next statement",
+                ));
+            }
+        };
+        if Self::expression_may_use(value, name) {
+            return Err(error(format!(
+                "E_BORROW: {name} cannot be part of the value that replaces it"
+            )));
+        }
+        if let Some(audit) = &mut self.audit {
+            audit.unsupported("field exchange outside bounded ownership observation");
+        }
+        let before = self.temporary_loans.clone();
+        let receiver = self.expression(scope, object)?;
+        let (class, index, ty) = self.mutable_field(&receiver, field, true)?;
+        if !ty.owner() && !self.signature.copy {
+            return Err(error("take requires an owned field"));
+        }
+        if let Some(annotation) = annotation
+            && self
+                .declarations
+                .resolve_type(self.signature.unit, annotation)?
+                != ty
+        {
+            return Err(error("binding type mismatch"));
+        }
+        // While `value` is checked, the field counts as moved.
+        if let Some(binding) = scope.get_mut(owner) {
+            binding.moved_fields.insert(index);
+        }
+        let value = self
+            .expression_expected(scope, value, Some(ty))?
+            .expect(ty, ty.owner())?;
+        if let Some(binding) = scope.get_mut(owner) {
+            binding.moved_fields.remove(&index);
+        }
+        let receiver = self.acquire_write(scope, receiver, &before)?;
+        let access = if ty.owner() {
+            Access::Own
+        } else {
+            Access::Copy
+        };
+        let mut bind = |scope: &mut Scope, name: String, flavor| {
+            self.bind(scope, name, ty, access, flavor, None)
+        };
+        let replacement = bind(
+            &mut Scope::new(),
+            "$replacement".into(),
+            BindingFlavor::Read,
+        )?;
+        let old = bind(scope, name.clone(), *flavor)?;
+        code.push(Instruction::Let(replacement, value));
+        code.push(Instruction::Let(
+            old,
+            Value::Field(class, index, Box::new(receiver.value.clone())),
+        ));
+        code.push(Instruction::SetField(
+            class,
+            index,
+            ty,
+            receiver.value,
+            Value::Local(replacement),
+            true,
+        ));
+        Ok(true)
+    }
     fn statements(
         &mut self,
         scope: &mut Scope,
@@ -7019,7 +8078,11 @@ impl Checker<'_> {
         let mut result = Vec::new();
         let mut returned = false;
         let statement_count = body.len();
+        let mut exchanged = false;
         for (statement_index, statement) in body.iter().enumerate() {
+            if std::mem::take(&mut exchanged) {
+                continue;
+            }
             Self::end_unused_returned_read_loans(scope, &body[statement_index..]);
             self.temporary_loans.clear();
             self.temporary_field_loans.clear();
@@ -7046,6 +8109,10 @@ impl Checker<'_> {
             }
             let early = self.early_statement(scope, statement, &mut result)?;
             let statement = early.as_ref().unwrap_or(statement);
+            if self.exchange_field(scope, statement, body.get(statement_index + 1), &mut result)? {
+                exchanged = true;
+                continue;
+            }
             match statement {
                 Stmt::TupleLet(names, value, flavor) => {
                     result.extend(self.nio_destructure(scope, names, value, *flavor)?)
@@ -7235,14 +8302,21 @@ impl Checker<'_> {
                         }
                         let before = self.temporary_loans.clone();
                         let receiver = self.expression(scope, receiver)?;
-                        let (class, index, ty) = self.mutable_field(&receiver, name)?;
+                        let (class, index, ty) = self.mutable_field(&receiver, name, false)?;
                         // Evaluate the target once. A RHS may read the same
                         // receiver before the write, but cannot move it.
                         let rhs = self
                             .expression_expected(scope, value, Some(ty))?
                             .expect(ty, ty.owner())?;
                         let receiver = self.acquire_write(scope, receiver, &before)?;
-                        result.push(Instruction::SetField(class, index, ty, receiver.value, rhs));
+                        result.push(Instruction::SetField(
+                            class,
+                            index,
+                            ty,
+                            receiver.value,
+                            rhs,
+                            false,
+                        ));
                     }
                     _ => return Err(error("set requires a mutable local or field place")),
                 },
@@ -7522,8 +8596,16 @@ impl Checker<'_> {
                     });
                     returned = true;
                 }
-                Stmt::InitField(_, _) => {
-                    return Err(error("direct field initialization is constructor-only"));
+                Stmt::InitField(field, value) => {
+                    // Once `self` exists, a `let` field that has a default is
+                    // an ordinary mutable field.
+                    if !(scope.contains_key("self") && self.has_mutable_default(field)) {
+                        return Err(error("direct field initialization is constructor-only"));
+                    }
+                    let place = Expr::Member(Box::new(Expr::Name("self".into())), field.clone());
+                    let (mut code, _) =
+                        self.statements(scope, &[Stmt::Set(place, value.clone())])?;
+                    result.append(&mut code);
                 }
                 Stmt::Return(value) => {
                     if !self.state_taken.is_empty() {
@@ -7534,10 +8616,17 @@ impl Checker<'_> {
                             let contract = self.signature.named_lifetime.as_ref().unwrap();
                             Some(self.named_lifetime_return(scope, value, contract)?)
                         }
-                        Some(value) => Some(
-                            self.expression_expected(scope, value, Some(self.signature.result))?
-                                .expect(self.signature.result, true)?,
-                        ),
+                        Some(value) => {
+                            let value = self.expression_expected(
+                                scope,
+                                value,
+                                Some(self.signature.result),
+                            )?;
+                            Some(
+                                self.share_copy_sum(value)
+                                    .expect(self.signature.result, true)?,
+                            )
+                        }
                         None if self.signature.result == Ty::Void => None,
                         None => return Err(error("missing return value")),
                     };
@@ -7702,6 +8791,19 @@ impl Checker<'_> {
         }
         Ok((result, returned))
     }
+    /// `let T field = e;`: the one kind of initialized field that a constructor
+    /// may assign again (atto-spec class-field-binding-defaults-v2).
+    fn has_mutable_default(&self, name: &str) -> bool {
+        self.signature.owner.is_some_and(|class| {
+            self.declarations.classes[class]
+                .fields
+                .iter()
+                .any(|field| field.name == name && field.mutable && field.init.is_some())
+        })
+    }
+    /// Lowers a constructor. `self` exists only once every field has a value;
+    /// from then on statements may read it and call its methods. A statement
+    /// before that point, such as an argument check, cannot name it.
     fn constructor_body(
         &mut self,
         scope: &mut Scope,
@@ -7741,10 +8843,32 @@ impl Checker<'_> {
                 body.push(Instruction::Let(local, value));
             }
         }
+        let mut object = None;
         for (at, stmt) in self.signature.body.iter().enumerate() {
             self.temporary_loans.clear();
             self.temporary_field_loans.clear();
             self.temporary_exclusive.clear();
+            let last = at + 1 == self.signature.body.len();
+            if object.is_none()
+                && !(last && matches!(stmt, Stmt::Return(None)))
+                && let Some(values) = initialized
+                    .iter()
+                    .map(|local| local.map(Value::Local))
+                    .collect::<Option<Vec<_>>>()
+            {
+                let mut place = Scope::new();
+                let local = self.bind(
+                    &mut place,
+                    "$object".into(),
+                    Ty::Class(class),
+                    Access::Own,
+                    BindingFlavor::MutableValue,
+                    None,
+                )?;
+                scope.extend(place.remove("$object").map(|own| ("self".into(), own)));
+                body.push(Instruction::Let(local, Value::New(class, mask, values)));
+                object = Some(local);
+            }
             match stmt {
                 Stmt::InitField(name, value) => {
                     let (index, field) = fields
@@ -7753,7 +8877,21 @@ impl Checker<'_> {
                         .find(|(_, field)| &field.name == name)
                         .ok_or_else(|| error("unknown constructor field"))?;
                     if initialized[index].is_some() {
-                        return Err(error("constructor field initialized twice"));
+                        if !self.has_mutable_default(name) {
+                            return Err(error("constructor field initialized twice"));
+                        }
+                        if object.is_some() {
+                            let (mut code, _) =
+                                self.statements(scope, std::slice::from_ref(stmt))?;
+                            body.append(&mut code);
+                            continue;
+                        }
+                        if field.ty.owner() {
+                            return Err(error(
+                                "a constructor can replace an owned default only once every field has a value",
+                            ));
+                        }
+                        scope.remove(&format!("$field{index}"));
                     }
                     let value = self
                         .expression_expected(scope, value, Some(field.ty))?
@@ -7773,23 +8911,26 @@ impl Checker<'_> {
                     initialized[index] = Some(local);
                     body.push(Instruction::Let(local, value));
                 }
-                Stmt::Let(..) | Stmt::Eval(..) => {
-                    let (mut prefix, returned) =
-                        self.statements(scope, std::slice::from_ref(stmt))?;
-                    if returned {
-                        return Err(error(
-                            "constructor cannot return before field initialization",
-                        ));
-                    }
-                    body.append(&mut prefix);
+                Stmt::Return(None) if last => {}
+                _ if mail::contains_return(std::slice::from_ref(stmt)) => {
+                    return Err(error("a constructor can return only at its end"));
                 }
-                Stmt::Return(None) if at + 1 == self.signature.body.len() => {}
                 _ => {
-                    return Err(error(
-                        "constructor requires straight-line complete field initialization",
-                    ));
+                    let (mut code, terminates) =
+                        self.statements(scope, std::slice::from_ref(stmt))?;
+                    if terminates {
+                        return Err(error("constructor never completes"));
+                    }
+                    body.append(&mut code);
                 }
             }
+        }
+        if let Some(local) = object {
+            if scope["self"].moved || !scope["self"].moved_fields.is_empty() {
+                return Err(error("constructor gives away the object it returns"));
+            }
+            body.push(Instruction::Return(Some(Value::Local(local))));
+            return Ok(body);
         }
         let values = initialized
             .into_iter()
@@ -7863,7 +9004,7 @@ fn checked(
     mut report: Option<&mut BorrowReport<'_>>,
 ) -> Result<Option<Program>, String> {
     let mut graph = ModuleGraph::default();
-    let mut root = Parser::new(source)?.unit(false, !require_entry)?;
+    let mut root = Parser::new(source, imports)?.unit(false, !require_entry)?;
     let library_module = root.module.is_some();
     if !require_entry
         && !library_module
@@ -7871,13 +9012,22 @@ fn checked(
         && root.interfaces.is_empty()
         && root.actors.is_empty()
         && root.functions.is_empty()
+        && root.file_modules.is_empty()
     {
         return Err(error("source library has no declarations"));
     }
     targets::wrap_result_main(&mut root);
     root.imports = graph.imports(imports)?;
-    let root_id = graph.units.len();
-    graph.units.push(root);
+    let mut names: HashSet<&str> = root.imports.keys().map(String::as_str).collect();
+    for module in &root.file_modules {
+        if let Some((name, _)) = &module.module
+            && !names.insert(name)
+        {
+            return Err(error("duplicate module binding"));
+        }
+    }
+    let root_id = graph.add_root(root);
+    graph.check_whole_namespaces(root_id)?;
     let declarations = Declarations::build(graph.units)?;
     let entry = if library_module {
         None
@@ -7908,7 +9058,11 @@ fn checked(
         }
         false
     };
-    let mut functions = Vec::new();
+    let mut functions: Vec<Option<Function>> = Vec::new();
+    functions.resize_with(declarations.functions.len(), || None);
+    let mut queue: VecDeque<usize> = (0..declarations.functions.len())
+        .filter(|index| !declarations.functions[*index].checked_on_call)
+        .collect();
     let mut mail_tasks = HashMap::new();
     let mut uses_text = declarations
         .actors
@@ -7924,52 +9078,16 @@ fn checked(
     let mut tasks = Vec::new();
     let mut uses_pop = false;
     let mut uses_codepoints = false;
+    let mut uses_split = false;
+    let mut uses_dispatch = false;
     let mut uses_array_set = false;
     let mut serve_callbacks = HashSet::new();
-    for (function_index, signature) in declarations.functions.iter().enumerate() {
-        let mut checker = Checker {
-            declarations: &declarations,
-            signature,
-            locals: 0,
-            local_types: Vec::new(),
-            uses_text: false,
-            uses_arrays: false,
-            uses_stdout: false,
-            uses_process: false,
-            uses_http: false,
-            uses_cli: false,
-            uses_channel_probe: false,
-            uses_nio: false,
-            tail_initial_reads: 0,
-            channel_reads: 0,
-            tasks: Vec::new(),
-            stream_plans: vec![],
-            pipe_plans: vec![],
-            task_base: tasks.len(),
-            capture_limit: None,
-            external_reads: HashSet::new(),
-            uses_pop: false,
-            uses_codepoints: false,
-            uses_array_set: false,
-            serve_callbacks: HashSet::new(),
-            claimed_http: false,
-            reply_protocol: None,
-            state_taken: HashSet::new(),
-            state_initialized: HashSet::new(),
-            in_init: false,
-            state_guard: None,
-            actor_member_stack: Vec::new(),
-            member_effects: None,
-            member_suspends: None,
-            loop_edges: Vec::new(),
-            exceptional_ownership: Vec::new(),
-            loan_control_depth: 0,
-            temporary_loans: HashSet::new(),
-            temporary_field_loans: HashSet::new(),
-            temporary_exclusive: HashSet::new(),
-            suspension_count: 0,
-            audit: report.as_ref().map(|_| Audit::new()),
-        };
+    let mut scheduled = HashSet::new();
+    while let Some(function_index) = queue.pop_front() {
+        let signature = &declarations.functions[function_index];
+        let mut checker = Checker::new(&declarations, signature);
+        checker.task_base = tasks.len();
+        checker.audit = report.as_ref().map(|_| Audit::new());
         if let Some(audit) = &mut checker.audit
             && (signature.routine
                 || signature.name.contains('<')
@@ -7989,70 +9107,19 @@ fn checked(
         {
             audit.unsupported("callable ownership outside bounded source observation; pinned formal suspend proof unavailable");
         }
-        let mut scope = Scope::new();
         let mut mail_task = None;
         let method_effects = declarations.mail_method_effects(function_index);
         checker.member_effects = method_effects;
-        let checked_body = (|| -> Result<Vec<Instruction>, String> {
-            for param in &signature.params {
-                checker.bind(
-                    &mut scope,
-                    param.name.clone(),
-                    param.ty,
-                    if param.ty.owner() {
-                        if param.loan == Loan::Take {
-                            Access::Own
-                        } else if param.loan == Loan::BorrowMut {
-                            Access::Write
-                        } else {
-                            Access::Read
-                        }
-                    } else {
-                        Access::Copy
-                    },
-                    if param.loan == Loan::BorrowMut || param.loan == Loan::Take {
-                        BindingFlavor::MutableValue
-                    } else {
-                        BindingFlavor::Read
-                    },
-                    None,
-                )?;
-            }
-            if checker.mail_actor().is_some() && method_effects.is_none() {
-                mail_task = Some(checker.mail_callback(&mut scope)?);
-                return Ok(vec![Instruction::Return(None)]);
-            }
-            let (mut body, returned) = if let Some(class) = signature.constructor {
-                (
-                    checker
-                        .constructor_body(&mut scope, class)
-                        .map_err(|err| format!("{err} in constructor"))?,
-                    true,
-                )
-            } else {
-                checker
-                    .statements(&mut scope, &signature.body)
-                    .map_err(|err| format!("{err} in callable {}", signature.name))?
-            };
-            if !returned {
-                if signature.result != Ty::Void {
-                    return Err(error("missing return on a control-flow path"));
-                }
-                body.push(Instruction::Return(None));
-                if let Some(audit) = &mut checker.audit {
-                    audit.return_scope(&scope);
-                }
-            }
-            Checker::require_consumed_try_writes(&scope, 0)?;
-            Ok(body)
-        })();
+        let checked_body = checker.callable(&mut mail_task);
         if let (Some(report), Some(audit)) = (&mut report, checker.audit.take()) {
             let local = checked_body.as_ref().map(|_| ()).map_err(Clone::clone);
             let row = audit.report(&signature.name, function_index + 1, report, &local);
             report.rows.push(row);
         }
         let body = checked_body?;
-        functions.push(Function {
+        let called = std::mem::take(&mut *declarations.called_copies.borrow_mut());
+        queue.extend(called.into_iter().filter(|index| scheduled.insert(*index)));
+        functions[function_index] = Some(Function {
             routine: signature.routine,
             suspends: signature.suspends,
             spawns_tasks: !checker.tasks.is_empty(),
@@ -8078,9 +9145,17 @@ fn checked(
         }
         uses_pop |= checker.uses_pop;
         uses_codepoints |= checker.uses_codepoints;
+        uses_split |= checker.uses_split;
+        uses_dispatch |= checker.uses_dispatch;
         uses_array_set |= checker.uses_array_set;
         serve_callbacks.extend(checker.serve_callbacks);
     }
+    // Indexes stay stable, so a method that nothing calls keeps its place.
+    let functions: Vec<_> = functions
+        .into_iter()
+        .zip(&declarations.functions)
+        .map(|(function, signature)| function.unwrap_or_else(|| signature.never_called()))
+        .collect();
     purity::check(&declarations, &functions, &tasks)?;
     let channels = declarations
         .channel_types
@@ -8112,6 +9187,8 @@ fn checked(
         uses_nio,
         uses_pop,
         uses_codepoints,
+        uses_split,
+        uses_dispatch,
         uses_array_set,
         actors: declarations.actors,
         tasks,
@@ -9088,7 +10165,10 @@ mod library_checks {
         let canonical = "use namespace nats.core; pub fnc main(): int { return 0; }";
         let alternate = "namespace nats.core; pub fnc main(): int { return 0; }";
         for source in [canonical, alternate] {
-            let unit = Parser::new(source).unwrap().unit(false, false).unwrap();
+            let unit = Parser::new(source, &[])
+                .unwrap()
+                .unit(false, false)
+                .unwrap();
             assert_eq!(unit.namespace.as_deref(), Some("nats.core"));
             assert!(check(source, &[]).is_ok());
         }

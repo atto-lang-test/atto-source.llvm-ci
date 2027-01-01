@@ -1,8 +1,8 @@
 //! General actor calls and the exported descriptor table read by the runtime
 //! (NativeSourceMailActorsV1.h).
-use super::actor_v2::{LayoutData, data, fill_layout, put32, put64, reloc_layout};
+use super::actor_v2::{data, fill_layout, put32, put64, reloc_layout, LayoutData};
 use super::*;
-use crate::nominal_frontend::{CliOp, SEND_ERROR_SCHEMA, SupervisorSelection};
+use crate::nominal_frontend::{CliOp, SupervisorSelection, SEND_ERROR_SCHEMA};
 use cranelift_module::DataId;
 
 const DESCRIPTOR: usize = 176;
@@ -171,7 +171,11 @@ fn layout_array(
     module.define_data(id, &desc).map_err(|e| e.to_string())?;
     Ok(id)
 }
-fn export(module: &mut IrModule, name: &str, desc: &mut DataDescription) -> Result<(), String> {
+pub(super) fn export(
+    module: &mut IrModule,
+    name: &str,
+    desc: &mut DataDescription,
+) -> Result<(), String> {
     desc.set_align(8);
     let id = module
         .declare_data(name, Linkage::Export, false, false)
@@ -286,6 +290,7 @@ pub(super) fn emit_descriptors(
     }
     export(module, "oreslang_source_mail_actor_table_v1", &mut table)?;
     emit_contracts(module, program)?;
+    mail_schema::emit(module, graph, program)?;
     let mut count = DataDescription::new();
     count.define(
         (actors.len() as u64)

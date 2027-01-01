@@ -7,9 +7,9 @@ if [[ ! "$expected" =~ ^[0-9a-f]{40}$ ]] || [[ "$(git rev-parse HEAD)" != "$expe
   echo 'M4_LLVM_NOT_EXECUTED: exact carrier commit required' >&2; exit 2
 fi
 git diff --quiet HEAD -- || { echo 'M4_LLVM_NOT_EXECUTED: dirty checkout' >&2; exit 2; }
-fixture=fixtures/m4/shared_actor_counter.atto
+fixture=fixtures/m4/shared_actor_counter_v2.atto
 source_blob="$(git hash-object "$fixture")"
-if [[ "$source_blob" != "7cd7440192f8393e451a287743e2cbcd4602170f" ]]; then
+if [[ "$source_blob" != "78b820bd20f43b91404b94541383c59ecb9ea7f8" ]]; then
   echo 'M4_LLVM_NOT_EXECUTED: cross-backend source Git blob differs' >&2; exit 2
 fi
 echo "ATTO_M4_IDENTICAL_SOURCE_GIT_BLOB=$source_blob"

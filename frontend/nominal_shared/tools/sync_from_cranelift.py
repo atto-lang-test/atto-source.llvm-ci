@@ -73,9 +73,16 @@ def main():
     if "mod generic_actor;" in nominal:
         actor = read("src/frontend/nominal_actor.rs")
         write("src/frontend/nominal_actor.rs", actor.replace("pub(crate)", "pub"))
+    if "mod generics;" in nominal:
+        generics = read("src/frontend/nominal_generics.rs")
+        write("src/frontend/nominal_generics.rs", generics.replace("pub(crate)", "pub"))
     if "mod mail;" in nominal:
         mail = read("src/frontend/nominal_mail.rs")
         write("src/frontend/nominal_mail.rs", mail.replace("pub(crate)", "pub"))
+    if "mod migration;" in nominal:
+        migration = read("src/frontend/nominal_migration.rs")
+        write("src/frontend/nominal_migration.rs", migration.replace("pub(crate)", "pub"))
+        write("src/frontend/nominal_migration_test.rs", read("src/frontend/nominal_migration_test.rs"))
     if "mod enums;" in nominal:
         enums = read("src/frontend/nominal_enum.rs")
         write("src/frontend/nominal_enum.rs", enums.replace("pub(crate)", "pub"))
@@ -103,7 +110,8 @@ def main():
     write("src/frontend/quoted_source.rs", read("src/quoted_source.rs"))
 
     scalar = read("src/functional_pipelines_core.rs")
-    sum_name = excerpt(scalar, "pub(crate) fn reserved_sum_name(", "\nfn lex_scalar(")
+    # Scalar-only helpers follow this function, so stop at its closing brace.
+    sum_name = excerpt(scalar, "pub(crate) fn reserved_sum_name(", "\n}\n") + "}\n"
     linked = excerpt(scalar, "#[derive(Clone, Copy, PartialEq, Eq)]\npub(crate) enum LinkedImportKind",
                      "\n/// Preserve the separately parsed function graph").replace("pub(crate)", "pub")
     write("src/functional_pipelines.rs",
@@ -124,14 +132,18 @@ def main():
     linkage=linkage.replace('include_str!("../stdlib/', 'include_str!("../../../stdlib/')
     write("src/module_link.rs", linkage)
 
+    write("src/module_names.rs", read("src/module_names.rs"))
+
     cli = read("src/main.rs")
     source_open = excerpt(cli, "// Resolve source paths through openat directory descriptors",
-                           "\n// Only trusted native scalar programs")
+                           "\nfn has_pure_lane_syntax(" if "\nfn has_pure_lane_syntax(" in cli
+                           else "\n// Only trusted native scalar programs")
     lib = """//! Source-only nominal graph frontend, pinned from the Atto Cranelift compiler.
 //! Native backends independently lower the checked source graph.
 mod frontend;
 mod functional_pipelines;
 mod module_link;
+mod module_names;
 
 pub use frontend::nominal::{
     ActorSignature, ActorStateField, Binary, Function, HttpOp, Instruction, ProcessOp,
@@ -221,6 +233,10 @@ pub fn borrow_report_file(path: &Path, compiler_git_sha: &str, digest: impl Fn(&
             lib = lib.replace("ActorValueShape,", "ActorProtocol, ActorValueLayout, ActorValueShape,", 1)
         if "PIPE_ERROR_SCHEMA, PipeActorSignature" in nominal:
             lib = lib.replace("MAIL_SCHEMA,", "MAIL_SCHEMA, PIPE_ERROR_SCHEMA, PipeActorSignature,", 1)
+    if "pub(crate) use mail::{MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA}" in nominal:
+        lib = lib.replace("Function,", "Function, MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA,", 1)
+    if "pub(crate) use migration::{MailDefault, MailField}" in nominal:
+        lib = lib.replace("Function,", "Function, MailDefault, MailField,", 1)
     if "pub(crate) fn loop_can_exit" in nominal:
         lib = lib.replace("Unary, Value,", "Unary, Value, loop_can_exit,", 1)
     if "pub(crate) use stream::StreamStage" in nominal:
