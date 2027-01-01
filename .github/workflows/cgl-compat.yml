@@ -59,4 +59,4 @@ jobs:
           ctest --test-dir build --output-on-failure --no-tests=error \
             -R '^native_cgl_linux_host_admission$'
           ctest --test-dir build --output-on-failure --no-tests=error \
-            -R '^native_source_i64_os_exit_subset$'
+            -R '^native_source_i64_fullwidth_execution$'
