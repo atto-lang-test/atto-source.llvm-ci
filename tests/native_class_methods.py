@@ -39,7 +39,7 @@ def main():
           define class Budget as pub let int remaining=40;end
           fnc change(mut Budget b):void{set b.remaining <- b.remaining+1;return;}
           fnc forward(mut Budget b):void{change(b);change(b);return;}
-          pub fnc main():int{val Budget b=new Budget();forward(mut b);return b.remaining;}
+          pub fnc main():int{val Budget b=new Budget();forward(borrow! b);return b.remaining;}
         """}),
         ('canonical-val-mut-field', {'main.atto': """
           define class Holder as pub val mut int fixed=42; end
@@ -185,10 +185,10 @@ pub fnc main():int{let ValueCell v=new ValueCell(42);return v.read();}
          'define class Budget as pub let int remaining=40;end fnc change(mut Budget b):void{set b.remaining <- 42;return;} pub fnc main():int{val Budget b=new Budget();change(b);return b.remaining;}',
          {}, 'borrowed argument requires explicit'),
         ('canonical-mut-readonly-upgrade',
-         'define class Budget as pub let int remaining=40;end fnc change(mut Budget b):void{set b.remaining <- 42;return;} fnc forward(borrow! Budget b):void{change(mut b);return;} pub fnc main():int{return 0;}',
+         'define class Budget as pub let int remaining=40;end fnc change(mut Budget b):void{set b.remaining <- 42;return;} fnc forward(borrow! Budget b):void{change(borrow! b);return;} pub fnc main():int{return 0;}',
          {}, 'cannot mutably reborrow shared parameter'),
         ('canonical-mut-double-loan',
-         'define class Budget as pub let int remaining=40;end fnc change(mut Budget a, mut Budget b):void{set a.remaining <- b.remaining;return;} pub fnc main():int{val Budget b=new Budget();change(mut b, mut b);return b.remaining;}',
+         'define class Budget as pub let int remaining=40;end fnc change(mut Budget a, mut Budget b):void{set a.remaining <- b.remaining;return;} pub fnc main():int{val Budget b=new Budget();change(borrow! b, borrow! b);return b.remaining;}',
          {}, 'active native borrow'),
         ('canonical-private-field-set-arrow', 'define class Flag as let int count=2;end pub fnc main():int{val Flag f=new Flag();set f.count <- 42;return 0;}',{},'private class field'),
         ('public-constructor-private-class', 'define class ValueCell as let int value=42;pub constructor(){return;}end pub fnc main():int{return 0;}',{},'public constructor requires a public class'),

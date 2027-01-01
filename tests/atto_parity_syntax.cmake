@@ -234,17 +234,17 @@ reject_case(plain_class_parameter_write
 foreach(spelling "mut c" "mut! c")
   string(MAKE_C_IDENTIFIER "call_argument_${spelling}" case_name)
   reject_case(${case_name}
-    "define class C as\n  pub let int n;\n  pub constructor(int v) { self.n = v; }\nend\nfnc add(mut C c): void { set c.n <- c.n + 1; }\npub fnc main(): int { let mut C c = new C(1); add(${spelling}); return c.n; }\n"
+    "define class C as\n  pub let int n;\n  constructor(int v) { self.n = v; }\nend\nfnc add(mut C c): void { set c.n <- c.n + 1; }\npub fnc main(): int { let mut C c = new C(1); add(${spelling}); return c.n; }\n"
     "E_CALLSITE_MUT_REQUIRES_BORROW")
 endforeach()
 reject_case(borrow_argument_of_immutable_owner
-  "define class C as\n  pub let int n;\n  pub constructor(int v) { self.n = v; }\nend\nfnc add(mut C c): void { set c.n <- c.n + 1; }\npub fnc main(): int { let C c = new C(1); add(borrow! c); return c.n; }\n"
+  "define class C as\n  pub let int n;\n  constructor(int v) { self.n = v; }\nend\nfnc add(mut C c): void { set c.n <- c.n + 1; }\npub fnc main(): int { let C c = new C(1); add(borrow! c); return c.n; }\n"
   "cannot mutably borrow immutable owner 'c'")
 reject_case(borrow_argument_of_shared_parameter
-  "define class C as\n  pub let int n;\n  pub constructor(int v) { self.n = v; }\nend\nfnc add(mut C c): void { set c.n <- c.n + 1; }\nfnc pass(C c): void { add(borrow! c); }\npub fnc main(): int { let mut C c = new C(1); pass(c); return c.n; }\n"
+  "define class C as\n  pub let int n;\n  constructor(int v) { self.n = v; }\nend\nfnc add(mut C c): void { set c.n <- c.n + 1; }\nfnc pass(C c): void { add(borrow! c); }\npub fnc main(): int { let mut C c = new C(1); pass(c); return c.n; }\n"
   "cannot mutably reborrow shared parameter 'c'")
 reject_case(borrow_argument_twice_for_writing
-  "define class C as\n  pub let int n;\n  pub constructor(int v) { self.n = v; }\nend\nfnc add(mut C c, C d): void { set c.n <- d.n; }\npub fnc main(): int { let mut C c = new C(1); add(borrow! c, c); return c.n; }\n"
+  "define class C as\n  pub let int n;\n  constructor(int v) { self.n = v; }\nend\nfnc add(mut C c, C d): void { set c.n <- d.n; }\npub fnc main(): int { let mut C c = new C(1); add(borrow! c, c); return c.n; }\n"
   "E_BORROW")
 reject_case(complement_of_bool
   "pub fnc main(): int { let bool b = true; return ~b; }\n"
