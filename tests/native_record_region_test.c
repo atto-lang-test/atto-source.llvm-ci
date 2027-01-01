@@ -1,9 +1,12 @@
 #include "oreslang/runtime/NativeRecordRegion.h"
 #include <pthread.h>
 #include <sched.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #define require(c) do { if (!(c)) { fprintf(stderr, "record region: line %d: %s\n", __LINE__, #c); abort(); } } while (0)
 static void* foreign_root(void* argument) {
     const int64_t foreign = *(int64_t*)argument;
@@ -326,6 +329,104 @@ static void wide_generation_profile(void) {
     ores_record_test_set_generation(1);
 }
 
+static int64_t one_field(int64_t value) { return ores_record_new(1, 1, &value); }
+/* What a compiled loop does: free each round, except what its slots hold. */
+static void loop_round_profile(void) {
+    const int64_t wide[] = {7, 8, 9};
+    require(ores_record_round_begin() == 0);
+    require(ores_record_region_begin() == 0);
+    const int64_t empty_mark = ores_record_round_begin();
+    require(empty_mark > 0 && ores_record_round_end(empty_mark, NULL, 0) == 0);
+    const int64_t older = one_field(42);
+    int64_t mark = ores_record_round_begin();
+    int64_t kept[] = {older, 0, 0, 0};
+    for (int64_t i = 0; i < 200000; ++i) {
+        const int64_t passing = one_field(i);
+        const int64_t made = i % 2 ? ores_record_new(2, 3, wide) : one_field(i);
+        if (i % 3 == 0) kept[1] = made;           /* moves down */
+        if (i % 7 == 0) kept[2] = kept[1];        /* the same record twice */
+        if (i % 5 == 0) { int64_t t = kept[1]; kept[1] = kept[3]; kept[3] = t; }
+        const int64_t schema = kept[1] ? ores_record_schema(kept[1]) : 0;
+        const int64_t first = kept[1] ? ores_record_get(kept[1], schema, 0) : 0;
+        const int64_t twin = kept[2] ? ores_record_schema(kept[2]) : 0;
+        const int64_t twin_first = kept[2] ? ores_record_get(kept[2], twin, 0) : 0;
+        require(ores_record_get(passing, 1, 0) == i);
+        require(ores_record_round_end(mark, kept, 4) == 1);
+        require(kept[0] == older && ores_record_get(older, 1, 0) == 42);
+        require(!kept[1] || (ores_record_schema(kept[1]) == schema && ores_record_get(kept[1], schema, 0) == first));
+        require(!kept[2] || (ores_record_schema(kept[2]) == twin && ores_record_get(kept[2], twin, 0) == twin_first));
+    }
+    /* Lost the last copy of every handle: back to the record from before. */
+    require(ores_record_round_end(mark, NULL, 0) == 1);
+    const int64_t gone = one_field(1);
+    require(ores_record_round_end(mark, NULL, 0) == 1);
+    require(ores_record_round_end(mark, NULL, 0) == 0);
+    require(ores_record_get(gone, 1, 0) == 0);
+    require(ores_record_region_end() == 1);
+
+    /* Two kept records change places in the slots, not in the region. */
+    require(ores_record_region_begin() == 0);
+    mark = ores_record_round_begin();
+    const int64_t low = one_field(1);
+    require(one_field(2) != 0);
+    const int64_t high = ores_record_new(2, 3, wide);
+    int64_t pair[] = {high, low, high};
+    require(ores_record_round_end(mark, pair, 3) == 1);
+    require(pair[1] == low && pair[0] == pair[2] && pair[0] != high);
+    require(ores_record_get(pair[1], 1, 0) == 1 && ores_record_get(pair[0], 2, 2) == 9);
+    /* A stale mark and a mark of another region free nothing. */
+    require(ores_record_round_end(0, pair, 3) == 0 && ores_record_round_end(-1, pair, 3) == 0);
+    require(ores_record_region_end() == 0);
+    require(ores_record_region_begin() == 0);
+    const int64_t fresh = one_field(3);
+    require(ores_record_round_end(mark, NULL, 0) == 0 && ores_record_get(fresh, 1, 0) == 3);
+    require(ores_record_region_end() == 0);
+}
+static int round_drops;
+static void round_drop(void* context) { require(context == &round_drops); ++round_drops; }
+static void loop_round_resources(void) {
+    require(ores_record_region_begin() == 0);
+    const int64_t before = one_field(1);
+    require(ores_record_resource_attach(before, 1, &round_drops, round_drop) == 1);
+    const int64_t mark = ores_record_round_begin();
+    for (int i = 0; i < 70000; ++i) {
+        int64_t owner = one_field(i);
+        require(ores_record_resource_attach(owner, 1, &round_drops, round_drop) == 1);
+        require(ores_record_round_end(mark, NULL, 0) == 0); /* still owns it */
+        require(ores_record_get(owner, 1, 0) == i);
+        require(ores_record_resource_drop(owner, 1, round_drop) == 1);
+        require(ores_record_round_end(mark, &owner, 1) == 0); /* and is in use */
+        require(ores_record_round_end(mark, NULL, 0) == 1);
+    }
+    require(round_drops == 70000);
+    /* The slot is free again, so the next record may own something too. */
+    const int64_t next = one_field(9);
+    require(ores_record_resource_attach(next, 1, &round_drops, round_drop) == 1);
+    require(ores_record_region_end() == 0);
+    require(round_drops == 70002);
+}
+static int guest_signal(int records, int64_t allocations) {
+    fflush(NULL);
+    const pid_t child = fork();
+    require(child >= 0);
+    if (!child) {
+        require(freopen("/dev/null", "w", stderr) != NULL);
+        ores_record_test_fail_after(allocations);
+        if (ores_record_region_begin_guest()) _exit(3);
+        for (int i = 0; i < records; ++i) if (!one_field(i)) _exit(4);
+        _exit(ores_record_region_end() ? 5 : 0);
+    }
+    int status = 0;
+    require(waitpid(child, &status, 0) == child);
+    return WIFSIGNALED(status) ? WTERMSIG(status) : -WEXITSTATUS(status);
+}
+/* A compiled main must not run on with handles that read as zero. */
+static void guest_stops(void) {
+    require(guest_signal(65536, -1) == 0);
+    require(guest_signal(65537, -1) == SIGABRT);
+    require(guest_signal(1, 0) == SIGABRT);
+}
+
 int main(void) {
     const int64_t values[] = {13, 29};
     require(ores_record_region_begin() == 0);
@@ -465,11 +566,14 @@ int main(void) {
     root_holder_profile();
     interleaved_scratch_profile();
     record_resource_profile();
+    loop_round_profile();
+    loop_round_resources();
+    guest_stops();
     ores_record_test_exhaust_generation();
     OresRecordRegionRootHolder* exhausted = NULL;
     require(ores_record_region_root_create(&exhausted) == 0 && !exhausted);
     require(ores_record_region_begin() == 1);
     require(ores_record_region_begin() == 1);
-    puts("PASS record generation, writable masks, stable mutation, schema, quota, thread confinement, detachable root/scratch, affine resource retirement and failure cleanup");
+    puts("PASS record generation, writable masks, stable mutation, schema, quota, thread confinement, detachable root/scratch, affine resource retirement, loop rounds and failure cleanup");
     return 0;
 }
