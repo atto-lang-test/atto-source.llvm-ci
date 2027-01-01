@@ -13181,7 +13181,8 @@ private:
             advance();
             auto right = quantity_atom(depth);
             const bool divide = op.text == "/";
-            if (divide && !left.i32 && !right.i32 && left.unit.scalar() && right.unit.scalar())
+            // Quantities with units keep their own division; plain integers of any width do not.
+            if (divide && left.unit.scalar() && right.unit.scalar())
                 fail(kIntDivision);
             auto unit = left.unit.combine(right.unit, divide);
             left = quantity_binary(divide ? Expression::Kind::DivideQuantity : Expression::Kind::Multiply,
@@ -13788,10 +13789,10 @@ private:
         return left;
     }
 
-    // `/` on two ints gives a double, which this front end does not have, so
+    // `/` on two integers gives a double, which this front end does not have, so
     // it is an error and never a truncated int.
     static constexpr const char* kIntDivision =
-        "E_INT_DIVISION: '/' on two ints gives a double, which this compiler does not "
+        "E_INT_DIVISION: '/' on two integers gives a double, which this compiler does not "
         "support yet; whole-number division is Integer.div_trunc(a, b)";
 
     [[noreturn]] void refuse_int_division(const Expression& left, const Expression& right) {
