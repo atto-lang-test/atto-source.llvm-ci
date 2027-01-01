@@ -99,6 +99,11 @@ int main(void) {
     assert(symlink(outside,out_link)==0);
     assert(atto_fs_broker_write(&broker,42,17,"out/escape.txt",(const unsigned char*)"BAD",3)!=0);
     expect_file(outside,"outside");
+    /* Nor one on the way to it, and both are told apart from a file that is missing. */
+    char up[512]; join_path(up,sizeof(up),root,"out/up"); assert(symlink("../..",up)==0);
+    assert(atto_fs_broker_write(&broker,42,17,"out/up/outside.txt",(const unsigned char*)"BAD",3)==-ELOOP);
+    assert(atto_fs_broker_read(&broker,42,17,"data/escape.txt",output,sizeof(output),&nread)==-ELOOP);
+    expect_file(outside,"outside");
     /* Actively race symlink replacement against the trusted openat2 reader.
      * A successful read must be solely from the in-root regular file. */
     char race[512], staged[512];

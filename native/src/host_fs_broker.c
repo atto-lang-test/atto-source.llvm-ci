@@ -130,7 +130,9 @@ static int random_bytes(unsigned char *out, size_t length) {
 }
 static int open_beneath(int root_fd, const char *path, int flags, mode_t mode) {
     struct open_how how = {0};
-    how.flags = (__u64)(unsigned int)(flags | O_CLOEXEC | O_NOFOLLOW);
+    /* RESOLVE_NO_SYMLINKS refuses a link by itself. With O_NOFOLLOW as well, a
+     * link to a folder would be "not a directory", as if nothing were there. */
+    how.flags = (__u64)(unsigned int)(flags | O_CLOEXEC | (flags & O_DIRECTORY ? 0 : O_NOFOLLOW));
     how.mode = (__u64)mode;
     how.resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_XDEV;
     const long fd = syscall(SYS_openat2, root_fd, path, &how, sizeof(how));
