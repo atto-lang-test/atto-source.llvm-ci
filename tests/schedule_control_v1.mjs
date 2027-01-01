@@ -4,9 +4,10 @@
 //   node tests/schedule_control_v1.mjs --compiler PATH
 //   --emit emit-hosted-nominal-object-v1    for a compiler that writes objects itself
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { createInterface } from 'node:readline';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -80,6 +81,21 @@ try {
   const timed = await Promise.all(seeds.map((seed) => play(sleep, seed)));
   assert(timed.some((each) => each.all('E').some(([, ok]) => ok === '0')), 'the report never overtook the job');
   assert(timed.some((each) => each.all('E').every(([, ok]) => ok === '1')), 'the report always overtook the job');
+
+  // One process can make many runs, each as if it had been started for it.
+  const paths = ['plan', 'trace', 'in', 'out', 'err'].map((name) => join(work, `served.${name}`));
+  writeFileSync(paths[2], '');
+  const server = spawn(update, ['--schedule-serve', '--'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const answers = createInterface({ input: server.stdout })[Symbol.asyncIterator]();
+  for (const [seed, expected] of [['random 1', played[0]], ['', first], ['random 2', played[1]], ['', first]]) {
+    writeFileSync(paths[0], seed && `${seed}\n`);
+    server.stdin.write(`${paths.join('\t')}\n`);
+    assert.match((await answers.next()).value, /^\d+$/);
+    assert.equal((await answers.next()).value, 'exit 0');
+    assert.equal(readFileSync(paths[1], 'utf8'), expected.text);
+  }
+  server.stdin.end();
+  assert.equal(await new Promise((done) => server.on('close', done)), 0);
 
   // A run can be cut short, and a bad plan is refused.
   const cut = await play(update, 'turns 4');

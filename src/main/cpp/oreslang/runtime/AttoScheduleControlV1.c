@@ -7,7 +7,9 @@
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <poll.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 enum { MAX_PICKS = 4096, MAX_TRACE = 256 * 1024 * 1024 };
@@ -59,6 +61,78 @@ int atto_schedule_open(const char *plan, const char *trace) {
     control.active = 1;
     atto_schedule_record("atto-schedule 1");
     return 1;
+}
+/* Fills a pipe with a file, so that all input is there when the run starts. */
+static int filled_pipe(const char *path) {
+    static char data[65536];
+    int ends[2];
+    const int file = open(path, O_RDONLY | O_CLOEXEC);
+    if (file < 0 || pipe(ends) != 0) return -1;
+    size_t size = 0;
+    ssize_t count;
+    while (size < sizeof data && (count = read(file, data + size, sizeof data - size)) > 0) size += (size_t)count;
+    close(file);
+    if (fcntl(ends[1], F_SETFL, O_NONBLOCK) != 0 || (size && write(ends[1], data, size) != (ssize_t)size)) return -1;
+    close(ends[1]);
+    return ends[0];
+}
+/* Copies what a run prints until it ends. The rest of a very long output is
+ * dropped, but still read, so that the run is not held up. */
+static void collect(const int from[2], char *const paths[2]) {
+    enum { MOST = 1 << 20 };
+    static char data[65536];
+    struct pollfd ends[2] = { { from[0], POLLIN, 0 }, { from[1], POLLIN, 0 } };
+    int files[2];
+    size_t kept[2] = { 0, 0 };
+    for (int i = 0; i < 2; ++i) files[i] = open(paths[i], O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    while (ends[0].fd >= 0 || ends[1].fd >= 0) {
+        if (poll(ends, 2, -1) < 0 && errno != EINTR) abort();
+        for (int i = 0; i < 2; ++i) {
+            if (ends[i].fd < 0 || !ends[i].revents) continue;
+            const ssize_t count = read(ends[i].fd, data, sizeof data);
+            if (count > 0) {
+                if (kept[i] < MOST && write(files[i], data, (size_t)count) != count) abort();
+                kept[i] += (size_t)count;
+            } else if (count == 0 || errno != EINTR) {
+                close(ends[i].fd);
+                ends[i].fd = -1;
+            }
+        }
+    }
+    for (int i = 0; i < 2; ++i) close(files[i]);
+}
+AttoScheduleFiles atto_schedule_serve(void) {
+    static char line[8192];
+    /* Without a buffer a run cannot inherit a part of the next request. */
+    setvbuf(stdin, NULL, _IONBF, 0);
+    while (fgets(line, sizeof line, stdin)) {
+        char *paths[5], *rest = line;
+        line[strcspn(line, "\n")] = 0;
+        for (int i = 0; i < 5; ++i) if (!(paths[i] = strsep(&rest, "\t"))) exit(2);
+        int out[2], err[2];
+        const int in = filled_pipe(paths[2]);
+        if (in < 0 || pipe(out) != 0 || pipe(err) != 0) exit(2);
+        const pid_t pid = fork();
+        if (pid < 0) exit(2);
+        if (!pid) {
+            if (dup2(in, 0) < 0 || dup2(out[1], 1) < 0 || dup2(err[1], 2) < 0) _exit(2);
+            for (int i = 0; i < 2; ++i) { close(out[i]); close(err[i]); }
+            close(in);
+            return (AttoScheduleFiles){ paths[0], paths[1] };
+        }
+        close(in);
+        close(out[1]);
+        close(err[1]);
+        printf("%ld\n", (long)pid);
+        fflush(stdout);
+        collect((int[]){ out[0], err[0] }, paths + 3);
+        int status;
+        while (waitpid(pid, &status, 0) < 0) if (errno != EINTR) exit(2);
+        if (WIFSIGNALED(status)) printf("signal %d\n", WTERMSIG(status));
+        else printf("exit %d\n", WEXITSTATUS(status));
+        fflush(stdout);
+    }
+    exit(0);
 }
 int atto_schedule_active(void) { return control.active; }
 uint64_t atto_schedule_clock_ns(void) { return __atomic_load_n(&control.clock, __ATOMIC_RELAXED); }

@@ -17,6 +17,12 @@
  *   --schedule-trace PATH   created by the runtime, written as it runs
  * The guest cannot see either name.
  *
+ * With --schedule-serve as the first argument the process instead makes many
+ * runs. It reads one request per line, five paths separated by tabs: plan,
+ * trace, the program's input, and files for its output and error output. It
+ * answers with the process id of the run, and when that ended with "exit CODE"
+ * or "signal NUMBER".
+ *
  * Plan, one directive per line:
  *   pick STEP LANE    at this step run LANE. Lane -1 lets time pass, lane 0 is
  *                     main and its tasks, and lane -2 is lane 0 where a new
@@ -62,6 +68,9 @@ enum { ATTO_SCHEDULE_TIME = -1, ATTO_SCHEDULE_TASK = -2 };
 enum { ATTO_SCHEDULE_EXIT_DEADLOCK = 97, ATTO_SCHEDULE_EXIT_TURNS = 98 };
 /* Both files, or neither. Returns 0 if a file or a directive is unusable. */
 int atto_schedule_open(const char *plan, const char *trace);
+typedef struct { char *plan, *trace; } AttoScheduleFiles;
+/* Serves requests until its input ends, then exits. Returns in every run. */
+AttoScheduleFiles atto_schedule_serve(void);
 int atto_schedule_active(void);
 uint64_t atto_schedule_clock_ns(void);
 void atto_schedule_clock_advance(uint64_t ns);

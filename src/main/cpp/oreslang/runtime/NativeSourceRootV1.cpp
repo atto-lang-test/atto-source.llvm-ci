@@ -3898,6 +3898,19 @@ extern "C" int32_t ores_source_cli_sqlite_connection_close(int64_t connection, O
     return ORES_SOURCE_OP_OK;
 }
 int main(int argc, char **argv) {
+#if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
+    // Each run is a fork of this process, made before it has any thread.
+    std::vector<char *> served;
+    if (argc > 1 && std::string_view(argv[1]) == "--schedule-serve") {
+        const auto files = atto_schedule_serve();
+        static char plan[] = "--schedule-plan", trace[] = "--schedule-trace";
+        served = {argv[0], plan, files.plan, trace, files.trace};
+        served.insert(served.end(), argv + 2, argv + argc);
+        argc = static_cast<int>(served.size());
+        served.push_back(nullptr);
+        argv = served.data();
+    }
+#endif
     try {
         OresSourceRootContextV1 context(options(argc, argv));
         return run(context);
