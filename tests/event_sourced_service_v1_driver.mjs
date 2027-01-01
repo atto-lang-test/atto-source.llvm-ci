@@ -89,7 +89,7 @@ export class Accounts {
   /// Each command is in the file once.
   check_file() {
     const db = new DatabaseSync(this.file, {readOnly: true});
-    const stored = db.prepare('SELECT actor, count(*) AS n, count(DISTINCT operation_id) AS ids FROM command_v2_events GROUP BY actor').all();
+    const stored = db.prepare('SELECT actor, count(*) AS n, count(DISTINCT op_id) AS ids FROM command_v2_events GROUP BY actor').all();
     db.close();
     assert.equal(stored.length, this.count);
     for (const {actor, n, ids} of stored) assert(n === ids && (n === this.known.get(actor) || n === this.known.get(actor) + 1), `${actor}: ${n}`);
