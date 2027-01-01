@@ -26,8 +26,13 @@ pub use coverage::{
 };
 #[path = "nominal_nio.rs"]
 mod nio;
+#[path = "nominal_thread.rs"]
+mod thread;
 pub use cli::{CliOp, DB_ERROR_SCHEMA, IO_ERROR_SCHEMA, SELECT_RESULT_SCHEMA};
 pub use nio::{BytesOp, NIO_PAIR_SCHEMA, NioOp};
+pub use thread::ThreadEntry;
+#[path = "nominal_alias.rs"]
+mod alias;
 #[path = "nominal_columns.rs"]
 mod columns;
 #[path = "nominal_enum.rs"]
@@ -462,7 +467,29 @@ fn fails(statement: &Stmt) -> bool {
     }
 }
 
+/// Which other files of its namespace may use a file's declarations.
+#[derive(Clone, Default)]
+struct Reach {
+    /// The namespace with its package. `None` is a file on its own.
+    scope: Option<String>,
+    /// The members of a module need `pub`, whoever asks.
+    module: bool,
+    /// Top-level declarations written `internal`.
+    internal: HashSet<String>,
+}
+impl Reach {
+    /// Whether `name`, which is not `pub`, can be used from another file
+    /// (atto-spec 2026-12-31-same-namespace-access).
+    fn shares(&self, name: &str, with: &Reach) -> bool {
+        !self.module
+            && self.scope.is_some()
+            && self.scope == with.scope
+            && !self.internal.contains(name)
+    }
+}
+
 struct RawUnit {
+    reach: Reach,
     namespace: Option<String>,
     module: Option<(String, bool)>,
     // Modules declared inside the program's own file, in source order.
@@ -476,6 +503,8 @@ struct RawUnit {
     targets: Vec<TypeSyntax>,
     /// `T` of every written `InvertedArray<T>`.
     stores: Vec<TypeSyntax>,
+    /// Type aliases, until `alias::expand`.
+    aliases: Vec<(String, TypeSyntax)>,
     imports: HashMap<String, usize>,
     provider: Option<cli::Provider>,
     uses_http: bool,
@@ -990,9 +1019,19 @@ impl Parser {
             }
             Expr::List(values)
         } else if self.eat("(") {
-            let result = self.expr(0, depth + 1)?;
-            self.need(")")?;
-            result
+            let first = self.expr(0, depth + 1)?;
+            if self.peek() == "," {
+                // `(a, b)` is `tuple(a, b)`.
+                let mut values = vec![first];
+                while self.eat(",") {
+                    values.push(self.expr(0, depth + 1)?);
+                }
+                self.need(")")?;
+                Expr::Call(Box::new(Expr::Name("tuple".into())), values)
+            } else {
+                self.need(")")?;
+                first
+            }
         } else if self.peek() == "Channel"
             && self
                 .tokens
@@ -1204,7 +1243,7 @@ impl Parser {
             }
             if self.peek() == "(" {
                 let open = self.at;
-                let args = self.arguments(depth + 1)?;
+                let mut args = self.arguments(depth + 1)?;
                 // A method is reported at its dot.
                 let (token, name) = match &value {
                     Expr::Name(name) => (open - 1, name.as_str()),
@@ -1213,6 +1252,7 @@ impl Parser {
                 };
                 let written = format!("{name}/{}", args.len());
                 self.cover_call(token, written, args.len());
+                self.thread_options(&value, &mut args, depth)?;
                 value = Expr::Call(Box::new(value), args);
                 continue;
             }
@@ -2338,6 +2378,31 @@ impl Parser {
         self.need("<eof>")?;
         Ok(unit)
     }
+    /// The name of the declaration that follows `internal`.
+    fn internal_name(&self) -> Result<String, String> {
+        let mut words = self.tokens[self.at..].iter().map(String::as_str);
+        let named = match words.next() {
+            Some("fnc" | "routine" | "class") => true,
+            Some("susp") => words.next() == Some("fnc"),
+            Some("define") => words
+                .find(|word| {
+                    !matches!(
+                        *word,
+                        "inverted" | "isolated" | "serial" | "unary" | "shared"
+                    )
+                })
+                .is_some_and(|word| {
+                    matches!(word, "class" | "struct" | "interface" | "enum" | "actor")
+                }),
+            _ => false,
+        };
+        match words.next() {
+            Some(name) if named && name != "<eof>" => Ok(name.to_owned()),
+            _ => Err(error(
+                "`internal` comes before a top-level declaration and cannot be combined with `pub`",
+            )),
+        }
+    }
     fn at_module(&self) -> bool {
         let word = |offset| self.tokens.get(self.at + offset).map(String::as_str);
         word(0) == Some("define")
@@ -2382,15 +2447,23 @@ impl Parser {
         let mut enums = Vec::new();
         let mut actors: Vec<RawActor> = Vec::new();
         let mut functions = Vec::new();
+        let mut aliases = Vec::new();
         // Parts declared outside their owner bind to it once the unit is read.
         let mut declared = Vec::new();
         let mut attached = Vec::new();
         let mut methods = Vec::new();
         let mut grouped: Vec<String> = Vec::new();
         let mut file_modules: Vec<RawUnit> = Vec::new();
+        let mut internal = HashSet::new();
         let terminator = if module.is_some() { "end" } else { "<eof>" };
         while self.peek() != terminator {
-            if module.is_none() && self.at_module() {
+            let internal_module = self.peek() == "internal" && {
+                self.at += 1;
+                let found = self.at_module();
+                self.at -= usize::from(!found);
+                found
+            };
+            if module.is_none() && (internal_module || self.at_module()) {
                 if file_modules.len() == MAX_FILE_MODULES {
                     return Err(error("file module limit"));
                 }
@@ -2400,6 +2473,9 @@ impl Parser {
                 self.targets = outer;
                 self.stores = outer_stores;
                 continue;
+            }
+            if module.is_none() && self.eat("internal") {
+                internal.insert(self.internal_name()?);
             }
             let mut public = self.eat("pub");
             if self.eat("declare") {
@@ -2426,6 +2502,8 @@ impl Parser {
                         mail::add_actor_field(&mut fields, field)?;
                     }
                     attached.push((actor, fields));
+                } else if self.eat("type") {
+                    aliases.push(self.type_alias("as")?);
                 } else if self.eat("enum") {
                     enums.push(self.enumeration(public)?);
                 } else if self.eat("interface") {
@@ -2448,6 +2526,8 @@ impl Parser {
                 }
             } else if self.eat("class") {
                 classes.push(self.class(public)?);
+            } else if self.eat("type") {
+                aliases.push(self.type_alias("=")?);
             } else {
                 let suspends = self.eat("susp");
                 let routine = !self.eat("fnc");
@@ -2470,6 +2550,7 @@ impl Parser {
                 + declared.len()
                 + attached.len()
                 + methods.len()
+                + aliases.len()
                 > MAX_FUNCTIONS
             {
                 return Err(error("declaration limit"));
@@ -2531,6 +2612,11 @@ impl Parser {
             return Ok(library);
         }
         Ok(RawUnit {
+            reach: Reach {
+                scope: None,
+                module: module.is_some(),
+                internal,
+            },
             uses_http,
             namespace,
             module,
@@ -2542,6 +2628,7 @@ impl Parser {
             enums,
             targets: std::mem::take(&mut self.targets),
             stores: std::mem::take(&mut self.stores),
+            aliases,
             imports: HashMap::new(),
             provider: None,
         })
@@ -2560,6 +2647,7 @@ impl ModuleGraph {
     fn add_root(&mut self, mut root: RawUnit) -> usize {
         for mut module in std::mem::take(&mut root.file_modules) {
             module.imports = root.imports.clone();
+            module.reach.scope.clone_from(&root.reach.scope);
             let name = module.module.as_ref().map(|(name, _)| name.clone());
             root.imports
                 .extend(name.map(|name| (name, self.units.len())));
@@ -2605,6 +2693,7 @@ impl ModuleGraph {
         let mut parsed = Parser::new(&unit.source, &unit.imports)?.unit(module, false)?;
         Self::validate_export(&parsed, unit)?;
         parsed.imports = self.imports(&unit.imports)?;
+        parsed.reach.scope.clone_from(&unit.scope);
         let index = self.units.len();
         self.units.push(parsed);
         self.paths.insert(path.clone(), index);
@@ -2630,6 +2719,53 @@ impl ModuleGraph {
             }
         }
         Ok(())
+    }
+    /// Files of one namespace cannot declare the same name, except for
+    /// `internal` names of different files and functions whose parameters differ.
+    fn check_shared_names(&self) -> Result<(), String> {
+        let mut seen: HashMap<(&str, String), (usize, bool)> = HashMap::new();
+        for (index, unit) in self.units.iter().enumerate() {
+            let Some(scope) = unit.reach.scope.as_deref() else {
+                continue;
+            };
+            if unit.reach.module {
+                continue;
+            }
+            let classes = unit.classes.iter().map(|class| class.name.as_str());
+            let interfaces = unit
+                .interfaces
+                .iter()
+                .map(|interface| interface.name.as_str());
+            let enums = unit.enums.iter().map(|declared| declared.export().0);
+            let actors = unit.actors.iter().map(|actor| actor.name.as_str());
+            let types = classes.chain(interfaces).chain(enums).chain(actors);
+            let functions = unit.functions.iter().map(|function| {
+                let types: Vec<_> = function.params.iter().map(|formal| &formal.ty).collect();
+                (
+                    function.name.as_str(),
+                    format!("{}{types:?}", function.name),
+                )
+            });
+            for (name, key) in types.map(|name| (name, name.to_owned())).chain(functions) {
+                let internal = unit.reach.internal.contains(name);
+                let (first, first_internal) =
+                    *seen.entry((scope, key)).or_insert((index, internal));
+                if first != index && !(internal && first_internal) {
+                    return Err(error(format!(
+                        "E_DUPLICATE_NAME: {name} is declared in two files of one namespace: {} and {}",
+                        self.file(first),
+                        self.file(index)
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+    fn file(&self, unit: usize) -> String {
+        let path = self.paths.iter().find(|(_, index)| **index == unit);
+        path.map_or("the program's file".into(), |(path, _)| {
+            path.display().to_string()
+        })
     }
     fn validate_export(parsed: &RawUnit, unit: &LinkedUnit) -> Result<(), String> {
         if unit.kind == LinkedImportKind::Namespace {
@@ -2689,6 +2825,9 @@ pub enum Ty {
     NioWriter,
     NioPair,
     NioFuture(NioOp),
+    /// A thread that has not been run, by its result type.
+    Thread(usize),
+    ThreadHandle(usize),
     Void,
     Class(usize),
     /// A borrowed row of an `InvertedArray`; never a stored type.
@@ -2806,6 +2945,8 @@ impl Ty {
                 | Self::NioWriter
                 | Self::NioPair
                 | Self::NioFuture(_)
+                | Self::Thread(_)
+                | Self::ThreadHandle(_)
                 | Self::Class(_)
                 | Self::Row(_)
                 | Self::Interface(_)
@@ -2930,6 +3071,10 @@ pub enum Value {
     ArrayNew(Vec<Value>),
     Product(i64, Vec<Value>),
     ProductIndex(i64, usize, Box<Value>, Box<Value>),
+    /// Where the elements of a scalar array are: an address for `Viewed`.
+    ArrayView(Box<Value>),
+    /// An array operand named by the local that holds its view.
+    Viewed(usize),
     ArraySize(Box<Value>),
     ArrayGet(Box<Value>, Box<Value>),
     ArrayGetCopy(i64, Box<Value>, Box<Value>),
@@ -3082,9 +3227,11 @@ pub struct Program {
     /// An interface call has to choose between implementations.
     pub uses_dispatch: bool,
     pub uses_array_set: bool,
+    pub uses_array_view: bool,
     pub actors: Vec<ActorSignature>,
     pub tasks: Vec<TaskSignature>,
     pub channels: Vec<ActorValueLayout>,
+    pub threads: Vec<ThreadEntry>,
     pub serve_callbacks: Vec<usize>,
     pub mail_actors: Vec<MailActorProgram>,
 }
@@ -3355,6 +3502,7 @@ struct Declarations {
     future_types: RefCell<Vec<Ty>>,
     union_types: RefCell<Vec<Vec<Ty>>>,
     channel_types: RefCell<Vec<Ty>>,
+    thread_entries: RefCell<Vec<ThreadEntry>>,
     actors: Vec<ActorSignature>,
     actor_names: HashMap<(usize, String), usize>,
     mail_actors: HashSet<usize>,
@@ -3531,6 +3679,13 @@ impl Declarations {
         types.push(payload);
         Ty::Future(index)
     }
+    /// Whether `unit` can use `name` of `owner` although it is not `pub`.
+    fn reaches(&self, owner: usize, name: &str, unit: usize) -> bool {
+        owner == unit
+            || self.units[owner]
+                .reach
+                .shares(name, &self.units[unit].reach)
+    }
     fn resolve_type(&self, unit: usize, ty: &TypeSyntax) -> Result<Ty, String> {
         if ty.lifetime.is_some() || ty.name.as_slice() == ["Borrow"] {
             return Err(error(
@@ -3705,13 +3860,13 @@ impl Declarations {
                 .ok_or_else(|| error("unknown provider type"));
         }
         if let Some(class) = self.class_names.get(&(owner, name.clone())).copied() {
-            if owner != unit && !self.classes[class].public {
+            if !self.reaches(owner, name, unit) && !self.classes[class].public {
                 return Err(error(format!("private class {name}")));
             }
             return Ok(Ty::Class(class));
         }
         if let Some(interface) = self.interface_names.get(&(owner, name.clone())).copied() {
-            if owner != unit && !self.interfaces[interface].public {
+            if !self.reaches(owner, name, unit) && !self.interfaces[interface].public {
                 return Err(error(format!("private interface {name}")));
             }
             return Ok(Ty::Interface(interface));
@@ -3819,6 +3974,8 @@ impl Declarations {
                         | Ty::NioWriter
                         | Ty::NioPair
                         | Ty::NioFuture(_)
+                        | Ty::Thread(_)
+                        | Ty::ThreadHandle(_)
                         | Ty::Array(_)
                         | Ty::Option(_)
                         | Ty::Result(_)
@@ -4408,6 +4565,7 @@ impl Declarations {
     }
 
     fn build(mut units: Vec<RawUnit>) -> Result<Self, String> {
+        alias::expand(&mut units)?;
         generics::expand(&mut units)?;
         targets::add_builder_classes(&mut units);
         inverted::add_store_classes(&mut units);
@@ -4434,6 +4592,7 @@ impl Declarations {
             future_types: RefCell::new(Vec::new()),
             union_types: RefCell::new(Vec::new()),
             channel_types: RefCell::new(Vec::new()),
+            thread_entries: RefCell::new(Vec::new()),
             actors: Vec::new(),
             actor_names: HashMap::new(),
             mail_actors: HashSet::new(),
@@ -5413,7 +5572,7 @@ impl<'d> Checker<'d> {
                 audit.return_scope(&scope);
             }
         }
-        Checker::require_consumed_try_writes(&scope, 0)?;
+        self.require_consumed_try_writes(&scope, 0)?;
         Ok(body)
     }
     /// Whether a parameter is written so that an owned argument moves into it.
@@ -6107,7 +6266,7 @@ impl<'d> Checker<'d> {
                 "E_INVERTED_CHOICE: choose the row index, then read that row",
             ));
         }
-        Self::check_request_join(scope, scope, &alternate)?;
+        self.check_request_join(scope, scope, &alternate)?;
         Self::merge_moves(scope, &alternate);
         Ok(TypedValue {
             ty: yes.ty,
@@ -6966,6 +7125,14 @@ impl<'d> Checker<'d> {
                 "stop!" => return self.generic_stop(scope, operand),
                 "trap!" => {
                     let value = self.expression(scope, operand)?;
+                    if let Value::Cli(CliOp::ThreadRun, args) = value.value {
+                        let ty = self.declarations.result_type(value.ty, Ty::Error);
+                        return Ok(self.cli_value(
+                            ty,
+                            CliOp::ThreadRunResult(Declarations::sum_schema(ty).unwrap()),
+                            args,
+                        ));
+                    }
                     if let Value::Cli(CliOp::ChannelTryRead(option), args) = value.value {
                         let ty = self.declarations.result_type(value.ty, Ty::Error);
                         return Ok(self.cli_value(
@@ -7320,7 +7487,9 @@ impl<'d> Checker<'d> {
                 else {
                     return Ok(None);
                 };
-                if !self.declarations.classes[class].public {
+                if !self.declarations.classes[class].public
+                    && !self.declarations.reaches(*unit, name, current)
+                {
                     return Err(error("private static class"));
                 }
                 Ok(Some(class))
@@ -7490,6 +7659,9 @@ impl<'d> Checker<'d> {
         if let Some(value) = self.nio_global(scope, callee, args)? {
             return Ok(value);
         }
+        if let Some(value) = self.thread_global(scope, callee, args)? {
+            return Ok(value);
+        }
         if let Some(value) = self.cli_global(scope, callee, args)? {
             return Ok(value);
         }
@@ -7650,6 +7822,9 @@ impl<'d> Checker<'d> {
                         let value = self.expression(scope, arg)?;
                         let ty = *element.get_or_insert(value.ty);
                         function::not_inside(ty)?;
+                        if let Some(unused) = self.declarations.must_use(ty) {
+                            return Err(error(format!("{unused}, so an array cannot hold it")));
+                        }
                         if ty == Ty::Void {
                             return Err(error("Array.of cannot contain void"));
                         }
@@ -7684,22 +7859,30 @@ impl<'d> Checker<'d> {
                         .function_names
                         .get(&(*imported, name.clone(), args.len()))
                         .ok_or_else(|| error("unknown imported member or arity"))?;
-                    if !self.declarations.functions[index].public {
+                    if !self.declarations.functions[index].public
+                        && !self.declarations.reaches(*imported, name, unit)
+                    {
                         return Err(error("private imported function"));
                     }
                     index
                 } else {
                     let previous_reads = self.temporary_loans.clone();
                     let mut receiver = if let Expr::Name(local) = receiver.as_ref()
-                        && scope
-                            .get(local)
-                            .is_some_and(|binding| binding.ty.nio_receiver())
-                        && matches!(name.as_str(), "split" | "close" | "close_async" | "take")
-                    {
+                        && scope.get(local).is_some_and(|binding| {
+                            binding.ty.thread_receiver()
+                                || binding.ty.nio_receiver()
+                                    && matches!(
+                                        name.as_str(),
+                                        "split" | "close" | "close_async" | "take"
+                                    )
+                        }) {
                         self.consume(scope, local)?
                     } else {
                         self.expression(scope, receiver)?
                     };
+                    if receiver.ty.thread_receiver() {
+                        return self.thread_method(receiver, name, args);
+                    }
                     if receiver.ty.nio_receiver() {
                         return self.nio_method(scope, receiver, name, args);
                     }
@@ -8260,14 +8443,20 @@ impl<'d> Checker<'d> {
     fn record_loop_edge(&mut self, scope: &Scope, continuing: bool) -> Result<(), String> {
         let loop_edges = self
             .loop_edges
-            .last_mut()
+            .last()
             .ok_or_else(|| error("loop control outside loop"))?;
         if self.state_taken != loop_edges.state_taken {
             return Err(error(
                 "critical state take must be reinitialized in its loop",
             ));
         }
-        Self::require_consumed_try_writes(scope, loop_edges.local_start)?;
+        self.require_consumed_try_writes(scope, loop_edges.local_start)?;
+        if let Some(recorded) = &loop_edges.breaks
+            && !continuing
+        {
+            self.check_request_join(recorded, recorded, scope)?;
+        }
+        let loop_edges = self.loop_edges.last_mut().expect("checked loop");
         let edge = if continuing {
             &mut loop_edges.continues
         } else {
@@ -8327,28 +8516,32 @@ impl<'d> Checker<'d> {
     }
     // A request awaited on only one of two continuing paths would be marked
     // consumed while the other path abandons it.
-    fn check_request_join(before: &Scope, left: &Scope, right: &Scope) -> Result<(), String> {
-        if before.iter().any(|(name, binding)| {
-            matches!(binding.ty, Ty::RequestFuture(_) | Ty::RequestFutureV2(_))
-                && left[name].moved != right[name].moved
-        }) {
-            return Err(error(
-                "unawaited actor request must be awaited on every continuing branch",
-            ));
+    fn check_request_join(
+        &self,
+        before: &Scope,
+        left: &Scope,
+        right: &Scope,
+    ) -> Result<(), String> {
+        for (name, binding) in before {
+            if let Some(unused) = self.declarations.must_use(binding.ty)
+                && let (Some(left), Some(right)) = (left.get(name), right.get(name))
+                && left.moved != right.moved
+            {
+                return Err(error(format!("{unused} on every continuing branch")));
+            }
         }
         Ok(())
     }
-    fn require_consumed_try_writes(scope: &Scope, minimum: usize) -> Result<(), String> {
-        if scope.values().any(|binding| {
-            binding.index >= minimum
-                && matches!(binding.ty, Ty::RequestFuture(_) | Ty::RequestFutureV2(_))
+    fn require_consumed_try_writes(&self, scope: &Scope, minimum: usize) -> Result<(), String> {
+        for binding in scope.values() {
+            // The runtime keeps an admitted request until its result is taken.
+            if binding.index >= minimum
                 && binding.access == Access::Own
                 && !binding.moved
-        }) {
-            // The runtime keeps an admitted request until its result is taken.
-            return Err(error(
-                "unawaited actor request must be awaited or transferred",
-            ));
+                && let Some(unused) = self.declarations.must_use(binding.ty)
+            {
+                return Err(error(format!("{unused} or transferred")));
+            }
         }
         if scope.values().any(|binding| {
             binding.index >= minimum
@@ -8742,7 +8935,7 @@ impl<'d> Checker<'d> {
             match statement {
                 Stmt::Cover(site) => result.push(Instruction::Cover(*site)),
                 Stmt::TupleLet(names, value, flavor) => {
-                    result.extend(self.nio_destructure(scope, names, value, *flavor)?)
+                    result.extend(self.destructure(scope, names, value, *flavor)?)
                 }
                 Stmt::Let(name, annotation, expression, flavor) => {
                     let projected = matches!(expression, Expr::Member(..) | Expr::Index(..))
@@ -8772,6 +8965,13 @@ impl<'d> Checker<'d> {
                         ));
                     }
                     let value = self.coerce(value, ty)?;
+                    // A function value never changes, so a second name may share it.
+                    let shared = matches!(ty, Ty::Function(_)) && value.access == Access::Read;
+                    let value = if shared {
+                        self.share_copy_sum(value)
+                    } else {
+                        value
+                    };
                     let returned_read_loan = matches!(&value.value, Value::Call(index, _)
                         if self.declarations.callable(*index).named_lifetime.is_some());
                     if returned_read_loan && flavor.rebinds() {
@@ -8806,6 +9006,7 @@ impl<'d> Checker<'d> {
                     };
                     if let Some(audit) = &mut self.audit
                         && access == Access::Own
+                        && !shared
                         && let Value::Local(source) = &value.value
                     {
                         audit.next_bind_from = Some(*source);
@@ -9035,6 +9236,7 @@ impl<'d> Checker<'d> {
                     // may consume one, so its state is joined at loop exit.
                     Self::check_loop_backedge(&before, &loop_scope)?;
                     if let Some(breaking) = &edges.breaks {
+                        self.check_request_join(scope, scope, breaking)?;
                         Self::merge_moves(scope, breaking);
                     }
                     result.push(Instruction::For(
@@ -9116,6 +9318,7 @@ impl<'d> Checker<'d> {
                         Self::check_loop_backedge(scope, continuing)?;
                     }
                     if let Some(breaking) = &edges.breaks {
+                        self.check_request_join(scope, scope, breaking)?;
                         Self::merge_moves(scope, breaking);
                     }
                     self.uses_arrays = true;
@@ -9221,6 +9424,9 @@ impl<'d> Checker<'d> {
                         None,
                     )?;
                     let (catch, catch_returns) = self.statements(&mut on_failure, catch)?;
+                    if !body_returns && !catch_returns {
+                        self.check_request_join(scope, &normal, &on_failure)?;
+                    }
                     if let Some(audit) = &mut self.audit {
                         let catch_end = audit.leave_branch(&on_failure, scope);
                         audit.join(normal_end, catch_end);
@@ -9341,7 +9547,7 @@ impl<'d> Checker<'d> {
                     if let Some(audit) = &mut self.audit {
                         audit.return_scope(scope);
                     }
-                    Self::require_consumed_try_writes(scope, 0)?;
+                    self.require_consumed_try_writes(scope, 0)?;
                     returned = true;
                 }
                 Stmt::If(condition, yes, no) => {
@@ -9379,7 +9585,7 @@ impl<'d> Checker<'d> {
                     self.claimed_http =
                         (!yes_returns && yes_claimed) || (!no_returns && self.claimed_http);
                     if !yes_returns && !no_returns {
-                        Self::check_request_join(scope, &yes_scope, &no_scope)?;
+                        self.check_request_join(scope, &yes_scope, &no_scope)?;
                     }
                     for (name, binding) in scope.iter_mut() {
                         if matches!(binding.ty, Ty::TryWrite(_))
@@ -9429,10 +9635,8 @@ impl<'d> Checker<'d> {
                     if matches!(value.ty, Ty::NioFuture(_)) {
                         return Err(error("unawaited TCP operation"));
                     }
-                    if matches!(value.ty, Ty::RequestFuture(_) | Ty::RequestFutureV2(_)) {
-                        return Err(error(
-                            "unawaited actor request must be awaited or transferred",
-                        ));
+                    if let Some(unused) = self.declarations.must_use(value.ty) {
+                        return Err(error(format!("{unused} or transferred")));
                     }
                     if matches!(value.ty, Ty::TaskFuture(_)) {
                         self.uses_nio = true;
@@ -9470,7 +9674,7 @@ impl<'d> Checker<'d> {
                 audit.statement_end();
             }
         }
-        Self::require_consumed_try_writes(scope, block_local_start)?;
+        self.require_consumed_try_writes(scope, block_local_start)?;
         if !returned {
             self.drop_slots(scope, block_local_start, &mut result);
         }
@@ -9717,6 +9921,7 @@ fn checked_root(
     }
     targets::wrap_result_main(&mut root);
     root.imports = graph.imports(imports)?;
+    root.reach.scope = imports.iter().find_map(|unit| unit.importer_scope.clone());
     let mut names: HashSet<&str> = root.imports.keys().map(String::as_str).collect();
     for module in &root.file_modules {
         if let Some((name, _)) = &module.module
@@ -9727,6 +9932,7 @@ fn checked_root(
     }
     let root_id = graph.add_root(root);
     graph.check_whole_namespaces(root_id)?;
+    graph.check_shared_names()?;
     let declarations = Declarations::build(graph.units)?;
     let entry = if library_module {
         None
@@ -9884,7 +10090,7 @@ fn checked_root(
     uses_http |= awaits_future && kept.awaits_runtime;
     uses_dispatch |= kept.dispatch;
     purity::check(&declarations, &functions, &tasks)?;
-    columns::load_once(
+    let uses_array_view = columns::load_once(
         &declarations,
         &mut functions,
         &mut tasks,
@@ -9899,7 +10105,8 @@ fn checked_root(
         .collect::<Result<Vec<_>, _>>()?;
     uses_arrays |= declarations.actors.iter().any(ActorSignature::owned_state)
         || tasks.iter().any(|task| task.layout.is_some())
-        || !channels.is_empty();
+        || !channels.is_empty()
+        || !declarations.thread_entries.borrow().is_empty();
     if uses_http && !mail_tasks.is_empty() {
         return Err(error(
             "general actors are not available in an HTTP server program yet",
@@ -9907,6 +10114,7 @@ fn checked_root(
     }
     let mail_actors = declarations.mail_programs(&mail_tasks);
     let array_free = declarations.array_free_types();
+    let threads = declarations.thread_entries.take();
     Ok(entry.map(|entry| Program {
         mail_actors,
         functions,
@@ -9926,9 +10134,11 @@ fn checked_root(
         uses_split,
         uses_dispatch,
         uses_array_set,
+        uses_array_view,
         actors: declarations.actors,
         tasks,
         channels,
+        threads,
         serve_callbacks: {
             let mut callbacks: Vec<_> = serve_callbacks.into_iter().collect();
             callbacks.sort_unstable();
@@ -10411,6 +10621,8 @@ mod library_checks {
             ),
             imports: vec![],
             source_identity: Some(PathBuf::from("/library.atto")),
+            scope: None,
+            importer_scope: None,
         };
         let source = "pub fnc main(): int { val b = new library.Box(); return b.answer(); }";
         assert!(parse(source, &[imported("Entry")]).is_ok());

@@ -8,15 +8,18 @@
 #include "oreslang/runtime/AttoDeployControlV1.h"
 #include "oreslang/runtime/AttoDeployStoreV1.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -26,6 +29,7 @@
 #define PROTOCOL "atto-deploy-control/1"
 #define NAME_MAX_BYTES 63
 #define TYPE_MAX_BYTES 127
+#define SERVICE_MAX_BYTES 48
 #define MAX_FIELDS 9
 #define CANARY_TICK_MS 50
 
@@ -237,6 +241,83 @@ static int plain_text(const char* s, size_t max, const char* extra) {
             return 0;
     }
     return n > 0;
+}
+
+/* --- services ------------------------------------------------------------- */
+
+/* Open a directory that only this user can enter, and make it if it is missing.
+ * Only a path that the user chose may lead through a symbolic link. */
+static int open_private(int at, const char* path, int follow) {
+    if (mkdirat(at, path, 0700) != 0 && errno != EEXIST) return -1;
+    const int fd = openat(at, path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW));
+    struct stat s;
+    if (fd >= 0 && fstat(fd, &s) == 0 && s.st_uid == geteuid() && (s.st_mode & 077) == 0) return fd;
+    if (fd >= 0) close(fd);
+    return -1;
+}
+
+/* Without the lock, a process could remove a socket that another one has bound
+ * but not yet listened on. The lock ends with its holder. */
+static int lock_service(int dir) {
+    const int fd = openat(dir, ".lock", O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    const int64_t deadline = now_ms() + ATTO_DEPLOY_CONTROL_IO_MS;
+    while (fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        if ((errno != EWOULDBLOCK && errno != EINTR) || now_ms() >= deadline) { close(fd); return -1; }
+        nanosleep(&(struct timespec){.tv_nsec = 5000000}, NULL);
+    }
+    return fd;
+}
+
+static void sweep_service(int dir, const char* path) {
+    const int copy = openat(dir, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    DIR* entries = copy >= 0 ? fdopendir(copy) : NULL;
+    if (!entries) { if (copy >= 0) close(copy); return; }
+    for (const struct dirent* e; (e = readdir(entries));) {
+        struct sockaddr_un address = {.sun_family = AF_UNIX};
+        const size_t n = strlen(e->d_name);
+        if (n < 6 || strcmp(e->d_name + n - 5, ".sock") != 0) continue;
+#if !defined(__linux__)
+        /* Elsewhere a process with a full queue refuses connections too. */
+        const long pid = strtol(e->d_name, NULL, 10);
+        if (pid <= 0 || kill((pid_t)pid, 0) == 0 || errno != ESRCH) continue;
+#endif
+        if ((size_t)snprintf(address.sun_path, sizeof address.sun_path, "%s/%s", path, e->d_name) < sizeof address.sun_path)
+            (void)remove_dead_socket(&address);
+    }
+    closedir(entries);
+}
+
+AttoDeployStatusV1 atto_deploy_control_open_service_v1(const char* service, AttoDeployControlV1** out) {
+    if (!out) return ATTO_DEPLOY_INVALID_ARGUMENT;
+    *out = NULL;
+    if (!plain_text(service, SERVICE_MAX_BYTES, "._-") || strchr("._-", service[0])) return ATTO_DEPLOY_INVALID_ARGUMENT;
+    for (const char* p = service; *p; ++p) if (*p >= 'A' && *p <= 'Z') return ATTO_DEPLOY_INVALID_ARGUMENT;
+    const char* chosen = getenv("ATTO_DEPLOY_DIR");
+    const int follow = chosen && *chosen;
+    char base[sizeof(((struct sockaddr_un*)0)->sun_path)], path[sizeof base], name[sizeof base];
+    const int length = follow ? snprintf(base, sizeof base, "%s", chosen)
+                              : snprintf(base, sizeof base, "/tmp/atto-deploy-%lu", (unsigned long)geteuid());
+    if (base[0] != '/' || length < 0 || (size_t)length >= sizeof base ||
+        (size_t)snprintf(path, sizeof path, "%s/%s", base, service) >= sizeof path)
+        return ATTO_DEPLOY_INVALID_ARGUMENT;
+    const int parent = open_private(AT_FDCWD, base, follow);
+    const int dir = parent >= 0 ? open_private(parent, service, 0) : -1;
+    if (parent >= 0) close(parent);
+    if (dir < 0) return ATTO_DEPLOY_INVALID_ARGUMENT;
+    const int lock = lock_service(dir);
+    AttoDeployStatusV1 st = ATTO_DEPLOY_BUSY;
+    if (lock >= 0) {
+        sweep_service(dir, path);
+        /* Containers that share the directory can have equal process IDs. */
+        for (unsigned i = 0; st == ATTO_DEPLOY_BUSY && i < 100; ++i) {
+            const int used = i ? snprintf(name, sizeof name, "%s/%ld-%u.sock", path, (long)getpid(), i)
+                               : snprintf(name, sizeof name, "%s/%ld.sock", path, (long)getpid());
+            st = (size_t)used < sizeof name ? atto_deploy_control_open_v1(name, out) : ATTO_DEPLOY_INVALID_ARGUMENT;
+        }
+        close(lock);
+    }
+    close(dir);
+    return st;
 }
 
 /* --- cohorts of source actors --------------------------------------------- */
