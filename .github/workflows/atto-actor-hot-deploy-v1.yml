@@ -5,6 +5,7 @@ on:
       - 'src/main/cpp/oreslang/runtime/AttoActorDeployV1.*'
       - 'src/main/cpp/oreslang/runtime/AttoDeployControlV1.*'
       - 'src/main/cpp/oreslang/runtime/AttoDeployStoreV1.*'
+      - 'src/main/cpp/oreslang/runtime/AttoDeployRulesV1.*'
       - 'tests/atto_deploy_control_v1_test.c'
       - 'scripts/test-atto-deploy-control-v1.sh'
       - 'src/main/cpp/oreslang/runtime/AttoImageIdentityV1.h'
@@ -65,7 +66,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: atto-lang/atto-deploy.rs
-          ref: 7e7623332958fa4cb8a0574943a9a5ef54b06acb
+          ref: 82973d3dfa7a4e026a81b0b87ca8d9fa13374339
           path: _deploy
           persist-credentials: false
       - name: Build compiler and run the hot deploy gate
@@ -112,7 +113,7 @@ jobs:
       - name: Deploy to a running process with the atto-deploy CLI
         run: |
           set -euo pipefail
-          cargo build --locked --manifest-path _deploy/cli/Cargo.toml --target-dir "$RUNNER_TEMP/deploy"
+          cargo build --locked --workspace --manifest-path _deploy/Cargo.toml --target-dir "$RUNNER_TEMP/deploy"
           ATTOLANG_LLVMC="$PWD/build/oreslang-llvmc" CLANG=clang CC=clang ATTO_DEPLOY_CLI="$RUNNER_TEMP/deploy/debug/atto-deploy" \
-            timeout 300 scripts/test-atto-deploy-control-v1.sh | tee "$RUNNER_TEMP/control.log"
-          grep -q '^ATTO_DEPLOY_CONTROL_V1_GATE_PASS .* cli=executed ssh=executed$' "$RUNNER_TEMP/control.log"
+            ATTO_DEPLOY_CRASH="$RUNNER_TEMP/deploy/debug/atto-deploy-crash" timeout 600 scripts/test-atto-deploy-control-v1.sh | tee "$RUNNER_TEMP/control.log"
+          grep -q '^ATTO_DEPLOY_CONTROL_V1_GATE_PASS .* cli=executed crash=executed ssh=executed$' "$RUNNER_TEMP/control.log"

@@ -26,6 +26,8 @@ v2_imports! {
     task_cancel:"ores_source_cli_task_cancel",1;
     scope_begin:"ores_source_cli_task_scope_begin",1;
     scope_finish:"ores_source_cli_task_scope_finish",2;
+    scope_open:"ores_source_cli_task_scope_open",1;
+    scope_close:"ores_source_cli_task_scope_close",3;
     scope_result:"ores_source_cli_task_scope_result",0;
     stream_subscribe:"ores_source_cli_stream_subscribe",3;
     stream_request:"ores_source_cli_stream_request",3;
@@ -671,6 +673,10 @@ impl Lower<'_, '_> {
             CliOp::ActorStageReplyV2(schema) => {
                 let function = self.imports.v2.as_ref().ok_or("E_V2_RUNTIME")?.stage;
                 self.cli_checked(function, args, schema, REPLY_ERROR_SCHEMA, false)
+            }
+            CliOp::TaskScopeOpen => {
+                let function = self.imports.v2.as_ref().ok_or("E_V2_RUNTIME")?.scope_open;
+                Ok(self.http_out(function, args))
             }
             CliOp::TaskCancel => {
                 let function = self.imports.v2.as_ref().ok_or("E_V2_RUNTIME")?.task_cancel;

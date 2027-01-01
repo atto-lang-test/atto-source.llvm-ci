@@ -4,6 +4,7 @@
 #include "hostile_ops.h"
 #include "oreslang/runtime/TenantVm.hpp"
 #include "oreslang/runtime/TenantVmGuestLoader.hpp"
+#include "oreslang/runtime/TenantVmTypes.hpp"
 
 #include <array>
 #include <chrono>
@@ -62,6 +63,7 @@ VmSpec spec(const std::string& id, const LoadedGuest& guest, std::uint32_t deadl
     s.tenant_id = id;
     s.module = guest.module;
     s.module_owner = guest.owner;
+    s.contract = guest.contract;
     s.limits.turn_deadline_ms = deadline_ms;
     return s;
 }
@@ -437,6 +439,32 @@ void typed_actor_a_fault_in_a_commit_cannot_tear_state() {
     CHECK(torn[0] != torn[1]); // so the case above would notice
 }
 
+void typed_actor_goes_on_with_another_version() {
+    TypedActor t("typed");
+    const LoadedGuest first = load("typed"), next = load("typed_next"), other = load("typed_other_state"), silent = load("typed_silent");
+    if (!t.guest.module || !next.module || !other.module || !silent.module) return;
+    const auto upgrade = [&](const LoadedGuest& to) {
+        return t.host.upgrade(t.vm, {to.module, to.owner, to.contract}, std::chrono::milliseconds(5000)).status;
+    };
+    const VmActor fresh = t.host.spawn_actor(t.vm, 0).actor;
+    CHECK((four(t.call(0, 5).payload) == Four{5, 5, 1, 1}));
+    CHECK(silent.contract == nullptr);
+    CHECK_STATUS(upgrade(silent), Status::NoContract);
+    CHECK_STATUS(upgrade(other), Status::StateChanged);
+    CHECK((four(t.call(0, 1).payload) == Four{6, 6, 1, 2}));
+    CHECK_STATUS(upgrade(next), Status::Ok);
+    CHECK((four(t.call(0, 5).payload) == Four{16, 16, 1, 3})); // adds twice, and did not start again
+    CHECK_STATUS(t.call(3).status, Status::ActorRestarted);
+    CHECK((four(t.call(0, 1).payload) == Four{18, 18, 2, 5})); // a restart does
+    CHECK((four(t.host.call(fresh, pair(0, 1)).get().payload) == Four{2, 2, 1, 1})); // it had never started
+    // There and back without a turn between, then a fault before the first turn has ended.
+    CHECK_STATUS(upgrade(first), Status::Ok);
+    CHECK_STATUS(upgrade(next), Status::Ok);
+    CHECK_STATUS(upgrade(first), Status::Ok);
+    CHECK_STATUS(t.call(3).status, Status::ActorRestarted);
+    CHECK((four(t.call(0, 1).payload) == Four{19, 19, 3, 7}));
+}
+
 // As a CPU that predicted the check wrongly would: run on, with a place for the state that is not the actor's.
 void typed_actor_clamps_what_its_check_let_through() {
     {
@@ -484,6 +512,78 @@ void typed_atto_actors_start_and_message_each_other() {
     CHECK(terminal.phase == Phase::Stopped);
     CHECK(terminal.actor_restarts == 0);
     CHECK(terminal.turns == 8);
+}
+
+// Two versions of a program in Atto. A cart gets new code while customers add to it.
+void atto_actor_goes_on_with_another_version() {
+    const LoadedGuest shop = load("atto_typed_shop"), next = load("atto_typed_shop_next");
+    const LoadedGuest other_state = load("atto_typed_shop_state"), message = load("atto_typed_shop_message");
+    if (!shop.module || !next.module || !other_state.module || !message.module) return;
+    if (!shop.contract) {
+        std::fprintf(stderr, "  FAIL this atto-nominal-wasm does not name the state of its actors\n");
+        ++failures;
+        return;
+    }
+    const ActorTypes types(read_file(g_root + "/atto_typed_shop/actors.json"), digest_of("atto_typed_shop"));
+    TenantVmHost host;
+    VmSpec s = spec("shop", shop);
+    s.limits.restart_backoff_ms = 0;
+    auto v = host.open(s);
+    REQUIRE_OK(v);
+    auto cart = host.spawn_actor(v.handle, 0), late = host.spawn_actor(v.handle, 0);
+    REQUIRE_OK(cart);
+    REQUIRE_OK(late);
+    const auto upgrade = [&](const LoadedGuest& to) {
+        return host.upgrade(v.handle, {to.module, to.owner, to.contract}, std::chrono::milliseconds(5000)).status;
+    };
+    const auto text = [&](const TurnResult& r) { return r.status == Status::Ok ? types.from_frame(0, r.payload.data(), r.payload.size()) : to_string(r.status); };
+    const auto ask = [&](const VmActor& actor, const std::string& item, int count) {
+        return host.call(actor, types.to_frame(0, "Add", "{\"item\": \"" + item + "\", \"count\": " + std::to_string(count) + "}"));
+    };
+    const auto is = [&](const TurnResult& r, const std::string& want) {
+        const std::string got = text(r);
+        if (got != want) {
+            std::fprintf(stderr, "  FAIL got %s, want %s\n", got.c_str(), want.c_str());
+            ++failures;
+        }
+    };
+    CHECK_STATUS(host.call(cart.actor, types.to_frame(0, "init", "[100]")).get().status, Status::Ok);
+    is(ask(cart.actor, "tea", 2).get(), R"({"kinds":2,"count":102,"last":"tea"})");
+    CHECK_STATUS(upgrade(other_state), Status::StateChanged);
+    is(ask(cart.actor, "", 0).get(), R"({"kinds":3,"count":102,"last":"tea"})");
+    CHECK_STATUS(upgrade(next), Status::Ok);
+    is(ask(cart.actor, "jam", 1).get(), R"({"kinds":4,"count":1103,"last":"teajam"})");
+    CHECK_STATUS(ask(cart.actor, "no", -1).get().status, Status::ActorRestarted); // it panics
+    is(ask(cart.actor, "", 0).get(), R"({"kinds":5,"count":2103,"last":"teajam"})");
+    // One that was still waiting for its arguments gets them on the new code.
+    CHECK_STATUS(host.call(late.actor, types.to_frame(0, "init", "[5]")).get().status, Status::Ok);
+    is(ask(late.actor, "x", 1).get(), R"({"kinds":2,"count":1006,"last":"x"})");
+    // Back, with messages on their way. Each is counted once, by the old or the new code.
+    std::vector<std::future<TurnResult>> sent;
+    for (int i = 0; i < 50; ++i) sent.push_back(ask(cart.actor, "", 1));
+    CHECK_STATUS(upgrade(shop), Status::Ok);
+    for (auto& one : sent) CHECK_STATUS(one.get().status, Status::Ok);
+    const std::string end = text(ask(cart.actor, "", 0).get());
+    CHECK(end.find("\"kinds\":56,") != std::string::npos);
+    const long count = std::strtol(end.c_str() + end.find("\"count\":") + 8, nullptr, 10);
+    CHECK((count - 2103) % 1000 == 50);
+
+    // A version whose Add has one more field. The old code finishes the old ones, and then only new ones are taken.
+    const ActorTypes changed(read_file(g_root + "/atto_typed_shop_message/actors.json"), digest_of("atto_typed_shop_message"));
+    const auto gift = [&] { return host.call(cart.actor, changed.to_frame(0, "Add", R"({"gift": true, "item": "", "count": 1})")); };
+    for (int round = 0; round < 20; ++round) {
+        const std::string before = text(ask(cart.actor, "", 0).get());
+        const long had = std::strtol(before.c_str() + before.find("\"count\":") + 8, nullptr, 10);
+        sent.clear();
+        for (int i = 0; i < 50; ++i) sent.push_back(ask(cart.actor, "", 1));
+        CHECK_STATUS(upgrade(message), Status::Ok);
+        for (auto& one : sent) CHECK_STATUS(one.get().status, Status::Ok);
+        CHECK_STATUS(ask(cart.actor, "", 1).get().status, Status::InterfaceChanged);
+        const std::string after = text(gift().get());
+        CHECK(std::strtol(after.c_str() + after.find("\"count\":") + 8, nullptr, 10) == had + 51);
+        CHECK_STATUS(upgrade(shop), Status::Ok);
+        CHECK_STATUS(gift().get().status, Status::InterfaceChanged);
+    }
 }
 #endif
 
@@ -889,9 +989,11 @@ const Case cases[] = {
     {"typed_actor_may_keep_its_state_anywhere_it_owns", typed_actor_may_keep_its_state_anywhere_it_owns},
     {"typed_actor_a_fault_in_a_commit_cannot_tear_state", typed_actor_a_fault_in_a_commit_cannot_tear_state},
     {"typed_actor_clamps_what_its_check_let_through", typed_actor_clamps_what_its_check_let_through},
+    {"typed_actor_goes_on_with_another_version", typed_actor_goes_on_with_another_version},
 #endif
 #if defined(TENANT_VM_HAVE_TYPED_ATTO)
     {"typed_atto_actors_start_and_message_each_other", typed_atto_actors_start_and_message_each_other},
+    {"atto_actor_goes_on_with_another_version", atto_actor_goes_on_with_another_version},
 #endif
 #if defined(TENANT_VM_HAVE_ATTO)
     {"atto_actor_state_is_private_and_durable", atto_actor_state_is_private_and_durable},

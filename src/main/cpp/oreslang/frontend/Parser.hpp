@@ -55,7 +55,7 @@ struct GenericParameter {
 inline constexpr const char* kMixedCaret =
     "mixed operands are not allowed: operator '^^' takes two bools (exclusive or) or two ints (bitwise XOR)";
 inline constexpr const char* kIntegerOnlyXor =
-    "bool operands are not allowed: '^^=' and Integer.bitXor are integer XOR; use the '^^' or 'xor' operator";
+    "bool operands are not allowed: '^^=' and Integer.bit_xor are integer XOR; use the '^^' or 'xor' operator";
 
 struct Expression {
     enum class Kind {
@@ -77,7 +77,7 @@ struct Expression {
     std::int64_t integer = 0;
     bool boolean = false;
     // BitXor written as infix `^^`: two bools or two ints. `^^=` and
-    // Integer.bitXor leave this false and stay integer-only.
+    // Integer.bit_xor leave this false and stay integer-only.
     bool infix_caret = false;
     // Minted ONLY by the parser for a compiler-owned Box<int>.get() call.
     // The raw Box owner is non-Copy and must never lower as an i64 value.
@@ -303,6 +303,12 @@ struct Parameter {
     // writes to the object (atto-spec decision 2026-12-31-method-receivers-and-field-writes).
     bool implicit_receiver = false;
 };
+
+// `borrow! x` lends what the formal declares: a write loan to a `mut` one.
+inline bool lends_for_writing(const Expression& argument, const Parameter& formal) {
+    return formal.mode == Parameter::Mode::BorrowMut && argument.kind == Expression::Kind::Borrow &&
+        (!formal.class_name.empty() || formal.int_array);
+}
 
 // Immutable, lexical i64 slot with initializer-before-publication semantics.
 struct LocalBinding {
@@ -914,6 +920,8 @@ struct ModuleImport {
     bool selected_function = false;
     // `import extension name [as alias] from "path";` activates one extension method.
     bool selected_extension = false;
+    // `import namespace name [as alias] from "./path";` binds one file's public view.
+    bool namespace_file = false;
     std::string selected_module;
     std::string local_name;
     std::string path;
@@ -921,7 +929,7 @@ struct ModuleImport {
     bool package_selector = false;
 };
 
-// Extension methods on int and bool; see ScalarExtensionMethods.hpp.
+// Extension methods on int, bool and string; see ScalarExtensionMethods.hpp.
 struct ScalarExtensions {
     struct Declaration { std::size_t offset = 0; bool exported = false; };
     std::map<std::string, Declaration> declared; // by method name
@@ -1052,6 +1060,7 @@ struct Program {
     std::vector<CooperativeScalarLoop> cooperative_loops;
     std::vector<ScalarGenerator> generators;
     std::string namespace_name;
+    std::size_t linked_units = 1; // source files combined by the module loader
     std::string module;
     bool module_exported = false;
     std::vector<ClassDecl> classes;

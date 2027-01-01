@@ -272,7 +272,7 @@ class DeployType {
     }
 
   public:
-    static constexpr AttoDeployTargetV1 operations{load, retire, epoch, health, tick, issue, submit, status, arguments};
+    static constexpr AttoDeployTargetV1 operations{load, retire, epoch, health, tick, issue, submit, status, arguments, nullptr, nullptr};
 
     DeployType(OresSourceRootContextV1 &context, std::string name, size_t type)
         : context_(context), name_(std::move(name)), type_(type), stable_(context.mail_images.front()), keep_stable_(*stable_) {

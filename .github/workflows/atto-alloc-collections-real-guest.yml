@@ -4,7 +4,7 @@ on:
     paths:
       - 'stdlib/policy/alloc/bitset.atto'
       - 'stdlib/policy/alloc/linked_list.atto'
-      - 'stdlib/policy/alloc/map.atto'
+      - 'stdlib/alloc/map.atto'
       - 'src/main/cpp/oreslang/frontend/CoreLibrarySources.hpp'
       - 'src/main/cpp/oreslang/frontend/Generated*Atto.inc'
       - 'tests/alloc_collections_native_guest.py'
@@ -44,7 +44,6 @@ jobs:
           echo "ATTO_ALLOC_LLVM_GUEST_TREE=$(git rev-parse 'HEAD^{tree}')"
           test "$(git hash-object stdlib/policy/alloc/bitset.atto)" = 99941f9887ee457520c8ff7f59f4cc8ca5efc286
           test "$(git hash-object stdlib/policy/alloc/linked_list.atto)" = ac1e2882e473c9c52f1391ef0e50f45a6897d76d
-          test "$(git hash-object stdlib/policy/alloc/map.atto)" = 408e1e771d280e55065eeaeef97e0d072e271b4f
       - name: Install LLVM native compiler dependencies
         run: |
           set -euo pipefail
