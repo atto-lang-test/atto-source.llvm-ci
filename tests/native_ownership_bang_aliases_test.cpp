@@ -475,7 +475,10 @@ int main(int argc, char** argv) {
         "fnc value(): int { return 42; } pub fnc main(): int { let int a = 0; set a <- value(); return a; }");
     semantic_reject("fnc value(): bool { return true; } pub fnc main(): int { let int a = 0; set a <- value(); return a; }",
                     "native scalar assignment");
-    semantic_reject("pub fnc main(): int { let String a = \"text\"; set a <- a; return 42; }",
-                    "E_OWNERSHIP: native update arrow requires intrinsic int/bool binding");
+    // A String is an immutable value, so an update may read and replace it.
+    (void)oreslang::parse_program(
+        "pub fnc main(): int { let String a = \"te\"; set a <- a + \"xt\"; return 42; }");
+    semantic_reject("pub fnc main(): int { let String a = \"text\"; set a <- 42; return 42; }",
+                    "scalar assignment");
     return 0;
 }
