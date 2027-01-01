@@ -2,6 +2,7 @@
 #include "NativeIntArrayRegion.h"
 #if defined(ATTO_SOURCE_ACTOR_UPGRADE) && ATTO_SOURCE_ACTOR_UPGRADE
 #include "AttoDeployControlV1.h"
+#include "AttoDeploySignatureV1.h"
 #include "AttoDeployStoreV1.h"
 #include "AttoImageFileV1.h"
 #if defined(__APPLE__)
@@ -444,7 +445,7 @@ struct ProcessOptions {
 #endif
     uint64_t actor_drain_ns = 30000000000ull; // how long suspended receives may hold up a migration
     bool actor_drain_cancel = false; // cancel them then, instead of keeping the old code
-    std::string actor_deploy_socket, actor_deploy_service, actor_store; // the endpoint of `atto deploy`
+    std::string actor_deploy_socket, actor_deploy_service, actor_store, actor_deploy_trust; // the endpoint of `atto deploy`
     size_t actor_heap_bytes = atto::runtime::ActorMemory::limit, actor_heaps_total_bytes = 0; // 0: no limit
     size_t actor_mailbox_bytes = 0; // 0: no limit
     uint64_t actor_confirm_ns = 10000000000ull;   // when a start on stored versions counts as a good one
@@ -603,6 +604,8 @@ ProcessOptions options(int argc, char **argv) {
             result.actor_deploy_service = argv[++i];
         } else if (arg == "--actor-store" && i + 1 < argc && argv[i + 1][0]) {
             result.actor_store = argv[++i];
+        } else if (arg == "--actor-control-trust" && i + 1 < argc && argv[i + 1][0]) {
+            result.actor_deploy_trust = argv[++i];
         } else if (arg == "--actor-confirm-ms" && i + 1 < argc) {
             const std::string_view raw(argv[++i]);
             uint64_t ms = 0;
@@ -627,6 +630,9 @@ ProcessOptions options(int argc, char **argv) {
         throw std::runtime_error("use one of --actor-control-fd, --actor-control-socket and --actor-control-service");
     if (!result.actor_store.empty() && (!operators || result.actor_control >= 0))
         throw std::runtime_error("--actor-store needs --actor-control-socket or --actor-control-service");
+    // Nor can --actor-control-fd carry a signature, so it must not be open next to trusted keys.
+    if (!result.actor_deploy_trust.empty() && (!operators || result.actor_control >= 0))
+        throw std::runtime_error("--actor-control-trust needs --actor-control-socket or --actor-control-service");
     if (!atto::runtime::ActorMemory::set_limits(result.actor_heap_bytes, result.actor_heaps_total_bytes))
         throw std::runtime_error("--actor-heap-bytes takes " + std::to_string(atto::runtime::ActorMemory::least) + " to " +
                                  std::to_string(atto::runtime::ActorMemory::limit) +

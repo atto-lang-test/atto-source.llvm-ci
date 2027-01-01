@@ -98,7 +98,7 @@ if [[ "$files_flag" == *=1 ]]; then
     unit host_fs_broker "$clang" "${flags[@]}" -std=c11 -pthread -I "$root/native/include" -c "$root/native/src/host_fs_broker.c"
 fi
 images=()
-if [[ "$upgrade_flag" == *=1 ]]; then images=(AttoActorDeployV1 AttoDeployControlV1 AttoDeployStoreV1)
+if [[ "$upgrade_flag" == *=1 ]]; then images=(AttoActorDeployV1 AttoDeployControlV1 AttoDeployStoreV1 AttoDeploySignatureV1)
 elif [[ "$events_flag" == *=1 ]]; then images=(AttoActorDeployV1); fi # the digest of a file
 for name in ${images[@]+"${images[@]}"}; do
     unit "$name" "$clang" "${flags[@]}" -std=c11 -pthread -I "$root/src/main/cpp" -c "$root/src/main/cpp/oreslang/runtime/$name.c"
@@ -115,7 +115,7 @@ def git(*args):
     return subprocess.check_output(['git', '-C', str(root), *args], text=True).strip()
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
-files = sorted((root / 'src/main/cpp/oreslang/runtime').glob('*')) + [root / 'scripts/build-native-source-cli.sh']
+files = sorted((root / 'src/main/cpp/oreslang/runtime').rglob('*')) + [root / 'scripts/build-native-source-cli.sh']
 loader = ['otool', '-L'] if sys.platform == 'darwin' else ['ldd']
 receipt = {
     'runtime_commit': git('rev-parse', 'HEAD'),
