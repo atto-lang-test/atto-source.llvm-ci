@@ -14,7 +14,8 @@ python -m venv "$work/venv"
 export PATH="$work/venv/bin:$PATH"
 cp tests/formal/z3-wheel-cli.py "$work/z3"
 chmod 700 "$work/z3"
-python tests/formal/verify_remainder.py --solver "$work/z3" --compiler "$compiler"
+# remainder is also a C library function, so the compiler renames the private one.
+python tests/formal/verify_remainder.py --solver "$work/z3" --compiler "$compiler" --rem-symbol atto.remainder
 export ORESLANG_LLVMC="$compiler" ORES_NO_GC_IR_AUDIT="$auditor" ORESLANG_LLVM_AOT_PROFILE=off
 for opt in 0 2; do
   ORESLANG_LLVM_AOT_OPT_LEVEL="$opt" bash scripts/compile-aot.sh tests/fixtures/formal-dynamic-rem-mod.atto "$work/guest-$opt"
