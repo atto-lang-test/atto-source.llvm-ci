@@ -20,6 +20,9 @@ typedef struct {
     OresSourceTaskResumeV1 resume;
     OresSourceTaskRetireV1 retire;
 } OresSourceMailCallbacksV1;
+/* How an actor takes its turns: the `serial` word of its descriptor. A runtime
+ * that does not know a bit refuses the program. */
+enum { ORES_SOURCE_MAIL_ACTOR_SERIAL = 1, ORES_SOURCE_MAIL_ACTOR_ISOLATED = 2 };
 typedef struct {
     uint32_t abi_version, struct_size;
     const char *name_utf8;
