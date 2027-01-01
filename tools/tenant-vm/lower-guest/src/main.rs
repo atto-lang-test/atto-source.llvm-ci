@@ -11,30 +11,14 @@
 //!
 //! Run it on a machine or under a sandbox you are willing to lose: clang and wasm2c parse data the tenant chose. Its output
 //! is pinned by digest, and only that digest should be loaded.
-mod admit;
-mod interface;
-mod machine;
-mod sha256;
-mod tools;
-
-use admit::{admit, Report, HOST_IMPORTS, MAX_MODULE_BYTES, PAGE};
-use interface::Interface;
+use atto_lower_guest::admit::{admit, Report, HOST_IMPORTS, MAX_MODULE_BYTES, PAGE};
+use atto_lower_guest::interface::Interface;
+use atto_lower_guest::library::{imports, library_name, link, list, quoted, replace, Rules, Work, MACOS};
+use atto_lower_guest::tools::Limits;
+use atto_lower_guest::{refuse, sha256, Refused};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use tools::Limits;
-
-/// The input is not something this pipeline will lower.
-#[derive(Debug)]
-pub struct Refused(pub String);
-impl From<std::io::Error> for Refused {
-    fn from(error: std::io::Error) -> Self {
-        Self(error.to_string())
-    }
-}
-pub fn refuse<T>(why: impl Into<String>) -> Result<T, Refused> {
-    Err(Refused(why.into()))
-}
 
 // Part of this tool, so that a guest can not be built with an adapter or clamps of another version.
 const ADAPTER: &str = include_str!("../../guest_adapter.c");
@@ -44,24 +28,7 @@ const GUEST_ABI: &str = include_str!("../../../../src/main/cpp/oreslang/runtime/
 
 const MAX_MEMORY_BYTES: u64 = 256 << 20;
 const MAX_FRAME_BYTES: u64 = 512 << 10; // half of the carrier's guard, so one frame can never step over it
-const MACOS: bool = cfg!(target_os = "macos");
 
-/// Leaf functions lowered code may call. Each is reentrant and takes no lock, so a kill landing inside one leaves nothing
-/// behind. Anything else in the library's imports refuses the build.
-const ALLOWED_IMPORTS: &str = "
-    memcpy memmove memset memcmp __memcpy_chk __memmove_chk __memset_chk bzero
-    ceil ceilf floor floorf trunc truncf nearbyint nearbyintf rint rintf
-    sqrt sqrtf fabs fabsf copysign copysignf fmin fminf fmax fmaxf
-    __cxa_finalize __cxa_atexit dyld_stub_binder __gmon_start__ _ITM_deregisterTMCloneTable _ITM_registerTMCloneTable";
-/// What the C library's start files and the linker put into each library on Linux.
-const C_LIBRARY_CODE: [&str; 6] = [
-    "deregister_tm_clones",
-    "register_tm_clones",
-    "__do_global_dtors_aux",
-    "_do_global_dtors_aux",
-    "frame_dummy",
-    "__clang_call_terminate",
-];
 const ALLOWED_WRITABLE_SYMBOL: &str = "g_host";
 
 /// Language features of wabt's tools. Each release turns more on by default, and some of them would break the addressing
@@ -197,34 +164,6 @@ fn include_beside(tool: &str) -> Option<String> {
     };
     let include = file.parent()?.parent()?.join("include");
     include.join("wasm-rt.h").is_file().then(|| include.to_str().map(String::from))?
-}
-
-/// A new folder that only this user can enter, removed at the end.
-struct Work(PathBuf);
-impl Work {
-    fn new() -> Result<Self, Refused> {
-        use std::os::unix::fs::DirBuilderExt;
-        for attempt in 0..100 {
-            let now =
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |time| time.as_nanos());
-            let path = std::env::temp_dir().join(format!("tenant-vm-lower-{}-{now:x}-{attempt}", std::process::id()));
-            match fs::DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => return Ok(Self(path)),
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return refuse(format!("cannot make a work folder: {error}")),
-            }
-        }
-        refuse("cannot make a work folder")
-    }
-
-    fn file(&self, name: &str) -> String {
-        format!("{}/{name}", self.0.display())
-    }
-}
-impl Drop for Work {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
 }
 
 fn locked_features(options: &Options, tool: &str) -> Result<Vec<String>, Refused> {
@@ -371,48 +310,6 @@ fn generated_name(header: &str, export: &str) -> Result<String, Refused> {
     }
 }
 
-/// Names in sections that stay writable. Function-pointer tables in position-independent code are in relocated read-only
-/// sections, which the symbol type alone cannot tell apart.
-fn writable_symbols(listing: &str) -> Vec<&str> {
-    let mut names = Vec::new();
-    for line in listing.lines() {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        let Some(&last) = words.last() else { continue };
-        if MACOS {
-            let Some((_, section)) = line.split_once("(__DATA") else { continue };
-            let section = section.split(')').next().unwrap_or("").split_once(',').map_or("", |(_, section)| section);
-            let name = last.strip_prefix('_').unwrap_or(last);
-            let local = ["l_", "L", ".L", "ltmp"].iter().any(|start| name.starts_with(start));
-            if ["__data", "__bss", "__common"].iter().any(|writable| section.starts_with(writable)) && !local {
-                names.push(name);
-            }
-        } else if words.len() >= 4 {
-            let section = words[words.len() - 3];
-            let writable = [".data", ".bss", ".tdata", ".tbss", "COMMON"].contains(&section)
-                || [".data.", ".bss.", ".tdata.", ".tbss."].iter().any(|start| section.starts_with(start));
-            // A section also has a symbol of its own.
-            if writable && !section.starts_with(".data.rel.ro") && last != section {
-                names.push(last);
-            }
-        }
-    }
-    names
-}
-
-fn imports(listing: &str) -> Vec<&str> {
-    let names = listing.lines().filter_map(|line| line.split_whitespace().last());
-    names
-        .map(|name| {
-            let bare = name.split('@').next().unwrap_or(name);
-            if MACOS {
-                bare.strip_prefix('_').unwrap_or(bare)
-            } else {
-                bare
-            }
-        })
-        .collect()
-}
-
 /// The adapter's own functions. Not the names that it only uses, such as those of the tenant's functions, and not those that
 /// the compiler makes up for code it found in several places, because the tenant's code can have the same.
 fn adapter_code(listing: &str) -> String {
@@ -426,39 +323,18 @@ fn adapter_code(listing: &str) -> String {
 
 /// The build must contain exactly what the adapter says it does: no surprises from wasm2c.
 fn check_library(options: &Options, objects: &[String], library: &str) -> Result<(), Refused> {
-    let listing = options.limits.text("nm", &options.nm, &[if MACOS { "-g" } else { "-D" }, "-u", library])?;
-    let bad: BTreeSet<&str> = imports(&listing)
-        .into_iter()
-        .filter(|name| !ALLOWED_IMPORTS.split_whitespace().any(|allowed| allowed == *name))
-        .collect();
-    if !bad.is_empty() {
-        let names: Vec<&str> = bad.into_iter().collect();
-        return refuse(format!("lowered code imports something it must not: {}", names.join(", ")));
-    }
-    for object in objects {
-        let listing = if MACOS {
-            options.limits.text("nm", &options.nm, &["-m", object])?
-        } else {
-            options.limits.text("objdump", &options.objdump, &["-t", object])?
-        };
-        if let Some(name) = writable_symbols(&listing).into_iter().find(|name| *name != ALLOWED_WRITABLE_SYMBOL) {
-            return refuse(format!("writable global {name} in lowered code: it would be shared between tenants"));
-        }
-        let symbols = options.limits.text("nm", &options.nm, &[object])?;
-        if ["__tls_get_addr", "_tlv_bootstrap", " TLS", " tLS", ".tbss", ".tdata"]
-            .iter()
-            .any(|mark| symbols.contains(mark))
-        {
-            return refuse("thread-local storage in lowered code: it can allocate during a turn");
-        }
-    }
     let adapter = options.limits.text("nm", &options.nm, &[&objects[1]])?;
     let adapter = adapter_code(&adapter);
-    let trusted = imports(&adapter).into_iter().chain(C_LIBRARY_CODE).collect();
-    let code = options.limits.text("disassembly", &options.objdump, &["-d", "--no-show-raw-insn", library])?;
-    // A test build without clamps has none to find. With 2 instead of 1 it is refused, which a test wants to see.
-    let clamped = !options.guard && !options.test_defines.iter().any(|define| define == "ORES_VM_TEST_NO_CLAMP=1");
-    machine::check(machine::CPU, &code, &trusted, clamped)
+    Rules {
+        limits: &options.limits,
+        nm: &options.nm,
+        objdump: &options.objdump,
+        writable: Some(ALLOWED_WRITABLE_SYMBOL),
+        trusted: imports(&adapter).into_iter().collect(),
+        // A test build without clamps has none to find. With 2 instead of 1 it is refused, which a test wants to see.
+        clamped: !options.guard && !options.test_defines.iter().any(|define| define == "ORES_VM_TEST_NO_CLAMP=1"),
+    }
+    .check(objects, library)
 }
 
 fn compile(options: &Options, work: &Work, report: &Report, actors: &[String]) -> Result<String, Refused> {
@@ -508,43 +384,10 @@ fn compile(options: &Options, work: &Work, report: &Report, actors: &[String]) -
         options.limits.run(&format!("lower {name}"), &options.clang, &arguments)?;
         objects.push(object);
     }
-    let name = library_name();
-    let link = if MACOS {
-        format!("-dynamiclib -Wl,-undefined,error -Wl,-install_name,{name}")
-    } else {
-        "-shared -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecstack -Wl,--no-undefined".into()
-    };
-    let library = file(name);
-    let mut arguments: Vec<&str> = link.split_whitespace().collect();
-    arguments.extend(["-o", &library]);
-    arguments.extend(objects.iter().map(String::as_str));
-    options.limits.run("link", &options.clang, &arguments)?;
+    let library = file(library_name());
+    link(&options.limits, &options.clang, &objects, &library)?;
     check_library(options, &objects, &library)?;
     Ok(library)
-}
-
-fn library_name() -> &'static str {
-    if MACOS {
-        "guest.dylib"
-    } else {
-        "guest.so"
-    }
-}
-
-fn quoted(text: &str) -> String {
-    let mut out = String::from("\"");
-    for c in text.chars() {
-        match c {
-            '"' | '\\' => out.extend(['\\', c]),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out + "\""
-}
-fn list<'a>(items: impl IntoIterator<Item = &'a String>) -> String {
-    let items: Vec<String> = items.into_iter().map(|item| quoted(item)).collect();
-    format!("[{}]", items.join(", "))
 }
 
 fn lower(options: &Options) -> Result<String, Refused> {
@@ -670,13 +513,6 @@ fn lower(options: &Options) -> Result<String, Refused> {
     Ok(format!(r#"{{"sha256": "{digest}", "library": "{name}", "mode": "{mode}"}}"#))
 }
 
-/// A process that has the old library mapped keeps it.
-fn replace(path: &Path, contents: &[u8]) -> Result<(), Refused> {
-    let new = path.with_extension(format!("new-{}", std::process::id()));
-    fs::write(&new, contents)?;
-    Ok(fs::rename(&new, path)?)
-}
-
 fn main() {
     let options = match Options::read(std::env::args().skip(1)) {
         Ok(options) => options,
@@ -723,16 +559,6 @@ mod tests {
     }
 
     #[test]
-    fn finds_writable_symbols() {
-        let (listing, want) = if MACOS {
-            ("0010 (__DATA,__data) non-external _g_bad\n0020 (__DATA,__bss) external _g_host\n0030 (__TEXT,__text) external _f\n0040 (__DATA_CONST,__const) non-external _table\n", vec!["g_bad", "g_host"])
-        } else {
-            ("0000 l    d  .data\t0000 .data\n0000 l     O .data\t0008 g_bad\n0000 l     O .bss.g_host\t0008 g_host\n0000 l     O .data.rel.ro.t\t0008 t\n0000 g     F .text\t0010 f\n", vec!["g_bad", "g_host"])
-        };
-        assert_eq!(writable_symbols(listing), want);
-    }
-
-    #[test]
     fn tenant_code_is_never_taken_for_the_adapter() {
         let listing = "                 U _w2c_guest_turn\n0000000000000010 T _wasm_rt_trap\n0000000000000020 t _OUTLINED_FUNCTION_0\n\
                        0000000000000030 t w2c_guest_f1\n                 w __gmon_start__\n0000000000000040 t _turn\n";
@@ -745,10 +571,5 @@ mod tests {
         assert_eq!(generated_name("u64 w2c_guest_main(w2c_guest*);", "main").unwrap(), "w2c_guest_main");
         assert!(generated_name("u64 xw2c_guest_main(w2c_guest*);", "main").is_err());
         assert!(generated_name("u64 w2c_guest_mainly(w2c_guest*);", "main").is_err());
-    }
-
-    #[test]
-    fn text_is_quoted_for_json() {
-        assert_eq!(quoted("a\"b\\c\n"), r#""a\"b\\c\u000a""#);
     }
 }
