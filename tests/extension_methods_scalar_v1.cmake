@@ -394,7 +394,7 @@ if p.area() != 12 { return 1; }
 if p.grow(k: 2) != 24 { return 2; }
 if o.area() != 101 { return 3; }
 if look(p) != 48 { return 4; }
-if widen(mut p) != 32 { return 5; }
+if widen(borrow! p) != 32 { return 5; }
 stdio.println(p.label("[").inc());
 val m = make_point();
 if m.area() != 12 || make_point().area() != 12 || (new Point()).area() != 12 { return 6; }
@@ -406,12 +406,12 @@ if m.contains_literal(1) != 4 { return 10; }
 p.add(1);
 if p.y != 5 { return 11; }
 if m.scaled(plus: trace(1), by: trace(2)) != 25 { return 12; }
-again(mut p);
+again(borrow! p);
 if p.area() != 70 { return 13; }
 if geo.grow(borrow! p, k: 1) != 80 || geo.area(p) != 80 || geo.area(borrow! p) != 80 { return 14; }
 if geo.area(make_point()) != 12 || go() != 20 { return 15; }
 if m.sum(m) != 6 || m.next() != 4 { return 16; }
-if geo.grow(borrow! mut p, 1) != 90 || geo.grow(mut p, 1) != 100 { return 17; }
+if geo.grow(borrow! mut p, 1) != 90 || geo.grow(borrow! p, 1) != 100 { return 17; }
 return 42;]=] "[pt]!\n1\n2\n")
 
 # Rejections: file "imports", then the body of main.

@@ -67,19 +67,15 @@ int upgrade_load(OresSourceRootContextV1 &context, const std::string &path, cons
     image->contracts = static_cast<const AttoSourceMailContractV1 *>(
         dlsym(image->library, "atto_source_mail_contract_table_v1"));
     image->schemas = static_cast<const AttoSourceMailSchemaV1 *>(dlsym(image->library, "atto_source_mail_schema_table_v1"));
+    image->arguments = static_cast<const AttoSourceMailArgumentsV1 *>(dlsym(image->library, "atto_source_mail_arguments_v1"));
     if (!count || !image->contracts || !mail_admit_table(context, *image, table, *count))
         return refuse(ATTO_UPGRADE_INVALID_ARTIFACT);
     for (size_t i = 0; i < image->types.size(); ++i)
         if (!valid_contract(image->contracts[i]) || (image->schemas && !valid_schema(*image->descriptors[i], image->schemas[i])))
             return refuse(ATTO_UPGRADE_INVALID_ARTIFACT);
-    // An actor name has one mail type in the whole process, because a
-    // reference made by one image can reach code of any other.
+    if (!mail_read_types(context, *image))
+        return refuse(ATTO_UPGRADE_INVALID_ARTIFACT);
     for (const auto &loaded : context.mail_images) {
-        for (size_t i = 0; i < image->types.size(); ++i) {
-            const auto other = mail_position(*loaded, image->types[i]);
-            if (other < loaded->types.size() && !same_messages(image->contracts[i], loaded->contracts[other]))
-                return refuse(ATTO_UPGRADE_INCOMPATIBLE);
-        }
         // Equal names in two modules cannot be told apart from outside.
         for (const auto *each : {loaded.get(), image.get()})
             for (const auto &[name, type] : context.mail_types)
@@ -107,10 +103,30 @@ uint32_t argument_kind(const OresSourceMailActorDescriptorV1 &descriptor, uint64
     const auto &shape = descriptor.init_shapes[argument - 1];
     return shape.nodes[shape.root].kind;
 }
+// "customer:String,number:int" for an operator who chooses such an argument, or
+// "none". Empty if the compiler of this image did not write it down.
+std::string argument_list(const MailImage &image, size_t type) {
+    const auto position = mail_position(image, type);
+    if (!image.arguments || position >= image.types.size())
+        return {};
+    const auto &list = image.arguments[position];
+    return list.bytes ? std::string(list.text, list.bytes) : "none";
+}
 bool key_argument_valid(const MailImage &image, size_t type, uint64_t argument) {
     const auto *descriptor = image.find(type);
     const auto kind = descriptor ? argument_kind(*descriptor, argument) : 0;
-    return !argument || kind == ORES_SOURCE_VALUE_INT || kind == ORES_SOURCE_VALUE_STRING;
+    if (!argument)
+        return true;
+    if (kind != ORES_SOURCE_VALUE_INT && kind != ORES_SOURCE_VALUE_STRING)
+        return false;
+    // Other types may have the shape of an int.
+    std::string_view rest = image.arguments ? std::string_view(image.arguments[mail_position(image, type)].text,
+                                                               image.arguments[mail_position(image, type)].bytes)
+                                            : std::string_view();
+    for (uint64_t i = 1; i < argument && !rest.empty(); ++i)
+        rest.remove_prefix(std::min(rest.find(','), rest.size() - 1) + 1);
+    rest = rest.substr(0, rest.find(','));
+    return !image.arguments || rest.substr(std::min(rest.find(':'), rest.size())) != ":other";
 }
 // What an actor is chosen by: its address, or with `argument` the value that its
 // constructor got there. Neither changes while the actor lives, and versions
@@ -260,7 +276,7 @@ void mail_expire_drains(OresSourceRootContextV1 &context) {
     context.mail_drain_check = UINT64_MAX;
     for (auto &[id, actor] : context.actors) {
         (void)id;
-        if (!actor.mail || !actor.mail->moving || actor.mail->ended)
+        if (!actor.mail || (!actor.mail->moving && !actor.mail->unread) || actor.mail->ended)
             continue;
         auto &mail = *actor.mail;
         if (!mail.spawned) // a reserved slot has nothing to drain yet
@@ -283,6 +299,10 @@ int upgrade_unload(OresSourceRootContextV1 &context, uint64_t id) {
     if ((*found)->leases.load(std::memory_order_acquire))
         return ATTO_UPGRADE_BUSY;
     void *library = (*found)->library;
+#if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
+    if (context.config.actor_events >= 0)
+        context.mail_unloaded_images.push_back({id, (*found)->sha256, (*found)->sites});
+#endif
     context.mail_images.erase(found);
     return dlclose(library) ? ATTO_UPGRADE_INVALID_ARTIFACT : ATTO_UPGRADE_OK;
 }

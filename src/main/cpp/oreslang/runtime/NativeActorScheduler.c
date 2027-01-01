@@ -249,6 +249,8 @@ struct OresNativeActorScheduler {
     ReadyQueue queues[TURN_CLASSES];
     size_t ready_counts[TURN_CLASSES];
     int prefer_cooperate; /* DATA gets the first contested turn */
+    /* Turns of a higher class that ran while new tasks or DATA were ready. */
+    unsigned passed_over[2];
     /* Carrier affinity (CONTINUATION_LOCALITY_V1 rule 5): a carrier picks a
      * lane it ran last from the first affinity_window entries of a WAKE,
      * TASK or DATA queue. head_skips bounds how often a queue head can be
@@ -268,6 +270,10 @@ struct OresNativeActorScheduler {
      * safe: a producer that sees a spinner knows it will re-check under the
      * lock before it can park. */
     size_t idle_waiters, spinners;
+    /* Wakes owed to parked carriers. Raised under `lock` and sent by unlock(),
+     * so a woken carrier does not immediately block on the lock its waker
+     * still holds. Always sent before this thread waits or leaves. */
+    size_t deferred_ready_signals;
     size_t carriers_checked_in; /* carriers that reached their run loop */
     int observe_carriers;
     size_t observed_running, observed_peak_running;
@@ -320,7 +326,8 @@ struct OresNativeActorScheduler {
     uint64_t timers_fired, timers_cancelled;
     /* I/O PARK (contracts/v1/CONTROL_LOOP_V1.md): carrier-integrated
      * readiness. The keeper blocks in epoll/kqueue with the next timer
-     * deadline as timeout; busy carriers poll nonblocking at a bounded rate.
+     * deadline as timeout; when no keeper owns the poller, busy carriers
+     * poll nonblocking at a bounded rate under the scheduler lock.
      * Preallocated watch table; tokens are (generation << 32) | (index + 1). */
     int io_enabled;
     int io_poll_fd;
@@ -434,7 +441,25 @@ static void lock(OresNativeActorScheduler* s) {
     if (pthread_mutex_lock(&s->lock) != 0) abort();
 }
 static void unlock(OresNativeActorScheduler* s) {
+    /* Destruction joins every carrier and requires producers to be fenced, so
+     * `ready` outlives a signal sent from inside this call. */
+    size_t signals = s->deferred_ready_signals;
+    s->deferred_ready_signals = 0;
     if (pthread_mutex_unlock(&s->lock) != 0) abort();
+    while (signals--)
+        if (pthread_cond_signal(&s->ready) != 0) abort();
+}
+/* A condition wait releases the lock without passing through unlock(). */
+static void flush_ready_signals_locked(OresNativeActorScheduler* s) {
+    while (s->deferred_ready_signals) {
+        --s->deferred_ready_signals;
+        if (pthread_cond_signal(&s->ready) != 0) abort();
+    }
+}
+
+static int wait_drained_locked(OresNativeActorScheduler* s) {
+    flush_ready_signals_locked(s);
+    return pthread_cond_wait(&s->drained, &s->lock);
 }
 
 static void close_channel_locked(OresNativeActorScheduler* s, SchedulerChannel* channel);
@@ -605,7 +630,7 @@ static void wake_one_locked(OresNativeActorScheduler* s) {
     atomic_fetch_add_explicit(&s->work_epoch, 1, memory_order_release);
     if (s->spinners != 0) return;
     if (s->idle_waiters > 0) {
-        if (pthread_cond_signal(&s->ready) != 0) abort();
+        if (s->deferred_ready_signals < s->idle_waiters) ++s->deferred_ready_signals;
     } else if (s->timer_keeper_waiting) {
         /* The only idle carrier is the keeper: hand it the work. */
         keeper_signal_locked(s);
@@ -681,11 +706,30 @@ static void record_ready_claim_locked(OresNativeActorScheduler* s, int k,
     slot->next_victim[k] = (home + 1) % s->worker_count;
     if (s->stolen_turns != UINT64_MAX) ++s->stolen_turns;
 }
+/* WAKE goes before new tasks, and both before DATA, but not for ever: work that
+ * wakes at once again and again would keep everything else of its pool from
+ * running. After this many turns the waiting class gets one. */
+enum { MAX_PASSED_OVER = 16 };
+static const int yielding_class[2] = { TURN_TASK, TURN_DATA };
+static void record_passed_over_locked(OresNativeActorScheduler* s, int kind) {
+    if (kind == TURN_CONTROL || kind == TURN_CLEANUP) return;
+    for (int i = 0; i < 2; ++i) {
+        const int waiting = yielding_class[i];
+        if (kind == waiting || !s->ready_counts[waiting]) s->passed_over[i] = 0;
+        else if (s->passed_over[i] < MAX_PASSED_OVER) ++s->passed_over[i];
+    }
+}
 static int find_ready(OresNativeActorScheduler* s, size_t* actor, int* kind,
         size_t recent_actor, unsigned consecutive, CarrierSlot* slot) {
     if (s->ready_counts[TURN_CONTROL]) {
         /* Supervisor CONTROL stays strict FIFO: priority, not locality. */
         *actor = s->queues[TURN_CONTROL].head; *kind = TURN_CONTROL;
+        return 1;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (s->passed_over[i] < MAX_PASSED_OVER || !s->ready_counts[yielding_class[i]]) continue;
+        *kind = yielding_class[i];
+        *actor = pick_ready_locked(s, *kind, slot);
         return 1;
     }
     if (s->ready_counts[TURN_WAKE]) {
@@ -806,6 +850,7 @@ static void controlled_wait_locked(OresNativeActorScheduler* s) {
     struct timespec until;
     if (clock_gettime(CLOCK_REALTIME, &until) != 0) abort();
     until.tv_sec += 1;
+    flush_ready_signals_locked(s);
     ++s->idle_waiters;
     const int rc = pthread_cond_timedwait(&s->ready, &s->lock, &until);
     --s->idle_waiters;
@@ -1084,6 +1129,7 @@ static void run_carrier(CarrierSlot* slot,
                 continue;
             }
             ++s->idle_waiters;
+            flush_ready_signals_locked(s);
             if (pthread_cond_wait(&s->ready, &s->lock) != 0) abort();
             --s->idle_waiters;
             spun = 0;
@@ -1092,6 +1138,7 @@ static void run_carrier(CarrierSlot* slot,
             }
         }
         record_ready_claim_locked(s, kind, i, slot);
+        record_passed_over_locked(s, kind);
         if (s->ready_counts[TURN_DATA] && s->ready_counts[TURN_COOPERATE]) {
             if (kind == TURN_COOPERATE) s->prefer_cooperate = 0;
             if (kind == TURN_DATA) s->prefer_cooperate = 1;
@@ -1788,7 +1835,7 @@ int ores_native_actor_scheduler_prestart_carriers(
     /* Return only once every carrier is in its run loop, so the first
      * admission never races thread start-up and affinity has been observed. */
     while (ok && s->carriers_checked_in < s->started_workers)
-        if (pthread_cond_wait(&s->drained, &s->lock) != 0) abort();
+        if (wait_drained_locked(s) != 0) abort();
     unlock(s);
     return ok;
 }
@@ -1943,6 +1990,7 @@ OresNativeActorRef ores_native_actor_scheduler_spawn_ready(
             if (clock_gettime(CLOCK_REALTIME, &deadline) == 0) {
                 deadline.tv_sec += 30;
                 while (!s->retired && s->carriers_checked_in == 0) {
+                    flush_ready_signals_locked(s);
                     int rc = pthread_cond_timedwait(
                         &s->drained, &s->lock, &deadline);
                     if (rc == ETIMEDOUT) break;
@@ -2941,6 +2989,7 @@ static size_t poll_timers_locked(OresNativeActorScheduler* s) {
 }
 /* Keeper park: wait on timer_cv until the next deadline or a signal. */
 static void timer_keeper_wait_locked(OresNativeActorScheduler* s, uint64_t wait_ns) {
+    flush_ready_signals_locked(s);
 #if defined(__APPLE__)
     struct timespec rel = { (time_t)(wait_ns / 1000000000ull), (long)(wait_ns % 1000000000ull) };
     const int rc = pthread_cond_timedwait_relative_np(&s->timer_cv, &s->lock, &rel);
@@ -3316,6 +3365,10 @@ static size_t io_deliver_locked(OresNativeActorScheduler* s, const IoEvent* ev, 
 }
 
 static size_t poll_io_nonblocking_locked(OresNativeActorScheduler* s, uint64_t* polls) {
+    /* The parked keeper owns the poller even while outside the scheduler
+     * lock. Only take the nonblocking poll role when that lease is free: a
+     * second reader could also take the keeper's signal (EV_CLEAR). */
+    if (s->timer_keeper_waiting) return 0;
     const uint64_t now = timer_now_locked(s);
 #if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
     /* Virtual time stands still inside a turn. */
@@ -3326,13 +3379,6 @@ static size_t poll_io_nonblocking_locked(OresNativeActorScheduler* s, uint64_t* 
     if (polls) ++*polls;
     IoEvent ev[IO_BATCH];
     const int n = io_wait(s, ev, IO_BATCH, 0);
-#if defined(ORES_SCHED_IO_KQUEUE)
-    /* EV_CLEAR gives a keeper signal to whichever carrier reads it first.
-     * Hand it back: the parked keeper may still need it to learn about an
-     * earlier deadline. An eventfd stays readable until the keeper drains it. */
-    for (int i = 0; i < n; ++i)
-        if (ev[i].token == IO_WAKE_TOKEN && s->timer_keeper_waiting) keeper_signal_locked(s);
-#endif
     return n > 0 ? io_deliver_locked(s, ev, n) : 0;
 }
 
@@ -3401,6 +3447,9 @@ int ores_native_actor_scheduler_configure_io(
         s->io_wake_fd = wake_fd;
         if (!s->timer_origin) s->timer_origin = monotonic_ns();
         if (!s->timer_wheel) s->timer_wait_until = UINT64_MAX;
+        /* An existing timer keeper may still be parked on timer_cv. Wake
+         * it before switching subsequent signals to the kernel poller. */
+        if (s->timer_keeper_waiting) keeper_signal_locked(s);
         s->io_enabled = 1;
     } else {
         if (poll_fd >= 0) close(poll_fd);
@@ -4011,7 +4060,7 @@ int ores_native_actor_scheduler_wait_done(OresNativeActorScheduler* s,
         || lane->retained_live || lane->resource_loans
         || ores_execution_phase(&lane->authority) != ORES_EXEC_TERMINATED
         || !lane->terminal_valid)) {
-        if (pthread_cond_wait(&s->drained, &s->lock) != 0) abort();
+        if (wait_drained_locked(s) != 0) abort();
     }
     const int success = !lane->cleanup_failed && lane->terminal_valid;
     --lane->done_waiters;
@@ -4258,6 +4307,7 @@ int ores_native_actor_scheduler_is_current_actor(
 }
 /* Retained DATA receipts are actor-generation-fenced and have a separate
  * preallocated slot incarnation. Caller-supplied tickets are never trusted. */
+/* Requires the scheduler lock, or the ticket actor's live execution claim. */
 static RetainedDataCredit* matching_retained_locked(
         OresNativeActorScheduler* s, OresNativeRetainedDataTicket ticket) {
     if (!matching(s, ticket.actor) || ticket.slot >= s->per_actor_capacity
@@ -4345,11 +4395,13 @@ int ores_native_actor_scheduler_is_current_retained_data(
     if (!s || (executing_kind != TURN_TASK && executing_kind != TURN_COOPERATE
             && executing_kind != TURN_WAKE && executing_kind != TURN_CLEANUP)
             || !ores_native_actor_scheduler_is_current_actor(s, ticket.actor)) return 0;
-    lock(s);
+    /* No scheduler lock: the physical execution claim checked above means this
+     * thread is the actor's running carrier. Every write to a retained credit,
+     * and every lane generation change, is made either by that carrier or while
+     * the lane is inactive. The dequeue that activated this turn took the
+     * scheduler lock, so earlier writes happen before these reads. */
     const RetainedDataCredit* credit = matching_retained_locked(s, ticket);
-    const int ok = credit && credit->state == RETAINED_PENDING;
-    unlock(s);
-    return ok;
+    return credit && credit->state == RETAINED_PENDING;
 }
 
 static int settle_retained_data(
@@ -4479,7 +4531,7 @@ int ores_native_actor_scheduler_drain(OresNativeActorScheduler* s) {
     lock(s);
     while ((s->outstanding || s->resource_loans) && !is_caller_driver_locked(s)
             && !any_cleanup_failed_locked(s))
-        if (pthread_cond_wait(&s->drained, &s->lock) != 0) abort();
+        if (wait_drained_locked(s) != 0) abort();
     const int success = !s->outstanding && !s->resource_loans && !any_cleanup_failed_locked(s);
     unlock(s);
     return success;

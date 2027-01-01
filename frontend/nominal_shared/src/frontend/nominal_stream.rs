@@ -59,7 +59,7 @@ impl Checker<'_> {
         if take {
             if !pipe.input.owner()
                 || self.temporary_loans.contains(&binding.index)
-                || scope.values().any(|b| b.loan_root == Some(binding.index))
+                || scope.values().any(|b| b.borrows(binding.index))
             {
                 return Err(error("mail projection requires an unloaned owner"));
             }

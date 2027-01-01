@@ -24,7 +24,7 @@ function cases(profile) {
   ];
   if (target) result.push(
     { id: 'inferred-writer-bare-call', source: cell + writer('ParityCell cell') + main('change(cell); return cell.value;'), reject: true },
-    { id: 'inferred-writer-mut-call', source: cell + writer('ParityCell cell') + main('change(mut cell); return cell.value;'), exit: 42 },
+    { id: 'inferred-writer-borrow-call', source: cell + writer('ParityCell cell') + main('change(borrow! cell); return cell.value;'), exit: 42 },
     { id: 'implicit-read-retains-owner', source: cell + 'fnc inspect(ParityCell cell): int { return cell.value; }\n' + main('cell.value = 21; val first: int = inspect(cell); return first + cell.value;'), exit: 42 },
   );
   return result;

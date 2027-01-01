@@ -352,12 +352,20 @@ const shops = {
     await app.finish();
     assert.deepEqual(app.lines.slice(from).sort(), [`${expected.ann} cart ann 1`, `${expected.bob} cart bob 1`].sort());
   },
+  async 'a reserved cart handles the mail it got before its customer chose another version'(app) {
+    const { shopMail: version } = images, share = between(version, 'ann', 'bob');
+    await app.deploy(0, 'stage', '--cohort', 'Cart', '--image', version.path, '--sha256', version.sha256, '--key-argument', '1');
+    await app.deploy(0, 'traffic', '--cohort', 'Cart', '--percent', percent(share));
+    const from = app.lines.length;
+    await app.finish();
+    assert.deepEqual(app.lines.slice(from).sort(), ['v1 cart ann 1', 'v1 cart bob 1'], 'the version that the mail was sent to handles it');
+  },
   async 'a key that cannot be used is refused'(app) {
     const { shopV2: version } = images;
     const stage = (code, ...more) => app.deploy(code, 'stage', '--cohort', 'Cart', '--image', version.path, '--sha256', version.sha256, ...more);
     await stage(1, '--key-argument', '3'); // it takes two
     await stage(2, '--key-argument', '0');
-    await stage(2, '--key-argument', 'customer');
+    for (const name of ['nobody', 'Customer', 'customer,number', 'none', '1st', '-1', '']) await stage(2, '--key-argument', name);
     await app.deploy(2, 'canary', '--cohort', 'Cart', '--key-argument', '1', '--steps', '100', '--samples', '1', '--step-timeout', '1');
     const ask = (...fields) => app.raw(`atto-deploy-control/1\t${fields.join('\t')}\n`);
     const issue = async () => /^operation\t(\d+):(\d+)$/m.exec(await ask('issue', 'Cart')).slice(1);
@@ -378,6 +386,39 @@ const shops = {
     assert.deepEqual(Object.values((await customers(app)).cart), Array(6).fill('v2'));
     await app.finish();
   },
+  async 'an argument is chosen by its name'(app) {
+    const { shopV2, shopRenamed } = images, share = between(shopV2, 'ann', 'bob');
+    const stage = (version, code, name) => app.deploy(code, 'stage', '--cohort', 'Cart', '--image', version.path, '--sha256', version.sha256, '--key-argument', name);
+    assert.deepEqual([(await app.inspect('Cart')).arguments, (await app.inspect('Account')).arguments], ['customer:String,number:int', 'customer:int,tier:other']);
+    for (const [code, name] of [[2, 'tier'], [1, '2'], [1, '3'], [0, 'customer']]) // an enum is not a key, also by position
+      await app.deploy(code, 'stage', '--cohort', 'Account', '--image', shopV2.path, '--sha256', shopV2.sha256, '--key-argument', name);
+    await stage(shopV2, 0, 'number');
+    assert.equal((await app.inspect('Cart')).key, 'argument:2');
+    await app.deploy(0, 'abort', '--cohort', 'Cart');
+    await stage(shopV2, 0, 'customer');
+    assert.equal((await app.inspect('Cart')).key, 'argument:1');
+    await app.deploy(0, 'traffic', '--cohort', 'Cart', '--percent', percent(share));
+    assert.deepEqual((await customers(app)).cart, split(shopV2, share, names));
+    await app.deploy(0, 'rollback', '--cohort', 'Cart');
+    await app.deploy(0, 'abort', '--cohort', 'Cart');
+    // A version may call it something else. The name in use counts.
+    await stage(shopRenamed, 2, 'buyer');
+    await stage(shopRenamed, 0, 'customer');
+    assert.equal((await app.inspect('Cart')).arguments, 'customer:String,number:int');
+    await app.deploy(0, 'traffic', '--cohort', 'Cart', '--percent', '100');
+    await app.deploy(0, 'promote', '--cohort', 'Cart');
+    assert.equal((await app.inspect('Cart')).arguments, 'buyer:String,number:int');
+    await stage(shopV2, 2, 'customer');
+    await stage(shopV2, 0, 'buyer');
+    await app.finish();
+  },
+  async 'a version built from source is tried by customer'(app) {
+    await app.deploy(2, 'canary', '--cohort', 'Cart', ...fromSource('shopV2'), '--key-argument', 'nobody', '--steps', '100', '--samples', '1', '--step-timeout', '60');
+    assert.equal((await app.inspect('Cart')).candidate, 'none');
+    await app.deploy(0, 'stage', '--cohort', 'Cart', ...fromSource('shopV2'), '--key-argument', 'customer');
+    assert.equal((await app.inspect('Cart')).key, 'argument:1');
+    await app.finish();
+  },
   async 'every process chooses the same customers'(app, start) {
     const { shopV2: version } = images, other = await start(binaries.shop);
     const both = (code, verb, ...args) => app.deploy(code, verb, '--socket', other.socket, '--cohort', 'Cart', ...args);
@@ -386,7 +427,7 @@ const shops = {
     await both(2, 'stage', ...stage);
     await both(2, 'stage', ...stage, '--key-argument', '2');
     assert.equal((await other.inspect('Cart')).candidate, 'none');
-    await both(0, 'stage', ...stage, '--key-argument', '1');
+    await both(0, 'stage', ...stage, '--key-argument', 'customer');
     for (const share of [3000, between(version, 'ann', 'bob')]) {
       await both(0, 'traffic', '--percent', percent(share));
       for (const each of [app, other]) assert.deepEqual((await customers(each)).cart, split(version, share, names));
@@ -592,7 +633,10 @@ try {
     panics: change(crew, ['stdio.println("v1 worker " + to_string(mail.value) + " job " + to_string(jobs));', 'if jobs > 0 do panic! new Error("asked to fail"); fi']),
     otherState: change(crew, ['let int jobs = 0;', 'let String jobs = "";'], ['{ set s.jobs <- s.jobs + 1; return s.jobs; }', '{ set s.jobs <- "x"; return 1; }']),
     shopV2: change(shop, ['"v1 ', '"v2 ']),
+    shopRenamed: change(shop, ['"v1 ', '"v3 '], ['init(String customer, int number)', 'init(String buyer, int number)'], ['copy!(customer)', 'copy!(buyer)']),
     shopState: change(shop, ['"v1 ', '"v2 '], ['let int asked = 0;', 'let int total = 0;\n  upgrade from (int asked, String customer) as |old, s| -> { s.total = old.asked; s.customer = old.customer; }\n  downgrade to (int asked, String customer) as |cur, s| -> { s.asked = cur.total; s.customer = cur.customer; }'], ['s.asked + 1', 's.total + 1'], ['set s.asked', 'set s.total'], ['to_string(s.asked)', 'to_string(s.total)']),
+    shopMail: change(shop, ['"v1 ', '"v2 '], ['receive(ActorMail<int> mail): void using state.write', 'receive(ActorMail<String> mail): void using state.write'])
+      .replace(/\b([a-f][12]|cart|other|first|second)\.send\(0\)/g, '$1.send("")'),
     noLate: change(crew, ['define actor Late', 'define actor Later'], ['spawn Late()', 'spawn Later()']),
   }).map(async ([name, source]) => { images[name] = await image(name, source); }));
   const carriers = option('carriers', '1,2,8').split(','), rounds = Number(option('rounds', '2')), only = option('only', '');

@@ -258,6 +258,21 @@ static int exists(const char* dir, const char* name) {
     return lstat(path, &s) == 0;
 }
 
+/* One of several that open a new service at the same moment. */
+#define STARTERS 4
+static atomic_int starters;
+static void* start_service(void* round) {
+    char name[24];
+    AttoDeployControlV1* mine = NULL;
+    const int k = (int)(intptr_t)round;
+    snprintf(name, sizeof name, "together-%d", k);
+    atomic_fetch_add(&starters, 1);
+    while (atomic_load(&starters) < (k + 1) * STARTERS) sched_yield();
+    CHECK(atto_deploy_control_open_service_v1(name, &mine) == ATTO_DEPLOY_OK);
+    CHECK(atto_deploy_control_close_v1(mine) == 0);
+    return NULL;
+}
+
 /* Sockets that are found by the name of a service. */
 static void service_rules(const char* dir) {
     char base[80], shop[100], path[160], mine[40], second[40];
@@ -299,6 +314,17 @@ static void service_rules(const char* dir) {
     CHECK(lock >= 0 && flock(lock, LOCK_EX) == 0);
     CHECK(atto_deploy_control_open_service_v1("shop", &one) == ATTO_DEPLOY_BUSY && !one);
     close(lock);
+    /* A lock file that cannot be opened is not a busy one. */
+    CHECK(unlink(path) == 0 && symlink("elsewhere", path) == 0);
+    CHECK(atto_deploy_control_open_service_v1("shop", &one) == ATTO_DEPLOY_RESOURCE_LIMIT && !one);
+    CHECK(!exists(shop, "elsewhere") && unlink(path) == 0);
+
+    /* Nobody is refused because others make the lock file at the same moment. */
+    for (int k = 0; k < 50; ++k) {
+        pthread_t t[STARTERS];
+        for (int i = 0; i < STARTERS; ++i) CHECK(pthread_create(&t[i], NULL, start_service, (void*)(intptr_t)k) == 0);
+        for (int i = 0; i < STARTERS; ++i) CHECK(pthread_join(t[i], NULL) == 0);
+    }
 
     /* Directories that others can enter, or that lead elsewhere. */
     CHECK(chmod(shop, 0750) == 0 && atto_deploy_control_open_service_v1("shop", &one) == ATTO_DEPLOY_INVALID_ARGUMENT);

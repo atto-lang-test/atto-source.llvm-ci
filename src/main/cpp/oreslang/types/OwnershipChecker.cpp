@@ -336,7 +336,9 @@ void check_call(const Expression& expr, Locals& locals, const Functions& functio
         // parameter's ownership mode. A later argument must observe earlier
         // mutable/shared loans even if its formal slot is numerically lower.
         const Parameter& parameter = parameters[formal];
-        // The checks below require the same writable owner as `borrow! mut x`.
+        // borrow! at a call lends what the parameter declares: a write loan for a
+        // mut parameter. The loan checks below still decide whether the caller may
+        // lend the value for writing.
         if (lends_for_writing(argument, parameter)) argument.kind = Expression::Kind::BorrowMut;
         if (parameter.int_array) {
             const bool exclusive = parameter.mode == Mode::BorrowMut;
@@ -675,6 +677,7 @@ void check_value(const Expression& expr, Locals& locals, const Functions& functi
         case Expression::Kind::Greater:
         case Expression::Kind::GreaterEqual:
         case Expression::Kind::LogicalXor:
+        case Expression::Kind::OverflowCatch: // both sides only read
             check_value(*expr.left, locals, functions);
             check_value(*expr.right, locals, functions);
             return;
@@ -781,6 +784,8 @@ void check_pure_guard(const Expression& expr, Locals& locals, const Functions& f
     switch (expr.kind) {
         case Expression::Kind::ClosedRecur:
             reject(expr, "closed recur is not admitted as a pure guard");
+        case Expression::Kind::OverflowCatch:
+            reject(expr, "overflow catch is not admitted as a pure guard");
         case Expression::Kind::Integer:
         case Expression::Kind::Boolean:
         case Expression::Kind::String:

@@ -33,8 +33,8 @@ message contents.
 | `stop` | the actor | it ended, by itself or after a failure |
 | `cancel` | the actor | it was ended from outside |
 
-- A `send` is recorded when the sender's turn commits. What a failed turn sent
-  was never delivered, so it has no event.
+- A `send` is recorded when the sender's step commits: at an `await`, and at the
+  end of the turn. What a failed step sent was never delivered, so it has no event.
 - `panic_notice` does not say why. The runtime cannot tell an uncaught `throw`
   or `raise` from `panic!` or a checked failure such as an overflow.
 - A receive that waits and continues has one `receive`. There are no events for
@@ -45,9 +45,10 @@ message contents.
 Tab-separated lines:
 
 ```
-atto-actor-events-v1
+atto-actor-events-v2
+image  ID  SHA256  SITES
 actor  ID  NAME  KEPT  DROPPED
-event  SEQUENCE  ACTOR  INCARNATION  IMAGE  KIND  PEER  MAIL
+event  SEQUENCE  ACTOR  INCARNATION  IMAGE  KIND  PEER  MAIL  SITE
 end  EVENTS
 ```
 
@@ -55,10 +56,20 @@ end  EVENTS
 - `SEQUENCE` counts all events of the program from 0. A cause has a lower number
   than its effect: a `send` comes before the `receive` of the same message.
 - `INCARNATION` starts at 1 and grows by one with each `restart`.
-- `IMAGE` is the code that the actor ran, as in `atto deploy`; 1 is the program.
+- `IMAGE` is the code that did it, as in `atto deploy`; 1 is the program. A receive
+  that was waiting during an upgrade ends on its old code, so an older image can
+  follow a newer one.
 - `PEER` is the spawned actor or the receiver. `MAIL` is the number of the
   message in the receiver's mailbox. `-` means none.
+- `SHA256` is the digest of the file with the code of an image: the program, as it
+  was when it started, or an image that was loaded later. Images that were
+  unloaded are listed too. `build-receipt.json`, next to the program, has the same
+  digest as `binary_sha256`, with what the program was built from.
+- `SITE` is the statement that spawned or sent, as a row of the compiler's list.
+  `-` means that the guest did not say. `SITES` is the digest that names the list
+  of an image, or `-`.
 - A file without the `end` line is not complete.
+- Version 1 had no `image` lines and no `SITE`.
 
 ## Limits
 
@@ -70,6 +81,21 @@ Recording allocates nothing, takes no lock and cannot fail. The buffers take
 about 12 KiB for each actor. They stay until the program ends, so this is for
 debugging and not for a server that spawns actors without end.
 
-There are no source positions yet: an event names the actor, not the statement.
+## Source positions
+
+A guest that was compiled for debugging says where it spawns and sends. Right
+before each `ores_source_mail_spawn`, `_start`, `_send` and `_broadcast` it calls
+
+```c
+void atto_source_mail_site_v1(const uint8_t *sites, uint64_t row);
+```
+
+`sites` points to the 32-byte digest of the list and `row` is the statement. The
+runtime keeps both only until that next call returns, so a call that says nothing
+never gets the statement of another one. `build-native-source-cli.sh` refuses such
+a guest without `ATTO_ACTOR_EVENTS=1`.
+
+atto-source.cranelift compiles such guests with `emit-debug-nominal-object-v1`,
+which also writes the list. The LLVM compiler does not yet.
 
 `tests/actor_events_v1.mjs` checks all of this on compiled guests.
