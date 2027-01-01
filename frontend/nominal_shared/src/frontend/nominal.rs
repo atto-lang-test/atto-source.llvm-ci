@@ -39,6 +39,8 @@ pub use function::Targets;
 mod generic_actor;
 #[path = "nominal_generics.rs"]
 mod generics;
+#[path = "nominal_held.rs"]
+mod held;
 #[path = "nominal_inverted.rs"]
 mod inverted;
 #[path = "nominal_mail.rs"]
@@ -2956,6 +2958,9 @@ pub enum Value {
     ChannelNew(ActorValueLayout, Box<Value>),
     CliMixedSelect(Vec<(i64, Value)>, Vec<(usize, Value)>, i64, i64),
     SuspCall(usize, Vec<Value>),
+    /// Starts a kept call: the future, a local for it, and for each function it
+    /// may hold the schema, the function and the arguments, read from that local.
+    HeldAwait(Box<Value>, usize, Vec<(i64, usize, Vec<Value>)>),
     TrapAwait(i64, Box<Value>),
     StreamSink(Box<Value>, Vec<StreamStage>, usize, i64, bool, i64, i64),
     PipeOpen(Box<Value>, Vec<Value>, Vec<i64>, i64),
@@ -3137,6 +3142,9 @@ impl TypedValue {
         if self.ty != expected {
             if matches!(self.ty, Ty::Row(_)) {
                 return Err(error(inverted::ESCAPE));
+            }
+            if held::target(&self.value).is_some() && !matches!(expected, Ty::Future(_)) {
+                return Err(held::not_awaited());
             }
             return Err(error(format!(
                 "type mismatch: expected {expected:?}, found {:?}",
@@ -5232,6 +5240,7 @@ struct Checker<'a> {
     uses_stdout: bool,
     uses_process: bool,
     uses_http: bool,
+    awaits_future: bool,
     uses_cli: bool,
     uses_channel_probe: bool,
     uses_nio: bool,
@@ -5295,6 +5304,7 @@ impl<'d> Checker<'d> {
             uses_stdout: false,
             uses_process: false,
             uses_http: false,
+            awaits_future: false,
             uses_cli: false,
             uses_channel_probe: false,
             uses_nio: false,
@@ -5446,6 +5456,9 @@ impl<'d> Checker<'d> {
                     ..value
                 }
             });
+        }
+        if held::target(&value.value).is_some() && !matches!(expected, Ty::Future(_)) {
+            return Err(held::not_awaited());
         }
         Err(error(format!(
             "type mismatch: expected {expected:?}, found {:?}",
@@ -7188,6 +7201,12 @@ impl<'d> Checker<'d> {
                     audit.join(right, skipped);
                 }
                 if lhs.ty != rhs.ty {
+                    if [&lhs, &rhs]
+                        .iter()
+                        .any(|side| held::target(&side.value).is_some())
+                    {
+                        return Err(held::not_awaited());
+                    }
                     return Err(error("binary operand type mismatch"));
                 }
                 if let ("==" | "eq" | "!=" | "neq", Ty::Data(id)) = (op.as_str(), lhs.ty) {
@@ -8142,6 +8161,19 @@ impl<'d> Checker<'d> {
         )?);
         let ty = signature.result;
         if signature.suspends {
+            if !immediately_awaited {
+                Self::no_rows(&actuals)?;
+                if let Some(audit) = &mut self.audit {
+                    audit.unsupported("kept suspending call outside observed ownership profile");
+                }
+                self.temporary_loans = enclosing_reads;
+                self.temporary_field_loans = enclosing_fields;
+                self.temporary_exclusive = enclosing_writes;
+                return Ok(TypedValue::owned(
+                    self.declarations.future_type(ty),
+                    held::call(index, actuals)?,
+                ));
+            }
             if !self.can_suspend() {
                 return Err(error("suspending call requires suspendable owner"));
             }
@@ -9411,6 +9443,9 @@ impl<'d> Checker<'d> {
                         continue;
                     }
                     if matches!(value.ty, Ty::Future(_)) {
+                        if held::target(&value.value).is_some() {
+                            return Err(held::discarded());
+                        }
                         // Only the fresh synchronous response operation may
                         // discard its loan-bound result. A read loan of an
                         // already-owned Future grants no discard authority.
@@ -9736,6 +9771,7 @@ fn checked_root(
     let mut uses_stdout = false;
     let mut uses_process = false;
     let mut uses_http = false;
+    let mut awaits_future = false;
     let mut uses_cli = false;
     let mut uses_channel_probe = false;
     let mut uses_nio = false;
@@ -9819,6 +9855,7 @@ fn checked_root(
         uses_stdout |= checker.uses_stdout;
         uses_process |= checker.uses_process;
         uses_http |= checker.uses_http;
+        awaits_future |= checker.awaits_future;
         uses_cli |= checker.uses_cli;
         uses_channel_probe |= checker.uses_channel_probe;
         uses_nio |= checker.uses_nio;
@@ -9842,6 +9879,10 @@ fn checked_root(
         .map(|(at, checked)| checked.unwrap_or_else(|| declarations.functions[at].never_called()))
         .collect();
     uses_dispatch |= declarations.link_lambdas(lambdas, &mut functions);
+    let kept = held::resolve(&mut functions, &mut tasks)?;
+    uses_cli |= kept.awaits;
+    uses_http |= awaits_future && kept.awaits_runtime;
+    uses_dispatch |= kept.dispatch;
     purity::check(&declarations, &functions, &tasks)?;
     columns::load_once(
         &declarations,
