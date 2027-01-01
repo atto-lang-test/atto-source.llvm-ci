@@ -85,7 +85,7 @@ jobs:
             sudo chmod 666 /dev/atto_predictor_flush
             for i in 1 2 3; do build/flush/tenant_vm_predictor_flush_test | tee "run$i.txt"; grep -q 'the kernel module works here' "run$i.txt"; done
             sudo rmmod atto_predictor_flush
-            ! sudo dmesg | grep -E 'BUG:|Oops|WARNING:'
+            if sudo dmesg | grep -E 'BUG:|Oops|WARNING:'; then exit 1; fi
           else
             cat refused.txt; grep -q 'No such device' refused.txt; [ "$(uname -m)" = x86_64 ]
             build/flush/tenant_vm_predictor_flush_test
