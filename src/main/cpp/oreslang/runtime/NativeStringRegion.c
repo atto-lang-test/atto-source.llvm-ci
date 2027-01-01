@@ -12,6 +12,7 @@
 #include "NativeStringRegion.h"
 #include "NativeStringRegionInternal.h"
 #include "NativeRegionHandle.h"
+#include "AttoDoubleTextV1.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -420,6 +421,14 @@ int64_t ores_string_from_i64(int64_t value) {
     char text[I64_TEXT];
     const size_t size = format_i64(text, value);
     return ores_string_region_owned_copy(text, size);
+}
+int64_t atto_string_from_double(int64_t bits) {
+    char text[ATTO_DOUBLE_TEXT_MAX];
+    const size_t size = atto_double_text((uint64_t)bits, text);
+    char *bytes = atto_region_take(region.memory, size);
+    if (!bytes) { atomic_store(&region.failed, 1); return 0; }
+    memcpy(bytes, text, size);
+    return publish((String){bytes, size, bytes});
 }
 int64_t ores_string_from_bool(int64_t value) {
     const String text = bool_text(value);
