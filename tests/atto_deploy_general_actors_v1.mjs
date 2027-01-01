@@ -352,6 +352,14 @@ const shops = {
     await app.finish();
     assert.deepEqual(app.lines.slice(from).sort(), [`${expected.ann} cart ann 1`, `${expected.bob} cart bob 1`].sort());
   },
+  async 'a reserved cart handles the mail it got before its customer chose another version'(app) {
+    const { shopMail: version } = images, share = between(version, 'ann', 'bob');
+    await app.deploy(0, 'stage', '--cohort', 'Cart', '--image', version.path, '--sha256', version.sha256, '--key-argument', '1');
+    await app.deploy(0, 'traffic', '--cohort', 'Cart', '--percent', percent(share));
+    const from = app.lines.length;
+    await app.finish();
+    assert.deepEqual(app.lines.slice(from).sort(), ['v1 cart ann 1', 'v1 cart bob 1'], 'the version that the mail was sent to handles it');
+  },
   async 'a key that cannot be used is refused'(app) {
     const { shopV2: version } = images;
     const stage = (code, ...more) => app.deploy(code, 'stage', '--cohort', 'Cart', '--image', version.path, '--sha256', version.sha256, ...more);
@@ -593,6 +601,8 @@ try {
     otherState: change(crew, ['let int jobs = 0;', 'let String jobs = "";'], ['{ set s.jobs <- s.jobs + 1; return s.jobs; }', '{ set s.jobs <- "x"; return 1; }']),
     shopV2: change(shop, ['"v1 ', '"v2 ']),
     shopState: change(shop, ['"v1 ', '"v2 '], ['let int asked = 0;', 'let int total = 0;\n  upgrade from (int asked, String customer) as |old, s| -> { s.total = old.asked; s.customer = old.customer; }\n  downgrade to (int asked, String customer) as |cur, s| -> { s.asked = cur.total; s.customer = cur.customer; }'], ['s.asked + 1', 's.total + 1'], ['set s.asked', 'set s.total'], ['to_string(s.asked)', 'to_string(s.total)']),
+    shopMail: change(shop, ['"v1 ', '"v2 '], ['receive(ActorMail<int> mail): void using state.write', 'receive(ActorMail<String> mail): void using state.write'])
+      .replace(/\b([a-f][12]|cart|other|first|second)\.send\(0\)/g, '$1.send("")'),
     noLate: change(crew, ['define actor Late', 'define actor Later'], ['spawn Late()', 'spawn Later()']),
   }).map(async ([name, source]) => { images[name] = await image(name, source); }));
   const carriers = option('carriers', '1,2,8').split(','), rounds = Number(option('rounds', '2')), only = option('only', '');

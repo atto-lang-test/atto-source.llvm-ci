@@ -2,7 +2,7 @@
 +++ b/src/nominal_native.rs
 @@ -1,2 +1,2 @@
 -//! Independent native code generation for the synchronous nominal graph.
-+//! Nominal graph SSA planning pinned from atto-source.cranelift b1cbaef8d019.
++//! Nominal graph SSA planning pinned from atto-source.cranelift 0a721f8eaf19.
  //! Checked record/String ABI operations are shared with native runtimes; the
 @@ -4,13 +4,12 @@
  use crate::nominal_frontend::{
@@ -143,12 +143,12 @@
 -            crate::linked_native::count_to(builder, base, counter, CALLS_MAX);
 +            unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter} {CALLS_MAX}");
          }
-@@ -1860,3 +1908,3 @@
+@@ -1874,3 +1922,3 @@
      }
 -    /// Marks the arrays in use before a loop whose rounds can free their own.
 +    /// Marks what is in use before a loop whose rounds can free their own.
      fn round_mark(
-@@ -1866,12 +1914,24 @@
+@@ -1880,12 +1928,24 @@
          body: &[Instruction],
 -    ) -> Option<Value> {
 -        let frame = self.array_frame?;
@@ -183,7 +183,7 @@
 +    fn end_round(&mut self, round: Round) -> Result<(), String> {
 +        if let Some(mark) = round.arrays {
              let context = self.array_context.ok_or("E_NOMINAL_ARRAY_CONTEXT")?;
-@@ -1879,2 +1939,46 @@
+@@ -1893,2 +1953,46 @@
              release_arrays_to(self.builder, arrays, context, mark);
 +        }
 +        self.release_handles(round.handles, &round.kept)
@@ -230,36 +230,36 @@
 +        if let (Some(mark), Some(rounds)) = (records, self.imports.rounds) {
 +            call(self.builder, rounds.release, &[mark]);
          }
-@@ -1891,3 +1995,3 @@
+@@ -1905,3 +2009,3 @@
                          let counter = order[*site as usize];
 -                        crate::linked_native::count_hit(self.builder, base, counter);
 +                        unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter}");
                      }
-@@ -1904,3 +2008,3 @@
+@@ -1918,3 +2022,3 @@
                      } else {
 -                        None
 +                        Round::default()
                      };
-@@ -1997,3 +2101,3 @@
+@@ -2011,3 +2115,3 @@
                      let exit = self.builder.create_block();
 -                    let round_end = mark.map(|_| self.builder.create_block());
 +                    let round_end = mark.frees().then(|| self.builder.create_block());
                      self.builder.ins().jump(header, &[]);
-@@ -2394,3 +2498,3 @@
+@@ -2400,3 +2504,3 @@
  fn emit_function(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2493,2 +2597,3 @@
+@@ -2499,2 +2603,3 @@
              lifetimes: graph.lifetimes,
 +            handles: graph.handles,
              function: index,
-@@ -2731,3 +2836,3 @@
+@@ -2737,3 +2842,3 @@
  fn emit_wrapper(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2828,44 +2933,11 @@
+@@ -2834,44 +2939,11 @@
  
 -fn object_module() -> Result<ObjectModule, String> {
 -    let mut flags = settings::builder();
@@ -311,7 +311,7 @@
 +) -> Result<String, String> {
 +    emit_with(program, sanitize_address, |_| Ok(Counters::Refused))
  }
-@@ -2874,5 +2946,6 @@
+@@ -2880,5 +2952,6 @@
      program: &Program,
 -    counters: impl FnOnce(&mut ObjectModule) -> Result<Counters<'a, cranelift_module::DataId>, String>,
 -) -> Result<Vec<u8>, String> {
@@ -321,23 +321,23 @@
 +) -> Result<String, String> {
 +    let mut module = IrModule::new();
      if module.target_config().pointer_type() != I64 {
-@@ -2995,3 +3068,5 @@
+@@ -3001,3 +3074,5 @@
          (hosted && !program.uses_cli).then(|| http_program::operations(program, &reachable));
 -    let imports = Imports::declare(&mut module, program, operations.as_ref())?;
 +    let handles = array_lifetime::ArrayLifetimes::new(program, array_lifetime::Kind::Handles);
 +    let rounds = handles.tables(program);
 +    let imports = Imports::declare(&mut module, program, operations.as_ref(), rounds)?;
      let mut texts = BTreeMap::new();
-@@ -3109,3 +3184,3 @@
+@@ -3115,3 +3190,3 @@
      let recursive = recursive_functions(&edges);
 -    let lifetimes = array_lifetime::ArrayLifetimes::new(program);
 +    let lifetimes = array_lifetime::ArrayLifetimes::new(program, array_lifetime::Kind::Arrays);
      let graph = FunctionGraph {
-@@ -3113,2 +3188,3 @@
+@@ -3119,2 +3194,3 @@
          lifetimes: &lifetimes,
 +        handles: &handles,
          ids: &ids,
-@@ -3144,3 +3220,3 @@
+@@ -3150,3 +3226,3 @@
      }
 -    module.finish().emit().map_err(|e| e.to_string())
 -}
