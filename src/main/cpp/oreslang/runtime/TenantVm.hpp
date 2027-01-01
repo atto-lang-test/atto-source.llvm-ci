@@ -183,6 +183,7 @@ class VmActor {
     std::uint64_t ref_ = 0;
 public:
     std::uint64_t ref() const noexcept { return ref_; }
+    std::uint64_t guest_ref() const noexcept { return ref_ | std::uint64_t{1} << 63; } // what a guest's own spawn returns
 };
 
 // What guests sent to host services, until a host thread takes it. Any number of threads may take from one queue, and
