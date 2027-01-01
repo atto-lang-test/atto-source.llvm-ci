@@ -1,8 +1,8 @@
 {
   "version": 1,
   "upstream": {
-    "commit": "21b29388ad4a61207fa9e659704500de504948d4",
-    "tree": "7fd8f98c0c2cf5b1161b0fc58325bf6fc63baf10"
+    "commit": "4fe8b39ac7b869bc494abe04c073d22c512bb39e",
+    "tree": "4f6f6f9b4b9eb543a6339799f3c9a26218b086b4"
   },
   "units": [
     {
@@ -291,9 +291,8 @@
     {
       "source": "stdlib/core/perf_policy.atto",
       "output": "core/perf_policy.atto",
-      "source_sha256": "425e06f6a10a4f716925947540347aac5d566326a55e93de280c7ece5e2f4e7a",
-      "variant_reason": "LLVM's sealed AOT profile accepts a remainder only when the divisor expression itself is positive, so perf_should_sample repeats the check there.",
-      "output_sha256": "a53d6268d3177257520ab77518790332a263de58695cd7678a43055858e50ab6"
+      "source_sha256": "1cf878b640000b4668e18f24d0033cbd9321c896cf2edf493a5c0f9c5ff416ee",
+      "output_sha256": "1cf878b640000b4668e18f24d0033cbd9321c896cf2edf493a5c0f9c5ff416ee"
     },
     {
       "source": "stdlib/core/policy/arena_limits.atto",
@@ -342,7 +341,8 @@
       "source": "stdlib/core/slice.atto",
       "output": "core/slice.atto",
       "source_sha256": "13dc12df20537870b01c28ce2f2c1bb4d4e9b1205aa265fc3cac7295843bb56a",
-      "output_sha256": "13dc12df20537870b01c28ce2f2c1bb4d4e9b1205aa265fc3cac7295843bb56a"
+      "variant_reason": "The sealed scalar AOT profile refuses a module that has any function with arrays or Option values, so LLVM keeps only the four number checks here.",
+      "output_sha256": "89fef2a3b11542deac9460b129553d5ee7f0d2b74b7f09d69777ed36a14cdaf5"
     },
     {
       "source": "stdlib/core/stream_watermarks.atto",
