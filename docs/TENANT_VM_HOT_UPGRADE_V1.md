@@ -41,7 +41,7 @@ until the tenant ends. Otherwise it is unloaded when `upgrade` returns.
 
 ## Not there yet
 
-- `atto-nominal-wasm` does not yet write the line about an actor's state that a contract needs.
+- Actors that take one `int`, compiled by `oreslang-llvmc`, have no contract.
 - The C API, and with it the other host languages, does not offer upgrades.
 - State whose form changed is refused. There are no `upgrade from` blocks here.
 - Mail must have the same types in both versions. Chapter 27 lets old mail finish on the old code.
