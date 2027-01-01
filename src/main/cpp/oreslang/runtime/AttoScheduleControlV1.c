@@ -1,4 +1,7 @@
 /* See AttoScheduleControlV1.h. Compiled only into programs under test. */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE   /* shm_open, fmemopen */
+#endif
 #include "AttoScheduleControlV1.h"
 #include <errno.h>
 #include <fcntl.h>
