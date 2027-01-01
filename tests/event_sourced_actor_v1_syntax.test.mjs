@@ -11,7 +11,10 @@ import {promisify} from 'node:util';
 
 const run = promisify(execFile);
 const root = new URL('..', import.meta.url).pathname;
+const suffix = process.env.ATTO_ACTOR_OUTPUT ?? '.ll';
 const compiler = process.env.ATTO_LLVM ?? join(root, 'nominal-compiler/target/debug/atto-llvm');
+// Some compilers start a message with their name.
+const message = e => e.stderr.replace(/^\w+: (?=\w)/, m => /^E_/.test(m) ? m : '');
 const programs = JSON.parse(readFileSync(join(root, 'tests/fixtures/event-sourced-actor-v1/syntax.json'), 'utf8'));
 // The shared lexer has no hex integers and no line breaks inside strings.
 const REFUSED_ONLY_HERE = ['i_hex', 't_multi'];
@@ -40,25 +43,25 @@ for (const [name, source, error] of [
 ]) test(`namespaces and effects: ${name}`, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'atto-event-sourced-effects-')), atto = join(dir, 'a.atto');
   writeFileSync(atto, source);
-  const found = await run(compiler, ['--event-sourced-actor-v1', atto, '-o', join(dir, 'a.ll')]).then(() => undefined, e => e.stderr);
+  const found = await run(compiler, ['--event-sourced-actor-v1', atto, '-o', join(dir, `a${suffix}`)]).then(() => undefined, message);
   rmSync(dir, {recursive: true});
   if (error) assert(found?.startsWith('E_EVENT_SOURCED_ACTOR: ') && found.includes(error), found);
   else assert.equal(found, undefined);
 });
 
-test('accepts the same programs as Java, and the output is valid LLVM IR', async () => {
+test('accepts the same programs as Java, and the output is valid', async () => {
   assert(programs.length >= 200);
   const dir = mkdtempSync(join(tmpdir(), 'atto-event-sourced-syntax-'));
   const wrong = [], queue = [...programs];
   const worker = async () => {
     for (let program; (program = queue.pop());) {
-      const [atto, ir] = [join(dir, `${program.name}.atto`), join(dir, `${program.name}.ll`)];
+      const [atto, ir] = [join(dir, `${program.name}.atto`), join(dir, `${program.name}${suffix}`)];
       // Java does not read the namespace yet.
       writeFileSync(atto, program.source.startsWith('use ') ? program.source : 'use namespace demo;\n' + program.source);
-      const error = await run(compiler, ['--event-sourced-actor-v1', atto, '-o', ir]).then(() => null, e => e.stderr);
+      const error = await run(compiler, ['--event-sourced-actor-v1', atto, '-o', ir]).then(() => null, message);
       if ((error === null) !== (program.java && !REFUSED_ONLY_HERE.includes(program.name))) wrong.push(`${program.name}: ${error ?? 'accepted'}`);
       if (error !== null && !/^(E_EVENT_SOURCED_ACTOR: |E_CONST_OVERFLOW: |\d+:\d+: E_)/.test(error)) wrong.push(`${program.name}: bad error ${error}`);
-      if (error === null) await run(process.env.CC ?? 'clang', ['-Wno-override-module', '-c', ir, '-o', `${ir}.o`]).catch(e => wrong.push(`${program.name}: ${e.stderr}`));
+      if (error === null && suffix === '.ll') await run(process.env.CC ?? 'clang', ['-Wno-override-module', '-c', ir, '-o', `${ir}.o`]).catch(e => wrong.push(`${program.name}: ${e.stderr}`));
     }
   };
   await Promise.all([worker(), worker(), worker(), worker()]);
