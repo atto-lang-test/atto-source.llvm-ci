@@ -105,6 +105,9 @@ no path or port to connect to, and guest code cannot reach the socket.
 | `rollout STABLE CANDIDATE SHARE SALT GENERATION TYPE` | `ok generation=N` |
 | `rollouts` | `rollout stable=N candidate=N share=N salt=N generation=N TYPE` for each, then `ok` |
 | `progress TYPE` | `ok generation=N moved=N waiting=N failed=N other=N` |
+| `canary STABLE CANDIDATE SHARES SAMPLES MILLISECONDS FAILURES SALT GENERATION TYPE` | `ok generation=N` |
+| `canary-cancel TYPE` | `ok generation=N` |
+| `canaries` | `canary phase=P step=N/N share=N samples=N failures=N stable=N candidate=N generation=N TYPE` for each, then `ok` |
 
 `GENERATION` is the value the operator last saw. If the actor has changed since,
 the request is refused with `STALE_GENERATION`. `ok` means that the change is
@@ -150,14 +153,88 @@ of the type in its current rollout: `moved` are on the image that the rollout
 gives them, `waiting` have not switched yet, `failed` stayed on their old code,
 and `other` were moved elsewhere by a `publish` or `rollback` of their own.
 
+## Automatic canary
+
+`canary` raises the share by itself while the candidate stays healthy, and takes
+the candidate back from every actor when it does not.
+
+```text
+canary 1 2 100,1000,5000,10000 500 120000 0 7 0 Counter
+```
+
+This tries image 2 on 1%, 10%, 50% and then all counters. Each step needs 500
+completed receives on the new code within two minutes, and no failure at all.
+
+- A step passes when the candidate has completed `SAMPLES` receives since the
+  step began. Receives that still ran on the old code do not count.
+- Failures count over the whole canary: failed receives, failed start and
+  `tear_down` hooks, and migrations that left an actor on its old code. More
+  than `FAILURES` of them end the canary.
+- A step that has not passed after `MILLISECONDS` also ends it. Silence is not
+  health. The exception is a step that routes no live actor: it is passed over.
+- The way back must exist from the start, or the answer is
+  `ROLLBACK_UNAVAILABLE`.
+- The canary runs inside the program, so it goes on if the operator disconnects.
+- `rollout` for the same type overrules a running canary, which then shows
+  `phase=superseded`. A second `canary` for the type is refused with `BUSY`.
+
+The phases are `running`, `rolling-back`, `promoted`, `rolled-back` and
+`superseded`. After `promoted`, every actor of the type is routed to the
+candidate. Name it as the stable image with `rollout 2 2 0 7 GENERATION Counter`
+to release the old one.
+
+The decision is `canary_decide` in atto-common-source
+`stdlib/core/canary_control.atto`, which every backend shares. The candidate is
+checked every 10 milliseconds, so a few more messages can reach it between a
+failure and the way back.
+
 Requests are handled by the thread that waits for the program to end. An
 upgrade adds no thread and does not block a carrier.
+
+## With `atto deploy`
+
+The requests above suit a parent process that holds the socket. An operator can
+use the `atto-deploy` command of
+[atto-deploy.rs](https://github.com/atto-lang/atto-deploy.rs) instead:
+
+```sh
+out/native-cli --actor-control-socket /run/shop/deploy/ctl.sock --actor-store /var/lib/shop/deploy --
+
+export ATTO_DEPLOY_SOCKET=/run/shop/deploy/ctl.sock
+atto-deploy stage   --cohort Counter --image v2.image --sha256 "$DIGEST"
+atto-deploy canary  --cohort Counter --steps 1,10,50,100 --samples 500 --step-timeout 120
+atto-deploy inspect
+```
+
+Every actor type of the program is one cohort, named like the type. It consists
+of the live actors and of those that are created later. The commands, the
+protocol, who may connect and the rules of the store are in
+[ATTO_DEPLOY_CONTROL_V1.md](ATTO_DEPLOY_CONTROL_V1.md). For general actors:
+
+- **Who tries a version first** follows from the version's digest and the
+  actor's address. Another version is tried by other actors.
+- **Unhealthy** actors in `inspect` are those with a failed receive since they
+  last changed code, and those that stayed on other code than they should run.
+  `promote` tries the latter once more.
+- **A canary** always needs the way back, also with the single step 100.
+- **After a restart** the actors of a type start on its promoted version. That
+  includes a type whose first actor is created much later. The store belongs to
+  one build of the program, known by the SHA-256 of its file; another build
+  drops what was deployed to the earlier one.
+- **A start counts as good** once the program has run for `--actor-confirm-ms`
+  (10000 if not given) or has returned 0. After three starts that were not good,
+  the program's own version runs.
+- A program takes either `--actor-control-socket` or `--actor-control-fd`.
+- At most 64 types can be deployed to. Others are named on standard error.
 
 ## Not in this version
 
 - Without a rollout, a new actor starts on the code of whoever spawns it.
 - Buckets use the actor's address, not a business key such as a tenant.
-- Receipts and the canary controller exist only for the older actor profile.
+- Operation receipts exist only with `atto deploy`.
+- `atto-deploy --source` builds images for the older actor profile. Build those
+  of general actors with `scripts/build-actor-image.sh`.
+- A canary judges one process, and does not survive a restart of it.
 - Mail cannot be migrated: the message types must stay the same.
 
 ## Tests
