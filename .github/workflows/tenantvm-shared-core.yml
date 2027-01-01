@@ -61,3 +61,22 @@ jobs:
           cmake --build build/tsan -j 4 --target tenant_vm_test tenant_vm_async_calls_test tenant_vm_lowered_test tenant_vm_upgrade_test tenant_vm_upgrade_c_api_test tenant_vm_deploy_test
           ctest --test-dir build/tsan --no-tests=error --output-on-failure -j 2 \
             -R '^tenant_vm_(test|async_calls_test|lowered_test|admission_test|upgrade(_c_api)?_test|deploy_test)$'
+  assembly:
+    # AttoAssembly programs as tenants. Experimental, so apart from what has to work.
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends clang wabt cmake
+      - name: Compile the programs with both compilers and run them in libtenantvm
+        run: |
+          set -euo pipefail
+          cmake -S tests/tenant-vm -B build/assembly -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DTENANT_VM_ASSEMBLY=ON
+          cmake --build build/assembly -j 4 --target tenant_vm_assembly_suite
+          ctest --test-dir build/assembly --no-tests=error --output-on-failure -R '^tenant_vm_assembly'
