@@ -1,0 +1,31 @@
+name: Error root scope settlement native reference (exact head)
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: error-root-scope-exit-v1-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  reference:
+    if: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: 7b141b7b6917c6c2644537bf50d4de8600d4427c
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "7b141b7b6917c6c2644537bf50d4de8600d4427c"
+          clang++ --version
+          for opt in '-O0' '-O2' '-O1 -fsanitize=address,undefined -fno-omit-frame-pointer'; do
+            clang++ -std=c++20 -Wall -Wextra -Werror -pedantic $opt -Isrc/main/cpp/oreslang/runtime tests/error_root_scope_exit_v1_test.cpp -o "$RUNNER_TEMP/error-root-scope"
+            "$RUNNER_TEMP/error-root-scope" | tee "$RUNNER_TEMP/error-root-scope.log"
+            grep -Fx 'PASS 2072 cases, 45346 assertions, 180 admitted, 1892 rejected; REFERENCE_ONLY' "$RUNNER_TEMP/error-root-scope.log"
+          done
+          test -z "$(git status --porcelain --untracked-files=all)"
+          git log -1 --format='EXECUTED_SOURCE_HEAD_TREE %H %T'
