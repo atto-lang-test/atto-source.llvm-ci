@@ -442,6 +442,7 @@ struct MailImage {
     const AttoSourceMailSchemaV1 *schemas = nullptr;     // missing from an image built before migrations existed
     const AttoSourceMailArgumentsV1 *arguments = nullptr; // missing from an object of an older compiler
     const AttoSourceMailCodeV1 *code = nullptr;           // the same
+    const AttoSourceMailOutsideV1 *outside = nullptr;     // the same
     std::vector<size_t> types; // the process-wide number of each descriptor's actor name
     std::vector<const OresSourceMailActorDescriptorV1 *> by_type;
     std::vector<const MailType *> messages_by_type; // empty in a program that takes no upgrades
@@ -1844,6 +1845,7 @@ bool load_mail_descriptors(OresSourceRootContextV1 &context) {
     program->schemas = atto_source_mail_schema_table_v1;
     program->arguments = static_cast<const AttoSourceMailArgumentsV1 *>(dlsym(RTLD_DEFAULT, "atto_source_mail_arguments_v1"));
     program->code = static_cast<const AttoSourceMailCodeV1 *>(dlsym(RTLD_DEFAULT, "atto_source_mail_code_v1"));
+    program->outside = static_cast<const AttoSourceMailOutsideV1 *>(dlsym(RTLD_DEFAULT, "atto_source_mail_outside_v1"));
 #endif
     if (!mail_admit_table(context, *program, oreslang_source_mail_actor_table_v1, oreslang_source_mail_actor_count_v1))
         return false;

@@ -134,36 +134,17 @@ bool mail_same_messages(std::vector<MailOutgoing> &sent, const std::vector<MailO
         return a.message.ordinal == b.message.ordinal && mail_same_value(a.message.payload, b.message.payload);
     });
 }
-// Starts a comparison, or replaces the one of this type. The caller has checked
-// that the receive of `candidate` reaches nothing outside the actor but mail.
-int mail_compare_start(OresSourceRootContextV1 &context, size_t type, std::shared_ptr<MailImage> candidate, uint64_t wanted,
-                       uint64_t every) {
-    if (!wanted || !every || !candidate->find(type))
-        return ATTO_UPGRADE_INVALID_ARGUMENT;
-    auto comparison = std::make_shared<MailComparison>();
-    comparison->keep = MailLease(*candidate);
-    comparison->candidate = std::move(candidate);
-    comparison->wanted = wanted;
-    comparison->every = every;
-    std::shared_ptr<MailComparison> before; // gone after the lock
-    std::lock_guard<std::mutex> guard(context.mailbox_mutex);
-    before = std::exchange(context.mail_comparisons[type], std::move(comparison));
-    if (before)
-        before->stopped = true;
-    return ATTO_UPGRADE_OK;
-}
-// A receive that is being compared at the moment ends its comparison; nobody
-// sees the result.
-int mail_compare_stop(OresSourceRootContextV1 &context, size_t type) {
-    std::shared_ptr<MailComparison> before;
-    std::lock_guard<std::mutex> guard(context.mailbox_mutex);
-    const auto found = context.mail_comparisons.find(type);
-    if (found == context.mail_comparisons.end())
-        return ATTO_UPGRADE_INVALID_ARGUMENT;
-    before = std::move(found->second);
-    before->stopped = true;
-    context.mail_comparisons.erase(found);
-    return ATTO_UPGRADE_OK;
+// The name of the field that this cell of the state belongs to.
+std::string mail_field_name(const MailImage &image, size_t type, size_t cell) {
+    if (const auto position = mail_position(image, type); image.schemas && position < image.types.size()) {
+        const auto &schema = image.schemas[position];
+        for (uint64_t i = 0; i < schema.field_count; cell -= schema.fields[i++].cells)
+            if (cell < schema.fields[i].cells) {
+                const std::string_view text(schema.fields[i].text, schema.fields[i].text_bytes);
+                return std::string(text.substr(0, text.find(':')));
+            }
+    }
+    return "?";
 }
 // The receive has ended: with its messages in `sample->sent` and its state
 // committed, or with `failed`.
@@ -204,7 +185,7 @@ void mail_compare(OresSourceRootContextV1 &context, LocalActor &actor, std::shar
         ++result.messages;
     else if (field) {
         if (!result.state++)
-            result.first_state = std::to_string(*field);
+            result.first_state = mail_field_name(*result.candidate, mail.type, *field);
     } else
         ++result.same;
     if (result.compared() == result.wanted)
