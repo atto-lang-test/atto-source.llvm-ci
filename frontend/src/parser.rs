@@ -1600,6 +1600,13 @@ impl Parser {
                     while *self.peek() != Tok::RBrace {
                         let w = match self.word_at(0) {
                             Some(w @ ("let" | "val")) => w.to_owned(),
+                            Some("pub") => {
+                                return Err(Diagnostic::new(
+                                    self.pos(),
+                                    "E_SEALED",
+                                    "actor state is never public; a field is 'let' or 'val' in the state block",
+                                ));
+                            }
                             _ => return Err(self.expected("'let' or 'val' in a state block")),
                         };
                         let f = self.parse_declared_field(&w, false, true)?;

@@ -159,3 +159,11 @@ fn a_guard_lowers_to_plain_state_access() {
     let current = typed.funcs.iter().find(|f| f.name == "Counter.current").unwrap();
     assert!(matches!(&current.body[0], TStmt::Return(Some(v)) if matches!(v.e, TExpr::GlobalGet(0))), "{:?}", current.body);
 }
+
+#[test]
+fn actor_fields_are_private_and_in_a_state_block() {
+    for (fields, code) in [("state { pub let int n = 0; }", "E_SEALED"), ("let int n = 0;", "E_ACTOR_FIELD")] {
+        let source = format!("define actor A as {fields} receive(ActorMail<int> mail): void {{ return; }} end\npub fnc main(): int {{ return 0; }}");
+        assert_eq!(compile(&source).unwrap_err().code, code, "{fields}");
+    }
+}

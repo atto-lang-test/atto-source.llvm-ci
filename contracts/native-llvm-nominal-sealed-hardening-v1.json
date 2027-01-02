@@ -51,7 +51,7 @@
     {
       "path": "tests/actors/fail/201-target-public-sealed-state.atto",
       "expected_error": "E_SEALED",
-      "git_blob": "6b3dbceca9fd359358726dc1306849fcec8e53e2"
+      "git_blob": "ae6f8aef8efa5bd86fb679c9b3e06323474102d3"
     },
     {
       "path": "tests/actors/fail/202-target-unrelocated-local-named-type.atto",
