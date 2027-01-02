@@ -1,0 +1,42 @@
+name: LLVM scalar identity wrapper elimination
+# Runs nightly, and on a change to its own files. ci.yml and llvm-conformance.yml test every change.
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: scalar-identity-wrapper-v1-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - run: sudo apt-get update -qq && sudo apt-get install -y llvm-dev clang z3
+      - name: Replay exact abstract SMT proof
+        env:
+          EXPECTED: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          timeout 60s z3 verification/scalar-identity-wrapper-v1.smt2 > "$RUNNER_TEMP/solver.log" 2> "$RUNNER_TEMP/solver.err"
+          test ! -s "$RUNNER_TEMP/solver.err"
+          cat "$RUNNER_TEMP/solver.log"
+          printf '%s\n' unsat unsat sat sat | diff - "$RUNNER_TEMP/solver.log"
+      - name: Verify exact candidate and execute native differential
+        env:
+          EXPECTED: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          git log -1 --format='SOURCE_HEAD_TREE %H %T'
+          cmake -S . -B build-wrapper -DBUILD_TESTING=OFF -DLLVM_DIR="$(llvm-config --cmakedir)" -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-wrapper --target oreslang-llvmc --parallel 2
+          python3 verification/scalar-identity-wrapper-v1.py build-wrapper/oreslang-llvmc | tee "$RUNNER_TEMP/wrapper.log"
+          grep -Fx 'SCALAR_IDENTITY_WRAPPER_NATIVE_PASS guests=12 denials=1' "$RUNNER_TEMP/wrapper.log"

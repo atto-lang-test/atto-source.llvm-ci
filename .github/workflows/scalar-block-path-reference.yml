@@ -1,0 +1,38 @@
+name: Scalar block path reference and induction
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: scalar-block-path-reference-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - name: Verify exact path reference and symbolic obligations
+        env:
+          EXPECTED_HEAD: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          timeout 60s node formal/ScalarBlockMirFiveBlockReference.mjs > "$RUNNER_TEMP/path-ref.out" 2> "$RUNNER_TEMP/path-ref.err"
+          test ! -s "$RUNNER_TEMP/path-ref.err"
+          printf '%s\n' '{"configurations":183456,"accepted":30464,"rejected":152992,"paths":515904,"mutants":{"sum":30432,"omitTerminator":30464,"omitInvocation":30464,"ignoreUnreachable":152992}}' | diff - "$RUNNER_TEMP/path-ref.out"
+          cat "$RUNNER_TEMP/path-ref.out"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends z3
+          timeout 60s z3 formal/ScalarBlockMirPathInduction.smt2 > "$RUNNER_TEMP/path-proof.out" 2> "$RUNNER_TEMP/path-proof.err"
+          test ! -s "$RUNNER_TEMP/path-proof.err"
+          printf '%s\n' unsat unsat unsat unsat unsat unsat sat sat | diff - "$RUNNER_TEMP/path-proof.out"
+          cat "$RUNNER_TEMP/path-proof.out"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain --untracked-files=all)"

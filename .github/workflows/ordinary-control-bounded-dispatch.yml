@@ -1,0 +1,27 @@
+name: Ordinary CONTROL bounded dispatch oracle
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: ordinary-control-bounded-dispatch-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  oracle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - name: Execute exact bounded reference
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "db665b0e487333ba62494f7dbfe5d1f7368d9aec"
+          timeout 60 node formal/ordinary-control-bounded-dispatch.mjs > "$RUNNER_TEMP/ordinary-control.json"
+          cat "$RUNNER_TEMP/ordinary-control.json"
+          node -e 'const a=require("node:assert/strict");const r=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8"));a.deepEqual(r.baseline,{states:748,edges:4444,witnesses:35428});a.deepEqual(Object.keys(r.detected).sort(),["append-increases-prefix","cap-inclusive","no-burst-charge","no-data-reset","remove-stutters","skip-prefix","urgent-reset"]);console.log("ORDINARY_CONTROL_BOUNDED_PASS")' "$RUNNER_TEMP/ordinary-control.json"
+          test -z "$(git status --porcelain --untracked-files=all)"

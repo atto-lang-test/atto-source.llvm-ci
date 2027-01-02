@@ -1,0 +1,32 @@
+name: Receipt host product differential
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: receipt-host-product-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30
+        with:
+          toolchain: 1.88.0
+      - name: Execute actual ledger differential
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "db665b0e487333ba62494f7dbfe5d1f7368d9aec"
+          g++ -std=c++20 -Wall -Wextra -Werror -O2 -pthread -Isrc/main/cpp/oreslang/runtime verification/receipt-host-product/adapter.cpp -o "$RUNNER_TEMP/receipt"
+          rustc --edition=2021 -D warnings -O --test verification/receipt-host-product/replay.rs -o "$RUNNER_TEMP/receipt-replay-tests"
+          timeout 60s "$RUNNER_TEMP/receipt-replay-tests"
+          rustc --edition=2021 -D warnings -O verification/receipt-host-product/replay.rs -o "$RUNNER_TEMP/receipt-replay"
+          timeout 150s "$RUNNER_TEMP/receipt-replay" product "$RUNNER_TEMP/receipt"
+          git log -1 --format='EXECUTED_SOURCE_HEAD_TREE %H %T'

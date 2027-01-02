@@ -1,0 +1,29 @@
+name: Nested publication quiescence reference
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: nested-publication-quiescence-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - name: Execute bounded reference and counterexamples
+        env:
+          EXPECTED_HEAD: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          node formal/NestedPublicationQuiescence.mjs | tee "$RUNNER_TEMP/nested.json"
+          node -e 'const x=JSON.parse(require("node:fs").readFileSync(process.argv[1],"utf8"));if(x.reference.states!==196||x.reference.edges!==560||Object.keys(x.reference.covers).length!==5||!Object.values(x.reference.covers).every(Boolean)||Object.keys(x.mutants).length!==3||!Object.values(x.mutants).every(m=>m.why&&Array.isArray(m.trace)))process.exit(1)' "$RUNNER_TEMP/nested.json"
+          test -z "$(git status --porcelain)"
+          git log -1 --format='EXECUTED_SOURCE_HEAD_TREE %H %T'
