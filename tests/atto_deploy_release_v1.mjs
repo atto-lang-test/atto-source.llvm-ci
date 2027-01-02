@@ -35,8 +35,10 @@ define actor Till as
   }
   receive(ActorMail<int> mail): void using state.read {
     val bank = self.handle_state(critical-read |s| -> s.bank);
-    val paid = bank.send(Order.Pay { amount: mail.value });
-    if paid.is_err() do stdio.println("till1 LOST"); fi
+    do match bank.send(Order.Pay { amount: mail.value }) over
+      on Ok(_) -> { }
+      on Err(why) -> { stdio.println("till1 LOST " + why.message); }
+    end
   }
 end
 pub susp fnc main(): int {
@@ -68,12 +70,12 @@ const v2 = change(v1,
   ['enum Order { Pay { amount: int } }', 'enum Order { Refund { amount: int }, Pay { amount: int } }'],
   ['    end\n  }\nend\ndefine actor Till', '      on Refund { amount } -> { stdio.println("bank2 refund " + to_string(amount)); }\n    end\n  }\nend\ndefine actor Till'],
   ['"bank1 ', '"bank2 '], ['"till1 ', '"till2 '],
-  ['    if paid.is_err()', '    val back = bank.send(Order.Refund { amount: mail.value });\n    if back.is_err() do stdio.println("till2 LOST"); fi\n    if paid.is_err()']);
+  ['    do match bank.send(Order.Pay', '    do match bank.send(Order.Refund { amount: mail.value }) over\n      on Ok(_) -> { }\n      on Err(why) -> { stdio.println("till2 LOST " + why.message); }\n    end\n    do match bank.send(Order.Pay']);
 // Its bank has a helper of a type that the running program does not have.
 const helper = change(v1, ['define actor Bank as', 'define actor Clerk as\n  receive(ActorMail<int> mail): void { stdio.println("clerk " + to_string(mail.value)); }\nend\ndefine actor Bank as'],
   ['        stdio.println("bank1 pay " + to_string(amount));', '        val clerk = spawn Clerk();\n        clerk.send(amount);']);
 // Its till fails on every sale.
-const broken = change(v2, ['    val back = bank.send(', '    if mail.value > 0 do panic! new Error("no change left"); fi\n    val back = bank.send(']);
+const broken = change(v2, ['    do match bank.send(Order.Refund', '    if mail.value > 0 do panic! new Error("no change left"); fi\n    do match bank.send(Order.Refund']);
 const canary = ['--steps', '10,50,100', '--samples', '20', '--step-timeout', '20'];
 const source = (name) => join(work, `${name}.atto`);
 const compiler = ['--compiler', forProgram.emit ? 'atto-cranelift' : 'atto-llvm'];
@@ -89,7 +91,8 @@ class Shop extends Running {
   sell(where = 'sell') { this.send(where); ++this.sold; }
   count(pattern) { return this.lines.filter((line) => pattern.test(line)).length; }
   // Every sale was paid once, and no message was refused.
-  async settled() { await this.until(`not all of ${this.sold} payments arrived`, () => this.count(/ pay /) === this.sold); assert.equal(this.count(/LOST/), 0); }
+  async settled() { await this.until(`not all of ${this.sold} payments arrived`, () => this.count(/ pay /) === this.sold); this.nothingLost(); }
+  nothingLost() { assert.deepEqual(this.lines.filter((line) => /LOST/.test(line)).slice(0, 3), []); }
 }
 const start = async () => { const shop = new Shop(); await shop.line('ready'); return shop; };
 const command = (verb, ...args) => run(client, [verb, ...args], { encoding: 'utf8' }).then((ok) => ({ ...ok, code: 0 }), (error) => error);
@@ -155,7 +158,7 @@ const scenarios = {
       const paid = shop.count(/ pay /);
       shop.sell();
       await shop.until('the old till does not sell', () => shop.count(/ pay /) > paid);
-      assert.equal(shop.count(/LOST/), 0);
+      shop.nothingLost();
     }
     await busy(shops, release(0, shops, 'v1', 'v2', ...canary));
     for (const shop of shops) {
@@ -163,19 +166,20 @@ const scenarios = {
       await shop.finish();
     }
   },
-  // One bank handles enough sales for the canary while the other one is busy.
+  // One bank handles enough sales for the canary while the other one is busy. Its mail waits for up to
+  // four seconds, so the sales come slowly enough to fit in a mailbox.
   async 'a canary is not over while an actor has old work'() {
     const shop = await start(), all = ['--steps', '100', '--samples', '5', '--step-timeout'];
     shop.send('long');
     await pause(300);
-    const text = await busy([shop], release(1, [shop], 'v1', 'v2', ...all, '1'));
+    const text = await busy([shop], release(1, [shop], 'v1', 'v2', ...all, '1'), 20);
     assert.match(text, /waiting: [^\n]*1 still finish old work[^]*the canary of Bank did not pass[^]*Bank, Till kept the old version/);
     assert.equal(await runs(shop, 'v1'), same);
     assert.equal(shop.count(/ 4000$/), 0);
-    await busy([shop], release(0, [shop], 'v1', 'v2', ...all, '20'));
+    await busy([shop], release(0, [shop], 'v1', 'v2', ...all, '20'), 20);
     assert.equal(shop.count(/^bank1 pay 4000$/), 1);
     assert.equal(await runs(shop, 'v2'), same);
-    assert.equal(shop.count(/LOST/), 0);
+    shop.nothingLost();
     await shop.finish();
   },
   // Without this the first scenario would prove little.
@@ -188,7 +192,7 @@ const scenarios = {
       assert.equal(done.code, 0, done.stderr);
     }
     shop.sell();
-    await shop.line('till2 LOST');
+    await shop.line('till2 LOST CLOSED: actor Bank does not take this version of the message');
     await shop.finish();
   },
   async 'a step that takes too long is taken back'() {
