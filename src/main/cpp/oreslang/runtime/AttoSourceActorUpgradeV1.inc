@@ -470,6 +470,28 @@ class ActorControl {
                                     " waiting=" + std::to_string(waiting) + " failed=" + std::to_string(failed) +
                                     " other=" + std::to_string(other));
     }
+    void compare(OresSourceRootContextV1 &context, uint64_t image, uint64_t wanted, uint64_t every, const std::string &name) {
+        const auto type = context.mail_types.find(name);
+        const auto found = std::find_if(context.mail_images.begin(), context.mail_images.end(),
+                                        [image](const auto &loaded) { return loaded->id == image; });
+        answer(type == context.mail_types.end() || found == context.mail_images.end()
+                   ? ATTO_UPGRADE_INVALID_ARGUMENT
+                   : mail_compare_start(context, type->second, *found, wanted, every));
+    }
+    void list_comparisons(OresSourceRootContextV1 &context) {
+        std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+        for (const auto &[name, type] : context.mail_types)
+            if (const auto found = context.mail_comparisons.find(type); found != context.mail_comparisons.end()) {
+                const auto &now = *found->second;
+                output_ += "comparison candidate=" + std::to_string(now.candidate->id) + " wanted=" + std::to_string(now.wanted) +
+                           " compared=" + std::to_string(now.compared()) + " same=" + std::to_string(now.same) +
+                           " state=" + std::to_string(now.state) + " messages=" + std::to_string(now.messages) +
+                           " failed=" + std::to_string(now.failed) + " repaired=" + std::to_string(now.repaired) +
+                           " left_out=" + std::to_string(now.left_out) +
+                           (now.first_state.empty() ? "" : " first_state=" + now.first_state) + " " + name + "\n";
+            }
+        answer(ATTO_UPGRADE_OK);
+    }
     void list_images(OresSourceRootContextV1 &context) {
         for (const auto &image : context.mail_images)
             output_ += "image " + std::to_string(image->id) + " " + (image->library ? image->sha256 : "program") +
@@ -534,7 +556,14 @@ class ActorControl {
         } else if (name == "canaries" && rest.empty()) {
             output_ += canaries_.list();
             answer(ATTO_UPGRADE_OK);
-        } else if (name == "load") {
+        } else if (name == "compare" && number(rest, image) && number(rest, share) && number(rest, salt) && !rest.empty())
+            compare(context, image, share, salt, std::string(rest));
+        else if (name == "compare-stop" && !rest.empty()) {
+            const auto type = context.mail_types.find(std::string(rest));
+            answer(type == context.mail_types.end() ? ATTO_UPGRADE_INVALID_ARGUMENT : mail_compare_stop(context, type->second));
+        } else if (name == "comparisons" && rest.empty())
+            list_comparisons(context);
+        else if (name == "load") {
             const std::string sha256(word(rest)), path(rest);
             const bool usable = !path.empty() && path[0] == '/' && path.find('\0') == std::string::npos;
             const auto status = usable ? upgrade_load(context, path, sha256, image) : ATTO_UPGRADE_INVALID_ARGUMENT;
