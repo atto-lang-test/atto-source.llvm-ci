@@ -3,7 +3,7 @@
 // name the same unit.
 import module num from core.num;
 import module cmp from "core.cmp";
-import module older from "core/num";
+import module num as older from "core/num";
 import fnc clamp from core.num;
 import namespace num as space from core.num;
 pub fnc main(): int {
