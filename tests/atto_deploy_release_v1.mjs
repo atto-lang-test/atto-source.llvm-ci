@@ -59,6 +59,7 @@ pub susp fnc main(): int {
       if n >= 900 do set n <- 1; fi
       till.send(n);
     fi
+    if text eq "sell there" do other_till.send(1); fi
   }
   return 0;
 }
@@ -85,7 +86,7 @@ class Shop extends Running {
     super(binary, carriers, [], ['--actor-control-socket', socket]);
     Object.assign(this, { socket, sold: 0 });
   }
-  sell() { this.send('sell'); ++this.sold; }
+  sell(where = 'sell') { this.send(where); ++this.sold; }
   count(pattern) { return this.lines.filter((line) => pattern.test(line)).length; }
   // Every sale was paid once, and no message was refused.
   async settled() { await this.until(`not all of ${this.sold} payments arrived`, () => this.count(/ pay /) === this.sold); assert.equal(this.count(/LOST/), 0); }
@@ -100,12 +101,12 @@ async function release(code, shops, from, to, ...more) {
 }
 const runs = async (shop, to) => (await command('changed', '--socket', shop.socket, '--source', source(to), ...compiler)).stdout;
 const same = 'status\tOK\nunchanged\tBank\nunchanged\tTill\nmain\tunchanged\n';
-// Sells all the time while `task` runs.
-async function busy(shops, task) {
+// Sells all the time at both tills while `task` runs. A canary may choose either.
+async function busy(shops, task, every = 2) {
   let over = false;
   const ended = task.finally(() => { over = true; });
   ended.catch(() => {});
-  while (!over) { for (const shop of shops) shop.sell(); await pause(2); }
+  while (!over) { for (const shop of shops) { shop.sell(); shop.sell('sell there'); } await pause(every); }
   return ended;
 }
 
@@ -144,7 +145,8 @@ const scenarios = {
   },
   async 'a type that fails in its canary ends the release'() {
     const shops = [await start(), await start()];
-    const text = await busy(shops, release(4, shops, 'v1', 'broken', ...canary));
+    // Slowly: an actor that fails four times in ten seconds ends, and a canary may look too late to save it (#2907).
+    const text = await busy(shops, release(4, shops, 'v1', 'broken', '--steps', '50,100', '--samples', '5', '--step-timeout', '20'), 200);
     assert.match(text, /the canary of Till did not pass[^]*Till kept the old version[^]*Bank have the new version/);
     for (const shop of shops) {
       assert.match(await runs(shop, 'broken'), /unchanged\tBank\n/);
