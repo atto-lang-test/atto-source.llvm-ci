@@ -1,0 +1,39 @@
+name: Reusable borrow ticket proof
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: borrow-ticket-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - name: Replay exact-head reusable borrow invariant
+        env:
+          EXPECTED_HEAD: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain)"
+          git log -1 --format='SOURCE_HEAD_TREE %H %T'
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends z3
+          z3 --version
+          timeout 60s z3 -smt2 formal/BorrowTicket.smt2 > "$RUNNER_TEMP/ticket.out" 2> "$RUNNER_TEMP/ticket.err"
+          test ! -s "$RUNNER_TEMP/ticket.err"
+          cat "$RUNNER_TEMP/ticket.out"
+          printf '%s\n' unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat sat sat sat sat | diff - "$RUNNER_TEMP/ticket.out"
+          test -z "$(git status --porcelain)"
+          timeout 60s python3 verification/check_borrow_ticket.py | tee "$RUNNER_TEMP/borrow-bounded.out"
+          grep -Fx 'BORROW_TICKET_BOUNDED_PASS states=488 transitions=134200 unchanged=131309 changed=2891' "$RUNNER_TEMP/borrow-bounded.out"
+          test -z "$(git status --porcelain)"
+          echo 'BORROW_TICKET_PASS abstract_unsat=10 positive_sat=1 defect_sat=3 actual_scheduler=NOT_EXECUTED'

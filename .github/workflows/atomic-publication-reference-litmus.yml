@@ -1,0 +1,33 @@
+name: Atomic publication axiomatic reference and mutation replay
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: atomic-publication-reference-litmus-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  reference-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 7
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - name: Exact reference and four actual formula mutations
+        env:
+          EXPECTED_HEAD: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends z3
+          z3 --version
+          bash -n formal/replay_atomic_publication_litmus_mutations.sh
+          bash formal/replay_atomic_publication_litmus_mutations.sh | tee "$RUNNER_TEMP/proof.out"
+          grep -Fx 'PUBLICATION_LITMUS_MUTATIONS_PASS 2 UNSAT 7 SAT 4 MUTATIONS' "$RUNNER_TEMP/proof.out"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          git log -1 --format='QUALIFIED_SOURCE_HEAD_TREE %H %T'

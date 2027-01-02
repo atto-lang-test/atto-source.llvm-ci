@@ -1,0 +1,39 @@
+name: CBC native concurrent tree ledger
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: cbc-concurrent-tree-v1-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  races:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [O0, O3, ubsan, tsan]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - name: Compile and execute native races
+        env:
+          EXPECTED_HEAD: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          MODE: ${{ matrix.mode }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          case "$MODE" in
+            O0|O3) flags=("-$MODE");;
+            ubsan) flags=(-O1 -fsanitize=undefined -fno-sanitize-recover=all);;
+            tsan) flags=(-O1 -fsanitize=thread -fno-omit-frame-pointer);;
+            *) exit 1;;
+          esac
+          g++ -std=c++20 -Wall -Wextra -Werror -pedantic -pthread "${flags[@]}" -Isrc/main/cpp/oreslang/runtime verification/cbc-concurrent-tree-v1.cpp -o "$RUNNER_TEMP/probe"
+          TSAN_OPTIONS=halt_on_error=1 timeout 120 "$RUNNER_TEMP/probe" | grep -Fx 'CBC_CONCURRENT_TREE_PASS races=768 competing_reservations=256 transfer_retire=256 close_reserve=256'
+          git diff --exit-code HEAD --
