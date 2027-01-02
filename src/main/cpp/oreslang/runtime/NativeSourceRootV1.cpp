@@ -26,6 +26,10 @@
 #include "AttoHostFileTextV1.hpp"
 #include "AttoSourceFilesV1.h"
 #endif
+#if defined(ATTO_SOURCE_ENV) && ATTO_SOURCE_ENV
+#include "AttoSourceEnvV1.h"
+extern char **environ;
+#endif
 #include "NativeOresVM.h"
 #include "NativeRecordRegion.h"
 #include "NativeSourceActorReplyV1.h"
@@ -67,6 +71,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -428,6 +433,10 @@ struct Pending {
 struct FileGrants {
     std::string root, allow_read, allow_write, deny_read, deny_write;
 };
+// Which environment variables the program may read: names, and "PREFIX*".
+struct EnvGrants {
+    std::vector<std::string> allow, deny;
+};
 struct ProcessOptions {
     size_t carriers = 4;
     size_t threads = 0; // how many native threads may run at once
@@ -438,6 +447,7 @@ struct ProcessOptions {
     std::vector<std::string> arguments;
     std::set<std::string> allowed_paths, denied_paths;
     FileGrants files;
+    EnvGrants env;
     std::vector<std::string> network_listen_grants;
     int actor_control = -1; // the operator's end of actor hot upgrade
 #if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
@@ -482,6 +492,27 @@ void grant_files(ProcessOptions &options, std::string &lines, std::string_view l
             line = path.substr(beneath.size());
         if (!line.empty()) // else it is outside the working folder, where std.fs reaches nothing anyway
             lines += (lines.empty() ? "" : "\n") + line;
+        if (comma == std::string_view::npos)
+            break;
+        at = comma + 1;
+    }
+}
+bool env_name(std::string_view name) {
+    const auto letter = [](char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'; };
+    return !name.empty() && name.size() <= 128 && letter(name[0]) &&
+           std::all_of(name.begin(), name.end(), [&](char c) { return letter(c) || (c >= '0' && c <= '9'); });
+}
+// A list as in --allow-env=HOME,APP_*.
+void grant_env(std::vector<std::string> &scopes, std::string_view list) {
+    for (size_t at = 0;;) {
+        const auto comma = list.find(',', at);
+        const auto scope = list.substr(at, comma == std::string_view::npos ? comma : comma - at);
+        const auto prefix = scope.substr(0, scope.size() - (!scope.empty() && scope.back() == '*'));
+        if (scope != "*" && !env_name(prefix))
+            throw std::runtime_error("an environment permission needs names such as HOME or APP_*, and commas only between them");
+        if (scopes.size() == max_handles)
+            throw std::runtime_error("too many environment permissions");
+        scopes.emplace_back(scope);
         if (comma == std::string_view::npos)
             break;
         at = comma + 1;
@@ -536,6 +567,12 @@ ProcessOptions options(int argc, char **argv) {
             (arg == "--allow-write" ? files.allow_write : arg == "--deny-read" ? files.deny_read : files.deny_write) = "*";
             if (arg == "--deny-read")
                 result.denied_paths.insert("/");
+        } else if (arg.rfind("--allow-env=", 0) == 0) {
+            grant_env(result.env.allow, arg.substr(12));
+        } else if (arg.rfind("--deny-env=", 0) == 0) {
+            grant_env(result.env.deny, arg.substr(11));
+        } else if (arg == "--allow-env" || arg == "--deny-env") {
+            (arg == "--allow-env" ? result.env.allow : result.env.deny) = {"*"};
         } else if (arg.rfind("--allow-net-listen=", 0) == 0) {
             if (result.network_listen_grants.size() >= 64)
                 throw std::runtime_error("too many TCP listen grants");
@@ -616,7 +653,7 @@ ProcessOptions options(int argc, char **argv) {
 #endif
         } else
             throw std::runtime_error(
-                "source launcher expects --allow-read=PATHS, --allow-write=PATHS, --carriers N, --threads N, then -- guest arguments");
+                "source launcher expects --allow-read=PATHS, --allow-write=PATHS, --allow-env=NAMES, --carriers N, --threads N, then -- guest arguments");
     }
     for (; i < argc; ++i) {
         const auto text = std::string_view(argv[i]);
@@ -900,6 +937,7 @@ struct OresSourceRootContextV1 {
 #if defined(ATTO_SOURCE_ACTOR_EVENTS) && ATTO_SOURCE_ACTOR_EVENTS
     std::atomic<uint64_t> mail_event_sequence{0};
     MailEvents mail_events; // guarded by mailbox_mutex
+    MailFault mail_fault;   // what main said about its failure; only its own turn uses it
     std::vector<MailUnloadedImage> mail_unloaded_images; // guarded by mailbox_mutex
 #endif
     std::vector<LocalActor *> mail_slots;
@@ -3246,6 +3284,7 @@ void retire(OresSourceRootContextV1 &context, bool success) {
         std::lock_guard<std::mutex> guard(context.mailbox_mutex);
         context.retiring = true;
         context.drain_waiter = {};
+        mail_main_end_locked(context, success);
         mail_failed = context.mail_failed;
         for (auto it = context.actors.rbegin(); it != context.actors.rend(); ++it) {
             auto &actor = it->second;
@@ -4611,6 +4650,9 @@ extern "C" int32_t ores_source_cli_sqlite_connection_close(int64_t connection, O
     ctx->connections->erase(found);
     return ORES_SOURCE_OP_OK;
 }
+#if defined(ATTO_SOURCE_ENV) && ATTO_SOURCE_ENV
+#include "AttoSourceEnvV1.inc"
+#endif
 #if defined(ATTO_SAVED_ACTOR_HOST) && ATTO_SAVED_ACTOR_HOST
 #include "AttoSavedActorsV1.inc"
 #else
@@ -4631,6 +4673,9 @@ int main(int argc, char **argv) {
         OresSourceRootContextV1 context(options(argc, argv));
 #if defined(ATTO_SOURCE_FILES) && ATTO_SOURCE_FILES
         open_files(context);
+#endif
+#if defined(ATTO_SOURCE_ENV) && ATTO_SOURCE_ENV
+        open_environment(context.config.env);
 #endif
         return run(context);
     } catch (const std::exception &error) {
@@ -6100,12 +6145,12 @@ static int32_t mail_reserve(OresSourceRootContextV1 &context, int64_t caller, ui
     mail_start_code_locked(context, entry);
 #endif
     const auto &state = *entry.mail->code.descriptor;
-    const auto arrays = std::count(state.state_kinds, state.state_kinds + state.state_count, uint64_t{ORES_SOURCE_MAIL_STATE_ARRAY});
+    const auto arrays = mail_array_kinds(state.state_kinds, state.state_count);
     entry.mail->memory = atto::runtime::ActorMemory::create(state.state_count);
     // Not in the heap of the actor whose turn this is.
-    if (arrays && entry.mail->memory)
-        entry.mail->arrays = MailArrays::open(static_cast<size_t>(arrays), entry.mail->memory->regions());
-    if (!entry.mail->memory || (arrays && !entry.mail->arrays)) {
+    if (!arrays.empty() && entry.mail->memory)
+        entry.mail->arrays = MailArrays::open(arrays, *entry.mail->memory);
+    if (!entry.mail->memory || (!arrays.empty() && !entry.mail->arrays)) {
         (caller ? active_task->operation_failure : context.terminal_failure) =
             io_failure(ENOMEM, "E_SPAWN_QUOTA: no memory for another actor heap");
         return ORES_SOURCE_OP_DENIED;
@@ -6143,9 +6188,11 @@ extern "C" void atto_source_mail_site_v1(const uint8_t *sites, uint64_t row) {
 }
 extern "C" void atto_source_mail_fault_v1(const uint8_t *sites, uint64_t row, uint64_t reason) {
     // The first one is where it began. Callers that pass the failure on name it again.
-    if (!sites || !reason || !active_task || !active_task->home || active_task->fault.reason)
+    auto *main = active_task || active_actor ? nullptr : current();
+    auto *fault = main ? &main->mail_fault : active_task && active_task->home ? &active_task->fault : nullptr;
+    if (!sites || !reason || !fault || fault->reason)
         return;
-    active_task->fault = {sites, row, std::min<uint64_t>(reason, std::size(mail_fault_reasons) - 1)};
+    *fault = {sites, row, std::min<uint64_t>(reason, std::size(mail_fault_reasons) - 1)};
 }
 // The statement behind this call, as MailEvent::site. The caller's image then
 // says which list the row belongs to. mailbox_mutex is held.
@@ -6414,6 +6461,8 @@ extern "C" int32_t ores_source_mail_restarted(int64_t *out) {
 extern "C" int32_t ores_source_mail_commit(int64_t status) {
     // A parked wait commits as it parks, and a denied one ends the receive.
     if (status != ORES_SOURCE_AWAIT_PARKED && status != ORES_SOURCE_AWAIT_DENIED && current_mail()) {
+        if (!mail_fits(*current_mail()))
+            return ORES_SOURCE_AWAIT_DENIED;
 #if defined(ATTO_SCHEDULE_CONTROL) && ATTO_SCHEDULE_CONTROL
         mail_trace_arrays(*current_mail(), active_task->id); // the commit forgets what changed
 #endif
@@ -6433,7 +6482,7 @@ extern "C" int32_t ores_source_mail_state_get(uint64_t field, int64_t *out) {
         field = move->plan.read[field];
     }
     const auto &memory = move ? *move->old : *mail->memory;
-    if (field >= memory.fields() || mail->code.descriptor->state_kinds[field] == ORES_SOURCE_MAIL_STATE_ARRAY)
+    if (field >= memory.fields() || mail_is_array(mail->code.descriptor->state_kinds[field]))
         return ORES_SOURCE_OP_DENIED;
     const bool text = mail->code.descriptor->state_kinds[field] == ORES_SOURCE_MAIL_STATE_TEXT;
     if (!move)
@@ -6482,7 +6531,7 @@ extern "C" int32_t ores_source_mail_state_set(uint64_t field, int64_t value) {
     if (field >= mail->memory->fields())
         return ORES_SOURCE_OP_DENIED;
     const auto kind = (mail->move ? mail->move->to : mail->code).descriptor->state_kinds[field];
-    if (kind == ORES_SOURCE_MAIL_STATE_ARRAY)
+    if (mail_is_array(kind))
         return ORES_SOURCE_OP_DENIED;
     if (kind != ORES_SOURCE_MAIL_STATE_TEXT) {
         if (kind == ORES_SOURCE_MAIL_STATE_BOOL && value != 0 && value != 1)
