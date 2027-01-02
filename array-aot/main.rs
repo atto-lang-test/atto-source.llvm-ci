@@ -4,7 +4,7 @@ use atto_compiler::ast::{BinOp, Type};
 use atto_compiler::check::{TE, TExpr, TStmt, TFunc, TProgram};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 
 type R<T> = Result<T, String>;
@@ -362,7 +362,10 @@ fn run() -> R<()> {
         || !Path::new(&args[3]).extension().is_some_and(|x|x=="ll") {
         return Err("usage: atto-llvm-array input.atto -o output.ll".into());
     }
-    let source = std::fs::read_to_string(&args[1]).map_err(|e| e.to_string())?;
+    let mut source = String::new();
+    std::fs::File::open(&args[1]).map_err(|e| e.to_string())?
+        .take(atto_compiler::SOURCE_CAP as u64 + 1)
+        .read_to_string(&mut source).map_err(|e| e.to_string())?;
     let ir = compile(&source)?;
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true)
         .open(&args[3]).map_err(|e| e.to_string())?;
