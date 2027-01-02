@@ -324,7 +324,7 @@ fn nominal_type_binders(compiler: &Path) -> Result<(), String> {
     let source = temp.path.join("nominal-binder.ores");
     let cases = [
         "define class _ as end\n",
-        "define actor _ as\n  let count: int = 0;\n  pub fnc on_message(int value): int { return value; }\nend\n",
+        "define actor _ as\n  state { let count: int = 0; }\n  pub fnc on_message(int value): int { return value; }\nend\n",
         "define contract _ as\n  fnc execute(int value) => int;\nend\n",
     ];
     for body in cases {
@@ -650,7 +650,7 @@ fn aot_driver(driver: &Path, compiler: &Path, clang: &Path) -> Result<(), String
     let actor_source = temp.path.join("actor.atto");
     for (label, done_await, expected_exit) in [("actor-ready", false, 44), ("actor-done", true, 45)] {
         let program = format!(
-            "define serial actor Worker as {{\n  let total: int = 0;\n  pub fnc on_message(int n): int {{\n    self.handle_state(critical-write |s| -> {{ s.total = s.total + n; }});\n    return self.handle_state(critical-read |s| -> s.total);\n  }}\n}}\n\
+            "define serial actor Worker as {{\n  state {{ let total: int = 0; }}\n  pub fnc on_message(int n): int {{\n    self.handle_state(critical-write |s| -> {{ s.total = s.total + n; }});\n    return self.handle_state(critical-read |s| -> s.total);\n  }}\n}}\n\
              pub fnc main(): int {{\n  const worker: ActorRef<Worker> = spawn Worker();\n{}  stop! worker;\n{}  return {expected_exit};\n}}\n",
             if done_await { "" } else {
                 "  const Future<void> ready = worker.get_ready();\n  await ready;\n  worker.send(1);\n  worker.send(2);\n"
