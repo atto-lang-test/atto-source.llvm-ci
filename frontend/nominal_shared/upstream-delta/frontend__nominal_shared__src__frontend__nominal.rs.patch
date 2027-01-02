@@ -72,7 +72,7 @@
 @@ -524,2 +528,30 @@
      }
 +}
-+const TASK_OWNER: &str = "E_TASK_OWNER: a task stays with the function that started it, so it cannot become this Future; await it there";
++const IN_TASK_SCOPE: &str = "E_TASK_OWNER: a `task scope` waits for its tasks before it ends, so a Future cannot leave it; return the Future after the block";
 +fn task_as_future(found: Ty, expected: Ty) -> bool {
 +    matches!((found, expected), (Ty::TaskFuture(at), Ty::Future(wanted)) if at == wanted)
 +}
@@ -246,7 +246,7 @@
 -pub(crate) fn loop_can_exit(body: &[Instruction]) -> bool {
 +pub fn loop_can_exit(body: &[Instruction]) -> bool {
      body.iter().any(|instruction| match instruction {
-@@ -3852,17 +3923,17 @@
+@@ -3852,17 +3923,20 @@
  }
 -pub(crate) struct Function {
 -    pub(crate) routine: bool,
@@ -261,7 +261,10 @@
 +pub struct Function {
 +    pub routine: bool,
 +    pub suspends: bool,
++    /// It starts tasks itself, or gets one from a call, so it has a scope.
 +    pub spawns_tasks: bool,
++    /// Its result is a task, which its caller takes over.
++    pub gives_task: bool,
 +    pub actor: Option<usize>,
 +    pub result: Ty,
 +    pub parameters: usize,
@@ -278,27 +281,27 @@
 +    pub captures: Vec<(usize, Ty)>,
 +    pub layout: Option<ActorValueLayout>,
  }
-@@ -3871,3 +3942,3 @@
+@@ -3871,3 +3945,3 @@
  #[derive(Default, PartialEq)]
 -pub(crate) struct ArrayFreeTypes {
 +pub struct ArrayFreeTypes {
      /// Per class, whether each field is free of arrays.
-@@ -3879,3 +3950,3 @@
+@@ -3879,3 +3953,3 @@
  impl ArrayFreeTypes {
 -    pub(crate) fn ty(&self, ty: Ty) -> bool {
 +    pub fn ty(&self, ty: Ty) -> bool {
          match ty {
-@@ -3891,3 +3962,3 @@
+@@ -3891,3 +3965,3 @@
      }
 -    pub(crate) fn class(&self, class: usize) -> bool {
 +    pub fn class(&self, class: usize) -> bool {
          self.classes
-@@ -3896,3 +3967,3 @@
+@@ -3896,3 +3970,3 @@
      }
 -    pub(crate) fn field(&self, class: usize, field: usize) -> bool {
 +    pub fn field(&self, class: usize, field: usize) -> bool {
          self.classes
-@@ -3903,35 +3974,35 @@
+@@ -3903,35 +3977,35 @@
  }
 -pub(crate) struct Program {
 -    pub(crate) functions: Vec<Function>,
@@ -363,13 +366,13 @@
 -    pub(crate) errors: Vec<(i64, String)>,
 +    pub errors: Vec<(i64, String)>,
  }
-@@ -3997,2 +4068,5 @@
+@@ -3997,2 +4071,5 @@
                  return Err(error(double::NO_INT));
 +            }
-+            if task_as_future(self.ty, expected) {
-+                return Err(error(TASK_OWNER));
++            if task_as_future(self.ty, expected) && self.access == Access::Own {
++                return Ok(self.value);
              }
-@@ -4135,21 +4209,21 @@
+@@ -4135,21 +4212,21 @@
  }
 -pub(crate) struct ActorStateField {
 -    pub(crate) name: String,
@@ -409,31 +412,73 @@
 +    pub init: Option<usize>,
 +    pub retire: Option<usize>,
      retire_effects: (bool, bool),
-@@ -6145,2 +6219,4 @@
+@@ -4165,2 +4242,3 @@
+             spawns_tasks: false,
++            gives_task: false,
+             actor: None,
+@@ -4459,7 +4537,11 @@
+             }
+-            if name == "Future" {
++            if name == "Future" || name == "TaskFuture" {
+                 let [payload] = ty.args.as_slice() else {
+-                    return Err(error("Future requires one payload"));
++                    return Err(error(format!("{name} requires one payload")));
+                 };
+-                return Ok(self.future_type(self.resolve_member(unit, payload)?));
++                let future = self.future_type(self.resolve_member(unit, payload)?);
++                return Ok(match future {
++                    Ty::Future(payload) if name == "TaskFuture" => Ty::TaskFuture(payload),
++                    future => future,
++                });
+             }
+@@ -6145,2 +6227,4 @@
      lender_gone: bool,
 +    /// A task that was declared as a `Future`, so it has no task controls.
 +    task_as_future: bool,
      returned_read_loan: bool,
-@@ -6386,2 +6462,5 @@
+@@ -6220,2 +6304,4 @@
+     loan_control_depth: usize,
++    /// How many `task scope` blocks the code is in.
++    task_blocks: usize,
+     temporary_loans: HashSet<usize>,
+@@ -6289,2 +6375,3 @@
+             loan_control_depth: 0,
++            task_blocks: 0,
+             temporary_loans: HashSet::new(),
+@@ -6386,2 +6473,5 @@
          }
-+        if task_as_future(value.ty, expected) {
-+            return Err(error(TASK_OWNER));
++        if task_as_future(value.ty, expected) && value.access == Access::Own {
++            return Ok(TypedValue::owned(expected, value.value));
 +        }
          if matches!(value.ty, Ty::Row(_)) {
-@@ -6709,2 +6788,3 @@
+@@ -6709,2 +6799,3 @@
                  lender_gone: false,
 +                task_as_future: false,
                  returned_read_loan: false,
-@@ -7333,2 +7413,8 @@
-         }
+@@ -7039,3 +7130,6 @@
+         };
+-        self.protect(scope, body, &cleanup, Some(handle), result)
++        self.task_blocks += 1;
++        let returns = self.protect(scope, body, &cleanup, Some(handle), result);
++        self.task_blocks -= 1;
++        returns
+     }
+@@ -7119,2 +7213,5 @@
+         let binding = Self::local(scope, name)?.clone();
++        if binding.task_result_consumed {
++            return Err(error("task result already consumed"));
++        }
+         // `take!` ends the use of a value too, such as a string or an int.
+@@ -7332,2 +7429,8 @@
+             return Ok(value);
++        }
 +        if let (Expr::Task(None, body), Some(Ty::Future(at) | Ty::TaskFuture(at))) =
 +            (expr, expected)
 +        {
 +            let result = self.declarations.future_types.borrow()[at];
 +            return self.generic_task(scope, result, body);
-+        }
-         if matches!(expr, Expr::Name(name) if name == "None") {
-@@ -7985,3 +8071,14 @@
+         }
+@@ -7985,3 +8088,14 @@
              }
 -            Expr::Task(ty, body) => return self.generic_task(scope, ty, body),
 +            Expr::Task(Some(ty), body) => {
@@ -449,7 +494,16 @@
 +                return self.generic_task(scope, Ty::Void, body);
 +            }
              Expr::ChannelNew(ty, capacity) => return self.cli_channel_new(scope, ty, capacity),
-@@ -10359,4 +10456,8 @@
+@@ -9275,3 +9389,7 @@
+                         receiver.ty,
+-                        Ty::ActorRef(_) | Ty::GenericMail(_) | Ty::UnionMail(_) | Ty::TaskFuture(_)
++                        Ty::ActorRef(_)
++                            | Ty::GenericMail(_)
++                            | Ty::UnionMail(_)
++                            | Ty::TaskFuture(_)
++                            | Ty::Future(_)
+                     ) {
+@@ -10359,4 +10477,8 @@
                      let value = self.expression_expected(scope, expression, annotation)?;
 +                    // The name keeps the task, and with it every rule about where
 +                    // a task may go. It only loses the controls.
@@ -458,11 +512,11 @@
                          (Ty::Row(row), Some(Ty::Class(class))) if row == class => value.ty,
 +                        _ if as_future => value.ty,
                          (found, annotation) => annotation.unwrap_or(found),
-@@ -10440,2 +10541,3 @@
+@@ -10440,2 +10562,3 @@
                      scope.get_mut(name).expect("checked binding").named_loan = root.is_some();
 +                    scope.get_mut(name).expect("checked binding").task_as_future = as_future;
                      if returned_read_loan {
-@@ -10901,8 +11003,18 @@
+@@ -10901,8 +11024,18 @@
                  }
 +                // Outside an actor's own turn, a sleep of zero does the same: it ends
 +                // the turn and lets the other tasks run.
@@ -485,18 +539,52 @@
 -                    {
 +                    if !self.can_suspend() || self.state_guard.is_some() {
                          return Err(error("rt cooperate requires a suspendable actor frame"));
-@@ -11289,3 +11401,3 @@
+@@ -10964,2 +11097,8 @@
+                             )?;
++                            if self.task_blocks > 0
++                                && matches!(value.ty, Ty::Future(_) | Ty::TaskFuture(_))
++                                && held::target(&value.value).is_none()
++                            {
++                                return Err(error(IN_TASK_SCOPE));
++                            }
+                             Some(
+@@ -11107,6 +11246,7 @@
+                         }
+-                        result.push(Instruction::Eval(
+-                            self.http_value(Ty::Void, HttpOp::FutureDiscard, vec![value.value])
+-                                .value,
+-                        ));
++                        // A task when it turns out that the call returned one.
++                        result.push(Instruction::Eval(Value::Http(
++                            HttpOp::FutureDiscard,
++                            vec![value.value],
++                        )));
+                     } else {
+@@ -11289,3 +11429,3 @@
  
 -pub(crate) fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
 +pub fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
      checked(source, imports, true, None)?.ok_or_else(|| error("main is missing"))
-@@ -11296,3 +11408,3 @@
+@@ -11296,3 +11436,3 @@
  /// an actual declared entry, nor silently accept an invalid main.
 -pub(crate) fn check(source: &str, imports: &[LinkedUnit]) -> Result<(), String> {
 +pub fn check(source: &str, imports: &[LinkedUnit]) -> Result<(), String> {
      checked(source, imports, false, None).map(|_| ())
-@@ -11311,3 +11423,3 @@
+@@ -11311,3 +11451,3 @@
  /// publishes guest code. Pre-ownership failures do not invent an MIR.
 -pub(crate) fn borrow_report(
 +pub fn borrow_report(
      source: &str,
+@@ -11577,2 +11717,3 @@
+             spawns_tasks: !checker.tasks.is_empty(),
++            gives_task: false,
+             actor: signature.actor.filter(|_| method_effects.is_none()),
+@@ -11617,4 +11758,7 @@
+     uses_cli |= kept.awaits;
+-    uses_http |= awaits_future && kept.awaits_runtime;
++    uses_cli |= kept.awaits_task || kept.discards_task;
++    uses_nio |= kept.discards_task;
++    uses_http |= awaits_future && kept.awaits_runtime || kept.discards_response;
+     uses_dispatch |= kept.dispatch;
++    purity::task_scopes(&declarations, &mut functions, &mut tasks, entry)?;
+     purity::check(&declarations, &functions, &tasks)?;
