@@ -49,4 +49,37 @@ public:
         return true;
     }
 };
+
+struct RecoveryStep {
+    size_t processed = 0;
+    std::vector<I> blocked;
+};
+
+// Instantiate once in a fresh process after verifying the deployment and
+// fencing its predecessor. Expose ingress only after construction succeeds.
+// A failed partial spawn requires process shutdown before another attempt.
+class Recovery {
+    Inbox &store;
+    std::vector<std::pair<I,std::unique_ptr<Dispatch>>> workers;
+public:
+    Recovery(Inbox &db, I expected_epoch) : store(db) {
+        store.takeover(expected_epoch);
+        for (auto id : store.actors())
+            workers.emplace_back(id,std::make_unique<Dispatch>(store,id));
+    }
+    // One bounded round. Uncertain work on one actor must not stall others.
+    RecoveryStep pump(std::chrono::milliseconds timeout) {
+        RecoveryStep result;
+        for (auto &worker : workers) {
+            auto h = store.inspect(worker.first);
+            if (!h) continue;
+            if (h->phase != "queued") {
+                result.blocked.push_back(worker.first);
+                continue;
+            }
+            if (worker.second->one(timeout)) ++result.processed;
+        }
+        return result;
+    }
+};
 } // namespace atto::theatre
