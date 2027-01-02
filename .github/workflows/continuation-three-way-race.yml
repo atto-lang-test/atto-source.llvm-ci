@@ -1,0 +1,49 @@
+name: Native continuation three-way race parity
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: continuation-three-way-race-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  native-host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    strategy:
+      matrix:
+        compiler: [g++, clang++]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: b2968ac5227e5b56b896654a3bb53c926e12700a
+          persist-credentials: false
+      - env:
+          CXX: ${{ matrix.compiler }}
+        run: |
+          set -euo pipefail
+          "$CXX" -std=c++20 -O2 -pthread -Wall -Wextra -Wpedantic -Werror -Isrc/main/cpp tests/native_continuation_three_way_test.cpp -o "$RUNNER_TEMP/races"
+          timeout 120 "$RUNNER_TEMP/races"
+      - name: Check native history linearizability at exact head with sanitizers
+        env:
+          CXX: ${{ matrix.compiler }}
+          EXPECTED_HEAD: b2968ac5227e5b56b896654a3bb53c926e12700a
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          for opt in -O0 -O2; do
+            "$CXX" -std=c++20 "$opt" -pthread -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc/main/cpp tests/research_continuation_history_test.cpp -o "$RUNNER_TEMP/history"
+            timeout 120 "$RUNNER_TEMP/history"
+          done
+      - name: Check sampled native histories under ThreadSanitizer
+        if: matrix.compiler == 'g++'
+        env:
+          CXX: ${{ matrix.compiler }}
+          EXPECTED_HEAD: b2968ac5227e5b56b896654a3bb53c926e12700a
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          "$CXX" -std=c++20 -O1 -g -pthread -Wall -Wextra -Wpedantic -Werror -fsanitize=thread -Isrc/main/cpp tests/research_continuation_history_test.cpp -o "$RUNNER_TEMP/history-tsan"
+          TSAN_OPTIONS=halt_on_error=1:exitcode=66 timeout 120 "$RUNNER_TEMP/history-tsan"
