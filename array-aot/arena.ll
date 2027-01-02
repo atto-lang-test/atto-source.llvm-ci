@@ -1,7 +1,8 @@
 ; Private per-invocation storage. References are guest byte offsets, never
 ; host pointers. Only the entry owns the arena and frees it on every exit.
-declare ptr @calloc(i64, i64)
-declare void @free(ptr)
+; Allocation and release are observable, including at -O2 under fault injection.
+declare ptr @calloc(i64, i64) nobuiltin
+declare void @free(ptr) nobuiltin
 declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1 immarg)
 declare { i64, i1 } @llvm.sadd.with.overflow.i64(i64, i64)
 declare { i64, i1 } @llvm.ssub.with.overflow.i64(i64, i64)
@@ -78,7 +79,7 @@ entry:
 make:
   %empty = icmp eq i64 %budget, 0
   %size = select i1 %empty, i64 1, i64 %budget
-  %arena = call ptr @calloc(i64 1, i64 %size)
+  %arena = call ptr @calloc(i64 1, i64 %size) nobuiltin
   %oom = icmp eq ptr %arena, null
   br i1 %oom, label %fail, label %run
 fail:
@@ -86,7 +87,7 @@ fail:
 run:
   %value = call i64 @fENTRY(ptr %arena, ptr %used, i64 %budget, ptr %status)
   %code = load i32, ptr %status
-  call void @free(ptr %arena)
+  call void @free(ptr %arena) nobuiltin
   %ok = icmp eq i32 %code, 0
   br i1 %ok, label %publish, label %done
 publish:

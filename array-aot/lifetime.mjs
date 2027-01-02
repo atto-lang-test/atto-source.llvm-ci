@@ -27,7 +27,7 @@ function check(source,want,code=0,limit=1048576){
     'extern int32_t atto_array_run(int64_t, int64_t *);',
     'extern void *__real_calloc(size_t, size_t);',
     'extern void __real_free(void *);',
-    'static int allocations, releases, deny; static void *live;',
+    'static volatile int allocations, releases, deny; static void *volatile live;',
     'void *__wrap_calloc(size_t n, size_t s) {',
     '  assert(!live); if(deny) return NULL;',
     '  live=__real_calloc(n,s); assert(live); ++allocations; return live;',
