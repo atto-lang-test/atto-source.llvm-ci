@@ -64,7 +64,7 @@ void mail_sample_take(OresSourceRootContextV1 &context, LocalActor &actor, const
         if (now.stopped || now.taken >= now.wanted || now.seen++ % now.every)
             return;
         // An actor that is behind has no time for this.
-        if (mail.inbox.size() > mail_capacity / 2)
+        if (mail.inbox.size() > mail.capacity / 2)
             return;
         ++now.taken;
         comparison = found->second;
