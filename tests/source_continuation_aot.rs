@@ -826,19 +826,19 @@ fn main() {
         "await sleep(0ns);",
         "rt cooperate;",
         "critical gate { }",
-        "while (true) { result = 1; }",
-        "result = &result;",
+        "while (true) { set result <- 1; }",
+        "set result <- &result;",
     ] {
         harness.reject(
             &work.0,
-            &CRITICAL_FAST.replace("result = result + 2;", invalid),
+            &CRITICAL_FAST.replace("set result <- result + 2;", invalid),
         );
     }
     for (needle, invalid) in [
         ("await child;", "await sum;"),
         ("return sum + joined + 3;", "val int duplicate = await child; return duplicate;"),
-        ("sum = sum + 2;", "return sum;"),
-        ("item = item + 2;", "item = item + sum;"),
+        ("set sum <- sum + 2;", "return sum;"),
+        ("set item <- item + 2;", "set item <- item + sum;"),
     ] {
         harness.reject(&work.0, &SCALAR_CHILD.replace(needle, invalid));
     }
@@ -852,14 +852,14 @@ fn main() {
     }
     let early_channel_exit = CRITICAL_CONTENDED
         .replace("    await readable(0);\n", "")
-        .replace("second = second + 3;", "return 42;");
+        .replace("set second <- second + 3;", "return 42;");
     let guest = harness.compile(&work.0, &early_channel_exit, "2");
     for mode in ["--single-threaded", "--scheduler=round-robin"] {
         let output = collect(Command::new(&guest).arg(mode).spawn().unwrap());
         assert_eq!(output.status.code(), Some(42), "{output:?}");
     }
     let overflow =
-        CRITICAL_FAST.replace("result = result + 2;", "result = 9223372036854775807 + 1;");
+        CRITICAL_FAST.replace("set result <- result + 2;", "result = 9223372036854775807 + 1;");
     let guest = harness.compile(&work.0, &overflow, "2");
     let output = collect(
         Command::new(guest)
