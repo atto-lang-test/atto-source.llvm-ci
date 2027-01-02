@@ -181,11 +181,13 @@ bool mail_gives_way_locked(const MailActor &mail) {
 }
 // Messages that `to` cannot read are lost, and the others keep their order.
 size_t mail_drop_unread_locked(OresSourceRootContextV1 &context, MailActor &mail, const MailType *to) {
+    if (!mail.unread)
+        return 0;
     const auto *const route = mail.route.message_type(mail.type);
     std::deque<MailMessage> rest;
     size_t dropped = 0;
     for (auto &message : mail.inbox) {
-        if (!mail.unread || mail_readable(message, to)) {
+        if (mail_readable(message, to)) {
             rest.push_back(std::move(message));
             continue;
         }
