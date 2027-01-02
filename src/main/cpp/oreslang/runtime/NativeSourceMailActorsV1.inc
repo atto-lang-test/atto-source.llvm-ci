@@ -540,6 +540,7 @@ struct MailMove {
     uint64_t generation = 0;
     MailPlan plan;
     std::unique_ptr<atto::runtime::ActorMemory> old;
+    bool forward = false; // away from code that failed for good (mail_fall_forward)
 };
 // The state of an actor outside any heap.
 struct MailState {
@@ -1750,6 +1751,7 @@ void mail_turn(OresSourceRootContextV1 &context, LocalActor &actor) {
         if (give_way) {
             ATTO_BOUNDARY(mail, late(mail.name, true));
             dropped = mail_drop_unread_locked(context, mail);
+            mail_boundary_route_locked(mail);
         }
         const bool idle = !unwinds && !move && !give_way && !convert && mail.started && !mail.exclusive && !mail.holder && mail.held.empty();
         if (idle && mail_takes_mail(mail) && !mail.inbox.empty() && mail.receives < (mail.code.descriptor->serial & ORES_SOURCE_MAIL_ACTOR_SERIAL ? 1 : mail_live_receives)) {
