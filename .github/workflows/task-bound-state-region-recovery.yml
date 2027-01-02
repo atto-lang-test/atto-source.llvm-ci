@@ -1,0 +1,38 @@
+name: Task-bound state region recovery
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: task-bound-state-region-recovery-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+        opt: [-O0, -O2]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: b2968ac5227e5b56b896654a3bb53c926e12700a
+          persist-credentials: false
+      - name: Actual native task-bound gate
+        env:
+          EXPECTED_HEAD: b2968ac5227e5b56b896654a3bb53c926e12700a
+          CC: ${{ matrix.cc }}
+          OPT: ${{ matrix.opt }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain)"
+          out="$(mktemp -d)"
+          trap 'rm -rf "$out"' EXIT
+          "$CC" -std=c11 "$OPT" -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc/main/cpp tests/task_bound_state_region_recovery_test.c -o "$out/test"
+          "$out/test" | tee "$out/result"
+          grep -Fx 'TASK_BOUND_STATE_REGION_RECOVERY=PASS' "$out/result"
+          test -z "$(git status --porcelain)"
