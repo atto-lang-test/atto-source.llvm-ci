@@ -44,67 +44,104 @@
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      name: &str,
-@@ -231,3 +228,3 @@
+@@ -204,2 +201,4 @@
+     end: T,
++    /// The lowest stack address that guest code may reach on this thread.
++    stack_limit: T,
+     rounds: Option<RoundImports<T>>,
+@@ -231,3 +230,3 @@
      fn declare(
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          program: &Program,
-@@ -462,3 +459,3 @@
+@@ -428,2 +427,3 @@
+             end: import("ores_record_region_end", 0, I64)?,
++            stack_limit: import("atto_native_stack_limit_v1", 0, I64)?,
+             rounds: if rounds & array_lifetime::RECORDS != 0 {
+@@ -462,3 +462,3 @@
          &self,
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          ctx: &mut cranelift_codegen::Context,
-@@ -610,3 +607,3 @@
+@@ -492,2 +492,3 @@
+             end: reference(self.end),
++            stack_limit: reference(self.stack_limit),
+             rounds: self.rounds.map(|rounds| RoundImports {
+@@ -610,3 +611,3 @@
          &self,
 -        module: &mut ObjectModule,
 +        module: &mut IrModule,
          ctx: &mut cranelift_codegen::Context,
-@@ -627,3 +624,3 @@
+@@ -627,3 +628,3 @@
  fn serve_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -647,3 +644,3 @@
+@@ -647,3 +648,3 @@
  fn task_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -678,3 +675,3 @@
+@@ -678,3 +679,3 @@
  fn v2_refs(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      ctx: &mut cranelift_codegen::Context,
-@@ -729,2 +726,3 @@
+@@ -729,2 +730,3 @@
  /// What a function does with `Instruction::Cover`.
 +#[allow(dead_code)] // this backend refuses coverage and call counters
  #[derive(Clone, Copy)]
-@@ -757,3 +755,3 @@
+@@ -757,3 +759,3 @@
              let counter = row * 3 + event as u32;
 -            crate::linked_native::count_to(builder, base, counter, CALLS_MAX);
 +            unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter} {CALLS_MAX}");
          }
-@@ -1360,4 +1358,3 @@
+@@ -1254,2 +1256,3 @@
+         })?;
++        self.check_stack();
+         let emitted = self.builder.ins().call(function, &args);
+@@ -1360,4 +1363,3 @@
                      Binary::Rem | Binary::Mod => {
 -                        let valid = self.builder.ins().icmp_imm_s(IntCC::NotEqual, rhs, 0);
 -                        self.check(valid, Reason::ZeroDivisor);
 +                        self.fault_unless(rhs, control::ZERO_DIVISOR);
                          // MIN rem -1 is 0, but a native remainder may trap on
-@@ -2096,3 +2093,3 @@
+@@ -1528,2 +1530,3 @@
+                             self.functions[*function].ok_or("E_NOMINAL_DYNAMIC_CALL_TARGET")?;
++                        self.check_stack();
+                         let emitted = self.builder.ins().call(function, &actuals);
+@@ -2096,3 +2099,3 @@
                  let counter = order[site as usize];
 -                crate::linked_native::count_hit(self.builder, base, counter);
 +                unreachable!("E_COVERAGE_UNSUPPORTED {base} {counter}");
              }
-@@ -2598,3 +2595,3 @@
+@@ -2598,3 +2601,3 @@
  fn emit_function(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -2935,3 +2932,3 @@
+@@ -2659,4 +2662,4 @@
+     let parameters = parameters.collect::<Vec<_>>();
+-    let bounded = Lower::bounded_depth(&mut builder, depth);
+-    // A call past the depth limit never enters the function.
++    let (bounded, frame_check) = Lower::bounded_depth(&mut builder, depth);
++    // A call past the limit never enters the function.
+     let refused = match counters {
+@@ -2765,2 +2768,3 @@
+     }
++    frame_check.complete(builder.func);
+     builder.finalize(module.target_config());
+@@ -2935,3 +2939,3 @@
  fn emit_wrapper(
 -    module: &mut ObjectModule,
 +    module: &mut IrModule,
      imports: &Imports<FuncId>,
-@@ -3032,82 +3029,11 @@
+@@ -2983,3 +2987,3 @@
+     };
+-    let depth = constant(&mut builder, 0);
++    let depth = control::entry_depth(&mut builder, &refs, 0);
+     let mut args = vec![depth];
+@@ -3032,82 +3036,11 @@
  
 -fn object_module() -> Result<ObjectModule, String> {
 -    let mut flags = settings::builder();
@@ -193,7 +230,7 @@
 +) -> Result<String, String> {
 +    emit_with(program, sanitize_address, |_| Ok(Counters::Refused))
  }
-@@ -3116,5 +3042,6 @@
+@@ -3116,5 +3049,6 @@
      program: &Program,
 -    counters: impl FnOnce(&mut ObjectModule) -> Result<Counters<'a, cranelift_module::DataId>, String>,
 -) -> Result<Vec<u8>, String> {
@@ -203,7 +240,7 @@
 +) -> Result<String, String> {
 +    let mut module = IrModule::new();
      if module.target_config().pointer_type() != I64 {
-@@ -3392,4 +3319,3 @@
+@@ -3392,4 +3326,3 @@
      }
 -    module.close()?;
 -    module.finish().emit().map_err(|e| e.to_string())
