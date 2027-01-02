@@ -1,0 +1,35 @@
+name: Hard realtime fixed timer component
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: hard-rt-timer-component-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  native-component:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - name: Verify exact source and compile standalone timer tests
+        env:
+          EXPECTED_HEAD: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          for cxx in g++ clang++; do
+            "$cxx" -std=c++17 -Wall -Wextra -Wpedantic -Werror -O2 -Isrc/main/cpp tests/native_realtime_timer_queue_test.cpp -o "$RUNNER_TEMP/timer-test"
+            timeout 30s "$RUNNER_TEMP/timer-test"
+            "$cxx" -std=c++17 -O2 -UNDEBUG -pthread -Isrc/main/cpp tests/timer_domain_portability.cpp -o "$RUNNER_TEMP/domain-test"
+            timeout 30s "$RUNNER_TEMP/domain-test"
+          done
+          clang++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc/main/cpp tests/native_realtime_timer_queue_test.cpp -o "$RUNNER_TEMP/timer-sanitized"
+          timeout 30s "$RUNNER_TEMP/timer-sanitized"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          echo HARD_RT_TIMER_COMPONENT_PASS

@@ -1,0 +1,36 @@
+name: Cooperation callback commit proof (abstract)
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: cooperation-callback-commit-v1-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - name: Install Z3
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends z3
+      - name: Check exact proof and strict transcript
+        env:
+          EXPECTED_HEAD: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          z3 -version
+          timeout 60s z3 -smt2 formal/cooperation-callback-commit-v1/model.smt2 > "$RUNNER_TEMP/callback.log" 2> "$RUNNER_TEMP/callback.err"
+          test ! -s "$RUNNER_TEMP/callback.err"
+          cat "$RUNNER_TEMP/callback.log"
+          { for i in {1..7}; do echo unsat; done; for i in {1..6}; do echo sat; done; } | diff - "$RUNNER_TEMP/callback.log"
+          node formal/cooperation-callback-commit-v1/mutations.mjs
+          node formal/cooperation-callback-commit-v1/history.mjs
+          test -z "$(git status --porcelain --untracked-files=all)"
+          git log -1 --format='EXECUTED_SOURCE_HEAD_TREE %H %T'

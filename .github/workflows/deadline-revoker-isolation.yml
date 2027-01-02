@@ -1,0 +1,28 @@
+name: Deadline revoker isolation reference
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: deadline-revoker-isolation-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - name: Exact reference and negative controls
+        env:
+          EXPECTED_HEAD: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          node formal/DeadlineRevokerIsolation.mjs | tee "$RUNNER_TEMP/result"
+          node -e 'const x=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));if(x.states!==343||x.edges!==6174||x.changes!==882||Object.keys(x.witnesses).length!==5||x.blockedTimerWitness!==true)process.exit(1)' "$RUNNER_TEMP/result"
+          git diff --exit-code HEAD

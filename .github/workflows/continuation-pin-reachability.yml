@@ -1,0 +1,31 @@
+name: Continuation pin independent reachability
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: continuation-pin-reachability-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  enumerate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - name: Execute exact independent reference and all mutation controls
+        env:
+          EXPECTED_HEAD: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git log -1 --format='SOURCE_HEAD_TREE %H %T'
+          node --version
+          node verification/formal/continuation-pin-reachability.mjs | tee "$RUNNER_TEMP/pin-reachability.json"
+          printf '%s\n' '{"singleStates":20,"singleTransitions":320,"admitted":22,"operations":14,"mutations":5,"pairs":[{"capacity":1,"states":319,"transitions":10208,"capacityDenials":18,"terminalPairs":9},{"capacity":2,"states":400,"transitions":12800,"capacityDenials":0,"terminalPairs":9}]}' | diff -u - "$RUNNER_TEMP/pin-reachability.json"
+          git diff --exit-code HEAD --
+          echo CONTINUATION_REACHABILITY_REFERENCE_PASS

@@ -1,0 +1,29 @@
+name: Inspection close admission fence
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: inspection-close-admission-fence-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  bounded-reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - name: Exact bounded admission fence and mutation transcript
+        env:
+          EXPECTED_HEAD: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          timeout 60s node formal/inspection-close-admission-fence.mjs | tee "$RUNNER_TEMP/close.json"
+          node -e 'const x=require(process.argv[1]); if(x.baseline.states!==54||x.baseline.edges!==81||Object.keys(x.baseline.covers).length!==5||!Object.values(x.baseline.covers).every(Boolean)||Object.keys(x.mutants).length!==4||!Object.values(x.mutants).every(m=>m.error&&m.trace.length>0))process.exit(1)' "$RUNNER_TEMP/close.json"
+          git diff --exit-code HEAD --
+          echo 'BOUNDED_ABSTRACT_REFERENCE_ONLY'

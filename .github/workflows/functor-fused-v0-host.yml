@@ -1,0 +1,43 @@
+name: Experimental native functor fused scalar ownership ABI (host C only)
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: functor-fused-v0-host-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  native-fused-host-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - name: Verify exact source and test Git blobs
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "db665b0e487333ba62494f7dbfe5d1f7368d9aec"
+          for x in src/main/cpp/oreslang/runtime/NativeFunctorFusedV0.h tests/functor_fused_v0_test.c; do
+            test "$(git hash-object "$x")" = "$(git rev-parse "HEAD:$x")"
+          done
+      - name: Native GCC O0 and O2 (not AttoLang guests)
+        shell: bash
+        run: |
+          set -euo pipefail
+          for opt in 0 2; do
+            gcc -std=c11 "-O$opt" -Wall -Wextra -Wpedantic -Werror -UNDEBUG               -I src/main/cpp/oreslang/runtime tests/functor_fused_v0_test.c               -o "$RUNNER_TEMP/functor-fused-O$opt"
+            "$RUNNER_TEMP/functor-fused-O$opt"
+          done
+      - name: Clang ASan and UBSan (not AttoLang guests)
+        shell: bash
+        run: |
+          set -euo pipefail
+          clang -std=c11 -O1 -g -Wall -Wextra -Wpedantic -Werror -UNDEBUG             -fsanitize=address,undefined -fno-omit-frame-pointer             -I src/main/cpp/oreslang/runtime tests/functor_fused_v0_test.c             -o "$RUNNER_TEMP/functor-fused-sanitized"
+          ASAN_OPTIONS=detect_leaks=1:halt_on_error=1           UBSAN_OPTIONS=halt_on_error=1 "$RUNNER_TEMP/functor-fused-sanitized"
+      - name: Evidence boundary
+        run: echo 'Native C prototype only; LLVM guest and full zero-GC NOT_EXECUTED.'

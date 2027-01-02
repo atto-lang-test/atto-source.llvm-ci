@@ -1,0 +1,28 @@
+name: Formal continuation exact reachability
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: continuation-reachability-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  reachability:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - name: Verify exact state and transition graph
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends z3
+          rustc --edition=2021 -D warnings --test formal/verify_continuation_reachability.rs -o "$RUNNER_TEMP/continuation-tests"
+          "$RUNNER_TEMP/continuation-tests"
+          rustc --edition=2021 -D warnings formal/verify_continuation_reachability.rs -o "$RUNNER_TEMP/continuation-verify"
+          timeout 240s "$RUNNER_TEMP/continuation-verify"

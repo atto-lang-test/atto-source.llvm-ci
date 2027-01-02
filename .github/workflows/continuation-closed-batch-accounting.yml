@@ -1,0 +1,65 @@
+name: Formal closed continuation batch accounting
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: continuation-closed-batch-accounting-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - name: Install solver
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends z3
+          z3 --version
+      - name: Verify exact accounting proof and negative controls
+        env:
+          SOURCE_SHA: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          prefix="$RUNNER_TEMP/accounting-prefix.smt2"
+          model="$RUNNER_TEMP/accounting.smt2"
+          proof=formal/ContinuationClosedBatchAccounting.smt2
+          cat formal/ContinuationPinProtocol.smt2 formal/ContinuationClosedBatch.smt2 > "$prefix"
+          cat "$prefix" "$proof" > "$model"
+          {
+            kind=sat
+            for count in 10 5 5 16 4 2 10 4 8 3; do
+              if [[ $kind == sat ]]; then kind=unsat; else kind=sat; fi
+              for ((i=0;i<count;i++)); do echo "$kind"; done
+            done
+          } > "$RUNNER_TEMP/accounting.expected"
+          timeout 60s z3 "$model" > "$RUNNER_TEMP/accounting.out" 2> "$RUNNER_TEMP/accounting.err"
+          test ! -s "$RUNNER_TEMP/accounting.err"
+          diff -u "$RUNNER_TEMP/accounting.expected" "$RUNNER_TEMP/accounting.out"
+          test "$(wc -l < "$RUNNER_TEMP/accounting.out")" -eq 67
+          check_mutant() {
+            local name="$1" expr="$2" query="$3"
+            sed "$expr" "$proof" > "$RUNNER_TEMP/$name.overlay"
+            if cmp -s "$proof" "$RUNNER_TEMP/$name.overlay"; then return 1; fi
+            cat "$prefix" "$RUNNER_TEMP/$name.overlay" > "$RUNNER_TEMP/$name.smt2"
+            timeout 60s z3 "$RUNNER_TEMP/$name.smt2" > "$RUNNER_TEMP/$name.out" 2> "$RUNNER_TEMP/$name.err"
+            test ! -s "$RUNNER_TEMP/$name.err"
+            test "$(wc -l < "$RUNNER_TEMP/$name.out")" -eq 67
+            if grep -qvE '^(sat|unsat)$' "$RUNNER_TEMP/$name.out"; then return 1; fi
+            diff -u <(head -n 56 "$RUNNER_TEMP/accounting.expected") <(head -n 56 "$RUNNER_TEMP/$name.out")
+            test "$(sed -n "${query}p" "$RUNNER_TEMP/accounting.expected")" = unsat
+            test "$(sed -n "${query}p" "$RUNNER_TEMP/$name.out")" = sat
+            echo "ACCOUNTING_MUTANT_DETECTED $name"
+          }
+          check_mutant omit_rollback 's/(+ totalActive totalSettled totalRolledBack)/(+ totalActive totalSettled)/' 58
+          check_mutant omit_receipt 's/(+ totalSettled totalReceipts)/totalSettled/' 59
+          check_mutant early_settle 's/(+ otherSettled (settled-slot phase) (ite (and closed-allowed (= op 9)) 1 0))/(+ otherSettled (settled-slot phase) (ite (and closed-allowed (= op 8)) 1 0))/' 61
+          echo "CLOSED_BATCH_ACCOUNTING_PASS queries=67 unsat=37 sat=30 mutations=3"
+          git diff --exit-code HEAD --
