@@ -1,0 +1,31 @@
+name: Native byval Pair compiler and ABI
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: native-direct-pair-v1-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  pair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: b2968ac5227e5b56b896654a3bb53c926e12700a
+          persist-credentials: false
+      - name: Build exact PR head and run the production byval CLI test
+        env:
+          EXPECTED: b2968ac5227e5b56b896654a3bb53c926e12700a
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm-dev cmake ninja-build rustc nodejs
+          build="$RUNNER_TEMP/pair-build"
+          cmake -S . -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DLLVM_DIR="$(llvm-config --cmakedir)"
+          cmake --build "$build" --target oreslang-llvmc --parallel 2
+          ctest --test-dir "$build" -V --no-tests=error -R '^native_direct_pair_v1$'
