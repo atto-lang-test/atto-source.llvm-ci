@@ -1,0 +1,41 @@
+name: Wrapper cancellation invariant proof
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: wrapper-cancellation-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - name: Verify exact-head model and replay ordered solver results
+        env:
+          SOURCE_HEAD: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$SOURCE_HEAD"
+          test -z "$(git status --porcelain)"
+          echo "SOURCE_HEAD_TREE $(git rev-parse HEAD) $(git rev-parse 'HEAD^{tree}')"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends z3
+          z3 --version
+          timeout 60s z3 -smt2 formal/WrapperCancellation.smt2 > "$RUNNER_TEMP/wrapper-cancel.out" 2> "$RUNNER_TEMP/wrapper-cancel.err"
+          test ! -s "$RUNNER_TEMP/wrapper-cancel.err"
+          cat "$RUNNER_TEMP/wrapper-cancel.out"
+          printf '%s\n' unsat unsat unsat unsat unsat unsat unsat sat sat sat sat sat | diff - "$RUNNER_TEMP/wrapper-cancel.out"
+          test -z "$(git status --porcelain)"
+          timeout 60s z3 -smt2 formal/WrapperGeneration.smt2 > "$RUNNER_TEMP/wrapper-generation.out" 2> "$RUNNER_TEMP/wrapper-generation.err"
+          test ! -s "$RUNNER_TEMP/wrapper-generation.err"
+          cat "$RUNNER_TEMP/wrapper-generation.out"
+          printf '%s\n' unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat sat sat sat sat | diff - "$RUNNER_TEMP/wrapper-generation.out"
+          test -z "$(git status --porcelain)"
+          echo 'WRAPPER_CANCEL_GENERATION_PASS abstract_unsat=17 witness_sat=9 actual_compiler=NOT_EXECUTED'

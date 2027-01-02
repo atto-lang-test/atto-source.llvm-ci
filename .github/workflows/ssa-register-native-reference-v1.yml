@@ -1,0 +1,31 @@
+name: SSA register native reference (not guest parity)
+on: push
+permissions:
+  contents: read
+jobs:
+  reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - name: Execute exact-source native register reference and assemble AArch64
+        env:
+          EXPECTED_HEAD: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain=v1)"
+          git log -1 --format='SOURCE_HEAD_TREE %H %T'
+          test "$(uname -m)" = x86_64
+          clang --version
+          clang -std=c11 -O2 -Wall -Wextra -Werror tests/ssa-register-native-v1.c -o /tmp/atto-ssa-reg
+          test "$(/tmp/atto-ssa-reg)" = x86_register_checks=265216
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined tests/ssa-register-native-v1.c -o /tmp/atto-ssa-reg-san
+          test "$(/tmp/atto-ssa-reg-san)" = x86_register_checks=265216
+          clang --target=aarch64-linux-gnu -c tests/ssa-register-aarch64-v1.s -o /tmp/atto-ssa-reg-arm.o
+          readelf -h /tmp/atto-ssa-reg-arm.o | grep -F AArch64
+          echo 'SSA_REGISTER_NATIVE_REFERENCE_PASS x86 executed ARM64 assembled only'

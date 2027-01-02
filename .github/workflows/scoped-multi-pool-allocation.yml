@@ -1,0 +1,51 @@
+name: Scoped multi-pool native allocation and rollback
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: scoped-multi-pool-allocation-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  scoped:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - name: Native allocation and formal charge obligations
+        env:
+          EXPECTED_HEAD: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          inc=src/main/cpp/oreslang/runtime
+          src=verification/multi_pool_scoped_allocation.cpp
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends z3
+          z3 --version
+          timeout 60s z3 -smt2 formal/ScopedAllocationCharge.smt2 > "$RUNNER_TEMP/actual" 2> "$RUNNER_TEMP/err"
+          test ! -s "$RUNNER_TEMP/err"
+          printf '%s\n' unsat unsat unsat unsat sat sat | diff -u - "$RUNNER_TEMP/actual"
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -I"$inc" "$src" -o "$RUNNER_TEMP/gcc"
+          clang++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -pthread -I"$inc" "$src" -o "$RUNNER_TEMP/clang"
+          for mode in gcc clang; do
+            timeout 60s "$RUNNER_TEMP/$mode" > "$RUNNER_TEMP/$mode.out"
+            printf '%s\n' 'SCOPED_ALLOC_PASS cases=756 success=432 rollback=324 freed=810 denials=2' | diff -u - "$RUNNER_TEMP/$mode.out"
+            cat "$RUNNER_TEMP/$mode.out"
+          done
+          timeout 60s z3 -smt2 formal/ScopedArrayLifecycle.smt2 > "$RUNNER_TEMP/lifecycle.actual" 2> "$RUNNER_TEMP/lifecycle.err"
+          test ! -s "$RUNNER_TEMP/lifecycle.err"
+          printf '%s\n' unsat unsat unsat sat sat | diff -u - "$RUNNER_TEMP/lifecycle.actual"
+          for compiler in g++ clang++; do
+            for opt in 0 2; do
+              "$compiler" -std=c++20 -O"$opt" -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie -pthread -I"$inc" verification/scoped-array-failure.cpp -o "$RUNNER_TEMP/fault"
+              timeout 60s "$RUNNER_TEMP/fault" | tee "$RUNNER_TEMP/fault.out"
+              grep -Fx 'SCOPED_ARRAY_FAILURE_PASS faults=482 retries=482' "$RUNNER_TEMP/fault.out"
+            done
+          done
+          test -z "$(git status --porcelain --untracked-files=all)"

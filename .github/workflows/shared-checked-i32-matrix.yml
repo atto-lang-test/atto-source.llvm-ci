@@ -1,0 +1,129 @@
+name: Shared checked i32 matrix native execution
+# Runs nightly, and on a change to its own files. ci.yml and llvm-conformance.yml test every change.
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: shared-checked-i32-matrix-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - name: Verify exact source head and shared fixture
+        env:
+          HEAD_SHA: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          git log -1 --format='SOURCE_HEAD_TREE %H %T'
+      - name: Replay common abstract predicate witness proof
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "db665b0e487333ba62494f7dbfe5d1f7368d9aec"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends z3
+          z3 -version
+          timeout 60s z3 tests/fixtures/checked-i32-predicate-witness-composition.smt2 > "$RUNNER_TEMP/predicate-witness.log"
+          printf '%s\n' unsat unsat unsat unsat unsat unsat sat sat | diff - "$RUNNER_TEMP/predicate-witness.log"
+      - name: Replay common fixed-width arithmetic transfer proof
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "db665b0e487333ba62494f7dbfe5d1f7368d9aec"
+          timeout 60s z3 tests/fixtures/checked-i32-arithmetic-transfer.smt2 > "$RUNNER_TEMP/arithmetic-transfer.log"
+          printf '%s\n' unsat unsat unsat unsat unsat unsat sat unsat unsat unsat sat sat | diff - "$RUNNER_TEMP/arithmetic-transfer.log"
+          timeout 60s z3 tests/fixtures/checked-i32-multiply-machine.smt2 > "$RUNNER_TEMP/multiply-machine.log"
+          printf '%s\n' unsat unsat unsat sat | diff - "$RUNNER_TEMP/multiply-machine.log"
+          timeout 60s z3 tests/fixtures/checked-i32-division-monotonicity.smt2 > "$RUNNER_TEMP/checked-i32-division-monotonicity.smt2.log"
+          printf '%s\n' unsat unsat sat sat | diff - "$RUNNER_TEMP/checked-i32-division-monotonicity.smt2.log"
+          timeout 60s z3 tests/fixtures/checked-i32-reassociation-validation.smt2 > "$RUNNER_TEMP/checked-i32-reassociation-validation.smt2.log"
+          printf '%s\n' unsat unsat sat sat | diff - "$RUNNER_TEMP/checked-i32-reassociation-validation.smt2.log"
+          timeout 60s z3 tests/fixtures/checked-i32-rewrite-interval-validator.smt2 > "$RUNNER_TEMP/checked-i32-rewrite-interval-validator.smt2.log"
+          printf '%s\n' unsat unsat unsat sat sat sat | diff - "$RUNNER_TEMP/checked-i32-rewrite-interval-validator.smt2.log"
+          timeout 60s z3 tests/fixtures/checked-i32-multiply-rewrite-validator.smt2 > "$RUNNER_TEMP/checked-i32-multiply-rewrite-validator.smt2.log"
+          printf '%s\n' unsat unsat sat sat sat | diff - "$RUNNER_TEMP/checked-i32-multiply-rewrite-validator.smt2.log"
+          timeout 60s z3 tests/fixtures/checked-i32-rewrite-context-ledger.smt2 > "$RUNNER_TEMP/checked-i32-rewrite-context-ledger.smt2.log"
+          printf '%s\n' unsat unsat unsat unsat sat sat | diff - "$RUNNER_TEMP/checked-i32-rewrite-context-ledger.smt2.log"
+          timeout 60s z3 tests/fixtures/checked-i32-scalar-strength-reduction.smt2 > "$RUNNER_TEMP/checked-i32-scalar-strength-reduction.smt2.log"
+          printf '%s\n' unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat sat sat | diff - "$RUNNER_TEMP/checked-i32-scalar-strength-reduction.smt2.log"
+          timeout 60s z3 tests/fixtures/checked-i32-strength-reduction-intervals.smt2 > "$RUNNER_TEMP/shift-interval.log" 2> "$RUNNER_TEMP/shift-interval.err"
+          test ! -s "$RUNNER_TEMP/shift-interval.err"
+          printf '%s\n' unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat sat sat | diff - "$RUNNER_TEMP/shift-interval.log"
+          timeout 60s z3 tests/fixtures/checked-i32-scale-thresholds.smt2 > "$RUNNER_TEMP/scale-thresholds.log" 2> "$RUNNER_TEMP/scale-thresholds.err"
+          test ! -s "$RUNNER_TEMP/scale-thresholds.err"
+          printf '%s\n' unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat sat sat | diff - "$RUNNER_TEMP/scale-thresholds.log"
+          timeout 60s z3 tests/fixtures/checked-i32-llvm-scale-guard.smt2 > "$RUNNER_TEMP/llvm-scale-guard.log" 2> "$RUNNER_TEMP/llvm-scale-guard.err"
+          test ! -s "$RUNNER_TEMP/llvm-scale-guard.err"
+          printf '%s\n' unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat sat sat | diff - "$RUNNER_TEMP/llvm-scale-guard.log"
+          timeout 60s z3 tests/fixtures/checked-i32-strength-reduction-exact-guard.smt2 > "$RUNNER_TEMP/exact-guard.log" 2> "$RUNNER_TEMP/exact-guard.err"
+          test ! -s "$RUNNER_TEMP/exact-guard.err"
+          printf '%s\n' unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat sat sat sat | diff - "$RUNNER_TEMP/exact-guard.log"
+          echo 'ABSTRACT_I32_EXACT_GUARD_ONLY 34 outcomes; NOT_BACKEND_CERTIFIED'
+          timeout 60s z3 tests/fixtures/checked-i32-signed-scale-exact-guard.smt2 > "$RUNNER_TEMP/signed-scale-32.log" 2> "$RUNNER_TEMP/signed-scale-32.err"
+          test ! -s "$RUNNER_TEMP/signed-scale-32.err"
+          printf '%s\n' unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat sat sat sat | diff - "$RUNNER_TEMP/signed-scale-32.log"
+          echo 'ABSTRACT_I32_SIGNED_SCALE_ONLY 66 outcomes; NOT_BACKEND_CERTIFIED'
+          timeout 60s z3 tests/fixtures/checked-i64-signed-scale-exact-guard.smt2 > "$RUNNER_TEMP/signed-scale-64.log" 2> "$RUNNER_TEMP/signed-scale-64.err"
+          test ! -s "$RUNNER_TEMP/signed-scale-64.err"
+          printf '%s\n' unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat unsat sat sat sat | diff - "$RUNNER_TEMP/signed-scale-64.log"
+          echo 'ABSTRACT_I64_SIGNED_SCALE_ONLY 130 outcomes; NOT_BACKEND_CERTIFIED'
+      - name: Replay interval transfer monotonicity model and native reference
+        run: |
+          set -euo pipefail
+          timeout 60s z3 tests/fixtures/checked-i32-interval-monotonicity.smt2 > "$RUNNER_TEMP/monotonicity.log" 2> "$RUNNER_TEMP/monotonicity.err"
+          test ! -s "$RUNNER_TEMP/monotonicity.err"
+          printf '%s\n' unsat unsat unsat unsat unsat unsat sat sat | diff - "$RUNNER_TEMP/monotonicity.log"
+          for cxx in g++ clang++; do
+            for opt in -O0 -O2; do
+              "$cxx" -std=c++20 "$opt" -Wall -Wextra -Werror tests/checked_i32_interval_domain.cpp -o "$RUNNER_TEMP/interval-replay"
+              "$RUNNER_TEMP/interval-replay" | grep -Fx 'I32_INTERVAL_NATIVE_PASS refinements=186576 joins=110032 compositions=373152 exact_hulls=14352'
+            done
+          done
+          clang++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -Wall -Wextra -Werror tests/checked_i32_interval_domain.cpp -o "$RUNNER_TEMP/interval-sanitized"
+          "$RUNNER_TEMP/interval-sanitized" | grep -Fx 'I32_INTERVAL_NATIVE_PASS refinements=186576 joins=110032 compositions=373152 exact_hulls=14352'
+      - name: Check independent fixture oracle and rejection paths
+        run: node --test tests/checked_i32_shared_matrix.test.mjs
+      - name: Install LLVM
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y llvm-19-dev clang-19 lld-19 ninja-build libssl-dev libzstd-dev binutils
+      - name: Native and Wasm checked-scale reference (not Atto guests)
+        run: |
+          set -euo pipefail
+          clang-19 --version
+          node --version
+          for opt in 0 2; do
+            clang-19 -std=c17 -O"$opt" -Wall -Wextra -Werror -fsanitize=undefined -fno-sanitize-recover=all -DNATIVE_REPLAY tests/checked_i32_scale_reference.c -o "$RUNNER_TEMP/scale-native-$opt"
+            "$RUNNER_TEMP/scale-native-$opt" | tee "$RUNNER_TEMP/scale-native-$opt.log"
+            grep -Fx 'I32_SCALE_NATIVE_REFERENCE_PASS cases=2159031 admitted=1188039 denied=970992' "$RUNNER_TEMP/scale-native-$opt.log"
+            clang-19 --target=wasm32 -ffreestanding -nostdlib -O"$opt" -Wl,--no-entry -Wl,--export=scale_mul -Wl,--export=scale_shift tests/checked_i32_scale_reference.c -o "$RUNNER_TEMP/scale-$opt.wasm"
+            node tests/checked_i32_scale_reference.mjs "$RUNNER_TEMP/scale-$opt.wasm" | tee "$RUNNER_TEMP/scale-wasm-$opt.log"
+            grep -Fx 'I32_SCALE_WASM_REFERENCE_PASS cases=2159031 admitted=1188039 denied=970992' "$RUNNER_TEMP/scale-wasm-$opt.log"
+          done
+          echo NATIVE_AND_WASM_REFERENCE_ONLY_NOT_ATTO_COMPILER
+      - name: Execute production scale admission helper under UBSan
+        run: |
+          set -euo pipefail
+          clang++-19 -std=c++17 -Wall -Wextra -Werror -O2 -fsanitize=undefined -fno-sanitize-recover=all -Isrc/main/cpp/oreslang/backend tests/checked_i32_scale_policy.cpp -o "$RUNNER_TEMP/scale-policy"
+          "$RUNNER_TEMP/scale-policy" | tee "$RUNNER_TEMP/scale-policy.log"
+          grep -Fx 'LLVM_I32_SCALE_POLICY_PASS factors=131109 intervals=3630 witnesses=1966080' "$RUNNER_TEMP/scale-policy.log"
+          grep -Fx 'LLVM_I32_NEGATIVE_SCALE_POLICY_PASS factors=32 intervals=3851 witnesses=2097503 controls=5' "$RUNNER_TEMP/scale-policy.log"
+      - name: Build actual compiler and execute pinned source guests
+        run: |
+          set -euo pipefail
+          ulimit -c 0
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF -DLLVM_DIR=/usr/lib/llvm-19/lib/cmake/llvm
+          cmake --build build --target oreslang-llvmc --parallel 2
+          node tests/checked_i32_shared_matrix.mjs build/oreslang-llvmc clang-19
+          node tests/checked_i32_scale_emission.mjs build/oreslang-llvmc clang-19 | tee "$RUNNER_TEMP/scale-emission.log"
+          grep -Fx 'LLVM_I32_SCALE_EMISSION_PASS modules=120 values=1308 static_denials=120 retained=6' "$RUNNER_TEMP/scale-emission.log"
+          grep -Fx 'LLVM_I32_NEGATIVE_SCALE_EMISSION_PASS modules=128 values=1364 static_denials=126' "$RUNNER_TEMP/scale-emission.log"
+          git diff --exit-code HEAD --

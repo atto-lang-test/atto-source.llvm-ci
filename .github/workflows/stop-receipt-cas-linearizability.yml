@@ -1,0 +1,38 @@
+name: STOP CAS concurrent history linearizability
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: stop-receipt-cas-linearizability-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  histories:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - name: Exact reference and history checker, GCC and Clang
+        env:
+          EXPECTED_HEAD: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          for cc in g++ clang++; do
+            for mode in optimized sanitized; do
+              flags=(-std=c++17 -pthread -O2)
+              if [ "$mode" = sanitized ]; then flags=(-std=c++17 -pthread -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all); fi
+              "$cc" "${flags[@]}" verification/stop-receipt-cas-linearizability.cpp -o "$RUNNER_TEMP/stop-history"
+              echo "STOP_CAS_HISTORY_RUN $cc $mode"
+              ASAN_OPTIONS=detect_leaks=1:halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 timeout 120s "$RUNNER_TEMP/stop-history" | tee "$RUNNER_TEMP/history.log"
+              grep -Fx 'STOP_CAS_HISTORY_CONTROLS rejected=5 accepted=1' "$RUNNER_TEMP/history.log"
+              grep -E '^STOP_CAS_HISTORY_PASS rounds=192 operations=2304 ' "$RUNNER_TEMP/history.log"
+            done
+          done
+          test -z "$(git status --porcelain --untracked-files=all)"
+          git log -1 --format='EXECUTED_SOURCE_HEAD_TREE %H %T'

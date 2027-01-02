@@ -1,0 +1,45 @@
+name: Bounded worker slot ticket reference
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: worker-slot-ticket-reference-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - name: Execute exact reference and independently check coverage
+        env:
+          EXPECTED_HEAD: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          git log -1 --format='SOURCE_HEAD_TREE %H %T'
+          timeout 60s node formal/worker-slot-ticket-reference.mjs | tee "$RUNNER_TEMP/worker-slot.json"
+          node - "$RUNNER_TEMP/worker-slot.json" <<'JS'
+          const assert = require('node:assert/strict');
+          const {baseline, mutations} = JSON.parse(require('node:fs').readFileSync(process.argv[2], 'utf8'));
+          // Independent combinatorial state count: 3 idle generations and
+          // 4 occupied phase/generation pairs per slot; capacity zero is initial-only.
+          const choose = [1,3,3,1];
+          assert.deepEqual(baseline.map(x => x.cap), [0,1,2,3]);
+          for (const row of baseline) {
+            const states = row.cap === 0 ? 1 : choose.slice(0,row.cap+1).reduce((s,c,k)=>s+c*4**k*3**(3-k),0);
+            assert.equal(row.states, states);
+            assert.equal(row.transitions, states*57);
+          }
+          assert.deepEqual(Object.keys(mutations).sort(), ['early-refund','logical-cap','stale-generation','wrap','wrong-slot']);
+          console.log('WORKER_SLOT_REFERENCE_PASS bounded-model-only');
+          JS
+          test -z "$(git status --porcelain --untracked-files=all)"
