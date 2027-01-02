@@ -278,7 +278,6 @@ fn makes_no_array(program: &Program, value: &Guest) -> bool {
                 | CliOp::MailStart(_)
                 | CliOp::MailSlotDrop
                 | CliOp::MailRestarted
-                | CliOp::MailOutput(_)
                 | CliOp::MailStateGet(_)
                 | CliOp::MailStateSet(_)
         ),
