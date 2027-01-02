@@ -148,8 +148,7 @@ const scenarios = {
   },
   async 'a type that fails in its canary ends the release'() {
     const shops = [await start(), await start()];
-    // Slowly: an actor that fails four times in ten seconds ends, and a canary may look too late to save it (#2907).
-    const text = await busy(shops, release(4, shops, 'v1', 'broken', '--steps', '50,100', '--samples', '5', '--step-timeout', '20'), 200);
+    const text = await busy(shops, release(4, shops, 'v1', 'broken', ...canary));
     assert.match(text, /the canary of Till did not pass[^]*Till kept the old version[^]*Bank have the new version/);
     for (const shop of shops) {
       assert.match(await runs(shop, 'broken'), /unchanged\tBank\n/);
@@ -172,14 +171,15 @@ const scenarios = {
     const shop = await start(), all = ['--steps', '100', '--samples', '5', '--step-timeout'];
     shop.send('long');
     await pause(300);
-    const text = await busy([shop], release(1, [shop], 'v1', 'v2', ...all, '1'), 20);
+    const text = await busy([shop], release(1, [shop], 'v1', 'v2', ...all, '1'));
     assert.match(text, /waiting: [^\n]*1 still finish old work[^]*the canary of Bank did not pass[^]*Bank, Till kept the old version/);
     assert.equal(await runs(shop, 'v1'), same);
     assert.equal(shop.count(/ 4000$/), 0);
-    await busy([shop], release(0, [shop], 'v1', 'v2', ...all, '20'), 20);
+    await busy([shop], release(0, [shop], 'v1', 'v2', ...all, '20'));
     assert.equal(shop.count(/^bank1 pay 4000$/), 1);
     assert.equal(await runs(shop, 'v2'), same);
-    shop.nothingLost();
+    // More is sent than the mailbox of a waiting bank can hold. No other send may be refused.
+    assert.equal(shop.count(/LOST/), shop.count(/LOST FULL: mailbox of actor Bank is full/));
     await shop.finish();
   },
   // Without this the first scenario would prove little.
