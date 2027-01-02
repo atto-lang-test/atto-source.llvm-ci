@@ -41,14 +41,17 @@ The controller uses blocking calls and must run off scheduler carriers.
    cannot kill a handler already dispatched on an isolated host.
 2. Open the same database with provisioning disabled. Verify deployment and
    schema compatibility. Pass the authoritatively observed old epoch to
-   takeover once. On conflict stop. Never loop until a takeover wins.
-3. Restore application state separately and spawn each configured logical
-   actor using Dispatch. Resolve names again. The queue holds the actor ID
+   `Recovery replacement(controller, old_epoch)` once. On conflict
+   stop. Never loop until a takeover wins.
+3. Recovery spawns all registered identities, up to 32 slots, in the fresh
+   process. Restore application state separately before draining. Resolve
+   names again. The queue holds the actor ID
    chosen at admission even if a name has since moved.
 4. Inspect the FIFO head. For uncertain work, check an independent outcome
    ledger. Reconcile true only for proven completion, false only for proven
    nonexecution or an explicitly safe retry. Leave unknown outcomes blocked.
-   Start draining with one() until empty. A timeout or storage error requires
+   Run `replacement.pump(timeout)` for one message per available actor per
+   round. Check blocked IDs even when processed is zero. A timeout or error requires
    stopping and investigating before proceeding. Never resend blindly.
 5. On ambiguous admission retry the original binding, payload and message ID.
    Exact retries recover the same sequence. Reuse with different content fails.
