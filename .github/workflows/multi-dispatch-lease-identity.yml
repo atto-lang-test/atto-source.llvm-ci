@@ -1,0 +1,29 @@
+name: Multi-dispatch lease identity reference
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: multi-dispatch-lease-identity-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  reference:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - name: Exact reference and negative controls
+        env:
+          EXPECTED_HEAD: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git log -1 --format='SOURCE_HEAD_TREE %H %T'
+          node formal/multi-dispatch-lease-identity.mjs | tee "$RUNNER_TEMP/multi-dispatch.json"
+          node --input-type=module -e 'import fs from "node:fs"; import assert from "node:assert/strict"; const x=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); assert.equal(x.scope,"BOUNDED_ABSTRACT_FIXED_INVENTORY_ONLY"); assert.deepEqual(x.results.map(r=>[r.inventory,r.states,r.edges,r.changed,r.retired,r.mutations.length]),[[2,67,1072,160,4,6],[3,371,8533,1227,8,6]]); console.log("MULTI_DISPATCH_LEASE_IDENTITY_PASS");' "$RUNNER_TEMP/multi-dispatch.json"
+          git diff --exit-code HEAD --

@@ -1,0 +1,25 @@
+name: Bounded lifetime regions host proof
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: lifetime-regions-v1-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          g++ -std=c++17 -O2 -DNDEBUG -Wall -Wextra -Werror -Inative/include verification/lifetime_regions_v1_test.cpp -o "$RUNNER_TEMP/lt-gcc"
+          "$RUNNER_TEMP/lt-gcc"
+          clang++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -Inative/include verification/lifetime_regions_v1_test.cpp -o "$RUNNER_TEMP/lt-clang"
+          ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/lt-clang"

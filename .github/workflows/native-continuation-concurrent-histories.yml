@@ -1,0 +1,35 @@
+name: Actual continuation concurrent history qualification
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: native-continuation-concurrent-histories-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  histories:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - name: Execute exact actual fence and independent history oracle
+        env:
+          EXPECTED_HEAD: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git log -1 --format='SOURCE_HEAD_TREE %H %T'
+          g++ --version
+          clang++ --version
+          g++ -std=c++20 -O2 -pthread -Wall -Wextra -Wpedantic -Werror -Isrc/main/cpp tests/native_continuation_concurrent_histories.cpp -o "$RUNNER_TEMP/histories"
+          timeout 120 "$RUNNER_TEMP/histories" | tee "$RUNNER_TEMP/history.out"
+          grep -Fx 'ACTUAL_CONTINUATION_HISTORY_PASS histories=1536 negative=1' "$RUNNER_TEMP/history.out"
+          clang++ -std=c++20 -O1 -g -pthread -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Isrc/main/cpp tests/native_continuation_concurrent_histories.cpp -o "$RUNNER_TEMP/histories-san"
+          timeout 120 "$RUNNER_TEMP/histories-san" | tee "$RUNNER_TEMP/history-san.out"
+          diff -u "$RUNNER_TEMP/history.out" "$RUNNER_TEMP/history-san.out"
+          git diff --exit-code HEAD --

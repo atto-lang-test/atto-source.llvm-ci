@@ -1,0 +1,37 @@
+name: Native membership edge epoch host qualification
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: native-membership-edge-epoch-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  native-host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Verify repository identity
+        env:
+          HEAD_REPO: atto-lang/atto-source.llvm
+        run: test "$HEAD_REPO" = "atto-lang/atto-source.llvm"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          persist-credentials: false
+      - name: Verify exact head and execute host matrix
+        env:
+          EXPECTED: db665b0e487333ba62494f7dbfe5d1f7368d9aec
+          ASAN_OPTIONS: halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          for compiler in g++ clang++; do
+            for opt in -O1 -O2; do
+              "$compiler" -std=c++17 "$opt" -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-omit-frame-pointer -I src/main/cpp tests/native_actor_membership_epoch_test.cpp -o "$RUNNER_TEMP/membership-epoch"
+              timeout 60s "$RUNNER_TEMP/membership-epoch"
+            done
+          done
