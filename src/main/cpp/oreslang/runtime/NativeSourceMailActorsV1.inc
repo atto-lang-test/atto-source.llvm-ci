@@ -576,6 +576,7 @@ constexpr size_t mail_waits = mail_live_receives + mail_tasks + 8; // its frames
 constexpr uint64_t mail_restart_window_ns = 10000000000ull;
 #include "AttoSourceActorBoundaryV1.inc"
 struct MailActor {
+    size_t capacity = mail_capacity;
     std::string name;
     size_t type = 0;
     // Guarded by mailbox_mutex.
