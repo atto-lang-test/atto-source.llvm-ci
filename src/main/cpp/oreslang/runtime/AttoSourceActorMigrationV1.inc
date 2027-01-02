@@ -170,6 +170,10 @@ bool mail_can_cancel(const MailFrame &frame) {
     return frame.role == MailRole::receive && !frame.closing && !frame.task->cancelled &&
            (!frame.task->unwinding.active || frame.task->unwinding.scope);
 }
+void mail_boundary_route_locked([[maybe_unused]] MailActor &mail) {
+    if (!mail.move) // otherwise it is on its way already
+        ATTO_BOUNDARY(mail, route(mail.name, mail.moving && !mail.unread));
+}
 // True when the time for a change is over and the lane has something to give up.
 bool mail_gives_way_locked(const MailActor &mail) {
     if (!mail.cancelling || !mail.started || mail.exclusive || mail.holder)
@@ -195,6 +199,7 @@ size_t mail_drop_unread_locked(OresSourceRootContextV1 &context, MailActor &mail
         ++dropped;
     }
     mail.inbox = std::move(rest);
+    mail_boundary_route_locked(mail);
     mail.outstanding -= dropped;
     mail_settle_locked(context, dropped);
     return dropped;
@@ -203,6 +208,7 @@ void mail_plan_route_locked(OresSourceRootContextV1 &context, MailActor &mail) {
     const bool waiting = mail.moving || mail.unread;
     mail.unread = mail_unread_locked(context, mail);
     mail.moving = mail.adopted != mail.generation && (mail.restoring || &mail_source_locked(mail) != mail.route.image.get());
+    mail_boundary_route_locked(mail);
     if (!waiting || (!mail.moving && !mail.unread))
         mail.cancelling = false;
     if (!mail.moving && !mail.unread)
@@ -254,6 +260,7 @@ void mail_moved(OresSourceRootContextV1 &context, LocalActor &actor, bool done) 
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
     const auto move = std::move(mail.move);
     mail.cancelling = false;
+    ATTO_BOUNDARY(mail, switched(mail.name, done));
     if (!done)
         return mail_refuse_move_locked(context, actor, move->generation);
     mail.code = move->to;
@@ -280,6 +287,7 @@ void mail_move(OresSourceRootContextV1 &context, LocalActor &actor) {
         std::lock_guard<std::mutex> guard(context.mailbox_mutex);
         const auto refused = std::move(mail.move);
         mail.cancelling = false;
+        ATTO_BOUNDARY(mail, switched(mail.name, false));
         return mail_refuse_move_locked(context, actor, refused->generation);
     }
     const auto plan = mail_plan(*mail.code.image.get(), *move.to.image.get(), mail.type);
@@ -292,6 +300,7 @@ void mail_move(OresSourceRootContextV1 &context, LocalActor &actor) {
         mail.code = taken->to;
         mail.adopted = taken->generation;
         mail.cancelling = false;
+        ATTO_BOUNDARY(mail, switched(mail.name, true));
         return mail_plan_route_locked(context, mail);
     }
     auto next = plan ? atto::runtime::ActorMemory::create(move.to.descriptor->state_count) : nullptr;
