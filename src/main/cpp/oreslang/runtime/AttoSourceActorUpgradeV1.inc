@@ -205,7 +205,7 @@ void mail_key_code_locked(OresSourceRootContextV1 &context, LocalActor &actor) {
 }
 // Whether the actor can go back to this image and its kept state without a loss.
 bool mail_exact_locked(const MailActor &mail, const MailImage &image) {
-    return !mail.move && mail.kept == image.id && !mail.changes;
+    return !mail.move && !mail.accepted && mail.kept == image.id && !mail.changes;
 }
 // Back to the kept state, at the cost of up to `changes` changes since.
 int upgrade_restore(OresSourceRootContextV1 &context, int64_t id, uint64_t changes, uint64_t &generation) {
@@ -328,6 +328,8 @@ int upgrade_rollout(OresSourceRootContextV1 &context, uint64_t stable, uint64_t 
             ++(&to == next->candidate.get() ? moves->to_candidate : moves->to_stable);
         upgrade_route_locked(context, *actor, to, false, next->cancel);
         actor->mail->may_lose = failing ? UINT64_MAX : 0;
+        if (failing && actor->mail->kept == to.id)
+            actor->mail->accepted = false; // that was for the code that failed
     }
     if (stable == candidate)
         for (auto *actor : staying)

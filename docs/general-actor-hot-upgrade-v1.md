@@ -149,6 +149,7 @@ that state and that code (atto-spec chapter 27, section 3.5).
 | That fails, after `rollback`, `publish` or `rollout` | It keeps the newer code and shows `failed=GENERATION`. `restore` goes back anyway. |
 | That fails, in a canary with more failures than allowed | Its old code and its old state. What is lost is reported. |
 | The new code fails for the fourth time in ten seconds, or its `on_start` fails | It goes back by itself instead of ending, in the same two steps. |
+| The same, but you have published a third version by then | It takes up that version with its present state, and the trial goes on. If its state cannot migrate to it, the failed code starts once more, and then the actor goes back. |
 
 A line on standard error says that an actor went back because its code failed, or that
 changes of its state are lost by going back:
@@ -166,7 +167,8 @@ state is released, when one of these is true:
 - The code has completed `--actor-trial-receives N` receives (100 if not given) since it
   last failed, and `--actor-trial-ms N` (60000) have passed. An actor without mail stays
   on trial. With 0 for both, nothing is kept.
-- The operator sends `accept`, or promotes the image with `rollout`.
+- The operator sends `accept`, or promotes the image with `rollout`. From then on a
+  `rollback` only works if the new version declares a way back.
 - All actors together have used more than 7/8 of `--actor-heaps-total-bytes`.
 - There was no room for the copy in the first place. The upgrade goes on without it.
 

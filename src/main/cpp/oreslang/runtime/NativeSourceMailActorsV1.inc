@@ -1084,7 +1084,9 @@ bool mail_open(MailActor &mail, MailState &state) {
     mail.memory = atto::runtime::ActorMemory::create(state.cells);
     if (mail.memory && state.arrays)
         mail.arrays = MailArrays::open(state.elements, *mail.memory, state.cells.charge);
-    return mail.memory && (!state.arrays || mail.arrays);
+    if (state.arrays && !mail.arrays)
+        mail.memory.reset(); // no state without its elements
+    return mail.memory != nullptr;
 }
 // Gives the actor a new heap with the last committed state. The old one is
 // released before the new one exists, so that they never count twice. False
