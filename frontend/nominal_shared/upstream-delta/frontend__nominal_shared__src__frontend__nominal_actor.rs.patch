@@ -103,12 +103,48 @@
 +                    )));
 +                }
                  if !args.is_empty() {
-@@ -716,3 +721,3 @@
+@@ -627,5 +632,15 @@
+                 match name {
+-                    "request" => {
+-                        let [message] = args else {
+-                            return Err(error("actor request arity"));
++                    "request" | "ask" => {
++                        let (message, timeout) = match args {
++                            [message] => (message, None),
++                            [message, Expr::NamedArg(label, value)]
++                                if name == "ask" && label == "timeout_ms" =>
++                            {
++                                (message, Some(value))
++                            }
++                            _ => {
++                                return Err(error(
++                                    "expected message and optional timeout_ms on ask",
++                                ));
++                            }
+                         };
+@@ -648,2 +663,6 @@
+                         };
++                        let mut operands = vec![receiver.value, message];
++                        if let Some(timeout) = timeout {
++                            operands.push(self.expression(scope, timeout)?.expect(Ty::Int, false)?);
++                        }
+                         Ok(self.cli_value(
+@@ -659,3 +678,3 @@
+                             },
+-                            vec![receiver.value, message],
++                            operands,
+                         ))
+@@ -673,3 +692,3 @@
+             }
+-            Ty::GenericMail(_) | Ty::UnionMail(_) if name == "respond_with" => {
++            Ty::GenericMail(_) | Ty::UnionMail(_) if matches!(name, "respond_with" | "reply") => {
+                 let actor = self
+@@ -716,3 +735,3 @@
          scope: &mut Scope,
 -        ty: &TypeSyntax,
 +        result: Ty,
          body: &[Stmt],
-@@ -722,3 +727,2 @@
+@@ -722,3 +741,2 @@
          }
 -        let result = self.declarations.resolve_type(self.signature.unit, ty)?;
          let shape = self.declarations.actor_value_shape(result).ok();
