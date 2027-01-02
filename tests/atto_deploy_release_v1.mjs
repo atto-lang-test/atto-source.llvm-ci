@@ -42,6 +42,8 @@ end
 pub susp fnc main(): int {
   val bank = await spawn Bank();
   val till = await spawn Till(bank);
+  val other_bank = await spawn Bank();
+  val other_till = await spawn Till(other_bank);
   stdio.println("ready");
   let int n = 0;
   loop {
@@ -51,7 +53,7 @@ pub susp fnc main(): int {
     if line.is_none() do return 4; fi
     val text = line.unwrap();
     if text eq "end" do break; fi
-    if text eq "long" do till.send(4000); fi
+    if text eq "long" do other_till.send(4000); fi
     if text eq "sell" do
       set n <- n + 1;
       if n >= 900 do set n <- 1; fi
@@ -69,6 +71,9 @@ const v2 = change(v1,
 // Its bank has a helper of a type that the running program does not have.
 const helper = change(v1, ['define actor Bank as', 'define actor Clerk as\n  receive(ActorMail<int> mail): void { stdio.println("clerk " + to_string(mail.value)); }\nend\ndefine actor Bank as'],
   ['        stdio.println("bank1 pay " + to_string(amount));', '        val clerk = spawn Clerk();\n        clerk.send(amount);']);
+// Its till fails on every sale.
+const broken = change(v2, ['    val back = bank.send(', '    if mail.value > 0 do panic! new Error("no change left"); fi\n    val back = bank.send(']);
+const canary = ['--steps', '10,50,100', '--samples', '20', '--step-timeout', '20'];
 const source = (name) => join(work, `${name}.atto`);
 const compiler = ['--compiler', forProgram.emit ? 'atto-cranelift' : 'atto-llvm'];
 
@@ -127,6 +132,50 @@ const scenarios = {
       await shop.finish();
     }
   },
+  async 'each type goes through a canary under load'() {
+    const shops = [await start(), await start()];
+    const there = await busy(shops, release(0, shops, 'v1', 'v2', ...canary));
+    assert.match(there, /step\tBank\n[^]*outcome\tpromoted\n[^]*step\tTill\n[^]*outcome\tpromoted\n[^]*released\tBank\nreleased\tTill\n/);
+    for (const shop of shops) {
+      await shop.settled();
+      assert.equal(await runs(shop, 'v2'), same);
+      await shop.finish();
+    }
+  },
+  async 'a type that fails in its canary ends the release'() {
+    const shops = [await start(), await start()];
+    const text = await busy(shops, release(4, shops, 'v1', 'broken', ...canary));
+    assert.match(text, /the canary of Till did not pass[^]*Till kept the old version[^]*Bank have the new version/);
+    for (const shop of shops) {
+      assert.match(await runs(shop, 'broken'), /unchanged\tBank\n/);
+      assert.match(await runs(shop, 'v1'), /unchanged\tTill\n/);
+      // The old till works on with the new bank.
+      const paid = shop.count(/ pay /);
+      shop.sell();
+      await shop.until('the old till does not sell', () => shop.count(/ pay /) > paid);
+      assert.equal(shop.count(/LOST/), 0);
+    }
+    await busy(shops, release(0, shops, 'v1', 'v2', ...canary));
+    for (const shop of shops) {
+      assert.equal(await runs(shop, 'v2'), same);
+      await shop.finish();
+    }
+  },
+  // One bank handles enough sales for the canary while the other one is busy.
+  async 'a canary is not over while an actor has old work'() {
+    const shop = await start(), all = ['--steps', '100', '--samples', '5', '--step-timeout'];
+    shop.send('long');
+    await pause(300);
+    const text = await busy([shop], release(1, [shop], 'v1', 'v2', ...all, '1'));
+    assert.match(text, /waiting: [^\n]*1 still finish old work[^]*the canary of Bank did not pass[^]*Bank, Till kept the old version/);
+    assert.equal(await runs(shop, 'v1'), same);
+    assert.equal(shop.count(/ 4000$/), 0);
+    await busy([shop], release(0, [shop], 'v1', 'v2', ...all, '20'));
+    assert.equal(shop.count(/^bank1 pay 4000$/), 1);
+    assert.equal(await runs(shop, 'v2'), same);
+    assert.equal(shop.count(/LOST/), 0);
+    await shop.finish();
+  },
   // Without this the first scenario would prove little.
   async 'the other order loses messages'() {
     const shop = await start();
@@ -162,7 +211,7 @@ const scenarios = {
 };
 
 try {
-  writeFileSync(source('v2'), v2); writeFileSync(source('helper'), helper);
+  writeFileSync(source('v2'), v2); writeFileSync(source('helper'), helper); writeFileSync(source('broken'), broken);
   binary = await program('v1', v1);
   const plan = await command('plan', '--from', source('v1'), '--source', source('v2'), ...compiler);
   assert.match(plan.stdout, /^status\tOK\nstep\tBank\nstep\tTill\nbecause\tBank before Till: /, plan.stderr);
