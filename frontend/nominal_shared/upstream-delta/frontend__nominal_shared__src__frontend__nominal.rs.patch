@@ -57,7 +57,7 @@
 +pub use mail::{MailActorProgram, MailActorSignature, SEND_ERROR_SCHEMA};
 +pub use migration::{MailDefault, MailField};
 +pub use stream::StreamStage;
- 
+
 @@ -372,2 +375,3 @@
  struct RawActor {
 +    mailbox_capacity: Option<u32>,
@@ -78,9 +78,8 @@
 +    /// `finally`, whose error goes on as an error. One of `defer` is a panic.
 +    finally: bool,
  }
-@@ -524,2 +531,30 @@
-     }
-+}
+@@ -525,2 +532,30 @@
+ }
 +const IN_TASK_SCOPE: &str = "E_TASK_OWNER: a `task scope` waits for its tasks before it ends, so a Future cannot leave it; return the Future after the block";
 +fn task_as_future(found: Ty, expected: Ty) -> bool {
 +    matches!((found, expected), (Ty::TaskFuture(at), Ty::Future(wanted)) if at == wanted)
@@ -108,9 +107,11 @@
 +        Stmt::EnumMatch(_, arms) => arms.iter().any(|arm| returns_value(&arm.1)),
 +        _ => false,
 +    })
- }
-@@ -1016,2 +1051,15 @@
-     }
++}
+ /// Whether a statement can leave the block by failing, which is not a guard exit.
+@@ -1015,2 +1050,15 @@
+         Ok((params, receiver))
++    }
 +    /// The capacity of a new channel, after any spelling of its type.
 +    fn channel_of(
 +        &mut self,
@@ -123,8 +124,7 @@
 +            (Some(capacity), true) => Ok(Expr::ChannelNew(channel, Box::new(capacity))),
 +            _ => Err(error(format!("{written} takes one argument, its capacity"))),
 +        }
-+    }
-     fn arguments(&mut self, depth: usize) -> Result<Vec<Expr>, String> {
+     }
 @@ -1241,7 +1289,25 @@
              self.need("bounded")?;
 -            let mut args = self.arguments(depth + 1)?;
@@ -251,7 +251,7 @@
 +/// The schemas of `Result` types start here, those of `Option` types below.
 +pub const RESULT_SCHEMAS: i64 = 1 << 21;
 +pub const ERROR_SCHEMA: i64 = 1 << 25;
- 
+
  impl Ty {
 -    pub(crate) fn persistent_array_element(self) -> bool {
 +    pub fn persistent_array_element(self) -> bool {
@@ -445,12 +445,12 @@
 -    pub(crate) errors: Vec<(i64, String)>,
 +    pub errors: Vec<(i64, String)>,
  }
-@@ -3997,2 +4115,5 @@
-                 return Err(error(double::NO_INT));
-+            }
+@@ -3998,2 +4116,5 @@
+             }
 +            if task_as_future(self.ty, expected) && self.access == Access::Own {
 +                return Ok(self.value);
-             }
++            }
+             return Err(error(format!(
 @@ -4135,21 +4256,21 @@
  }
 -pub(crate) struct ActorStateField {
@@ -532,12 +532,12 @@
 +            task_blocks: 0,
 +            moves_controls: false,
              temporary_loans: HashSet::new(),
-@@ -6386,2 +6520,5 @@
-         }
-+        if task_as_future(value.ty, expected) && value.access == Access::Own {
+@@ -6384,2 +6518,5 @@
+         {
 +            return Ok(TypedValue::owned(expected, value.value));
 +        }
-         if matches!(value.ty, Ty::Row(_)) {
++        if task_as_future(value.ty, expected) && value.access == Access::Own {
+             return Ok(TypedValue::owned(expected, value.value));
 @@ -6709,2 +6846,3 @@
                  lender_gone: false,
 +                task_as_future: false,
@@ -639,8 +639,9 @@
                      scope.get_mut(name).expect("checked binding").named_loan = root.is_some();
 +                    scope.get_mut(name).expect("checked binding").task_as_future = as_future;
                      if returned_read_loan {
-@@ -10901,8 +11088,18 @@
-                 }
+@@ -10900,2 +11087,15 @@
+                     returned = self.task_scope(scope, body, &mut result)?;
++                }
 +                // Outside an actor's own turn, a sleep of zero does the same: it ends
 +                // the turn and lets the other tasks run.
 +                Stmt::Cooperate if self.signature.actor.is_none() => {
@@ -653,8 +654,8 @@
 +                    let pause = Stmt::Eval(Expr::Prefix("await".into(), Box::new(sleep)));
 +                    let (mut code, _) = self.statements(scope, &[pause])?;
 +                    result.append(&mut code);
-+                }
-                 Stmt::Cooperate => {
+                 }
+@@ -10903,6 +11103,3 @@
                      self.require_suspendable_cleanup()?;
 -                    if self.signature.actor.is_none()
 -                        || !self.can_suspend()
@@ -684,7 +685,7 @@
 +                        )));
                      } else {
 @@ -11289,3 +11493,3 @@
- 
+
 -pub(crate) fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
 +pub fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
      checked(source, imports, true, None)?.ok_or_else(|| error("main is missing"))
@@ -745,11 +746,8 @@
 +
 +    #[test]
      fn actor_requests_cannot_be_abandoned() {
-@@ -12488,2 +12727,48 @@
-         assert!(failure.contains("E_LIFETIME"), "{failure}");
-+    }
-+
-+    #[test]
+@@ -12491,2 +12730,48 @@
+     #[test]
 +    fn every_case_of_a_match_may_reply_once() {
 +        let actor = |body: &str| {
 +            format!(
@@ -793,4 +791,7 @@
 +                assert!(failure.contains("explicit reply"), "{refused}: {failure}");
 +            }
 +        }
-     }
++    }
++
++    #[test]
+     fn owner_moves_follow_break_continue_and_exception_edges() {
