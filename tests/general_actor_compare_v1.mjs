@@ -1,13 +1,18 @@
 #!/usr/bin/env node
 // Compares new versions of an actor with the running one on live messages
 // (atto-spec, proposals/actor-version-comparison-v1.md). Takes the options of
-// general_actor_upgrade_v1.mjs.
+// general_actor_upgrade_v1.mjs, and --deploy PATH for the scenarios that use the
+// atto-deploy command. The compiler must write `atto_source_mail_outside_v1`.
 import assert from 'node:assert/strict';
-import { readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
-import { change, image, option, program, root, Running, sanitize, work } from './general_actor_harness_v1.mjs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { change, image, option, program, root, run, Running, sanitize, work } from './general_actor_harness_v1.mjs';
 
-const bank = readFileSync(join(root, 'tests/fixtures/general-actor-compare-v1/bank-v1.atto'), 'utf8');
+const running = readFileSync(join(root, 'tests/fixtures/general-actor-compare-v1/bank-v1.atto'), 'utf8');
+// A version that waits is refused, so the new ones do not.
+const bank = change(running, ['await process.sleep_async(ms);', '']);
+const client = option('deploy') && resolve(option('deploy'));
+const sockets = mkdtempSync('/tmp/atto-bank.'); // a socket path may have 103 bytes
 const add = 'set s.total <- s.total + by; set s.orders <- s.orders + 1;';
 const says = 'log.send(title + " " + to_string(total));';
 // The total in cents, and a new field.
@@ -27,6 +32,8 @@ const sources = {
   repaired: change(bank, ['on Refuse -> { panic! new Error("refused"); }', 'on Refuse -> { }']),
   // Its upgrade fails for a total of 42.
   cents,
+  waits: running,
+  starts: change(bank, [says, `${says}\n    val other = spawn Log();\n    other.send("more");`]),
   centsWrong: change(cents, ['s.cents + by * 100', 's.cents + by * 10']),
 };
 const counts = { compared: 0, same: 0, state: 0, messages: 0, failed: 0, repaired: 0, left_out: 0 };
@@ -156,21 +163,88 @@ const scenarios = {
   },
   async 'refused requests'(app, images) {
     const id = await app.load(images.same);
-    for (const request of [`compare ${id} 0 1 Bank`, `compare ${id} 1 0 Bank`, `compare ${id + 9} 1 1 Bank`, `compare ${id} 1 1 Nobody`])
+    const [waits, starts] = [await app.load(images.waits), await app.load(images.starts)];
+    for (const request of [`compare ${waits} 1 1 Bank`, `compare ${starts} 1 1 Bank`, `compare ${id} 0 1 Bank`, `compare ${id} 1 0 Bank`, `compare ${id + 9} 1 1 Bank`, `compare ${id} 1 1 Nobody`])
       await app.done(request, 'error 7 INVALID_ARGUMENT');
     await app.finish();
   },
 };
+// The same through the operator's command.
+const deployed = {
+  async 'atto-deploy: compare, and then deploy'(app, images) {
+    await app.deploy(2, 'compare', '--samples', '3'); // nothing is staged
+    await app.stage(images.same);
+    const ended = app.deploy(0, 'compare', '--samples', '3');
+    await app.feeding(ended);
+    assert.match(await ended, /^status\tOK\ncompared\t3\/3\nsame\t3\nstate\t0\n/);
+    assert.match(await app.deploy(0, 'inspect'), /\nmembers\t1\non_candidate\t0\n[^]*\ncomparison\t3\/3\n/);
+    await app.deploy(0, 'traffic', '--percent', '100');
+    assert.doesNotMatch(await app.deploy(0, 'inspect'), /\ncomparison\t/);
+    await app.deploy(2, 'compare', '--samples', '3'); // the actor runs it already
+    await app.deploy(0, 'promote');
+    await app.finish();
+    assert.deepEqual(wrote(app), Array.from({ length: app.sent }, (_, at) => `none ${at + 1}`));
+  },
+  async 'atto-deploy: a difference is exit status 1'(app, images) {
+    await app.stage(images.says);
+    const ended = app.deploy(1, 'compare', '--samples', '3', '--every', '2');
+    await app.feeding(ended);
+    assert.match(await ended, /^status\tDIFFERENT\ncompared\t3\/3\nsame\t0\nstate\t0\nmessages\t3\n/);
+    await app.deploy(0, 'abort');
+    assert.doesNotMatch(await app.deploy(0, 'inspect'), /\ncomparison\t/);
+    await app.stage(images.miscounts);
+    const other = app.deploy(1, 'compare', '--samples', '3');
+    await app.feeding(other, 'add40');
+    assert.match(await other, /\nstate\t3\n[^]*\nfield\torders\n/);
+    await app.finish();
+  },
+  async 'atto-deploy: what cannot be compared is refused with the reason'(app, images) {
+    for (const [name, why] of [['waits', 'await'], ['starts', 'starting an actor']]) {
+      await app.stage(images[name]);
+      assert.match(await app.deploy(1, 'compare', '--samples', '3'), new RegExp(`\nreason\t[^\n]*twice: ${why}\n`));
+      await app.deploy(0, 'abort');
+    }
+    await app.finish();
+    assert.equal(app.errors, '');
+  },
+};
+class Deployed extends Running {
+  sent = 0;
+  constructor(binary, lanes) {
+    const socket = join(mkdtempSync(join(sockets, 'p')), 'ctl');
+    super(binary, lanes, [], ['--actor-control-socket', socket]);
+    this.socket = socket;
+  }
+  async deploy(code, verb, ...args) {
+    const cohort = verb === 'inspect' ? [] : ['--cohort', 'Bank'];
+    const result = await run(client, [verb, '--socket', this.socket, ...cohort, ...args], { encoding: 'utf8' })
+      .then((ok) => ({ ...ok, code: 0 }), (error) => error);
+    assert.equal(result.code, code, `${verb} ${args.join(' ')}\n${result.stdout}\n${result.stderr}\n${this.errors}`);
+    return verb === 'inspect' ? result.stdout.slice(result.stdout.indexOf('cohort\tBank\n')).split('\ncohort\t')[0] : result.stdout + result.stderr;
+  }
+  stage({ path, sha256 }) { return this.deploy(0, 'stage', '--image', path, '--sha256', sha256); }
+  // Messages until the command has ended.
+  async feeding(command, line = 'add') {
+    let over = false;
+    command.catch(() => {}).finally(() => { over = true; });
+    while (!over) {
+      this.send(line);
+      ++this.sent;
+      await new Promise((next) => setTimeout(next, 20));
+    }
+  }
+}
+if (client) Object.assign(scenarios, deployed);
 
 try {
-  const binary = await program('bank', bank), images = {};
+  const binary = await program('bank', running), images = {};
   await Promise.all(Object.entries(sources).map(async ([name, source]) => { images[name] = await image(name, source); }));
   const carriers = option('carriers', '1,4').split(','), only = option('only', '');
   const cases = carriers.flatMap((lanes) => Object.keys(scenarios).filter((name) => name.includes(only)).map((name) => [name, lanes]));
   const total = cases.length, failures = [];
   await Promise.all(Array.from({ length: 4 }, async () => {
     for (let each; (each = cases.shift());) {
-      const [name, lanes] = each, app = new Running(binary, lanes);
+      const [name, lanes] = each, app = new (deployed[name] ? Deployed : Running)(binary, lanes);
       try {
         await app.line('ready');
         await scenarios[name](app, images);
@@ -187,5 +261,6 @@ try {
   process.exitCode = 1;
 } finally {
   rmSync(work, { recursive: true });
+  rmSync(sockets, { recursive: true });
 }
 process.exit();
