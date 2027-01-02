@@ -8317,6 +8317,8 @@ private:
     Function function(std::string owner = {}, bool visible = false, bool static_member = false) {
         struct Restore { std::string& target; std::string prior; ~Restore() { target = std::move(prior); } } restore{method_scope_, method_scope_};
         method_scope_ = static_member ? std::string{} : owner;
+        Restore restore_receiver_name{receiver_name_, receiver_name_};
+        receiver_name_ = "self";
         struct RestoreReceivers { std::unordered_set<std::string>& target; std::unordered_set<std::string> prior; ~RestoreReceivers() { target = std::move(prior); } } restore_receivers{class_receivers_, std::move(class_receivers_)};
         class_receivers_.clear();
         struct RestoreBoxReceivers {
@@ -8550,32 +8552,23 @@ private:
             receiver.name = "self"; receiver.class_name = owner;
             receiver.mode = external_class_receiver_mutable_ || constructing_body
                 ? Parameter::Mode::BorrowMut : Parameter::Mode::Borrow;
-            receiver.implicit_receiver = !external_class_receiver_active_ &&
-                token_.text != "self" && token_.text != "mut";
-            if (external_class_receiver_active_ &&
-                    (token_.text == "self" ||
-                    (token_.text == "mut" && peek_next().text == "self")))
+            // The receiver occupies the hidden ABI parameter exactly once.
+            // Its spelling is lexical and cannot affect the overload arity.
+            const bool spelled = token_.text == "self" || token_.text == "this" || token_.text == "mut";
+            receiver.implicit_receiver = !external_class_receiver_active_ && !spelled;
+            if (external_class_receiver_active_ && spelled)
                 fail("NATIVE_MTD_DUPLICATE_SELF: receiver is already declared in mtd header");
-            if (accept("mut")) {
-                require("self");
-                receiver.mode = Parameter::Mode::BorrowMut;
+            if (spelled) {
+                if (accept("mut")) receiver.mode = Parameter::Mode::BorrowMut;
+                if (accept("this")) receiver_name_ = "this";
+                else require("self");
                 if (accept(",")) {
                     if (token_.text == ")")
                         fail("native explicit self receiver must be followed by a parameter after ','");
                 } else if (token_.text == ")" && peek_next().text == "(") {
-                    // Keep legacy method(mut self)(params) syntax.
                     require(")"); require("(");
                 } else if (token_.text != ")") {
-                    fail("native explicitly typed mutable self receiver unsupported");
-                }
-            } else if (accept("self")) {
-                // The receiver already occupies the first hidden ABI parameter.
-                // A declaration-level self marker consumes no source argument.
-                if (accept(",")) {
-                    if (token_.text == ")")
-                        fail("native explicit self receiver must be followed by a parameter after ','");
-                } else if (token_.text != ")") {
-                    fail("native explicitly typed read self receiver unsupported");
+                    fail("native explicitly typed self receiver unsupported");
                 }
             }
             value.parameters.push_back(std::move(receiver));
@@ -16157,14 +16150,17 @@ private:
             return made;
         }
         const bool extension_self = extension_header_active_ && token_.text == "self";
+        const bool receiver = !method_scope_.empty() && token_.text == receiver_name_;
+        if (token_.text == "self" && receiver_name_ != "self")
+            fail("use the declared receiver name 'this'");
         if (token_.kind != Kind::Identifier || (reserved(token_.text) && token_.text != "pattern" &&
                 !sum_variant(token_.text) && !callable_word_ahead() &&
-                !(token_.text == "self" && (!method_scope_.empty() || extension_self)))) {
+                !receiver && !extension_self)) {
             if (token_.kind == Kind::Identifier) reject_operator_word_operand();
             fail("expected int expression");
         }
         auto expr = make_expression(Expression::Kind::Variable, offset);
-        if (token_.text == "self" && (!method_scope_.empty() || extension_self)) {
+        if (receiver || extension_self) {
             expr->name = "self";
             advance();
         }
@@ -16817,6 +16813,8 @@ private:
     }
 
     std::string identifier() {
+        if (receiver_name_ == "this" && token_.text == "this")
+            fail("named receiver cannot be shadowed");
         if (token_.kind == Kind::Identifier && boolean_operator_word(token_.text))
             fail("'" + std::string(token_.text) + "' is a Boolean operator; it may name a "
                  "function or method, not a variable, parameter, field or type");
@@ -19839,6 +19837,7 @@ private:
     std::set<std::size_t> extension_only_members_;
     const Parameter* scalar_extension_self_ = nullptr; // set while parsing one
     bool extension_header_active_ = false;
+    std::string receiver_name_ = "self";
     bool external_class_receiver_active_ = false;
     bool external_class_receiver_mutable_ = false;
     struct ReceiverSlot { std::string owner; ClassMethod signature; std::size_t offset; };
