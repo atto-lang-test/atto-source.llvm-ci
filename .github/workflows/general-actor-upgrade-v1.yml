@@ -118,9 +118,9 @@ jobs:
       matrix:
         sanitize: ["0", "1"]
     env:
-      DEPLOY_COMMIT: 956821a4dd594d230001462f5848f9e359135c19
+      DEPLOY_COMMIT: aa3af2cc7cab3902e10904391ce449fa404eb529
       # Also builds images for processes of this compiler, and says who sends what.
-      CRANELIFT_COMMIT: 67280471671b4708ef9e07afbb99c680b5a04cc5
+      CRANELIFT_COMMIT: 46da201a7ca0887798f8e765f659d308339c1fb5
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
