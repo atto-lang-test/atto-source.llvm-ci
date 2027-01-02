@@ -13,7 +13,7 @@ const host=join(tmp,'test.c');
 function run(cmd,args){
   const result=spawnSync(cmd,args,{encoding:'utf8',timeout:30000});
   assert.ifError(result.error);
-  assert.equal(result.signal,null);
+  assert.equal(result.signal,null,result.stderr);
   assert.equal(result.status,0,result.stderr);
 }
 function check(source,want,code=0,limit=1048576){
@@ -53,6 +53,7 @@ function check(source,want,code=0,limit=1048576){
   for(const opt of ['-O0','-O2']){
     run('clang',[opt,'-Wno-override-module','-fno-builtin-calloc','-fno-builtin-free',
                  ir,host,'-Wl,--wrap=calloc,--wrap=free','-o',exe]);
+    console.log(opt,source,limit,code);
     run(exe,[]);
   }
 }
