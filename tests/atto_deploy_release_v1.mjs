@@ -7,7 +7,7 @@
 // The compiler must print who sends what (`takes`, `sends`), as `atto-deploy plan` needs it.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { change, clang, forProgram, option, program, run, Running, work } from './general_actor_harness_v1.mjs';
 
@@ -56,7 +56,7 @@ pub susp fnc main(): int {
     if line.is_none() do return 4; fi
     val text = line.unwrap();
     if text eq "end" do break; fi
-    if text eq "long" do other_till.send(4000); fi
+    if text eq "long" do other_till.send(12000); fi
     if text eq "sell" do
       set n <- n + 1;
       if n >= 900 do set n <- 1; fi
@@ -123,6 +123,28 @@ async function resume(shops, ...more) {
     assert(found.code === 2 && /canary of \w+ is running|still changing to an earlier version/.test(found.stderr) && Date.now() < limit, `${found.code}\n${found.stdout}${found.stderr}`);
   }
 }
+// Starts a release that finds a bank busy for twelve seconds, however long the build takes. The linker
+// waits until the bank has begun.
+async function whileBusy(shop, start) {
+  const gate = mkdtempSync(join(work, 'gate'));
+  const linker = join(gate, 'clang');
+  writeFileSync(linker, `#!/bin/sh
+"$REAL_CLANG" "$@" || exit
+case " $* " in *" -c "*) exit ;; esac
+: > "${gate}/linked"
+while [ ! -e "${gate}/go" ]; do sleep 0.05; done
+`, { mode: 0o700 });
+  Object.assign(process.env, { CLANG: linker, REAL_CLANG: clang });
+  const ended = start();
+  process.env.CLANG = clang;
+  let over = false;
+  ended.catch(() => {}).then(() => { over = true; });
+  while (!over && !existsSync(join(gate, 'linked'))) await pause(20);
+  shop.send('long');
+  await pause(300);
+  writeFileSync(join(gate, 'go'), '');
+  return ended;
+}
 const runs = async (shop, to) => (await command('changed', '--socket', shop.socket, '--source', source(to), ...compiler)).stdout;
 const same = 'status\tOK\nunchanged\tBank\nunchanged\tTill\nmain\tunchanged\n';
 // Sells all the time at both tills while `task` runs. A canary may choose either.
@@ -187,17 +209,15 @@ const scenarios = {
     }
   },
   // One bank handles enough sales for the canary while the other one is busy. Its mail waits for up to
-  // four seconds, so the sales come slowly enough to fit in a mailbox.
+  // twelve seconds, so the sales come slowly enough to fit in a mailbox.
   async 'a canary is not over while an actor has old work'() {
     const shop = await start(), all = ['--steps', '100', '--samples', '5', '--step-timeout'];
-    shop.send('long');
-    await pause(300);
-    const text = await busy([shop], release(1, [shop], 'v1', 'v2', ...all, '1'));
+    const text = await busy([shop], whileBusy(shop, () => release(1, [shop], 'v1', 'v2', ...all, '1')));
+    assert.equal(shop.count(/ 12000$/), 0);
     assert.match(text, /waiting: [^\n]*1 still finish old work[^]*the canary of Bank did not pass[^]*Bank, Till kept the old version/);
     assert.equal(await runs(shop, 'v1'), same);
-    assert.equal(shop.count(/ 4000$/), 0);
     await busy([shop], release(0, [shop], 'v1', 'v2', ...all, '20'));
-    assert.equal(shop.count(/^bank1 pay 4000$/), 1);
+    assert.equal(shop.count(/^bank1 pay 12000$/), 1);
     assert.equal(await runs(shop, 'v2'), same);
     // More is sent than the mailbox of a waiting bank can hold. No other send may be refused.
     assert.equal(shop.count(/LOST/), shop.count(/LOST FULL: mailbox of actor Bank is full/));
@@ -218,11 +238,9 @@ const scenarios = {
   },
   async 'a step that takes too long is taken back'() {
     const shop = await start();
-    shop.send('long');
-    await pause(300);
-    const text = await release(1, [shop], 'v1', 'v2', '--step-timeout', '1');
+    const text = await whileBusy(shop, () => release(1, [shop], 'v1', 'v2', '--step-timeout', '1'));
     assert.match(text, /not over after 1 seconds[^]*Bank, Till kept the old version/);
-    await shop.line('bank1 pay 4000');
+    await shop.line('bank1 pay 12000');
     assert.equal(await runs(shop, 'v1'), same);
     await release(0, [shop], 'v1', 'v2');
     assert.equal(await runs(shop, 'v2'), same);
