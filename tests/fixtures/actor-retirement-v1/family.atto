@@ -57,7 +57,12 @@ define actor Watcher receives Family as
       val bool other = second.send(2).is_err();
       set refused <- one && other;
     }
-    if refused do stdio.println("children refuse mail"); else stdio.println("children accept mail"); fi
+    if refused {
+      stdio.println("children refuse mail");
+      await first.get_done();
+      await second.get_done();
+      stdio.println("children done");
+    } else { stdio.println("children accept mail"); }
     val gate = self.handle_state(critical-read |s| -> s.gate);
     stop! gate;
     return;

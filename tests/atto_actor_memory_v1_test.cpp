@@ -91,7 +91,11 @@ static void restart_keeps_committed_values() {
     memory->commit(is_text);
     memory->set_number(0, 8);
     REQUIRE(memory->set_text(1, "lost"));
-    auto next = memory->restart(is_text);
+    ActorMemory::Saved saved;
+    REQUIRE(memory->take(is_text, saved) && saved.bytes() == 5);
+    REQUIRE(memory->live_bytes() == ActorMemory::create(3)->live_bytes()); // no text is left in it
+    memory.reset();
+    auto next = ActorMemory::create(saved);
     REQUIRE(next && next->number(0) == 7 && next->text(1) == "saved" && next->text(2).empty());
     // The values are committed, so a failed turn goes back to them.
     next->set_number(0, 100);
@@ -101,7 +105,6 @@ static void restart_keeps_committed_values() {
     REQUIRE(next->set_text(1, ""));
     next->commit(is_text);
     REQUIRE(next->live_bytes() == ActorMemory::create(3)->live_bytes()); // nothing was left behind
-    REQUIRE(memory->number(0) == 8 && memory->text(1) == "lost"); // the old heap is unchanged
 }
 static void frames() {
     auto memory = ActorMemory::create(3);
@@ -213,13 +216,37 @@ static void process_limit() {
     for (uint32_t block = 0; memory->allocate_frame(60000, 16, block);) frames.push_back(block);
     REQUIRE(ActorMemory::total_bytes() > total - 70000 && !ActorMemory::create(3) == (ActorMemory::total_bytes() == total));
     for (const auto block : frames) memory->release_frame(block);
-    memory->yield_to_next();
+    {
+        // The old heap counts until it is gone, then the values do.
+        const auto before = ActorMemory::total_bytes();
+        ActorMemory::Saved saved;
+        REQUIRE(memory->take(is_text, saved) && ActorMemory::total_bytes() == before);
+        memory.reset();
+        REQUIRE(ActorMemory::total_bytes() == before && saved.charge.bytes() == before);
+        saved.charge.keep(saved.bytes());
+        REQUIRE(ActorMemory::total_bytes() == 4);
+        auto next = ActorMemory::create(saved);
+        REQUIRE(next && next->text(1) == "kept" && saved.charge.bytes() == 0);
+        REQUIRE(ActorMemory::total_bytes() == next->committed_bytes());
+    }
+    {
+        // So does one whose state is most of the limit, and it never counts twice.
+        auto large = ActorMemory::create(3);
+        const std::string half(total * 2 / 5, 'h');
+        REQUIRE(large->set_text(1, half) && large->set_text(2, half));
+        large->commit(is_text);
+        ActorMemory::Saved saved;
+        REQUIRE(large->take(is_text, saved));
+        large.reset();
+        saved.charge.keep(saved.bytes());
+        large = ActorMemory::create(saved);
+        REQUIRE(large && large->text(1) == half && large->text(2) == half);
+        REQUIRE(ActorMemory::total_bytes() == large->committed_bytes());
+        // One that is given up half way gives everything back.
+        ActorMemory::Saved lost;
+        REQUIRE(large->take(is_text, lost));
+    }
     REQUIRE(ActorMemory::total_bytes() == 0);
-    auto next = memory->restart(is_text);
-    REQUIRE(next && next->text(1) == "kept");
-    memory.reset();
-    REQUIRE(ActorMemory::total_bytes() == next->committed_bytes());
-    next.reset();
     // Many actors at once never pass the limit, and lose or gain nothing.
     std::vector<std::thread> threads;
     std::atomic<size_t> refused{0};

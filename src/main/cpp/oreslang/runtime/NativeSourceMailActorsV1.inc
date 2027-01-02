@@ -95,6 +95,7 @@ class MailTexts {
 // Both are in the actor's own heap, like the arrays of its turns, so elements
 // can change hands. They have to be gone before that heap is.
 class MailArrays {
+  public:
     class Copy {
         OresNativeIntArrayRegion *region_ = nullptr;
         std::vector<OresNativeIntArrayHandle> tokens_;
@@ -127,6 +128,7 @@ class MailArrays {
         }
         OresNativeIntArrayRegion *region() const { return region_; }
         const std::vector<OresNativeIntArrayHandle> &tokens() const { return tokens_; }
+        size_t bytes(size_t at) const { return atto_int_array_view(region_, tokens_[at])->length * sizeof(int64_t); }
         // Releases the storage of one array. Its free slot serves the new one.
         void clear(size_t at) {
             oreslang_int_array_drop(region_, tokens_[at]);
@@ -140,6 +142,18 @@ class MailArrays {
                    ORES_NATIVE_ARRAY_OK;
         }
     };
+    // The elements outside any heap.
+    struct Kept {
+        struct Text {
+            std::unique_ptr<char[]> data; // none when it is empty
+            size_t bytes = 0;
+        };
+        Copy elements;                        // of an array of text only how many there are
+        std::vector<bool> text;               // which arrays hold text
+        std::vector<std::vector<Text>> texts; // of those, and empty for the others
+    };
+
+  private:
     MailTexts texts_; // the arrays use it, so it goes after them
     Copy live_, saved_;
     std::vector<bool> changed_, text_;
@@ -334,23 +348,64 @@ class MailArrays {
         texts_.rollback();
         commit();
     }
-    // The next incarnation's arrays, in its heap: the committed elements. Null when
-    // there is no room.
-    std::unique_ptr<MailArrays> restart(atto::runtime::ActorMemory &memory) {
-        rollback();
-        auto next = open(text_, memory);
-        if (!next)
-            return nullptr;
-        for (size_t i = 0; i < size(); ++i) {
-            if (!next->live_.copy(i, live_))
-                return nullptr;
-            if (!text_[i])
+    // Copies the texts of one array, and with `memory` takes each out of that heap
+    // before the next one is copied. `bytes` is what they take.
+    bool keep_texts(size_t at, Kept &kept, size_t &bytes, atto::runtime::ActorMemory *memory) const {
+        const auto &view = *atto_int_array_view(live_.region(), live_.tokens()[at]);
+        auto &texts = kept.texts[at];
+        texts.resize(view.length);
+        for (size_t i = 0; i < view.length; ++i) {
+            const auto text = texts_.view(view.values[i]);
+            if (text.empty())
                 continue;
-            // The copied elements still name texts of the old heap.
+            texts[i].data.reset(new (std::nothrow) char[text.size()]);
+            if (!texts[i].data)
+                return false;
+            std::memcpy(texts[i].data.get(), text.data(), text.size());
+            bytes += texts[i].bytes = text.size();
+            if (memory) {
+                memory->free_text(std::exchange(view.values[i], 0));
+                memory->freed(texts[i].bytes);
+            }
+        }
+        return true;
+    }
+    // Moves the committed elements out of a heap that is about to end, one array
+    // after the other. `bytes` is what they take. False when there is no memory.
+    bool take(atto::runtime::ActorMemory &memory, Kept &kept, size_t &bytes) {
+        rollback();
+        for (size_t i = 0; i < size(); ++i)
+            saved_.clear(i);
+        if (!kept.elements.open(size(), nullptr))
+            return false;
+        kept.text = text_;
+        kept.texts.resize(size());
+        for (size_t i = 0; i < size(); ++i) {
+            const auto moved = live_.bytes(i);
+            if ((text_[i] && !keep_texts(i, kept, bytes, &memory)) || !kept.elements.copy(i, live_))
+                return false;
+            live_.clear(i);
+            memory.freed(moved);
+            bytes += moved;
+        }
+        return true;
+    }
+    // The next incarnation's arrays, in its heap. Null when there is no room.
+    static std::unique_ptr<MailArrays> open(Kept &kept, atto::runtime::ActorMemory &memory, atto::runtime::ActorMemory::Charge &charge) {
+        auto next = open(kept.text, memory);
+        for (size_t i = 0; next && i < next->size(); ++i) {
+            charge.give(kept.elements.bytes(i));
+            if (!next->live_.copy(i, kept.elements))
+                return nullptr;
+            kept.elements.clear(i);
             const auto &copied = *atto_int_array_view(next->live_.region(), next->live_.tokens()[i]);
-            for (size_t j = 0; j < copied.length; ++j)
-                if (!next->texts_.take(texts_.view(copied.values[j]), copied.values[j]))
+            for (size_t j = 0; j < kept.texts[i].size(); ++j) {
+                auto &text = kept.texts[i][j];
+                charge.give(text.bytes);
+                if (!next->texts_.take({text.data.get(), text.bytes}, copied.values[j]))
                     return nullptr;
+                text.data.reset();
+            }
         }
         return next;
     }
@@ -508,6 +563,8 @@ struct MailActor {
     size_t reserved = 0;    // accepted messages of senders that have not committed
     size_t waiting_bytes = 0; // MailMessage::bytes of the inbox and the reserved messages
     bool spawned = false, dropped = false; // a reserved slot until spawned
+    LocalActor *parent = nullptr; // whose receive or hook spawned it, until one of them has ended
+    std::map<int64_t, LocalActor *, std::greater<>> children; // newest first
     MailDown down = MailDown::no;
     bool start_counted = false, stopping = false, forced = false, ended = false, kicked = false;
     // Lane state.
@@ -634,6 +691,17 @@ void mail_stop_locked(OresSourceRootContextV1 &context, LocalActor &actor) {
     actor.mail->stopping = true;
     mail_kick_locked(context, actor);
 }
+// The actors that an ended one spawned end as well, as if it had told them to:
+// they take no more messages, handle what they have and run tear_down. A restart
+// is no end. The next incarnation has the state, and with it its references.
+void mail_stop_children_locked(OresSourceRootContextV1 &context, MailActor &mail) {
+    for (const auto &[id, child] : mail.children) {
+        (void)id;
+        child->mail->parent = nullptr;
+        mail_stop_locked(context, *child);
+    }
+    mail.children.clear();
+}
 void mail_wait_locked(LocalActor &actor, OresNativeWakeTicket ticket) {
     actor.mail->waiters.push_back(ticket);
 }
@@ -696,11 +764,19 @@ bool mail_readable_now_locked(const MailActor &mail, const MailMessage &message)
     return mail_readable(message, mail.code.message_type(mail.type)) &&
            (!mail.move || mail_readable(message, mail.move->to.message_type(mail.type)));
 }
+// An actor that failed for good leaves messages behind that it had accepted.
+void mail_report_lost(const OresSourceRootContextV1 &context, const LocalActor &actor, size_t lost) {
+    if (lost)
+        mail_report(context, actor, "lost " + std::to_string(lost) + (lost == 1 ? " message" : " messages") + " that it had not received");
+}
 void mail_publish(OresSourceRootContextV1 &context, LocalActor &sender) {
-    std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+    std::map<const LocalActor *, size_t> lost;
+    std::unique_lock<std::mutex> guard(context.mailbox_mutex);
     for (auto &[target, message] : sender.outbox) {
         if (target->mail->ended) {
             wipe(message.payload);
+            if (target->termination_failed)
+                ++lost[target];
             continue;
         }
         --target->mail->reserved;
@@ -710,6 +786,9 @@ void mail_publish(OresSourceRootContextV1 &context, LocalActor &sender) {
         mail_kick_locked(context, *target);
     }
     sender.outbox.clear();
+    guard.unlock();
+    for (const auto &[target, count] : lost)
+        mail_report_lost(context, *target, count);
 }
 void mail_discard(OresSourceRootContextV1 &context, LocalActor &sender) {
     std::lock_guard<std::mutex> guard(context.mailbox_mutex);
@@ -967,7 +1046,9 @@ void mail_end(OresSourceRootContextV1 &context, LocalActor &actor, bool failed) 
     ATTO_SCHEDULE_RECORD("L 1 %lld", (long long)actor.id);
     mail.arrays.reset();
     mail.memory.reset();
-    std::lock_guard<std::mutex> guard(context.mailbox_mutex);
+    std::unique_lock<std::mutex> guard(context.mailbox_mutex);
+    const auto lost = failed ? mail.inbox.size() : 0;
+    mail_stop_children_locked(context, mail);
     if (!mail.dropped) // a slot that was never spawned did nothing
         mail_event(context, &actor, mail.code.image.get(), mail.forced && !failed ? MailEventKind::cancel : MailEventKind::stop);
     mail.ended = mail.stopping = true;
@@ -994,6 +1075,8 @@ void mail_end(OresSourceRootContextV1 &context, LocalActor &actor, bool failed) 
     mail_notify_locked(context, mail);
     mail_settle_locked(context, std::exchange(mail.outstanding, 0) + std::exchange(mail.start_counted, false));
     mail_pass_down_locked(context);
+    guard.unlock();
+    mail_report_lost(context, actor, lost);
 }
 void mail_started(OresSourceRootContextV1 &context, LocalActor &actor) {
     auto &mail = *actor.mail;
@@ -1006,6 +1089,25 @@ void mail_started(OresSourceRootContextV1 &context, LocalActor &actor) {
     mail.start_counted = false;
     mail_settle_locked(context, 1);
 }
+// Gives the actor a new heap with the last committed state. The old one is
+// released before the new one exists, so that they never count twice. False
+// when there is no room.
+bool mail_renew(MailActor &mail) {
+    atto::runtime::ActorMemory::Saved state;
+    MailArrays::Kept elements;
+    size_t bytes = 0;
+    const bool arrays = mail.arrays != nullptr;
+    const bool kept = mail.memory->take(mail_is_text(mail), state) && (!arrays || mail.arrays->take(*mail.memory, elements, bytes));
+    mail.arrays.reset(); // they are in the old heap
+    mail.memory.reset();
+    if (!kept)
+        return false;
+    state.charge.keep(state.bytes() + bytes);
+    mail.memory = atto::runtime::ActorMemory::create(state);
+    if (mail.memory && arrays)
+        mail.arrays = MailArrays::open(elements, *mail.memory, state.charge);
+    return mail.memory && (!arrays || mail.arrays);
+}
 // The failed message and every suspended receive that is left of this
 // incarnation are abandoned; `failed` of them have no frame any more. Messages
 // that never started wait for the next incarnation, which takes over the last
@@ -1014,21 +1116,15 @@ void mail_restart(OresSourceRootContextV1 &context, LocalActor &actor, size_t fa
     auto &mail = *actor.mail;
     if (mail.lane)
         return mail_lane_failed(context, actor, "the receive failed");
-    mail.memory->yield_to_next();
+    const bool again = mail.failures.size() <= mail_restarts;
+    const auto abandoned = failed + (again ? mail_abandon_all(context, mail) : 0);
     // Without memory for another incarnation the actor ends as well.
-    auto memory = mail.failures.size() > mail_restarts ? nullptr : mail.memory->restart(mail_is_text(mail));
-    std::unique_ptr<MailArrays> arrays;
-    if (memory && mail.arrays && !(arrays = mail.arrays->restart(*memory)))
-        memory.reset();
-    if (!memory) {
+    if (!again || !mail_renew(mail)) {
         mail_report(context, actor, "ended after a failure");
         mail_end(context, actor, true);
         return;
     }
     mail_report(context, actor, "restarted after a failure");
-    const auto abandoned = failed + mail_abandon_all(context, mail);
-    mail.arrays = std::move(arrays); // the old ones are in the old heap
-    mail.memory = std::move(memory);
     mail.started = false;
     mail.restarted = true;
     mail.unwinding = mail.cleanup_over = false;
@@ -1436,6 +1532,8 @@ void mail_next(OresSourceRootContextV1 &context, LocalActor &actor) {
         if (mail.tickets || actor.stopped)
             return;
         actor.stopped = actor.retired = true;
+        if (auto *const parent = std::exchange(mail.parent, nullptr))
+            parent->mail->children.erase(actor.id);
         if (actor.isolated)
             --context.isolated_actors; // whoever waits for its end may start another
         require(ores_native_actor_scheduler_stop_sealed(actor_scheduler(context, actor), actor.ref));
