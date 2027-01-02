@@ -54,7 +54,8 @@ pub susp fnc main(): int {
     if text eq "long" do till.send(4000); fi
     if text eq "sell" do
       set n <- n + 1;
-      till.send(n % 900);
+      if n >= 900 do set n <- 1; fi
+      till.send(n);
     fi
   }
   return 0;
