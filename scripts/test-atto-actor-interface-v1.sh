@@ -106,6 +106,8 @@ refuse on-message "$unsupported: actor T must use receive(ActorMail<int>)" \
 "$llvmc" --target=host "$work/on-message.atto" >"$work/old.ll"
 grep -q '@atto_actor_T_fields_v1' "$work/old.ll" || fail "on_message lost its image"
 if grep -q '_traits_v1' "$work/old.ll"; then fail "on_message claims traits"; fi
-refuse string-mail "$unsupported: actor T must use receive(ActorMail<int>)" "${one/<int>/<String>}"
+# Without a state block: with one, the parser takes an actor with String mail for an HTTP actor.
+refuse string-mail "$unsupported: actor T must use receive(ActorMail<int>)" \
+  'define actor T as receive(ActorMail<String> mail): void { return; } end'
 refuse wasm "require a native target" "$one" --target=wasm32
 echo ATTO_ACTOR_INTERFACE_V1_PASS
