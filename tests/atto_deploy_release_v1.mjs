@@ -6,6 +6,7 @@
 //        [--carriers 1,4] [--only TEXT]
 // The compiler must print who sends what (`takes`, `sends`), as `atto-deploy plan` needs it.
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { change, clang, forProgram, option, program, run, Running, work } from './general_actor_harness_v1.mjs';
@@ -101,6 +102,26 @@ async function release(code, shops, from, to, ...more) {
   const text = `${found.stdout}${found.stderr}`;
   assert.equal(found.code, code, `${text}\n${shops.map((shop) => shop.errors).join('\n')}`);
   return text;
+}
+// Starts a release and calls `act` once it has named `count` operations. It names each one before
+// it asks a process for it, so this can be before, during or after the change.
+function interrupted(shops, count, act, ...more) {
+  const args = ['release', '--from', source('v1'), '--source', source('v2'), ...compiler, ...shops.flatMap((shop) => ['--socket', shop.socket]), ...more];
+  const child = spawn(client, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  let text = '';
+  child.stderr.setEncoding('utf8').on('data', (part) => {
+    text += part;
+    if (act && text.split('\noperation ').length > count) { act(child); act = undefined; }
+  });
+  return new Promise((done) => child.on('close', (code) => done({ code, text, reached: !act })));
+}
+// A process takes a canary back by itself when nobody leads it any more.
+async function resume(shops, ...more) {
+  for (const limit = Date.now() + 60000; ; await pause(500)) {
+    const found = await command('release', '--from', source('v1'), '--source', source('v2'), ...compiler, ...shops.flatMap((shop) => ['--socket', shop.socket]), ...more);
+    if (found.code === 0) return;
+    assert(found.code === 2 && /canary of \w+ is running|still changing to an earlier version/.test(found.stderr) && Date.now() < limit, `${found.code}\n${found.stdout}${found.stderr}`);
+  }
 }
 const runs = async (shop, to) => (await command('changed', '--socket', shop.socket, '--source', source(to), ...compiler)).stdout;
 const same = 'status\tOK\nunchanged\tBank\nunchanged\tTill\nmain\tunchanged\n';
@@ -206,6 +227,40 @@ const scenarios = {
     await release(0, [shop], 'v1', 'v2');
     assert.equal(await runs(shop, 'v2'), same);
     await shop.finish();
+  },
+  async 'a release whose command is killed goes on with the next one'() {
+    const kill = async (count, ...more) => {
+      const shop = await start();
+      const first = await busy([shop], interrupted([shop], count, (child) => child.kill('SIGKILL'), ...more), 10);
+      assert(first.reached && first.code === null, `operation ${count}: ${first.code}\n${first.text}`);
+      // Until then both versions work with each other.
+      shop.sell();
+      await shop.settled();
+      await busy([shop], resume([shop], ...more), 10);
+      await shop.settled();
+      assert.equal(await runs(shop, 'v2'), same, `operation ${count}`);
+      await shop.finish();
+    };
+    // Stage, traffic and promote for each type; with a canary only stage and start.
+    await Promise.all([1, 2, 3, 4, 5, 6].map((count) => kill(count)));
+    await Promise.all([1, 2, 3, 4].map((count) => kill(count, '--steps', '50,100', '--samples', '20', '--step-timeout', '5')));
+  },
+  async 'a process that dies in a release does not harm the others'() {
+    await Promise.all([1, 2, 4, 6, 8, 11].map(async (count) => {
+      const [left, dies] = [await start(), await start()];
+      const first = await busy([left], interrupted([left, dies], count, () => dies.child.kill('SIGKILL')), 10);
+      assert(first.reached && [1, 3, 4].includes(first.code), `operation ${count}: ${first.code}\n${first.text}`);
+      left.sell();
+      await left.settled();
+      // Another process takes its place, with the version that the program was built with.
+      const shops = [left, await start()];
+      await busy(shops, resume(shops), 10);
+      for (const shop of shops) {
+        await shop.settled();
+        assert.equal(await runs(shop, 'v2'), same, `operation ${count}`);
+        await shop.finish();
+      }
+    }));
   },
   async 'a new type comes with the one that starts it'() {
     const shop = await start();
