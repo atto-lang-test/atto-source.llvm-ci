@@ -40,3 +40,6 @@ cargo run --release --manifest-path tools/supervisor-boundary/Cargo.toml -- \
 
 With `ATTO_BOUNDARY_RULES=FILE` a program adds the rules that it went through to that file
 when it ends.
+
+`tests/actor_boundary_v1.mjs` goes through what the other suites leave out: an actor that
+fails or stops while new code waits for it, and a stop during the start.
