@@ -16,7 +16,7 @@ static bool interrupt_handler;
     kill(getpid(), SIGKILL);
     _exit(99);
 }
-extern "C" void atto_actor_init(int32_t type) { assert(type == 3); }
+extern "C" void atto_actor_init(int32_t type) { assert(type == 3 || type == 4); }
 extern "C" void atto_actor_receive(int32_t type, int64_t value, int64_t) {
     assert(type == 3);
     if (interrupt_handler) { assert(value == -41); crash(); }
@@ -81,7 +81,9 @@ static void recover(const char *path) {
     auto h = old.inspect(100).value();
     assert(h.id == 1 && h.phase == "uncertain" && h.value == -41);
     rejects([&]{ old.start(100); }, "blocked by unsettled head");
-    c.takeover(3);
+    Recovery replacement(c,3);
+    auto step = replacement.pump(5s);
+    assert(step.processed == 1 && step.blocked == std::vector<I>{100});
     rejects([&]{ old.takeover(3); }, "lost takeover");
     rejects([&]{ old.reconcile(100,h,true); }, "stale controller");
     auto alias = c.resolve("pay.secondary");
@@ -92,17 +94,15 @@ static void recover(const char *path) {
     rejects([&]{ c.admit(alias,129,129); }, "mailbox full");
     c.reconcile(100,h,false); // test handler died before producing any effect
     rejects([&]{ c.reconcile(100,h,false); }, "stale delivery");
-    Dispatch first(c,100), second(c,200);
-    for (int i=0; i<128; ++i) assert(first.one(5s));
-    assert(!first.one(5s));
+    for (int i=0; i<128; ++i) assert(replacement.pump(5s).processed == 1);
+    assert(!replacement.pump(5s).processed);
     c.admit(alias,2,2);
-    assert(!first.one(5s));
-    assert(second.one(5s) && !second.one(5s));
+    assert(!replacement.pump(5s).processed);
     c.admit(alias,129,129);
     (void)c.start(100);
     atto_actor_finish();
-    assert(seen.size() == 129 && seen[0] == -41 && seen.back() == 900);
-    for (I i=2; i<=128; ++i) assert(seen[i-1] == i);
+    assert(seen.size() == 129 && seen[1] == -41 && seen[0] == 900);
+    for (I i=2; i<=128; ++i) assert(seen[i] == i);
 }
 
 static void verify(const char *path) {
