@@ -1,0 +1,33 @@
+name: Actor DATA codec policy v1 (host only)
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: actor-data-codec-policy-v1-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  host-policy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: b2968ac5227e5b56b896654a3bb53c926e12700a
+          persist-credentials: false
+      - name: Verify exact head and execute host-only policy tests
+        env:
+          EXPECTED_HEAD: b2968ac5227e5b56b896654a3bb53c926e12700a
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          git rev-parse 'HEAD^{tree}'
+          c++ --version
+          c++ -std=c++17 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc/main/cpp tests/actor_data_codec_policy_v1_test.cpp -o "$RUNNER_TEMP/policy"
+          "$RUNNER_TEMP/policy"
+          c++ -std=c++17 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer -Isrc/main/cpp tests/messagepack_decode_budget_v1_test.cpp -lcrypto -o "$RUNNER_TEMP/decode-budget"
+          "$RUNNER_TEMP/decode-budget"
+          echo 'GUEST_CONFORMANCE=NOT_EXECUTED'

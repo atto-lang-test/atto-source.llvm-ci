@@ -1,0 +1,33 @@
+name: LLVM AOT package linkage admission (host driver)
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: aot-package-linkage-admission-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  driver:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: b2968ac5227e5b56b896654a3bb53c926e12700a
+          persist-credentials: false
+      - name: Install the LLD linker that the LTO checks use
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends lld
+      - name: Verify exact source and execute host-linker admission
+        env:
+          EXPECTED_SHA: b2968ac5227e5b56b896654a3bb53c926e12700a
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_SHA"
+          git rev-parse HEAD HEAD^{tree}
+          clang --version
+          ld.lld --version
+          for script in scripts/compile-aot.sh scripts/link-scalar-object.sh tests/aot_package_linkage_admission.sh tests/test_aot_lto_driver.sh scripts/audit-aot-linked-image.sh; do bash -n "$script"; done
+          bash tests/aot_package_linkage_admission.sh
+          bash tests/test_aot_lto_driver.sh

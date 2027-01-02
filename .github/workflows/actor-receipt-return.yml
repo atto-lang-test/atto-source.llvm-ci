@@ -1,0 +1,30 @@
+name: Actor worker receipt return
+on: push
+permissions:
+  contents: read
+# A newer push to a branch or pull request replaces the older run. Runs on main are kept.
+concurrency:
+  group: actor-receipt-return-${{ contains(fromJSON('["push","pull_request"]'), github.event_name) && github.ref != 'refs/heads/main' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  worker:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: atto-lang/atto-source.llvm
+          ref: b2968ac5227e5b56b896654a3bb53c926e12700a
+          persist-credentials: false
+      - name: Test worker admission and return
+        env:
+          EXPECTED: b2968ac5227e5b56b896654a3bb53c926e12700a
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          ulimit -c 0
+          for opt in 0 3; do
+            clang -std=c11 -O"$opt" -Wall -Wextra -Werror -pthread tests/actor_receipt_return.c -o "$RUNNER_TEMP/worker"
+            timeout 20 "$RUNNER_TEMP/worker"
+          done
