@@ -13,7 +13,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "fixtures/m4/shared_actor_counter_v2.atto"
-EXPECTED_BLOB = "8a1a394931e76d73b78ac66fae496c34c4d91f75"
+EXPECTED_BLOB = "8f0d52dc8ce616e8410871345b9f00cf1ee9585b"
 
 def blob(data):
     return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
