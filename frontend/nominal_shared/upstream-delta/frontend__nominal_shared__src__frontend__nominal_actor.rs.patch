@@ -111,9 +111,8 @@
 -                    "cancel_task" => {
 +                    "cancel" | "cancel_task" => {
                          // Cancellation is part of the recursive value runtime,
-@@ -611,2 +619,18 @@
-                 }
-+            }
+@@ -612,2 +620,18 @@
+             }
 +            // Where the Future comes from is known once every body is checked.
 +            Ty::Future(_) => {
 +                let owner = scope
@@ -129,8 +128,45 @@
 +                }
 +                self.uses_arrays = true;
 +                Ok(self.cli_value(Ty::Void, CliOp::TaskCancel, vec![receiver.value]))
++            }
+             Ty::ActorRef(actor) if self.declarations.is_mail_actor(actor) => {
+@@ -627,5 +651,15 @@
+                 match name {
+-                    "request" => {
+-                        let [message] = args else {
+-                            return Err(error("actor request arity"));
++                    "request" | "ask" => {
++                        let (message, timeout) = match args {
++                            [message] => (message, None),
++                            [message, Expr::NamedArg(label, value)]
++                                if name == "ask" && label == "timeout_ms" =>
++                            {
++                                (message, Some(value))
++                            }
++                            _ => {
++                                return Err(error(
++                                    "expected message and optional timeout_ms on ask",
++                                ));
++                            }
+                         };
+@@ -648,2 +682,6 @@
+                         };
++                        let mut operands = vec![receiver.value, message];
++                        if let Some(timeout) = timeout {
++                            operands.push(self.expression(scope, timeout)?.expect(Ty::Int, false)?);
++                        }
+                         Ok(self.cli_value(
+@@ -659,3 +697,3 @@
+                             },
+-                            vec![receiver.value, message],
++                            operands,
+                         ))
+@@ -673,3 +711,3 @@
              }
-@@ -716,9 +740,13 @@
+-            Ty::GenericMail(_) | Ty::UnionMail(_) if name == "respond_with" => {
++            Ty::GenericMail(_) | Ty::UnionMail(_) if matches!(name, "respond_with" | "reply") => {
+                 let actor = self
+@@ -716,9 +754,13 @@
          scope: &mut Scope,
 -        ty: &TypeSyntax,
 +        result: Ty,
@@ -147,12 +183,12 @@
          }
 -        let result = self.declarations.resolve_type(self.signature.unit, ty)?;
          let shape = self.declarations.actor_value_shape(result).ok();
-@@ -819,2 +847,4 @@
+@@ -819,2 +861,4 @@
              loan_control_depth: 0,
 +            task_blocks: 0,
 +            moves_controls: false,
              temporary_loans: HashSet::new(),
-@@ -899,2 +929,3 @@
+@@ -899,2 +943,3 @@
              spawns_tasks,
 +            gives_task: false,
              actor: None,

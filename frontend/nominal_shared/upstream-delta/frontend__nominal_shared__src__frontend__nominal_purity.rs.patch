@@ -5,6 +5,16 @@
 +    /// The calls made while critical code holds the state of an actor.
 +    guarded_calls: BTreeSet<usize>,
      dispatched: BTreeSet<usize>,
+@@ -112,3 +114,3 @@
+                 }
+-                Instruction::Protect(body, _, _, cleanup) => {
++                Instruction::Protect(body, _, _, cleanup, _) => {
+                     self.statements(body);
+@@ -250,3 +252,3 @@
+                 match op {
+-                    CliOp::MailSpawn(actor, _, site) => {
++                    CliOp::MailSpawn(actor, _, site, _) => {
+                         self.mail.push((self.site, *site));
 @@ -329,3 +331,6 @@
                  self.mark("ambient actor state access");
 +                let outside = std::mem::take(&mut self.calls);

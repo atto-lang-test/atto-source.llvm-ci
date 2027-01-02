@@ -10,6 +10,11 @@
 -                walk_value(Place::Elsewhere, value, visit)?;
 +                walk_value(Place::Field, value, visit)?;
              }
+@@ -171,3 +173,3 @@
+             }
+-            Instruction::Protect(body, _, _, cleanup) => {
++            Instruction::Protect(body, _, _, cleanup, _) => {
+                 walk(body, visit)?;
 @@ -203,3 +205,5 @@
      held: BTreeSet<usize>,
 -    /// A task, a response or another operation of the runtime.
