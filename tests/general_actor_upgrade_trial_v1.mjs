@@ -29,6 +29,18 @@ const sources = {
   // Its start hook waits, and then fails.
   slowStart: change(store2, ['on_start(): void { stdio.println("on_start v2"); }',
     'susp on_start(): void { await process.sleep_async(3000); panic! new Error("no start"); }']),
+  // A failure that lets a waiting receive clean up, which counts in the state.
+  cleans: change(store2, ['on Fail -> { panic! new Error("asked to fail"); }', 'on Fail -> { throw! new Error("asked to fail"); }'],
+    ['on Slow { ms } -> { await process.sleep_async(ms); }', `on Slow { ms } -> {
+        try { await process.sleep_async(600000 + ms); }
+        finally { await process.sleep_async(5); self.handle_state(critical-write |s| -> { set s.total <- s.total + 10; }); }
+      }`]),
+  // Its start hook fails while a task of it waits.
+  startWaits: change(store2, ['on_start(): void { stdio.println("on_start v2"); }', `susp on_start(): void {
+    val waits = task<int> { try { await process.sleep_async(600000); } finally { stdio.println("cleaned up"); } return 1; };
+    await process.sleep_async(20);
+    throw! new Error("no start");
+  }`]),
   newer: change(store2, ['"v2 ', '"v3 '], ['on_start v2', 'on_start v3']),
   badStart: change(store2, ['stdio.println("on_start v2");', 'panic! new Error("no start");']),
   // Only the code differs, and it spoils the count.
@@ -189,6 +201,23 @@ const scenarios = {
     assert.equal(await show(app), 'v1 none 7 shut added1');
     await app.finish();
     assert(app.errors.includes('actor Store could not migrate its state and keeps its old code'), app.errors);
+  },
+  async 'cleanup runs before failing code goes back'(app, images) {
+    await moved(app, images.cleans);
+    for (let i = 0; i < 4; ++i) { app.send('slow'); app.send('fail'); }
+    await errors(app, 'actor Store goes back to its code from before the upgrade');
+    assert.equal(await show(app), 'v1 none+ 11 shut added1');
+    await app.finish();
+    assert.equal(count(app.errors, 'restarted after a failure'), 3);
+    assert(!app.errors.includes('lost'), app.errors);
+  },
+  async 'a start hook that fails with a task goes back'(app, images) {
+    await moved(app, images.startWaits);
+    app.send('fail'); await errors(app, 'actor Store failed to start');
+    await errors(app, back);
+    await app.line('cleaned up');
+    assert.equal(await show(app), 'v1 none 7 shut added1');
+    await app.finish();
   },
   // The actor may not have had its turn yet, in which it lets go of the kept state.
   async 'there is no way back after an accept'(app, images) {
