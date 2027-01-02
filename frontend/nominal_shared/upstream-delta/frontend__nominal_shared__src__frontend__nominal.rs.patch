@@ -180,31 +180,33 @@
 -pub(crate) enum Ty {
 +pub enum Ty {
      Int,
-@@ -3587,6 +3658,6 @@
+@@ -3587,6 +3658,8 @@
  }
 -pub(crate) const ERROR_SCHEMA: i64 = 1 << 25;
++/// The schemas of `Result` types start here, those of `Option` types below.
++pub const RESULT_SCHEMAS: i64 = 1 << 21;
 +pub const ERROR_SCHEMA: i64 = 1 << 25;
  
  impl Ty {
 -    pub(crate) fn persistent_array_element(self) -> bool {
 +    pub fn persistent_array_element(self) -> bool {
          matches!(
-@@ -3667,3 +3738,3 @@
+@@ -3667,3 +3740,3 @@
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 -pub(crate) enum Unary {
 +pub enum Unary {
      Not,
-@@ -3675,3 +3746,3 @@
+@@ -3675,3 +3748,3 @@
  #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 -pub(crate) enum Binary {
 +pub enum Binary {
      Add,
-@@ -3704,3 +3775,3 @@
+@@ -3704,3 +3777,3 @@
  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 -pub(crate) enum ProcessOp {
 +pub enum ProcessOp {
      UniqueId,
-@@ -3710,9 +3781,9 @@
+@@ -3710,9 +3783,9 @@
  #[derive(Clone, Copy)]
 -pub(crate) struct FlatShape {
 -    pub(crate) schema: i64,
@@ -219,7 +221,7 @@
 -pub(crate) enum Value {
 +pub enum Value {
      Int(i64),
-@@ -3796,10 +3867,10 @@
+@@ -3796,10 +3869,10 @@
  #[derive(Clone, Copy, PartialEq, Eq)]
 -pub(crate) struct TrapLayers {
 -    pub(crate) target: i64,
@@ -236,17 +238,17 @@
 -pub(crate) enum LoopScratch {
 +pub enum LoopScratch {
      None,
-@@ -3809,3 +3880,3 @@
+@@ -3809,3 +3882,3 @@
  #[derive(Clone)]
 -pub(crate) enum Instruction {
 +pub enum Instruction {
      Let(usize, Value),
-@@ -3842,3 +3913,3 @@
+@@ -3842,3 +3915,3 @@
  }
 -pub(crate) fn loop_can_exit(body: &[Instruction]) -> bool {
 +pub fn loop_can_exit(body: &[Instruction]) -> bool {
      body.iter().any(|instruction| match instruction {
-@@ -3852,17 +3923,17 @@
+@@ -3852,17 +3925,17 @@
  }
 -pub(crate) struct Function {
 -    pub(crate) routine: bool,
@@ -278,27 +280,27 @@
 +    pub captures: Vec<(usize, Ty)>,
 +    pub layout: Option<ActorValueLayout>,
  }
-@@ -3871,3 +3942,3 @@
+@@ -3871,3 +3944,3 @@
  #[derive(Default, PartialEq)]
 -pub(crate) struct ArrayFreeTypes {
 +pub struct ArrayFreeTypes {
      /// Per class, whether each field is free of arrays.
-@@ -3879,3 +3950,3 @@
+@@ -3879,3 +3952,3 @@
  impl ArrayFreeTypes {
 -    pub(crate) fn ty(&self, ty: Ty) -> bool {
 +    pub fn ty(&self, ty: Ty) -> bool {
          match ty {
-@@ -3891,3 +3962,3 @@
+@@ -3891,3 +3964,3 @@
      }
 -    pub(crate) fn class(&self, class: usize) -> bool {
 +    pub fn class(&self, class: usize) -> bool {
          self.classes
-@@ -3896,3 +3967,3 @@
+@@ -3896,3 +3969,3 @@
      }
 -    pub(crate) fn field(&self, class: usize, field: usize) -> bool {
 +    pub fn field(&self, class: usize, field: usize) -> bool {
          self.classes
-@@ -3903,35 +3974,35 @@
+@@ -3903,35 +3976,35 @@
  }
 -pub(crate) struct Program {
 -    pub(crate) functions: Vec<Function>,
@@ -363,13 +365,13 @@
 -    pub(crate) errors: Vec<(i64, String)>,
 +    pub errors: Vec<(i64, String)>,
  }
-@@ -3997,2 +4068,5 @@
+@@ -3997,2 +4070,5 @@
                  return Err(error(double::NO_INT));
 +            }
 +            if task_as_future(self.ty, expected) {
 +                return Err(error(TASK_OWNER));
              }
-@@ -4135,21 +4209,21 @@
+@@ -4135,21 +4211,21 @@
  }
 -pub(crate) struct ActorStateField {
 -    pub(crate) name: String,
@@ -409,22 +411,27 @@
 +    pub init: Option<usize>,
 +    pub retire: Option<usize>,
      retire_effects: (bool, bool),
-@@ -6145,2 +6219,4 @@
+@@ -4348,3 +4424,3 @@
+             Ty::Option(index) => Some((1 << 20) + index as i64),
+-            Ty::Result(index) => Some((1 << 21) + index as i64),
++            Ty::Result(index) => Some(RESULT_SCHEMAS + index as i64),
+             _ => None,
+@@ -6145,2 +6221,4 @@
      lender_gone: bool,
 +    /// A task that was declared as a `Future`, so it has no task controls.
 +    task_as_future: bool,
      returned_read_loan: bool,
-@@ -6386,2 +6462,5 @@
+@@ -6386,2 +6464,5 @@
          }
 +        if task_as_future(value.ty, expected) {
 +            return Err(error(TASK_OWNER));
 +        }
          if matches!(value.ty, Ty::Row(_)) {
-@@ -6709,2 +6788,3 @@
+@@ -6709,2 +6790,3 @@
                  lender_gone: false,
 +                task_as_future: false,
                  returned_read_loan: false,
-@@ -7333,2 +7413,8 @@
+@@ -7333,2 +7415,8 @@
          }
 +        if let (Expr::Task(None, body), Some(Ty::Future(at) | Ty::TaskFuture(at))) =
 +            (expr, expected)
@@ -433,7 +440,7 @@
 +            return self.generic_task(scope, result, body);
 +        }
          if matches!(expr, Expr::Name(name) if name == "None") {
-@@ -7985,3 +8071,14 @@
+@@ -7985,3 +8073,14 @@
              }
 -            Expr::Task(ty, body) => return self.generic_task(scope, ty, body),
 +            Expr::Task(Some(ty), body) => {
@@ -449,7 +456,13 @@
 +                return self.generic_task(scope, Ty::Void, body);
 +            }
              Expr::ChannelNew(ty, capacity) => return self.cli_channel_new(scope, ty, capacity),
-@@ -10359,4 +10456,8 @@
+@@ -9339,2 +9438,5 @@
+                                 self.uses_text = true;
++                            }
++                            if let Some(audit) = &mut self.audit {
++                                audit.may_throw(scope);
+                             }
+@@ -10359,4 +10461,8 @@
                      let value = self.expression_expected(scope, expression, annotation)?;
 +                    // The name keeps the task, and with it every rule about where
 +                    // a task may go. It only loses the controls.
@@ -458,11 +471,11 @@
                          (Ty::Row(row), Some(Ty::Class(class))) if row == class => value.ty,
 +                        _ if as_future => value.ty,
                          (found, annotation) => annotation.unwrap_or(found),
-@@ -10440,2 +10541,3 @@
+@@ -10440,2 +10546,3 @@
                      scope.get_mut(name).expect("checked binding").named_loan = root.is_some();
 +                    scope.get_mut(name).expect("checked binding").task_as_future = as_future;
                      if returned_read_loan {
-@@ -10901,8 +11003,18 @@
+@@ -10901,8 +11008,18 @@
                  }
 +                // Outside an actor's own turn, a sleep of zero does the same: it ends
 +                // the turn and lets the other tasks run.
@@ -485,22 +498,22 @@
 -                    {
 +                    if !self.can_suspend() || self.state_guard.is_some() {
                          return Err(error("rt cooperate requires a suspendable actor frame"));
-@@ -11289,3 +11401,3 @@
+@@ -11289,3 +11406,3 @@
  
 -pub(crate) fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
 +pub fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
      checked(source, imports, true, None)?.ok_or_else(|| error("main is missing"))
-@@ -11296,3 +11408,3 @@
+@@ -11296,3 +11413,3 @@
  /// an actual declared entry, nor silently accept an invalid main.
 -pub(crate) fn check(source: &str, imports: &[LinkedUnit]) -> Result<(), String> {
 +pub fn check(source: &str, imports: &[LinkedUnit]) -> Result<(), String> {
      checked(source, imports, false, None).map(|_| ())
-@@ -11311,3 +11423,3 @@
+@@ -11311,3 +11428,3 @@
  /// publishes guest code. Pre-ownership failures do not invent an MIR.
 -pub(crate) fn borrow_report(
 +pub fn borrow_report(
      source: &str,
-@@ -12491,2 +12494,48 @@
+@@ -12491,2 +12608,48 @@
      #[test]
 +    fn every_case_of_a_match_may_reply_once() {
 +        let actor = |body: &str| {
