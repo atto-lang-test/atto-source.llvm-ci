@@ -5167,7 +5167,7 @@ private:
             if (!state.names.insert(field.name).second) fail("duplicate actor field '" + field.name + "'");
             if (!type_first) {
                 require(":");
-                if (!accept("int")) fail(unsupported);
+                require("int");
             }
             if (accept(";")) {
                 if (!field.field_mutable)
@@ -5179,16 +5179,7 @@ private:
                 continue;
             }
             if (!accept(":") && !accept("=")) fail(unsupported);
-            const bool negative = accept("-");
-            if (token_.kind != Kind::Integer) fail("native actor state field requires an int literal");
             field.initializer = expression();
-            if (field.initializer->kind != Expression::Kind::Integer)
-                fail("native actor state field requires an int literal");
-            if (negative) {
-                auto value = make_expression(Expression::Kind::Negate, field.offset);
-                value->left = std::move(field.initializer);
-                field.initializer = std::move(value);
-            }
             accept(";");
             state.fields.push_back(std::move(field));
         }
@@ -5895,6 +5886,8 @@ private:
         }
         if (token_.text == "let" || token_.text == "val" || token_.text == "var")
             fail("E_ACTOR_FIELD: an actor keeps its fields in a state block: state { let int count = 0; }");
+        if (token_.text == "const")
+            fail("native actor constants are not supported; a field that never changes is a val in the state block: state { val int limit = 40; }");
         if (token_.text == "final") {
             fail("native final actor fields require typed field initialization and ownership lowering");
         }
@@ -6143,6 +6136,8 @@ private:
                 actor.state_guards.push_back(parse_actor_state_guard(actor, names));
                 continue;
             }
+            if (token_.text == "set" ? peek_next().text == "self" : token_.text == "self")
+                fail("E_STATE_ACCESS: sealed actor state requires a scoped handle_state guard");
             if (!actor.claims_http_exchange) {
                 require("val"); accept("HttpExchange");
                 actor_http_exchange_binding_ = identifier();

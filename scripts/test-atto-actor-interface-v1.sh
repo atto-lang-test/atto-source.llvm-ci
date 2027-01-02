@@ -50,7 +50,7 @@ done
 cmp "$work/v2.attoabi" "$work/v2-state-block.attoabi"
 cmp "$work/v2.attoi" "$work/v2-state-block.attoi"
 # The smallest int is a constant the language allows; trust the image about it.
-printf '%s\n' 'define actor Edge as' '  let int low = -9223372036854775808;' '  let int high = 9223372036854775807;' \
+printf '%s\n' 'define actor Edge as' '  state { let int low = -9223372036854775808;' '  let int high = 9223372036854775807; }' \
   '  receive(ActorMail<int> mail): void { return; }' 'end' 'pub routine main(): void { return; }' >"$work/edge.atto"
 emit edge "$work/edge.atto"
 
