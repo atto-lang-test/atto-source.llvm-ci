@@ -110,9 +110,23 @@ public:
             return expected+1;
         });
     }
+    std::vector<I> actors() {
+        return read([&] {
+            std::vector<I> result;
+            for (auto &row : db.sql("SELECT actor FROM theatre_actor ORDER BY actor LIMIT 33")) {
+                auto id = number(row[0]);
+                require(id > 0, "invalid logical ID");
+                result.push_back(id);
+            }
+            require(result.size() <= 32, "native slot limit");
+            return result;
+        });
+    }
     void register_actor(I actor, int kind) {
         require(actor > 0 && kind >= 0, "invalid actor");
         change([&](I) {
+            require(number(db.sql("SELECT count(*) FROM theatre_actor").at(0).at(0)) < 32,
+                    "native slot limit");
             db.sql("INSERT INTO theatre_actor VALUES($1,$2)", {str(actor),str(kind)});
             return 0;
         });
