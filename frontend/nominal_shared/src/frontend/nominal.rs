@@ -6304,6 +6304,8 @@ struct Checker<'a> {
     loan_control_depth: usize,
     /// How many `task scope` blocks the code is in.
     task_blocks: usize,
+    /// The value is a name that moves to another name.
+    moves_controls: bool,
     temporary_loans: HashSet<usize>,
     temporary_field_loans: HashSet<(usize, usize)>,
     temporary_exclusive: HashSet<usize>,
@@ -6374,6 +6376,7 @@ impl<'d> Checker<'d> {
             in_cleanup: false,
             loan_control_depth: 0,
             task_blocks: 0,
+            moves_controls: false,
             temporary_loans: HashSet::new(),
             temporary_field_loans: HashSet::new(),
             temporary_exclusive: HashSet::new(),
@@ -7211,7 +7214,9 @@ impl<'d> Checker<'d> {
             return Ok(list);
         }
         let binding = Self::local(scope, name)?.clone();
-        if binding.task_result_consumed {
+        // The controls that are left may move to another name here. Everyone else
+        // would expect the result too.
+        if binding.task_result_consumed && !self.moves_controls {
             return Err(error("task result already consumed"));
         }
         // `take!` ends the use of a value too, such as a string or an int.
@@ -10474,7 +10479,12 @@ impl<'d> Checker<'d> {
                         .as_ref()
                         .map(|ty| self.declarations.resolve_type(self.signature.unit, ty))
                         .transpose()?;
-                    let value = self.expression_expected(scope, expression, annotation)?;
+                    self.moves_controls = !matches!(annotation, Some(Ty::Future(_)))
+                        && matches!(expression, Expr::Prefix(op, task)
+                            if op == "take!" && matches!(task.as_ref(), Expr::Name(_)));
+                    let value = self.expression_expected(scope, expression, annotation);
+                    self.moves_controls = false;
+                    let value = value?;
                     // The name keeps the task, and with it every rule about where
                     // a task may go. It only loses the controls.
                     let as_future = annotation.is_some_and(|ty| fresh_task_as_future(&value, ty));

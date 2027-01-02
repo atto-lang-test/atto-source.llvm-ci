@@ -436,26 +436,29 @@
 +    /// A task that was declared as a `Future`, so it has no task controls.
 +    task_as_future: bool,
      returned_read_loan: bool,
-@@ -6220,2 +6304,4 @@
+@@ -6220,2 +6304,6 @@
      loan_control_depth: usize,
 +    /// How many `task scope` blocks the code is in.
 +    task_blocks: usize,
++    /// The value is a name that moves to another name.
++    moves_controls: bool,
      temporary_loans: HashSet<usize>,
-@@ -6289,2 +6375,3 @@
+@@ -6289,2 +6377,4 @@
              loan_control_depth: 0,
 +            task_blocks: 0,
++            moves_controls: false,
              temporary_loans: HashSet::new(),
-@@ -6386,2 +6473,5 @@
+@@ -6386,2 +6476,5 @@
          }
 +        if task_as_future(value.ty, expected) && value.access == Access::Own {
 +            return Ok(TypedValue::owned(expected, value.value));
 +        }
          if matches!(value.ty, Ty::Row(_)) {
-@@ -6709,2 +6799,3 @@
+@@ -6709,2 +6802,3 @@
                  lender_gone: false,
 +                task_as_future: false,
                  returned_read_loan: false,
-@@ -7039,3 +7130,6 @@
+@@ -7039,3 +7133,6 @@
          };
 -        self.protect(scope, body, &cleanup, Some(handle), result)
 +        self.task_blocks += 1;
@@ -463,13 +466,15 @@
 +        self.task_blocks -= 1;
 +        returns
      }
-@@ -7119,2 +7213,5 @@
+@@ -7119,2 +7216,7 @@
          let binding = Self::local(scope, name)?.clone();
-+        if binding.task_result_consumed {
++        // The controls that are left may move to another name here. Everyone else
++        // would expect the result too.
++        if binding.task_result_consumed && !self.moves_controls {
 +            return Err(error("task result already consumed"));
 +        }
          // `take!` ends the use of a value too, such as a string or an int.
-@@ -7332,2 +7429,8 @@
+@@ -7332,2 +7434,8 @@
              return Ok(value);
 +        }
 +        if let (Expr::Task(None, body), Some(Ty::Future(at) | Ty::TaskFuture(at))) =
@@ -478,7 +483,7 @@
 +            let result = self.declarations.future_types.borrow()[at];
 +            return self.generic_task(scope, result, body);
          }
-@@ -7985,3 +8088,14 @@
+@@ -7985,3 +8093,14 @@
              }
 -            Expr::Task(ty, body) => return self.generic_task(scope, ty, body),
 +            Expr::Task(Some(ty), body) => {
@@ -494,7 +499,7 @@
 +                return self.generic_task(scope, Ty::Void, body);
 +            }
              Expr::ChannelNew(ty, capacity) => return self.cli_channel_new(scope, ty, capacity),
-@@ -9275,3 +9389,7 @@
+@@ -9275,3 +9394,7 @@
                          receiver.ty,
 -                        Ty::ActorRef(_) | Ty::GenericMail(_) | Ty::UnionMail(_) | Ty::TaskFuture(_)
 +                        Ty::ActorRef(_)
@@ -503,8 +508,15 @@
 +                            | Ty::TaskFuture(_)
 +                            | Ty::Future(_)
                      ) {
-@@ -10359,4 +10477,8 @@
-                     let value = self.expression_expected(scope, expression, annotation)?;
+@@ -10358,5 +10481,14 @@
+                         .transpose()?;
+-                    let value = self.expression_expected(scope, expression, annotation)?;
++                    self.moves_controls = !matches!(annotation, Some(Ty::Future(_)))
++                        && matches!(expression, Expr::Prefix(op, task)
++                            if op == "take!" && matches!(task.as_ref(), Expr::Name(_)));
++                    let value = self.expression_expected(scope, expression, annotation);
++                    self.moves_controls = false;
++                    let value = value?;
 +                    // The name keeps the task, and with it every rule about where
 +                    // a task may go. It only loses the controls.
 +                    let as_future = annotation.is_some_and(|ty| fresh_task_as_future(&value, ty));
@@ -512,11 +524,11 @@
                          (Ty::Row(row), Some(Ty::Class(class))) if row == class => value.ty,
 +                        _ if as_future => value.ty,
                          (found, annotation) => annotation.unwrap_or(found),
-@@ -10440,2 +10562,3 @@
+@@ -10440,2 +10572,3 @@
                      scope.get_mut(name).expect("checked binding").named_loan = root.is_some();
 +                    scope.get_mut(name).expect("checked binding").task_as_future = as_future;
                      if returned_read_loan {
-@@ -10901,8 +11024,18 @@
+@@ -10901,8 +11034,18 @@
                  }
 +                // Outside an actor's own turn, a sleep of zero does the same: it ends
 +                // the turn and lets the other tasks run.
@@ -539,7 +551,7 @@
 -                    {
 +                    if !self.can_suspend() || self.state_guard.is_some() {
                          return Err(error("rt cooperate requires a suspendable actor frame"));
-@@ -10964,2 +11097,8 @@
+@@ -10964,2 +11107,8 @@
                              )?;
 +                            if self.task_blocks > 0
 +                                && matches!(value.ty, Ty::Future(_) | Ty::TaskFuture(_))
@@ -548,7 +560,7 @@
 +                                return Err(error(IN_TASK_SCOPE));
 +                            }
                              Some(
-@@ -11107,6 +11246,7 @@
+@@ -11107,6 +11256,7 @@
                          }
 -                        result.push(Instruction::Eval(
 -                            self.http_value(Ty::Void, HttpOp::FutureDiscard, vec![value.value])
@@ -560,26 +572,26 @@
 +                            vec![value.value],
 +                        )));
                      } else {
-@@ -11289,3 +11429,3 @@
+@@ -11289,3 +11439,3 @@
  
 -pub(crate) fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
 +pub fn parse(source: &str, imports: &[LinkedUnit]) -> Result<Program, String> {
      checked(source, imports, true, None)?.ok_or_else(|| error("main is missing"))
-@@ -11296,3 +11436,3 @@
+@@ -11296,3 +11446,3 @@
  /// an actual declared entry, nor silently accept an invalid main.
 -pub(crate) fn check(source: &str, imports: &[LinkedUnit]) -> Result<(), String> {
 +pub fn check(source: &str, imports: &[LinkedUnit]) -> Result<(), String> {
      checked(source, imports, false, None).map(|_| ())
-@@ -11311,3 +11451,3 @@
+@@ -11311,3 +11461,3 @@
  /// publishes guest code. Pre-ownership failures do not invent an MIR.
 -pub(crate) fn borrow_report(
 +pub fn borrow_report(
      source: &str,
-@@ -11577,2 +11717,3 @@
+@@ -11577,2 +11727,3 @@
              spawns_tasks: !checker.tasks.is_empty(),
 +            gives_task: false,
              actor: signature.actor.filter(|_| method_effects.is_none()),
-@@ -11617,4 +11758,7 @@
+@@ -11617,4 +11768,7 @@
      uses_cli |= kept.awaits;
 -    uses_http |= awaits_future && kept.awaits_runtime;
 +    uses_cli |= kept.awaits_task || kept.discards_task;
@@ -588,7 +600,7 @@
      uses_dispatch |= kept.dispatch;
 +    purity::task_scopes(&declarations, &mut functions, &mut tasks, entry)?;
      purity::check(&declarations, &functions, &tasks)?;
-@@ -12491,2 +12635,48 @@
+@@ -12491,2 +12645,48 @@
      #[test]
 +    fn every_case_of_a_match_may_reply_once() {
 +        let actor = |body: &str| {
