@@ -6335,6 +6335,12 @@ static void mail_start(OresSourceRootContextV1 &context, LocalActor &actor, std:
 }
 extern "C" int32_t ores_source_mail_spawn(uint64_t index, const int64_t *args, uint64_t count,
                                           const OresSourceValueAccessV2 *access, uint64_t workers, int64_t *out) {
+    return ores_source_mail_spawn_bounded(index, args, count, access, workers, mail_capacity, out);
+}
+extern "C" int32_t ores_source_mail_spawn_bounded(uint64_t index, const int64_t *args, uint64_t count,
+                                                  const OresSourceValueAccessV2 *access, uint64_t workers,
+                                                  uint64_t capacity, int64_t *out) {
+    if (!capacity || capacity > 1024) return ORES_SOURCE_OP_DENIED;
     ATTO_MAIL_SITE_USE();
     int64_t caller = 0;
     Pending *pending = nullptr;
@@ -6347,6 +6353,10 @@ extern "C" int32_t ores_source_mail_spawn(uint64_t index, const int64_t *args, u
     LocalActor *actor = nullptr;
     if (const auto status = mail_reserve(*context, caller, index, workers, actor, std::move(values)); status != ORES_SOURCE_OP_OK)
         return status;
+    {
+        std::lock_guard<std::mutex> guard(context->mailbox_mutex);
+        actor->mail->capacity = capacity;
+    }
     mail_start(*context, *actor, nullptr);
     *out = actor->id;
     return ORES_SOURCE_OP_OK;
@@ -6420,11 +6430,13 @@ static bool mail_admit(OresSourceRootContextV1 &context, LocalActor &actor, uint
             refused = {ORES_SOURCE_SEND_CLOSED, "CLOSED: actor " + mail.name + " does not take this version of the message"};
         else if (!mail_readable_now_locked(mail, message))
             refused = {ORES_SOURCE_SEND_FULL, "FULL: actor " + mail.name + " does not take this message yet"};
-        else if (mail.inbox.size() + mail.reserved >= mail_capacity || (most && message.bytes > most - mail.waiting_bytes)) {
+        else if (mail.inbox.size() + mail.reserved >= mail.capacity || (most && message.bytes > most - mail.waiting_bytes)) {
             refused = {ORES_SOURCE_SEND_FULL, "FULL: mailbox of actor " + mail.name + " is full"};
-            if (most && message.bytes > most)
+            if (most && message.bytes > most) {
+                refused.code = ORES_SOURCE_SEND_QUOTA;
                 refused.message = "FULL: a message of " + std::to_string(message.bytes) + " bytes never fits in the mailbox of actor " +
                                   mail.name + ", which takes " + std::to_string(most);
+            }
             mail_sender_event(context, MailEventKind::mailbox_pressure, actor.id);
         } else {
             message.sequence = mail.next_sequence++;
